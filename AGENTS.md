@@ -1,0 +1,24 @@
+# TriadScript 開発ガードレール（AGENTS.md）
+
+TriadScript（CLI `triad` / 拡張子 `.ts`）は、前身 `szigyr`（v1）の棚卸しから導かれた設計軸を守るために、以下の原則と境界を不変条件として開発する。詳細は [docs/DESIGN-v0.md](docs/DESIGN-v0.md) を参照。
+
+## 1. 最上位の判断基準
+
+1. **学習量の暴力＋成熟エコシステムに乗る**: AI が持つ TS の事前学習知識と、`tsc` / `tsserver` / `npm` / C のエコシステムをそのまま活かす。
+2. **他者が結果を信じる機能と物理的制約に絞る**: 健全性・権限渡し・契約・テスト/変異/証明・リアルタイム性（`rt`）と速度に集中する。
+3. **設計品質を上げる制約は許容する**: AI に多少の修正を強いても、明らかにバグを減らし良い設計（データ指向レイアウト、明示的エラー処理、純粋/効果分離）へ導く制約は残す。一方、根拠のない禁止や暗黙の意味すり替えは入れない。
+
+## 2. 守るべきアーキテクチャ不変条件（やらないこと）
+
+- **`managed` 層の型検査を自作しない**: `managed` の型推論・絞り込み・構造的部分型・`npm` `.d.ts` 解決は TypeScript 7（`tsgo`）の `Checker` に委譲し、TriadScript 側は「健全性・権限・契約・層境界」のオーバーレイ検査だけを行う。
+- **`managed` で JS/TS 標準の意味論を書き換えない**: `indexOf === -1`、`?` / `undefined`、`noUncheckedIndexedAccess`（`T | undefined`）等をそのまま使う。安全な検証済み API が欲しい場合は別名 API（例: `Json.parse`）として提供する。
+- **無改造の標準 `tsc` / VS Code で赤波線を出す構文を持ち込まない**: 全ファイル `.ts` を厳守する。`i64`/`u64` は `bigint`（`1n`）に揃え、C FFI 宣言は `*.c.d.ts` に分離し、`Ref<T>` / `Mut<T>` / `OwnedStruct<T>` / `Vec<T>` / `Capability` 等は標準 TS 型として定義する。
+- **`strict` / `rt` の JS エミュレーションを復活させない**: `strict` / `rt` は専用の小規模検査器＋**型付き IR** を通し、バックエンドは **C（Node-API / Linux）と Wasm（Browser / AudioWorklet）の 2 系統のみ** とする。
+- **`strict` / `rt` を JS バッキングや生の AST+WeakMap 結合で作らない**: メモリ実体は純ネイティブ確保＋スコープ終端の平坦 Drop とし、C/Wasm/SMT `prove`/C `mutate` はすべて共通の型付き IR から生成する。
+- **ドメイン I/O 権限をコンパイラ本体へハードコードしない**: コンパイラ内蔵は `Alloc` / `Ffi` / `Js` / `Spawn` / RT コールバック基盤＋汎用 `Capability` マーカー型だけに限定する。`Fs` / `Net` / `Proc` / `Clock` / `Random` / `Log` 等は `@triad/std`、メディア系（`Display` / `Audio`）は拡張パッケージへ分離する。
+- **既存 TS ツールで足りる機能を抱え込まない**: LSP・VS Code 拡張は TS 本家へ、npm バンドルは `esbuild` 等へ委譲する。
+
+## 3. 参照資産
+
+- 前身 v1 リポジトリ `/home/kw4/Work/Projects/Tools/szigyr` は参照・移植元として変更せず保持する。
+- 実験段階の近道には `shortcut: <制限>, <いつ拡張するか>` の 1 行コメントを残す。

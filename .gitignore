@@ -1,0 +1,6 @@
+node_modules/
+.triad-cache/
+dist/
+*.node
+*.wasm
+*.tsbuildinfo
