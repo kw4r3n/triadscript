@@ -149,7 +149,7 @@ TS の意味論（`?`、`undefined`、`indexOf === -1`、構造的部分型、`c
   - 4 つの核心リスク（`tsgo` Checker 連携と速度・無改造 `tsc` ゼロエラー両立・汎用 `Capability` オーバーレイ・型付き IR からの純ネイティブ C / Wasm＋決定的 Drop）を最小実装で検証。
 - **Stage 1: `managed` ハイブリッド検査器と CLI 基盤**
   - 完全なオーバーレイ検査（`E1xxx`/`E2xxx`/`E5xxx` + `data` / `fixes`）、薄い JS 出力（契約・`test` ランナー）、`--json` / `explain` / `query`。
-- **Stage 2: `strict` / `rt` 型付き IR・所有権・C/Wasm バックエンド**
+- **Stage 2: `strict` / `rt` 型付き IR・所有権・C/Wasm バックエンド**（詳細設計: [STAGE2-DESIGN.md](STAGE2-DESIGN.md)）
   - 全数値型（`i64`/`u64` 含む）、`OwnedStruct` / `Result` / tagged union、`Vec`/`Slice`/`Pool`/`Arena` の純ネイティブ実装と平坦 Drop、`ASan/UBSan` + C/Wasm テスト。
 - **Stage 3: C FFI（`*.c.d.ts`）・`Spawn` / `Ring`・RT Audio プリミティブ**
   - `headercheck` 統合、Cross-thread trap、Node-API / Browser AudioWorklet ビルド。
