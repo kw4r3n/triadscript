@@ -2,11 +2,10 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { createHostAlloc } from "../packages/core/src/index.ts";
+import { createHostAlloc } from "@triad/core";
+import { checkTriadProject, openTsProject } from "@triad/compiler";
 import { compileAndLoadNodeAddon, compileAndLoadWasm, emitManagedJs, emitNodeC, emitWasmC } from "./emit-c.ts";
 import { lowerStrictFunctions } from "./lower.ts";
-import { checkTriadProject } from "./overlay.ts";
-import { openTsProject } from "./ts-host.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const CACHE_DIR = join(ROOT, ".triad-cache", "spike");

@@ -9,10 +9,13 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "typecheck:sample": "tsc -p spike/sample/tsconfig.json --noEmit",
+    "triad": "node packages/compiler/src/cli.ts",
     "spike": "node spike/run.ts",
     "test": "vitest run --exclude '**/.triad-cache/**'"
   },
   "devDependencies": {
+    "@triad/compiler": "workspace:*",
+    "@triad/core": "workspace:*",
     "@types/node": "^24.0.0",
     "typescript": "7.0.2",
     "vitest": "^3.0.0"

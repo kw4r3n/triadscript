@@ -1,4 +1,4 @@
-import { type Capability } from "../../packages/core/src/index.ts";
+import { type Capability } from "@triad/core";
 
 export let topCounter = 0;
 

@@ -1,4 +1,4 @@
-import { SyntaxKind, type Node, type SourceFile, type ts } from "./ts-host.ts";
+import { SyntaxKind, type Node, type SourceFile, type ts } from "@triad/compiler";
 import { isNumIrType, isOwnedIrType, type IrBinOp, type IrExpr, type IrFn, type IrLayer, type IrModule, type IrNumType, type IrParam, type IrStmt, type IrType } from "./ir.ts";
 
 interface LowerEnv {
@@ -118,8 +118,7 @@ function lowerExpr(env: LowerEnv, node: ts.Expression, want?: IrType): IrExpr {
     const pa = node as ts.PropertyAccessExpression;
     if (pa.name.text === "length") {
       const target = lowerExpr(env, pa.expression);
-      const isVec = typeof target.ty === "object" && target.ty.k === "vec";
-      return { k: "len", ty: "usize", target, isVec };
+      return { k: "len", ty: "usize", target };
     }
     throw new Error(`Unsupported property access in strict/rt spike: .${pa.name.text}`);
   }

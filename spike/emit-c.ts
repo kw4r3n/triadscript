@@ -2,9 +2,9 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { SyntaxKind, type SourceFile, type ts } from "./ts-host.ts";
+import { SyntaxKind, type SourceFile, type ts } from "@triad/compiler";
 import type { IrExpr, IrFn, IrModule, IrStmt, IrType } from "./ir.ts";
 
 function cType(ty: IrType): string {
@@ -566,7 +566,7 @@ export function emitManagedJs(sf: SourceFile, mod: IrModule, coreEntryPath: stri
       const imp = stmt as ts.ImportDeclaration;
       if (imp.moduleSpecifier.kind === SyntaxKind.StringLiteral) {
         const spec = (imp.moduleSpecifier as ts.StringLiteral).text;
-        if (spec.includes("packages/core/src/index.ts")) {
+        if (spec === "@triad/core" || spec.includes("packages/core/src/index.ts")) {
           const ms = imp.moduleSpecifier;
           edits.push({
             start: ms.getStart(sf),

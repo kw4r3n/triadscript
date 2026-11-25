@@ -19,7 +19,7 @@ export type IrExpr =
   | { readonly k: "cast"; readonly ty: IrNumType; readonly expr: IrExpr }
   | { readonly k: "vecCreate"; readonly ty: { readonly k: "vec"; readonly elem: "f32" }; readonly cap: IrExpr; readonly line: number; readonly col: number }
   | { readonly k: "sliceGet"; readonly ty: "f32"; readonly target: IrExpr; readonly index: IrExpr; readonly isVec: boolean; readonly line: number; readonly col: number }
-  | { readonly k: "len"; readonly ty: "usize"; readonly target: IrExpr; readonly isVec: boolean }
+  | { readonly k: "len"; readonly ty: "usize"; readonly target: IrExpr }
   | { readonly k: "call"; readonly ty: IrType; readonly fn: string; readonly args: readonly IrCallArg[]; readonly line: number; readonly col: number };
 
 export interface IrCallArg {

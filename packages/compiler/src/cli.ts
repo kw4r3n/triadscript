@@ -1,0 +1,255 @@
+#!/usr/bin/env node
+// TriadScript CLI (Stage 1A: check & explain). Exit codes: 0 ok, 1 compile errors, 2 usage / CLI error, 70 internal error.
+import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { basename, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { parseArgs } from "node:util";
+import { dedupeDiagnostics, type Diagnostic } from "./diagnostics.ts";
+import { explainCode } from "./explain.ts";
+import { checkFiles } from "./overlay.ts";
+import { createTsSession } from "./ts-host.ts";
+
+const CLI_NAME = "triad";
+const USAGE = `usage: ${CLI_NAME} <check|explain> [--json] [--fix] <file...|code...>`;
+
+class CliError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "CliError";
+  }
+}
+
+function isTriadTsFile(filePath: string): boolean {
+  const base = basename(filePath);
+  return base.length > 3 && base.endsWith(".ts") && !base.toLowerCase().endsWith(".d.ts");
+}
+
+function lineStartsOf(text: string): number[] {
+  const starts = [0];
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    if (ch === 13) {
+      if (text.charCodeAt(i + 1) === 10) i++;
+      starts.push(i + 1);
+    } else if (ch === 10 || ch === 0x2028 || ch === 0x2029) {
+      starts.push(i + 1);
+    }
+  }
+  return starts;
+}
+
+function toOffset(
+  starts: readonly number[],
+  textLen: number,
+  line: number,
+  col: number,
+): number | undefined {
+  if (line < 1 || line > starts.length || col < 1) return undefined;
+  const off = starts[line - 1]! + col - 1;
+  return off >= 0 && off <= textLen ? off : undefined;
+}
+
+function applyDiagnosticFixes(
+  diagnostics: readonly Diagnostic[],
+): { file: string; applied: number }[] {
+  const byFile = new Map<
+    string,
+    { display: string; fixes: NonNullable<Diagnostic["fixes"]>[number][] }
+  >();
+  for (const d of diagnostics) {
+    const fix = d.fixes?.[0];
+    if (!fix?.edits.length) continue;
+    const absPath = resolve(d.file);
+    let entry = byFile.get(absPath);
+    if (!entry) {
+      entry = { display: d.file, fixes: [] };
+      byFile.set(absPath, entry);
+    }
+    entry.fixes.push(fix);
+  }
+  const editsOverlap = (
+    a: { startOff: number; endOff: number },
+    b: { startOff: number; endOff: number },
+  ): boolean =>
+    a.startOff === b.startOff && a.endOff === b.endOff
+      ? true
+      : a.startOff < b.endOff && b.startOff < a.endOff;
+
+  const results: { file: string; applied: number }[] = [];
+  for (const [absPath, { display, fixes }] of byFile) {
+    const text = readFileSync(absPath, "utf8");
+    const starts = lineStartsOf(text);
+    const acceptedKeys = new Set<string>();
+    const accepted: { startOff: number; endOff: number; newText: string }[] = [];
+    for (const fix of fixes) {
+      const unique: { startOff: number; endOff: number; newText: string; key: string }[] = [];
+      const seenInFix = new Set<string>();
+      let ok = true;
+      for (const e of fix.edits) {
+        const startOff = toOffset(starts, text.length, e.range.start.line, e.range.start.col);
+        const endOff = toOffset(starts, text.length, e.range.end.line, e.range.end.col);
+        if (startOff === undefined || endOff === undefined || endOff < startOff) {
+          ok = false;
+          break;
+        }
+        const key = `${startOff}:${endOff}:${e.newText}`;
+        if (seenInFix.has(key)) continue;
+        seenInFix.add(key);
+        unique.push({ startOff, endOff, newText: e.newText, key });
+      }
+      if (!ok) continue;
+      const novel = unique.filter((r) => !acceptedKeys.has(r.key));
+      if (!novel.length) continue;
+      const selfClash = unique.some((a, i) => unique.some((b, j) => i < j && editsOverlap(a, b)));
+      const accClash = !selfClash && novel.some((a) => accepted.some((b) => editsOverlap(a, b)));
+      if (selfClash || accClash) continue;
+      for (const r of novel) {
+        acceptedKeys.add(r.key);
+        accepted.push({ startOff: r.startOff, endOff: r.endOff, newText: r.newText });
+      }
+    }
+    if (!accepted.length) continue;
+    accepted.sort((a, b) => a.startOff - b.startOff || a.endOff - b.endOff);
+    let updated = text;
+    for (let i = accepted.length - 1; i >= 0; i--) {
+      const e = accepted[i]!;
+      updated = updated.slice(0, e.startOff) + e.newText + updated.slice(e.endOff);
+    }
+    writeFileSync(absPath, updated, "utf8");
+    results.push({ file: display, applied: accepted.length });
+  }
+  return results;
+}
+
+export async function main(
+  argv: string[],
+  out: (s: string) => void,
+  err: (s: string) => void,
+): Promise<number> {
+  const rawJson = argv.includes("--json");
+  let args;
+  try {
+    args = parseArgs({
+      args: argv,
+      allowPositionals: true,
+      options: {
+        help: { type: "boolean", short: "h" },
+        json: { type: "boolean" },
+        fix: { type: "boolean" },
+      },
+    });
+  } catch (e) {
+    err(
+      rawJson
+        ? `${JSON.stringify({ kind: "error", code: "CLI_USAGE", message: (e as Error).message, usage: USAGE })}\n`
+        : `${(e as Error).message}\n${USAGE}\n`,
+    );
+    return 2;
+  }
+
+  if (args.values.help) {
+    out(`${USAGE}\n`);
+    return 0;
+  }
+
+  const [cmd, ...targets] = args.positionals;
+  const json = !!args.values.json;
+  const fix = !!args.values.fix;
+  const line = (o: unknown): string => `${JSON.stringify(o)}\n`;
+  const formatDiags = (ds: readonly Diagnostic[]): string =>
+    ds
+      .map((d) =>
+        json
+          ? line({ kind: "diagnostic", ...d })
+          : `${d.file}:${d.range.start.line}:${d.range.start.col}: ${d.severity} ${d.code}: ${d.message}\n`,
+      )
+      .join("");
+
+  const session = createTsSession();
+  try {
+    if (cmd !== "check" && cmd !== "explain") {
+      throw new CliError(cmd ? `unknown command '${cmd}'\n${USAGE}` : USAGE);
+    }
+    if (cmd === "explain") {
+      if (fix) throw new CliError(`explain: --fix is only supported for check\n${USAGE}`);
+      if (!targets.length) throw new CliError(`explain: at least one code required\n${USAGE}`);
+      const entries = targets.map((code) => {
+        const entry = explainCode(code);
+        if (!entry) throw new CliError(`unknown diagnostic or trap code '${code}'`);
+        return entry;
+      });
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i]!;
+        const kindsText = entry.kinds
+          ? `kinds:\n${Object.entries(entry.kinds)
+              .map(([k, v]) => `  ${k}: ${v}\n`)
+              .join("")}`
+          : "";
+        out(
+          json
+            ? line({ kind: "explain", ...entry })
+            : `${i > 0 ? "\n" : ""}${entry.code} [${entry.phase}]: ${entry.title}\n${entry.description}\nfix: ${entry.remediation}\n${kindsText}`,
+        );
+      }
+      return 0;
+    }
+
+    if (!targets.length) throw new CliError(`check: at least one file required\n${USAGE}`);
+    for (const f of targets) {
+      if (!existsSync(f)) throw new CliError(`no such file: ${f}`);
+      if (!statSync(f).isFile()) throw new CliError(`not a file: ${f}`);
+      if (!isTriadTsFile(f)) {
+        throw new CliError(`unsupported file '${f}': TriadScript only accepts '.ts' files`);
+      }
+    }
+
+    let ds = dedupeDiagnostics(checkFiles(targets, { session }).diagnostics);
+    if (fix) {
+      const applied = applyDiagnosticFixes(ds);
+      if (applied.length) {
+        session.invalidateFiles(applied.map((item) => resolve(item.file)));
+        ds = dedupeDiagnostics(checkFiles(targets, { session }).diagnostics);
+        for (const item of applied) {
+          out(
+            json
+              ? line({ kind: "fixed", file: item.file, applied: item.applied })
+              : `fixed ${item.file} (${item.applied} edit(s))\n`,
+          );
+        }
+      }
+    }
+    out(formatDiags(ds));
+    return ds.some((d) => d.severity === "error") ? 1 : 0;
+  } catch (e) {
+    if (e instanceof CliError) {
+      err(
+        rawJson
+          ? line({ kind: "error", code: "CLI_ERROR", message: e.message })
+          : `${CLI_NAME}: ${e.message}\n`,
+      );
+      return 2;
+    }
+    const errObj = e as Error;
+    err(
+      rawJson
+        ? line({
+            kind: "error",
+            code: "INTERNAL",
+            message: errObj.message ?? String(e),
+            ...(errObj.stack ? { stack: errObj.stack } : {}),
+          })
+        : `${errObj.stack ?? e}\n`,
+    );
+    return 70;
+  } finally {
+    session.close();
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
+  process.exitCode = await main(
+    process.argv.slice(2),
+    (s) => process.stdout.write(s),
+    (s) => process.stderr.write(s),
+  );
+}

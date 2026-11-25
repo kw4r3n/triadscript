@@ -10,7 +10,7 @@ import {
   type i64,
   requires,
   type usize,
-} from "../../packages/core/src/index.ts";
+} from "@triad/core";
 
 export interface AppLog extends Capability {
   info(msg: string): void;

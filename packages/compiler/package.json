@@ -1,0 +1,16 @@
+{
+  "name": "@triad/compiler",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "triad": "./src/cli.ts"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@triad/core": "workspace:*",
+    "typescript": "7.0.2"
+  }
+}

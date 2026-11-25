@@ -175,6 +175,12 @@ importers:
 
   .:
     devDependencies:
+      '@triad/compiler':
+        specifier: workspace:*
+        version: link:packages/compiler
+      '@triad/core':
+        specifier: workspace:*
+        version: link:packages/core
       '@types/node':
         specifier: ^24.0.0
         version: 24.19.2
@@ -184,6 +190,17 @@ importers:
       vitest:
         specifier: ^3.0.0
         version: 3.2.7(@types/node@24.19.2)
+
+  packages/compiler:
+    dependencies:
+      '@triad/core':
+        specifier: workspace:*
+        version: link:../core
+      typescript:
+        specifier: 7.0.2
+        version: 7.0.2
+
+  packages/core: {}
 
 packages:
 

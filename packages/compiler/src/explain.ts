@@ -1,0 +1,312 @@
+export interface ExplainEntry {
+  readonly code: string;
+  readonly phase: "P1" | "P2" | "P3" | "P4" | "runtime";
+  readonly title: string;
+  readonly description: string;
+  readonly remediation: string;
+  readonly kinds?: Readonly<Record<string, string>>;
+}
+
+const e = (
+  code: string,
+  phase: ExplainEntry["phase"],
+  title: string,
+  description: string,
+  remediation: string,
+  kinds?: Readonly<Record<string, string>>,
+): [string, ExplainEntry] => [code, { code, phase, title, description, remediation, ...(kinds ? { kinds } : {}) }];
+
+const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
+  // P1 Soundness & Directives
+  e(
+    "E1001",
+    "P1",
+    "'var' declaration not allowed",
+    "'var' has function-hoisting semantics and unclear mutability outside the TriadScript subset.",
+    "Replace 'var' with 'const' (immutable binding) or 'let' (mutable binding).",
+  ),
+  e(
+    "E1002",
+    "P1",
+    "Loose equality '==' or '!='",
+    "Implicit-coercion equality operators are disallowed.",
+    "Use strict equality '===' or '!=='.",
+  ),
+  e(
+    "E1004",
+    "P1",
+    "'any' type is not allowed",
+    "TriadScript forbids explicit and implicit 'any' to preserve soundness across managed and native boundaries.",
+    "Replace 'any' with a concrete type, generic constraint, or 'unknown' with explicit type narrowing.",
+  ),
+  e(
+    "E1005",
+    "P1",
+    "Type assertion ('as' / '<T>') is not allowed",
+    "Unchecked TypeScript type assertions ('as T' and '<T>expr') bypass static type soundness ('as const' is allowed).",
+    "Use type narrowing, validated parsers (e.g. Json.parse), numeric helpers (i32/f32/i64), or 'as const' for literal readonly inference.",
+    {
+      as: "Remove 'as T' and narrow via control flow, type predicates, or validated constructors ('as const' is allowed).",
+      "angle-bracket": "Remove '<T>expr' and use type narrowing or explicit type annotations.",
+    },
+  ),
+  e(
+    "E1006",
+    "P1",
+    "Non-null or definite-assignment assertion ('!') is not allowed",
+    "Postfix '!' and definite-assignment 'x!: T' silently bypass nullability or initialization checks.",
+    "Narrow explicitly with 'if (x !== undefined && x !== null)', provide a default with 'x ?? fallback', or initialize declarations explicitly.",
+  ),
+  e(
+    "E1007",
+    "P1",
+    "'throw' and 'try/catch' are not allowed",
+    "Exceptions are replaced by typed Result<T, E> values and unrecoverable traps.",
+    "Return 'Result<T, E>' via 'Result.ok(v)' / 'Result.err(e)', or call 'panic(msg)' for unrecoverable bugs.",
+  ),
+  e(
+    "E1009",
+    "P1",
+    "Invalid or misplaced layer directive",
+    "Layer directives '\"use owned\"' and '\"use rt\"' are valid only once at file top or at the top of a named top-level function declaration (and a '\"use rt\"' file cannot downgrade a function to '\"use owned\"').",
+    "Place '\"use owned\"' or '\"use rt\"' as the first statement of the file or of a named top-level function body, never in arrows, methods, nested functions, or mid-body.",
+  ),
+
+  // P2 Types, Contracts & Capabilities
+  e(
+    "E2002",
+    "P2",
+    "Unawaited Promise or type/capability mismatch",
+    "A Promise-returning expression statement was not awaited, or an expression violates a layer/type requirement.",
+    "Await the Promise explicitly ('await expr') or check the type/capability boundary.",
+    {
+      "unawaited-promise": "Await the Promise expression ('await expr') or return it explicitly instead of discarding it.",
+    },
+  ),
+  e(
+    "E2003",
+    "P2",
+    "Mixed numeric types in operator",
+    "In 'strict'/'rt' layers, arithmetic, comparison, bitwise, and equality operators require matching exact numeric widths and signedness (i8..f64).",
+    "Convert explicitly with numeric helpers (e.g. 'f32(x)', 'i32(y)', 'usize(n)') or align the variable types.",
+  ),
+  e(
+    "E2004",
+    "P2",
+    "Condition must be boolean",
+    "Conditionals (if, while, do-while, for, ?:, &&, ||, &&=, ||=, !) require 'boolean' rather than truthy/falsy values.",
+    "Compare explicitly (e.g. 'x !== 0', 's.length > 0', 'v !== undefined').",
+  ),
+  e(
+    "E2007",
+    "P2",
+    "Integer '/' operator is not allowed",
+    "In 'strict'/'rt' layers, integer '/' is ambiguous between truncating division and floating-point division.",
+    "Use 'divTrunc(a, b)' for integer truncating division or convert operands to f32/f64.",
+  ),
+  e(
+    "E2008",
+    "P2",
+    "Numeric literal out of range",
+    "A numeric literal does not fit cleanly into the target strict/rt integer or float type.",
+    "Use an in-range literal or widen the target type.",
+  ),
+  e(
+    "E2009",
+    "P4",
+    "C header verification failure",
+    "A C FFI declaration in '*.c.d.ts' does not match the installed C header verified by the C compiler.",
+    "Match the declared C struct layout, constant value, or function signature against the target C header.",
+  ),
+
+  // P3 Ownership & Borrowing
+  e(
+    "E3001",
+    "P3",
+    "Use of moved value",
+    "An owned value in 'strict'/'rt' was moved and cannot be used again.",
+    "Borrow with 'Ref<T>' / 'Mut<T>', copy if Copy, or reorder uses.",
+  ),
+  e(
+    "E3002",
+    "P3",
+    "Move inside loop",
+    "Moving an outer owned variable inside a loop would leave it uninitialized on the next iteration.",
+    "Borrow the outer value inside the loop or allocate per iteration.",
+  ),
+  e(
+    "E3003",
+    "P3",
+    "Partial move",
+    "Moving part of an owned struct while leaving other owned fields live is disallowed.",
+    "Destructure all owned fields together or borrow fields via 'Ref<T>' / 'Mut<T>'.",
+  ),
+  e(
+    "E3004",
+    "P3",
+    "Borrow escapes allowed scope",
+    "A borrowed 'Ref<T>', 'Mut<T>', or 'Slice<T>' cannot escape its call or scope lifetime.",
+    "Return or store an owned value instead of a borrow, or finish borrowed operations synchronously.",
+  ),
+  e(
+    "E3005",
+    "P3",
+    "Exclusive Mut<T> aliasing conflict",
+    "Multiple overlapping mutable borrows or simultaneous mutable and shared borrows exist for the same root.",
+    "Separate borrow scopes sequentially or pass disjoint roots.",
+  ),
+  e(
+    "E3006",
+    "P3",
+    "Cannot pass Ref<T> where Mut<T> is expected",
+    "A shared immutable borrow 'Ref<T>' cannot satisfy a mutable borrow 'Mut<T>'.",
+    "Request 'Mut<T>' at the enclosing boundary or operate on a mutable owned binding.",
+  ),
+  e(
+    "E3007",
+    "P3",
+    "Owned value in managed container or closure",
+    "Owned strict values cannot be stored inside managed collections or captured by closures.",
+    "Store native handles explicitly or transfer ownership at strict/managed boundaries.",
+  ),
+  e(
+    "E3008",
+    "P3",
+    "Invalid move or borrow place expression",
+    "Borrow or move requires a valid variable or place expression.",
+    "Bind intermediate expressions to a local variable first.",
+  ),
+
+  // P2 Layers, Capabilities & FFI
+  e(
+    "E4001",
+    "P2",
+    "Layer call violation",
+    "Call violates managed/strict/rt hierarchy ('rt' cannot call 'strict' or 'managed'; 'strict' cannot call 'managed').",
+    "Move the helper to a compatible layer or invoke from the outer layer.",
+  ),
+  e(
+    "E4002",
+    "P2",
+    "Non-Native value in strict/rt layer",
+    "Managed-only types (GC arrays, Map, Set, classes, closures) cannot be used in 'strict' or 'rt' code.",
+    "Use Native types (i8..f64, i64/u64, boolean, OwnedStruct, Vec, Slice, Pool, Arena, Result).",
+  ),
+  e(
+    "E4003",
+    "P2",
+    "Invalid strict/rt function reference",
+    "Indirect function calls in 'strict'/'rt' require allowed static function references.",
+    "Pass a named top-level function matching the layer constraints.",
+  ),
+  e(
+    "E4004",
+    "P2",
+    "Allocation not allowed in 'use rt'",
+    "Real-time ('\"use rt\"') functions cannot allocate, grow buffers, or drop heap resources.",
+    "Pre-allocate buffers in 'managed'/'strict' setup and pass 'Ref<Slice<T>>' or 'Mut<Slice<T>>' into 'rt'.",
+  ),
+  e(
+    "E4005",
+    "P2",
+    "Recursion not allowed in 'use rt'",
+    "Direct or mutual recursion is forbidden in '\"use rt\"' functions to bound stack usage.",
+    "Rewrite recursive logic as a bounded loop.",
+  ),
+  e(
+    "E4006",
+    "P2",
+    "Capability not allowed in 'use rt'",
+    "Real-time ('\"use rt\"') functions cannot accept, hold, or capture Capability types.",
+    "Pass pure data or pre-allocated borrows into '\"use rt\"' and keep capability calls in 'managed'/'strict'.",
+  ),
+  e(
+    "E4007",
+    "P2",
+    "Invalid C FFI signature or type",
+    "A type used in a '*.c.d.ts' declaration cannot safely cross the C ABI boundary.",
+    "Restrict C FFI signatures to C-compatible primitives, structs, pointers, and void.",
+  ),
+  e(
+    "E4008",
+    "P2",
+    "Unsafe operation without '\"use unsafe\"'",
+    "Raw C FFI calls or pointer operations require explicit opt-in.",
+    "Wrap C FFI safely or mark the boundary appropriately.",
+  ),
+
+  // P1/P2 Ambient Globals & Module State
+  e(
+    "E5001",
+    "P2",
+    "Ambient or non-deterministic global used",
+    "Direct value-position access to ambient/non-deterministic globals (e.g. console, Date, Math.random, JSON.parse, fetch, process) bypasses explicit capability passing.",
+    "Pass explicit Capability parameters (or use validated APIs such as Json.parse).",
+  ),
+  e(
+    "E5002",
+    "P1",
+    "Mutable or resource top-level binding",
+    "Top-level 'let', 'var', 'using', and 'await using' introduce hidden module-global mutable state or lifecycle.",
+    "Use immutable 'const' bindings at module top level and pass mutable state or resources explicitly.",
+  ),
+
+  // P1/P2 Contracts & Tests
+  e(
+    "E6001",
+    "P1",
+    "Misplaced contract call",
+    "'requires', 'ensures', or 'invariant' appeared outside an allowed leading function or loop contract position.",
+    "Place 'requires'/'ensures' at the top of a function body and 'invariant' at the top of a loop body.",
+  ),
+  e(
+    "E6002",
+    "P2",
+    "Impure contract expression",
+    "Contract predicates must be deterministic and cannot reference capabilities or mutable effects.",
+    "Restrict contracts to pure deterministic checks over parameters and return values.",
+  ),
+  e(
+    "E6003",
+    "P1",
+    "Misplaced 'test(...)' declaration",
+    "'test(...)' declarations must appear as top-level expression statements in a module.",
+    "Move 'test(...)' to module top level.",
+  ),
+
+  // P1 Project Configuration
+  e(
+    "E7003",
+    "P1",
+    "Missing or mismatched tsconfig.json compiler option",
+    "TriadScript requires tsconfig.json to enable strict soundness options ('strict: true' without disabling any strict sub-flag, 'noUncheckedIndexedAccess: true', 'exactOptionalPropertyTypes: true', and explicit '\"types\": []') so standard 'tsc' and 'triad check' agree.",
+    "Set '\"strict\": true' (and remove any explicit 'false' strict sub-flag overrides), '\"noUncheckedIndexedAccess\": true', '\"exactOptionalPropertyTypes\": true', and '\"types\": []' in tsconfig.json.",
+    {
+      strict: "Set '\"strict\": true' in compilerOptions without disabling strict sub-flags.",
+      noUncheckedIndexedAccess: "Set '\"noUncheckedIndexedAccess\": true' in compilerOptions.",
+      exactOptionalPropertyTypes: "Set '\"exactOptionalPropertyTypes\": true' in compilerOptions.",
+      types: "Set '\"types\": []' explicitly in compilerOptions to prevent silent ambient globals.",
+    },
+  ),
+
+  // Runtime Traps (T001-T015)
+  e("T001", "runtime", "Integer overflow", "Checked integer arithmetic overflowed target bounds.", "Use wider types or validate bounds with 'requires'."),
+  e("T002", "runtime", "Index out of bounds", "Slice, Vec, or buffer index fell outside valid bounds.", "Check bounds before indexing or iterate within '[0, length)'."),
+  e("T003", "runtime", "Invalid numeric cast", "Checked cast from NaN, infinity, or out-of-range number failed.", "Validate finiteness and range before converting."),
+  e("T004", "runtime", "Contract 'requires' failed", "A function precondition ('requires(cond)') evaluated to false.", "Fix caller arguments or strengthen validation before calling."),
+  e("T005", "runtime", "Contract 'ensures' failed", "A function postcondition ('ensures(pred)') evaluated to false.", "Fix the function logic or update the postcondition."),
+  e("T006", "runtime", "Explicit panic or runtime trap", "Triggered by 'panic(msg)', OOM, or stack/runtime failure.", "Inspect message and call site; return Result<T, E> for expected errors."),
+  e("T007", "runtime", "Division or remainder by zero", "Integer division or remainder received divisor 0.", "Validate divisor !== 0 before dividing."),
+  e("T008", "runtime", "Single-owner runtime violation", "Runtime single-owner cell check failed.", "Check cell occupancy and avoid re-entrant borrows."),
+  e("T009", "runtime", "Invalid bitwise shift amount", "Shift amount was negative or >= bit width.", "Validate or mask shift count to [0, bitWidth - 1]."),
+  e("T010", "runtime", "Loop 'invariant' failed", "A loop 'invariant(cond)' evaluated to false.", "Fix loop state updates or the invariant predicate."),
+  e("T011", "runtime", "Invalid Pool Handle<T>", "Accessed a removed, foreign, or stale Pool Handle<T>.", "Check 'pool.has(h)' before accessing."),
+  e("T012", "runtime", "Invalid ArenaBuf<T>", "Accessed an ArenaBuf<T> invalidated by 'arena.reset()'.", "Do not use ArenaBuf<T> across 'arena.reset()'."),
+  e("T013", "runtime", "Overlapping slice arguments", "Overlapping views passed where an exclusive 'Mut' borrow was required.", "Pass disjoint slice ranges."),
+  e("T014", "runtime", "Invalid Ring buffer capacity", "'Ring.create' capacity was not a power of two.", "Pass a power-of-two capacity."),
+  e("T015", "runtime", "Null pointer dereference", "Dereferenced or offset a null raw C pointer.", "Check 'ptr.isNull()' before reading or writing."),
+]);
+
+export function explainCode(code: string): ExplainEntry | undefined {
+  return ENTRIES[code.trim().toUpperCase()];
+}

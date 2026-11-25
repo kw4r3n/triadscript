@@ -45,8 +45,16 @@ export interface Alloc extends Capability {
   readonly __triadAlloc: true;
 }
 
-export interface Log extends Capability {
-  info(msg: string): void;
+export interface Ffi extends Capability {
+  readonly __triadFfi: true;
+}
+
+export interface Js extends Capability {
+  readonly __triadJs: true;
+}
+
+export interface Spawn extends Capability {
+  readonly __triadSpawn: true;
 }
 
 export function createHostAlloc(): Alloc {
@@ -86,6 +94,7 @@ export const Result = {
   },
 };
 
+// shortcut: Json lives in @triad/core until @triad/std is split out in Stage 5.
 export interface JsonError {
   readonly code: string;
   readonly message: string;
@@ -104,12 +113,72 @@ export const Json = {
   },
 };
 
-export function requires(cond: boolean): void {
+export interface Pos {
+  readonly file: string;
+  readonly line: number;
+  readonly col: number;
+}
+
+export type TrapCode =
+  | "T001"
+  | "T002"
+  | "T003"
+  | "T004"
+  | "T005"
+  | "T006"
+  | "T007"
+  | "T008"
+  | "T009"
+  | "T010"
+  | "T011"
+  | "T012"
+  | "T013"
+  | "T014"
+  | "T015";
+
+export class Trap extends Error {
+  readonly code: TrapCode;
+  readonly pos?: Pos;
+  constructor(code: TrapCode, message: string, pos?: Pos) {
+    super(message.startsWith(`${code}: `) ? message : `${code}: ${message}`);
+    this.code = code;
+    if (pos) this.pos = pos;
+    this.name = "Trap";
+  }
+}
+
+export function trap(code: TrapCode, message: string, pos?: Pos): never {
+  throw new Trap(code, message, pos);
+}
+
+export function requires(cond: boolean, pos?: Pos): void {
   if (!cond) {
-    throw new Error("TriadScript contract violation: T004 requires failed");
+    trap("T004", "requires violated", pos);
   }
 }
 
 export function ensures<R>(_pred: (r: R) => boolean): void {
   // Lowered by compiler in strict/rt and contract pass in managed.
+}
+
+export function invariant(cond: boolean, pos?: Pos): void {
+  if (!cond) {
+    trap("T010", "invariant violated", pos);
+  }
+}
+
+export function panic(msg: string, pos?: Pos): never {
+  return trap("T006", msg, pos);
+}
+
+export interface Test {
+  ok(cond: boolean): void;
+  eq<T>(a: T, b: T): void;
+  eqSlice<T>(a: Slice<T>, b: Slice<T>): void;
+  traps(code: TrapCode, fn: () => void): void;
+  trapsAsync(code: TrapCode, fn: () => Promise<void>): Promise<void>;
+}
+
+export function test(_name: string, _fn: (t: Test) => void | Promise<void>): void {
+  // Handled by triad test runner in Stage 1B.
 }
