@@ -151,14 +151,95 @@ export function trap(code: TrapCode, message: string, pos?: Pos): never {
   throw new Trap(code, message, pos);
 }
 
+interface HostGlobals {
+  readonly process?: {
+    on?(event: string, listener: (reason: unknown) => void): void;
+    off?(event: string, listener: (reason: unknown) => void): void;
+  };
+  readonly setImmediate?: (cb: () => void) => unknown;
+  readonly setTimeout?: (cb: () => void, ms: number) => unknown;
+  readonly addEventListener?: (
+    event: string,
+    listener: (ev: { preventDefault?(): void; readonly reason?: unknown }) => void,
+  ) => void;
+  readonly removeEventListener?: (
+    event: string,
+    listener: (ev: { preventDefault?(): void; readonly reason?: unknown }) => void,
+  ) => void;
+}
+
+const hostGlobals = globalThis as unknown as HostGlobals;
+
+/** Returns true for a Trap or JS call-stack exhaustion RangeError. */
+export function isTrap(e: unknown): boolean {
+  return e instanceof Trap || (e instanceof RangeError && /call stack/i.test(e.message));
+}
+
+/** Normalizes a Trap or RangeError into a Trap (T006 for RangeError); returns undefined otherwise. */
+export function asTrap(e: unknown): Trap | undefined {
+  if (e instanceof Trap) return e;
+  if (e instanceof RangeError) return new Trap("T006", e.message);
+  return undefined;
+}
+
+const rejectionSinks: unknown[][] = [];
+const onNodeRejection = (reason: unknown): void => {
+  rejectionSinks[rejectionSinks.length - 1]?.push(reason);
+};
+const onBrowserRejection = (ev: { preventDefault?(): void; readonly reason?: unknown }): void => {
+  ev.preventDefault?.();
+  onNodeRejection(ev.reason);
+};
+
+/** Runs `f`, drains pending microtasks/macrotask once, and returns any unhandled rejections captured. */
+export async function capturing(f: () => unknown): Promise<unknown[]> {
+  const sink: unknown[] = [];
+  const proc = hostGlobals.process;
+  const hasNodeProcess = proc !== undefined && typeof proc.on === "function";
+  if (rejectionSinks.length === 0) {
+    if (hasNodeProcess) {
+      proc.on?.("unhandledRejection", onNodeRejection);
+    } else {
+      hostGlobals.addEventListener?.("unhandledrejection", onBrowserRejection);
+    }
+  }
+  rejectionSinks.push(sink);
+  try {
+    await f();
+    await new Promise<void>((r) => {
+      if (typeof hostGlobals.setImmediate === "function") {
+        hostGlobals.setImmediate(r);
+      } else if (typeof hostGlobals.setTimeout === "function") {
+        hostGlobals.setTimeout(r, 0);
+      } else {
+        r();
+      }
+    });
+    return sink;
+  } finally {
+    rejectionSinks.pop();
+    if (rejectionSinks.length === 0) {
+      if (hasNodeProcess) {
+        proc.off?.("unhandledRejection", onNodeRejection);
+      } else {
+        hostGlobals.removeEventListener?.("unhandledrejection", onBrowserRejection);
+      }
+    }
+  }
+}
+
 export function requires(cond: boolean, pos?: Pos): void {
   if (!cond) {
     trap("T004", "requires violated", pos);
   }
 }
 
-export function ensures<R>(_pred: (r: R) => boolean): void {
-  // Lowered by compiler in strict/rt and contract pass in managed.
+export function ensures<R>(pred: (r: R) => boolean): void;
+export function ensures<R>(pred: (r: R) => boolean, value: R, pos?: Pos): void;
+export function ensures<R>(pred: (r: R) => boolean, value?: R, pos?: Pos): void {
+  if (arguments.length >= 2 && !pred(value as R)) {
+    trap("T005", "ensures violated", pos);
+  }
 }
 
 export function invariant(cond: boolean, pos?: Pos): void {
@@ -171,14 +252,281 @@ export function panic(msg: string, pos?: Pos): never {
   return trap("T006", msg, pos);
 }
 
-export interface Test {
-  ok(cond: boolean): void;
-  eq<T>(a: T, b: T): void;
-  eqSlice<T>(a: Slice<T>, b: Slice<T>): void;
-  traps(code: TrapCode, fn: () => void): void;
-  trapsAsync(code: TrapCode, fn: () => Promise<void>): Promise<void>;
+export interface TestResult {
+  readonly file?: string;
+  readonly name: string;
+  readonly ok: boolean;
+  readonly failure?: string;
+  readonly trap?: { readonly code: TrapCode; readonly pos?: Pos };
+  readonly pos?: Pos;
+  readonly detail?: Record<string, unknown>;
 }
 
-export function test(_name: string, _fn: (t: Test) => void | Promise<void>): void {
-  // Handled by triad test runner in Stage 1B.
+export class TestFailure extends Error {
+  readonly pos?: Pos;
+  readonly detail?: Record<string, unknown>;
+  constructor(msg: string, pos?: Pos, detail?: Record<string, unknown>) {
+    super(msg);
+    this.name = "TestFailure";
+    if (pos !== undefined) this.pos = pos;
+    if (detail !== undefined) this.detail = detail;
+  }
+}
+
+function deepEqInner(a: unknown, b: unknown, seen: WeakMap<object, Set<object>>): boolean {
+  if (a === b) return true;
+  if (typeof a === "number" && typeof b === "number") return a !== a && b !== b;
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+
+  const prev = seen.get(a);
+  if (prev?.has(b)) return true;
+  if (prev) {
+    prev.add(b);
+  } else {
+    seen.set(a, new Set([b]));
+  }
+
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if ((i in a) !== (i in b) || !deepEqInner(a[i], b[i], seen)) return false;
+    }
+    return true;
+  }
+  if (a instanceof Date || b instanceof Date) {
+    if (!(a instanceof Date && b instanceof Date)) return false;
+    const ta = a.getTime();
+    const tb = b.getTime();
+    return ta === tb || (ta !== ta && tb !== tb);
+  }
+  if (a instanceof RegExp || b instanceof RegExp) {
+    return a instanceof RegExp && b instanceof RegExp && a.source === b.source && a.flags === b.flags;
+  }
+  if (ArrayBuffer.isView(a) || ArrayBuffer.isView(b)) {
+    if (!(ArrayBuffer.isView(a) && ArrayBuffer.isView(b))) return false;
+    if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b) || a.byteLength !== b.byteLength) {
+      return false;
+    }
+    if (a instanceof DataView) {
+      const va = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+      const vb = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+      for (let i = 0; i < va.length; i++) {
+        if (va[i] !== vb[i]) return false;
+      }
+      return true;
+    }
+    const ta = a as unknown as ArrayLike<number | bigint>;
+    const tb = b as unknown as ArrayLike<number | bigint>;
+    if (ta.length !== tb.length) return false;
+    for (let i = 0; i < ta.length; i++) {
+      const x = ta[i];
+      const y = tb[i];
+      if (x !== y && !(x !== x && y !== y)) return false;
+    }
+    return true;
+  }
+  if (a instanceof Map || b instanceof Map) {
+    return (
+      a instanceof Map &&
+      b instanceof Map &&
+      a.size === b.size &&
+      [...a].every(([k, v]) => b.has(k) && deepEqInner(v, b.get(k), seen))
+    );
+  }
+  if (a instanceof Set || b instanceof Set) {
+    return a instanceof Set && b instanceof Set && a.size === b.size && [...a].every((v) => b.has(v));
+  }
+  const ka = Object.keys(a);
+  if (ka.length !== Object.keys(b).length) return false;
+  const ra = a as Record<string, unknown>;
+  const rb = b as Record<string, unknown>;
+  return ka.every((k) => Object.hasOwn(b, k) && deepEqInner(ra[k], rb[k], seen));
+}
+
+/** SameValueZero for numbers; structural equality for arrays, plain objects, Map, Set, Date, RegExp, and typed arrays. */
+export function deepEq(a: unknown, b: unknown): boolean {
+  return deepEqInner(a, b, new WeakMap());
+}
+
+function showVal(x: unknown): string {
+  try {
+    return JSON.stringify(x, (_k, v: unknown) => (typeof v === "bigint" ? String(v) : v)) ?? String(x);
+  } catch {
+    return String(x);
+  }
+}
+
+function safeDetailVal(v: unknown, seen = new Set<unknown>()): unknown {
+  if (v === null || typeof v === "boolean" || typeof v === "string") return v;
+  if (typeof v === "number") return Number.isFinite(v) ? v : String(v);
+  if (typeof v === "bigint" || typeof v === "symbol" || typeof v === "function") return String(v);
+  if (typeof v !== "object") return undefined;
+  if (seen.has(v)) return "[Circular]";
+  seen.add(v);
+  try {
+    if (Array.isArray(v)) return v.map((x) => safeDetailVal(x, seen));
+    if (v instanceof Date) return v.toISOString();
+    if (v instanceof RegExp) return v.toString();
+    if (v instanceof Map) {
+      return [...v.entries()].map(([k, val]) => [safeDetailVal(k, seen), safeDetailVal(val, seen)]);
+    }
+    if (v instanceof Set) return [...v.values()].map((x) => safeDetailVal(x, seen));
+    const out: Record<string, unknown> = {};
+    for (const [k, val] of Object.entries(v)) {
+      out[k] = safeDetailVal(val, seen);
+    }
+    return out;
+  } catch {
+    return String(v);
+  } finally {
+    seen.delete(v);
+  }
+}
+
+/** Test assertion handle passed to `test(name, (t) => ...)`. Trailing `pos` is injected by the compiler. */
+export class Test {
+  ok(cond: boolean, pos?: Pos): void {
+    if (!cond) {
+      throw new TestFailure("t.ok: condition is false", pos);
+    }
+  }
+
+  eq<T>(a: T, b: T, pos?: Pos): void {
+    if (!deepEq(a, b)) {
+      throw new TestFailure(`t.eq: ${showVal(a)} !== ${showVal(b)}`, pos, {
+        kind: "eq",
+        actual: safeDetailVal(a),
+        expected: safeDetailVal(b),
+      });
+    }
+  }
+
+  eqSlice<T>(a: Slice<T>, b: Slice<T>, pos?: Pos): void {
+    if (a.length !== b.length) {
+      throw new TestFailure(`t.eqSlice: length ${a.length} !== ${b.length}`, pos, {
+        kind: "eqSlice",
+        actualLength: a.length,
+        expectedLength: b.length,
+      });
+    }
+    for (let i = 0; i < a.length; i++) {
+      const av = a.get(i);
+      const bv = b.get(i);
+      if (!deepEq(av, bv)) {
+        throw new TestFailure(`t.eqSlice: [${i}] ${showVal(av)} !== ${showVal(bv)}`, pos, {
+          kind: "eqSlice",
+          index: i,
+          actualLength: a.length,
+          expectedLength: b.length,
+          actual: safeDetailVal(av),
+          expected: safeDetailVal(bv),
+        });
+      }
+    }
+  }
+
+  /** Fails unless `fn` traps with exactly `code`. Other exceptions propagate. */
+  traps(code: TrapCode, fn: () => void, pos?: Pos): void {
+    try {
+      fn();
+    } catch (x) {
+      const e = asTrap(x);
+      if (!e) throw x;
+      if (e.code === code) return;
+      throw new TestFailure(`t.traps: expected ${code}, got ${e.code}`, pos, {
+        kind: "traps",
+        expectedCode: code,
+        actualCode: e.code,
+      });
+    }
+    throw new TestFailure(`t.traps: expected ${code}, no trap`, pos, {
+      kind: "traps",
+      expectedCode: code,
+      actualCode: null,
+    });
+  }
+
+  /** Async counterpart to `traps`: catches async traps and unhandled rejections during `fn`. */
+  async trapsAsync(code: TrapCode, fn: () => Promise<void>, pos?: Pos): Promise<void> {
+    let caught: Trap | undefined;
+    try {
+      const rejected = await capturing(() => fn());
+      if (rejected.length > 0) throw rejected[0];
+    } catch (x) {
+      const e = asTrap(x);
+      if (!e) throw x;
+      caught = e;
+    }
+    if (!caught) {
+      throw new TestFailure(`t.trapsAsync: expected ${code}, no trap`, pos, {
+        kind: "trapsAsync",
+        expectedCode: code,
+        actualCode: null,
+      });
+    }
+    if (caught.code === code) return;
+    throw new TestFailure(`t.trapsAsync: expected ${code}, got ${caught.code}`, pos, {
+      kind: "trapsAsync",
+      expectedCode: code,
+      actualCode: caught.code,
+    });
+  }
+}
+
+export type TestFn = (t: Test) => void | Promise<void>;
+
+const testRegistry: { readonly name: string; readonly fn: TestFn; readonly file?: string }[] = [];
+
+/** Registers a test case. Stripped in normal output; emitted with `file` by `triad test`. */
+export function test(name: string, fn: TestFn, file?: string): void {
+  testRegistry.push(file !== undefined ? { name, fn, file } : { name, fn });
+}
+
+export function registeredTestCount(): number {
+  return testRegistry.length;
+}
+
+export function clearTests(): void {
+  testRegistry.length = 0;
+}
+
+/** Runs registered tests matching `filter` (case-insensitive substring) in registration order. */
+export async function runTests(filter?: string): Promise<TestResult[]> {
+  const needle = filter?.toLowerCase();
+  const out: TestResult[] = [];
+  for (const { name, fn, file } of [...testRegistry]) {
+    if (needle !== undefined && !name.toLowerCase().includes(needle)) continue;
+    const withFile = (r: TestResult): TestResult => (file !== undefined ? { file, ...r } : r);
+    try {
+      const rejected = await capturing(() => fn(new Test()));
+      if (rejected.length > 0) throw rejected[0];
+      out.push(withFile({ name, ok: true }));
+    } catch (x) {
+      const e = asTrap(x);
+      if (x instanceof TestFailure) {
+        out.push(
+          withFile({
+            name,
+            ok: false,
+            failure: x.message,
+            ...(x.pos !== undefined ? { pos: x.pos } : {}),
+            ...(x.detail !== undefined ? { detail: x.detail } : {}),
+          }),
+        );
+      } else if (e) {
+        out.push(
+          withFile({
+            name,
+            ok: false,
+            failure: e.message,
+            trap: { code: e.code, ...(e.pos !== undefined ? { pos: e.pos } : {}) },
+            ...(e.pos !== undefined ? { pos: e.pos } : {}),
+          }),
+        );
+      } else {
+        throw x;
+      }
+    }
+  }
+  return out;
 }

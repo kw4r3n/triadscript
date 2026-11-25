@@ -81,6 +81,7 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     "Await the Promise explicitly ('await expr') or check the type/capability boundary.",
     {
       "unawaited-promise": "Await the Promise expression ('await expr') or return it explicitly instead of discarding it.",
+      "ensures-type-mismatch": "Match the 'ensures' predicate parameter type to the enclosing function's return type (or awaited return type for async functions).",
     },
   ),
   e(

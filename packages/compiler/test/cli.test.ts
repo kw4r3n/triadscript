@@ -1,10 +1,12 @@
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { transformSync } from "esbuild";
 import { afterEach, describe, expect, test } from "vitest";
 import { main } from "../src/cli.ts";
+import { BUNDLED_CORE_ENTRY } from "../src/index.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const CLI_PATH = join(ROOT, "packages/compiler/src/cli.ts");
@@ -166,5 +168,406 @@ export function unsafeFixes(x: string | null | undefined, u: unknown): boolean {
       stdio: ["ignore", "pipe", "pipe"],
     });
     expect(out).toBe("");
+  });
+});
+
+describe("triad CLI (Stage 1B: test runner)", () => {
+  test("triad test runs single/multiple files, emits text and NDJSON with summary, and handles failures", async () => {
+    const dir = makeTempDir("triad-cli-test-");
+    const passFile = join(dir, "pass.ts");
+    const failFile = join(dir, "fail.ts");
+
+    writeFileSync(
+      passFile,
+      `
+import { requires, ensures, test, type Test } from "@triad/core";
+
+export function addPos(a: number, b: number): number {
+  requires(a >= 0 && b >= 0);
+  ensures((r: number) => r >= a && r >= b);
+  return a + b;
+}
+
+test("adds positive numbers", (t: Test) => {
+  t.eq(addPos(2, 3), 5);
+});
+
+test("traps negative", (t: Test) => {
+  t.traps("T004", () => { addPos(-1, 2); });
+});
+`,
+    );
+
+    writeFileSync(
+      failFile,
+      `
+import { test, type Test } from "@triad/core";
+
+test("will pass", (t: Test) => {
+  t.ok(true);
+});
+
+test("will fail", (t: Test) => {
+  t.eq(1 + 1, 3);
+});
+`,
+    );
+
+    // Passing text run
+    const okText = await runCli(["test", passFile]);
+    expect(okText.code).toBe(0);
+    expect(okText.stderr).toBe("");
+    expect(okText.stdout).toContain("ok adds positive numbers");
+    expect(okText.stdout).toContain("ok traps negative");
+    expect(okText.stdout).toContain("2 passed, 0 failed");
+
+    // Passing NDJSON run
+    const okJson = await runCli(["test", "--json", passFile]);
+    expect(okJson.code).toBe(0);
+    expect(okJson.stderr).toBe("");
+    const okLines = okJson.stdout
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(okLines).toEqual([
+      { kind: "test", file: passFile, name: "adds positive numbers", ok: true },
+      { kind: "test", file: passFile, name: "traps negative", ok: true },
+      { kind: "summary", passed: 2, failed: 0 },
+    ]);
+
+    // Multi-file with failure (NDJSON)
+    const multiJson = await runCli(["test", "--json", passFile, failFile]);
+    expect(multiJson.code).toBe(1);
+    expect(multiJson.stderr).toBe("");
+    const multiLines = multiJson.stdout
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    const failEntry = multiLines.find((x) => x.kind === "test" && x.name === "will fail");
+    expect(failEntry).toMatchObject({
+      kind: "test",
+      file: failFile,
+      name: "will fail",
+      ok: false,
+      detail: { kind: "eq", actual: 2, expected: 3 },
+    });
+    expect((failEntry?.pos as { line?: number } | undefined)?.line).toBe(9);
+    expect(multiLines.at(-1)).toEqual({ kind: "summary", passed: 3, failed: 1 });
+  });
+
+  test("triad test supports --all (with cross-file dedup) and --filter=<pat>", async () => {
+    const dir = makeTempDir("triad-cli-all-");
+    const shared = join(dir, "shared.ts");
+    const entry1 = join(dir, "entry1.ts");
+    const entry2 = join(dir, "entry2.ts");
+
+    writeFileSync(
+      shared,
+      `
+import { test, type Test } from "@triad/core";
+export function mul(a: number, b: number): number { return a * b; }
+test("shared multiply", (t: Test) => { t.eq(mul(3, 4), 12); });
+`,
+    );
+    writeFileSync(
+      entry1,
+      `
+import { mul } from "./shared.ts";
+import { test, type Test } from "@triad/core";
+test("entry1 alpha", (t: Test) => { t.eq(mul(2, 5), 10); });
+test("entry1 beta", (t: Test) => { t.eq(mul(1, 1), 1); });
+`,
+    );
+    writeFileSync(
+      entry2,
+      `
+import { mul } from "./shared.ts";
+import { test, type Test } from "@triad/core";
+test("entry2 gamma", (t: Test) => { t.eq(mul(6, 7), 42); });
+`,
+    );
+
+    // Without --all: only entry1's tests run
+    const noAll = await runCli(["test", "--json", entry1]);
+    expect(noAll.code).toBe(0);
+    const noAllNames = noAll.stdout
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as { kind: string; name?: string })
+      .filter((x) => x.kind === "test")
+      .map((x) => x.name);
+    expect(noAllNames).toEqual(["entry1 alpha", "entry1 beta"]);
+
+    // With --all across entry1 and entry2: shared runs ONCE (deduped!)
+    const withAll = await runCli(["test", "--all", "--json", entry1, entry2]);
+    expect(withAll.code).toBe(0);
+    const allItems = withAll.stdout
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as { kind: string; name?: string; passed?: number; failed?: number });
+    const allNames = allItems.filter((x) => x.kind === "test").map((x) => x.name);
+    expect(allNames).toEqual(["shared multiply", "entry1 alpha", "entry1 beta", "entry2 gamma"]);
+    expect(allItems.at(-1)).toEqual({ kind: "summary", passed: 4, failed: 0 });
+
+    // --filter (case-insensitive substring)
+    const filtered = await runCli(["test", "--filter=ALPHA", "--json", entry1]);
+    expect(filtered.code).toBe(0);
+    const filteredItems = filtered.stdout
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(filteredItems).toEqual([
+      { kind: "test", file: entry1, name: "entry1 alpha", ok: true },
+      { kind: "summary", passed: 1, failed: 0, skipped: 1 },
+    ]);
+
+    // --filter matching 0 tests still exits 0
+    const zeroMatch = await runCli(["test", "--filter=nomatch", "--json", entry1]);
+    expect(zeroMatch.code).toBe(0);
+    expect(JSON.parse(zeroMatch.stdout.trim())).toEqual({
+      kind: "summary",
+      passed: 0,
+      failed: 0,
+      skipped: 2,
+    });
+  });
+
+  test("triad test enforces exit codes: 1 on compile errors, 2 on CLI/extension/flag errors, 70 on internal errors", async () => {
+    const dir = makeTempDir("triad-cli-codes-");
+
+    // Non-.ts files -> exit 2
+    for (const name of ["a.js", "b.mts", "c.d.ts", "d.c.d.ts", "e.txt"]) {
+      const p = join(dir, name);
+      writeFileSync(p, "export const x = 1;\n");
+      const res = await runCli(["test", p]);
+      expect(res.code).toBe(2);
+      expect(res.stderr).toContain("unsupported file");
+    }
+
+    // Invalid flag combinations -> exit 2
+    const goodTmp = join(dir, "ok.ts");
+    writeFileSync(goodTmp, `import { test, type Test } from "@triad/core"; test("ok", (t: Test) => { t.ok(true); });\n`);
+    expect((await runCli(["test"])).code).toBe(2);
+    expect((await runCli(["test", "--fix", goodTmp])).code).toBe(2);
+    expect((await runCli(["test", "--filter=", goodTmp])).code).toBe(2);
+    expect((await runCli(["check", "--all", goodTmp])).code).toBe(2);
+    expect((await runCli(["check", "--filter=ok", goodTmp])).code).toBe(2);
+    expect((await runCli(["explain", "--all", "E6001"])).code).toBe(2);
+    expect((await runCli(["test", join(dir, "missing.ts")])).code).toBe(2);
+
+    // Compile error -> exit 1 with diagnostic
+    const badCompile = join(dir, "bad.ts");
+    writeFileSync(
+      badCompile,
+      `import { test, type Test } from "@triad/core"; export function f(): void { test("nested", (t: Test) => { t.ok(true); }); }\n`,
+    );
+    const compileRes = await runCli(["test", "--json", badCompile]);
+    expect(compileRes.code).toBe(1);
+    const compileItems = compileRes.stdout
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as { kind: string; code?: string });
+    expect(compileItems.some((x) => x.kind === "diagnostic" && x.code === "E6003")).toBe(true);
+
+    // Internal non-Trap error inside test -> exit 70
+    const internalErr = join(dir, "internal.ts");
+    writeFileSync(
+      internalErr,
+      `
+import { test } from "@triad/core";
+test("boom non-trap", () => {
+  const fn = (): void => { decodeURIComponent("%"); };
+  fn();
+});
+`,
+    );
+    const errRes = await runCli(["test", "--json", internalErr]);
+    expect(errRes.code).toBe(70);
+    const errObj = JSON.parse(errRes.stderr.trim()) as { kind: string; code: string };
+    expect(errObj.kind).toBe("error");
+    expect(errObj.code).toBe("INTERNAL");
+  });
+
+  test("triad test CLI subprocess runs enum/param-props/contracts/using with zero stderr ExperimentalWarning", () => {
+    const dir = makeTempDir("triad-cli-sub-");
+    const file = join(dir, "sub.ts");
+    writeFileSync(
+      file,
+      `
+import { requires, ensures, invariant, test, type Test } from "@triad/core";
+
+enum Mode { Fast = "fast", Safe = "safe" }
+
+class Runner {
+  constructor(public readonly mode: Mode, private readonly limit: number) {
+    requires(limit >= 0);
+  }
+  sum(): number {
+    ensures((r: number) => r >= 0);
+    let total = 0;
+    for (let i = 0; i < this.limit; i += 1) {
+      invariant(i >= 0 && i <= this.limit && total >= 0);
+      total += i;
+    }
+    return total;
+  }
+}
+
+test("subprocess clean", (t: Test) => {
+  const disposed: string[] = [];
+  {
+    using _h = { [Symbol.dispose](): void { disposed.push("ok"); } };
+    const r = new Runner(Mode.Fast, 5);
+    t.eq(r.mode, Mode.Fast);
+    t.eq(r.sum(), 10);
+  }
+  t.eq(disposed, ["ok"]);
+});
+`,
+    );
+    const res = spawnSync(process.execPath, [CLI_PATH, "test", "sub.ts"], {
+      cwd: dir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    expect(res.status).toBe(0);
+    expect(res.stderr).toBe("");
+    expect(res.stdout).toContain("ok subprocess clean");
+    expect(res.stdout).toContain("1 passed, 0 failed");
+  });
+
+  test("triad test real Node subprocess supports node_modules/@triad/core (.ts and compiled .js+.d.ts), wildcard ESM npm exports, and multi-file diagnostic dedup", async () => {
+    // 1. Project-local node_modules/@triad/core with .ts entry in REAL Node subprocess (no ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING)
+    const nmTsDir = makeTempDir("triad-cli-nm-ts-");
+    const nmTsCore = join(nmTsDir, "node_modules", "@triad", "core");
+    mkdirSync(join(nmTsCore, "src"), { recursive: true });
+    writeFileSync(
+      join(nmTsCore, "package.json"),
+      JSON.stringify({ name: "@triad/core", type: "module", exports: { ".": "./src/index.ts" } }),
+    );
+    writeFileSync(
+      join(nmTsCore, "src", "index.ts"),
+      `${readFileSync(BUNDLED_CORE_ENTRY, "utf8")}\nexport const NM_TAG = "ts-core";\n`,
+    );
+    const nmTsApp = join(nmTsDir, "app.ts");
+    writeFileSync(
+      nmTsApp,
+      `import { NM_TAG, requires, test, type Test } from "@triad/core";\nfunction f(x: number): number { requires(x > 0); return x; }\ntest("nm ts core", (t: Test) => { t.eq(NM_TAG, "ts-core"); t.traps("T004", () => { f(0); }); });\n`,
+    );
+    const nmTsRun = spawnSync(process.execPath, [CLI_PATH, "test", nmTsApp], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    expect(nmTsRun.status).toBe(0);
+    expect(nmTsRun.stderr).toBe("");
+    expect(nmTsRun.stdout).toContain("ok nm ts core");
+
+    // 2. Compiled .js + .d.ts node_modules/@triad/core AND wildcard/conditional ESM npm package in REAL Node subprocess
+    const projDir = makeTempDir("triad-cli-esm-pkg-");
+    const builtCore = join(projDir, "node_modules", "@triad", "core");
+    mkdirSync(join(builtCore, "dist"), { recursive: true });
+    writeFileSync(
+      join(builtCore, "package.json"),
+      JSON.stringify({
+        name: "@triad/core",
+        type: "module",
+        exports: { ".": { types: "./dist/index.d.ts", import: "./dist/index.js" } },
+      }),
+    );
+    const coreJs = transformSync(readFileSync(BUNDLED_CORE_ENTRY, "utf8"), {
+      loader: "ts",
+      format: "esm",
+      target: "es2024",
+    }).code;
+    writeFileSync(join(builtCore, "dist", "index.js"), `${coreJs}\nexport const CORE_KIND = "built-js";\n`);
+    writeFileSync(
+      join(builtCore, "dist", "index.d.ts"),
+      `export interface Pos { readonly file: string; readonly line: number; readonly col: number; }
+export type TrapCode = "T004" | "T005" | "T006" | "T010";
+export declare function requires(cond: boolean, pos?: Pos): void;
+export declare class Test { ok(c: boolean, pos?: Pos): void; eq<T>(a: T, b: T, pos?: Pos): void; traps(c: TrapCode, fn: () => void, pos?: Pos): void; }
+export declare function test(name: string, fn: (t: Test) => void | Promise<void>, file?: string): void;
+export declare const CORE_KIND: string;
+`,
+    );
+
+    const esmPkg = join(projDir, "node_modules", "wild-esm");
+    mkdirSync(join(esmPkg, "dist"), { recursive: true });
+    writeFileSync(
+      join(esmPkg, "package.json"),
+      JSON.stringify({
+        name: "wild-esm",
+        type: "module",
+        exports: {
+          ".": { node: "./dist/node.mjs", import: "./dist/browser.mjs" },
+          "./*": { types: "./dist/*.d.ts", import: "./dist/*.mjs" },
+          "./private/*": null,
+        },
+      }),
+    );
+    writeFileSync(join(esmPkg, "dist", "node.mjs"), `export const TARGET = "node";\n`);
+    writeFileSync(join(esmPkg, "dist", "browser.mjs"), `export const TARGET = "browser";\n`);
+    writeFileSync(join(esmPkg, "dist", "index.d.ts"), `export declare const TARGET: string;\n`);
+    writeFileSync(join(esmPkg, "dist", "ops.mjs"), `export function triple(n) { return n * 3; }\n`);
+    writeFileSync(join(esmPkg, "dist", "ops.d.ts"), `export declare function triple(n: number): number;\n`);
+
+    writeFileSync(
+      join(projDir, "tsconfig.json"),
+      JSON.stringify({
+        compilerOptions: {
+          target: "ES2024",
+          lib: ["ES2024"],
+          module: "NodeNext",
+          moduleResolution: "NodeNext",
+          strict: true,
+          noUncheckedIndexedAccess: true,
+          exactOptionalPropertyTypes: true,
+          allowImportingTsExtensions: true,
+          noEmit: true,
+          types: [],
+          paths: { "wild-esm": ["./node_modules/wild-esm/dist/index.d.ts"] },
+        },
+        include: ["./*.ts"],
+      }),
+    );
+    const esmApp = join(projDir, "app.ts");
+    writeFileSync(
+      esmApp,
+      `import { CORE_KIND, requires, test, type Test } from "@triad/core";
+import { TARGET } from "wild-esm";
+import { triple } from "wild-esm/ops";
+function checkN(n: number): number { requires(n > 0); return triple(n); }
+test("built core + wildcard esm", (t: Test) => {
+  t.eq(CORE_KIND, "built-js");
+  t.eq(TARGET, "node");
+  t.eq(checkN(7), 21);
+  t.traps("T004", () => { checkN(0); });
+});
+`,
+    );
+    const esmRun = spawnSync(process.execPath, [CLI_PATH, "test", esmApp], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    expect(esmRun.status).toBe(0);
+    expect(esmRun.stderr).toBe("");
+    expect(esmRun.stdout).toContain("ok built core + wildcard esm");
+
+    // 3. Multi-file diagnostic deduplication when sharing a broken dependency
+    const dedupDir = makeTempDir("triad-cli-dedup-");
+    const sharedBad = join(dedupDir, "shared-bad.ts");
+    const f1 = join(dedupDir, "f1.ts");
+    const f2 = join(dedupDir, "f2.ts");
+    writeFileSync(sharedBad, `export function bad(): number { var x = 1; return x; }\n`);
+    writeFileSync(f1, `import { bad } from "./shared-bad.ts"; export const a = bad();\n`);
+    writeFileSync(f2, `import { bad } from "./shared-bad.ts"; export const b = bad();\n`);
+    const dedupRes = await runCli(["test", "--json", f1, f2]);
+    expect(dedupRes.code).toBe(1);
+    const dedupItems = dedupRes.stdout
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as { kind: string; code?: string });
+    expect(dedupItems.filter((x) => x.kind === "diagnostic")).toHaveLength(1);
+    expect(dedupItems.at(-1)).toEqual({ kind: "summary", passed: 0, failed: 0 });
   });
 });

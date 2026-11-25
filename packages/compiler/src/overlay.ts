@@ -6,6 +6,7 @@ import {
   createTsSession,
   type Node,
   type SourceFile,
+  type TriadCorePrimitive,
   type TsHostSession,
   type TsProjectHost,
   type TsSymbol,
@@ -62,6 +63,27 @@ const BANNED_AMBIENT_MEMBERS = new Map<string, Set<string>>([
 ]);
 
 const BANNED_MEMBER_NAMES = new Set(["random", "parse"]);
+
+const CORE_PRIMITIVE_NAMES = new Set(["requires", "ensures", "invariant", "test", "panic"]);
+
+const ALL_ASSIGNMENT_OPS = new Set<SyntaxKind>([
+  SyntaxKind.EqualsToken,
+  SyntaxKind.PlusEqualsToken,
+  SyntaxKind.MinusEqualsToken,
+  SyntaxKind.AsteriskEqualsToken,
+  SyntaxKind.AsteriskAsteriskEqualsToken,
+  SyntaxKind.SlashEqualsToken,
+  SyntaxKind.PercentEqualsToken,
+  SyntaxKind.LessThanLessThanEqualsToken,
+  SyntaxKind.GreaterThanGreaterThanEqualsToken,
+  SyntaxKind.GreaterThanGreaterThanGreaterThanEqualsToken,
+  SyntaxKind.AmpersandEqualsToken,
+  SyntaxKind.BarEqualsToken,
+  SyntaxKind.CaretEqualsToken,
+  SyntaxKind.BarBarEqualsToken,
+  SyntaxKind.AmpersandAmpersandEqualsToken,
+  SyntaxKind.QuestionQuestionEqualsToken,
+]);
 
 const SUPPRESSED_AMBIENT_TS_CODES = new Set([2304, 2552, 2580, 2583, 2584, 2591]);
 
@@ -462,6 +484,176 @@ function checkLoadedSourceFile(host: TsProjectHost, absFile: string): OverlayRes
     }
   }
 
+  // Pre-scan imported binding/namespace names so @triad/core symbol lookups skip unrelated local identifiers.
+  const importedBindingNames = new Set<string>();
+  const importedNamespaceNames = new Set<string>();
+  for (const stmt of sf.statements) {
+    if (stmt.kind !== SyntaxKind.ImportDeclaration) continue;
+    const ic = (stmt as ts.ImportDeclaration).importClause;
+    if (!ic || ic.phaseModifier === SyntaxKind.TypeKeyword) continue;
+    if (ic.name) importedBindingNames.add(ic.name.text);
+    const nb = ic.namedBindings;
+    if (nb?.kind === SyntaxKind.NamespaceImport) {
+      importedNamespaceNames.add((nb as ts.NamespaceImport).name.text);
+    } else if (nb?.kind === SyntaxKind.NamedImports) {
+      for (const el of (nb as ts.NamedImports).elements) {
+        if (!el.isTypeOnly) importedBindingNames.add(el.name.text);
+      }
+    }
+  }
+
+  const coreKindCache = new Map<Node, TriadCorePrimitive | null>();
+  const resolveCorePrimitiveNode = (node: Node): TriadCorePrimitive | undefined => {
+    const cached = coreKindCache.get(node);
+    if (cached !== undefined) return cached ?? undefined;
+    let mayMatch = false;
+    if (node.kind === SyntaxKind.Identifier) {
+      const name = (node as ts.Identifier).text;
+      mayMatch = CORE_PRIMITIVE_NAMES.has(name) || importedBindingNames.has(name);
+    } else if (node.kind === SyntaxKind.PropertyAccessExpression) {
+      const pa = node as ts.PropertyAccessExpression;
+      const base = unwrapParens(pa.expression);
+      mayMatch =
+        CORE_PRIMITIVE_NAMES.has(pa.name.text) ||
+        (base.kind === SyntaxKind.Identifier &&
+          (importedNamespaceNames.has((base as ts.Identifier).text) ||
+            importedBindingNames.has((base as ts.Identifier).text)));
+    }
+    const kind = mayMatch ? host.getTriadCoreSymbolKind(node) : undefined;
+    coreKindCache.set(node, kind ?? null);
+    return kind;
+  };
+
+  const resolveCoreCallKind = (call: ts.CallExpression): TriadCorePrimitive | undefined => {
+    const inner = unwrapParens(call.expression);
+    if (inner.kind === SyntaxKind.Identifier || inner.kind === SyntaxKind.PropertyAccessExpression) {
+      return resolveCorePrimitiveNode(inner);
+    }
+    return undefined;
+  };
+
+  const allowedContractCalls = new Set<Node>();
+  const allowedTestCalls = new Set<Node>();
+  const handledCoreCallees = new Set<Node>();
+  const reportedCoreCalls = new Set<Node>();
+  const ensuresTypeChecks: {
+    fn: ts.FunctionLikeDeclaration;
+    predExpr: Node;
+    isAsync: boolean;
+    explicitTypeArg?: ts.TypeNode;
+  }[] = [];
+
+  const extractDirectCoreStmtCall = (
+    stmt: ts.Statement,
+  ): { call: ts.CallExpression; kind: TriadCorePrimitive } | undefined => {
+    if (stmt.kind !== SyntaxKind.ExpressionStatement) return undefined;
+    const expr = (stmt as ts.ExpressionStatement).expression;
+    if (expr.kind !== SyntaxKind.CallExpression) return undefined;
+    const call = expr as ts.CallExpression;
+    if (call.questionDotToken) return undefined;
+    const callee = call.expression;
+    if (callee.kind === SyntaxKind.PropertyAccessExpression && (callee as ts.PropertyAccessExpression).questionDotToken) {
+      return undefined;
+    }
+    if (callee.kind !== SyntaxKind.Identifier && callee.kind !== SyntaxKind.PropertyAccessExpression) {
+      return undefined;
+    }
+    const kind = resolveCorePrimitiveNode(callee);
+    return kind ? { call, kind } : undefined;
+  };
+
+  // Top-level test(...) declarations (E6003).
+  for (const stmt of sf.statements) {
+    const hit = extractDirectCoreStmtCall(stmt);
+    if (hit?.kind !== "test") continue;
+    handledCoreCallees.add(hit.call.expression);
+    const hasSpread = hit.call.arguments.some((a) => a.kind === SyntaxKind.SpreadElement);
+    if (hit.call.arguments.length === 2 && !hasSpread) {
+      allowedTestCalls.add(hit.call);
+    } else {
+      reportedCoreCalls.add(hit.call);
+      emitNode("E6003", hit.call, "'test(...)' requires exactly 2 arguments (name, fn)", {
+        kind: "arity",
+      });
+    }
+  }
+
+  const markFunctionPrologueContracts = (fn: ts.FunctionLikeDeclaration): void => {
+    if (!fn.body || fn.body.kind !== SyntaxKind.Block) return;
+    const isGenerator = "asteriskToken" in fn && fn.asteriskToken !== undefined;
+    const allowsEnsures =
+      !isGenerator && fn.kind !== SyntaxKind.Constructor && fn.kind !== SyntaxKind.SetAccessor;
+    const isAsync = !!fn.modifiers?.some((m) => m.kind === SyntaxKind.AsyncKeyword);
+    const stmts = (fn.body as ts.Block).statements;
+    let i = 0;
+    while (
+      i < stmts.length &&
+      stmts[i]!.kind === SyntaxKind.ExpressionStatement &&
+      (stmts[i] as ts.ExpressionStatement).expression.kind === SyntaxKind.StringLiteral
+    ) {
+      i++;
+    }
+    let seenEnsures = false;
+    for (; i < stmts.length; i++) {
+      const hit = extractDirectCoreStmtCall(stmts[i]!);
+      if (!hit) break;
+      if (hit.kind === "requires" && !seenEnsures) {
+        handledCoreCallees.add(hit.call.expression);
+        const hasSpread = hit.call.arguments.some((a) => a.kind === SyntaxKind.SpreadElement);
+        if (hit.call.arguments.length === 1 && !hasSpread) {
+          allowedContractCalls.add(hit.call);
+        } else {
+          reportedCoreCalls.add(hit.call);
+          emitNode("E6001", hit.call, "'requires' takes exactly 1 boolean condition argument", {
+            contract: "requires",
+            kind: "arity",
+          });
+        }
+      } else if (hit.kind === "ensures" && allowsEnsures) {
+        seenEnsures = true;
+        handledCoreCallees.add(hit.call.expression);
+        const hasSpread = hit.call.arguments.some((a) => a.kind === SyntaxKind.SpreadElement);
+        if (hit.call.arguments.length === 1 && !hasSpread) {
+          allowedContractCalls.add(hit.call);
+          const explicitTypeArg = hit.call.typeArguments?.[0];
+          ensuresTypeChecks.push({
+            fn,
+            predExpr: hit.call.arguments[0]!,
+            isAsync,
+            ...(explicitTypeArg ? { explicitTypeArg } : {}),
+          });
+        } else {
+          reportedCoreCalls.add(hit.call);
+          emitNode("E6001", hit.call, "'ensures' takes exactly 1 predicate argument", {
+            contract: "ensures",
+            kind: "arity",
+          });
+        }
+      } else {
+        break;
+      }
+    }
+  };
+
+  const markLoopPrologueInvariants = (loopBody: ts.Statement): void => {
+    if (loopBody.kind !== SyntaxKind.Block) return;
+    for (const stmt of (loopBody as ts.Block).statements) {
+      const hit = extractDirectCoreStmtCall(stmt);
+      if (hit?.kind !== "invariant") break;
+      handledCoreCallees.add(hit.call.expression);
+      const hasSpread = hit.call.arguments.some((a) => a.kind === SyntaxKind.SpreadElement);
+      if (hit.call.arguments.length === 1 && !hasSpread) {
+        allowedContractCalls.add(hit.call);
+      } else {
+        reportedCoreCalls.add(hit.call);
+        emitNode("E6001", hit.call, "'invariant' takes exactly 1 boolean condition argument", {
+          contract: "invariant",
+          kind: "arity",
+        });
+      }
+    }
+  };
+
   // Top-level mutable / resource bindings (E5002): forbids let, var, using, await using.
   for (const stmt of sf.statements) {
     if (stmt.kind === SyntaxKind.VariableStatement) {
@@ -568,6 +760,37 @@ function checkLoadedSourceFile(host: TsProjectHost, absFile: string): OverlayRes
     quarantineTarget?: Node;
   }[] = [];
 
+  const contractCapChecks: {
+    node: Node;
+    contractRootId: number;
+    isShorthand?: boolean;
+    skipIfNamespace?: boolean;
+  }[] = [];
+  const contractMutChecks: {
+    recvExpr: Node;
+    methodName: string;
+    targetNode: Node;
+  }[] = [];
+  const contractElemMutChecks: {
+    recvExpr: Node;
+    argExpr: Node;
+    targetNode: Node;
+  }[] = [];
+  const contractPromiseCallChecks: Node[] = [];
+  const coreMemberDestructChecks: {
+    containerNode: Node;
+    staticMember?: string;
+    computedExpr?: Node;
+    targetNode: Node;
+  }[] = [];
+  const coreNamespaceElemChecks: {
+    baseExpr: Node;
+    argExpr: Node;
+    targetNode: Node;
+  }[] = [];
+  const deferredCorePropChecks: ts.PropertyAccessExpression[] = [];
+  let contractRootCounter = 0;
+
   const queueDestructAssignTypes = (lhsNode: Node): void => {
     const inner = unwrapParens(lhsNode);
     if (
@@ -668,11 +891,13 @@ function checkLoadedSourceFile(host: TsProjectHost, absFile: string): OverlayRes
     inType: boolean,
     rtRootId: number | undefined,
     rtFnName: string | undefined,
+    contractRootId: number | undefined,
   ): void => {
     let nextLayer = currentLayer;
     let nextInType = inType || TYPE_ONLY_NODE_KINDS.has(node.kind);
     let nextRtRootId = rtRootId;
     let nextRtFnName = rtFnName;
+    const nextContractRootId = contractRootId;
 
     if (node.kind === SyntaxKind.HeritageClause) {
       const hc = node as ts.HeritageClause;
@@ -683,6 +908,17 @@ function checkLoadedSourceFile(host: TsProjectHost, absFile: string): OverlayRes
 
     if (node.kind === SyntaxKind.FunctionDeclaration) {
       const fn = node as ts.FunctionDeclaration;
+      if (!nextInType) {
+        if (nextContractRootId === undefined) markFunctionPrologueContracts(fn);
+        if (
+          nextContractRootId !== undefined &&
+          fn.modifiers?.some((m) => m.kind === SyntaxKind.AsyncKeyword)
+        ) {
+          emitNode("E6002", fn, "Contract expression cannot contain async functions", {
+            kind: "async",
+          });
+        }
+      }
       const isTopLevelNamed = node.parent === sf && fn.name !== undefined;
       let fnDirective: Layer | undefined;
       if (isTopLevelNamed && fn.body) {
@@ -712,6 +948,10 @@ function checkLoadedSourceFile(host: TsProjectHost, absFile: string): OverlayRes
       if (!nextInType) {
         for (const p of fn.parameters) {
           if (!p.type) queueExternalAny(p, "param");
+          if (nextContractRootId !== undefined) {
+            queueType(p);
+            contractCapChecks.push({ node: p, contractRootId: nextContractRootId });
+          }
         }
       }
       if (nextLayer === "rt") {
@@ -732,8 +972,21 @@ function checkLoadedSourceFile(host: TsProjectHost, absFile: string): OverlayRes
     ) {
       const fn = node as ts.FunctionLikeDeclaration;
       if (!nextInType) {
+        if (nextContractRootId === undefined) markFunctionPrologueContracts(fn);
+        if (
+          nextContractRootId !== undefined &&
+          fn.modifiers?.some((m) => m.kind === SyntaxKind.AsyncKeyword)
+        ) {
+          emitNode("E6002", fn, "Contract expression cannot contain async functions", {
+            kind: "async",
+          });
+        }
         for (const p of fn.parameters) {
           if (!p.type) queueExternalAny(p, "param");
+          if (nextContractRootId !== undefined) {
+            queueType(p);
+            contractCapChecks.push({ node: p, contractRootId: nextContractRootId });
+          }
         }
       }
       if (nextLayer === "rt") {
@@ -783,6 +1036,11 @@ function checkLoadedSourceFile(host: TsProjectHost, absFile: string): OverlayRes
       }
     } else if (node.kind === SyntaxKind.VariableDeclarationList) {
       const vdl = node as ts.VariableDeclarationList;
+      if (nextContractRootId !== undefined && (vdl.flags & NodeFlags.Using) !== 0) {
+        emitNode("E6002", vdl, "Contract expression cannot use 'using' / 'await using'", {
+          kind: "resource",
+        });
+      }
       if ((vdl.flags & (NodeFlags.Let | NodeFlags.Const | NodeFlags.Using)) === 0) {
         const kwStart = vdl.getStart(sf);
         const isTopLevelVar =
@@ -830,14 +1088,21 @@ function checkLoadedSourceFile(host: TsProjectHost, absFile: string): OverlayRes
             : undefined;
         const ambientBaseId = initExpr ? ambientMemberIdOf(initExpr) : undefined;
         if (!be.propertyName) {
-          if (be.name?.kind === SyntaxKind.Identifier && BANNED_MEMBER_NAMES.has(be.name.text)) {
+          if (be.name?.kind === SyntaxKind.Identifier) {
             queueType(pat);
-            memberDestructChecks.push({
+            coreMemberDestructChecks.push({
               containerNode: pat,
               staticMember: be.name.text,
               targetNode: be,
-              ...(ambientBaseId ? { ambientBaseId } : {}),
             });
+            if (BANNED_MEMBER_NAMES.has(be.name.text)) {
+              memberDestructChecks.push({
+                containerNode: pat,
+                staticMember: be.name.text,
+                targetNode: be,
+                ...(ambientBaseId ? { ambientBaseId } : {}),
+              });
+            }
           }
         } else if (
           be.propertyName.kind === SyntaxKind.Identifier ||
@@ -847,8 +1112,13 @@ function checkLoadedSourceFile(host: TsProjectHost, absFile: string): OverlayRes
           const nameText = (
             be.propertyName as ts.Identifier | ts.StringLiteral | ts.NoSubstitutionTemplateLiteral
           ).text;
+          queueType(pat);
+          coreMemberDestructChecks.push({
+            containerNode: pat,
+            staticMember: nameText,
+            targetNode: be,
+          });
           if (BANNED_MEMBER_NAMES.has(nameText)) {
-            queueType(pat);
             memberDestructChecks.push({
               containerNode: pat,
               staticMember: nameText,
@@ -860,6 +1130,11 @@ function checkLoadedSourceFile(host: TsProjectHost, absFile: string): OverlayRes
           const expr = (be.propertyName as ts.ComputedPropertyName).expression;
           queueType(pat);
           queueType(expr);
+          coreMemberDestructChecks.push({
+            containerNode: pat,
+            computedExpr: expr,
+            targetNode: be,
+          });
           memberDestructChecks.push({
             containerNode: pat,
             computedExpr: expr,
@@ -889,8 +1164,8 @@ function checkLoadedSourceFile(host: TsProjectHost, absFile: string): OverlayRes
           { kind: "as" },
         );
       }
-      visit(asExpr.expression, nextLayer, nextInType, nextRtRootId, nextRtFnName);
-      visit(asExpr.type, nextLayer, true, nextRtRootId, nextRtFnName);
+      visit(asExpr.expression, nextLayer, nextInType, nextRtRootId, nextRtFnName, nextContractRootId);
+      visit(asExpr.type, nextLayer, true, nextRtRootId, nextRtFnName, nextContractRootId);
       return;
     } else if (node.kind === SyntaxKind.TypeAssertionExpression) {
       const ta = node as ts.TypeAssertion;
@@ -900,13 +1175,13 @@ function checkLoadedSourceFile(host: TsProjectHost, absFile: string): OverlayRes
         "Angle-bracket '<T>' type assertions are forbidden; use type narrowing or validated casts",
         { kind: "angle-bracket" },
       );
-      visit(ta.type, nextLayer, true, nextRtRootId, nextRtFnName);
-      visit(ta.expression, nextLayer, nextInType, nextRtRootId, nextRtFnName);
+      visit(ta.type, nextLayer, true, nextRtRootId, nextRtFnName, nextContractRootId);
+      visit(ta.expression, nextLayer, nextInType, nextRtRootId, nextRtFnName, nextContractRootId);
       return;
     } else if (node.kind === SyntaxKind.SatisfiesExpression) {
       const sat = node as ts.SatisfiesExpression;
-      visit(sat.expression, nextLayer, nextInType, nextRtRootId, nextRtFnName);
-      visit(sat.type, nextLayer, true, nextRtRootId, nextRtFnName);
+      visit(sat.expression, nextLayer, nextInType, nextRtRootId, nextRtFnName, nextContractRootId);
+      visit(sat.type, nextLayer, true, nextRtRootId, nextRtFnName, nextContractRootId);
       return;
     } else if (node.kind === SyntaxKind.NonNullExpression) {
       emitNode("E1006", node, "Non-null assertion '!' is forbidden; check explicitly");
@@ -933,6 +1208,11 @@ function checkLoadedSourceFile(host: TsProjectHost, absFile: string): OverlayRes
     } else if (node.kind === SyntaxKind.BinaryExpression) {
       const bin = node as ts.BinaryExpression;
       const op = bin.operatorToken.kind;
+      if (!nextInType && nextContractRootId !== undefined && ALL_ASSIGNMENT_OPS.has(op)) {
+        emitNode("E6002", bin, "Contract expression cannot contain assignments", {
+          kind: "mutation",
+        });
+      }
       if (op === SyntaxKind.EqualsEqualsToken || op === SyntaxKind.ExclamationEqualsToken) {
         queueType(bin.left);
         queueType(bin.right);
@@ -977,7 +1257,30 @@ function checkLoadedSourceFile(host: TsProjectHost, absFile: string): OverlayRes
       if (un.operator === SyntaxKind.ExclamationToken) {
         queueType(un.operand);
         boolChecks.push(un.operand);
+      } else if (
+        !nextInType &&
+        nextContractRootId !== undefined &&
+        (un.operator === SyntaxKind.PlusPlusToken || un.operator === SyntaxKind.MinusMinusToken)
+      ) {
+        emitNode("E6002", un, "Contract expression cannot mutate variables with '++'/'--'", {
+          kind: "mutation",
+        });
       }
+    } else if (node.kind === SyntaxKind.PostfixUnaryExpression) {
+      const un = node as ts.PostfixUnaryExpression;
+      if (
+        !nextInType &&
+        nextContractRootId !== undefined &&
+        (un.operator === SyntaxKind.PlusPlusToken || un.operator === SyntaxKind.MinusMinusToken)
+      ) {
+        emitNode("E6002", un, "Contract expression cannot mutate variables with '++'/'--'", {
+          kind: "mutation",
+        });
+      }
+    } else if (!nextInType && nextContractRootId !== undefined && node.kind === SyntaxKind.DeleteExpression) {
+      emitNode("E6002", node, "Contract expression cannot use 'delete'", {
+        kind: "mutation",
+      });
     } else if (
       node.kind === SyntaxKind.IfStatement ||
       node.kind === SyntaxKind.WhileStatement ||
@@ -986,6 +1289,13 @@ function checkLoadedSourceFile(host: TsProjectHost, absFile: string): OverlayRes
       const cond = (node as ts.IfStatement | ts.WhileStatement | ts.DoStatement).expression;
       queueType(cond);
       boolChecks.push(cond);
+      if (
+        !nextInType &&
+        nextContractRootId === undefined &&
+        (node.kind === SyntaxKind.WhileStatement || node.kind === SyntaxKind.DoStatement)
+      ) {
+        markLoopPrologueInvariants((node as ts.WhileStatement | ts.DoStatement).statement);
+      }
     } else if (node.kind === SyntaxKind.ForStatement) {
       const f = node as ts.ForStatement;
       if (f.condition) {
@@ -993,6 +1303,7 @@ function checkLoadedSourceFile(host: TsProjectHost, absFile: string): OverlayRes
         boolChecks.push(f.condition);
       }
       if (!nextInType) {
+        if (nextContractRootId === undefined) markLoopPrologueInvariants(f.statement);
         if (f.initializer && f.initializer.kind !== SyntaxKind.VariableDeclarationList) {
           const target = unwrapTrailingExpr(f.initializer);
           if (!isAssignmentExpr(target)) {
@@ -1008,12 +1319,44 @@ function checkLoadedSourceFile(host: TsProjectHost, absFile: string): OverlayRes
           }
         }
       }
+    } else if (
+      !nextInType &&
+      (node.kind === SyntaxKind.ForOfStatement || node.kind === SyntaxKind.ForInStatement)
+    ) {
+      const fi = node as ts.ForOfStatement | ts.ForInStatement;
+      if (nextContractRootId === undefined) {
+        markLoopPrologueInvariants(fi.statement);
+      } else if (fi.initializer.kind !== SyntaxKind.VariableDeclarationList) {
+        emitNode("E6002", fi.initializer, "Contract expression cannot assign in loop initializer", {
+          kind: "mutation",
+        });
+      }
     } else if (node.kind === SyntaxKind.ConditionalExpression) {
       const cond = (node as ts.ConditionalExpression).condition;
       queueType(cond);
       boolChecks.push(cond);
     } else if (!nextInType && node.kind === SyntaxKind.PropertyAccessExpression) {
       const pa = node as ts.PropertyAccessExpression;
+      if (!handledCoreCallees.has(pa)) {
+        const coreKind = resolveCorePrimitiveNode(pa);
+        if (coreKind === "requires" || coreKind === "ensures" || coreKind === "invariant") {
+          emitNode(
+            "E6001",
+            pa,
+            `'${coreKind}' cannot be used as a first-class value outside a contract call`,
+            { contract: coreKind, kind: "value-ref" },
+          );
+        } else if (coreKind === "test") {
+          emitNode(
+            "E6003",
+            pa,
+            "'test' cannot be used as a first-class value outside a top-level test declaration",
+            { kind: "value-ref" },
+          );
+        } else if (coreKind === undefined) {
+          deferredCorePropChecks.push(pa);
+        }
+      }
       if (BANNED_MEMBER_NAMES.has(pa.name.text)) {
         queueType(pa.expression);
         const ambientBaseId = ambientMemberIdOf(pa.expression);
@@ -1034,11 +1377,24 @@ function checkLoadedSourceFile(host: TsProjectHost, absFile: string): OverlayRes
           skipIfNamespace: isAccessBase(pa),
         });
       }
+      if (nextContractRootId !== undefined) {
+        queueType(pa);
+        contractCapChecks.push({
+          node: pa,
+          contractRootId: nextContractRootId,
+          skipIfNamespace: isAccessBase(pa),
+        });
+      }
     } else if (!nextInType && node.kind === SyntaxKind.ElementAccessExpression) {
       const ea = node as ts.ElementAccessExpression;
       if (ea.argumentExpression.kind !== SyntaxKind.NumericLiteral) {
         queueType(ea.expression);
         queueType(ea.argumentExpression);
+        coreNamespaceElemChecks.push({
+          baseExpr: ea.expression,
+          argExpr: ea.argumentExpression,
+          targetNode: ea,
+        });
         const ambientBaseId = ambientMemberIdOf(ea.expression);
         memberElemChecks.push({
           baseExpr: ea.expression,
@@ -1057,6 +1413,14 @@ function checkLoadedSourceFile(host: TsProjectHost, absFile: string): OverlayRes
           skipIfNamespace: isAccessBase(ea),
         });
       }
+      if (nextContractRootId !== undefined) {
+        queueType(ea);
+        contractCapChecks.push({
+          node: ea,
+          contractRootId: nextContractRootId,
+          skipIfNamespace: isAccessBase(ea),
+        });
+      }
     } else if (
       !nextInType &&
       (node.kind === SyntaxKind.CallExpression ||
@@ -1072,9 +1436,85 @@ function checkLoadedSourceFile(host: TsProjectHost, absFile: string): OverlayRes
         queueType(node);
         rtExprChecks.push({ node, fnName: nextRtFnName, rtRootId: nextRtRootId });
       }
+      if (node.kind === SyntaxKind.CallExpression) {
+        const call = node as ts.CallExpression;
+        const coreKind = resolveCoreCallKind(call);
+        if (coreKind === "requires" || coreKind === "ensures" || coreKind === "invariant") {
+          handledCoreCallees.add(unwrapParens(call.expression));
+          if (!allowedContractCalls.has(call) && !reportedCoreCalls.has(call)) {
+            emitNode(
+              "E6001",
+              call,
+              `'${coreKind}' is only allowed in a leading ${coreKind === "invariant" ? "loop" : "function"} contract position`,
+              { contract: coreKind },
+            );
+          }
+          const innerContractRootId = nextContractRootId ?? ++contractRootCounter;
+          visit(call.expression, nextLayer, nextInType, nextRtRootId, nextRtFnName, undefined);
+          for (const ta of call.typeArguments ?? []) {
+            visit(ta, nextLayer, true, nextRtRootId, nextRtFnName, undefined);
+          }
+          for (const arg of call.arguments) {
+            visit(arg, nextLayer, nextInType, nextRtRootId, nextRtFnName, innerContractRootId);
+          }
+          return;
+        }
+        if (coreKind === "test") {
+          handledCoreCallees.add(unwrapParens(call.expression));
+          if (!allowedTestCalls.has(call) && !reportedCoreCalls.has(call)) {
+            emitNode("E6003", call, "'test(...)' is only allowed as a top-level statement", {
+              kind: "misplaced-test",
+            });
+          }
+        }
+        if (coreKind === "panic" && nextContractRootId !== undefined) {
+          emitNode("E6002", call, "Contract expression cannot call 'panic'", { kind: "panic" });
+        }
+        if (nextContractRootId !== undefined) {
+          const innerCallee = unwrapParens(call.expression);
+          if (innerCallee.kind === SyntaxKind.PropertyAccessExpression) {
+            const pa = innerCallee as ts.PropertyAccessExpression;
+            queueType(pa.expression);
+            contractMutChecks.push({
+              recvExpr: pa.expression,
+              methodName: pa.name.text,
+              targetNode: call,
+            });
+            if (pa.name.text === "call" || pa.name.text === "apply") {
+              const fnTarget = unwrapParens(pa.expression);
+              if (fnTarget.kind === SyntaxKind.PropertyAccessExpression) {
+                const fnPa = fnTarget as ts.PropertyAccessExpression;
+                queueType(fnPa.expression);
+                contractMutChecks.push({
+                  recvExpr: fnPa.expression,
+                  methodName: fnPa.name.text,
+                  targetNode: call,
+                });
+              }
+            }
+          } else if (innerCallee.kind === SyntaxKind.ElementAccessExpression) {
+            const ea = innerCallee as ts.ElementAccessExpression;
+            queueType(ea.expression);
+            queueType(ea.argumentExpression);
+            contractElemMutChecks.push({
+              recvExpr: ea.expression,
+              argExpr: ea.argumentExpression,
+              targetNode: call,
+            });
+          }
+        }
+      }
+      if (nextContractRootId !== undefined) {
+        queueType(node);
+        contractCapChecks.push({ node, contractRootId: nextContractRootId });
+        contractPromiseCallChecks.push(node);
+      }
     } else if (!nextInType && node.kind === SyntaxKind.AwaitExpression) {
       const aw = node as ts.AwaitExpression;
       queueExternalAny(aw, "await", aw.expression);
+      if (nextContractRootId !== undefined) {
+        emitNode("E6002", aw, "Contract expression cannot use 'await'", { kind: "async" });
+      }
     } else if (
       !nextInType &&
       (node.kind === SyntaxKind.ThisKeyword ||
@@ -1085,10 +1525,33 @@ function checkLoadedSourceFile(host: TsProjectHost, absFile: string): OverlayRes
         queueType(node);
         rtExprChecks.push({ node, fnName: nextRtFnName, rtRootId: nextRtRootId });
       }
+      if (nextContractRootId !== undefined) {
+        queueType(node);
+        contractCapChecks.push({ node, contractRootId: nextContractRootId });
+      }
     } else if (!nextInType && node.kind === SyntaxKind.ShorthandPropertyAssignment) {
       const sp = node as ts.ShorthandPropertyAssignment;
       if (sp.name.kind === SyntaxKind.Identifier) {
         const id = sp.name as ts.Identifier;
+        const shSym =
+          CORE_PRIMITIVE_NAMES.has(id.text) || importedBindingNames.has(id.text)
+            ? host.getTriadCoreSymbolKind(sp)
+            : undefined;
+        if (shSym === "requires" || shSym === "ensures" || shSym === "invariant") {
+          emitNode(
+            "E6001",
+            sp,
+            `'${shSym}' cannot be used as a first-class value outside a contract call`,
+            { contract: shSym, kind: "value-ref" },
+          );
+        } else if (shSym === "test") {
+          emitNode(
+            "E6003",
+            sp,
+            "'test' cannot be used as a first-class value outside a top-level test declaration",
+            { kind: "value-ref" },
+          );
+        }
         if (BANNED_AMBIENT_GLOBALS.has(id.text)) {
           globalIdChecks.push({ id, targetNode: sp, shorthandNode: sp });
         }
@@ -1102,10 +1565,36 @@ function checkLoadedSourceFile(host: TsProjectHost, absFile: string): OverlayRes
             isShorthand: true,
           });
         }
+        if (nextContractRootId !== undefined) {
+          queueType(sp);
+          contractCapChecks.push({
+            node: sp,
+            contractRootId: nextContractRootId,
+            isShorthand: true,
+          });
+        }
       }
     } else if (!nextInType && node.kind === SyntaxKind.Identifier) {
       const id = node as ts.Identifier;
       if (!isDeclarationOrMemberName(id)) {
+        if (!handledCoreCallees.has(id)) {
+          const coreKind = resolveCorePrimitiveNode(id);
+          if (coreKind === "requires" || coreKind === "ensures" || coreKind === "invariant") {
+            emitNode(
+              "E6001",
+              id,
+              `'${coreKind}' cannot be used as a first-class value outside a contract call`,
+              { contract: coreKind, kind: "value-ref" },
+            );
+          } else if (coreKind === "test") {
+            emitNode(
+              "E6003",
+              id,
+              "'test' cannot be used as a first-class value outside a top-level test declaration",
+              { kind: "value-ref" },
+            );
+          }
+        }
         if (BANNED_AMBIENT_GLOBALS.has(id.text)) {
           globalIdChecks.push({ id, targetNode: id });
         }
@@ -1119,10 +1608,20 @@ function checkLoadedSourceFile(host: TsProjectHost, absFile: string): OverlayRes
             skipIfNamespace: isAccessBase(id),
           });
         }
+        if (nextContractRootId !== undefined) {
+          queueType(id);
+          contractCapChecks.push({
+            node: id,
+            contractRootId: nextContractRootId,
+            skipIfNamespace: isAccessBase(id),
+          });
+        }
       }
     }
 
-    node.forEachChild((child) => visit(child, nextLayer, nextInType, nextRtRootId, nextRtFnName));
+    node.forEachChild((child) =>
+      visit(child, nextLayer, nextInType, nextRtRootId, nextRtFnName, nextContractRootId),
+    );
   };
 
   visit(
@@ -1131,6 +1630,7 @@ function checkLoadedSourceFile(host: TsProjectHost, absFile: string): OverlayRes
     false,
     fileLayer === "rt" ? 0 : undefined,
     fileLayer === "rt" ? "<module>" : undefined,
+    undefined,
   );
 
   // Batch 1: All type queries in one IPC round-trip.
@@ -1299,6 +1799,179 @@ function checkLoadedSourceFile(host: TsProjectHost, absFile: string): OverlayRes
     if (!hasContainedSpan(start, end, getEmittedSpans(item.rtRootId))) {
       emitRtCap(item.rtRootId, item.reportNode, item.fnName, capType);
     }
+  }
+
+  // E2002: ensures(pred) predicate parameter must accept enclosing function return type (awaited if async).
+  for (const item of ensuresTypeChecks) {
+    const mismatch = host.checkEnsuresPredicateType(
+      item.fn,
+      item.predExpr,
+      item.isAsync,
+      item.explicitTypeArg,
+    );
+    if (mismatch) {
+      emitNode(
+        "E2002",
+        item.predExpr,
+        `'ensures' predicate '${mismatch.actual}' does not accept function return type '${mismatch.expected}'`,
+        { kind: "ensures-type-mismatch", expected: mismatch.expected, actual: mismatch.actual },
+      );
+    }
+  }
+
+  const emitCoreMemberValueRef = (
+    kind: TriadCorePrimitive,
+    targetNode: Node,
+    reason: string,
+  ): boolean => {
+    if (kind === "requires" || kind === "ensures" || kind === "invariant") {
+      emitNode("E6001", targetNode, `'${kind}' ${reason}`, {
+        contract: kind,
+        kind: "value-ref",
+      });
+      return true;
+    }
+    if (kind === "test") {
+      emitNode("E6003", targetNode, `'test' ${reason}`, { kind: "value-ref" });
+      return true;
+    }
+    return false;
+  };
+
+  // E6001 / E6003: Destructuring `@triad/core` or re-export barrel namespaces (including aliased variables).
+  for (const item of coreMemberDestructChecks) {
+    const containerType = typeOf(item.containerNode);
+    if (!containerType || !host.isModuleNamespaceType(containerType)) continue;
+    const candidateMembers: readonly string[] = item.staticMember
+      ? [item.staticMember]
+      : item.computedExpr
+        ? (() => {
+            const ct = typeOf(item.computedExpr);
+            return ct ? host.getStringLiteralValues(ct) : [];
+          })()
+        : [];
+    for (const memberName of candidateMembers) {
+      const kind = host.getTriadCoreMemberKind(containerType, memberName);
+      if (
+        kind &&
+        emitCoreMemberValueRef(
+          kind,
+          item.targetNode,
+          "cannot be destructured from '@triad/core' as a first-class value",
+        )
+      ) {
+        break;
+      }
+    }
+  }
+
+  // E6001 / E6003: Computed member access on `@triad/core` or re-export barrel namespaces (`c["requires"]`, `c["test"]`).
+  for (const item of coreNamespaceElemChecks) {
+    const baseType = typeOf(item.baseExpr);
+    if (!baseType || !host.isModuleNamespaceType(baseType)) continue;
+    const argType = typeOf(item.argExpr);
+    if (!argType) continue;
+    for (const memberName of host.getStringLiteralValues(argType)) {
+      const kind = host.getTriadCoreMemberKind(baseType, memberName);
+      if (
+        kind &&
+        emitCoreMemberValueRef(
+          kind,
+          item.targetNode,
+          "cannot be accessed dynamically on '@triad/core'",
+        )
+      ) {
+        break;
+      }
+    }
+  }
+
+  // E6001 / E6003: Property access on aliased re-export barrel namespaces (`const b = barrel; b.myReq`).
+  for (const pa of deferredCorePropChecks) {
+    const baseType = typeOf(pa.expression);
+    if (!baseType || !host.isModuleNamespaceType(baseType)) continue;
+    const kind = host.getTriadCoreMemberKind(baseType, pa.name.text);
+    if (!kind) continue;
+    emitCoreMemberValueRef(
+      kind,
+      pa,
+      "cannot be used as a first-class value outside a contract or test call",
+    );
+  }
+
+  // E6002: Mutating method calls inside contracts (Array/Map/Set/TypedArray/Object/Reflect/Slice/Vec).
+  for (const item of contractMutChecks) {
+    const recvType = typeOf(item.recvExpr);
+    if (recvType && host.isMutatingContractCall(recvType, item.methodName)) {
+      emitNode(
+        "E6002",
+        item.targetNode,
+        `Contract expression cannot call mutating method '${item.methodName}'`,
+        { kind: "mutating-call", method: item.methodName },
+      );
+    }
+  }
+  for (const item of contractElemMutChecks) {
+    const recvType = typeOf(item.recvExpr);
+    const argType = typeOf(item.argExpr);
+    if (!recvType || !argType) continue;
+    for (const methodName of host.getStringLiteralValues(argType)) {
+      if (host.isMutatingContractCall(recvType, methodName)) {
+        emitNode(
+          "E6002",
+          item.targetNode,
+          `Contract expression cannot call mutating method '${methodName}'`,
+          { kind: "mutating-call", method: methodName },
+        );
+        break;
+      }
+    }
+  }
+
+  // E6002: Promise-returning calls inside contracts.
+  for (const callNode of contractPromiseCallChecks) {
+    const callType = typeOf(callNode);
+    if (callType && host.isPromiseType(callType)) {
+      emitNode(
+        "E6002",
+        callNode,
+        "Contract expression cannot invoke async or Promise-returning functions",
+        { kind: "async" },
+      );
+    }
+  }
+
+  // E6002: Capability references inside contracts (smallest span first to avoid cascading duplicates).
+  const emittedContractCapSpans = new Map<number, { start: number; end: number }[]>();
+  const getContractCapSpans = (rootId: number): { start: number; end: number }[] => {
+    let arr = emittedContractCapSpans.get(rootId);
+    if (!arr) {
+      arr = [];
+      emittedContractCapSpans.set(rootId, arr);
+    }
+    return arr;
+  };
+  const sortedContractCaps = [...contractCapChecks].sort(
+    (a, b) => a.node.getEnd() - a.node.getStart(sf) - (b.node.getEnd() - b.node.getStart(sf)),
+  );
+  for (const item of sortedContractCaps) {
+    const t = typeOf(item.node);
+    if (!t) continue;
+    if (item.skipIfNamespace && host.isModuleNamespaceType(t)) continue;
+    if (!host.hasCapabilityMarker(t)) continue;
+    const start = item.node.getStart(sf);
+    const end = item.node.getEnd();
+    const spans = getContractCapSpans(item.contractRootId);
+    if (hasContainedSpan(start, end, spans)) continue;
+    spans.push({ start, end });
+    const typeStr = host.typeToString(t);
+    emit(
+      "E6002",
+      start,
+      end,
+      `Contract expression cannot reference capability '${typeStr}'`,
+      { kind: "capability", type: typeStr },
+    );
   }
 
   // Batch 2: Symbol queries for ambient globals and ambient Math/JSON identifiers.
@@ -1488,9 +2161,23 @@ function checkLoadedSourceFile(host: TsProjectHost, absFile: string): OverlayRes
       return;
     }
     if (inner.kind === SyntaxKind.ObjectLiteralExpression) {
+      const rhsIsModuleNs = rhsType !== undefined && host.isModuleNamespaceType(rhsType);
       for (const prop of (inner as ts.ObjectLiteralExpression).properties) {
         const names = getObjectPropMemberNames(prop);
         for (const memberName of names) {
+          if (rhsIsModuleNs && rhsType) {
+            const coreKind = host.getTriadCoreMemberKind(rhsType, memberName);
+            if (
+              coreKind &&
+              emitCoreMemberValueRef(
+                coreKind,
+                prop,
+                "cannot be destructured from '@triad/core' as a first-class value",
+              )
+            ) {
+              break;
+            }
+          }
           if (BANNED_MEMBER_NAMES.has(memberName)) {
             let owner = rhsType
               ? host.getBannedAmbientMemberTypeOwner(rhsType, memberName)

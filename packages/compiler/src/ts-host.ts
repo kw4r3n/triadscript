@@ -1,5 +1,5 @@
 // The ONLY module importing typescript/unstable/*. Isolates tsgo IPC and AST/Checker access.
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -30,9 +30,253 @@ export { NodeFlags, SyntaxKind };
 export type * as ts from "typescript/unstable/ast";
 export type { Node, SourceFile, TsSymbol, Type };
 
-const BUNDLED_CORE_ENTRY = resolve(
-  fileURLToPath(new URL("../../core/src/index.ts", import.meta.url)),
+export type TriadCorePrimitive = "requires" | "ensures" | "invariant" | "test" | "panic";
+
+const CORE_PRIMITIVES = new Set<string>(["requires", "ensures", "invariant", "test", "panic"]);
+
+const ARRAY_MUTATORS = new Set([
+  "push",
+  "pop",
+  "shift",
+  "unshift",
+  "splice",
+  "reverse",
+  "sort",
+  "fill",
+  "copyWithin",
+]);
+
+const MAP_MUTATORS = new Set(["set", "delete", "clear"]);
+const SET_MUTATORS = new Set(["add", "delete", "clear"]);
+const TYPED_ARRAY_MUTATORS = new Set(["set", "fill", "copyWithin", "reverse", "sort"]);
+const TYPED_ARRAY_NAMES = new Set([
+  "Int8Array",
+  "Uint8Array",
+  "Uint8ClampedArray",
+  "Int16Array",
+  "Uint16Array",
+  "Int32Array",
+  "Uint32Array",
+  "Float16Array",
+  "Float32Array",
+  "Float64Array",
+  "BigInt64Array",
+  "BigUint64Array",
+]);
+const OBJECT_MUTATORS = new Set([
+  "assign",
+  "defineProperty",
+  "defineProperties",
+  "setPrototypeOf",
+  "freeze",
+  "seal",
+  "preventExtensions",
+]);
+const REFLECT_MUTATORS = new Set([
+  "set",
+  "deleteProperty",
+  "defineProperty",
+  "setPrototypeOf",
+  "preventExtensions",
+]);
+const DATAVIEW_MUTATORS = new Set([
+  "setInt8",
+  "setUint8",
+  "setInt16",
+  "setUint16",
+  "setInt32",
+  "setUint32",
+  "setFloat16",
+  "setFloat32",
+  "setFloat64",
+  "setBigInt64",
+  "setBigUint64",
+]);
+const ATOMICS_MUTATORS = new Set([
+  "store",
+  "add",
+  "sub",
+  "and",
+  "or",
+  "xor",
+  "exchange",
+  "compareExchange",
+  "wait",
+  "notify",
+]);
+const URL_SEARCH_PARAMS_MUTATORS = new Set(["append", "delete", "set", "sort"]);
+const ARRAY_BUFFER_MUTATORS = new Set(["resize", "transfer", "transferToFixedLength"]);
+const SHARED_ARRAY_BUFFER_MUTATORS = new Set(["grow"]);
+const CORE_CONTAINER_MUTATORS = new Map<string, ReadonlySet<string>>([
+  ["Slice", new Set(["set"])],
+  ["Vec", new Set(["set", "push", "pop", "clear"])],
+  ["Pool", new Set(["set", "remove", "clear", "insert"])],
+  ["Arena", new Set(["alloc", "reset"])],
+]);
+
+function safeRealpath(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
+export const BUNDLED_CORE_ENTRY = safeRealpath(
+  resolve(fileURLToPath(new URL("../../core/src/index.ts", import.meta.url))),
 );
+
+const corePathCache = new Map<string, boolean>();
+
+function isTriadCorePath(filePath: string): boolean {
+  const cached = corePathCache.get(filePath);
+  if (cached !== undefined) return cached;
+  const real = safeRealpath(filePath);
+  if (real === BUNDLED_CORE_ENTRY) {
+    corePathCache.set(filePath, true);
+    return true;
+  }
+  let cur = dirname(real);
+  let found = false;
+  while (true) {
+    const pkgPath = join(cur, "package.json");
+    if (existsSync(pkgPath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(pkgPath, "utf8")) as { name?: unknown };
+        found = parsed.name === "@triad/core";
+      } catch {
+        found = false;
+      }
+      break;
+    }
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  corePathCache.set(filePath, found);
+  return found;
+}
+
+const ESM_EXPORT_CONDITIONS = new Set(["node", "import", "default"]);
+
+function resolveConditionEntry(entry: unknown): string | null | undefined {
+  if (entry === null) return null;
+  if (typeof entry === "string") return entry;
+  if (Array.isArray(entry)) {
+    for (const item of entry) {
+      const hit = resolveConditionEntry(item);
+      if (typeof hit === "string") return hit;
+    }
+    return undefined;
+  }
+  if (entry && typeof entry === "object") {
+    const obj = entry as Record<string, unknown>;
+    // Follow Node ESM condition priority: first matching condition in package.json declaration order.
+    for (const key of Object.keys(obj)) {
+      if (!ESM_EXPORT_CONDITIONS.has(key)) continue;
+      const hit = resolveConditionEntry(obj[key]);
+      if (hit !== undefined) return hit;
+    }
+  }
+  return undefined;
+}
+
+/** Resolves a package.json `exports` field for `subPath` (e.g. `"."` or `"./math"`), supporting conditions, arrays, `null`, and `*` wildcards. */
+export function resolvePackageExportsTarget(exportsField: unknown, subPath: string): string | undefined {
+  if (exportsField === null || exportsField === undefined) return undefined;
+  if (typeof exportsField === "string") return subPath === "." ? exportsField : undefined;
+  if (Array.isArray(exportsField)) {
+    if (subPath !== ".") return undefined;
+    const hit = resolveConditionEntry(exportsField);
+    return typeof hit === "string" ? hit : undefined;
+  }
+  if (typeof exportsField !== "object") return undefined;
+
+  const obj = exportsField as Record<string, unknown>;
+  const keys = Object.keys(obj);
+  const isSubpathMap = keys.some((k) => k.startsWith("."));
+
+  if (!isSubpathMap) {
+    if (subPath !== ".") return undefined;
+    const hit = resolveConditionEntry(obj);
+    return typeof hit === "string" ? hit : undefined;
+  }
+
+  if (subPath in obj && !subPath.includes("*")) {
+    const hit = resolveConditionEntry(obj[subPath]);
+    return typeof hit === "string" ? hit : undefined;
+  }
+
+  // Match `*` wildcard patterns using Node's specificity ordering (longest prefix, then longest key).
+  let bestKey: string | undefined;
+  let bestPrefixLen = -1;
+  let bestMatch: string | undefined;
+  for (const key of keys) {
+    const starIdx = key.indexOf("*");
+    if (starIdx < 0 || key.indexOf("*", starIdx + 1) >= 0) continue;
+    const prefix = key.slice(0, starIdx);
+    const suffix = key.slice(starIdx + 1);
+    if (!subPath.startsWith(prefix) || !subPath.endsWith(suffix)) continue;
+    if (subPath.length < prefix.length + suffix.length) continue;
+    const matched = subPath.slice(prefix.length, subPath.length - suffix.length);
+    if (
+      prefix.length > bestPrefixLen ||
+      (prefix.length === bestPrefixLen && bestKey !== undefined && key.length > bestKey.length)
+    ) {
+      bestKey = key;
+      bestPrefixLen = prefix.length;
+      bestMatch = matched;
+    }
+  }
+  if (bestKey !== undefined && bestMatch !== undefined) {
+    const rawTarget = resolveConditionEntry(obj[bestKey]);
+    if (typeof rawTarget === "string") {
+      return rawTarget.replaceAll("*", bestMatch);
+    }
+  }
+  return undefined;
+}
+
+export function findInstalledCoreEntry(startDir: string): string | undefined {
+  let cur = resolve(startDir);
+  while (true) {
+    const pkgDir = join(cur, "node_modules", "@triad", "core");
+    if (existsSync(pkgDir)) {
+      const pkgJsonPath = join(pkgDir, "package.json");
+      if (existsSync(pkgJsonPath)) {
+        try {
+          const pkg = JSON.parse(readFileSync(pkgJsonPath, "utf8")) as {
+            exports?: unknown;
+            module?: unknown;
+            main?: unknown;
+          };
+          const rel =
+            resolvePackageExportsTarget(pkg.exports, ".") ??
+            (typeof pkg.module === "string" ? pkg.module : undefined) ??
+            (typeof pkg.main === "string" ? pkg.main : undefined);
+          if (rel) {
+            const candidate = resolve(pkgDir, rel);
+            if (existsSync(candidate)) return safeRealpath(candidate);
+          }
+        } catch {
+          // fall through to standard entry points
+        }
+      }
+      for (const rel of ["src/index.ts", "dist/index.js", "index.mjs", "index.js", "index.ts"]) {
+        const candidate = join(pkgDir, rel);
+        if (existsSync(candidate)) return safeRealpath(candidate);
+      }
+    }
+    const parent = dirname(cur);
+    if (parent === cur) return undefined;
+    cur = parent;
+  }
+}
+
+/** Resolves project-installed `node_modules/@triad/core` first, falling back to compiler-bundled `@triad/core`. */
+export function resolveTriadCoreEntry(fromDir: string): string {
+  return findInstalledCoreEntry(fromDir) ?? BUNDLED_CORE_ENTRY;
+}
 
 const GENERATOR_TYPE_NAMES = new Set(["Generator", "AsyncGenerator"]);
 
@@ -109,6 +353,17 @@ export interface TsProjectHost {
   isDeclaredOutsideFile(sym: TsSymbol | undefined, sf: SourceFile): boolean;
   isSymbolDeclaredOnlyInFile(sym: TsSymbol | undefined, sf: SourceFile): boolean;
   isModuleNamespaceType(type: Type): boolean;
+  getTriadCoreSymbolKind(node: Node): TriadCorePrimitive | undefined;
+  getTriadCoreMemberKind(type: Type, memberName: string): TriadCorePrimitive | undefined;
+  isTriadCoreNamespace(node: Node): boolean;
+  isTriadTestType(type: Type): boolean;
+  isMutatingContractCall(recvType: Type, methodName: string): boolean;
+  checkEnsuresPredicateType(
+    fnDecl: Node,
+    predExpr: Node,
+    isAsync: boolean,
+    explicitTypeArg?: ast.TypeNode,
+  ): { readonly expected: string; readonly actual: string } | undefined;
   hasCapabilityMarker(type: Type): boolean;
   getFunctionSignatureCapabilityType(fnDecl: Node): Type | undefined;
   getBannedAmbientMemberTypeOwner(type: Type, memberName: string): "Math" | "JSON" | undefined;
@@ -150,13 +405,7 @@ function findNearestTsconfig(startDir: string): string | undefined {
 }
 
 function hasInstalledCore(startDir: string): boolean {
-  let cur = resolve(startDir);
-  while (true) {
-    if (existsSync(join(cur, "node_modules", "@triad", "core"))) return true;
-    const parent = dirname(cur);
-    if (parent === cur) return false;
-    cur = parent;
-  }
+  return findInstalledCoreEntry(startDir) !== undefined;
 }
 
 function findOptionRange(configText: string | undefined, optionKey: string): Range {
@@ -1220,6 +1469,310 @@ function buildProjectHost(
     );
   };
 
+  const getTriadCoreSymbolKind = (node: Node): TriadCorePrimitive | undefined => {
+    const sym =
+      node.kind === SyntaxKind.ShorthandPropertyAssignment
+        ? checker.getShorthandAssignmentValueSymbol(node)
+        : checker.getSymbolAtLocation(
+            node.kind === SyntaxKind.PropertyAccessExpression
+              ? (node as ast.PropertyAccessExpression).name
+              : node,
+          );
+    if (!sym) return undefined;
+    const resolved = resolveAliased(sym);
+    if (!CORE_PRIMITIVES.has(resolved.name)) return undefined;
+    if (!resolved.declarations.some((d) => isTriadCorePath(d.path))) return undefined;
+    return resolved.name as TriadCorePrimitive;
+  };
+
+  const getTriadCoreMemberKind = (
+    type: Type,
+    memberName: string,
+    seen = new Set<number>(),
+  ): TriadCorePrimitive | undefined => {
+    const nn = checker.getNonNullableType(type) ?? type;
+    if (seen.has(nn.id)) return undefined;
+    seen.add(nn.id);
+    if (
+      nn.isTypeParameter() ||
+      nn.isIndexedAccessType() ||
+      nn.isConditionalType() ||
+      nn.isSubstitutionType()
+    ) {
+      const base = checker.getBaseConstraintOfType(nn);
+      return base ? getTriadCoreMemberKind(base, memberName, seen) : undefined;
+    }
+    if (nn.isUnionType() || nn.isIntersectionType()) {
+      for (const m of nn.getTypes() ?? []) {
+        const hit = getTriadCoreMemberKind(m, memberName, seen);
+        if (hit) return hit;
+      }
+      return undefined;
+    }
+    const prop = checker.getPropertyOfType(nn, memberName);
+    if (!prop) return undefined;
+    const resolved = resolveAliased(prop);
+    if (!CORE_PRIMITIVES.has(resolved.name)) return undefined;
+    if (!resolved.declarations.some((d) => isTriadCorePath(d.path))) return undefined;
+    return resolved.name as TriadCorePrimitive;
+  };
+
+  const isTriadCoreNamespace = (node: Node): boolean => {
+    const sym = checker.getSymbolAtLocation(node);
+    if (!sym) return false;
+    const resolved = resolveAliased(sym);
+    if ((resolved.flags & (SymbolFlags.ValueModule | SymbolFlags.NamespaceModule)) === 0) {
+      return false;
+    }
+    return resolved.declarations.some((d) => isTriadCorePath(d.path));
+  };
+
+  const isTriadTestType = (type: Type, seen = new Set<number>()): boolean => {
+    const nn = checker.getNonNullableType(type) ?? type;
+    if (seen.has(nn.id)) return false;
+    seen.add(nn.id);
+    if (nn.isTypeParameter()) {
+      const base = checker.getBaseConstraintOfType(nn);
+      return base ? isTriadTestType(base, seen) : false;
+    }
+    if (nn.isUnionType()) {
+      const members = nn.getTypes() ?? [];
+      return members.length > 0 && members.every((m) => isTriadTestType(m, seen));
+    }
+    if (nn.isIntersectionType()) {
+      return (nn.getTypes() ?? []).some((m) => isTriadTestType(m, seen));
+    }
+    const sym = nn.getSymbol();
+    if (sym?.name === "Test" && sym.declarations.some((d) => isTriadCorePath(d.path))) {
+      return true;
+    }
+    if (nn.isClassOrInterface()) {
+      return checker.getBaseTypes(nn).some((b) => isTriadTestType(b, seen));
+    }
+    if (nn.isTypeReference()) {
+      const target = nn.getTarget();
+      if (target.isClassOrInterface()) {
+        return checker.getBaseTypes(target).some((b) => isTriadTestType(b, seen));
+      }
+    }
+    return false;
+  };
+
+  const isMutatingContractCall = (
+    recvType: Type,
+    methodName: string,
+    seen = new Set<number>(),
+  ): boolean => {
+    const nn = checker.getNonNullableType(recvType) ?? recvType;
+    if (seen.has(nn.id)) return false;
+    seen.add(nn.id);
+    if (
+      nn.isTypeParameter() ||
+      nn.isIndexedAccessType() ||
+      nn.isConditionalType() ||
+      nn.isSubstitutionType()
+    ) {
+      const base = checker.getBaseConstraintOfType(nn);
+      return base ? isMutatingContractCall(base, methodName, seen) : false;
+    }
+    if (nn.isUnionType() || nn.isIntersectionType()) {
+      return (nn.getTypes() ?? []).some((m) => isMutatingContractCall(m, methodName, seen));
+    }
+    if (
+      ARRAY_MUTATORS.has(methodName) &&
+      ((nn.isTypeReference() && checker.isArrayType(nn)) || getTupleTarget(nn) !== undefined)
+    ) {
+      return true;
+    }
+    const sym = nn.isTypeReference()
+      ? (nn.getTarget().getSymbol() ?? nn.getSymbol())
+      : nn.getSymbol();
+    if (sym) {
+      if (hasDefaultLibraryDeclaration(sym)) {
+        if ((sym.name === "Map" || sym.name === "WeakMap") && MAP_MUTATORS.has(methodName)) {
+          return true;
+        }
+        if ((sym.name === "Set" || sym.name === "WeakSet") && SET_MUTATORS.has(methodName)) {
+          return true;
+        }
+        if (TYPED_ARRAY_NAMES.has(sym.name) && TYPED_ARRAY_MUTATORS.has(methodName)) {
+          return true;
+        }
+        if (sym.name === "ObjectConstructor" && OBJECT_MUTATORS.has(methodName)) {
+          return true;
+        }
+        if (sym.name === "Reflect" && REFLECT_MUTATORS.has(methodName)) {
+          return true;
+        }
+        if (sym.name === "DataView" && DATAVIEW_MUTATORS.has(methodName)) {
+          return true;
+        }
+        if (sym.name === "Atomics" && ATOMICS_MUTATORS.has(methodName)) {
+          return true;
+        }
+        if (sym.name === "URLSearchParams" && URL_SEARCH_PARAMS_MUTATORS.has(methodName)) {
+          return true;
+        }
+        if (sym.name === "ArrayBuffer" && ARRAY_BUFFER_MUTATORS.has(methodName)) {
+          return true;
+        }
+        if (sym.name === "SharedArrayBuffer" && SHARED_ARRAY_BUFFER_MUTATORS.has(methodName)) {
+          return true;
+        }
+      }
+      if (sym.declarations.some((d) => isTriadCorePath(d.path))) {
+        const coreMut = CORE_CONTAINER_MUTATORS.get(sym.name);
+        if (coreMut?.has(methodName)) return true;
+      }
+    }
+    if (nn.isClassOrInterface()) {
+      if (checker.getBaseTypes(nn).some((b) => isMutatingContractCall(b, methodName, seen))) {
+        return true;
+      }
+    }
+    if (nn.isTypeReference()) {
+      const target = nn.getTarget();
+      if (
+        target.isClassOrInterface() &&
+        checker.getBaseTypes(target).some((b) => isMutatingContractCall(b, methodName, seen))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const collectAwaitedTypes = (type: Type, out: Type[], seen = new Set<number>()): void => {
+    if (seen.has(type.id)) {
+      out.push(type);
+      return;
+    }
+    seen.add(type.id);
+    if (type.isUnionType()) {
+      for (const m of type.getTypes() ?? []) {
+        collectAwaitedTypes(m, out, seen);
+      }
+      return;
+    }
+    if (type.isTypeReference()) {
+      const target = type.getTarget();
+      if (isBuiltinPromiseSymbol(target.getSymbol()) || isBuiltinPromiseSymbol(type.getSymbol())) {
+        const arg = safeGetTypeArguments(type)[0];
+        if (arg) {
+          collectAwaitedTypes(arg, out, seen);
+          return;
+        }
+      }
+    }
+    out.push(type);
+  };
+
+  const checkEnsuresPredicateType = (
+    fnDecl: Node,
+    predExpr: Node,
+    isAsync: boolean,
+    explicitTypeArg?: ast.TypeNode,
+  ): { readonly expected: string; readonly actual: string } | undefined => {
+    const fnSig = checker.getSignatureFromDeclaration(fnDecl);
+    if (!fnSig) return undefined;
+    const rawRet = checker.getReturnTypeOfSignature(fnSig);
+    if (!rawRet || isErrorType(rawRet) || isAnyType(rawRet)) return undefined;
+    const effectiveRets: Type[] = [];
+    if (isAsync) {
+      collectAwaitedTypes(rawRet, effectiveRets);
+    } else {
+      effectiveRets.push(rawRet);
+    }
+    if (effectiveRets.some((rt) => isErrorType(rt) || isAnyType(rt))) return undefined;
+
+    const formatExpected = (): string =>
+      effectiveRets.length === 1
+        ? checker.typeToString(effectiveRets[0]!)
+        : effectiveRets.map((rt) => checker.typeToString(rt)).join(" | ");
+
+    // If caller supplied an explicit `ensures<ExplicitR>(pred)` type argument, verify it accepts the return type.
+    if (explicitTypeArg) {
+      const explicitType = checker.getTypeFromTypeNode(explicitTypeArg);
+      if (
+        explicitType &&
+        !isErrorType(explicitType) &&
+        !isAnyType(explicitType) &&
+        !effectiveRets.every((rt) => checker.isTypeAssignableTo(rt, explicitType))
+      ) {
+        return { expected: formatExpected(), actual: `(${checker.typeToString(explicitType)}) => boolean` };
+      }
+    }
+
+    const predType = checker.getTypeAtLocation(predExpr);
+    if (!predType || isErrorType(predType) || isAnyType(predType)) return undefined;
+    const callSigs = checker.getSignaturesOfType(predType, SignatureKind.Call);
+    if (callSigs.length === 0) return undefined;
+
+    const canAcceptReturnType = (
+      rt: Type,
+      paramType: Type,
+      sigTpIds: ReadonlySet<number>,
+      seen = new Set<string>(),
+    ): boolean => {
+      const key = `${rt.id}:${paramType.id}`;
+      if (seen.has(key)) return true;
+      seen.add(key);
+      if (isErrorType(paramType) || isAnyType(paramType)) return true;
+      if (checker.isTypeAssignableTo(rt, paramType)) return true;
+      if (paramType.isTypeParameter() && sigTpIds.has(paramType.id)) {
+        const constraint = checker.getBaseConstraintOfType(paramType);
+        return !constraint || checker.isTypeAssignableTo(rt, constraint);
+      }
+      if (paramType.isUnionType()) {
+        return (paramType.getTypes() ?? []).some((m) => canAcceptReturnType(rt, m, sigTpIds, seen));
+      }
+      if (paramType.isTypeReference()) {
+        const pArgs = safeGetTypeArguments(paramType);
+        if (checker.isArrayType(paramType) || checker.isArrayLikeType(paramType)) {
+          const pElem = pArgs[0];
+          const rtElems =
+            (rt.isTypeReference() && (checker.isArrayType(rt) || checker.isArrayLikeType(rt))) ||
+            getTupleTarget(rt) !== undefined
+              ? getIterableElementTypes(rt, 0, true)
+              : [];
+          if (pElem && rtElems.length > 0) {
+            return rtElems.every((e) => canAcceptReturnType(e, pElem, sigTpIds, seen));
+          }
+        }
+        if (rt.isTypeReference() && rt.getTarget().id === paramType.getTarget().id) {
+          const rArgs = safeGetTypeArguments(rt);
+          if (rArgs.length === pArgs.length && pArgs.length > 0) {
+            return pArgs.every((pa, idx) => {
+              const ra = rArgs[idx];
+              return ra !== undefined && pa !== undefined && canAcceptReturnType(ra, pa, sigTpIds, seen);
+            });
+          }
+        }
+      }
+      return false;
+    };
+
+    for (const sig of callSigs) {
+      const sigTpIds = new Set<number>((sig.getTypeParameters() ?? []).map((tp) => tp.id));
+      if (sig.parameters.length === 0) {
+        if (!sig.hasRestParameter) return undefined;
+        const rest = checker.getRestTypeOfSignature(sig);
+        if (!rest) return undefined;
+        const elem = getArrayElementType(rest, 0);
+        if (elem && effectiveRets.every((rt) => canAcceptReturnType(rt, elem, sigTpIds))) {
+          return undefined;
+        }
+        continue;
+      }
+      const p0 = checker.getParameterType(sig, 0);
+      if (p0 && effectiveRets.every((rt) => canAcceptReturnType(rt, p0, sigTpIds))) {
+        return undefined;
+      }
+    }
+
+    return { expected: formatExpected(), actual: checker.typeToString(predType) };
+  };
+
   return {
     timings,
     getSourceFile(filePath) {
@@ -1281,6 +1834,12 @@ function buildProjectHost(
     isDeclaredOutsideFile,
     isSymbolDeclaredOnlyInFile,
     isModuleNamespaceType,
+    getTriadCoreSymbolKind,
+    getTriadCoreMemberKind: (t, m) => getTriadCoreMemberKind(t, m),
+    isTriadCoreNamespace,
+    isTriadTestType: (t) => isTriadTestType(t),
+    isMutatingContractCall: (t, m) => isMutatingContractCall(t, m),
+    checkEnsuresPredicateType,
     hasCapabilityMarker: (t) => hasCapabilityMarker(t),
     getFunctionSignatureCapabilityType,
     getBannedAmbientMemberTypeOwner: (t, m) => getBannedAmbientMemberTypeOwner(t, m),

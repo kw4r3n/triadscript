@@ -6,6 +6,14 @@ export {
   type Position,
   type Range,
 } from "./diagnostics.ts";
+export {
+  emitManagedJs,
+  runTestFile,
+  type EmitManagedOptions,
+  type EmitManagedResult,
+  type RunTestFileOptions,
+  type RunTestFileResult,
+} from "./emit-managed.ts";
 export { explainCode, type ExplainEntry } from "./explain.ts";
 export {
   checkFile,
@@ -16,14 +24,17 @@ export {
   type OverlayTiming,
 } from "./overlay.ts";
 export {
+  BUNDLED_CORE_ENTRY,
   NodeFlags,
   SyntaxKind,
   createTsSession,
   openTsProject,
+  resolveTriadCoreEntry,
   type HostTimings,
   type Node,
   type OpenedProjectFiles,
   type SourceFile,
+  type TriadCorePrimitive,
   type TsDiag,
   type TsHostSession,
   type TsProjectHost,

@@ -1,16 +1,17 @@
 #!/usr/bin/env node
-// TriadScript CLI (Stage 1A: check & explain). Exit codes: 0 ok, 1 compile errors, 2 usage / CLI error, 70 internal error.
+// TriadScript CLI (Stage 1A/1B: check, test, explain). Exit codes: 0 ok, 1 compile/test errors, 2 usage / CLI error, 70 internal error.
 import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { dedupeDiagnostics, type Diagnostic } from "./diagnostics.ts";
+import { runTestFile } from "./emit-managed.ts";
 import { explainCode } from "./explain.ts";
 import { checkFiles } from "./overlay.ts";
 import { createTsSession } from "./ts-host.ts";
 
 const CLI_NAME = "triad";
-const USAGE = `usage: ${CLI_NAME} <check|explain> [--json] [--fix] <file...|code...>`;
+const USAGE = `usage: ${CLI_NAME} <check|test|explain> [--json] [--fix] [--all] [--filter=<pat>] <file...|code...>`;
 
 class CliError extends Error {
   constructor(message: string) {
@@ -136,6 +137,8 @@ export async function main(
         help: { type: "boolean", short: "h" },
         json: { type: "boolean" },
         fix: { type: "boolean" },
+        all: { type: "boolean" },
+        filter: { type: "string" },
       },
     });
   } catch (e) {
@@ -155,6 +158,8 @@ export async function main(
   const [cmd, ...targets] = args.positionals;
   const json = !!args.values.json;
   const fix = !!args.values.fix;
+  const all = !!args.values.all;
+  const filter = args.values.filter as string | undefined;
   const line = (o: unknown): string => `${JSON.stringify(o)}\n`;
   const formatDiags = (ds: readonly Diagnostic[]): string =>
     ds
@@ -167,11 +172,22 @@ export async function main(
 
   const session = createTsSession();
   try {
-    if (cmd !== "check" && cmd !== "explain") {
+    if (cmd !== "check" && cmd !== "test" && cmd !== "explain") {
       throw new CliError(cmd ? `unknown command '${cmd}'\n${USAGE}` : USAGE);
     }
+    if (fix && cmd !== "check") {
+      throw new CliError(`${cmd}: --fix is only supported for check\n${USAGE}`);
+    }
+    if (all && cmd !== "test") {
+      throw new CliError(`${cmd}: --all is only supported for test\n${USAGE}`);
+    }
+    if (filter !== undefined && cmd !== "test") {
+      throw new CliError(`${cmd}: --filter is only supported for test\n${USAGE}`);
+    }
+    if (filter === "") {
+      throw new CliError(`test: --filter requires a non-empty pattern\n${USAGE}`);
+    }
     if (cmd === "explain") {
-      if (fix) throw new CliError(`explain: --fix is only supported for check\n${USAGE}`);
       if (!targets.length) throw new CliError(`explain: at least one code required\n${USAGE}`);
       const entries = targets.map((code) => {
         const entry = explainCode(code);
@@ -194,13 +210,86 @@ export async function main(
       return 0;
     }
 
-    if (!targets.length) throw new CliError(`check: at least one file required\n${USAGE}`);
+    if (!targets.length) throw new CliError(`${cmd}: at least one file required\n${USAGE}`);
     for (const f of targets) {
       if (!existsSync(f)) throw new CliError(`no such file: ${f}`);
       if (!statSync(f).isFile()) throw new CliError(`not a file: ${f}`);
       if (!isTriadTsFile(f)) {
         throw new CliError(`unsupported file '${f}': TriadScript only accepts '.ts' files`);
       }
+    }
+
+    if (cmd === "test") {
+      let passed = 0;
+      let failed = 0;
+      let skipped = 0;
+      let bad = false;
+      const seenTestFiles = new Set<string>();
+      const seenDiags: Diagnostic[] = [];
+
+      for (const f of targets) {
+        const res = await runTestFile(f, {
+          session,
+          ...(all ? { all: true, skipTestFiles: seenTestFiles } : {}),
+          ...(filter !== undefined ? { filter } : {}),
+        });
+        if (res.diagnostics.length > 0) {
+          const prevCount = seenDiags.length;
+          const merged = dedupeDiagnostics([...seenDiags, ...res.diagnostics]);
+          const novel = merged.slice(prevCount);
+          seenDiags.length = 0;
+          seenDiags.push(...merged);
+          if (novel.length > 0) out(formatDiags(novel));
+          bad = true;
+          continue;
+        }
+        if (all) {
+          for (const pf of res.files) seenTestFiles.add(pf);
+        }
+        skipped += res.skipped;
+        const entryReal = realpathSync(resolve(f));
+        for (const t of res.results) {
+          let outFile = f;
+          if (all && t.file !== undefined) {
+            let tReal = resolve(t.file);
+            try {
+              tReal = realpathSync(tReal);
+            } catch {
+              // keep resolved path
+            }
+            if (tReal !== entryReal) outFile = t.file;
+          }
+          if (t.ok) passed++;
+          else failed++;
+          const pos = t.pos ? { file: t.pos.file, line: t.pos.line, col: t.pos.col } : undefined;
+          if (json) {
+            out(
+              line({
+                kind: "test",
+                file: outFile,
+                name: t.name,
+                ok: t.ok,
+                ...(t.failure !== undefined ? { failure: t.failure } : {}),
+                ...(t.trap !== undefined ? { trap: t.trap.code } : {}),
+                ...(pos !== undefined ? { pos } : {}),
+                ...(t.detail !== undefined ? { detail: t.detail } : {}),
+              }),
+            );
+          } else {
+            const prefix = all && outFile !== f ? `${outFile} > ` : "";
+            const detailSuffix = t.ok
+              ? ""
+              : `: ${t.failure ?? ""}${pos ? ` (${pos.file}:${pos.line}:${pos.col})` : ""}`;
+            out(`${t.ok ? "ok" : "FAIL"} ${prefix}${t.name}${detailSuffix}\n`);
+          }
+        }
+      }
+      out(
+        json
+          ? line({ kind: "summary", passed, failed, ...(skipped > 0 ? { skipped } : {}) })
+          : `${passed} passed, ${failed} failed${skipped > 0 ? `, ${skipped} skipped` : ""}\n`,
+      );
+      return bad || failed > 0 ? 1 : 0;
     }
 
     let ds = dedupeDiagnostics(checkFiles(targets, { session }).diagnostics);
