@@ -20,9 +20,19 @@ export {
   checkFiles,
   checkTriadProject,
   type CheckOptions,
+  type Layer,
   type OverlayResult,
   type OverlayTiming,
 } from "./overlay.ts";
+export {
+  queryFile,
+  queryFiles,
+  type QueryField,
+  type QueryMethod,
+  type QueryOptions,
+  type QueryResult,
+  type QuerySymbol,
+} from "./query.ts";
 export {
   BUNDLED_CORE_ENTRY,
   NodeFlags,
@@ -40,5 +50,6 @@ export {
   type TsProjectHost,
   type TsSymbol,
   type Type,
+  type VarianceViolation,
   type ts,
 } from "./ts-host.ts";

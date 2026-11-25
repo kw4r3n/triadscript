@@ -571,3 +571,122 @@ test("built core + wildcard esm", (t: Test) => {
     expect(dedupItems.at(-1)).toEqual({ kind: "summary", passed: 0, failed: 0 });
   });
 });
+
+describe("triad CLI (Stage 1C: query & variance explain)", () => {
+  test("triad query emits text and NDJSON symbols on good.ts, diagnostics+symbols with exit 1 on bad.ts, and dedups multi-file config diagnostics", async () => {
+    const goodText = await runCli(["query", GOOD_FILE]);
+    expect(goodText.code).toBe(0);
+    expect(goodText.stderr).toBe("");
+    expect(goodText.stdout).toContain("export interface AppLog: AppLog [capabilities=AppLog");
+    expect(goodText.stdout).toContain("export function sumSlice:");
+    expect(goodText.stdout).toContain("[rt deterministic=true]");
+    expect(goodText.stdout).toContain("export function dotWithScratch:");
+    expect(goodText.stdout).toContain("[strict deterministic=false capabilities=Alloc]");
+    expect(goodText.stdout).toContain("[managed deterministic=false capabilities=Alloc,AppLog]");
+
+    const goodJson = await runCli(["query", "--json", GOOD_FILE]);
+    expect(goodJson.code).toBe(0);
+    expect(goodJson.stderr).toBe("");
+    const syms = goodJson.stdout
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(syms.every((s) => s.kind === "symbol" && s.file === GOOD_FILE)).toBe(true);
+    expect(syms.find((s) => s.name === "formatTag")).toMatchObject({
+      symbolKind: "function",
+      layer: "managed",
+      deterministic: true,
+      capabilities: [],
+      exported: true,
+    });
+    expect(syms.find((s) => s.name === "runWorkflow")).toMatchObject({
+      symbolKind: "function",
+      layer: "managed",
+      deterministic: false,
+      capabilities: ["Alloc", "AppLog"],
+      exported: true,
+    });
+
+    // File with compile errors -> exit 1, outputs diagnostics AND symbols
+    const badJson = await runCli(["query", "--json", BAD_FILE]);
+    expect(badJson.code).toBe(1);
+    expect(badJson.stderr).toBe("");
+    const badItems = badJson.stdout
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(badItems.some((x) => x.kind === "diagnostic" && x.code === "E5001")).toBe(true);
+    expect(badItems.some((x) => x.kind === "symbol" && x.name === "badRtCap")).toBe(true);
+
+    // Multi-file query with shared broken tsconfig.json deduplicates E7003
+    const dir = makeTempDir("triad-cli-query-dedup-");
+    writeFileSync(
+      join(dir, "tsconfig.json"),
+      JSON.stringify({
+        compilerOptions: {
+          target: "ES2024",
+          lib: ["ES2024"],
+          module: "NodeNext",
+          moduleResolution: "NodeNext",
+          strict: true,
+          noUncheckedIndexedAccess: true,
+          exactOptionalPropertyTypes: true,
+          allowImportingTsExtensions: true,
+          noEmit: true,
+        },
+        include: ["./*.ts"],
+      }),
+    );
+    const a = join(dir, "a.ts");
+    const b = join(dir, "b.ts");
+    writeFileSync(a, "export const alpha = 1;\n");
+    writeFileSync(b, "export const beta = 2;\n");
+    const multiRes = await runCli(["query", "--json", a, b]);
+    expect(multiRes.code).toBe(1);
+    const multiItems = multiRes.stdout
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(multiItems.filter((x) => x.kind === "diagnostic" && x.code === "E7003")).toHaveLength(1);
+    expect(multiItems.filter((x) => x.kind === "symbol").map((x) => x.name)).toEqual(["alpha", "beta"]);
+  });
+
+  test("triad query rejects invalid flags, non-.ts files, missing files, and runs cleanly as subprocess", async () => {
+    const dir = makeTempDir("triad-cli-query-err-");
+    const ok = join(dir, "ok.ts");
+    writeFileSync(ok, "export function f(x: number): number { return x + 1; }\n");
+
+    expect((await runCli(["query"])).code).toBe(2);
+    expect((await runCli(["query", "--fix", ok])).code).toBe(2);
+    expect((await runCli(["query", "--all", ok])).code).toBe(2);
+    expect((await runCli(["query", "--filter=f", ok])).code).toBe(2);
+    expect((await runCli(["query", join(dir, "missing.ts")])).code).toBe(2);
+
+    for (const name of ["a.js", "b.mts", "c.d.ts", "d.c.d.ts", "e.txt"]) {
+      const p = join(dir, name);
+      writeFileSync(p, "export const x = 1;\n");
+      const res = await runCli(["query", "--json", p]);
+      expect(res.code).toBe(2);
+      const errObj = JSON.parse(res.stderr.trim()) as { kind: string; code: string };
+      expect(errObj.kind).toBe("error");
+      expect(errObj.code).toBe("CLI_ERROR");
+    }
+
+    // Explain E2002 includes variance kinds
+    const exp = await runCli(["explain", "--json", "E2002"]);
+    expect(exp.code).toBe(0);
+    const expObj = JSON.parse(exp.stdout.trim()) as { kinds?: Record<string, string> };
+    expect(expObj.kinds?.["mutable-array-covariance"]).toBeDefined();
+    expect(expObj.kinds?.["mutable-tuple-covariance"]).toBeDefined();
+
+    // Real subprocess runs with zero stderr noise
+    const sub = spawnSync(process.execPath, [CLI_PATH, "query", ok], {
+      cwd: ROOT,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    expect(sub.status).toBe(0);
+    expect(sub.stderr).toBe("");
+    expect(sub.stdout).toContain("export function f: (x: number) => number [managed deterministic=true]");
+  });
+});

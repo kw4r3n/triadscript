@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// TriadScript CLI (Stage 1A/1B: check, test, explain). Exit codes: 0 ok, 1 compile/test errors, 2 usage / CLI error, 70 internal error.
+// TriadScript CLI (Stage 1: check, test, query, explain). Exit codes: 0 ok, 1 compile/test errors, 2 usage / CLI error, 70 internal error.
 import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -8,10 +8,11 @@ import { dedupeDiagnostics, type Diagnostic } from "./diagnostics.ts";
 import { runTestFile } from "./emit-managed.ts";
 import { explainCode } from "./explain.ts";
 import { checkFiles } from "./overlay.ts";
+import { queryFiles } from "./query.ts";
 import { createTsSession } from "./ts-host.ts";
 
 const CLI_NAME = "triad";
-const USAGE = `usage: ${CLI_NAME} <check|test|explain> [--json] [--fix] [--all] [--filter=<pat>] <file...|code...>`;
+const USAGE = `usage: ${CLI_NAME} <check|test|query|explain> [--json] [--fix] [--all] [--filter=<pat>] <file...|code...>`;
 
 class CliError extends Error {
   constructor(message: string) {
@@ -172,7 +173,7 @@ export async function main(
 
   const session = createTsSession();
   try {
-    if (cmd !== "check" && cmd !== "test" && cmd !== "explain") {
+    if (cmd !== "check" && cmd !== "test" && cmd !== "query" && cmd !== "explain") {
       throw new CliError(cmd ? `unknown command '${cmd}'\n${USAGE}` : USAGE);
     }
     if (fix && cmd !== "check") {
@@ -217,6 +218,46 @@ export async function main(
       if (!isTriadTsFile(f)) {
         throw new CliError(`unsupported file '${f}': TriadScript only accepts '.ts' files`);
       }
+    }
+
+    if (cmd === "query") {
+      const { results } = queryFiles(targets, { session });
+      const seenDiags: Diagnostic[] = [];
+      let bad = false;
+      for (const r of results) {
+        if (r.diagnostics.length > 0) {
+          const prevCount = seenDiags.length;
+          const merged = dedupeDiagnostics([...seenDiags, ...r.diagnostics]);
+          const novel = merged.slice(prevCount);
+          seenDiags.length = 0;
+          seenDiags.push(...merged);
+          if (novel.length > 0) out(formatDiags(novel));
+          if (r.diagnostics.some((d) => d.severity === "error")) bad = true;
+        }
+        for (const sym of r.symbols) {
+          if (json) {
+            const { kind: symbolKind, ...rest } = sym;
+            out(line({ kind: "symbol", file: r.file, symbolKind, ...rest }));
+          } else {
+            const tags = [
+              sym.layer ?? "",
+              sym.deterministic !== undefined ? `deterministic=${sym.deterministic}` : "",
+              sym.capabilities.length > 0 ? `capabilities=${sym.capabilities.join(",")}` : "",
+              sym.extends?.length ? `extends=${sym.extends.join(",")}` : "",
+              sym.implements?.length ? `implements=${sym.implements.join(",")}` : "",
+              sym.fields?.length ? `fields=${sym.fields.length}` : "",
+              sym.methods?.length ? `methods=${sym.methods.length}` : "",
+              sym.ctor ? `ctor=${sym.ctor}` : "",
+            ]
+              .filter(Boolean)
+              .join(" ");
+            out(
+              `${sym.exported ? "export " : ""}${sym.kind} ${sym.name}: ${sym.type}${tags ? ` [${tags}]` : ""}\n`,
+            );
+          }
+        }
+      }
+      return bad ? 1 : 0;
     }
 
     if (cmd === "test") {

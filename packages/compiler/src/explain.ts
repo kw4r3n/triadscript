@@ -76,12 +76,14 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
   e(
     "E2002",
     "P2",
-    "Unawaited Promise or type/capability mismatch",
-    "A Promise-returning expression statement was not awaited, or an expression violates a layer/type requirement.",
-    "Await the Promise explicitly ('await expr') or check the type/capability boundary.",
+    "Unawaited Promise or type/variance/capability mismatch",
+    "A Promise-returning expression statement was not awaited, an 'ensures' predicate did not match the return type, or a mutable array/tuple was covariantly assigned to a wider mutable array/tuple.",
+    "Await the Promise explicitly ('await expr'), align 'ensures' predicate types, or use 'readonly' / copy with '[...]' for mutable arrays and tuples.",
     {
       "unawaited-promise": "Await the Promise expression ('await expr') or return it explicitly instead of discarding it.",
       "ensures-type-mismatch": "Match the 'ensures' predicate parameter type to the enclosing function's return type (or awaited return type for async functions).",
+      "mutable-array-covariance": "Mutable array 'T[]' is invariant; use 'readonly T[]' for read-only covariant access, copy with '[...arr]', or align the element types.",
+      "mutable-tuple-covariance": "Mutable tuple '[T, ...]' is invariant; use 'readonly [T, ...]' for read-only covariant access, copy with '[...tuple]', or align the tuple/array types.",
     },
   ),
   e(
