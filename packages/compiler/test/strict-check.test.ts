@@ -213,10 +213,8 @@ export function rtKernel(
 
   const buf: ArenaBuf<f32> | undefined = arena.alloc<f32>(4, 0);
   if (buf !== undefined) {
-    const view: Slice<f32> = arena.view(buf);
-    view.fill(1);
-    const sub: Slice<f32> = view.borrowSlice(0, 2);
-    void sub.length;
+    arena.view(buf).fill(1);
+    void arena.view(buf).borrowSlice(0, 2).length;
   }
   arena.reset();
 

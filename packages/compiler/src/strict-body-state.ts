@@ -4,6 +4,7 @@ import {
   getSourceFileOf,
   narrowTaggedByKind,
   type ParsedFnSig,
+  type ResolvedUserCallTarget,
   type StrictCheckContext,
 } from "./strict-context.ts";
 import { resolveTypeNode } from "./strict-resolve.ts";
@@ -38,12 +39,16 @@ export interface BodyCheckEnv {
   readonly sig: ParsedFnSig;
   readonly layer: "strict" | "rt";
   readonly isTemplate: boolean;
+  readonly typeArgs: readonly StrictType[];
   readonly expectedRet: StrictType;
   readonly tpByName: ReadonlyMap<string, StrictType>;
   readonly bodyInThisFile: boolean;
   readonly monoCallSite: Node | undefined;
   readonly retStack: { readonly type: StrictType; readonly explicit: boolean }[];
   readonly scopes: ScopeFrame[];
+  readonly exprTypes: Map<Node, StrictType>;
+  readonly varTypes: Map<ts.VariableDeclaration, StrictType>;
+  readonly callTargets: Map<ts.CallExpression, ResolvedUserCallTarget>;
   inferredRet: StrictType | undefined;
 }
 
@@ -57,18 +62,25 @@ export function createBodyCheckEnv(
   monoCallSite?: Node,
 ): BodyCheckEnv {
   const expectedRet = substStrictType(sig.ret, substMap);
+  const typeArgs = isMonomorphizing
+    ? sig.tparams.map((tp) => substMap.get(tp.id) ?? tpByName.get(tp.name)!)
+    : [];
   const env: BodyCheckEnv = {
     ctx,
     fnDecl,
     sig,
     layer: sig.layer,
     isTemplate: !isMonomorphizing && sig.tparams.length > 0,
+    typeArgs,
     expectedRet,
     tpByName,
     bodyInThisFile: getSourceFileOf(fnDecl) === ctx.sf,
     monoCallSite,
     retStack: [{ type: expectedRet, explicit: sig.explicitRet }],
     scopes: [{ vars: new Map(), narrowings: new Map(), mutatedOuter: new Set() }],
+    exprTypes: new Map(),
+    varTypes: new Map(),
+    callTargets: new Map(),
     inferredRet: undefined,
   };
   for (const p of sig.params) {

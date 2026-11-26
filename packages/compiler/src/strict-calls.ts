@@ -687,6 +687,15 @@ function checkDirectUserFnCall(
         checkAssignCompat(env, at, pTy, call.arguments[i]!, `argument ${i + 1} of '${calleeSig.name}'`, true);
       }
     }
+    env.callTargets.set(call, {
+      fnDecl: targetFn,
+      fnName: calleeSig.name,
+      layer: calleeSig.layer,
+      monoKey: env.ctx.getMonoKey(targetFn, []),
+      irName: env.ctx.getIrName(targetFn, []),
+      concreteParams: calleeSig.params.map((p) => ({ name: p.name, type: p.type })),
+      concreteRet: calleeSig.ret,
+    });
     return calleeSig.ret;
   }
 
@@ -753,7 +762,21 @@ function checkDirectUserFnCall(
     env.ctx.hooks.instantiateGenericFn(env.ctx, targetFn, concreteArgs, errSite(env, call));
   }
 
-  return substStrictType(calleeSig.ret, inferred);
+  const concreteRet = substStrictType(calleeSig.ret, inferred);
+  env.callTargets.set(call, {
+    fnDecl: targetFn,
+    fnName: calleeSig.name,
+    layer: calleeSig.layer,
+    monoKey: env.ctx.getMonoKey(targetFn, concreteArgs),
+    irName: env.ctx.getIrName(targetFn, concreteArgs),
+    concreteParams: calleeSig.params.map((p) => ({
+      name: p.name,
+      type: substStrictType(p.type, inferred),
+    })),
+    concreteRet,
+  });
+
+  return concreteRet;
 }
 
 export function checkCall(

@@ -113,7 +113,7 @@ export function createHostAlloc(): Alloc {
 
 export type Ref<T> = T;
 export type Mut<T> = T;
-export type OwnedStruct<T> = T & Disposable & { dispose(): void };
+export type OwnedStruct<T> = T & Disposable & { dispose(): void; readonly __triadOwnedStruct: true };
 
 export const OwnedStruct = {
   create<T extends object>(_init: T): OwnedStruct<T> {

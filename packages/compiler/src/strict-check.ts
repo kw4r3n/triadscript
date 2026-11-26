@@ -1,6 +1,7 @@
 // Stage 2A-1: strict ("use owned") and rt ("use rt") type, numeric width, layer, syntax, and finite monomorphization checker.
 // Public entry point orchestrating type/signature resolution, body checking, monomorphization, managed-boundary checks, and RT recursion detection.
 import { TYPE_ONLY_NODE_KINDS, unwrapParens } from "./ast-utils.ts";
+import { runManagedOwnershipChecks } from "./managed-ownership.ts";
 import { checkFnBody } from "./strict-body.ts";
 import {
   MAX_MONO_DEPTH,
@@ -14,11 +15,15 @@ import {
   getStaticPropName,
   isSimpleLiteralExpr,
   unifyTParams,
+  type CheckedFnBody,
   type MonoInstantiation,
+  type SliceOverlapArg,
+  type SliceOverlapGroup,
   type StrictCheckContext,
   type StrictCheckParams,
   type StrictCheckResult,
 } from "./strict-context.ts";
+import { runStrictOwnershipChecks } from "./strict-ownership.ts";
 import { parseFnSig, resolveTypeNode, validateInstantiatedType } from "./strict-resolve.ts";
 import {
   BOOL_T,
@@ -41,7 +46,14 @@ import {
 } from "./strict-types.ts";
 import { SyntaxKind, type Node, type TsSymbol, type ts } from "./ts-host.ts";
 
-export type { MonoInstantiation, StrictCheckParams, StrictCheckResult };
+export type {
+  CheckedFnBody,
+  MonoInstantiation,
+  SliceOverlapArg,
+  SliceOverlapGroup,
+  StrictCheckParams,
+  StrictCheckResult,
+};
 
 function instantiateGenericFn(
   ctx: StrictCheckContext,
@@ -601,10 +613,20 @@ export function runStrictChecks(params: StrictCheckParams): StrictCheckResult {
   // Phase 5: Detect direct and mutual recursion among "use rt" functions (E4005).
   checkRtRecursion(ctx);
 
+  // Phase 6: Task 2A-2 ownership, borrowing (E3001-E3008), managed boundary, and T013 slice overlap analysis.
+  runStrictOwnershipChecks(ctx);
+  runManagedOwnershipChecks(ctx, strictTopFns);
+
   const validStrictFns = new Set<ts.FunctionDeclaration>();
   for (const fn of strictTopFns) {
     if (!ctx.invalidStrictFns.has(fn)) validStrictFns.add(fn);
   }
 
-  return { validStrictFns, monomorphizations: ctx.monomorphizations };
+  return {
+    validStrictFns,
+    monomorphizations: ctx.monomorphizations,
+    checkedBodies: ctx.checkedBodies,
+    managedSliceGroups: ctx.managedSliceGroups,
+    errorFns: ctx.errorFns,
+  };
 }

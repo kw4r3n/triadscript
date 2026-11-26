@@ -700,6 +700,12 @@ const bodyExprOps: BodyExprOps = {
 };
 
 function checkExpr(env: BodyCheckEnv, node: Node, want: StrictType | undefined): StrictType {
+  const ty = checkExprInner(env, node, want);
+  env.exprTypes.set(node, ty);
+  return ty;
+}
+
+function checkExprInner(env: BodyCheckEnv, node: Node, want: StrictType | undefined): StrictType {
   switch (node.kind) {
     case SyntaxKind.ParenthesizedExpression:
       return checkExpr(env, (node as ts.ParenthesizedExpression).expression, want);
@@ -835,6 +841,7 @@ function checkVarDeclList(env: BodyCheckEnv, vdl: ts.VariableDeclarationList): v
         `Owned local '${name}' of type '${formatStrictType(finalTy)}' requires Drop and is forbidden in 'use rt'`,
       );
     }
+    env.varTypes.set(decl, finalTy);
     declareVar(env, name, finalTy, isConst);
   }
 }
@@ -1123,5 +1130,31 @@ export function checkFnBody(
   if (!fnDecl.body) return substStrictType(sig.ret, substMap);
   const env = createBodyCheckEnv(ctx, fnDecl, sig, substMap, tpByName, isMonomorphizing, monoCallSite);
   checkBlockStmts(env, fnDecl.body.statements, true);
-  return sig.explicitRet ? env.expectedRet : env.inferredRet ?? VOID_T;
+  const finalRet = sig.explicitRet ? env.expectedRet : env.inferredRet ?? VOID_T;
+  const concreteParams = sig.params.map((p) => ({
+    name: p.name,
+    type: substStrictType(p.type, substMap),
+    node: p.node,
+  }));
+  const key = env.isTemplate
+    ? `template:${ctx.getMonoKey(fnDecl, [])}`
+    : ctx.getMonoKey(fnDecl, env.typeArgs);
+  const irName = env.isTemplate ? sig.name : ctx.getIrName(fnDecl, env.typeArgs);
+  ctx.registerCheckedBody({
+    key,
+    irName,
+    fnDecl,
+    fnName: sig.name,
+    layer: sig.layer,
+    isTemplate: env.isTemplate,
+    typeArgs: env.typeArgs,
+    params: concreteParams,
+    ret: finalRet,
+    exprTypes: env.exprTypes,
+    varTypes: env.varTypes,
+    callTargets: env.callTargets,
+    sliceGroups: new Map(),
+    ...(monoCallSite ? { monoCallSite } : {}),
+  });
+  return finalRet;
 }

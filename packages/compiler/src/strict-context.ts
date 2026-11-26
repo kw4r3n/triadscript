@@ -8,6 +8,7 @@ import {
 } from "./ast-utils.ts";
 import {
   NEVER_T,
+  canonicalStrictTypeKey,
   recordT,
   strLitT,
   strLitUnionT,
@@ -41,9 +42,51 @@ export interface MonoInstantiation {
   readonly key: string;
 }
 
+export interface SliceOverlapArg {
+  readonly argIndex: number;
+  readonly mut: boolean;
+  readonly anchorNode: Node;
+}
+
+export type SliceOverlapGroup = readonly SliceOverlapArg[];
+
+export interface ResolvedUserCallTarget {
+  readonly fnDecl: ts.FunctionDeclaration;
+  readonly fnName: string;
+  readonly layer: "strict" | "rt";
+  readonly monoKey: string;
+  readonly irName: string;
+  readonly concreteParams: readonly { readonly name: string; readonly type: StrictType }[];
+  readonly concreteRet: StrictType;
+}
+
+export interface CheckedFnBody {
+  readonly key: string;
+  readonly irName: string;
+  readonly fnDecl: ts.FunctionDeclaration;
+  readonly fnName: string;
+  readonly layer: "strict" | "rt";
+  readonly isTemplate: boolean;
+  readonly typeArgs: readonly StrictType[];
+  readonly params: readonly {
+    readonly name: string;
+    readonly type: StrictType;
+    readonly node: ts.ParameterDeclaration;
+  }[];
+  readonly ret: StrictType;
+  readonly exprTypes: ReadonlyMap<Node, StrictType>;
+  readonly varTypes: ReadonlyMap<ts.VariableDeclaration, StrictType>;
+  readonly callTargets: ReadonlyMap<ts.CallExpression, ResolvedUserCallTarget>;
+  readonly sliceGroups: Map<ts.CallExpression, readonly SliceOverlapGroup[]>;
+  readonly monoCallSite?: Node;
+}
+
 export interface StrictCheckResult {
   readonly validStrictFns: ReadonlySet<ts.FunctionDeclaration>;
   readonly monomorphizations: readonly MonoInstantiation[];
+  readonly checkedBodies: readonly CheckedFnBody[];
+  readonly managedSliceGroups: ReadonlyMap<ts.CallExpression, readonly SliceOverlapGroup[]>;
+  readonly errorFns: ReadonlySet<ts.FunctionDeclaration>;
 }
 
 export const STRICT_ONLY_ARITH_FNS = new Set(["divTrunc", "rem", "wrapAdd", "wrapSub", "wrapMul"]);
@@ -138,11 +181,16 @@ export interface StrictCheckContext {
   readonly hooks: StrictCheckHooks;
 
   readonly invalidStrictFns: Set<ts.FunctionDeclaration>;
+  readonly errorFns: Set<ts.FunctionDeclaration>;
   activeCheckedTopFn: ts.FunctionDeclaration | undefined;
 
   readonly parsedSigCache: Map<ts.FunctionDeclaration, ParsedFnSig>;
   readonly inferringRetFns: Set<ts.FunctionDeclaration>;
   readonly checkedBodyFns: Set<ts.FunctionDeclaration>;
+  readonly checkedBodies: CheckedFnBody[];
+  readonly checkedBodiesByKey: Map<string, CheckedFnBody>;
+  readonly templateBodies: CheckedFnBody[];
+  readonly managedSliceGroups: Map<ts.CallExpression, readonly SliceOverlapGroup[]>;
   readonly moduleConstCache: Map<ts.VariableDeclaration, StrictType>;
 
   readonly rtCallEdges: Map<ts.FunctionDeclaration, { callee: ts.FunctionDeclaration; callNode: Node }[]>;
@@ -159,6 +207,9 @@ export interface StrictCheckContext {
   }[];
 
   allocTParamId(): number;
+  getMonoKey(fnDecl: ts.FunctionDeclaration, typeArgs: readonly StrictType[]): string;
+  getIrName(fnDecl: ts.FunctionDeclaration, typeArgs: readonly StrictType[]): string;
+  registerCheckedBody(body: CheckedFnBody): void;
   emitStrict(code: string, node: Node, message: string, data?: Record<string, unknown>): void;
   resolveSymbol(node: Node): TsSymbol | undefined;
   isTopLevelCoreExport(sym: TsSymbol): boolean;
@@ -387,6 +438,13 @@ export function createStrictCheckContext(
 
   let nextTParamId = 1;
   const emittedDedup = new Set<string>();
+  const irNameByKey = new Map<string, string>();
+  const usedIrNames = new Set<string>();
+
+  const sanitizeTypeKey = (t: StrictType): string =>
+    canonicalStrictTypeKey(t)
+      .replace(/[^A-Za-z0-9_]+/g, "_")
+      .replace(/^_+|_+$/g, "") || "t";
 
   const ctx: StrictCheckContext = {
     host,
@@ -396,11 +454,16 @@ export function createStrictCheckContext(
     hooks,
 
     invalidStrictFns: new Set<ts.FunctionDeclaration>(),
+    errorFns: new Set<ts.FunctionDeclaration>(),
     activeCheckedTopFn: undefined,
 
     parsedSigCache: new Map(),
     inferringRetFns: new Set(),
     checkedBodyFns: new Set(),
+    checkedBodies: [],
+    checkedBodiesByKey: new Map(),
+    templateBodies: [],
+    managedSliceGroups: new Map(),
     moduleConstCache: new Map(),
 
     rtCallEdges: new Map(),
@@ -416,9 +479,48 @@ export function createStrictCheckContext(
       return nextTParamId++;
     },
 
+    getMonoKey(fnDecl, typeArgs) {
+      const name = fnDecl.name?.text ?? "anon";
+      const loc = getFnLocationKey(fnDecl);
+      if (typeArgs.length === 0) return `${name}@${loc}`;
+      const argsKey = typeArgs.map(canonicalStrictTypeKey).join(",");
+      return `${name}<${argsKey}>@${loc}`;
+    },
+
+    getIrName(fnDecl, typeArgs) {
+      const key = ctx.getMonoKey(fnDecl, typeArgs);
+      const hit = irNameByKey.get(key);
+      if (hit) return hit;
+      const base =
+        typeArgs.length === 0
+          ? fnDecl.name?.text ?? "anon"
+          : `${fnDecl.name?.text ?? "anon"}$${typeArgs.map(sanitizeTypeKey).join("__")}`;
+      let candidate = base;
+      let suffix = 2;
+      while (usedIrNames.has(candidate)) {
+        candidate = `${base}_${suffix++}`;
+      }
+      usedIrNames.add(candidate);
+      irNameByKey.set(key, candidate);
+      return candidate;
+    },
+
+    registerCheckedBody(body) {
+      if (body.isTemplate) {
+        ctx.templateBodies.push(body);
+        return;
+      }
+      if (ctx.checkedBodiesByKey.has(body.key)) return;
+      ctx.checkedBodiesByKey.set(body.key, body);
+      ctx.checkedBodies.push(body);
+    },
+
     emitStrict(code, node, message, data) {
-      if (ctx.activeCheckedTopFn && INVALIDATING_STRICT_CODES.has(code)) {
-        ctx.invalidStrictFns.add(ctx.activeCheckedTopFn);
+      if (ctx.activeCheckedTopFn) {
+        ctx.errorFns.add(ctx.activeCheckedTopFn);
+        if (INVALIDATING_STRICT_CODES.has(code)) {
+          ctx.invalidStrictFns.add(ctx.activeCheckedTopFn);
+        }
       }
       const target =
         getSourceFileOf(node) === sf
