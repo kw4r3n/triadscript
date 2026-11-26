@@ -56,6 +56,10 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     "Non-null or definite-assignment assertion ('!') is not allowed",
     "Postfix '!' and definite-assignment 'x!: T' silently bypass nullability or initialization checks.",
     "Narrow explicitly with 'if (x !== undefined && x !== null)', provide a default with 'x ?? fallback', or initialize declarations explicitly.",
+    {
+      "non-null": "Replace postfix 'x!' with an explicit null/undefined check or '??' fallback.",
+      "definite-assignment": "Initialize the variable or class field explicitly instead of using '!:'.",
+    },
   ),
   e(
     "E1007",
@@ -76,14 +80,11 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
   e(
     "E2002",
     "P2",
-    "Unawaited Promise or type/variance/capability mismatch",
-    "A Promise-returning expression statement was not awaited, an 'ensures' predicate did not match the return type, or a mutable array/tuple was covariantly assigned to a wider mutable array/tuple.",
-    "Await the Promise explicitly ('await expr'), align 'ensures' predicate types, or use 'readonly' / copy with '[...]' for mutable arrays and tuples.",
+    "Unawaited Promise statement",
+    "A Promise-returning expression statement (or comma-discarded expression) was not awaited.",
+    "Await the Promise explicitly ('await expr') or return it instead of discarding it.",
     {
       "unawaited-promise": "Await the Promise expression ('await expr') or return it explicitly instead of discarding it.",
-      "ensures-type-mismatch": "Match the 'ensures' predicate parameter type to the enclosing function's return type (or awaited return type for async functions).",
-      "mutable-array-covariance": "Mutable array 'T[]' is invariant; use 'readonly T[]' for read-only covariant access, copy with '[...arr]', or align the element types.",
-      "mutable-tuple-covariance": "Mutable tuple '[T, ...]' is invariant; use 'readonly [T, ...]' for read-only covariant access, copy with '[...tuple]', or align the tuple/array types.",
     },
   ),
   e(
@@ -99,6 +100,27 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     "Condition must be boolean",
     "Conditionals (if, while, do-while, for, ?:, &&, ||, &&=, ||=, !) require 'boolean' rather than truthy/falsy values.",
     "Compare explicitly (e.g. 'x !== 0', 's.length > 0', 'v !== undefined').",
+  ),
+  e(
+    "E2005",
+    "P2",
+    "Unsound covariant use of mutable array or tuple",
+    "Mutable arrays ('T[]') and mutable tuples ('[T, ...]') are invariant; assigning or overriding a narrower mutable array/tuple as a wider mutable array/tuple risks runtime heap pollution.",
+    "Use 'readonly' on the target/parameter/member type, copy with '[...]' for direct assignments, or align the element types.",
+    {
+      "mutable-array-covariance": "Mutable array 'T[]' is invariant; use 'readonly T[]' for covariant read-only access, copy with '[...arr]' on direct assignment, or match element types.",
+      "mutable-tuple-covariance": "Mutable tuple '[T, ...]' is invariant; use 'readonly [T, ...]' for covariant read-only access, copy with '[...tuple]' on direct assignment, or match tuple/array types.",
+    },
+  ),
+  e(
+    "E2006",
+    "P2",
+    "'ensures' predicate does not match return type",
+    "The 'ensures(pred)' postcondition predicate parameter type cannot accept the enclosing function's return type (or awaited return type for async functions).",
+    "Align the 'ensures' predicate parameter type (or explicit type argument) with the function's return type.",
+    {
+      "ensures-type-mismatch": "Match the 'ensures' predicate parameter type to the enclosing function's return type (or awaited return type for async functions).",
+    },
   ),
   e(
     "E2007",
@@ -249,9 +271,12 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
   e(
     "E5002",
     "P1",
-    "Mutable or resource top-level binding",
-    "Top-level 'let', 'var', 'using', and 'await using' introduce hidden module-global mutable state or lifecycle.",
-    "Use immutable 'const' bindings at module top level and pass mutable state or resources explicitly.",
+    "Mutable, resource, or Capability top-level binding",
+    "Top-level 'let', 'var', 'using', 'await using', or module-level 'const'/'export default'/class 'static' fields holding a Capability introduce hidden module-global mutable state, lifecycle, or ambient authority.",
+    "Use immutable non-Capability 'const' bindings at module top level and pass mutable state, resources, or Capabilities explicitly as parameters.",
+    {
+      "top-level-capability": "Do not bind a Capability value at module top level (const, export default, or static class field); create or pass Capabilities explicitly via function parameters.",
+    },
   ),
 
   // P1/P2 Contracts & Tests

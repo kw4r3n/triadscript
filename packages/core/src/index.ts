@@ -170,15 +170,19 @@ interface HostGlobals {
 
 const hostGlobals = globalThis as unknown as HostGlobals;
 
-/** Returns true for a Trap or JS call-stack exhaustion RangeError. */
-export function isTrap(e: unknown): boolean {
-  return e instanceof Trap || (e instanceof RangeError && /call stack/i.test(e.message));
+function isStackOverflowError(e: unknown): e is RangeError {
+  return e instanceof RangeError && /call stack|stack size|recursion/i.test(e.message);
 }
 
-/** Normalizes a Trap or RangeError into a Trap (T006 for RangeError); returns undefined otherwise. */
+/** Returns true for a Trap or JS call-stack exhaustion RangeError. */
+export function isTrap(e: unknown): boolean {
+  return e instanceof Trap || isStackOverflowError(e);
+}
+
+/** Normalizes a Trap or JS call-stack exhaustion RangeError into a Trap (T006); returns undefined otherwise. */
 export function asTrap(e: unknown): Trap | undefined {
   if (e instanceof Trap) return e;
-  if (e instanceof RangeError) return new Trap("T006", e.message);
+  if (isStackOverflowError(e)) return new Trap("T006", e.message);
   return undefined;
 }
 
@@ -273,7 +277,12 @@ export class TestFailure extends Error {
   }
 }
 
-function deepEqInner(a: unknown, b: unknown, seen: WeakMap<object, Set<object>>): boolean {
+function deepEqInner(
+  a: unknown,
+  b: unknown,
+  seen: Map<object, Set<object>>,
+  trail: [object, object][],
+): boolean {
   if (a === b) return true;
   if (typeof a === "number" && typeof b === "number") return a !== a && b !== b;
   if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
@@ -285,22 +294,75 @@ function deepEqInner(a: unknown, b: unknown, seen: WeakMap<object, Set<object>>)
   } else {
     seen.set(a, new Set([b]));
   }
+  trail.push([a, b]);
+
+  const rollbackTo = (mark: number): void => {
+    while (trail.length > mark) {
+      const [ka, kb] = trail.pop()!;
+      const set = seen.get(ka);
+      if (set) {
+        set.delete(kb);
+        if (set.size === 0) seen.delete(ka);
+      }
+    }
+  };
 
   if (Array.isArray(a) || Array.isArray(b)) {
-    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    if (
+      !Array.isArray(a) ||
+      !Array.isArray(b) ||
+      Object.getPrototypeOf(a) !== Object.getPrototypeOf(b) ||
+      a.length !== b.length
+    ) {
+      return false;
+    }
     for (let i = 0; i < a.length; i++) {
-      if ((i in a) !== (i in b) || !deepEqInner(a[i], b[i], seen)) return false;
+      if ((i in a) !== (i in b) || !deepEqInner(a[i], b[i], seen, trail)) return false;
     }
     return true;
   }
   if (a instanceof Date || b instanceof Date) {
     if (!(a instanceof Date && b instanceof Date)) return false;
+    if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
     const ta = a.getTime();
     const tb = b.getTime();
     return ta === tb || (ta !== ta && tb !== tb);
   }
   if (a instanceof RegExp || b instanceof RegExp) {
-    return a instanceof RegExp && b instanceof RegExp && a.source === b.source && a.flags === b.flags;
+    return (
+      a instanceof RegExp &&
+      b instanceof RegExp &&
+      Object.getPrototypeOf(a) === Object.getPrototypeOf(b) &&
+      a.source === b.source &&
+      a.flags === b.flags
+    );
+  }
+  if (a instanceof ArrayBuffer || b instanceof ArrayBuffer) {
+    if (!(a instanceof ArrayBuffer && b instanceof ArrayBuffer)) return false;
+    if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b) || a.byteLength !== b.byteLength) {
+      return false;
+    }
+    const va = new Uint8Array(a);
+    const vb = new Uint8Array(b);
+    for (let i = 0; i < va.length; i++) {
+      if (va[i] !== vb[i]) return false;
+    }
+    return true;
+  }
+  if (
+    typeof SharedArrayBuffer !== "undefined" &&
+    (a instanceof SharedArrayBuffer || b instanceof SharedArrayBuffer)
+  ) {
+    if (!(a instanceof SharedArrayBuffer && b instanceof SharedArrayBuffer)) return false;
+    if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b) || a.byteLength !== b.byteLength) {
+      return false;
+    }
+    const va = new Uint8Array(a);
+    const vb = new Uint8Array(b);
+    for (let i = 0; i < va.length; i++) {
+      if (va[i] !== vb[i]) return false;
+    }
+    return true;
   }
   if (ArrayBuffer.isView(a) || ArrayBuffer.isView(b)) {
     if (!(ArrayBuffer.isView(a) && ArrayBuffer.isView(b))) return false;
@@ -325,27 +387,106 @@ function deepEqInner(a: unknown, b: unknown, seen: WeakMap<object, Set<object>>)
     }
     return true;
   }
+  if (a instanceof Error || b instanceof Error) {
+    if (!(a instanceof Error && b instanceof Error)) return false;
+    if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
+    if (a.name !== b.name || a.message !== b.message) return false;
+    if (("cause" in a) !== ("cause" in b)) return false;
+    if ("cause" in a && !deepEqInner(a.cause, b.cause, seen, trail)) return false;
+    if (
+      typeof AggregateError !== "undefined" &&
+      a instanceof AggregateError &&
+      b instanceof AggregateError &&
+      !deepEqInner(a.errors, b.errors, seen, trail)
+    ) {
+      return false;
+    }
+    const ka = Object.keys(a);
+    if (ka.length !== Object.keys(b).length) return false;
+    const ra = a as unknown as Record<string, unknown>;
+    const rb = b as unknown as Record<string, unknown>;
+    return ka.every((k) => Object.hasOwn(b, k) && deepEqInner(ra[k], rb[k], seen, trail));
+  }
   if (a instanceof Map || b instanceof Map) {
-    return (
-      a instanceof Map &&
-      b instanceof Map &&
-      a.size === b.size &&
-      [...a].every(([k, v]) => b.has(k) && deepEqInner(v, b.get(k), seen))
-    );
+    if (!(a instanceof Map && b instanceof Map)) return false;
+    if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b) || a.size !== b.size) return false;
+    const aObjEntries: [unknown, unknown][] = [];
+    for (const [k, v] of a) {
+      if (typeof k !== "object" || k === null) {
+        if (!b.has(k) || !deepEqInner(v, b.get(k), seen, trail)) return false;
+      } else {
+        aObjEntries.push([k, v]);
+      }
+    }
+    if (aObjEntries.length === 0) return true;
+    const bObjEntries: [unknown, unknown][] = [];
+    for (const [k, v] of b) {
+      if (typeof k === "object" && k !== null) bObjEntries.push([k, v]);
+    }
+    if (aObjEntries.length !== bObjEntries.length) return false;
+    const used = new Array<boolean>(bObjEntries.length).fill(false);
+    for (const [ka, va] of aObjEntries) {
+      let matched = false;
+      for (let i = 0; i < bObjEntries.length; i++) {
+        if (used[i]) continue;
+        const [kb, vb] = bObjEntries[i]!;
+        const mark = trail.length;
+        if (deepEqInner(ka, kb, seen, trail) && deepEqInner(va, vb, seen, trail)) {
+          used[i] = true;
+          matched = true;
+          break;
+        }
+        rollbackTo(mark);
+      }
+      if (!matched) return false;
+    }
+    return true;
   }
   if (a instanceof Set || b instanceof Set) {
-    return a instanceof Set && b instanceof Set && a.size === b.size && [...a].every((v) => b.has(v));
+    if (!(a instanceof Set && b instanceof Set)) return false;
+    if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b) || a.size !== b.size) return false;
+    const aObjs: unknown[] = [];
+    for (const v of a) {
+      if (typeof v !== "object" || v === null) {
+        if (!b.has(v)) return false;
+      } else {
+        aObjs.push(v);
+      }
+    }
+    if (aObjs.length === 0) return true;
+    const bObjs: unknown[] = [];
+    for (const v of b) {
+      if (typeof v === "object" && v !== null) bObjs.push(v);
+    }
+    if (aObjs.length !== bObjs.length) return false;
+    const used = new Array<boolean>(bObjs.length).fill(false);
+    for (const va of aObjs) {
+      let matched = false;
+      for (let i = 0; i < bObjs.length; i++) {
+        if (used[i]) continue;
+        const mark = trail.length;
+        if (deepEqInner(va, bObjs[i], seen, trail)) {
+          used[i] = true;
+          matched = true;
+          break;
+        }
+        rollbackTo(mark);
+      }
+      if (!matched) return false;
+    }
+    return true;
   }
+  if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
   const ka = Object.keys(a);
   if (ka.length !== Object.keys(b).length) return false;
   const ra = a as Record<string, unknown>;
   const rb = b as Record<string, unknown>;
-  return ka.every((k) => Object.hasOwn(b, k) && deepEqInner(ra[k], rb[k], seen));
+  return ka.every((k) => Object.hasOwn(b, k) && deepEqInner(ra[k], rb[k], seen, trail));
 }
 
-/** SameValueZero for numbers; structural equality for arrays, plain objects, Map, Set, Date, RegExp, and typed arrays. */
+/** SameValueZero for numbers; structural equality for arrays, objects, Map, Set, Date, RegExp, Error, ArrayBuffer, and typed arrays. */
 export function deepEq(a: unknown, b: unknown): boolean {
-  return deepEqInner(a, b, new WeakMap());
+  return deepEqInner(a, b, new Map(), []);
 }
 
 function showVal(x: unknown): string {
@@ -451,7 +592,13 @@ export class Test {
     let caught: Trap | undefined;
     try {
       const rejected = await capturing(() => fn());
-      if (rejected.length > 0) throw rejected[0];
+      if (rejected.length > 0) {
+        const nonTrap = rejected.find((r) => asTrap(r) === undefined);
+        if (nonTrap !== undefined) throw nonTrap;
+        const mismatch = rejected.find((r) => asTrap(r)?.code !== code);
+        if (mismatch !== undefined) throw mismatch;
+        throw rejected[0];
+      }
     } catch (x) {
       const e = asTrap(x);
       if (!e) throw x;
@@ -499,7 +646,19 @@ export async function runTests(filter?: string): Promise<TestResult[]> {
     const withFile = (r: TestResult): TestResult => (file !== undefined ? { file, ...r } : r);
     try {
       const rejected = await capturing(() => fn(new Test()));
-      if (rejected.length > 0) throw rejected[0];
+      if (rejected.length > 0) {
+        const nonTrap = rejected.find((r) => !(r instanceof TestFailure) && asTrap(r) === undefined);
+        if (nonTrap !== undefined) throw nonTrap;
+        if (rejected.length === 1) throw rejected[0];
+        const extra = rejected.length - 1;
+        const suffix = ` (+${extra} more unhandled rejection${extra === 1 ? "" : "s"})`;
+        const first = rejected[0];
+        if (first instanceof TestFailure) {
+          throw new TestFailure(`${first.message}${suffix}`, first.pos, first.detail);
+        }
+        const firstTrap = asTrap(first)!;
+        throw new Trap(firstTrap.code, `${firstTrap.message}${suffix}`, firstTrap.pos);
+      }
       out.push(withFile({ name, ok: true }));
     } catch (x) {
       const e = asTrap(x);

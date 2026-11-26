@@ -50,11 +50,13 @@
 
 ### `managed` オーバーレイ規則（TS に対する禁止・追加のみ）
 
-TS の意味論（`?`、`undefined`、`indexOf === -1`、構造的部分型、`class extends`、`noUncheckedIndexedAccess` による `T | undefined`）はそのまま維持し、以下のみ禁止・強制する。
+TS の意味論（`?`、`undefined`、`indexOf === -1`、構造的部分型、`class extends`、`noUncheckedIndexedAccess` による `T | undefined`、`exactOptionalPropertyTypes` による厳密な省略可能プロパティ）はそのまま維持し、`tsconfig.json` で `strict: true`（各サブフラグ無効化なし）・`noUncheckedIndexedAccess: true`・`exactOptionalPropertyTypes: true`・`"types": []` を必須（`E7003`）とした上で、以下のみ禁止・強制する。
 
-- **健全性**: `any`（明示・暗黙推論とも `E1004`）、`as`（`E1005`）、`!` 非 null 表明（`E1006`）、`throw`/`try`/`catch`/`finally`（`E1007` → `Result<T, E>` を使用）、可変配列の共変代入など TS の変性穴、未 `await` の `Promise` 文（`E2002`）。
+- **健全性**: `any`（明示・暗黙推論・外部 `.d.ts` 流入とも `E1004`、`unknown` 境界での明示隔離と絞り込み、および動的 JS/npm 境界の `Js` 権限での封じ込めを要求）、`as` / `<T>`（`E1005`、`as const` のみ許可）、`!` 非 null / 確定代入表明（`E1006`）、`throw`/`try`/`catch`/`finally`（`E1007` → `Result<T, E>` を使用）、未 `await` の `Promise` 文（`E2002`）、可変配列・可変タプルの共変代入/引数/返り値/`override`/`implements`（`E2005`、ジェネリック型制約への誤爆検査は行わない）、`ensures` 述語と返り値型の不一致（`E2006`）。
 - **曖昧さの排除**: `var`（`E1001`）、`==`/`!=`（`E1002`）、暗黙の truthiness（`if (n)` 等は `E2004` → 明示比較を強制）。
-- **効果と大域状態の境界**: トップレベル `let` 等（`E5002`）、ambient / 非決定グローバル（`console`, `fetch`, `Date`, `Math.random`, `JSON.parse`, `process`, `globalThis` 等は `E5001`）。`tsconfig.json` の `"types": []` と組み合わせる。
+- **契約・テスト**: `requires` / `ensures` / `invariant` の配置・純粋性（`E6001`/`E6002`）とトップレベル `test(...)` 配置（`E6003`）。
+- **効果と大域状態の境界**: トップレベル `let` / `var` / `using` および `Capability` を保持するトップレベル `const` 束縛（`E5002`）、ambient / 非決定グローバル（`console`, `fetch`, `Date`, `Math.random`, `JSON.parse`, `process`, `globalThis`, `eval`, `Function` 等は `E5001`）。`tsconfig.json` の `"types": []` と組み合わせる。
+- **シンボル照会（`triad query`）**: 宣言メタデータ・層（`layer`、クラスメソッドは常に `managed`）・`Capability`（継承チェーン上の名前付き権限を保持）・決定性（`deterministic` は `strict`/`rt` 層関数専用で、`managed` には付与しない）を返却し、クロスファイルの関数本体クロールは行わない。
 
 ### 標準 `tsc` 赤波線ゼロを実現する記法ルール
 
@@ -116,7 +118,7 @@ TS の意味論（`?`、`undefined`、`indexOf === -1`、構造的部分型、`c
 コンパイラが特別な意味として内蔵するのは最小核だけに絞り、I/O やメディア API を追加してもコンパイラ本体を変更しない構造にする。
 
 - **コンパイラ内蔵コア**:
-  - **汎用 `Capability` マーカー**: `Capability` を継承（または該当プロパティを保持）する型はすべてコンパイラが自動的に能力オブジェクトとして認識し、`"use rt"` への持ち込み（`E4006`）や契約・`Pure` からの参照を禁止する。
+  - **汎用 `Capability` マーカー**: `Capability` を継承（または該当プロパティを保持）する型はすべてコンパイラが自動的に能力オブジェクトとして認識し、`"use rt"` への持ち込み（`E4006`）・トップレベル `const` への束縛（`E5002`）・契約/`Pure` からの参照を禁止する。
   - **基盤権限 4 種 + RT プリミティブ**: `Alloc`（ネイティブ確保）、`Ffi`（C 呼び出し）、`Js`（動的 JS / npm 境界）、`Spawn`（isolate 起動）、および RT コールバック登録プリミティブ。
 - **標準パッケージ `@triad/std`（純 TS + `Js` / `Ffi` ラッパ）**:
   - `Fs`, `Net`, `Proc`, `Clock`, `Random`, `Log`, `Url`, `Json`, および各 `Fake*` テスト用実装。

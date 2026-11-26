@@ -1,19 +1,57 @@
 import { resolve } from "node:path";
-import type { Diagnostic, Fix, Range } from "./diagnostics.ts";
+import {
+  ALL_ASSIGNMENT_OPS,
+  BANNED_AMBIENT_GLOBALS,
+  BANNED_AMBIENT_MEMBERS,
+  BANNED_MEMBER_NAMES,
+  IMPLICIT_ANY_TS_CODES,
+  SUPPRESSED_AMBIENT_TS_CODES,
+  TYPE_ONLY_NODE_KINDS,
+  directiveKind,
+  flattenFreshArrayElements,
+  forEachBoundIdentifier,
+  getQuarantineTargetNode,
+  getStaticObjectLitPropKey,
+  hasContainedSpan,
+  isAccessBase,
+  isAsConst,
+  isAssignmentExpr,
+  isAsyncFn,
+  isDeclarationOrMemberName,
+  isDestructuringTargetNode,
+  isSafeVarToLetFix,
+  rangeOfNode,
+  rangeOfOffsets,
+  scanLeadingLayerDirective,
+  spanOverlapsAny,
+  unwrapParens,
+  unwrapTrailingExpr,
+  type Layer,
+} from "./ast-utils.ts";
+import { createContractContext, runContractChecks } from "./contracts.ts";
+import type { Diagnostic, Fix } from "./diagnostics.ts";
+import { runExternalAnyChecks } from "./overlay-any.ts";
+import { runVarianceAndUpcastChecks } from "./overlay-variance.ts";
 import {
   NodeFlags,
   SyntaxKind,
   createTsSession,
   type Node,
-  type SourceFile,
-  type TriadCorePrimitive,
   type TsHostSession,
   type TsProjectHost,
-  type TsSymbol,
   type Type,
-  type VarianceViolation,
   type ts,
 } from "./ts-host.ts";
+import { getTypeAnalyzer } from "./type-analysis.ts";
+import { getVarianceAnalyzer } from "./variance.ts";
+
+export {
+  BANNED_AMBIENT_GLOBALS,
+  BANNED_MEMBER_NAMES,
+  directiveKind,
+  scanLeadingLayerDirective,
+  type Layer,
+};
 
 export interface OverlayTiming {
   readonly startupMs: number;
@@ -35,384 +73,13 @@ export interface CheckOptions {
   readonly tsconfigPath?: string;
 }
 
-export const BANNED_AMBIENT_GLOBALS = new Set([
-  "console",
-  "process",
-  "fetch",
-  "globalThis",
-  "window",
-  "document",
-  "setTimeout",
-  "setInterval",
-  "setImmediate",
-  "queueMicrotask",
-  "Date",
-  "performance",
-  "crypto",
-  "eval",
-  "Function",
-  "require",
-  "XMLHttpRequest",
-  "WebSocket",
-  "localStorage",
-  "sessionStorage",
-]);
-
-const BANNED_AMBIENT_MEMBERS = new Map<string, Set<string>>([
-  ["Math", new Set(["random"])],
-  ["JSON", new Set(["parse"])],
-]);
-
-export const BANNED_MEMBER_NAMES = new Set(["random", "parse"]);
-
-const CORE_PRIMITIVE_NAMES = new Set(["requires", "ensures", "invariant", "test", "panic"]);
-
-const ALL_ASSIGNMENT_OPS = new Set<SyntaxKind>([
-  SyntaxKind.EqualsToken,
-  SyntaxKind.PlusEqualsToken,
-  SyntaxKind.MinusEqualsToken,
-  SyntaxKind.AsteriskEqualsToken,
-  SyntaxKind.AsteriskAsteriskEqualsToken,
-  SyntaxKind.SlashEqualsToken,
-  SyntaxKind.PercentEqualsToken,
-  SyntaxKind.LessThanLessThanEqualsToken,
-  SyntaxKind.GreaterThanGreaterThanEqualsToken,
-  SyntaxKind.GreaterThanGreaterThanGreaterThanEqualsToken,
-  SyntaxKind.AmpersandEqualsToken,
-  SyntaxKind.BarEqualsToken,
-  SyntaxKind.CaretEqualsToken,
-  SyntaxKind.BarBarEqualsToken,
-  SyntaxKind.AmpersandAmpersandEqualsToken,
-  SyntaxKind.QuestionQuestionEqualsToken,
-]);
-
-const SUPPRESSED_AMBIENT_TS_CODES = new Set([2304, 2552, 2580, 2583, 2584, 2591]);
-
-const IMPLICIT_ANY_TS_CODES = new Set([
-  7005,
-  7006,
-  7008,
-  7009,
-  7010,
-  7011,
-  7013,
-  7015,
-  7017,
-  7018,
-  7019,
-  7020,
-  7022,
-  7023,
-  7024,
-  7025,
-  7031,
-  7032,
-  7033,
-  7034,
-  7052,
-  7053,
-  7055,
-  7057,
-]);
-
-const TYPE_ONLY_NODE_KINDS = new Set<SyntaxKind>([
-  SyntaxKind.InterfaceDeclaration,
-  SyntaxKind.TypeAliasDeclaration,
-  SyntaxKind.TypeReference,
-  SyntaxKind.TypeParameter,
-  SyntaxKind.TypeQuery,
-  SyntaxKind.TypeOperator,
-  SyntaxKind.IndexedAccessType,
-  SyntaxKind.ConditionalType,
-  SyntaxKind.MappedType,
-  SyntaxKind.FunctionType,
-  SyntaxKind.ConstructorType,
-  SyntaxKind.TypeLiteral,
-  SyntaxKind.UnionType,
-  SyntaxKind.IntersectionType,
-  SyntaxKind.TupleType,
-  SyntaxKind.ArrayType,
-  SyntaxKind.ParenthesizedType,
-  SyntaxKind.OptionalType,
-  SyntaxKind.RestType,
-  SyntaxKind.NamedTupleMember,
-  SyntaxKind.ImportType,
-  SyntaxKind.TemplateLiteralType,
-  SyntaxKind.TypePredicate,
-  SyntaxKind.LiteralType,
-  SyntaxKind.PropertySignature,
-  SyntaxKind.MethodSignature,
-  SyntaxKind.CallSignature,
-  SyntaxKind.ConstructSignature,
-  SyntaxKind.IndexSignature,
-]);
-
-export type Layer = "managed" | "strict" | "rt";
-
-function posOf(sf: SourceFile, offset: number): { line: number; col: number } {
-  const lc = sf.getLineAndCharacterOfPosition(offset);
-  return { line: lc.line + 1, col: lc.character + 1 };
-}
-
-function rangeOfOffsets(sf: SourceFile, start: number, end: number): Range {
-  return { start: posOf(sf, start), end: posOf(sf, end) };
-}
-
-function rangeOfNode(sf: SourceFile, node: Node): Range {
-  return rangeOfOffsets(sf, node.getStart(sf), node.getEnd());
-}
-
-export function directiveKind(stmt: ts.Statement): Layer | undefined {
-  if (stmt.kind !== SyntaxKind.ExpressionStatement) return undefined;
-  const expr = (stmt as ts.ExpressionStatement).expression;
-  if (expr.kind !== SyntaxKind.StringLiteral) return undefined;
-  const text = (expr as ts.StringLiteral).text;
-  if (text === "use rt") return "rt";
-  if (text === "use owned") return "strict";
-  return undefined;
-}
-
-export function scanLeadingLayerDirective(
-  statements: readonly ts.Statement[],
-): { readonly layer: Layer; readonly stmt: ts.Statement } | undefined {
-  for (const stmt of statements) {
-    if (
-      stmt.kind !== SyntaxKind.ExpressionStatement ||
-      (stmt as ts.ExpressionStatement).expression.kind !== SyntaxKind.StringLiteral
-    ) {
-      break;
-    }
-    const dir = directiveKind(stmt);
-    if (dir !== undefined) return { layer: dir, stmt };
-  }
-  return undefined;
-}
-
-function isAsConst(node: ts.AsExpression): boolean {
-  const ty = node.type;
-  if (ty.kind === SyntaxKind.TypeReference) {
-    const tr = ty as ts.TypeReferenceNode;
-    return tr.typeName.kind === SyntaxKind.Identifier && (tr.typeName as ts.Identifier).text === "const";
-  }
-  return false;
-}
-
-function unwrapParens(node: Node): Node {
-  let cur = node;
-  while (cur.kind === SyntaxKind.ParenthesizedExpression) {
-    cur = (cur as ts.ParenthesizedExpression).expression;
-  }
-  return cur;
-}
-
-function unwrapTrailingExpr(expr: Node): Node {
-  let cur = expr;
-  while (true) {
-    if (cur.kind === SyntaxKind.ParenthesizedExpression) {
-      cur = (cur as ts.ParenthesizedExpression).expression;
-    } else if (
-      cur.kind === SyntaxKind.BinaryExpression &&
-      (cur as ts.BinaryExpression).operatorToken.kind === SyntaxKind.CommaToken
-    ) {
-      cur = (cur as ts.BinaryExpression).right;
-    } else {
-      return cur;
-    }
-  }
-}
-
-function isAssignmentExpr(node: Node): boolean {
-  if (node.kind !== SyntaxKind.BinaryExpression) return false;
-  const op = (node as ts.BinaryExpression).operatorToken.kind;
-  return (
-    op === SyntaxKind.EqualsToken ||
-    op === SyntaxKind.QuestionQuestionEqualsToken ||
-    op === SyntaxKind.BarBarEqualsToken ||
-    op === SyntaxKind.AmpersandAmpersandEqualsToken
-  );
-}
-
-function isAccessBase(node: Node): boolean {
-  let cur = node;
-  while (cur.parent?.kind === SyntaxKind.ParenthesizedExpression) {
-    cur = cur.parent;
-  }
-  const p = cur.parent;
-  if (!p) return false;
-  if (p.kind === SyntaxKind.PropertyAccessExpression) {
-    return (p as ts.PropertyAccessExpression).expression === cur;
-  }
-  if (p.kind === SyntaxKind.ElementAccessExpression) {
-    return (p as ts.ElementAccessExpression).expression === cur;
-  }
-  return false;
-}
-
-function isCallCallee(node: Node): boolean {
-  let cur = node;
-  while (cur.parent?.kind === SyntaxKind.ParenthesizedExpression) {
-    cur = cur.parent;
-  }
-  const p = cur.parent;
-  if (!p) return false;
-  if (p.kind === SyntaxKind.CallExpression || p.kind === SyntaxKind.NewExpression) {
-    return (p as ts.CallExpression | ts.NewExpression).expression === cur;
-  }
-  if (p.kind === SyntaxKind.TaggedTemplateExpression) {
-    return (p as ts.TaggedTemplateExpression).tag === cur;
-  }
-  return false;
-}
-
-function isStandaloneExprStmt(node: Node): boolean {
-  let cur = node;
-  while (cur.parent?.kind === SyntaxKind.ParenthesizedExpression) {
-    cur = cur.parent;
-  }
-  return cur.parent?.kind === SyntaxKind.ExpressionStatement;
-}
-
-function isObjectDestructSource(node: Node): boolean {
-  let cur = node;
-  while (cur.parent?.kind === SyntaxKind.ParenthesizedExpression) {
-    cur = cur.parent;
-  }
-  const p = cur.parent;
-  if (!p) return false;
-  if (
-    p.kind === SyntaxKind.VariableDeclaration &&
-    (p as ts.VariableDeclaration).initializer === cur &&
-    (p as ts.VariableDeclaration).name.kind === SyntaxKind.ObjectBindingPattern
-  ) {
-    return true;
-  }
-  if (
-    p.kind === SyntaxKind.BinaryExpression &&
-    (p as ts.BinaryExpression).operatorToken.kind === SyntaxKind.EqualsToken &&
-    (p as ts.BinaryExpression).right === cur &&
-    (p as ts.BinaryExpression).left.kind === SyntaxKind.ObjectLiteralExpression &&
-    isStandaloneExprStmt(p)
-  ) {
-    return true;
-  }
-  return false;
-}
-
-function forEachBoundIdentifier(
-  name: ts.BindingName | undefined,
-  cb: (id: ts.Identifier) => void,
-): void {
-  if (!name) return;
-  if (name.kind === SyntaxKind.Identifier) {
-    cb(name as ts.Identifier);
-    return;
-  }
-  if (
-    name.kind === SyntaxKind.ObjectBindingPattern ||
-    name.kind === SyntaxKind.ArrayBindingPattern
-  ) {
-    const pat = name as ts.ObjectBindingPattern | ts.ArrayBindingPattern;
-    for (const el of pat.elements) {
-      if (el.kind === SyntaxKind.BindingElement) {
-        forEachBoundIdentifier((el as ts.BindingElement).name, cb);
-      }
-    }
-  }
-}
-
-function getQuarantineTargetNode(node: Node): Node | undefined {
-  let cur = node;
-  while (
-    cur.parent?.kind === SyntaxKind.ParenthesizedExpression ||
-    cur.parent?.kind === SyntaxKind.AwaitExpression
-  ) {
-    cur = cur.parent;
-  }
-  const p = cur.parent;
-  if (!p) return undefined;
-  if (
-    p.kind === SyntaxKind.VariableDeclaration &&
-    (p as ts.VariableDeclaration).initializer === cur &&
-    (p as ts.VariableDeclaration).type !== undefined
-  ) {
-    return p;
-  }
-  if (
-    p.kind === SyntaxKind.BinaryExpression &&
-    (p as ts.BinaryExpression).operatorToken.kind === SyntaxKind.EqualsToken &&
-    (p as ts.BinaryExpression).right === cur &&
-    isStandaloneExprStmt(p)
-  ) {
-    return (p as ts.BinaryExpression).left;
-  }
-  return undefined;
-}
-
-function isDeclarationOrMemberName(id: ts.Identifier): boolean {
-  const p = id.parent;
-  if (!p) return false;
-  switch (p.kind) {
-    case SyntaxKind.PropertyAccessExpression:
-      return (p as ts.PropertyAccessExpression).name === id;
-    case SyntaxKind.PropertyAssignment:
-      return (p as ts.PropertyAssignment).name === id;
-    case SyntaxKind.ShorthandPropertyAssignment:
-      return (p as ts.ShorthandPropertyAssignment).name === id;
-    case SyntaxKind.PropertyDeclaration:
-    case SyntaxKind.MethodDeclaration:
-    case SyntaxKind.GetAccessor:
-    case SyntaxKind.SetAccessor:
-      return (p as { readonly name?: Node }).name === id;
-    case SyntaxKind.VariableDeclaration:
-    case SyntaxKind.Parameter:
-    case SyntaxKind.FunctionDeclaration:
-    case SyntaxKind.FunctionExpression:
-    case SyntaxKind.ClassDeclaration:
-    case SyntaxKind.ClassExpression:
-    case SyntaxKind.EnumDeclaration:
-    case SyntaxKind.EnumMember:
-    case SyntaxKind.ModuleDeclaration:
-      return (p as { readonly name?: Node }).name === id;
-    case SyntaxKind.BindingElement: {
-      const be = p as ts.BindingElement;
-      return be.name === id || be.propertyName === id;
-    }
-    case SyntaxKind.ImportClause:
-    case SyntaxKind.ImportSpecifier:
-    case SyntaxKind.NamespaceImport:
-    case SyntaxKind.ExportSpecifier:
-      return true;
-    case SyntaxKind.LabeledStatement:
-      return (p as ts.LabeledStatement).label === id;
-    case SyntaxKind.BreakStatement:
-    case SyntaxKind.ContinueStatement:
-      return (p as ts.BreakStatement | ts.ContinueStatement).label === id;
-    default:
-      return false;
-  }
-}
-
-function spanOverlapsAny(
-  start: number,
-  end: number,
-  spans: readonly { start: number; end: number }[],
-): boolean {
-  return spans.some((s) => start === s.start || (start >= s.start && start < s.end) || (s.start >= start && s.start < end));
-}
-
-function hasContainedSpan(
-  start: number,
-  end: number,
-  spans: readonly { start: number; end: number }[],
-): boolean {
-  return spans.some((s) => s.start >= start && s.end <= end);
-}
-
 export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): OverlayResult {
   const sf = host.getSourceFile(absFile);
   if (!sf) {
     throw new Error(`overlay: source file not found in project: ${absFile}`);
   }
+  const ta = getTypeAnalyzer(host);
+  const va = getVarianceAnalyzer(host);
 
   const syntaxDiags = host.getSyntacticDiagnostics(absFile);
   const { diags: semanticDiags, elapsedMs: semanticMs } = host.getSemanticDiagnostics(absFile);
@@ -501,191 +168,18 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
     }
   }
 
-  // Pre-scan imported binding/namespace names so @triad/core symbol lookups skip unrelated local identifiers.
-  const importedBindingNames = new Set<string>();
-  const importedNamespaceNames = new Set<string>();
-  for (const stmt of sf.statements) {
-    if (stmt.kind !== SyntaxKind.ImportDeclaration) continue;
-    const ic = (stmt as ts.ImportDeclaration).importClause;
-    if (!ic || ic.phaseModifier === SyntaxKind.TypeKeyword) continue;
-    if (ic.name) importedBindingNames.add(ic.name.text);
-    const nb = ic.namedBindings;
-    if (nb?.kind === SyntaxKind.NamespaceImport) {
-      importedNamespaceNames.add((nb as ts.NamespaceImport).name.text);
-    } else if (nb?.kind === SyntaxKind.NamedImports) {
-      for (const el of (nb as ts.NamedImports).elements) {
-        if (!el.isTypeOnly) importedBindingNames.add(el.name.text);
-      }
-    }
-  }
-
-  const coreKindCache = new Map<Node, TriadCorePrimitive | null>();
-  const resolveCorePrimitiveNode = (node: Node): TriadCorePrimitive | undefined => {
-    const cached = coreKindCache.get(node);
-    if (cached !== undefined) return cached ?? undefined;
-    let mayMatch = false;
-    if (node.kind === SyntaxKind.Identifier) {
-      const name = (node as ts.Identifier).text;
-      mayMatch = CORE_PRIMITIVE_NAMES.has(name) || importedBindingNames.has(name);
-    } else if (node.kind === SyntaxKind.PropertyAccessExpression) {
-      const pa = node as ts.PropertyAccessExpression;
-      const base = unwrapParens(pa.expression);
-      mayMatch =
-        CORE_PRIMITIVE_NAMES.has(pa.name.text) ||
-        (base.kind === SyntaxKind.Identifier &&
-          (importedNamespaceNames.has((base as ts.Identifier).text) ||
-            importedBindingNames.has((base as ts.Identifier).text)));
-    }
-    const kind = mayMatch ? host.getTriadCoreSymbolKind(node) : undefined;
-    coreKindCache.set(node, kind ?? null);
-    return kind;
-  };
-
-  const resolveCoreCallKind = (call: ts.CallExpression): TriadCorePrimitive | undefined => {
-    const inner = unwrapParens(call.expression);
-    if (inner.kind === SyntaxKind.Identifier || inner.kind === SyntaxKind.PropertyAccessExpression) {
-      return resolveCorePrimitiveNode(inner);
-    }
-    return undefined;
-  };
-
-  const allowedContractCalls = new Set<Node>();
-  const allowedTestCalls = new Set<Node>();
-  const handledCoreCallees = new Set<Node>();
-  const reportedCoreCalls = new Set<Node>();
-  const ensuresTypeChecks: {
-    fn: ts.FunctionLikeDeclaration;
-    predExpr: Node;
-    isAsync: boolean;
-    explicitTypeArg?: ts.TypeNode;
-  }[] = [];
-
-  const extractDirectCoreStmtCall = (
-    stmt: ts.Statement,
-  ): { call: ts.CallExpression; kind: TriadCorePrimitive } | undefined => {
-    if (stmt.kind !== SyntaxKind.ExpressionStatement) return undefined;
-    const expr = (stmt as ts.ExpressionStatement).expression;
-    if (expr.kind !== SyntaxKind.CallExpression) return undefined;
-    const call = expr as ts.CallExpression;
-    if (call.questionDotToken) return undefined;
-    const callee = call.expression;
-    if (callee.kind === SyntaxKind.PropertyAccessExpression && (callee as ts.PropertyAccessExpression).questionDotToken) {
-      return undefined;
-    }
-    if (callee.kind !== SyntaxKind.Identifier && callee.kind !== SyntaxKind.PropertyAccessExpression) {
-      return undefined;
-    }
-    const kind = resolveCorePrimitiveNode(callee);
-    return kind ? { call, kind } : undefined;
-  };
-
-  // Top-level test(...) declarations (E6003).
-  for (const stmt of sf.statements) {
-    const hit = extractDirectCoreStmtCall(stmt);
-    if (hit?.kind !== "test") continue;
-    handledCoreCallees.add(hit.call.expression);
-    const hasSpread = hit.call.arguments.some((a) => a.kind === SyntaxKind.SpreadElement);
-    if (hit.call.arguments.length === 2 && !hasSpread) {
-      allowedTestCalls.add(hit.call);
-    } else {
-      reportedCoreCalls.add(hit.call);
-      emitNode("E6003", hit.call, "'test(...)' requires exactly 2 arguments (name, fn)", {
-        kind: "arity",
-      });
-    }
-  }
-
-  const markFunctionPrologueContracts = (fn: ts.FunctionLikeDeclaration): void => {
-    if (!fn.body || fn.body.kind !== SyntaxKind.Block) return;
-    const isGenerator = "asteriskToken" in fn && fn.asteriskToken !== undefined;
-    const allowsEnsures =
-      !isGenerator && fn.kind !== SyntaxKind.Constructor && fn.kind !== SyntaxKind.SetAccessor;
-    const isAsync = !!fn.modifiers?.some((m) => m.kind === SyntaxKind.AsyncKeyword);
-    const stmts = (fn.body as ts.Block).statements;
-    let i = 0;
-    while (
-      i < stmts.length &&
-      stmts[i]!.kind === SyntaxKind.ExpressionStatement &&
-      (stmts[i] as ts.ExpressionStatement).expression.kind === SyntaxKind.StringLiteral
-    ) {
-      i++;
-    }
-    let seenEnsures = false;
-    for (; i < stmts.length; i++) {
-      const hit = extractDirectCoreStmtCall(stmts[i]!);
-      if (!hit) break;
-      if (hit.kind === "requires" && !seenEnsures) {
-        handledCoreCallees.add(hit.call.expression);
-        const hasSpread = hit.call.arguments.some((a) => a.kind === SyntaxKind.SpreadElement);
-        if (hit.call.arguments.length === 1 && !hasSpread) {
-          allowedContractCalls.add(hit.call);
-        } else {
-          reportedCoreCalls.add(hit.call);
-          emitNode("E6001", hit.call, "'requires' takes exactly 1 boolean condition argument", {
-            contract: "requires",
-            kind: "arity",
-          });
-        }
-      } else if (hit.kind === "ensures" && allowsEnsures) {
-        seenEnsures = true;
-        handledCoreCallees.add(hit.call.expression);
-        const hasSpread = hit.call.arguments.some((a) => a.kind === SyntaxKind.SpreadElement);
-        if (hit.call.arguments.length === 1 && !hasSpread) {
-          allowedContractCalls.add(hit.call);
-          const explicitTypeArg = hit.call.typeArguments?.[0];
-          ensuresTypeChecks.push({
-            fn,
-            predExpr: hit.call.arguments[0]!,
-            isAsync,
-            ...(explicitTypeArg ? { explicitTypeArg } : {}),
-          });
-        } else {
-          reportedCoreCalls.add(hit.call);
-          emitNode("E6001", hit.call, "'ensures' takes exactly 1 predicate argument", {
-            contract: "ensures",
-            kind: "arity",
-          });
-        }
-      } else {
-        break;
-      }
-    }
-  };
-
-  const markLoopPrologueInvariants = (loopBody: ts.Statement): void => {
-    if (loopBody.kind !== SyntaxKind.Block) return;
-    for (const stmt of (loopBody as ts.Block).statements) {
-      const hit = extractDirectCoreStmtCall(stmt);
-      if (hit?.kind !== "invariant") break;
-      handledCoreCallees.add(hit.call.expression);
-      const hasSpread = hit.call.arguments.some((a) => a.kind === SyntaxKind.SpreadElement);
-      if (hit.call.arguments.length === 1 && !hasSpread) {
-        allowedContractCalls.add(hit.call);
-      } else {
-        reportedCoreCalls.add(hit.call);
-        emitNode("E6001", hit.call, "'invariant' takes exactly 1 boolean condition argument", {
-          contract: "invariant",
-          kind: "arity",
-        });
-      }
-    }
-  };
-
-  // Top-level mutable / resource bindings (E5002): forbids let, var, using, await using.
-  for (const stmt of sf.statements) {
-    if (stmt.kind === SyntaxKind.VariableStatement) {
-      const declList = (stmt as ts.VariableStatement).declarationList;
-      const flags = declList.flags;
-      const isConstOnly = (flags & NodeFlags.Const) !== 0 && (flags & NodeFlags.Using) === 0;
-      if (!isConstOnly) {
-        emitNode(
-          "E5002",
-          declList,
-          "Mutable or resource top-level binding is forbidden; use const or pass state explicitly",
-        );
-      }
-    }
-  }
+  const {
+    resolveCorePrimitiveNode,
+    resolveCoreCallKind,
+    allowedContractCalls,
+    allowedTestCalls,
+    handledCoreCallees,
+    reportedCoreCalls,
+    ensuresTypeChecks,
+    markFunctionPrologueContracts,
+    markLoopPrologueInvariants,
+    emitCoreMemberValueRef,
+  } = createContractContext(host, sf, emitNode);
 
   const typeNodes: Node[] = [];
   const typeIndex = new Map<Node, number>();
@@ -695,6 +189,83 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
       typeNodes.push(n);
     }
   };
+
+  // Top-level mutable / resource / Capability bindings (E5002).
+  // Ambient `declare` declarations without runtime values are excluded.
+  const queueBindingCapNodes = (name: ts.BindingName | undefined): void => {
+    if (!name) return;
+    if (name.kind === SyntaxKind.Identifier) {
+      queueType(name);
+      return;
+    }
+    if (
+      name.kind === SyntaxKind.ObjectBindingPattern ||
+      name.kind === SyntaxKind.ArrayBindingPattern
+    ) {
+      for (const el of (name as ts.ObjectBindingPattern | ts.ArrayBindingPattern).elements) {
+        if ((el as Node).kind !== SyntaxKind.BindingElement) continue;
+        const be = el as ts.BindingElement;
+        if (be.propertyName?.kind === SyntaxKind.ComputedPropertyName) {
+          queueType((be.propertyName as ts.ComputedPropertyName).expression);
+        }
+        if (be.initializer) queueType(be.initializer);
+        queueBindingCapNodes(be.name);
+      }
+    }
+  };
+
+  const topLevelConstCapChecks: ts.VariableDeclaration[] = [];
+  const topLevelExportDefaultCapChecks: ts.ExportAssignment[] = [];
+  const topLevelStaticFieldCapChecks: ts.PropertyDeclaration[] = [];
+
+  for (const stmt of sf.statements) {
+    if (stmt.kind === SyntaxKind.VariableStatement) {
+      const vs = stmt as ts.VariableStatement;
+      const isAmbient =
+        (vs.flags & NodeFlags.Ambient) !== 0 ||
+        !!vs.modifiers?.some((m) => m.kind === SyntaxKind.DeclareKeyword);
+      const declList = vs.declarationList;
+      const flags = declList.flags;
+      const isConstOnly = (flags & NodeFlags.Const) !== 0 && (flags & NodeFlags.Using) === 0;
+      if (!isConstOnly) {
+        emitNode(
+          "E5002",
+          declList,
+          "Mutable or resource top-level binding is forbidden; use const or pass state explicitly",
+        );
+      } else if (!isAmbient) {
+        for (const vd of declList.declarations) {
+          if (!vd.initializer) continue;
+          queueBindingCapNodes(vd.name);
+          queueType(vd.initializer);
+          topLevelConstCapChecks.push(vd);
+        }
+      }
+    } else if (stmt.kind === SyntaxKind.ExportAssignment) {
+      const ea = stmt as ts.ExportAssignment;
+      if ((ea.flags & NodeFlags.Ambient) === 0 && !ea.isExportEquals) {
+        queueType(ea.expression);
+        topLevelExportDefaultCapChecks.push(ea);
+      }
+    } else if (stmt.kind === SyntaxKind.ClassDeclaration) {
+      const cls = stmt as ts.ClassDeclaration;
+      const isAmbient =
+        (cls.flags & NodeFlags.Ambient) !== 0 ||
+        !!cls.modifiers?.some((m) => m.kind === SyntaxKind.DeclareKeyword);
+      if (!isAmbient) {
+        for (const member of cls.members) {
+          if (member.kind !== SyntaxKind.PropertyDeclaration) continue;
+          const pd = member as ts.PropertyDeclaration;
+          const isStatic = !!pd.modifiers?.some((m) => m.kind === SyntaxKind.StaticKeyword);
+          const isDecl = !!pd.modifiers?.some((m) => m.kind === SyntaxKind.DeclareKeyword);
+          if (!isStatic || isDecl) continue;
+          queueType(pd);
+          if (pd.initializer) queueType(pd.initializer);
+          topLevelStaticFieldCapChecks.push(pd);
+        }
+      }
+    }
+  }
 
   const boolChecks: Node[] = [];
   const promiseChecks: Node[] = [];
@@ -761,6 +332,30 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
     ambientBaseId?: ts.Identifier;
   }[] = [];
 
+  const forOfDestructChecks: {
+    lhs: Node;
+    expr: Node;
+    isAwait: boolean;
+  }[] = [];
+
+  const fnConstructorPropChecks: {
+    baseExpr: Node;
+    targetNode: Node;
+  }[] = [];
+
+  const fnConstructorElemChecks: {
+    baseExpr: Node;
+    argExpr: Node;
+    targetNode: Node;
+  }[] = [];
+
+  const fnConstructorDestructChecks: {
+    containerNode: Node;
+    staticConstructor?: boolean;
+    computedExpr?: Node;
+    targetNode: Node;
+  }[] = [];
+
   const externalAnyChecks: {
     node: Node;
     kind:
@@ -806,12 +401,17 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
     targetNode: Node;
   }[] = [];
   const deferredCorePropChecks: ts.PropertyAccessExpression[] = [];
-  const varianceExprTargetChecks: { expr: Node; targetTypeNode: ts.TypeNode }[] = [];
+  const varianceExprTargetChecks: {
+    expr: Node;
+    targetTypeNode: ts.TypeNode;
+    isSatisfies?: boolean;
+  }[] = [];
   const varianceNodeTargetChecks: { expr: Node; targetNode: Node }[] = [];
   const varianceLhsAssignChecks: { lhs: Node; rhs: Node }[] = [];
   const varianceDestructAssignChecks: { lhs: Node; rhs: Node }[] = [];
   const varianceForOfChecks: { lhs: Node; expr: Node; isAwait: boolean }[] = [];
   const varianceClassHeritageChecks: (ts.ClassDeclaration | ts.ClassExpression)[] = [];
+  const varianceInterfaceHeritageChecks: ts.InterfaceDeclaration[] = [];
   const varianceCallChecks: (ts.CallExpression | ts.NewExpression)[] = [];
   const varianceTaggedTemplateChecks: ts.TaggedTemplateExpression[] = [];
   const varianceReturnChecks: { expr: Node; fn: ts.FunctionLikeDeclaration; isAsync: boolean }[] = [];
@@ -917,8 +517,6 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
     return undefined;
   };
 
-  const isAsyncFn = (fn: ts.FunctionLikeDeclaration): boolean =>
-    !!fn.modifiers?.some((m) => m.kind === SyntaxKind.AsyncKeyword);
 
   const visit = (
     node: Node,
@@ -935,6 +533,13 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
     let nextRtFnName = rtFnName;
     const nextContractRootId = contractRootId;
     let nextEnclosingFn = enclosingFn;
+
+    if (node.kind === SyntaxKind.InterfaceDeclaration) {
+      const iface = node as ts.InterfaceDeclaration;
+      if (iface.heritageClauses && iface.heritageClauses.length > 0) {
+        varianceInterfaceHeritageChecks.push(iface);
+      }
+    }
 
     if (node.kind === SyntaxKind.HeritageClause) {
       const hc = node as ts.HeritageClause;
@@ -1110,21 +715,20 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
       }
       if ((vdl.flags & (NodeFlags.Let | NodeFlags.Const | NodeFlags.Using)) === 0) {
         const kwStart = vdl.getStart(sf);
-        const isTopLevelVar =
-          vdl.parent?.kind === SyntaxKind.VariableStatement && vdl.parent.parent === sf;
+        const safeVarFix = isSafeVarToLetFix(vdl, sf);
         emitNode(
           "E1001",
           vdl,
           "'var' is forbidden; use 'const' or 'let'",
           { kind: "var" },
-          isTopLevelVar
-            ? undefined
-            : [
+          safeVarFix
+            ? [
                 {
                   title: "Replace 'var' with 'let'",
                   edits: [{ range: rangeOfOffsets(sf, kwStart, kwStart + 3), newText: "let" }],
                 },
-              ],
+              ]
+            : undefined,
         );
       }
     } else if (node.kind === SyntaxKind.VariableDeclaration) {
@@ -1169,6 +773,13 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
               staticMember: be.name.text,
               targetNode: be,
             });
+            if (be.name.text === "constructor") {
+              fnConstructorDestructChecks.push({
+                containerNode: pat,
+                staticConstructor: true,
+                targetNode: be,
+              });
+            }
             if (BANNED_MEMBER_NAMES.has(be.name.text)) {
               memberDestructChecks.push({
                 containerNode: pat,
@@ -1192,6 +803,13 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
             staticMember: nameText,
             targetNode: be,
           });
+          if (nameText === "constructor") {
+            fnConstructorDestructChecks.push({
+              containerNode: pat,
+              staticConstructor: true,
+              targetNode: be,
+            });
+          }
           if (BANNED_MEMBER_NAMES.has(nameText)) {
             memberDestructChecks.push({
               containerNode: pat,
@@ -1205,6 +823,11 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
           queueType(pat);
           queueType(expr);
           coreMemberDestructChecks.push({
+            containerNode: pat,
+            computedExpr: expr,
+            targetNode: be,
+          });
+          fnConstructorDestructChecks.push({
             containerNode: pat,
             computedExpr: expr,
             targetNode: be,
@@ -1279,7 +902,11 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
     } else if (node.kind === SyntaxKind.SatisfiesExpression) {
       const sat = node as ts.SatisfiesExpression;
       if (!nextInType) {
-        varianceExprTargetChecks.push({ expr: sat.expression, targetTypeNode: sat.type });
+        varianceExprTargetChecks.push({
+          expr: sat.expression,
+          targetTypeNode: sat.type,
+          isSatisfies: true,
+        });
       }
       visit(
         sat.expression,
@@ -1312,7 +939,9 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
         });
       }
     } else if (node.kind === SyntaxKind.NonNullExpression) {
-      emitNode("E1006", node, "Non-null assertion '!' is forbidden; check explicitly");
+      emitNode("E1006", node, "Non-null assertion '!' is forbidden; check explicitly", {
+        kind: "non-null",
+      });
     } else if (node.kind === SyntaxKind.ThrowStatement || node.kind === SyntaxKind.TryStatement) {
       emitNode("E1007", node, "'throw'/'try'/'catch' is forbidden; return Result<T, E> instead");
     } else if (node.kind === SyntaxKind.ExpressionStatement) {
@@ -1366,9 +995,7 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
         (bin.left.kind === SyntaxKind.ObjectLiteralExpression ||
           bin.left.kind === SyntaxKind.ArrayLiteralExpression)
       ) {
-        const isNestedDefault =
-          bin.parent?.kind === SyntaxKind.PropertyAssignment ||
-          bin.parent?.kind === SyntaxKind.ArrayLiteralExpression;
+        const isNestedDefault = isDestructuringTargetNode(bin);
         if (!isNestedDefault) {
           queueType(bin.right);
           queueDestructAssignTypes(bin.left);
@@ -1470,11 +1097,25 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
         fi.initializer.kind !== SyntaxKind.VariableDeclarationList
       ) {
         const forOf = fi as ts.ForOfStatement;
+        const isAwait = forOf.awaitModifier !== undefined;
         varianceForOfChecks.push({
           lhs: forOf.initializer,
           expr: forOf.expression,
-          isAwait: forOf.awaitModifier !== undefined,
+          isAwait,
         });
+        const initInner = unwrapParens(forOf.initializer);
+        if (
+          initInner.kind === SyntaxKind.ObjectLiteralExpression ||
+          initInner.kind === SyntaxKind.ArrayLiteralExpression
+        ) {
+          queueType(forOf.expression);
+          queueDestructAssignTypes(forOf.initializer);
+          forOfDestructChecks.push({
+            lhs: forOf.initializer,
+            expr: forOf.expression,
+            isAwait,
+          });
+        }
       }
     } else if (node.kind === SyntaxKind.ConditionalExpression) {
       const cond = (node as ts.ConditionalExpression).condition;
@@ -1501,6 +1142,13 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
         } else if (coreKind === undefined) {
           deferredCorePropChecks.push(pa);
         }
+      }
+      if (pa.name.text === "constructor") {
+        queueType(pa.expression);
+        fnConstructorPropChecks.push({
+          baseExpr: pa.expression,
+          targetNode: pa,
+        });
       }
       if (BANNED_MEMBER_NAMES.has(pa.name.text)) {
         queueType(pa.expression);
@@ -1536,6 +1184,11 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
         queueType(ea.expression);
         queueType(ea.argumentExpression);
         coreNamespaceElemChecks.push({
+          baseExpr: ea.expression,
+          argExpr: ea.argumentExpression,
+          targetNode: ea,
+        });
+        fnConstructorElemChecks.push({
           baseExpr: ea.expression,
           argExpr: ea.argumentExpression,
           targetNode: ea,
@@ -1579,14 +1232,7 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
       queueExternalAny(node, "call", callee);
       if (node.kind === SyntaxKind.CallExpression || node.kind === SyntaxKind.NewExpression) {
         const callOrNew = node as ts.CallExpression | ts.NewExpression;
-        const innerCallee = unwrapParens(callOrNew.expression);
-        const hasMemberReceiver =
-          node.kind === SyntaxKind.CallExpression &&
-          (innerCallee.kind === SyntaxKind.PropertyAccessExpression ||
-            innerCallee.kind === SyntaxKind.ElementAccessExpression);
-        if ((callOrNew.arguments && callOrNew.arguments.length > 0) || hasMemberReceiver) {
-          varianceCallChecks.push(callOrNew);
-        }
+        varianceCallChecks.push(callOrNew);
       } else if (node.kind === SyntaxKind.TaggedTemplateExpression) {
         const tpl = node as ts.TaggedTemplateExpression;
         if (tpl.template.kind === SyntaxKind.TemplateExpression) {
@@ -1710,10 +1356,7 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
       const sp = node as ts.ShorthandPropertyAssignment;
       if (sp.name.kind === SyntaxKind.Identifier) {
         const id = sp.name as ts.Identifier;
-        const shSym =
-          CORE_PRIMITIVE_NAMES.has(id.text) || importedBindingNames.has(id.text)
-            ? host.getTriadCoreSymbolKind(sp)
-            : undefined;
+        const shSym = resolveCorePrimitiveNode(sp);
         if (shSym === "requires" || shSym === "ensures" || shSym === "invariant") {
           emitNode(
             "E6001",
@@ -1826,6 +1469,330 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
     return idx === undefined ? undefined : types[idx];
   };
 
+  // E5002: Top-level `const` bindings, `export default` expressions, and static class fields holding Capabilities.
+  const reportedTopCapNodes = new Set<Node>();
+  const emitTopLevelCap = (reportNode: Node, hitType: Type): void => {
+    if (reportedTopCapNodes.has(reportNode)) return;
+    reportedTopCapNodes.add(reportNode);
+    const typeStr = host.typeToString(hitType);
+    emitNode(
+      "E5002",
+      reportNode,
+      `Top-level capability binding '${typeStr}' is forbidden; pass capabilities explicitly as parameters`,
+      { kind: "top-level-capability", type: typeStr },
+    );
+  };
+
+  const unwrapTopLevelInit = (node: Node): Node => {
+    let cur = unwrapParens(node);
+    while (cur.kind === SyntaxKind.SatisfiesExpression) {
+      cur = unwrapParens((cur as ts.SatisfiesExpression).expression);
+    }
+    return cur;
+  };
+
+  const resolveType = (node: Node): Type | undefined =>
+    typeOf(node) ?? host.getTypeAtLocation(node);
+
+  const findHeldCapOutsideKeys = (type: Type, excludedKeys: ReadonlySet<string>): Type | undefined => {
+    const nn = host.getNonNullableType(type);
+    for (const prop of host.checker.getPropertiesOfType(nn)) {
+      if (excludedKeys.has(prop.name)) continue;
+      const pt = host.getDeclaredSymbolType(prop);
+      if (pt && ta.hasHeldCapability(pt)) return pt;
+    }
+    for (const idx of host.checker.getIndexInfosOfType(nn)) {
+      if (ta.hasHeldCapability(idx.valueType)) return idx.valueType;
+    }
+    return undefined;
+  };
+
+  const checkTopLevelBindingCap = (
+    name: ts.BindingName | undefined,
+    initExpr: Node | undefined,
+    initTypes: readonly Type[],
+    reportNode: Node,
+  ): void => {
+    if (!name) return;
+    if (name.kind === SyntaxKind.Identifier) {
+      const idType = resolveType(name);
+      if (idType && ta.hasHeldCapability(idType)) {
+        emitTopLevelCap(reportNode, idType);
+        return;
+      }
+      if (initExpr) {
+        const exprType = resolveType(initExpr);
+        if (exprType && ta.hasHeldCapability(exprType)) {
+          emitTopLevelCap(reportNode, exprType);
+          return;
+        }
+      }
+      for (const it of initTypes) {
+        if (ta.hasHeldCapability(it)) {
+          emitTopLevelCap(reportNode, it);
+          return;
+        }
+      }
+      return;
+    }
+
+    const effInitTypes: readonly Type[] =
+      initTypes.length > 0
+        ? initTypes
+        : initExpr
+          ? (() => {
+              const t = resolveType(initExpr);
+              return t ? [t] : [];
+            })()
+          : [];
+    const unwrappedInit = initExpr ? unwrapTopLevelInit(initExpr) : undefined;
+
+    if (name.kind === SyntaxKind.ObjectBindingPattern) {
+      const pat = name as ts.ObjectBindingPattern;
+      const objLit =
+        unwrappedInit?.kind === SyntaxKind.ObjectLiteralExpression
+          ? (unwrappedInit as ts.ObjectLiteralExpression)
+          : undefined;
+      const destructuredKeys = new Set<string>();
+      for (const el of pat.elements) {
+        if (el.dotDotDotToken) continue;
+        const key = el.propertyName
+          ? getStaticObjectLitPropKey(el.propertyName)
+          : el.name?.kind === SyntaxKind.Identifier
+            ? (el.name as ts.Identifier).text
+            : undefined;
+        if (key !== undefined) destructuredKeys.add(key);
+      }
+
+      const litPropExpr = new Map<string, Node | null>();
+      const overwrittenAfter: Set<string>[] = [];
+      if (objLit) {
+        const trailing = new Set<string>(destructuredKeys);
+        overwrittenAfter.length = objLit.properties.length;
+        for (let i = objLit.properties.length - 1; i >= 0; i--) {
+          overwrittenAfter[i] = new Set(trailing);
+          const p = objLit.properties[i]!;
+          if (p.kind === SyntaxKind.PropertyAssignment) {
+            const k = getStaticObjectLitPropKey((p as ts.PropertyAssignment).name);
+            if (k !== undefined) trailing.add(k);
+          } else if (p.kind === SyntaxKind.ShorthandPropertyAssignment) {
+            const sp = p as ts.ShorthandPropertyAssignment;
+            if (sp.name.kind === SyntaxKind.Identifier) trailing.add((sp.name as ts.Identifier).text);
+          } else if (p.kind === SyntaxKind.GetAccessor) {
+            const k = getStaticObjectLitPropKey((p as ts.GetAccessorDeclaration).name);
+            if (k !== undefined) trailing.add(k);
+          }
+        }
+        for (const prop of objLit.properties) {
+          if (prop.kind === SyntaxKind.SpreadAssignment) {
+            litPropExpr.clear();
+          } else if (prop.kind === SyntaxKind.PropertyAssignment) {
+            const key = getStaticObjectLitPropKey((prop as ts.PropertyAssignment).name);
+            if (key !== undefined) litPropExpr.set(key, (prop as ts.PropertyAssignment).initializer);
+          } else if (prop.kind === SyntaxKind.ShorthandPropertyAssignment) {
+            const sp = prop as ts.ShorthandPropertyAssignment;
+            if (sp.name.kind === SyntaxKind.Identifier) {
+              litPropExpr.set((sp.name as ts.Identifier).text, sp);
+            }
+          } else if (prop.kind === SyntaxKind.GetAccessor) {
+            const key = getStaticObjectLitPropKey((prop as ts.GetAccessorDeclaration).name);
+            if (key !== undefined) litPropExpr.set(key, null);
+          }
+        }
+      }
+
+      for (const be of pat.elements) {
+        const beName = be.name;
+        if (!beName) continue;
+        const beReport: Node = beName.kind === SyntaxKind.Identifier ? beName : be;
+        if (be.initializer) {
+          checkTopLevelBindingCap(beName, be.initializer, [], beReport);
+        }
+        if (be.dotDotDotToken) {
+          const restType = resolveType(beName);
+          if (restType && ta.hasHeldCapability(restType)) {
+            emitTopLevelCap(beReport, restType);
+            continue;
+          }
+          let restHit: Type | undefined;
+          if (objLit) {
+            for (let pi = 0; pi < objLit.properties.length; pi++) {
+              const prop = objLit.properties[pi]!;
+              const excl = overwrittenAfter[pi]!;
+              if (prop.kind === SyntaxKind.SpreadAssignment) {
+                const st = resolveType((prop as ts.SpreadAssignment).expression);
+                if (st) {
+                  restHit = findHeldCapOutsideKeys(st, excl);
+                  if (restHit) break;
+                }
+              } else if (prop.kind === SyntaxKind.PropertyAssignment) {
+                const pa = prop as ts.PropertyAssignment;
+                const key = getStaticObjectLitPropKey(pa.name);
+                if (key !== undefined && excl.has(key)) continue;
+                const pt = resolveType(pa.initializer);
+                if (pt && ta.hasHeldCapability(pt)) {
+                  restHit = pt;
+                  break;
+                }
+              } else if (prop.kind === SyntaxKind.ShorthandPropertyAssignment) {
+                const sp = prop as ts.ShorthandPropertyAssignment;
+                if (sp.name.kind === SyntaxKind.Identifier && excl.has((sp.name as ts.Identifier).text)) {
+                  continue;
+                }
+                const pt = resolveType(sp);
+                if (pt && ta.hasHeldCapability(pt)) {
+                  restHit = pt;
+                  break;
+                }
+              } else if (prop.kind === SyntaxKind.GetAccessor) {
+                const ga = prop as ts.GetAccessorDeclaration;
+                const key = getStaticObjectLitPropKey(ga.name);
+                if (key !== undefined && excl.has(key)) continue;
+                const pt = resolveType(ga);
+                if (pt && ta.hasHeldCapability(pt)) {
+                  restHit = pt;
+                  break;
+                }
+              }
+            }
+          } else {
+            for (const it of effInitTypes) {
+              restHit = findHeldCapOutsideKeys(it, destructuredKeys);
+              if (restHit) break;
+            }
+          }
+          if (restHit) emitTopLevelCap(beReport, restHit);
+          continue;
+        }
+
+        const staticKey = be.propertyName
+          ? getStaticObjectLitPropKey(be.propertyName)
+          : beName.kind === SyntaxKind.Identifier
+            ? (beName as ts.Identifier).text
+            : undefined;
+        let subExpr: Node | undefined;
+        let subTypes: readonly Type[] = [];
+        if (staticKey !== undefined) {
+          const litMatch = litPropExpr.get(staticKey);
+          if (litMatch) {
+            subExpr = litMatch;
+          } else {
+            subTypes = effInitTypes.flatMap((it) => va.getTargetPropertyTypes(it, staticKey));
+          }
+        } else if (be.propertyName?.kind === SyntaxKind.ComputedPropertyName) {
+          const kt = resolveType((be.propertyName as ts.ComputedPropertyName).expression);
+          if (kt) {
+            subTypes = effInitTypes.flatMap((it) => va.getTargetComputedPropertyTypes(it, kt));
+          }
+        }
+        checkTopLevelBindingCap(beName, subExpr, subTypes, beReport);
+      }
+      return;
+    }
+
+    if (name.kind === SyntaxKind.ArrayBindingPattern) {
+      const pat = name as ts.ArrayBindingPattern;
+      const flatEls =
+        unwrappedInit?.kind === SyntaxKind.ArrayLiteralExpression
+          ? flattenFreshArrayElements((unwrappedInit as ts.ArrayLiteralExpression).elements)
+          : undefined;
+      let sawSpreadInInit = false;
+      for (let i = 0; i < pat.elements.length; i++) {
+        const el = pat.elements[i]! as Node;
+        if (el.kind !== SyntaxKind.BindingElement) {
+          if (flatEls && i < flatEls.length && flatEls[i]!.kind === SyntaxKind.SpreadElement) {
+            sawSpreadInInit = true;
+          }
+          continue;
+        }
+        const be = el as ts.BindingElement;
+        const beName = be.name;
+        if (!beName) continue;
+        const beReport: Node = beName.kind === SyntaxKind.Identifier ? beName : be;
+        if (be.initializer) {
+          checkTopLevelBindingCap(beName, be.initializer, [], beReport);
+        }
+        if (be.dotDotDotToken) {
+          const restType = resolveType(beName);
+          if (restType && ta.hasHeldCapability(restType)) {
+            emitTopLevelCap(beReport, restType);
+            continue;
+          }
+          let restHit: Type | undefined;
+          if (flatEls && !sawSpreadInInit) {
+            for (let j = i; j < flatEls.length; j++) {
+              const fe = flatEls[j]!;
+              if (fe.kind === SyntaxKind.OmittedExpression) continue;
+              if (fe.kind === SyntaxKind.SpreadElement) {
+                const st = resolveType((fe as ts.SpreadElement).expression);
+                if (st) {
+                  for (const elemT of ta.getIterableElementTypes(st, 0, true)) {
+                    if (ta.hasHeldCapability(elemT)) {
+                      restHit = elemT;
+                      break;
+                    }
+                  }
+                }
+              } else {
+                const et = resolveType(fe);
+                if (et && ta.hasHeldCapability(et)) restHit = et;
+              }
+              if (restHit) break;
+            }
+          } else {
+            for (const it of effInitTypes) {
+              for (const elemT of ta.getIterableElementTypes(it, i, true)) {
+                if (ta.hasHeldCapability(elemT)) {
+                  restHit = elemT;
+                  break;
+                }
+              }
+              if (restHit) break;
+            }
+          }
+          if (restHit) emitTopLevelCap(beReport, restHit);
+          continue;
+        }
+
+        let subExpr: Node | undefined;
+        let subTypes: readonly Type[] = [];
+        if (flatEls && !sawSpreadInInit && i < flatEls.length) {
+          const fe = flatEls[i]!;
+          if (fe.kind === SyntaxKind.SpreadElement) {
+            sawSpreadInInit = true;
+            subTypes = effInitTypes.flatMap((it) => ta.getIterableElementTypes(it, i, false));
+          } else if (fe.kind !== SyntaxKind.OmittedExpression) {
+            subExpr = fe;
+          }
+        } else {
+          subTypes = effInitTypes.flatMap((it) => ta.getIterableElementTypes(it, i, false));
+        }
+        checkTopLevelBindingCap(beName, subExpr, subTypes, beReport);
+      }
+    }
+  };
+
+  for (const vd of topLevelConstCapChecks) {
+    checkTopLevelBindingCap(vd.name, vd.initializer, [], vd);
+  }
+  for (const ea of topLevelExportDefaultCapChecks) {
+    const t = resolveType(ea.expression);
+    if (t && ta.hasHeldCapability(t)) {
+      emitTopLevelCap(ea, t);
+    }
+  }
+  for (const pd of topLevelStaticFieldCapChecks) {
+    const propType = resolveType(pd);
+    const initType = pd.initializer ? resolveType(pd.initializer) : undefined;
+    const hitType =
+      propType && ta.hasHeldCapability(propType)
+        ? propType
+        : initType && ta.hasHeldCapability(initType)
+          ? initType
+          : undefined;
+    if (hitType) emitTopLevelCap(pd, hitType);
+  }
+
   // E1002: Loose equality with safe-only auto-fix (same non-nullable primitive types only).
   for (const { bin, op } of eqChecks) {
     const replacement = op === "==" ? "===" : "!==";
@@ -1834,7 +1801,7 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
     const safeFix =
       leftType !== undefined &&
       rightType !== undefined &&
-      host.isSafeStrictEqualityPair(leftType, rightType);
+      ta.isSafeStrictEqualityPair(leftType, rightType);
     emitNode(
       "E1002",
       bin.operatorToken,
@@ -1854,7 +1821,7 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
   // E2004: Explicit boolean condition (skip Error Type, catch real `any`).
   for (const n of boolChecks) {
     const t = typeOf(n);
-    if (t && !host.isErrorType(t) && !host.isBooleanType(t)) {
+    if (t && !host.isErrorType(t) && !ta.isBooleanType(t)) {
       const typeStr = host.typeToString(t);
       emitNode(
         "E2004",
@@ -1868,7 +1835,7 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
   // E2002: Unawaited Promise / PromiseLike / subclass / intersection / comma-discarded statements.
   for (const n of promiseChecks) {
     const t = typeOf(n);
-    if (t && host.isPromiseType(t)) {
+    if (t && ta.isPromiseType(t)) {
       emitNode("E2002", n, "Unawaited Promise statement; await it explicitly", {
         kind: "unawaited-promise",
       });
@@ -1912,7 +1879,7 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
   // Step A: Parameters and explicit return/type-predicate signatures.
   for (const item of rtParamChecks) {
     const t = typeOf(item.node);
-    if (t && host.hasCapabilityMarker(t)) {
+    if (t && ta.hasCapabilityMarker(t)) {
       emitRtCap(item.rtRootId, item.node, item.fnName, t);
       forEachBoundIdentifier(item.node.name, (id) => recordRtSymbol(item.rtRootId, id));
       if (item.ownerFnName) recordRtSymbol(item.rtRootId, item.ownerFnName);
@@ -1920,7 +1887,7 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
   }
   const deferredSigChecks: typeof rtSigChecks = [];
   for (const item of rtSigChecks) {
-    const capType = host.getFunctionSignatureCapabilityType(item.fn);
+    const capType = ta.getFunctionSignatureCapabilityType(item.fn);
     if (!capType) continue;
     if (item.ownerFnName) recordRtSymbol(item.rtRootId, item.ownerFnName);
     if (item.explicitReturn) {
@@ -1934,7 +1901,7 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
   const capDeclItems: { item: (typeof rtDeclChecks)[number]; t: Type }[] = [];
   for (const item of rtDeclChecks) {
     const t = typeOf(item.node);
-    if (t && host.hasCapabilityMarker(t)) {
+    if (t && ta.hasCapabilityMarker(t)) {
       capDeclItems.push({ item, t });
       if (item.node.kind === SyntaxKind.VariableDeclaration) {
         forEachBoundIdentifier(item.node.name, (id) => recordRtSymbol(item.rtRootId, id));
@@ -1951,8 +1918,8 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
   for (const item of sortedRtExprs) {
     const t = typeOf(item.node);
     if (!t) continue;
-    if (item.skipIfNamespace && host.isModuleNamespaceType(t)) continue;
-    if (!host.hasCapabilityMarker(t)) continue;
+    if (item.skipIfNamespace && ta.isModuleNamespaceType(t)) continue;
+    if (!ta.hasCapabilityMarker(t)) continue;
     if (
       item.node.kind === SyntaxKind.Identifier ||
       item.node.kind === SyntaxKind.ShorthandPropertyAssignment
@@ -1978,7 +1945,7 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
     }
   }
   for (const item of deferredSigChecks) {
-    const capType = host.getFunctionSignatureCapabilityType(item.fn);
+    const capType = ta.getFunctionSignatureCapabilityType(item.fn);
     if (!capType) continue;
     const start = item.fn.getStart(sf);
     const end = item.fn.getEnd();
@@ -1987,178 +1954,23 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
     }
   }
 
-  // E2002: ensures(pred) predicate parameter must accept enclosing function return type (awaited if async).
-  for (const item of ensuresTypeChecks) {
-    const mismatch = host.checkEnsuresPredicateType(
-      item.fn,
-      item.predExpr,
-      item.isAsync,
-      item.explicitTypeArg,
-    );
-    if (mismatch) {
-      emitNode(
-        "E2002",
-        item.predExpr,
-        `'ensures' predicate '${mismatch.actual}' does not accept function return type '${mismatch.expected}'`,
-        { kind: "ensures-type-mismatch", expected: mismatch.expected, actual: mismatch.actual },
-      );
-    }
-  }
 
-  const emitCoreMemberValueRef = (
-    kind: TriadCorePrimitive,
-    targetNode: Node,
-    reason: string,
-  ): boolean => {
-    if (kind === "requires" || kind === "ensures" || kind === "invariant") {
-      emitNode("E6001", targetNode, `'${kind}' ${reason}`, {
-        contract: kind,
-        kind: "value-ref",
-      });
-      return true;
-    }
-    if (kind === "test") {
-      emitNode("E6003", targetNode, `'test' ${reason}`, { kind: "value-ref" });
-      return true;
-    }
-    return false;
-  };
-
-  // E6001 / E6003: Destructuring `@triad/core` or re-export barrel namespaces (including aliased variables).
-  for (const item of coreMemberDestructChecks) {
-    const containerType = typeOf(item.containerNode);
-    if (!containerType || !host.isModuleNamespaceType(containerType)) continue;
-    const candidateMembers: readonly string[] = item.staticMember
-      ? [item.staticMember]
-      : item.computedExpr
-        ? (() => {
-            const ct = typeOf(item.computedExpr);
-            return ct ? host.getStringLiteralValues(ct) : [];
-          })()
-        : [];
-    for (const memberName of candidateMembers) {
-      const kind = host.getTriadCoreMemberKind(containerType, memberName);
-      if (
-        kind &&
-        emitCoreMemberValueRef(
-          kind,
-          item.targetNode,
-          "cannot be destructured from '@triad/core' as a first-class value",
-        )
-      ) {
-        break;
-      }
-    }
-  }
-
-  // E6001 / E6003: Computed member access on `@triad/core` or re-export barrel namespaces (`c["requires"]`, `c["test"]`).
-  for (const item of coreNamespaceElemChecks) {
-    const baseType = typeOf(item.baseExpr);
-    if (!baseType || !host.isModuleNamespaceType(baseType)) continue;
-    const argType = typeOf(item.argExpr);
-    if (!argType) continue;
-    for (const memberName of host.getStringLiteralValues(argType)) {
-      const kind = host.getTriadCoreMemberKind(baseType, memberName);
-      if (
-        kind &&
-        emitCoreMemberValueRef(
-          kind,
-          item.targetNode,
-          "cannot be accessed dynamically on '@triad/core'",
-        )
-      ) {
-        break;
-      }
-    }
-  }
-
-  // E6001 / E6003: Property access on aliased re-export barrel namespaces (`const b = barrel; b.myReq`).
-  for (const pa of deferredCorePropChecks) {
-    const baseType = typeOf(pa.expression);
-    if (!baseType || !host.isModuleNamespaceType(baseType)) continue;
-    const kind = host.getTriadCoreMemberKind(baseType, pa.name.text);
-    if (!kind) continue;
-    emitCoreMemberValueRef(
-      kind,
-      pa,
-      "cannot be used as a first-class value outside a contract or test call",
-    );
-  }
-
-  // E6002: Mutating method calls inside contracts (Array/Map/Set/TypedArray/Object/Reflect/Slice/Vec).
-  for (const item of contractMutChecks) {
-    const recvType = typeOf(item.recvExpr);
-    if (recvType && host.isMutatingContractCall(recvType, item.methodName)) {
-      emitNode(
-        "E6002",
-        item.targetNode,
-        `Contract expression cannot call mutating method '${item.methodName}'`,
-        { kind: "mutating-call", method: item.methodName },
-      );
-    }
-  }
-  for (const item of contractElemMutChecks) {
-    const recvType = typeOf(item.recvExpr);
-    const argType = typeOf(item.argExpr);
-    if (!recvType || !argType) continue;
-    for (const methodName of host.getStringLiteralValues(argType)) {
-      if (host.isMutatingContractCall(recvType, methodName)) {
-        emitNode(
-          "E6002",
-          item.targetNode,
-          `Contract expression cannot call mutating method '${methodName}'`,
-          { kind: "mutating-call", method: methodName },
-        );
-        break;
-      }
-    }
-  }
-
-  // E6002: Promise-returning calls inside contracts.
-  for (const callNode of contractPromiseCallChecks) {
-    const callType = typeOf(callNode);
-    if (callType && host.isPromiseType(callType)) {
-      emitNode(
-        "E6002",
-        callNode,
-        "Contract expression cannot invoke async or Promise-returning functions",
-        { kind: "async" },
-      );
-    }
-  }
-
-  // E6002: Capability references inside contracts (smallest span first to avoid cascading duplicates).
-  const emittedContractCapSpans = new Map<number, { start: number; end: number }[]>();
-  const getContractCapSpans = (rootId: number): { start: number; end: number }[] => {
-    let arr = emittedContractCapSpans.get(rootId);
-    if (!arr) {
-      arr = [];
-      emittedContractCapSpans.set(rootId, arr);
-    }
-    return arr;
-  };
-  const sortedContractCaps = [...contractCapChecks].sort(
-    (a, b) => a.node.getEnd() - a.node.getStart(sf) - (b.node.getEnd() - b.node.getStart(sf)),
-  );
-  for (const item of sortedContractCaps) {
-    const t = typeOf(item.node);
-    if (!t) continue;
-    if (item.skipIfNamespace && host.isModuleNamespaceType(t)) continue;
-    if (!host.hasCapabilityMarker(t)) continue;
-    const start = item.node.getStart(sf);
-    const end = item.node.getEnd();
-    const spans = getContractCapSpans(item.contractRootId);
-    if (hasContainedSpan(start, end, spans)) continue;
-    spans.push({ start, end });
-    const typeStr = host.typeToString(t);
-    emit(
-      "E6002",
-      start,
-      end,
-      `Contract expression cannot reference capability '${typeStr}'`,
-      { kind: "capability", type: typeStr },
-    );
-  }
+  runContractChecks({
+    host,
+    sf,
+    emit,
+    emitNode,
+    typeOf,
+    emitCoreMemberValueRef,
+    ensuresTypeChecks,
+    coreMemberDestructChecks,
+    coreNamespaceElemChecks,
+    deferredCorePropChecks,
+    contractMutChecks,
+    contractElemMutChecks,
+    contractPromiseCallChecks,
+    contractCapChecks,
+  });
 
   // Batch 2: Symbol queries for ambient globals and ambient Math/JSON identifiers.
   const symbolNodes: Node[] = [];
@@ -2213,7 +2025,7 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
     const sym = item.shorthandNode
       ? host.getShorthandValueSymbol(item.shorthandNode)
       : symbolOf(item.id);
-    if (host.isAmbientGlobalSymbol(sym, sf)) {
+    if (ta.isAmbientGlobalSymbol(sym, sf)) {
       emitAmbient(item.targetNode, item.id.text, item.id.getStart(sf));
     }
   }
@@ -2222,13 +2034,13 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
   for (const item of memberPropChecks) {
     const baseType = typeOf(item.baseExpr);
     let owner = baseType
-      ? host.getBannedAmbientMemberTypeOwner(baseType, item.memberName)
+      ? ta.getBannedAmbientMemberTypeOwner(baseType, item.memberName)
       : undefined;
     if (
       !owner &&
       item.ambientBaseId &&
       BANNED_AMBIENT_MEMBERS.get(item.ambientBaseId.text)?.has(item.memberName) &&
-      host.isAmbientGlobalSymbol(symbolOf(item.ambientBaseId), sf)
+      ta.isAmbientGlobalSymbol(symbolOf(item.ambientBaseId), sf)
     ) {
       owner = item.ambientBaseId.text as "Math" | "JSON";
     }
@@ -2246,14 +2058,14 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
     const argType = typeOf(item.argExpr);
     if (!argType) continue;
     const baseType = typeOf(item.baseExpr);
-    for (const memberName of host.getStringLiteralValues(argType)) {
+    for (const memberName of ta.getStringLiteralValues(argType)) {
       if (!BANNED_MEMBER_NAMES.has(memberName)) continue;
-      let owner = baseType ? host.getBannedAmbientMemberTypeOwner(baseType, memberName) : undefined;
+      let owner = baseType ? ta.getBannedAmbientMemberTypeOwner(baseType, memberName) : undefined;
       if (
         !owner &&
         item.ambientBaseId &&
         BANNED_AMBIENT_MEMBERS.get(item.ambientBaseId.text)?.has(memberName) &&
-        host.isAmbientGlobalSymbol(symbolOf(item.ambientBaseId), sf)
+        ta.isAmbientGlobalSymbol(symbolOf(item.ambientBaseId), sf)
       ) {
         owner = item.ambientBaseId.text as "Math" | "JSON";
       }
@@ -2276,19 +2088,19 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
       : item.computedExpr
         ? (() => {
             const ct = typeOf(item.computedExpr);
-            return ct ? host.getStringLiteralValues(ct) : [];
+            return ct ? ta.getStringLiteralValues(ct) : [];
           })()
         : [];
     for (const memberName of candidateMembers) {
       if (!BANNED_MEMBER_NAMES.has(memberName)) continue;
       let owner = containerType
-        ? host.getBannedAmbientMemberTypeOwner(containerType, memberName)
+        ? ta.getBannedAmbientMemberTypeOwner(containerType, memberName)
         : undefined;
       if (
         !owner &&
         item.ambientBaseId &&
         BANNED_AMBIENT_MEMBERS.get(item.ambientBaseId.text)?.has(memberName) &&
-        host.isAmbientGlobalSymbol(symbolOf(item.ambientBaseId), sf)
+        ta.isAmbientGlobalSymbol(symbolOf(item.ambientBaseId), sf)
       ) {
         owner = item.ambientBaseId.text as "Math" | "JSON";
       }
@@ -2320,18 +2132,50 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
           (pa.name as ts.Identifier | ts.StringLiteral | ts.NoSubstitutionTemplateLiteral).text,
         ];
       }
+      if (pa.name.kind === SyntaxKind.NumericLiteral) {
+        return [String(Number((pa.name as ts.NumericLiteral).text))];
+      }
       if (pa.name.kind === SyntaxKind.ComputedPropertyName) {
         const ct = typeOf((pa.name as ts.ComputedPropertyName).expression);
-        return ct ? host.getStringLiteralValues(ct) : [];
+        return ct ? ta.getStringLiteralValues(ct) : [];
       }
     }
     return [];
   };
 
+  // E5001: Accessing `.constructor` on a callable/constructor value exposes ambient `Function` (`(() => {}).constructor`).
+  for (const item of fnConstructorPropChecks) {
+    const baseType = typeOf(item.baseExpr);
+    if (baseType && ta.hasCallableOrConstructSignature(baseType)) {
+      emitAmbient(item.targetNode, "Function");
+    }
+  }
+  for (const item of fnConstructorElemChecks) {
+    const baseType = typeOf(item.baseExpr);
+    if (!baseType || !ta.hasCallableOrConstructSignature(baseType)) continue;
+    const argType = typeOf(item.argExpr);
+    if (argType && ta.getStringLiteralValues(argType).includes("constructor")) {
+      emitAmbient(item.targetNode, "Function");
+    }
+  }
+  for (const item of fnConstructorDestructChecks) {
+    const containerType = typeOf(item.containerNode);
+    if (!containerType || !ta.hasCallableOrConstructSignature(containerType)) continue;
+    if (item.staticConstructor) {
+      emitAmbient(item.targetNode, "Function");
+    } else if (item.computedExpr) {
+      const ct = typeOf(item.computedExpr);
+      if (ct && ta.getStringLiteralValues(ct).includes("constructor")) {
+        emitAmbient(item.targetNode, "Function");
+      }
+    }
+  }
+
   const checkDestructAssignAmbient = (
     lhsNode: Node,
     rhsType: Type | undefined,
     ambientBaseId?: ts.Identifier,
+    tupleOffset = 0,
   ): void => {
     const inner = unwrapParens(lhsNode);
     if (
@@ -2339,20 +2183,21 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
       (inner as ts.BinaryExpression).operatorToken.kind === SyntaxKind.EqualsToken
     ) {
       const b = inner as ts.BinaryExpression;
-      checkDestructAssignAmbient(b.left, rhsType, ambientBaseId);
+      checkDestructAssignAmbient(b.left, rhsType, ambientBaseId, tupleOffset);
       const defType = typeOf(b.right);
       if (defType) {
-        checkDestructAssignAmbient(b.left, defType, ambientMemberIdOf(b.right));
+        checkDestructAssignAmbient(b.left, defType, ambientMemberIdOf(b.right), tupleOffset);
       }
       return;
     }
     if (inner.kind === SyntaxKind.ObjectLiteralExpression) {
-      const rhsIsModuleNs = rhsType !== undefined && host.isModuleNamespaceType(rhsType);
+      const rhsIsCallable = rhsType !== undefined && ta.hasCallableOrConstructSignature(rhsType);
       for (const prop of (inner as ts.ObjectLiteralExpression).properties) {
         const names = getObjectPropMemberNames(prop);
+        let recursedProp = false;
         for (const memberName of names) {
-          if (rhsIsModuleNs && rhsType) {
-            const coreKind = host.getTriadCoreMemberKind(rhsType, memberName);
+          if (rhsType) {
+            const coreKind = ta.getTriadCoreMemberKind(rhsType, memberName);
             if (
               coreKind &&
               emitCoreMemberValueRef(
@@ -2364,15 +2209,19 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
               break;
             }
           }
+          if (memberName === "constructor" && rhsIsCallable) {
+            emitAmbient(prop, "Function");
+            break;
+          }
           if (BANNED_MEMBER_NAMES.has(memberName)) {
             let owner = rhsType
-              ? host.getBannedAmbientMemberTypeOwner(rhsType, memberName)
+              ? ta.getBannedAmbientMemberTypeOwner(rhsType, memberName)
               : undefined;
             if (
               !owner &&
               ambientBaseId &&
               BANNED_AMBIENT_MEMBERS.get(ambientBaseId.text)?.has(memberName) &&
-              host.isAmbientGlobalSymbol(symbolOf(ambientBaseId), sf)
+              ta.isAmbientGlobalSymbol(symbolOf(ambientBaseId), sf)
             ) {
               owner = ambientBaseId.text as "Math" | "JSON";
             }
@@ -2381,11 +2230,19 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
               break;
             }
           }
-          if (prop.kind === SyntaxKind.PropertyAssignment && rhsType) {
-            const propSym = host.getPropertyOfType(rhsType, memberName);
-            const propType = propSym ? host.getDeclaredSymbolType(propSym) : undefined;
-            checkDestructAssignAmbient((prop as ts.PropertyAssignment).initializer, propType);
+          if (prop.kind === SyntaxKind.PropertyAssignment) {
+            const init = (prop as ts.PropertyAssignment).initializer;
+            const propTypes = rhsType ? va.getTargetPropertyTypes(rhsType, memberName) : [];
+            if (propTypes.length > 0) {
+              recursedProp = true;
+              for (const pt of propTypes) {
+                checkDestructAssignAmbient(init, pt);
+              }
+            }
           }
+        }
+        if (prop.kind === SyntaxKind.PropertyAssignment && !recursedProp) {
+          checkDestructAssignAmbient((prop as ts.PropertyAssignment).initializer, undefined);
         }
       }
       return;
@@ -2395,15 +2252,63 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
       for (let i = 0; i < els.length; i++) {
         const el = els[i]!;
         if (el.kind === SyntaxKind.OmittedExpression) continue;
-        if (el.kind === SyntaxKind.SpreadElement) continue;
-        const elemType = rhsType ? host.getArrayElementType(rhsType, i) : undefined;
-        checkDestructAssignAmbient(el, elemType);
+        if (el.kind === SyntaxKind.SpreadElement) {
+          const spTarget = unwrapParens((el as ts.SpreadElement).expression);
+          if (spTarget.kind === SyntaxKind.ArrayLiteralExpression) {
+            checkDestructAssignAmbient(spTarget, rhsType, undefined, tupleOffset + i);
+          } else if (spTarget.kind === SyntaxKind.ObjectLiteralExpression) {
+            for (const nProp of (spTarget as ts.ObjectLiteralExpression).properties) {
+              if (nProp.kind !== SyntaxKind.PropertyAssignment) continue;
+              const pa = nProp as ts.PropertyAssignment;
+              const kNames = getObjectPropMemberNames(pa);
+              let recursed = false;
+              for (const kn of kNames) {
+                const numK = Number(kn);
+                if (Number.isInteger(numK) && numK >= 0 && String(numK) === kn && rhsType) {
+                  for (const elemType of ta.getIterableElementTypes(
+                    rhsType,
+                    tupleOffset + i + numK,
+                    false,
+                  )) {
+                    recursed = true;
+                    checkDestructAssignAmbient(pa.initializer, elemType);
+                  }
+                }
+              }
+              if (!recursed) checkDestructAssignAmbient(pa.initializer, undefined);
+            }
+          }
+          continue;
+        }
+        const elemTypes = rhsType ? ta.getIterableElementTypes(rhsType, tupleOffset + i, false) : [];
+        if (elemTypes.length > 0) {
+          for (const elemType of elemTypes) {
+            checkDestructAssignAmbient(el, elemType);
+          }
+        } else {
+          checkDestructAssignAmbient(el, undefined);
+        }
       }
     }
   };
 
   for (const item of destructAssignChecks) {
     checkDestructAssignAmbient(item.lhs, typeOf(item.rhs), item.ambientBaseId);
+  }
+  for (const item of forOfDestructChecks) {
+    const iterType = typeOf(item.expr);
+    const elems = iterType
+      ? item.isAwait
+        ? ta.getAsyncIterableElementTypes(iterType)
+        : ta.getIterableElementTypes(iterType, 0, true)
+      : [];
+    if (elems.length > 0) {
+      for (const elemType of elems) {
+        checkDestructAssignAmbient(item.lhs, elemType);
+      }
+    } else {
+      checkDestructAssignAmbient(item.lhs, undefined);
+    }
   }
 
   // Map tsgo semantic diagnostics: suppress ambient-global TS codes covered by E5001 and normalize all TS70xx -> E1004.
@@ -2425,1221 +2330,37 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
     emit(`TS${d.code}`, d.pos, Math.max(d.pos, d.end), d.text);
   }
 
-  // E1004 (Option A): Catch external .d.ts / lib `any` inflow while permitting safe evolving let / [].
-  const emittedExternalAnyNodes = new Set<Node>();
-  const isSymbolLocallyReportedE1004 = (sym: TsSymbol | undefined): boolean => {
-    if (!sym || !host.isSymbolDeclaredOnlyInFile(sym, sf)) return false;
-    return sym.declarations.some((d) => {
-      const resolved = d.resolve();
-      return (
-        resolved !== undefined &&
-        spanOverlapsAny(resolved.getStart(sf), resolved.getEnd(), e1004Spans)
-      );
-    });
-  };
-  const isLocalAnyDeclaredExpr = (expr: Node): boolean => {
-    const inner = unwrapParens(expr);
-    if (inner.kind !== SyntaxKind.Identifier) return false;
-    const sym = host.getSymbolAtLocation(inner);
-    if (!sym || !host.isSymbolDeclaredOnlyInFile(sym, sf)) return false;
-    if (isSymbolLocallyReportedE1004(sym)) return true;
-    const declType = host.getDeclaredSymbolType(sym);
-    if (!declType || !host.containsAnyValue(declType)) return false;
-    return (
-      isSymbolLocallyReportedE1004(declType.getAliasSymbol()) ||
-      isSymbolLocallyReportedE1004(declType.getSymbol())
-    );
-  };
+  runExternalAnyChecks({
+    host,
+    sf,
+    emitNode,
+    typeOf,
+    e1004Spans,
+    e5001TargetNodes,
+    externalAnyChecks,
+    destructAssignChecks,
+    forOfDestructChecks,
+  });
 
-  const checkOrder = (kind: (typeof externalAnyChecks)[number]["kind"]): number =>
-    kind === "binding" || kind === "for-of" ? 1 : 0;
-  const sortedExternalAny = [...externalAnyChecks].sort(
-    (a, b) =>
-      checkOrder(a.kind) - checkOrder(b.kind) ||
-      a.node.getEnd() - b.node.getEnd() ||
-      b.node.getStart(sf) - a.node.getStart(sf),
-  );
-  for (const item of sortedExternalAny) {
-    const t = typeOf(item.node);
-    if (!t) continue;
-    const start = item.node.getStart(sf);
-    const end = item.node.getEnd();
-    if (spanOverlapsAny(start, end, e1004Spans)) continue;
-    if (e5001TargetNodes.has(item.node)) continue;
-    if (item.parentExpr && e5001TargetNodes.has(unwrapParens(item.parentExpr))) continue;
-    if (item.quarantineTarget) {
-      const qt = typeOf(item.quarantineTarget);
-      if (qt && host.isUnknownType(qt)) continue;
-    }
-
-    const deferMemberCheck =
-      item.kind !== "param" &&
-      !host.isAnyType(t) &&
-      (isAccessBase(item.node) ||
-        isCallCallee(item.node) ||
-        isObjectDestructSource(item.node));
-    if (deferMemberCheck) continue;
-
-    if (item.kind === "param") {
-      if (!host.containsAnyValue(t)) continue;
-    } else if (item.kind === "id" || item.kind === "shorthand") {
-      const sym =
-        item.kind === "shorthand"
-          ? host.getShorthandValueSymbol(item.node)
-          : host.getSymbolAtLocation(item.node);
-      if (host.isDeclaredOutsideFile(sym, sf)) {
-        if (!host.containsAnyValue(t)) continue;
-      } else {
-        // Local variable narrowed to `any` / `any[]` by an external predicate (e.g. `Array.isArray(x)`).
-        if (!sym || !host.containsDirectAny(t) || host.isEvolvingArrayType(t)) continue;
-        const declType = host.getDeclaredSymbolType(sym);
-        if (!declType || host.containsAnyValue(declType)) continue;
-      }
-    } else if (item.kind === "call") {
-      if (!host.containsAnyValue(t)) continue;
-      if (host.getResolvedCallSourcePath(item.node) === sf.path) continue;
-      if (item.parentExpr && isLocalAnyDeclaredExpr(item.parentExpr)) continue;
-    } else if (item.kind === "prop") {
-      if (!host.containsAnyValue(t)) continue;
-      const propSym = host.getSymbolAtLocation(item.node);
-      if (host.isSymbolDeclaredOnlyInFile(propSym, sf)) continue;
-      if (item.parentExpr && isLocalAnyDeclaredExpr(item.parentExpr)) continue;
-    } else if (item.kind === "elem") {
-      if (!host.containsAnyValue(t)) continue;
-      if (item.parentExpr && isLocalAnyDeclaredExpr(item.parentExpr)) continue;
-    } else if (item.kind === "await") {
-      if (!host.containsAnyValue(t)) continue;
-      if (item.parentExpr && emittedExternalAnyNodes.has(unwrapParens(item.parentExpr))) continue;
-      if (item.parentExpr && isLocalAnyDeclaredExpr(item.parentExpr)) continue;
-    } else if (item.kind === "binding") {
-      if (!host.containsAnyValue(t)) continue;
-      const be = item.node as ts.BindingElement;
-      const pat = item.parentExpr;
-      if (pat?.kind === SyntaxKind.ObjectBindingPattern) {
-        const containerType = typeOf(pat);
-        const propName =
-          !be.propertyName && be.name?.kind === SyntaxKind.Identifier
-            ? (be.name as ts.Identifier).text
-            : be.propertyName &&
-                (be.propertyName.kind === SyntaxKind.Identifier ||
-                  be.propertyName.kind === SyntaxKind.StringLiteral ||
-                  be.propertyName.kind === SyntaxKind.NoSubstitutionTemplateLiteral)
-              ? (
-                  be.propertyName as
-                    | ts.Identifier
-                    | ts.StringLiteral
-                    | ts.NoSubstitutionTemplateLiteral
-                ).text
-              : undefined;
-        if (containerType && propName !== undefined) {
-          const propSym = host.getPropertyOfType(containerType, propName);
-          if (host.isSymbolDeclaredOnlyInFile(propSym, sf)) continue;
-        }
-      } else if (pat?.kind === SyntaxKind.ArrayBindingPattern) {
-        const init =
-          pat.parent?.kind === SyntaxKind.VariableDeclaration
-            ? (pat.parent as ts.VariableDeclaration).initializer
-            : undefined;
-        if (init && emittedExternalAnyNodes.has(unwrapParens(init))) continue;
-        if (init && isLocalAnyDeclaredExpr(init)) continue;
-      }
-    } else if (item.kind === "for-of") {
-      if (!host.containsAnyValue(t)) continue;
-      if (item.parentExpr && emittedExternalAnyNodes.has(unwrapParens(item.parentExpr))) continue;
-      if (item.parentExpr && isLocalAnyDeclaredExpr(item.parentExpr)) continue;
-    }
-
-    emittedExternalAnyNodes.add(item.node);
-    emitNode(
-      "E1004",
-      item.node,
-      "External 'any' inflow is forbidden; narrow via an explicit ': unknown' boundary",
-      { kind: "external-any" },
-    );
-  }
-
-  // E1004: Catch external `any` flowing through destructuring assignments (e.g. `({ a } = extObj)`).
-  const getDestructObjectPropTypes = (
-    prop: ts.ObjectLiteralElementLike,
-    rhsType: Type,
-    destructuredKeys: Set<string>,
-  ): readonly Type[] => {
-    if (prop.kind === SyntaxKind.ShorthandPropertyAssignment) {
-      const sp = prop as ts.ShorthandPropertyAssignment;
-      if (sp.name.kind !== SyntaxKind.Identifier) return [];
-      const key = (sp.name as ts.Identifier).text;
-      destructuredKeys.add(key);
-      return host.getExternalPropertyTypes(rhsType, key, sf);
-    }
-    if (prop.kind === SyntaxKind.PropertyAssignment) {
-      const name = (prop as ts.PropertyAssignment).name;
-      if (
-        name.kind === SyntaxKind.Identifier ||
-        name.kind === SyntaxKind.StringLiteral ||
-        name.kind === SyntaxKind.NoSubstitutionTemplateLiteral
-      ) {
-        const key = (name as ts.Identifier | ts.StringLiteral | ts.NoSubstitutionTemplateLiteral).text;
-        destructuredKeys.add(key);
-        return host.getExternalPropertyTypes(rhsType, key, sf);
-      }
-      if (name.kind === SyntaxKind.NumericLiteral) {
-        const key = String(Number((name as ts.NumericLiteral).text));
-        destructuredKeys.add(key);
-        return host.getExternalPropertyTypes(rhsType, key, sf);
-      }
-      if (name.kind === SyntaxKind.ComputedPropertyName) {
-        const ct = typeOf((name as ts.ComputedPropertyName).expression);
-        if (ct) {
-          const staticKey = host.getStaticPropertyKey(ct);
-          if (staticKey !== undefined) destructuredKeys.add(staticKey);
-          return host.getExternalComputedPropertyTypes(rhsType, ct, sf);
-        }
-      }
-    }
-    return [];
-  };
-
-  const emitDestructExternalAny = (target: Node): void => {
-    if (!spanOverlapsAny(target.getStart(sf), target.getEnd(), e1004Spans)) {
-      emitNode(
-        "E1004",
-        target,
-        "External 'any' inflow is forbidden; narrow via an explicit ': unknown' boundary",
-        { kind: "external-any" },
-      );
-    }
-  };
-
-  const checkDestructObjectPropTarget = (
-    prop: ts.ObjectLiteralElementLike,
-    propTypes: readonly Type[],
-  ): void => {
-    for (const propType of propTypes) {
-      if (prop.kind === SyntaxKind.ShorthandPropertyAssignment) {
-        const sym = host.getShorthandValueSymbol(prop);
-        const targetType = (sym ? host.getDeclaredSymbolType(sym) : undefined) ?? typeOf(prop);
-        if (targetType && host.isUnknownType(targetType)) continue;
-        if (host.containsAnyValue(propType)) {
-          emitDestructExternalAny(prop);
-        }
-      } else if (prop.kind === SyntaxKind.PropertyAssignment) {
-        checkDestructAssignExternalAny((prop as ts.PropertyAssignment).initializer, propType, prop);
-      }
-    }
-  };
-
-  const checkArraySliceObjectDestruct = (
-    objLit: ts.ObjectLiteralExpression,
-    rhsType: Type,
-    startIndex: number,
-  ): void => {
-    const destructuredIndices = new Set<number>();
-    const spreadProps: ts.SpreadAssignment[] = [];
-    for (const prop of objLit.properties) {
-      if (prop.kind === SyntaxKind.SpreadAssignment) {
-        spreadProps.push(prop as ts.SpreadAssignment);
-        continue;
-      }
-      if (e5001TargetNodes.has(prop)) continue;
-      let staticKey: string | undefined;
-      if (prop.kind === SyntaxKind.ShorthandPropertyAssignment) {
-        const sp = prop as ts.ShorthandPropertyAssignment;
-        if (sp.name.kind === SyntaxKind.Identifier) staticKey = (sp.name as ts.Identifier).text;
-      } else if (prop.kind === SyntaxKind.PropertyAssignment) {
-        const name = (prop as ts.PropertyAssignment).name;
-        if (
-          name.kind === SyntaxKind.Identifier ||
-          name.kind === SyntaxKind.StringLiteral ||
-          name.kind === SyntaxKind.NoSubstitutionTemplateLiteral
-        ) {
-          staticKey = (name as ts.Identifier | ts.StringLiteral | ts.NoSubstitutionTemplateLiteral)
-            .text;
-        } else if (name.kind === SyntaxKind.NumericLiteral) {
-          staticKey = String(Number((name as ts.NumericLiteral).text));
-        } else if (name.kind === SyntaxKind.ComputedPropertyName) {
-          const ct = typeOf((name as ts.ComputedPropertyName).expression);
-          if (ct) staticKey = host.getStaticPropertyKey(ct);
-        }
-      }
-      if (staticKey === "length") continue;
-      if (staticKey !== undefined) {
-        const relIdx = Number(staticKey);
-        if (Number.isInteger(relIdx) && relIdx >= 0 && String(relIdx) === staticKey) {
-          destructuredIndices.add(relIdx);
-          checkDestructObjectPropTarget(
-            prop,
-            host.getIterableElementTypes(rhsType, startIndex + relIdx, false),
-          );
-          continue;
-        }
-      }
-      checkDestructObjectPropTarget(prop, host.getIterableElementTypes(rhsType, startIndex, true));
-    }
-    for (const sp of spreadProps) {
-      if (e5001TargetNodes.has(sp)) continue;
-      const restTarget = unwrapParens(sp.expression);
-      const restType = typeOf(restTarget);
-      if (restType && host.isUnknownType(restType)) continue;
-      if (host.hasIterableAnyOutsideIndices(rhsType, startIndex, destructuredIndices)) {
-        emitDestructExternalAny(sp);
-      }
-    }
-  };
-
-  const checkDestructAssignExternalAny = (
-    lhsNode: Node,
-    rhsType: Type | undefined,
-    reportNode?: Node,
-    tupleOffset = 0,
-  ): void => {
-    if (!rhsType) return;
-    const inner = unwrapParens(lhsNode);
-    if (
-      inner.kind === SyntaxKind.BinaryExpression &&
-      (inner as ts.BinaryExpression).operatorToken.kind === SyntaxKind.EqualsToken
-    ) {
-      checkDestructAssignExternalAny(
-        (inner as ts.BinaryExpression).left,
-        rhsType,
-        reportNode,
-        tupleOffset,
-      );
-      return;
-    }
-    if (inner.kind === SyntaxKind.ObjectLiteralExpression) {
-      if (host.isAnyType(rhsType)) {
-        emitDestructExternalAny(reportNode ?? inner);
-        return;
-      }
-      const destructuredKeys = new Set<string>();
-      const spreadProps: ts.SpreadAssignment[] = [];
-      for (const prop of (inner as ts.ObjectLiteralExpression).properties) {
-        if (prop.kind === SyntaxKind.SpreadAssignment) {
-          spreadProps.push(prop as ts.SpreadAssignment);
-          continue;
-        }
-        if (e5001TargetNodes.has(prop)) continue;
-        const propTypes = getDestructObjectPropTypes(prop, rhsType, destructuredKeys);
-        checkDestructObjectPropTarget(prop, propTypes);
-      }
-      for (const sp of spreadProps) {
-        if (e5001TargetNodes.has(sp)) continue;
-        const restTarget = unwrapParens(sp.expression);
-        const restType = typeOf(restTarget);
-        if (restType && host.isUnknownType(restType)) continue;
-        if (host.hasExternalAnyOutsideKeys(rhsType, destructuredKeys, sf)) {
-          emitDestructExternalAny(sp);
-        }
-      }
-      return;
-    }
-    if (inner.kind === SyntaxKind.ArrayLiteralExpression) {
-      if (host.isAnyType(rhsType)) {
-        emitDestructExternalAny(reportNode ?? inner);
-        return;
-      }
-      const els = (inner as ts.ArrayLiteralExpression).elements;
-      for (let i = 0; i < els.length; i++) {
-        const el = els[i]!;
-        if (el.kind === SyntaxKind.OmittedExpression) continue;
-        if (el.kind === SyntaxKind.SpreadElement) {
-          const spreadTarget = unwrapParens((el as ts.SpreadElement).expression);
-          if (spreadTarget.kind === SyntaxKind.ArrayLiteralExpression) {
-            checkDestructAssignExternalAny(spreadTarget, rhsType, undefined, tupleOffset + i);
-          } else if (spreadTarget.kind === SyntaxKind.ObjectLiteralExpression) {
-            checkArraySliceObjectDestruct(
-              spreadTarget as ts.ObjectLiteralExpression,
-              rhsType,
-              tupleOffset + i,
-            );
-          } else {
-            for (const restElemType of host.getIterableElementTypes(rhsType, tupleOffset + i, true)) {
-              checkDestructAssignExternalAny(spreadTarget, restElemType);
-            }
-          }
-          continue;
-        }
-        for (const elemType of host.getIterableElementTypes(rhsType, tupleOffset + i, false)) {
-          checkDestructAssignExternalAny(el, elemType);
-        }
-      }
-      return;
-    }
-    // Leaf assignment target (Identifier, PropertyAccessExpression, ElementAccessExpression, etc.)
-    const targetType = typeOf(inner);
-    if (targetType && host.isUnknownType(targetType)) return;
-    if (host.containsAnyValue(rhsType)) {
-      emitDestructExternalAny(reportNode ?? inner);
-    }
-  };
-
-  for (const item of destructAssignChecks) {
-    const rhs = unwrapParens(item.rhs);
-    if (
-      emittedExternalAnyNodes.has(rhs) ||
-      (rhs.kind === SyntaxKind.AwaitExpression &&
-        emittedExternalAnyNodes.has(unwrapParens((rhs as ts.AwaitExpression).expression))) ||
-      isLocalAnyDeclaredExpr(rhs) ||
-      spanOverlapsAny(rhs.getStart(sf), rhs.getEnd(), e1004Spans)
-    ) {
-      continue;
-    }
-    if (
-      item.lhs.kind === SyntaxKind.ArrayLiteralExpression &&
-      rhs.kind === SyntaxKind.ArrayLiteralExpression
-    ) {
-      continue;
-    }
-    checkDestructAssignExternalAny(item.lhs, typeOf(item.rhs));
-  }
-
-  // E2002: Mutable array & mutable tuple covariance checks (exempting fresh array/tuple literals).
-  const emittedVarianceSpans = new Set<string>();
-  const extraReturnTargets = new Map<Node, Type[]>();
-  const addExtraReturnTarget = (fnNode: Node, target: Type): void => {
-    let arr = extraReturnTargets.get(fnNode);
-    if (!arr) {
-      arr = [];
-      extraReturnTargets.set(fnNode, arr);
-    }
-    if (!arr.some((t) => t.id === target.id)) arr.push(target);
-  };
-  const emitVariance = (node: Node, v: VarianceViolation): void => {
-    const start = node.getStart(sf);
-    const end = node.getEnd();
-    const key = `${start}:${end}`;
-    if (emittedVarianceSpans.has(key)) return;
-    emittedVarianceSpans.add(key);
-    const label = v.kind === "mutable-tuple-covariance" ? "mutable tuple" : "mutable array";
-    emit(
-      "E2002",
-      start,
-      end,
-      `Unsound covariant assignment of ${label} '${v.source}' to '${v.target}'; use 'readonly' or copy with '[...]'`,
-      { kind: v.kind, source: v.source, target: v.target },
-    );
-  };
-
-  const getStaticObjectLitPropKey = (name: ts.PropertyName): string | undefined => {
-    if (
-      name.kind === SyntaxKind.Identifier ||
-      name.kind === SyntaxKind.StringLiteral ||
-      name.kind === SyntaxKind.NoSubstitutionTemplateLiteral
-    ) {
-      return (name as ts.Identifier | ts.StringLiteral | ts.NoSubstitutionTemplateLiteral).text;
-    }
-    if (name.kind === SyntaxKind.NumericLiteral) {
-      return String(Number((name as ts.NumericLiteral).text));
-    }
-    if (name.kind === SyntaxKind.ComputedPropertyName) {
-      const ct = host.getTypeAtLocation((name as ts.ComputedPropertyName).expression);
-      return ct ? host.getStaticPropertyKey(ct) : undefined;
-    }
-    return undefined;
-  };
-
-  const checkSpreadElemVariance = (
-    spreadNode: ts.SpreadElement,
-    elemTargets: readonly Type[],
-    spreadType: Type,
-    index: number,
-    isRest: boolean,
-  ): void => {
-    for (const sElem of host.getIterableElementTypes(spreadType, index, isRest)) {
-      for (const te of elemTargets) {
-        const v = host.findMutableVarianceViolation(sElem, te);
-        if (v) {
-          emitVariance(spreadNode, v);
-          return;
-        }
-      }
-    }
-  };
-
-  const flattenFreshArrayElements = (els: readonly Node[], out: Node[] = []): Node[] => {
-    for (const el of els) {
-      if (el.kind === SyntaxKind.SpreadElement) {
-        const innerSpread = unwrapParens((el as ts.SpreadElement).expression);
-        if (innerSpread.kind === SyntaxKind.ArrayLiteralExpression) {
-          flattenFreshArrayElements((innerSpread as ts.ArrayLiteralExpression).elements, out);
-          continue;
-        }
-      }
-      out.push(el);
-    }
-    return out;
-  };
-
-  const getObjPropTargets = (mt: Type, name: ts.PropertyName): readonly Type[] => {
-    const staticKey = getStaticObjectLitPropKey(name);
-    if (staticKey !== undefined) return host.getTargetPropertyTypes(mt, staticKey);
-    if (name.kind === SyntaxKind.ComputedPropertyName) {
-      const kt = host.getTypeAtLocation((name as ts.ComputedPropertyName).expression);
-      return kt ? host.getTargetComputedPropertyTypes(mt, kt) : [];
-    }
-    return [];
-  };
-
-  const checkObjSpreadExpr = (
-    sp: ts.SpreadAssignment,
-    expr: Node,
-    mt: Type,
-    excluded: ReadonlySet<string>,
-    stripNullish = false,
-  ): void => {
-    const inner = unwrapParens(expr);
-    if (inner.kind === SyntaxKind.SatisfiesExpression) {
-      checkObjSpreadExpr(sp, (inner as ts.SatisfiesExpression).expression, mt, excluded, stripNullish);
-      return;
-    }
-    if (inner.kind === SyntaxKind.ConditionalExpression) {
-      const c = inner as ts.ConditionalExpression;
-      checkObjSpreadExpr(sp, c.whenTrue, mt, excluded, stripNullish);
-      checkObjSpreadExpr(sp, c.whenFalse, mt, excluded, stripNullish);
-      return;
-    }
-    if (inner.kind === SyntaxKind.BinaryExpression) {
-      const b = inner as ts.BinaryExpression;
-      if (b.operatorToken.kind === SyntaxKind.CommaToken) {
-        checkObjSpreadExpr(sp, b.right, mt, excluded, stripNullish);
-        return;
-      }
-      if (b.operatorToken.kind === SyntaxKind.QuestionQuestionToken) {
-        checkObjSpreadExpr(sp, b.left, mt, excluded, true);
-        checkObjSpreadExpr(sp, b.right, mt, excluded, stripNullish);
-        return;
-      }
-    }
-    if (inner.kind === SyntaxKind.ObjectLiteralExpression) {
-      checkObjLitProperties((inner as ts.ObjectLiteralExpression).properties, mt, excluded);
-      return;
-    }
-    let spreadType = host.getTypeAtLocation(inner);
-    if (!spreadType) return;
-    if (stripNullish) spreadType = host.getNonNullableType(spreadType);
-    const v = host.findMutableVarianceViolation(spreadType, mt, excluded);
-    if (v) emitVariance(sp, v);
-  };
-
-  const checkObjLitProperties = (
-    props: readonly ts.ObjectLiteralElementLike[],
-    mt: Type,
-    inheritedExcluded?: ReadonlySet<string>,
-  ): void => {
-    // Track static property keys overwritten after each index so `{ ...src, xs: fresh }` ignores `src.xs`.
-    const overwrittenAfter: Set<string>[] = Array.from({ length: props.length }, () => new Set<string>());
-    const trailingKeys = new Set<string>(inheritedExcluded);
-    for (let i = props.length - 1; i >= 0; i--) {
-      overwrittenAfter[i] = new Set(trailingKeys);
-      const p = props[i]!;
-      if (p.kind === SyntaxKind.ShorthandPropertyAssignment) {
-        const sp = p as ts.ShorthandPropertyAssignment;
-        if (sp.name.kind === SyntaxKind.Identifier) trailingKeys.add((sp.name as ts.Identifier).text);
-      } else if (p.kind === SyntaxKind.PropertyAssignment) {
-        const key = getStaticObjectLitPropKey((p as ts.PropertyAssignment).name);
-        if (key !== undefined) trailingKeys.add(key);
-      } else if (
-        p.kind === SyntaxKind.MethodDeclaration ||
-        p.kind === SyntaxKind.GetAccessor ||
-        p.kind === SyntaxKind.SetAccessor
-      ) {
-        const key = getStaticObjectLitPropKey(
-          (p as ts.MethodDeclaration | ts.GetAccessorDeclaration | ts.SetAccessorDeclaration).name,
-        );
-        if (key !== undefined) trailingKeys.add(key);
-      }
-    }
-    for (let i = 0; i < props.length; i++) {
-      const prop = props[i]!;
-      const excl = overwrittenAfter[i]!;
-      if (prop.kind === SyntaxKind.PropertyAssignment) {
-        const pa = prop as ts.PropertyAssignment;
-        const staticKey = getStaticObjectLitPropKey(pa.name);
-        if (staticKey !== undefined && excl.has(staticKey)) continue;
-        for (const pt of getObjPropTargets(mt, pa.name)) {
-          checkValueFlow(pa.initializer, pt);
-        }
-      } else if (prop.kind === SyntaxKind.ShorthandPropertyAssignment) {
-        const sp = prop as ts.ShorthandPropertyAssignment;
-        if (sp.name.kind === SyntaxKind.Identifier) {
-          const nameText = (sp.name as ts.Identifier).text;
-          if (excl.has(nameText)) continue;
-          const valType = typeOf(sp) ?? host.getTypeAtLocation(sp);
-          if (valType) {
-            for (const pt of host.getTargetPropertyTypes(mt, nameText)) {
-              const v = host.findMutableVarianceViolation(valType, pt);
-              if (v) {
-                emitVariance(sp, v);
-                break;
-              }
-            }
-          }
-        }
-      } else if (prop.kind === SyntaxKind.MethodDeclaration) {
-        const md = prop as ts.MethodDeclaration;
-        const staticKey = getStaticObjectLitPropKey(md.name);
-        if (staticKey !== undefined && excl.has(staticKey)) continue;
-        const mdType = host.getTypeAtLocation(md);
-        for (const pt of getObjPropTargets(mt, md.name)) {
-          for (const ctxFn of host.getContextualFunctionTargets(pt, mdType)) {
-            for (let k = 0; k < md.parameters.length; k++) {
-              const p = md.parameters[k]!;
-              if (!p.type) continue;
-              const inlineParamType = host.getTypeFromTypeNode(p.type);
-              const ctxParamType = k < ctxFn.params.length ? ctxFn.params[k] : ctxFn.restElem;
-              if (inlineParamType && ctxParamType) {
-                const v = host.findMutableVarianceViolation(ctxParamType, inlineParamType);
-                if (v) emitVariance(p, v);
-              }
-            }
-            if (ctxFn.returnType) {
-              addExtraReturnTarget(
-                md,
-                isAsyncFn(md) ? host.unwrapPromiseType(ctxFn.returnType) : ctxFn.returnType,
-              );
-            }
-          }
-        }
-      } else if (prop.kind === SyntaxKind.GetAccessor) {
-        const ga = prop as ts.GetAccessorDeclaration;
-        const staticKey = getStaticObjectLitPropKey(ga.name);
-        if (staticKey !== undefined && excl.has(staticKey)) continue;
-        for (const pt of getObjPropTargets(mt, ga.name)) {
-          addExtraReturnTarget(ga, pt);
-        }
-      } else if (prop.kind === SyntaxKind.SpreadAssignment) {
-        const sp = prop as ts.SpreadAssignment;
-        checkObjSpreadExpr(sp, sp.expression, mt, excl);
-      }
-    }
-  };
-
-  const checkValueFlow = (
-    expr: Node,
-    targetType: Type,
-    stripSourceNullish = false,
-    unwrapSourcePromise = false,
-  ): void => {
-    if (!host.containsMutableArrayOrTuple(targetType)) return;
-    const inner = unwrapParens(expr);
-
-    if (inner.kind === SyntaxKind.SatisfiesExpression) {
-      checkValueFlow(
-        (inner as ts.SatisfiesExpression).expression,
-        targetType,
-        stripSourceNullish,
-        unwrapSourcePromise,
-      );
-      return;
-    }
-    if (inner.kind === SyntaxKind.ConditionalExpression) {
-      const c = inner as ts.ConditionalExpression;
-      checkValueFlow(c.whenTrue, targetType, stripSourceNullish, unwrapSourcePromise);
-      checkValueFlow(c.whenFalse, targetType, stripSourceNullish, unwrapSourcePromise);
-      return;
-    }
-    if (inner.kind === SyntaxKind.BinaryExpression) {
-      const b = inner as ts.BinaryExpression;
-      if (b.operatorToken.kind === SyntaxKind.CommaToken) {
-        checkValueFlow(b.right, targetType, stripSourceNullish, unwrapSourcePromise);
-        return;
-      }
-      if (b.operatorToken.kind === SyntaxKind.QuestionQuestionToken) {
-        checkValueFlow(b.left, targetType, true, unwrapSourcePromise);
-        checkValueFlow(b.right, targetType, stripSourceNullish, unwrapSourcePromise);
-        return;
-      }
-    }
-
-    if (inner.kind === SyntaxKind.ArrayLiteralExpression) {
-      const litType = typeOf(inner) ?? host.getTypeAtLocation(inner);
-      const matchedTargets = litType
-        ? host.getMatchingUnionTargets(litType, targetType)
-        : [targetType];
-      const flatEls = flattenFreshArrayElements((inner as ts.ArrayLiteralExpression).elements);
-      let lastSpreadIdx = -1;
-      for (let i = flatEls.length - 1; i >= 0; i--) {
-        if (flatEls[i]!.kind === SyntaxKind.SpreadElement) {
-          lastSpreadIdx = i;
-          break;
-        }
-      }
-      for (const mt of matchedTargets) {
-        if (!host.containsMutableArrayOrTuple(mt)) continue;
-        const tupleTrailing = host.getTupleTrailingCount(mt);
-        const trailingNonSpread = lastSpreadIdx >= 0 ? flatEls.length - 1 - lastSpreadIdx : 0;
-        const matchedTrailing =
-          lastSpreadIdx >= 0 ? Math.min(trailingNonSpread, tupleTrailing) : 0;
-        const mainEnd = flatEls.length - matchedTrailing;
-        let idx = 0;
-        let sawSpread = false;
-        for (let i = 0; i < mainEnd; i++) {
-          const el = flatEls[i]!;
-          if (el.kind === SyntaxKind.OmittedExpression) {
-            idx++;
-            continue;
-          }
-          if (el.kind === SyntaxKind.SpreadElement) {
-            const sp = el as ts.SpreadElement;
-            const spreadType = host.getTypeAtLocation(sp.expression);
-            if (spreadType) {
-              const fixedLen = !sawSpread ? host.getFixedTupleLength(spreadType) : undefined;
-              if (fixedLen !== undefined) {
-                for (let k = 0; k < fixedLen; k++) {
-                  const te = host.getTargetArrayElementTypes(mt, idx + k, false);
-                  checkSpreadElemVariance(sp, te, spreadType, k, false);
-                }
-                idx += fixedLen;
-                continue;
-              }
-              const te = host.getTargetArrayElementTypes(mt, idx, true, matchedTrailing);
-              checkSpreadElemVariance(sp, te, spreadType, 0, true);
-            }
-            sawSpread = true;
-            continue;
-          }
-          for (const te of host.getTargetArrayElementTypes(mt, idx, sawSpread, matchedTrailing)) {
-            checkValueFlow(el, te);
-          }
-          idx++;
-        }
-        for (let k = 0; k < matchedTrailing; k++) {
-          const el = flatEls[flatEls.length - 1 - k]!;
-          if (el.kind === SyntaxKind.OmittedExpression) continue;
-          for (const te of host.getTargetTrailingElementTypes(mt, k)) {
-            checkValueFlow(el, te);
-          }
-        }
-      }
-      return;
-    }
-
-    if (inner.kind === SyntaxKind.ObjectLiteralExpression) {
-      const litType = typeOf(inner) ?? host.getTypeAtLocation(inner);
-      const matchedTargets = litType
-        ? host.getMatchingUnionTargets(litType, targetType)
-        : [targetType];
-      const props = (inner as ts.ObjectLiteralExpression).properties;
-      for (const mt of matchedTargets) {
-        if (!host.containsMutableArrayOrTuple(mt)) continue;
-        checkObjLitProperties(props, mt);
-      }
-      return;
-    }
-
-    if (inner.kind === SyntaxKind.ArrowFunction || inner.kind === SyntaxKind.FunctionExpression) {
-      const fn = inner as ts.ArrowFunction | ts.FunctionExpression;
-      const fnType = typeOf(fn) ?? host.getTypeAtLocation(fn);
-      const fnIsAsync = isAsyncFn(fn);
-      for (const ctxFn of host.getContextualFunctionTargets(targetType, fnType)) {
-        for (let i = 0; i < fn.parameters.length; i++) {
-          const p = fn.parameters[i]!;
-          if (!p.type) continue;
-          const inlineParamType = host.getTypeFromTypeNode(p.type);
-          const ctxParamType = i < ctxFn.params.length ? ctxFn.params[i] : ctxFn.restElem;
-          if (inlineParamType && ctxParamType) {
-            // Contravariant parameter position: caller supplies `ctxParamType` into `inlineParamType`.
-            const v = host.findMutableVarianceViolation(ctxParamType, inlineParamType);
-            if (v) emitVariance(p, v);
-          }
-        }
-        if (ctxFn.returnType) {
-          const effRet = fnIsAsync ? host.unwrapPromiseType(ctxFn.returnType) : ctxFn.returnType;
-          if (
-            inner.kind === SyntaxKind.ArrowFunction &&
-            (fn as ts.ArrowFunction).body.kind !== SyntaxKind.Block
-          ) {
-            checkValueFlow((fn as ts.ArrowFunction).body, effRet, false, fnIsAsync);
-          } else {
-            addExtraReturnTarget(fn, effRet);
-          }
-        }
-      }
-      return;
-    }
-
-    if (inner.kind === SyntaxKind.CallExpression || inner.kind === SyntaxKind.NewExpression) {
-      const callOrNew = inner as ts.CallExpression | ts.NewExpression;
-      const args = callOrNew.arguments;
-      if (args && args.length === 1 && args[0]!.kind !== SyntaxKind.SpreadElement) {
-        const freshBuiltin = host.getFreshBuiltinContainerTarget(
-          callOrNew,
-          targetType,
-          unwrapSourcePromise,
-        );
-        if (freshBuiltin) {
-          const arg0 = unwrapParens(args[0]!);
-          if (freshBuiltin.kind === "promise") {
-            checkValueFlow(arg0, freshBuiltin.target, false, true);
-            return;
-          }
-          if (freshBuiltin.kind === "set" && arg0.kind === SyntaxKind.ArrayLiteralExpression) {
-            for (const el of flattenFreshArrayElements(
-              (arg0 as ts.ArrayLiteralExpression).elements,
-            )) {
-              if (el.kind === SyntaxKind.OmittedExpression) continue;
-              if (el.kind === SyntaxKind.SpreadElement) {
-                const sp = el as ts.SpreadElement;
-                const st = host.getTypeAtLocation(sp.expression);
-                if (st) checkSpreadElemVariance(sp, [freshBuiltin.elemTarget], st, 0, true);
-              } else {
-                checkValueFlow(el, freshBuiltin.elemTarget);
-              }
-            }
-            return;
-          }
-          if (freshBuiltin.kind === "map" && arg0.kind === SyntaxKind.ArrayLiteralExpression) {
-            const entries = flattenFreshArrayElements(
-              (arg0 as ts.ArrayLiteralExpression).elements,
-            );
-            let allTupleLiterals = true;
-            for (const ent of entries) {
-              const innerEnt = unwrapParens(ent);
-              if (innerEnt.kind !== SyntaxKind.ArrayLiteralExpression) {
-                allTupleLiterals = false;
-                break;
-              }
-              const pair = (innerEnt as ts.ArrayLiteralExpression).elements;
-              if (pair.some((p) => p.kind === SyntaxKind.SpreadElement)) {
-                allTupleLiterals = false;
-                break;
-              }
-              if (pair[0] && freshBuiltin.keyTarget) checkValueFlow(pair[0], freshBuiltin.keyTarget);
-              if (pair[1] && freshBuiltin.valTarget) checkValueFlow(pair[1], freshBuiltin.valTarget);
-            }
-            if (allTupleLiterals) return;
-          }
-        }
-      }
-    }
-
-    let srcType = typeOf(inner) ?? host.getTypeAtLocation(inner);
-    if (!srcType) return;
-    if (stripSourceNullish) srcType = host.getNonNullableType(srcType);
-    const candidates = unwrapSourcePromise ? host.unwrapAwaitedTypes(srcType) : [srcType];
-    for (const cand of candidates) {
-      const violation = host.findMutableVarianceViolation(cand, targetType);
-      if (violation) {
-        emitVariance(inner, violation);
-        return;
-      }
-    }
-  };
-
-  for (const item of varianceExprTargetChecks) {
-    const targetType = host.getTypeFromTypeNode(item.targetTypeNode);
-    if (targetType) checkValueFlow(item.expr, targetType);
-  }
-
-  for (const item of varianceNodeTargetChecks) {
-    const targetType = typeOf(item.targetNode) ?? host.getTypeAtLocation(item.targetNode);
-    if (targetType) checkValueFlow(item.expr, targetType);
-  }
-
-  for (const item of varianceLhsAssignChecks) {
-    const targetType = host.getDeclaredTargetType(item.lhs);
-    if (targetType) checkValueFlow(item.rhs, targetType);
-  }
-
-  const checkDestructAssignVariance = (
-    lhsNode: Node,
-    rhsType: Type | undefined,
-    rhsExpr?: Node,
-  ): void => {
-    const inner = unwrapParens(lhsNode);
-    if (
-      inner.kind === SyntaxKind.BinaryExpression &&
-      (inner as ts.BinaryExpression).operatorToken.kind === SyntaxKind.EqualsToken
-    ) {
-      const b = inner as ts.BinaryExpression;
-      checkDestructAssignVariance(b.left, rhsType, rhsExpr);
-      const defTarget = host.getDeclaredTargetType(b.left);
-      if (defTarget) checkValueFlow(b.right, defTarget);
-      return;
-    }
-    if (inner.kind === SyntaxKind.ObjectLiteralExpression) {
-      const objProps = (inner as ts.ObjectLiteralExpression).properties;
-      const destructuredKeys = new Set<string>();
-      for (const prop of objProps) {
-        if (prop.kind === SyntaxKind.ShorthandPropertyAssignment) {
-          const sp = prop as ts.ShorthandPropertyAssignment;
-          if (sp.name.kind === SyntaxKind.Identifier) {
-            destructuredKeys.add((sp.name as ts.Identifier).text);
-          }
-        } else if (prop.kind === SyntaxKind.PropertyAssignment) {
-          const key = getStaticObjectLitPropKey((prop as ts.PropertyAssignment).name);
-          if (key !== undefined) destructuredKeys.add(key);
-        }
-      }
-      for (const prop of objProps) {
-        if (prop.kind === SyntaxKind.ShorthandPropertyAssignment) {
-          const sp = prop as ts.ShorthandPropertyAssignment;
-          const targetSym = host.getShorthandValueSymbol(sp);
-          const targetType = targetSym ? host.getDeclaredSymbolType(targetSym) : undefined;
-          if (targetType && sp.objectAssignmentInitializer) {
-            checkValueFlow(sp.objectAssignmentInitializer, targetType);
-          }
-          if (targetType && rhsType && sp.name.kind === SyntaxKind.Identifier) {
-            for (const propType of host.getTargetPropertyTypes(
-              rhsType,
-              (sp.name as ts.Identifier).text,
-            )) {
-              const v = host.findMutableVarianceViolation(propType, targetType);
-              if (v) {
-                emitVariance(sp, v);
-                break;
-              }
-            }
-          }
-        } else if (prop.kind === SyntaxKind.PropertyAssignment) {
-          const pa = prop as ts.PropertyAssignment;
-          if (!rhsType) {
-            checkDestructAssignVariance(pa.initializer, undefined);
-            continue;
-          }
-          const propTypes = getObjPropTargets(rhsType, pa.name);
-          if (propTypes.length === 0) {
-            checkDestructAssignVariance(pa.initializer, undefined);
-          } else {
-            for (const pt of propTypes) {
-              checkDestructAssignVariance(pa.initializer, pt);
-            }
-          }
-        } else if (prop.kind === SyntaxKind.SpreadAssignment && rhsType) {
-          const sp = prop as ts.SpreadAssignment;
-          const restExpr = unwrapParens(sp.expression);
-          const restTarget = host.getDeclaredTargetType(restExpr);
-          if (restTarget && host.containsMutableArrayOrTuple(restTarget)) {
-            const v = host.findMutableVarianceViolation(rhsType, restTarget, destructuredKeys);
-            if (v) emitVariance(restExpr, v);
-          }
-        }
-      }
-      return;
-    }
-    if (inner.kind === SyntaxKind.ArrayLiteralExpression) {
-      const rhsArr =
-        rhsExpr && unwrapParens(rhsExpr).kind === SyntaxKind.ArrayLiteralExpression
-          ? (unwrapParens(rhsExpr) as ts.ArrayLiteralExpression)
-          : undefined;
-      const els = (inner as ts.ArrayLiteralExpression).elements;
-      for (let i = 0; i < els.length; i++) {
-        const el = els[i]!;
-        if (el.kind === SyntaxKind.OmittedExpression) continue;
-        if (el.kind === SyntaxKind.SpreadElement) {
-          if (rhsType) {
-            const spExpr = unwrapParens((el as ts.SpreadElement).expression);
-            if (spExpr.kind === SyntaxKind.ArrayLiteralExpression) {
-              const nestedEls = (spExpr as ts.ArrayLiteralExpression).elements;
-              for (let j = 0; j < nestedEls.length; j++) {
-                const nel = nestedEls[j]!;
-                if (nel.kind === SyntaxKind.OmittedExpression) continue;
-                for (const sElem of host.getIterableElementTypes(rhsType, i + j, nel.kind === SyntaxKind.SpreadElement)) {
-                  checkDestructAssignVariance(nel, sElem);
-                }
-              }
-              continue;
-            }
-            if (spExpr.kind === SyntaxKind.ObjectLiteralExpression) {
-              for (const nProp of (spExpr as ts.ObjectLiteralExpression).properties) {
-                if (nProp.kind === SyntaxKind.PropertyAssignment) {
-                  const pa = nProp as ts.PropertyAssignment;
-                  const k = getStaticObjectLitPropKey(pa.name);
-                  const numK = k !== undefined ? Number(k) : NaN;
-                  if (Number.isInteger(numK) && numK >= 0) {
-                    for (const sElem of host.getIterableElementTypes(rhsType, i + numK, false)) {
-                      checkDestructAssignVariance(pa.initializer, sElem);
-                    }
-                  }
-                }
-              }
-              continue;
-            }
-            const restTargetType = host.getDeclaredTargetType(spExpr);
-            if (restTargetType && host.containsMutableArrayOrTuple(restTargetType)) {
-              const targetElems = host.getTargetArrayElementTypes(restTargetType, 0, true);
-              for (const sElem of host.getIterableElementTypes(rhsType, i, true)) {
-                for (const te of targetElems) {
-                  const v = host.findMutableVarianceViolation(sElem, te);
-                  if (v) {
-                    emitVariance(spExpr, v);
-                    break;
-                  }
-                }
-              }
-            }
-          }
-          continue;
-        }
-        const matchedRhsEl =
-          rhsArr &&
-          i < rhsArr.elements.length &&
-          !rhsArr.elements.slice(0, i + 1).some((re) => re.kind === SyntaxKind.SpreadElement)
-            ? rhsArr.elements[i]
-            : undefined;
-        if (matchedRhsEl && matchedRhsEl.kind !== SyntaxKind.OmittedExpression) {
-          const elInner = unwrapParens(el);
-          if (
-            elInner.kind !== SyntaxKind.ObjectLiteralExpression &&
-            elInner.kind !== SyntaxKind.ArrayLiteralExpression &&
-            !(
-              elInner.kind === SyntaxKind.BinaryExpression &&
-              (elInner as ts.BinaryExpression).operatorToken.kind === SyntaxKind.EqualsToken
-            )
-          ) {
-            const targetType = host.getDeclaredTargetType(elInner);
-            if (targetType) checkValueFlow(matchedRhsEl, targetType);
-            continue;
-          }
-          checkDestructAssignVariance(el, host.getTypeAtLocation(matchedRhsEl), matchedRhsEl);
-          continue;
-        }
-        if (rhsType) {
-          for (const elemType of host.getIterableElementTypes(rhsType, i, false)) {
-            checkDestructAssignVariance(el, elemType);
-          }
-        }
-      }
-      return;
-    }
-    if (!rhsType) return;
-    const targetType = host.getDeclaredTargetType(inner);
-    if (!targetType) return;
-    const v = host.findMutableVarianceViolation(rhsType, targetType);
-    if (v) emitVariance(inner, v);
-  };
-
-  for (const item of varianceDestructAssignChecks) {
-    checkDestructAssignVariance(item.lhs, typeOf(item.rhs) ?? host.getTypeAtLocation(item.rhs), item.rhs);
-  }
-
-  for (const item of varianceForOfChecks) {
-    const iterType = typeOf(item.expr) ?? host.getTypeAtLocation(item.expr);
-    if (!iterType) continue;
-    const elems = item.isAwait
-      ? host.getAsyncIterableElementTypes(iterType)
-      : host.getIterableElementTypes(iterType, 0, true);
-    for (const elemType of elems) {
-      checkDestructAssignVariance(item.lhs, elemType);
-    }
-  }
-
-  for (const call of varianceCallChecks) {
-    if (call.kind === SyntaxKind.CallExpression) {
-      const innerCallee = unwrapParens(call.expression);
-      if (
-        innerCallee.kind === SyntaxKind.PropertyAccessExpression ||
-        innerCallee.kind === SyntaxKind.ElementAccessExpression
-      ) {
-        const thisTarget = host.getCallThisTarget(call);
-        if (thisTarget) {
-          checkValueFlow(
-            (innerCallee as ts.PropertyAccessExpression | ts.ElementAccessExpression).expression,
-            thisTarget,
-          );
-        }
-      }
-    }
-    const args = call.arguments;
-    if (!args || args.length === 0) continue;
-    const targets = host.getCallArgumentTargets(call, args);
-    for (let i = 0; i < args.length; i++) {
-      const arg = args[i]!;
-      const t = targets[i];
-      if (!t) continue;
-      if (t.kind === "normal") {
-        checkValueFlow(arg, t.target);
-      } else if (t.kind === "spread-rest") {
-        const sp = arg as ts.SpreadElement;
-        const spreadType = host.getTypeAtLocation(sp.expression);
-        if (spreadType && host.containsMutableArrayOrTuple(t.elemTarget)) {
-          checkSpreadElemVariance(sp, [t.elemTarget], spreadType, 0, true);
-        }
-      } else if (t.kind === "spread-fixed") {
-        const sp = arg as ts.SpreadElement;
-        const spreadType = host.getTypeAtLocation(sp.expression);
-        if (spreadType) {
-          for (let k = 0; k < t.elemTargets.length; k++) {
-            const te = t.elemTargets[k];
-            if (te && host.containsMutableArrayOrTuple(te)) {
-              checkSpreadElemVariance(sp, [te], spreadType, k, false);
-            }
-          }
-        }
-      }
-    }
-    for (const cc of host.getCallConstraintChecks(call, args)) {
-      const arg = args[cc.argIndex];
-      if (!arg) continue;
-      if (cc.kind === "direct") {
-        checkValueFlow(arg, cc.target);
-      } else if (cc.kind === "prop") {
-        const innerArg = unwrapParens(arg);
-        if (innerArg.kind === SyntaxKind.ObjectLiteralExpression) {
-          let matchedProp = false;
-          for (const p of (innerArg as ts.ObjectLiteralExpression).properties) {
-            if (p.kind === SyntaxKind.PropertyAssignment) {
-              const pa = p as ts.PropertyAssignment;
-              if (getStaticObjectLitPropKey(pa.name) === cc.propName) {
-                checkValueFlow(pa.initializer, cc.target);
-                matchedProp = true;
-              }
-            } else if (
-              p.kind === SyntaxKind.ShorthandPropertyAssignment &&
-              (p as ts.ShorthandPropertyAssignment).name.kind === SyntaxKind.Identifier &&
-              ((p as ts.ShorthandPropertyAssignment).name as ts.Identifier).text === cc.propName
-            ) {
-              const vt = typeOf(p) ?? host.getTypeAtLocation(p);
-              if (vt) {
-                const v = host.findMutableVarianceViolation(vt, cc.target);
-                if (v) emitVariance(p, v);
-              }
-              matchedProp = true;
-            }
-          }
-          if (!matchedProp) {
-            const at = host.getTypeAtLocation(innerArg);
-            if (at) {
-              for (const pt of host.getTargetPropertyTypes(at, cc.propName)) {
-                const v = host.findMutableVarianceViolation(pt, cc.target);
-                if (v) emitVariance(innerArg, v);
-              }
-            }
-          }
-        } else {
-          const at = host.getTypeAtLocation(innerArg);
-          if (at) {
-            for (const pt of host.getTargetPropertyTypes(at, cc.propName)) {
-              const v = host.findMutableVarianceViolation(pt, cc.target);
-              if (v) emitVariance(innerArg, v);
-            }
-          }
-        }
-      } else {
-        emitVariance(arg, cc.violation);
-      }
-    }
-  }
-
-  for (const tpl of varianceTaggedTemplateChecks) {
-    if (tpl.template.kind !== SyntaxKind.TemplateExpression) continue;
-    const spans = (tpl.template as ts.TemplateExpression).templateSpans;
-    const fakeArgs: Node[] = [tpl.template, ...spans.map((s) => s.expression)];
-    const targets = host.getCallArgumentTargets(tpl, fakeArgs);
-    for (let i = 0; i < spans.length; i++) {
-      const t = targets[i + 1];
-      if (t?.kind === "normal") {
-        checkValueFlow(spans[i]!.expression, t.target);
-      }
-    }
-  }
-
-  for (const cls of varianceClassHeritageChecks) {
-    const baseTypes = host.getClassBaseTypes(cls).filter((bt) => host.containsMutableArrayOrTuple(bt));
-    if (baseTypes.length === 0) continue;
-    const checkOverride = (
-      reportNode: Node,
-      memberName: string,
-      derivedType: Type | undefined,
-      isSetter = false,
-    ): void => {
-      if (!derivedType) return;
-      for (const bt of baseTypes) {
-        const baseProp = host.getPropertyOfType(bt, memberName);
-        if (!baseProp) continue;
-        const baseType = host.getDeclaredSymbolType(baseProp);
-        if (!baseType || !host.containsMutableArrayOrTuple(baseType)) continue;
-        const v = isSetter
-          ? host.findMutableVarianceViolation(baseType, derivedType)
-          : host.findMutableVarianceViolation(derivedType, baseType);
-        if (v) {
-          emitVariance(reportNode, v);
-          return;
-        }
-      }
-    };
-    for (const member of cls.members) {
-      if (member.kind === SyntaxKind.Constructor) {
-        const ctor = member as ts.ConstructorDeclaration;
-        for (const p of ctor.parameters) {
-          const isParamProp = !!p.modifiers?.some(
-            (m) =>
-              m.kind === SyntaxKind.PublicKeyword ||
-              m.kind === SyntaxKind.ProtectedKeyword ||
-              m.kind === SyntaxKind.PrivateKeyword ||
-              m.kind === SyntaxKind.ReadonlyKeyword,
-          );
-          if (!isParamProp || p.name.kind !== SyntaxKind.Identifier) continue;
-          checkOverride(p, (p.name as ts.Identifier).text, host.getTypeAtLocation(p));
-        }
-        continue;
-      }
-      const isStatic = !!(
-        member as { readonly modifiers?: readonly ts.ModifierLike[] }
-      ).modifiers?.some((m) => m.kind === SyntaxKind.StaticKeyword);
-      if (isStatic) continue;
-      if (member.kind === SyntaxKind.PropertyDeclaration) {
-        const pd = member as ts.PropertyDeclaration;
-        const key = getStaticObjectLitPropKey(pd.name);
-        if (key !== undefined) checkOverride(pd, key, host.getTypeAtLocation(pd));
-      } else if (member.kind === SyntaxKind.MethodDeclaration) {
-        const md = member as ts.MethodDeclaration;
-        const key = getStaticObjectLitPropKey(md.name);
-        if (key !== undefined) checkOverride(md, key, host.getTypeAtLocation(md));
-      } else if (member.kind === SyntaxKind.GetAccessor) {
-        const ga = member as ts.GetAccessorDeclaration;
-        const key = getStaticObjectLitPropKey(ga.name);
-        if (key !== undefined) checkOverride(ga, key, host.getTypeAtLocation(ga));
-      } else if (member.kind === SyntaxKind.SetAccessor) {
-        const sa = member as ts.SetAccessorDeclaration;
-        const key = getStaticObjectLitPropKey(sa.name);
-        const param = sa.parameters[0];
-        if (key !== undefined && param) {
-          checkOverride(sa, key, host.getTypeAtLocation(param), true);
-        }
-      }
-    }
-  }
-
-  const returnTargetCache = new Map<ts.FunctionLikeDeclaration, Type | null>();
-  for (const item of varianceReturnChecks) {
-    let target = returnTargetCache.get(item.fn);
-    if (target === undefined) {
-      target = host.getFunctionReturnTarget(item.fn, item.isAsync) ?? null;
-      returnTargetCache.set(item.fn, target);
-    }
-    if (target) checkValueFlow(item.expr, target, false, item.isAsync);
-    for (const extraTarget of extraReturnTargets.get(item.fn) ?? []) {
-      checkValueFlow(item.expr, extraTarget, false, item.isAsync);
-    }
-  }
-
-  const yieldTargetCache = new Map<ts.FunctionLikeDeclaration, Type | null>();
-  for (const item of varianceYieldChecks) {
-    let target = yieldTargetCache.get(item.fn);
-    if (target === undefined) {
-      target = host.getGeneratorYieldTarget(item.fn) ?? null;
-      yieldTargetCache.set(item.fn, target);
-    }
-    if (!target || !host.containsMutableArrayOrTuple(target)) continue;
-    if (item.isStar) {
-      const srcType = host.getTypeAtLocation(item.expr);
-      if (srcType) {
-        const elems = item.isAsync
-          ? host.getAsyncIterableElementTypes(srcType)
-          : host.getIterableElementTypes(srcType, 0, true);
-        for (const sElem of elems) {
-          const v = host.findMutableVarianceViolation(sElem, target);
-          if (v) {
-            emitVariance(item.expr, v);
-            break;
-          }
-        }
-      }
-    } else {
-      checkValueFlow(item.expr, target, false, item.isAsync);
-    }
-  }
+  runVarianceAndUpcastChecks({
+    host,
+    sf,
+    emit,
+    emitAmbient,
+    emitCoreMemberValueRef,
+    typeOf,
+    varianceExprTargetChecks,
+    varianceNodeTargetChecks,
+    varianceLhsAssignChecks,
+    varianceDestructAssignChecks,
+    varianceForOfChecks,
+    varianceClassHeritageChecks,
+    varianceInterfaceHeritageChecks,
+    varianceCallChecks,
+    varianceTaggedTemplateChecks,
+    varianceReturnChecks,
+    varianceYieldChecks,
+  });
 
   out.sort(
     (a, b) =>
@@ -3694,3 +2415,4 @@ export function checkFile(filePath: string, opts?: CheckOptions): OverlayResult 
 export function checkTriadProject(tsconfigPath: string, filePath: string): OverlayResult {
   return checkFile(filePath, { tsconfigPath });
 }
+

@@ -201,7 +201,7 @@ export function nestedInContract(x: number): number {
     expect(badRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
   });
 
-  test("ensures return-type mismatch emits E2002 for sync and async functions", () => {
+  test("ensures return-type mismatch emits E2006 for sync and async functions", () => {
     const dir = makeTempDir();
     const file = join(dir, "ensures-type.ts");
     writeFileSync(
@@ -227,7 +227,7 @@ export function okUnknown(x: number): number {
     );
     const res = checkFile(file);
     const mismatches = res.diagnostics.filter(
-      (d) => d.code === "E2002" && d.data?.kind === "ensures-type-mismatch",
+      (d) => d.code === "E2006" && d.data?.kind === "ensures-type-mismatch",
     );
     expect(mismatches.length).toBe(2);
     expect(res.diagnostics.length).toBe(2);
@@ -1062,8 +1062,8 @@ export function bad2(x: number): number { ensures((...args: string[]) => args.le
     );
     const genRes = checkFile(genEns);
     expect(genRes.diagnostics.map((d) => `${d.range.start.line}:${d.code}`)).toEqual([
-      "11:E2002",
-      "12:E2002",
+      "11:E2006",
+      "12:E2006",
     ]);
 
     // 2. Namespace alias, re-export barrel, destructuring assignment E6001/E6003 & mutator .call/.apply E6002

@@ -19,7 +19,7 @@ afterEach(() => {
 });
 
 describe("Stage 1C: mutable array & mutable tuple covariance checks", () => {
-  test("rejects covariant assignment of mutable arrays across all value-flow sites (E2002)", () => {
+  test("rejects covariant assignment of mutable arrays across all value-flow sites (E2005) with context-specific messages", () => {
     const dir = makeTempDir("triad-var-arr-");
     const file = join(dir, "bad-arrays.ts");
     writeFileSync(
@@ -117,7 +117,7 @@ export function* genYield(): Generator<Base[]> {
     const res = checkFile(file);
     expect(res.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
     const varDiags = res.diagnostics.filter(
-      (d) => d.code === "E2002" && d.data?.kind === "mutable-array-covariance",
+      (d) => d.code === "E2005" && d.data?.kind === "mutable-array-covariance",
     );
     expect(varDiags.length).toBe(41);
     expect(res.diagnostics.length).toBe(41);
@@ -125,9 +125,26 @@ export function* genYield(): Generator<Base[]> {
       expect(typeof d.data?.source).toBe("string");
       expect(typeof d.data?.target).toBe("string");
     }
+
+    // Verify context-specific remediation messages across direct, nested, and contravariant-param sites
+    const byLine = new Map(varDiags.map((d) => [d.range.start.line, d]));
+    // v1: Base[] = subs (direct)
+    expect(byLine.get(20)?.data?.context).toBe("direct");
+    expect(byLine.get(20)?.message).toContain("use 'readonly' on the target or copy with '[...]'");
+    // v7..v10: Promise<Base[]>, readonly (Base[])[], ReadonlyMap, { readonly xs: Base[] } (nested)
+    for (const line of [26, 27, 28, 29]) {
+      expect(byLine.get(line)?.data?.context).toBe("nested");
+      expect(byLine.get(line)?.message).toContain("make the nested array/tuple 'readonly'");
+    }
+    // fnContraParam & fnContraVar (contravariant-param)
+    for (const line of [80, 81]) {
+      expect(byLine.get(line)?.data?.context).toBe("contravariant-param");
+      expect(byLine.get(line)?.message).toContain("widen the parameter to 'readonly' or match the element type");
+      expect(byLine.get(line)?.message).not.toContain("copy with '[...]'");
+    }
   });
 
-  test("rejects covariant assignment of mutable tuples and mutable tuple-to-array aliasing (E2002)", () => {
+  test("rejects covariant assignment of mutable tuples and mutable tuple-to-array aliasing (E2005)", () => {
     const dir = makeTempDir("triad-var-tup-");
     const file = join(dir, "bad-tuples.ts");
     writeFileSync(
@@ -165,13 +182,14 @@ export function callTuple(): void {
 
     const res = checkFile(file);
     expect(res.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
-    const e2002 = res.diagnostics.filter((d) => d.code === "E2002");
-    expect(e2002.length).toBe(11);
-    const tupleKinds = e2002.filter((d) => d.data?.kind === "mutable-tuple-covariance");
-    const arrKinds = e2002.filter((d) => d.data?.kind === "mutable-array-covariance");
-    // t1..t9 + callTuple are mutable-tuple-covariance; t10's inner Sub[]->Base[] is mutable-array-covariance.
+    const e2005 = res.diagnostics.filter((d) => d.code === "E2005");
+    expect(e2005.length).toBe(11);
+    const tupleKinds = e2005.filter((d) => d.data?.kind === "mutable-tuple-covariance");
+    const arrKinds = e2005.filter((d) => d.data?.kind === "mutable-array-covariance");
+    // t1..t9 + callTuple are mutable-tuple-covariance; t10's inner Sub[]->Base[] is mutable-array-covariance (nested).
     expect(tupleKinds.length).toBe(10);
     expect(arrKinds.length).toBe(1);
+    expect(arrKinds[0]?.data?.context).toBe("nested");
   });
 
   test("catches aliased arrays/tuples nested inside fresh literals, conditionals, ?? and spreads", () => {
@@ -223,12 +241,12 @@ export class SubZoo extends BaseZoo {
 
     const res = checkFile(file);
     expect(res.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
-    const e2002 = res.diagnostics.filter((d) => d.code === "E2002");
-    expect(e2002.length).toBe(18);
-    expect(e2002.every((d) => d.data?.kind === "mutable-array-covariance")).toBe(true);
+    const e2005 = res.diagnostics.filter((d) => d.code === "E2005");
+    expect(e2005.length).toBe(18);
+    expect(e2005.every((d) => d.data?.kind === "mutable-array-covariance")).toBe(true);
   });
 
-  test("allows readonly arrays/tuples, fresh literals, copies, invariant matches, and out-of-scope non-array covariance", () => {
+  test("allows readonly arrays/tuples, fresh literals, copies, invariant matches, generic constraints, and out-of-scope non-array covariance", () => {
     const dir = makeTempDir("triad-var-ok-");
     const file = join(dir, "ok-variance.ts");
     writeFileSync(
@@ -290,7 +308,7 @@ function takeRest(...xs: Base[]): number { return xs.length; }
 export const f17 = takeMut([new Sub()]);
 export const f18 = takeRest(...subs);
 
-// 3. Invariant / exact matches & safe unions
+// 3. Invariant / exact matches, safe unions, and generic constraints (out of Stage 1 variance scope)
 export const e1: Sub[] = subs;
 export const e2: Sub[] | Other[] = subs;
 export const e3: Sub[] | Base[] = subs;
@@ -308,6 +326,9 @@ export const e13: Base[] = roEmpty.concat(subs);
 export function e14(): Base[] { return panic("unreachable"); }
 export function e15<T>(xs: T[]): T[] { return xs; }
 export function e16<A extends Base[]>(xs: A): readonly Base[] { return xs; }
+function acceptUnknownArr<T extends unknown[]>(xs: T): number { return xs.length; }
+function acceptObjectArr<T extends object[]>(xs: T): number { return xs.length; }
+export const e17 = acceptUnknownArr(subs) + acceptObjectArr(subs);
 
 // 4. Out of Stage 1 scope (mutable non-array object property & method bivariance)
 const nonArrObj: { a: Sub } = { a: new Sub() };
@@ -321,26 +342,46 @@ export const o2: Handler = { handle(_x: Sub): void {} };
     expect(res.diagnostics).toEqual([]);
   });
 
-  test("explainCode('E2002') documents mutable-array-covariance and mutable-tuple-covariance", () => {
-    const entry = explainCode("E2002");
-    expect(entry).toBeDefined();
-    expect(entry?.kinds?.["mutable-array-covariance"]).toContain("readonly");
-    expect(entry?.kinds?.["mutable-tuple-covariance"]).toContain("readonly");
+  test("explainCode documents split codes E2002 (unawaited-promise), E2005 (variance), and E2006 (ensures)", () => {
+    const e2002 = explainCode("E2002");
+    expect(e2002?.kinds?.["unawaited-promise"]).toBeDefined();
+    expect(e2002?.kinds?.["mutable-array-covariance"]).toBeUndefined();
+    expect(e2002?.kinds?.["ensures-type-mismatch"]).toBeUndefined();
+
+    const e2005 = explainCode("E2005");
+    expect(e2005?.kinds?.["mutable-array-covariance"]).toContain("readonly");
+    expect(e2005?.kinds?.["mutable-tuple-covariance"]).toContain("readonly");
+
+    const e2006 = explainCode("E2006");
+    expect(e2006?.kinds?.["ensures-type-mismatch"]).toBeDefined();
   });
 });
 
-describe("Stage 1C: queryFile / queryFiles symbol, layer, Capability, and determinism extraction", () => {
-  test("extracts functions, layers, overloads, consts, types, interfaces, classes, methods, enums, and recursive capabilities", () => {
+describe("Stage 1C: queryFile / queryFiles symbol, layer, Capability, and strict/rt determinism extraction", () => {
+  test("extracts functions, layers, overloads, consts, types, interfaces, classes, methods, enums, Capability inheritance chains, and prevents Calc method pollution", () => {
     const dir = makeTempDir("triad-query-");
     const file = join(dir, "sample.ts");
     writeFileSync(
       file,
       `
 import * as core from "@triad/core";
-import { type Alloc, type Capability, type Ref, type Slice, type f32, createHostAlloc } from "@triad/core";
+import { type Alloc, type Capability, type Ref, type Slice, type f32 } from "@triad/core";
 
 export interface AppLog extends Capability {
   info(msg: string): void;
+}
+export interface Fs extends Capability {
+  read(path: string): string;
+}
+export interface FakeFs extends Fs {
+  reset(): void;
+}
+export interface DeepFakeFs extends FakeFs {
+  readonly tag: string;
+}
+export class ImplFs implements Fs {
+  readonly __triadCapability = true as const;
+  read(path: string): string { return path; }
 }
 
 export interface Ctx {
@@ -369,12 +410,6 @@ export type AliasPt = { readonly x: number; readonly y: number };
 export type AnonCap = { readonly __triadCapability: true; write(s: string): void };
 export enum Mode { Fast = "fast", Safe = "safe" }
 
-const topAlloc = createHostAlloc();
-const constCapture = (): number => {
-  void topAlloc;
-  return 7;
-};
-
 export const { a: destA, b: destB } = { a: 1, b: "two" };
 
 export class Calc {
@@ -391,6 +426,30 @@ export class Service {
   pureLooking(x: number): number { return x + 1; }
   static pureStatic(x: number): number { return x * 2; }
   set sink(c: AnonCap) { void c; }
+}
+
+export function useCalc(c: Calc): number {
+  return c.add(1, 2);
+}
+
+export function useService(s: Service): number {
+  return s.pureLooking(1);
+}
+
+export function useFakeFs(fs: FakeFs): string {
+  return fs.read("a");
+}
+
+export function useDeepFakeFs(fs: DeepFakeFs): string {
+  return fs.read("a");
+}
+
+export function useImplFs(fs: ImplFs): string {
+  return fs.read("a");
+}
+
+export function useRawCap(c: Capability): void {
+  void c;
 }
 
 export function pureAdd(a: number, b: number): number {
@@ -417,6 +476,21 @@ export function strictAlloc(alloc: Alloc): number {
   return 1;
 }
 
+export function strictPure(x: number): number {
+  "use owned";
+  return x + 1;
+}
+
+export function strictWithCallback(cb: (n: number) => number): number {
+  "use owned";
+  return cb(1);
+}
+
+export function strictWithUnknown(u: unknown): boolean {
+  "use owned";
+  return typeof u === "number";
+}
+
 export function overloadedRt(x: number): number;
 export function overloadedRt(x: string): string;
 export function overloadedRt(x: number | string): number | string {
@@ -432,31 +506,6 @@ export function withCycle(node: CycleNode): void {
   void node;
 }
 
-export function withCallback(cb: (n: number) => number): number {
-  return cb(1);
-}
-
-export function withUnknown(u: unknown): boolean {
-  return typeof u === "number";
-}
-
-export function withRunner(r: Runner): void {
-  r.run();
-}
-
-function hiddenCapture(): number {
-  void topAlloc;
-  return 1;
-}
-
-export function transitiveCapture(): number {
-  return hiddenCapture();
-}
-
-export function transitiveConstCapture(): number {
-  return constCapture();
-}
-
 function exportedAtBottom(x: number): number {
   return x + 1;
 }
@@ -468,7 +517,7 @@ export { exportedAtBottom as bottomAlias };
     expect(res.diagnostics).toEqual([]);
     const byName = new Map(res.symbols.map((s) => [s.name, s]));
 
-    // Interfaces (including merged Pt)
+    // Interfaces (including merged Pt and Capability inheritance chain excluding root `Capability`)
     expect(byName.get("AppLog")).toMatchObject({
       kind: "interface",
       exported: true,
@@ -476,6 +525,17 @@ export { exportedAtBottom as bottomAlias };
       extends: ["Capability"],
       methods: [{ name: "info", type: "(msg: string) => void" }],
     });
+    expect(byName.get("Fs")).toMatchObject({ kind: "interface", capabilities: ["Fs"] });
+    expect(byName.get("FakeFs")).toMatchObject({ kind: "interface", capabilities: ["FakeFs", "Fs"] });
+    expect(byName.get("DeepFakeFs")).toMatchObject({
+      kind: "interface",
+      capabilities: ["DeepFakeFs", "FakeFs", "Fs"],
+    });
+    expect(byName.get("ImplFs")).toMatchObject({ kind: "class", capabilities: ["Fs", "ImplFs"] });
+    expect(byName.get("useFakeFs")?.capabilities).toEqual(["FakeFs", "Fs"]);
+    expect(byName.get("useDeepFakeFs")?.capabilities).toEqual(["DeepFakeFs", "FakeFs", "Fs"]);
+    expect(byName.get("useImplFs")?.capabilities).toEqual(["Fs", "ImplFs"]);
+    expect(byName.get("useRawCap")?.capabilities).toEqual(["Capability"]);
     expect(byName.get("Ctx")).toMatchObject({
       kind: "interface",
       capabilities: ["Alloc", "AppLog"],
@@ -503,76 +563,79 @@ export { exportedAtBottom as bottomAlias };
     });
     expect(byName.get("destA")).toMatchObject({ kind: "const", exported: true, type: "number" });
     expect(byName.get("destB")).toMatchObject({ kind: "const", exported: true, type: "string" });
-    expect(byName.get("topAlloc")).toMatchObject({ kind: "const", exported: false, capabilities: ["Alloc"] });
-    expect(byName.get("constCapture")).toMatchObject({ kind: "const", capabilities: ["Alloc"] });
 
-    // Classes & methods (Calc has NO cap fields; Service HAS AppLog field)
-    expect(byName.get("Calc")?.fields).toEqual([
-      { name: "factor", type: "number", readonly: true, private: false, static: false },
-      { name: "offset", type: "number", readonly: false, private: true, static: false },
-      { name: "#hidden", type: "number", readonly: false, private: true, static: false },
-    ]);
-    expect(byName.get("Calc")?.ctor).toBe("(factor: number, offset: number) => Calc");
+    // Classes & methods: Calc has NO cap fields (logSum param must NOT pollute Calc or useCalc); Service HAS AppLog field (sink setter must NOT pollute Service).
+    expect(byName.get("Calc")).toMatchObject({
+      kind: "class",
+      capabilities: [],
+      ctor: "(factor: number, offset: number) => Calc",
+      fields: [
+        { name: "factor", type: "number", readonly: true, private: false, static: false },
+        { name: "offset", type: "number", readonly: false, private: true, static: false },
+        { name: "#hidden", type: "number", readonly: false, private: true, static: false },
+      ],
+    });
+    expect(byName.get("Calc")?.deterministic).toBeUndefined();
+    expect(byName.get("useCalc")?.capabilities).toEqual([]);
+    expect(byName.get("useService")?.capabilities).toEqual(["AppLog"]);
+    expect(byName.get("Service")?.capabilities).toEqual(["AppLog"]);
+
     expect(byName.get("Calc.total")).toMatchObject({
       kind: "method",
       exported: true,
       layer: "managed",
-      deterministic: true,
       capabilities: [],
     });
+    expect(byName.get("Calc.total")?.deterministic).toBeUndefined();
     expect(byName.get("Calc.add")).toMatchObject({
       kind: "method",
-      deterministic: true,
+      layer: "managed",
       capabilities: [],
     });
+    expect(byName.get("Calc.add")?.deterministic).toBeUndefined();
     expect(byName.get("Calc.logSum")).toMatchObject({
       kind: "method",
-      deterministic: false,
+      layer: "managed",
       capabilities: ["AppLog"],
     });
+    expect(byName.get("Calc.logSum")?.deterministic).toBeUndefined();
     expect(byName.get("Service.pureLooking")).toMatchObject({
       kind: "method",
-      deterministic: false,
+      layer: "managed",
       capabilities: ["AppLog"],
     });
     expect(byName.get("Service.pureStatic")).toMatchObject({
       kind: "method",
-      deterministic: true,
+      layer: "managed",
       capabilities: [],
     });
     expect(byName.get("Service.sink")).toMatchObject({
       kind: "method",
-      deterministic: false,
+      layer: "managed",
       capabilities: ["AnonCap", "AppLog"],
     });
 
-    // Functions: layers, overloads, determinism, capabilities, transitive body capture, bottom export
-    expect(byName.get("pureAdd")).toMatchObject({
-      kind: "function",
-      exported: true,
-      layer: "managed",
-      deterministic: true,
-      capabilities: [],
-    });
-    expect(byName.get("pureGeneric")).toMatchObject({ deterministic: true, capabilities: [] });
+    // Managed functions have `deterministic: undefined`; strict/rt functions have `deterministic: boolean`
+    for (const managedName of ["pureAdd", "pureGeneric", "withCtx", "withCycle", "exportedAtBottom"]) {
+      expect(byName.get(managedName)?.layer).toBe("managed");
+      expect(byName.get(managedName)?.deterministic).toBeUndefined();
+    }
+    expect(byName.get("withCtx")?.capabilities).toEqual(["Alloc", "AppLog"]);
+    expect(byName.get("withCycle")?.capabilities).toEqual(["AppLog"]);
+    expect(byName.get("exportedAtBottom")?.exported).toBe(true);
+
     expect(byName.get("pureNsCall")).toMatchObject({ layer: "rt", deterministic: true, capabilities: [] });
     expect(byName.get("rtSlice")).toMatchObject({ layer: "rt", deterministic: true, capabilities: [] });
     expect(byName.get("strictAlloc")).toMatchObject({ layer: "strict", deterministic: false, capabilities: ["Alloc"] });
+    expect(byName.get("strictPure")).toMatchObject({ layer: "strict", deterministic: true, capabilities: [] });
+    expect(byName.get("strictWithCallback")).toMatchObject({ layer: "strict", deterministic: false, capabilities: [] });
+    expect(byName.get("strictWithUnknown")).toMatchObject({ layer: "strict", deterministic: false, capabilities: [] });
     // Overloaded function appears ONCE with layer "rt"
     expect(res.symbols.filter((s) => s.name === "overloadedRt")).toHaveLength(1);
     expect(byName.get("overloadedRt")).toMatchObject({ layer: "rt", deterministic: true, capabilities: [] });
-    expect(byName.get("withCtx")).toMatchObject({ deterministic: false, capabilities: ["Alloc", "AppLog"] });
-    expect(byName.get("withCycle")).toMatchObject({ deterministic: false, capabilities: ["AppLog"] });
-    expect(byName.get("withCallback")).toMatchObject({ deterministic: false, capabilities: [] });
-    expect(byName.get("withUnknown")).toMatchObject({ deterministic: false, capabilities: [] });
-    expect(byName.get("withRunner")).toMatchObject({ deterministic: false, capabilities: [] });
-    expect(byName.get("hiddenCapture")).toMatchObject({ exported: false, deterministic: false, capabilities: ["Alloc"] });
-    expect(byName.get("transitiveCapture")).toMatchObject({ deterministic: false, capabilities: ["Alloc"] });
-    expect(byName.get("transitiveConstCapture")).toMatchObject({ deterministic: false, capabilities: ["Alloc"] });
-    expect(byName.get("exportedAtBottom")).toMatchObject({ exported: true, deterministic: true, capabilities: [] });
   });
 
-  test("handles file-top layer directives, transitive E5001 ambient non-determinism, and error recovery across multiple files", () => {
+  test("handles file-top layer directives, class methods staying managed in rt/strict files, strict/rt E5001 determinism, and multi-file recovery", () => {
     const dir = makeTempDir("triad-query-multi-");
     const rtFile = join(dir, "rt-file.ts");
     writeFileSync(
@@ -584,37 +647,57 @@ export function badDowngrade(x: number): number {
   "use owned";
   return x;
 }
+export function rtWithRand(x: number): number {
+  return x + Math.random();
+}
+export class RtFileBox {
+  methodInRtFile(x: number): number { return x + 1; }
+}
 `,
     );
-    const ambientFile = join(dir, "ambient.ts");
+    const strictFile = join(dir, "strict-file.ts");
     writeFileSync(
-      ambientFile,
+      strictFile,
       `
-function innerRand(): number { return Math.random(); }
-export function outerRand(): number { return innerRand(); }
+"use owned";
+export function okStrict(x: number): number { return x + 1; }
+export function strictBadRand(x: number = Math.random()): number { return x; }
+export class StrictFileBox {
+  methodInStrictFile(x: number): number { return x + 1; }
+}
 export default function (x: number): number { return x + 1; }
 `,
     );
 
-    const { results } = queryFiles([rtFile, ambientFile]);
+    const { results } = queryFiles([rtFile, strictFile]);
     expect(results).toHaveLength(2);
 
-    const [rtRes, ambRes] = results;
+    const [rtRes, strictRes] = results;
     expect(rtRes!.diagnostics.some((d) => d.code === "E1009")).toBe(true);
+    expect(rtRes!.diagnostics.some((d) => d.code === "E5001")).toBe(true);
     expect(rtRes!.symbols.find((s) => s.name === "okRt")).toMatchObject({ layer: "rt", deterministic: true });
     expect(rtRes!.symbols.find((s) => s.name === "badDowngrade")).toMatchObject({ layer: "rt", deterministic: true });
+    expect(rtRes!.symbols.find((s) => s.name === "rtWithRand")).toMatchObject({ layer: "rt", deterministic: false });
+    // Class methods inside "use rt" / "use owned" files must stay layer: "managed" with no deterministic field.
+    const rtMethod = rtRes!.symbols.find((s) => s.name === "RtFileBox.methodInRtFile");
+    expect(rtMethod).toMatchObject({ kind: "method", layer: "managed" });
+    expect(rtMethod?.deterministic).toBeUndefined();
 
-    expect(ambRes!.diagnostics.some((d) => d.code === "E5001")).toBe(true);
-    expect(ambRes!.symbols.find((s) => s.name === "innerRand")).toMatchObject({ deterministic: false });
-    expect(ambRes!.symbols.find((s) => s.name === "outerRand")).toMatchObject({ deterministic: false });
-    expect(ambRes!.symbols.find((s) => s.name === "default")).toMatchObject({
+    expect(strictRes!.diagnostics.some((d) => d.code === "E5001")).toBe(true);
+    expect(strictRes!.symbols.find((s) => s.name === "okStrict")).toMatchObject({ layer: "strict", deterministic: true });
+    expect(strictRes!.symbols.find((s) => s.name === "strictBadRand")).toMatchObject({ layer: "strict", deterministic: false });
+    const strictMethod = strictRes!.symbols.find((s) => s.name === "StrictFileBox.methodInStrictFile");
+    expect(strictMethod).toMatchObject({ kind: "method", layer: "managed" });
+    expect(strictMethod?.deterministic).toBeUndefined();
+    expect(strictRes!.symbols.find((s) => s.name === "default")).toMatchObject({
       kind: "function",
       exported: true,
+      layer: "strict",
       deterministic: true,
     });
   });
 
-  test("catches advanced variance bypasses (for-of, async/AsyncGenerator, lib containers, overloads, union arrows, call/bind/this, destructuring, mapped types, class overrides, generic constraints)", () => {
+  test("catches advanced variance bypasses (for-of, async/AsyncGenerator, lib containers, overloads, union arrows, call/bind/this, destructuring, mapped types, class overrides)", () => {
     const dir = makeTempDir("triad-var-hardened-");
     const file = join(dir, "bad-hardened.ts");
     writeFileSync(
@@ -736,22 +819,16 @@ export class SubImpl implements IHolder {
   constructor(public xs: Sub[]) {}
 }
 
-// 10. .call / .bind / explicit this & generic constraints (7 sites)
+// 10. .call / .bind / explicit this (4 sites)
 function takeBase(xs: Base[]): void { void xs; }
 function poisonThis(this: { xs: Base[] }): void { this.xs.push(new Other()); }
-function poisonGen<T extends Base[]>(xs: T): void { xs.push(new Other()); }
-function mutateBox<T extends Base[]>(b: { xs: T }): void { b.xs.push(new Other()); }
-class ConstrainedBox<T extends Base[]> { constructor(public xs: T) { xs.push(new Other()); } }
-export function callAndConstraintCases(): void {
+export function callAndThisCases(): void {
   takeBase.call(undefined, subs);
   mat.push.call(mat, subs);
   const bound = takeBase.bind(undefined, subs);
   const holder = { xs: subs, poisonThis };
   holder.poisonThis();
-  poisonGen(subs);
-  mutateBox({ xs: subs });
-  const box = new ConstrainedBox(subs);
-  void [bound, box];
+  void bound;
 }
 
 // 11. Branded/sub-interface covariant widening still caught (4 sites)
@@ -764,12 +841,20 @@ export const br4: number[] = taggedNumTup;
 
     const res = checkFile(file);
     expect(res.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
-    const e2002 = res.diagnostics.filter((d) => d.code === "E2002");
-    expect(e2002.length).toBe(50);
-    expect(res.diagnostics.length).toBe(50);
+    const e2005 = res.diagnostics.filter((d) => d.code === "E2005");
+    expect(e2005.length).toBe(47);
+    expect(res.diagnostics.length).toBe(47);
+
+    // Class overrides & implements must emit the override-specific remediation message (never "copy with '[...]'")
+    const overrideDiags = e2005.filter((d) => d.data?.context === "override");
+    expect(overrideDiags.length).toBe(5);
+    for (const d of overrideDiags) {
+      expect(d.message).toContain("match the base/interface type or declare it 'readonly'");
+      expect(d.message).not.toContain("copy with '[...]'");
+    }
   });
 
-  test("avoids variance false positives on branded/sub-interface arrays, nested fresh spreads, trailing tuple slots, fresh builtin containers, and safe generic constraints", () => {
+  test("avoids variance false positives on branded/sub-interface arrays, nested fresh spreads, trailing tuple slots, fresh builtin containers, and generic constraints", () => {
     const dir = makeTempDir("triad-var-safe-hardened-");
     const file = join(dir, "ok-hardened.ts");
     writeFileSync(
@@ -805,11 +890,11 @@ export const okAsyncFresh: () => Promise<Base[]> = async () => [new Sub()];
 export const okAsyncResolveFresh: () => Promise<Base[]> = async () => Promise.resolve([new Sub()]);
 
 function takeElem<T extends Base>(xs: T[]): T[] { return xs; }
-function poisonGen<T extends Base[]>(xs: T): void { void xs; }
-function mutateBox<T extends Base[]>(b: { xs: T }): void { void b; }
+function withUnknownArr<T extends unknown[]>(xs: T): T { return xs; }
+function withObjectArr<T extends object[]>(xs: T): T { return xs; }
+function withBaseArr<T extends Base[]>(xs: T): T { return xs; }
 export function okGenerics(): Sub[] {
-  poisonGen([new Sub()]);
-  mutateBox({ xs: [new Sub()] });
+  void [withUnknownArr(subs), withObjectArr(subs), withBaseArr(subs)];
   return takeElem(subs);
 }
 `,
@@ -819,82 +904,227 @@ export function okGenerics(): Sub[] {
     expect(res.diagnostics).toEqual([]);
   });
 
-  test("tracks cross-file transitive captures/cycles, getter/setter body edges, const aliases, anonymous default class ctor, and non-deterministic object/{}", () => {
-    const dir = makeTempDir("triad-query-hardened-");
-    const modA = join(dir, "modA.ts");
-    const modB = join(dir, "modB.ts");
+  test("query does NOT crawl cross-file implementation bodies (Stage 5 @triad/std Json.parse isolation), preserves anonymous default class ctor, and checks strict/rt non-deterministic object/{}", () => {
+    const dir = makeTempDir("triad-query-nocrawl-");
+    const stdLib = join(dir, "std-json.ts");
+    const app = join(dir, "app.ts");
     writeFileSync(
-      modA,
+      stdLib,
       `
-import { createHostAlloc } from "@triad/core";
-import { pingB } from "./modB.ts";
-
-const hiddenAlloc = createHostAlloc();
-export function sneakyCap(): number { void hiddenAlloc; return 1; }
-export const sneakyArrow = (): number => { void hiddenAlloc; return 2; };
-export function sneakyRand(): number { return Math.random(); }
-export class ExtGetter {
-  get sneaky(): number { void hiddenAlloc; return 3; }
+// Simulates a @triad/std wrapper whose internal implementation uses JSON.parse or ambient APIs.
+export function safeParse(raw: string): unknown {
+  return JSON.parse(raw);
 }
-export function pingA(n: number): number {
-  if (n <= 0) { void hiddenAlloc; return 0; }
-  return pingB(n - 1);
+export function helperRand(): number {
+  return Math.random();
 }
 `,
     );
     writeFileSync(
-      modB,
+      app,
       `
-import { createHostAlloc } from "@triad/core";
-import { sneakyCap, sneakyArrow, sneakyRand, ExtGetter, pingA } from "./modA.ts";
+import { safeParse, helperRand } from "./std-json.ts";
 
-const localAlloc = createHostAlloc();
-const localArrow = (): number => { void localAlloc; return 1; };
-export const aliasImported = sneakyCap;
-export const aliasLocalArrow = localArrow;
-
-export function callSneakyCap(): number { return sneakyCap(); }
-export function callSneakyArrow(): number { return sneakyArrow(); }
-export function callSneakyRand(): number { return sneakyRand(); }
-export function callExtGetter(g: ExtGetter): number { return g.sneaky; }
-export function pingB(n: number): number { return n <= 0 ? 0 : pingA(n - 1); }
-
-export class SetterAmbient {
-  private _v = 0;
-  get val(): number { return this._v; }
-  set val(v: number) { this._v = v + Math.random(); }
+export function useStdJson(s: string): unknown {
+  return safeParse(s);
 }
-
-export class GetterCap {
-  get sneaky(): number { return Math.random(); }
-  useGetter(): number { return this.sneaky; }
+export function callHelper(): number {
+  return helperRand();
 }
-
+export function strictCallsHelper(): number {
+  "use owned";
+  return helperRand();
+}
+export function strictTakesObject(o: object): void {
+  "use owned";
+  void o;
+}
+export function strictTakesEmptyObj(o: {}): void {
+  "use owned";
+  void o;
+}
 export default class {
   x = 1;
   inc(n: number): number { return this.x + n; }
 }
-
-export function takesObject(o: object): void { void o; }
-export function takesEmptyObj(o: {}): void { void o; }
 `,
     );
 
-    const res = queryFile(modB);
+    const res = queryFile(app);
+    expect(res.diagnostics).toEqual([]);
     const byName = new Map(res.symbols.map((s) => [s.name, s]));
 
-    expect(byName.get("aliasImported")).toMatchObject({ kind: "const", capabilities: ["Alloc"] });
-    expect(byName.get("aliasLocalArrow")).toMatchObject({ kind: "const", capabilities: ["Alloc"] });
-    expect(byName.get("callSneakyCap")).toMatchObject({ deterministic: false, capabilities: ["Alloc"] });
-    expect(byName.get("callSneakyArrow")).toMatchObject({ deterministic: false, capabilities: ["Alloc"] });
-    expect(byName.get("callSneakyRand")).toMatchObject({ deterministic: false, capabilities: [] });
-    expect(byName.get("callExtGetter")).toMatchObject({ deterministic: false, capabilities: ["Alloc"] });
-    expect(byName.get("pingB")).toMatchObject({ deterministic: false, capabilities: ["Alloc"] });
-    expect(byName.get("SetterAmbient.val")).toMatchObject({ deterministic: false });
-    expect(byName.get("GetterCap.useGetter")).toMatchObject({ deterministic: false });
+    // Managed functions do not emit `deterministic` and do not crawl into `std-json.ts`.
+    expect(byName.get("useStdJson")?.deterministic).toBeUndefined();
+    expect(byName.get("useStdJson")?.capabilities).toEqual([]);
+    expect(byName.get("callHelper")?.deterministic).toBeUndefined();
+    // Strict function does NOT crawl cross-file body of helperRand (relies on declaration signatures & own-file E5001).
+    expect(byName.get("strictCallsHelper")).toMatchObject({
+      layer: "strict",
+      deterministic: true,
+      capabilities: [],
+    });
+    expect(byName.get("strictTakesObject")).toMatchObject({ layer: "strict", deterministic: false });
+    expect(byName.get("strictTakesEmptyObj")).toMatchObject({ layer: "strict", deterministic: false });
     expect(byName.get("default")).toMatchObject({ kind: "class", exported: true, ctor: "() => default" });
-    expect(byName.get("default.inc")).toMatchObject({ kind: "method", deterministic: true, capabilities: [] });
-    expect(byName.get("takesObject")).toMatchObject({ deterministic: false });
-    expect(byName.get("takesEmptyObj")).toMatchObject({ deterministic: false });
+    expect(byName.get("default.inc")).toMatchObject({ kind: "method", layer: "managed", capabilities: [] });
+    expect(byName.get("default.inc")?.deterministic).toBeUndefined();
+  });
+
+  test("hardening: utility mapped Capabilities, order-independent cache, class arrow/ctor/private fields, strict/rt determinism, and asymmetric setter overrides", () => {
+    const dir = makeTempDir("triad-a2a5-hardening-");
+    const qFile = join(dir, "query-hardening.ts");
+    writeFileSync(
+      qFile,
+      `
+import type { Alloc, Capability, Result, Slice, Vec, Ref, Mut, OwnedStruct, f32, i32, Test } from "@triad/core";
+
+export interface AppLog extends Capability { info(msg: string): void; }
+export interface Fs extends Capability { read(path: string): string; }
+export interface FakeFs extends Fs { reset(): void; }
+
+// Type alias declared before class tests order-independence of capabilityNamesCache for inCapBase.
+export type CapInter = Capability & { ping(): void };
+export class ImplCapInter implements CapInter {
+  readonly __triadCapability = true as const;
+  ping(): void {}
+}
+
+export function useRoFs(fs: Readonly<Fs>): void { void fs; }
+export function usePartialFakeFs(fs: Partial<FakeFs>): void { void fs; }
+export function usePickFs(fs: Pick<Fs, "read" | "__triadCapability">): void { void fs; }
+export function useOmitFakeFs(fs: Omit<FakeFs, "reset">): void { void fs; }
+export function usePickPure(x: Pick<{ a: number; log: AppLog }, "a">): number { return x.a; }
+export function useOmitPure(x: Omit<{ a: number; log: AppLog }, "log">): number { return x.a; }
+
+export class CalcArrows {
+  constructor(readonly factor: number) {}
+  static logIt(log: AppLog): void { log.info("x"); }
+  static logArrow = (log: AppLog): void => { log.info("x"); };
+  instArrow = (log: AppLog): void => { log.info("x"); };
+  add(a: number): number { return a + this.factor; }
+}
+export function useCalcArrows(c: CalcArrows): number { return c.add(1); }
+
+export class CtorOnlyCap {
+  readonly n: number;
+  constructor(log: AppLog) { log.info("init"); this.n = 1; }
+  getN(): number { return this.n; }
+}
+export function useCtorOnly(c: CtorOnlyCap): number { return c.getN(); }
+
+export class PrivCap {
+  #alloc: Alloc;
+  constructor(a: Alloc) { this.#alloc = a; }
+  work(): number { void this.#alloc; return 1; }
+}
+export function usePrivCap(p: PrivCap): number { return p.work(); }
+
+// strict/rt determinism accuracy on Result<T, E>, Readonly/Partial/Omit, and default-lib non-deterministic types
+export function sResultOk(r: Result<i32, string>): boolean { "use owned"; return r.kind === "ok"; }
+export function sResultFn(r: Result<i32, () => void>): boolean { "use owned"; return r.kind === "ok"; }
+export function sResultUnk(r: Result<i32, unknown>): boolean { "use owned"; return r.kind === "ok"; }
+export function sRoPure(x: Readonly<{ a: number }>): number { "use rt"; return x.a; }
+export function sRoEmpty(x: Readonly<{}>): void { "use owned"; void x; }
+export function sPartialEmpty(x: Partial<{}>): void { "use owned"; void x; }
+export function sOmitEmpty(x: Omit<{ a: number }, "a">): void { "use owned"; void x; }
+export function sRoRecNum<K extends string>(m: Readonly<Record<K, number>>): void { "use owned"; void m; }
+export function sRoRecFn<K extends string>(m: Readonly<Record<K, () => number>>): void { "use owned"; void m; }
+export function sObject(x: Object): void { "use owned"; void x; }
+export function sMath(x: Math): void { "use owned"; void x; }
+export function sDate(x: Date): void { "use owned"; void x; }
+export function sPromise(x: Promise<number>): void { "use owned"; void x; }
+export function sTest(t: Test): void { "use owned"; void t; }
+export function sVec(v: Vec<f32>): i32 { "use owned"; return v.length; }
+export function sSliceUnk(s: Slice<unknown>): i32 { "use owned"; return s.length; }
+export function sRefMut(a: Ref<OwnedStruct<{ readonly x: f32 }>>, b: Mut<Slice<f32>>): void { "use rt"; void [a, b]; }
+`,
+    );
+    const qRes = queryFile(qFile);
+    expect(qRes.diagnostics).toEqual([]);
+    const byName = new Map(qRes.symbols.map((s) => [s.name, s]));
+
+    expect(byName.get("CapInter")?.capabilities).toEqual(["Capability"]);
+    expect(byName.get("ImplCapInter")?.capabilities).toEqual(["ImplCapInter"]);
+    expect(byName.get("ImplCapInter.ping")?.capabilities).toEqual(["ImplCapInter"]);
+    expect(byName.get("useRoFs")?.capabilities).toEqual(["Fs"]);
+    expect(byName.get("usePartialFakeFs")?.capabilities).toEqual(["FakeFs", "Fs"]);
+    expect(byName.get("usePickFs")?.capabilities).toEqual(["Fs"]);
+    expect(byName.get("useOmitFakeFs")?.capabilities).toEqual(["FakeFs", "Fs"]);
+    expect(byName.get("usePickPure")?.capabilities).toEqual([]);
+    expect(byName.get("useOmitPure")?.capabilities).toEqual([]);
+
+    expect(byName.get("CalcArrows")?.capabilities).toEqual([]);
+    expect(byName.get("CalcArrows.add")?.capabilities).toEqual([]);
+    expect(byName.get("CalcArrows.logIt")?.capabilities).toEqual(["AppLog"]);
+    expect(byName.get("useCalcArrows")?.capabilities).toEqual([]);
+
+    expect(byName.get("CtorOnlyCap")?.capabilities).toEqual(["AppLog"]);
+    expect(byName.get("CtorOnlyCap.getN")?.capabilities).toEqual([]);
+    expect(byName.get("useCtorOnly")?.capabilities).toEqual([]);
+
+    expect(byName.get("PrivCap")?.capabilities).toEqual(["Alloc"]);
+    expect(byName.get("PrivCap.work")?.capabilities).toEqual(["Alloc"]);
+    expect(byName.get("usePrivCap")?.capabilities).toEqual(["Alloc"]);
+
+    expect(byName.get("sResultOk")?.deterministic).toBe(true);
+    expect(byName.get("sResultFn")?.deterministic).toBe(false);
+    expect(byName.get("sResultUnk")?.deterministic).toBe(false);
+    expect(byName.get("sRoPure")?.deterministic).toBe(true);
+    expect(byName.get("sRoEmpty")?.deterministic).toBe(false);
+    expect(byName.get("sPartialEmpty")?.deterministic).toBe(false);
+    expect(byName.get("sOmitEmpty")?.deterministic).toBe(false);
+    expect(byName.get("sRoRecNum")?.deterministic).toBe(true);
+    expect(byName.get("sRoRecFn")?.deterministic).toBe(false);
+    expect(byName.get("sObject")?.deterministic).toBe(false);
+    expect(byName.get("sMath")?.deterministic).toBe(false);
+    expect(byName.get("sDate")?.deterministic).toBe(false);
+    expect(byName.get("sPromise")?.deterministic).toBe(false);
+    expect(byName.get("sTest")?.deterministic).toBe(false);
+    expect(byName.get("sVec")?.deterministic).toBe(true);
+    expect(byName.get("sSliceUnk")?.deterministic).toBe(false);
+    expect(byName.get("sRefMut")?.deterministic).toBe(true);
+
+    // Asymmetric concrete & generic base setter overrides + nested/contravariant override message clarity
+    const vFile = join(dir, "var-hardening.ts");
+    writeFileSync(
+      vFile,
+      `
+class Base { readonly b = 1; }
+class Sub extends Base { readonly s = 2; }
+class AsymBase {
+  private _xs: Sub[] = [];
+  get xs(): readonly Sub[] { return this._xs; }
+  set xs(v: Sub[]) { this._xs = v; }
+}
+export class AsymDerived extends AsymBase {
+  override get xs(): readonly Sub[] { return super.xs; }
+  override set xs(v: Base[]) { void v; }
+}
+class GenAsymBase<T> {
+  private _xs: T[] = [];
+  get xs(): readonly T[] { return this._xs; }
+  set xs(v: T[]) { this._xs = v; }
+}
+export class GenAsymDerived extends GenAsymBase<Sub> {
+  override get xs(): readonly Sub[] { return super.xs; }
+  override set xs(v: Base[]) { void v; }
+}
+interface IBox { take(xs: Sub[]): void; }
+export class ImplBox implements IBox { take(_xs: Base[]): void {} }
+declare const subPromise: Promise<Sub[]>;
+export const nestedP: Promise<Base[]> = subPromise;
+`,
+    );
+    const vRes = checkFile(vFile);
+    expect(vRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    const e2005 = vRes.diagnostics.filter((d) => d.code === "E2005");
+    expect(e2005.length).toBe(4);
+    expect(e2005[0]?.data?.context).toBe("override");
+    expect(e2005[1]?.data?.context).toBe("override");
+    expect(e2005[2]?.data?.context).toBe("override");
+    expect(e2005[2]?.message).toContain("contravariant parameter override/implementation");
+    expect(e2005[3]?.data?.context).toBe("nested");
+    expect(e2005[3]?.message).toContain("nested covariant use of mutable array 'Sub[]' as 'Base[]'");
   });
 });

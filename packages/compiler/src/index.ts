@@ -44,12 +44,12 @@ export {
   type Node,
   type OpenedProjectFiles,
   type SourceFile,
-  type TriadCorePrimitive,
   type TsDiag,
   type TsHostSession,
   type TsProjectHost,
   type TsSymbol,
   type Type,
-  type VarianceViolation,
   type ts,
 } from "./ts-host.ts";
+export { type TriadCorePrimitive } from "./type-analysis.ts";
+export { type VariancePosition, type VarianceViolation } from "./variance.ts";

@@ -224,7 +224,11 @@ export async function main(
       const { results } = queryFiles(targets, { session });
       const seenDiags: Diagnostic[] = [];
       let bad = false;
-      for (const r of results) {
+      for (let idx = 0; idx < results.length; idx++) {
+        const r = results[idx]!;
+        if (!json && results.length > 1) {
+          out(`${idx > 0 ? "\n" : ""}== ${targets[idx]!} ==\n`);
+        }
         if (r.diagnostics.length > 0) {
           const prevCount = seenDiags.length;
           const merged = dedupeDiagnostics([...seenDiags, ...r.diagnostics]);
@@ -281,8 +285,10 @@ export async function main(
           seenDiags.length = 0;
           seenDiags.push(...merged);
           if (novel.length > 0) out(formatDiags(novel));
-          bad = true;
-          continue;
+          if (res.diagnostics.some((d) => d.severity === "error")) {
+            bad = true;
+            continue;
+          }
         }
         if (all) {
           for (const pf of res.files) seenTestFiles.add(pf);

@@ -243,7 +243,146 @@ export function nestedFnInheritsRt(): void {
     const res = checkFile(file);
     const e4006 = res.diagnostics.filter((d) => d.code === "E4006");
     expect(e4006.length).toBe(8);
+    // Top-level `const topAlloc = createHostAlloc()` is also rejected by E5002 (top-level-capability).
+    const e5002 = res.diagnostics.filter(
+      (d) => d.code === "E5002" && d.data?.kind === "top-level-capability",
+    );
+    expect(e5002.length).toBe(1);
     expect(res.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+  });
+
+  test("E5002 forbids top-level const bindings holding Capabilities while allowing ambient declare const and capability-accepting functions/methods", () => {
+    const dir = makeTempDir();
+    const badFile = join(dir, "top-cap-bad.ts");
+    writeFileSync(
+      badFile,
+      `
+import { type Alloc, type Capability, createHostAlloc } from "@triad/core";
+
+export interface AppLog extends Capability {
+  info(msg: string): void;
+}
+class Service {
+  constructor(readonly alloc: Alloc) {}
+}
+
+const direct = createHostAlloc();
+export const exportedCap = createHostAlloc();
+const boxed = { nested: createHostAlloc() };
+const arr = [createHostAlloc()];
+const tup: [number, Alloc] = [1, createHostAlloc()];
+const { alloc: destAlloc, ok: destOk } = { alloc: createHostAlloc(), ok: 1 };
+const [arrCap, arrNum] = [createHostAlloc(), 2];
+const svc = new Service(createHostAlloc());
+const upcastUnknown: unknown = createHostAlloc();
+const getterObj = { get a(): Alloc { return createHostAlloc(); } };
+const capMap = new Map<string, Alloc>([["a", createHostAlloc()]]);
+const capPromise = Promise.resolve(createHostAlloc());
+void [direct, exportedCap, boxed, arr, tup, destAlloc, destOk, arrCap, arrNum, svc, upcastUnknown, getterObj, capMap, capPromise];
+`,
+    );
+    const badRes = checkFile(badFile);
+    expect(badRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    const topCapDiags = badRes.diagnostics.filter(
+      (d) => d.code === "E5002" && d.data?.kind === "top-level-capability",
+    );
+    // 12 bindings: direct, exportedCap, boxed, arr, tup, destAlloc (not destOk), arrCap (not arrNum), svc, upcastUnknown, getterObj, capMap, capPromise
+    expect(topCapDiags.length).toBe(12);
+    expect(badRes.diagnostics.length).toBe(12);
+
+    const okFile = join(dir, "top-cap-ok.ts");
+    writeFileSync(
+      okFile,
+      `
+import { type Alloc, type Capability, createHostAlloc } from "@triad/core";
+
+export interface AppLog extends Capability {
+  info(msg: string): void;
+}
+class Calc {
+  constructor(readonly factor: number) {}
+  logSum(log: AppLog, a: number): void { log.info(String(a * this.factor)); }
+}
+
+declare const ambientAlloc: Alloc;
+export const pureNum = 42;
+export const arrowTakesCap = (log: AppLog): void => { log.info("ok"); };
+export const apiObj = {
+  run(log: AppLog): void { log.info("ok"); },
+  pure(x: number): number { return x + 1; },
+};
+export const calc = new Calc(2);
+export function insideFn(): void {
+  const localAlloc = createHostAlloc();
+  void [localAlloc, ambientAlloc];
+}
+`,
+    );
+    const okRes = checkFile(okFile);
+    expect(okRes.diagnostics).toEqual([]);
+
+    // Hardening: export default, static class fields, destructuring defaults, rest/nested destructuring, private #field, and no false positives on non-cap destructuring from cap containers.
+    const edgeBad = join(dir, "top-cap-edge-bad.ts");
+    writeFileSync(
+      edgeBad,
+      `
+import { type Alloc, type Capability, createHostAlloc } from "@triad/core";
+export interface AppLog extends Capability { info(msg: string): void; }
+declare const env: { ok: number; log: AppLog };
+class PrivHolder {
+  #alloc: Alloc;
+  constructor(a: Alloc) { this.#alloc = a; }
+  work(): number { void this.#alloc; return 1; }
+}
+export class StaticCaps {
+  static readonly a = createHostAlloc();
+  static readonly hidden: unknown = createHostAlloc();
+}
+export const privInst = new PrivHolder(createHostAlloc());
+export const [defArr = createHostAlloc()]: unknown[] = [];
+export const { a: defObj = createHostAlloc() }: { a?: unknown } = {};
+export const { x: [deepDef = createHostAlloc()] = [] }: { x?: unknown[] } = {};
+export const { p: { q: nestedHidden } }: { p: { q: unknown } } = { p: { q: createHostAlloc() } };
+export const { log: hiddenFromEnv }: { log: unknown } = env;
+export const { ok: okRest, ...restHidden }: { ok: number; log: unknown } = env;
+export const [n1, ...arrRestHidden]: [number, ...unknown[]] = [1, createHostAlloc()];
+void [privInst, defArr, defObj, deepDef, nestedHidden, hiddenFromEnv, okRest, restHidden, n1, arrRestHidden];
+export default createHostAlloc();
+`,
+    );
+    const edgeBadRes = checkFile(edgeBad);
+    expect(edgeBadRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    const edgeE5002 = edgeBadRes.diagnostics.filter(
+      (d) => d.code === "E5002" && d.data?.kind === "top-level-capability",
+    );
+    // 11 sites: StaticCaps.a, StaticCaps.hidden, privInst, defArr, defObj, deepDef, nestedHidden, hiddenFromEnv, restHidden, arrRestHidden, export default
+    expect(edgeE5002.length).toBe(11);
+    expect(edgeBadRes.diagnostics.length).toBe(11);
+
+    const edgeOk = join(dir, "top-cap-edge-ok.ts");
+    writeFileSync(
+      edgeOk,
+      `
+import { type Capability } from "@triad/core";
+export interface AppLog extends Capability { info(msg: string): void; }
+declare const env: { ok: number; log: AppLog };
+export const { ok }: { ok: number; log: AppLog } = env;
+export const { ok: ok2, ...overwrittenRest }: { ok: number; log: unknown } = { ...env, log: 1 };
+export class StaticPure {
+  static readonly count = 1;
+  static logArrow = (log: AppLog): void => { log.info("ok"); };
+}
+export function rtPickOmitPure(
+  a: Pick<{ n: number; log: AppLog }, "n">,
+  b: Omit<{ n: number; log: AppLog }, "log">,
+): number {
+  "use rt";
+  return a.n + b.n;
+}
+void [ok, ok2, overwrittenRest];
+`,
+    );
+    expect(checkFile(edgeOk).diagnostics).toEqual([]);
   });
 
   test("E1009 validates file-top and top-level named function directives while rejecting invalid placements", () => {
@@ -568,6 +707,49 @@ export function restCapFn(fn: (...logs: AppLog[]) => void): void {
       ]),
     );
     expect(bpRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    expect(
+      bpRes.diagnostics.filter(
+        (d) => d.code === "E5002" && d.data?.kind === "top-level-capability",
+      ).length,
+    ).toBe(1);
+
+    // 2b. Function-scoped closure capture into a nested "use rt" callback triggers E4006 without E5002.
+    const closureRt = join(dir, "closure-rt.ts");
+    writeFileSync(
+      closureRt,
+      `
+import { createHostAlloc } from "@triad/core";
+
+export function outerManaged(): () => void {
+  const localAlloc = createHostAlloc();
+  return function innerRt(): void {
+    "use rt";
+    void localAlloc;
+  };
+}
+`,
+    );
+    const clRes = checkFile(closureRt);
+    expect(clRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    expect(clRes.diagnostics.filter((d) => d.code === "E5002")).toEqual([]);
+    expect(clRes.diagnostics.some((d) => d.code === "E1009")).toBe(true);
+    // Nested "use rt" is flagged by E1009 (directive placement); file-top/named-top-level RT closure with ambient declare const is tested below.
+    const ambientClosureRt = join(dir, "ambient-closure-rt.ts");
+    writeFileSync(
+      ambientClosureRt,
+      `
+import type { Alloc } from "@triad/core";
+declare const ambAlloc: Alloc;
+export function rtCapturesAmbient(): void {
+  "use rt";
+  void ambAlloc;
+}
+`,
+    );
+    const ambClRes = checkFile(ambientClosureRt);
+    expect(ambClRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    expect(ambClRes.diagnostics.filter((d) => d.code === "E5002")).toEqual([]);
+    expect(ambClRes.diagnostics.filter((d) => d.code === "E4006").length).toBe(1);
 
     // 3. User-defined interface named `Map` (shadowing builtin container target name).
     const userMapFile = join(dir, "user-map.ts");
@@ -634,6 +816,11 @@ export class EmptySetCap extends Set<Alloc> {}
     const ftrRes = checkFile(fileTopRt);
     const ftrE4006 = ftrRes.diagnostics.filter((d) => d.code === "E4006");
     expect(ftrE4006.length).toBeGreaterThanOrEqual(5);
+    expect(
+      ftrRes.diagnostics.filter(
+        (d) => d.code === "E5002" && d.data?.kind === "top-level-capability",
+      ).length,
+    ).toBe(1);
     expect(ftrRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
   });
 

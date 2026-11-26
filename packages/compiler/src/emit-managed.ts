@@ -14,12 +14,12 @@ import {
   resolveTriadCoreEntry,
   type Node,
   type SourceFile,
-  type TriadCorePrimitive,
   type TsHostSession,
   type TsProjectHost,
   type Type,
   type ts,
 } from "./ts-host.ts";
+import { getTypeAnalyzer, type TriadCorePrimitive } from "./type-analysis.ts";
 
 export interface EmitManagedOptions {
   /** Include top-level `test(...)` calls with file info (true for `triad test`, false for normal output). */
@@ -211,6 +211,134 @@ function resolveLocalSpecifier(
     }
   }
   return undefined;
+}
+
+function hasLineTerminator(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    const ch = s.charCodeAt(i);
+    if (ch === 10 || ch === 13 || ch === 0x2028 || ch === 0x2029) return true;
+  }
+  return false;
+}
+
+function escapeTemplateLineTerminators(s: string): string {
+  return s.replace(/(\\*)(?:\r\n|\r|\n|\u2028|\u2029)/g, (match, slashes: string) => {
+    // Odd backslash count means a JS LineContinuation (`\` + line terminator -> empty).
+    if (slashes.length % 2 === 1) return slashes.slice(0, -1);
+    const nl = match.slice(slashes.length);
+    if (nl === "\u2028") return `${slashes}\\u2028`;
+    if (nl === "\u2029") return `${slashes}\\u2029`;
+    return `${slashes}\\n`;
+  });
+}
+
+function flattenGapText(raw: string): string {
+  let out = "";
+  let i = 0;
+  while (i < raw.length) {
+    const ch = raw.charCodeAt(i);
+    if (ch === 47 && raw.charCodeAt(i + 1) === 47) {
+      i += 2;
+      while (i < raw.length) {
+        const c = raw.charCodeAt(i);
+        if (c === 10 || c === 13 || c === 0x2028 || c === 0x2029) break;
+        i++;
+      }
+      out += " ";
+    } else if (ch === 47 && raw.charCodeAt(i + 1) === 42) {
+      const close = raw.indexOf("*/", i + 2);
+      i = close < 0 ? raw.length : close + 2;
+      out += " ";
+    } else if (ch === 10 || ch === 13 || ch === 0x2028 || ch === 0x2029) {
+      out += " ";
+      i++;
+    } else {
+      out += raw[i]!;
+      i++;
+    }
+  }
+  return out;
+}
+
+function flattenExprAstToSingleLine(sf: SourceFile, root: Node, renderNode: (n: Node) => string): string {
+  const walk = (n: Node): string => {
+    const kind = n.kind;
+    if (kind === SyntaxKind.StringLiteral) {
+      return sf.text
+        .slice(n.getStart(sf), n.getEnd())
+        .replace(/(\\*)(?:\r\n|\r|\n|\u2028|\u2029)/g, (m, slashes: string) =>
+          slashes.length % 2 === 1 ? slashes.slice(0, -1) : m,
+        );
+    }
+    if (
+      kind === SyntaxKind.NoSubstitutionTemplateLiteral ||
+      kind === SyntaxKind.TemplateHead ||
+      kind === SyntaxKind.TemplateMiddle ||
+      kind === SyntaxKind.TemplateTail
+    ) {
+      return escapeTemplateLineTerminators(sf.text.slice(n.getStart(sf), n.getEnd()));
+    }
+    if (kind === SyntaxKind.RegularExpressionLiteral) {
+      return sf.text.slice(n.getStart(sf), n.getEnd());
+    }
+    const start = n.getStart(sf);
+    const end = n.getEnd();
+    const children: Node[] = [];
+    n.forEachChild((c) => {
+      if (c.getStart(sf) >= start && c.getEnd() <= end) children.push(c);
+    });
+    if (children.length === 0) {
+      return flattenGapText(renderNode(n));
+    }
+    let out = "";
+    let cur = start;
+    for (const c of children) {
+      const cs = c.getStart(sf);
+      const ce = c.getEnd();
+      if (cs < cur) continue;
+      out += flattenGapText(sf.text.slice(cur, cs));
+      out += walk(c);
+      cur = ce;
+    }
+    out += flattenGapText(sf.text.slice(cur, end));
+    if (
+      (kind === SyntaxKind.VariableStatement ||
+        kind === SyntaxKind.ExpressionStatement ||
+        kind === SyntaxKind.ReturnStatement ||
+        kind === SyntaxKind.BreakStatement ||
+        kind === SyntaxKind.ContinueStatement ||
+        kind === SyntaxKind.DoStatement ||
+        kind === SyntaxKind.DebuggerStatement ||
+        kind === SyntaxKind.TypeAliasDeclaration) &&
+      !out.trimEnd().endsWith(";")
+    ) {
+      out += ";";
+    }
+    return out;
+  };
+  return walk(root);
+}
+
+function flattenExprToSingleLine(
+  sf: SourceFile,
+  expr: Node,
+  rendered: string,
+  renderNode: (n: Node) => string,
+): string {
+  if (!hasLineTerminator(rendered)) return rendered;
+  try {
+    const min = transformSync(`(${rendered});`, {
+      loader: "ts",
+      minifyWhitespace: true,
+      legalComments: "none",
+      target: "es2024",
+    }).code.trim();
+    const stripped = min.endsWith(";") ? min.slice(0, -1) : min;
+    // If any line terminator remains (e.g. multiline template literal), use AST-aware flattener so only template chunks are escaped.
+    return hasLineTerminator(stripped) ? flattenExprAstToSingleLine(sf, expr, renderNode) : stripped;
+  } catch {
+    return flattenExprAstToSingleLine(sf, expr, renderNode);
+  }
 }
 
 function countNewlines(s: string): number {
@@ -413,6 +541,7 @@ export function emitManagedJs(
   if (!sf) {
     throw new Error(`emit-managed: source file not found in project: ${absFile}`);
   }
+  const ta = getTypeAnalyzer(host);
   const includeTests = opts?.includeTests ?? false;
   const displayFile = opts?.displayFile ?? absFile;
   const coreSpecifier =
@@ -460,7 +589,7 @@ export function emitManagedJs(
           (importedNamespaceNames.has((base as ts.Identifier).text) ||
             importedBindingNames.has((base as ts.Identifier).text)));
     }
-    const res = mayMatch ? host.getTriadCoreSymbolKind(inner) : undefined;
+    const res = mayMatch ? ta.getTriadCoreSymbolKind(inner) : undefined;
     coreCache.set(inner, res ?? null);
     return res;
   };
@@ -509,7 +638,10 @@ export function emitManagedJs(
   const requiresCalls = new Set<ts.CallExpression>();
   const panicCalls = new Set<ts.CallExpression>();
   const ensuresByBody = new Map<ts.Block, EnsuresFnPlan>();
-  const ensuresStmtHost = new Map<ts.ExpressionStatement, EnsuresFnPlan>();
+  const ensuresStmtRewrites = new Map<
+    ts.ExpressionStatement,
+    { readonly plan: EnsuresFnPlan; readonly entryIndex: number; readonly isLast: boolean }
+  >();
   const returnRewrites = new Map<ts.ReturnStatement, { readonly fnId: number; readonly isAsync: boolean }>();
   const loopPlans = new Map<Node, LoopInvariantPlan>();
   const loopWrappedTargets = new Map<Node, LoopInvariantPlan>();
@@ -613,9 +745,12 @@ export function emitManagedJs(
           const isAsync = !!fn.modifiers?.some((m) => m.kind === SyntaxKind.AsyncKeyword);
           const plan: EnsuresFnPlan = { id: ensuresSeq++, isAsync, entries, body };
           ensuresByBody.set(body, plan);
-          ensuresStmtHost.set(entries[0]!.stmt, plan);
-          for (let k = 1; k < entries.length; k++) {
-            droppedStmts.add(entries[k]!.stmt);
+          for (let k = 0; k < entries.length; k++) {
+            ensuresStmtRewrites.set(entries[k]!.stmt, {
+              plan,
+              entryIndex: k,
+              isLast: k === entries.length - 1,
+            });
           }
           registerReturnsInFn(body, plan.id, isAsync);
           needsRuntime = true;
@@ -739,7 +874,7 @@ export function emitManagedJs(
     const { types } = host.batchGetTypes(recvNodes);
     for (let i = 0; i < testMethodCandidates.length; i++) {
       const t: Type | undefined = types[i];
-      if (t && host.isTriadTestType(t)) {
+      if (t && ta.isTriadTestType(t)) {
         testMethodCalls.add(testMethodCandidates[i]!.call);
       }
     }
@@ -760,7 +895,7 @@ export function emitManagedJs(
   for (const n of requiresCalls) markDirty(n);
   for (const n of panicCalls) markDirty(n);
   for (const n of ensuresByBody.keys()) markDirty(n);
-  for (const n of ensuresStmtHost.keys()) markDirty(n);
+  for (const n of ensuresStmtRewrites.keys()) markDirty(n);
   for (const n of returnRewrites.keys()) markDirty(n);
   for (const [k, plan] of loopPlans) {
     if (plan.kind === "for" && !(k as ts.ForStatement).condition) markDirty(k);
@@ -772,8 +907,13 @@ export function emitManagedJs(
   for (const n of continueRewrites.keys()) markDirty(n);
   for (const n of testMethodCalls) markDirty(n);
 
-  const renderInvCall = (entry: InvariantEntry): string =>
+  const renderInvCallInPlace = (entry: InvariantEntry): string =>
     `${rtId}.invariant(${renderNode(entry.condExpr)}, ${posLit(entry.call)})`;
+  const renderInvCallSingleLine = (entry: InvariantEntry): string => {
+    const rendered = renderNode(entry.condExpr);
+    const flat = flattenExprToSingleLine(sf, entry.condExpr, rendered, renderNode);
+    return `${rtId}.invariant((${flat}), ${posLit(entry.call)})`;
+  };
 
   const spliceChildren = (n: Node, start: number, end: number): string => {
     const parts: { s: number; e: number; text: string }[] = [];
@@ -807,25 +947,28 @@ export function emitManagedJs(
     if (droppedStmts.has(n)) {
       return preserveNewlines(origText, ";");
     }
-    const ensuresHostPlan = ensuresStmtHost.get(n as ts.ExpressionStatement);
-    if (ensuresHostPlan) {
-      const fnId = ensuresHostPlan.id;
+    const ensuresRewrite = ensuresStmtRewrites.get(n as ts.ExpressionStatement);
+    if (ensuresRewrite) {
+      const { plan, entryIndex, isLast } = ensuresRewrite;
+      const fnId = plan.id;
+      const entry = plan.entries[entryIndex]!;
+      const predDecl = `const ${rtId}_p${fnId}_${entryIndex} = (${renderNode(entry.predExpr)});`;
+      if (!isLast) {
+        return preserveNewlines(origText, predDecl);
+      }
       const retHelper = `${rtId}_ret${fnId}`;
       const valParam = `${rtId}_v${fnId}`;
-      const predDecls = ensuresHostPlan.entries.map(
-        (e, idx) => `const ${rtId}_p${fnId}_${idx} = (${renderNode(e.predExpr)});`,
-      );
-      const checks = ensuresHostPlan.entries.map(
+      const checks = plan.entries.map(
         (e, idx) => `${rtId}.ensures(${rtId}_p${fnId}_${idx}, ${valParam}, ${posLit(e.call)});`,
       );
       return preserveNewlines(
         origText,
-        `${predDecls.join(" ")} const ${retHelper} = (${valParam}) => { ${checks.join(" ")} return ${valParam}; };`,
+        `${predDecl} const ${retHelper} = (${valParam}) => { ${checks.join(" ")} return ${valParam}; };`,
       );
     }
     const invStmt = loopInvStmtRewrites.get(n as ts.ExpressionStatement);
     if (invStmt) {
-      return preserveNewlines(origText, `${renderInvCall(invStmt)};`);
+      return preserveNewlines(origText, `${renderInvCallInPlace(invStmt)};`);
     }
     if (n.kind === SyntaxKind.ReturnStatement) {
       const retInfo = returnRewrites.get(n as ts.ReturnStatement);
@@ -848,7 +991,7 @@ export function emitManagedJs(
       const contInvs = continueRewrites.get(n as ts.ContinueStatement);
       if (contInvs) {
         const cont = n as ts.ContinueStatement;
-        const checks = contInvs.map((e) => `${renderInvCall(e)};`).join(" ");
+        const checks = contInvs.map((e) => `${renderInvCallSingleLine(e)};`).join(" ");
         const lbl = cont.label ? ` ${cont.label.text}` : "";
         return preserveNewlines(origText, `{ ${checks} continue${lbl}; }`);
       }
@@ -888,7 +1031,7 @@ export function emitManagedJs(
         const end = f.getEnd();
         const semi = findForHeaderFirstSemicolon(sf.text, f, sf);
         if (semi >= start && semi < end) {
-          const condExpr = ` (${plan.entries.map(renderInvCall).join(", ")}, true)`;
+          const condExpr = ` (${plan.entries.map(renderInvCallSingleLine).join(", ")}, true)`;
           const parts: { s: number; e: number; text: string }[] = [
             { s: semi + 1, e: semi + 1, text: condExpr },
           ];
@@ -921,7 +1064,7 @@ export function emitManagedJs(
         const inner = spliceChildren(b, start, end - 1);
         const tailParts: string[] = [];
         if (endInvs) {
-          tailParts.push(endInvs.map((e) => `${renderInvCall(e)};`).join(" "));
+          tailParts.push(endInvs.map((e) => `${renderInvCallSingleLine(e)};`).join(" "));
         }
         if (ensPlan) {
           tailParts.push(`return ${rtId}_ret${ensPlan.id}(undefined);`);
@@ -937,11 +1080,11 @@ export function emitManagedJs(
     const condInvs = loopCondOverrides.get(n);
     const rendered = renderNodeInner(n);
     const wrappedCond = condInvs
-      ? `(${condInvs.map(renderInvCall).join(", ")}, (${rendered}))`
+      ? `(${condInvs.map(renderInvCallSingleLine).join(", ")}, (${rendered}))`
       : rendered;
     const preWrap = loopWrappedTargets.get(n);
     if (preWrap && preWrap.preEntries.length > 0) {
-      const preChecks = preWrap.preEntries.map((e) => `${renderInvCall(e)};`).join(" ");
+      const preChecks = preWrap.preEntries.map((e) => `${renderInvCallSingleLine(e)};`).join(" ");
       return `{ ${preChecks} ${wrappedCond} }`;
     }
     return wrappedCond;
@@ -1150,7 +1293,23 @@ async function runTestFileNow(
               }
             }
           });
-          if (rejected.length > 0) throw rejected[0];
+          if (rejected.length > 0) {
+            const nonTrap = rejected.find((r) => coreMod.asTrap(r) === undefined);
+            if (nonTrap !== undefined) throw nonTrap;
+            if (rejected.length === 1) throw rejected[0];
+            const firstTrap = coreMod.asTrap(rejected[0])!;
+            const extra = rejected.length - 1;
+            const suffix = ` (+${extra} more unhandled rejection${extra === 1 ? "" : "s"})`;
+            const modFailure: TestResult = {
+              ...(all ? { file: firstTrap.pos?.file ?? entryFile } : {}),
+              name: "<module>",
+              ok: false,
+              failure: `${firstTrap.message}${suffix}`,
+              trap: { code: firstTrap.code, ...(firstTrap.pos ? { pos: firstTrap.pos } : {}) },
+              ...(firstTrap.pos ? { pos: firstTrap.pos } : {}),
+            };
+            return { diagnostics, results: [modFailure], skipped: 0, files: graphFiles };
+          }
         } catch (x) {
           const trapped = coreMod.asTrap(x);
           if (!trapped) throw x;
@@ -1162,7 +1321,7 @@ async function runTestFileNow(
             trap: { code: trapped.code, ...(trapped.pos ? { pos: trapped.pos } : {}) },
             ...(trapped.pos ? { pos: trapped.pos } : {}),
           };
-          return { diagnostics: [], results: [modFailure], skipped: 0, files: graphFiles };
+          return { diagnostics, results: [modFailure], skipped: 0, files: graphFiles };
         }
 
         const total = coreMod.registeredTestCount();
@@ -1171,7 +1330,7 @@ async function runTestFileNow(
           ? rawResults
           : rawResults.map(({ file: _f, ...rest }) => rest);
         const skipped = total - results.length;
-        return { diagnostics: [], results, skipped, files: graphFiles };
+        return { diagnostics, results, skipped, files: graphFiles };
       } finally {
         coreMod.clearTests();
       }

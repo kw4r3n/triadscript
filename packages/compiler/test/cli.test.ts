@@ -573,16 +573,18 @@ test("built core + wildcard esm", (t: Test) => {
 });
 
 describe("triad CLI (Stage 1C: query & variance explain)", () => {
-  test("triad query emits text and NDJSON symbols on good.ts, diagnostics+symbols with exit 1 on bad.ts, and dedups multi-file config diagnostics", async () => {
+  test("triad query emits text and NDJSON symbols on good.ts, diagnostics+symbols with exit 1 on bad.ts, multi-file headers, and dedups multi-file config diagnostics", async () => {
     const goodText = await runCli(["query", GOOD_FILE]);
     expect(goodText.code).toBe(0);
     expect(goodText.stderr).toBe("");
+    expect(goodText.stdout).not.toContain(`== ${GOOD_FILE} ==`);
     expect(goodText.stdout).toContain("export interface AppLog: AppLog [capabilities=AppLog");
     expect(goodText.stdout).toContain("export function sumSlice:");
     expect(goodText.stdout).toContain("[rt deterministic=true]");
     expect(goodText.stdout).toContain("export function dotWithScratch:");
     expect(goodText.stdout).toContain("[strict deterministic=false capabilities=Alloc]");
-    expect(goodText.stdout).toContain("[managed deterministic=false capabilities=Alloc,AppLog]");
+    expect(goodText.stdout).toContain("[managed capabilities=Alloc,AppLog]");
+    expect(goodText.stdout).not.toContain("[managed deterministic=");
 
     const goodJson = await runCli(["query", "--json", GOOD_FILE]);
     expect(goodJson.code).toBe(0);
@@ -592,19 +594,33 @@ describe("triad CLI (Stage 1C: query & variance explain)", () => {
       .split("\n")
       .map((l) => JSON.parse(l) as Record<string, unknown>);
     expect(syms.every((s) => s.kind === "symbol" && s.file === GOOD_FILE)).toBe(true);
-    expect(syms.find((s) => s.name === "formatTag")).toMatchObject({
+    const formatTagSym = syms.find((s) => s.name === "formatTag");
+    expect(formatTagSym).toMatchObject({
       symbolKind: "function",
       layer: "managed",
-      deterministic: true,
       capabilities: [],
       exported: true,
     });
-    expect(syms.find((s) => s.name === "runWorkflow")).toMatchObject({
+    expect(formatTagSym?.deterministic).toBeUndefined();
+    const runWorkflowSym = syms.find((s) => s.name === "runWorkflow");
+    expect(runWorkflowSym).toMatchObject({
       symbolKind: "function",
       layer: "managed",
-      deterministic: false,
       capabilities: ["Alloc", "AppLog"],
       exported: true,
+    });
+    expect(runWorkflowSym?.deterministic).toBeUndefined();
+    expect(syms.find((s) => s.name === "sumSlice")).toMatchObject({
+      symbolKind: "function",
+      layer: "rt",
+      deterministic: true,
+      capabilities: [],
+    });
+    expect(syms.find((s) => s.name === "dotWithScratch")).toMatchObject({
+      symbolKind: "function",
+      layer: "strict",
+      deterministic: false,
+      capabilities: ["Alloc"],
     });
 
     // File with compile errors -> exit 1, outputs diagnostics AND symbols
@@ -618,7 +634,7 @@ describe("triad CLI (Stage 1C: query & variance explain)", () => {
     expect(badItems.some((x) => x.kind === "diagnostic" && x.code === "E5001")).toBe(true);
     expect(badItems.some((x) => x.kind === "symbol" && x.name === "badRtCap")).toBe(true);
 
-    // Multi-file query with shared broken tsconfig.json deduplicates E7003
+    // Multi-file query with shared broken tsconfig.json deduplicates E7003 and prints file separator headers in text mode
     const dir = makeTempDir("triad-cli-query-dedup-");
     writeFileSync(
       join(dir, "tsconfig.json"),
@@ -649,6 +665,13 @@ describe("triad CLI (Stage 1C: query & variance explain)", () => {
       .map((l) => JSON.parse(l) as Record<string, unknown>);
     expect(multiItems.filter((x) => x.kind === "diagnostic" && x.code === "E7003")).toHaveLength(1);
     expect(multiItems.filter((x) => x.kind === "symbol").map((x) => x.name)).toEqual(["alpha", "beta"]);
+
+    const multiText = await runCli(["query", a, b]);
+    expect(multiText.code).toBe(1);
+    expect(multiText.stdout).toContain(`== ${a} ==\n`);
+    expect(multiText.stdout).toContain(`\n== ${b} ==\n`);
+    expect(multiText.stdout).toContain("export const alpha: 1");
+    expect(multiText.stdout).toContain("export const beta: 2");
   });
 
   test("triad query rejects invalid flags, non-.ts files, missing files, and runs cleanly as subprocess", async () => {
@@ -672,12 +695,29 @@ describe("triad CLI (Stage 1C: query & variance explain)", () => {
       expect(errObj.code).toBe("CLI_ERROR");
     }
 
-    // Explain E2002 includes variance kinds
-    const exp = await runCli(["explain", "--json", "E2002"]);
-    expect(exp.code).toBe(0);
-    const expObj = JSON.parse(exp.stdout.trim()) as { kinds?: Record<string, string> };
-    expect(expObj.kinds?.["mutable-array-covariance"]).toBeDefined();
-    expect(expObj.kinds?.["mutable-tuple-covariance"]).toBeDefined();
+    // Explain E2002 (unawaited-promise), E2005 (variance), E2006 (ensures), E5002 (top-level-capability)
+    const exp2002 = await runCli(["explain", "--json", "E2002"]);
+    expect(exp2002.code).toBe(0);
+    const exp2002Obj = JSON.parse(exp2002.stdout.trim()) as { kinds?: Record<string, string> };
+    expect(exp2002Obj.kinds?.["unawaited-promise"]).toBeDefined();
+    expect(exp2002Obj.kinds?.["mutable-array-covariance"]).toBeUndefined();
+    expect(exp2002Obj.kinds?.["ensures-type-mismatch"]).toBeUndefined();
+
+    const exp2005 = await runCli(["explain", "--json", "E2005"]);
+    expect(exp2005.code).toBe(0);
+    const exp2005Obj = JSON.parse(exp2005.stdout.trim()) as { kinds?: Record<string, string> };
+    expect(exp2005Obj.kinds?.["mutable-array-covariance"]).toBeDefined();
+    expect(exp2005Obj.kinds?.["mutable-tuple-covariance"]).toBeDefined();
+
+    const exp2006 = await runCli(["explain", "--json", "E2006"]);
+    expect(exp2006.code).toBe(0);
+    const exp2006Obj = JSON.parse(exp2006.stdout.trim()) as { kinds?: Record<string, string> };
+    expect(exp2006Obj.kinds?.["ensures-type-mismatch"]).toBeDefined();
+
+    const exp5002 = await runCli(["explain", "--json", "E5002"]);
+    expect(exp5002.code).toBe(0);
+    const exp5002Obj = JSON.parse(exp5002.stdout.trim()) as { kinds?: Record<string, string> };
+    expect(exp5002Obj.kinds?.["top-level-capability"]).toBeDefined();
 
     // Real subprocess runs with zero stderr noise
     const sub = spawnSync(process.execPath, [CLI_PATH, "query", ok], {
@@ -687,6 +727,7 @@ describe("triad CLI (Stage 1C: query & variance explain)", () => {
     });
     expect(sub.status).toBe(0);
     expect(sub.stderr).toBe("");
-    expect(sub.stdout).toContain("export function f: (x: number) => number [managed deterministic=true]");
+    expect(sub.stdout).toContain("export function f: (x: number) => number [managed]");
+    expect(sub.stdout).not.toContain("deterministic=");
   });
 });
