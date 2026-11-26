@@ -12,9 +12,9 @@ import { createTempDirFactory, REPO_ROOT } from "./helpers.ts";
 const makeTempDir = createTempDirFactory("triad-2a3-ir-");
 
 describe("Stage 2A-3: Production Typed IR & all-path flat drop lowering", () => {
-  test("IR snapshot: spike/sample/good.ts lowers cleanly with unique slots, checked ops, contracts, and all-path flat drops", () => {
-    const sampleCfg = join(REPO_ROOT, "spike/sample/tsconfig.json");
-    const sampleFile = join(REPO_ROOT, "spike/sample/good.ts");
+  test("IR snapshot: sample/good.ts lowers cleanly with unique slots, checked ops, contracts, and all-path flat drops", () => {
+    const sampleCfg = join(REPO_ROOT, "packages/compiler/test/fixtures/sample/tsconfig.json");
+    const sampleFile = join(REPO_ROOT, "packages/compiler/test/fixtures/sample/good.ts");
     const { diagnostics, ir } = lowerFileToIr(sampleFile, { tsconfigPath: sampleCfg });
     expect(diagnostics).toEqual([]);
     expect(ir).toBeDefined();

@@ -8,6 +8,7 @@ import {
   lstatSync,
   mkdirSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -18,7 +19,14 @@ import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { threadId } from "node:worker_threads";
 import type { trap } from "@triad/core";
-import { safeRealpath } from "./ts-host.ts";
+
+function safeRealpath(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
 
 // shortcut: Linux-only `-shared -fPIC` Node-API flags in Stage 2; extend for macOS (`-dynamiclib -undefined dynamic_lookup`) and Windows when cross-platform native builds are added.
 export const NATIVE_CFLAGS: readonly string[] = [

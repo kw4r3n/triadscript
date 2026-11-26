@@ -566,7 +566,7 @@ function emitNapiRuntimePreamble(
     ") {",
     "  TriadHandle *h = NULL;",
     "  if (!triad_napi_unwrap_handle(env, this_arg, &h) || h->kind != kind || h->layout_id != layout_id ||",
-    "      !triad_napi_class_compat(h->class_id, class_id)) {",
+    "      h->class_id != class_id) {",
     '    napi_throw_type_error(env, NULL, "Invalid Triad handle receiver");',
     "    return NULL;",
     "  }",

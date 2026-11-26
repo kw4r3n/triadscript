@@ -1191,6 +1191,22 @@ export function takeOptBoxAndPt(
   "use owned";
   return (b !== undefined ? i32(b.items.length) : 0) + p.x;
 }
+export function makeNestedRoInner(): OwnedStruct<{ inner: OwnedStruct<{ readonly x: I32 }> }> {
+  "use owned";
+  return OwnedStruct.create({ inner: OwnedStruct.create<{ readonly x: I32 }>({ x: 2 }) });
+}
+export function makeRoInner(): OwnedStruct<{ readonly x: I32 }> {
+  "use owned";
+  return OwnedStruct.create<{ readonly x: I32 }>({ x: 42 });
+}
+export function makeDeepMut(): OwnedStruct<{ readonly a: OwnedStruct<{ inner: OwnedStruct<{ x: I32 }> }> }> {
+  "use owned";
+  return OwnedStruct.create({ a: OwnedStruct.create({ inner: OwnedStruct.create<{ x: I32 }>({ x: 10 }) }) });
+}
+export function makeDeepRo(): OwnedStruct<{ readonly a: OwnedStruct<{ inner: OwnedStruct<{ readonly x: I32 }> }> }> {
+  "use owned";
+  return OwnedStruct.create({ a: OwnedStruct.create({ inner: OwnedStruct.create<{ readonly x: I32 }>({ x: 20 }) }) });
+}
 `,
     );
 
@@ -1380,7 +1396,20 @@ export function takeOptBoxAndPt(
       const nested = inst.makeNestedMut!() as OwnedStruct<{ inner: OwnedStruct<{ x: number }> }>;
       expect(inst.readNestedRo!(nested)).toBe(42);
       expectTrapCode(() => inst.mutNestedRo!(nested), "T003");
+      // Prototype setter/getter theft across covariant nested OwnedStruct classes must throw TypeError!
+      const nestedRoInner = inst.makeNestedRoInner!() as OwnedStruct<{ inner: OwnedStruct<{ readonly x: number }> }>;
+      const roInner = inst.makeRoInner!() as OwnedStruct<{ readonly x: number }>;
+      const stolenSetInner = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(nestedRoInner), "inner")!.set!;
+      expect(() => stolenSetInner.call(nested, roInner)).toThrow(TypeError);
+      const deepMut = inst.makeDeepMut!() as OwnedStruct<{ readonly a: OwnedStruct<{ inner: OwnedStruct<{ x: number }> }> }>;
+      const deepRo = inst.makeDeepRo!() as OwnedStruct<{ readonly a: OwnedStruct<{ inner: OwnedStruct<{ readonly x: number }> }> }>;
+      const stolenGetDeepA = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(deepRo), "a")!.get!;
+      expect(() => stolenGetDeepA.call(deepMut)).toThrow(TypeError);
       nested.dispose();
+      nestedRoInner.dispose();
+      roInner.dispose();
+      deepMut.dispose();
+      deepRo.dispose();
     }
 
     // 4. Low-10.1: Vec.clear() / Vec.pop() bump slice_epoch (no silent Slice revival; OwnedStruct views stay valid!)

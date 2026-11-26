@@ -12,9 +12,10 @@ import { NativeBuildError } from "./native.ts";
 import { checkFiles } from "./overlay.ts";
 import { queryFiles } from "./query.ts";
 import { createTsSession, safeRealpath } from "./ts-host.ts";
+import { WasmBuildError } from "./wasm.ts";
 
 const CLI_NAME = "triad";
-const USAGE = `usage: ${CLI_NAME} <check|test|query|explain> [--json] [--fix] [--all] [--filter=<pat>] [--backend=c] <file...|code...>`;
+const USAGE = `usage: ${CLI_NAME} <check|test|query|explain> [--json] [--fix] [--all] [--filter=<pat>] [--backend=c|wasm|both] <file...|code...>`;
 
 class CliError extends Error {
   constructor(message: string) {
@@ -192,14 +193,12 @@ export async function main(
     }
     let backend: TestBackend = "c";
     if (rawBackend !== undefined) {
-      if (rawBackend === "c") {
-        backend = "c";
-      } else if (rawBackend === "wasm" || rawBackend === "both") {
-        throw new CliError(
-          `test: --backend=${rawBackend} is not yet implemented (use --backend=c)`,
-        );
+      if (rawBackend === "c" || rawBackend === "wasm" || rawBackend === "both") {
+        backend = rawBackend;
       } else {
-        throw new CliError(`test: invalid --backend '${rawBackend}' (expected 'c')\n${USAGE}`);
+        throw new CliError(
+          `test: invalid --backend '${rawBackend}' (expected 'c', 'wasm', or 'both')\n${USAGE}`,
+        );
       }
     }
     if (cmd === "explain") {
@@ -371,7 +370,12 @@ export async function main(
       return 2;
     }
     if (e instanceof NativeBuildError) {
-      const code = e.kind === "toolchain" ? "TOOLCHAIN_ERROR" : "NATIVE_COMPILE_ERROR";
+      const code =
+        e.kind === "toolchain"
+          ? "TOOLCHAIN_ERROR"
+          : e instanceof WasmBuildError
+            ? "WASM_COMPILE_ERROR"
+            : "NATIVE_COMPILE_ERROR";
       err(
         rawJson
           ? line({ kind: "error", code, message: e.message })

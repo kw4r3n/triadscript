@@ -12,6 +12,6 @@
     "noEmit": true,
     "types": ["node"]
   },
-  "include": ["packages/**/*.ts", "spike/**/*.ts"],
-  "exclude": ["spike/fixtures", "packages/*/test/fixtures", "node_modules", "dist"]
+  "include": ["packages/**/*.ts"],
+  "exclude": ["packages/*/test/fixtures", "node_modules", "dist"]
 }

@@ -8,8 +8,8 @@ import { BUNDLED_CORE_ENTRY } from "../src/index.ts";
 import { createTempDirFactory, REPO_ROOT as ROOT } from "./helpers.ts";
 
 const CLI_PATH = join(ROOT, "packages/compiler/src/cli.ts");
-const GOOD_FILE = join(ROOT, "spike/sample/good.ts");
-const BAD_FILE = join(ROOT, "spike/fixtures/bad.ts");
+const GOOD_FILE = join(ROOT, "packages/compiler/test/fixtures/sample/good.ts");
+const BAD_FILE = join(ROOT, "packages/compiler/test/fixtures/bad/bad.ts");
 
 const makeTempDir = createTempDirFactory("triad-cli-");
 

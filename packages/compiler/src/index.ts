@@ -15,6 +15,17 @@ export {
 } from "./emit-c-core.ts";
 export { emitNodeAddonC } from "./emit-c-napi.ts";
 export {
+  emitWasmBundle,
+  emitWasmC,
+  type EmittedWasmBundle,
+  type WasmFnParamSchema,
+  type WasmFnSchema,
+  type WasmHandleClassSchema,
+  type WasmHandleKind,
+  type WasmLayoutMetaSpec,
+  type WasmModuleSchema,
+} from "./emit-c-wasm.ts";
+export {
   CTypeRegistry,
   cFieldName,
   cFnName,
@@ -25,8 +36,11 @@ export {
   type RegisteredLayout,
 } from "./emit-c-types.ts";
 export {
+  compareDifferentialBackendRuns,
   emitManagedJs,
   runTestFile,
+  type BackendTestRun,
+  type BackendTestSnapshot,
   type EmitManagedNativeBridge,
   type EmitManagedOptions,
   type EmitManagedResult,
@@ -51,6 +65,17 @@ export {
   type NativeBuildErrorKind,
   type NativeInstance,
 } from "./native.ts";
+export {
+  WASM_CFLAGS,
+  WASM_LDFLAGS,
+  WasmBuildError,
+  buildAndLoadWasmModule,
+  buildWasmBinary,
+  ensureWasmCacheDir,
+  loadWasmModule,
+  type BuildWasmOptions,
+  type BuildWasmResult,
+} from "./wasm.ts";
 export {
   formatIrExpr,
   formatIrFn,

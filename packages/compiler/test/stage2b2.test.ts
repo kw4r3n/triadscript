@@ -852,9 +852,9 @@ test("pure managed works without cc", (t: Test) => {
     expect(run2.stdout).toContain("ok strict cli pass");
     expect(readdirSync(nativeCacheDir).filter((n) => n.endsWith(".node"))).toEqual(cachedNodes);
 
-    // 3. Invalid --backend flags -> exit 2
-    expect((await runCli(["test", "--backend=wasm", strictTestFile])).code).toBe(2);
-    expect((await runCli(["test", "--backend=both", strictTestFile])).code).toBe(2);
+    // 3. Valid --backend=wasm / --backend=both succeed, and invalid --backend flags -> exit 2
+    expect((await runCli(["test", "--backend=wasm", strictTestFile])).code).toBe(0);
+    expect((await runCli(["test", "--backend=both", strictTestFile])).code).toBe(0);
     expect((await runCli(["test", "--backend=bogus", strictTestFile])).code).toBe(2);
     expect((await runCli(["test", "--backend=", strictTestFile])).code).toBe(2);
     expect((await runCli(["check", "--backend=c", strictTestFile])).code).toBe(2);

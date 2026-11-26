@@ -8,9 +8,8 @@
   "packageManager": "pnpm@12.21.0",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "typecheck:sample": "tsc -p spike/sample/tsconfig.json --noEmit",
+    "typecheck:sample": "tsc -p packages/compiler/test/fixtures/sample/tsconfig.json --noEmit",
     "triad": "node packages/compiler/src/cli.ts",
-    "spike": "node spike/run.ts",
     "test": "vitest run --exclude '**/.triad-cache/**'"
   },
   "devDependencies": {

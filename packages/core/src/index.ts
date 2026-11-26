@@ -673,7 +673,10 @@ export function clearTests(): void {
 }
 
 /** Runs registered tests matching `filter` (case-insensitive substring) in registration order. */
-export async function runTests(filter?: string): Promise<TestResult[]> {
+export async function runTests(
+  filter?: string,
+  onAfterTest?: (result: TestResult) => void,
+): Promise<TestResult[]> {
   const needle = filter?.toLowerCase();
   const out: TestResult[] = [];
   for (const { name, fn, file } of [...testRegistry]) {
@@ -694,29 +697,31 @@ export async function runTests(filter?: string): Promise<TestResult[]> {
         const firstTrap = asTrap(first)!;
         throw new Trap(firstTrap.code, `${firstTrap.message}${suffix}`, firstTrap.pos);
       }
-      out.push(withFile({ name, ok: true }));
+      const res = withFile({ name, ok: true });
+      out.push(res);
+      onAfterTest?.(res);
     } catch (x) {
       const e = asTrap(x);
       if (x instanceof TestFailure) {
-        out.push(
-          withFile({
-            name,
-            ok: false,
-            failure: x.message,
-            ...(x.pos !== undefined ? { pos: x.pos } : {}),
-            ...(x.detail !== undefined ? { detail: x.detail } : {}),
-          }),
-        );
+        const res = withFile({
+          name,
+          ok: false,
+          failure: x.message,
+          ...(x.pos !== undefined ? { pos: x.pos } : {}),
+          ...(x.detail !== undefined ? { detail: x.detail } : {}),
+        });
+        out.push(res);
+        onAfterTest?.(res);
       } else if (e) {
-        out.push(
-          withFile({
-            name,
-            ok: false,
-            failure: e.message,
-            trap: { code: e.code, ...(e.pos !== undefined ? { pos: e.pos } : {}) },
-            ...(e.pos !== undefined ? { pos: e.pos } : {}),
-          }),
-        );
+        const res = withFile({
+          name,
+          ok: false,
+          failure: e.message,
+          trap: { code: e.code, ...(e.pos !== undefined ? { pos: e.pos } : {}) },
+          ...(e.pos !== undefined ? { pos: e.pos } : {}),
+        });
+        out.push(res);
+        onAfterTest?.(res);
       } else {
         throw x;
       }

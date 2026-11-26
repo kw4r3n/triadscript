@@ -10,22 +10,21 @@
 2. **`strict`（`"use owned"`）**: 所有権・二級借用（`Ref<T>` / `Mut<T>`）・`Native & Copy` 要素による平坦レイアウトとスコープ終端の決定的 Drop を備えたネイティブ層。型付き IR を経由して **C（Node-API + C FFI）と Wasm のみ** にコンパイルします（JS エミュレーションなし）。
 3. **`rt`（`"use rt"`）**: `strict` から確保・解放・権限・再帰を除いたリアルタイム安全層。型付き IR 上の SMT 証明によりトラップゼロを静的に検証します。
 
-## 開発・CLI の実行（Stage 1 完了）
+## 開発・CLI の実行（Stage 1–2 実装済み）
 
-現在、Stage 0（技術スパイク）および Stage 1（`managed` ハイブリッド検査器・可変配列/タプル変性検査・契約/テスト変換ランタイム・`triad` CLI: `check` / `test` / `query` / `explain`）が実装済みです。
+現在、Stage 1（`managed` ハイブリッド検査器・可変配列/タプル変性検査・契約/テスト変換ランタイム・`triad` CLI: `check` / `test` / `query` / `explain`）および Stage 2（`strict`/`rt` 型付き IR・所有権・二級借用・平坦 Drop・本番 C Node-API & フリースタンディング Wasm バックエンド・`--backend=c|wasm|both` 差動検証）が実装済みです。
 
 ```bash
 pnpm install
 pnpm run typecheck:sample   # 無改造の標準 tsc でサンプル .ts がエラー 0 で通ることを確認
 pnpm run typecheck          # ワークスペース全体の tsc 検査
-pnpm run spike              # 4 つの技術リスク検証スパイク（tsgo Checker / オーバーレイ / C / Wasm）
 pnpm test                   # Vitest 検証スイート
 
 # triad CLI（check / test / query / explain）
-pnpm run triad -- check spike/sample/good.ts
+pnpm run triad -- check packages/compiler/test/fixtures/sample/good.ts
 pnpm run triad -- check --json --fix <file.ts>
-pnpm run triad -- test --all --json <file.ts>
-pnpm run triad -- query --json spike/sample/good.ts
+pnpm run triad -- test --backend=both --all --json <file.ts>
+pnpm run triad -- query --json packages/compiler/test/fixtures/sample/good.ts
 pnpm run triad -- explain E2002
 ```
 
