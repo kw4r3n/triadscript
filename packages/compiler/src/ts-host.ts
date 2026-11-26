@@ -335,6 +335,23 @@ function findOptionRange(configText: string | undefined, optionKey: string): Ran
   return { start: { line, col }, end: { line, col: endCol } };
 }
 
+const DISPOSABLE_LIBS = new Set([
+  "lib.esnext.disposable.d.ts",
+  "lib.esnext.d.ts",
+  "lib.esnext.full.d.ts",
+  "esnext.disposable",
+  "esnext",
+  "esnext.full",
+]);
+
+function hasDisposableLib(opts: CompilerOptions): boolean {
+  if (opts.noLib === true) return false;
+  if (Array.isArray(opts.lib)) {
+    return opts.lib.some((entry) => DISPOSABLE_LIBS.has(entry.toLowerCase()));
+  }
+  return opts.target === 99; // ScriptTarget.ESNext / Latest
+}
+
 function validateTsConfig(tsconfigPath: string, opts: CompilerOptions): Diagnostic[] {
   const diags: Diagnostic[] = [];
   let text: string | undefined;
@@ -380,6 +397,12 @@ function validateTsConfig(tsconfigPath: string, opts: CompilerOptions): Diagnost
     pushOpt(
       "types",
       'tsconfig.json must explicitly set "types": [] to prevent silent ambient globals',
+    );
+  }
+  if (!hasDisposableLib(opts)) {
+    pushOpt(
+      "lib",
+      'tsconfig.json must include "ESNext.Disposable" in "lib" (or set "target": "ESNext" without overriding "lib") for Disposable / Symbol.dispose compatibility',
     );
   }
   return diags;

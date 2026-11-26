@@ -345,7 +345,10 @@ export function rtPickOmitPure(
 void [ok, ok2, overwrittenRest];
 `,
     );
-    expect(checkFile(edgeOk).diagnostics).toEqual([]);
+    const edgeOkRes = checkFile(edgeOk);
+    expect(edgeOkRes.diagnostics.filter((d) => d.code !== "E4002")).toEqual([]);
+    // Stage 2A: Pick/Omit utility types are rejected in "use rt" with E4002 (never false-positive E4006/E5002).
+    expect(edgeOkRes.diagnostics.filter((d) => d.code === "E4002").length).toBe(2);
   });
 
   test("E1009 validates file-top and top-level named function directives while rejecting invalid placements", () => {
@@ -523,7 +526,7 @@ export function run(store: Store, id: string): Result<string, string> {
       `
 import * as core from "@triad/core";
 
-export function okNs(x: number): number {
+export function okNs(x: number): core.f32 {
   "use rt";
   return core.f32(x) + (core).f32(x);
 }
@@ -533,7 +536,11 @@ export function okBuiltinMap(m: Map<string, number>): number {
 }
 `,
     );
-    expect(checkFile(nsOk).diagnostics).toEqual([]);
+    const nsOkRes = checkFile(nsOk);
+    expect(nsOkRes.diagnostics.filter((d) => d.code === "E4006")).toEqual([]);
+    expect(nsOkRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    // Stage 2A: okNs passes cleanly; Map in "use rt" is rejected by E4002 (non-Native), not E4006.
+    expect(nsOkRes.diagnostics.map((d) => d.code)).toEqual(["E4002"]);
 
     const nsBad = join(dir, "ns-bad.ts");
     writeFileSync(

@@ -1,0 +1,689 @@
+// Canonical strict/rt type model, assignability, substitution, and numeric literal range checks.
+// Pure module with zero AST or tsgo dependency; shared across strict-check, ownership (2A-2), and IR lowering (2A-3).
+
+export type NumType =
+  | "i8"
+  | "i16"
+  | "i32"
+  | "i64"
+  | "u8"
+  | "u16"
+  | "u32"
+  | "u64"
+  | "usize"
+  | "f32"
+  | "f64";
+
+export const NUM_TYPES: readonly NumType[] = [
+  "i8",
+  "i16",
+  "i32",
+  "i64",
+  "u8",
+  "u16",
+  "u32",
+  "u64",
+  "usize",
+  "f32",
+  "f64",
+];
+
+export const NUM_TYPE_SET: ReadonlySet<string> = new Set<string>(NUM_TYPES);
+
+export interface StrictField {
+  readonly name: string;
+  readonly type: StrictType;
+  readonly readonly: boolean;
+}
+
+export interface TaggedVariant {
+  readonly tag: string;
+  readonly fields: readonly StrictField[];
+}
+
+export type StrictType =
+  | { readonly k: "error" }
+  | { readonly k: "num"; readonly name: NumType }
+  | { readonly k: "bool" }
+  | { readonly k: "void" }
+  | { readonly k: "never" }
+  | { readonly k: "alloc" }
+  | { readonly k: "null" }
+  | { readonly k: "undefined" }
+  | { readonly k: "strLit"; readonly value: string }
+  | { readonly k: "strLitUnion"; readonly values: readonly string[] }
+  | { readonly k: "record"; readonly fields: readonly StrictField[]; readonly ownedStruct: boolean }
+  | { readonly k: "vec"; readonly elem: StrictType }
+  | { readonly k: "slice"; readonly elem: StrictType }
+  | { readonly k: "pool"; readonly elem: StrictType }
+  | { readonly k: "handle"; readonly elem: StrictType }
+  | { readonly k: "arena" }
+  | { readonly k: "arenaBuf"; readonly elem: StrictType }
+  | { readonly k: "ref"; readonly inner: StrictType }
+  | { readonly k: "mut"; readonly inner: StrictType }
+  | { readonly k: "option"; readonly inner: StrictType; readonly nullish: "null" | "undefined" }
+  | { readonly k: "result"; readonly ok: StrictType; readonly err: StrictType }
+  | { readonly k: "taggedUnion"; readonly variants: readonly TaggedVariant[] }
+  | { readonly k: "tparam"; readonly name: string; readonly id: number };
+
+export const ERR_T: StrictType = { k: "error" };
+export const BOOL_T: StrictType = { k: "bool" };
+export const VOID_T: StrictType = { k: "void" };
+export const NEVER_T: StrictType = { k: "never" };
+export const ALLOC_T: StrictType = { k: "alloc" };
+export const NULL_T: StrictType = { k: "null" };
+export const UNDEF_T: StrictType = { k: "undefined" };
+export const ARENA_T: StrictType = { k: "arena" };
+
+const numCache = new Map<NumType, Extract<StrictType, { readonly k: "num" }>>();
+export function numT(name: NumType): Extract<StrictType, { readonly k: "num" }> {
+  let t = numCache.get(name);
+  if (!t) {
+    t = { k: "num", name };
+    numCache.set(name, t);
+  }
+  return t;
+}
+
+export const F64_T = numT("f64");
+export const F32_T = numT("f32");
+export const USIZE_T = numT("usize");
+
+export const strLitT = (value: string): StrictType => ({ k: "strLit", value });
+
+export function strLitUnionT(values: readonly string[]): StrictType {
+  const uniq = [...new Set(values)].sort();
+  if (uniq.length === 1) return strLitT(uniq[0]!);
+  return { k: "strLitUnion", values: uniq };
+}
+
+export function recordT(fields: readonly StrictField[], ownedStruct = false): StrictType {
+  const sorted = [...fields].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return { k: "record", fields: sorted, ownedStruct };
+}
+
+export const vecT = (elem: StrictType): StrictType => ({ k: "vec", elem });
+export const sliceT = (elem: StrictType): StrictType => ({ k: "slice", elem });
+export const poolT = (elem: StrictType): StrictType => ({ k: "pool", elem });
+export const handleT = (elem: StrictType): StrictType => ({ k: "handle", elem });
+export const arenaBufT = (elem: StrictType): StrictType => ({ k: "arenaBuf", elem });
+export const refT = (inner: StrictType): StrictType => ({ k: "ref", inner });
+export const mutT = (inner: StrictType): StrictType => ({ k: "mut", inner });
+export const optionT = (inner: StrictType, nullish: "null" | "undefined"): StrictType => ({
+  k: "option",
+  inner,
+  nullish,
+});
+export const resultT = (ok: StrictType, err: StrictType): StrictType => ({ k: "result", ok, err });
+
+export function taggedUnionT(variants: readonly TaggedVariant[]): StrictType {
+  const sorted = [...variants]
+    .map((v) => ({
+      tag: v.tag,
+      fields: [...v.fields].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)),
+    }))
+    .sort((a, b) => (a.tag < b.tag ? -1 : a.tag > b.tag ? 1 : 0));
+  return { k: "taggedUnion", variants: sorted };
+}
+
+export const tparamT = (name: string, id: number): StrictType => ({ k: "tparam", name, id });
+
+export function isNumType(t: StrictType): t is Extract<StrictType, { readonly k: "num" }> {
+  return t.k === "num";
+}
+
+export function isFloatNum(name: NumType): boolean {
+  return name === "f32" || name === "f64";
+}
+
+export function isIntNum(name: NumType): boolean {
+  return !isFloatNum(name);
+}
+
+export function isSignedIntNum(name: NumType): boolean {
+  return name === "i8" || name === "i16" || name === "i32" || name === "i64";
+}
+
+export function isUnsignedIntNum(name: NumType): boolean {
+  return name === "u8" || name === "u16" || name === "u32" || name === "u64" || name === "usize";
+}
+
+export function isBigIntNum(name: NumType): boolean {
+  return name === "i64" || name === "u64";
+}
+
+export function isDirectOwnedStrictType(t: StrictType): boolean {
+  return (
+    t.k === "vec" ||
+    t.k === "pool" ||
+    t.k === "arena" ||
+    (t.k === "record" && t.ownedStruct)
+  );
+}
+
+export function isOwnedStrictType(t: StrictType): boolean {
+  if (isDirectOwnedStrictType(t)) return true;
+  if (t.k === "option") return isOwnedStrictType(t.inner);
+  if (t.k === "result") return isOwnedStrictType(t.ok) || isOwnedStrictType(t.err);
+  if (t.k === "taggedUnion") {
+    return t.variants.some((v) => v.fields.some((f) => isOwnedStrictType(f.type)));
+  }
+  return false;
+}
+
+export function isBorrowStrictType(t: StrictType): boolean {
+  return t.k === "ref" || t.k === "mut" || t.k === "slice";
+}
+
+export function unwrapBorrow(t: StrictType): StrictType {
+  return t.k === "ref" || t.k === "mut" ? t.inner : t;
+}
+
+/** True iff `t` is a Copy Native type (valid as container element, plain record field, etc.). `tparam` is checked again after monomorphization. */
+export function isCopyStrictType(t: StrictType): boolean {
+  switch (t.k) {
+    case "error":
+    case "num":
+    case "bool":
+    case "null":
+    case "undefined":
+    case "never":
+    case "strLit":
+    case "strLitUnion":
+    case "handle":
+    case "arenaBuf":
+    case "tparam":
+      return true;
+    case "record":
+      return !t.ownedStruct && t.fields.every((f) => isCopyStrictType(f.type));
+    case "option":
+      return isCopyStrictType(t.inner);
+    case "result":
+      return isCopyStrictType(t.ok) && isCopyStrictType(t.err);
+    case "taggedUnion":
+      return t.variants.every((v) => v.fields.every((f) => isCopyStrictType(f.type)));
+    case "vec":
+    case "slice":
+    case "pool":
+    case "arena":
+    case "ref":
+    case "mut":
+    case "alloc":
+    case "void":
+      return false;
+  }
+}
+
+/** True iff `t` is valid as a field inside `OwnedStruct<T>` (Copy or direct Owned: Vec/Pool/Arena/OwnedStruct; NO Slice or owned union/option). */
+export function isValidOwnedStructFieldType(t: StrictType): boolean {
+  if (t.k === "error" || t.k === "tparam") return true;
+  if (isCopyStrictType(t)) return true;
+  return isDirectOwnedStrictType(t);
+}
+
+export function sameFields(a: readonly StrictField[], b: readonly StrictField[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const fa = a[i]!;
+    const fb = b[i]!;
+    if (fa.name !== fb.name || fa.readonly !== fb.readonly || !sameStrictType(fa.type, fb.type)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function sameStrictType(a: StrictType, b: StrictType): boolean {
+  if (a === b) return true;
+  if (a.k !== b.k) return false;
+  switch (a.k) {
+    case "error":
+    case "bool":
+    case "void":
+    case "never":
+    case "alloc":
+    case "null":
+    case "undefined":
+    case "arena":
+      return true;
+    case "num":
+      return a.name === (b as Extract<StrictType, { readonly k: "num" }>).name;
+    case "strLit":
+      return a.value === (b as Extract<StrictType, { readonly k: "strLit" }>).value;
+    case "strLitUnion": {
+      const bv = (b as Extract<StrictType, { readonly k: "strLitUnion" }>).values;
+      return a.values.length === bv.length && a.values.every((v, i) => v === bv[i]);
+    }
+    case "record": {
+      const br = b as Extract<StrictType, { readonly k: "record" }>;
+      return a.ownedStruct === br.ownedStruct && sameFields(a.fields, br.fields);
+    }
+    case "vec":
+    case "slice":
+    case "pool":
+    case "handle":
+    case "arenaBuf":
+      return sameStrictType(a.elem, (b as typeof a).elem);
+    case "ref":
+    case "mut":
+      return sameStrictType(a.inner, (b as typeof a).inner);
+    case "option": {
+      const bo = b as Extract<StrictType, { readonly k: "option" }>;
+      return a.nullish === bo.nullish && sameStrictType(a.inner, bo.inner);
+    }
+    case "result": {
+      const br = b as Extract<StrictType, { readonly k: "result" }>;
+      return sameStrictType(a.ok, br.ok) && sameStrictType(a.err, br.err);
+    }
+    case "taggedUnion": {
+      const bu = b as Extract<StrictType, { readonly k: "taggedUnion" }>;
+      if (a.variants.length !== bu.variants.length) return false;
+      return a.variants.every(
+        (v, i) => v.tag === bu.variants[i]!.tag && sameFields(v.fields, bu.variants[i]!.fields),
+      );
+    }
+    case "tparam":
+      return a.id === (b as Extract<StrictType, { readonly k: "tparam" }>).id;
+  }
+}
+
+export function canonicalStrictTypeKey(t: StrictType): string {
+  switch (t.k) {
+    case "error":
+      return "<err>";
+    case "num":
+      return t.name;
+    case "bool":
+      return "boolean";
+    case "void":
+      return "void";
+    case "never":
+      return "never";
+    case "alloc":
+      return "Alloc";
+    case "null":
+      return "null";
+    case "undefined":
+      return "undefined";
+    case "arena":
+      return "Arena";
+    case "strLit":
+      return JSON.stringify(t.value);
+    case "strLitUnion":
+      return t.values.map((v) => JSON.stringify(v)).join("|");
+    case "record": {
+      const body = `{${t.fields.map((f) => `${f.readonly ? "ro:" : ""}${f.name}:${canonicalStrictTypeKey(f.type)}`).join(",")}}`;
+      return t.ownedStruct ? `OwnedStruct<${body}>` : body;
+    }
+    case "vec":
+      return `Vec<${canonicalStrictTypeKey(t.elem)}>`;
+    case "slice":
+      return `Slice<${canonicalStrictTypeKey(t.elem)}>`;
+    case "pool":
+      return `Pool<${canonicalStrictTypeKey(t.elem)}>`;
+    case "handle":
+      return `Handle<${canonicalStrictTypeKey(t.elem)}>`;
+    case "arenaBuf":
+      return `ArenaBuf<${canonicalStrictTypeKey(t.elem)}>`;
+    case "ref":
+      return `Ref<${canonicalStrictTypeKey(t.inner)}>`;
+    case "mut":
+      return `Mut<${canonicalStrictTypeKey(t.inner)}>`;
+    case "option":
+      return `(${canonicalStrictTypeKey(t.inner)}|${t.nullish})`;
+    case "result":
+      return `Result<${canonicalStrictTypeKey(t.ok)},${canonicalStrictTypeKey(t.err)}>`;
+    case "taggedUnion":
+      return `(${t.variants.map((v) => `{${v.fields.map((f) => `${f.name}:${canonicalStrictTypeKey(f.type)}`).join(",")}}`).join("|")})`;
+    case "tparam":
+      return `$T${t.id}`;
+  }
+}
+
+export function formatStrictType(t: StrictType): string {
+  switch (t.k) {
+    case "error":
+      return "<error>";
+    case "num":
+      return t.name;
+    case "bool":
+      return "boolean";
+    case "void":
+      return "void";
+    case "never":
+      return "never";
+    case "alloc":
+      return "Alloc";
+    case "null":
+      return "null";
+    case "undefined":
+      return "undefined";
+    case "arena":
+      return "Arena";
+    case "strLit":
+      return JSON.stringify(t.value);
+    case "strLitUnion":
+      return t.values.map((v) => JSON.stringify(v)).join(" | ");
+    case "record": {
+      const body = `{ ${t.fields.map((f) => `${f.readonly ? "readonly " : ""}${f.name}: ${formatStrictType(f.type)}`).join("; ")} }`;
+      return t.ownedStruct ? `OwnedStruct<${body}>` : body;
+    }
+    case "vec":
+      return `Vec<${formatStrictType(t.elem)}>`;
+    case "slice":
+      return `Slice<${formatStrictType(t.elem)}>`;
+    case "pool":
+      return `Pool<${formatStrictType(t.elem)}>`;
+    case "handle":
+      return `Handle<${formatStrictType(t.elem)}>`;
+    case "arenaBuf":
+      return `ArenaBuf<${formatStrictType(t.elem)}>`;
+    case "ref":
+      return `Ref<${formatStrictType(t.inner)}>`;
+    case "mut":
+      return `Mut<${formatStrictType(t.inner)}>`;
+    case "option":
+      return `${formatStrictType(t.inner)} | ${t.nullish}`;
+    case "result":
+      return `Result<${formatStrictType(t.ok)}, ${formatStrictType(t.err)}>`;
+    case "taggedUnion":
+      return t.variants
+        .map(
+          (v) =>
+            `{ ${v.fields.map((f) => `${f.readonly ? "readonly " : ""}${f.name}: ${formatStrictType(f.type)}`).join("; ")} }`,
+        )
+        .join(" | ");
+    case "tparam":
+      return t.name;
+  }
+}
+
+export function substStrictType(t: StrictType, map: ReadonlyMap<number, StrictType>): StrictType {
+  if (map.size === 0) return t;
+  switch (t.k) {
+    case "tparam":
+      return map.get(t.id) ?? t;
+    case "record":
+      return recordT(
+        t.fields.map((f) => ({ ...f, type: substStrictType(f.type, map) })),
+        t.ownedStruct,
+      );
+    case "vec":
+      return vecT(substStrictType(t.elem, map));
+    case "slice":
+      return sliceT(substStrictType(t.elem, map));
+    case "pool":
+      return poolT(substStrictType(t.elem, map));
+    case "handle":
+      return handleT(substStrictType(t.elem, map));
+    case "arenaBuf":
+      return arenaBufT(substStrictType(t.elem, map));
+    case "ref":
+      return refT(substStrictType(t.inner, map));
+    case "mut":
+      return mutT(substStrictType(t.inner, map));
+    case "option":
+      return optionT(substStrictType(t.inner, map), t.nullish);
+    case "result":
+      return resultT(substStrictType(t.ok, map), substStrictType(t.err, map));
+    case "taggedUnion":
+      return taggedUnionT(
+        t.variants.map((v) => ({
+          tag: v.tag,
+          fields: v.fields.map((f) => ({ ...f, type: substStrictType(f.type, map) })),
+        })),
+      );
+    default:
+      return t;
+  }
+}
+
+export function containsTParam(t: StrictType): boolean {
+  switch (t.k) {
+    case "tparam":
+      return true;
+    case "record":
+      return t.fields.some((f) => containsTParam(f.type));
+    case "vec":
+    case "slice":
+    case "pool":
+    case "handle":
+    case "arenaBuf":
+      return containsTParam(t.elem);
+    case "ref":
+    case "mut":
+    case "option":
+      return containsTParam(t.inner);
+    case "result":
+      return containsTParam(t.ok) || containsTParam(t.err);
+    case "taggedUnion":
+      return t.variants.some((v) => v.fields.some((f) => containsTParam(f.type)));
+    default:
+      return false;
+  }
+}
+
+export function strictTypeDepth(t: StrictType): number {
+  switch (t.k) {
+    case "record":
+      return 1 + Math.max(0, ...t.fields.map((f) => strictTypeDepth(f.type)));
+    case "vec":
+    case "slice":
+    case "pool":
+    case "handle":
+    case "arenaBuf":
+      return 1 + strictTypeDepth(t.elem);
+    case "ref":
+    case "mut":
+    case "option":
+      return 1 + strictTypeDepth(t.inner);
+    case "result":
+      return 1 + Math.max(strictTypeDepth(t.ok), strictTypeDepth(t.err));
+    case "taggedUnion":
+      return 1 + Math.max(0, ...t.variants.flatMap((v) => v.fields.map((f) => strictTypeDepth(f.type))));
+    default:
+      return 0;
+  }
+}
+
+export function isAssignableStrictType(src: StrictType, dst: StrictType, isArg = false): boolean {
+  if (src.k === "error" || dst.k === "error" || sameStrictType(src, dst)) return true;
+  if (src.k === "never") return true;
+
+  if (dst.k === "option") {
+    if (src.k === dst.nullish) return true;
+    if (src.k === "option") {
+      return src.nullish === dst.nullish && isAssignableStrictType(src.inner, dst.inner, false);
+    }
+    return isAssignableStrictType(src, dst.inner, false);
+  }
+
+  if (dst.k === "result" && src.k === "result") {
+    return (
+      isAssignableStrictType(src.ok, dst.ok, false) &&
+      isAssignableStrictType(src.err, dst.err, false)
+    );
+  }
+
+  if (dst.k === "strLitUnion") {
+    if (src.k === "strLit") return dst.values.includes(src.value);
+    if (src.k === "strLitUnion") return src.values.every((v) => dst.values.includes(v));
+  }
+
+  if (dst.k === "taggedUnion") {
+    if (src.k === "record" && !src.ownedStruct) {
+      const kindField = src.fields.find((f) => f.name === "kind");
+      if (kindField?.type.k === "strLit") {
+        const tagVal = kindField.type.value;
+        const variant = dst.variants.find((v) => v.tag === tagVal);
+        if (variant && variant.fields.length === src.fields.length) {
+          return variant.fields.every((vf, i) => {
+            const sf = src.fields[i]!;
+            return sf.name === vf.name && isAssignableStrictType(sf.type, vf.type, false);
+          });
+        }
+      }
+      return false;
+    }
+    if (src.k === "taggedUnion") {
+      return src.variants.every((sv) => {
+        const dv = dst.variants.find((v) => v.tag === sv.tag);
+        return (
+          dv !== undefined &&
+          dv.fields.length === sv.fields.length &&
+          dv.fields.every((df, i) => {
+            const sf = sv.fields[i]!;
+            return sf.name === df.name && isAssignableStrictType(sf.type, df.type, false);
+          })
+        );
+      });
+    }
+  }
+
+  if (isArg) {
+    if (dst.k === "ref") {
+      if (src.k === "ref" || src.k === "mut") {
+        return isAssignableStrictType(src.inner, dst.inner, true);
+      }
+      return isAssignableStrictType(src, dst.inner, true);
+    }
+    if (dst.k === "mut") {
+      if (src.k === "mut") {
+        return isAssignableStrictType(src.inner, dst.inner, true);
+      }
+      // Note: Ref<T> -> Mut<T> is disallowed (Task 2A-2 emits dedicated E3006; here accept only non-Ref or let ownership check it).
+      if (src.k === "ref") return false;
+      return isAssignableStrictType(src, dst.inner, true);
+    }
+    if (dst.k === "slice" && src.k === "vec") {
+      return sameStrictType(src.elem, dst.elem);
+    }
+  }
+
+  return false;
+}
+
+/** True if a mismatch between `src` and `dst` is specifically a numeric width/signedness mismatch (E2003), including nested compound types. */
+export function isNumericMismatch(src: StrictType, dst: StrictType): boolean {
+  const s = unwrapBorrow(src);
+  const d = unwrapBorrow(dst);
+  if (s.k === "error" || d.k === "error" || s.k === "never") return false;
+  if (s.k === "num" && d.k === "num") return s.name !== d.name;
+  if (d.k === "option") {
+    if (s.k === "option") return isNumericMismatch(s.inner, d.inner);
+    if (s.k === d.nullish) return false;
+    return isNumericMismatch(s, d.inner);
+  }
+  if (s.k === "option") {
+    if (d.k === s.nullish) return false;
+    return isNumericMismatch(s.inner, d);
+  }
+  if (
+    (s.k === "vec" && (d.k === "vec" || d.k === "slice")) ||
+    (s.k === "slice" && d.k === "slice") ||
+    (s.k === "pool" && d.k === "pool") ||
+    (s.k === "handle" && d.k === "handle") ||
+    (s.k === "arenaBuf" && d.k === "arenaBuf")
+  ) {
+    return isNumericMismatch(s.elem, d.elem);
+  }
+  if (s.k === "result" && d.k === "result") {
+    return isNumericMismatch(s.ok, d.ok) || isNumericMismatch(s.err, d.err);
+  }
+  if (s.k === "record" && d.k === "record" && s.fields.length === d.fields.length) {
+    return s.fields.some(
+      (sf, i) => sf.name === d.fields[i]!.name && isNumericMismatch(sf.type, d.fields[i]!.type),
+    );
+  }
+  if (d.k === "taggedUnion") {
+    if (s.k === "record" && !s.ownedStruct) {
+      const kf = s.fields.find((f) => f.name === "kind");
+      if (kf?.type.k === "strLit") {
+        const tag = kf.type.value;
+        const dv = d.variants.find((v) => v.tag === tag);
+        if (dv && dv.fields.length === s.fields.length) {
+          return s.fields.some(
+            (sf, i) => sf.name === dv.fields[i]!.name && isNumericMismatch(sf.type, dv.fields[i]!.type),
+          );
+        }
+      }
+    }
+    if (s.k === "taggedUnion") {
+      return s.variants.some((sv) => {
+        const dv = d.variants.find((v) => v.tag === sv.tag);
+        return (
+          dv !== undefined &&
+          dv.fields.length === sv.fields.length &&
+          sv.fields.some(
+            (sf, i) => sf.name === dv.fields[i]!.name && isNumericMismatch(sf.type, dv.fields[i]!.type),
+          )
+        );
+      });
+    }
+  }
+  return false;
+}
+
+const INT_RANGES: Readonly<Record<string, readonly [bigint, bigint]>> = {
+  i8: [-128n, 127n],
+  i16: [-32768n, 32767n],
+  i32: [-2147483648n, 2147483647n],
+  i64: [-9223372036854775808n, 9223372036854775807n],
+  u8: [0n, 255n],
+  u16: [0n, 65535n],
+  u32: [0n, 4294967295n],
+  usize: [0n, 4294967295n],
+  u64: [0n, 18446744073709551615n],
+};
+
+/** Validates a numeric or bigint literal against `target`. Returns an error description if out of range (E2008), else undefined. */
+export function checkNumericLiteralRange(
+  target: NumType,
+  rawText: string,
+  negated: boolean,
+  isBigInt: boolean,
+): string | undefined {
+  const cleaned = rawText.replaceAll("_", "");
+  if (isBigInt) {
+    if (!isBigIntNum(target)) {
+      return `bigint literal '${negated ? "-" : ""}${rawText}' is not valid for '${target}'`;
+    }
+    const body = cleaned.endsWith("n") ? cleaned.slice(0, -1) : cleaned;
+    let val: bigint;
+    try {
+      val = BigInt(body);
+    } catch {
+      return `invalid bigint literal '${rawText}'`;
+    }
+    if (negated) val = -val;
+    const [min, max] = INT_RANGES[target]!;
+    if (val < min || val > max) {
+      return `literal ${val}n is out of range for '${target}' (${min}n..${max}n)`;
+    }
+    return undefined;
+  }
+
+  const numVal = Number(cleaned) * (negated ? -1 : 1);
+  if (!Number.isFinite(numVal)) {
+    return `literal '${negated ? "-" : ""}${rawText}' overflows '${target}'`;
+  }
+  if (target === "f64") return undefined;
+  if (target === "f32") {
+    if (!Number.isFinite(Math.fround(numVal))) {
+      return `literal '${negated ? "-" : ""}${rawText}' overflows 'f32'`;
+    }
+    return undefined;
+  }
+  if (isBigIntNum(target)) {
+    return `number literal '${negated ? "-" : ""}${rawText}' cannot be used for '${target}'; use a bigint literal (e.g. '${negated ? "-" : ""}${rawText}n')`;
+  }
+  if (!Number.isInteger(numVal)) {
+    return `non-integer literal '${negated ? "-" : ""}${rawText}' cannot be used for integer type '${target}'`;
+  }
+  const big = BigInt(numVal);
+  const [min, max] = INT_RANGES[target]!;
+  if (big < min || big > max) {
+    return `literal ${numVal} is out of range for '${target}' (${min}..${max})`;
+  }
+  return undefined;
+}

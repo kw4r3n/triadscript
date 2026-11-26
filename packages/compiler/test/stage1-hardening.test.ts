@@ -1313,6 +1313,10 @@ export function strictMappedPure<K extends string>(r: Record<K, number>): number
   void r;
   return 1;
 }
+export function strictNativePure(r: { readonly n: number }): number {
+  "use owned";
+  return r.n;
+}
 export function strictLocalRand(): number {
   "use owned";
   return Math.random();
@@ -1378,7 +1382,9 @@ export function callPure(x: number): number {
     expect(byName.get("strictMappedCap")?.deterministic).toBe(false);
     expect(byName.get("strictMappedCap")?.capabilities).toEqual(["NetCap"]);
     expect(byName.get("strictMappedUnknown")?.deterministic).toBe(false);
-    expect(byName.get("strictMappedPure")?.deterministic).toBe(true);
+    // Stage 2A: Record<K, number> is rejected as non-Native (E4002), while plain readonly Native records stay deterministic: true.
+    expect(byName.get("strictMappedPure")?.deterministic).toBe(false);
+    expect(byName.get("strictNativePure")?.deterministic).toBe(true);
     expect(byName.get("strictLocalRand")?.deterministic).toBe(false);
     expect(byName.get("strictDefParam")?.deterministic).toBe(false);
     expect(byName.get("rtDefParam")?.deterministic).toBe(false);

@@ -502,7 +502,7 @@ export declare const CORE_KIND: string;
       JSON.stringify({
         compilerOptions: {
           target: "ES2024",
-          lib: ["ES2024"],
+          lib: ["ES2024", "ESNext.Disposable"],
           module: "NodeNext",
           moduleResolution: "NodeNext",
           strict: true,
@@ -627,7 +627,7 @@ describe("triad CLI (Stage 1C: query & variance explain)", () => {
       JSON.stringify({
         compilerOptions: {
           target: "ES2024",
-          lib: ["ES2024"],
+          lib: ["ES2024", "ESNext.Disposable"],
           module: "NodeNext",
           moduleResolution: "NodeNext",
           strict: true,

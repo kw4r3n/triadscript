@@ -1,0 +1,1127 @@
+// Expression and statement checking for strict/rt function bodies.
+import { BANNED_AMBIENT_GLOBALS, BANNED_AMBIENT_MEMBERS, unwrapParens } from "./ast-utils.ts";
+import {
+  applyNarrowings,
+  checkAssignCompat,
+  clearNarrowing,
+  createBodyCheckEnv,
+  currentRet,
+  declareVar,
+  errSite,
+  extractNarrowing,
+  lookupVar,
+  popScope,
+  pushScope,
+  recordInferredReturn,
+  resolveLocalType,
+  setNarrowing,
+  stmtAlwaysTerminates,
+  type BodyCheckEnv,
+  type NarrowingSet,
+} from "./strict-body-state.ts";
+import { checkCall, type BodyExprOps } from "./strict-calls.ts";
+import {
+  ALLOWED_MATH_CONSTS,
+  ALLOWED_NUMBER_CONSTS,
+  collectAssignedIdentNames,
+  getFieldOfStrictType,
+  getSourceFileOf,
+  getStaticPropName,
+  isSimpleLiteralExpr,
+  isSymbolDisposeExpr,
+  narrowTaggedByKind,
+  type ParsedFnSig,
+  type StrictCheckContext,
+} from "./strict-context.ts";
+import { resolveModuleConstType } from "./strict-resolve.ts";
+import {
+  BOOL_T,
+  ERR_T,
+  F64_T,
+  NULL_T,
+  UNDEF_T,
+  USIZE_T,
+  VOID_T,
+  checkNumericLiteralRange,
+  formatStrictType,
+  isAssignableStrictType,
+  isBigIntNum,
+  isCopyStrictType,
+  isFloatNum,
+  isIntNum,
+  isNumType,
+  isNumericMismatch,
+  isOwnedStrictType,
+  isUnsignedIntNum,
+  isValidOwnedStructFieldType,
+  numT,
+  optionT,
+  recordT,
+  sameStrictType,
+  strLitT,
+  strLitUnionT,
+  substStrictType,
+  taggedUnionT,
+  unwrapBorrow,
+  type NumType,
+  type StrictField,
+  type StrictType,
+} from "./strict-types.ts";
+import { NodeFlags, SyntaxKind, type Node, type ts } from "./ts-host.ts";
+
+function checkNumericLit(
+  env: BodyCheckEnv,
+  node: Node,
+  raw: string,
+  negated: boolean,
+  isBigInt: boolean,
+  want: StrictType | undefined,
+): StrictType {
+  const targetNum: NumType | undefined =
+    want?.k === "num"
+      ? want.name
+      : want?.k === "option" && want.inner.k === "num"
+        ? want.inner.name
+        : undefined;
+  if (isBigInt) {
+    if (!targetNum) {
+      env.ctx.emitStrict(
+        "E4002",
+        errSite(env, node),
+        `BigInt literal '${negated ? "-" : ""}${raw}' requires explicit 'i64' or 'u64' type in strict/rt`,
+      );
+      return ERR_T;
+    }
+    const err = checkNumericLiteralRange(targetNum, raw, negated, true);
+    if (err) {
+      env.ctx.emitStrict("E2008", errSite(env, node), err, { target: targetNum });
+      return ERR_T;
+    }
+    return numT(targetNum);
+  }
+  const chosen: NumType = targetNum ?? "f64";
+  const err = checkNumericLiteralRange(chosen, raw, negated, false);
+  if (err) {
+    env.ctx.emitStrict("E2008", errSite(env, node), err, { target: chosen });
+    return ERR_T;
+  }
+  return numT(chosen);
+}
+
+function checkNumericBinaryPair(
+  env: BodyCheckEnv,
+  bin: ts.BinaryExpression,
+  op: SyntaxKind,
+  lt: StrictType,
+  rt: StrictType,
+): StrictType {
+  if (lt.k === "error" || rt.k === "error") return ERR_T;
+  if (env.isTemplate && (lt.k === "tparam" || rt.k === "tparam")) {
+    return lt.k === "tparam" ? lt : rt;
+  }
+  if (!isNumType(lt) || !isNumType(rt)) {
+    env.ctx.emitStrict(
+      "E2003",
+      errSite(env, bin),
+      `Operator requires matching numeric operands (got '${formatStrictType(lt)}' and '${formatStrictType(rt)}')`,
+    );
+    return ERR_T;
+  }
+  if (lt.name !== rt.name) {
+    env.ctx.emitStrict(
+      "E2003",
+      errSite(env, bin),
+      `Mixed numeric types '${lt.name}' and '${rt.name}' in operator`,
+      { left: lt.name, right: rt.name },
+    );
+    return ERR_T;
+  }
+  if (op === SyntaxKind.SlashToken || op === SyntaxKind.SlashEqualsToken) {
+    if (isIntNum(lt.name)) {
+      env.ctx.emitStrict(
+        "E2007",
+        errSite(env, bin),
+        `Integer '/' operator is forbidden in strict/rt for '${lt.name}'; use 'divTrunc(a, b)'`,
+        { type: lt.name },
+      );
+      return lt;
+    }
+  }
+  const isBitwise =
+    op === SyntaxKind.AmpersandToken ||
+    op === SyntaxKind.BarToken ||
+    op === SyntaxKind.CaretToken ||
+    op === SyntaxKind.LessThanLessThanToken ||
+    op === SyntaxKind.GreaterThanGreaterThanToken ||
+    op === SyntaxKind.GreaterThanGreaterThanGreaterThanToken ||
+    op === SyntaxKind.AmpersandEqualsToken ||
+    op === SyntaxKind.BarEqualsToken ||
+    op === SyntaxKind.CaretEqualsToken ||
+    op === SyntaxKind.LessThanLessThanEqualsToken ||
+    op === SyntaxKind.GreaterThanGreaterThanEqualsToken ||
+    op === SyntaxKind.GreaterThanGreaterThanGreaterThanEqualsToken;
+  if (isBitwise && isFloatNum(lt.name)) {
+    env.ctx.emitStrict("E2003", errSite(env, bin), `Bitwise operator is not allowed on float type '${lt.name}'`);
+    return ERR_T;
+  }
+  return lt;
+}
+
+function checkBinaryOp(
+  env: BodyCheckEnv,
+  bin: ts.BinaryExpression,
+  want: StrictType | undefined,
+): StrictType {
+  const op = bin.operatorToken.kind;
+
+  // Loose equality (overlay emits E1002).
+  if (op === SyntaxKind.EqualsEqualsToken || op === SyntaxKind.ExclamationEqualsToken) {
+    checkExpr(env, bin.left, undefined);
+    checkExpr(env, bin.right, undefined);
+    return BOOL_T;
+  }
+
+  // Logical && / || with short-circuit narrowing
+  if (op === SyntaxKind.AmpersandAmpersandToken || op === SyntaxKind.BarBarToken) {
+    checkExpr(env, bin.left, BOOL_T);
+    const narr = extractNarrowing(env, bin.left);
+    const branchNarr = narr
+      ? op === SyntaxKind.AmpersandAmpersandToken
+        ? narr.thenNarrow
+        : narr.elseNarrow
+      : undefined;
+    if (branchNarr && branchNarr.size > 0) {
+      pushScope(env);
+      applyNarrowings(env, branchNarr);
+      checkExpr(env, bin.right, BOOL_T);
+      const mutated = popScope(env);
+      for (const v of mutated) clearNarrowing(env, v);
+    } else {
+      checkExpr(env, bin.right, BOOL_T);
+    }
+    return BOOL_T;
+  }
+
+  // Nullish coalescing ??
+  if (op === SyntaxKind.QuestionQuestionToken) {
+    const lt = checkExpr(env, bin.left, undefined);
+    const inner = lt.k === "option" ? lt.inner : lt;
+    const rhsWant = inner.k !== "error" ? inner : want;
+    const rt = checkExpr(env, bin.right, rhsWant);
+    if (lt.k === "option" && rt.k !== "error") {
+      if (rt.k === "option") {
+        checkAssignCompat(env, rt.inner, lt.inner, bin.right, "'??' fallback");
+        return optionT(lt.inner, rt.nullish);
+      }
+      if (rt.k === "null" || rt.k === "undefined") {
+        return optionT(lt.inner, rt.k);
+      }
+      checkAssignCompat(env, rt, lt.inner, bin.right, "'??' fallback");
+      return lt.inner;
+    }
+    return rt.k !== "error" ? rt : inner;
+  }
+
+  // Assignments (=, +=, -=, *=, /=, %=, bitwise=, &&=, ||=, ??=)
+  if (
+    op === SyntaxKind.EqualsToken ||
+    op === SyntaxKind.PlusEqualsToken ||
+    op === SyntaxKind.MinusEqualsToken ||
+    op === SyntaxKind.AsteriskEqualsToken ||
+    op === SyntaxKind.AsteriskAsteriskEqualsToken ||
+    op === SyntaxKind.SlashEqualsToken ||
+    op === SyntaxKind.PercentEqualsToken ||
+    op === SyntaxKind.AmpersandEqualsToken ||
+    op === SyntaxKind.BarEqualsToken ||
+    op === SyntaxKind.CaretEqualsToken ||
+    op === SyntaxKind.LessThanLessThanEqualsToken ||
+    op === SyntaxKind.GreaterThanGreaterThanEqualsToken ||
+    op === SyntaxKind.GreaterThanGreaterThanGreaterThanEqualsToken ||
+    op === SyntaxKind.AmpersandAmpersandEqualsToken ||
+    op === SyntaxKind.BarBarEqualsToken ||
+    op === SyntaxKind.QuestionQuestionEqualsToken
+  ) {
+    const lhsInner = unwrapParens(bin.left);
+    if (
+      lhsInner.kind === SyntaxKind.ObjectLiteralExpression ||
+      lhsInner.kind === SyntaxKind.ArrayLiteralExpression
+    ) {
+      env.ctx.emitStrict("E4002", errSite(env, bin.left), "Destructuring assignment is not supported in strict/rt");
+      return ERR_T;
+    }
+    if (op === SyntaxKind.AsteriskAsteriskEqualsToken) {
+      env.ctx.emitStrict("E4001", errSite(env, bin), "Exponentiation '**=' is non-deterministic and not allowed in strict/rt");
+      return ERR_T;
+    }
+    if (lhsInner.kind === SyntaxKind.Identifier) {
+      clearNarrowing(env, (lhsInner as ts.Identifier).text);
+    }
+    const lt = checkExpr(env, bin.left, undefined);
+    if (op === SyntaxKind.EqualsToken) {
+      const rt = checkExpr(env, bin.right, lt.k !== "error" ? lt : undefined);
+      checkAssignCompat(env, rt, lt, bin.right, "assignment");
+      return lt;
+    }
+    if (op === SyntaxKind.AmpersandAmpersandEqualsToken || op === SyntaxKind.BarBarEqualsToken) {
+      checkExpr(env, bin.right, BOOL_T);
+      return BOOL_T;
+    }
+    if (op === SyntaxKind.QuestionQuestionEqualsToken) {
+      const inner = lt.k === "option" ? lt.inner : lt;
+      const rt = checkExpr(env, bin.right, inner.k !== "error" ? inner : undefined);
+      if (lt.k === "option") checkAssignCompat(env, rt, lt, bin.right, "'??='");
+      return lt;
+    }
+    const rt = checkExpr(env, bin.right, lt.k !== "error" ? lt : undefined);
+    if (op === SyntaxKind.SlashEqualsToken) {
+      if (lt.k === "num" && isIntNum(lt.name) && (rt.k === "error" || (rt.k === "num" && rt.name === lt.name))) {
+        env.ctx.emitStrict("E2007", errSite(env, bin), "Integer '/=' is forbidden in strict/rt; use 'divTrunc'");
+        return lt;
+      }
+    }
+    return checkNumericBinaryPair(env, bin, op, lt, rt);
+  }
+
+  // Exponentiation **
+  if (op === SyntaxKind.AsteriskAsteriskToken) {
+    env.ctx.emitStrict("E4001", errSite(env, bin), "Exponentiation '**' is non-deterministic and not allowed in strict/rt");
+    return ERR_T;
+  }
+
+  // Comparisons (<, <=, >, >=) and strict equality (===, !==)
+  const isRel =
+    op === SyntaxKind.LessThanToken ||
+    op === SyntaxKind.LessThanEqualsToken ||
+    op === SyntaxKind.GreaterThanToken ||
+    op === SyntaxKind.GreaterThanEqualsToken;
+  const isEq =
+    op === SyntaxKind.EqualsEqualsEqualsToken ||
+    op === SyntaxKind.ExclamationEqualsEqualsToken;
+  if (isRel || isEq) {
+    const lLit = isSimpleLiteralExpr(bin.left);
+    const rLit = isSimpleLiteralExpr(bin.right);
+    let lt: StrictType;
+    let rt: StrictType;
+    if (lLit && !rLit) {
+      rt = checkExpr(env, bin.right, undefined);
+      lt = checkExpr(env, bin.left, rt.k === "num" ? rt : undefined);
+    } else {
+      lt = checkExpr(env, bin.left, undefined);
+      rt = checkExpr(env, bin.right, lt.k === "num" ? lt : undefined);
+    }
+    if (lt.k === "error" || rt.k === "error") return BOOL_T;
+    if (isRel) {
+      if (!isNumType(lt) || !isNumType(rt)) {
+        if (!env.isTemplate || (lt.k !== "tparam" && rt.k !== "tparam")) {
+          env.ctx.emitStrict(
+            "E2003",
+            errSite(env, bin),
+            `Relational operator requires matching numeric operands (got '${formatStrictType(lt)}' and '${formatStrictType(rt)}')`,
+          );
+        }
+      } else if (lt.name !== rt.name) {
+        env.ctx.emitStrict(
+          "E2003",
+          errSite(env, bin),
+          `Mixed numeric types in comparison: '${lt.name}' and '${rt.name}'`,
+          { left: lt.name, right: rt.name },
+        );
+      }
+    } else if (isNumType(lt) && isNumType(rt) && lt.name !== rt.name) {
+      env.ctx.emitStrict(
+        "E2003",
+        errSite(env, bin),
+        `Mixed numeric types in equality: '${lt.name}' and '${rt.name}'`,
+        { left: lt.name, right: rt.name },
+      );
+    }
+    return BOOL_T;
+  }
+
+  // Arithmetic (+, -, *, /, %) and bitwise (&, |, ^, <<, >>, >>>)
+  if (
+    op === SyntaxKind.PlusToken ||
+    op === SyntaxKind.MinusToken ||
+    op === SyntaxKind.AsteriskToken ||
+    op === SyntaxKind.SlashToken ||
+    op === SyntaxKind.PercentToken ||
+    op === SyntaxKind.AmpersandToken ||
+    op === SyntaxKind.BarToken ||
+    op === SyntaxKind.CaretToken ||
+    op === SyntaxKind.LessThanLessThanToken ||
+    op === SyntaxKind.GreaterThanGreaterThanToken ||
+    op === SyntaxKind.GreaterThanGreaterThanGreaterThanToken
+  ) {
+    const lLit = isSimpleLiteralExpr(bin.left);
+    const rLit = isSimpleLiteralExpr(bin.right);
+    const numWant =
+      want?.k === "num" ? want : want?.k === "option" && want.inner.k === "num" ? want.inner : undefined;
+    let lt: StrictType;
+    let rt: StrictType;
+    if (lLit && !rLit) {
+      rt = checkExpr(env, bin.right, numWant);
+      lt = checkExpr(env, bin.left, rt.k === "num" ? rt : numWant);
+    } else {
+      lt = checkExpr(env, bin.left, numWant);
+      rt = checkExpr(env, bin.right, lt.k === "num" ? lt : numWant);
+    }
+    return checkNumericBinaryPair(env, bin, op, lt, rt);
+  }
+
+  // Comma operator or unsupported binary ops (in, instanceof)
+  env.ctx.emitStrict("E4002", errSite(env, bin), "Unsupported binary operator in strict/rt");
+  return ERR_T;
+}
+
+function checkObjectLiteral(
+  env: BodyCheckEnv,
+  ol: ts.ObjectLiteralExpression,
+  want: StrictType | undefined,
+  asOwnedStruct: boolean,
+): StrictType {
+  // Determine target record fields if `want` provides contextual typing.
+  let targetRec: Extract<StrictType, { readonly k: "record" }> | undefined;
+  if (want?.k === "record") {
+    targetRec = want;
+  } else if (want?.k === "option" && want.inner.k === "record") {
+    targetRec = want.inner;
+  } else if (want?.k === "taggedUnion") {
+    // Match by `kind` string literal property in the object literal.
+    for (const p of ol.properties) {
+      if (p.kind === SyntaxKind.PropertyAssignment) {
+        const pa = p as ts.PropertyAssignment;
+        if (getStaticPropName(pa.name) === "kind") {
+          const initInner = unwrapParens(pa.initializer);
+          if (initInner.kind === SyntaxKind.StringLiteral) {
+            const v = want.variants.find((vr) => vr.tag === (initInner as ts.StringLiteral).text);
+            if (v) targetRec = recordT(v.fields, false) as Extract<StrictType, { readonly k: "record" }>;
+          }
+        }
+      }
+    }
+  }
+
+  if (ol.properties.length === 0) {
+    env.ctx.emitStrict("E4002", errSite(env, ol), "Empty object literal '{}' is not allowed in strict/rt");
+    return ERR_T;
+  }
+
+  const fields: StrictField[] = [];
+  const validateFieldValue = (
+    name: string,
+    valTy: StrictType,
+    targetField: StrictField | undefined,
+    reportAt: Node,
+  ): void => {
+    if (targetField) {
+      checkAssignCompat(env, valTy, targetField.type, reportAt, `field '${name}'`);
+    } else if (!asOwnedStruct && valTy.k !== "error" && !isCopyStrictType(valTy)) {
+      env.ctx.emitStrict(
+        "E4002",
+        errSite(env, reportAt),
+        `Plain record field '${name}' must be Copy (got '${formatStrictType(valTy)}'); use OwnedStruct.create(...) for owned structs`,
+      );
+    } else if (asOwnedStruct && valTy.k !== "error" && !isValidOwnedStructFieldType(valTy)) {
+      env.ctx.emitStrict(
+        "E4002",
+        errSite(env, reportAt),
+        `OwnedStruct field '${name}' has invalid type '${formatStrictType(valTy)}'`,
+      );
+    }
+  };
+
+  for (const prop of ol.properties) {
+    if (prop.kind === SyntaxKind.PropertyAssignment) {
+      const pa = prop as ts.PropertyAssignment;
+      const name = getStaticPropName(pa.name);
+      if (!name) {
+        env.ctx.emitStrict("E4002", errSite(env, pa), "Computed property names are not allowed in strict/rt object literals");
+        return ERR_T;
+      }
+      const targetField = targetRec?.fields.find((f) => f.name === name);
+      const valTy = checkExpr(env, pa.initializer, targetField?.type);
+      validateFieldValue(name, valTy, targetField, pa.initializer);
+      fields.push({
+        name,
+        type: targetField?.type ?? valTy,
+        readonly: targetField ? targetField.readonly : !asOwnedStruct,
+      });
+    } else if (prop.kind === SyntaxKind.ShorthandPropertyAssignment) {
+      const sp = prop as ts.ShorthandPropertyAssignment;
+      if (sp.name.kind !== SyntaxKind.Identifier) {
+        env.ctx.emitStrict("E4002", errSite(env, sp), "Invalid shorthand property in strict/rt object literal");
+        return ERR_T;
+      }
+      const name = (sp.name as ts.Identifier).text;
+      const targetField = targetRec?.fields.find((f) => f.name === name);
+      const valTy = checkExpr(env, sp.name, targetField?.type);
+      validateFieldValue(name, valTy, targetField, sp);
+      fields.push({
+        name,
+        type: targetField?.type ?? valTy,
+        readonly: targetField ? targetField.readonly : !asOwnedStruct,
+      });
+    } else {
+      env.ctx.emitStrict(
+        "E4002",
+        errSite(env, prop),
+        "Object spreads, methods, and accessors are not supported in strict/rt object literals",
+      );
+      return ERR_T;
+    }
+  }
+  return recordT(fields, asOwnedStruct);
+}
+
+function checkIdentifierExpr(env: BodyCheckEnv, id: ts.Identifier): StrictType {
+  if (id.text === "undefined") return UNDEF_T;
+  const local = lookupVar(env, id.text);
+  if (local) return local.narrowed ?? local.type;
+  const sym = env.ctx.resolveSymbol(id);
+  if (!sym) return ERR_T;
+  if (
+    BANNED_AMBIENT_GLOBALS.has(id.text) &&
+    env.ctx.ta.isAmbientGlobalSymbol(sym, getSourceFileOf(id) ?? env.ctx.sf)
+  ) {
+    return ERR_T; // Overlay already emits E5001.
+  }
+  if (env.ctx.hasRtCapabilityType(id, env.layer)) return ERR_T; // Overlay already emits E4006.
+  const coreName = env.ctx.resolveCoreName(id);
+  if (coreName) {
+    if (coreName === "createHostAlloc") return ERR_T;
+    env.ctx.emitStrict("E4003", errSite(env, id), `'${coreName}' cannot be used as a first-class value in strict/rt`);
+    return ERR_T;
+  }
+  const vd = sym.declarations
+    .map((d) => d.resolve())
+    .find((d): d is ts.VariableDeclaration => d?.kind === SyntaxKind.VariableDeclaration);
+  if (vd) {
+    const vdl = vd.parent;
+    if (
+      vdl?.kind === SyntaxKind.VariableDeclarationList &&
+      (vdl.flags & NodeFlags.Const) !== 0 &&
+      vdl.parent?.parent?.kind === SyntaxKind.SourceFile
+    ) {
+      return resolveModuleConstType(env.ctx, vd, env.layer, errSite(env, id));
+    }
+  }
+  const fnD = sym.declarations
+    .map((d) => d.resolve())
+    .find((d) => d?.kind === SyntaxKind.FunctionDeclaration);
+  if (fnD) {
+    env.ctx.emitStrict("E4003", errSite(env, id), `Function '${id.text}' cannot be used as a first-class value in strict/rt`);
+    return ERR_T;
+  }
+  env.ctx.emitStrict("E4002", errSite(env, id), `Non-Native binding '${id.text}' cannot be referenced in strict/rt`);
+  return ERR_T;
+}
+
+function checkPrefixUnaryExpr(
+  env: BodyCheckEnv,
+  un: ts.PrefixUnaryExpression,
+  want: StrictType | undefined,
+): StrictType {
+  if (un.operator === SyntaxKind.MinusToken) {
+    const lit = isSimpleLiteralExpr(un);
+    if (lit) return checkNumericLit(env, un, lit.raw, true, lit.isBigInt, want);
+    const ot = checkExpr(env, un.operand, want);
+    if (ot.k === "num" && isUnsignedIntNum(ot.name)) {
+      env.ctx.emitStrict("E2003", errSite(env, un), `Unary '-' cannot be applied to unsigned integer type '${ot.name}'`);
+      return ERR_T;
+    }
+    if (ot.k !== "error" && !isNumType(ot) && !(env.isTemplate && ot.k === "tparam")) {
+      env.ctx.emitStrict("E2003", errSite(env, un), `Unary '-' requires a numeric operand (got '${formatStrictType(ot)}')`);
+      return ERR_T;
+    }
+    return ot;
+  }
+  if (un.operator === SyntaxKind.PlusToken) {
+    const lit = isSimpleLiteralExpr(un);
+    if (lit) return checkNumericLit(env, un, lit.raw, false, lit.isBigInt, want);
+    const ot = checkExpr(env, un.operand, want);
+    if (ot.k === "num" && isBigIntNum(ot.name)) {
+      env.ctx.emitStrict("E2003", errSite(env, un), `Unary '+' is not allowed on '${ot.name}'`);
+      return ERR_T;
+    }
+    if (ot.k !== "error" && !isNumType(ot) && !(env.isTemplate && ot.k === "tparam")) {
+      env.ctx.emitStrict("E2003", errSite(env, un), `Unary '+' requires a numeric operand (got '${formatStrictType(ot)}')`);
+      return ERR_T;
+    }
+    return ot;
+  }
+  if (un.operator === SyntaxKind.ExclamationToken) {
+    checkExpr(env, un.operand, BOOL_T);
+    return BOOL_T;
+  }
+  if (un.operator === SyntaxKind.TildeToken) {
+    const ot = checkExpr(env, un.operand, want);
+    if (ot.k === "num" && isFloatNum(ot.name)) {
+      env.ctx.emitStrict("E2003", errSite(env, un), `Bitwise '~' is not allowed on float type '${ot.name}'`);
+      return ERR_T;
+    }
+    return ot;
+  }
+  if (un.operator === SyntaxKind.PlusPlusToken || un.operator === SyntaxKind.MinusMinusToken) {
+    const opInner = unwrapParens(un.operand);
+    if (opInner.kind === SyntaxKind.Identifier) clearNarrowing(env, (opInner as ts.Identifier).text);
+    const ot = checkExpr(env, un.operand, undefined);
+    if (ot.k !== "error" && !isNumType(ot) && !(env.isTemplate && ot.k === "tparam")) {
+      env.ctx.emitStrict("E2003", errSite(env, un), "'++'/'--' requires a numeric operand");
+      return ERR_T;
+    }
+    return ot;
+  }
+  return ERR_T;
+}
+
+function checkConditionalExpr(
+  env: BodyCheckEnv,
+  ce: ts.ConditionalExpression,
+  want: StrictType | undefined,
+): StrictType {
+  checkExpr(env, ce.condition, BOOL_T);
+  const narr = extractNarrowing(env, ce.condition);
+  const tLit = isSimpleLiteralExpr(ce.whenTrue);
+  const fLit = isSimpleLiteralExpr(ce.whenFalse);
+  const evalBranch = (
+    branch: Node,
+    branchWant: StrictType | undefined,
+    branchNarr?: ReadonlyMap<string, StrictType>,
+  ): { readonly ty: StrictType; readonly mutated: Set<string> } => {
+    pushScope(env);
+    if (branchNarr && branchNarr.size > 0) applyNarrowings(env, branchNarr);
+    const ty = checkExpr(env, branch, branchWant);
+    const mutated = popScope(env);
+    return { ty, mutated };
+  };
+  let tRes: { readonly ty: StrictType; readonly mutated: Set<string> };
+  let fRes: { readonly ty: StrictType; readonly mutated: Set<string> };
+  if (tLit && !fLit) {
+    fRes = evalBranch(ce.whenFalse, want, narr?.elseNarrow);
+    tRes = evalBranch(
+      ce.whenTrue,
+      want ?? (fRes.ty.k !== "error" ? fRes.ty : undefined),
+      narr?.thenNarrow,
+    );
+  } else {
+    tRes = evalBranch(ce.whenTrue, want, narr?.thenNarrow);
+    fRes = evalBranch(
+      ce.whenFalse,
+      want ?? (tRes.ty.k !== "error" ? tRes.ty : undefined),
+      narr?.elseNarrow,
+    );
+  }
+  for (const v of tRes.mutated) clearNarrowing(env, v);
+  for (const v of fRes.mutated) clearNarrowing(env, v);
+  const tt = tRes.ty;
+  const ft = fRes.ty;
+  if (tt.k === "error" || ft.k === "error") return tt.k !== "error" ? tt : ft;
+  if (tt.k === "never") return ft;
+  if (ft.k === "never") return tt;
+  if (sameStrictType(tt, ft)) return tt;
+  if (want && isAssignableStrictType(tt, want) && isAssignableStrictType(ft, want)) return want;
+  if (isAssignableStrictType(tt, ft)) return ft;
+  if (isAssignableStrictType(ft, tt)) return tt;
+  if (
+    (tt.k === "null" && (ft.k === "undefined" || (ft.k === "option" && ft.nullish === "undefined"))) ||
+    (ft.k === "null" && (tt.k === "undefined" || (tt.k === "option" && tt.nullish === "undefined"))) ||
+    (tt.k === "undefined" && ft.k === "option" && ft.nullish === "null") ||
+    (ft.k === "undefined" && tt.k === "option" && tt.nullish === "null") ||
+    (tt.k === "option" && ft.k === "option" && tt.nullish !== ft.nullish)
+  ) {
+    env.ctx.emitStrict("E4002", errSite(env, ce), "Cannot mix 'null' and 'undefined' in the same strict/rt union");
+    return ERR_T;
+  }
+  if (tt.k === "null" && ft.k !== "option") return optionT(ft, "null");
+  if (ft.k === "null" && tt.k !== "option") return optionT(tt, "null");
+  if (tt.k === "undefined" && ft.k !== "option") return optionT(ft, "undefined");
+  if (ft.k === "undefined" && tt.k !== "option") return optionT(tt, "undefined");
+  if (tt.k === "strLit" && ft.k === "strLit") return strLitUnionT([tt.value, ft.value]);
+  if (isNumericMismatch(tt, ft)) {
+    env.ctx.emitStrict(
+      "E2003",
+      errSite(env, ce),
+      `Conditional branches have mismatched numeric types '${formatStrictType(tt)}' and '${formatStrictType(ft)}'`,
+    );
+    return ERR_T;
+  }
+  return tt;
+}
+
+function checkPropertyAccessExpr(env: BodyCheckEnv, pa: ts.PropertyAccessExpression): StrictType {
+  if (pa.questionDotToken) {
+    env.ctx.emitStrict("E4002", errSite(env, pa), "Optional chaining '?.' is not supported in strict/rt");
+    return ERR_T;
+  }
+  const base = unwrapParens(pa.expression);
+  const prop = pa.name.text;
+  if (env.ctx.isAmbientDefaultLibId(base, "Math")) {
+    if (BANNED_AMBIENT_MEMBERS.get("Math")?.has(prop)) return ERR_T;
+    if (ALLOWED_MATH_CONSTS.has(prop)) return F64_T;
+    env.ctx.emitStrict("E4001", errSite(env, pa), `'Math.${prop}' is not allowed in strict/rt`);
+    return ERR_T;
+  }
+  if (env.ctx.isAmbientDefaultLibId(base, "Number")) {
+    if (ALLOWED_NUMBER_CONSTS.has(prop)) return F64_T;
+    env.ctx.emitStrict("E4001", errSite(env, pa), `'Number.${prop}' is not allowed in strict/rt`);
+    return ERR_T;
+  }
+  const baseTy = checkExpr(env, base, undefined);
+  const u = unwrapBorrow(baseTy);
+  if (u.k === "error") return ERR_T;
+  if (prop === "dispose") {
+    env.ctx.emitStrict("E4001", errSite(env, pa), "'.dispose' is managed-only and not allowed in strict/rt");
+    return ERR_T;
+  }
+  if (u.k === "vec" || u.k === "slice" || u.k === "arenaBuf") {
+    if (prop === "length") return USIZE_T;
+  }
+  if (u.k === "pool") {
+    if (prop === "length" || prop === "capacity") return USIZE_T;
+  }
+  if (u.k === "arena") {
+    if (prop === "remaining") return USIZE_T;
+  }
+  const f = getFieldOfStrictType(u, prop);
+  if (f) return f.type;
+  if (env.isTemplate && u.k === "tparam") return ERR_T;
+  env.ctx.emitStrict(
+    "E4002",
+    errSite(env, pa),
+    `Property '.${prop}' is not accessible on '${formatStrictType(u)}' in strict/rt`,
+  );
+  return ERR_T;
+}
+
+const bodyExprOps: BodyExprOps = {
+  checkExpr,
+  checkObjectLiteral,
+  checkBlockStmts,
+};
+
+function checkExpr(env: BodyCheckEnv, node: Node, want: StrictType | undefined): StrictType {
+  switch (node.kind) {
+    case SyntaxKind.ParenthesizedExpression:
+      return checkExpr(env, (node as ts.ParenthesizedExpression).expression, want);
+    case SyntaxKind.NumericLiteral:
+      return checkNumericLit(env, node, (node as ts.NumericLiteral).text, false, false, want);
+    case SyntaxKind.BigIntLiteral:
+      return checkNumericLit(env, node, (node as ts.BigIntLiteral).text, false, true, want);
+    case SyntaxKind.TrueKeyword:
+    case SyntaxKind.FalseKeyword:
+      return BOOL_T;
+    case SyntaxKind.NullKeyword:
+      return NULL_T;
+    case SyntaxKind.StringLiteral:
+    case SyntaxKind.NoSubstitutionTemplateLiteral:
+      return strLitT((node as ts.StringLiteral).text);
+    case SyntaxKind.Identifier:
+      return checkIdentifierExpr(env, node as ts.Identifier);
+    case SyntaxKind.VoidExpression:
+      checkExpr(env, (node as ts.VoidExpression).expression, undefined);
+      return VOID_T;
+    case SyntaxKind.PrefixUnaryExpression:
+      return checkPrefixUnaryExpr(env, node as ts.PrefixUnaryExpression, want);
+    case SyntaxKind.PostfixUnaryExpression: {
+      const un = node as ts.PostfixUnaryExpression;
+      const opInner = unwrapParens(un.operand);
+      if (opInner.kind === SyntaxKind.Identifier) clearNarrowing(env, (opInner as ts.Identifier).text);
+      const ot = checkExpr(env, un.operand, undefined);
+      if (ot.k !== "error" && !isNumType(ot) && !(env.isTemplate && ot.k === "tparam")) {
+        env.ctx.emitStrict("E2003", errSite(env, un), "'++'/'--' requires a numeric operand");
+        return ERR_T;
+      }
+      return ot;
+    }
+    case SyntaxKind.BinaryExpression:
+      return checkBinaryOp(env, node as ts.BinaryExpression, want);
+    case SyntaxKind.ConditionalExpression:
+      return checkConditionalExpr(env, node as ts.ConditionalExpression, want);
+    case SyntaxKind.PropertyAccessExpression:
+      return checkPropertyAccessExpr(env, node as ts.PropertyAccessExpression);
+    case SyntaxKind.ElementAccessExpression: {
+      const ea = node as ts.ElementAccessExpression;
+      if (isSymbolDisposeExpr(ea.argumentExpression)) {
+        env.ctx.emitStrict(
+          "E4001",
+          errSite(env, ea),
+          "'[Symbol.dispose]' is only allowed at the managed boundary; strict/rt uses automatic flat Drop",
+        );
+        return ERR_T;
+      }
+      env.ctx.emitStrict(
+        "E4002",
+        errSite(env, ea),
+        "Bracket indexing '[i]' is not allowed in strict/rt; use '.get(i)' / '.set(i, v)'",
+      );
+      return ERR_T;
+    }
+    case SyntaxKind.CallExpression:
+      return checkCall(env, node as ts.CallExpression, want, bodyExprOps);
+    case SyntaxKind.ObjectLiteralExpression:
+      return checkObjectLiteral(env, node as ts.ObjectLiteralExpression, want, false);
+    case SyntaxKind.AsExpression:
+    case SyntaxKind.TypeAssertionExpression:
+    case SyntaxKind.NonNullExpression:
+      return ERR_T; // Overlay already emits E1005 / E1006.
+    case SyntaxKind.SatisfiesExpression: {
+      const sat = node as ts.SatisfiesExpression;
+      const target = resolveLocalType(env, sat.type);
+      const et = checkExpr(env, sat.expression, target);
+      checkAssignCompat(env, et, target, sat.expression, "'satisfies'");
+      return et;
+    }
+    case SyntaxKind.ArrowFunction:
+    case SyntaxKind.FunctionExpression:
+      if (env.ctx.hasRtCapabilityType(node, env.layer)) return ERR_T;
+      env.ctx.emitStrict("E4003", errSite(env, node), "Closures and function expressions are not supported in strict/rt");
+      return ERR_T;
+    case SyntaxKind.ArrayLiteralExpression:
+      env.ctx.emitStrict("E4002", errSite(env, node), "Array literals are managed-only and not allowed in strict/rt; use Vec");
+      return ERR_T;
+    case SyntaxKind.NewExpression:
+    case SyntaxKind.ClassExpression:
+    case SyntaxKind.AwaitExpression:
+    case SyntaxKind.YieldExpression:
+    case SyntaxKind.TemplateExpression:
+    case SyntaxKind.TaggedTemplateExpression:
+    case SyntaxKind.RegularExpressionLiteral:
+    case SyntaxKind.TypeOfExpression:
+    case SyntaxKind.DeleteExpression:
+    case SyntaxKind.ThisKeyword:
+    case SyntaxKind.SuperKeyword:
+      if (env.ctx.hasRtCapabilityType(node, env.layer)) return ERR_T;
+      env.ctx.emitStrict("E4002", errSite(env, node), "Managed-only expression is not allowed in strict/rt");
+      return ERR_T;
+    default:
+      env.ctx.emitStrict("E4002", errSite(env, node), "Unsupported expression syntax in strict/rt");
+      return ERR_T;
+  }
+}
+
+function checkVarDeclList(env: BodyCheckEnv, vdl: ts.VariableDeclarationList): void {
+  if ((vdl.flags & NodeFlags.Using) !== 0) {
+    env.ctx.emitStrict(
+      "E4002",
+      errSite(env, vdl),
+      "'using' / 'await using' is only allowed at the managed boundary; strict/rt uses automatic flat Drop",
+    );
+    return;
+  }
+  const isConst = (vdl.flags & NodeFlags.Const) !== 0;
+  for (const decl of vdl.declarations) {
+    if (decl.name.kind !== SyntaxKind.Identifier) {
+      env.ctx.emitStrict("E4002", errSite(env, decl.name), "Destructuring declarations are not supported in strict/rt");
+      continue;
+    }
+    const name = (decl.name as ts.Identifier).text;
+    const explicitTy = decl.type ? resolveLocalType(env, decl.type) : undefined;
+    let finalTy: StrictType;
+    if (decl.initializer) {
+      const initTy = checkExpr(env, decl.initializer, explicitTy);
+      if (explicitTy) {
+        checkAssignCompat(env, initTy, explicitTy, decl.initializer, `initializer of '${name}'`);
+        finalTy = explicitTy;
+      } else {
+        finalTy = initTy;
+      }
+    } else {
+      finalTy = explicitTy ?? ERR_T;
+    }
+    if (env.layer === "rt" && isOwnedStrictType(finalTy)) {
+      env.ctx.emitStrict(
+        "E4004",
+        errSite(env, decl),
+        `Owned local '${name}' of type '${formatStrictType(finalTy)}' requires Drop and is forbidden in 'use rt'`,
+      );
+    }
+    declareVar(env, name, finalTy, isConst);
+  }
+}
+
+function checkIfStmt(env: BodyCheckEnv, ifs: ts.IfStatement): void {
+  checkExpr(env, ifs.expression, BOOL_T);
+  const narr = extractNarrowing(env, ifs.expression);
+  pushScope(env);
+  if (narr && narr.thenNarrow.size > 0) applyNarrowings(env, narr.thenNarrow);
+  checkStmt(env, ifs.thenStatement, false);
+  const thenMutated = popScope(env);
+  const thenTerminates = stmtAlwaysTerminates(env, ifs.thenStatement);
+
+  let elseMutated = new Set<string>();
+  let elseTerminates = false;
+  if (ifs.elseStatement) {
+    pushScope(env);
+    if (narr && narr.elseNarrow.size > 0) applyNarrowings(env, narr.elseNarrow);
+    checkStmt(env, ifs.elseStatement, false);
+    elseMutated = popScope(env);
+    elseTerminates = stmtAlwaysTerminates(env, ifs.elseStatement);
+  }
+
+  if (!thenTerminates) {
+    for (const v of thenMutated) clearNarrowing(env, v);
+  }
+  if (!elseTerminates) {
+    for (const v of elseMutated) clearNarrowing(env, v);
+  }
+
+  if (narr) {
+    if (thenTerminates && !elseTerminates) {
+      for (const [k, v] of narr.elseNarrow) {
+        if (!elseMutated.has(k)) setNarrowing(env, k, v);
+      }
+    } else if (ifs.elseStatement && elseTerminates && !thenTerminates) {
+      for (const [k, v] of narr.thenNarrow) {
+        if (!thenMutated.has(k)) setNarrowing(env, k, v);
+      }
+    }
+  }
+}
+
+function checkSwitchStmt(env: BodyCheckEnv, sw: ts.SwitchStatement): void {
+  const discExpr = unwrapParens(sw.expression);
+  const discTy = checkExpr(env, discExpr, undefined);
+  // Check if switching on `x.kind` for tagged union / Result narrowing.
+  let kindVarName: string | undefined;
+  let kindBaseType: StrictType | undefined;
+  if (
+    discExpr.kind === SyntaxKind.PropertyAccessExpression &&
+    (discExpr as ts.PropertyAccessExpression).name.text === "kind"
+  ) {
+    const base = unwrapParens((discExpr as ts.PropertyAccessExpression).expression);
+    if (base.kind === SyntaxKind.Identifier) {
+      const name = (base as ts.Identifier).text;
+      const v = lookupVar(env, name);
+      const cur = v?.narrowed ?? v?.type;
+      if (cur && (unwrapBorrow(cur).k === "result" || unwrapBorrow(cur).k === "taggedUnion")) {
+        kindVarName = name;
+        kindBaseType = cur;
+      }
+    }
+  }
+  const matchedTags = new Set<string>();
+  let pendingTags: string[] = [];
+  const switchMutated = new Set<string>();
+  for (const clause of sw.caseBlock.clauses) {
+    if (clause.kind === SyntaxKind.CaseClause) {
+      const cc = clause as ts.CaseClause;
+      const ct = checkExpr(env, cc.expression, discTy.k === "num" ? discTy : undefined);
+      if (discTy.k === "num" && ct.k === "num" && discTy.name !== ct.name) {
+        env.ctx.emitStrict(
+          "E2003",
+          errSite(env, cc.expression),
+          `Switch case '${ct.name}' does not match '${discTy.name}'`,
+        );
+      }
+      const cInner = unwrapParens(cc.expression);
+      if (kindVarName && cInner.kind === SyntaxKind.StringLiteral) {
+        pendingTags.push((cInner as ts.StringLiteral).text);
+      }
+      if (cc.statements.length === 0) continue; // fallthrough label group
+      pushScope(env);
+      if (kindVarName && kindBaseType && pendingTags.length > 0) {
+        if (pendingTags.length === 1) {
+          const split = narrowTaggedByKind(kindBaseType, pendingTags[0]!);
+          if (split) setNarrowing(env, kindVarName, split.matched);
+        } else {
+          const u = unwrapBorrow(kindBaseType);
+          if (u.k === "taggedUnion") {
+            const matched = u.variants.filter((v) => pendingTags.includes(v.tag));
+            if (matched.length === 1) setNarrowing(env, kindVarName, recordT(matched[0]!.fields, false));
+            else if (matched.length > 1) setNarrowing(env, kindVarName, taggedUnionT(matched));
+          }
+        }
+      }
+      const clauseTags = pendingTags;
+      pendingTags = [];
+      checkBlockStmts(env, cc.statements, false);
+      for (const v of popScope(env)) switchMutated.add(v);
+      // Only exclude tags from `default:` when the clause cannot fall through.
+      if (cc.statements.some((s) => stmtAlwaysTerminates(env, s))) {
+        for (const tag of clauseTags) matchedTags.add(tag);
+      }
+    } else {
+      const dc = clause as ts.DefaultClause;
+      pendingTags = [];
+      pushScope(env);
+      if (kindVarName && kindBaseType && matchedTags.size > 0) {
+        let rem = kindBaseType;
+        for (const t of matchedTags) {
+          const split = narrowTaggedByKind(rem, t);
+          if (split) rem = split.rest;
+        }
+        setNarrowing(env, kindVarName, rem);
+      }
+      checkBlockStmts(env, dc.statements, false);
+      for (const v of popScope(env)) switchMutated.add(v);
+    }
+  }
+  for (const v of switchMutated) clearNarrowing(env, v);
+}
+
+function checkStmt(env: BodyCheckEnv, stmt: ts.Statement, isLeadingPrologue: boolean): void {
+  switch (stmt.kind) {
+    case SyntaxKind.EmptyStatement:
+      return;
+    case SyntaxKind.Block: {
+      pushScope(env);
+      checkBlockStmts(env, (stmt as ts.Block).statements, false);
+      const mutated = popScope(env);
+      for (const v of mutated) clearNarrowing(env, v);
+      return;
+    }
+    case SyntaxKind.VariableStatement:
+      checkVarDeclList(env, (stmt as ts.VariableStatement).declarationList);
+      return;
+    case SyntaxKind.ExpressionStatement: {
+      const expr = (stmt as ts.ExpressionStatement).expression;
+      if (isLeadingPrologue && expr.kind === SyntaxKind.StringLiteral) return;
+      checkExpr(env, expr, undefined);
+      return;
+    }
+    case SyntaxKind.IfStatement:
+      checkIfStmt(env, stmt as ts.IfStatement);
+      return;
+    case SyntaxKind.WhileStatement: {
+      const ws = stmt as ts.WhileStatement;
+      const loopMutated = new Set<string>();
+      collectAssignedIdentNames(ws.statement, loopMutated);
+      for (const v of loopMutated) clearNarrowing(env, v);
+      checkExpr(env, ws.expression, BOOL_T);
+      const narr = extractNarrowing(env, ws.expression);
+      pushScope(env);
+      if (narr && narr.thenNarrow.size > 0) applyNarrowings(env, narr.thenNarrow);
+      checkStmt(env, ws.statement, false);
+      const mutated = popScope(env);
+      for (const v of mutated) clearNarrowing(env, v);
+      return;
+    }
+    case SyntaxKind.DoStatement: {
+      const ds = stmt as ts.DoStatement;
+      const loopMutated = new Set<string>();
+      collectAssignedIdentNames(ds.statement, loopMutated);
+      for (const v of loopMutated) clearNarrowing(env, v);
+      pushScope(env);
+      checkStmt(env, ds.statement, false);
+      const mutated = popScope(env);
+      for (const v of mutated) clearNarrowing(env, v);
+      checkExpr(env, ds.expression, BOOL_T);
+      return;
+    }
+    case SyntaxKind.ForStatement: {
+      const fs = stmt as ts.ForStatement;
+      pushScope(env);
+      if (fs.initializer) {
+        if (fs.initializer.kind === SyntaxKind.VariableDeclarationList) {
+          checkVarDeclList(env, fs.initializer as ts.VariableDeclarationList);
+        } else {
+          checkExpr(env, fs.initializer, undefined);
+        }
+      }
+      const loopMutated = new Set<string>();
+      collectAssignedIdentNames(fs.statement, loopMutated);
+      if (fs.incrementor) collectAssignedIdentNames(fs.incrementor, loopMutated);
+      for (const v of loopMutated) clearNarrowing(env, v);
+      let condNarr: NarrowingSet | undefined;
+      if (fs.condition) {
+        checkExpr(env, fs.condition, BOOL_T);
+        condNarr = extractNarrowing(env, fs.condition);
+      }
+      if (fs.incrementor) checkExpr(env, fs.incrementor, undefined);
+      pushScope(env);
+      if (condNarr && condNarr.thenNarrow.size > 0) applyNarrowings(env, condNarr.thenNarrow);
+      checkStmt(env, fs.statement, false);
+      popScope(env);
+      const outerMutated = popScope(env);
+      for (const v of outerMutated) clearNarrowing(env, v);
+      return;
+    }
+    case SyntaxKind.SwitchStatement:
+      checkSwitchStmt(env, stmt as ts.SwitchStatement);
+      return;
+    case SyntaxKind.BreakStatement:
+    case SyntaxKind.ContinueStatement: {
+      const bc = stmt as ts.BreakStatement | ts.ContinueStatement;
+      if (bc.label) {
+        env.ctx.emitStrict("E4002", errSite(env, bc), "Labeled break/continue is not supported in strict/rt");
+      }
+      return;
+    }
+    case SyntaxKind.ReturnStatement: {
+      const rs = stmt as ts.ReturnStatement;
+      const retInfo = currentRet(env);
+      if (!rs.expression) {
+        if (retInfo.explicit && retInfo.type.k !== "void" && retInfo.type.k !== "error") {
+          env.ctx.emitStrict("E2003", errSite(env, rs), `Missing return value for '${formatStrictType(retInfo.type)}'`);
+        }
+        return;
+      }
+      const rt = checkExpr(env, rs.expression, retInfo.explicit ? retInfo.type : undefined);
+      if (retInfo.explicit) {
+        checkAssignCompat(env, rt, retInfo.type, rs.expression, "return value");
+      } else if (env.retStack.length === 1) {
+        recordInferredReturn(env, rt, rs.expression);
+      }
+      return;
+    }
+    case SyntaxKind.ThrowStatement:
+    case SyntaxKind.TryStatement:
+      return; // Overlay already emits E1007.
+    case SyntaxKind.ForOfStatement:
+    case SyntaxKind.ForInStatement:
+      env.ctx.emitStrict(
+        "E4002",
+        errSite(env, stmt),
+        "'for..of' / 'for..in' is not supported in strict/rt; use indexed 'for' loop",
+      );
+      return;
+    case SyntaxKind.LabeledStatement:
+      env.ctx.emitStrict("E4002", errSite(env, stmt), "Labeled statements are not supported in strict/rt");
+      return;
+    case SyntaxKind.FunctionDeclaration:
+      if (env.ctx.hasRtCapabilityType(stmt, env.layer)) return;
+      env.ctx.emitStrict("E4003", errSite(env, stmt), "Nested function declarations are not supported in strict/rt");
+      return;
+    case SyntaxKind.ClassDeclaration:
+      if (env.ctx.hasRtCapabilityType(stmt, env.layer)) return;
+      env.ctx.emitStrict("E4002", errSite(env, stmt), "Class declarations are not allowed inside strict/rt functions");
+      return;
+    default:
+      env.ctx.emitStrict("E4002", errSite(env, stmt), "Unsupported statement syntax in strict/rt");
+      return;
+  }
+}
+
+function checkBlockStmts(
+  env: BodyCheckEnv,
+  stmts: readonly ts.Statement[],
+  allowPrologue: boolean,
+): void {
+  let inPrologue = allowPrologue;
+  for (const s of stmts) {
+    if (
+      inPrologue &&
+      (s.kind !== SyntaxKind.ExpressionStatement ||
+        (s as ts.ExpressionStatement).expression.kind !== SyntaxKind.StringLiteral)
+    ) {
+      inPrologue = false;
+    }
+    checkStmt(env, s, inPrologue);
+  }
+}
+
+/** Core body checker (used for monomorphic fns, generic templates, and concrete monomorphizations). */
+export function checkFnBody(
+  ctx: StrictCheckContext,
+  fnDecl: ts.FunctionDeclaration,
+  sig: ParsedFnSig,
+  substMap: ReadonlyMap<number, StrictType>,
+  tpByName: ReadonlyMap<string, StrictType>,
+  isMonomorphizing: boolean,
+  monoCallSite?: Node,
+): StrictType {
+  if (!fnDecl.body) return substStrictType(sig.ret, substMap);
+  const env = createBodyCheckEnv(ctx, fnDecl, sig, substMap, tpByName, isMonomorphizing, monoCallSite);
+  checkBlockStmts(env, fnDecl.body.statements, true);
+  return sig.explicitRet ? env.expectedRet : env.inferredRet ?? VOID_T;
+}

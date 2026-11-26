@@ -253,6 +253,13 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     "Raw C FFI calls or pointer operations require explicit opt-in.",
     "Wrap C FFI safely or mark the boundary appropriately.",
   ),
+  e(
+    "E4010",
+    "P2",
+    "Polymorphic recursion is not allowed in strict/rt",
+    "Generic functions and type aliases in 'strict'/'rt' must monomorphize to a finite set of concrete instantiations; polymorphic recursion (e.g. f<T> instantiating f<Box<T>>) causes unbounded instantiation.",
+    "Use fixed-depth types, monomorphic helpers, or an iterative loop with a concrete element type.",
+  ),
 
   // P1/P2 Ambient Globals & Module State
   e(
@@ -301,13 +308,14 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     "E7003",
     "P1",
     "Missing or mismatched tsconfig.json compiler option",
-    "TriadScript requires tsconfig.json to enable strict soundness options ('strict: true' without disabling any strict sub-flag, 'noUncheckedIndexedAccess: true', 'exactOptionalPropertyTypes: true', and explicit '\"types\": []') so standard 'tsc' and 'triad check' agree.",
-    "Set '\"strict\": true' (and remove any explicit 'false' strict sub-flag overrides), '\"noUncheckedIndexedAccess\": true', '\"exactOptionalPropertyTypes\": true', and '\"types\": []' in tsconfig.json.",
+    "TriadScript requires tsconfig.json to enable strict soundness options ('strict: true' without disabling any strict sub-flag, 'noUncheckedIndexedAccess: true', 'exactOptionalPropertyTypes: true', '\"types\": []', and 'ESNext.Disposable' / 'target: \"ESNext\"') so standard 'tsc' and 'triad check' agree.",
+    "Set '\"strict\": true' (without explicit 'false' strict sub-flags), '\"noUncheckedIndexedAccess\": true', '\"exactOptionalPropertyTypes\": true', '\"types\": []', and include '\"ESNext.Disposable\"' in 'lib' (or '\"target\": \"ESNext\"') in tsconfig.json.",
     {
       strict: "Set '\"strict\": true' in compilerOptions without disabling strict sub-flags.",
       noUncheckedIndexedAccess: "Set '\"noUncheckedIndexedAccess\": true' in compilerOptions.",
       exactOptionalPropertyTypes: "Set '\"exactOptionalPropertyTypes\": true' in compilerOptions.",
       types: "Set '\"types\": []' explicitly in compilerOptions to prevent silent ambient globals.",
+      lib: "Include '\"ESNext.Disposable\"' in compilerOptions.lib (or set '\"target\": \"ESNext\"' without overriding 'lib') for Disposable / Symbol.dispose compatibility.",
     },
   ),
 
@@ -319,7 +327,7 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
   e("T005", "runtime", "Contract 'ensures' failed", "A function postcondition ('ensures(pred)') evaluated to false.", "Fix the function logic or update the postcondition."),
   e("T006", "runtime", "Explicit panic or runtime trap", "Triggered by 'panic(msg)', OOM, or stack/runtime failure.", "Inspect message and call site; return Result<T, E> for expected errors."),
   e("T007", "runtime", "Division or remainder by zero", "Integer division or remainder received divisor 0.", "Validate divisor !== 0 before dividing."),
-  e("T008", "runtime", "Single-owner runtime violation", "Runtime single-owner cell check failed.", "Check cell occupancy and avoid re-entrant borrows."),
+  e("T008", "runtime", "Use of moved or disposed native handle", "Accessed a strict/rt owned handle in managed code after it was moved back to native code or disposed.", "Avoid using owned native handles after moving or disposing them; manage handle lifetimes with 'using'."),
   e("T009", "runtime", "Invalid bitwise shift amount", "Shift amount was negative or >= bit width.", "Validate or mask shift count to [0, bitWidth - 1]."),
   e("T010", "runtime", "Loop 'invariant' failed", "A loop 'invariant(cond)' evaluated to false.", "Fix loop state updates or the invariant predicate."),
   e("T011", "runtime", "Invalid Pool Handle<T>", "Accessed a removed, foreign, or stale Pool Handle<T>.", "Check 'pool.has(h)' before accessing."),

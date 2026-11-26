@@ -54,6 +54,7 @@ import {
   type VarianceReturnCheck,
   type VarianceYieldCheck,
 } from "./overlay-variance.ts";
+import { runStrictChecks, type StrictCheckResult } from "./strict-check.ts";
 import {
   NodeFlags,
   SyntaxKind,
@@ -88,7 +89,10 @@ export interface CheckOptions {
   readonly tsconfigPath?: string;
 }
 
-export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): OverlayResult {
+export function checkLoadedSourceFileWithStrict(
+  host: TsProjectHost,
+  absFile: string,
+): { readonly result: OverlayResult; readonly strict: StrictCheckResult } {
   const sf = host.getSourceFile(absFile);
   if (!sf) {
     throw new Error(`overlay: source file not found in project: ${absFile}`);
@@ -1682,6 +1686,13 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
     varianceYieldChecks,
   });
 
+  const strict = runStrictChecks({
+    host,
+    sf,
+    fileLayer,
+    emitNode,
+  });
+
   out.sort(
     (a, b) =>
       a.range.start.line - b.range.start.line ||
@@ -1690,17 +1701,24 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
   );
 
   return {
-    diagnostics: out,
-    timing: {
-      startupMs: host.timings.startupMs,
-      snapshotMs: host.timings.snapshotMs,
-      semanticMs,
-      batchTypesMs,
-      batchSymbolsMs,
-      typeNodeCount: typeNodes.length,
-      symbolNodeCount: symbolNodes.length,
+    result: {
+      diagnostics: out,
+      timing: {
+        startupMs: host.timings.startupMs,
+        snapshotMs: host.timings.snapshotMs,
+        semanticMs,
+        batchTypesMs,
+        batchSymbolsMs,
+        typeNodeCount: typeNodes.length,
+        symbolNodeCount: symbolNodes.length,
+      },
     },
+    strict,
   };
+}
+
+export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): OverlayResult {
+  return checkLoadedSourceFileWithStrict(host, absFile).result;
 }
 
 export function checkFiles(

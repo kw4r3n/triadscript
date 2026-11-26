@@ -12,20 +12,40 @@ export type f64 = number;
 export type i64 = bigint;
 export type u64 = bigint;
 
-export function i32(x: number): i32 {
-  return x | 0;
+export function i8(x: number | bigint): i8 {
+  return typeof x === "bigint" ? Number(BigInt.asIntN(8, x)) : (x << 24) >> 24;
 }
 
-export function usize(x: number): usize {
-  return x >>> 0;
+export function i16(x: number | bigint): i16 {
+  return typeof x === "bigint" ? Number(BigInt.asIntN(16, x)) : (x << 16) >> 16;
 }
 
-export function f32(x: number): f32 {
-  return Math.fround(x);
+export function i32(x: number | bigint): i32 {
+  return typeof x === "bigint" ? Number(BigInt.asIntN(32, x)) : x | 0;
 }
 
-export function f64(x: number): f64 {
-  return x;
+export function u8(x: number | bigint): u8 {
+  return typeof x === "bigint" ? Number(BigInt.asUintN(8, x)) : x & 0xff;
+}
+
+export function u16(x: number | bigint): u16 {
+  return typeof x === "bigint" ? Number(BigInt.asUintN(16, x)) : x & 0xffff;
+}
+
+export function u32(x: number | bigint): u32 {
+  return typeof x === "bigint" ? Number(BigInt.asUintN(32, x)) : x >>> 0;
+}
+
+export function usize(x: number | bigint): usize {
+  return typeof x === "bigint" ? Number(BigInt.asUintN(32, x)) : x >>> 0;
+}
+
+export function f32(x: number | bigint): f32 {
+  return Math.fround(typeof x === "bigint" ? Number(x) : x);
+}
+
+export function f64(x: number | bigint): f64 {
+  return typeof x === "bigint" ? Number(x) : x;
 }
 
 export function i64(x: number | bigint): i64 {
@@ -34,6 +54,36 @@ export function i64(x: number | bigint): i64 {
 
 export function u64(x: number | bigint): u64 {
   return BigInt.asUintN(64, typeof x === "bigint" ? x : BigInt(Math.trunc(x)));
+}
+
+export function divTrunc(a: number, b: number): number;
+export function divTrunc(a: bigint, b: bigint): bigint;
+export function divTrunc(_a: number | bigint, _b: number | bigint): number | bigint {
+  throw new Error("divTrunc is a strict/rt-only native primitive compiled to C/Wasm");
+}
+
+export function rem(a: number, b: number): number;
+export function rem(a: bigint, b: bigint): bigint;
+export function rem(_a: number | bigint, _b: number | bigint): number | bigint {
+  throw new Error("rem is a strict/rt-only native primitive compiled to C/Wasm");
+}
+
+export function wrapAdd(a: number, b: number): number;
+export function wrapAdd(a: bigint, b: bigint): bigint;
+export function wrapAdd(_a: number | bigint, _b: number | bigint): number | bigint {
+  throw new Error("wrapAdd is a strict/rt-only native primitive compiled to C/Wasm");
+}
+
+export function wrapSub(a: number, b: number): number;
+export function wrapSub(a: bigint, b: bigint): bigint;
+export function wrapSub(_a: number | bigint, _b: number | bigint): number | bigint {
+  throw new Error("wrapSub is a strict/rt-only native primitive compiled to C/Wasm");
+}
+
+export function wrapMul(a: number, b: number): number;
+export function wrapMul(a: bigint, b: bigint): bigint;
+export function wrapMul(_a: number | bigint, _b: number | bigint): number | bigint {
+  throw new Error("wrapMul is a strict/rt-only native primitive compiled to C/Wasm");
 }
 
 // shortcut: string-keyed marker for simple tsgo IPC inspection in v0 spike; upgrade to unique symbol if namespace collision becomes a concern.
@@ -63,21 +113,77 @@ export function createHostAlloc(): Alloc {
 
 export type Ref<T> = T;
 export type Mut<T> = T;
-export type OwnedStruct<T> = T;
+export type OwnedStruct<T> = T & Disposable & { dispose(): void };
+
+export const OwnedStruct = {
+  create<T extends object>(_init: T): OwnedStruct<T> {
+    throw new Error("OwnedStruct.create is a strict-layer native primitive compiled to C/Wasm");
+  },
+};
 
 export interface Slice<T> {
   readonly length: usize;
   get(i: usize): T;
   set(i: usize, value: T): void;
+  fill(value: T): void;
+  borrowSlice(start: usize, end: usize): Slice<T>;
 }
 
-export interface Vec<T> extends Slice<T> {
+export interface Vec<T> extends Slice<T>, Disposable {
   push(x: T): void;
+  pop(): T | undefined;
+  clear(): void;
+  dispose(): void;
 }
 
 export const Vec = {
   create<T>(_alloc: Alloc, _cap: usize): Vec<T> {
     throw new Error("Vec.create is a strict-layer native primitive compiled to C/Wasm");
+  },
+  filled<T>(_alloc: Alloc, _len: usize, _value: T): Vec<T> {
+    throw new Error("Vec.filled is a strict-layer native primitive compiled to C/Wasm");
+  },
+};
+
+export interface Handle<T> {
+  readonly __triadHandle: true;
+  readonly __triadElem: T;
+}
+
+export interface Pool<T> extends Disposable {
+  readonly length: usize;
+  readonly capacity: usize;
+  insert(value: T): Handle<T> | undefined;
+  get(handle: Handle<T>): T;
+  set(handle: Handle<T>, value: T): void;
+  remove(handle: Handle<T>): T;
+  has(handle: Handle<T>): boolean;
+  dispose(): void;
+}
+
+export const Pool = {
+  create<T>(_alloc: Alloc, _cap: usize): Pool<T> {
+    throw new Error("Pool.create is a strict-layer native primitive compiled to C/Wasm");
+  },
+};
+
+export interface ArenaBuf<T> {
+  readonly length: usize;
+  readonly __triadArenaBuf: true;
+  readonly __triadElem: T;
+}
+
+export interface Arena extends Disposable {
+  readonly remaining: usize;
+  alloc<T>(len: usize, init: T): ArenaBuf<T> | undefined;
+  view<T>(buf: ArenaBuf<T>): Slice<T>;
+  reset(): void;
+  dispose(): void;
+}
+
+export const Arena = {
+  create(_alloc: Alloc, _bytes: usize): Arena {
+    throw new Error("Arena.create is a strict-layer native primitive compiled to C/Wasm");
   },
 };
 

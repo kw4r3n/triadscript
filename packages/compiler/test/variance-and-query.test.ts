@@ -448,7 +448,7 @@ export function pureGeneric<T>(x: T): T {
   return x;
 }
 
-export function pureNsCall(x: number): number {
+export function pureNsCall(x: number): f32 {
   "use rt";
   return core.f32(x);
 }
@@ -502,7 +502,10 @@ export { exportedAtBottom as bottomAlias };
     );
 
     const res = queryFile(file);
-    expect(res.diagnostics).toEqual([]);
+    expect(res.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    // Stage 2A: strictWithCallback (E4003), strictWithUnknown (E4002), and overloadedRt (E4002) now emit strict/rt diagnostics.
+    expect(res.diagnostics.some((d) => d.code === "E4003")).toBe(true);
+    expect(res.diagnostics.some((d) => d.code === "E4002")).toBe(true);
     const byName = new Map(res.symbols.map((s) => [s.name, s]));
 
     // Interfaces (including merged Pt and Capability inheritance chain excluding root `Capability`)
@@ -618,9 +621,9 @@ export { exportedAtBottom as bottomAlias };
     expect(byName.get("strictPure")).toMatchObject({ layer: "strict", deterministic: true, capabilities: [] });
     expect(byName.get("strictWithCallback")).toMatchObject({ layer: "strict", deterministic: false, capabilities: [] });
     expect(byName.get("strictWithUnknown")).toMatchObject({ layer: "strict", deterministic: false, capabilities: [] });
-    // Overloaded function appears ONCE with layer "rt"
+    // Overloaded function appears ONCE with layer "rt"; Stage 2A rejects strict/rt overloads + string (deterministic: false)
     expect(res.symbols.filter((s) => s.name === "overloadedRt")).toHaveLength(1);
-    expect(byName.get("overloadedRt")).toMatchObject({ layer: "rt", deterministic: true, capabilities: [] });
+    expect(byName.get("overloadedRt")).toMatchObject({ layer: "rt", deterministic: false, capabilities: [] });
   });
 
   test("handles file-top layer directives, class methods staying managed in rt/strict files, strict/rt E5001 determinism, and multi-file recovery", () => {
@@ -911,17 +914,18 @@ export default class {
     );
 
     const res = queryFile(app);
-    expect(res.diagnostics).toEqual([]);
+    // Stage 2A: strictCallsHelper -> E4001 (strict calling managed), strictTakesObject & strictTakesEmptyObj -> E4002.
+    expect(res.diagnostics.map((d) => d.code)).toEqual(["E4001", "E4002", "E4002"]);
     const byName = new Map(res.symbols.map((s) => [s.name, s]));
 
     // Managed functions do not emit `deterministic` and do not crawl into `std-json.ts`.
     expect(byName.get("useStdJson")?.deterministic).toBeUndefined();
     expect(byName.get("useStdJson")?.capabilities).toEqual([]);
     expect(byName.get("callHelper")?.deterministic).toBeUndefined();
-    // Strict function does NOT crawl cross-file body of helperRand (relies on declaration signatures & own-file E5001).
+    // Stage 2A rejects strict -> managed call (E4001), marking strictCallsHelper non-deterministic without crawling helperRand's body.
     expect(byName.get("strictCallsHelper")).toMatchObject({
       layer: "strict",
-      deterministic: true,
+      deterministic: false,
       capabilities: [],
     });
     expect(byName.get("strictTakesObject")).toMatchObject({ layer: "strict", deterministic: false });
@@ -937,7 +941,7 @@ export default class {
     writeFileSync(
       qFile,
       `
-import type { Alloc, Capability, Result, Slice, Vec, Ref, Mut, OwnedStruct, f32, i32, Test } from "@triad/core";
+import type { Alloc, Capability, Result, Slice, Vec, Ref, Mut, OwnedStruct, f32, i32, usize, Test } from "@triad/core";
 
 export interface AppLog extends Capability { info(msg: string): void; }
 export interface Fs extends Capability { read(path: string): string; }
@@ -980,11 +984,13 @@ export class PrivCap {
 }
 export function usePrivCap(p: PrivCap): number { return p.work(); }
 
-// strict/rt determinism accuracy on Result<T, E>, Readonly/Partial/Omit, and default-lib non-deterministic types
-export function sResultOk(r: Result<i32, string>): boolean { "use owned"; return r.kind === "ok"; }
+// strict/rt determinism accuracy on Result<T, E>, plain readonly records vs utility types, and default-lib non-deterministic types
+export function sResultOk(r: Result<i32, i32>): boolean { "use owned"; return r.kind === "ok"; }
+export function sResultStr(r: Result<i32, string>): boolean { "use owned"; return r.kind === "ok"; }
 export function sResultFn(r: Result<i32, () => void>): boolean { "use owned"; return r.kind === "ok"; }
 export function sResultUnk(r: Result<i32, unknown>): boolean { "use owned"; return r.kind === "ok"; }
-export function sRoPure(x: Readonly<{ a: number }>): number { "use rt"; return x.a; }
+export function sRoPure(x: { readonly a: number }): number { "use rt"; return x.a; }
+export function sRoUtil(x: Readonly<{ a: number }>): number { "use rt"; return x.a; }
 export function sRoEmpty(x: Readonly<{}>): void { "use owned"; void x; }
 export function sPartialEmpty(x: Partial<{}>): void { "use owned"; void x; }
 export function sOmitEmpty(x: Omit<{ a: number }, "a">): void { "use owned"; void x; }
@@ -995,13 +1001,15 @@ export function sMath(_x: Math): void { "use owned"; }
 export function sDate(x: Date): void { "use owned"; void x; }
 export function sPromise(x: Promise<number>): void { "use owned"; void x; }
 export function sTest(t: Test): void { "use owned"; void t; }
-export function sVec(v: Vec<f32>): i32 { "use owned"; return v.length; }
-export function sSliceUnk(s: Slice<unknown>): i32 { "use owned"; return s.length; }
-export function sRefMut(a: Ref<OwnedStruct<{ readonly x: f32 }>>, b: Mut<Slice<f32>>): void { "use rt"; void [a, b]; }
+export function sVec(v: Vec<f32>): usize { "use owned"; return v.length; }
+export function sSliceUnk(s: Slice<unknown>): usize { "use owned"; return s.length; }
+export function sRefMut(a: Ref<OwnedStruct<{ readonly x: f32 }>>, b: Mut<Slice<f32>>): void { "use rt"; void a; void b; }
 `,
     );
     const qRes = queryFile(qFile);
-    expect(qRes.diagnostics).toEqual([]);
+    expect(qRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    expect(qRes.diagnostics.some((d) => d.code === "E4002")).toBe(true);
+    expect(qRes.diagnostics.some((d) => d.code === "E4003")).toBe(true);
     const byName = new Map(qRes.symbols.map((s) => [s.name, s]));
 
     expect(byName.get("CapInter")?.capabilities).toEqual(["Capability"]);
@@ -1028,13 +1036,15 @@ export function sRefMut(a: Ref<OwnedStruct<{ readonly x: f32 }>>, b: Mut<Slice<f
     expect(byName.get("usePrivCap")?.capabilities).toEqual(["Alloc"]);
 
     expect(byName.get("sResultOk")?.deterministic).toBe(true);
+    expect(byName.get("sResultStr")?.deterministic).toBe(false);
     expect(byName.get("sResultFn")?.deterministic).toBe(false);
     expect(byName.get("sResultUnk")?.deterministic).toBe(false);
     expect(byName.get("sRoPure")?.deterministic).toBe(true);
+    expect(byName.get("sRoUtil")?.deterministic).toBe(false);
     expect(byName.get("sRoEmpty")?.deterministic).toBe(false);
     expect(byName.get("sPartialEmpty")?.deterministic).toBe(false);
     expect(byName.get("sOmitEmpty")?.deterministic).toBe(false);
-    expect(byName.get("sRoRecNum")?.deterministic).toBe(true);
+    expect(byName.get("sRoRecNum")?.deterministic).toBe(false);
     expect(byName.get("sRoRecFn")?.deterministic).toBe(false);
     expect(byName.get("sObject")?.deterministic).toBe(false);
     expect(byName.get("sMath")?.deterministic).toBe(false);

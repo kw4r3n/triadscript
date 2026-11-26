@@ -1,0 +1,549 @@
+// Shared context, constants, and pure AST/StrictType helpers for Stage 2A-1 strict/rt checking.
+import {
+  TYPE_ONLY_NODE_KINDS,
+  scanLeadingLayerDirective,
+  unwrapParens,
+  type EmitNodeFn,
+  type Layer,
+} from "./ast-utils.ts";
+import {
+  NEVER_T,
+  recordT,
+  strLitT,
+  strLitUnionT,
+  taggedUnionT,
+  unwrapBorrow,
+  type StrictField,
+  type StrictType,
+} from "./strict-types.ts";
+import {
+  SyntaxKind,
+  type Node,
+  type SourceFile,
+  type TsProjectHost,
+  type TsSymbol,
+  type ts,
+} from "./ts-host.ts";
+import { getTypeAnalyzer, type TypeAnalyzer } from "./type-analysis.ts";
+
+export interface StrictCheckParams {
+  readonly host: TsProjectHost;
+  readonly sf: SourceFile;
+  readonly fileLayer: Layer;
+  readonly emitNode: EmitNodeFn;
+}
+
+export interface MonoInstantiation {
+  readonly fnDecl: ts.FunctionDeclaration;
+  readonly fnName: string;
+  readonly layer: "strict" | "rt";
+  readonly typeArgs: readonly StrictType[];
+  readonly key: string;
+}
+
+export interface StrictCheckResult {
+  readonly validStrictFns: ReadonlySet<ts.FunctionDeclaration>;
+  readonly monomorphizations: readonly MonoInstantiation[];
+}
+
+export const STRICT_ONLY_ARITH_FNS = new Set(["divTrunc", "rem", "wrapAdd", "wrapSub", "wrapMul"]);
+export const STRICT_ONLY_CTORS = new Map<string, ReadonlySet<string>>([
+  ["Vec", new Set(["create", "filled"])],
+  ["Pool", new Set(["create"])],
+  ["Arena", new Set(["create"])],
+  ["OwnedStruct", new Set(["create"])],
+]);
+
+export const ALLOWED_MATH_UNARY = new Set(["abs", "sqrt", "floor", "ceil", "trunc", "round", "sign"]);
+export const ALLOWED_MATH_VARIADIC = new Set(["min", "max"]);
+export const ALLOWED_MATH_CONSTS = new Set(["PI", "E"]);
+export const ALLOWED_NUMBER_PREDS = new Set(["isFinite", "isNaN", "isInteger"]);
+export const ALLOWED_NUMBER_CONSTS = new Set([
+  "MAX_SAFE_INTEGER",
+  "MIN_SAFE_INTEGER",
+  "EPSILON",
+  "POSITIVE_INFINITY",
+  "NEGATIVE_INFINITY",
+  "NaN",
+  "MAX_VALUE",
+  "MIN_VALUE",
+]);
+
+export const MAX_MONO_PER_FN = 64;
+export const MAX_MONO_DEPTH = 32;
+
+const INVALIDATING_STRICT_CODES = new Set([
+  "E4001",
+  "E4002",
+  "E4003",
+  "E4004",
+  "E4005",
+  "E4006",
+  "E4010",
+]);
+
+export interface ParsedFnSig {
+  readonly decl: ts.FunctionDeclaration;
+  readonly name: string;
+  readonly layer: "strict" | "rt";
+  readonly tparams: readonly { readonly name: string; readonly id: number }[];
+  readonly params: readonly {
+    readonly name: string;
+    readonly type: StrictType;
+    readonly node: ts.ParameterDeclaration;
+  }[];
+  readonly ret: StrictType;
+  readonly explicitRet: boolean;
+}
+
+export interface TypeResolveCtx {
+  readonly layer: "strict" | "rt";
+  readonly tparams: ReadonlyMap<string, StrictType>;
+  readonly allowOwnedStructBody: boolean;
+  readonly allowVoid: boolean;
+  readonly allowAlloc: boolean;
+  readonly reportNode: Node;
+  readonly expansionStack: readonly { readonly symId: number; readonly argsKey: string }[];
+}
+
+export interface GenericCallEdge {
+  readonly callee: ts.FunctionDeclaration;
+  readonly argTypes: readonly StrictType[];
+  readonly callNode: Node;
+}
+
+export interface StrictCheckHooks {
+  readonly checkFnBody: (
+    ctx: StrictCheckContext,
+    fnDecl: ts.FunctionDeclaration,
+    sig: ParsedFnSig,
+    substMap: ReadonlyMap<number, StrictType>,
+    tpByName: ReadonlyMap<string, StrictType>,
+    isMonomorphizing: boolean,
+    monoCallSite?: Node,
+  ) => StrictType;
+  readonly instantiateGenericFn: (
+    ctx: StrictCheckContext,
+    calleeDecl: ts.FunctionDeclaration,
+    concreteArgs: readonly StrictType[],
+    callNode: Node,
+  ) => void;
+}
+
+export interface StrictCheckContext {
+  readonly host: TsProjectHost;
+  readonly sf: SourceFile;
+  readonly fileLayer: Layer;
+  readonly ta: TypeAnalyzer;
+  readonly hooks: StrictCheckHooks;
+
+  readonly invalidStrictFns: Set<ts.FunctionDeclaration>;
+  activeCheckedTopFn: ts.FunctionDeclaration | undefined;
+
+  readonly parsedSigCache: Map<ts.FunctionDeclaration, ParsedFnSig>;
+  readonly inferringRetFns: Set<ts.FunctionDeclaration>;
+  readonly checkedBodyFns: Set<ts.FunctionDeclaration>;
+  readonly moduleConstCache: Map<ts.VariableDeclaration, StrictType>;
+
+  readonly rtCallEdges: Map<ts.FunctionDeclaration, { callee: ts.FunctionDeclaration; callNode: Node }[]>;
+  readonly scannedExternalRtFns: Set<ts.FunctionDeclaration>;
+  readonly genericCallEdges: Map<ts.FunctionDeclaration, GenericCallEdge[]>;
+
+  readonly monomorphizations: MonoInstantiation[];
+  readonly monoDone: Set<string>;
+  readonly monoCountByFn: Map<ts.FunctionDeclaration, number>;
+  readonly monoStack: {
+    readonly fnDecl: ts.FunctionDeclaration;
+    readonly argsKey: string;
+    readonly maxDepth: number;
+  }[];
+
+  allocTParamId(): number;
+  emitStrict(code: string, node: Node, message: string, data?: Record<string, unknown>): void;
+  resolveSymbol(node: Node): TsSymbol | undefined;
+  isTopLevelCoreExport(sym: TsSymbol): boolean;
+  resolveCoreName(node: Node): string | undefined;
+  isAmbientDefaultLibId(node: Node, expectedName: string): boolean;
+  hasRtCapabilityType(node: Node, layer: "strict" | "rt"): boolean;
+  recordRtEdge(caller: ts.FunctionDeclaration, callee: ts.FunctionDeclaration, callNode: Node): void;
+  recordGenericEdge(
+    caller: ts.FunctionDeclaration,
+    callee: ts.FunctionDeclaration,
+    argTypes: readonly StrictType[],
+    callNode: Node,
+  ): void;
+}
+
+export function getSourceFileOf(node: Node): SourceFile | undefined {
+  let cur: Node | undefined = node;
+  while (cur && cur.kind !== SyntaxKind.SourceFile) cur = cur.parent;
+  return cur as SourceFile | undefined;
+}
+
+export function getFileLayer(sf: SourceFile): Layer {
+  return scanLeadingLayerDirective(sf.statements)?.layer ?? "managed";
+}
+
+export function getFunctionDeclLayer(fn: ts.FunctionDeclaration): Layer {
+  const declSf = getSourceFileOf(fn);
+  const fLayer: Layer = declSf ? getFileLayer(declSf) : "managed";
+  if (fn.parent === declSf && fn.name && fn.body) {
+    const bodyDir = scanLeadingLayerDirective(fn.body.statements);
+    if (bodyDir && !(fLayer === "rt" && bodyDir.layer === "strict")) {
+      return bodyDir.layer;
+    }
+  }
+  return fLayer;
+}
+
+export function getFnLocationKey(fn: ts.FunctionDeclaration): string {
+  const sf = getSourceFileOf(fn);
+  return `${sf?.path || sf?.fileName || ""}:${fn.pos}`;
+}
+
+export function isSimpleLiteralExpr(
+  node: Node,
+): { readonly raw: string; readonly negated: boolean; readonly isBigInt: boolean } | undefined {
+  const inner = unwrapParens(node);
+  if (inner.kind === SyntaxKind.NumericLiteral) {
+    return { raw: (inner as ts.NumericLiteral).text, negated: false, isBigInt: false };
+  }
+  if (inner.kind === SyntaxKind.BigIntLiteral) {
+    return { raw: (inner as ts.BigIntLiteral).text, negated: false, isBigInt: true };
+  }
+  if (inner.kind === SyntaxKind.PrefixUnaryExpression) {
+    const un = inner as ts.PrefixUnaryExpression;
+    if (un.operator === SyntaxKind.MinusToken || un.operator === SyntaxKind.PlusToken) {
+      const negated = un.operator === SyntaxKind.MinusToken;
+      const op = unwrapParens(un.operand);
+      if (op.kind === SyntaxKind.NumericLiteral) {
+        return { raw: (op as ts.NumericLiteral).text, negated, isBigInt: false };
+      }
+      if (op.kind === SyntaxKind.BigIntLiteral && negated) {
+        return { raw: (op as ts.BigIntLiteral).text, negated: true, isBigInt: true };
+      }
+    }
+  }
+  return undefined;
+}
+
+export function isSymbolDisposeExpr(node: Node): boolean {
+  const inner = unwrapParens(node);
+  if (inner.kind !== SyntaxKind.PropertyAccessExpression) return false;
+  const pa = inner as ts.PropertyAccessExpression;
+  if (pa.name.text !== "dispose") return false;
+  const base = unwrapParens(pa.expression);
+  return base.kind === SyntaxKind.Identifier && (base as ts.Identifier).text === "Symbol";
+}
+
+export function collectAssignedIdentNames(node: Node, out: Set<string>): void {
+  if (TYPE_ONLY_NODE_KINDS.has(node.kind)) return;
+  if (node.kind === SyntaxKind.BinaryExpression) {
+    const bin = node as ts.BinaryExpression;
+    const op = bin.operatorToken.kind;
+    if (op >= SyntaxKind.FirstAssignment && op <= SyntaxKind.LastAssignment) {
+      const lhs = unwrapParens(bin.left);
+      if (lhs.kind === SyntaxKind.Identifier) {
+        out.add((lhs as ts.Identifier).text);
+      }
+    }
+  } else if (
+    node.kind === SyntaxKind.PrefixUnaryExpression ||
+    node.kind === SyntaxKind.PostfixUnaryExpression
+  ) {
+    const un = node as ts.PrefixUnaryExpression | ts.PostfixUnaryExpression;
+    if (un.operator === SyntaxKind.PlusPlusToken || un.operator === SyntaxKind.MinusMinusToken) {
+      const op = unwrapParens(un.operand);
+      if (op.kind === SyntaxKind.Identifier) {
+        out.add((op as ts.Identifier).text);
+      }
+    }
+  }
+  node.forEachChild((c) => collectAssignedIdentNames(c, out));
+}
+
+export function getStaticPropName(name: ts.PropertyName): string | undefined {
+  if (name.kind === SyntaxKind.Identifier || name.kind === SyntaxKind.StringLiteral) {
+    return (name as ts.Identifier | ts.StringLiteral).text;
+  }
+  return undefined;
+}
+
+export function isResultLikeRecord(t: StrictType): t is Extract<StrictType, { readonly k: "record" }> {
+  return t.k === "record" && !t.ownedStruct;
+}
+
+export function getFieldOfStrictType(t: StrictType, name: string): StrictField | undefined {
+  const u = unwrapBorrow(t);
+  if (u.k === "record") {
+    return u.fields.find((f) => f.name === name);
+  }
+  if (u.k === "result") {
+    if (name === "kind") return { name: "kind", type: strLitUnionT(["ok", "err"]), readonly: true };
+    return undefined;
+  }
+  if (u.k === "taggedUnion") {
+    if (name === "kind") {
+      return { name: "kind", type: strLitUnionT(u.variants.map((v) => v.tag)), readonly: true };
+    }
+    return undefined;
+  }
+  return undefined;
+}
+
+export function narrowTaggedByKind(
+  t: StrictType,
+  tag: string,
+): { readonly matched: StrictType; readonly rest: StrictType } | undefined {
+  const u = unwrapBorrow(t);
+  if (u.k === "result") {
+    const okRec = recordT([
+      { name: "kind", type: strLitT("ok"), readonly: true },
+      { name: "value", type: u.ok, readonly: true },
+    ]);
+    const errRec = recordT([
+      { name: "kind", type: strLitT("err"), readonly: true },
+      { name: "error", type: u.err, readonly: true },
+    ]);
+    if (tag === "ok") return { matched: okRec, rest: errRec };
+    if (tag === "err") return { matched: errRec, rest: okRec };
+    return undefined;
+  }
+  if (u.k === "taggedUnion") {
+    const hit = u.variants.find((v) => v.tag === tag);
+    if (!hit) return undefined;
+    const matched = recordT(hit.fields, false);
+    const remaining = u.variants.filter((v) => v.tag !== tag);
+    const rest =
+      remaining.length === 0
+        ? NEVER_T
+        : remaining.length === 1
+          ? recordT(remaining[0]!.fields, false)
+          : taggedUnionT(remaining);
+    return { matched, rest };
+  }
+  return undefined;
+}
+
+/** Unify a parameter type containing `tparam`s against an argument type (for generic call type inference). */
+export function unifyTParams(
+  pattern: StrictType,
+  actual: StrictType,
+  targetIds: ReadonlySet<number>,
+  out: Map<number, StrictType>,
+): void {
+  if (actual.k === "error" || actual.k === "never") return;
+  if (pattern.k === "tparam") {
+    if (targetIds.has(pattern.id) && !out.has(pattern.id)) {
+      out.set(pattern.id, actual);
+    }
+    return;
+  }
+  if (pattern.k === "ref" || pattern.k === "mut") {
+    unifyTParams(pattern.inner, unwrapBorrow(actual), targetIds, out);
+    return;
+  }
+  if (pattern.k === "slice" && (actual.k === "slice" || actual.k === "vec")) {
+    unifyTParams(pattern.elem, actual.elem, targetIds, out);
+    return;
+  }
+  if (
+    (pattern.k === "vec" && actual.k === "vec") ||
+    (pattern.k === "pool" && actual.k === "pool") ||
+    (pattern.k === "handle" && actual.k === "handle") ||
+    (pattern.k === "arenaBuf" && actual.k === "arenaBuf")
+  ) {
+    unifyTParams(pattern.elem, actual.elem, targetIds, out);
+    return;
+  }
+  if (pattern.k === "option") {
+    if (actual.k === "option") {
+      unifyTParams(pattern.inner, actual.inner, targetIds, out);
+    } else if (actual.k !== "null" && actual.k !== "undefined") {
+      unifyTParams(pattern.inner, actual, targetIds, out);
+    }
+    return;
+  }
+  if (pattern.k === "result" && actual.k === "result") {
+    unifyTParams(pattern.ok, actual.ok, targetIds, out);
+    unifyTParams(pattern.err, actual.err, targetIds, out);
+    return;
+  }
+  if (pattern.k === "record" && actual.k === "record" && pattern.fields.length === actual.fields.length) {
+    for (let i = 0; i < pattern.fields.length; i++) {
+      if (pattern.fields[i]!.name === actual.fields[i]!.name) {
+        unifyTParams(pattern.fields[i]!.type, actual.fields[i]!.type, targetIds, out);
+      }
+    }
+  }
+}
+
+export function createStrictCheckContext(
+  params: StrictCheckParams,
+  hooks: StrictCheckHooks,
+): StrictCheckContext {
+  const { host, sf, fileLayer, emitNode } = params;
+  const ta = getTypeAnalyzer(host);
+
+  let nextTParamId = 1;
+  const emittedDedup = new Set<string>();
+
+  const ctx: StrictCheckContext = {
+    host,
+    sf,
+    fileLayer,
+    ta,
+    hooks,
+
+    invalidStrictFns: new Set<ts.FunctionDeclaration>(),
+    activeCheckedTopFn: undefined,
+
+    parsedSigCache: new Map(),
+    inferringRetFns: new Set(),
+    checkedBodyFns: new Set(),
+    moduleConstCache: new Map(),
+
+    rtCallEdges: new Map(),
+    scannedExternalRtFns: new Set(),
+    genericCallEdges: new Map(),
+
+    monomorphizations: [],
+    monoDone: new Set(),
+    monoCountByFn: new Map(),
+    monoStack: [],
+
+    allocTParamId() {
+      return nextTParamId++;
+    },
+
+    emitStrict(code, node, message, data) {
+      if (ctx.activeCheckedTopFn && INVALIDATING_STRICT_CODES.has(code)) {
+        ctx.invalidStrictFns.add(ctx.activeCheckedTopFn);
+      }
+      const target =
+        getSourceFileOf(node) === sf
+          ? node
+          : ctx.activeCheckedTopFn && getSourceFileOf(ctx.activeCheckedTopFn) === sf
+            ? ctx.activeCheckedTopFn
+            : sf;
+      const dedupKey = `${code}:${target.getStart(sf)}:${target.getEnd()}:${message}`;
+      if (emittedDedup.has(dedupKey)) return;
+      emittedDedup.add(dedupKey);
+      emitNode(code, target, message, data);
+    },
+
+    resolveSymbol(node) {
+      const loc =
+        node.kind === SyntaxKind.PropertyAccessExpression
+          ? (node as ts.PropertyAccessExpression).name
+          : node.kind === SyntaxKind.QualifiedName
+            ? (node as ts.QualifiedName).right
+            : node;
+      const sym = host.getSymbolAtLocation(loc);
+      return sym ? host.resolveAliased(sym) : undefined;
+    },
+
+    isTopLevelCoreExport(sym) {
+      return sym.declarations.some((d) => {
+        if (!host.isTriadCorePath(d.path)) return false;
+        const node = d.resolve();
+        if (!node) return false;
+        if (node.parent?.kind === SyntaxKind.SourceFile) return true;
+        if (
+          node.kind === SyntaxKind.VariableDeclaration &&
+          node.parent?.kind === SyntaxKind.VariableDeclarationList &&
+          node.parent.parent?.kind === SyntaxKind.VariableStatement &&
+          node.parent.parent.parent?.kind === SyntaxKind.SourceFile
+        ) {
+          return true;
+        }
+        return false;
+      });
+    },
+
+    resolveCoreName(node) {
+      if (node.kind === SyntaxKind.PropertyAccessExpression) {
+        const pa = node as ts.PropertyAccessExpression;
+        const baseType = host.getTypeAtLocation(pa.expression);
+        if (!baseType || !ta.isModuleNamespaceType(baseType)) return undefined;
+      }
+      const sym = ctx.resolveSymbol(node);
+      if (!sym || !ctx.isTopLevelCoreExport(sym)) return undefined;
+      return sym.name;
+    },
+
+    isAmbientDefaultLibId(node, expectedName) {
+      const inner = unwrapParens(node);
+      if (inner.kind !== SyntaxKind.Identifier || (inner as ts.Identifier).text !== expectedName) {
+        return false;
+      }
+      const sym = host.getSymbolAtLocation(inner);
+      return sym !== undefined && host.hasDefaultLibraryDeclaration(sym);
+    },
+
+    hasRtCapabilityType(node, layer) {
+      if (layer !== "rt") return false;
+      const t =
+        node.kind >= SyntaxKind.FirstTypeNode && node.kind <= SyntaxKind.LastTypeNode
+          ? host.getTypeFromTypeNode(node as ts.TypeNode)
+          : host.getTypeAtLocation(node);
+      return t !== undefined && ta.hasCapabilityMarker(t);
+    },
+
+    recordRtEdge(caller, callee, callNode) {
+      let edges = ctx.rtCallEdges.get(caller);
+      if (!edges) {
+        edges = [];
+        ctx.rtCallEdges.set(caller, edges);
+      }
+      edges.push({ callee, callNode });
+      if (getSourceFileOf(callee) !== sf) {
+        scanExternalRtBody(ctx, callee);
+      }
+    },
+
+    recordGenericEdge(caller, callee, argTypes, callNode) {
+      let edges = ctx.genericCallEdges.get(caller);
+      if (!edges) {
+        edges = [];
+        ctx.genericCallEdges.set(caller, edges);
+      }
+      edges.push({ callee, argTypes, callNode });
+    },
+  };
+
+  return ctx;
+}
+
+function scanExternalRtBody(ctx: StrictCheckContext, fn: ts.FunctionDeclaration): void {
+  if (!fn.body || ctx.scannedExternalRtFns.has(fn) || getSourceFileOf(fn) === ctx.sf) return;
+  ctx.scannedExternalRtFns.add(fn);
+  const visit = (n: Node): void => {
+    if (TYPE_ONLY_NODE_KINDS.has(n.kind)) return;
+    if (n.kind === SyntaxKind.CallExpression) {
+      const call = n as ts.CallExpression;
+      const callee = unwrapParens(call.expression);
+      let sym: TsSymbol | undefined;
+      if (callee.kind === SyntaxKind.Identifier) {
+        sym = ctx.resolveSymbol(callee);
+      } else if (callee.kind === SyntaxKind.PropertyAccessExpression) {
+        const pa = callee as ts.PropertyAccessExpression;
+        const recvType = ctx.host.getTypeAtLocation(unwrapParens(pa.expression));
+        if (recvType && ctx.ta.isModuleNamespaceType(recvType)) {
+          sym = ctx.resolveSymbol(pa);
+        }
+      }
+      if (sym) {
+        const fnDecls = sym.declarations
+          .map((d) => d.resolve())
+          .filter((d): d is ts.FunctionDeclaration => d?.kind === SyntaxKind.FunctionDeclaration);
+        const targetFn = fnDecls.find((d) => d.body !== undefined) ?? fnDecls[0];
+        if (targetFn && getFunctionDeclLayer(targetFn) === "rt") {
+          ctx.recordRtEdge(fn, targetFn, call);
+        }
+      }
+    }
+    n.forEachChild(visit);
+  };
+  visit(fn.body);
+}

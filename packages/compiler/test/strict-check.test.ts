@@ -1,0 +1,1246 @@
+import { execFileSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, test } from "vitest";
+import { f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, usize } from "@triad/core";
+import { checkFile, explainCode, queryFile } from "../src/index.ts";
+import { createTempDirFactory, REPO_ROOT, writeStrictConfig } from "./helpers.ts";
+
+const makeTempDir = createTempDirFactory("triad-2a1-");
+const TSC_BIN = join(REPO_ROOT, "node_modules/.bin/tsc");
+
+describe("Stage 2A-1: @triad/core surface, E7003 Disposable, explain, and contract mutators", () => {
+  test("numeric conversion helpers accept number | bigint with exact bit-width semantics", () => {
+    expect(i8(127)).toBe(127);
+    expect(i8(128)).toBe(-128);
+    expect(i8(255n)).toBe(-1);
+    expect(i16(32768)).toBe(-32768);
+    expect(i16(-1n)).toBe(-1);
+    expect(i32(42n)).toBe(42);
+    expect(i32(0xffffffffn)).toBe(-1);
+    expect(u8(-1)).toBe(255);
+    expect(u8(257n)).toBe(1);
+    expect(u16(-1)).toBe(65535);
+    expect(u16(0x10001n)).toBe(1);
+    expect(u32(-1)).toBe(4294967295);
+    expect(u32(42n)).toBe(42);
+    expect(usize(-1)).toBe(4294967295);
+    expect(usize(10n)).toBe(10);
+    expect(f32(1.5)).toBe(1.5);
+    expect(f32(3n)).toBe(3);
+    expect(f64(7n)).toBe(7);
+    expect(i64(-1)).toBe(-1n);
+    expect(i64(-1n)).toBe(-1n);
+    expect(u64(-1)).toBe(18446744073709551615n);
+    expect(u64(5n)).toBe(5n);
+  });
+
+  test("E7003 requires ESNext.Disposable (or target: ESNext without overriding lib)", () => {
+    const dirNoLib = makeTempDir("triad-e7003-nolib-");
+    writeFileSync(
+      join(dirNoLib, "tsconfig.json"),
+      JSON.stringify({
+        compilerOptions: {
+          target: "ES2024",
+          module: "NodeNext",
+          moduleResolution: "NodeNext",
+          strict: true,
+          noUncheckedIndexedAccess: true,
+          exactOptionalPropertyTypes: true,
+          allowImportingTsExtensions: true,
+          noEmit: true,
+          types: [],
+        },
+        include: ["./**/*.ts"],
+      }),
+    );
+    const f1 = join(dirNoLib, "a.ts");
+    writeFileSync(f1, "export const x = 1;\n");
+    const r1 = checkFile(f1);
+    expect(r1.diagnostics.map((d) => [d.code, d.data?.option])).toEqual([["E7003", "lib"]]);
+
+    const dirEs2024Lib = makeTempDir("triad-e7003-es2024-");
+    writeStrictConfig(dirEs2024Lib, { lib: ["ES2024"] });
+    const f2 = join(dirEs2024Lib, "a.ts");
+    writeFileSync(f2, "export const x = 1;\n");
+    expect(checkFile(f2).diagnostics.map((d) => [d.code, d.data?.option])).toEqual([["E7003", "lib"]]);
+
+    const dirEsNextTarget = makeTempDir("triad-e7003-esnext-");
+    writeFileSync(
+      join(dirEsNextTarget, "tsconfig.json"),
+      JSON.stringify({
+        compilerOptions: {
+          target: "ESNext",
+          module: "NodeNext",
+          moduleResolution: "NodeNext",
+          strict: true,
+          noUncheckedIndexedAccess: true,
+          exactOptionalPropertyTypes: true,
+          allowImportingTsExtensions: true,
+          noEmit: true,
+          types: [],
+        },
+        include: ["./**/*.ts"],
+      }),
+    );
+    const f3 = join(dirEsNextTarget, "a.ts");
+    writeFileSync(f3, "export const x = 1;\n");
+    expect(checkFile(f3).diagnostics).toEqual([]);
+
+    const dirEsNextLib = makeTempDir("triad-e7003-esnext-lib-");
+    writeStrictConfig(dirEsNextLib, { lib: ["ESNext"] });
+    const f4 = join(dirEsNextLib, "a.ts");
+    writeFileSync(f4, "export const x = 1;\n");
+    expect(checkFile(f4).diagnostics).toEqual([]);
+  });
+
+  test("explainCode includes E4010, updated T008, and E7003 lib kind; E6002 rejects .fill and .dispose in contracts", () => {
+    expect(explainCode("E4010")?.title).toContain("Polymorphic recursion");
+    expect(explainCode("T008")?.title).toContain("disposed");
+    expect(explainCode("E7003")?.kinds?.lib).toContain("ESNext.Disposable");
+
+    const dir = makeTempDir("triad-e6002-fill-");
+    const file = join(dir, "mut-contract.ts");
+    writeFileSync(
+      file,
+      `
+import { requires, type Mut, type Slice, type Vec, type f32 } from "@triad/core";
+
+export function badSliceFill(s: Mut<Slice<f32>>): void {
+  requires((s.fill(0), true));
+}
+export function badVecFill(v: Vec<f32>): void {
+  requires((v.fill(0), true));
+}
+export function badVecDispose(v: Vec<f32>): void {
+  requires((v.dispose(), true));
+}
+`,
+    );
+    const res = checkFile(file);
+    expect(res.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    const e6002 = res.diagnostics.filter((d) => d.code === "E6002" && d.data?.kind === "mutating-call");
+    expect(e6002.map((d) => d.data?.method)).toEqual(["fill", "fill", "dispose"]);
+  });
+
+  test("stock tsc --noEmit accepts all Stage 2 @triad/core containers, OwnedStruct, Disposable/using, and numeric primitives with 0 errors", () => {
+    const dir = makeTempDir("triad-tsc-compat-");
+    const cfg = writeStrictConfig(dir, {
+      paths: { "@triad/core": [join(REPO_ROOT, "packages/core/src/index.ts")] },
+    });
+    const file = join(dir, "full-core.ts");
+    writeFileSync(
+      file,
+      `
+import {
+  Arena,
+  OwnedStruct,
+  Pool,
+  Result,
+  Vec,
+  divTrunc,
+  ensures,
+  f32,
+  f64,
+  i8,
+  i16,
+  i32,
+  i64,
+  invariant,
+  rem,
+  requires,
+  u8,
+  u16,
+  u32,
+  u64,
+  usize,
+  wrapAdd,
+  wrapMul,
+  wrapSub,
+  type Alloc,
+  type ArenaBuf,
+  type Handle,
+  type Mut,
+  type Ref,
+  type Slice,
+} from "@triad/core";
+
+interface State {
+  count: i32;
+  items: Vec<f32>;
+  pool: Pool<i32>;
+  arena: Arena;
+}
+
+type Mode = "fast" | "safe";
+type Event =
+  | { readonly kind: "tick"; readonly dt: f32 }
+  | { readonly kind: "stop"; readonly code: u8 };
+
+export function rtKernel(
+  xs: Ref<Slice<f32>>,
+  out: Mut<Slice<f32>>,
+  pool: Mut<Pool<i32>>,
+  arena: Mut<Arena>,
+  ev: Event,
+  mode: Mode,
+): f32 {
+  "use rt";
+  requires(xs.length === out.length);
+  ensures((r: f32) => {
+    return Number.isFinite(r);
+  });
+
+  const a: i8 = -128;
+  const b: u8 = 255;
+  const c: i16 = -32768;
+  const d: u16 = 65535;
+  const e: u32 = 4294967295;
+  const bigS: i64 = -9223372036854775808n;
+  const bigU: u64 = 18446744073709551615n;
+  const q64: i64 = divTrunc(bigS, 2n);
+  const r64: u64 = rem(bigU, 3n);
+  const w32: i32 = wrapAdd(wrapSub(wrapMul(i32(a), i32(b)), i32(c)), i32(d));
+  const conv: f64 = f64(e) + f64(q64) + f64(r64) + f64(w32) + Math.sqrt(Math.abs(Math.PI));
+  void conv;
+
+  const h: Handle<i32> | undefined = pool.insert(w32);
+  if (h !== undefined && pool.has(h)) {
+    pool.set(h, pool.get(h) + 1);
+    const removed: i32 = pool.remove(h);
+    void removed;
+  }
+
+  const buf: ArenaBuf<f32> | undefined = arena.alloc<f32>(4, 0);
+  if (buf !== undefined) {
+    const view: Slice<f32> = arena.view(buf);
+    view.fill(1);
+    const sub: Slice<f32> = view.borrowSlice(0, 2);
+    void sub.length;
+  }
+  arena.reset();
+
+  let acc: f32 = 0;
+  for (let i: usize = 0; i < xs.length; i += 1) {
+    invariant(i <= xs.length);
+    const v: f32 = xs.get(i);
+    out.set(i, v);
+    acc += v;
+  }
+  switch (ev.kind) {
+    case "tick":
+      return mode === "fast" ? acc + ev.dt : acc;
+    case "stop":
+      return acc + f32(ev.code);
+  }
+}
+
+export function buildState(alloc: Alloc, n: usize): Result<OwnedStruct<State>, u8> {
+  "use owned";
+  const items = Vec.filled<f32>(alloc, n, 1);
+  const popped: f32 | undefined = items.pop();
+  const extra: f32 = popped ?? 0;
+  items.push(extra);
+  const pool = Pool.create<i32>(alloc, 8);
+  const arena = Arena.create(alloc, 256);
+  const st = OwnedStruct.create<State>({ count: 0, items, pool, arena });
+  return Result.ok(st);
+}
+
+export function managedDriver(alloc: Alloc): i32 {
+  const res = buildState(alloc, 4);
+  if (res.kind === "err") return i32(res.error);
+  using st = res.value;
+  return st.count + i32(u8(i16(u16(u32(usize(i8(1n)))))));
+}
+`,
+    );
+
+    expect(() =>
+      execFileSync(TSC_BIN, ["-p", cfg, "--noEmit"], { cwd: REPO_ROOT, stdio: "pipe" }),
+    ).not.toThrow();
+
+    const checkRes = checkFile(file, { tsconfigPath: cfg });
+    expect(checkRes.diagnostics).toEqual([]);
+  });
+});
+
+describe("Stage 2A-1: strict/rt numeric width, operators, literals, and Math/Number subset", () => {
+  test("rejects mixed widths (E2003), integer '/' (E2007), out-of-range literals (E2008), bare bigint (E4002), and non-deterministic Math/Number (E4001)", () => {
+    const dir = makeTempDir("triad-num-bad-");
+    const file = join(dir, "num-bad.ts");
+    writeFileSync(
+      file,
+      `
+import { divTrunc, wrapAdd, type f32, type f64, type i8, type i32, type i64, type u8, type u32, type u64 } from "@triad/core";
+
+export function mixedOps(a: i32, b: u32, c: f32, d: f64): f64 {
+  "use rt";
+  const x1 = a + b;
+  const x2 = c + d;
+  const cmp1 = a < b;
+  const eq1 = a === d;
+  const bitF = c | c;
+  const negU = -b;
+  const divF = divTrunc(c, c);
+  const wrapM = wrapAdd(a, b);
+  void x1; void x2; void cmp1; void eq1; void bitF; void negU; void divF; void wrapM;
+  return c;
+}
+
+export function intDiv(a: i32, b: i32, c: i64, d: i64): i32 {
+  "use rt";
+  let q = a / b;
+  q /= 2;
+  const q64 = c / d;
+  void q64;
+  return q;
+}
+
+export function badLiterals(): void {
+  "use rt";
+  const a: i8 = 128;
+  const b: i8 = -129;
+  const c: u8 = -1;
+  const d: u8 = 256;
+  const e: i32 = 1.5;
+  const f: f32 = 1e40;
+  const g: i64 = 9223372036854775808n;
+  const h: i64 = -9223372036854775809n;
+  const k: u64 = -1n;
+  const m: u64 = 18446744073709551616n;
+  void a; void b; void c; void d; void e; void f; void g; void h; void k; void m;
+}
+
+export function badBigInt(x: bigint): void {
+  "use rt";
+  const y = 1n;
+  void x; void y;
+}
+
+export function badMathAndPow(x: f64): f64 {
+  "use rt";
+  const a = Math.sin(x);
+  const b = Math.pow(x, 2);
+  const c = x ** 2;
+  const d = Number.parseFloat("1");
+  return a + b + c + d;
+}
+`,
+    );
+
+    const res = checkFile(file);
+    expect(res.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    const count = (code: string) => res.diagnostics.filter((d) => d.code === code).length;
+    // mixedOps: x1, x2, cmp1, eq1, bitF, negU, divF, wrapM, return c = 9 E2003
+    expect(count("E2003")).toBe(9);
+    // intDiv: a / b, q /= 2, c / d = 3 E2007
+    expect(count("E2007")).toBe(3);
+    // badLiterals: 10 E2008
+    expect(count("E2008")).toBe(10);
+    // badBigInt: param bigint + untyped 1n = 2 E4002
+    expect(count("E4002")).toBe(2);
+    // badMathAndPow: Math.sin, Math.pow, **, Number.parseFloat = 4 E4001
+    expect(count("E4001")).toBe(4);
+  });
+
+  test("managed calls to strict/rt-only numeric primitives and container constructors emit E4001", () => {
+    const dir = makeTempDir("triad-managed-strict-only-");
+    const file = join(dir, "bad-managed.ts");
+    writeFileSync(
+      file,
+      `
+import { Arena, OwnedStruct, Pool, Vec, divTrunc, rem, wrapAdd, wrapMul, wrapSub, type Alloc, type f32 } from "@triad/core";
+
+export function badManaged(alloc: Alloc): void {
+  void divTrunc(10, 3);
+  void rem(10, 3);
+  void wrapAdd(1, 2);
+  void wrapSub(1, 2);
+  void wrapMul(1, 2);
+  void Vec.create<f32>(alloc, 4);
+  void Vec.filled<f32>(alloc, 4, 0);
+  void Pool.create<f32>(alloc, 4);
+  void Arena.create(alloc, 64);
+  void OwnedStruct.create({ x: 1 });
+}
+`,
+    );
+    const res = checkFile(file);
+    expect(res.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    expect(res.diagnostics.filter((d) => d.code === "E4001").length).toBe(10);
+  });
+});
+
+describe("Stage 2A-1: layer hierarchy, rt allocation/recursion, unions, OwnedStruct nesting, and 2A syntax subset", () => {
+  test("enforces cross-file and same-file layer calls (E4001), rt allocations (E4004), and rt direct/mutual recursion (E4005)", () => {
+    const dir = makeTempDir("triad-layers-");
+    const helper = join(dir, "helper.ts");
+    writeFileSync(
+      helper,
+      `
+import type { i32 } from "@triad/core";
+
+export function managedHelper(x: i32): i32 {
+  return x + 1;
+}
+export function strictHelper(x: i32): i32 {
+  "use owned";
+  return x + 2;
+}
+export function rtHelper(x: i32): i32 {
+  "use rt";
+  return x + 3;
+}
+`,
+    );
+    const main = join(dir, "main.ts");
+    writeFileSync(
+      main,
+      `
+import { Arena, OwnedStruct, Pool, Vec, type Alloc, type Mut, type f32, type i32 } from "@triad/core";
+import { managedHelper, rtHelper, strictHelper } from "./helper.ts";
+
+export function okStrict(x: i32): i32 {
+  "use owned";
+  if (x <= 0) return rtHelper(x);
+  return okStrict(x - 1);
+}
+
+export function badStrictCallsManaged(x: i32): i32 {
+  "use owned";
+  return managedHelper(x);
+}
+
+export function badRtCallsStrict(x: i32): i32 {
+  "use rt";
+  return strictHelper(x) + managedHelper(x);
+}
+
+export function badRtOwnedAndPush(v: Vec<f32>, mv: Mut<Vec<f32>>): Vec<f32> {
+  "use rt";
+  mv.push(1);
+  return v;
+}
+
+export function badRtAllocCalls(a: Alloc): void {
+  "use rt";
+  const v1 = Vec.create<f32>(a, 4);
+  const v2 = Vec.filled<f32>(a, 4, 0);
+  const p = Pool.create<f32>(a, 4);
+  const ar = Arena.create(a, 64);
+  const os = OwnedStruct.create({ x: 1 });
+  void v1; void v2; void p; void ar; void os;
+}
+
+export function rtDirectRec(n: i32): i32 {
+  "use rt";
+  if (n <= 0) return 0;
+  return rtDirectRec(n - 1);
+}
+
+export function rtMutA(n: i32): i32 {
+  "use rt";
+  if (n <= 0) return 0;
+  return rtMutB(n - 1);
+}
+
+export function rtMutB(n: i32): i32 {
+  "use rt";
+  if (n <= 0) return 0;
+  return rtMutA(n - 1);
+}
+`,
+    );
+
+    const res = checkFile(main);
+    expect(res.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    // E4001: badStrictCallsManaged -> managedHelper, badRtCallsStrict -> strictHelper + managedHelper = 3
+    expect(res.diagnostics.filter((d) => d.code === "E4001").length).toBe(3);
+    // E4004: badRtOwnedAndPush (param v, return Vec, mv.push) + badRtAllocCalls (5 creates + 5 owned locals) >= 8
+    expect(res.diagnostics.filter((d) => d.code === "E4004").length).toBeGreaterThanOrEqual(8);
+    // E4005: rtDirectRec, rtMutA -> rtMutB, rtMutB -> rtMutA = 3
+    expect(res.diagnostics.filter((d) => d.code === "E4005").length).toBe(3);
+    // E4006: Alloc param + Vec.create/filled + Pool.create + Arena.create in badRtAllocCalls = 5
+    expect(res.diagnostics.filter((d) => d.code === "E4006").length).toBe(5);
+  });
+
+  test("validates OwnedStruct nesting, option null/undefined rules, .dispose ban, and rejected 2A syntax", () => {
+    const dir = makeTempDir("triad-nesting-syntax-");
+    const file = join(dir, "bad-strict.ts");
+    writeFileSync(
+      file,
+      `
+import { OwnedStruct, Vec, type Alloc, type OwnedStruct as OS, type Result, type Slice, type f32, type i32 } from "@triad/core";
+
+export function badNesting(
+  _a: Vec<Vec<f32>>,
+  _b: OS<{ s: Slice<f32> }>,
+  _c: OS<{ v: Vec<f32> | undefined }>,
+  _d: OS<{ r: Result<Vec<f32>, i32> }>,
+  _e: { x: i32 },
+  _f: { readonly x?: i32 },
+  _g: i32 | null | undefined,
+  _h: i32 | boolean,
+): void {
+  "use owned";
+}
+
+export function badDisposeAndSyntax(alloc: Alloc, pt: { readonly x: i32; readonly y: i32 }): void {
+  "use owned";
+  const v = Vec.create<f32>(alloc, 4);
+  v.dispose();
+  v[Symbol.dispose]();
+  const { x } = pt;
+  void x;
+  using u = Vec.create<f32>(alloc, 2);
+  void u;
+  outer: for (let i: i32 = 0; i < 3; i += 1) {
+    if (i === 1) break outer;
+  }
+}
+`,
+    );
+    const res = checkFile(file);
+    expect(res.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    // badDisposeAndSyntax: v.dispose() and v[Symbol.dispose]() -> 2 E4001
+    expect(res.diagnostics.filter((d) => d.code === "E4001").length).toBe(2);
+    // badNesting (8 invalid types) + destructuring + using + labeled stmt + labeled break = >= 11 E4002
+    expect(res.diagnostics.filter((d) => d.code === "E4002").length).toBeGreaterThanOrEqual(11);
+  });
+
+  test("validates option T | null and T | undefined, Result<Owned, E>, and switch/if/?? narrowing", () => {
+    const dir = makeTempDir("triad-unions-ok-");
+    const file = join(dir, "unions-ok.ts");
+    writeFileSync(
+      file,
+      `
+import { Result, Vec, type Alloc, type f32, type i32, type usize } from "@triad/core";
+
+type Shape =
+  | { readonly kind: "dot"; readonly v: f32 }
+  | { readonly kind: "line"; readonly a: f32; readonly b: f32 }
+  | { readonly kind: "none" };
+
+export function measure(s: Shape, optNull: f32 | null, optUndef: f32 | undefined): f32 {
+  "use rt";
+  const base: f32 = (optNull ?? 0) + (optUndef ?? 0);
+  switch (s.kind) {
+    case "dot":
+      return base + s.v;
+    case "line":
+      return base + s.a + s.b;
+    case "none":
+      return base;
+  }
+}
+
+export function makeMaybeVec(alloc: Alloc, n: usize): Result<Vec<f32>, i32> {
+  "use owned";
+  if (n === 0) return Result.err(-1);
+  const v = Vec.filled<f32>(alloc, n, 2);
+  return Result.ok(v);
+}
+
+export function optOwned(alloc: Alloc, make: boolean): Vec<f32> | undefined {
+  "use owned";
+  if (!make) return undefined;
+  return Vec.create<f32>(alloc, 4);
+}
+`,
+    );
+    const res = checkFile(file);
+    expect(res.diagnostics).toEqual([]);
+    const q = queryFile(file);
+    expect(q.symbols.find((s) => s.name === "measure")?.deterministic).toBe(true);
+    expect(q.symbols.find((s) => s.name === "makeMaybeVec")?.deterministic).toBe(false); // takes Alloc
+    expect(q.symbols.find((s) => s.name === "optOwned")?.deterministic).toBe(false); // takes Alloc
+  });
+});
+
+describe("Stage 2A-1: user-defined generics, finite monomorphization, and E4010 polymorphic recursion", () => {
+  test("accepts generic type aliases, generic strict/rt functions (explicit & inferred args), monomorphic recursion, and finite swaps", () => {
+    const dir = makeTempDir("triad-generics-ok-");
+    const file = join(dir, "generics-ok.ts");
+    writeFileSync(
+      file,
+      `
+import { Vec, type Alloc, type Ref, type Slice, type f32, type i32, type usize } from "@triad/core";
+
+type Pair<A, B> = { readonly first: A; readonly second: B };
+type Maybe<T> = T | undefined;
+
+function firstOr<T>(xs: Ref<Slice<T>>, fallback: T): T {
+  "use rt";
+  if (xs.length === 0) return fallback;
+  return xs.get(0);
+}
+
+function countdown<T>(val: T, n: i32): T {
+  "use owned";
+  if (n <= 0) return val;
+  return countdown<T>(val, n - 1);
+}
+
+function swapRec<A, B>(a: A, b: B, n: i32): i32 {
+  "use owned";
+  if (n <= 0) return 0;
+  return swapRec<B, A>(b, a, n - 1);
+}
+
+export function runAll(alloc: Alloc): f32 {
+  "use owned";
+  const v = Vec.filled<f32>(alloc, 3, 2.5);
+  const a: f32 = firstOr<f32>(v, 0);
+  const b: f32 = firstOr(v, a);
+  const p: Pair<f32, i32> = { first: a + b, second: countdown<i32>(7, 2) };
+  const m: Maybe<i32> = swapRec<i32, f32>(p.second, p.first, 2);
+  void m;
+  return p.first;
+}
+`,
+    );
+    const res = checkFile(file);
+    expect(res.diagnostics).toEqual([]);
+  });
+
+  test("rejects direct/mutual polymorphic recursion (E4010), recursive type aliases (E4002/E4010), and invalid monomorphized instantiations (E4002/E2003/E4004)", () => {
+    const dir = makeTempDir("triad-generics-bad-");
+    const file = join(dir, "generics-bad.ts");
+    writeFileSync(
+      file,
+      `
+import { Vec, type Alloc, type f32, type i32, type usize } from "@triad/core";
+
+type Pair<A, B> = { readonly a: A; readonly b: B };
+type Box<T> = { readonly v: T };
+type MonoRec = { readonly next: MonoRec | undefined };
+type PolyRec<T> = { readonly v: T; readonly next: PolyRec<Pair<T, T>> | undefined };
+
+export function useMonoRec(x: MonoRec): void {
+  "use owned";
+  void x;
+}
+
+export function usePolyRec(x: PolyRec<i32>): void {
+  "use owned";
+  void x;
+}
+
+// Direct polymorphic recursion (uncalled)
+export function polyDirect<T>(x: T, n: i32): i32 {
+  "use owned";
+  if (n <= 0) return 0;
+  return polyDirect<Pair<T, T>>({ a: x, b: x }, n - 1);
+}
+
+// Mutual polymorphic recursion (called)
+function polyMutA<T>(x: T, n: i32): i32 {
+  "use owned";
+  if (n <= 0) return 0;
+  return polyMutB<Box<T>>({ v: x }, n - 1);
+}
+function polyMutB<U>(x: U, n: i32): i32 {
+  "use owned";
+  return polyMutA<U>(x, n);
+}
+
+export function callPolyMut(): i32 {
+  "use owned";
+  return polyMutA<i32>(1, 2);
+}
+
+// Generic body that fails only when instantiated with non-Copy Owned type
+function makeSingle<T>(alloc: Alloc, n: usize): usize {
+  "use owned";
+  const v = Vec.create<T>(alloc, n);
+  return v.length;
+}
+
+// Generic rt function instantiated with Owned type (E4004)
+function rtIdentity<T>(x: T): T {
+  "use rt";
+  return x;
+}
+
+// Generic numeric mismatch hidden behind <T extends number> (E2003)
+function badNumCast<T extends number>(x: T): f32 {
+  "use rt";
+  return x;
+}
+
+export function triggerBadInstantiations(alloc: Alloc): f32 {
+  "use owned";
+  const badVec = makeSingle<Vec<f32>>(alloc, 2);
+  void badVec;
+  const owned = Vec.create<f32>(alloc, 2);
+  const moved = rtIdentity<Vec<f32>>(owned);
+  void moved;
+  return badNumCast<i32>(1);
+}
+`,
+    );
+
+    const res = checkFile(file);
+    expect(res.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    // E4010: PolyRec, polyDirect, polyMutA/B (template + call)
+    expect(res.diagnostics.filter((d) => d.code === "E4010").length).toBeGreaterThanOrEqual(3);
+    // E4002: MonoRec + makeSingle<Vec<f32>>
+    expect(res.diagnostics.filter((d) => d.code === "E4002").length).toBeGreaterThanOrEqual(2);
+    // E4004: rtIdentity<Vec<f32>>
+    expect(res.diagnostics.filter((d) => d.code === "E4004").length).toBeGreaterThanOrEqual(1);
+    // E2003: badNumCast<i32>
+    expect(res.diagnostics.filter((d) => d.code === "E2003").length).toBe(1);
+  });
+
+  test("hardening: compound numeric mismatches, shorthand OwnedStruct/record bypasses, managed aliasing/destructuring bypasses, and OwnedStruct.dispose E6002", () => {
+    const dir = makeTempDir("triad-2a1-hardening-1-");
+    const file = join(dir, "hardening-1.ts");
+    writeFileSync(
+      file,
+      `
+import * as core from "@triad/core";
+import {
+  OwnedStruct,
+  Result,
+  Vec,
+  divTrunc,
+  ensures,
+  requires,
+  type Alloc,
+  type Handle,
+  type OwnedStruct as OS,
+  type Pool,
+  type Ref,
+  type Slice,
+  type f32,
+  type f64,
+  type i32,
+  type u8,
+} from "@triad/core";
+
+function takeF32Slice(s: Ref<Slice<f32>>): void {
+  "use rt";
+  void s;
+}
+
+export function compoundNumericMismatches(
+  v: Vec<i32>,
+  opt: i32 | undefined,
+  r: Result<i32, u8>,
+  h: Handle<i32>,
+  p: Pool<f32>,
+): void {
+  "use owned";
+  takeF32Slice(v);
+  const opt2: f32 | undefined = opt;
+  const r2: Result<f32, i32> = r;
+  const rec1: { readonly x: i32 } = { x: 1 };
+  const rec2: { readonly x: f32 } = rec1;
+  const v2 = p.get(h);
+  void opt2; void r2; void rec2; void v2;
+}
+
+export function shorthandAndCreateBypasses(alloc: Alloc, s: Slice<f32>): void {
+  "use owned";
+  const v = Vec.create<f32>(alloc, 4);
+  const badPlain = { v };
+  const opt: Vec<f32> | undefined = Vec.create<f32>(alloc, 2);
+  const badOwned = OwnedStruct.create({ opt });
+  const badCreate = OwnedStruct.create(s);
+  void badPlain; void badOwned; void badCreate;
+}
+
+export function ensuresAndUnaryPlus(x: f32, a: i32): f32 {
+  "use rt";
+  ensures((r: i32) => r >= 0);
+  const badStrNum: f64 = +"123";
+  const okUnaryLit: boolean = (+1) + a > 0;
+  void badStrNum; void okUnaryLit;
+  return x;
+}
+
+export function managedBypasses(alloc: Alloc): void {
+  const f = divTrunc;
+  void f(10, 3);
+  const { create } = Vec;
+  void create<f32>(alloc, 4);
+  const { divTrunc: dt } = core;
+  void dt(10, 3);
+  void divTrunc.call(null, 10n, 3n);
+}
+
+export function contractOwnedStructDispose(os: OS<{ x: i32 }>): void {
+  requires((os.dispose(), true));
+}
+`,
+    );
+    const res = checkFile(file);
+    expect(res.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    // compoundNumericMismatches (5) + ensures param mismatch (1) + unary +"123" (1) = 7 E2003
+    expect(res.diagnostics.filter((d) => d.code === "E2003").length).toBe(7);
+    // shorthandAndCreateBypasses: badPlain, badOwned, badCreate = 3 E4002
+    expect(res.diagnostics.filter((d) => d.code === "E4002").length).toBe(3);
+    // managedBypasses: f=divTrunc, {create}=Vec, {divTrunc:dt}=core, divTrunc.call = 4 E4001
+    expect(res.diagnostics.filter((d) => d.code === "E4001").length).toBe(4);
+    // contractOwnedStructDispose: E6002
+    expect(res.diagnostics.filter((d) => d.code === "E6002").length).toBe(1);
+  });
+
+  test("hardening: generic/transitive interface inheritance, transitive Capability rejection, narrowing soundness, omitted return inference, and finite concrete generic recursion", () => {
+    const dir = makeTempDir("triad-2a1-hardening-2-");
+    const file = join(dir, "hardening-2.ts");
+    writeFileSync(
+      file,
+      `
+import { f32, i32, type Capability, type f64, type i32 as I32 } from "@triad/core";
+
+type Pair<A, B> = { readonly a: A; readonly b: B };
+type Box<T> = { readonly v: T };
+interface Base<U> { readonly x: U; }
+interface Child<T> extends Base<Pair<T, f32>> { readonly y: T; }
+interface GrandBase { readonly a: I32; }
+interface Mid extends GrandBase { readonly b: I32; }
+interface Leaf extends Mid { readonly c: I32; }
+interface MyCap extends Capability { readonly id: I32; }
+interface SubCap extends MyCap { readonly extra: I32; }
+
+const K_OK = i32(5);
+const K_OOB: I32 = 9999999999999;
+
+export function okInterfacesAndNarrowing(
+  c: Child<I32>,
+  l: Leaf,
+  a: I32 | undefined,
+  b: I32 | undefined,
+  flag: boolean,
+): f32 {
+  "use rt";
+  const baseSum: I32 = l.a + l.b + l.c + c.y + c.x.a + K_OK;
+  if (a !== undefined && b !== undefined) {
+    let x: I32 | undefined = a;
+    if (x === undefined) return 0;
+    if (flag) {
+      x = 2;
+    } else {
+      const keepNarrow: I32 = x + b + baseSum;
+      void keepNarrow;
+    }
+  }
+  if (a === undefined || b === undefined) return c.x.b;
+  let rem: I32 | undefined = a + b;
+  let sum: I32 = 0;
+  for (; rem !== undefined; rem = undefined) {
+    sum += rem;
+  }
+  if (a !== undefined) {
+    void a;
+  } else {
+    return 0;
+  }
+  return c.x.b + f32(sum + a);
+}
+
+function inferredHelper(x: I32) {
+  "use rt";
+  return x + 1;
+}
+
+export function okInferredCall(x: I32): I32 {
+  "use rt";
+  return inferredHelper(x) + 1;
+}
+
+export function badInferredCall(x: I32): f64 {
+  "use rt";
+  void K_OOB;
+  return inferredHelper(x);
+}
+
+export function badSubCap(s: SubCap): I32 {
+  "use owned";
+  return s.extra;
+}
+
+export function finiteConcreteRec<T>(x: T, n: I32): I32 {
+  "use owned";
+  void x;
+  if (n <= 0) return 0;
+  return finiteConcreteRec<Box<I32>>({ v: 1 }, n - 1);
+}
+
+export function callFiniteRec(): I32 {
+  "use owned";
+  return finiteConcreteRec<I32>(1, 2);
+}
+`,
+    );
+    const res = checkFile(file);
+    expect(res.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    // Zero false-positive E4010 on finiteConcreteRec
+    expect(res.diagnostics.filter((d) => d.code === "E4010")).toEqual([]);
+    // badInferredCall: i32 -> f64 (1 E2003)
+    expect(res.diagnostics.filter((d) => d.code === "E2003").length).toBe(1);
+    // K_OOB: 1 E2008
+    expect(res.diagnostics.filter((d) => d.code === "E2008").length).toBe(1);
+    // badSubCap: SubCap -> MyCap -> Capability (1 E4002)
+    expect(res.diagnostics.filter((d) => d.code === "E4002").length).toBe(1);
+  });
+
+  test("hardening: cross-file rt mutual recursion (E4005), cross-file namespace & generic strict/rt calls, and managed inferred generic instantiation", () => {
+    const dir = makeTempDir("triad-2a1-hardening-3-");
+    const modB = join(dir, "b.ts");
+    const modA = join(dir, "a.ts");
+    writeFileSync(
+      modB,
+      `
+import type { Vec, f32, i32 } from "@triad/core";
+import { rtA } from "./a.ts";
+
+export function rtB(n: i32): i32 {
+  "use rt";
+  if (n <= 0) return 0;
+  return rtA(n - 1);
+}
+
+export function rtId<T>(x: T): T {
+  "use rt";
+  return x;
+}
+
+export function badCrossDispose<T>(v: Vec<T>): void {
+  "use owned";
+  v[Symbol.dispose]();
+}
+
+export function badCast<T extends number>(x: T): f32 {
+  "use rt";
+  return x;
+}
+`,
+    );
+    writeFileSync(
+      modA,
+      `
+import * as b from "./b.ts";
+import { Vec, type Alloc, type f32, type i32 } from "@triad/core";
+
+export function rtA(n: i32): i32 {
+  "use rt";
+  if (n <= 0) return 0;
+  return b.rtB(n - 1);
+}
+
+export function strictNsOk(alloc: Alloc, x: i32): i32 {
+  "use owned";
+  const v = Vec.create<f32>(alloc, 2);
+  b.badCrossDispose<f32>(v);
+  return b.rtId<i32>(x);
+}
+
+function makeVec(alloc: Alloc): Vec<f32> {
+  "use owned";
+  return Vec.create<f32>(alloc, 2);
+}
+
+export function managedInferredGeneric(alloc: Alloc, n: i32): f32 {
+  using v = makeVec(alloc);
+  const v2 = b.rtId(v);
+  void v2;
+  return b.badCast(n);
+}
+`,
+    );
+    const res = checkFile(modA);
+    expect(res.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    // Cross-file rt mutual recursion a.rtA -> b.rtB -> a.rtA
+    expect(res.diagnostics.filter((d) => d.code === "E4005").length).toBe(1);
+    // Cross-file b.badCrossDispose<f32>(v) emits E4001 (not E4003!) for [Symbol.dispose]()
+    expect(res.diagnostics.filter((d) => d.code === "E4001").length).toBe(1);
+    expect(res.diagnostics.filter((d) => d.code === "E4003")).toEqual([]);
+    // Managed inferred b.rtId(v) emits E4004 (owned Vec<f32> in rt)
+    expect(res.diagnostics.filter((d) => d.code === "E4004").length).toBeGreaterThanOrEqual(1);
+    // Managed inferred b.badCast(n) emits E2003 (i32 vs f32)
+    expect(res.diagnostics.filter((d) => d.code === "E2003").length).toBe(1);
+  });
+
+  test("regression: queryFile marks recursive use rt (E4005), rt allocation (E4004), and polymorphic recursive (E4010) functions deterministic: false", () => {
+    const dir = makeTempDir("triad-2a1-det-regress-");
+    const modB = join(dir, "b.ts");
+    const modA = join(dir, "a.ts");
+    writeFileSync(
+      modB,
+      `
+import type { i32 } from "@triad/core";
+import { crossA } from "./a.ts";
+
+export function crossB(n: i32): i32 {
+  "use rt";
+  if (n <= 0) return 0;
+  return crossA(n - 1);
+}
+`,
+    );
+    writeFileSync(
+      modA,
+      `
+import type { Mut, Vec, f32, i32 } from "@triad/core";
+import { crossB } from "./b.ts";
+
+export function pureRt(x: i32): i32 {
+  "use rt";
+  return x + 1;
+}
+
+export function directRecRt(n: i32): i32 {
+  "use rt";
+  if (n <= 0) return 0;
+  return directRecRt(n - 1);
+}
+
+export function mutRecA(n: i32): i32 {
+  "use rt";
+  if (n <= 0) return 0;
+  return mutRecB(n - 1);
+}
+
+export function mutRecB(n: i32): i32 {
+  "use rt";
+  if (n <= 0) return 0;
+  return mutRecA(n - 1);
+}
+
+export function crossA(n: i32): i32 {
+  "use rt";
+  if (n <= 0) return 0;
+  return crossB(n - 1);
+}
+
+export function badRtPush(mv: Mut<Vec<f32>>): void {
+  "use rt";
+  mv.push(1);
+}
+
+type Box<T> = { readonly v: T };
+export function polyRecFn<T>(x: T, n: i32): i32 {
+  "use owned";
+  if (n <= 0) return 0;
+  return polyRecFn<Box<T>>({ v: x }, n - 1);
+}
+`,
+    );
+
+    const qa = queryFile(modA);
+    expect(qa.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    expect(qa.diagnostics.filter((d) => d.code === "E4005").length).toBe(4);
+    const byNameA = new Map(qa.symbols.map((s) => [s.name, s]));
+    expect(byNameA.get("pureRt")?.deterministic).toBe(true);
+    expect(byNameA.get("directRecRt")?.deterministic).toBe(false);
+    expect(byNameA.get("mutRecA")?.deterministic).toBe(false);
+    expect(byNameA.get("mutRecB")?.deterministic).toBe(false);
+    expect(byNameA.get("crossA")?.deterministic).toBe(false);
+    expect(byNameA.get("badRtPush")?.deterministic).toBe(false);
+    expect(byNameA.get("polyRecFn")?.deterministic).toBe(false);
+
+    const qb = queryFile(modB);
+    expect(qb.diagnostics.filter((d) => d.code === "E4005").length).toBe(1);
+    expect(qb.symbols.find((s) => s.name === "crossB")?.deterministic).toBe(false);
+  });
+
+  test("regression: Phase 3 polymorphic recursion stateKey does not collide across files with identical declaration offsets", () => {
+    const dir = makeTempDir("triad-2a1-phase3-crossfile-");
+    const modA = join(dir, "a.ts");
+    const modB = join(dir, "b.ts");
+    // Identical leading byte lengths ensure `mid1` in b.ts and `mid2` in a.ts share the exact same `.pos`.
+    writeFileSync(
+      modB,
+      [
+        `import type { i32 } from "@triad/core";`,
+        `import { mid2 } from "./a.ts";`,
+        ``,
+        `export function mid1<U>(x: U, n: i32) {`,
+        `  "use owned";`,
+        `  return mid2<U>(x, n);`,
+        `}`,
+        ``,
+      ].join("\n"),
+    );
+    writeFileSync(
+      modA,
+      [
+        `import type { i32 } from "@triad/core";`,
+        `import { mid1 } from "./b.ts";`,
+        ``,
+        `export function mid2<V>(x: V, n: i32): i32 {`,
+        `  "use owned";`,
+        `  return entry<V>(x, n);`,
+        `}`,
+        ``,
+        `type Box<T> = { readonly v: T };`,
+        ``,
+        `export function entry<T>(x: T, n: i32): i32 {`,
+        `  "use owned";`,
+        `  if (n <= 0) return 0;`,
+        `  return mid1<Box<T>>({ v: x }, n - 1);`,
+        `}`,
+        ``,
+      ].join("\n"),
+    );
+
+    const res = checkFile(modA);
+    expect(res.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    expect(res.diagnostics.filter((d) => d.code === "E4010").length).toBeGreaterThanOrEqual(1);
+    const qa = queryFile(modA);
+    expect(qa.symbols.find((s) => s.name === "entry")?.deterministic).toBe(false);
+  });
+
+  test("regression: forward-called same-file invalid strict/rt fn attributes invalidation to callee (not caller)", () => {
+    const dir = makeTempDir("triad-2a1-fwd-invalid-");
+    const file = join(dir, "fwd.ts");
+    writeFileSync(
+      file,
+      `
+import type { i32 } from "@triad/core";
+
+export function validCaller(x: i32): i32 {
+  "use rt";
+  return invalidCallee(x);
+}
+
+export function invalidCallee(x: i32 = 1): i32 {
+  "use rt";
+  return x;
+}
+`,
+    );
+
+    const q = queryFile(file);
+    expect(q.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    expect(q.diagnostics.filter((d) => d.code === "E4002").length).toBe(1);
+    const byName = new Map(q.symbols.map((s) => [s.name, s]));
+    expect(byName.get("validCaller")?.deterministic).toBe(true);
+    expect(byName.get("invalidCallee")?.deterministic).toBe(false);
+  });
+
+  test("regression: Phase 3 does not emit bogus file-level E4010 for external-only polymorphic recursion", () => {
+    const dir = makeTempDir("triad-2a1-ext-poly-");
+    const modB = join(dir, "b.ts");
+    const modA = join(dir, "a.ts");
+    writeFileSync(
+      modB,
+      `
+import type { i32 } from "@triad/core";
+type Box<T> = { readonly v: T };
+export function extPoly<U>(x: U, n: i32) {
+  "use owned";
+  if (n <= 0) return 0;
+  return extPoly<Box<U>>({ v: x }, n - 1);
+}
+`,
+    );
+    writeFileSync(
+      modA,
+      `
+import type { i32 } from "@triad/core";
+import { extPoly } from "./b.ts";
+
+export function localWrapper<T>(x: T, n: i32): i32 {
+  "use owned";
+  return extPoly<T>(x, n);
+}
+`,
+    );
+
+    const resA = checkFile(modA);
+    expect(resA.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    // localWrapper is not itself in a polymorphic cycle; extPoly's E4010 belongs to b.ts, not line 1 of a.ts.
+    expect(resA.diagnostics.filter((d) => d.code === "E4010")).toEqual([]);
+    const resB = checkFile(modB);
+    expect(resB.diagnostics.filter((d) => d.code === "E4010").length).toBe(1);
+  });
+
+  test("regression: ?? / ??= / ?: option types, asymmetric numeric mismatches, generic concrete-param inference, and switch fallthrough to default", () => {
+    const dir = makeTempDir("triad-2a1-edge-bugs-");
+    const okFile = join(dir, "ok.ts");
+    writeFileSync(
+      okFile,
+      `
+import type { f32, i32, i64 } from "@triad/core";
+
+type Ev =
+  | { readonly kind: "a"; readonly x: i32 }
+  | { readonly kind: "b"; readonly y: f32 };
+
+function withI64<T>(n: i64, x: T): T {
+  "use rt";
+  void n;
+  return x;
+}
+
+export function okEdgeCases(
+  flag: boolean,
+  a: i32 | undefined,
+  b: i32 | undefined,
+  n: i32,
+  ev: Ev,
+): i32 {
+  "use rt";
+  const c1 = a ?? b;
+  const c2 = flag ? a : undefined;
+  const c3 = flag ? n : b;
+  let c4: i32 | undefined = a;
+  c4 ??= b;
+  const fromGen: i32 = withI64(1n + 2n, n);
+  let sum: i32 = fromGen;
+  if (c1 !== undefined) sum += c1;
+  if (c2 !== undefined) sum += c2;
+  if (c3 !== undefined) sum += c3;
+  if (c4 !== undefined) sum += c4;
+  switch (ev.kind) {
+    case "a":
+    default:
+      if (ev.kind === "a") return sum + ev.x;
+      return sum;
+  }
+}
+`,
+    );
+    const okRes = checkFile(okFile);
+    expect(okRes.diagnostics).toEqual([]);
+
+    const badFile = join(dir, "bad.ts");
+    writeFileSync(
+      badFile,
+      `
+import type { f32, i32 } from "@triad/core";
+
+export function badCoalesceChain(a: i32 | undefined, b: f32 | undefined): i32 | undefined {
+  "use rt";
+  return a ?? b;
+}
+
+export function badCoalesceAssign(a: i32 | undefined, b: f32 | undefined): void {
+  "use rt";
+  let x: i32 | undefined = a;
+  x ??= b;
+  void x;
+}
+
+export function badOptTernary(flag: boolean, a: f32 | undefined, b: i32): void {
+  "use rt";
+  const x = flag ? a : b;
+  void x;
+}
+
+export function badCoalesceReturnLit(opt: i32 | undefined): f32 {
+  "use rt";
+  return opt ?? 0;
+}
+`,
+    );
+    const badRes = checkFile(badFile);
+    expect(badRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    // Exactly 1 E2003 per bad function = 4 E2003 total (no spurious second E2003 on literal 0).
+    expect(badRes.diagnostics.filter((d) => d.code === "E2003").length).toBe(4);
+  });
+});

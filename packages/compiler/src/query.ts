@@ -9,7 +9,7 @@ import {
   type Layer,
 } from "./ast-utils.ts";
 import type { Diagnostic, Range } from "./diagnostics.ts";
-import { checkLoadedSourceFile } from "./overlay.ts";
+import { checkLoadedSourceFileWithStrict } from "./overlay.ts";
 import {
   SyntaxKind,
   createTsSession,
@@ -152,7 +152,7 @@ function queryLoadedSourceFile(
     throw new Error(`query: source file not found in project: ${absFile}`);
   }
   const ta = getTypeAnalyzer(host);
-  const checked = checkLoadedSourceFile(host, absFile);
+  const { result: checked, strict } = checkLoadedSourceFileWithStrict(host, absFile);
   const diagnostics = [...configDiagnostics, ...checked.diagnostics];
 
   const fileDir = scanLeadingLayerDirective(sf.statements);
@@ -211,7 +211,7 @@ function queryLoadedSourceFile(
       entry.layer === "strict" || entry.layer === "rt"
         ? capabilities.length === 0 &&
           !e5001Locs.some((loc) => spanContainsPos(sf, entry.decl, loc.line, loc.col)) &&
-          ta.isDeterministicStrictFunction(entry.decl)
+          strict.validStrictFns.has(entry.decl)
         : undefined;
     symbols.push({
       name: entry.name,
