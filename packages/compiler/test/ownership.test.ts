@@ -348,15 +348,13 @@ export function badReassignAndPassByVal(alloc: Alloc, v: Mut<Vec<f32>>): void {
 
 export function badMoveOutOfBorrow(
   st: Ref<OwnedStruct<{ items: Vec<f32> }>>,
-  res: Ref<Result<Vec<f32>, i32>>,
+  mutSt: Mut<OwnedStruct<{ items: Vec<f32> }>>,
 ): void {
   "use owned";
   const a = st.items;
   void a;
-  if (res.kind === "ok") {
-    const b = res.value;
-    void b;
-  }
+  const b = mutSt.items;
+  void b;
 }
 `,
     );
@@ -959,5 +957,273 @@ export function badManagedPatterns(
     expect(managedRes.diagnostics.filter((d) => d.code === "E3007").length).toBe(2);
     // managedSwap(makeVec(alloc), hv) -> 1 E3008
     expect(managedRes.diagnostics.filter((d) => d.code === "E3008").length).toBe(1);
+  });
+
+  test("regressions: ensures/requires ownership & Mut purity (E3001/E3004/E3006/E6002) and managed bracket/const-key bypasses (E3003/E3004/E3006/E3007)", () => {
+    const dir = makeTempDir("triad-boost-own-");
+
+    // 1. Critical-3: ensures & requires ownership/purity checks
+    const cFile = join(dir, "contracts-own.ts");
+    writeFileSync(
+      cFile,
+      `
+import { Vec, ensures, requires, type Alloc, type Mut, type Ref, type i32, type usize } from "@triad/core";
+
+function consumeVec(v: Vec<i32>): usize {
+  "use owned";
+  return v.length;
+}
+
+function mutateVec(v: Mut<Vec<i32>>): boolean {
+  "use owned";
+  v.push(1);
+  return v.length > 0;
+}
+
+function sumVec(v: Ref<Vec<i32>>): i32 {
+  "use rt";
+  return v.length > 0 ? v.get(0) : 0;
+}
+
+function managedMut(v: Mut<Vec<i32>>): boolean {
+  v.push(1);
+  return v.length > 0;
+}
+
+// Valid: ensures reads r via Ref<T>, and valid outer non-moved var read
+export function okEnsuresRef(alloc: Alloc): Vec<i32> {
+  "use owned";
+  ensures((r: Vec<i32>) => sumVec(r) > 0);
+  return Vec.filled<i32>(alloc, 2, 3);
+}
+
+export function okEnsuresOuterLive(v: Vec<i32>): usize {
+  "use owned";
+  ensures((r: usize) => r === v.length);
+  return v.length;
+}
+
+// Bad 1: moving r inside ensures -> E3004
+export function badEnsuresMoveR(alloc: Alloc): Vec<i32> {
+  "use owned";
+  ensures((r: Vec<i32>) => consumeVec(r) > 0);
+  return Vec.filled<i32>(alloc, 2, 1);
+}
+
+// Bad 2: passing r to Mut<T> inside ensures -> E3006 + E6002
+export function badEnsuresMutR(alloc: Alloc): Vec<i32> {
+  "use owned";
+  ensures((r: Vec<i32>) => mutateVec(r));
+  return Vec.filled<i32>(alloc, 2, 1);
+}
+
+// Bad 3: referencing outer owned param moved on return path -> E3001
+export function badEnsuresMovedParam(v: Vec<i32>): Vec<i32> {
+  "use owned";
+  ensures((r: Vec<i32>) => r.length === v.length);
+  return v;
+}
+
+// Bad 4: referencing outer owned param moved on conditional branch -> E3001
+export function badEnsuresCondMoved(v: Vec<i32>, flag: boolean): i32 {
+  "use owned";
+  ensures((r: i32) => r >= 0 && v.length >= 0);
+  if (flag) {
+    void consumeVec(v);
+  }
+  return 1;
+}
+
+// Bad 5: requires mutating or moving owned arg -> E3006 + E6002, E3004
+export function badRequires(v: Vec<i32>): usize {
+  "use owned";
+  requires(mutateVec(v));
+  requires(consumeVec(v) > 0);
+  return v.length;
+}
+
+// Bad 6: managed requires passing Mut<T> -> E6002
+export function badManagedRequiresMut(v: Mut<Vec<i32>>): number {
+  requires(managedMut(v));
+  return v.length;
+}
+`,
+    );
+    const cRes = checkFile(cFile);
+    expect(cRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    // okEnsuresRef & okEnsuresOuterLive produce 0 diagnostics
+    const e3001 = cRes.diagnostics.filter((d) => d.code === "E3001");
+    const e3004 = cRes.diagnostics.filter((d) => d.code === "E3004");
+    const e3006 = cRes.diagnostics.filter((d) => d.code === "E3006");
+    const e6002 = cRes.diagnostics.filter((d) => d.code === "E6002");
+    expect(e3001.length).toBe(2);
+    expect(e3004.length).toBe(2);
+    expect(e3006.length).toBe(2);
+    expect(e6002.length).toBe(3);
+
+    // 2. Medium-9: managed bracket & const-key bypasses for E3003/E3004/E3006/E3007
+    const bFile = join(dir, "managed-brackets.ts");
+    writeFileSync(
+      bFile,
+      `
+import { OwnedStruct, Vec, type Alloc, type Ref, type i32 } from "@triad/core";
+
+function makeVec(alloc: Alloc): Vec<i32> {
+  "use owned";
+  return Vec.filled<i32>(alloc, 4, 1);
+}
+
+function makeSt(alloc: Alloc): OwnedStruct<{ count: i32; items: Vec<i32> }> {
+  "use owned";
+  return OwnedStruct.create({ count: 1, items: Vec.filled<i32>(alloc, 4, 1) });
+}
+
+export function badBrackets(
+  alloc: Alloc,
+  rVec: Ref<Vec<i32>>,
+  rSt: Ref<OwnedStruct<{ count: i32; items: Vec<i32> }>>,
+): void {
+  const kBorrow = "borrowSlice" as const;
+  const kPush = "push" as const;
+  const kItems = "items" as const;
+  const kCount = "count" as const;
+  const kSet = "set" as const;
+
+  // E3004: bracket & const-key borrowSlice escape + Ref owned field extraction
+  using v = makeVec(alloc);
+  const s1 = v["borrowSlice"](0, 2);
+  const s2 = v[kBorrow](0, 2);
+  const rItem = rSt[kItems];
+  void s1; void s2; void rItem;
+
+  // E3006: bracket & const-key mutation through Ref
+  rVec["push"](1 as i32);
+  rVec[kPush](1 as i32);
+  rSt["items"].push(1 as i32);
+  rSt[kItems].push(1 as i32);
+  rSt["items"]["push"](1 as i32);
+  rSt[kCount] = 2 as i32;
+  rSt["count"]++;
+
+  // E3003: const-key partial move from OwnedStruct (bracket + computed destructuring)
+  using st = makeSt(alloc);
+  const leaked1 = st[kItems];
+  const { [kItems]: leaked2 } = st;
+  void leaked1; void leaked2;
+
+  // E3007: bracket & const-key managed container push/set
+  const arr: unknown[] = [];
+  arr["push"](v);
+  arr[kPush](v);
+  const mp = new Map<string, unknown>();
+  mp[kSet]("a", v);
+}
+`,
+    );
+    const bRes = checkFile(bFile);
+    expect(bRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    expect(bRes.diagnostics.filter((d) => d.code === "E3003").length).toBe(2);
+    expect(bRes.diagnostics.filter((d) => d.code === "E3004").length).toBeGreaterThanOrEqual(3);
+    expect(bRes.diagnostics.filter((d) => d.code === "E3006").length).toBe(7);
+    expect(bRes.diagnostics.filter((d) => d.code === "E3007").length).toBe(3);
+  });
+
+  test("regressions: contract E6002 bracket/const/union/spread bypasses and managed union-key / optional-chain ownership bypasses", () => {
+    const dir = makeTempDir("triad-review-bypass-reg-");
+    const cFile = join(dir, "contract-bypasses.ts");
+    writeFileSync(
+      cFile,
+      `
+import { Vec, ensures, requires, type Mut, type i32 } from "@triad/core";
+
+function mutNormal(a: i32, v: Mut<Vec<i32>>): boolean {
+  v.push(a);
+  return true;
+}
+
+const M_PUSH = "push" as const;
+
+export function badContractBypasses(v: Mut<Vec<i32>>, arr: number[], cond: boolean, args: [i32, Mut<Vec<i32>>]): number {
+  requires(mutNormal["call"](null, 1 as i32, v));
+  requires(mutNormal["apply"](null, [1 as i32, v]));
+  requires(mutNormal(...args));
+  ensures(() => {
+    v[M_PUSH](1 as i32);
+    return true;
+  });
+  ensures(() => {
+    v["push"].call(v, 1 as i32);
+    return true;
+  });
+  ensures(() => {
+    v.push["call"](v, 1 as i32);
+    return true;
+  });
+  ensures(() => {
+    arr[M_PUSH](1);
+    return true;
+  });
+  ensures(() => {
+    const m = cond ? "push" : "clear";
+    v[m](1 as i32);
+    return true;
+  });
+  return v.length;
+}
+`,
+    );
+    const cRes = checkFile(cFile);
+    expect(cRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    // 8 contract purity bypasses -> 8 E6002
+    expect(cRes.diagnostics.filter((d) => d.code === "E6002").length).toBe(8);
+
+    const mFile = join(dir, "managed-union-opt-bypasses.ts");
+    writeFileSync(
+      mFile,
+      `
+import { OwnedStruct, Vec, type Alloc, type Ref, type i32 } from "@triad/core";
+
+function makeVec(alloc: Alloc): Vec<i32> {
+  "use owned";
+  return Vec.filled<i32>(alloc, 4, 1);
+}
+
+export function badManagedUnionAndOptionalBypasses(
+  alloc: Alloc,
+  cond: boolean,
+  rVec: Ref<Vec<i32>>,
+  rSt: Ref<OwnedStruct<{ a: Vec<i32>; b: Vec<i32> }>>,
+  rOptSt: Ref<OwnedStruct<{ items: Vec<i32> }>>,
+  rPairBox: Ref<OwnedStruct<{ a: OwnedStruct<{ x: i32 }>; b: OwnedStruct<{ x: i32 }> }>>,
+  maybeArr: unknown[] | undefined,
+): void {
+  const mVec = cond ? "push" : "clear";
+  rVec[mVec](1 as i32);
+
+  const kPair = cond ? "a" : "b";
+  rSt[kPair].push(1 as i32);
+  rOptSt?.items.push(1 as i32);
+  rPairBox[kPair].x = 2 as i32;
+  rPairBox[kPair].x++;
+
+  const leaked = rSt[kPair];
+  void leaked;
+
+  using v = makeVec(alloc);
+  const arr: unknown[] = [];
+  const mArr = cond ? "push" : "unshift";
+  arr[mArr](v);
+  maybeArr?.push(v);
+}
+`,
+    );
+    const mRes = checkFile(mFile);
+    expect(mRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    // 5 Ref mutation bypasses -> 5 E3006
+    expect(mRes.diagnostics.filter((d) => d.code === "E3006").length).toBe(5);
+    // 1 union-key owned field extraction from Ref -> 1 E3004
+    expect(mRes.diagnostics.filter((d) => d.code === "E3004").length).toBe(1);
+    // 2 managed container mutator bypasses (union key + optional chain) -> 2 E3007
+    expect(mRes.diagnostics.filter((d) => d.code === "E3007").length).toBe(2);
   });
 });

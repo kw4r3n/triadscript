@@ -230,7 +230,8 @@ export type IrExpr =
       readonly args: readonly IrCallArg[];
       readonly sliceOverlapGroups?: readonly IrSliceOverlapGroup[];
       readonly pos: IrPos;
-    };
+    }
+  | { readonly k: "panic"; readonly ty: StrictType; readonly message: string; readonly pos: IrPos };
 
 export type IrDropStmt =
   | { readonly k: "drop"; readonly slot: IrSlotId; readonly ty: StrictType }
@@ -246,6 +247,12 @@ export interface IrSwitchCase {
   readonly body: readonly IrStmt[];
   readonly fallthrough: boolean;
   readonly isDefault?: boolean;
+}
+
+export interface IrLoopInvariant {
+  readonly pre?: readonly IrStmt[];
+  readonly cond: IrExpr;
+  readonly pos: IrPos;
 }
 
 export type IrStmt =
@@ -286,7 +293,6 @@ export type IrStmt =
     }
   | { readonly k: "arenaReset"; readonly target: IrExpr }
   | { readonly k: "requires"; readonly cond: IrExpr; readonly pos: IrPos }
-  | { readonly k: "invariant"; readonly cond: IrExpr; readonly pos: IrPos }
   | { readonly k: "panic"; readonly message: string; readonly pos: IrPos }
   | {
       readonly k: "if";
@@ -294,13 +300,24 @@ export type IrStmt =
       readonly then: readonly IrStmt[];
       readonly else?: readonly IrStmt[];
     }
-  | { readonly k: "while"; readonly cond: IrExpr; readonly body: readonly IrStmt[] }
-  | { readonly k: "doWhile"; readonly body: readonly IrStmt[]; readonly cond: IrExpr }
+  | {
+      readonly k: "while";
+      readonly cond: IrExpr;
+      readonly invariants?: readonly IrLoopInvariant[];
+      readonly body: readonly IrStmt[];
+    }
+  | {
+      readonly k: "doWhile";
+      readonly body: readonly IrStmt[];
+      readonly cond: IrExpr;
+      readonly invariants?: readonly IrLoopInvariant[];
+    }
   | {
       readonly k: "for";
       readonly init?: readonly IrStmt[];
       readonly cond?: IrExpr;
       readonly step?: readonly IrStmt[];
+      readonly invariants?: readonly IrLoopInvariant[];
       readonly body: readonly IrStmt[];
     }
   | {
@@ -322,6 +339,7 @@ export interface IrEnsures {
 export interface IrFn {
   readonly name: string;
   readonly sourceName: string;
+  readonly file: string;
   readonly layer: IrLayer;
   readonly params: readonly IrSlot[];
   readonly ret: StrictType;
@@ -334,6 +352,10 @@ export interface IrFn {
 
 export interface IrModule {
   readonly fns: readonly IrFn[];
+  /** Canonical realpath -> (top-level monomorphic strict/rt sourceName -> unique IR name). */
+  readonly fileExports: ReadonlyMap<string, ReadonlyMap<string, string>>;
+  /** Globally unique monoKey -> unique IR name (covers both monomorphic functions and generic instantiations). */
+  readonly irNameByKey: ReadonlyMap<string, string>;
 }
 
 // ---- Deterministic human-readable IR formatter (for snapshots and debugging)
@@ -441,6 +463,8 @@ export function formatIrExpr(e: IrExpr, slots: ReadonlyMap<IrSlotId, IrSlot>): s
           : "";
       return `call ${e.fn}(${args.join(", ")})${t013}`;
     }
+    case "panic":
+      return `panic(${JSON.stringify(e.message)})`;
   }
 }
 
@@ -455,6 +479,20 @@ function formatIrStmts(
     d.k === "drop"
       ? `drop ${fmtSlot(slots, d.slot)} : ${formatStrictType(d.ty)}`
       : `dropField ${fe(d.target)}.${d.field} : ${formatStrictType(d.ty)}`;
+
+  const formatInvariants = (
+    invs: readonly IrLoopInvariant[] | undefined,
+    invIndent: string,
+  ): void => {
+    if (!invs || invs.length === 0) return;
+    out.push(`${invIndent}invariant:`);
+    for (const inv of invs) {
+      if (inv.pre && inv.pre.length > 0) {
+        formatIrStmts(inv.pre, slots, invIndent + "  ", out);
+      }
+      out.push(`${invIndent}  invariant(${fe(inv.cond)})`);
+    }
+  };
 
   for (const s of stmts) {
     switch (s.k) {
@@ -493,9 +531,6 @@ function formatIrStmts(
       case "requires":
         out.push(`${indent}requires(${fe(s.cond)})`);
         break;
-      case "invariant":
-        out.push(`${indent}invariant(${fe(s.cond)})`);
-        break;
       case "panic":
         out.push(`${indent}panic(${JSON.stringify(s.message)})`);
         break;
@@ -514,11 +549,13 @@ function formatIrStmts(
         break;
       case "while":
         out.push(`${indent}while (${fe(s.cond)}) {`);
+        formatInvariants(s.invariants, indent + "  ");
         formatIrStmts(s.body, slots, indent + "  ", out);
         out.push(`${indent}}`);
         break;
       case "doWhile":
         out.push(`${indent}do {`);
+        formatInvariants(s.invariants, indent + "  ");
         formatIrStmts(s.body, slots, indent + "  ", out);
         out.push(`${indent}} while (${fe(s.cond)})`);
         break;
@@ -533,6 +570,7 @@ function formatIrStmts(
           out.push(`${indent}  step:`);
           formatIrStmts(s.step, slots, indent + "    ", out);
         }
+        formatInvariants(s.invariants, indent + "  ");
         out.push(`${indent}  body:`);
         formatIrStmts(s.body, slots, indent + "    ", out);
         out.push(`${indent}}`);

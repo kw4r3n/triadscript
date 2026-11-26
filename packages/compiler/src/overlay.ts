@@ -330,6 +330,7 @@ export function checkLoadedSourceFileWithStrict(
   const externalAnyChecks: ExternalAnyCheck[] = [];
   const contractCapChecks: ContractCapCheck[] = [];
   const contractMutChecks: ContractMutCheck[] = [];
+  const contractCallChecks: ts.CallExpression[] = [];
   const contractPromiseCallChecks: Node[] = [];
   const coreMemberDestructChecks: CoreMemberDestructCheck[] = [];
 
@@ -1062,6 +1063,7 @@ export function checkLoadedSourceFileWithStrict(
           emitNode("E6002", call, "Contract expression cannot call 'panic'", { kind: "panic" });
         }
         if (nextContractRootId !== undefined) {
+          if (coreKind !== "panic") contractCallChecks.push(call);
           const innerCallee = unwrapParens(call.expression);
           if (innerCallee.kind === SyntaxKind.PropertyAccessExpression) {
             const pa = innerCallee as ts.PropertyAccessExpression;
@@ -1084,7 +1086,7 @@ export function checkLoadedSourceFileWithStrict(
               }
             }
           } else if (innerCallee.kind === SyntaxKind.ElementAccessExpression) {
-            // shortcut: dynamic computed mutator keys inside contracts (`arr[mk](1)`) are not checked; static literals (`arr["sort"]()`) are checked.
+            // shortcut: non-literal dynamic string keys inside contracts (`arr[dynStr](1)`) are not checked; static/const/union string-literal keys are checked in contracts.ts.
             const ea = innerCallee as ts.ElementAccessExpression;
             const staticMethod = getStaticStringLiteral(ea.argumentExpression);
             if (staticMethod !== undefined) {
@@ -1413,6 +1415,7 @@ export function checkLoadedSourceFileWithStrict(
     ensuresTypeChecks,
     coreMemberDestructChecks,
     contractMutChecks,
+    contractCallChecks,
     contractPromiseCallChecks,
     contractCapChecks,
   });
@@ -1673,6 +1676,7 @@ export function checkLoadedSourceFileWithStrict(
   runVarianceChecks({
     host,
     sf,
+    fileLayer,
     emit,
     typeOf,
     varianceExprTargetChecks,
@@ -1721,27 +1725,47 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
   return checkLoadedSourceFileWithStrict(host, absFile).result;
 }
 
-export function checkFiles(
+export function checkFilesWithStrict(
   filePaths: readonly string[],
   opts?: CheckOptions,
-): { diagnostics: Diagnostic[]; results: OverlayResult[] } {
+): {
+  readonly diagnostics: Diagnostic[];
+  readonly results: OverlayResult[];
+  readonly strictByFile: ReadonlyMap<string, StrictCheckResult>;
+  readonly hostsByFile: ReadonlyMap<string, TsProjectHost>;
+} {
+  if (filePaths.length === 0) {
+    return { diagnostics: [], results: [], strictByFile: new Map(), hostsByFile: new Map() };
+  }
   const ownSession = opts?.session === undefined;
   const session = opts?.session ?? createTsSession();
   try {
     const absFiles = filePaths.map((f) => resolve(f));
     const opened = session.openForFiles(absFiles, opts?.tsconfigPath);
     const results: OverlayResult[] = [];
+    const strictByFile = new Map<string, StrictCheckResult>();
+    const hostsByFile = new Map<string, TsProjectHost>();
     const allDiags: Diagnostic[] = [...opened.configDiagnostics];
     for (const absFile of absFiles) {
       const host = opened.hostsByFile.get(absFile)!;
-      const res = checkLoadedSourceFile(host, absFile);
-      results.push(res);
-      allDiags.push(...res.diagnostics);
+      const { result, strict } = checkLoadedSourceFileWithStrict(host, absFile);
+      results.push(result);
+      strictByFile.set(absFile, strict);
+      hostsByFile.set(absFile, host);
+      allDiags.push(...result.diagnostics);
     }
-    return { diagnostics: allDiags, results };
+    return { diagnostics: allDiags, results, strictByFile, hostsByFile };
   } finally {
     if (ownSession) session.close();
   }
+}
+
+export function checkFiles(
+  filePaths: readonly string[],
+  opts?: CheckOptions,
+): { diagnostics: Diagnostic[]; results: OverlayResult[] } {
+  const { diagnostics, results } = checkFilesWithStrict(filePaths, opts);
+  return { diagnostics, results };
 }
 
 export function checkFile(filePath: string, opts?: CheckOptions): OverlayResult {

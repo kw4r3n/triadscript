@@ -714,7 +714,7 @@ test("panic T006", (t: Test) => {
         `test("t010 pos", () => { badInv(); });`,
         `test("t006 pos", () => { panic("boom"); });`, // line 26
         `test("helper eq pos", (t: Test) => { helperAssert(t, 1, 2); });`,
-        `test("eqSlice detail", (t: Test) => { t.eqSlice(makeSlice([1, 2]), makeSlice([1, 9])); });`, // line 28
+        `test("eqSlice detail", (t: Test) => { const a = makeSlice([1, 2]); const b = makeSlice([1, 9]); t.eqSlice(a, b); });`, // line 28
         `test("traps wrong code", (t: Test) => { t.traps("T005", () => { needPos(0); }); });`, // line 29
         `test("trapsAsync no trap", async (t: Test) => { await t.trapsAsync("T004", async () => { await Promise.resolve(); }); });`, // line 30
         ``,

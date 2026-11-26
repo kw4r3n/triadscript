@@ -7,14 +7,50 @@ export {
   type Range,
 } from "./diagnostics.ts";
 export {
+  emitCCore,
+  emitCCoreBundle,
+  registerModuleTypes,
+  type EmitCCoreOptions,
+  type EmittedCCoreBundle,
+} from "./emit-c-core.ts";
+export { emitNodeAddonC } from "./emit-c-napi.ts";
+export {
+  CTypeRegistry,
+  cFieldName,
+  cFnName,
+  cLayoutKey,
+  cNumType,
+  cStringLiteral,
+  escapeCIdent,
+  type RegisteredLayout,
+} from "./emit-c-types.ts";
+export {
   emitManagedJs,
   runTestFile,
+  type EmitManagedNativeBridge,
   type EmitManagedOptions,
   type EmitManagedResult,
   type RunTestFileOptions,
   type RunTestFileResult,
+  type TestBackend,
 } from "./emit-managed.ts";
 export { explainCode, type ExplainEntry } from "./explain.ts";
+export {
+  DEFAULT_PRUNE_MAX_AGE_MS,
+  DEFAULT_PRUNE_MAX_ENTRIES,
+  NATIVE_CFLAGS,
+  NativeBuildError,
+  buildAndLoadNativeAddon,
+  buildNativeAddon,
+  ensurePrivateCacheDir,
+  loadNativeAddon,
+  pruneCacheDir,
+  type BuildNativeOptions,
+  type BuildNativeResult,
+  type NativeAddon,
+  type NativeBuildErrorKind,
+  type NativeInstance,
+} from "./native.ts";
 export {
   formatIrExpr,
   formatIrFn,
@@ -26,6 +62,7 @@ export {
   type IrExpr,
   type IrFn,
   type IrLayer,
+  type IrLoopInvariant,
   type IrMathOp,
   type IrModule,
   type IrPos,
@@ -38,13 +75,16 @@ export {
   type IrUnOp,
 } from "./ir.ts";
 export {
+  lowerCheckedProgramToIr,
   lowerCheckedToIr,
   lowerFileToIr,
   lowerLoadedSourceFileToIr,
+  lowerProgramToIr,
 } from "./ir-lower.ts";
 export {
   checkFile,
   checkFiles,
+  checkFilesWithStrict,
   checkLoadedSourceFile,
   checkLoadedSourceFileWithStrict,
   checkTriadProject,
@@ -56,6 +96,7 @@ export {
 export {
   type CheckedFnBody,
   type MonoInstantiation,
+  type ResolvedUserCallTarget,
   type SliceOverlapArg,
   type SliceOverlapGroup,
   type StrictCheckResult,

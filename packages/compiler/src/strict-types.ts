@@ -163,12 +163,75 @@ export function isDirectOwnedStrictType(t: StrictType): boolean {
 
 export function isOwnedStrictType(t: StrictType): boolean {
   if (isDirectOwnedStrictType(t)) return true;
+  if (t.k === "record") return t.fields.some((f) => isOwnedStrictType(f.type));
   if (t.k === "option") return isOwnedStrictType(t.inner);
   if (t.k === "result") return isOwnedStrictType(t.ok) || isOwnedStrictType(t.err);
   if (t.k === "taggedUnion") {
     return t.variants.some((v) => v.fields.some((f) => isOwnedStrictType(f.type)));
   }
   return false;
+}
+
+/** True iff `t` is allowed inside `Ref<T>` or `Mut<T>`: strictly `Slice`, `Vec`, `Pool`, `Arena`, or `OwnedStruct` (`tparam` is re-validated upon monomorphization). */
+export function isBorrowableStrictType(t: StrictType): boolean {
+  return (
+    t.k === "error" ||
+    t.k === "tparam" ||
+    t.k === "slice" ||
+    t.k === "vec" ||
+    t.k === "pool" ||
+    t.k === "arena" ||
+    (t.k === "record" && t.ownedStruct)
+  );
+}
+
+/** True iff `t` supports strict equality (`===`/`!==`) directly in `strict`/`rt`: scalars, string literals/unions, `Handle<T>`, and `ArenaBuf<T>`. */
+export function isEquatableScalarStrictType(t: StrictType): boolean {
+  return (
+    t.k === "num" ||
+    t.k === "bool" ||
+    t.k === "strLit" ||
+    t.k === "strLitUnion" ||
+    t.k === "handle" ||
+    t.k === "arenaBuf"
+  );
+}
+
+/** True iff `t` is a narrowed `Result` branch record (`{ kind: "ok"; value: ... }` or `{ kind: "err"; error: ... }`). */
+export function isResultBranchRecord(t: StrictType): "ok" | "err" | undefined {
+  if (t.k !== "record" || t.ownedStruct) return undefined;
+  const kf = t.fields.find((f) => f.name === "kind");
+  if (kf?.type.k !== "strLit") return undefined;
+  if (kf.type.value === "ok" && t.fields.some((f) => f.name === "value")) return "ok";
+  if (kf.type.value === "err" && t.fields.some((f) => f.name === "error")) return "err";
+  return undefined;
+}
+
+/** Joins two compatible branch types (e.g. `Result<T, never>` + `Result<never, E>` -> `Result<T, E>`, or string literal unions). */
+export function joinStrictTypes(a: StrictType, b: StrictType): StrictType | undefined {
+  if (sameStrictType(a, b)) return a;
+  if (a.k === "never") return b;
+  if (b.k === "never") return a;
+  if (isAssignableStrictType(a, b)) return b;
+  if (isAssignableStrictType(b, a)) return a;
+  if (a.k === "option" && b.k === "option" && a.nullish === b.nullish) {
+    const inner = joinStrictTypes(a.inner, b.inner);
+    if (inner) return optionT(inner, a.nullish);
+  }
+  if (a.k === "result" && b.k === "result") {
+    const ok = joinStrictTypes(a.ok, b.ok);
+    const err = joinStrictTypes(a.err, b.err);
+    if (ok && err) return resultT(ok, err);
+  }
+  if (
+    (a.k === "strLit" || a.k === "strLitUnion") &&
+    (b.k === "strLit" || b.k === "strLitUnion")
+  ) {
+    const av = a.k === "strLit" ? [a.value] : a.values;
+    const bv = b.k === "strLit" ? [b.value] : b.values;
+    return strLitUnionT([...av, ...bv]);
+  }
+  return undefined;
 }
 
 export function isBorrowStrictType(t: StrictType): boolean {
@@ -486,9 +549,103 @@ export function strictTypeDepth(t: StrictType): number {
   }
 }
 
+/** True iff OwnedStruct `src` is semantically compatible with `dst` (identical field types, directional mutable->readonly widening only; mutable nested OwnedStruct fields are invariant under `Mut`). */
+export function isOwnedStructReadonlyCompat(
+  src: Extract<StrictType, { readonly k: "record" }>,
+  dst: Extract<StrictType, { readonly k: "record" }>,
+  underMut = false,
+): boolean {
+  if (!src.ownedStruct || !dst.ownedStruct || src.fields.length !== dst.fields.length) return false;
+  for (let i = 0; i < src.fields.length; i++) {
+    const sf = src.fields[i]!;
+    const df = dst.fields[i]!;
+    if (sf.name !== df.name) return false;
+    if (sf.readonly && !df.readonly) return false;
+    if (
+      sf.type.k === "record" &&
+      sf.type.ownedStruct &&
+      df.type.k === "record" &&
+      df.type.ownedStruct
+    ) {
+      if (underMut && !df.readonly) {
+        if (!sameStrictType(sf.type, df.type)) return false;
+      } else if (!isOwnedStructReadonlyCompat(sf.type, df.type, underMut)) {
+        return false;
+      }
+    } else if (!sameStrictType(sf.type, df.type)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Finds the first field name where assigning `src` to `dst` strips `readonly` on an OwnedStruct (or widens a mutable nested OwnedStruct under `Mut`). */
+export function findOwnedStructReadonlyViolation(
+  src: StrictType,
+  dst: StrictType,
+  isArg = false,
+  underMutOverride?: boolean,
+): string | undefined {
+  if (src.k === "error" || dst.k === "error" || src.k === "never") return undefined;
+  const underMut = underMutOverride ?? (isArg && dst.k === "mut");
+  const s = isArg ? unwrapBorrow(src) : src;
+  const d = isArg ? unwrapBorrow(dst) : dst;
+  if (s.k === "record" && d.k === "record" && s.ownedStruct && d.ownedStruct) {
+    if (s.fields.length !== d.fields.length) return undefined;
+    for (let i = 0; i < s.fields.length; i++) {
+      const sf = s.fields[i]!;
+      const df = d.fields[i]!;
+      if (sf.name !== df.name) return undefined;
+      if (sf.readonly && !df.readonly) return sf.name;
+      if (
+        sf.type.k === "record" &&
+        sf.type.ownedStruct &&
+        df.type.k === "record" &&
+        df.type.ownedStruct
+      ) {
+        const nested = findOwnedStructReadonlyViolation(sf.type, df.type, false, underMut);
+        if (nested) return `${sf.name}.${nested}`;
+        if (underMut && !df.readonly && !sameStrictType(sf.type, df.type)) {
+          return sf.name;
+        }
+      }
+    }
+    return undefined;
+  }
+  if (d.k === "option") {
+    if (s.k === "option" && s.nullish === d.nullish) {
+      return findOwnedStructReadonlyViolation(s.inner, d.inner, false);
+    }
+    if (s.k !== d.nullish) return findOwnedStructReadonlyViolation(s, d.inner, false);
+  }
+  if (d.k === "result") {
+    if (s.k === "result") {
+      return (
+        findOwnedStructReadonlyViolation(s.ok, d.ok, false) ??
+        findOwnedStructReadonlyViolation(s.err, d.err, false)
+      );
+    }
+    if (s.k === "record") {
+      const br = isResultBranchRecord(s);
+      if (br === "ok") {
+        const vf = s.fields.find((f) => f.name === "value");
+        if (vf) return findOwnedStructReadonlyViolation(vf.type, d.ok, false);
+      } else if (br === "err") {
+        const ef = s.fields.find((f) => f.name === "error");
+        if (ef) return findOwnedStructReadonlyViolation(ef.type, d.err, false);
+      }
+    }
+  }
+  return undefined;
+}
+
 export function isAssignableStrictType(src: StrictType, dst: StrictType, isArg = false): boolean {
   if (src.k === "error" || dst.k === "error" || sameStrictType(src, dst)) return true;
   if (src.k === "never") return true;
+
+  if (src.k === "record" && dst.k === "record" && src.ownedStruct && dst.ownedStruct) {
+    return isOwnedStructReadonlyCompat(src, dst, false);
+  }
 
   if (dst.k === "option") {
     if (src.k === dst.nullish) return true;
@@ -498,11 +655,25 @@ export function isAssignableStrictType(src: StrictType, dst: StrictType, isArg =
     return isAssignableStrictType(src, dst.inner, false);
   }
 
-  if (dst.k === "result" && src.k === "result") {
-    return (
-      isAssignableStrictType(src.ok, dst.ok, false) &&
-      isAssignableStrictType(src.err, dst.err, false)
-    );
+  if (dst.k === "result") {
+    if (src.k === "result") {
+      return (
+        isAssignableStrictType(src.ok, dst.ok, false) &&
+        isAssignableStrictType(src.err, dst.err, false)
+      );
+    }
+    if (src.k === "record" && !src.ownedStruct) {
+      const kf = src.fields.find((f) => f.name === "kind");
+      if (kf?.type.k === "strLit") {
+        if (kf.type.value === "ok" && src.fields.length === 2) {
+          const vf = src.fields.find((f) => f.name === "value");
+          if (vf) return isAssignableStrictType(vf.type, dst.ok, false);
+        } else if (kf.type.value === "err" && src.fields.length === 2) {
+          const ef = src.fields.find((f) => f.name === "error");
+          if (ef) return isAssignableStrictType(ef.type, dst.err, false);
+        }
+      }
+    }
   }
 
   if (dst.k === "strLitUnion") {
@@ -548,12 +719,13 @@ export function isAssignableStrictType(src: StrictType, dst: StrictType, isArg =
       return isAssignableStrictType(src, dst.inner, true);
     }
     if (dst.k === "mut") {
-      if (src.k === "mut") {
-        return isAssignableStrictType(src.inner, dst.inner, true);
-      }
+      const srcInner = src.k === "mut" ? src.inner : src.k === "ref" ? undefined : src;
       // Note: Ref<T> -> Mut<T> is disallowed (Task 2A-2 emits dedicated E3006; here accept only non-Ref or let ownership check it).
-      if (src.k === "ref") return false;
-      return isAssignableStrictType(src, dst.inner, true);
+      if (!srcInner) return false;
+      if (srcInner.k === "record" && dst.inner.k === "record" && srcInner.ownedStruct && dst.inner.ownedStruct) {
+        return isOwnedStructReadonlyCompat(srcInner, dst.inner, true);
+      }
+      return isAssignableStrictType(srcInner, dst.inner, true);
     }
     if (dst.k === "slice" && src.k === "vec") {
       return sameStrictType(src.elem, dst.elem);
@@ -587,8 +759,22 @@ export function isNumericMismatch(src: StrictType, dst: StrictType): boolean {
   ) {
     return isNumericMismatch(s.elem, d.elem);
   }
-  if (s.k === "result" && d.k === "result") {
-    return isNumericMismatch(s.ok, d.ok) || isNumericMismatch(s.err, d.err);
+  if (d.k === "result") {
+    if (s.k === "result") {
+      return isNumericMismatch(s.ok, d.ok) || isNumericMismatch(s.err, d.err);
+    }
+    if (s.k === "record" && !s.ownedStruct && s.fields.length === 2) {
+      const kf = s.fields.find((f) => f.name === "kind");
+      if (kf?.type.k === "strLit") {
+        if (kf.type.value === "ok") {
+          const vf = s.fields.find((f) => f.name === "value");
+          if (vf) return isNumericMismatch(vf.type, d.ok);
+        } else if (kf.type.value === "err") {
+          const ef = s.fields.find((f) => f.name === "error");
+          if (ef) return isNumericMismatch(ef.type, d.err);
+        }
+      }
+    }
   }
   if (s.k === "record" && d.k === "record" && s.fields.length === d.fields.length) {
     return s.fields.some(

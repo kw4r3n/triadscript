@@ -4,8 +4,10 @@ import {
   getStaticObjectLitPropKey,
   isAsyncFn,
   isPrimitiveLiteralExpr,
+  scanLeadingLayerDirective,
   unwrapParens,
   type EmitFn,
+  type Layer,
 } from "./ast-utils.ts";
 import {
   SyntaxKind,
@@ -60,6 +62,7 @@ export interface VarianceYieldCheck {
 interface RunVarianceChecksParams {
   readonly host: TsProjectHost;
   readonly sf: SourceFile;
+  readonly fileLayer: Layer;
   readonly emit: EmitFn;
   readonly typeOf: (n: Node) => Type | undefined;
   readonly varianceExprTargetChecks: readonly VarianceExprTargetCheck[];
@@ -79,6 +82,21 @@ function formatVarianceMessage(
   v: VarianceViolation,
   context: VarianceEmitContext,
 ): { readonly message: string; readonly contextTag: "direct" | "contravariant-param" | "override" | "nested" } {
+  if (v.kind === "owned-struct-readonly") {
+    const contextTag =
+      context === "override"
+        ? "override"
+        : context === "contravariant-param" || v.position === "contravariant-param"
+          ? "contravariant-param"
+          : v.position === "nested"
+            ? "nested"
+            : "direct";
+    const fieldDesc = v.field ? ` '${v.field}'` : "";
+    return {
+      contextTag,
+      message: `Cannot strip 'readonly' from OwnedStruct field${fieldDesc} ('${v.source}' as '${v.target}'); keep the field 'readonly' on the target`,
+    };
+  }
   const label = v.kind === "mutable-tuple-covariance" ? "mutable tuple" : "mutable array";
   if (context === "override") {
     const kindDesc =
@@ -112,6 +130,7 @@ export function runVarianceChecks(params: RunVarianceChecksParams): void {
   const {
     host,
     sf,
+    fileLayer,
     emit,
     typeOf,
     varianceExprTargetChecks,
@@ -127,6 +146,19 @@ export function runVarianceChecks(params: RunVarianceChecksParams): void {
 
   const ta = getTypeAnalyzer(host);
   const va = getVarianceAnalyzer(host);
+
+  const isInStrictOrRtBody = (node: Node): boolean => {
+    if (fileLayer !== "managed") return true;
+    let cur: Node | undefined = node;
+    while (cur && cur !== sf) {
+      if (cur.kind === SyntaxKind.FunctionDeclaration && cur.parent === sf) {
+        const fd = cur as ts.FunctionDeclaration;
+        if (fd.body && scanLeadingLayerDirective(fd.body.statements) !== undefined) return true;
+      }
+      cur = cur.parent;
+    }
+    return false;
+  };
 
   const emittedVarianceSpans = new Set<string>();
   const extraReturnTargets = new Map<Node, Type[]>();
@@ -144,6 +176,8 @@ export function runVarianceChecks(params: RunVarianceChecksParams): void {
     v: VarianceViolation,
     context: VarianceEmitContext = "assignment",
   ): void => {
+    // Strict/rt bodies check OwnedStruct readonly stripping in strict-body-state.ts (marking errorFns).
+    if (v.kind === "owned-struct-readonly" && isInStrictOrRtBody(node)) return;
     const start = node.getStart(sf);
     const end = node.getEnd();
     const key = `${start}:${end}`;
@@ -153,6 +187,7 @@ export function runVarianceChecks(params: RunVarianceChecksParams): void {
     emit("E2005", start, end, message, {
       kind: v.kind,
       context: contextTag,
+      ...(v.field ? { field: v.field } : {}),
       source: v.source,
       target: v.target,
     });

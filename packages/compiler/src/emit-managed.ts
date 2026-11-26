@@ -5,10 +5,19 @@ import { basename, dirname, extname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { buildSync, transformSync } from "esbuild";
 import type { TestResult } from "@triad/core";
-import { forEachBoundIdentifier, isTriadTsFile, unwrapParens } from "./ast-utils.ts";
+import { TYPE_ONLY_NODE_KINDS, forEachBoundIdentifier, isTriadTsFile, unwrapParens } from "./ast-utils.ts";
 import { createCorePrimitiveResolver } from "./contracts.ts";
 import { dedupeDiagnostics, type Diagnostic } from "./diagnostics.ts";
-import { checkFiles } from "./overlay.ts";
+import { emitNodeAddonC } from "./emit-c-napi.ts";
+import type { IrModule } from "./ir.ts";
+import { lowerCheckedProgramToIr } from "./ir-lower.ts";
+import { buildNativeAddon, type BuildNativeOptions } from "./native.ts";
+import { checkFilesWithStrict } from "./overlay.ts";
+import {
+  getFunctionDeclLayer,
+  type SliceOverlapGroup,
+  type StrictCheckResult,
+} from "./strict-context.ts";
 import {
   SyntaxKind,
   createTsSession,
@@ -25,6 +34,15 @@ import {
 } from "./ts-host.ts";
 import { getTypeAnalyzer, type TriadCorePrimitive } from "./type-analysis.ts";
 
+export interface EmitManagedNativeBridge {
+  /** Module specifier/URL for the synthesized `__triad_native.mjs` ESM bridge module. */
+  readonly specifier: string;
+  /** 1-TU lowered IR module (provides `fileExports` and `irNameByKey` for monomorphic and generic strict/rt targets). */
+  readonly ir: IrModule;
+  /** Per-file strict check result for this source file (provides `managedCallTargets` and `managedSliceGroups`). */
+  readonly strict?: StrictCheckResult;
+}
+
 export interface EmitManagedOptions {
   /** Include top-level `test(...)` calls with file info (true for `triad test`, false for normal output). */
   readonly includeTests?: boolean;
@@ -36,6 +54,8 @@ export interface EmitManagedOptions {
   readonly resolveImport?: (specifier: string, fromFile: string) => string | undefined;
   /** Sourcemap generation mode passed to esbuild (defaults to `true`, producing `.map`). */
   readonly sourcemap?: boolean | "inline" | "external";
+  /** Optional 1-TU native bridge (replaces strict/rt declarations, rewrites generic calls, and inserts runtime T013 checks). */
+  readonly native?: EmitManagedNativeBridge;
 }
 
 export interface EmitManagedResult {
@@ -43,12 +63,16 @@ export interface EmitManagedResult {
   readonly map?: string;
 }
 
+export type TestBackend = "c";
+
 export interface RunTestFileOptions {
   readonly all?: boolean;
   readonly filter?: string;
+  readonly backend?: TestBackend;
   readonly session?: TsHostSession;
   readonly tsconfigPath?: string;
   readonly skipTestFiles?: ReadonlySet<string>;
+  readonly nativeOptions?: BuildNativeOptions;
 }
 
 export interface RunTestFileResult {
@@ -274,6 +298,109 @@ function collectModuleSpecifiers(sf: SourceFile): ts.StringLiteral[] {
   return out;
 }
 
+type OptionalChainStep =
+  | { readonly kind: "prop"; readonly node: ts.PropertyAccessExpression; readonly optional: boolean }
+  | { readonly kind: "elem"; readonly node: ts.ElementAccessExpression; readonly optional: boolean }
+  | { readonly kind: "call"; readonly node: ts.CallExpression; readonly optional: boolean };
+
+function collectOptionalChain(call: ts.CallExpression): {
+  readonly base: Node;
+  readonly steps: readonly OptionalChainStep[];
+  readonly hasOptional: boolean;
+} {
+  const rev: OptionalChainStep[] = [];
+  let cur: Node = call;
+  let hasOptional = false;
+  // Do not unwrap ParenthesizedExpression: parentheses terminate JS optional chains (`(a?.b).c()`).
+  while (true) {
+    if (cur.kind === SyntaxKind.CallExpression) {
+      const ce = cur as ts.CallExpression;
+      const optional = ce.questionDotToken !== undefined;
+      if (optional) hasOptional = true;
+      rev.push({ kind: "call", node: ce, optional });
+      cur = ce.expression;
+    } else if (cur.kind === SyntaxKind.PropertyAccessExpression) {
+      const pa = cur as ts.PropertyAccessExpression;
+      const optional = pa.questionDotToken !== undefined;
+      if (optional) hasOptional = true;
+      rev.push({ kind: "prop", node: pa, optional });
+      cur = pa.expression;
+    } else if (cur.kind === SyntaxKind.ElementAccessExpression) {
+      const ea = cur as ts.ElementAccessExpression;
+      const optional = ea.questionDotToken !== undefined;
+      if (optional) hasOptional = true;
+      rev.push({ kind: "elem", node: ea, optional });
+      cur = ea.expression;
+    } else {
+      break;
+    }
+  }
+  const allSteps = rev.reverse();
+  if (!hasOptional) return { base: cur, steps: allSteps, hasOptional: false };
+  const firstOpt = allSteps.findIndex((s) => s.optional);
+  const startIdx =
+    firstOpt > 0 &&
+    allSteps[firstOpt]!.kind === "call" &&
+    (allSteps[firstOpt - 1]!.kind === "prop" || allSteps[firstOpt - 1]!.kind === "elem")
+      ? firstOpt - 1
+      : firstOpt;
+  return {
+    base: allSteps[startIdx]!.node.expression,
+    steps: allSteps.slice(startIdx),
+    hasOptional: true,
+  };
+}
+
+function hasUnparenQuestionDot(expr: Node): boolean {
+  let cur: Node = expr;
+  while (true) {
+    if (cur.kind === SyntaxKind.PropertyAccessExpression) {
+      const pa = cur as ts.PropertyAccessExpression;
+      if (pa.questionDotToken) return true;
+      cur = pa.expression;
+    } else if (cur.kind === SyntaxKind.ElementAccessExpression) {
+      const ea = cur as ts.ElementAccessExpression;
+      if (ea.questionDotToken) return true;
+      cur = ea.expression;
+    } else if (cur.kind === SyntaxKind.CallExpression) {
+      const ce = cur as ts.CallExpression;
+      if (ce.questionDotToken) return true;
+      cur = ce.expression;
+    } else {
+      return false;
+    }
+  }
+}
+
+function containsDirectAwaitOrYield(node: Node): boolean {
+  let found = false;
+  const walk = (n: Node): void => {
+    if (found || TYPE_ONLY_NODE_KINDS.has(n.kind)) return;
+    if (n.kind === SyntaxKind.AwaitExpression || n.kind === SyntaxKind.YieldExpression) {
+      found = true;
+      return;
+    }
+    if (FUNCTION_BOUNDARY_KINDS.has(n.kind)) return;
+    n.forEachChild(walk);
+  };
+  walk(node);
+  return found;
+}
+
+function renderNativeBridgeModule(coreUrl: string, addonPath: string): string {
+  return [
+    'import { createRequire } from "node:module";',
+    `import { trap } from ${JSON.stringify(coreUrl)};`,
+    `const __addon = createRequire(import.meta.url)(${JSON.stringify(addonPath)});`,
+    "export const inst = __addon.createInstance({ trap });",
+    "export const checkSliceOverlap = inst.triad_check_slice_overlap;",
+    "export const liveAllocs = inst.triad_live_allocs;",
+    "export const liveManagedHandles = inst.triad_live_managed_handles;",
+    "export const run = (fn, ...args) => fn(...args);",
+    "",
+  ].join("\n");
+}
+
 function findRuntimeInsertOffset(sf: SourceFile): number {
   const text = sf.text;
   let offset = 0;
@@ -329,10 +456,56 @@ export function emitManagedJs(
     opts?.coreSpecifier ?? pathToFileURL(resolveTriadCoreEntry(dirname(absFile))).href;
 
   const rtId = pickUniquePrefix(sf.text, "__triad_rt");
+  const natId = pickUniquePrefix(sf.text, "__triad_nat");
   const posLit = (node: Node): string => {
     const lc = sf.getLineAndCharacterOfPosition(node.getStart(sf));
     return `{file:${JSON.stringify(displayFile)},line:${lc.line + 1},col:${lc.character + 1}}`;
   };
+
+  const nativeBridge = opts?.native;
+  const canonFile = safeRealpath(sf.fileName);
+  const strictTopFns = new Set<ts.FunctionDeclaration>();
+  const strictFnReplacements = new Map<
+    ts.FunctionDeclaration,
+    | { readonly kind: "bridge"; readonly prefix: string; readonly name: string; readonly irName: string }
+    | { readonly kind: "genericStub"; readonly prefix: string; readonly name: string }
+  >();
+  let needsNative = false;
+
+  for (const stmt of sf.statements) {
+    if (stmt.kind !== SyntaxKind.FunctionDeclaration) continue;
+    const fn = stmt as ts.FunctionDeclaration;
+    if (!fn.body) continue;
+    const layer = getFunctionDeclLayer(fn);
+    if (layer !== "strict" && layer !== "rt") continue;
+    strictTopFns.add(fn);
+
+    const hasExport = !!fn.modifiers?.some((m) => m.kind === SyntaxKind.ExportKeyword);
+    const hasDefault = !!fn.modifiers?.some((m) => m.kind === SyntaxKind.DefaultKeyword);
+    const prefix = hasExport ? (hasDefault ? "export default " : "export ") : "";
+    const name = fn.name?.text ?? "";
+    const isGeneric = (fn.typeParameters?.length ?? 0) > 0;
+    if (isGeneric) {
+      strictFnReplacements.set(fn, { kind: "genericStub", prefix, name });
+    } else {
+      if (!nativeBridge) {
+        throw new Error(
+          `emit-managed: strict/rt function '${fn.name?.text ?? "<anon>"}' in ${absFile} requires options.native bridge`,
+        );
+      }
+      const monoKey = `${fn.name?.text ?? "anon"}@${canonFile}:${fn.pos}`;
+      const irName =
+        nativeBridge.ir.irNameByKey.get(monoKey) ??
+        (fn.name ? nativeBridge.ir.fileExports.get(canonFile)?.get(fn.name.text) : undefined);
+      if (!irName) {
+        throw new Error(
+          `emit-managed: missing lowered IR function for strict/rt declaration '${fn.name?.text ?? "<anon>"}' in ${absFile}`,
+        );
+      }
+      strictFnReplacements.set(fn, { kind: "bridge", prefix, name, irName });
+      needsNative = true;
+    }
+  }
 
   const coreKindOf = createCorePrimitiveResolver(sf, ta);
 
@@ -384,8 +557,11 @@ export function emitManagedJs(
   const loopBodyEndInvs = new Map<ts.Block, readonly InvariantEntry[]>();
   const continueRewrites = new Map<ts.ContinueStatement, readonly InvariantEntry[]>();
   const testMethodCandidates: { call: ts.CallExpression; recvExpr: Node }[] = [];
+  const genericCallRewrites = new Map<ts.CallExpression, string>();
+  const sliceGroupCalls = new Map<ts.CallExpression, readonly SliceOverlapGroup[]>();
 
   let ensuresSeq = 0;
+  let sliceCheckSeq = 0;
   let needsRuntime = false;
 
   const hasSpreadArg = (call: ts.CallExpression): boolean =>
@@ -437,7 +613,7 @@ export function emitManagedJs(
   };
 
   const scanNode = (n: Node): void => {
-    if (droppedTestStmts.has(n)) return;
+    if (droppedTestStmts.has(n) || strictTopFns.has(n as ts.FunctionDeclaration)) return;
     if (
       n.kind === SyntaxKind.FunctionDeclaration ||
       n.kind === SyntaxKind.FunctionExpression ||
@@ -578,6 +754,24 @@ export function emitManagedJs(
               testMethodCandidates.push({ call, recvExpr: pa.expression });
             }
           }
+          if (nativeBridge?.strict) {
+            const target = nativeBridge.strict.managedCallTargets.get(call);
+            if (target && (target.fnDecl.typeParameters?.length ?? 0) > 0) {
+              const irName = nativeBridge.ir.irNameByKey.get(target.monoKey);
+              if (!irName) {
+                throw new Error(
+                  `emit-managed: missing lowered IR instantiation '${target.monoKey}' for generic strict/rt call in ${absFile}`,
+                );
+              }
+              genericCallRewrites.set(call, irName);
+              needsNative = true;
+            }
+            const groups = nativeBridge.strict.managedSliceGroups.get(call);
+            if (groups && groups.length > 0) {
+              sliceGroupCalls.set(call, groups);
+              needsNative = true;
+            }
+          }
         }
       }
     }
@@ -624,11 +818,228 @@ export function emitManagedJs(
   for (const n of loopBodyEndInvs.keys()) markDirty(n);
   for (const n of continueRewrites.keys()) markDirty(n);
   for (const n of testMethodCalls) markDirty(n);
+  for (const n of strictFnReplacements.keys()) markDirty(n);
+  for (const n of genericCallRewrites.keys()) markDirty(n);
+  for (const n of sliceGroupCalls.keys()) markDirty(n);
 
   const renderInvCallInPlace = (entry: InvariantEntry): string =>
     `${rtId}.invariant(${renderNode(entry.condExpr)}, ${posLit(entry.call)})`;
   const renderInvCallSingleLine = (entry: InvariantEntry): string =>
     `${rtId}.invariant((${flattenExprToSingleLine(renderNode(entry.condExpr))}), ${posLit(entry.call)})`;
+
+  const renderSliceCheckedCall = (
+    call: ts.CallExpression,
+    groups: readonly SliceOverlapGroup[],
+    genericIrName: string | undefined,
+    appendPos: boolean,
+  ): string => {
+    const id = sliceCheckSeq++;
+    const paramNames: string[] = [];
+    const argValues: string[] = [];
+    const forwardedArgs: string[] = [];
+    const argParamByIndex = new Map<number, string>();
+
+    for (let i = 0; i < call.arguments.length; i++) {
+      const arg = call.arguments[i]!;
+      if (arg.kind === SyntaxKind.SpreadElement) {
+        const pName = `${natId}_c${id}_s${i}`;
+        paramNames.push(pName);
+        argValues.push(`[...${renderNode((arg as ts.SpreadElement).expression)}]`);
+        forwardedArgs.push(`...${pName}`);
+      } else {
+        const pName = `${natId}_c${id}_a${i}`;
+        paramNames.push(pName);
+        argValues.push(renderNode(arg));
+        forwardedArgs.push(pName);
+        argParamByIndex.set(i, pName);
+      }
+    }
+    if (appendPos) {
+      forwardedArgs.push(posLit(call));
+    }
+
+    const checks: string[] = [];
+    for (const grp of groups) {
+      for (let i = 0; i < grp.length; i++) {
+        for (let j = i + 1; j < grp.length; j++) {
+          const a = grp[i]!;
+          const b = grp[j]!;
+          if (!a.mut && !b.mut) continue;
+          const pa = argParamByIndex.get(a.argIndex);
+          const pb = argParamByIndex.get(b.argIndex);
+          if (!pa || !pb) continue;
+          const anchor = a.mut ? a.anchorNode : b.anchorNode;
+          const lc = sf.getLineAndCharacterOfPosition(anchor.getStart(sf));
+          checks.push(
+            `${natId}.checkSliceOverlap(${pa}, ${pb}, ${JSON.stringify(displayFile)}, ${lc.line + 1}, ${lc.character + 1})`,
+          );
+        }
+      }
+    }
+
+    const argsJoined = forwardedArgs.join(", ");
+    const checksPrefix = checks.length > 0 ? `${checks.join(", ")}, ` : "";
+    const checksSemi = checks.length > 0 ? `${checks.join("; ")}; ` : "";
+
+    if (genericIrName !== undefined) {
+      const valTail = argValues.length > 0 ? `, ${argValues.join(", ")}` : "";
+      return `${natId}.run((${paramNames.join(", ")}) => (${checksPrefix}${natId}.inst[${JSON.stringify(genericIrName)}](${argsJoined}))${valTail})`;
+    }
+
+    const chain = collectOptionalChain(call);
+    if (chain.hasOptional) {
+      const stepHasAwaitOrYield = chain.steps.some((step) => {
+        if (step.kind === "elem") return containsDirectAwaitOrYield(step.node.argumentExpression);
+        if (step.kind === "call") return step.node.arguments.some(containsDirectAwaitOrYield);
+        return false;
+      });
+      if (!stepHasAwaitOrYield) {
+        const curVar = `${natId}_c${id}_v`;
+        const recvVar = `${natId}_c${id}_r`;
+        const stmts: string[] = [];
+        const baseIsSuper = unwrapParens(chain.base).kind === SyntaxKind.SuperKeyword;
+        let hasRecvVar = false;
+        let activeRecv: string | undefined;
+
+        for (let sIdx = 0; sIdx < chain.steps.length - 1; sIdx++) {
+          const step = chain.steps[sIdx]!;
+          const nextIsCall = chain.steps[sIdx + 1]!.kind === "call";
+          if (step.kind === "prop") {
+            const propText = sf.text.slice(step.node.name.getStart(sf), step.node.name.getEnd());
+            if (sIdx === 0 && baseIsSuper) {
+              stmts.push(`let ${curVar} = super.${propText};`);
+              activeRecv = nextIsCall ? "this" : undefined;
+            } else {
+              if (step.optional) stmts.push(`if (${curVar} == null) return undefined;`);
+              if (nextIsCall) {
+                stmts.push(`${hasRecvVar ? "" : "let "}${recvVar} = ${curVar};`);
+                hasRecvVar = true;
+                activeRecv = recvVar;
+              } else {
+                activeRecv = undefined;
+              }
+              stmts.push(`${curVar} = ${curVar}.${propText};`);
+            }
+          } else if (step.kind === "elem") {
+            const keyExpr = renderNode(step.node.argumentExpression);
+            if (sIdx === 0 && baseIsSuper) {
+              stmts.push(`let ${curVar} = super[${keyExpr}];`);
+              activeRecv = nextIsCall ? "this" : undefined;
+            } else {
+              if (step.optional) stmts.push(`if (${curVar} == null) return undefined;`);
+              if (nextIsCall) {
+                stmts.push(`${hasRecvVar ? "" : "let "}${recvVar} = ${curVar};`);
+                hasRecvVar = true;
+                activeRecv = recvVar;
+              } else {
+                activeRecv = undefined;
+              }
+              stmts.push(`${curVar} = ${curVar}[${keyExpr}];`);
+            }
+          } else {
+            if (step.optional) stmts.push(`if (${curVar} == null) return undefined;`);
+            const midArgs = step.node.arguments.map((a) => renderNode(a)).join(", ");
+            stmts.push(
+              activeRecv !== undefined
+                ? `${curVar} = ${curVar}.call(${activeRecv}${midArgs ? `, ${midArgs}` : ""});`
+                : `${curVar} = ${curVar}(${midArgs});`,
+            );
+            activeRecv = undefined;
+          }
+        }
+
+        const finalStep = chain.steps[chain.steps.length - 1]!;
+        if (finalStep.optional) stmts.push(`if (${curVar} == null) return undefined;`);
+        for (let i = 0; i < paramNames.length; i++) {
+          stmts.push(`const ${paramNames[i]!} = ${argValues[i]!};`);
+        }
+        stmts.push(`if (typeof ${curVar} !== "function") return ${curVar}();`);
+        for (const chk of checks) stmts.push(`${chk};`);
+        stmts.push(
+          activeRecv !== undefined
+            ? `return ${curVar}.call(${activeRecv}${argsJoined ? `, ${argsJoined}` : ""});`
+            : `return ${curVar}(${argsJoined});`,
+        );
+
+        return baseIsSuper
+          ? `${natId}.run(() => { ${stmts.join(" ")} })`
+          : `${natId}.run((${curVar}) => { ${stmts.join(" ")} }, ${renderNode(chain.base)})`;
+      }
+    }
+
+    // shortcut: optional-chain calls whose arguments directly contain `await`/`yield` evaluate arguments before checking nullishness so outer `await`/`yield` stays valid.
+    const callee = unwrapParens(call.expression);
+    if (callee.kind === SyntaxKind.PropertyAccessExpression) {
+      const pa = callee as ts.PropertyAccessExpression;
+      const recv = unwrapParens(pa.expression);
+      const propText = sf.text.slice(pa.name.getStart(sf), pa.name.getEnd());
+      if (recv.kind === SyntaxKind.SuperKeyword) {
+        const valTail = argValues.length > 0 ? `, ${argValues.join(", ")}` : "";
+        if (call.questionDotToken) {
+          const fnParam = `${natId}_c${id}_f`;
+          return `${natId}.run((${paramNames.join(", ")}) => { const ${fnParam} = super.${propText}; if (${fnParam} == null) return undefined; ${checksSemi}return ${fnParam}.call(this${argsJoined ? `, ${argsJoined}` : ""}); }${valTail})`;
+        }
+        return `${natId}.run((${paramNames.join(", ")}) => (${checksPrefix}super.${propText}(${argsJoined}))${valTail})`;
+      }
+      const recvParam = `${natId}_c${id}_r`;
+      const allParams = [recvParam, ...paramNames].join(", ");
+      const allValues = [renderNode(pa.expression), ...argValues].join(", ");
+      const recvOpt =
+        call.expression.kind !== SyntaxKind.ParenthesizedExpression &&
+        (Boolean(pa.questionDotToken) || hasUnparenQuestionDot(pa.expression));
+      if (call.questionDotToken || recvOpt) {
+        const fnParam = `${natId}_c${id}_f`;
+        const recvGuard = recvOpt ? `if (${recvParam} == null) return undefined; ` : "";
+        const callGuard = call.questionDotToken ? `if (${fnParam} == null) return undefined; ` : "";
+        return `${natId}.run((${allParams}) => { ${recvGuard}const ${fnParam} = ${recvParam}.${propText}; ${callGuard}if (typeof ${fnParam} !== "function") return ${fnParam}(); ${checksSemi}return ${fnParam}.call(${recvParam}${argsJoined ? `, ${argsJoined}` : ""}); }, ${allValues})`;
+      }
+      return `${natId}.run((${allParams}) => (${checksPrefix}${recvParam}.${propText}(${argsJoined})), ${allValues})`;
+    }
+
+    if (callee.kind === SyntaxKind.ElementAccessExpression) {
+      const ea = callee as ts.ElementAccessExpression;
+      const recv = unwrapParens(ea.expression);
+      const keyParam = `${natId}_c${id}_k`;
+      if (recv.kind === SyntaxKind.SuperKeyword) {
+        const allParams = [keyParam, ...paramNames].join(", ");
+        const allValues = [renderNode(ea.argumentExpression), ...argValues].join(", ");
+        if (call.questionDotToken) {
+          const fnParam = `${natId}_c${id}_f`;
+          return `${natId}.run((${allParams}) => { const ${fnParam} = super[${keyParam}]; if (${fnParam} == null) return undefined; ${checksSemi}return ${fnParam}.call(this${argsJoined ? `, ${argsJoined}` : ""}); }, ${allValues})`;
+        }
+        return `${natId}.run((${allParams}) => (${checksPrefix}super[${keyParam}](${argsJoined})), ${allValues})`;
+      }
+      const recvParam = `${natId}_c${id}_r`;
+      const allParams = [recvParam, keyParam, ...paramNames].join(", ");
+      const allValues = [
+        renderNode(ea.expression),
+        renderNode(ea.argumentExpression),
+        ...argValues,
+      ].join(", ");
+      const recvOpt =
+        call.expression.kind !== SyntaxKind.ParenthesizedExpression &&
+        (Boolean(ea.questionDotToken) || hasUnparenQuestionDot(ea.expression));
+      if (call.questionDotToken || recvOpt) {
+        const fnParam = `${natId}_c${id}_f`;
+        const recvGuard = recvOpt ? `if (${recvParam} == null) return undefined; ` : "";
+        const callGuard = call.questionDotToken ? `if (${fnParam} == null) return undefined; ` : "";
+        return `${natId}.run((${allParams}) => { ${recvGuard}const ${fnParam} = ${recvParam}[${keyParam}]; ${callGuard}if (typeof ${fnParam} !== "function") return ${fnParam}(); ${checksSemi}return ${fnParam}.call(${recvParam}${argsJoined ? `, ${argsJoined}` : ""}); }, ${allValues})`;
+      }
+      return `${natId}.run((${allParams}) => (${checksPrefix}${recvParam}[${keyParam}](${argsJoined})), ${allValues})`;
+    }
+
+    const fnParam = `${natId}_c${id}_f`;
+    const allParams = [fnParam, ...paramNames].join(", ");
+    const allValues = [renderNode(call.expression), ...argValues].join(", ");
+    const bareOpt =
+      Boolean(call.questionDotToken) ||
+      (call.expression.kind !== SyntaxKind.ParenthesizedExpression &&
+        hasUnparenQuestionDot(call.expression));
+    if (bareOpt) {
+      return `${natId}.run((${allParams}) => { if (${fnParam} == null) return undefined; if (typeof ${fnParam} !== "function") return ${fnParam}(); ${checksSemi}return ${fnParam}(${argsJoined}); }, ${allValues})`;
+    }
+    return `${natId}.run((${allParams}) => (${checksPrefix}${fnParam}(${argsJoined})), ${allValues})`;
+  };
 
   const spliceChildren = (
     n: Node,
@@ -667,6 +1078,22 @@ export function emitManagedJs(
     }
     if (droppedStmts.has(n)) {
       return preserveNewlines(origText, ";");
+    }
+    const strictRepl = strictFnReplacements.get(n as ts.FunctionDeclaration);
+    if (strictRepl) {
+      const namePart = strictRepl.name ? ` ${strictRepl.name}` : "";
+      if (strictRepl.kind === "bridge") {
+        const argParam = `${natId}_a`;
+        return preserveNewlines(
+          origText,
+          `${strictRepl.prefix}function${namePart}(...${argParam}) { return ${natId}.inst[${JSON.stringify(strictRepl.irName)}](...${argParam}); }`,
+        );
+      }
+      const label = strictRepl.name || "<anonymous>";
+      return preserveNewlines(
+        origText,
+        `${strictRepl.prefix}function${namePart}() { throw new Error(${JSON.stringify(`Generic strict/rt function '${label}' cannot be invoked directly at runtime`)}); }`,
+      );
     }
     const ensuresRewrite = ensuresStmtRewrites.get(n as ts.ExpressionStatement);
     if (ensuresRewrite) {
@@ -735,6 +1162,21 @@ export function emitManagedJs(
           `${rtId}.panic(${renderNode(call.arguments[0]!)}, ${posLit(call)})`,
         );
       }
+      const sliceGroups = sliceGroupCalls.get(call);
+      const genericIrName = genericCallRewrites.get(call);
+      if (sliceGroups && sliceGroups.length > 0) {
+        return preserveNewlines(
+          origText,
+          renderSliceCheckedCall(call, sliceGroups, genericIrName, testMethodCalls.has(call)),
+        );
+      }
+      if (genericIrName !== undefined) {
+        const argsStr = call.arguments.map((a) => renderNode(a)).join(", ");
+        return preserveNewlines(
+          origText,
+          `${natId}.inst[${JSON.stringify(genericIrName)}](${argsStr})`,
+        );
+      }
       if (testMethodCalls.has(call)) {
         const calleeStr = renderNode(call.expression);
         const argsStr = call.arguments.map((a) => renderNode(a)).join(", ");
@@ -794,8 +1236,15 @@ export function emitManagedJs(
   };
 
   let patchedTs = dirtyNodes.has(sf) ? spliceChildren(sf, 0, sf.text.length) : sf.text;
+  const injectedImports: string[] = [];
   if (needsRuntime) {
-    const importStmt = `import * as ${rtId} from ${JSON.stringify(coreSpecifier)};`;
+    injectedImports.push(`import * as ${rtId} from ${JSON.stringify(coreSpecifier)};`);
+  }
+  if (needsNative && nativeBridge) {
+    injectedImports.push(`import * as ${natId} from ${JSON.stringify(nativeBridge.specifier)};`);
+  }
+  if (injectedImports.length > 0) {
+    const importStmt = injectedImports.join(" ");
     const insertOff = findRuntimeInsertOffset(sf);
     if (insertOff === 0) {
       patchedTs = `${importStmt} ${patchedTs}`;
@@ -898,7 +1347,7 @@ async function runTestFileNow(
 
   try {
     const graphFiles = collectLocalTsGraph(absEntry, session, opts?.tsconfigPath);
-    const checked = checkFiles(graphFiles, {
+    const checked = checkFilesWithStrict(graphFiles, {
       session,
       ...(opts?.tsconfigPath ? { tsconfigPath: opts.tsconfigPath } : {}),
     });
@@ -906,6 +1355,15 @@ async function runTestFileNow(
     if (diagnostics.some((d) => d.severity === "error")) {
       return { diagnostics, results: [], skipped: 0, files: graphFiles };
     }
+
+    const irEntries = graphFiles.map((f) => {
+      const absF = resolve(f);
+      return {
+        host: checked.hostsByFile.get(absF)!,
+        strict: checked.strictByFile.get(absF)!,
+      };
+    });
+    const ir = lowerCheckedProgramToIr(irEntries);
 
     const coreEntry = resolveTriadCoreEntry(dirname(absEntry));
     const tmpDir = mkdtempSync(join(tmpdir(), "triad-test-"));
@@ -926,6 +1384,16 @@ async function runTestFileNow(
         coreUrl = pathToFileURL(outCorePath).href;
       }
 
+      // Pure-managed programs (`ir.fns.length === 0`) skip native compilation entirely.
+      let nativeUrl: string | undefined;
+      if (ir.fns.length > 0) {
+        const cSource = emitNodeAddonC(ir);
+        const built = buildNativeAddon(cSource, opts?.nativeOptions);
+        const nativePath = join(tmpDir, "__triad_native.mjs");
+        writeFileSync(nativePath, renderNativeBridgeModule(coreUrl, built.path), "utf8");
+        nativeUrl = pathToFileURL(nativePath).href;
+      }
+
       const outUrlByFile = new Map<string, string>();
       const outPathByFile = new Map<string, string>();
       const canonicalToGraph = new Map<string, string>();
@@ -939,23 +1407,27 @@ async function runTestFileNow(
         canonicalToGraph.set(safeRealpath(f), f);
       }
 
-      const opened = session.openForFiles(graphFiles, opts?.tsconfigPath);
       const canonicalSkip = new Set<string>();
       for (const s of opts?.skipTestFiles ?? []) {
         canonicalSkip.add(safeRealpath(s));
       }
 
       for (const f of graphFiles) {
-        const host = opened.hostsByFile.get(f)!;
-        const realF = safeRealpath(f);
+        const absF = resolve(f);
+        const host = checked.hostsByFile.get(absF)!;
+        const strict = checked.strictByFile.get(absF);
+        const realF = safeRealpath(absF);
         const includeFileTests = all ? !canonicalSkip.has(realF) : f === absEntry;
         const displayFile = f === absEntry ? entryFile : f;
 
-        const emitted = emitManagedJs(host, f, {
+        const emitted = emitManagedJs(host, absF, {
           includeTests: includeFileTests,
           displayFile,
           coreSpecifier: coreUrl,
           sourcemap: "inline",
+          ...(nativeUrl
+            ? { native: { specifier: nativeUrl, ir, ...(strict ? { strict } : {}) } }
+            : {}),
           resolveImport(spec, fromFile) {
             if (spec === "@triad/core") return coreUrl;
             const local = resolveLocalSpecifier(spec, fromFile);

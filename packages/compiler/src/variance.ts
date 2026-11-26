@@ -29,10 +29,11 @@ import {
 type VariancePosition = "direct" | "contravariant-param" | "nested";
 
 export interface VarianceViolation {
-  readonly kind: "mutable-array-covariance" | "mutable-tuple-covariance";
+  readonly kind: "mutable-array-covariance" | "mutable-tuple-covariance" | "owned-struct-readonly";
   readonly source: string;
   readonly target: string;
   readonly position: VariancePosition;
+  readonly field?: string;
 }
 
 type CallArgTarget =
@@ -178,6 +179,50 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
     return undefined;
   };
 
+  const CHECK_FLAGS_READONLY = 1 << 3;
+  const CHECK_FLAGS_SYNTHETIC = (1 << 1) | (1 << 2);
+  const CHECK_FLAGS_MAPPED = 1 << 18;
+
+  const isReadonlyPropertySymbol = (prop: TsSymbol): boolean => {
+    if ((prop.checkFlags & CHECK_FLAGS_READONLY) !== 0) return true;
+    // Mapped/synthetic symbols encode final readonly status in CheckFlags.Readonly (even when `-readonly` strips an underlying decl modifier).
+    if ((prop.checkFlags & (CHECK_FLAGS_MAPPED | CHECK_FLAGS_SYNTHETIC)) !== 0) return false;
+    return prop.declarations.some((d) => {
+      const r = d.resolve();
+      if (!r) return false;
+      const mods = (r as { readonly modifiers?: readonly Node[] }).modifiers;
+      if (mods?.some((m) => m.kind === SyntaxKind.ReadonlyKeyword)) return true;
+      return (
+        r.kind === SyntaxKind.GetAccessor &&
+        !prop.declarations.some((od) => od.kind === SyntaxKind.SetAccessor)
+      );
+    });
+  };
+
+  const isOwnedStructType = (t: Type): boolean => {
+    if (t.isUnionType()) return false;
+    const aliasSym = t.getAliasSymbol();
+    if (aliasSym?.name === "OwnedStruct" && aliasSym.declarations.some((d) => host.isTriadCorePath(d.path))) {
+      return true;
+    }
+    if ((t.flags & (TypeFlags.Object | TypeFlags.Intersection)) !== 0) {
+      const marker = checker.getPropertyOfType(t, "__triadOwnedStruct");
+      if (marker && marker.declarations.some((d) => host.isTriadCorePath(d.path))) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const isOwnedStructMetaProp = (prop: TsSymbol): boolean => {
+    if (prop.name === "__triadOwnedStruct" || prop.name === "dispose") return true;
+    if (prop.name.startsWith("__@dispose") || prop.name === "[Symbol.dispose]") return true;
+    return (
+      prop.declarations.length > 0 &&
+      prop.declarations.every((d) => host.isTriadCorePath(d.path) || isFromDefaultLibrary(d))
+    );
+  };
+
   const containsMutableArrayOrTuple = makeCachedTypePredicate((root, seen, cache) => {
     const visit = (t: Type): boolean => {
       if ((t.flags & PRIMITIVE_OR_BOTTOM_FLAGS) !== 0 || isErrorType(t)) return false;
@@ -185,7 +230,7 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
       if (hit !== undefined) return hit;
       if (seen.has(t.id)) return false;
       seen.add(t.id);
-      if (isMutableArrayType(t) || isMutableTupleType(t)) return true;
+      if (isMutableArrayType(t) || isMutableTupleType(t) || isOwnedStructType(t)) return true;
       if (t.isUnionType() || t.isIntersectionType()) {
         return (t.getTypes() ?? []).some(visit);
       }
@@ -376,6 +421,34 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
         if (v && !firstViolation) firstViolation = v;
       }
       return firstViolation;
+    }
+
+    if (isOwnedStructType(target)) {
+      if (isOwnedStructType(source)) {
+        const nestedPos: VariancePosition =
+          position === "contravariant-param" ? "contravariant-param" : "nested";
+        for (const tProp of checker.getPropertiesOfType(target)) {
+          if (excludedTargetProps?.has(tProp.name) || isOwnedStructMetaProp(tProp)) continue;
+          const sProp = checker.getPropertyOfType(source, tProp.name);
+          if (!sProp) continue;
+          if (isReadonlyPropertySymbol(sProp) && !isReadonlyPropertySymbol(tProp)) {
+            return {
+              kind: "owned-struct-readonly",
+              source: checker.typeToString(source),
+              target: checker.typeToString(target),
+              position,
+              field: tProp.name,
+            };
+          }
+          const tPropType = safeGetTypeOfSymbol(tProp);
+          const sPropType = safeGetTypeOfSymbol(sProp);
+          if (tPropType && sPropType && containsMutableArrayOrTuple(tPropType)) {
+            const pv = findMutableVarianceViolation(sPropType, tPropType, seen, undefined, nestedPos);
+            if (pv) return pv;
+          }
+        }
+      }
+      return undefined;
     }
 
     if (target.isIntersectionType()) {
@@ -1136,10 +1209,60 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
     return exact.length > 0 ? exact : matching;
   };
 
+  /** Checks `Mut<OwnedStruct<...>>` invariance: widening a mutable nested `OwnedStruct` field to `readonly` is unsound under `Mut`. */
+  const findOwnedStructMutInvarianceViolation = (
+    source: Type,
+    target: Type,
+    seen = new Set<string>(),
+  ): VarianceViolation | undefined => {
+    if (source.id === target.id) return undefined;
+    if (isErrorType(source) || isErrorType(target) || isAnyType(source) || isAnyType(target)) {
+      return undefined;
+    }
+    const key = `${source.id}:${target.id}`;
+    if (seen.has(key)) return undefined;
+    seen.add(key);
+    if (!isOwnedStructType(source) || !isOwnedStructType(target)) return undefined;
+    for (const tProp of checker.getPropertiesOfType(target)) {
+      if (isOwnedStructMetaProp(tProp)) continue;
+      const sProp = checker.getPropertyOfType(source, tProp.name);
+      if (!sProp) continue;
+      const tPropType = safeGetTypeOfSymbol(tProp);
+      const sPropType = safeGetTypeOfSymbol(sProp);
+      if (!tPropType || !sPropType || !isOwnedStructType(tPropType) || !isOwnedStructType(sPropType)) {
+        continue;
+      }
+      if (!isReadonlyPropertySymbol(tProp)) {
+        const rev = findMutableVarianceViolation(tPropType, sPropType);
+        if (rev?.kind === "owned-struct-readonly") {
+          return {
+            kind: "owned-struct-readonly",
+            source: checker.typeToString(source),
+            target: checker.typeToString(target),
+            position: "direct",
+            field: tProp.name,
+          };
+        }
+      }
+      const nested = findOwnedStructMutInvarianceViolation(sPropType, tPropType, seen);
+      if (nested) {
+        return {
+          ...nested,
+          source: checker.typeToString(source),
+          target: checker.typeToString(target),
+          field: nested.field ? `${tProp.name}.${nested.field}` : tProp.name,
+        };
+      }
+    }
+    return undefined;
+  };
+
   return {
     containsMutableArrayOrTuple,
     findMutableVarianceViolation: (s: Type, t: Type, excluded?: ReadonlySet<string>) =>
       findMutableVarianceViolation(s, t, new Set<string>(), excluded, "direct"),
+    findOwnedStructMutInvarianceViolation: (s: Type, t: Type) =>
+      findOwnedStructMutInvarianceViolation(s, t),
     getDeclaredTargetType,
     getSetterParamTypeOfSymbol,
     getTargetPropertyTypes: (t: Type, name: string) => getTargetPropertyTypes(t, name),

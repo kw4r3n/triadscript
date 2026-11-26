@@ -1087,4 +1087,113 @@ export const nestedP: Promise<Base[]> = subPromise;
     expect(e2005[2]?.data?.context).toBe("nested");
     expect(e2005[2]?.message).toContain("nested covariant use of mutable array 'Sub[]' as 'Base[]'");
   });
+
+  test("managed OwnedStruct readonly stripping rejected with E2005 while mutable->readonly widening passes", () => {
+    const dir = makeTempDir("triad-var-ownedstruct-ro-");
+    const file = join(dir, "ownedstruct-ro.ts");
+    writeFileSync(
+      file,
+      `
+import type { Mut, OwnedStruct, Ref, i32 } from "@triad/core";
+
+function readRo(b: Ref<OwnedStruct<{ readonly x: i32 }>>): i32 {
+  return b.x;
+}
+function mutBox(b: Mut<OwnedStruct<{ x: i32 }>>): void {
+  b.x = 5 as i32;
+}
+function mutNested(b: Mut<OwnedStruct<{ inner: OwnedStruct<{ x: i32 }> }>>): void {
+  b.inner.x = 5 as i32;
+}
+
+export function okManagedWiden(
+  m: Mut<OwnedStruct<{ x: i32 }>>,
+  ownedM: OwnedStruct<{ x: i32 }>,
+): i32 {
+  const ro: OwnedStruct<{ readonly x: i32 }> = ownedM;
+  return readRo(m) + ro.x;
+}
+
+export function badManagedStrip(
+  ro: Mut<OwnedStruct<{ readonly x: i32 }>>,
+  ownedRo: OwnedStruct<{ readonly x: i32 }>,
+  roUtil: Mut<OwnedStruct<Readonly<{ x: i32 }>>>,
+  nestedRo: Mut<OwnedStruct<{ inner: OwnedStruct<{ readonly x: i32 }> }>>,
+): void {
+  mutBox(ro);
+  mutBox(roUtil);
+  const stripped: OwnedStruct<{ x: i32 }> = ownedRo;
+  mutNested(nestedRo);
+  void stripped;
+}
+`,
+    );
+    const res = checkFile(file);
+    expect(res.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    const e2005 = res.diagnostics.filter((d) => d.code === "E2005");
+    expect(e2005.length).toBe(4);
+    for (const d of e2005) {
+      expect(d.data?.kind).toBe("owned-struct-readonly");
+    }
+
+    // Nested OwnedStruct Mut invariance (managed->strict, managed->managed, 3-level nested) + mapped/utility types
+    const nestedFile = join(dir, "ownedstruct-mut-nested.ts");
+    writeFileSync(
+      nestedFile,
+      `
+import type { Mut, OwnedStruct, Ref, i32 } from "@triad/core";
+
+type RoBox = { readonly x: i32; readonly y: i32 };
+type Mutable<T> = { -readonly [K in keyof T]: T[K] };
+
+function strictMutNested(b: Mut<OwnedStruct<{ inner: OwnedStruct<{ readonly x: i32 }> }>>): i32 {
+  "use rt";
+  return b.inner.x;
+}
+function managedMutNested(b: Mut<OwnedStruct<{ inner: OwnedStruct<{ readonly x: i32 }> }>>): i32 {
+  return b.inner.x;
+}
+function managedRefNested(b: Ref<OwnedStruct<{ inner: OwnedStruct<{ readonly x: i32 }> }>>): i32 {
+  return b.inner.x;
+}
+function managedMutRoOuter(b: Mut<OwnedStruct<{ readonly inner: OwnedStruct<{ readonly x: i32 }> }>>): i32 {
+  return b.inner.x;
+}
+function managedMutDeep(
+  b: Mut<OwnedStruct<{ readonly mid: OwnedStruct<{ inner: OwnedStruct<{ readonly x: i32 }> }> }>>,
+): i32 {
+  return b.mid.inner.x;
+}
+
+export function okNestedWiden(
+  s: OwnedStruct<{ inner: OwnedStruct<{ x: i32 }> }>,
+): i32 {
+  return managedRefNested(s) + managedMutRoOuter(s);
+}
+
+export function badNestedAndUtility(
+  s: OwnedStruct<{ inner: OwnedStruct<{ x: i32 }> }>,
+  deep: OwnedStruct<{ readonly mid: OwnedStruct<{ inner: OwnedStruct<{ x: i32 }> }> }>,
+  roPick: OwnedStruct<Pick<RoBox, "x">>,
+  roOmit: OwnedStruct<Omit<RoBox, "y">>,
+  roBase: OwnedStruct<RoBox>,
+): void {
+  void strictMutNested(s);
+  void managedMutNested(s);
+  void managedMutDeep(deep);
+  const a: OwnedStruct<{ x: i32 }> = roPick;
+  const b: OwnedStruct<{ x: i32 }> = roOmit;
+  const c: OwnedStruct<Mutable<RoBox>> = roBase;
+  void a; void b; void c;
+}
+`,
+    );
+    const nRes = checkFile(nestedFile);
+    expect(nRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    const nE2005 = nRes.diagnostics.filter((d) => d.code === "E2005");
+    expect(nE2005.length).toBe(6);
+    for (const d of nE2005) {
+      expect(d.data?.kind).toBe("owned-struct-readonly");
+    }
+  });
 });

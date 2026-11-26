@@ -1,6 +1,8 @@
 // TypeNode, interface/alias hierarchy, module constant, signature resolution, and instantiated type validation for strict/rt.
-import { isAsyncFn, unwrapParens } from "./ast-utils.ts";
+import { isAsConst, isAsyncFn, unwrapParens } from "./ast-utils.ts";
 import {
+  ALLOWED_MATH_CONSTS,
+  ALLOWED_NUMBER_CONSTS,
   MAX_MONO_DEPTH,
   getFunctionDeclLayer,
   getSourceFileOf,
@@ -27,8 +29,11 @@ import {
   checkNumericLiteralRange,
   formatStrictType,
   handleT,
+  isAssignableStrictType,
   isBorrowStrictType,
+  isBorrowableStrictType,
   isCopyStrictType,
+  isNumericMismatch,
   isOwnedStrictType,
   isValidOwnedStructFieldType,
   mutT,
@@ -49,7 +54,7 @@ import {
   type StrictType,
   type TaggedVariant,
 } from "./strict-types.ts";
-import { SyntaxKind, type Node, type TsSymbol, type ts } from "./ts-host.ts";
+import { NodeFlags, SyntaxKind, type Node, type TsSymbol, type ts } from "./ts-host.ts";
 
 function resolveMembers(
   ctx: StrictCheckContext,
@@ -316,8 +321,12 @@ function resolveCoreTypeRef(
   if (name === "Ref" || name === "Mut") {
     const inner = resolveArg(0);
     if (inner.k === "error") return ERR_T;
-    if (inner.k === "ref" || inner.k === "mut" || inner.k === "void" || inner.k === "never" || inner.k === "alloc") {
-      ctx.emitStrict("E4002", rNode, `Cannot wrap '${formatStrictType(inner)}' in '${name}<T>'`);
+    if (!isBorrowableStrictType(inner)) {
+      ctx.emitStrict(
+        "E4002",
+        rNode,
+        `'${name}<T>' can only wrap Slice, Vec, Pool, Arena, or OwnedStruct (got '${formatStrictType(inner)}')`,
+      );
       return ERR_T;
     }
     return name === "Ref" ? refT(inner) : mutT(inner);
@@ -735,6 +744,242 @@ export function parseFnSig(
   }
 }
 
+function unwrapConstExpr(node: Node): Node {
+  let cur = unwrapParens(node);
+  while (cur.kind === SyntaxKind.AsExpression && isAsConst(cur as ts.AsExpression)) {
+    cur = unwrapParens((cur as ts.AsExpression).expression);
+  }
+  return cur;
+}
+
+function validateModuleConstInit(
+  ctx: StrictCheckContext,
+  expr: Node,
+  targetTy: StrictType | undefined,
+  layer: "strict" | "rt",
+  reportNode: Node,
+  seen: Set<ts.VariableDeclaration>,
+): StrictType | undefined {
+  const inner = unwrapConstExpr(expr);
+  const rSite = getSourceFileOf(inner) === ctx.sf ? inner : reportNode;
+
+  const lit = isSimpleLiteralExpr(inner);
+  if (lit) {
+    if (targetTy) {
+      const targetNum: NumType | undefined =
+        targetTy.k === "num"
+          ? targetTy.name
+          : targetTy.k === "option" && targetTy.inner.k === "num"
+            ? targetTy.inner.name
+            : undefined;
+      if (targetNum) {
+        const err = checkNumericLiteralRange(targetNum, lit.raw, lit.negated, lit.isBigInt);
+        if (err) ctx.emitStrict("E2008", rSite, err, { target: targetNum });
+        return numT(targetNum);
+      }
+    }
+    if (lit.isBigInt) return undefined;
+    return F64_T;
+  }
+
+  if (inner.kind === SyntaxKind.TrueKeyword || inner.kind === SyntaxKind.FalseKeyword) {
+    return BOOL_T;
+  }
+  if (inner.kind === SyntaxKind.NullKeyword) {
+    return NULL_T;
+  }
+  if (inner.kind === SyntaxKind.StringLiteral || inner.kind === SyntaxKind.NoSubstitutionTemplateLiteral) {
+    return strLitT((inner as ts.StringLiteral).text);
+  }
+  if (inner.kind === SyntaxKind.Identifier) {
+    const id = inner as ts.Identifier;
+    if (id.text === "undefined") return UNDEF_T;
+    const sym = ctx.resolveSymbol(id);
+    const vd = sym?.declarations
+      .map((d) => d.resolve())
+      .find((d): d is ts.VariableDeclaration => d?.kind === SyntaxKind.VariableDeclaration);
+    if (
+      vd &&
+      vd.parent?.kind === SyntaxKind.VariableDeclarationList &&
+      (vd.parent.flags & NodeFlags.Const) !== 0 &&
+      vd.parent.parent?.parent?.kind === SyntaxKind.SourceFile &&
+      !seen.has(vd)
+    ) {
+      return resolveModuleConstTypeInner(ctx, vd, layer, reportNode, seen);
+    }
+    return undefined;
+  }
+  if (inner.kind === SyntaxKind.PropertyAccessExpression) {
+    const pa = inner as ts.PropertyAccessExpression;
+    const base = unwrapParens(pa.expression);
+    if (ctx.isAmbientDefaultLibId(base, "Math") && ALLOWED_MATH_CONSTS.has(pa.name.text)) {
+      return F64_T;
+    }
+    if (ctx.isAmbientDefaultLibId(base, "Number") && ALLOWED_NUMBER_CONSTS.has(pa.name.text)) {
+      return F64_T;
+    }
+    return undefined;
+  }
+  if (inner.kind === SyntaxKind.CallExpression) {
+    const ce = inner as ts.CallExpression;
+    const callee = unwrapParens(ce.expression);
+    const coreName =
+      callee.kind === SyntaxKind.Identifier || callee.kind === SyntaxKind.PropertyAccessExpression
+        ? ctx.resolveCoreName(callee)
+        : undefined;
+    if (coreName && NUM_TYPE_SET.has(coreName) && ce.arguments.length === 1) {
+      const arg = unwrapConstExpr(ce.arguments[0]!);
+      const argLit = isSimpleLiteralExpr(arg);
+      if (argLit) {
+        if (argLit.isBigInt) {
+          const asI64 = checkNumericLiteralRange("i64", argLit.raw, argLit.negated, true);
+          const asU64 = checkNumericLiteralRange("u64", argLit.raw, argLit.negated, true);
+          if (asI64 && asU64) ctx.emitStrict("E2008", rSite, asI64);
+        } else {
+          const v = Number(argLit.raw.replaceAll("_", ""));
+          if (!Number.isFinite(v)) ctx.emitStrict("E2008", rSite, `Numeric literal '${argLit.raw}' is not finite`);
+        }
+        return numT(coreName as NumType);
+      }
+      const innerTy = validateModuleConstInit(ctx, arg, undefined, layer, reportNode, seen);
+      if (innerTy && innerTy.k === "num") {
+        return numT(coreName as NumType);
+      }
+    }
+    return undefined;
+  }
+  if (inner.kind === SyntaxKind.ObjectLiteralExpression) {
+    const ol = inner as ts.ObjectLiteralExpression;
+    if (ol.properties.length === 0) return undefined;
+    let targetRec: Extract<StrictType, { readonly k: "record" }> | undefined;
+    const innerTarget = targetTy?.k === "option" ? targetTy.inner : targetTy;
+    if (innerTarget?.k === "record" && !innerTarget.ownedStruct) targetRec = innerTarget;
+    else if (innerTarget?.k === "taggedUnion") {
+      for (const p of ol.properties) {
+        if (p.kind === SyntaxKind.PropertyAssignment && getStaticPropName(p.name) === "kind") {
+          const vInner = unwrapConstExpr((p as ts.PropertyAssignment).initializer);
+          if (vInner.kind === SyntaxKind.StringLiteral) {
+            const vr = innerTarget.variants.find((v) => v.tag === (vInner as ts.StringLiteral).text);
+            if (vr) targetRec = recordT(vr.fields, false) as Extract<StrictType, { readonly k: "record" }>;
+          }
+        }
+      }
+    }
+    const fields: StrictField[] = [];
+    for (const p of ol.properties) {
+      if (p.kind === SyntaxKind.PropertyAssignment) {
+        const pa = p as ts.PropertyAssignment;
+        const name = getStaticPropName(pa.name);
+        if (!name) return undefined;
+        const fTarget = targetRec?.fields.find((f) => f.name === name)?.type;
+        const valTy = validateModuleConstInit(ctx, pa.initializer, fTarget, layer, reportNode, seen);
+        if (!valTy || valTy.k === "error") return undefined;
+        fields.push({ name, type: fTarget && isAssignableStrictType(valTy, fTarget) ? fTarget : valTy, readonly: true });
+      } else if (p.kind === SyntaxKind.ShorthandPropertyAssignment) {
+        const sp = p as ts.ShorthandPropertyAssignment;
+        if (sp.name.kind !== SyntaxKind.Identifier) return undefined;
+        const name = (sp.name as ts.Identifier).text;
+        const fTarget = targetRec?.fields.find((f) => f.name === name)?.type;
+        const valTy = validateModuleConstInit(ctx, sp.name, fTarget, layer, reportNode, seen);
+        if (!valTy || valTy.k === "error") return undefined;
+        fields.push({ name, type: fTarget && isAssignableStrictType(valTy, fTarget) ? fTarget : valTy, readonly: true });
+      } else {
+        return undefined;
+      }
+    }
+    return recordT(fields, false);
+  }
+  return undefined;
+}
+
+function resolveModuleConstTypeInner(
+  ctx: StrictCheckContext,
+  vd: ts.VariableDeclaration,
+  layer: "strict" | "rt",
+  reportNode: Node,
+  seen: Set<ts.VariableDeclaration>,
+): StrictType {
+  const hit = ctx.moduleConstCache.get(vd);
+  if (hit) return hit;
+  seen.add(vd);
+  try {
+    let ty: StrictType = ERR_T;
+    let alreadyReported = false;
+    if (vd.type) {
+      ty = resolveTypeNode(ctx, vd.type, {
+        layer,
+        tparams: new Map(),
+        allowOwnedStructBody: false,
+        allowVoid: false,
+        allowAlloc: false,
+        reportNode,
+        expansionStack: [],
+      });
+      if (ty.k === "error") {
+        alreadyReported = true;
+      } else if (!isCopyStrictType(ty)) {
+        ctx.emitStrict(
+          "E4002",
+          reportNode,
+          `Module constant of non-Copy type '${formatStrictType(ty)}' cannot be read in strict/rt`,
+        );
+        ty = ERR_T;
+        alreadyReported = true;
+      } else if (!vd.initializer) {
+        ctx.emitStrict(
+          "E4002",
+          reportNode,
+          "Module constant without a compile-time constant initializer cannot be read in strict/rt",
+        );
+        ty = ERR_T;
+        alreadyReported = true;
+      } else {
+        const initTy = validateModuleConstInit(ctx, vd.initializer, ty, layer, reportNode, seen);
+        if (!initTy) {
+          ctx.emitStrict(
+            "E4002",
+            reportNode,
+            "Module constant initializer is not a compile-time constant literal readable from strict/rt",
+          );
+          ty = ERR_T;
+          alreadyReported = true;
+        } else if (initTy.k !== "error" && !isAssignableStrictType(initTy, ty) && isNumericMismatch(initTy, ty)) {
+          ctx.emitStrict(
+            "E2003",
+            getSourceFileOf(vd.initializer) === ctx.sf ? vd.initializer : reportNode,
+            `Numeric type mismatch in module constant: cannot use '${formatStrictType(initTy)}' as '${formatStrictType(ty)}'`,
+          );
+          ty = ERR_T;
+          alreadyReported = true;
+        }
+      }
+    } else if (vd.initializer) {
+      const initTy = validateModuleConstInit(ctx, vd.initializer, undefined, layer, reportNode, seen);
+      if (initTy) ty = initTy;
+    }
+    if (ty.k === "error") {
+      if (!alreadyReported) {
+        ctx.emitStrict(
+          "E4002",
+          reportNode,
+          "Module constant requires an explicit Native Copy type annotation and compile-time constant initializer to be read in strict/rt",
+        );
+      }
+    } else if (!isCopyStrictType(ty)) {
+      ctx.emitStrict(
+        "E4002",
+        reportNode,
+        `Module constant of non-Copy type '${formatStrictType(ty)}' cannot be read in strict/rt`,
+      );
+      ty = ERR_T;
+    }
+    ctx.moduleConstCache.set(vd, ty);
+    return ty;
+  } finally {
+    seen.delete(vd);
+  }
+}
+
 /** Resolve module-level Copy consts readable from strict/rt. */
 export function resolveModuleConstType(
   ctx: StrictCheckContext,
@@ -742,77 +987,10 @@ export function resolveModuleConstType(
   layer: "strict" | "rt",
   reportNode: Node,
 ): StrictType {
-  const hit = ctx.moduleConstCache.get(vd);
-  if (hit) return hit;
-  let ty: StrictType = ERR_T;
-  let alreadyReported = false;
-  if (vd.type) {
-    ty = resolveTypeNode(ctx, vd.type, {
-      layer,
-      tparams: new Map(),
-      allowOwnedStructBody: false,
-      allowVoid: false,
-      allowAlloc: false,
-      reportNode,
-      expansionStack: [],
-    });
-    if (ty.k === "error") alreadyReported = true;
-    if (ty.k === "num" && vd.initializer) {
-      const lit = isSimpleLiteralExpr(vd.initializer);
-      if (lit) {
-        const err = checkNumericLiteralRange(ty.name, lit.raw, lit.negated, lit.isBigInt);
-        if (err) {
-          ctx.emitStrict("E2008", getSourceFileOf(vd.initializer) === ctx.sf ? vd.initializer : reportNode, err, {
-            target: ty.name,
-          });
-        }
-      }
-    }
-  } else if (vd.initializer) {
-    const initInner = unwrapParens(vd.initializer);
-    const lit = isSimpleLiteralExpr(initInner);
-    if (lit && !lit.isBigInt) {
-      ty = F64_T;
-    } else if (
-      initInner.kind === SyntaxKind.TrueKeyword ||
-      initInner.kind === SyntaxKind.FalseKeyword
-    ) {
-      ty = BOOL_T;
-    } else if (initInner.kind === SyntaxKind.StringLiteral) {
-      ty = strLitT((initInner as ts.StringLiteral).text);
-    } else if (initInner.kind === SyntaxKind.CallExpression) {
-      const ce = initInner as ts.CallExpression;
-      const callee = unwrapParens(ce.expression);
-      const coreName =
-        callee.kind === SyntaxKind.Identifier || callee.kind === SyntaxKind.PropertyAccessExpression
-          ? ctx.resolveCoreName(callee)
-          : undefined;
-      if (coreName && NUM_TYPE_SET.has(coreName)) {
-        ty = numT(coreName as NumType);
-      }
-    }
-  }
-  if (ty.k === "error") {
-    if (!alreadyReported) {
-      ctx.emitStrict(
-        "E4002",
-        reportNode,
-        "Module constant requires an explicit Native Copy type annotation to be read in strict/rt",
-      );
-    }
-  } else if (!isCopyStrictType(ty)) {
-    ctx.emitStrict(
-      "E4002",
-      reportNode,
-      `Module constant of non-Copy type '${formatStrictType(ty)}' cannot be read in strict/rt`,
-    );
-    ty = ERR_T;
-  }
-  ctx.moduleConstCache.set(vd, ty);
-  return ty;
+  return resolveModuleConstTypeInner(ctx, vd, layer, reportNode, new Set());
 }
 
-/** Validate a monomorphized concrete type (catches e.g. Vec<Owned> or nested borrows when instantiated). */
+/** Validate a monomorphized concrete type (catches e.g. Vec<Owned> or invalid Ref/Mut inner types when instantiated). */
 export function validateInstantiatedType(
   ctx: StrictCheckContext,
   t: StrictType,
@@ -857,8 +1035,12 @@ export function validateInstantiatedType(
       return true;
     case "ref":
     case "mut":
-      if (t.inner.k === "ref" || t.inner.k === "mut") {
-        ctx.emitStrict("E4002", reportNode, `Cannot nest borrows in '${formatStrictType(t)}'`);
+      if (!isBorrowableStrictType(t.inner) || t.inner.k === "tparam") {
+        ctx.emitStrict(
+          "E4002",
+          reportNode,
+          `Instantiated '${formatStrictType(t)}' can only wrap Slice, Vec, Pool, Arena, or OwnedStruct`,
+        );
         return false;
       }
       return validateInstantiatedType(ctx, t.inner, reportNode);

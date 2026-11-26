@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
-import { f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, usize } from "@triad/core";
+import { Trap, f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, usize } from "@triad/core";
 import { checkFile, explainCode, queryFile } from "../src/index.ts";
 import { createTempDirFactory, REPO_ROOT, writeStrictConfig } from "./helpers.ts";
 
@@ -10,29 +10,81 @@ const makeTempDir = createTempDirFactory("triad-2a1-");
 const TSC_BIN = join(REPO_ROOT, "node_modules/.bin/tsc");
 
 describe("Stage 2A-1: @triad/core surface, E7003 Disposable, explain, and contract mutators", () => {
-  test("numeric conversion helpers accept number | bigint with exact bit-width semantics", () => {
+  test("numeric conversion helpers check range & integrality (T003) for integers and round-to-nearest-even without trapping for floats", () => {
+    const expectT003 = (fn: () => unknown): void => {
+      try {
+        fn();
+        expect.unreachable("expected Trap(T003)");
+      } catch (e) {
+        expect(e).toBeInstanceOf(Trap);
+        expect((e as Trap).code).toBe("T003");
+      }
+    };
+
+    expect(i8(-128)).toBe(-128);
     expect(i8(127)).toBe(127);
-    expect(i8(128)).toBe(-128);
-    expect(i8(255n)).toBe(-1);
-    expect(i16(32768)).toBe(-32768);
-    expect(i16(-1n)).toBe(-1);
+    expect(i8(-128n)).toBe(-128);
+    expect(i8(127n)).toBe(127);
+    expect(Object.is(i8(-0), 0)).toBe(true);
+    expect(i16(-32768)).toBe(-32768);
+    expect(i16(32767n)).toBe(32767);
+    expect(i32(-2147483648)).toBe(-2147483648);
     expect(i32(42n)).toBe(42);
-    expect(i32(0xffffffffn)).toBe(-1);
-    expect(u8(-1)).toBe(255);
-    expect(u8(257n)).toBe(1);
-    expect(u16(-1)).toBe(65535);
-    expect(u16(0x10001n)).toBe(1);
-    expect(u32(-1)).toBe(4294967295);
+    expect(u8(0)).toBe(0);
+    expect(u8(255)).toBe(255);
+    expect(u8(255n)).toBe(255);
+    expect(u16(0)).toBe(0);
+    expect(u16(65535n)).toBe(65535);
+    expect(u32(4294967295)).toBe(4294967295);
     expect(u32(42n)).toBe(42);
-    expect(usize(-1)).toBe(4294967295);
+    expect(usize(0)).toBe(0);
+    expect(usize(4294967295)).toBe(4294967295);
     expect(usize(10n)).toBe(10);
+    expect(i64(-1)).toBe(-1n);
+    expect(i64(-9223372036854775808n)).toBe(-9223372036854775808n);
+    expect(i64(9223372036854775807n)).toBe(9223372036854775807n);
+    expect(i64(-(2 ** 63))).toBe(-9223372036854775808n);
+    expect(u64(0)).toBe(0n);
+    expect(u64(5n)).toBe(5n);
+    expect(u64(18446744073709551615n)).toBe(18446744073709551615n);
+
+    // Float casts use IEEE-754 single round-to-nearest-even (no double rounding on 64-bit bigints) and never trap.
     expect(f32(1.5)).toBe(1.5);
     expect(f32(3n)).toBe(3);
+    expect(f32((1n << 59n) + (1n << 36n) + (1n << 35n) - 1n)).toBe(Number((1n << 59n) + (1n << 36n)));
+    expect(f32((1n << 59n) + (1n << 35n) + 1n)).toBe(Number((1n << 59n) + (1n << 36n)));
+    expect(f32(1e300)).toBe(Infinity);
+    expect(Number.isNaN(f32(NaN))).toBe(true);
     expect(f64(7n)).toBe(7);
-    expect(i64(-1)).toBe(-1n);
-    expect(i64(-1n)).toBe(-1n);
-    expect(u64(-1)).toBe(18446744073709551615n);
-    expect(u64(5n)).toBe(5n);
+    expect(f64(-Infinity)).toBe(-Infinity);
+
+    // Integer casts trap T003 on out-of-range, fractional, NaN, or ±Infinity inputs.
+    expectT003(() => i8(128));
+    expectT003(() => i8(-129));
+    expectT003(() => i8(255n));
+    expectT003(() => i16(32768));
+    expectT003(() => i32(0xffffffffn));
+    expectT003(() => i32(1.5));
+    expectT003(() => i32(NaN));
+    expectT003(() => i32(Infinity));
+    expectT003(() => i32(-Infinity));
+    expectT003(() => u8(-1));
+    expectT003(() => u8(256));
+    expectT003(() => u8(257n));
+    expectT003(() => u16(-1));
+    expectT003(() => u16(0x10001n));
+    expectT003(() => u32(-1));
+    expectT003(() => usize(-1));
+    expectT003(() => usize(4294967296));
+    expectT003(() => i64(2 ** 63));
+    expectT003(() => i64(9223372036854775808n));
+    expectT003(() => i64(1.25));
+    expectT003(() => i64(NaN));
+    expectT003(() => u64(-1));
+    expectT003(() => u64(-1n));
+    expectT003(() => u64(2 ** 64));
+    expectT003(() => u64(18446744073709551616n));
+    expectT003(() => u64(Infinity));
   });
 
   test("E7003 requires ESNext.Disposable (or target: ESNext without overriding lib)", () => {
@@ -1240,5 +1292,102 @@ export function badCoalesceReturnLit(opt: i32 | undefined): f32 {
     expect(badRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
     // Exactly 1 E2003 per bad function = 4 E2003 total (no spurious second E2003 on literal 0).
     expect(badRes.diagnostics.filter((d) => d.code === "E2003").length).toBe(4);
+  });
+
+  test("regressions: unannotated distinct-record ternary (E4002) and strict/rt OwnedStruct readonly stripping (E2005)", () => {
+    const dir = makeTempDir("triad-2a1-boost-reg-");
+    const okFile = join(dir, "ok.ts");
+    writeFileSync(
+      okFile,
+      `
+import { OwnedStruct, type Mut, type Ref, type i32 } from "@triad/core";
+
+type Ev = { readonly kind: "a"; readonly v: i32 } | { readonly kind: "b"; readonly w: i32 };
+
+export function okAnnotatedTernary(flag: boolean): Ev {
+  "use rt";
+  const ev: Ev = flag ? { kind: "a", v: 1 } : { kind: "b", w: 2 };
+  return ev;
+}
+
+function readRo(b: Ref<OwnedStruct<{ readonly x: i32 }>>): i32 {
+  "use rt";
+  return b.x;
+}
+
+function readNestedRo(b: Ref<OwnedStruct<{ readonly inner: OwnedStruct<{ readonly x: i32 }> }>>): i32 {
+  "use rt";
+  return b.inner.x;
+}
+
+function mutNestedRoOuter(b: Mut<OwnedStruct<{ readonly inner: OwnedStruct<{ readonly x: i32 }> }>>): i32 {
+  "use rt";
+  return b.inner.x;
+}
+
+export function okOwnedStructReadonlyWiden(): i32 {
+  "use owned";
+  const m = OwnedStruct.create<{ x: i32 }>({ x: 10 });
+  const v1: i32 = readRo(m);
+  const ro: OwnedStruct<{ readonly x: i32 }> = m;
+  const nested = OwnedStruct.create({ inner: OwnedStruct.create<{ x: i32 }>({ x: 20 }) });
+  return v1 + ro.x + readNestedRo(nested) + mutNestedRoOuter(nested);
+}
+`,
+    );
+    expect(checkFile(okFile).diagnostics).toEqual([]);
+
+    const badFile = join(dir, "bad.ts");
+    writeFileSync(
+      badFile,
+      `
+import { OwnedStruct, type Mut, type i32 } from "@triad/core";
+
+export function badUnannotatedTernary(flag: boolean): void {
+  "use rt";
+  const x = flag ? { a: 1 as i32 } : { b: 2 as i32 };
+  const y = flag ? { kind: "a", v: 1 as i32 } : { kind: "b", w: 2 as i32 };
+  void x;
+  void y;
+}
+
+function mutBox(b: Mut<OwnedStruct<{ x: i32 }>>): void {
+  "use rt";
+  b.x = 9;
+}
+
+function mutNested(b: Mut<OwnedStruct<{ inner: OwnedStruct<{ readonly x: i32 }> }>>): i32 {
+  "use rt";
+  return b.inner.x;
+}
+
+function mutDeepNested(
+  b: Mut<OwnedStruct<{ readonly mid: OwnedStruct<{ inner: OwnedStruct<{ readonly x: i32 }> }> }>>,
+): i32 {
+  "use rt";
+  return b.mid.inner.x;
+}
+
+export function badReadonlyStrip(): void {
+  "use owned";
+  const ro = OwnedStruct.create<{ readonly x: i32 }>({ x: 1 });
+  mutBox(ro);
+  const m: OwnedStruct<{ x: i32 }> = ro;
+  void m;
+  const nested = OwnedStruct.create({ inner: OwnedStruct.create<{ x: i32 }>({ x: 2 }) });
+  void mutNested(nested);
+  const deep = OwnedStruct.create<{ readonly mid: OwnedStruct<{ inner: OwnedStruct<{ x: i32 }> }> }>({
+    mid: OwnedStruct.create({ inner: OwnedStruct.create<{ x: i32 }>({ x: 3 }) }),
+  });
+  void mutDeepNested(deep);
+}
+`,
+    );
+    const badRes = checkFile(badFile);
+    expect(badRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    // 2 E4002 on the two unannotated distinct-record ternaries
+    expect(badRes.diagnostics.filter((d) => d.code === "E4002").length).toBe(2);
+    // 4 E2005: mutBox(ro), m = ro, mutNested(nested), mutDeepNested(deep)
+    expect(badRes.diagnostics.filter((d) => d.code === "E2005").length).toBe(4);
   });
 });

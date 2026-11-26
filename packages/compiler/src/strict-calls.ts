@@ -171,7 +171,7 @@ function checkCoreFunctionCall(
         }
       } else {
         const at = ops.checkExpr(env, arg, undefined);
-        if (at.k !== "error" && !isNumType(at) && !(env.isTemplate && at.k === "tparam")) {
+        if (at.k !== "error" && at.k !== "never" && !isNumType(at) && !(env.isTemplate && at.k === "tparam")) {
           env.ctx.emitStrict(
             "E2003",
             errSite(env, arg),
@@ -202,6 +202,8 @@ function checkCoreFunctionCall(
       t1 = ops.checkExpr(env, a1, t0.k === "num" ? t0 : numWant);
     }
     if (t0.k === "error" || t1.k === "error") return ERR_T;
+    if (t0.k === "never" && (t1.k === "never" || (isNumType(t1) && isIntNum(t1.name)))) return t0;
+    if (t1.k === "never" && isNumType(t0) && isIntNum(t0.name)) return t1;
     if (env.isTemplate && (t0.k === "tparam" || t1.k === "tparam")) {
       return t0.k === "tparam" ? t0 : t1;
     }
@@ -346,7 +348,11 @@ function checkCoreStaticMethodCall(
     }
     const at = ops.checkExpr(env, arg, target);
     if (target) {
-      checkAssignCompat(env, at, target, arg, "'OwnedStruct.create'");
+      const targetCompat =
+        target.k === "record" && target.ownedStruct && at.k === "record" && !at.ownedStruct
+          ? { ...target, ownedStruct: false }
+          : target;
+      checkAssignCompat(env, at, targetCompat, arg, "'OwnedStruct.create'");
       return target;
     }
     if (at.k === "error") return ERR_T;
@@ -539,7 +545,17 @@ function checkContainerMethodCall(
         }
         return VOID_T;
       }
-      if (methodName === "pop") return optionT(elem, "undefined");
+      if (methodName === "pop") {
+        if (elem.k === "option" || elem.k === "null" || elem.k === "undefined") {
+          env.ctx.emitStrict(
+            "E4002",
+            errSite(env, call),
+            `'Vec<${formatStrictType(elem)}>.pop()' is forbidden because the element type is already optional/nullish`,
+          );
+          return ERR_T;
+        }
+        return optionT(elem, "undefined");
+      }
       if (methodName === "clear") return VOID_T;
     }
   }

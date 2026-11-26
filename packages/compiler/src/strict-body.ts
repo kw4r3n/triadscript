@@ -43,10 +43,12 @@ import {
   USIZE_T,
   VOID_T,
   checkNumericLiteralRange,
+  containsTParam,
   formatStrictType,
   isAssignableStrictType,
   isBigIntNum,
   isCopyStrictType,
+  isEquatableScalarStrictType,
   isFloatNum,
   isIntNum,
   isNumType,
@@ -54,12 +56,12 @@ import {
   isOwnedStrictType,
   isUnsignedIntNum,
   isValidOwnedStructFieldType,
+  joinStrictTypes,
   numT,
   optionT,
   recordT,
   sameStrictType,
   strLitT,
-  strLitUnionT,
   substStrictType,
   taggedUnionT,
   unwrapBorrow,
@@ -108,6 +110,72 @@ function checkNumericLit(
   return numT(chosen);
 }
 
+function checkStrictEqualityTypes(
+  env: BodyCheckEnv,
+  node: Node,
+  op: SyntaxKind.EqualsEqualsEqualsToken | SyntaxKind.ExclamationEqualsEqualsToken,
+  lt: StrictType,
+  rt: StrictType,
+): void {
+  if (lt.k === "error" || rt.k === "error" || lt.k === "never" || rt.k === "never") return;
+  if (env.isTemplate && (containsTParam(lt) || containsTParam(rt))) return;
+
+  const isNullish = (t: StrictType): boolean => t.k === "null" || t.k === "undefined";
+  if (isNullish(lt) && isNullish(rt)) return;
+  if (isNullish(lt) || isNullish(rt)) {
+    const other = isNullish(lt) ? rt : lt;
+    if (other.k === "option") return;
+    if (!isEquatableScalarStrictType(other)) {
+      const opStr = op === SyntaxKind.EqualsEqualsEqualsToken ? "===" : "!==";
+      env.ctx.emitStrict(
+        "E4002",
+        errSite(env, node),
+        `Strict equality '${opStr}' is not allowed on '${formatStrictType(lt)}' and '${formatStrictType(rt)}' in strict/rt`,
+      );
+    }
+    return;
+  }
+
+  const lBase = lt.k === "option" ? lt.inner : lt;
+  const rBase = rt.k === "option" ? rt.inner : rt;
+  if (!isEquatableScalarStrictType(lBase) || !isEquatableScalarStrictType(rBase)) {
+    const opStr = op === SyntaxKind.EqualsEqualsEqualsToken ? "===" : "!==";
+    env.ctx.emitStrict(
+      "E4002",
+      errSite(env, node),
+      `Strict equality '${opStr}' is not allowed on '${formatStrictType(lt)}' and '${formatStrictType(rt)}' in strict/rt; only scalars, Handle<T>, ArenaBuf<T>, and their Option/nullish comparisons are supported`,
+    );
+    return;
+  }
+  if (isNumType(lBase) && isNumType(rBase) && lBase.name !== rBase.name) {
+    env.ctx.emitStrict(
+      "E2003",
+      errSite(env, node),
+      `Mixed numeric types in equality: '${lBase.name}' and '${rBase.name}'`,
+      { left: lBase.name, right: rBase.name },
+    );
+    return;
+  }
+  if (
+    ((lBase.k === "handle" && rBase.k === "handle") || (lBase.k === "arenaBuf" && rBase.k === "arenaBuf")) &&
+    !sameStrictType(lBase.elem, rBase.elem)
+  ) {
+    if (isNumericMismatch(lBase.elem, rBase.elem)) {
+      env.ctx.emitStrict(
+        "E2003",
+        errSite(env, node),
+        `Mismatched numeric element types in equality: '${formatStrictType(lBase)}' and '${formatStrictType(rBase)}'`,
+      );
+    } else {
+      env.ctx.emitStrict(
+        "E4002",
+        errSite(env, node),
+        `Mismatched handle/buffer types in equality: '${formatStrictType(lBase)}' and '${formatStrictType(rBase)}'`,
+      );
+    }
+  }
+}
+
 function checkNumericBinaryPair(
   env: BodyCheckEnv,
   bin: ts.BinaryExpression,
@@ -116,6 +184,8 @@ function checkNumericBinaryPair(
   rt: StrictType,
 ): StrictType {
   if (lt.k === "error" || rt.k === "error") return ERR_T;
+  if (lt.k === "never" && (rt.k === "never" || isNumType(rt))) return lt;
+  if (rt.k === "never" && isNumType(lt)) return rt;
   if (env.isTemplate && (lt.k === "tparam" || rt.k === "tparam")) {
     return lt.k === "tparam" ? lt : rt;
   }
@@ -205,8 +275,12 @@ function checkBinaryOp(
   // Nullish coalescing ??
   if (op === SyntaxKind.QuestionQuestionToken) {
     const lt = checkExpr(env, bin.left, undefined);
-    const inner = lt.k === "option" ? lt.inner : lt;
-    const rhsWant = inner.k !== "error" ? inner : want;
+    const rhsWant =
+      lt.k === "option"
+        ? lt.inner
+        : lt.k === "null" || lt.k === "undefined" || lt.k === "error" || lt.k === "never"
+          ? want
+          : lt;
     const rt = checkExpr(env, bin.right, rhsWant);
     if (lt.k === "option" && rt.k !== "error") {
       if (rt.k === "option") {
@@ -219,7 +293,10 @@ function checkBinaryOp(
       checkAssignCompat(env, rt, lt.inner, bin.right, "'??' fallback");
       return lt.inner;
     }
-    return rt.k !== "error" ? rt : inner;
+    if (lt.k === "null" || lt.k === "undefined" || lt.k === "error") {
+      return rt.k !== "error" ? rt : lt;
+    }
+    return lt;
   }
 
   // Assignments (=, +=, -=, *=, /=, %=, bitwise=, &&=, ||=, ??=)
@@ -300,17 +377,21 @@ function checkBinaryOp(
   if (isRel || isEq) {
     const lLit = isSimpleLiteralExpr(bin.left);
     const rLit = isSimpleLiteralExpr(bin.right);
+    const numHint = (t: StrictType): StrictType | undefined =>
+      t.k === "num" ? t : isEq && t.k === "option" && t.inner.k === "num" ? t.inner : undefined;
     let lt: StrictType;
     let rt: StrictType;
     if (lLit && !rLit) {
       rt = checkExpr(env, bin.right, undefined);
-      lt = checkExpr(env, bin.left, rt.k === "num" ? rt : undefined);
+      lt = checkExpr(env, bin.left, numHint(rt));
     } else {
       lt = checkExpr(env, bin.left, undefined);
-      rt = checkExpr(env, bin.right, lt.k === "num" ? lt : undefined);
+      rt = checkExpr(env, bin.right, numHint(lt));
     }
     if (lt.k === "error" || rt.k === "error") return BOOL_T;
     if (isRel) {
+      if (lt.k === "never" && (rt.k === "never" || isNumType(rt))) return lt;
+      if (rt.k === "never" && isNumType(lt)) return rt;
       if (!isNumType(lt) || !isNumType(rt)) {
         if (!env.isTemplate || (lt.k !== "tparam" && rt.k !== "tparam")) {
           env.ctx.emitStrict(
@@ -327,13 +408,8 @@ function checkBinaryOp(
           { left: lt.name, right: rt.name },
         );
       }
-    } else if (isNumType(lt) && isNumType(rt) && lt.name !== rt.name) {
-      env.ctx.emitStrict(
-        "E2003",
-        errSite(env, bin),
-        `Mixed numeric types in equality: '${lt.name}' and '${rt.name}'`,
-        { left: lt.name, right: rt.name },
-      );
+    } else {
+      checkStrictEqualityTypes(env, bin, op, lt, rt);
     }
     return BOOL_T;
   }
@@ -381,11 +457,10 @@ function checkObjectLiteral(
 ): StrictType {
   // Determine target record fields if `want` provides contextual typing.
   let targetRec: Extract<StrictType, { readonly k: "record" }> | undefined;
-  if (want?.k === "record") {
-    targetRec = want;
-  } else if (want?.k === "option" && want.inner.k === "record") {
-    targetRec = want.inner;
-  } else if (want?.k === "taggedUnion") {
+  const wantInner = want?.k === "option" ? want.inner : want;
+  if (wantInner?.k === "record") {
+    targetRec = wantInner;
+  } else if (wantInner?.k === "taggedUnion") {
     // Match by `kind` string literal property in the object literal.
     for (const p of ol.properties) {
       if (p.kind === SyntaxKind.PropertyAssignment) {
@@ -393,7 +468,7 @@ function checkObjectLiteral(
         if (getStaticPropName(pa.name) === "kind") {
           const initInner = unwrapParens(pa.initializer);
           if (initInner.kind === SyntaxKind.StringLiteral) {
-            const v = want.variants.find((vr) => vr.tag === (initInner as ts.StringLiteral).text);
+            const v = wantInner.variants.find((vr) => vr.tag === (initInner as ts.StringLiteral).text);
             if (v) targetRec = recordT(v.fields, false) as Extract<StrictType, { readonly k: "record" }>;
           }
         }
@@ -525,6 +600,7 @@ function checkPrefixUnaryExpr(
     const lit = isSimpleLiteralExpr(un);
     if (lit) return checkNumericLit(env, un, lit.raw, true, lit.isBigInt, want);
     const ot = checkExpr(env, un.operand, want);
+    if (ot.k === "never") return ot;
     if (ot.k === "num" && isUnsignedIntNum(ot.name)) {
       env.ctx.emitStrict("E2003", errSite(env, un), `Unary '-' cannot be applied to unsigned integer type '${ot.name}'`);
       return ERR_T;
@@ -539,6 +615,7 @@ function checkPrefixUnaryExpr(
     const lit = isSimpleLiteralExpr(un);
     if (lit) return checkNumericLit(env, un, lit.raw, false, lit.isBigInt, want);
     const ot = checkExpr(env, un.operand, want);
+    if (ot.k === "never") return ot;
     if (ot.k === "num" && isBigIntNum(ot.name)) {
       env.ctx.emitStrict("E2003", errSite(env, un), `Unary '+' is not allowed on '${ot.name}'`);
       return ERR_T;
@@ -620,8 +697,8 @@ function checkConditionalExpr(
   if (ft.k === "never") return tt;
   if (sameStrictType(tt, ft)) return tt;
   if (want && isAssignableStrictType(tt, want) && isAssignableStrictType(ft, want)) return want;
-  if (isAssignableStrictType(tt, ft)) return ft;
-  if (isAssignableStrictType(ft, tt)) return tt;
+  const joined = joinStrictTypes(tt, ft);
+  if (joined) return joined;
   if (
     (tt.k === "null" && (ft.k === "undefined" || (ft.k === "option" && ft.nullish === "undefined"))) ||
     (ft.k === "null" && (tt.k === "undefined" || (tt.k === "option" && tt.nullish === "undefined"))) ||
@@ -636,7 +713,6 @@ function checkConditionalExpr(
   if (ft.k === "null" && tt.k !== "option") return optionT(tt, "null");
   if (tt.k === "undefined" && ft.k !== "option") return optionT(ft, "undefined");
   if (ft.k === "undefined" && tt.k !== "option") return optionT(tt, "undefined");
-  if (tt.k === "strLit" && ft.k === "strLit") return strLitUnionT([tt.value, ft.value]);
   if (isNumericMismatch(tt, ft)) {
     env.ctx.emitStrict(
       "E2003",
@@ -645,7 +721,15 @@ function checkConditionalExpr(
     );
     return ERR_T;
   }
-  return tt;
+  if (env.isTemplate && (containsTParam(tt) || containsTParam(ft))) {
+    return tt;
+  }
+  env.ctx.emitStrict(
+    "E4002",
+    errSite(env, ce),
+    `Conditional branches have incompatible types '${formatStrictType(tt)}' and '${formatStrictType(ft)}' in strict/rt; add an explicit type annotation`,
+  );
+  return ERR_T;
 }
 
 function checkPropertyAccessExpr(env: BodyCheckEnv, pa: ts.PropertyAccessExpression): StrictType {
@@ -888,6 +972,24 @@ function checkIfStmt(env: BodyCheckEnv, ifs: ts.IfStatement): void {
 function checkSwitchStmt(env: BodyCheckEnv, sw: ts.SwitchStatement): void {
   const discExpr = unwrapParens(sw.expression);
   const discTy = checkExpr(env, discExpr, undefined);
+  const discBase = discTy.k === "option" ? discTy.inner : discTy;
+  let discValid = true;
+  if (
+    discTy.k !== "error" &&
+    discTy.k !== "never" &&
+    !(env.isTemplate && containsTParam(discTy)) &&
+    discBase.k !== "null" &&
+    discBase.k !== "undefined" &&
+    !isEquatableScalarStrictType(discBase)
+  ) {
+    discValid = false;
+    env.ctx.emitStrict(
+      "E4002",
+      errSite(env, discExpr),
+      `Switch discriminant of type '${formatStrictType(discTy)}' is not supported in strict/rt; only scalars, Handle<T>, ArenaBuf<T>, and their Option types are allowed`,
+    );
+  }
+  const caseWant = discBase.k === "num" ? discBase : undefined;
   // Check if switching on `x.kind` for tagged union / Result narrowing.
   let kindVarName: string | undefined;
   let kindBaseType: StrictType | undefined;
@@ -912,13 +1014,9 @@ function checkSwitchStmt(env: BodyCheckEnv, sw: ts.SwitchStatement): void {
   for (const clause of sw.caseBlock.clauses) {
     if (clause.kind === SyntaxKind.CaseClause) {
       const cc = clause as ts.CaseClause;
-      const ct = checkExpr(env, cc.expression, discTy.k === "num" ? discTy : undefined);
-      if (discTy.k === "num" && ct.k === "num" && discTy.name !== ct.name) {
-        env.ctx.emitStrict(
-          "E2003",
-          errSite(env, cc.expression),
-          `Switch case '${ct.name}' does not match '${discTy.name}'`,
-        );
+      const ct = checkExpr(env, cc.expression, caseWant);
+      if (discValid) {
+        checkStrictEqualityTypes(env, cc.expression, SyntaxKind.EqualsEqualsEqualsToken, discTy, ct);
       }
       const cInner = unwrapParens(cc.expression);
       if (kindVarName && cInner.kind === SyntaxKind.StringLiteral) {

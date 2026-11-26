@@ -107,6 +107,7 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     {
       "mutable-array-covariance": "Mutable array 'T[]' is invariant; use 'readonly T[]' for covariant read-only access, copy with '[...arr]' on direct assignment, or match element types.",
       "mutable-tuple-covariance": "Mutable tuple '[T, ...]' is invariant; use 'readonly [T, ...]' for covariant read-only access, copy with '[...tuple]' on direct assignment, or match tuple/array types.",
+      "owned-struct-readonly": "OwnedStruct 'readonly' fields cannot be stripped to mutable fields; preserve 'readonly' on the target or Ref<OwnedStruct<...>> parameter.",
     },
   ),
   e(

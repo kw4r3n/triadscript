@@ -6,14 +6,15 @@ import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { isTriadTsFile } from "./ast-utils.ts";
 import { dedupeDiagnostics, type Diagnostic } from "./diagnostics.ts";
-import { runTestFile } from "./emit-managed.ts";
+import { runTestFile, type TestBackend } from "./emit-managed.ts";
 import { explainCode } from "./explain.ts";
+import { NativeBuildError } from "./native.ts";
 import { checkFiles } from "./overlay.ts";
 import { queryFiles } from "./query.ts";
 import { createTsSession, safeRealpath } from "./ts-host.ts";
 
 const CLI_NAME = "triad";
-const USAGE = `usage: ${CLI_NAME} <check|test|query|explain> [--json] [--fix] [--all] [--filter=<pat>] <file...|code...>`;
+const USAGE = `usage: ${CLI_NAME} <check|test|query|explain> [--json] [--fix] [--all] [--filter=<pat>] [--backend=c] <file...|code...>`;
 
 class CliError extends Error {
   constructor(message: string) {
@@ -136,6 +137,7 @@ export async function main(
         fix: { type: "boolean" },
         all: { type: "boolean" },
         filter: { type: "string" },
+        backend: { type: "string" },
       },
     });
   } catch (e) {
@@ -157,6 +159,7 @@ export async function main(
   const fix = !!args.values.fix;
   const all = !!args.values.all;
   const filter = args.values.filter as string | undefined;
+  const rawBackend = args.values.backend as string | undefined;
   const line = (o: unknown): string => `${JSON.stringify(o)}\n`;
   const formatDiags = (ds: readonly Diagnostic[]): string =>
     ds
@@ -183,6 +186,21 @@ export async function main(
     }
     if (filter === "") {
       throw new CliError(`test: --filter requires a non-empty pattern\n${USAGE}`);
+    }
+    if (rawBackend !== undefined && cmd !== "test") {
+      throw new CliError(`${cmd}: --backend is only supported for test\n${USAGE}`);
+    }
+    let backend: TestBackend = "c";
+    if (rawBackend !== undefined) {
+      if (rawBackend === "c") {
+        backend = "c";
+      } else if (rawBackend === "wasm" || rawBackend === "both") {
+        throw new CliError(
+          `test: --backend=${rawBackend} is not yet implemented (use --backend=c)`,
+        );
+      } else {
+        throw new CliError(`test: invalid --backend '${rawBackend}' (expected 'c')\n${USAGE}`);
+      }
     }
     if (cmd === "explain") {
       if (!targets.length) throw new CliError(`explain: at least one code required\n${USAGE}`);
@@ -275,6 +293,7 @@ export async function main(
       for (const f of targets) {
         const res = await runTestFile(f, {
           session,
+          backend,
           ...(all ? { all: true, skipTestFiles: seenTestFiles } : {}),
           ...(filter !== undefined ? { filter } : {}),
         });
@@ -350,6 +369,15 @@ export async function main(
           : `${CLI_NAME}: ${e.message}\n`,
       );
       return 2;
+    }
+    if (e instanceof NativeBuildError) {
+      const code = e.kind === "toolchain" ? "TOOLCHAIN_ERROR" : "NATIVE_COMPILE_ERROR";
+      err(
+        rawJson
+          ? line({ kind: "error", code, message: e.message })
+          : `${CLI_NAME}: ${e.message}\n`,
+      );
+      return e.exitCode;
     }
     const errObj = e as Error;
     err(

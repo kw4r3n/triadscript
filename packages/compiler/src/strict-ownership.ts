@@ -14,6 +14,7 @@ import {
   ERR_T,
   isBorrowStrictType,
   isOwnedStrictType,
+  isResultBranchRecord,
   unwrapBorrow,
   type StrictType,
 } from "./strict-types.ts";
@@ -32,6 +33,7 @@ interface LocalSlot {
   readonly type: StrictType;
   readonly borrow: BorrowMode | undefined;
   readonly declLoopDepth: number;
+  readonly scopeDepth: number;
 }
 
 interface Place {
@@ -118,15 +120,6 @@ function posData(sf: SourceFile, node: Node): { readonly line: number; readonly 
   return r.start;
 }
 
-function isResultBranchRecord(t: StrictType): "ok" | "err" | undefined {
-  if (t.k !== "record" || t.ownedStruct) return undefined;
-  const kf = t.fields.find((f) => f.name === "kind");
-  if (kf?.type.k !== "strLit") return undefined;
-  if (kf.type.value === "ok" && t.fields.some((f) => f.name === "value")) return "ok";
-  if (kf.type.value === "err" && t.fields.some((f) => f.name === "error")) return "err";
-  return undefined;
-}
-
 class StrictOwnershipChecker {
   private readonly ctx: StrictCheckContext;
   private readonly body: CheckedFnBody;
@@ -139,6 +132,10 @@ class StrictOwnershipChecker {
   private readonly active: ActiveBorrow[] = [];
   private callMark = 0;
   private readonly reportedE3005 = new Set<Node>();
+  private contractScopeStart: number | undefined = undefined;
+  private inEnsuresPred = false;
+  private readonly ensuresOuterRefs: { readonly local: LocalSlot; readonly id: ts.Identifier }[] = [];
+  private readonly reportedEnsuresMoved = new Set<Node>();
 
   constructor(ctx: StrictCheckContext, body: CheckedFnBody) {
     this.ctx = ctx;
@@ -173,16 +170,48 @@ class StrictOwnershipChecker {
     this.scopes.pop();
   }
 
-  private declareLocal(name: string, type: StrictType): LocalSlot {
+  private declareLocal(name: string, type: StrictType, borrowOverride?: BorrowMode): LocalSlot {
     const slot: LocalSlot = {
       id: this.nextLocalId++,
       name,
       type,
-      borrow: borrowModeOf(type),
+      borrow: borrowOverride ?? borrowModeOf(type),
       declLoopDepth: this.loopDepth,
+      scopeDepth: this.scopes.length - 1,
     };
     this.scopes[this.scopes.length - 1]!.set(name, slot);
     return slot;
+  }
+
+  /** Inside contracts (`requires`/`invariant`/`ensures`), outer owned/borrowed locals are strictly read-only `Ref` borrows. */
+  private effectiveBorrow(local: LocalSlot): BorrowMode | undefined {
+    if (
+      this.contractScopeStart !== undefined &&
+      local.scopeDepth < this.contractScopeStart &&
+      (local.borrow !== undefined || isOwnedStrictType(local.type))
+    ) {
+      return "ref";
+    }
+    return local.borrow;
+  }
+
+  private checkEnsuresOuterRefsLive(): void {
+    if (!this.state || this.ensuresOuterRefs.length === 0) return;
+    for (const ref of this.ensuresOuterRefs) {
+      const movedAt = this.state.get(ref.local.id);
+      if (!movedAt || this.reportedEnsuresMoved.has(ref.id)) continue;
+      this.reportedEnsuresMoved.add(ref.id);
+      this.emit(
+        "E3001",
+        ref.id,
+        `Owned value '${ref.local.name}' referenced in 'ensures' may be moved before function returns`,
+        {
+          variable: ref.local.name,
+          movedAt: posData(this.bodySf, movedAt),
+          kind: "ensures-moved",
+        },
+      );
+    }
   }
 
   private lookupLocal(name: string): LocalSlot | undefined {
@@ -223,6 +252,7 @@ class StrictOwnershipChecker {
     }
 
     this.walkStmts(fn.body.statements);
+    this.checkEnsuresOuterRefsLive();
     this.popScope();
   }
 
@@ -355,6 +385,7 @@ class StrictOwnershipChecker {
       case SyntaxKind.ReturnStatement: {
         const rs = s as ts.ReturnStatement;
         if (rs.expression) this.walkExpr(rs.expression, "move");
+        if (!this.inEnsuresPred) this.checkEnsuresOuterRefsLive();
         this.state = null;
         return;
       }
@@ -456,7 +487,7 @@ class StrictOwnershipChecker {
     const inner = unwrapParens(node);
     if (inner.kind === SyntaxKind.Identifier) {
       const local = this.lookupLocal((inner as ts.Identifier).text);
-      return local?.borrow === "ref";
+      return local ? this.effectiveBorrow(local) === "ref" : false;
     }
     if (inner.kind === SyntaxKind.PropertyAccessExpression) {
       return this.isReadOnly((inner as ts.PropertyAccessExpression).expression);
@@ -555,9 +586,20 @@ class StrictOwnershipChecker {
   private walkIdent(id: ts.Identifier, ctx: ExprCtx): void {
     const local = this.lookupLocal(id.text);
     if (!local) return;
+    const alreadyMoved = this.state?.get(local.id) !== undefined;
     this.useCheck(id, local);
+    if (
+      this.inEnsuresPred &&
+      this.contractScopeStart !== undefined &&
+      local.scopeDepth < this.contractScopeStart &&
+      isOwnedStrictType(local.type) &&
+      local.borrow === undefined &&
+      !alreadyMoved
+    ) {
+      this.ensuresOuterRefs.push({ local, id });
+    }
     if (ctx === "read") return;
-    if (local.borrow !== undefined || local.type.k === "slice") {
+    if (this.effectiveBorrow(local) !== undefined || local.type.k === "slice") {
       this.emit(
         "E3004",
         id,
@@ -619,7 +661,7 @@ class StrictOwnershipChecker {
     });
     this.walkPlace(inner);
 
-    if (mode === "mut" && (place.local.borrow === "ref" || this.isReadOnly(inner))) {
+    if (mode === "mut" && (this.effectiveBorrow(place.local) === "ref" || this.isReadOnly(inner))) {
       this.emit(
         "E3006",
         memberNode ?? inner,
@@ -700,7 +742,7 @@ class StrictOwnershipChecker {
         const local = this.lookupLocal(id.text);
         this.walkExpr(bin.right, "move");
         if (!local) return;
-        if (local.borrow !== undefined) {
+        if (this.effectiveBorrow(local) !== undefined) {
           this.emit(
             "E3004",
             id,
@@ -723,11 +765,12 @@ class StrictOwnershipChecker {
       if (ctx === "move" && lhs.kind === SyntaxKind.PropertyAccessExpression && isOwnedStrictType(this.exprType(lhs))) {
         const pa = lhs as ts.PropertyAccessExpression;
         const basePlace = this.placeOf(pa.expression);
-        if (basePlace && basePlace.local.borrow !== undefined) {
+        const baseBorrow = basePlace ? this.effectiveBorrow(basePlace.local) : undefined;
+        if (baseBorrow !== undefined) {
           this.emit(
             "E3004",
             pa,
-            `Cannot move owned field '${pa.name.text}' out of a '${basePlace.local.borrow === "ref" ? "Ref" : "Mut"}' borrow`,
+            `Cannot move owned field '${pa.name.text}' out of a '${baseBorrow === "ref" ? "Ref" : "Mut"}' borrow`,
             { field: pa.name.text, kind: "move-out-of-borrow" },
           );
         } else {
@@ -754,7 +797,7 @@ class StrictOwnershipChecker {
         const local = this.lookupLocal(id.text);
         if (local) {
           this.useCheck(id, local);
-          if (local.borrow !== undefined) {
+          if (this.effectiveBorrow(local) !== undefined) {
             this.emit("E3004", id, `Borrow parameter '${local.name}' cannot be reassigned`, {
               variable: local.name,
               kind: "reassign-borrow",
@@ -766,7 +809,7 @@ class StrictOwnershipChecker {
         }
         const s0 = copyState(this.state);
         this.walkExpr(bin.right, logical ? "read" : "move");
-        if (local && !logical && local.borrow === undefined) {
+        if (local && !logical && this.effectiveBorrow(local) === undefined) {
           this.state?.delete(local.id);
         }
         this.state = joinState(s0, this.state);
@@ -841,6 +884,18 @@ class StrictOwnershipChecker {
         const pred = call.arguments[0];
         if (pred) this.walkEnsuresPred(pred);
         this.state = saved;
+        return;
+      }
+      if (coreName === "requires" || coreName === "invariant") {
+        const saved = copyState(this.state);
+        const prevContractScope = this.contractScopeStart;
+        this.contractScopeStart = this.scopes.length;
+        try {
+          for (const a of call.arguments) this.walkExpr(a, "read");
+        } finally {
+          this.contractScopeStart = prevContractScope;
+          this.state = saved;
+        }
         return;
       }
       for (const a of call.arguments) this.walkExpr(a, "read");
@@ -988,33 +1043,43 @@ class StrictOwnershipChecker {
 
   private walkEnsuresPred(pred: Node): void {
     const inner = unwrapParens(pred);
-    if (inner.kind === SyntaxKind.ArrowFunction) {
-      const af = inner as ts.ArrowFunction;
-      this.pushScope();
-      const p0 = af.parameters[0];
-      if (p0 && p0.name.kind === SyntaxKind.Identifier) {
-        this.declareLocal((p0.name as ts.Identifier).text, this.body.ret);
+    const prevContractScope = this.contractScopeStart;
+    const prevInEnsures = this.inEnsuresPred;
+    this.contractScopeStart = this.scopes.length;
+    this.inEnsuresPred = true;
+    const retBorrow: BorrowMode | undefined = isOwnedStrictType(this.body.ret) ? "ref" : undefined;
+    try {
+      if (inner.kind === SyntaxKind.ArrowFunction) {
+        const af = inner as ts.ArrowFunction;
+        this.pushScope();
+        const p0 = af.parameters[0];
+        if (p0 && p0.name.kind === SyntaxKind.Identifier) {
+          this.declareLocal((p0.name as ts.Identifier).text, this.body.ret, retBorrow);
+        }
+        if (af.body.kind === SyntaxKind.Block) {
+          this.walkStmts((af.body as ts.Block).statements);
+        } else {
+          this.walkExpr(af.body, "read");
+        }
+        this.popScope();
+        return;
       }
-      if (af.body.kind === SyntaxKind.Block) {
-        this.walkStmts((af.body as ts.Block).statements);
-      } else {
-        this.walkExpr(af.body, "read");
+      if (inner.kind === SyntaxKind.FunctionExpression) {
+        const fe = inner as ts.FunctionExpression;
+        this.pushScope();
+        const p0 = fe.parameters[0];
+        if (p0 && p0.name.kind === SyntaxKind.Identifier) {
+          this.declareLocal((p0.name as ts.Identifier).text, this.body.ret, retBorrow);
+        }
+        this.walkStmts(fe.body.statements);
+        this.popScope();
+        return;
       }
-      this.popScope();
-      return;
+      this.walkExpr(inner, "read");
+    } finally {
+      this.contractScopeStart = prevContractScope;
+      this.inEnsuresPred = prevInEnsures;
     }
-    if (inner.kind === SyntaxKind.FunctionExpression) {
-      const fe = inner as ts.FunctionExpression;
-      this.pushScope();
-      const p0 = fe.parameters[0];
-      if (p0 && p0.name.kind === SyntaxKind.Identifier) {
-        this.declareLocal((p0.name as ts.Identifier).text, this.body.ret);
-      }
-      this.walkStmts(fe.body.statements);
-      this.popScope();
-      return;
-    }
-    this.walkExpr(inner, "read");
   }
 
   private walkExpr(node: Node, ctx: ExprCtx): void {
@@ -1036,11 +1101,12 @@ class StrictOwnershipChecker {
             (resBranch === "err" && pa.name.text === "error"));
         if (isResultExtract) {
           const basePlace = this.placeOf(pa.expression);
-          if (basePlace && basePlace.local.borrow !== undefined) {
+          const baseBorrow = basePlace ? this.effectiveBorrow(basePlace.local) : undefined;
+          if (baseBorrow !== undefined) {
             this.emit(
               "E3004",
               pa,
-              `Cannot move owned Result payload '.${pa.name.text}' out of a '${basePlace.local.borrow === "ref" ? "Ref" : "Mut"}' borrow`,
+              `Cannot move owned Result payload '.${pa.name.text}' out of a '${baseBorrow === "ref" ? "Ref" : "Mut"}' borrow`,
               { field: pa.name.text, kind: "move-out-of-borrow" },
             );
             this.walkPlace(pa.expression);
@@ -1071,11 +1137,12 @@ class StrictOwnershipChecker {
         }
         if (ctx === "move" && isOwnedStrictType(propTy)) {
           const basePlace = this.placeOf(pa.expression);
-          if (basePlace && basePlace.local.borrow !== undefined) {
+          const baseBorrow = basePlace ? this.effectiveBorrow(basePlace.local) : undefined;
+          if (baseBorrow !== undefined) {
             this.emit(
               "E3004",
               pa,
-              `Cannot move owned field '${pa.name.text}' out of a '${basePlace.local.borrow === "ref" ? "Ref" : "Mut"}' borrow`,
+              `Cannot move owned field '${pa.name.text}' out of a '${baseBorrow === "ref" ? "Ref" : "Mut"}' borrow`,
               { field: pa.name.text, kind: "move-out-of-borrow" },
             );
           } else {

@@ -1,6 +1,11 @@
 // Stage 2A-1: strict ("use owned") and rt ("use rt") type, numeric width, layer, syntax, and finite monomorphization checker.
 // Public entry point orchestrating type/signature resolution, body checking, monomorphization, managed-boundary checks, and RT recursion detection.
-import { TYPE_ONLY_NODE_KINDS, unwrapParens } from "./ast-utils.ts";
+import {
+  TYPE_ONLY_NODE_KINDS,
+  getStaticObjectLitPropKey,
+  getStaticStringLiteral,
+  unwrapParens,
+} from "./ast-utils.ts";
 import { runManagedOwnershipChecks } from "./managed-ownership.ts";
 import { checkFnBody } from "./strict-body.ts";
 import {
@@ -17,6 +22,7 @@ import {
   unifyTParams,
   type CheckedFnBody,
   type MonoInstantiation,
+  type ResolvedUserCallTarget,
   type SliceOverlapArg,
   type SliceOverlapGroup,
   type StrictCheckContext,
@@ -37,18 +43,21 @@ import {
   formatStrictType,
   isOwnedStrictType,
   numT,
+  sliceT,
   strLitT,
   strictTypeDepth,
   substStrictType,
   tparamT,
+  unwrapBorrow,
   type NumType,
   type StrictType,
 } from "./strict-types.ts";
-import { SyntaxKind, type Node, type TsSymbol, type ts } from "./ts-host.ts";
+import { SyntaxKind, TypeFlags, safeRealpath, type Node, type TsSymbol, type Type, type ts } from "./ts-host.ts";
 
 export type {
   CheckedFnBody,
   MonoInstantiation,
+  ResolvedUserCallTarget,
   SliceOverlapArg,
   SliceOverlapGroup,
   StrictCheckParams,
@@ -243,11 +252,66 @@ function checkStructuralPolymorphicRecursion(ctx: StrictCheckContext): void {
   }
 }
 
+interface ManagedInferState {
+  reportedTypeError: boolean;
+}
+
+function isCoreArenaTsType(ctx: StrictCheckContext, type: Type): boolean {
+  if (type.isUnionType()) {
+    return (type.getTypes() ?? []).some((m) => isCoreArenaTsType(ctx, m));
+  }
+  const sym = type.isTypeReference()
+    ? (type.getTarget().getSymbol() ?? type.getSymbol())
+    : type.getSymbol();
+  return sym !== undefined && sym.name === "Arena" && ctx.isTopLevelCoreExport(sym);
+}
+
+function getCoreVecElemTsType(ctx: StrictCheckContext, type: Type): Type | undefined {
+  if (type.isUnionType()) {
+    for (const m of type.getTypes() ?? []) {
+      const hit = getCoreVecElemTsType(ctx, m);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+  if (!type.isTypeReference()) return undefined;
+  const sym = type.getTarget().getSymbol() ?? type.getSymbol();
+  if (!sym || sym.name !== "Vec" || !ctx.isTopLevelCoreExport(sym)) return undefined;
+  return ctx.host.getTypeArguments(type)[0];
+}
+
+function isNullishOrOptionTsType(type: Type): boolean {
+  if ((type.flags & (TypeFlags.Null | TypeFlags.Undefined)) !== 0) return true;
+  if (type.isUnionType()) {
+    return (type.getTypes() ?? []).some((m) => (m.flags & (TypeFlags.Null | TypeFlags.Undefined)) !== 0);
+  }
+  return false;
+}
+
+function isDirectCallCallee(node: Node): boolean {
+  let cur = node;
+  while (cur.parent?.kind === SyntaxKind.ParenthesizedExpression) cur = cur.parent;
+  return cur.parent?.kind === SyntaxKind.CallExpression && (cur.parent as ts.CallExpression).expression === cur;
+}
+
+function resolveStrictFnFromSymbol(sym: TsSymbol | undefined): ts.FunctionDeclaration | undefined {
+  const fn = sym?.declarations
+    .map((d) => d.resolve())
+    .find(
+      (d): d is ts.FunctionDeclaration =>
+        d?.kind === SyntaxKind.FunctionDeclaration && (d as ts.FunctionDeclaration).body !== undefined,
+    );
+  if (!fn) return undefined;
+  const layer = getFunctionDeclLayer(fn);
+  return layer === "strict" || layer === "rt" ? fn : undefined;
+}
+
 function inferManagedArgStrictType(
   ctx: StrictCheckContext,
   expr: Node,
   targetLayer: "strict" | "rt",
   reportAt: Node,
+  state: ManagedInferState,
   depth = 0,
 ): StrictType {
   if (depth > 4) return ERR_T;
@@ -270,7 +334,7 @@ function inferManagedArgStrictType(
           d?.kind === SyntaxKind.VariableDeclaration || d?.kind === SyntaxKind.Parameter,
       );
     if (decl?.type) {
-      return resolveTypeNode(ctx, decl.type, {
+      const resolved = resolveTypeNode(ctx, decl.type, {
         layer: targetLayer,
         tparams: new Map(),
         allowOwnedStructBody: false,
@@ -279,37 +343,81 @@ function inferManagedArgStrictType(
         reportNode: reportAt,
         expansionStack: [],
       });
+      if (resolved.k === "error") state.reportedTypeError = true;
+      return resolved;
     }
     if (decl && decl.kind === SyntaxKind.VariableDeclaration && decl.initializer) {
-      return inferManagedArgStrictType(ctx, decl.initializer, targetLayer, reportAt, depth + 1);
+      return inferManagedArgStrictType(ctx, decl.initializer, targetLayer, reportAt, state, depth + 1);
     }
     return ERR_T;
   }
   if (inner.kind === SyntaxKind.CallExpression) {
     const ce = inner as ts.CallExpression;
+    const prevTarget = ctx.managedCallTargets.get(ce);
+    if (prevTarget) return prevTarget.concreteRet;
     const cCallee = unwrapParens(ce.expression);
     const coreName =
       cCallee.kind === SyntaxKind.Identifier || cCallee.kind === SyntaxKind.PropertyAccessExpression
         ? ctx.resolveCoreName(cCallee)
         : undefined;
     if (coreName && NUM_TYPE_SET.has(coreName)) return numT(coreName as NumType);
+    if (cCallee.kind === SyntaxKind.PropertyAccessExpression) {
+      const pa = cCallee as ts.PropertyAccessExpression;
+      if (pa.name.text === "borrowSlice") {
+        const recvTy = unwrapBorrow(
+          inferManagedArgStrictType(ctx, pa.expression, targetLayer, reportAt, state, depth + 1),
+        );
+        if (recvTy.k === "vec" || recvTy.k === "slice") return sliceT(recvTy.elem);
+      }
+    }
     const sym =
       cCallee.kind === SyntaxKind.Identifier || cCallee.kind === SyntaxKind.PropertyAccessExpression
         ? ctx.resolveSymbol(cCallee)
         : undefined;
-    const fnD = sym?.declarations
-      .map((d) => d.resolve())
-      .find(
-        (d): d is ts.FunctionDeclaration =>
-          d?.kind === SyntaxKind.FunctionDeclaration &&
-          (d as ts.FunctionDeclaration).body !== undefined,
-      );
+    const fnD = resolveStrictFnFromSymbol(sym);
     if (fnD) {
-      const fLayer = getFunctionDeclLayer(fnD);
-      if (fLayer === "strict" || fLayer === "rt") {
-        const fSig = parseFnSig(ctx, fnD, reportAt);
-        if (fSig.tparams.length === 0) return fSig.ret;
+      const fSig = parseFnSig(ctx, fnD, reportAt);
+      if (fSig.tparams.length === 0) return fSig.ret;
+      const subst = new Map<number, StrictType>();
+      if (ce.typeArguments && ce.typeArguments.length === fSig.tparams.length) {
+        for (let i = 0; i < fSig.tparams.length; i++) {
+          const ta = resolveTypeNode(ctx, ce.typeArguments[i]!, {
+            layer: fSig.layer,
+            tparams: new Map(),
+            allowOwnedStructBody: false,
+            allowVoid: false,
+            allowAlloc: false,
+            reportNode: reportAt,
+            expansionStack: [],
+          });
+          if (ta.k === "error") {
+            state.reportedTypeError = true;
+            return ERR_T;
+          }
+          subst.set(fSig.tparams[i]!.id, ta);
+        }
+      } else {
+        const tpIds = new Set(fSig.tparams.map((tp) => tp.id));
+        const deferredLit: number[] = [];
+        for (let i = 0; i < ce.arguments.length; i++) {
+          const pTy = fSig.params[i]?.type;
+          if (!pTy) continue;
+          if (isSimpleLiteralExpr(ce.arguments[i]!)) {
+            deferredLit.push(i);
+            continue;
+          }
+          const at = inferManagedArgStrictType(ctx, ce.arguments[i]!, fSig.layer, reportAt, state, depth + 1);
+          unifyTParams(pTy, at, tpIds, subst);
+        }
+        for (const idx of deferredLit) {
+          const pTy = fSig.params[idx]?.type;
+          if (!pTy) continue;
+          const at = inferManagedArgStrictType(ctx, ce.arguments[idx]!, fSig.layer, reportAt, state, depth + 1);
+          unifyTParams(pTy, at, tpIds, subst);
+        }
+        if (fSig.tparams.some((tp) => !subst.has(tp.id))) return ERR_T;
       }
+      return substStrictType(fSig.ret, subst);
     }
   }
   return ERR_T;
@@ -341,9 +449,93 @@ function isNonValueIdentifier(id: ts.Identifier): boolean {
   return false;
 }
 
-/** Phase 4: Check managed-layer call/value sites (E4001 strict-only primitives & trigger generic monomorphization). */
+/** Phase 4: Check managed-layer call/value sites (E4001 strict-only primitives/Arena.alloc+view, E4002 Vec<Option>.pop & uninferrable generics, E4003 generic value refs, and record managedCallTargets). */
 function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts.FunctionDeclaration[]): void {
   const strictTopSet = new Set<Node>(strictTopFns);
+
+  const checkMemberOnType = (
+    containerTy: Type | undefined,
+    memberName: string,
+    reportNode: Node,
+    verb: "called" | "referenced" | "destructured",
+  ): boolean => {
+    if (!containerTy) return false;
+    if (ctx.ta.isModuleNamespaceType(containerTy)) {
+      const propSym = ctx.host.getPropertyOfType(containerTy, memberName);
+      const resolved = propSym ? ctx.host.resolveAliased(propSym) : undefined;
+      if (resolved && ctx.isTopLevelCoreExport(resolved)) {
+        if (STRICT_ONLY_ARITH_FNS.has(resolved.name) || STRICT_ONLY_CTORS.has(resolved.name)) {
+          ctx.emitStrict(
+            "E4001",
+            reportNode,
+            `'${resolved.name}' is a strict/rt-only primitive and cannot be ${verb} in managed code`,
+            { callee: resolved.name, callerLayer: "managed" },
+          );
+          return true;
+        }
+      } else {
+        const targetFn = resolveStrictFnFromSymbol(resolved);
+        if (targetFn && targetFn.typeParameters && targetFn.typeParameters.length > 0) {
+          ctx.emitStrict(
+            "E4003",
+            reportNode,
+            `Generic strict/rt function '${targetFn.name?.text ?? memberName}' cannot be ${verb === "destructured" ? "destructured as a value" : "used as a first-class value"} in managed code; call it directly`,
+            { fn: targetFn.name?.text ?? memberName },
+          );
+          return true;
+        }
+      }
+      return false;
+    }
+    if ((memberName === "alloc" || memberName === "view") && isCoreArenaTsType(ctx, containerTy)) {
+      ctx.emitStrict(
+        "E4001",
+        reportNode,
+        `'Arena.${memberName}' is a strict/rt-only method and cannot be ${verb} from managed code${verb === "called" ? '; call it inside a "use owned" or "use rt" function' : ""}`,
+        { callee: `Arena.${memberName}`, callerLayer: "managed" },
+      );
+      return true;
+    }
+    if (memberName === "pop") {
+      const elemTy = getCoreVecElemTsType(ctx, containerTy);
+      if (elemTy && isNullishOrOptionTsType(elemTy)) {
+        ctx.emitStrict(
+          "E4002",
+          reportNode,
+          `'Vec<${ctx.host.typeToString(elemTy)}>.pop()' is forbidden because the element type is already optional/nullish`,
+        );
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const walkDestructAssignPattern = (lhs: Node, containerTy: Type | undefined): void => {
+    const inner = unwrapParens(lhs);
+    if (
+      inner.kind === SyntaxKind.BinaryExpression &&
+      (inner as ts.BinaryExpression).operatorToken.kind === SyntaxKind.EqualsToken
+    ) {
+      walkDestructAssignPattern((inner as ts.BinaryExpression).left, containerTy);
+      return;
+    }
+    if (inner.kind !== SyntaxKind.ObjectLiteralExpression || !containerTy) return;
+    for (const prop of (inner as ts.ObjectLiteralExpression).properties) {
+      if (prop.kind === SyntaxKind.ShorthandPropertyAssignment) {
+        const sp = prop as ts.ShorthandPropertyAssignment;
+        if (sp.name.kind !== SyntaxKind.Identifier) continue;
+        checkMemberOnType(containerTy, (sp.name as ts.Identifier).text, sp, "destructured");
+      } else if (prop.kind === SyntaxKind.PropertyAssignment) {
+        const pa = prop as ts.PropertyAssignment;
+        const propName = getStaticObjectLitPropKey(pa.name);
+        if (!propName) continue;
+        checkMemberOnType(containerTy, propName, pa, "destructured");
+        const propSym = ctx.host.getPropertyOfType(containerTy, propName);
+        const propTy = propSym ? ctx.host.getDeclaredSymbolType(propSym) : undefined;
+        walkDestructAssignPattern(pa.initializer, propTy);
+      }
+    }
+  };
 
   const walkManaged = (node: Node): void => {
     if (
@@ -373,26 +565,51 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
         for (const arg of call.arguments) walkManaged(arg);
         return;
       }
-      if (callee.kind === SyntaxKind.PropertyAccessExpression) {
-        const pa = callee as ts.PropertyAccessExpression;
-        const recv = unwrapParens(pa.expression);
-        const coreRecv =
-          recv.kind === SyntaxKind.Identifier || recv.kind === SyntaxKind.PropertyAccessExpression
-            ? ctx.resolveCoreName(recv)
-            : undefined;
-        if (coreRecv && STRICT_ONLY_CTORS.get(coreRecv)?.has(pa.name.text)) {
-          ctx.emitStrict(
-            "E4001",
-            call,
-            `'${coreRecv}.${pa.name.text}' is a strict-layer primitive and cannot be called directly from managed code; construct inside a "use owned" function`,
-            { callee: `${coreRecv}.${pa.name.text}`, callerLayer: "managed" },
-          );
-          for (const arg of call.arguments) walkManaged(arg);
-          return;
+      if (
+        callee.kind === SyntaxKind.PropertyAccessExpression ||
+        callee.kind === SyntaxKind.ElementAccessExpression
+      ) {
+        const isProp = callee.kind === SyntaxKind.PropertyAccessExpression;
+        const recv = unwrapParens(
+          isProp
+            ? (callee as ts.PropertyAccessExpression).expression
+            : (callee as ts.ElementAccessExpression).expression,
+        );
+        const memberName = isProp
+          ? (callee as ts.PropertyAccessExpression).name.text
+          : getStaticStringLiteral((callee as ts.ElementAccessExpression).argumentExpression);
+        if (memberName !== undefined) {
+          const coreRecv =
+            recv.kind === SyntaxKind.Identifier || recv.kind === SyntaxKind.PropertyAccessExpression
+              ? ctx.resolveCoreName(recv)
+              : undefined;
+          if (coreRecv && STRICT_ONLY_CTORS.get(coreRecv)?.has(memberName)) {
+            ctx.emitStrict(
+              "E4001",
+              call,
+              `'${coreRecv}.${memberName}' is a strict-layer primitive and cannot be called directly from managed code; construct inside a "use owned" function`,
+              { callee: `${coreRecv}.${memberName}`, callerLayer: "managed" },
+            );
+            for (const arg of call.arguments) walkManaged(arg);
+            return;
+          }
+          const recvTy = ctx.host.getTypeAtLocation(recv);
+          if (
+            memberName === "alloc" ||
+            memberName === "view" ||
+            memberName === "pop" ||
+            (!isProp && recvTy && ctx.ta.isModuleNamespaceType(recvTy))
+          ) {
+            if (checkMemberOnType(recvTy, memberName, call, isProp ? "called" : "referenced")) {
+              walkManaged(recv);
+              for (const arg of call.arguments) walkManaged(arg);
+              return;
+            }
+          }
         }
       }
 
-      // Trigger monomorphization on managed calls to generic strict/rt functions (direct or module-namespace).
+      // Record managedCallTargets and trigger monomorphization on managed calls to strict/rt functions (direct or module-namespace).
       let targetSym: TsSymbol | undefined;
       if (callee.kind === SyntaxKind.Identifier) {
         targetSym = ctx.resolveSymbol(callee);
@@ -403,21 +620,33 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
           targetSym = ctx.resolveSymbol(pa);
         }
       }
-      const targetFn = targetSym?.declarations
-        .map((d) => d.resolve())
-        .find(
-          (d): d is ts.FunctionDeclaration =>
-            d?.kind === SyntaxKind.FunctionDeclaration &&
-            (d as ts.FunctionDeclaration).body !== undefined,
-        );
-      if (targetFn && targetFn.typeParameters && targetFn.typeParameters.length > 0) {
-        const targetLayer = getFunctionDeclLayer(targetFn);
-        if (targetLayer === "strict" || targetLayer === "rt") {
-          const calleeSig = parseFnSig(ctx, targetFn, call);
+      const targetFn = resolveStrictFnFromSymbol(targetSym);
+      if (targetFn) {
+        const targetLayer = getFunctionDeclLayer(targetFn) as "strict" | "rt";
+        const calleeSig = parseFnSig(ctx, targetFn, call);
+        if (calleeSig.tparams.length === 0) {
+          ctx.managedCallTargets.set(call, {
+            fnDecl: targetFn,
+            fnName: calleeSig.name,
+            layer: calleeSig.layer,
+            monoKey: ctx.getMonoKey(targetFn, []),
+            irName: ctx.getIrName(targetFn, []),
+            concreteParams: calleeSig.params.map((p) => ({ name: p.name, type: p.type })),
+            concreteRet: calleeSig.ret,
+          });
+        } else {
           let concreteArgs: StrictType[] = [];
+          let missingNames: string[] = [];
+          const inferState: ManagedInferState = { reportedTypeError: false };
           if (call.typeArguments && call.typeArguments.length > 0) {
-            concreteArgs = call.typeArguments.map((taNode) =>
-              resolveTypeNode(ctx, taNode, {
+            for (let i = 0; i < calleeSig.tparams.length; i++) {
+              const taNode = call.typeArguments[i] ?? targetFn.typeParameters?.[i]?.defaultType;
+              if (!taNode) {
+                missingNames.push(calleeSig.tparams[i]!.name);
+                concreteArgs.push(ERR_T);
+                continue;
+              }
+              const resolved = resolveTypeNode(ctx, taNode, {
                 layer: targetLayer,
                 tparams: new Map(),
                 allowOwnedStructBody: false,
@@ -425,22 +654,111 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
                 allowAlloc: false,
                 reportNode: taNode,
                 expansionStack: [],
-              }),
-            );
+              });
+              if (resolved.k === "error") inferState.reportedTypeError = true;
+              concreteArgs.push(resolved);
+            }
           } else {
             const calleeTpIds = new Set(calleeSig.tparams.map((tp) => tp.id));
             const inferred = new Map<number, StrictType>();
+            const deferredLit: number[] = [];
             for (let i = 0; i < call.arguments.length; i++) {
               const pTy = calleeSig.params[i]?.type;
               if (!pTy) continue;
-              const at = inferManagedArgStrictType(ctx, call.arguments[i]!, targetLayer, call.arguments[i]!);
+              if (isSimpleLiteralExpr(call.arguments[i]!)) {
+                deferredLit.push(i);
+                continue;
+              }
+              const at = inferManagedArgStrictType(
+                ctx,
+                call.arguments[i]!,
+                targetLayer,
+                call.arguments[i]!,
+                inferState,
+              );
               unifyTParams(pTy, at, calleeTpIds, inferred);
             }
-            concreteArgs = calleeSig.tparams.map((tp) => inferred.get(tp.id) ?? ERR_T);
+            for (const idx of deferredLit) {
+              const pTy = calleeSig.params[idx]?.type;
+              if (!pTy) continue;
+              const at = inferManagedArgStrictType(
+                ctx,
+                call.arguments[idx]!,
+                targetLayer,
+                call.arguments[idx]!,
+                inferState,
+              );
+              unifyTParams(pTy, at, calleeTpIds, inferred);
+            }
+            for (const tp of calleeSig.tparams) {
+              const bound = inferred.get(tp.id);
+              if (!bound || bound.k === "error" || containsTParam(bound)) {
+                missingNames.push(tp.name);
+                concreteArgs.push(ERR_T);
+              } else {
+                concreteArgs.push(bound);
+              }
+            }
           }
-          if (concreteArgs.length === calleeSig.tparams.length) {
+          if (missingNames.length > 0) {
+            if (!inferState.reportedTypeError) {
+              ctx.emitStrict(
+                "E4002",
+                call,
+                `Cannot infer type argument${missingNames.length > 1 ? "s" : ""} '${missingNames.join(", ")}' for generic strict/rt function '${calleeSig.name}' from managed code; specify explicit type arguments`,
+                { fn: calleeSig.name, missingTypeParams: missingNames },
+              );
+            }
+          } else if (
+            concreteArgs.length === calleeSig.tparams.length &&
+            !concreteArgs.some((a) => a.k === "error" || containsTParam(a))
+          ) {
             instantiateGenericFn(ctx, targetFn, concreteArgs, call);
+            const substMap = new Map<number, StrictType>();
+            for (let i = 0; i < calleeSig.tparams.length; i++) {
+              substMap.set(calleeSig.tparams[i]!.id, concreteArgs[i]!);
+            }
+            ctx.managedCallTargets.set(call, {
+              fnDecl: targetFn,
+              fnName: calleeSig.name,
+              layer: calleeSig.layer,
+              monoKey: ctx.getMonoKey(targetFn, concreteArgs),
+              irName: ctx.getIrName(targetFn, concreteArgs),
+              concreteParams: calleeSig.params.map((p) => ({
+                name: p.name,
+                type: substStrictType(p.type, substMap),
+              })),
+              concreteRet: substStrictType(calleeSig.ret, substMap),
+            });
           }
+        }
+      }
+      node.forEachChild(walkManaged);
+      return;
+    }
+
+    if (node.kind === SyntaxKind.ElementAccessExpression) {
+      const ea = node as ts.ElementAccessExpression;
+      const memberName = getStaticStringLiteral(ea.argumentExpression);
+      if (memberName !== undefined) {
+        const recv = unwrapParens(ea.expression);
+        const coreRecv =
+          recv.kind === SyntaxKind.Identifier || recv.kind === SyntaxKind.PropertyAccessExpression
+            ? ctx.resolveCoreName(recv)
+            : undefined;
+        if (coreRecv && STRICT_ONLY_CTORS.get(coreRecv)?.has(memberName)) {
+          ctx.emitStrict(
+            "E4001",
+            ea,
+            `'${coreRecv}.${memberName}' is a strict-layer primitive and cannot be referenced from managed code`,
+            { callee: `${coreRecv}.${memberName}`, callerLayer: "managed" },
+          );
+          return;
+        }
+        const recvTy = ctx.host.getTypeAtLocation(recv);
+        if (checkMemberOnType(recvTy, memberName, ea, "referenced")) {
+          walkManaged(recv);
+          return;
         }
       }
       node.forEachChild(walkManaged);
@@ -482,6 +800,32 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
         );
         return;
       }
+      const recvTy = ctx.host.getTypeAtLocation(recv);
+      if (
+        recvTy &&
+        (pa.name.text === "alloc" ||
+          pa.name.text === "view" ||
+          pa.name.text === "pop" ||
+          (ctx.ta.isModuleNamespaceType(recvTy) && !isDirectCallCallee(pa)))
+      ) {
+        if (checkMemberOnType(recvTy, pa.name.text, pa, "referenced")) {
+          walkManaged(recv);
+          return;
+        }
+      }
+      node.forEachChild(walkManaged);
+      return;
+    }
+
+    if (node.kind === SyntaxKind.BinaryExpression) {
+      const bin = node as ts.BinaryExpression;
+      if (bin.operatorToken.kind === SyntaxKind.EqualsToken) {
+        const lhs = unwrapParens(bin.left);
+        if (lhs.kind === SyntaxKind.ObjectLiteralExpression) {
+          const rhsTy = ctx.host.getTypeAtLocation(unwrapParens(bin.right));
+          walkDestructAssignPattern(lhs, rhsTy);
+        }
+      }
       node.forEachChild(walkManaged);
       return;
     }
@@ -508,39 +852,43 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
           );
           return;
         }
+        if (!isDirectCallCallee(id)) {
+          const rawSym =
+            id.parent?.kind === SyntaxKind.ShorthandPropertyAssignment
+              ? ctx.host.getShorthandValueSymbol(id.parent)
+              : ctx.host.getSymbolAtLocation(id);
+          const sym = rawSym ? ctx.host.resolveAliased(rawSym) : undefined;
+          const targetFn = resolveStrictFnFromSymbol(sym);
+          if (targetFn && targetFn.typeParameters && targetFn.typeParameters.length > 0) {
+            ctx.emitStrict(
+              "E4003",
+              id,
+              `Generic strict/rt function '${targetFn.name?.text ?? id.text}' cannot be used as a first-class value in managed code; call it directly`,
+              { fn: targetFn.name?.text ?? id.text },
+            );
+            return;
+          }
+        }
       }
       return;
     }
 
     if (node.kind === SyntaxKind.ObjectBindingPattern) {
       const obp = node as ts.ObjectBindingPattern;
-      const parent = obp.parent;
-      if (parent?.kind === SyntaxKind.VariableDeclaration) {
-        const vd = parent as ts.VariableDeclaration;
-        if (vd.initializer) {
-          const initType = ctx.host.getTypeAtLocation(unwrapParens(vd.initializer));
-          if (initType && ctx.ta.isModuleNamespaceType(initType)) {
-            for (const el of obp.elements) {
-              const propName = el.propertyName
-                ? getStaticPropName(el.propertyName)
-                : el.name?.kind === SyntaxKind.Identifier
-                  ? (el.name as ts.Identifier).text
-                  : undefined;
-              if (!propName) continue;
-              const propSym = ctx.host.getPropertyOfType(initType, propName);
-              const resolved = propSym ? ctx.host.resolveAliased(propSym) : undefined;
-              if (resolved && ctx.isTopLevelCoreExport(resolved)) {
-                if (STRICT_ONLY_ARITH_FNS.has(resolved.name) || STRICT_ONLY_CTORS.has(resolved.name)) {
-                  ctx.emitStrict(
-                    "E4001",
-                    el,
-                    `'${resolved.name}' is a strict/rt-only primitive and cannot be destructured in managed code`,
-                    { callee: resolved.name, callerLayer: "managed" },
-                  );
-                }
-              }
-            }
-          }
+      let containerTy = ctx.host.getTypeAtLocation(obp);
+      if (!containerTy && obp.parent?.kind === SyntaxKind.VariableDeclaration) {
+        const vd = obp.parent as ts.VariableDeclaration;
+        if (vd.initializer) containerTy = ctx.host.getTypeAtLocation(unwrapParens(vd.initializer));
+      }
+      if (containerTy) {
+        for (const el of obp.elements) {
+          const propName = el.propertyName
+            ? getStaticPropName(el.propertyName)
+            : el.name?.kind === SyntaxKind.Identifier
+              ? (el.name as ts.Identifier).text
+              : undefined;
+          if (!propName) continue;
+          checkMemberOnType(containerTy, propName, el, "destructured");
         }
       }
     }
@@ -623,10 +971,13 @@ export function runStrictChecks(params: StrictCheckParams): StrictCheckResult {
   }
 
   return {
+    file: safeRealpath(ctx.sf.fileName),
     validStrictFns,
     monomorphizations: ctx.monomorphizations,
     checkedBodies: ctx.checkedBodies,
+    managedCallTargets: ctx.managedCallTargets,
     managedSliceGroups: ctx.managedSliceGroups,
+    moduleConstTypes: ctx.moduleConstCache,
     errorFns: ctx.errorFns,
   };
 }

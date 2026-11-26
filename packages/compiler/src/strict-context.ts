@@ -10,6 +10,7 @@ import {
   NEVER_T,
   canonicalStrictTypeKey,
   recordT,
+  sameStrictType,
   strLitT,
   strLitUnionT,
   taggedUnionT,
@@ -19,6 +20,7 @@ import {
 } from "./strict-types.ts";
 import {
   SyntaxKind,
+  safeRealpath,
   type Node,
   type SourceFile,
   type TsProjectHost,
@@ -82,10 +84,13 @@ export interface CheckedFnBody {
 }
 
 export interface StrictCheckResult {
+  readonly file: string;
   readonly validStrictFns: ReadonlySet<ts.FunctionDeclaration>;
   readonly monomorphizations: readonly MonoInstantiation[];
   readonly checkedBodies: readonly CheckedFnBody[];
+  readonly managedCallTargets: ReadonlyMap<ts.CallExpression, ResolvedUserCallTarget>;
   readonly managedSliceGroups: ReadonlyMap<ts.CallExpression, readonly SliceOverlapGroup[]>;
+  readonly moduleConstTypes: ReadonlyMap<ts.VariableDeclaration, StrictType>;
   readonly errorFns: ReadonlySet<ts.FunctionDeclaration>;
 }
 
@@ -190,6 +195,7 @@ export interface StrictCheckContext {
   readonly checkedBodies: CheckedFnBody[];
   readonly checkedBodiesByKey: Map<string, CheckedFnBody>;
   readonly templateBodies: CheckedFnBody[];
+  readonly managedCallTargets: Map<ts.CallExpression, ResolvedUserCallTarget>;
   readonly managedSliceGroups: Map<ts.CallExpression, readonly SliceOverlapGroup[]>;
   readonly moduleConstCache: Map<ts.VariableDeclaration, StrictType>;
 
@@ -249,7 +255,8 @@ export function getFunctionDeclLayer(fn: ts.FunctionDeclaration): Layer {
 
 export function getFnLocationKey(fn: ts.FunctionDeclaration): string {
   const sf = getSourceFileOf(fn);
-  return `${sf?.path || sf?.fileName || ""}:${fn.pos}`;
+  const canon = sf?.fileName ? safeRealpath(sf.fileName) : sf?.path || "";
+  return `${canon}:${fn.pos}`;
 }
 
 export function isSimpleLiteralExpr(
@@ -336,6 +343,18 @@ export function getFieldOfStrictType(t: StrictType, name: string): StrictField |
   if (u.k === "taggedUnion") {
     if (name === "kind") {
       return { name: "kind", type: strLitUnionT(u.variants.map((v) => v.tag)), readonly: true };
+    }
+    if (u.variants.length > 0) {
+      const first = u.variants[0]!.fields.find((f) => f.name === name);
+      if (
+        first &&
+        u.variants.every((v) => {
+          const vf = v.fields.find((f) => f.name === name);
+          return vf !== undefined && sameStrictType(vf.type, first.type);
+        })
+      ) {
+        return { name, type: first.type, readonly: true };
+      }
     }
     return undefined;
   }
@@ -463,6 +482,7 @@ export function createStrictCheckContext(
     checkedBodies: [],
     checkedBodiesByKey: new Map(),
     templateBodies: [],
+    managedCallTargets: new Map(),
     managedSliceGroups: new Map(),
     moduleConstCache: new Map(),
 

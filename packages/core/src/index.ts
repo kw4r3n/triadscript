@@ -12,36 +12,89 @@ export type f64 = number;
 export type i64 = bigint;
 export type u64 = bigint;
 
+const I64_MIN = -9223372036854775808n;
+const I64_MAX = 9223372036854775807n;
+const U64_MAX = 18446744073709551615n;
+
+function checkedInt(name: string, x: number | bigint, min: number, max: number): number {
+  if (typeof x === "bigint") {
+    if (x < BigInt(min) || x > BigInt(max)) {
+      trap("T003", `${name}: value ${x}n out of range [${min}, ${max}]`);
+    }
+    return Number(x);
+  }
+  if (!Number.isInteger(x)) {
+    trap("T003", `${name}: non-integer or non-finite value ${x}`);
+  }
+  if (x < min || x > max) {
+    trap("T003", `${name}: value ${x} out of range [${min}, ${max}]`);
+  }
+  return x === 0 ? 0 : x;
+}
+
+function checkedBigInt(name: string, x: number | bigint, min: bigint, max: bigint): bigint {
+  if (typeof x === "bigint") {
+    if (x < min || x > max) {
+      trap("T003", `${name}: value ${x}n out of range [${min}n, ${max}n]`);
+    }
+    return x;
+  }
+  if (!Number.isInteger(x)) {
+    trap("T003", `${name}: non-integer or non-finite value ${x}`);
+  }
+  const b = BigInt(x);
+  if (b < min || b > max) {
+    trap("T003", `${name}: value ${x} out of range [${min}n, ${max}n]`);
+  }
+  return b;
+}
+
 export function i8(x: number | bigint): i8 {
-  return typeof x === "bigint" ? Number(BigInt.asIntN(8, x)) : (x << 24) >> 24;
+  return checkedInt("i8", x, -128, 127);
 }
 
 export function i16(x: number | bigint): i16 {
-  return typeof x === "bigint" ? Number(BigInt.asIntN(16, x)) : (x << 16) >> 16;
+  return checkedInt("i16", x, -32768, 32767);
 }
 
 export function i32(x: number | bigint): i32 {
-  return typeof x === "bigint" ? Number(BigInt.asIntN(32, x)) : x | 0;
+  return checkedInt("i32", x, -2147483648, 2147483647);
 }
 
 export function u8(x: number | bigint): u8 {
-  return typeof x === "bigint" ? Number(BigInt.asUintN(8, x)) : x & 0xff;
+  return checkedInt("u8", x, 0, 255);
 }
 
 export function u16(x: number | bigint): u16 {
-  return typeof x === "bigint" ? Number(BigInt.asUintN(16, x)) : x & 0xffff;
+  return checkedInt("u16", x, 0, 65535);
 }
 
 export function u32(x: number | bigint): u32 {
-  return typeof x === "bigint" ? Number(BigInt.asUintN(32, x)) : x >>> 0;
+  return checkedInt("u32", x, 0, 4294967295);
 }
 
 export function usize(x: number | bigint): usize {
-  return typeof x === "bigint" ? Number(BigInt.asUintN(32, x)) : x >>> 0;
+  return checkedInt("usize", x, 0, 4294967295);
+}
+
+function bigintToF32(x: bigint): number {
+  if (x === 0n) return 0;
+  const neg = x < 0n;
+  const abs = neg ? -x : x;
+  if (abs <= 9007199254740991n) return Math.fround(Number(x));
+  const bitLen = abs.toString(2).length;
+  if (bitLen > 130) return neg ? -Infinity : Infinity;
+  // Exact sticky-bit reduction into a 27-bit exact f64 prevents double rounding.
+  const shift = BigInt(bitLen - 26);
+  const hi = abs >> shift;
+  const sticky = (abs & ((1n << shift) - 1n)) !== 0n ? 1n : 0n;
+  const reduced = (hi << 1n) | sticky;
+  const val = Number(reduced) * 2 ** Number(shift - 1n);
+  return Math.fround(neg ? -val : val);
 }
 
 export function f32(x: number | bigint): f32 {
-  return Math.fround(typeof x === "bigint" ? Number(x) : x);
+  return typeof x === "bigint" ? bigintToF32(x) : Math.fround(x);
 }
 
 export function f64(x: number | bigint): f64 {
@@ -49,11 +102,11 @@ export function f64(x: number | bigint): f64 {
 }
 
 export function i64(x: number | bigint): i64 {
-  return BigInt.asIntN(64, typeof x === "bigint" ? x : BigInt(Math.trunc(x)));
+  return checkedBigInt("i64", x, I64_MIN, I64_MAX);
 }
 
 export function u64(x: number | bigint): u64 {
-  return BigInt.asUintN(64, typeof x === "bigint" ? x : BigInt(Math.trunc(x)));
+  return checkedBigInt("u64", x, 0n, U64_MAX);
 }
 
 export function divTrunc(a: number, b: number): number;
@@ -383,11 +436,15 @@ export class TestFailure extends Error {
   }
 }
 
+/** Realm-global symbol attached to opaque native handles (Vec, Slice, Pool, Arena, OwnedStruct) so `deepEq` compares by identity (`===`). */
+export const NATIVE_HANDLE_SYMBOL: symbol = Symbol.for("triad.nativeHandle");
+
 // shortcut: Map/Set compare keys/values via SameValueZero (Map.has/Set.has) without structural object-key backtracking; SharedArrayBuffer, DataView, and AggregateError.errors are not special-cased.
 function deepEqInner(a: unknown, b: unknown, seen: Map<object, Set<object>>): boolean {
   if (a === b) return true;
   if (typeof a === "number" && typeof b === "number") return a !== a && b !== b;
   if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+  if (NATIVE_HANDLE_SYMBOL in a || NATIVE_HANDLE_SYMBOL in b) return false;
   if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
 
   const prev = seen.get(a);
@@ -460,8 +517,15 @@ export function deepEq(a: unknown, b: unknown): boolean {
 }
 
 function showVal(x: unknown): string {
+  if (x !== null && typeof x === "object" && NATIVE_HANDLE_SYMBOL in x) return String(x);
   try {
-    return JSON.stringify(x, (_k, v: unknown) => (typeof v === "bigint" ? String(v) : v)) ?? String(x);
+    return (
+      JSON.stringify(x, (_k, v: unknown) => {
+        if (typeof v === "bigint") return String(v);
+        if (v !== null && typeof v === "object" && NATIVE_HANDLE_SYMBOL in v) return String(v);
+        return v;
+      }) ?? String(x)
+    );
   } catch {
     return String(x);
   }
@@ -472,6 +536,7 @@ function safeDetailVal(v: unknown, seen = new Set<unknown>()): unknown {
   if (typeof v === "number") return Number.isFinite(v) ? v : String(v);
   if (typeof v === "bigint" || typeof v === "symbol" || typeof v === "function") return String(v);
   if (typeof v !== "object") return undefined;
+  if (NATIVE_HANDLE_SYMBOL in v) return String(v);
   if (seen.has(v)) return "[Circular]";
   seen.add(v);
   try {
@@ -512,7 +577,7 @@ export class Test {
     }
   }
 
-  eqSlice<T>(a: Slice<T>, b: Slice<T>, pos?: Pos): void {
+  eqSlice<T>(a: Ref<Slice<T>>, b: Ref<Slice<T>>, pos?: Pos): void {
     if (a.length !== b.length) {
       throw new TestFailure(`t.eqSlice: length ${a.length} !== ${b.length}`, pos, {
         kind: "eqSlice",

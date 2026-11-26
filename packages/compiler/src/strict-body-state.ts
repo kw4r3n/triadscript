@@ -11,9 +11,12 @@ import { resolveTypeNode } from "./strict-resolve.ts";
 import {
   NULL_T,
   UNDEF_T,
+  containsTParam,
+  findOwnedStructReadonlyViolation,
   formatStrictType,
   isAssignableStrictType,
   isNumericMismatch,
+  joinStrictTypes,
   optionT,
   sameStrictType,
   substStrictType,
@@ -169,9 +172,9 @@ export function recordInferredReturn(env: BodyCheckEnv, rt: StrictType, node: No
     env.inferredRet = optionT(env.inferredRet, "null");
     return;
   }
-  if (isAssignableStrictType(rt, env.inferredRet)) return;
-  if (isAssignableStrictType(env.inferredRet, rt)) {
-    env.inferredRet = rt;
+  const joined = joinStrictTypes(env.inferredRet, rt);
+  if (joined) {
+    env.inferredRet = joined;
     return;
   }
   if (isNumericMismatch(rt, env.inferredRet)) {
@@ -179,6 +182,14 @@ export function recordInferredReturn(env: BodyCheckEnv, rt: StrictType, node: No
       "E2003",
       errSite(env, node),
       `Inconsistent numeric return types: '${formatStrictType(env.inferredRet)}' and '${formatStrictType(rt)}'`,
+    );
+    return;
+  }
+  if (!(env.isTemplate && (containsTParam(env.inferredRet) || containsTParam(rt)))) {
+    env.ctx.emitStrict(
+      "E4002",
+      errSite(env, node),
+      `Inconsistent return types '${formatStrictType(env.inferredRet)}' and '${formatStrictType(rt)}' in strict/rt; add an explicit return type annotation`,
     );
   }
 }
@@ -220,6 +231,16 @@ export function checkAssignCompat(
   }
   // Note: Ref<T> -> Mut<T> is a borrow error (Task 2A-2 E3006); avoid confusing E4002 for it.
   if (isArg && src.k === "ref" && dst.k === "mut" && isAssignableStrictType(src.inner, dst.inner, true)) {
+    return;
+  }
+  const roField = findOwnedStructReadonlyViolation(src, dst, isArg);
+  if (roField !== undefined) {
+    env.ctx.emitStrict(
+      "E2005",
+      errSite(env, node),
+      `Cannot strip 'readonly' from OwnedStruct field '${roField}' in ${context}: cannot use '${formatStrictType(src)}' as '${formatStrictType(dst)}'`,
+      { kind: "owned-struct-readonly", field: roField, source: formatStrictType(src), target: formatStrictType(dst) },
+    );
     return;
   }
   // Don't emit redundant type error if tsgo already handles standard TS incompatibilities unless it's a numeric/strict distinction.

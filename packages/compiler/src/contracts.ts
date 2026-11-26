@@ -1,12 +1,14 @@
 // Stage 1B contract (requires/ensures/invariant) & test(...) prologue resolution and checks (E6001/E6002/E6003/E2006).
 import {
   CORE_PRIMITIVE_NAMES,
+  getStaticStringLiteral,
   hasContainedSpan,
   unwrapParens,
   type EmitFn,
   type EmitNodeFn,
 } from "./ast-utils.ts";
 import {
+  SignatureKind,
   SyntaxKind,
   type Node,
   type SourceFile,
@@ -288,8 +290,91 @@ interface RunContractChecksParams {
   readonly ensuresTypeChecks: readonly EnsuresTypeCheck[];
   readonly coreMemberDestructChecks: readonly CoreMemberDestructCheck[];
   readonly contractMutChecks: readonly ContractMutCheck[];
+  readonly contractCallChecks: readonly ts.CallExpression[];
   readonly contractPromiseCallChecks: readonly Node[];
   readonly contractCapChecks: readonly ContractCapCheck[];
+}
+
+function isMutTypeNode(
+  host: TsProjectHost,
+  tn: ts.TypeNode | undefined,
+  seen = new Set<number>(),
+): boolean {
+  if (!tn) return false;
+  let cur: ts.TypeNode = tn;
+  while (cur.kind === SyntaxKind.ParenthesizedType) {
+    cur = (cur as ts.ParenthesizedTypeNode).type;
+  }
+  if (cur.kind !== SyntaxKind.TypeReference) return false;
+  const tr = cur as ts.TypeReferenceNode;
+  const rawSym = host.getSymbolAtLocation(tr.typeName);
+  const sym = rawSym ? host.resolveAliased(rawSym) : undefined;
+  if (!sym) return false;
+  if (sym.name === "Mut" && sym.declarations.some((d) => host.isTriadCorePath(d.path))) {
+    return true;
+  }
+  if (seen.has(sym.id)) return false;
+  seen.add(sym.id);
+  for (const dh of sym.declarations) {
+    const d = dh.resolve();
+    if (d?.kind === SyntaxKind.TypeAliasDeclaration) {
+      if (isMutTypeNode(host, (d as ts.TypeAliasDeclaration).type, seen)) return true;
+    }
+  }
+  return false;
+}
+
+function declHasMutParam(
+  host: TsProjectHost,
+  decl: Node | undefined,
+  argCount: number,
+  hasSpread = false,
+): boolean {
+  if (!decl || !("parameters" in decl)) return false;
+  const params = (decl as ts.SignatureDeclaration).parameters;
+  if (!params || params.length === 0) return false;
+  const limit = hasSpread ? params.length : Math.min(argCount, params.length);
+  for (let i = 0; i < limit; i++) {
+    if (isMutTypeNode(host, params[i]?.type)) return true;
+  }
+  const last = params[params.length - 1];
+  if ((hasSpread || argCount > params.length) && last?.dotDotDotToken && isMutTypeNode(host, last.type)) {
+    return true;
+  }
+  return false;
+}
+
+function extractStringLiteralKeys(host: TsProjectHost, expr: Node): readonly string[] | undefined {
+  const lit = getStaticStringLiteral(expr);
+  if (lit !== undefined) return [lit];
+  const ty = host.getTypeAtLocation(unwrapParens(expr));
+  if (!ty) return undefined;
+  if (ty.isStringLiteralType()) return [ty.value];
+  if (ty.isUnionType()) {
+    const members = ty.getTypes() ?? [];
+    if (members.length > 0 && members.every((m) => m.isStringLiteralType())) {
+      return members.map((m) => m.value);
+    }
+  }
+  return undefined;
+}
+
+function extractMemberKeys(
+  host: TsProjectHost,
+  node: Node,
+): { readonly base: Node; readonly keys: readonly string[]; readonly isElement: boolean } | undefined {
+  const inner = unwrapParens(node);
+  if (inner.kind === SyntaxKind.PropertyAccessExpression) {
+    const pa = inner as ts.PropertyAccessExpression;
+    return { base: pa.expression, keys: [pa.name.text], isElement: false };
+  }
+  if (inner.kind === SyntaxKind.ElementAccessExpression) {
+    const ea = inner as ts.ElementAccessExpression;
+    const keys = extractStringLiteralKeys(host, ea.argumentExpression);
+    if (!keys) return undefined;
+    return { base: ea.expression, keys, isElement: true };
+  }
+  return undefined;
 }
 
 export function runContractChecks(params: RunContractChecksParams): void {
@@ -303,6 +388,7 @@ export function runContractChecks(params: RunContractChecksParams): void {
     ensuresTypeChecks,
     coreMemberDestructChecks,
     contractMutChecks,
+    contractCallChecks,
     contractPromiseCallChecks,
     contractCapChecks,
   } = params;
@@ -342,15 +428,78 @@ export function runContractChecks(params: RunContractChecksParams): void {
   }
 
   // E6002: Mutating method calls inside contracts (Array/Map/Set/TypedArray/Object/Reflect/Slice/Vec).
+  const emittedMutCalls = new Set<Node>();
   for (const item of contractMutChecks) {
+    if (emittedMutCalls.has(item.targetNode)) continue;
     const recvType = typeOf(item.recvExpr);
     if (recvType && ta.isMutatingContractCall(recvType, item.methodName)) {
+      emittedMutCalls.add(item.targetNode);
       emitNode(
         "E6002",
         item.targetNode,
         `Contract expression cannot call mutating method '${item.methodName}'`,
         { kind: "mutating-call", method: item.methodName },
       );
+    }
+  }
+
+  // E6002: Const/union bracket mutating method calls, bracketed `.call`/`.apply`, and functions taking `Mut<T>`.
+  for (const call of contractCallChecks) {
+    const calleeMem = extractMemberKeys(host, call.expression);
+    const usesCallOrApply = calleeMem?.keys.some((k) => k === "call" || k === "apply") ?? false;
+
+    if (!emittedMutCalls.has(call) && calleeMem) {
+      if (calleeMem.isElement) {
+        const recvTy = typeOf(calleeMem.base) ?? host.getTypeAtLocation(unwrapParens(calleeMem.base));
+        const mutMethod = recvTy ? calleeMem.keys.find((k) => ta.isMutatingContractCall(recvTy, k)) : undefined;
+        if (mutMethod !== undefined) {
+          emittedMutCalls.add(call);
+          emitNode(
+            "E6002",
+            call,
+            `Contract expression cannot call mutating method '${mutMethod}'`,
+            { kind: "mutating-call", method: mutMethod },
+          );
+        }
+      }
+      if (!emittedMutCalls.has(call) && usesCallOrApply) {
+        const fnMem = extractMemberKeys(host, calleeMem.base);
+        if (fnMem) {
+          const recvTy = typeOf(fnMem.base) ?? host.getTypeAtLocation(unwrapParens(fnMem.base));
+          const mutMethod = recvTy ? fnMem.keys.find((k) => ta.isMutatingContractCall(recvTy, k)) : undefined;
+          if (mutMethod !== undefined) {
+            emittedMutCalls.add(call);
+            emitNode(
+              "E6002",
+              call,
+              `Contract expression cannot call mutating method '${mutMethod}'`,
+              { kind: "mutating-call", method: mutMethod },
+            );
+          }
+        }
+      }
+    }
+
+    const hasSpread = call.arguments.some((a) => a.kind === SyntaxKind.SpreadElement);
+    const sig = host.checker.getResolvedSignature(call);
+    let takesMut = declHasMutParam(host, sig?.declaration?.resolve(), call.arguments.length, hasSpread);
+    if (!takesMut && calleeMem && usesCallOrApply) {
+      const fnTy = host.getTypeAtLocation(unwrapParens(calleeMem.base));
+      if (fnTy) {
+        const usesApply = calleeMem.keys.includes("apply");
+        const effArgs = usesApply ? 1024 : Math.max(0, call.arguments.length - 1);
+        for (const fs of host.checker.getSignaturesOfType(fnTy, SignatureKind.Call)) {
+          if (declHasMutParam(host, fs.declaration?.resolve(), effArgs, usesApply || hasSpread)) {
+            takesMut = true;
+            break;
+          }
+        }
+      }
+    }
+    if (takesMut) {
+      emitNode("E6002", call, "Contract expression cannot call function with 'Mut<T>' parameter", {
+        kind: "mut-borrow",
+      });
     }
   }
 
