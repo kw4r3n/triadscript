@@ -1,17 +1,21 @@
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { buildSync, transformSync } from "esbuild";
 import type { TestResult } from "@triad/core";
+import { forEachBoundIdentifier, isTriadTsFile, unwrapParens } from "./ast-utils.ts";
+import { createCorePrimitiveResolver } from "./contracts.ts";
 import { dedupeDiagnostics, type Diagnostic } from "./diagnostics.ts";
 import { checkFiles } from "./overlay.ts";
 import {
   SyntaxKind,
   createTsSession,
+  isInsideNodeModules,
   resolvePackageExportsTarget,
   resolveTriadCoreEntry,
+  safeRealpath,
   type Node,
   type SourceFile,
   type TsHostSession,
@@ -37,7 +41,6 @@ export interface EmitManagedOptions {
 export interface EmitManagedResult {
   readonly code: string;
   readonly map?: string;
-  readonly localTsDeps: readonly string[];
 }
 
 export interface RunTestFileOptions {
@@ -82,81 +85,11 @@ const LOOP_KINDS = new Set<SyntaxKind>([
   SyntaxKind.ForInStatement,
 ]);
 
-function safeRealpath(p: string): string {
-  try {
-    return realpathSync(p);
-  } catch {
-    return resolve(p);
-  }
-}
-
-function isTsSourceFile(p: string): boolean {
-  const lower = basename(p).toLowerCase();
-  return lower.endsWith(".ts") && !lower.endsWith(".d.ts");
-}
-
-function unwrapParens(node: Node): Node {
-  let cur = node;
-  while (cur.kind === SyntaxKind.ParenthesizedExpression) {
-    cur = (cur as ts.ParenthesizedExpression).expression;
-  }
-  return cur;
-}
-
 function pickUniquePrefix(text: string, base = "__triad_rt"): string {
   if (!text.includes(base)) return base;
   let i = 1;
   while (text.includes(`${base}_${i}`)) i++;
   return `${base}_${i}`;
-}
-
-function collectBoundNames(name: Node | undefined, out: Set<string>): void {
-  if (!name) return;
-  const inner = unwrapParens(name);
-  if (inner.kind === SyntaxKind.Identifier) {
-    out.add((inner as ts.Identifier).text);
-    return;
-  }
-  if (
-    inner.kind === SyntaxKind.ObjectBindingPattern ||
-    inner.kind === SyntaxKind.ArrayBindingPattern
-  ) {
-    for (const el of (inner as ts.ObjectBindingPattern | ts.ArrayBindingPattern).elements) {
-      if (el.kind === SyntaxKind.BindingElement) {
-        collectBoundNames((el as ts.BindingElement).name, out);
-      }
-    }
-    return;
-  }
-  if (inner.kind === SyntaxKind.ObjectLiteralExpression) {
-    for (const prop of (inner as ts.ObjectLiteralExpression).properties) {
-      if (prop.kind === SyntaxKind.ShorthandPropertyAssignment) {
-        const nm = (prop as ts.ShorthandPropertyAssignment).name;
-        if (nm.kind === SyntaxKind.Identifier) out.add((nm as ts.Identifier).text);
-      } else if (prop.kind === SyntaxKind.PropertyAssignment) {
-        collectBoundNames((prop as ts.PropertyAssignment).initializer, out);
-      } else if (prop.kind === SyntaxKind.SpreadAssignment) {
-        collectBoundNames((prop as ts.SpreadAssignment).expression, out);
-      }
-    }
-    return;
-  }
-  if (inner.kind === SyntaxKind.ArrayLiteralExpression) {
-    for (const el of (inner as ts.ArrayLiteralExpression).elements) {
-      if (el.kind === SyntaxKind.SpreadElement) {
-        collectBoundNames((el as ts.SpreadElement).expression, out);
-      } else if (el.kind !== SyntaxKind.OmittedExpression) {
-        collectBoundNames(el, out);
-      }
-    }
-    return;
-  }
-  if (
-    inner.kind === SyntaxKind.BinaryExpression &&
-    (inner as ts.BinaryExpression).operatorToken.kind === SyntaxKind.EqualsToken
-  ) {
-    collectBoundNames((inner as ts.BinaryExpression).left, out);
-  }
 }
 
 function exprReferencesAnyName(node: Node, names: ReadonlySet<string>): boolean {
@@ -190,7 +123,7 @@ function resolveLocalSpecifier(
   const base = resolve(dirname(fromFile), spec);
   if (existsSync(base) && statSync(base).isFile()) {
     const real = safeRealpath(base);
-    if (isTsSourceFile(real)) return { kind: "local-ts", path: real };
+    if (isTriadTsFile(real)) return { kind: "local-ts", path: real };
     if (basename(real).toLowerCase().endsWith(".d.ts")) return undefined;
     return { kind: "local-other", path: real };
   }
@@ -213,17 +146,8 @@ function resolveLocalSpecifier(
   return undefined;
 }
 
-function hasLineTerminator(s: string): boolean {
-  for (let i = 0; i < s.length; i++) {
-    const ch = s.charCodeAt(i);
-    if (ch === 10 || ch === 13 || ch === 0x2028 || ch === 0x2029) return true;
-  }
-  return false;
-}
-
 function escapeTemplateLineTerminators(s: string): string {
   return s.replace(/(\\*)(?:\r\n|\r|\n|\u2028|\u2029)/g, (match, slashes: string) => {
-    // Odd backslash count means a JS LineContinuation (`\` + line terminator -> empty).
     if (slashes.length % 2 === 1) return slashes.slice(0, -1);
     const nl = match.slice(slashes.length);
     if (nl === "\u2028") return `${slashes}\\u2028`;
@@ -232,100 +156,9 @@ function escapeTemplateLineTerminators(s: string): string {
   });
 }
 
-function flattenGapText(raw: string): string {
-  let out = "";
-  let i = 0;
-  while (i < raw.length) {
-    const ch = raw.charCodeAt(i);
-    if (ch === 47 && raw.charCodeAt(i + 1) === 47) {
-      i += 2;
-      while (i < raw.length) {
-        const c = raw.charCodeAt(i);
-        if (c === 10 || c === 13 || c === 0x2028 || c === 0x2029) break;
-        i++;
-      }
-      out += " ";
-    } else if (ch === 47 && raw.charCodeAt(i + 1) === 42) {
-      const close = raw.indexOf("*/", i + 2);
-      i = close < 0 ? raw.length : close + 2;
-      out += " ";
-    } else if (ch === 10 || ch === 13 || ch === 0x2028 || ch === 0x2029) {
-      out += " ";
-      i++;
-    } else {
-      out += raw[i]!;
-      i++;
-    }
-  }
-  return out;
-}
-
-function flattenExprAstToSingleLine(sf: SourceFile, root: Node, renderNode: (n: Node) => string): string {
-  const walk = (n: Node): string => {
-    const kind = n.kind;
-    if (kind === SyntaxKind.StringLiteral) {
-      return sf.text
-        .slice(n.getStart(sf), n.getEnd())
-        .replace(/(\\*)(?:\r\n|\r|\n|\u2028|\u2029)/g, (m, slashes: string) =>
-          slashes.length % 2 === 1 ? slashes.slice(0, -1) : m,
-        );
-    }
-    if (
-      kind === SyntaxKind.NoSubstitutionTemplateLiteral ||
-      kind === SyntaxKind.TemplateHead ||
-      kind === SyntaxKind.TemplateMiddle ||
-      kind === SyntaxKind.TemplateTail
-    ) {
-      return escapeTemplateLineTerminators(sf.text.slice(n.getStart(sf), n.getEnd()));
-    }
-    if (kind === SyntaxKind.RegularExpressionLiteral) {
-      return sf.text.slice(n.getStart(sf), n.getEnd());
-    }
-    const start = n.getStart(sf);
-    const end = n.getEnd();
-    const children: Node[] = [];
-    n.forEachChild((c) => {
-      if (c.getStart(sf) >= start && c.getEnd() <= end) children.push(c);
-    });
-    if (children.length === 0) {
-      return flattenGapText(renderNode(n));
-    }
-    let out = "";
-    let cur = start;
-    for (const c of children) {
-      const cs = c.getStart(sf);
-      const ce = c.getEnd();
-      if (cs < cur) continue;
-      out += flattenGapText(sf.text.slice(cur, cs));
-      out += walk(c);
-      cur = ce;
-    }
-    out += flattenGapText(sf.text.slice(cur, end));
-    if (
-      (kind === SyntaxKind.VariableStatement ||
-        kind === SyntaxKind.ExpressionStatement ||
-        kind === SyntaxKind.ReturnStatement ||
-        kind === SyntaxKind.BreakStatement ||
-        kind === SyntaxKind.ContinueStatement ||
-        kind === SyntaxKind.DoStatement ||
-        kind === SyntaxKind.DebuggerStatement ||
-        kind === SyntaxKind.TypeAliasDeclaration) &&
-      !out.trimEnd().endsWith(";")
-    ) {
-      out += ";";
-    }
-    return out;
-  };
-  return walk(root);
-}
-
-function flattenExprToSingleLine(
-  sf: SourceFile,
-  expr: Node,
-  rendered: string,
-  renderNode: (n: Node) => string,
-): string {
-  if (!hasLineTerminator(rendered)) return rendered;
+// shortcut: fallback flattener for expressions esbuild cannot parse standalone (e.g. `super` / `this.#priv`) does not handle simultaneous multiline template literals or `//` inside strings.
+function flattenExprToSingleLine(rendered: string): string {
+  if (!/[\r\n\u2028\u2029]/.test(rendered)) return rendered;
   try {
     const min = transformSync(`(${rendered});`, {
       loader: "ts",
@@ -334,10 +167,12 @@ function flattenExprToSingleLine(
       target: "es2024",
     }).code.trim();
     const stripped = min.endsWith(";") ? min.slice(0, -1) : min;
-    // If any line terminator remains (e.g. multiline template literal), use AST-aware flattener so only template chunks are escaped.
-    return hasLineTerminator(stripped) ? flattenExprAstToSingleLine(sf, expr, renderNode) : stripped;
+    return /[\r\n\u2028\u2029]/.test(stripped) ? escapeTemplateLineTerminators(stripped) : stripped;
   } catch {
-    return flattenExprAstToSingleLine(sf, expr, renderNode);
+    return rendered
+      .replace(/\/\*[\s\S]*?\*\//g, " ")
+      .replace(/\/\/[^\r\n\u2028\u2029]*/g, " ")
+      .replace(/[\r\n\u2028\u2029]+/g, " ");
   }
 }
 
@@ -352,10 +187,6 @@ function countNewlines(s: string): number {
 function preserveNewlines(orig: string, replacement: string): string {
   const diff = countNewlines(orig) - countNewlines(replacement);
   return diff > 0 ? replacement + "\n".repeat(diff) : replacement;
-}
-
-function isInsideNodeModules(p: string): boolean {
-  return /(?:^|[\\/])node_modules(?:[\\/]|$)/.test(p);
 }
 
 function resolveBareSpecifierFrom(spec: string, fromFile: string): string | undefined {
@@ -443,45 +274,6 @@ function collectModuleSpecifiers(sf: SourceFile): ts.StringLiteral[] {
   return out;
 }
 
-function findForHeaderFirstSemicolon(text: string, forStmt: ts.ForStatement, sf: SourceFile): number {
-  const skipComment = (pos: number): number => {
-    if (text[pos] === "/" && text[pos + 1] === "/") {
-      const nl = text.indexOf("\n", pos + 2);
-      return nl < 0 ? text.length : nl + 1;
-    }
-    if (text[pos] === "/" && text[pos + 1] === "*") {
-      const close = text.indexOf("*/", pos + 2);
-      return close < 0 ? text.length : close + 2;
-    }
-    return pos;
-  };
-  let i = forStmt.initializer ? forStmt.initializer.getEnd() : forStmt.getStart(sf) + 3;
-  if (!forStmt.initializer) {
-    while (i < text.length) {
-      const next = skipComment(i);
-      if (next !== i) {
-        i = next;
-        continue;
-      }
-      if (text[i] === "(") {
-        i++;
-        break;
-      }
-      i++;
-    }
-  }
-  while (i < text.length) {
-    const next = skipComment(i);
-    if (next !== i) {
-      i = next;
-      continue;
-    }
-    if (text[i] === ";") return i;
-    i++;
-  }
-  return -1;
-}
-
 function findRuntimeInsertOffset(sf: SourceFile): number {
   const text = sf.text;
   let offset = 0;
@@ -510,24 +302,13 @@ interface EnsuresEntry {
 
 interface EnsuresFnPlan {
   readonly id: number;
-  readonly isAsync: boolean;
   readonly entries: readonly EnsuresEntry[];
-  readonly body: ts.Block;
 }
 
 interface InvariantEntry {
   readonly stmt: ts.ExpressionStatement;
   readonly call: ts.CallExpression;
   readonly condExpr: ts.Expression;
-}
-
-interface LoopInvariantPlan {
-  readonly kind: "while" | "for" | "do" | "for-iter";
-  readonly loop: ts.Statement;
-  readonly body: ts.Block;
-  readonly entries: readonly InvariantEntry[];
-  readonly preEntries: readonly InvariantEntry[];
-  readonly outermostLabel?: ts.LabeledStatement;
 }
 
 /** Transforms contracts (`requires`/`ensures`/`invariant`), `panic`, `test`, `Test` positions, and module specifiers, then emits ESM JS via `esbuild.transformSync`. */
@@ -553,46 +334,7 @@ export function emitManagedJs(
     return `{file:${JSON.stringify(displayFile)},line:${lc.line + 1},col:${lc.character + 1}}`;
   };
 
-  // Pre-scan imported binding/namespace names for fast @triad/core resolution.
-  const importedBindingNames = new Set<string>();
-  const importedNamespaceNames = new Set<string>();
-  for (const stmt of sf.statements) {
-    if (stmt.kind !== SyntaxKind.ImportDeclaration) continue;
-    const ic = (stmt as ts.ImportDeclaration).importClause;
-    if (!ic || ic.phaseModifier === SyntaxKind.TypeKeyword) continue;
-    if (ic.name) importedBindingNames.add(ic.name.text);
-    const nb = ic.namedBindings;
-    if (nb?.kind === SyntaxKind.NamespaceImport) {
-      importedNamespaceNames.add((nb as ts.NamespaceImport).name.text);
-    } else if (nb?.kind === SyntaxKind.NamedImports) {
-      for (const el of (nb as ts.NamedImports).elements) {
-        if (!el.isTypeOnly) importedBindingNames.add(el.name.text);
-      }
-    }
-  }
-  const CORE_NAMES = new Set(["requires", "ensures", "invariant", "test", "panic"]);
-  const coreCache = new Map<Node, TriadCorePrimitive | null>();
-  const coreKindOf = (callee: Node): TriadCorePrimitive | undefined => {
-    const inner = unwrapParens(callee);
-    const cached = coreCache.get(inner);
-    if (cached !== undefined) return cached ?? undefined;
-    let mayMatch = false;
-    if (inner.kind === SyntaxKind.Identifier) {
-      const nm = (inner as ts.Identifier).text;
-      mayMatch = CORE_NAMES.has(nm) || importedBindingNames.has(nm);
-    } else if (inner.kind === SyntaxKind.PropertyAccessExpression) {
-      const pa = inner as ts.PropertyAccessExpression;
-      const base = unwrapParens(pa.expression);
-      mayMatch =
-        CORE_NAMES.has(pa.name.text) ||
-        (base.kind === SyntaxKind.Identifier &&
-          (importedNamespaceNames.has((base as ts.Identifier).text) ||
-            importedBindingNames.has((base as ts.Identifier).text)));
-    }
-    const res = mayMatch ? ta.getTriadCoreSymbolKind(inner) : undefined;
-    coreCache.set(inner, res ?? null);
-    return res;
-  };
+  const coreKindOf = createCorePrimitiveResolver(sf, ta);
 
   const directCoreStmt = (
     stmt: ts.Statement,
@@ -606,18 +348,10 @@ export function emitManagedJs(
     return kind ? { stmt: es, call, kind } : undefined;
   };
 
-  // Pass 1: Collect all transforms, local TS deps, and Test receiver candidates.
-  const localTsDeps: string[] = [];
-  const localTsDepSet = new Set<string>();
+  // Pass 1: Collect all transforms and Test receiver candidates.
   const specifierRewrites = new Map<Node, string>();
-
   const registerSpecifier = (lit: ts.StringLiteral): void => {
     const raw = lit.text;
-    const local = resolveLocalSpecifier(raw, absFile);
-    if (local?.kind === "local-ts" && !localTsDepSet.has(local.path)) {
-      localTsDepSet.add(local.path);
-      localTsDeps.push(local.path);
-    }
     const custom = opts?.resolveImport?.(raw, absFile);
     if (custom !== undefined) {
       if (custom !== raw) specifierRewrites.set(lit, custom);
@@ -643,8 +377,8 @@ export function emitManagedJs(
     { readonly plan: EnsuresFnPlan; readonly entryIndex: number; readonly isLast: boolean }
   >();
   const returnRewrites = new Map<ts.ReturnStatement, { readonly fnId: number; readonly isAsync: boolean }>();
-  const loopPlans = new Map<Node, LoopInvariantPlan>();
-  const loopWrappedTargets = new Map<Node, LoopInvariantPlan>();
+  const forNoCondInvs = new Map<ts.ForStatement, readonly InvariantEntry[]>();
+  const loopWrappedTargets = new Map<Node, readonly InvariantEntry[]>();
   const loopCondOverrides = new Map<Node, readonly InvariantEntry[]>();
   const loopInvStmtRewrites = new Map<ts.ExpressionStatement, InvariantEntry>();
   const loopBodyEndInvs = new Map<ts.Block, readonly InvariantEntry[]>();
@@ -682,18 +416,16 @@ export function emitManagedJs(
     walkRet(body);
   };
 
+  // shortcut: labelled `continue label;` targeting an outer `for-of`/`for-in` with invariants is not rewritten.
   const registerContinuesInIterLoop = (
     body: ts.Block,
-    outerLabels: ReadonlySet<string>,
     entries: readonly InvariantEntry[],
   ): void => {
     const walkCont = (n: Node, loopDepth: number): void => {
       if (n !== body && FUNCTION_BOUNDARY_KINDS.has(n.kind)) return;
       if (n.kind === SyntaxKind.ContinueStatement) {
         const cont = n as ts.ContinueStatement;
-        if (cont.label === undefined) {
-          if (loopDepth === 0) continueRewrites.set(cont, entries);
-        } else if (outerLabels.has(cont.label.text)) {
+        if (cont.label === undefined && loopDepth === 0) {
           continueRewrites.set(cont, entries);
         }
         return;
@@ -743,7 +475,7 @@ export function emitManagedJs(
         }
         if (entries.length > 0) {
           const isAsync = !!fn.modifiers?.some((m) => m.kind === SyntaxKind.AsyncKeyword);
-          const plan: EnsuresFnPlan = { id: ensuresSeq++, isAsync, entries, body };
+          const plan: EnsuresFnPlan = { id: ensuresSeq++, entries };
           ensuresByBody.set(body, plan);
           for (let k = 0; k < entries.length; k++) {
             ensuresStmtRewrites.set(entries[k]!.stmt, {
@@ -780,52 +512,40 @@ export function emitManagedJs(
             const w = n as ts.WhileStatement;
             for (const e of entries) droppedStmts.add(e.stmt);
             loopCondOverrides.set(w.expression, entries);
-            loopPlans.set(w, { kind: "while", loop: w, body, entries, preEntries: [] });
           } else if (n.kind === SyntaxKind.ForStatement) {
             const f = n as ts.ForStatement;
             for (const e of entries) droppedStmts.add(e.stmt);
             if (f.condition) loopCondOverrides.set(f.condition, entries);
-            loopPlans.set(f, { kind: "for", loop: f, body, entries, preEntries: [] });
+            else forNoCondInvs.set(f, entries);
           } else if (n.kind === SyntaxKind.DoStatement) {
             const d = n as ts.DoStatement;
             for (const e of entries) loopInvStmtRewrites.set(e.stmt, e);
             loopCondOverrides.set(d.expression, entries);
-            loopPlans.set(d, { kind: "do", loop: d, body, entries, preEntries: [] });
           } else {
             // ForOfStatement / ForInStatement
             const fi = n as ts.ForOfStatement | ts.ForInStatement;
             const boundNames = new Set<string>();
             if (fi.initializer.kind === SyntaxKind.VariableDeclarationList) {
               for (const vd of (fi.initializer as ts.VariableDeclarationList).declarations) {
-                collectBoundNames(vd.name, boundNames);
+                forEachBoundIdentifier(vd.name, (id) => boundNames.add(id.text));
               }
             } else {
-              collectBoundNames(fi.initializer, boundNames);
+              // shortcut: non-declaring destructuring `for-of`/`for-in` initializers only track simple identifiers for pre-loop invariant hoisting.
+              const initInner = unwrapParens(fi.initializer);
+              if (initInner.kind === SyntaxKind.Identifier) {
+                boundNames.add((initInner as ts.Identifier).text);
+              }
             }
             const preEntries = entries.filter((e) => !exprReferencesAnyName(e.condExpr, boundNames));
-            const outerLabels = new Set<string>();
-            let cur: Node = fi;
-            let outermostLabel: ts.LabeledStatement | undefined;
-            while (cur.parent?.kind === SyntaxKind.LabeledStatement) {
-              const ls = cur.parent as ts.LabeledStatement;
-              outerLabels.add(ls.label.text);
-              outermostLabel = ls;
-              cur = ls;
-            }
             for (const e of entries) loopInvStmtRewrites.set(e.stmt, e);
             loopBodyEndInvs.set(body, entries);
-            registerContinuesInIterLoop(body, outerLabels, entries);
-            const plan: LoopInvariantPlan = {
-              kind: "for-iter",
-              loop: fi,
-              body,
-              entries,
-              preEntries,
-              ...(outermostLabel ? { outermostLabel } : {}),
-            };
-            loopPlans.set(fi, plan);
+            registerContinuesInIterLoop(body, entries);
             if (preEntries.length > 0) {
-              loopWrappedTargets.set(outermostLabel ?? fi, plan);
+              let wrapTarget: Node = fi;
+              while (wrapTarget.parent?.kind === SyntaxKind.LabeledStatement) {
+                wrapTarget = wrapTarget.parent;
+              }
+              loopWrappedTargets.set(wrapTarget, preEntries);
             }
           }
         }
@@ -897,9 +617,7 @@ export function emitManagedJs(
   for (const n of ensuresByBody.keys()) markDirty(n);
   for (const n of ensuresStmtRewrites.keys()) markDirty(n);
   for (const n of returnRewrites.keys()) markDirty(n);
-  for (const [k, plan] of loopPlans) {
-    if (plan.kind === "for" && !(k as ts.ForStatement).condition) markDirty(k);
-  }
+  for (const n of forNoCondInvs.keys()) markDirty(n);
   for (const n of loopWrappedTargets.keys()) markDirty(n);
   for (const n of loopCondOverrides.keys()) markDirty(n);
   for (const n of loopInvStmtRewrites.keys()) markDirty(n);
@@ -909,14 +627,16 @@ export function emitManagedJs(
 
   const renderInvCallInPlace = (entry: InvariantEntry): string =>
     `${rtId}.invariant(${renderNode(entry.condExpr)}, ${posLit(entry.call)})`;
-  const renderInvCallSingleLine = (entry: InvariantEntry): string => {
-    const rendered = renderNode(entry.condExpr);
-    const flat = flattenExprToSingleLine(sf, entry.condExpr, rendered, renderNode);
-    return `${rtId}.invariant((${flat}), ${posLit(entry.call)})`;
-  };
+  const renderInvCallSingleLine = (entry: InvariantEntry): string =>
+    `${rtId}.invariant((${flattenExprToSingleLine(renderNode(entry.condExpr))}), ${posLit(entry.call)})`;
 
-  const spliceChildren = (n: Node, start: number, end: number): string => {
-    const parts: { s: number; e: number; text: string }[] = [];
+  const spliceChildren = (
+    n: Node,
+    start: number,
+    end: number,
+    extra?: { s: number; e: number; text: string },
+  ): string => {
+    const parts: { s: number; e: number; text: string }[] = extra ? [extra] : [];
     n.forEachChild((child) => {
       if (!dirtyNodes.has(child)) return;
       const cs = child.getStart(sf);
@@ -925,6 +645,7 @@ export function emitManagedJs(
       parts.push({ s: cs, e: ce, text: renderNode(child) });
     });
     if (parts.length === 0) return sf.text.slice(start, end);
+    if (extra) parts.sort((a, b) => a.s - b.s || a.e - b.e);
     let out = "";
     let cur = start;
     for (const p of parts) {
@@ -990,10 +711,8 @@ export function emitManagedJs(
     if (n.kind === SyntaxKind.ContinueStatement) {
       const contInvs = continueRewrites.get(n as ts.ContinueStatement);
       if (contInvs) {
-        const cont = n as ts.ContinueStatement;
         const checks = contInvs.map((e) => `${renderInvCallSingleLine(e)};`).join(" ");
-        const lbl = cont.label ? ` ${cont.label.text}` : "";
-        return preserveNewlines(origText, `{ ${checks} continue${lbl}; }`);
+        return preserveNewlines(origText, `{ ${checks} continue; }`);
       }
     }
     if (n.kind === SyntaxKind.CallExpression) {
@@ -1025,32 +744,16 @@ export function emitManagedJs(
     }
     if (n.kind === SyntaxKind.ForStatement) {
       const f = n as ts.ForStatement;
-      const plan = loopPlans.get(f);
-      if (plan && !f.condition) {
+      const entries = forNoCondInvs.get(f);
+      if (entries) {
         const start = f.getStart(sf);
         const end = f.getEnd();
-        const semi = findForHeaderFirstSemicolon(sf.text, f, sf);
+        // shortcut: assumes no `;` inside comments before the first `;` of a conditionless `for (;;)` header.
+        const searchFrom = f.initializer ? f.initializer.getEnd() : sf.text.indexOf("(", start) + 1;
+        const semi = searchFrom > 0 ? sf.text.indexOf(";", searchFrom) : -1;
         if (semi >= start && semi < end) {
-          const condExpr = ` (${plan.entries.map(renderInvCallSingleLine).join(", ")}, true)`;
-          const parts: { s: number; e: number; text: string }[] = [
-            { s: semi + 1, e: semi + 1, text: condExpr },
-          ];
-          f.forEachChild((child) => {
-            if (!dirtyNodes.has(child)) return;
-            const cs = child.getStart(sf);
-            const ce = child.getEnd();
-            if (cs < start || ce > end) return;
-            parts.push({ s: cs, e: ce, text: renderNode(child) });
-          });
-          parts.sort((a, b) => a.s - b.s || a.e - b.e);
-          let out = "";
-          let cur = start;
-          for (const p of parts) {
-            if (p.s < cur) continue;
-            out += sf.text.slice(cur, p.s) + p.text;
-            cur = p.e;
-          }
-          return out + sf.text.slice(cur, end);
+          const condExpr = ` (${entries.map(renderInvCallSingleLine).join(", ")}, true)`;
+          return spliceChildren(f, start, end, { s: semi + 1, e: semi + 1, text: condExpr });
         }
       }
     }
@@ -1082,9 +785,9 @@ export function emitManagedJs(
     const wrappedCond = condInvs
       ? `(${condInvs.map(renderInvCallSingleLine).join(", ")}, (${rendered}))`
       : rendered;
-    const preWrap = loopWrappedTargets.get(n);
-    if (preWrap && preWrap.preEntries.length > 0) {
-      const preChecks = preWrap.preEntries.map((e) => `${renderInvCallSingleLine(e)};`).join(" ");
+    const preEntries = loopWrappedTargets.get(n);
+    if (preEntries && preEntries.length > 0) {
+      const preChecks = preEntries.map((e) => `${renderInvCallSingleLine(e)};`).join(" ");
       return `{ ${preChecks} ${wrappedCond} }`;
     }
     return wrappedCond;
@@ -1099,7 +802,6 @@ export function emitManagedJs(
     } else if (patchedTs[insertOff - 1] === "\n") {
       patchedTs = `${patchedTs.slice(0, insertOff)}${importStmt} ${patchedTs.slice(insertOff)}`;
     } else {
-      // If sf was spliced, leading shebang/directives before first non-directive are verbatim in patchedTs.
       const sep = patchedTs[insertOff - 1] === ";" ? " " : "; ";
       patchedTs = `${patchedTs.slice(0, insertOff)}${sep}${importStmt} ${patchedTs.slice(insertOff)}`;
     }
@@ -1117,7 +819,6 @@ export function emitManagedJs(
   return {
     code: esbuildRes.code,
     ...(esbuildRes.map ? { map: esbuildRes.map } : {}),
-    localTsDeps,
   };
 }
 
@@ -1170,14 +871,6 @@ function collectLocalTsGraph(
   return ordered;
 }
 
-interface CoreTestRuntime {
-  clearTests(): void;
-  registeredTestCount(): number;
-  runTests(filter?: string): Promise<TestResult[]>;
-  capturing(f: () => unknown): Promise<unknown[]>;
-  asTrap(e: unknown): { readonly code: TestResult["trap"] extends { readonly code: infer C } ? C : never; readonly message: string; readonly pos?: { readonly file: string; readonly line: number; readonly col: number } } | undefined;
-}
-
 // Serialize in-process test runs so shared `@triad/core` test registry and unhandledRejection hooks never interleave.
 let testRunQueue: Promise<unknown> = Promise.resolve();
 function runExclusive<T>(fn: () => Promise<T>): Promise<T> {
@@ -1219,7 +912,7 @@ async function runTestFileNow(
     try {
       let coreUrl = pathToFileURL(coreEntry).href;
       // Node forbids native TS type stripping under node_modules; transpile .ts core entries into tmpDir.
-      if (isTsSourceFile(coreEntry) && isInsideNodeModules(coreEntry)) {
+      if (isTriadTsFile(coreEntry) && isInsideNodeModules(coreEntry)) {
         const builtCore = buildSync({
           entryPoints: [coreEntry],
           bundle: true,
@@ -1279,7 +972,7 @@ async function runTestFileNow(
         writeFileSync(outPathByFile.get(f)!, emitted.code, "utf8");
       }
 
-      const coreMod = (await import(coreUrl)) as CoreTestRuntime;
+      const coreMod = (await import(coreUrl)) as typeof import("@triad/core");
       coreMod.clearTests();
       try {
         try {

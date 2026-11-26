@@ -277,108 +277,43 @@ export class TestFailure extends Error {
   }
 }
 
-function deepEqInner(
-  a: unknown,
-  b: unknown,
-  seen: Map<object, Set<object>>,
-  trail: [object, object][],
-): boolean {
+// shortcut: Map/Set compare keys/values via SameValueZero (Map.has/Set.has) without structural object-key backtracking; SharedArrayBuffer, DataView, and AggregateError.errors are not special-cased.
+function deepEqInner(a: unknown, b: unknown, seen: Map<object, Set<object>>): boolean {
   if (a === b) return true;
   if (typeof a === "number" && typeof b === "number") return a !== a && b !== b;
   if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+  if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
 
   const prev = seen.get(a);
   if (prev?.has(b)) return true;
-  if (prev) {
-    prev.add(b);
-  } else {
-    seen.set(a, new Set([b]));
-  }
-  trail.push([a, b]);
+  if (prev) prev.add(b);
+  else seen.set(a, new Set([b]));
 
-  const rollbackTo = (mark: number): void => {
-    while (trail.length > mark) {
-      const [ka, kb] = trail.pop()!;
-      const set = seen.get(ka);
-      if (set) {
-        set.delete(kb);
-        if (set.size === 0) seen.delete(ka);
-      }
-    }
-  };
-
-  if (Array.isArray(a) || Array.isArray(b)) {
-    if (
-      !Array.isArray(a) ||
-      !Array.isArray(b) ||
-      Object.getPrototypeOf(a) !== Object.getPrototypeOf(b) ||
-      a.length !== b.length
-    ) {
-      return false;
-    }
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return false;
     for (let i = 0; i < a.length; i++) {
-      if ((i in a) !== (i in b) || !deepEqInner(a[i], b[i], seen, trail)) return false;
+      if ((i in a) !== (i in b) || !deepEqInner(a[i], b[i], seen)) return false;
     }
     return true;
   }
-  if (a instanceof Date || b instanceof Date) {
-    if (!(a instanceof Date && b instanceof Date)) return false;
-    if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
+  if (a instanceof Date && b instanceof Date) {
     const ta = a.getTime();
     const tb = b.getTime();
     return ta === tb || (ta !== ta && tb !== tb);
   }
-  if (a instanceof RegExp || b instanceof RegExp) {
-    return (
-      a instanceof RegExp &&
-      b instanceof RegExp &&
-      Object.getPrototypeOf(a) === Object.getPrototypeOf(b) &&
-      a.source === b.source &&
-      a.flags === b.flags
-    );
-  }
-  if (a instanceof ArrayBuffer || b instanceof ArrayBuffer) {
-    if (!(a instanceof ArrayBuffer && b instanceof ArrayBuffer)) return false;
-    if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b) || a.byteLength !== b.byteLength) {
-      return false;
-    }
-    const va = new Uint8Array(a);
-    const vb = new Uint8Array(b);
-    for (let i = 0; i < va.length; i++) {
-      if (va[i] !== vb[i]) return false;
-    }
-    return true;
+  if (a instanceof RegExp && b instanceof RegExp) {
+    return a.source === b.source && a.flags === b.flags;
   }
   if (
-    typeof SharedArrayBuffer !== "undefined" &&
-    (a instanceof SharedArrayBuffer || b instanceof SharedArrayBuffer)
+    (a instanceof ArrayBuffer && b instanceof ArrayBuffer) ||
+    (ArrayBuffer.isView(a) && ArrayBuffer.isView(b) && !(a instanceof DataView))
   ) {
-    if (!(a instanceof SharedArrayBuffer && b instanceof SharedArrayBuffer)) return false;
-    if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b) || a.byteLength !== b.byteLength) {
-      return false;
-    }
-    const va = new Uint8Array(a);
-    const vb = new Uint8Array(b);
-    for (let i = 0; i < va.length; i++) {
-      if (va[i] !== vb[i]) return false;
-    }
-    return true;
-  }
-  if (ArrayBuffer.isView(a) || ArrayBuffer.isView(b)) {
-    if (!(ArrayBuffer.isView(a) && ArrayBuffer.isView(b))) return false;
-    if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b) || a.byteLength !== b.byteLength) {
-      return false;
-    }
-    if (a instanceof DataView) {
-      const va = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
-      const vb = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
-      for (let i = 0; i < va.length; i++) {
-        if (va[i] !== vb[i]) return false;
-      }
-      return true;
-    }
-    const ta = a as unknown as ArrayLike<number | bigint>;
-    const tb = b as unknown as ArrayLike<number | bigint>;
+    const ta = (a instanceof ArrayBuffer ? new Uint8Array(a) : a) as unknown as ArrayLike<
+      number | bigint
+    >;
+    const tb = (b instanceof ArrayBuffer ? new Uint8Array(b) : b) as unknown as ArrayLike<
+      number | bigint
+    >;
     if (ta.length !== tb.length) return false;
     for (let i = 0; i < ta.length; i++) {
       const x = ta[i];
@@ -387,106 +322,35 @@ function deepEqInner(
     }
     return true;
   }
-  if (a instanceof Error || b instanceof Error) {
-    if (!(a instanceof Error && b instanceof Error)) return false;
-    if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
+  if (a instanceof Error && b instanceof Error) {
     if (a.name !== b.name || a.message !== b.message) return false;
     if (("cause" in a) !== ("cause" in b)) return false;
-    if ("cause" in a && !deepEqInner(a.cause, b.cause, seen, trail)) return false;
-    if (
-      typeof AggregateError !== "undefined" &&
-      a instanceof AggregateError &&
-      b instanceof AggregateError &&
-      !deepEqInner(a.errors, b.errors, seen, trail)
-    ) {
-      return false;
-    }
-    const ka = Object.keys(a);
-    if (ka.length !== Object.keys(b).length) return false;
-    const ra = a as unknown as Record<string, unknown>;
-    const rb = b as unknown as Record<string, unknown>;
-    return ka.every((k) => Object.hasOwn(b, k) && deepEqInner(ra[k], rb[k], seen, trail));
+    if ("cause" in a && !deepEqInner(a.cause, b.cause, seen)) return false;
   }
-  if (a instanceof Map || b instanceof Map) {
-    if (!(a instanceof Map && b instanceof Map)) return false;
-    if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b) || a.size !== b.size) return false;
-    const aObjEntries: [unknown, unknown][] = [];
+  if (a instanceof Map && b instanceof Map) {
+    if (a.size !== b.size) return false;
     for (const [k, v] of a) {
-      if (typeof k !== "object" || k === null) {
-        if (!b.has(k) || !deepEqInner(v, b.get(k), seen, trail)) return false;
-      } else {
-        aObjEntries.push([k, v]);
-      }
-    }
-    if (aObjEntries.length === 0) return true;
-    const bObjEntries: [unknown, unknown][] = [];
-    for (const [k, v] of b) {
-      if (typeof k === "object" && k !== null) bObjEntries.push([k, v]);
-    }
-    if (aObjEntries.length !== bObjEntries.length) return false;
-    const used = new Array<boolean>(bObjEntries.length).fill(false);
-    for (const [ka, va] of aObjEntries) {
-      let matched = false;
-      for (let i = 0; i < bObjEntries.length; i++) {
-        if (used[i]) continue;
-        const [kb, vb] = bObjEntries[i]!;
-        const mark = trail.length;
-        if (deepEqInner(ka, kb, seen, trail) && deepEqInner(va, vb, seen, trail)) {
-          used[i] = true;
-          matched = true;
-          break;
-        }
-        rollbackTo(mark);
-      }
-      if (!matched) return false;
+      if (!b.has(k) || !deepEqInner(v, b.get(k), seen)) return false;
     }
     return true;
   }
-  if (a instanceof Set || b instanceof Set) {
-    if (!(a instanceof Set && b instanceof Set)) return false;
-    if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b) || a.size !== b.size) return false;
-    const aObjs: unknown[] = [];
+  if (a instanceof Set && b instanceof Set) {
+    if (a.size !== b.size) return false;
     for (const v of a) {
-      if (typeof v !== "object" || v === null) {
-        if (!b.has(v)) return false;
-      } else {
-        aObjs.push(v);
-      }
-    }
-    if (aObjs.length === 0) return true;
-    const bObjs: unknown[] = [];
-    for (const v of b) {
-      if (typeof v === "object" && v !== null) bObjs.push(v);
-    }
-    if (aObjs.length !== bObjs.length) return false;
-    const used = new Array<boolean>(bObjs.length).fill(false);
-    for (const va of aObjs) {
-      let matched = false;
-      for (let i = 0; i < bObjs.length; i++) {
-        if (used[i]) continue;
-        const mark = trail.length;
-        if (deepEqInner(va, bObjs[i], seen, trail)) {
-          used[i] = true;
-          matched = true;
-          break;
-        }
-        rollbackTo(mark);
-      }
-      if (!matched) return false;
+      if (!b.has(v)) return false;
     }
     return true;
   }
-  if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
   const ka = Object.keys(a);
   if (ka.length !== Object.keys(b).length) return false;
   const ra = a as Record<string, unknown>;
   const rb = b as Record<string, unknown>;
-  return ka.every((k) => Object.hasOwn(b, k) && deepEqInner(ra[k], rb[k], seen, trail));
+  return ka.every((k) => Object.hasOwn(b, k) && deepEqInner(ra[k], rb[k], seen));
 }
 
 /** SameValueZero for numbers; structural equality for arrays, objects, Map, Set, Date, RegExp, Error, ArrayBuffer, and typed arrays. */
 export function deepEq(a: unknown, b: unknown): boolean {
-  return deepEqInner(a, b, new Map(), []);
+  return deepEqInner(a, b, new Map());
 }
 
 function showVal(x: unknown): string {

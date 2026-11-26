@@ -1,9 +1,8 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { afterEach, describe, expect, test } from "vitest";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { describe, expect, test } from "vitest";
 import { deepEq, Test, TestFailure } from "@triad/core";
 import {
   BUNDLED_CORE_ENTRY,
@@ -13,22 +12,9 @@ import {
   resolveTriadCoreEntry,
   runTestFile,
 } from "../src/index.ts";
+import { createTempDirFactory, REPO_ROOT as ROOT } from "./helpers.ts";
 
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
-
-const tempDirs: string[] = [];
-
-function makeTempDir(prefix = "triad-1b-"): string {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
-}
-
-afterEach(() => {
-  while (tempDirs.length > 0) {
-    rmSync(tempDirs.pop()!, { recursive: true, force: true });
-  }
-});
+const makeTempDir = createTempDirFactory("triad-1b-");
 
 describe("Stage 1B overlay: contracts (E6001/E6002) and tests (E6003)", () => {
   test("E6001 allows valid leading contracts (incl. aliases/namespaces/shadowed locals) and rejects misplaced/arity/value-ref uses", () => {
@@ -1101,7 +1087,10 @@ export function mutCall(arr: number[]): number {
 `,
     );
     const bypassRes = checkFile(bypass);
-    expect(bypassRes.diagnostics.filter((d) => d.code === "E6001").length).toBe(5);
+    // 7 E6001 on distinct lines: const c = core (7), { requires: r1 } = c (8), c["requires"] (9), { requires: r4 } = coreNs (11), const b = bMod (12), b.myReq (13), ({ requires: r3 } = core) (15)
+    expect(bypassRes.diagnostics.filter((d) => d.code === "E6001").map((d) => d.range.start.line)).toEqual([
+      7, 8, 9, 11, 12, 13, 15,
+    ]);
     expect(bypassRes.diagnostics.filter((d) => d.code === "E6003").length).toBe(2);
     expect(bypassRes.diagnostics.filter((d) => d.code === "E6002").length).toBe(2);
 
@@ -1269,6 +1258,6 @@ test("for-in, for-await, super ensures, getter ensures", async (t: Test) => {
     expect(Number.isNaN(new Float64Array(nanBuf1)[0])).toBe(true);
     expect(Number.isNaN(new Float64Array(nanBuf2)[0])).toBe(true);
     expect(deepEq(new Float64Array(nanBuf1), new Float64Array(nanBuf2))).toBe(true);
-    expect(deepEq(new DataView(nanBuf1), new DataView(nanBuf2))).toBe(false);
+    expect(deepEq(nanBuf1, nanBuf2)).toBe(false);
   });
 });

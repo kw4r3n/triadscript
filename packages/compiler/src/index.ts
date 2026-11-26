@@ -35,7 +35,6 @@ export {
 } from "./query.ts";
 export {
   BUNDLED_CORE_ENTRY,
-  NodeFlags,
   SyntaxKind,
   createTsSession,
   openTsProject,
@@ -51,5 +50,3 @@ export {
   type Type,
   type ts,
 } from "./ts-host.ts";
-export { type TriadCorePrimitive } from "./type-analysis.ts";
-export { type VariancePosition, type VarianceViolation } from "./variance.ts";

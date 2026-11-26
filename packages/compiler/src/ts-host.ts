@@ -18,7 +18,6 @@ import {
   type Signature,
   type Snapshot,
   type Symbol as TsSymbol,
-  type TemplateLiteralType,
   type TupleType,
   type Type,
   type TypeReference,
@@ -41,13 +40,9 @@ export {
 };
 export type * as ts from "typescript/unstable/ast";
 export type {
-  Checker,
   Node,
-  Program,
-  Project,
   Signature,
   SourceFile,
-  TemplateLiteralType,
   TsSymbol,
   TupleType,
   Type,
@@ -65,12 +60,16 @@ const STRICT_SUB_FLAGS = [
   "strictBuiltinIteratorReturn",
 ] as const;
 
-function safeRealpath(p: string): string {
+export function safeRealpath(p: string): string {
   try {
     return realpathSync(p);
   } catch {
     return resolve(p);
   }
+}
+
+export function isInsideNodeModules(p: string): boolean {
+  return /(?:^|[\\/])node_modules(?:[\\/]|$)/.test(p);
 }
 
 export const BUNDLED_CORE_ENTRY = safeRealpath(
@@ -188,7 +187,7 @@ export function resolvePackageExportsTarget(exportsField: unknown, subPath: stri
   return undefined;
 }
 
-export function findInstalledCoreEntry(startDir: string): string | undefined {
+function findInstalledCoreEntry(startDir: string): string | undefined {
   let cur = resolve(startDir);
   while (true) {
     const pkgDir = join(cur, "node_modules", "@triad", "core");
@@ -244,7 +243,6 @@ export interface HostTimings {
 /** Thin tsgo project adapter shared across managed overlay, query, emit, and strict/rt frontends. */
 export interface TsProjectHost {
   readonly timings: HostTimings;
-  readonly program: Program;
   readonly checker: Checker;
   readonly emitter: Project["emitter"];
   getSourceFile(filePath: string): SourceFile | undefined;
@@ -306,7 +304,7 @@ export interface TsHostSession {
 function findNearestTsconfig(startDir: string): string | undefined {
   let cur = resolve(startDir);
   while (true) {
-    if (/(?:^|[\\/])node_modules(?:[\\/]|$)/.test(cur)) return undefined;
+    if (isInsideNodeModules(cur)) return undefined;
     const candidate = join(cur, "tsconfig.json");
     if (existsSync(candidate)) return candidate;
     const parent = dirname(cur);
@@ -521,14 +519,13 @@ function buildProjectHost(
     return checker.isUnknownSymbol(aliased) ? sym : aliased;
   };
 
-  const getPropertyOfType = (type: Type, name: string): TsSymbol | undefined => {
-    const nn = checker.getNonNullableType(type) ?? type;
-    return checker.getPropertyOfType(nn, name);
-  };
+  const getNonNullableType = (t: Type): Type => checker.getNonNullableType(t) ?? t;
+
+  const getPropertyOfType = (type: Type, name: string): TsSymbol | undefined =>
+    checker.getPropertyOfType(getNonNullableType(type), name);
 
   return {
     timings,
-    program,
     checker,
     emitter,
     getSourceFile(filePath) {
@@ -585,7 +582,7 @@ function buildProjectHost(
     },
     getTypeAtLocation,
     getTypeFromTypeNode,
-    getNonNullableType: (t) => checker.getNonNullableType(t) ?? t,
+    getNonNullableType,
     getTypeArguments,
     isAssignableTo,
     resolveAliased,

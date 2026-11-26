@@ -1,15 +1,16 @@
 #!/usr/bin/env node
 // TriadScript CLI (Stage 1: check, test, query, explain). Exit codes: 0 ok, 1 compile/test errors, 2 usage / CLI error, 70 internal error.
-import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
-import { basename, resolve } from "node:path";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
+import { isTriadTsFile } from "./ast-utils.ts";
 import { dedupeDiagnostics, type Diagnostic } from "./diagnostics.ts";
 import { runTestFile } from "./emit-managed.ts";
 import { explainCode } from "./explain.ts";
 import { checkFiles } from "./overlay.ts";
 import { queryFiles } from "./query.ts";
-import { createTsSession } from "./ts-host.ts";
+import { createTsSession, safeRealpath } from "./ts-host.ts";
 
 const CLI_NAME = "triad";
 const USAGE = `usage: ${CLI_NAME} <check|test|query|explain> [--json] [--fix] [--all] [--filter=<pat>] <file...|code...>`;
@@ -19,11 +20,6 @@ class CliError extends Error {
     super(message);
     this.name = "CliError";
   }
-}
-
-function isTriadTsFile(filePath: string): boolean {
-  const base = basename(filePath);
-  return base.length > 3 && base.endsWith(".ts") && !base.toLowerCase().endsWith(".d.ts");
 }
 
 function lineStartsOf(text: string): number[] {
@@ -220,9 +216,19 @@ export async function main(
       }
     }
 
+    const seenDiags: Diagnostic[] = [];
+    const emitNovelDiags = (ds: readonly Diagnostic[]): void => {
+      if (ds.length === 0) return;
+      const prevCount = seenDiags.length;
+      const merged = dedupeDiagnostics([...seenDiags, ...ds]);
+      seenDiags.length = 0;
+      seenDiags.push(...merged);
+      const novel = merged.slice(prevCount);
+      if (novel.length > 0) out(formatDiags(novel));
+    };
+
     if (cmd === "query") {
       const { results } = queryFiles(targets, { session });
-      const seenDiags: Diagnostic[] = [];
       let bad = false;
       for (let idx = 0; idx < results.length; idx++) {
         const r = results[idx]!;
@@ -230,12 +236,7 @@ export async function main(
           out(`${idx > 0 ? "\n" : ""}== ${targets[idx]!} ==\n`);
         }
         if (r.diagnostics.length > 0) {
-          const prevCount = seenDiags.length;
-          const merged = dedupeDiagnostics([...seenDiags, ...r.diagnostics]);
-          const novel = merged.slice(prevCount);
-          seenDiags.length = 0;
-          seenDiags.push(...merged);
-          if (novel.length > 0) out(formatDiags(novel));
+          emitNovelDiags(r.diagnostics);
           if (r.diagnostics.some((d) => d.severity === "error")) bad = true;
         }
         for (const sym of r.symbols) {
@@ -270,7 +271,6 @@ export async function main(
       let skipped = 0;
       let bad = false;
       const seenTestFiles = new Set<string>();
-      const seenDiags: Diagnostic[] = [];
 
       for (const f of targets) {
         const res = await runTestFile(f, {
@@ -279,12 +279,7 @@ export async function main(
           ...(filter !== undefined ? { filter } : {}),
         });
         if (res.diagnostics.length > 0) {
-          const prevCount = seenDiags.length;
-          const merged = dedupeDiagnostics([...seenDiags, ...res.diagnostics]);
-          const novel = merged.slice(prevCount);
-          seenDiags.length = 0;
-          seenDiags.push(...merged);
-          if (novel.length > 0) out(formatDiags(novel));
+          emitNovelDiags(res.diagnostics);
           if (res.diagnostics.some((d) => d.severity === "error")) {
             bad = true;
             continue;
@@ -294,18 +289,9 @@ export async function main(
           for (const pf of res.files) seenTestFiles.add(pf);
         }
         skipped += res.skipped;
-        const entryReal = realpathSync(resolve(f));
+        const entryReal = safeRealpath(f);
         for (const t of res.results) {
-          let outFile = f;
-          if (all && t.file !== undefined) {
-            let tReal = resolve(t.file);
-            try {
-              tReal = realpathSync(tReal);
-            } catch {
-              // keep resolved path
-            }
-            if (tReal !== entryReal) outFile = t.file;
-          }
+          const outFile = all && t.file !== undefined && safeRealpath(t.file) !== entryReal ? t.file : f;
           if (t.ok) passed++;
           else failed++;
           const pos = t.pos ? { file: t.pos.file, line: t.pos.line, col: t.pos.col } : undefined;
@@ -382,7 +368,7 @@ export async function main(
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(safeRealpath(process.argv[1])).href) {
   process.exitCode = await main(
     process.argv.slice(2),
     (s) => process.stdout.write(s),

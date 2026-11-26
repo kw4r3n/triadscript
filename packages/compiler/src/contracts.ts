@@ -14,9 +14,9 @@ import {
   type Type,
   type ts,
 } from "./ts-host.ts";
-import { getTypeAnalyzer, type TriadCorePrimitive } from "./type-analysis.ts";
+import { getTypeAnalyzer, type TriadCorePrimitive, type TypeAnalyzer } from "./type-analysis.ts";
 
-export interface EnsuresTypeCheck {
+interface EnsuresTypeCheck {
   readonly fn: ts.FunctionLikeDeclaration;
   readonly predExpr: Node;
   readonly isAsync: boolean;
@@ -26,7 +26,6 @@ export interface EnsuresTypeCheck {
 export interface ContractCapCheck {
   readonly node: Node;
   readonly contractRootId: number;
-  readonly isShorthand?: boolean;
   readonly skipIfNamespace?: boolean;
 }
 
@@ -36,31 +35,17 @@ export interface ContractMutCheck {
   readonly targetNode: Node;
 }
 
-export interface ContractElemMutCheck {
-  readonly recvExpr: Node;
-  readonly argExpr: Node;
-  readonly targetNode: Node;
-}
-
 export interface CoreMemberDestructCheck {
   readonly containerNode: Node;
-  readonly staticMember?: string;
-  readonly computedExpr?: Node;
+  readonly staticMember: string;
   readonly targetNode: Node;
 }
 
-export interface CoreNamespaceElemCheck {
-  readonly baseExpr: Node;
-  readonly argExpr: Node;
-  readonly targetNode: Node;
-}
-
-export function createContractContext(
-  host: TsProjectHost,
+/** Pre-scans value imports in `sf` and returns a cached resolver for `@triad/core` primitive nodes. */
+export function createCorePrimitiveResolver(
   sf: SourceFile,
-  emitNode: EmitNodeFn,
-) {
-  const ta = getTypeAnalyzer(host);
+  ta: TypeAnalyzer,
+): (node: Node) => TriadCorePrimitive | undefined {
   const importedBindingNames = new Set<string>();
   const importedNamespaceNames = new Set<string>();
   for (const stmt of sf.statements) {
@@ -79,32 +64,45 @@ export function createContractContext(
   }
 
   const coreKindCache = new Map<Node, TriadCorePrimitive | null>();
-  const resolveCorePrimitiveNode = (node: Node): TriadCorePrimitive | undefined => {
-    const cached = coreKindCache.get(node);
+  return (node: Node): TriadCorePrimitive | undefined => {
+    const inner = unwrapParens(node);
+    const cached = coreKindCache.get(inner);
     if (cached !== undefined) return cached ?? undefined;
     let mayMatch = false;
-    if (node.kind === SyntaxKind.Identifier) {
-      const name = (node as ts.Identifier).text;
+    if (inner.kind === SyntaxKind.Identifier) {
+      const name = (inner as ts.Identifier).text;
       mayMatch = CORE_PRIMITIVE_NAMES.has(name) || importedBindingNames.has(name);
-    } else if (node.kind === SyntaxKind.ShorthandPropertyAssignment) {
-      const sp = node as ts.ShorthandPropertyAssignment;
+    } else if (inner.kind === SyntaxKind.ShorthandPropertyAssignment) {
+      const sp = inner as ts.ShorthandPropertyAssignment;
       if (sp.name.kind === SyntaxKind.Identifier) {
         const name = (sp.name as ts.Identifier).text;
         mayMatch = CORE_PRIMITIVE_NAMES.has(name) || importedBindingNames.has(name);
       }
-    } else if (node.kind === SyntaxKind.PropertyAccessExpression) {
-      const pa = node as ts.PropertyAccessExpression;
-      const base = unwrapParens(pa.expression);
+    } else if (inner.kind === SyntaxKind.PropertyAccessExpression) {
+      const pa = inner as ts.PropertyAccessExpression;
+      let root = unwrapParens(pa.expression);
+      while (root.kind === SyntaxKind.PropertyAccessExpression) {
+        root = unwrapParens((root as ts.PropertyAccessExpression).expression);
+      }
       mayMatch =
         CORE_PRIMITIVE_NAMES.has(pa.name.text) ||
-        (base.kind === SyntaxKind.Identifier &&
-          (importedNamespaceNames.has((base as ts.Identifier).text) ||
-            importedBindingNames.has((base as ts.Identifier).text)));
+        (root.kind === SyntaxKind.Identifier &&
+          (importedNamespaceNames.has((root as ts.Identifier).text) ||
+            importedBindingNames.has((root as ts.Identifier).text)));
     }
-    const kind = mayMatch ? ta.getTriadCoreSymbolKind(node) : undefined;
-    coreKindCache.set(node, kind ?? null);
+    const kind = mayMatch ? ta.getTriadCoreSymbolKind(inner) : undefined;
+    coreKindCache.set(inner, kind ?? null);
     return kind;
   };
+}
+
+export function createContractContext(
+  host: TsProjectHost,
+  sf: SourceFile,
+  emitNode: EmitNodeFn,
+) {
+  const ta = getTypeAnalyzer(host);
+  const resolveCorePrimitiveNode = createCorePrimitiveResolver(sf, ta);
 
   const resolveCoreCallKind = (call: ts.CallExpression): TriadCorePrimitive | undefined => {
     const inner = unwrapParens(call.expression);
@@ -118,12 +116,7 @@ export function createContractContext(
   const allowedTestCalls = new Set<Node>();
   const handledCoreCallees = new Set<Node>();
   const reportedCoreCalls = new Set<Node>();
-  const ensuresTypeChecks: {
-    fn: ts.FunctionLikeDeclaration;
-    predExpr: Node;
-    isAsync: boolean;
-    explicitTypeArg?: ts.TypeNode;
-  }[] = [];
+  const ensuresTypeChecks: EnsuresTypeCheck[] = [];
 
   const extractDirectCoreStmtCall = (
     stmt: ts.Statement,
@@ -134,7 +127,10 @@ export function createContractContext(
     const call = expr as ts.CallExpression;
     if (call.questionDotToken) return undefined;
     const callee = call.expression;
-    if (callee.kind === SyntaxKind.PropertyAccessExpression && (callee as ts.PropertyAccessExpression).questionDotToken) {
+    if (
+      callee.kind === SyntaxKind.PropertyAccessExpression &&
+      (callee as ts.PropertyAccessExpression).questionDotToken
+    ) {
       return undefined;
     }
     if (callee.kind !== SyntaxKind.Identifier && callee.kind !== SyntaxKind.PropertyAccessExpression) {
@@ -239,17 +235,25 @@ export function createContractContext(
   const emitCoreMemberValueRef = (
     kind: TriadCorePrimitive,
     targetNode: Node,
-    reason: string,
+    reason?: string,
+    subject = `'${kind}'`,
   ): boolean => {
     if (kind === "requires" || kind === "ensures" || kind === "invariant") {
-      emitNode("E6001", targetNode, `'${kind}' ${reason}`, {
-        contract: kind,
-        kind: "value-ref",
-      });
+      emitNode(
+        "E6001",
+        targetNode,
+        `${subject} ${reason ?? "cannot be used as a first-class value outside a contract call"}`,
+        { contract: kind, kind: "value-ref" },
+      );
       return true;
     }
     if (kind === "test") {
-      emitNode("E6003", targetNode, `'test' ${reason}`, { kind: "value-ref" });
+      emitNode(
+        "E6003",
+        targetNode,
+        `${subject} ${reason ?? "cannot be used as a first-class value outside a top-level test declaration"}`,
+        { kind: "value-ref" },
+      );
       return true;
     }
     return false;
@@ -269,7 +273,7 @@ export function createContractContext(
   };
 }
 
-export interface RunContractChecksParams {
+interface RunContractChecksParams {
   readonly host: TsProjectHost;
   readonly sf: SourceFile;
   readonly emit: EmitFn;
@@ -278,14 +282,12 @@ export interface RunContractChecksParams {
   readonly emitCoreMemberValueRef: (
     kind: TriadCorePrimitive,
     targetNode: Node,
-    reason: string,
+    reason?: string,
+    subject?: string,
   ) => boolean;
   readonly ensuresTypeChecks: readonly EnsuresTypeCheck[];
   readonly coreMemberDestructChecks: readonly CoreMemberDestructCheck[];
-  readonly coreNamespaceElemChecks: readonly CoreNamespaceElemCheck[];
-  readonly deferredCorePropChecks: readonly ts.PropertyAccessExpression[];
   readonly contractMutChecks: readonly ContractMutCheck[];
-  readonly contractElemMutChecks: readonly ContractElemMutCheck[];
   readonly contractPromiseCallChecks: readonly Node[];
   readonly contractCapChecks: readonly ContractCapCheck[];
 }
@@ -300,10 +302,7 @@ export function runContractChecks(params: RunContractChecksParams): void {
     emitCoreMemberValueRef,
     ensuresTypeChecks,
     coreMemberDestructChecks,
-    coreNamespaceElemChecks,
-    deferredCorePropChecks,
     contractMutChecks,
-    contractElemMutChecks,
     contractPromiseCallChecks,
     contractCapChecks,
   } = params;
@@ -328,65 +327,18 @@ export function runContractChecks(params: RunContractChecksParams): void {
     }
   }
 
-  // E6001 / E6003: Destructuring `@triad/core` or re-export barrel namespaces (including aliased variables & spreads).
+  // E6001 / E6003: Destructuring `@triad/core` or re-export barrel namespaces (`const { requires } = core`).
   for (const item of coreMemberDestructChecks) {
     const containerType = typeOf(item.containerNode);
     if (!containerType) continue;
-    const candidateMembers: readonly string[] = item.staticMember
-      ? [item.staticMember]
-      : item.computedExpr
-        ? (() => {
-            const ct = typeOf(item.computedExpr);
-            return ct ? ta.getStringLiteralValues(ct) : [];
-          })()
-        : [];
-    for (const memberName of candidateMembers) {
-      const kind = ta.getTriadCoreMemberKind(containerType, memberName);
-      if (
-        kind &&
-        emitCoreMemberValueRef(
-          kind,
-          item.targetNode,
-          "cannot be destructured from '@triad/core' as a first-class value",
-        )
-      ) {
-        break;
-      }
+    const kind = ta.getTriadCoreMemberKind(containerType, item.staticMember);
+    if (kind) {
+      emitCoreMemberValueRef(
+        kind,
+        item.targetNode,
+        "cannot be destructured from '@triad/core' as a first-class value",
+      );
     }
-  }
-
-  // E6001 / E6003: Computed member access on `@triad/core` or re-export barrel namespaces (`c["requires"]`, `c["test"]`).
-  for (const item of coreNamespaceElemChecks) {
-    const baseType = typeOf(item.baseExpr);
-    if (!baseType) continue;
-    const argType = typeOf(item.argExpr);
-    if (!argType) continue;
-    for (const memberName of ta.getStringLiteralValues(argType)) {
-      const kind = ta.getTriadCoreMemberKind(baseType, memberName);
-      if (
-        kind &&
-        emitCoreMemberValueRef(
-          kind,
-          item.targetNode,
-          "cannot be accessed dynamically on '@triad/core'",
-        )
-      ) {
-        break;
-      }
-    }
-  }
-
-  // E6001 / E6003: Property access on aliased re-export barrel namespaces (`const b = barrel; b.myReq`).
-  for (const pa of deferredCorePropChecks) {
-    const baseType = typeOf(pa.expression);
-    if (!baseType) continue;
-    const kind = ta.getTriadCoreMemberKind(baseType, pa.name.text);
-    if (!kind) continue;
-    emitCoreMemberValueRef(
-      kind,
-      pa,
-      "cannot be used as a first-class value outside a contract or test call",
-    );
   }
 
   // E6002: Mutating method calls inside contracts (Array/Map/Set/TypedArray/Object/Reflect/Slice/Vec).
@@ -399,22 +351,6 @@ export function runContractChecks(params: RunContractChecksParams): void {
         `Contract expression cannot call mutating method '${item.methodName}'`,
         { kind: "mutating-call", method: item.methodName },
       );
-    }
-  }
-  for (const item of contractElemMutChecks) {
-    const recvType = typeOf(item.recvExpr);
-    const argType = typeOf(item.argExpr);
-    if (!recvType || !argType) continue;
-    for (const methodName of ta.getStringLiteralValues(argType)) {
-      if (ta.isMutatingContractCall(recvType, methodName)) {
-        emitNode(
-          "E6002",
-          item.targetNode,
-          `Contract expression cannot call mutating method '${methodName}'`,
-          { kind: "mutating-call", method: methodName },
-        );
-        break;
-      }
     }
   }
 

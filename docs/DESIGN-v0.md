@@ -55,7 +55,7 @@ TS の意味論（`?`、`undefined`、`indexOf === -1`、構造的部分型、`c
 - **健全性**: `any`（明示・暗黙推論・外部 `.d.ts` 流入とも `E1004`、`unknown` 境界での明示隔離と絞り込み、および動的 JS/npm 境界の `Js` 権限での封じ込めを要求）、`as` / `<T>`（`E1005`、`as const` のみ許可）、`!` 非 null / 確定代入表明（`E1006`）、`throw`/`try`/`catch`/`finally`（`E1007` → `Result<T, E>` を使用）、未 `await` の `Promise` 文（`E2002`）、可変配列・可変タプルの共変代入/引数/返り値/`override`/`implements`（`E2005`、ジェネリック型制約への誤爆検査は行わない）、`ensures` 述語と返り値型の不一致（`E2006`）。
 - **曖昧さの排除**: `var`（`E1001`）、`==`/`!=`（`E1002`）、暗黙の truthiness（`if (n)` 等は `E2004` → 明示比較を強制）。
 - **契約・テスト**: `requires` / `ensures` / `invariant` の配置・純粋性（`E6001`/`E6002`）とトップレベル `test(...)` 配置（`E6003`）。
-- **効果と大域状態の境界**: トップレベル `let` / `var` / `using` および `Capability` を保持するトップレベル `const` 束縛（`E5002`）、ambient / 非決定グローバル（`console`, `fetch`, `Date`, `Math.random`, `JSON.parse`, `process`, `globalThis`, `eval`, `Function` 等は `E5001`）。`tsconfig.json` の `"types": []` と組み合わせる。
+- **効果と大域状態の境界**: トップレベル `let` / `var` / `using` および `Capability` を保持するトップレベル `const` 束縛（`E5002`）、ambient / 非決定グローバル（`console`, `fetch`, `Date`, `Math.random`, `JSON.parse`, `process`, `globalThis`, `eval`, `Function` 等は `E5001`）。`Math` / `JSON` および `@triad/core` 名前空間は直接メンバーアクセス（`Math.floor`, `JSON.stringify`, `core.requires(...)` 等）と素の宣言分割代入（`const { floor } = Math` 等）のレシーバ位置のみ許可し、裸のファーストクラス値参照は一律禁止する（`E5001` / `E6001` / `E6003`）。`tsconfig.json` の `"types": []` と組み合わせる。
 - **シンボル照会（`triad query`）**: 宣言メタデータ・層（`layer`、クラスメソッドは常に `managed`）・`Capability`（継承チェーン上の名前付き権限を保持）・決定性（`deterministic` は `strict`/`rt` 層関数専用で、`managed` には付与しない）を返却し、クロスファイルの関数本体クロールは行わない。
 
 ### 標準 `tsc` 赤波線ゼロを実現する記法ルール

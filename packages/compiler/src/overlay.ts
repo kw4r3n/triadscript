@@ -8,10 +8,10 @@ import {
   SUPPRESSED_AMBIENT_TS_CODES,
   TYPE_ONLY_NODE_KINDS,
   directiveKind,
-  flattenFreshArrayElements,
   forEachBoundIdentifier,
   getQuarantineTargetNode,
   getStaticObjectLitPropKey,
+  getStaticStringLiteral,
   hasContainedSpan,
   isAccessBase,
   isAsConst,
@@ -19,6 +19,8 @@ import {
   isAsyncFn,
   isDeclarationOrMemberName,
   isDestructuringTargetNode,
+  isPlainObjectBindingSource,
+  isPropertyAccessBase,
   isSafeVarToLetFix,
   rangeOfNode,
   rangeOfOffsets,
@@ -28,10 +30,30 @@ import {
   unwrapTrailingExpr,
   type Layer,
 } from "./ast-utils.ts";
-import { createContractContext, runContractChecks } from "./contracts.ts";
+import {
+  createContractContext,
+  runContractChecks,
+  type ContractCapCheck,
+  type ContractMutCheck,
+  type CoreMemberDestructCheck,
+} from "./contracts.ts";
 import type { Diagnostic, Fix } from "./diagnostics.ts";
-import { runExternalAnyChecks } from "./overlay-any.ts";
-import { runVarianceAndUpcastChecks } from "./overlay-variance.ts";
+import {
+  runExternalAnyChecks,
+  type DestructAssignCheck,
+  type ExternalAnyCheck,
+  type ForOfDestructCheck,
+} from "./overlay-any.ts";
+import {
+  runVarianceChecks,
+  type VarianceDestructAssignCheck,
+  type VarianceExprTargetCheck,
+  type VarianceForOfCheck,
+  type VarianceLhsAssignCheck,
+  type VarianceNodeTargetCheck,
+  type VarianceReturnCheck,
+  type VarianceYieldCheck,
+} from "./overlay-variance.ts";
 import {
   NodeFlags,
   SyntaxKind,
@@ -43,15 +65,8 @@ import {
   type ts,
 } from "./ts-host.ts";
 import { getTypeAnalyzer } from "./type-analysis.ts";
-import { getVarianceAnalyzer } from "./variance.ts";
 
-export {
-  BANNED_AMBIENT_GLOBALS,
-  BANNED_MEMBER_NAMES,
-  directiveKind,
-  scanLeadingLayerDirective,
-  type Layer,
-};
+export type { Layer };
 
 export interface OverlayTiming {
   readonly startupMs: number;
@@ -79,7 +94,6 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
     throw new Error(`overlay: source file not found in project: ${absFile}`);
   }
   const ta = getTypeAnalyzer(host);
-  const va = getVarianceAnalyzer(host);
 
   const syntaxDiags = host.getSyntacticDiagnostics(absFile);
   const { diags: semanticDiags, elapsedMs: semanticMs } = host.getSemanticDiagnostics(absFile);
@@ -124,26 +138,11 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
     emit(`TS${d.code}`, d.pos, Math.max(d.pos, d.end), d.text);
   }
 
-  // Scan leading file-level directives ("use owned" / "use rt").
+  // Scan leading file-level directive ("use owned" / "use rt").
   const acceptedDirectiveStmts = new Set<Node>();
-  let fileLayer: Layer = "managed";
-  let seenFileLayerDirective = false;
-  for (const stmt of sf.statements) {
-    if (
-      stmt.kind !== SyntaxKind.ExpressionStatement ||
-      (stmt as ts.ExpressionStatement).expression.kind !== SyntaxKind.StringLiteral
-    ) {
-      break;
-    }
-    const dir = directiveKind(stmt);
-    if (dir !== undefined) {
-      if (!seenFileLayerDirective) {
-        seenFileLayerDirective = true;
-        fileLayer = dir;
-        acceptedDirectiveStmts.add(stmt);
-      }
-    }
-  }
+  const fileDir = scanLeadingLayerDirective(sf.statements);
+  const fileLayer: Layer = fileDir?.layer ?? "managed";
+  if (fileDir) acceptedDirectiveStmts.add(fileDir.stmt);
 
   // Pre-scan top-level named FunctionDeclarations so overload declarations inherit "use rt".
   const rtOverloadFnNames = new Set<string>();
@@ -151,20 +150,8 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
     if (stmt.kind !== SyntaxKind.FunctionDeclaration) continue;
     const fn = stmt as ts.FunctionDeclaration;
     if (!fn.name || !fn.body) continue;
-    for (const bodyStmt of fn.body.statements) {
-      if (
-        bodyStmt.kind !== SyntaxKind.ExpressionStatement ||
-        (bodyStmt as ts.ExpressionStatement).expression.kind !== SyntaxKind.StringLiteral
-      ) {
-        break;
-      }
-      const dir = directiveKind(bodyStmt);
-      if (dir !== undefined) {
-        if (dir === "rt") {
-          rtOverloadFnNames.add(fn.name.text);
-        }
-        break;
-      }
+    if (scanLeadingLayerDirective(fn.body.statements)?.layer === "rt") {
+      rtOverloadFnNames.add(fn.name.text);
     }
   }
 
@@ -192,7 +179,7 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
 
   // Top-level mutable / resource / Capability bindings (E5002).
   // Ambient `declare` declarations without runtime values are excluded.
-  const queueBindingCapNodes = (name: ts.BindingName | undefined): void => {
+  const queueTopCapBindingNodes = (name: ts.BindingName | undefined): void => {
     if (!name) return;
     if (name.kind === SyntaxKind.Identifier) {
       queueType(name);
@@ -205,11 +192,8 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
       for (const el of (name as ts.ObjectBindingPattern | ts.ArrayBindingPattern).elements) {
         if ((el as Node).kind !== SyntaxKind.BindingElement) continue;
         const be = el as ts.BindingElement;
-        if (be.propertyName?.kind === SyntaxKind.ComputedPropertyName) {
-          queueType((be.propertyName as ts.ComputedPropertyName).expression);
-        }
         if (be.initializer) queueType(be.initializer);
-        queueBindingCapNodes(be.name);
+        queueTopCapBindingNodes(be.name);
       }
     }
   };
@@ -236,7 +220,7 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
       } else if (!isAmbient) {
         for (const vd of declList.declarations) {
           if (!vd.initializer) continue;
-          queueBindingCapNodes(vd.name);
+          queueTopCapBindingNodes(vd.name);
           queueType(vd.initializer);
           topLevelConstCapChecks.push(vd);
         }
@@ -304,6 +288,14 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
     shorthandNode?: Node;
   }[] = [];
 
+  const bareNamespaceChecks: {
+    node: Node;
+    shorthandNode?: Node;
+    ambientId?: ts.Identifier;
+    staticElemParent?: { readonly ea: ts.ElementAccessExpression; readonly key: string };
+  }[] = [];
+  const corePropValueChecks: ts.PropertyAccessExpression[] = [];
+
   const memberPropChecks: {
     baseExpr: Node;
     memberName: string;
@@ -311,116 +303,41 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
     ambientBaseId?: ts.Identifier;
   }[] = [];
 
-  const memberElemChecks: {
-    baseExpr: Node;
-    argExpr: Node;
-    targetNode: Node;
-    ambientBaseId?: ts.Identifier;
-  }[] = [];
-
   const memberDestructChecks: {
     containerNode: Node;
-    staticMember?: string;
-    computedExpr?: Node;
+    staticMember: string;
     targetNode: Node;
     ambientBaseId?: ts.Identifier;
   }[] = [];
 
-  const destructAssignChecks: {
-    lhs: Node;
-    rhs: Node;
-    ambientBaseId?: ts.Identifier;
-  }[] = [];
-
-  const forOfDestructChecks: {
-    lhs: Node;
-    expr: Node;
-    isAwait: boolean;
-  }[] = [];
+  const destructAssignChecks: DestructAssignCheck[] = [];
+  const forOfDestructChecks: ForOfDestructCheck[] = [];
 
   const fnConstructorPropChecks: {
     baseExpr: Node;
     targetNode: Node;
   }[] = [];
 
-  const fnConstructorElemChecks: {
-    baseExpr: Node;
-    argExpr: Node;
-    targetNode: Node;
-  }[] = [];
-
   const fnConstructorDestructChecks: {
     containerNode: Node;
-    staticConstructor?: boolean;
-    computedExpr?: Node;
     targetNode: Node;
   }[] = [];
 
-  const externalAnyChecks: {
-    node: Node;
-    kind:
-      | "param"
-      | "call"
-      | "prop"
-      | "elem"
-      | "await"
-      | "id"
-      | "shorthand"
-      | "binding"
-      | "for-of";
-    parentExpr?: Node;
-    quarantineTarget?: Node;
-  }[] = [];
-
-  const contractCapChecks: {
-    node: Node;
-    contractRootId: number;
-    isShorthand?: boolean;
-    skipIfNamespace?: boolean;
-  }[] = [];
-  const contractMutChecks: {
-    recvExpr: Node;
-    methodName: string;
-    targetNode: Node;
-  }[] = [];
-  const contractElemMutChecks: {
-    recvExpr: Node;
-    argExpr: Node;
-    targetNode: Node;
-  }[] = [];
+  const externalAnyChecks: ExternalAnyCheck[] = [];
+  const contractCapChecks: ContractCapCheck[] = [];
+  const contractMutChecks: ContractMutCheck[] = [];
   const contractPromiseCallChecks: Node[] = [];
-  const coreMemberDestructChecks: {
-    containerNode: Node;
-    staticMember?: string;
-    computedExpr?: Node;
-    targetNode: Node;
-  }[] = [];
-  const coreNamespaceElemChecks: {
-    baseExpr: Node;
-    argExpr: Node;
-    targetNode: Node;
-  }[] = [];
-  const deferredCorePropChecks: ts.PropertyAccessExpression[] = [];
-  const varianceExprTargetChecks: {
-    expr: Node;
-    targetTypeNode: ts.TypeNode;
-    isSatisfies?: boolean;
-  }[] = [];
-  const varianceNodeTargetChecks: { expr: Node; targetNode: Node }[] = [];
-  const varianceLhsAssignChecks: { lhs: Node; rhs: Node }[] = [];
-  const varianceDestructAssignChecks: { lhs: Node; rhs: Node }[] = [];
-  const varianceForOfChecks: { lhs: Node; expr: Node; isAwait: boolean }[] = [];
+  const coreMemberDestructChecks: CoreMemberDestructCheck[] = [];
+
+  const varianceExprTargetChecks: VarianceExprTargetCheck[] = [];
+  const varianceNodeTargetChecks: VarianceNodeTargetCheck[] = [];
+  const varianceLhsAssignChecks: VarianceLhsAssignCheck[] = [];
+  const varianceDestructAssignChecks: VarianceDestructAssignCheck[] = [];
+  const varianceForOfChecks: VarianceForOfCheck[] = [];
   const varianceClassHeritageChecks: (ts.ClassDeclaration | ts.ClassExpression)[] = [];
-  const varianceInterfaceHeritageChecks: ts.InterfaceDeclaration[] = [];
   const varianceCallChecks: (ts.CallExpression | ts.NewExpression)[] = [];
-  const varianceTaggedTemplateChecks: ts.TaggedTemplateExpression[] = [];
-  const varianceReturnChecks: { expr: Node; fn: ts.FunctionLikeDeclaration; isAsync: boolean }[] = [];
-  const varianceYieldChecks: {
-    expr: Node;
-    isStar: boolean;
-    isAsync: boolean;
-    fn: ts.FunctionLikeDeclaration;
-  }[] = [];
+  const varianceReturnChecks: VarianceReturnCheck[] = [];
+  const varianceYieldChecks: VarianceYieldCheck[] = [];
   let contractRootCounter = 0;
 
   const queueDestructAssignTypes = (lhsNode: Node): void => {
@@ -491,7 +408,7 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
 
   const queueExternalAny = (
     node: Node,
-    kind: (typeof externalAnyChecks)[number]["kind"],
+    kind: ExternalAnyCheck["kind"],
     parentExpr?: Node,
   ): void => {
     queueType(node);
@@ -517,6 +434,30 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
     return undefined;
   };
 
+  const getStaticElemAccessParent = (
+    node: Node,
+  ): { readonly ea: ts.ElementAccessExpression; readonly key: string } | undefined => {
+    let cur = node;
+    while (cur.parent?.kind === SyntaxKind.ParenthesizedExpression) {
+      cur = cur.parent;
+    }
+    const p = cur.parent;
+    if (p?.kind !== SyntaxKind.ElementAccessExpression) return undefined;
+    const ea = p as ts.ElementAccessExpression;
+    if (ea.expression !== cur) return undefined;
+    const key = getStaticStringLiteral(ea.argumentExpression);
+    return key !== undefined ? { ea, key } : undefined;
+  };
+
+  const queueBareNamespaceCheck = (node: Node, ambientId?: ts.Identifier): void => {
+    if (isPropertyAccessBase(node) || isPlainObjectBindingSource(node)) return;
+    const staticElemParent = getStaticElemAccessParent(node);
+    bareNamespaceChecks.push({
+      node,
+      ...(ambientId ? { ambientId } : {}),
+      ...(staticElemParent ? { staticElemParent } : {}),
+    });
+  };
 
   const visit = (
     node: Node,
@@ -534,12 +475,44 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
     const nextContractRootId = contractRootId;
     let nextEnclosingFn = enclosingFn;
 
-    if (node.kind === SyntaxKind.InterfaceDeclaration) {
-      const iface = node as ts.InterfaceDeclaration;
-      if (iface.heritageClauses && iface.heritageClauses.length > 0) {
-        varianceInterfaceHeritageChecks.push(iface);
+    const visitChild = (
+      child: Node,
+      inTypeOverride = nextInType,
+      contractOverride = nextContractRootId,
+    ): void =>
+      visit(
+        child,
+        nextLayer,
+        inTypeOverride,
+        nextRtRootId,
+        nextRtFnName,
+        contractOverride,
+        nextEnclosingFn,
+      );
+
+    const queueScopedExprChecks = (
+      target: Node,
+      opts?: { readonly skipIfNamespace?: boolean; readonly isShorthand?: boolean },
+    ): void => {
+      if (nextLayer === "rt" && nextRtRootId !== undefined && nextRtFnName) {
+        queueType(target);
+        rtExprChecks.push({
+          node: target,
+          fnName: nextRtFnName,
+          rtRootId: nextRtRootId,
+          ...(opts?.skipIfNamespace ? { skipIfNamespace: true } : {}),
+          ...(opts?.isShorthand ? { isShorthand: true } : {}),
+        });
       }
-    }
+      if (nextContractRootId !== undefined) {
+        queueType(target);
+        contractCapChecks.push({
+          node: target,
+          contractRootId: nextContractRootId,
+          ...(opts?.skipIfNamespace ? { skipIfNamespace: true } : {}),
+        });
+      }
+    };
 
     if (node.kind === SyntaxKind.HeritageClause) {
       const hc = node as ts.HeritageClause;
@@ -548,69 +521,8 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
       }
     }
 
-    if (node.kind === SyntaxKind.FunctionDeclaration) {
-      const fn = node as ts.FunctionDeclaration;
-      nextEnclosingFn = fn;
-      if (!nextInType) {
-        if (nextContractRootId === undefined) markFunctionPrologueContracts(fn);
-        if (nextContractRootId !== undefined && isAsyncFn(fn)) {
-          emitNode("E6002", fn, "Contract expression cannot contain async functions", {
-            kind: "async",
-          });
-        }
-      }
-      const isTopLevelNamed = node.parent === sf && fn.name !== undefined;
-      let fnDirective: Layer | undefined;
-      if (isTopLevelNamed && fn.body) {
-        let seenFnDirective = false;
-        for (const stmt of fn.body.statements) {
-          if (
-            stmt.kind !== SyntaxKind.ExpressionStatement ||
-            (stmt as ts.ExpressionStatement).expression.kind !== SyntaxKind.StringLiteral
-          ) {
-            break;
-          }
-          const dir = directiveKind(stmt);
-          if (dir !== undefined) {
-            if (!seenFnDirective) {
-              seenFnDirective = true;
-              if (!(currentLayer === "rt" && dir === "strict")) {
-                fnDirective = dir;
-                acceptedDirectiveStmts.add(stmt);
-              }
-            }
-          }
-        }
-      } else if (isTopLevelNamed && !fn.body && fn.name && rtOverloadFnNames.has(fn.name.text)) {
-        fnDirective = "rt";
-      }
-      nextLayer = fnDirective ?? currentLayer;
-      if (!nextInType) {
-        for (const p of fn.parameters) {
-          if (!p.type) queueExternalAny(p, "param");
-          if (p.initializer) {
-            if (p.type) {
-              varianceExprTargetChecks.push({ expr: p.initializer, targetTypeNode: p.type });
-            } else {
-              queueType(p);
-              varianceNodeTargetChecks.push({ expr: p.initializer, targetNode: p });
-            }
-          }
-          if (nextContractRootId !== undefined) {
-            queueType(p);
-            contractCapChecks.push({ node: p, contractRootId: nextContractRootId });
-          }
-        }
-      }
-      if (nextLayer === "rt") {
-        nextRtFnName = fn.name?.text ?? rtFnName ?? "<anon>";
-        if (nextRtRootId === undefined) {
-          nextRtRootId = ++rtRootCounter;
-        }
-        const nestedOwner = currentLayer === "rt" && fn.name ? fn.name : undefined;
-        queueRtFunctionChecks(fn, nextRtFnName, nextRtRootId, nestedOwner);
-      }
-    } else if (
+    if (
+      node.kind === SyntaxKind.FunctionDeclaration ||
       node.kind === SyntaxKind.FunctionExpression ||
       node.kind === SyntaxKind.ArrowFunction ||
       node.kind === SyntaxKind.MethodDeclaration ||
@@ -620,6 +532,23 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
     ) {
       const fn = node as ts.FunctionLikeDeclaration;
       nextEnclosingFn = fn;
+      let nestedOwner: ts.Identifier | undefined;
+      if (node.kind === SyntaxKind.FunctionDeclaration) {
+        const fd = fn as ts.FunctionDeclaration;
+        const isTopLevelNamed = node.parent === sf && fd.name !== undefined;
+        let fnDirective: Layer | undefined;
+        if (isTopLevelNamed && fd.body) {
+          const bodyDir = scanLeadingLayerDirective(fd.body.statements);
+          if (bodyDir && !(currentLayer === "rt" && bodyDir.layer === "strict")) {
+            fnDirective = bodyDir.layer;
+            acceptedDirectiveStmts.add(bodyDir.stmt);
+          }
+        } else if (isTopLevelNamed && !fd.body && fd.name && rtOverloadFnNames.has(fd.name.text)) {
+          fnDirective = "rt";
+        }
+        nextLayer = fnDirective ?? currentLayer;
+        if (currentLayer === "rt" && fd.name) nestedOwner = fd.name;
+      }
       if (!nextInType) {
         if (nextContractRootId === undefined) markFunctionPrologueContracts(fn);
         if (nextContractRootId !== undefined && isAsyncFn(fn)) {
@@ -660,10 +589,8 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
             : undefined) ??
           rtFnName ??
           "<anon>";
-        if (nextRtRootId === undefined) {
-          nextRtRootId = ++rtRootCounter;
-        }
-        queueRtFunctionChecks(fn, nextRtFnName, nextRtRootId);
+        if (nextRtRootId === undefined) nextRtRootId = ++rtRootCounter;
+        queueRtFunctionChecks(fn, nextRtFnName, nextRtRootId, nestedOwner);
       }
     } else if (
       node.kind === SyntaxKind.ClassDeclaration ||
@@ -765,79 +692,33 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
             ? (pat.parent as ts.VariableDeclaration).initializer
             : undefined;
         const ambientBaseId = initExpr ? ambientMemberIdOf(initExpr) : undefined;
-        if (!be.propertyName) {
-          if (be.name?.kind === SyntaxKind.Identifier) {
-            queueType(pat);
-            coreMemberDestructChecks.push({
-              containerNode: pat,
-              staticMember: be.name.text,
-              targetNode: be,
-            });
-            if (be.name.text === "constructor") {
-              fnConstructorDestructChecks.push({
-                containerNode: pat,
-                staticConstructor: true,
-                targetNode: be,
-              });
-            }
-            if (BANNED_MEMBER_NAMES.has(be.name.text)) {
-              memberDestructChecks.push({
-                containerNode: pat,
-                staticMember: be.name.text,
-                targetNode: be,
-                ...(ambientBaseId ? { ambientBaseId } : {}),
-              });
-            }
-          }
-        } else if (
-          be.propertyName.kind === SyntaxKind.Identifier ||
-          be.propertyName.kind === SyntaxKind.StringLiteral ||
-          be.propertyName.kind === SyntaxKind.NoSubstitutionTemplateLiteral
-        ) {
-          const nameText = (
-            be.propertyName as ts.Identifier | ts.StringLiteral | ts.NoSubstitutionTemplateLiteral
-          ).text;
+        // shortcut: dynamic computed property keys in binding patterns (`const { [k]: x } = ...`) are not checked for ambient/core/constructor members.
+        const staticKey = be.propertyName
+          ? getStaticObjectLitPropKey(be.propertyName)
+          : be.name?.kind === SyntaxKind.Identifier
+            ? be.name.text
+            : undefined;
+        if (staticKey !== undefined) {
           queueType(pat);
           coreMemberDestructChecks.push({
             containerNode: pat,
-            staticMember: nameText,
+            staticMember: staticKey,
             targetNode: be,
           });
-          if (nameText === "constructor") {
+          if (staticKey === "constructor") {
             fnConstructorDestructChecks.push({
               containerNode: pat,
-              staticConstructor: true,
               targetNode: be,
             });
           }
-          if (BANNED_MEMBER_NAMES.has(nameText)) {
+          if (BANNED_MEMBER_NAMES.has(staticKey)) {
             memberDestructChecks.push({
               containerNode: pat,
-              staticMember: nameText,
+              staticMember: staticKey,
               targetNode: be,
               ...(ambientBaseId ? { ambientBaseId } : {}),
             });
           }
-        } else if (be.propertyName.kind === SyntaxKind.ComputedPropertyName) {
-          const expr = (be.propertyName as ts.ComputedPropertyName).expression;
-          queueType(pat);
-          queueType(expr);
-          coreMemberDestructChecks.push({
-            containerNode: pat,
-            computedExpr: expr,
-            targetNode: be,
-          });
-          fnConstructorDestructChecks.push({
-            containerNode: pat,
-            computedExpr: expr,
-            targetNode: be,
-          });
-          memberDestructChecks.push({
-            containerNode: pat,
-            computedExpr: expr,
-            targetNode: be,
-            ...(ambientBaseId ? { ambientBaseId } : {}),
-          });
         }
       }
       if (
@@ -861,63 +742,27 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
           { kind: "as" },
         );
       }
-      visit(
-        asExpr.expression,
-        nextLayer,
-        nextInType,
-        nextRtRootId,
-        nextRtFnName,
-        nextContractRootId,
-        nextEnclosingFn,
-      );
-      visit(
-        asExpr.type,
-        nextLayer,
-        true,
-        nextRtRootId,
-        nextRtFnName,
-        nextContractRootId,
-        nextEnclosingFn,
-      );
+      visitChild(asExpr.expression);
+      visitChild(asExpr.type, true);
       return;
     } else if (node.kind === SyntaxKind.TypeAssertionExpression) {
-      const ta = node as ts.TypeAssertion;
+      const taNode = node as ts.TypeAssertion;
       emitNode(
         "E1005",
         node,
         "Angle-bracket '<T>' type assertions are forbidden; use type narrowing or validated casts",
         { kind: "angle-bracket" },
       );
-      visit(ta.type, nextLayer, true, nextRtRootId, nextRtFnName, nextContractRootId, nextEnclosingFn);
-      visit(
-        ta.expression,
-        nextLayer,
-        nextInType,
-        nextRtRootId,
-        nextRtFnName,
-        nextContractRootId,
-        nextEnclosingFn,
-      );
+      visitChild(taNode.type, true);
+      visitChild(taNode.expression);
       return;
     } else if (node.kind === SyntaxKind.SatisfiesExpression) {
       const sat = node as ts.SatisfiesExpression;
       if (!nextInType) {
-        varianceExprTargetChecks.push({
-          expr: sat.expression,
-          targetTypeNode: sat.type,
-          isSatisfies: true,
-        });
+        varianceExprTargetChecks.push({ expr: sat.expression, targetTypeNode: sat.type });
       }
-      visit(
-        sat.expression,
-        nextLayer,
-        nextInType,
-        nextRtRootId,
-        nextRtFnName,
-        nextContractRootId,
-        nextEnclosingFn,
-      );
-      visit(sat.type, nextLayer, true, nextRtRootId, nextRtFnName, nextContractRootId, nextEnclosingFn);
+      visitChild(sat.expression);
+      visitChild(sat.type, true);
       return;
     } else if (node.kind === SyntaxKind.ReturnStatement) {
       const ret = node as ts.ReturnStatement;
@@ -995,16 +840,10 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
         (bin.left.kind === SyntaxKind.ObjectLiteralExpression ||
           bin.left.kind === SyntaxKind.ArrayLiteralExpression)
       ) {
-        const isNestedDefault = isDestructuringTargetNode(bin);
-        if (!isNestedDefault) {
+        if (!isDestructuringTargetNode(bin)) {
           queueType(bin.right);
           queueDestructAssignTypes(bin.left);
-          const ambientBaseId = ambientMemberIdOf(bin.right);
-          destructAssignChecks.push({
-            lhs: bin.left,
-            rhs: bin.right,
-            ...(ambientBaseId ? { ambientBaseId } : {}),
-          });
+          destructAssignChecks.push({ lhs: bin.left, rhs: bin.right });
           varianceDestructAssignChecks.push({ lhs: bin.left, rhs: bin.right });
         }
       } else if (
@@ -1125,30 +964,12 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
       const pa = node as ts.PropertyAccessExpression;
       if (!handledCoreCallees.has(pa)) {
         const coreKind = resolveCorePrimitiveNode(pa);
-        if (coreKind === "requires" || coreKind === "ensures" || coreKind === "invariant") {
-          emitNode(
-            "E6001",
-            pa,
-            `'${coreKind}' cannot be used as a first-class value outside a contract call`,
-            { contract: coreKind, kind: "value-ref" },
-          );
-        } else if (coreKind === "test") {
-          emitNode(
-            "E6003",
-            pa,
-            "'test' cannot be used as a first-class value outside a top-level test declaration",
-            { kind: "value-ref" },
-          );
-        } else if (coreKind === undefined) {
-          deferredCorePropChecks.push(pa);
-        }
+        if (coreKind) emitCoreMemberValueRef(coreKind, pa);
+        else corePropValueChecks.push(pa);
       }
       if (pa.name.text === "constructor") {
         queueType(pa.expression);
-        fnConstructorPropChecks.push({
-          baseExpr: pa.expression,
-          targetNode: pa,
-        });
+        fnConstructorPropChecks.push({ baseExpr: pa.expression, targetNode: pa });
       }
       if (BANNED_MEMBER_NAMES.has(pa.name.text)) {
         queueType(pa.expression);
@@ -1161,64 +982,28 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
         });
       }
       queueExternalAny(pa, "prop", pa.expression);
-      if (nextLayer === "rt" && nextRtRootId !== undefined && nextRtFnName) {
-        queueType(pa);
-        rtExprChecks.push({
-          node: pa,
-          fnName: nextRtFnName,
-          rtRootId: nextRtRootId,
-          skipIfNamespace: isAccessBase(pa),
-        });
-      }
-      if (nextContractRootId !== undefined) {
-        queueType(pa);
-        contractCapChecks.push({
-          node: pa,
-          contractRootId: nextContractRootId,
-          skipIfNamespace: isAccessBase(pa),
-        });
-      }
+      queueBareNamespaceCheck(pa);
+      queueScopedExprChecks(pa, { skipIfNamespace: isAccessBase(pa) });
     } else if (!nextInType && node.kind === SyntaxKind.ElementAccessExpression) {
       const ea = node as ts.ElementAccessExpression;
-      if (ea.argumentExpression.kind !== SyntaxKind.NumericLiteral) {
+      // shortcut: element-access member checks match static string/template literals (`Math["random"]`, `JSON["parse"]`, `f["constructor"]`); dynamic `Math[k]` / `core[k]` are blocked by the bare namespace ban.
+      const staticKey = getStaticStringLiteral(ea.argumentExpression);
+      if (staticKey === "constructor") {
         queueType(ea.expression);
-        queueType(ea.argumentExpression);
-        coreNamespaceElemChecks.push({
-          baseExpr: ea.expression,
-          argExpr: ea.argumentExpression,
-          targetNode: ea,
-        });
-        fnConstructorElemChecks.push({
-          baseExpr: ea.expression,
-          argExpr: ea.argumentExpression,
-          targetNode: ea,
-        });
+        fnConstructorPropChecks.push({ baseExpr: ea.expression, targetNode: ea });
+      } else if (staticKey !== undefined && BANNED_MEMBER_NAMES.has(staticKey)) {
+        queueType(ea.expression);
         const ambientBaseId = ambientMemberIdOf(ea.expression);
-        memberElemChecks.push({
+        memberPropChecks.push({
           baseExpr: ea.expression,
-          argExpr: ea.argumentExpression,
+          memberName: staticKey,
           targetNode: ea,
           ...(ambientBaseId ? { ambientBaseId } : {}),
         });
       }
       queueExternalAny(ea, "elem", ea.expression);
-      if (nextLayer === "rt" && nextRtRootId !== undefined && nextRtFnName) {
-        queueType(ea);
-        rtExprChecks.push({
-          node: ea,
-          fnName: nextRtFnName,
-          rtRootId: nextRtRootId,
-          skipIfNamespace: isAccessBase(ea),
-        });
-      }
-      if (nextContractRootId !== undefined) {
-        queueType(ea);
-        contractCapChecks.push({
-          node: ea,
-          contractRootId: nextContractRootId,
-          skipIfNamespace: isAccessBase(ea),
-        });
-      }
+      queueBareNamespaceCheck(ea);
+      queueScopedExprChecks(ea, { skipIfNamespace: isAccessBase(ea) });
     } else if (
       !nextInType &&
       (node.kind === SyntaxKind.CallExpression ||
@@ -1230,14 +1015,9 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
           ? (node as ts.TaggedTemplateExpression).tag
           : (node as ts.CallExpression | ts.NewExpression).expression;
       queueExternalAny(node, "call", callee);
+      queueBareNamespaceCheck(node);
       if (node.kind === SyntaxKind.CallExpression || node.kind === SyntaxKind.NewExpression) {
-        const callOrNew = node as ts.CallExpression | ts.NewExpression;
-        varianceCallChecks.push(callOrNew);
-      } else if (node.kind === SyntaxKind.TaggedTemplateExpression) {
-        const tpl = node as ts.TaggedTemplateExpression;
-        if (tpl.template.kind === SyntaxKind.TemplateExpression) {
-          varianceTaggedTemplateChecks.push(tpl);
-        }
+        varianceCallChecks.push(node as ts.CallExpression | ts.NewExpression);
       }
       if (nextLayer === "rt" && nextRtRootId !== undefined && nextRtFnName) {
         queueType(node);
@@ -1257,28 +1037,12 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
             );
           }
           const innerContractRootId = nextContractRootId ?? ++contractRootCounter;
-          visit(
-            call.expression,
-            nextLayer,
-            nextInType,
-            nextRtRootId,
-            nextRtFnName,
-            undefined,
-            nextEnclosingFn,
-          );
-          for (const ta of call.typeArguments ?? []) {
-            visit(ta, nextLayer, true, nextRtRootId, nextRtFnName, undefined, nextEnclosingFn);
+          visitChild(call.expression, nextInType, undefined);
+          for (const typeArg of call.typeArguments ?? []) {
+            visitChild(typeArg, true, undefined);
           }
           for (const arg of call.arguments) {
-            visit(
-              arg,
-              nextLayer,
-              nextInType,
-              nextRtRootId,
-              nextRtFnName,
-              innerContractRootId,
-              nextEnclosingFn,
-            );
+            visitChild(arg, nextInType, innerContractRootId);
           }
           return;
         }
@@ -1316,14 +1080,17 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
               }
             }
           } else if (innerCallee.kind === SyntaxKind.ElementAccessExpression) {
+            // shortcut: dynamic computed mutator keys inside contracts (`arr[mk](1)`) are not checked; static literals (`arr["sort"]()`) are checked.
             const ea = innerCallee as ts.ElementAccessExpression;
-            queueType(ea.expression);
-            queueType(ea.argumentExpression);
-            contractElemMutChecks.push({
-              recvExpr: ea.expression,
-              argExpr: ea.argumentExpression,
-              targetNode: call,
-            });
+            const staticMethod = getStaticStringLiteral(ea.argumentExpression);
+            if (staticMethod !== undefined) {
+              queueType(ea.expression);
+              contractMutChecks.push({
+                recvExpr: ea.expression,
+                methodName: staticMethod,
+                targetNode: call,
+              });
+            }
           }
         }
       }
@@ -1335,6 +1102,7 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
     } else if (!nextInType && node.kind === SyntaxKind.AwaitExpression) {
       const aw = node as ts.AwaitExpression;
       queueExternalAny(aw, "await", aw.expression);
+      queueBareNamespaceCheck(aw);
       if (nextContractRootId !== undefined) {
         emitNode("E6002", aw, "Contract expression cannot use 'await'", { kind: "async" });
       }
@@ -1344,112 +1112,41 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
         node.kind === SyntaxKind.ObjectLiteralExpression ||
         node.kind === SyntaxKind.ExpressionWithTypeArguments)
     ) {
-      if (nextLayer === "rt" && nextRtRootId !== undefined && nextRtFnName) {
-        queueType(node);
-        rtExprChecks.push({ node, fnName: nextRtFnName, rtRootId: nextRtRootId });
-      }
-      if (nextContractRootId !== undefined) {
-        queueType(node);
-        contractCapChecks.push({ node, contractRootId: nextContractRootId });
-      }
+      queueScopedExprChecks(node);
     } else if (!nextInType && node.kind === SyntaxKind.ShorthandPropertyAssignment) {
       const sp = node as ts.ShorthandPropertyAssignment;
       if (sp.name.kind === SyntaxKind.Identifier) {
         const id = sp.name as ts.Identifier;
         const shSym = resolveCorePrimitiveNode(sp);
-        if (shSym === "requires" || shSym === "ensures" || shSym === "invariant") {
-          emitNode(
-            "E6001",
-            sp,
-            `'${shSym}' cannot be used as a first-class value outside a contract call`,
-            { contract: shSym, kind: "value-ref" },
-          );
-        } else if (shSym === "test") {
-          emitNode(
-            "E6003",
-            sp,
-            "'test' cannot be used as a first-class value outside a top-level test declaration",
-            { kind: "value-ref" },
-          );
-        }
+        if (shSym) emitCoreMemberValueRef(shSym, sp);
         if (BANNED_AMBIENT_GLOBALS.has(id.text)) {
           globalIdChecks.push({ id, targetNode: sp, shorthandNode: sp });
         }
         queueExternalAny(sp, "shorthand");
-        if (nextLayer === "rt" && nextRtRootId !== undefined && nextRtFnName) {
-          queueType(sp);
-          rtExprChecks.push({
-            node: sp,
-            fnName: nextRtFnName,
-            rtRootId: nextRtRootId,
-            isShorthand: true,
-          });
-        }
-        if (nextContractRootId !== undefined) {
-          queueType(sp);
-          contractCapChecks.push({
-            node: sp,
-            contractRootId: nextContractRootId,
-            isShorthand: true,
-          });
-        }
+        bareNamespaceChecks.push({
+          node: sp,
+          shorthandNode: sp,
+          ...(BANNED_AMBIENT_MEMBERS.has(id.text) ? { ambientId: id } : {}),
+        });
+        queueScopedExprChecks(sp, { isShorthand: true });
       }
     } else if (!nextInType && node.kind === SyntaxKind.Identifier) {
       const id = node as ts.Identifier;
       if (!isDeclarationOrMemberName(id)) {
         if (!handledCoreCallees.has(id)) {
           const coreKind = resolveCorePrimitiveNode(id);
-          if (coreKind === "requires" || coreKind === "ensures" || coreKind === "invariant") {
-            emitNode(
-              "E6001",
-              id,
-              `'${coreKind}' cannot be used as a first-class value outside a contract call`,
-              { contract: coreKind, kind: "value-ref" },
-            );
-          } else if (coreKind === "test") {
-            emitNode(
-              "E6003",
-              id,
-              "'test' cannot be used as a first-class value outside a top-level test declaration",
-              { kind: "value-ref" },
-            );
-          }
+          if (coreKind) emitCoreMemberValueRef(coreKind, id);
         }
         if (BANNED_AMBIENT_GLOBALS.has(id.text)) {
           globalIdChecks.push({ id, targetNode: id });
         }
         queueExternalAny(id, "id");
-        if (nextLayer === "rt" && nextRtRootId !== undefined && nextRtFnName) {
-          queueType(id);
-          rtExprChecks.push({
-            node: id,
-            fnName: nextRtFnName,
-            rtRootId: nextRtRootId,
-            skipIfNamespace: isAccessBase(id),
-          });
-        }
-        if (nextContractRootId !== undefined) {
-          queueType(id);
-          contractCapChecks.push({
-            node: id,
-            contractRootId: nextContractRootId,
-            skipIfNamespace: isAccessBase(id),
-          });
-        }
+        queueBareNamespaceCheck(id, BANNED_AMBIENT_MEMBERS.has(id.text) ? id : undefined);
+        queueScopedExprChecks(id, { skipIfNamespace: isAccessBase(id) });
       }
     }
 
-    node.forEachChild((child) =>
-      visit(
-        child,
-        nextLayer,
-        nextInType,
-        nextRtRootId,
-        nextRtFnName,
-        nextContractRootId,
-        nextEnclosingFn,
-      ),
-    );
+    node.forEachChild((child) => visitChild(child));
   };
 
   visit(
@@ -1483,307 +1180,56 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
     );
   };
 
-  const unwrapTopLevelInit = (node: Node): Node => {
-    let cur = unwrapParens(node);
-    while (cur.kind === SyntaxKind.SatisfiesExpression) {
-      cur = unwrapParens((cur as ts.SatisfiesExpression).expression);
-    }
-    return cur;
-  };
-
-  const resolveType = (node: Node): Type | undefined =>
-    typeOf(node) ?? host.getTypeAtLocation(node);
-
-  const findHeldCapOutsideKeys = (type: Type, excludedKeys: ReadonlySet<string>): Type | undefined => {
-    const nn = host.getNonNullableType(type);
-    for (const prop of host.checker.getPropertiesOfType(nn)) {
-      if (excludedKeys.has(prop.name)) continue;
-      const pt = host.getDeclaredSymbolType(prop);
-      if (pt && ta.hasHeldCapability(pt)) return pt;
-    }
-    for (const idx of host.checker.getIndexInfosOfType(nn)) {
-      if (ta.hasHeldCapability(idx.valueType)) return idx.valueType;
-    }
-    return undefined;
-  };
-
+  // shortcut: top-level Capability check inspects bound identifier types, direct initializers, and binding defaults (not `: unknown`-masked nested destructuring).
   const checkTopLevelBindingCap = (
-    name: ts.BindingName | undefined,
+    name: ts.BindingName,
     initExpr: Node | undefined,
-    initTypes: readonly Type[],
     reportNode: Node,
   ): void => {
-    if (!name) return;
     if (name.kind === SyntaxKind.Identifier) {
-      const idType = resolveType(name);
+      const idType = typeOf(name);
       if (idType && ta.hasHeldCapability(idType)) {
         emitTopLevelCap(reportNode, idType);
         return;
       }
-      if (initExpr) {
-        const exprType = resolveType(initExpr);
-        if (exprType && ta.hasHeldCapability(exprType)) {
-          emitTopLevelCap(reportNode, exprType);
-          return;
-        }
-      }
-      for (const it of initTypes) {
-        if (ta.hasHeldCapability(it)) {
-          emitTopLevelCap(reportNode, it);
-          return;
-        }
+      const initType = initExpr ? typeOf(initExpr) : undefined;
+      if (initType && ta.hasHeldCapability(initType)) {
+        emitTopLevelCap(reportNode, initType);
       }
       return;
     }
-
-    const effInitTypes: readonly Type[] =
-      initTypes.length > 0
-        ? initTypes
-        : initExpr
-          ? (() => {
-              const t = resolveType(initExpr);
-              return t ? [t] : [];
-            })()
-          : [];
-    const unwrappedInit = initExpr ? unwrapTopLevelInit(initExpr) : undefined;
-
-    if (name.kind === SyntaxKind.ObjectBindingPattern) {
-      const pat = name as ts.ObjectBindingPattern;
-      const objLit =
-        unwrappedInit?.kind === SyntaxKind.ObjectLiteralExpression
-          ? (unwrappedInit as ts.ObjectLiteralExpression)
-          : undefined;
-      const destructuredKeys = new Set<string>();
-      for (const el of pat.elements) {
-        if (el.dotDotDotToken) continue;
-        const key = el.propertyName
-          ? getStaticObjectLitPropKey(el.propertyName)
-          : el.name?.kind === SyntaxKind.Identifier
-            ? (el.name as ts.Identifier).text
-            : undefined;
-        if (key !== undefined) destructuredKeys.add(key);
-      }
-
-      const litPropExpr = new Map<string, Node | null>();
-      const overwrittenAfter: Set<string>[] = [];
-      if (objLit) {
-        const trailing = new Set<string>(destructuredKeys);
-        overwrittenAfter.length = objLit.properties.length;
-        for (let i = objLit.properties.length - 1; i >= 0; i--) {
-          overwrittenAfter[i] = new Set(trailing);
-          const p = objLit.properties[i]!;
-          if (p.kind === SyntaxKind.PropertyAssignment) {
-            const k = getStaticObjectLitPropKey((p as ts.PropertyAssignment).name);
-            if (k !== undefined) trailing.add(k);
-          } else if (p.kind === SyntaxKind.ShorthandPropertyAssignment) {
-            const sp = p as ts.ShorthandPropertyAssignment;
-            if (sp.name.kind === SyntaxKind.Identifier) trailing.add((sp.name as ts.Identifier).text);
-          } else if (p.kind === SyntaxKind.GetAccessor) {
-            const k = getStaticObjectLitPropKey((p as ts.GetAccessorDeclaration).name);
-            if (k !== undefined) trailing.add(k);
-          }
-        }
-        for (const prop of objLit.properties) {
-          if (prop.kind === SyntaxKind.SpreadAssignment) {
-            litPropExpr.clear();
-          } else if (prop.kind === SyntaxKind.PropertyAssignment) {
-            const key = getStaticObjectLitPropKey((prop as ts.PropertyAssignment).name);
-            if (key !== undefined) litPropExpr.set(key, (prop as ts.PropertyAssignment).initializer);
-          } else if (prop.kind === SyntaxKind.ShorthandPropertyAssignment) {
-            const sp = prop as ts.ShorthandPropertyAssignment;
-            if (sp.name.kind === SyntaxKind.Identifier) {
-              litPropExpr.set((sp.name as ts.Identifier).text, sp);
-            }
-          } else if (prop.kind === SyntaxKind.GetAccessor) {
-            const key = getStaticObjectLitPropKey((prop as ts.GetAccessorDeclaration).name);
-            if (key !== undefined) litPropExpr.set(key, null);
-          }
-        }
-      }
-
-      for (const be of pat.elements) {
-        const beName = be.name;
-        if (!beName) continue;
-        const beReport: Node = beName.kind === SyntaxKind.Identifier ? beName : be;
-        if (be.initializer) {
-          checkTopLevelBindingCap(beName, be.initializer, [], beReport);
-        }
-        if (be.dotDotDotToken) {
-          const restType = resolveType(beName);
-          if (restType && ta.hasHeldCapability(restType)) {
-            emitTopLevelCap(beReport, restType);
-            continue;
-          }
-          let restHit: Type | undefined;
-          if (objLit) {
-            for (let pi = 0; pi < objLit.properties.length; pi++) {
-              const prop = objLit.properties[pi]!;
-              const excl = overwrittenAfter[pi]!;
-              if (prop.kind === SyntaxKind.SpreadAssignment) {
-                const st = resolveType((prop as ts.SpreadAssignment).expression);
-                if (st) {
-                  restHit = findHeldCapOutsideKeys(st, excl);
-                  if (restHit) break;
-                }
-              } else if (prop.kind === SyntaxKind.PropertyAssignment) {
-                const pa = prop as ts.PropertyAssignment;
-                const key = getStaticObjectLitPropKey(pa.name);
-                if (key !== undefined && excl.has(key)) continue;
-                const pt = resolveType(pa.initializer);
-                if (pt && ta.hasHeldCapability(pt)) {
-                  restHit = pt;
-                  break;
-                }
-              } else if (prop.kind === SyntaxKind.ShorthandPropertyAssignment) {
-                const sp = prop as ts.ShorthandPropertyAssignment;
-                if (sp.name.kind === SyntaxKind.Identifier && excl.has((sp.name as ts.Identifier).text)) {
-                  continue;
-                }
-                const pt = resolveType(sp);
-                if (pt && ta.hasHeldCapability(pt)) {
-                  restHit = pt;
-                  break;
-                }
-              } else if (prop.kind === SyntaxKind.GetAccessor) {
-                const ga = prop as ts.GetAccessorDeclaration;
-                const key = getStaticObjectLitPropKey(ga.name);
-                if (key !== undefined && excl.has(key)) continue;
-                const pt = resolveType(ga);
-                if (pt && ta.hasHeldCapability(pt)) {
-                  restHit = pt;
-                  break;
-                }
-              }
-            }
-          } else {
-            for (const it of effInitTypes) {
-              restHit = findHeldCapOutsideKeys(it, destructuredKeys);
-              if (restHit) break;
-            }
-          }
-          if (restHit) emitTopLevelCap(beReport, restHit);
-          continue;
-        }
-
-        const staticKey = be.propertyName
-          ? getStaticObjectLitPropKey(be.propertyName)
-          : beName.kind === SyntaxKind.Identifier
-            ? (beName as ts.Identifier).text
-            : undefined;
-        let subExpr: Node | undefined;
-        let subTypes: readonly Type[] = [];
-        if (staticKey !== undefined) {
-          const litMatch = litPropExpr.get(staticKey);
-          if (litMatch) {
-            subExpr = litMatch;
-          } else {
-            subTypes = effInitTypes.flatMap((it) => va.getTargetPropertyTypes(it, staticKey));
-          }
-        } else if (be.propertyName?.kind === SyntaxKind.ComputedPropertyName) {
-          const kt = resolveType((be.propertyName as ts.ComputedPropertyName).expression);
-          if (kt) {
-            subTypes = effInitTypes.flatMap((it) => va.getTargetComputedPropertyTypes(it, kt));
-          }
-        }
-        checkTopLevelBindingCap(beName, subExpr, subTypes, beReport);
-      }
-      return;
-    }
-
-    if (name.kind === SyntaxKind.ArrayBindingPattern) {
-      const pat = name as ts.ArrayBindingPattern;
-      const flatEls =
-        unwrappedInit?.kind === SyntaxKind.ArrayLiteralExpression
-          ? flattenFreshArrayElements((unwrappedInit as ts.ArrayLiteralExpression).elements)
-          : undefined;
-      let sawSpreadInInit = false;
-      for (let i = 0; i < pat.elements.length; i++) {
-        const el = pat.elements[i]! as Node;
-        if (el.kind !== SyntaxKind.BindingElement) {
-          if (flatEls && i < flatEls.length && flatEls[i]!.kind === SyntaxKind.SpreadElement) {
-            sawSpreadInInit = true;
-          }
-          continue;
-        }
+    if (
+      name.kind === SyntaxKind.ObjectBindingPattern ||
+      name.kind === SyntaxKind.ArrayBindingPattern
+    ) {
+      for (const el of (name as ts.ObjectBindingPattern | ts.ArrayBindingPattern).elements) {
+        if ((el as Node).kind !== SyntaxKind.BindingElement) continue;
         const be = el as ts.BindingElement;
         const beName = be.name;
         if (!beName) continue;
         const beReport: Node = beName.kind === SyntaxKind.Identifier ? beName : be;
         if (be.initializer) {
-          checkTopLevelBindingCap(beName, be.initializer, [], beReport);
-        }
-        if (be.dotDotDotToken) {
-          const restType = resolveType(beName);
-          if (restType && ta.hasHeldCapability(restType)) {
-            emitTopLevelCap(beReport, restType);
+          const defType = typeOf(be.initializer);
+          if (defType && ta.hasHeldCapability(defType)) {
+            emitTopLevelCap(beReport, defType);
             continue;
           }
-          let restHit: Type | undefined;
-          if (flatEls && !sawSpreadInInit) {
-            for (let j = i; j < flatEls.length; j++) {
-              const fe = flatEls[j]!;
-              if (fe.kind === SyntaxKind.OmittedExpression) continue;
-              if (fe.kind === SyntaxKind.SpreadElement) {
-                const st = resolveType((fe as ts.SpreadElement).expression);
-                if (st) {
-                  for (const elemT of ta.getIterableElementTypes(st, 0, true)) {
-                    if (ta.hasHeldCapability(elemT)) {
-                      restHit = elemT;
-                      break;
-                    }
-                  }
-                }
-              } else {
-                const et = resolveType(fe);
-                if (et && ta.hasHeldCapability(et)) restHit = et;
-              }
-              if (restHit) break;
-            }
-          } else {
-            for (const it of effInitTypes) {
-              for (const elemT of ta.getIterableElementTypes(it, i, true)) {
-                if (ta.hasHeldCapability(elemT)) {
-                  restHit = elemT;
-                  break;
-                }
-              }
-              if (restHit) break;
-            }
-          }
-          if (restHit) emitTopLevelCap(beReport, restHit);
-          continue;
         }
-
-        let subExpr: Node | undefined;
-        let subTypes: readonly Type[] = [];
-        if (flatEls && !sawSpreadInInit && i < flatEls.length) {
-          const fe = flatEls[i]!;
-          if (fe.kind === SyntaxKind.SpreadElement) {
-            sawSpreadInInit = true;
-            subTypes = effInitTypes.flatMap((it) => ta.getIterableElementTypes(it, i, false));
-          } else if (fe.kind !== SyntaxKind.OmittedExpression) {
-            subExpr = fe;
-          }
-        } else {
-          subTypes = effInitTypes.flatMap((it) => ta.getIterableElementTypes(it, i, false));
-        }
-        checkTopLevelBindingCap(beName, subExpr, subTypes, beReport);
+        checkTopLevelBindingCap(beName, undefined, beReport);
       }
     }
   };
 
   for (const vd of topLevelConstCapChecks) {
-    checkTopLevelBindingCap(vd.name, vd.initializer, [], vd);
+    checkTopLevelBindingCap(vd.name, vd.initializer, vd);
   }
   for (const ea of topLevelExportDefaultCapChecks) {
-    const t = resolveType(ea.expression);
-    if (t && ta.hasHeldCapability(t)) {
-      emitTopLevelCap(ea, t);
-    }
+    const t = typeOf(ea.expression);
+    if (t && ta.hasHeldCapability(t)) emitTopLevelCap(ea, t);
   }
   for (const pd of topLevelStaticFieldCapChecks) {
-    const propType = resolveType(pd);
-    const initType = pd.initializer ? resolveType(pd.initializer) : undefined;
+    const propType = typeOf(pd);
+    const initType = pd.initializer ? typeOf(pd.initializer) : undefined;
     const hitType =
       propType && ta.hasHeldCapability(propType)
         ? propType
@@ -1885,7 +1331,8 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
       if (item.ownerFnName) recordRtSymbol(item.rtRootId, item.ownerFnName);
     }
   }
-  const deferredSigChecks: typeof rtSigChecks = [];
+  const deferredSigChecks: { readonly item: (typeof rtSigChecks)[number]; readonly capType: Type }[] =
+    [];
   for (const item of rtSigChecks) {
     const capType = ta.getFunctionSignatureCapabilityType(item.fn);
     if (!capType) continue;
@@ -1893,7 +1340,7 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
     if (item.explicitReturn) {
       emitRtCap(item.rtRootId, item.reportNode, item.fnName, capType);
     } else {
-      deferredSigChecks.push(item);
+      deferredSigChecks.push({ item, capType });
     }
   }
 
@@ -1944,16 +1391,13 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
       emitRtCap(item.rtRootId, item.node, item.fnName, t);
     }
   }
-  for (const item of deferredSigChecks) {
-    const capType = ta.getFunctionSignatureCapabilityType(item.fn);
-    if (!capType) continue;
+  for (const { item, capType } of deferredSigChecks) {
     const start = item.fn.getStart(sf);
     const end = item.fn.getEnd();
     if (!hasContainedSpan(start, end, getEmittedSpans(item.rtRootId))) {
       emitRtCap(item.rtRootId, item.reportNode, item.fnName, capType);
     }
   }
-
 
   runContractChecks({
     host,
@@ -1964,10 +1408,7 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
     emitCoreMemberValueRef,
     ensuresTypeChecks,
     coreMemberDestructChecks,
-    coreNamespaceElemChecks,
-    deferredCorePropChecks,
     contractMutChecks,
-    contractElemMutChecks,
     contractPromiseCallChecks,
     contractCapChecks,
   });
@@ -1985,17 +1426,14 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
   for (const g of globalIdChecks) {
     if (!g.shorthandNode) queueSymbol(g.id);
   }
-  for (const m of memberPropChecks) {
-    if (m.ambientBaseId) queueSymbol(m.ambientBaseId);
+  for (const b of bareNamespaceChecks) {
+    if (b.ambientId && !b.shorthandNode) queueSymbol(b.ambientId);
   }
-  for (const m of memberElemChecks) {
+  for (const m of memberPropChecks) {
     if (m.ambientBaseId) queueSymbol(m.ambientBaseId);
   }
   for (const m of memberDestructChecks) {
     if (m.ambientBaseId) queueSymbol(m.ambientBaseId);
-  }
-  for (const d of destructAssignChecks) {
-    if (d.ambientBaseId) queueSymbol(d.ambientBaseId);
   }
 
   const { symbols, elapsedMs: batchSymbolsMs } = host.batchGetSymbols(symbolNodes);
@@ -2020,6 +1458,23 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
     );
   };
 
+  const resolveBannedAmbientOwner = (
+    baseType: Type | undefined,
+    memberName: string,
+    ambientBaseId?: ts.Identifier,
+  ): "Math" | "JSON" | undefined => {
+    const owner = baseType ? ta.getBannedAmbientMemberTypeOwner(baseType, memberName) : undefined;
+    if (owner) return owner;
+    if (
+      ambientBaseId &&
+      BANNED_AMBIENT_MEMBERS.get(ambientBaseId.text)?.has(memberName) &&
+      ta.isAmbientGlobalSymbol(symbolOf(ambientBaseId), sf)
+    ) {
+      return ambientBaseId.text as "Math" | "JSON";
+    }
+    return undefined;
+  };
+
   // E5001: Direct ambient globals (including same-file `declare const console`).
   for (const item of globalIdChecks) {
     const sym = item.shorthandNode
@@ -2030,20 +1485,63 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
     }
   }
 
-  // E5001: Property access (Math.random, (Math).random, alias m.random, JSON.parse, declare const Math).
-  for (const item of memberPropChecks) {
-    const baseType = typeOf(item.baseExpr);
-    let owner = baseType
-      ? ta.getBannedAmbientMemberTypeOwner(baseType, item.memberName)
-      : undefined;
-    if (
-      !owner &&
-      item.ambientBaseId &&
-      BANNED_AMBIENT_MEMBERS.get(item.ambientBaseId.text)?.has(item.memberName) &&
-      ta.isAmbientGlobalSymbol(symbolOf(item.ambientBaseId), sf)
-    ) {
-      owner = item.ambientBaseId.text as "Math" | "JSON";
+  // E5001 / E6001 / E6003 (A1): Forbid bare value references to ambient Math/JSON and @triad/core namespaces
+  // outside direct member access (`Math.floor`, `JSON.stringify`, `core.requires(...)`) or plain `const { ... } = ns`.
+  const bareCoreErrorNodes = new Set<Node>();
+  for (const item of bareNamespaceChecks) {
+    const t = typeOf(item.node);
+    if (!item.staticElemParent) {
+      let owner = t ? ta.getAmbientMathOrJsonOwner(t) : undefined;
+      if (!owner && item.ambientId) {
+        const sym = item.shorthandNode
+          ? host.getShorthandValueSymbol(item.shorthandNode)
+          : symbolOf(item.ambientId);
+        if (ta.isAmbientGlobalSymbol(sym, sf)) {
+          owner = item.ambientId.text as "Math" | "JSON";
+        }
+      }
+      if (owner) {
+        emitAmbient(item.node, owner, item.ambientId?.getStart(sf));
+        continue;
+      }
     }
+    const corePrim = t ? ta.getCoreNamespacePrimitive(t) : undefined;
+    if (corePrim && t) {
+      if (item.staticElemParent) {
+        const memberKind = ta.getTriadCoreMemberKind(t, item.staticElemParent.key);
+        if (memberKind) {
+          emitCoreMemberValueRef(
+            memberKind,
+            item.staticElemParent.ea,
+            "cannot be accessed dynamically on '@triad/core'",
+          );
+        }
+      } else {
+        bareCoreErrorNodes.add(item.node);
+        emitCoreMemberValueRef(
+          corePrim,
+          item.node,
+          "cannot be used as a first-class value; access members directly",
+          "'@triad/core' namespace",
+        );
+      }
+    }
+  }
+
+  for (const pa of corePropValueChecks) {
+    const baseType = typeOf(pa.expression);
+    if (!baseType || !ta.getCoreNamespacePrimitive(baseType)) continue;
+    const kind = ta.getTriadCoreMemberKind(baseType, pa.name.text);
+    if (kind) emitCoreMemberValueRef(kind, pa);
+  }
+
+  // E5001: Direct member access (Math.random, (Math).random, Math["random"], JSON.parse, JSON["parse"]).
+  for (const item of memberPropChecks) {
+    const owner = resolveBannedAmbientOwner(
+      typeOf(item.baseExpr),
+      item.memberName,
+      item.ambientBaseId,
+    );
     if (owner) {
       emitAmbient(
         item.targetNode,
@@ -2053,95 +1551,21 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
     }
   }
 
-  // E5001: Element access (Math["random"], Math[`random`], const k = "random"; m[k]).
-  for (const item of memberElemChecks) {
-    const argType = typeOf(item.argExpr);
-    if (!argType) continue;
-    const baseType = typeOf(item.baseExpr);
-    for (const memberName of ta.getStringLiteralValues(argType)) {
-      if (!BANNED_MEMBER_NAMES.has(memberName)) continue;
-      let owner = baseType ? ta.getBannedAmbientMemberTypeOwner(baseType, memberName) : undefined;
-      if (
-        !owner &&
-        item.ambientBaseId &&
-        BANNED_AMBIENT_MEMBERS.get(item.ambientBaseId.text)?.has(memberName) &&
-        ta.isAmbientGlobalSymbol(symbolOf(item.ambientBaseId), sf)
-      ) {
-        owner = item.ambientBaseId.text as "Math" | "JSON";
-      }
-      if (owner) {
-        emitAmbient(
-          item.targetNode,
-          `${owner}.${memberName}`,
-          item.ambientBaseId?.getStart(sf),
-        );
-        break;
-      }
-    }
-  }
-
-  // E5001: Binding-pattern destructuring (const { random } = Math, const { ["random"]: r } = m).
+  // E5001: Binding-pattern destructuring (const { random } = Math, const { ["random"]: r } = Math).
   for (const item of memberDestructChecks) {
-    const containerType = typeOf(item.containerNode);
-    const candidateMembers: readonly string[] = item.staticMember
-      ? [item.staticMember]
-      : item.computedExpr
-        ? (() => {
-            const ct = typeOf(item.computedExpr);
-            return ct ? ta.getStringLiteralValues(ct) : [];
-          })()
-        : [];
-    for (const memberName of candidateMembers) {
-      if (!BANNED_MEMBER_NAMES.has(memberName)) continue;
-      let owner = containerType
-        ? ta.getBannedAmbientMemberTypeOwner(containerType, memberName)
-        : undefined;
-      if (
-        !owner &&
-        item.ambientBaseId &&
-        BANNED_AMBIENT_MEMBERS.get(item.ambientBaseId.text)?.has(memberName) &&
-        ta.isAmbientGlobalSymbol(symbolOf(item.ambientBaseId), sf)
-      ) {
-        owner = item.ambientBaseId.text as "Math" | "JSON";
-      }
-      if (owner) {
-        emitAmbient(
-          item.targetNode,
-          `${owner}.${memberName}`,
-          item.ambientBaseId?.getStart(sf),
-        );
-        break;
-      }
+    const owner = resolveBannedAmbientOwner(
+      typeOf(item.containerNode),
+      item.staticMember,
+      item.ambientBaseId,
+    );
+    if (owner) {
+      emitAmbient(
+        item.targetNode,
+        `${owner}.${item.staticMember}`,
+        item.ambientBaseId?.getStart(sf),
+      );
     }
   }
-
-  // E5001: Destructuring assignments at arbitrary nesting depth (({ random } = Math), ({ m: { random: r } } = { m: Math }), ([{ random: r }] = [Math])).
-  const getObjectPropMemberNames = (prop: ts.ObjectLiteralElementLike): readonly string[] => {
-    if (prop.kind === SyntaxKind.ShorthandPropertyAssignment) {
-      const sp = prop as ts.ShorthandPropertyAssignment;
-      return sp.name.kind === SyntaxKind.Identifier ? [(sp.name as ts.Identifier).text] : [];
-    }
-    if (prop.kind === SyntaxKind.PropertyAssignment) {
-      const pa = prop as ts.PropertyAssignment;
-      if (
-        pa.name.kind === SyntaxKind.Identifier ||
-        pa.name.kind === SyntaxKind.StringLiteral ||
-        pa.name.kind === SyntaxKind.NoSubstitutionTemplateLiteral
-      ) {
-        return [
-          (pa.name as ts.Identifier | ts.StringLiteral | ts.NoSubstitutionTemplateLiteral).text,
-        ];
-      }
-      if (pa.name.kind === SyntaxKind.NumericLiteral) {
-        return [String(Number((pa.name as ts.NumericLiteral).text))];
-      }
-      if (pa.name.kind === SyntaxKind.ComputedPropertyName) {
-        const ct = typeOf((pa.name as ts.ComputedPropertyName).expression);
-        return ct ? ta.getStringLiteralValues(ct) : [];
-      }
-    }
-    return [];
-  };
 
   // E5001: Accessing `.constructor` on a callable/constructor value exposes ambient `Function` (`(() => {}).constructor`).
   for (const item of fnConstructorPropChecks) {
@@ -2150,164 +1574,64 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
       emitAmbient(item.targetNode, "Function");
     }
   }
-  for (const item of fnConstructorElemChecks) {
-    const baseType = typeOf(item.baseExpr);
-    if (!baseType || !ta.hasCallableOrConstructSignature(baseType)) continue;
-    const argType = typeOf(item.argExpr);
-    if (argType && ta.getStringLiteralValues(argType).includes("constructor")) {
-      emitAmbient(item.targetNode, "Function");
-    }
-  }
   for (const item of fnConstructorDestructChecks) {
     const containerType = typeOf(item.containerNode);
-    if (!containerType || !ta.hasCallableOrConstructSignature(containerType)) continue;
-    if (item.staticConstructor) {
+    if (containerType && ta.hasCallableOrConstructSignature(containerType)) {
       emitAmbient(item.targetNode, "Function");
-    } else if (item.computedExpr) {
-      const ct = typeOf(item.computedExpr);
-      if (ct && ta.getStringLiteralValues(ct).includes("constructor")) {
-        emitAmbient(item.targetNode, "Function");
-      }
     }
   }
 
-  const checkDestructAssignAmbient = (
-    lhsNode: Node,
-    rhsType: Type | undefined,
-    ambientBaseId?: ts.Identifier,
-    tupleOffset = 0,
-  ): void => {
+  // E5001 / E6001 / E6003: Flat destructuring assignments (`({ parse } = obj)`, `({ constructor: C } = fn)`, `for await ({ parse } of asyncJson)`).
+  // shortcut: bare `Math`/`JSON`/`@triad/core` inside nested destructuring is caught by A1 bare-namespace checks; non-bare nested defaults/slices are not recursively traversed here.
+  const checkDestructAssignAmbient = (lhsNode: Node, rhsType: Type | undefined): void => {
+    if (!rhsType) return;
     const inner = unwrapParens(lhsNode);
-    if (
-      inner.kind === SyntaxKind.BinaryExpression &&
-      (inner as ts.BinaryExpression).operatorToken.kind === SyntaxKind.EqualsToken
-    ) {
-      const b = inner as ts.BinaryExpression;
-      checkDestructAssignAmbient(b.left, rhsType, ambientBaseId, tupleOffset);
-      const defType = typeOf(b.right);
-      if (defType) {
-        checkDestructAssignAmbient(b.left, defType, ambientMemberIdOf(b.right), tupleOffset);
+    if (inner.kind !== SyntaxKind.ObjectLiteralExpression) return;
+    const rhsIsCallable = ta.hasCallableOrConstructSignature(rhsType);
+    for (const prop of (inner as ts.ObjectLiteralExpression).properties) {
+      const memberName =
+        prop.kind === SyntaxKind.ShorthandPropertyAssignment &&
+        (prop as ts.ShorthandPropertyAssignment).name.kind === SyntaxKind.Identifier
+          ? ((prop as ts.ShorthandPropertyAssignment).name as ts.Identifier).text
+          : prop.kind === SyntaxKind.PropertyAssignment
+            ? getStaticObjectLitPropKey((prop as ts.PropertyAssignment).name)
+            : undefined;
+      if (memberName === undefined) continue;
+      const coreKind = ta.getTriadCoreMemberKind(rhsType, memberName);
+      if (
+        coreKind &&
+        emitCoreMemberValueRef(
+          coreKind,
+          prop,
+          "cannot be destructured from '@triad/core' as a first-class value",
+        )
+      ) {
+        continue;
       }
-      return;
-    }
-    if (inner.kind === SyntaxKind.ObjectLiteralExpression) {
-      const rhsIsCallable = rhsType !== undefined && ta.hasCallableOrConstructSignature(rhsType);
-      for (const prop of (inner as ts.ObjectLiteralExpression).properties) {
-        const names = getObjectPropMemberNames(prop);
-        let recursedProp = false;
-        for (const memberName of names) {
-          if (rhsType) {
-            const coreKind = ta.getTriadCoreMemberKind(rhsType, memberName);
-            if (
-              coreKind &&
-              emitCoreMemberValueRef(
-                coreKind,
-                prop,
-                "cannot be destructured from '@triad/core' as a first-class value",
-              )
-            ) {
-              break;
-            }
-          }
-          if (memberName === "constructor" && rhsIsCallable) {
-            emitAmbient(prop, "Function");
-            break;
-          }
-          if (BANNED_MEMBER_NAMES.has(memberName)) {
-            let owner = rhsType
-              ? ta.getBannedAmbientMemberTypeOwner(rhsType, memberName)
-              : undefined;
-            if (
-              !owner &&
-              ambientBaseId &&
-              BANNED_AMBIENT_MEMBERS.get(ambientBaseId.text)?.has(memberName) &&
-              ta.isAmbientGlobalSymbol(symbolOf(ambientBaseId), sf)
-            ) {
-              owner = ambientBaseId.text as "Math" | "JSON";
-            }
-            if (owner) {
-              emitAmbient(prop, `${owner}.${memberName}`, ambientBaseId?.getStart(sf));
-              break;
-            }
-          }
-          if (prop.kind === SyntaxKind.PropertyAssignment) {
-            const init = (prop as ts.PropertyAssignment).initializer;
-            const propTypes = rhsType ? va.getTargetPropertyTypes(rhsType, memberName) : [];
-            if (propTypes.length > 0) {
-              recursedProp = true;
-              for (const pt of propTypes) {
-                checkDestructAssignAmbient(init, pt);
-              }
-            }
-          }
-        }
-        if (prop.kind === SyntaxKind.PropertyAssignment && !recursedProp) {
-          checkDestructAssignAmbient((prop as ts.PropertyAssignment).initializer, undefined);
-        }
+      if (memberName === "constructor" && rhsIsCallable) {
+        emitAmbient(prop, "Function");
+        continue;
       }
-      return;
-    }
-    if (inner.kind === SyntaxKind.ArrayLiteralExpression) {
-      const els = (inner as ts.ArrayLiteralExpression).elements;
-      for (let i = 0; i < els.length; i++) {
-        const el = els[i]!;
-        if (el.kind === SyntaxKind.OmittedExpression) continue;
-        if (el.kind === SyntaxKind.SpreadElement) {
-          const spTarget = unwrapParens((el as ts.SpreadElement).expression);
-          if (spTarget.kind === SyntaxKind.ArrayLiteralExpression) {
-            checkDestructAssignAmbient(spTarget, rhsType, undefined, tupleOffset + i);
-          } else if (spTarget.kind === SyntaxKind.ObjectLiteralExpression) {
-            for (const nProp of (spTarget as ts.ObjectLiteralExpression).properties) {
-              if (nProp.kind !== SyntaxKind.PropertyAssignment) continue;
-              const pa = nProp as ts.PropertyAssignment;
-              const kNames = getObjectPropMemberNames(pa);
-              let recursed = false;
-              for (const kn of kNames) {
-                const numK = Number(kn);
-                if (Number.isInteger(numK) && numK >= 0 && String(numK) === kn && rhsType) {
-                  for (const elemType of ta.getIterableElementTypes(
-                    rhsType,
-                    tupleOffset + i + numK,
-                    false,
-                  )) {
-                    recursed = true;
-                    checkDestructAssignAmbient(pa.initializer, elemType);
-                  }
-                }
-              }
-              if (!recursed) checkDestructAssignAmbient(pa.initializer, undefined);
-            }
-          }
-          continue;
-        }
-        const elemTypes = rhsType ? ta.getIterableElementTypes(rhsType, tupleOffset + i, false) : [];
-        if (elemTypes.length > 0) {
-          for (const elemType of elemTypes) {
-            checkDestructAssignAmbient(el, elemType);
-          }
-        } else {
-          checkDestructAssignAmbient(el, undefined);
-        }
+      if (BANNED_MEMBER_NAMES.has(memberName)) {
+        const owner = ta.getBannedAmbientMemberTypeOwner(rhsType, memberName);
+        if (owner) emitAmbient(prop, `${owner}.${memberName}`);
       }
     }
   };
 
   for (const item of destructAssignChecks) {
-    checkDestructAssignAmbient(item.lhs, typeOf(item.rhs), item.ambientBaseId);
+    const rhsInner = unwrapParens(item.rhs);
+    if (e5001TargetNodes.has(rhsInner) || bareCoreErrorNodes.has(rhsInner)) continue;
+    checkDestructAssignAmbient(item.lhs, typeOf(item.rhs));
   }
   for (const item of forOfDestructChecks) {
     const iterType = typeOf(item.expr);
-    const elems = iterType
-      ? item.isAwait
-        ? ta.getAsyncIterableElementTypes(iterType)
-        : ta.getIterableElementTypes(iterType, 0, true)
-      : [];
-    if (elems.length > 0) {
-      for (const elemType of elems) {
-        checkDestructAssignAmbient(item.lhs, elemType);
-      }
-    } else {
-      checkDestructAssignAmbient(item.lhs, undefined);
+    if (!iterType) continue;
+    const elems = item.isAwait
+      ? ta.getAsyncIterableElementTypes(iterType)
+      : ta.getIterableElementTypes(iterType, 0, true);
+    for (const elemType of elems) {
+      checkDestructAssignAmbient(item.lhs, elemType);
     }
   }
 
@@ -2342,12 +1666,10 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
     forOfDestructChecks,
   });
 
-  runVarianceAndUpcastChecks({
+  runVarianceChecks({
     host,
     sf,
     emit,
-    emitAmbient,
-    emitCoreMemberValueRef,
     typeOf,
     varianceExprTargetChecks,
     varianceNodeTargetChecks,
@@ -2355,9 +1677,7 @@ export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): Ove
     varianceDestructAssignChecks,
     varianceForOfChecks,
     varianceClassHeritageChecks,
-    varianceInterfaceHeritageChecks,
     varianceCallChecks,
-    varianceTaggedTemplateChecks,
     varianceReturnChecks,
     varianceYieldChecks,
   });
@@ -2415,4 +1735,3 @@ export function checkFile(filePath: string, opts?: CheckOptions): OverlayResult 
 export function checkTriadProject(tsconfigPath: string, filePath: string): OverlayResult {
   return checkFile(filePath, { tsconfigPath });
 }
-

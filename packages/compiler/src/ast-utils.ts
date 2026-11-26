@@ -1,6 +1,13 @@
 // Shared AST classification, span/position, directive, and destructuring helpers for overlay and query.
+import { basename } from "node:path";
 import type { Fix, Range } from "./diagnostics.ts";
 import { NodeFlags, SyntaxKind, type Node, type SourceFile, type ts } from "./ts-host.ts";
+
+export function isTriadTsFile(filePath: string): boolean {
+  const base = basename(filePath);
+  const lower = base.toLowerCase();
+  return base.length > 3 && base.endsWith(".ts") && !lower.endsWith(".d.ts");
+}
 
 export type EmitFn = (
   code: string,
@@ -133,7 +140,7 @@ export const TYPE_ONLY_NODE_KINDS = new Set<SyntaxKind>([
 
 export type Layer = "managed" | "strict" | "rt";
 
-export function posOf(sf: SourceFile, offset: number): { line: number; col: number } {
+function posOf(sf: SourceFile, offset: number): { line: number; col: number } {
   const lc = sf.getLineAndCharacterOfPosition(offset);
   return { line: lc.line + 1, col: lc.character + 1 };
 }
@@ -248,7 +255,47 @@ export function isCallCallee(node: Node): boolean {
   return false;
 }
 
-export function isStandaloneExprStmt(node: Node): boolean {
+export function isPropertyAccessBase(node: Node): boolean {
+  let cur = node;
+  while (cur.parent?.kind === SyntaxKind.ParenthesizedExpression) {
+    cur = cur.parent;
+  }
+  const p = cur.parent;
+  return p?.kind === SyntaxKind.PropertyAccessExpression && (p as ts.PropertyAccessExpression).expression === cur;
+}
+
+export function getStaticStringLiteral(node: Node): string | undefined {
+  const inner = unwrapParens(node);
+  if (
+    inner.kind === SyntaxKind.StringLiteral ||
+    inner.kind === SyntaxKind.NoSubstitutionTemplateLiteral
+  ) {
+    return (inner as ts.StringLiteral | ts.NoSubstitutionTemplateLiteral).text;
+  }
+  return undefined;
+}
+
+export function isPlainObjectBindingSource(node: Node): boolean {
+  let cur = node;
+  while (cur.parent?.kind === SyntaxKind.ParenthesizedExpression) {
+    cur = cur.parent;
+  }
+  const p = cur.parent;
+  if (
+    p?.kind !== SyntaxKind.VariableDeclaration ||
+    (p as ts.VariableDeclaration).initializer !== cur ||
+    (p as ts.VariableDeclaration).name.kind !== SyntaxKind.ObjectBindingPattern
+  ) {
+    return false;
+  }
+  return !(p as ts.VariableDeclaration & { readonly name: ts.ObjectBindingPattern }).name.elements.some(
+    (el) =>
+      el.dotDotDotToken !== undefined ||
+      (el.propertyName !== undefined && getStaticObjectLitPropKey(el.propertyName) === undefined),
+  );
+}
+
+function isStandaloneExprStmt(node: Node): boolean {
   let cur = node;
   while (cur.parent?.kind === SyntaxKind.ParenthesizedExpression) {
     cur = cur.parent;
@@ -356,186 +403,80 @@ const FUNCTION_LIKE_SCOPE_KINDS = new Set<SyntaxKind>([
   SyntaxKind.ClassStaticBlockDeclaration,
 ]);
 
-const LOOP_STMT_KINDS = new Set<SyntaxKind>([
-  SyntaxKind.WhileStatement,
-  SyntaxKind.DoStatement,
-  SyntaxKind.ForStatement,
-  SyntaxKind.ForOfStatement,
-  SyntaxKind.ForInStatement,
-]);
-
-/**
- * Returns true iff replacing `var` with `let` on `vdl` is provably syntactically valid and
- * semantics-preserving (no single-statement body TS1156, no block escape, no TDZ hoisting,
- * no redeclaration, no hoisted-function reference, no loop closure capture or uninitialized loop re-entry).
- */
+// shortcut: E1001 --fix only auto-fixes simple initialized `var x = expr;` at the top of a function-like block (outside loops, no destructuring/redeclaration/TDZ).
 export function isSafeVarToLetFix(vdl: ts.VariableDeclarationList, sf: SourceFile): boolean {
-  if ((vdl.flags & NodeFlags.Ambient) !== 0) return false;
+  if ((vdl.flags & NodeFlags.Ambient) !== 0 || vdl.declarations.length !== 1) return false;
   const parent = vdl.parent;
-  if (!parent) return false;
-
-  let scopeContainer: Node;
-  let isForHeader = false;
-  if (parent.kind === SyntaxKind.VariableStatement) {
-    const vs = parent as ts.VariableStatement;
-    if (
-      vs.modifiers?.some(
-        (m) => m.kind === SyntaxKind.DeclareKeyword || m.kind === SyntaxKind.ExportKeyword,
-      )
-    ) {
-      return false;
-    }
-    // Reject top-level (`sf`), single-statement bodies (`if (c) var x = 1`), labels, switch clauses, namespaces.
-    if (vs.parent?.kind !== SyntaxKind.Block) return false;
-    scopeContainer = vs.parent;
-  } else if (
-    (parent.kind === SyntaxKind.ForStatement ||
-      parent.kind === SyntaxKind.ForOfStatement ||
-      parent.kind === SyntaxKind.ForInStatement) &&
-    (parent as ts.ForStatement | ts.ForOfStatement | ts.ForInStatement).initializer === vdl
+  if (!parent || parent.kind !== SyntaxKind.VariableStatement) return false;
+  const vs = parent as ts.VariableStatement;
+  if (
+    vs.modifiers?.some(
+      (m) => m.kind === SyntaxKind.DeclareKeyword || m.kind === SyntaxKind.ExportKeyword,
+    )
   ) {
-    scopeContainer = parent;
-    isForHeader = true;
-  } else {
     return false;
   }
-
-  // Locate enclosing function-like scope; refuse module/namespace-level `var`.
-  let enclosingFn: Node | undefined;
-  let insideLoop = isForHeader;
-  let insideLoopBody = false;
-  let cur: Node | undefined = parent.parent;
-  while (cur) {
-    if (LOOP_STMT_KINDS.has(cur.kind)) {
-      insideLoop = true;
-      insideLoopBody = true;
-    }
-    if (FUNCTION_LIKE_SCOPE_KINDS.has(cur.kind)) {
-      enclosingFn = cur;
-      break;
-    }
-    if (cur.kind === SyntaxKind.SourceFile || cur.kind === SyntaxKind.ModuleDeclaration) {
-      return false;
-    }
-    cur = cur.parent;
+  const block = vs.parent;
+  const enclosingFn = block?.parent;
+  if (
+    !block ||
+    block.kind !== SyntaxKind.Block ||
+    !enclosingFn ||
+    !FUNCTION_LIKE_SCOPE_KINDS.has(enclosingFn.kind)
+  ) {
+    return false;
   }
-  if (!enclosingFn) return false;
+  const decl = vdl.declarations[0]!;
+  if (decl.name.kind !== SyntaxKind.Identifier || !decl.initializer) return false;
+  const targetId = decl.name as ts.Identifier;
+  const name = targetId.text;
 
-  // Inside a loop body, `var x;` without an initializer preserves its value across iterations whereas `let x;` resets it.
-  if (insideLoopBody) {
-    for (const d of vdl.declarations) {
-      if (!d.initializer) return false;
-    }
-  }
-
-  // Collect bound identifiers and reject duplicate names within `vdl`.
-  const boundIds = new Set<ts.Identifier>();
-  const boundNames = new Set<string>();
-  let dupInSelf = false;
-  for (const d of vdl.declarations) {
-    forEachBoundIdentifier(d.name, (id) => {
-      if (boundNames.has(id.text)) dupInSelf = true;
-      boundNames.add(id.text);
-      boundIds.add(id);
-    });
-  }
-  if (dupInSelf || boundNames.size === 0) return false;
-
-  // Check enclosing function parameters for name collisions.
   if ("parameters" in enclosingFn && Array.isArray((enclosingFn as ts.FunctionLikeDeclaration).parameters)) {
-    let paramCollision = false;
+    let collidesParam = false;
     for (const p of (enclosingFn as ts.FunctionLikeDeclaration).parameters) {
       forEachBoundIdentifier(p.name, (id) => {
-        if (boundNames.has(id.text)) paramCollision = true;
+        if (id.text === name) collidesParam = true;
       });
     }
-    if (paramCollision) return false;
+    if (collidesParam) return false;
   }
 
-  const fnBody =
-    enclosingFn.kind === SyntaxKind.ClassStaticBlockDeclaration
-      ? (enclosingFn as ts.ClassStaticBlockDeclaration).body
-      : (enclosingFn as ts.FunctionLikeDeclaration).body;
-  if (!fnBody) return false;
-
-  const scopeStart = scopeContainer.getStart(sf);
-  const scopeEnd = scopeContainer.getEnd();
-  // In `for (let x of expr)` / `for (let x in expr)`, `x` is in TDZ throughout `expr`.
-  const declEnd =
-    parent.kind === SyntaxKind.ForOfStatement || parent.kind === SyntaxKind.ForInStatement
-      ? (parent as ts.ForOfStatement | ts.ForInStatement).expression.getEnd()
-      : vdl.getEnd();
+  const declEnd = vdl.getEnd();
   let unsafe = false;
-
-  const walkScope = (n: Node, inClosure: boolean, inHoistedFn: boolean, inType: boolean): void => {
-    if (unsafe) return;
-    const nextInType = inType || TYPE_ONLY_NODE_KINDS.has(n.kind);
-    if (nextInType) return;
-
+  const walk = (n: Node, inNestedFn: boolean, inHoistedFn: boolean): void => {
+    if (unsafe || TYPE_ONLY_NODE_KINDS.has(n.kind)) return;
     const isNestedFn = n !== enclosingFn && FUNCTION_LIKE_SCOPE_KINDS.has(n.kind);
-    // Instance class field initializers execute lazily on `new C()`, capturing loop bindings like closures.
-    const isDeferredClassField =
-      n.kind === SyntaxKind.PropertyDeclaration &&
-      !(n as ts.PropertyDeclaration).modifiers?.some((m) => m.kind === SyntaxKind.StaticKeyword);
-    const nextInClosure = inClosure || isNestedFn || isDeferredClassField;
-    const nextInHoistedFn =
-      inHoistedFn || (isNestedFn && n.kind === SyntaxKind.FunctionDeclaration);
-
-    // Check for redeclarations / shadowing collisions within the same function scope (not inside nested functions).
-    if (!inClosure) {
+    const nextNested = inNestedFn || isNestedFn;
+    const nextHoisted = inHoistedFn || (isNestedFn && n.kind === SyntaxKind.FunctionDeclaration);
+    if (!inNestedFn) {
       if (n.kind === SyntaxKind.VariableDeclaration && n.parent !== vdl) {
-        const vd = n as ts.VariableDeclaration;
-        forEachBoundIdentifier(vd.name, (id) => {
-          if (boundNames.has(id.text)) unsafe = true;
+        forEachBoundIdentifier((n as ts.VariableDeclaration).name, (id) => {
+          if (id.text === name) unsafe = true;
         });
       } else if (
         n !== enclosingFn &&
         (n.kind === SyntaxKind.FunctionDeclaration ||
           n.kind === SyntaxKind.ClassDeclaration ||
-          n.kind === SyntaxKind.EnumDeclaration)
+          n.kind === SyntaxKind.EnumDeclaration) &&
+        (n as { readonly name?: ts.Identifier }).name?.text === name
       ) {
-        const nm = (n as { readonly name?: ts.Identifier }).name;
-        if (nm && boundNames.has(nm.text)) unsafe = true;
+        unsafe = true;
       }
     }
-
-    if (n.kind === SyntaxKind.Identifier) {
+    if (n.kind === SyntaxKind.Identifier && n !== targetId && (n as ts.Identifier).text === name) {
       const id = n as ts.Identifier;
-      if (boundNames.has(id.text) && !boundIds.has(id)) {
-        const p = id.parent;
-        const isShorthandRef =
-          p?.kind === SyntaxKind.ShorthandPropertyAssignment &&
-          (p as ts.ShorthandPropertyAssignment).name === id;
-        if (isShorthandRef || !isDeclarationOrMemberName(id)) {
-          const pos = id.getStart(sf);
-          // Escapes the `let` block / `for` header.
-          if (pos < scopeStart || id.getEnd() > scopeEnd) {
-            unsafe = true;
-            return;
-          }
-          // Used before `var` finishes (TDZ / hoisting / self-reference).
-          if (pos < declEnd) {
-            unsafe = true;
-            return;
-          }
-          // Referenced in a hoisted `function` declaration (could be called before `var` executes).
-          if (nextInHoistedFn) {
-            unsafe = true;
-            return;
-          }
-          // Captured inside a closure in a loop (`var` shares one binding across iterations; `let` binds per iteration).
-          if (insideLoop && nextInClosure) {
-            unsafe = true;
-            return;
-          }
-        }
+      const p = id.parent;
+      const isShorthand =
+        p?.kind === SyntaxKind.ShorthandPropertyAssignment &&
+        (p as ts.ShorthandPropertyAssignment).name === id;
+      if ((isShorthand || !isDeclarationOrMemberName(id)) && (nextHoisted || id.getStart(sf) < declEnd)) {
+        unsafe = true;
+        return;
       }
     }
-
-    n.forEachChild((c) => walkScope(c, nextInClosure, nextInHoistedFn, nextInType));
+    n.forEachChild((c) => walk(c, nextNested, nextHoisted));
   };
-
-  walkScope(fnBody, false, false, false);
+  walk(block, false, false);
   return !unsafe;
 }
 
@@ -664,7 +605,31 @@ export function getStaticObjectLitPropKey(name: ts.PropertyName): string | undef
   if (name.kind === SyntaxKind.NumericLiteral) {
     return String(Number((name as ts.NumericLiteral).text));
   }
+  if (name.kind === SyntaxKind.ComputedPropertyName) {
+    const expr = unwrapParens((name as ts.ComputedPropertyName).expression);
+    const str = getStaticStringLiteral(expr);
+    if (str !== undefined) return str;
+    if (expr.kind === SyntaxKind.NumericLiteral) {
+      return String(Number((expr as ts.NumericLiteral).text));
+    }
+  }
   return undefined;
+}
+
+export function isPrimitiveLiteralExpr(node: Node): boolean {
+  switch (node.kind) {
+    case SyntaxKind.NumericLiteral:
+    case SyntaxKind.BigIntLiteral:
+    case SyntaxKind.StringLiteral:
+    case SyntaxKind.NoSubstitutionTemplateLiteral:
+    case SyntaxKind.TemplateExpression:
+    case SyntaxKind.TrueKeyword:
+    case SyntaxKind.FalseKeyword:
+    case SyntaxKind.NullKeyword:
+      return true;
+    default:
+      return false;
+  }
 }
 
 export function flattenFreshArrayElements(els: readonly Node[], out: Node[] = []): Node[] {

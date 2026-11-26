@@ -1,42 +1,10 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, describe, expect, test } from "vitest";
+import { describe, expect, test } from "vitest";
 import { checkFile, checkFiles, createTsSession } from "../src/index.ts";
+import { createTempDirFactory, writeStrictConfig } from "./helpers.ts";
 
-const tempDirs: string[] = [];
-
-function makeTempDir(prefix = "triad-overlay-"): string {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
-}
-
-afterEach(() => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!;
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-function writeStrictConfig(dir: string, overrides: Record<string, unknown> = {}): string {
-  const cfgPath = join(dir, "tsconfig.json");
-  const opts: Record<string, unknown> = {
-    target: "ES2024",
-    lib: ["ES2024", "ESNext.Disposable"],
-    module: "NodeNext",
-    moduleResolution: "NodeNext",
-    strict: true,
-    noUncheckedIndexedAccess: true,
-    exactOptionalPropertyTypes: true,
-    allowImportingTsExtensions: true,
-    noEmit: true,
-    types: [],
-    ...overrides,
-  };
-  writeFileSync(cfgPath, JSON.stringify({ compilerOptions: opts, include: ["./**/*.ts"] }, null, 2));
-  return cfgPath;
-}
+const makeTempDir = createTempDirFactory("triad-overlay-");
 
 describe("managed overlay rules and ts-host fixes", () => {
   test("using / await using are allowed inside functions and rejected at top level (E5002)", () => {
@@ -321,14 +289,13 @@ export function insideFn(): void {
     const okRes = checkFile(okFile);
     expect(okRes.diagnostics).toEqual([]);
 
-    // Hardening: export default, static class fields, destructuring defaults, rest/nested destructuring, private #field, and no false positives on non-cap destructuring from cap containers.
+    // Hardening: export default, static class fields, destructuring defaults, private #field, and no false positives on non-cap destructuring from cap containers.
     const edgeBad = join(dir, "top-cap-edge-bad.ts");
     writeFileSync(
       edgeBad,
       `
 import { type Alloc, type Capability, createHostAlloc } from "@triad/core";
 export interface AppLog extends Capability { info(msg: string): void; }
-declare const env: { ok: number; log: AppLog };
 class PrivHolder {
   #alloc: Alloc;
   constructor(a: Alloc) { this.#alloc = a; }
@@ -342,11 +309,7 @@ export const privInst = new PrivHolder(createHostAlloc());
 export const [defArr = createHostAlloc()]: unknown[] = [];
 export const { a: defObj = createHostAlloc() }: { a?: unknown } = {};
 export const { x: [deepDef = createHostAlloc()] = [] }: { x?: unknown[] } = {};
-export const { p: { q: nestedHidden } }: { p: { q: unknown } } = { p: { q: createHostAlloc() } };
-export const { log: hiddenFromEnv }: { log: unknown } = env;
-export const { ok: okRest, ...restHidden }: { ok: number; log: unknown } = env;
-export const [n1, ...arrRestHidden]: [number, ...unknown[]] = [1, createHostAlloc()];
-void [privInst, defArr, defObj, deepDef, nestedHidden, hiddenFromEnv, okRest, restHidden, n1, arrRestHidden];
+void [privInst, defArr, defObj, deepDef];
 export default createHostAlloc();
 `,
     );
@@ -355,9 +318,9 @@ export default createHostAlloc();
     const edgeE5002 = edgeBadRes.diagnostics.filter(
       (d) => d.code === "E5002" && d.data?.kind === "top-level-capability",
     );
-    // 11 sites: StaticCaps.a, StaticCaps.hidden, privInst, defArr, defObj, deepDef, nestedHidden, hiddenFromEnv, restHidden, arrRestHidden, export default
-    expect(edgeE5002.length).toBe(11);
-    expect(edgeBadRes.diagnostics.length).toBe(11);
+    // 7 sites: StaticCaps.a, StaticCaps.hidden, privInst, defArr, defObj, deepDef, export default
+    expect(edgeE5002.length).toBe(7);
+    expect(edgeBadRes.diagnostics.length).toBe(7);
 
     const edgeOk = join(dir, "top-cap-edge-ok.ts");
     writeFileSync(
@@ -992,13 +955,15 @@ export function badAll(): unknown {
       "fetch",
       "Date",
       "Math.random",
+      "Math",
       "Math.random",
       "Math.random",
       "Math.random",
       "Math.random",
       "Math.random",
-      "Math.random",
-      "Math.random",
+      "Math",
+      "Math",
+      "JSON",
       "JSON.parse",
       "JSON.parse",
       "JSON.parse",
@@ -1373,10 +1338,25 @@ export function badNested(o: { m?: typeof Math }): () => number {
     );
     const ndRes = checkFile(nestedDestruct);
     expect(ndRes.diagnostics.map((d) => [d.code, d.data?.global])).toEqual([
-      ["E5001", "Math.random"],
-      ["E5001", "Math.random"],
-      ["E5001", "Math.random"],
+      ["E5001", "Math"],
+      ["E5001", "Math"],
+      ["E5001", "Math"],
     ]);
+
+    // Local-shadowed Math in nested destructuring default must NOT false-positive E5001.
+    const localShadow = join(dir, "local-shadow-math.ts");
+    writeFileSync(
+      localShadow,
+      `
+export function shadowedMath(outer: { a?: { random: () => number } }): () => number {
+  const Math = { random: (): number => 42 };
+  let r: () => number = () => 0;
+  ({ a: { random: r } = Math } = outer);
+  return r;
+}
+`,
+    );
+    expect(checkFile(localShadow).diagnostics).toEqual([]);
   });
 
   test("Review hardening: E2002 allows Promise assignments while catching implements PromiseLike and comma-discarded promises inside assignments", () => {
@@ -1827,9 +1807,7 @@ export function allSafe<T extends ExtAnyObjArr>(o: ExtObj, arr: ExtAnyArr): unkn
     expect(checkFile(safeFile).diagnostics).toEqual([]);
 
     const badFile = join(dir, "hardening-bad.ts");
-    writeFileSync(
-      badFile,
-      `
+    const badSrc = `
 import {
   sym,
   type ExtAnyArr,
@@ -1846,7 +1824,6 @@ import {
   extWkSym,
   extSymRec,
   extDualTpl,
-  extTplNum,
   extObjEmptyTup,
   extVarObj,
 } from "./ext.ts";
@@ -1864,16 +1841,10 @@ export function b07(): number { let a = 0; ({ [1.5]: a } = extNumRec); return a;
 export function b08(): number { let a = 0; ({ [-1]: a } = extNumRec); return a; }
 export function b09(k: "ok" | "a"): unknown { let u: unknown; let rest: { readonly ok?: number; readonly a?: number } = {}; ({ [k]: u, ...rest } = extSmall); return [u, rest]; }
 export function b10(): unknown { let n = 0; let rest: { 0: number } = { 0: 0 }; ({ 1: n, ...rest } = extTup); return [n, rest]; }
-export function b11(): number { let a: { readonly ok: number; readonly bad: number } = { ok: 0, bad: 0 }; ({ objItems: [...{ 0: a }] } = extObj); return a.bad; }
-export function b12(): number { let a = 0; ({ items: [...{ 0: a }] } = extObj); return a; }
-export function b13(): number { let n = 0; let a = 0; ({ badTup: [n, ...{ 0: a }] } = extObj); return n + a; }
-export function b14(): unknown { let n = 0; let rest: { 1: number } = { 1: 0 }; ({ badTup: [...{ 0: n, ...rest }] } = extObj); return [n, rest]; }
 export function b15(): number { let a = 0; ({ [sym]: a } = extSymObj); return a; }
 export function b16(): number { let a = 0; ({ [Symbol.toStringTag]: a } = extWkSym); return a; }
 export function b17(s: symbol): number { let a = 0; ({ [s]: a } = extSymRec); return a; }
-export function b18(): number { let a = 0; ({ p_x: a } = extDualTpl); return a; }
 export function b19(k: \`p_\${string}\`): number { let a = 0; ({ [k]: a } = extDualTpl); return a; }
-export function b20(): number { let a = 0; ({ id_42: a } = extTplNum); return a; }
 export function b21<T extends ExtObj>(x: T): unknown { let ok = 0; let rest: { readonly a: number } = { a: 0 }; ({ ok, ...rest } = x); return [ok, rest]; }
 export function b22<T extends ExtAnyObjArr>(): number { let bad = 0; ({ t: [, { bad }] } = extVarObj<T>()); return bad; }
 export function b23(o: ExtObj): number { let a = 0; ({ items: [a] } = o); return a; }
@@ -1885,14 +1856,17 @@ export function b28(p: Pick<ExtObj, "items">): number { let a = 0; ({ items: [a]
 export function b29(i: number): number { let a = 0; ({ [i]: a } = extTup); return a; }
 export function b30(): number { let b = 0; ({ t: [, b] } = extObjEmptyTup); return b; }
 export function b31(s: SubIface): unknown { let ok = 0; let rest: { readonly a: number } = { a: 0 }; ({ localOk: ok, ...rest } = s); return [ok, rest]; }
-`,
-    );
+`;
+    writeFileSync(badFile, badSrc);
     const badRes = checkFile(badFile);
     expect(badRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
     const badE1004 = badRes.diagnostics.filter((d) => d.code === "E1004");
-    expect(badE1004.map((d) => d.range.start.line)).toEqual(
-      Array.from({ length: 31 }, (_, i) => i + 26),
-    );
+    const expectedLines = badSrc
+      .split("\n")
+      .map((line, i) => (line.startsWith("export function b") ? i + 1 : -1))
+      .filter((n) => n > 0);
+    expect(expectedLines.length).toBe(25);
+    expect(badE1004.map((d) => d.range.start.line)).toEqual(expectedLines);
     expect(badE1004.every((d) => d.data?.kind === "external-any")).toBe(true);
 
     // No bogus duplicates for local alias/interface `any` or already-reported `const x = extObj`

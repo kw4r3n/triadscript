@@ -83,9 +83,6 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     "Unawaited Promise statement",
     "A Promise-returning expression statement (or comma-discarded expression) was not awaited.",
     "Await the Promise explicitly ('await expr') or return it instead of discarding it.",
-    {
-      "unawaited-promise": "Await the Promise expression ('await expr') or return it explicitly instead of discarding it.",
-    },
   ),
   e(
     "E2003",
@@ -118,9 +115,6 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     "'ensures' predicate does not match return type",
     "The 'ensures(pred)' postcondition predicate parameter type cannot accept the enclosing function's return type (or awaited return type for async functions).",
     "Align the 'ensures' predicate parameter type (or explicit type argument) with the function's return type.",
-    {
-      "ensures-type-mismatch": "Match the 'ensures' predicate parameter type to the enclosing function's return type (or awaited return type for async functions).",
-    },
   ),
   e(
     "E2007",

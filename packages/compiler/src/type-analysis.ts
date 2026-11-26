@@ -1,5 +1,6 @@
 // Type analysis predicates, capability inspection, external-any, strict/rt determinism, and contract/ambient helpers.
-// Imports tsgo types/enums exclusively via ts-host.ts (never typescript/unstable/* directly).
+// Imports tsgo types/enums exclusively via ts-host.ts.
+import { CORE_PRIMITIVE_NAMES, unwrapParens } from "./ast-utils.ts";
 import {
   ElementFlags,
   NodeBuilderFlags,
@@ -13,7 +14,6 @@ import {
   type Node,
   type Signature,
   type SourceFile,
-  type TemplateLiteralType,
   type TsProjectHost,
   type TsSymbol,
   type Type,
@@ -22,7 +22,7 @@ import {
 
 export type TriadCorePrimitive = "requires" | "ensures" | "invariant" | "test" | "panic";
 
-export const PRIMITIVE_OR_BOTTOM_FLAGS =
+export const STRICT_PRIMITIVE_OR_NEVER_FLAGS =
   TypeFlags.StringLike |
   TypeFlags.NumberLike |
   TypeFlags.BooleanLike |
@@ -31,80 +31,38 @@ export const PRIMITIVE_OR_BOTTOM_FLAGS =
   TypeFlags.Void |
   TypeFlags.Undefined |
   TypeFlags.Null |
-  TypeFlags.Never |
-  TypeFlags.Any |
-  TypeFlags.Unknown;
+  TypeFlags.Never;
+
+export const PRIMITIVE_OR_BOTTOM_FLAGS =
+  STRICT_PRIMITIVE_OR_NEVER_FLAGS | TypeFlags.Any | TypeFlags.Unknown;
 
 export const GENERATOR_TYPE_NAMES = new Set(["Generator", "AsyncGenerator"]);
 
 export const COVARIANT_ITERABLE_LIB_NAMES = new Set([
-  "ReadonlySet",
-  "Set",
-  "WeakSet",
-  "WeakRef",
-  "ArrayLike",
-  "Iterable",
-  "Iterator",
-  "IterableIterator",
-  "AsyncIterable",
-  "AsyncIterator",
-  "AsyncIterableIterator",
-  "Generator",
-  "AsyncGenerator",
+  "ReadonlySet", "Set", "ArrayLike", "Iterable", "Iterator", "IterableIterator",
+  "AsyncIterable", "AsyncIterator", "AsyncIterableIterator", "Generator", "AsyncGenerator",
 ]);
 
 export const ASYNC_ITERABLE_LIB_NAMES = new Set([
-  "AsyncIterable",
-  "AsyncIterator",
-  "AsyncIterableIterator",
-  "AsyncGenerator",
+  "AsyncIterable", "AsyncIterator", "AsyncIterableIterator", "AsyncGenerator",
 ]);
 
-export const ITERATOR_TRIPLE_LIB_NAMES = new Set([
-  "Iterator",
-  "IterableIterator",
-  "Generator",
-  "AsyncIterator",
-  "AsyncIterableIterator",
-  "AsyncGenerator",
-]);
-
-export interface SignatureTraversalOptions {
-  readonly mode: "return-only" | "full" | "full-with-predicate";
-}
-
-export interface ObjectChildTraversalOptions {
+interface ObjectChildTraversalOptions {
   readonly includeBaseTypes?: boolean;
   readonly includeMapped?: boolean;
   readonly includeSignatures?: "none" | "return-only" | "full" | "full-with-predicate";
   readonly defaultLibTypeRefMode?: "args-only" | "args-gen-first";
   readonly skipProperty?: (prop: TsSymbol) => boolean;
-  readonly onProperty?: (prop: TsSymbol) => boolean;
   readonly visitPropertyType?: (propType: Type, prop: TsSymbol) => boolean;
 }
 
 const DEFAULT_LIB_MAPPED_UTILITY_NAMES = new Set([
-  "Readonly",
-  "Partial",
-  "Required",
-  "Pick",
-  "Omit",
-  "Record",
+  "Readonly", "Partial", "Required", "Pick", "Omit", "Record",
 ]);
 
 const NON_DETERMINISTIC_DEFAULT_LIB_NAMES = new Set([
-  "Object",
-  "Function",
-  "FunctionConstructor",
-  "Math",
-  "JSON",
-  "Date",
-  "Promise",
-  "PromiseLike",
-  "WeakMap",
-  "WeakSet",
-  "WeakRef",
-  "FinalizationRegistry",
+  "Object", "Function", "FunctionConstructor", "Math", "JSON", "Date",
+  "Promise", "PromiseLike", "WeakMap", "WeakSet", "WeakRef", "FinalizationRegistry",
 ]);
 
 export function isWrapperType(type: Type): boolean {
@@ -116,78 +74,21 @@ export function isWrapperType(type: Type): boolean {
   );
 }
 
-const CORE_PRIMITIVES = new Set<string>(["requires", "ensures", "invariant", "test", "panic"]);
-
-const ARRAY_MUTATORS = new Set([
-  "push",
-  "pop",
-  "shift",
-  "unshift",
-  "splice",
-  "reverse",
-  "sort",
-  "fill",
-  "copyWithin",
-]);
+const ARRAY_MUTATORS = new Set(["push", "pop", "shift", "unshift", "splice", "reverse", "sort", "fill", "copyWithin"]);
 const MAP_MUTATORS = new Set(["set", "delete", "clear"]);
 const SET_MUTATORS = new Set(["add", "delete", "clear"]);
 const TYPED_ARRAY_MUTATORS = new Set(["set", "fill", "copyWithin", "reverse", "sort"]);
 const TYPED_ARRAY_NAMES = new Set([
-  "Int8Array",
-  "Uint8Array",
-  "Uint8ClampedArray",
-  "Int16Array",
-  "Uint16Array",
-  "Int32Array",
-  "Uint32Array",
-  "Float16Array",
-  "Float32Array",
-  "Float64Array",
-  "BigInt64Array",
-  "BigUint64Array",
+  "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array",
+  "Int32Array", "Uint32Array", "Float16Array", "Float32Array", "Float64Array",
+  "BigInt64Array", "BigUint64Array",
 ]);
-const OBJECT_MUTATORS = new Set([
-  "assign",
-  "defineProperty",
-  "defineProperties",
-  "setPrototypeOf",
-  "freeze",
-  "seal",
-  "preventExtensions",
-]);
-const REFLECT_MUTATORS = new Set([
-  "set",
-  "deleteProperty",
-  "defineProperty",
-  "setPrototypeOf",
-  "preventExtensions",
-]);
+const OBJECT_MUTATORS = new Set(["assign", "defineProperty", "defineProperties", "setPrototypeOf", "freeze", "seal", "preventExtensions"]);
+const REFLECT_MUTATORS = new Set(["set", "deleteProperty", "defineProperty", "setPrototypeOf", "preventExtensions"]);
 const DATAVIEW_MUTATORS = new Set([
-  "setInt8",
-  "setUint8",
-  "setInt16",
-  "setUint16",
-  "setInt32",
-  "setUint32",
-  "setFloat16",
-  "setFloat32",
-  "setFloat64",
-  "setBigInt64",
-  "setBigUint64",
+  "setInt8", "setUint8", "setInt16", "setUint16", "setInt32", "setUint32",
+  "setFloat16", "setFloat32", "setFloat64", "setBigInt64", "setBigUint64",
 ]);
-const ATOMICS_MUTATORS = new Set([
-  "store",
-  "add",
-  "sub",
-  "and",
-  "or",
-  "xor",
-  "exchange",
-  "compareExchange",
-  "wait",
-  "notify",
-]);
-const URL_SEARCH_PARAMS_MUTATORS = new Set(["append", "delete", "set", "sort"]);
 const ARRAY_BUFFER_MUTATORS = new Set(["resize", "transfer", "transferToFixedLength"]);
 const SHARED_ARRAY_BUFFER_MUTATORS = new Set(["grow"]);
 
@@ -200,20 +101,15 @@ const CORE_CONTAINER_MUTATORS = new Map<string, ReadonlySet<string>>([
 ]);
 
 const TYPE_ONLY_DECL_KINDS = new Set<SyntaxKind>([
-  SyntaxKind.InterfaceDeclaration,
-  SyntaxKind.TypeAliasDeclaration,
-  SyntaxKind.TypeParameter,
+  SyntaxKind.InterfaceDeclaration, SyntaxKind.TypeAliasDeclaration, SyntaxKind.TypeParameter,
 ]);
 
 const SAME_PRIMITIVE_MASKS = [
-  TypeFlags.StringLike,
-  TypeFlags.NumberLike,
-  TypeFlags.BooleanLike,
-  TypeFlags.BigIntLike,
-  TypeFlags.ESSymbolLike,
+  TypeFlags.StringLike, TypeFlags.NumberLike, TypeFlags.BooleanLike,
+  TypeFlags.BigIntLike, TypeFlags.ESSymbolLike,
 ] as const;
 
-export function createTypeAnalyzer(host: TsProjectHost) {
+function createTypeAnalyzer(host: TsProjectHost) {
   const {
     checker,
     emitter,
@@ -223,6 +119,7 @@ export function createTypeAnalyzer(host: TsProjectHost) {
     isTriadCorePath,
     isAnyType,
     getTupleTarget,
+    getNonNullableType,
     getDeclaredSymbolType: safeGetTypeOfSymbol,
     getTypeArguments: safeGetTypeArguments,
     getTypeAtLocation: safeGetTypeAtLocation,
@@ -232,14 +129,19 @@ export function createTypeAnalyzer(host: TsProjectHost) {
     resolveAliased,
   } = host;
 
-  const getUninstantiatedMappedValueType = (type: Type): Type | undefined => {
-    if (!type.isObjectType() || (type.objectFlags & ObjectFlags.Mapped) === 0) return undefined;
-    if (checker.getPropertiesOfType(type).length > 0) return undefined;
-    const aliasSym = type.getAliasSymbol();
-    const aliasArgs = type.getAliasTypeArguments();
-    if (aliasSym && isPureDefaultLibrarySymbol(aliasSym) && aliasSym.name === "Record" && aliasArgs[1]) {
-      return aliasArgs[1];
+  const getOwnerSymbol = (type: Type): TsSymbol | undefined =>
+    type.isTypeReference() ? (type.getTarget().getSymbol() ?? type.getSymbol()) : type.getSymbol();
+
+  const getBaseTypesOf = (type: Type): readonly Type[] => {
+    if (type.isClassOrInterface()) return checker.getBaseTypes(type);
+    if (type.isTypeReference()) {
+      const target = type.getTarget();
+      if (target.isClassOrInterface()) return checker.getBaseTypes(target);
     }
+    return [];
+  };
+
+  const getMappedDeclValueType = (type: Type): Type | undefined => {
     for (const decl of type.getSymbol()?.declarations ?? []) {
       const resolved = decl.resolve();
       if (resolved?.kind === SyntaxKind.MappedType) {
@@ -255,13 +157,13 @@ export function createTypeAnalyzer(host: TsProjectHost) {
 
   const someSignatureType = (
     sig: Signature,
-    opts: SignatureTraversalOptions,
+    mode: "return-only" | "full" | "full-with-predicate",
     visit: (t: Type) => boolean,
   ): boolean => {
     const ret = checker.getReturnTypeOfSignature(sig);
     if (ret && visit(ret)) return true;
-    if (opts.mode === "return-only") return false;
-    if (opts.mode === "full-with-predicate") {
+    if (mode === "return-only") return false;
+    if (mode === "full-with-predicate") {
       const pred = checker.getTypePredicateOfSignature(sig);
       if (pred?.type && visit(pred.type)) return true;
     }
@@ -277,6 +179,17 @@ export function createTypeAnalyzer(host: TsProjectHost) {
     if (sig.hasRestParameter) {
       const rest = checker.getRestTypeOfSignature(sig);
       if (rest && visit(rest)) return true;
+      const params = sig.getParameters();
+      const lastParam = params[params.length - 1];
+      const restParamType = lastParam ? safeGetTypeOfSymbol(lastParam) : undefined;
+      const visitRestTuple = (t: Type): boolean => {
+        if (getTupleTarget(t) !== undefined) {
+          return getIterableElementTypes(t, 0, true).some(visit);
+        }
+        if (t.isUnionType()) return (t.getTypes() ?? []).some(visitRestTuple);
+        return false;
+      };
+      if (restParamType && visitRestTuple(restParamType)) return true;
     }
     return false;
   };
@@ -287,25 +200,20 @@ export function createTypeAnalyzer(host: TsProjectHost) {
     visit: (t: Type) => boolean,
   ): boolean => {
     const includeBase = opts.includeBaseTypes ?? true;
+    const ownerSym = getOwnerSymbol(type);
     if (type.isTypeReference()) {
-      const target = type.getTarget();
-      const targetSym = target.getSymbol() ?? type.getSymbol();
       const typeArgs = safeGetTypeArguments(type);
-      if (targetSym && isPureDefaultLibrarySymbol(targetSym)) {
-        if (opts.defaultLibTypeRefMode === "args-gen-first" && GENERATOR_TYPE_NAMES.has(targetSym.name)) {
+      if (ownerSym && isPureDefaultLibrarySymbol(ownerSym)) {
+        if (opts.defaultLibTypeRefMode === "args-gen-first" && GENERATOR_TYPE_NAMES.has(ownerSym.name)) {
           return typeArgs[0] !== undefined && visit(typeArgs[0]);
         }
         return typeArgs.some((a) => a !== undefined && visit(a));
       }
       if (typeArgs.some((a) => a !== undefined && visit(a))) return true;
-      if (includeBase && target.isClassOrInterface() && checker.getBaseTypes(target).some(visit)) {
-        return true;
-      }
+    } else if (type.isClassOrInterface() && isPureDefaultLibrarySymbol(type.getSymbol())) {
+      return false;
     }
-    if (type.isClassOrInterface()) {
-      if (isPureDefaultLibrarySymbol(type.getSymbol())) return false;
-      if (includeBase && checker.getBaseTypes(type).some(visit)) return true;
-    }
+    if (includeBase && getBaseTypesOf(type).some(visit)) return true;
     const props = checker.getPropertiesOfType(type);
     const idxs = checker.getIndexInfosOfType(type);
     if (
@@ -332,23 +240,19 @@ export function createTypeAnalyzer(host: TsProjectHost) {
         }
       } else {
         if (aliasArgs.some((a) => visit(a))) return true;
-        const mappedVal = getUninstantiatedMappedValueType(type);
+        const mappedVal = getMappedDeclValueType(type);
         if (mappedVal && visit(mappedVal)) return true;
       }
     }
     const isNamedClassOrIface =
       type.isClassOrInterface() ||
       (type.isTypeReference() && type.getTarget().isClassOrInterface());
-    const ownerSym = type.isTypeReference()
-      ? (type.getTarget().getSymbol() ?? type.getSymbol())
-      : type.getSymbol();
     for (const prop of props) {
       if (opts.skipProperty?.(prop)) continue;
       if (isNamedClassOrIface) {
         const parent = prop.getParent();
         if (parent && parent !== ownerSym && isPureDefaultLibrarySymbol(parent)) continue;
       }
-      if (opts.onProperty?.(prop)) return true;
       const pt = safeGetTypeOfSymbol(prop);
       if (pt && (opts.visitPropertyType ? opts.visitPropertyType(pt, prop) : visit(pt))) return true;
     }
@@ -359,7 +263,7 @@ export function createTypeAnalyzer(host: TsProjectHost) {
     if (sigMode !== "none") {
       for (const kind of [SignatureKind.Call, SignatureKind.Construct]) {
         for (const sig of checker.getSignaturesOfType(type, kind)) {
-          if (someSignatureType(sig, { mode: sigMode }, visit)) return true;
+          if (someSignatureType(sig, sigMode, visit)) return true;
         }
       }
     }
@@ -374,9 +278,7 @@ export function createTypeAnalyzer(host: TsProjectHost) {
 
   const isBaseCapabilityMarkerType = (type: Type): boolean => {
     if (type.getAliasSymbol()) return false;
-    const sym = type.isTypeReference()
-      ? (type.getTarget().getSymbol() ?? type.getSymbol())
-      : type.getSymbol();
+    const sym = getOwnerSymbol(type);
     return sym?.name === "Capability" && sym.declarations.some((d) => isTriadCorePath(d.path));
   };
 
@@ -464,75 +366,42 @@ export function createTypeAnalyzer(host: TsProjectHost) {
     return visit(root);
   });
 
-  const hasCapabilityMarker = makeCachedTypePredicate((root, seen, cache) => {
-    const visit = (type: Type): boolean => {
-      const hit = cache.get(type.id);
-      if (hit !== undefined) return hit;
-      if (seen.has(type.id)) return false;
-      seen.add(type.id);
-      if (type.isUnionType() || type.isIntersectionType()) {
-        return (type.getTypes() ?? []).some(visit);
-      }
-      if (isWrapperType(type)) {
-        const base = checker.getBaseConstraintOfType(type);
-        if (base) return visit(base);
-        if (type.isConditionalType()) {
-          return visit(type.getTrueType()) || visit(type.getFalseType());
+  const makeCapabilityPredicate = (heldOnly: boolean) =>
+    makeCachedTypePredicate((root, seen, cache) => {
+      const visit = (type: Type): boolean => {
+        const hit = cache.get(type.id);
+        if (hit !== undefined) return hit;
+        if (seen.has(type.id)) return false;
+        seen.add(type.id);
+        if (type.isUnionType() || type.isIntersectionType()) {
+          return (type.getTypes() ?? []).some(visit);
+        }
+        if (isWrapperType(type)) {
+          const base = checker.getBaseConstraintOfType(type);
+          if (base) return visit(base);
+          if (type.isConditionalType()) {
+            return visit(type.getTrueType()) || visit(type.getFalseType());
+          }
+          return false;
+        }
+        if ((type.flags & TypeFlags.Object) !== 0) {
+          if (checker.getPropertyOfType(type, "__triadCapability") !== undefined) return true;
+          return someObjectChildType(
+            type,
+            heldOnly
+              ? { includeSignatures: "none", skipProperty: isClassMethodOrSetterSymbol }
+              : { includeSignatures: "full-with-predicate" },
+            visit,
+          );
         }
         return false;
-      }
-      if ((type.flags & TypeFlags.Object) !== 0) {
-        if (checker.getPropertyOfType(type, "__triadCapability") !== undefined) {
-          return true;
-        }
-        return someObjectChildType(
-          type,
-          {
-            includeSignatures: "full-with-predicate",
-          },
-          visit,
-        );
-      }
-      return false;
-    };
-    return visit(root);
-  });
+      };
+      return visit(root);
+    });
 
+  const hasCapabilityMarker = makeCapabilityPredicate(false);
   /** True if a value of `root` holds a Capability in data/container/field positions (excludes function/method signatures). */
-  const hasHeldCapability = makeCachedTypePredicate((root, seen, cache) => {
-    const visit = (type: Type): boolean => {
-      const hit = cache.get(type.id);
-      if (hit !== undefined) return hit;
-      if (seen.has(type.id)) return false;
-      seen.add(type.id);
-      if (type.isUnionType() || type.isIntersectionType()) {
-        return (type.getTypes() ?? []).some(visit);
-      }
-      if (isWrapperType(type)) {
-        const base = checker.getBaseConstraintOfType(type);
-        if (base) return visit(base);
-        if (type.isConditionalType()) {
-          return visit(type.getTrueType()) || visit(type.getFalseType());
-        }
-        return false;
-      }
-      if ((type.flags & TypeFlags.Object) !== 0) {
-        if (checker.getPropertyOfType(type, "__triadCapability") !== undefined) {
-          return true;
-        }
-        return someObjectChildType(
-          type,
-          {
-            includeSignatures: "none",
-            skipProperty: isClassMethodOrSetterSymbol,
-          },
-          visit,
-        );
-      }
-      return false;
-    };
-    return visit(root);
-  });
+  const hasHeldCapability = makeCapabilityPredicate(true);
 
   const getFunctionSignatureCapabilityType = (fnDecl: Node): Type | undefined => {
     const sig = checker.getSignatureFromDeclaration(fnDecl);
@@ -563,60 +432,25 @@ export function createTypeAnalyzer(host: TsProjectHost) {
         return base ? visit(base) : false;
       }
       const sym = type.getSymbol();
-      if (isBuiltinPromiseSymbol(sym)) return true;
+      const ownerSym = getOwnerSymbol(type);
+      if (isBuiltinPromiseSymbol(sym) || isBuiltinPromiseSymbol(ownerSym)) return true;
       if (getClassImplementsTypes(sym).some(visit)) return true;
-      if (type.isTypeReference()) {
-        const target = type.getTarget();
-        const targetSym = target.getSymbol();
-        if (isBuiltinPromiseSymbol(targetSym)) return true;
-        if (getClassImplementsTypes(targetSym).some(visit)) return true;
-        if (target.isClassOrInterface() && checker.getBaseTypes(target).some(visit)) return true;
-      }
-      if (type.isClassOrInterface() && checker.getBaseTypes(type).some(visit)) return true;
-      return false;
+      if (ownerSym !== sym && getClassImplementsTypes(ownerSym).some(visit)) return true;
+      return getBaseTypesOf(type).some(visit);
     };
     return visit(root);
   });
 
-  const isBooleanType = makeCachedTypePredicate((root, _seen, cache) => {
-    const active = new Set<number>();
-    const localTrue = new Set<number>();
-    const visit = (type: Type): boolean => {
-      const hit = cache.get(type.id);
-      if (hit !== undefined) return hit;
-      if (localTrue.has(type.id)) return true;
-      if (active.has(type.id)) return false;
-      active.add(type.id);
-      let res = false;
-      try {
-        if ((type.flags & (TypeFlags.BooleanLike | TypeFlags.Never)) !== 0) {
-          res = true;
-        } else if (isWrapperType(type)) {
-          const base = checker.getBaseConstraintOfType(type);
-          if (base && visit(base)) {
-            res = true;
-          } else if (type.isConditionalType()) {
-            res = visit(type.getTrueType()) && visit(type.getFalseType());
-          }
-        } else if (type.isUnionType()) {
-          const members = type.getTypes() ?? [];
-          res = members.length > 0 && members.every(visit);
-        } else if (type.isIntersectionType()) {
-          res = (type.getTypes() ?? []).some(visit);
-        }
-      } finally {
-        active.delete(type.id);
-      }
-      if (res) localTrue.add(type.id);
-      return res;
-    };
-    return visit(root);
-  });
-
-  const matchesPrimitiveMask = (type: Type, mask: number): boolean => {
+  const matchesTypeMask = (
+    root: Type,
+    mask: number,
+    cache?: Map<number, boolean>,
+  ): boolean => {
     const active = new Set<number>();
     const localTrue = new Set<number>();
     const visit = (cur: Type): boolean => {
+      const hit = cache?.get(cur.id);
+      if (hit !== undefined) return hit;
       if (localTrue.has(cur.id)) return true;
       if (active.has(cur.id)) return false;
       active.add(cur.id);
@@ -645,12 +479,16 @@ export function createTypeAnalyzer(host: TsProjectHost) {
       if (res) localTrue.add(cur.id);
       return res;
     };
-    return visit(type);
+    return visit(root);
   };
+
+  const isBooleanType = makeCachedTypePredicate((root, _seen, cache) =>
+    matchesTypeMask(root, TypeFlags.BooleanLike | TypeFlags.Never, cache),
+  );
 
   const isSafeStrictEqualityPair = (left: Type, right: Type): boolean =>
     SAME_PRIMITIVE_MASKS.some(
-      (mask) => matchesPrimitiveMask(left, mask) && matchesPrimitiveMask(right, mask),
+      (mask) => matchesTypeMask(left, mask) && matchesTypeMask(right, mask),
     );
 
   const isAmbientGlobalSymbol = (sym: TsSymbol | undefined, sf: SourceFile): boolean => {
@@ -699,6 +537,45 @@ export function createTypeAnalyzer(host: TsProjectHost) {
     }
   };
 
+  const collectSymbolIteratorValues = (nn: Type, isAsync: boolean, out: Type[]): boolean => {
+    const symName = isAsync ? "[Symbol.asyncIterator]" : "[Symbol.iterator]";
+    const escPrefix = isAsync ? "__@asyncIterator" : "__@iterator";
+    let found = false;
+    for (const prop of checker.getPropertiesOfType(nn)) {
+      if (prop.name !== symName && !String(prop.escapedName).startsWith(escPrefix)) continue;
+      const iterFnType = safeGetTypeOfSymbol(prop);
+      if (!iterFnType) continue;
+      for (const sig of checker.getSignaturesOfType(iterFnType, SignatureKind.Call)) {
+        const iterType = checker.getReturnTypeOfSignature(sig);
+        if (!iterType) continue;
+        const nextSym = checker.getPropertyOfType(iterType, "next");
+        const nextType = nextSym ? safeGetTypeOfSymbol(nextSym) : undefined;
+        if (!nextType) continue;
+        for (const nextSig of checker.getSignaturesOfType(nextType, SignatureKind.Call)) {
+          const resType = checker.getReturnTypeOfSignature(nextSig);
+          if (!resType) continue;
+          const unwrapped = isAsync ? unwrapAwaitedTypes(resType) : [resType];
+          for (const item of unwrapped) {
+            const members = item.isUnionType() ? (item.getTypes() ?? []) : [item];
+            for (const member of members) {
+              const doneSym = checker.getPropertyOfType(member, "done");
+              const doneType = doneSym ? safeGetTypeOfSymbol(doneSym) : undefined;
+              if (doneType && doneType.isBooleanLiteralType() && doneType.value === true) continue;
+              const valSym = checker.getPropertyOfType(member, "value");
+              const valType = valSym ? safeGetTypeOfSymbol(valSym) : undefined;
+              if (valType) {
+                if (isAsync) collectAwaitedTypes(valType, out);
+                else out.push(valType);
+                found = true;
+              }
+            }
+          }
+        }
+      }
+    }
+    return found;
+  };
+
   const collectIterableElementTypes = (
     type: Type,
     index: number,
@@ -706,7 +583,7 @@ export function createTypeAnalyzer(host: TsProjectHost) {
     out: Type[],
     seen = new Set<number>(),
   ): void => {
-    const nn = checker.getNonNullableType(type) ?? type;
+    const nn = getNonNullableType(type);
     if (seen.has(nn.id)) return;
     seen.add(nn.id);
     if (isWrapperType(nn)) {
@@ -754,33 +631,7 @@ export function createTypeAnalyzer(host: TsProjectHost) {
       }
     }
     if (foundNumberIdx) return;
-    for (const prop of checker.getPropertiesOfType(nn)) {
-      if (prop.name !== "[Symbol.iterator]" && !String(prop.escapedName).startsWith("__@iterator")) {
-        continue;
-      }
-      const iterFnType = safeGetTypeOfSymbol(prop);
-      if (!iterFnType) continue;
-      for (const sig of checker.getSignaturesOfType(iterFnType, SignatureKind.Call)) {
-        const iterType = checker.getReturnTypeOfSignature(sig);
-        if (!iterType) continue;
-        const nextSym = checker.getPropertyOfType(iterType, "next");
-        const nextType = nextSym ? safeGetTypeOfSymbol(nextSym) : undefined;
-        if (!nextType) continue;
-        for (const nextSig of checker.getSignaturesOfType(nextType, SignatureKind.Call)) {
-          const resType = checker.getReturnTypeOfSignature(nextSig);
-          if (!resType) continue;
-          const members = resType.isUnionType() ? (resType.getTypes() ?? []) : [resType];
-          for (const member of members) {
-            const doneSym = checker.getPropertyOfType(member, "done");
-            const doneType = doneSym ? safeGetTypeOfSymbol(doneSym) : undefined;
-            if (doneType && doneType.isBooleanLiteralType() && doneType.value === true) continue;
-            const valSym = checker.getPropertyOfType(member, "value");
-            const valType = valSym ? safeGetTypeOfSymbol(valSym) : undefined;
-            if (valType) out.push(valType);
-          }
-        }
-      }
-    }
+    collectSymbolIteratorValues(nn, false, out);
   };
 
   const getIterableElementTypes = (type: Type, index: number, isRest = false): readonly Type[] => {
@@ -798,7 +649,7 @@ export function createTypeAnalyzer(host: TsProjectHost) {
     excludedRelIndices: ReadonlySet<number>,
     seen = new Set<number>(),
   ): boolean => {
-    const nn = checker.getNonNullableType(type) ?? type;
+    const nn = getNonNullableType(type);
     if (seen.has(nn.id)) return false;
     seen.add(nn.id);
     if (isAnyType(nn)) return true;
@@ -842,38 +693,6 @@ export function createTypeAnalyzer(host: TsProjectHost) {
     return Number.isFinite(n) && String(n) === name ? n : undefined;
   };
 
-  const escapeRegex = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
-  const templatePlaceholderPattern = (type: Type, depth = 0): string => {
-    if (depth > 4) return ".*";
-    if (type.isStringLiteralType()) return escapeRegex(type.value);
-    if (type.isNumberLiteralType()) return escapeRegex(String(type.value));
-    if (type.isBooleanLiteralType()) return type.value ? "true" : "false";
-    if (type.isUnionType()) {
-      const parts = (type.getTypes() ?? []).map((m) => templatePlaceholderPattern(m, depth + 1));
-      return parts.length > 0 ? `(?:${parts.join("|")})` : ".*";
-    }
-    if ((type.flags & TypeFlags.Number) !== 0) return "-?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][+-]?\\d+)?";
-    if ((type.flags & TypeFlags.BigInt) !== 0) return "-?\\d+";
-    if ((type.flags & TypeFlags.Boolean) !== 0) return "(?:true|false)";
-    if (type.isTemplateLiteralType()) return templateLiteralRegexSource(type, depth + 1);
-    return ".*";
-  };
-
-  const templateLiteralRegexSource = (tpl: TemplateLiteralType, depth = 0): string => {
-    const texts = tpl.texts;
-    const types = tpl.getTypes() ?? [];
-    let src = escapeRegex(texts[0] ?? "");
-    for (let i = 0; i < types.length; i++) {
-      src += templatePlaceholderPattern(types[i]!, depth);
-      src += escapeRegex(texts[i + 1] ?? "");
-    }
-    return src;
-  };
-
-  const matchesTemplateLiteralType = (name: string, tpl: TemplateLiteralType): boolean =>
-    new RegExp(`^${templateLiteralRegexSource(tpl)}$`, "s").test(name);
-
   const isObjectLiteralPropInFile = (sym: TsSymbol, sf: SourceFile): boolean =>
     sym.declarations.some(
       (d) =>
@@ -890,7 +709,7 @@ export function createTypeAnalyzer(host: TsProjectHost) {
     sf: SourceFile,
     seen = new Set<number>(),
   ): boolean => {
-    const nn = checker.getNonNullableType(type) ?? type;
+    const nn = getNonNullableType(type);
     if (seen.has(nn.id)) return false;
     seen.add(nn.id);
     if (
@@ -918,7 +737,7 @@ export function createTypeAnalyzer(host: TsProjectHost) {
   };
 
   const getStaticPropertyKey = (keyType: Type): string | undefined => {
-    const nn = checker.getNonNullableType(keyType) ?? keyType;
+    const nn = getNonNullableType(keyType);
     if (nn.isTypeParameter()) {
       const base = checker.getBaseConstraintOfType(nn);
       return base ? getStaticPropertyKey(base) : undefined;
@@ -951,7 +770,7 @@ export function createTypeAnalyzer(host: TsProjectHost) {
     out: Type[] = [],
     seen = new Set<number>(),
   ): readonly Type[] => {
-    const nn = checker.getNonNullableType(type) ?? type;
+    const nn = getNonNullableType(type);
     if (seen.has(nn.id)) return out;
     seen.add(nn.id);
     if (isWrapperType(nn)) {
@@ -1002,14 +821,12 @@ export function createTypeAnalyzer(host: TsProjectHost) {
       }
       return out;
     }
+    // shortcut: template-literal index signatures (`[k: \`p_${string}\`]`) are not regex-matched against static keys.
     for (const idx of checker.getIndexInfosOfType(nn)) {
       if (idx.declaration?.path === sf.path && !referencesExternalNonDefaultLibType(idx.valueType, sf)) {
         continue;
       }
-      if (
-        (idx.keyType.flags & TypeFlags.String) !== 0 ||
-        (idx.keyType.isTemplateLiteralType() && matchesTemplateLiteralType(name, idx.keyType))
-      ) {
+      if ((idx.keyType.flags & TypeFlags.String) !== 0) {
         out.push(idx.valueType);
       }
     }
@@ -1023,8 +840,8 @@ export function createTypeAnalyzer(host: TsProjectHost) {
     out: Type[] = [],
     seen = new Set<number>(),
   ): readonly Type[] => {
-    const nn = checker.getNonNullableType(type) ?? type;
-    const keyNn = checker.getNonNullableType(keyType) ?? keyType;
+    const nn = getNonNullableType(type);
+    const keyNn = getNonNullableType(keyType);
     if (keyNn.isTypeParameter()) {
       const base = checker.getBaseConstraintOfType(keyNn);
       return base ? getExternalComputedPropertyTypes(nn, base, sf, out, seen) : out;
@@ -1090,7 +907,7 @@ export function createTypeAnalyzer(host: TsProjectHost) {
     sf: SourceFile,
     seen = new Set<number>(),
   ): boolean => {
-    const nn = checker.getNonNullableType(type) ?? type;
+    const nn = getNonNullableType(type);
     if (seen.has(nn.id)) return false;
     seen.add(nn.id);
     if (isWrapperType(nn)) {
@@ -1130,6 +947,55 @@ export function createTypeAnalyzer(host: TsProjectHost) {
       if (containsAnyValue(idx.valueType)) return true;
     }
     return false;
+  };
+
+  const ambientMathOrJsonCache = new Map<number, "Math" | "JSON" | null>();
+
+  /** Fast cached check for ambient default-lib `Math` or `JSON` object types (0 IPC on ordinary types). */
+  const getAmbientMathOrJsonOwner = (root: Type): "Math" | "JSON" | undefined => {
+    const cached = ambientMathOrJsonCache.get(root.id);
+    if (cached !== undefined) return cached ?? undefined;
+    const seen = new Set<number>();
+    const visit = (t: Type): "Math" | "JSON" | undefined => {
+      if ((t.flags & PRIMITIVE_OR_BOTTOM_FLAGS) !== 0 || isErrorType(t)) return undefined;
+      const hit = ambientMathOrJsonCache.get(t.id);
+      if (hit !== undefined) return hit ?? undefined;
+      if (seen.has(t.id)) return undefined;
+      seen.add(t.id);
+      if (t.isUnionType() || t.isIntersectionType()) {
+        for (const m of t.getTypes() ?? []) {
+          const r = visit(m);
+          if (r) return r;
+        }
+        return undefined;
+      }
+      if (isWrapperType(t)) {
+        const base = checker.getBaseConstraintOfType(t);
+        if (base) {
+          const r = visit(base);
+          if (r) return r;
+        }
+        if (t.isConditionalType()) {
+          return visit(t.getTrueType()) ?? visit(t.getFalseType());
+        }
+        return undefined;
+      }
+      const sym = t.getSymbol();
+      if (sym) {
+        if ((sym.name === "Math" || sym.name === "JSON") && hasDefaultLibraryDeclaration(sym)) {
+          return sym.name;
+        }
+        if (isPureDefaultLibrarySymbol(sym)) return undefined;
+      }
+      for (const b of getBaseTypesOf(t)) {
+        const r = visit(b);
+        if (r) return r;
+      }
+      return undefined;
+    };
+    const res = visit(root);
+    ambientMathOrJsonCache.set(root.id, res ?? null);
+    return res;
   };
 
   const getBannedAmbientMemberTypeOwner = (
@@ -1176,44 +1042,6 @@ export function createTypeAnalyzer(host: TsProjectHost) {
     return undefined;
   };
 
-  const stringLiteralValuesCache = new Map<number, readonly string[]>();
-
-  const getStringLiteralValues = (root: Type): readonly string[] => {
-    const cached = stringLiteralValuesCache.get(root.id);
-    if (cached !== undefined) return cached;
-    const out = new Set<string>();
-    const seen = new Set<number>();
-    const visit = (type: Type): void => {
-      const hit = stringLiteralValuesCache.get(type.id);
-      if (hit !== undefined) {
-        for (const s of hit) out.add(s);
-        return;
-      }
-      if (seen.has(type.id)) return;
-      seen.add(type.id);
-      if (type.isStringLiteralType()) {
-        out.add(type.value);
-        return;
-      }
-      if (type.isUnionType() || type.isIntersectionType()) {
-        for (const m of type.getTypes() ?? []) visit(m);
-        return;
-      }
-      if (isWrapperType(type)) {
-        const base = checker.getBaseConstraintOfType(type);
-        if (base) visit(base);
-        if (type.isConditionalType()) {
-          visit(type.getTrueType());
-          visit(type.getFalseType());
-        }
-      }
-    };
-    visit(root);
-    const res = [...out];
-    stringLiteralValuesCache.set(root.id, res);
-    return res;
-  };
-
   const isModuleNamespaceType = (type: Type): boolean => {
     const sym = type.getSymbol();
     return (
@@ -1234,7 +1062,7 @@ export function createTypeAnalyzer(host: TsProjectHost) {
           );
     if (!sym) return undefined;
     const resolved = resolveAliased(sym);
-    if (!CORE_PRIMITIVES.has(resolved.name)) return undefined;
+    if (!CORE_PRIMITIVE_NAMES.has(resolved.name)) return undefined;
     if (!resolved.declarations.some((d) => isTriadCorePath(d.path))) return undefined;
     return resolved.name as TriadCorePrimitive;
   };
@@ -1244,7 +1072,7 @@ export function createTypeAnalyzer(host: TsProjectHost) {
     memberName: string,
     seen = new Set<number>(),
   ): TriadCorePrimitive | undefined => {
-    const nn = checker.getNonNullableType(type) ?? type;
+    const nn = getNonNullableType(type);
     if (seen.has(nn.id)) return undefined;
     seen.add(nn.id);
     if (isWrapperType(nn)) {
@@ -1271,14 +1099,45 @@ export function createTypeAnalyzer(host: TsProjectHost) {
     const prop = checker.getPropertyOfType(nn, memberName);
     if (!prop) return undefined;
     const resolved = resolveAliased(prop);
-    if (!CORE_PRIMITIVES.has(resolved.name)) return undefined;
+    if (!CORE_PRIMITIVE_NAMES.has(resolved.name)) return undefined;
     if (!resolved.declarations.some((d) => isTriadCorePath(d.path))) return undefined;
     return resolved.name as TriadCorePrimitive;
   };
 
+  const coreNamespacePrimitiveCache = new Map<number, Exclude<TriadCorePrimitive, "panic"> | null>();
+
+  /** Fast cached check for module namespace types exposing `@triad/core` contract/test primitives (0 IPC on non-namespaces). */
+  const getCoreNamespacePrimitive = (
+    type: Type,
+  ): Exclude<TriadCorePrimitive, "panic"> | undefined => {
+    if ((type.flags & TypeFlags.Object) === 0) return undefined;
+    const sym = type.getSymbol();
+    if (!sym || (sym.flags & (SymbolFlags.ValueModule | SymbolFlags.NamespaceModule)) === 0) {
+      return undefined;
+    }
+    const cached = coreNamespacePrimitiveCache.get(type.id);
+    if (cached !== undefined) return cached ?? undefined;
+    let found: Exclude<TriadCorePrimitive, "panic"> | undefined;
+    for (const prop of checker.getPropertiesOfType(type)) {
+      const resolved = resolveAliased(prop);
+      if (
+        (resolved.name === "requires" ||
+          resolved.name === "ensures" ||
+          resolved.name === "invariant" ||
+          resolved.name === "test") &&
+        resolved.declarations.some((d) => isTriadCorePath(d.path))
+      ) {
+        found = resolved.name;
+        if (found !== "test") break;
+      }
+    }
+    coreNamespacePrimitiveCache.set(type.id, found ?? null);
+    return found;
+  };
+
   const isUntypedFunctionType = makeCachedTypePredicate((root, seen, cache) => {
     const visit = (type: Type): boolean => {
-      const nn = checker.getNonNullableType(type) ?? type;
+      const nn = getNonNullableType(type);
       const hit = cache.get(nn.id);
       if (hit !== undefined) return hit;
       if (seen.has(nn.id)) return false;
@@ -1294,7 +1153,7 @@ export function createTypeAnalyzer(host: TsProjectHost) {
         }
         return false;
       }
-      const sym = nn.isTypeReference() ? (nn.getTarget().getSymbol() ?? nn.getSymbol()) : nn.getSymbol();
+      const sym = getOwnerSymbol(nn);
       if (
         sym !== undefined &&
         (sym.name === "Function" || sym.name === "FunctionConstructor") &&
@@ -1302,19 +1161,14 @@ export function createTypeAnalyzer(host: TsProjectHost) {
       ) {
         return true;
       }
-      if (nn.isClassOrInterface() && checker.getBaseTypes(nn).some(visit)) return true;
-      if (nn.isTypeReference()) {
-        const target = nn.getTarget();
-        if (target.isClassOrInterface() && checker.getBaseTypes(target).some(visit)) return true;
-      }
-      return false;
+      return getBaseTypesOf(nn).some(visit);
     };
     return visit(root);
   });
 
   const hasCallableOrConstructSignature = makeCachedTypePredicate((root, seen, cache) => {
     const visit = (type: Type): boolean => {
-      const nn = checker.getNonNullableType(type) ?? type;
+      const nn = getNonNullableType(type);
       const hit = cache.get(nn.id);
       if (hit !== undefined) return hit;
       if (seen.has(nn.id)) return false;
@@ -1342,25 +1196,13 @@ export function createTypeAnalyzer(host: TsProjectHost) {
     return visit(root);
   });
 
+  // shortcut: only direct property access (`Reflect.apply` / `Reflect.construct`), not computed `Reflect["apply"]`.
   const isReflectApplyOrConstruct = (callNode: ast.CallExpression): boolean => {
-    let callee: Node = callNode.expression;
-    while (callee.kind === SyntaxKind.ParenthesizedExpression) {
-      callee = (callee as ast.ParenthesizedExpression).expression;
-    }
-    let methodNames: readonly string[] = [];
-    let recvExpr: Node | undefined;
-    if (callee.kind === SyntaxKind.PropertyAccessExpression) {
-      const pa = callee as ast.PropertyAccessExpression;
-      methodNames = [pa.name.text];
-      recvExpr = pa.expression;
-    } else if (callee.kind === SyntaxKind.ElementAccessExpression) {
-      const ea = callee as ast.ElementAccessExpression;
-      const argType = safeGetTypeAtLocation(ea.argumentExpression);
-      methodNames = argType ? getStringLiteralValues(argType) : [];
-      recvExpr = ea.expression;
-    }
-    if (!recvExpr || !methodNames.some((m) => m === "apply" || m === "construct")) return false;
-    const recvType = safeGetTypeAtLocation(recvExpr);
+    const callee = unwrapParens(callNode.expression);
+    if (callee.kind !== SyntaxKind.PropertyAccessExpression) return false;
+    const pa = callee as ast.PropertyAccessExpression;
+    if (pa.name.text !== "apply" && pa.name.text !== "construct") return false;
+    const recvType = safeGetTypeAtLocation(pa.expression);
     if (!recvType) return false;
     const sym = recvType.getSymbol();
     if (sym?.name === "Reflect" && hasDefaultLibraryDeclaration(sym)) return true;
@@ -1372,76 +1214,17 @@ export function createTypeAnalyzer(host: TsProjectHost) {
     return false;
   };
 
-  const getDirectCorePrimitiveProps = (
-    type: Type,
-  ): readonly { readonly name: string; readonly primitive: Exclude<TriadCorePrimitive, "panic"> }[] => {
-    const nn = checker.getNonNullableType(type) ?? type;
-    if ((nn.flags & TypeFlags.Object) === 0) return [];
-    const ownerSym = nn.isTypeReference()
-      ? (nn.getTarget().getSymbol() ?? nn.getSymbol())
-      : nn.getSymbol();
-    if (isPureDefaultLibrarySymbol(ownerSym)) return [];
-    const out: { readonly name: string; readonly primitive: Exclude<TriadCorePrimitive, "panic"> }[] =
-      [];
-    const isNamed =
-      nn.isClassOrInterface() || (nn.isTypeReference() && nn.getTarget().isClassOrInterface());
-    for (const prop of checker.getPropertiesOfType(nn)) {
-      if (isNamed) {
-        const parent = prop.getParent();
-        if (parent && parent !== ownerSym && isPureDefaultLibrarySymbol(parent)) continue;
-      }
-      const resolved = resolveAliased(prop);
-      if (
-        (resolved.name === "requires" ||
-          resolved.name === "ensures" ||
-          resolved.name === "invariant" ||
-          resolved.name === "test") &&
-        resolved.declarations.some((d) => isTriadCorePath(d.path))
-      ) {
-        out.push({ name: prop.name, primitive: resolved.name });
-      }
-    }
-    return out;
-  };
-
-  const isTriadTestType = makeCachedTypePredicate((root, _seen, cache) => {
-    const active = new Set<number>();
-    const localTrue = new Set<number>();
+  // shortcut: checks direct Test class and single-chain base types (no deep union/intersection/generic DAG traversal).
+  const isTriadTestType = makeCachedTypePredicate((root, seen, cache) => {
     const visit = (type: Type): boolean => {
-      const nn = checker.getNonNullableType(type) ?? type;
+      const nn = getNonNullableType(type);
       const hit = cache.get(nn.id);
       if (hit !== undefined) return hit;
-      if (localTrue.has(nn.id)) return true;
-      if (active.has(nn.id)) return false;
-      active.add(nn.id);
-      let res = false;
-      try {
-        if (isWrapperType(nn)) {
-          const base = checker.getBaseConstraintOfType(nn);
-          res = base ? visit(base) : false;
-        } else if (nn.isUnionType()) {
-          const members = nn.getTypes() ?? [];
-          res = members.length > 0 && members.every(visit);
-        } else if (nn.isIntersectionType()) {
-          res = (nn.getTypes() ?? []).some(visit);
-        } else {
-          const sym = nn.getSymbol();
-          if (sym?.name === "Test" && sym.declarations.some((d) => isTriadCorePath(d.path))) {
-            res = true;
-          } else if (nn.isClassOrInterface()) {
-            res = checker.getBaseTypes(nn).some(visit);
-          } else if (nn.isTypeReference()) {
-            const target = nn.getTarget();
-            if (target.isClassOrInterface()) {
-              res = checker.getBaseTypes(target).some(visit);
-            }
-          }
-        }
-      } finally {
-        active.delete(nn.id);
-      }
-      if (res) localTrue.add(nn.id);
-      return res;
+      if (seen.has(nn.id)) return false;
+      seen.add(nn.id);
+      const sym = nn.getSymbol();
+      if (sym?.name === "Test" && sym.declarations.some((d) => isTriadCorePath(d.path))) return true;
+      return nn.isClassOrInterface() && checker.getBaseTypes(nn).some(visit);
     };
     return visit(root);
   });
@@ -1451,7 +1234,7 @@ export function createTypeAnalyzer(host: TsProjectHost) {
     methodName: string,
     seen = new Set<number>(),
   ): boolean => {
-    const nn = checker.getNonNullableType(recvType) ?? recvType;
+    const nn = getNonNullableType(recvType);
     if (seen.has(nn.id)) return false;
     seen.add(nn.id);
     if (isWrapperType(nn)) {
@@ -1467,9 +1250,7 @@ export function createTypeAnalyzer(host: TsProjectHost) {
     ) {
       return true;
     }
-    const sym = nn.isTypeReference()
-      ? (nn.getTarget().getSymbol() ?? nn.getSymbol())
-      : nn.getSymbol();
+    const sym = getOwnerSymbol(nn);
     if (sym) {
       if (hasDefaultLibraryDeclaration(sym)) {
         if ((sym.name === "Map" || sym.name === "WeakMap") && MAP_MUTATORS.has(methodName)) return true;
@@ -1478,8 +1259,6 @@ export function createTypeAnalyzer(host: TsProjectHost) {
         if (sym.name === "ObjectConstructor" && OBJECT_MUTATORS.has(methodName)) return true;
         if (sym.name === "Reflect" && REFLECT_MUTATORS.has(methodName)) return true;
         if (sym.name === "DataView" && DATAVIEW_MUTATORS.has(methodName)) return true;
-        if (sym.name === "Atomics" && ATOMICS_MUTATORS.has(methodName)) return true;
-        if (sym.name === "URLSearchParams" && URL_SEARCH_PARAMS_MUTATORS.has(methodName)) return true;
         if (sym.name === "ArrayBuffer" && ARRAY_BUFFER_MUTATORS.has(methodName)) return true;
         if (sym.name === "SharedArrayBuffer" && SHARED_ARRAY_BUFFER_MUTATORS.has(methodName)) return true;
       }
@@ -1487,21 +1266,7 @@ export function createTypeAnalyzer(host: TsProjectHost) {
         if (CORE_CONTAINER_MUTATORS.get(sym.name)?.has(methodName)) return true;
       }
     }
-    if (nn.isClassOrInterface()) {
-      if (checker.getBaseTypes(nn).some((b) => isMutatingContractCall(b, methodName, seen))) {
-        return true;
-      }
-    }
-    if (nn.isTypeReference()) {
-      const target = nn.getTarget();
-      if (
-        target.isClassOrInterface() &&
-        checker.getBaseTypes(target).some((b) => isMutatingContractCall(b, methodName, seen))
-      ) {
-        return true;
-      }
-    }
-    return false;
+    return getBaseTypesOf(nn).some((b) => isMutatingContractCall(b, methodName, seen));
   };
 
   const collectAwaitedTypes = (type: Type, out: Type[], seen = new Set<number>()): void => {
@@ -1540,7 +1305,7 @@ export function createTypeAnalyzer(host: TsProjectHost) {
     out: Type[],
     seen = new Set<number>(),
   ): void => {
-    const nn = checker.getNonNullableType(type) ?? type;
+    const nn = getNonNullableType(type);
     if (seen.has(nn.id)) return;
     seen.add(nn.id);
     if (isWrapperType(nn)) {
@@ -1564,43 +1329,7 @@ export function createTypeAnalyzer(host: TsProjectHost) {
         }
       }
     }
-    let foundAsync = false;
-    for (const prop of checker.getPropertiesOfType(nn)) {
-      if (
-        prop.name !== "[Symbol.asyncIterator]" &&
-        !String(prop.escapedName).startsWith("__@asyncIterator")
-      ) {
-        continue;
-      }
-      const iterFnType = safeGetTypeOfSymbol(prop);
-      if (!iterFnType) continue;
-      for (const sig of checker.getSignaturesOfType(iterFnType, SignatureKind.Call)) {
-        const iterType = checker.getReturnTypeOfSignature(sig);
-        if (!iterType) continue;
-        const nextSym = checker.getPropertyOfType(iterType, "next");
-        const nextType = nextSym ? safeGetTypeOfSymbol(nextSym) : undefined;
-        if (!nextType) continue;
-        for (const nextSig of checker.getSignaturesOfType(nextType, SignatureKind.Call)) {
-          const resType = checker.getReturnTypeOfSignature(nextSig);
-          if (!resType) continue;
-          for (const awaited of unwrapAwaitedTypes(resType)) {
-            const members = awaited.isUnionType() ? (awaited.getTypes() ?? []) : [awaited];
-            for (const member of members) {
-              const doneSym = checker.getPropertyOfType(member, "done");
-              const doneType = doneSym ? safeGetTypeOfSymbol(doneSym) : undefined;
-              if (doneType && doneType.isBooleanLiteralType() && doneType.value === true) continue;
-              const valSym = checker.getPropertyOfType(member, "value");
-              const valType = valSym ? safeGetTypeOfSymbol(valSym) : undefined;
-              if (valType) {
-                collectAwaitedTypes(valType, out);
-                foundAsync = true;
-              }
-            }
-          }
-        }
-      }
-    }
-    if (!foundAsync) {
+    if (!collectSymbolIteratorValues(nn, true, out)) {
       for (const syncElem of getIterableElementTypes(nn, 0, true)) {
         collectAwaitedTypes(syncElem, out);
       }
@@ -1789,17 +1518,8 @@ export function createTypeAnalyzer(host: TsProjectHost) {
         }
 
         // Walk the full named Capability inheritance chain (extends + class implements), excluding base `Capability`.
-        if (type.isClassOrInterface()) {
-          for (const b of checker.getBaseTypes(type)) {
-            collectCapabilityNamesInto(b, out, seen, true, dataOnly);
-          }
-        } else if (type.isTypeReference()) {
-          const target = type.getTarget();
-          if (target.isClassOrInterface()) {
-            for (const b of checker.getBaseTypes(target)) {
-              collectCapabilityNamesInto(b, out, seen, true, dataOnly);
-            }
-          }
+        for (const b of getBaseTypesOf(type)) {
+          collectCapabilityNamesInto(b, out, seen, true, dataOnly);
         }
         if (isClassType) {
           for (const impl of getClassImplementsTypes(ownerSym)) {
@@ -1879,7 +1599,7 @@ export function createTypeAnalyzer(host: TsProjectHost) {
     const out = new Set<string>();
     const seen = new Set<number>();
     for (const sig of getAllFunctionSignatures(fnDecl)) {
-      someSignatureType(sig, { mode: "full-with-predicate" }, (child) => {
+      someSignatureType(sig, "full-with-predicate", (child) => {
         collectCapabilityNamesInto(child, out, seen, false, false);
         return false;
       });
@@ -1887,7 +1607,7 @@ export function createTypeAnalyzer(host: TsProjectHost) {
     return [...out].sort();
   };
 
-  /** Minimal signature determinism check used only for `strict` / `rt` functions. */
+  // shortcut: minimal Stage 1 signature determinism heuristic for query; replace with Stage 2A E4002 native-type check.
   const isDeterministicStrictType = makeCachedTypePredicate((root, seen, cache) => {
     const visit = (type: Type): boolean => {
       const hit = cache.get(type.id);
@@ -1928,9 +1648,7 @@ export function createTypeAnalyzer(host: TsProjectHost) {
           return false;
         }
         const isMapped = type.isObjectType() && (type.objectFlags & ObjectFlags.Mapped) !== 0;
-        const ownerSym = type.isTypeReference()
-          ? (type.getTarget().getSymbol() ?? type.getSymbol())
-          : type.getSymbol();
+        const ownerSym = getOwnerSymbol(type);
         if (ownerSym && !isMapped) {
           if (isPureDefaultLibrarySymbol(ownerSym)) {
             if (NON_DETERMINISTIC_DEFAULT_LIB_NAMES.has(ownerSym.name)) return false;
@@ -1988,13 +1706,7 @@ export function createTypeAnalyzer(host: TsProjectHost) {
     const sigs = getAllFunctionSignatures(fnDecl);
     if (sigs.length === 0) return false;
     for (const sig of sigs) {
-      if (
-        someSignatureType(
-          sig,
-          { mode: "full-with-predicate" },
-          (child) => !isDeterministicStrictType(child),
-        )
-      ) {
+      if (someSignatureType(sig, "full-with-predicate", (child) => !isDeterministicStrictType(child))) {
         return false;
       }
     }
@@ -2051,7 +1763,7 @@ export function createTypeAnalyzer(host: TsProjectHost) {
     const out = new Set<string>();
     const seen = new Set<number>();
     for (const sig of checker.getSignaturesOfType(ctorType, SignatureKind.Construct)) {
-      someSignatureType(sig, { mode: "full-with-predicate" }, (child) => {
+      someSignatureType(sig, "full-with-predicate", (child) => {
         collectCapabilityNamesInto(child, out, seen, false, false);
         return false;
       });
@@ -2078,7 +1790,8 @@ export function createTypeAnalyzer(host: TsProjectHost) {
   };
 
   return {
-    getUninstantiatedMappedValueType,
+    getOwnerSymbol,
+    getBaseTypesOf,
     someObjectChildType,
     containsDirectAny,
     containsAnyValue,
@@ -2092,25 +1805,22 @@ export function createTypeAnalyzer(host: TsProjectHost) {
     isAmbientGlobalSymbol,
     isDeclaredOutsideFile,
     isSymbolDeclaredOnlyInFile,
-    pushTupleElement,
     collectIterableElementTypes,
     getIterableElementTypes,
-    hasIterableAnyOutsideIndices,
     parseCanonicalNumericKey,
-    matchesTemplateLiteralType,
     getStaticPropertyKey,
     getExternalPropertyTypes,
     getExternalComputedPropertyTypes,
     hasExternalAnyOutsideKeys,
+    getAmbientMathOrJsonOwner,
     getBannedAmbientMemberTypeOwner,
-    getStringLiteralValues,
     isModuleNamespaceType,
     getTriadCoreSymbolKind,
     getTriadCoreMemberKind,
+    getCoreNamespacePrimitive,
     isUntypedFunctionType,
     hasCallableOrConstructSignature,
     isReflectApplyOrConstruct,
-    getDirectCorePrimitiveProps,
     isTriadTestType,
     isMutatingContractCall,
     unwrapAwaitedTypes,

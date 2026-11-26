@@ -1,31 +1,17 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { transformSync } from "esbuild";
-import { afterEach, describe, expect, test } from "vitest";
+import { describe, expect, test } from "vitest";
 import { main } from "../src/cli.ts";
 import { BUNDLED_CORE_ENTRY } from "../src/index.ts";
+import { createTempDirFactory, REPO_ROOT as ROOT } from "./helpers.ts";
 
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const CLI_PATH = join(ROOT, "packages/compiler/src/cli.ts");
 const GOOD_FILE = join(ROOT, "spike/sample/good.ts");
 const BAD_FILE = join(ROOT, "spike/fixtures/bad.ts");
 
-const tempDirs: string[] = [];
-
-function makeTempDir(prefix = "triad-cli-"): string {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
-}
-
-afterEach(() => {
-  while (tempDirs.length > 0) {
-    rmSync(tempDirs.pop()!, { recursive: true, force: true });
-  }
-});
+const makeTempDir = createTempDirFactory("triad-cli-");
 
 async function runCli(argv: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
   let stdout = "";
@@ -698,10 +684,14 @@ describe("triad CLI (Stage 1C: query & variance explain)", () => {
     // Explain E2002 (unawaited-promise), E2005 (variance), E2006 (ensures), E5002 (top-level-capability)
     const exp2002 = await runCli(["explain", "--json", "E2002"]);
     expect(exp2002.code).toBe(0);
-    const exp2002Obj = JSON.parse(exp2002.stdout.trim()) as { kinds?: Record<string, string> };
-    expect(exp2002Obj.kinds?.["unawaited-promise"]).toBeDefined();
-    expect(exp2002Obj.kinds?.["mutable-array-covariance"]).toBeUndefined();
-    expect(exp2002Obj.kinds?.["ensures-type-mismatch"]).toBeUndefined();
+    const exp2002Obj = JSON.parse(exp2002.stdout.trim()) as {
+      code: string;
+      title: string;
+      kinds?: Record<string, string>;
+    };
+    expect(exp2002Obj.code).toBe("E2002");
+    expect(exp2002Obj.title).toContain("Promise");
+    expect(exp2002Obj.kinds).toBeUndefined();
 
     const exp2005 = await runCli(["explain", "--json", "E2005"]);
     expect(exp2005.code).toBe(0);
@@ -711,8 +701,14 @@ describe("triad CLI (Stage 1C: query & variance explain)", () => {
 
     const exp2006 = await runCli(["explain", "--json", "E2006"]);
     expect(exp2006.code).toBe(0);
-    const exp2006Obj = JSON.parse(exp2006.stdout.trim()) as { kinds?: Record<string, string> };
-    expect(exp2006Obj.kinds?.["ensures-type-mismatch"]).toBeDefined();
+    const exp2006Obj = JSON.parse(exp2006.stdout.trim()) as {
+      code: string;
+      title: string;
+      kinds?: Record<string, string>;
+    };
+    expect(exp2006Obj.code).toBe("E2006");
+    expect(exp2006Obj.title).toContain("ensures");
+    expect(exp2006Obj.kinds).toBeUndefined();
 
     const exp5002 = await runCli(["explain", "--json", "E5002"]);
     expect(exp5002.code).toBe(0);

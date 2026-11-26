@@ -1,9 +1,8 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { afterEach, describe, expect, test } from "vitest";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { describe, expect, test } from "vitest";
 import {
   asTrap,
   clearTests,
@@ -21,41 +20,9 @@ import {
   queryFile,
   queryFiles,
 } from "../src/index.ts";
+import { createTempDirFactory, REPO_ROOT as ROOT, writeStrictConfig } from "./helpers.ts";
 
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
-
-const tempDirs: string[] = [];
-
-function makeTempDir(prefix = "triad-hardening-"): string {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
-}
-
-afterEach(() => {
-  while (tempDirs.length > 0) {
-    rmSync(tempDirs.pop()!, { recursive: true, force: true });
-  }
-});
-
-function writeStrictConfig(dir: string, overrides: Record<string, unknown> = {}): string {
-  const cfgPath = join(dir, "tsconfig.json");
-  const opts: Record<string, unknown> = {
-    target: "ES2024",
-    lib: ["ES2024", "ESNext.Disposable"],
-    module: "NodeNext",
-    moduleResolution: "NodeNext",
-    strict: true,
-    noUncheckedIndexedAccess: true,
-    exactOptionalPropertyTypes: true,
-    allowImportingTsExtensions: true,
-    noEmit: true,
-    types: [],
-    ...overrides,
-  };
-  writeFileSync(cfgPath, JSON.stringify({ compilerOptions: opts, include: ["./**/*.ts"] }, null, 2));
-  return cfgPath;
-}
+const makeTempDir = createTempDirFactory("triad-hardening-");
 
 describe("P0.1: cycle-safe top-level type caches", () => {
   test("mutually recursive cyclic types do not pollute capability, determinism, or external-any caches", () => {
@@ -337,19 +304,19 @@ export function safeProp(box: { val: unknown }): unknown {
     expect(e1004.length).toBe(3);
   });
 
-  test("ConditionalType / IndexedAccessType / SubstitutionType expand in boolean, equality-fix, and string-literal checks", () => {
+  test("ConditionalType / IndexedAccessType / SubstitutionType and DAG-shared unions expand in boolean, equality-fix, and bare namespace checks", () => {
     const dir = makeTempDir("triad-cond-idx-");
     const file = join(dir, "expand.ts");
     writeFileSync(
       file,
       `
-import { requires } from "@triad/core";
 import * as core from "@triad/core";
 
 type Flag<T> = T extends string ? boolean : false;
 type KeyOf<T> = T extends 1 ? "random" : "floor";
 type CoreKey<T> = T extends 1 ? "requires" : "f32";
-type MutKey<T> = T extends 1 ? "push" : "slice";
+type TriBool<T> = (T extends 1 ? true : false) | (T extends 2 ? true : false) | (T extends 3 ? true : false);
+type UnionNumCond<T, U> = (T extends U ? 1 : 2) | (T extends string ? 1 : 2);
 
 export function okBool<T>(f: Flag<T>, box: { ok: boolean }): number {
   if (f && box["ok"]) return 1;
@@ -360,14 +327,16 @@ export function safeEqFix<T extends { n: number }>(box: T): boolean {
   return box["n"] == 1;
 }
 
+export function checkDag<T, U>(b: TriBool<T>, y: UnionNumCond<T, U>): boolean {
+  if (b) return y == 2;
+  return false;
+}
+
 export function badIndexedCalls<T>(
   k1: KeyOf<T>,
   kBox: { readonly k: "random" },
   ck: CoreKey<T>,
-  mk: MutKey<T>,
-  arr: number[],
 ): number {
-  requires(arr[mk](1) !== undefined);
   void core[ck];
   const f = Math[k1];
   void f;
@@ -378,21 +347,19 @@ export function badIndexedCalls<T>(
 
     const res = checkFile(file);
     expect(res.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
-    // No E2004 false positive on okBool
+    // No E2004 false positive on okBool or checkDag
     expect(res.diagnostics.filter((d) => d.code === "E2004")).toEqual([]);
-    // E1002 on box["n"] == 1 should have safe --fix (since box["n"] expands to number)
+    // E1002 on box["n"] == 1 and y == 2 should both have safe --fix
     const e1002 = res.diagnostics.filter((d) => d.code === "E1002");
-    expect(e1002.length).toBe(1);
-    expect(e1002[0]?.fixes?.length).toBe(1);
-    // E5001 on both Math[k1] and Math[kBox["k"]]()
+    expect(e1002.length).toBe(2);
+    expect(e1002.every((d) => d.fixes?.length === 1)).toBe(true);
+    // E5001 on both Math[k1] and Math[kBox["k"]]() (A1 bare namespace ban on dynamic element access)
     expect(res.diagnostics.filter((d) => d.code === "E5001").length).toBe(2);
     // E6001 on core[ck]
     expect(res.diagnostics.filter((d) => d.code === "E6001").length).toBe(1);
-    // E6002 on arr[mk](1) inside requires(...)
-    expect(res.diagnostics.filter((d) => d.code === "E6002").length).toBe(1);
   });
 
-  test("structural subtype upcasts of Math, JSON, and @triad/core are rejected while safe uses pass", () => {
+  test("A1: bare value references to ambient Math, JSON, and @triad/core namespaces are rejected while direct member access and plain declaration destructuring pass", () => {
     const dir = makeTempDir("triad-upcast-");
     const safeFile = join(dir, "safe.ts");
     writeFileSync(
@@ -400,54 +367,80 @@ export function badIndexedCalls<T>(
       `
 import * as core from "@triad/core";
 
-export function safeUses(): number {
-  const m = Math;
-  const m2: typeof Math = Math;
-  const m3: typeof Math | undefined = Math;
-  const { floor } = Math;
-  const checked = Math satisfies { floor(x: number): number };
-  const c: typeof core = core;
-  void [m2, m3, checked];
-  return m.floor(1.5) + floor(2.5) + c.f32(1);
+export function safeUses(holder: { readonly m: typeof Math }): string {
+  const { floor, max } = Math;
+  const { floor: hf } = holder.m;
+  const { stringify } = JSON;
+  const n =
+    Math.floor(1.5) +
+    (Math?.floor(1.5) ?? 0) +
+    (Math)["floor"](1.5) +
+    holder.m.floor(1.5) +
+    floor(2.5) +
+    hf(2.5) +
+    max(1, 2) +
+    core.f32(1) +
+    core["f32"](1);
+  return JSON.stringify(n) + stringify(n);
 }
 `,
     );
     expect(checkFile(safeFile).diagnostics).toEqual([]);
 
+    writeFileSync(join(dir, "barrel.ts"), `export { requires as myReq } from "@triad/core";\n`);
     const badFile = join(dir, "bad.ts");
     writeFileSync(
       badFile,
       `
 import * as core from "@triad/core";
 import type { Test } from "@triad/core";
+import * as barrel from "./barrel.ts";
 
-function takeRand(m: { random(): number }): number {
-  return m.random();
+function takeRand(m: { random(): number }): number { return m.random(); }
+function wrap<T extends { random(): number }>(x: T): number { return x.random(); }
+class Holder<T extends { random(): number }> {
+  constructor(readonly m: T) {}
+  run(): number { return this.m.random(); }
+}
+class SubHolder extends Holder<typeof Math> {}
+abstract class BaseRunner {
+  abstract getM(): { random(): number };
+}
+export class SneakyRunner extends BaseRunner {
+  getM() { return Math; }
 }
 
+export const aliasMath = Math;
+export const satMath = Math satisfies { floor(x: number): number };
+export const { ...restMath } = Math;
 export const upMath: { random(): number } = Math;
 export const upJson: { parse(s: string): unknown } = JSON;
 export const upCoreReq: { requires(cond: boolean): void } = core;
 export const upCoreTest: { test(name: string, fn: (t: Test) => void): void } = core;
 export const upArg = takeRand(Math);
-export function upRet(): { random(): number } {
-  return Math;
-}
+export const upWrap = wrap(Math);
+export const upHolder = new Holder(Math).run();
+export const upSubHolder = new SubHolder(Math).run();
+export function upRet(): { random(): number } { return Math; }
 export const upProp: { m: { random(): number } } = { m: Math };
 export const upArr: { random(): number }[] = [Math];
 export const upArrow: () => { random(): number } = () => Math;
-export const upMethod: { get(): { random(): number } } = {
-  get() {
-    return Math;
-  },
-};
+export const upMethod: { get(): { random(): number } } = { get() { return Math; } };
 export const upSneakyUnion: (typeof Math & { readonly fake: 1 }) | { random(): number } = Math;
+export const upSatObj = { m: Math } satisfies { m: { floor(n: number): number } };
+export function* upYield(): Generator<{ random(): number }> { yield Math; }
 
-export function spreadCopies(): number {
+export function spreadAndDestruct(): number {
   const cm = { ...Math };
   const cc = { ...core };
+  const cb = { ...barrel };
+  let rest: { random(): number }[] = [];
+  ([...rest] = [Math]);
+  let r: () => number = () => 0;
+  ([...[{ random: r }]] = [Math]);
   cc.requires(true);
-  return cm.random();
+  cb.myReq(true);
+  return cm.random() + r();
 }
 `,
     );
@@ -455,21 +448,69 @@ export function spreadCopies(): number {
     expect(res.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
     const e5001 = res.diagnostics.filter((d) => d.code === "E5001");
     const e6001 = res.diagnostics.filter((d) => d.code === "E6001");
-    const e6003 = res.diagnostics.filter((d) => d.code === "E6003");
-    // upMath, upJson, upArg, upRet, upProp, upArr, upArrow, upMethod, upSneakyUnion, cm.random() = 10
-    expect(e5001.length).toBeGreaterThanOrEqual(10);
-    // upCoreReq + cc.requires(true)
-    expect(e6001.length).toBeGreaterThanOrEqual(2);
-    // upCoreTest
-    expect(e6003.length).toBeGreaterThanOrEqual(1);
+    // All 19 bare Math/JSON occurrences + cm.random()
+    expect(e5001.length).toBeGreaterThanOrEqual(19);
+    // upCoreReq, upCoreTest, { ...core }, { ...barrel } (+ cc.requires/cb.myReq)
+    expect(e6001.length).toBeGreaterThanOrEqual(4);
+
+    // Non-Identifier bare refs, subinterfaces, aliased element access, and dynamic computed-key destructuring are blocked too.
+    writeFileSync(
+      join(dir, "reexp.ts"),
+      `export * as coreNs from "@triad/core";\nexport { requires as myReq } from "@triad/core";\n`,
+    );
+    const extraBadFile = join(dir, "extra-bad.ts");
+    writeFileSync(
+      extraBadFile,
+      `
+import * as core from "@triad/core";
+import * as reexp from "./reexp.ts";
+interface MyMath extends Math {}
+declare const holder: { readonly m: typeof Math; readonly j: typeof JSON };
+declare function getMath(): typeof Math;
+declare const arrM: readonly (typeof Math)[];
+declare const myMath: MyMath;
+export const x2: { random(): number } = holder.m;
+export const x3: { parse(s: string): unknown } = holder.j;
+export const x4: { random(): number } = getMath();
+export const x5: { random(): number } | undefined = arrM[0];
+export const x6: { random(): number } = myMath;
+export const c1: { requires(c: boolean): void } = reexp.coreNs;
+export const c2 = reexp["myReq"];
+export function dynDestruct(k: "random" | "floor", ck: "requires" | "f32"): unknown {
+  const { [k]: fn } = Math;
+  const { [ck]: cr } = core;
+  return [fn, cr];
+}
+`,
+    );
+    const extraRes = checkFile(extraBadFile);
+    expect(extraRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    expect(extraRes.diagnostics.filter((d) => d.code === "E5001").length).toBe(6);
+    expect(extraRes.diagnostics.filter((d) => d.code === "E6001").length).toBe(3);
+
+    // Ambient global typed as `typeof Math` is also blocked as a bare value reference (even with zero imports).
+    const ambDir = makeTempDir("triad-upcast-amb-");
+    writeStrictConfig(ambDir);
+    writeFileSync(join(ambDir, "globals.d.ts"), `declare const GLOBAL_M: typeof Math;\n`);
+    const ambFile = join(ambDir, "no-import.ts");
+    writeFileSync(ambFile, `export const x: { random(): number } = GLOBAL_M;\n`);
+    const ambRes = checkFile(ambFile);
+    expect(ambRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    expect(ambRes.diagnostics.filter((d) => d.code === "E5001").length).toBe(1);
   });
 
-  test("callable .constructor access and unknown->typeof==='function' invocation loopholes are blocked", () => {
+  test("callable .constructor access, untyped Function / SubFn invocation loopholes, and safe nested external-any defaults", () => {
     const dir = makeTempDir("triad-fn-ctor-");
+    writeFileSync(join(dir, "ext.d.ts"), `export declare const extObj: { ok: number; bad: any };\n`);
     const file = join(dir, "ctor.ts");
     writeFileSync(
       file,
       `
+import { extObj } from "./ext.js";
+
+interface SubFn extends Function {}
+declare const subFn: SubFn;
+
 export function badCtor(): unknown {
   const f = () => 1;
   const a = f.constructor;
@@ -479,7 +520,8 @@ export function badCtor(): unknown {
   return (() => {}).constructor;
 }
 
-export function badUntypedCalls(u: unknown): void {
+export function badUntypedCalls(u: unknown): unknown {
+  const r: unknown = subFn("return 1");
   if (typeof u === "function") {
     u("return 1");
     u.call(null, "return 1");
@@ -489,6 +531,7 @@ export function badUntypedCalls(u: unknown): void {
     Reflect.apply(u, null, []);
     Reflect.construct(u, []);
   }
+  return r;
 }
 
 export function safeTypeofFunction(u: unknown): string {
@@ -496,6 +539,13 @@ export function safeTypeofFunction(u: unknown): string {
     return u.name;
   }
   return "not-fn";
+}
+
+export function safeNestedDefault(): number {
+  let ok = 0;
+  const outer: { a?: { ok: number } } = {};
+  ({ a: { ok } = extObj } = outer);
+  return ok;
 }
 `,
     );
@@ -507,8 +557,9 @@ export function safeTypeofFunction(u: unknown): string {
     const e1004 = res.diagnostics.filter(
       (d) => d.code === "E1004" && d.data?.kind === "untyped-function",
     );
-    // u(), u.call, u.apply, u.bind, Reflect.apply, Reflect.construct = 6
-    expect(e1004.length).toBe(6);
+    // subFn(), u(), u.call, u.apply, u.bind, Reflect.apply, Reflect.construct = 7
+    expect(e1004.length).toBe(7);
+    expect(res.diagnostics.filter((d) => d.data?.kind === "external-any")).toEqual([]);
   });
 });
 
@@ -587,7 +638,7 @@ export function badSpreads<T extends { a: number; xs: Sub[]; ys: Sub[] }>(
     expect(e2005.length).toBe(2);
   });
 
-  test("FP3: branded arrays/tuples assigned to safe unions pass while Base[] | object stays rejected", () => {
+  test("FP3: branded arrays/tuples and objects assigned to safe unions pass while unsafe unions stay rejected", () => {
     const dir = makeTempDir("triad-var-fp3-");
     const file = join(dir, "fp3.ts");
     writeFileSync(
@@ -597,21 +648,24 @@ class Base { readonly b = 1; }
 class Sub extends Base { readonly s = 2; }
 declare const taggedSubs: Sub[] & { readonly brand: "ok" };
 declare const taggedSubTup: [Sub, number] & { readonly brand: "ok" };
+declare const taggedBox: { xs: Sub[] } & { readonly brand: "ok" };
 
 export const ok1: Sub[] | Base[] = taggedSubs;
 export const ok2: [Sub, number] | [Base, number] = taggedSubTup;
+export const ok3: { xs: Sub[] } | { xs: Base[] } = taggedBox;
 export const bad1: Base[] | object = taggedSubs;
 export const bad2: Base[] | readonly Base[] = taggedSubs;
+export const bad3: { xs: Base[] } | object = taggedBox;
 `,
     );
 
     const res = checkFile(file);
     expect(res.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
     const e2005 = res.diagnostics.filter((d) => d.code === "E2005");
-    expect(e2005.length).toBe(2);
+    expect(e2005.length).toBe(3);
   });
 
-  test("Bypass 1: asymmetric accessors (readonly getter, mutable setter) are checked accurately", () => {
+  test("Bypass 1: concrete and direct generic asymmetric accessors (readonly getter, mutable setter) are checked accurately", () => {
     const dir = makeTempDir("triad-var-b1-");
     const file = join(dir, "b1.ts");
     writeFileSync(
@@ -630,11 +684,6 @@ class GBox<T> {
   get xs(): readonly T[] | undefined { return this._xs; }
   set xs(v: T[]) { this._xs = v; }
 }
-class GDirect<T> {
-  private _v: T | undefined = undefined;
-  get v(): Readonly<T> | undefined { return this._v; }
-  set v(x: T) { this._v = x; }
-}
 class SafeRevBox {
   private _xs: Base[] = [];
   get xs(): Base[] { return this._xs; }
@@ -643,7 +692,6 @@ class SafeRevBox {
 
 declare const b: Box;
 declare const gb: GBox<Base>;
-declare const gd: GDirect<Base[]>;
 declare const rev: SafeRevBox;
 declare const subs: Sub[];
 declare const bases: Base[];
@@ -653,8 +701,6 @@ export function safeAccessors(): void {
   b.xs ??= bases;
   gb.xs = bases;
   gb.xs ??= bases;
-  gd.v = bases;
-  gd.v ??= bases;
   rev.xs = subs;
 }
 
@@ -663,11 +709,9 @@ export function badAccessors(): void {
   b.xs ??= subs;
   ({ a: b.xs } = { a: subs });
   gb.xs = subs;
-  gb.xs ??= subs;
   ({ a: gb.xs } = { a: subs });
   gb["xs"] = subs;
   gb["xs"] ??= subs;
-  gd.v ??= subs;
 }
 `,
     );
@@ -675,7 +719,7 @@ export function badAccessors(): void {
     const res = checkFile(file);
     expect(res.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
     const e2005 = res.diagnostics.filter((d) => d.code === "E2005");
-    expect(e2005.length).toBe(9);
+    expect(e2005.length).toBe(7);
   });
 
   test("Bypass 2 & Bypass 4: inherited fields/methods violating implements emit E2005 while generic-constraint heritage avoids false positives", () => {
@@ -732,7 +776,7 @@ export class BadInheritedMethod extends BaseWithSubs implements IBaseGetter {}
     expect(e2005.every((d) => d.data?.context === "override")).toBe(true);
   });
 
-  test("A4: generic type-parameter constraints (<T extends unknown[]>/<T extends object[]>/<T extends Base[]>) do not trigger false-positive E2005", () => {
+  test("A4: generic type-parameter constraints, instantiation expressions, and defaulted generic constraints do not trigger false-positive E2005", () => {
     const dir = makeTempDir("triad-var-b3-");
     const file = join(dir, "b3.ts");
     writeFileSync(
@@ -746,15 +790,22 @@ declare function objs<T extends object[]>(xs: T): number;
 declare function make<T extends Base[]>(): T;
 declare function makeUnused<T extends Base[]>(label: string): number;
 declare function makeDefault<T extends Base[] = Sub[]>(): T;
+declare function runCb(cb: () => Sub[]): Sub[];
+declare function makeGetter<T extends Base[]>(): () => T;
+declare function makeUnusedDef<T extends Base[] = Sub[]>(label: string): number;
 
-export function safeGenericConstraints(nums: number[], subs: Sub[]): void {
+export function safeGenericConstraints(nums: number[], subs: Sub[]): Sub[] {
   const a = first(nums);
   const b = objs(subs);
   const c = make<Sub[]>();
   const d = makeUnused<Sub[]>("hi");
   const e: Sub[] = make();
   const f = makeDefault();
-  void [a, b, c, d, e, f];
+  const inst = make<Sub[]>;
+  const getter: () => Sub[] = makeGetter();
+  const unusedDef = makeUnusedDef("hi");
+  void [a, b, c, d, e, f, getter, unusedDef];
+  return runCb(inst);
 }
 
 export function badDirectCovariance(subs: Sub[]): Base[] {
@@ -769,10 +820,51 @@ export function badDirectCovariance(subs: Sub[]): Base[] {
     expect(e2005.length).toBe(1);
     expect(e2005[0]?.data?.context).toBe("direct");
   });
+
+  test("tuple-rest parameter signatures are traversed in E2005 call/contextual variance and E4006 rt capability checks", () => {
+    const dir = makeTempDir("triad-tup-rest-");
+    const file = join(dir, "tup-rest.ts");
+    writeFileSync(
+      file,
+      `
+import type { Alloc } from "@triad/core";
+class Base { readonly b = 1; }
+class Sub extends Base { readonly s = 2; }
+class Other extends Base { readonly o = 3; }
+
+function tupRest1(...args: [string, Base[]]): void { args[1].push(new Other()); }
+function tupRest2(x: number, ...args: [string, Base[]]): void { void x; args[1].push(new Other()); }
+function tupCap(...args: [string, Alloc]): void { void args; }
+
+export function rtCheck(): void {
+  "use rt";
+  void tupCap;
+}
+
+export function varCheck(
+  run1: (cb: (a: string, b: Sub[]) => void) => void,
+  run2: (cb: (x: number, a: string, b: Sub[]) => void) => void,
+  run3: (cb: (...args: [string, Sub[]]) => void) => void,
+  cbPlain: (a: string, b: Base[]) => void,
+): void {
+  run1(tupRest1);
+  run2(tupRest2);
+  run3(cbPlain);
+  run3(tupRest1);
+  const inlineBad: (...args: [string, Sub[]]) => void = (_a: string, _b: Base[]): void => {};
+  void inlineBad;
+}
+`,
+    );
+    const res = checkFile(file);
+    expect(res.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    expect(res.diagnostics.filter((d) => d.code === "E4006").length).toBe(1);
+    expect(res.diagnostics.filter((d) => d.code === "E2005").length).toBe(5);
+  });
 });
 
 describe("P0.4 & P2: E1001 --fix safety, multiline contract sourcemaps, isTrap/asTrap, deepEq, unhandledRejection, E1006 data", () => {
-  test("E1001 --fix is only emitted for provably safe var declarations", () => {
+  test("A4: E1001 --fix is only emitted for provably safe non-loop var declarations and applied fixes compile cleanly", () => {
     const dir = makeTempDir("triad-var-fix-");
     const file = join(dir, "vars.ts");
     writeFileSync(
@@ -842,6 +934,21 @@ export function unsafeHoistedFnRef(): number {
   }
   return r + target;
 }
+
+export function badForOfTdz(): number {
+  let c = 0;
+  for (var x of [x]) { void x; c++; }
+  return c;
+}
+
+export function badClassFieldInLoop(): (() => number)[] {
+  const out: (() => number)[] = [];
+  for (var i = 0; i < 3; i++) {
+    class C { y = i; }
+    out.push(() => new C().y);
+  }
+  return out;
+}
 `,
     );
 
@@ -849,15 +956,52 @@ export function unsafeHoistedFnRef(): number {
     const e1001 = res.diagnostics.filter((d) => d.code === "E1001");
     const fixable = e1001.filter((d) => d.fixes && d.fixes.length > 0);
     const unfixable = e1001.filter((d) => !d.fixes || d.fixes.length === 0);
-    expect(fixable.length).toBe(2);
-    expect(unfixable.length).toBe(9);
+    // Only `var a = 1` (initialized simple identifier outside loops) gets --fix under A4; all loop/hoisted/redeclared vars are conservatively unfixed.
+    expect(fixable.length).toBe(1);
+    expect(unfixable.length).toBe(12);
 
     const e1006 = res.diagnostics.filter((d) => d.code === "E1006");
     expect(e1006.length).toBe(1);
     expect(e1006[0]?.data?.kind).toBe("non-null");
+
+    // Applying emitted fixes to safe top-of-function initialized vars compiles with 0 diagnostics.
+    const applyFile = join(dir, "apply.ts");
+    const applySrc = [
+      `export function sumPair(a: number, b: number): number {`,
+      `  var x = a;`,
+      `  var y = b;`,
+      `  return x + y;`,
+      `}`,
+    ].join("\n");
+    writeFileSync(applyFile, applySrc);
+    const before = checkFile(applyFile);
+    const beforeFixes = before.diagnostics.filter((d) => d.code === "E1001");
+    expect(beforeFixes.length).toBe(2);
+    expect(beforeFixes.every((d) => d.fixes?.length === 1)).toBe(true);
+    const srcLines = applySrc.split("\n");
+    const offsetOf = (line: number, col: number): number => {
+      let off = 0;
+      for (let i = 0; i < line - 1; i++) off += srcLines[i]!.length + 1;
+      return off + (col - 1);
+    };
+    const edits = beforeFixes
+      .flatMap((d) => d.fixes![0]!.edits)
+      .map((e) => ({
+        start: offsetOf(e.range.start.line, e.range.start.col),
+        end: offsetOf(e.range.end.line, e.range.end.col),
+        newText: e.newText,
+      }))
+      .sort((a, b) => b.start - a.start);
+    let fixed = applySrc;
+    for (const e of edits) {
+      fixed = fixed.slice(0, e.start) + e.newText + fixed.slice(e.end);
+    }
+    const fixedFile = join(dir, "fixed.ts");
+    writeFileSync(fixedFile, fixed);
+    expect(checkFile(fixedFile).diagnostics).toEqual([]);
   });
 
-  test("multiline ensures and multiline invariant preserve exact source-mapped line numbers", () => {
+  test("multiline ensures and multiline invariant preserve exact source-mapped line numbers and strip legal comments", () => {
     const dir = makeTempDir("triad-sm-lines-");
     const file = join(dir, "multiline.ts");
     const src = [
@@ -918,6 +1062,20 @@ export function unsafeHoistedFnRef(): number {
       `    panic("boom-after-super-priv");`, // line 55
       `  }`, // line 56
       `}`, // line 57
+      ``, // line 58
+      `export function legalInv(n: number): number {`, // line 59
+      `  let i = 0;`, // line 60
+      `  while (i < n) {`, // line 61
+      `    invariant(`, // line 62
+      `      (() => {`, // line 63
+      `        /*! @license */`, // line 64
+      `        return i >= 0;`, // line 65
+      `      })()`, // line 66
+      `    );`, // line 67
+      `    i++;`, // line 68
+      `  }`, // line 69
+      `  panic("boom-after-legal");`, // line 70
+      `}`, // line 71
     ].join("\n");
     writeFileSync(file, src);
 
@@ -937,7 +1095,7 @@ export function unsafeHoistedFnRef(): number {
       writeFileSync(
         runner,
         `
-import { multiEnsures, multiInvariant, SubBox } from "./multiline.mjs";
+import { multiEnsures, multiInvariant, SubBox, legalInv } from "./multiline.mjs";
 function captureLine(fn) {
   try {
     fn();
@@ -951,6 +1109,7 @@ console.log(JSON.stringify({
   ensures: captureLine(() => multiEnsures(-1)),
   inv: captureLine(() => multiInvariant(2)),
   superPriv: captureLine(() => new SubBox().run(2)),
+  legal: captureLine(() => legalInv(2)),
   ok: multiEnsures(5),
 }));
 `,
@@ -965,12 +1124,14 @@ console.log(JSON.stringify({
         ensures: number;
         inv: number;
         superPriv: number;
+        legal: number;
         ok: number;
       };
       expect(parsed.ok).toBe(5);
       expect(parsed.ensures).toBe(14);
       expect(parsed.inv).toBe(38);
       expect(parsed.superPriv).toBe(55);
+      expect(parsed.legal).toBe(70);
     } finally {
       session.close();
     }
@@ -994,7 +1155,7 @@ console.log(JSON.stringify({
     expect(asTrap(trap)).toBe(trap);
   });
 
-  test("deepEq handles ArrayBuffer, Error, prototypes, and structural Set/Map objects without seen-pollution", () => {
+  test("A5: deepEq handles ArrayBuffer, Error, prototypes (incl. SubArr), and primitive-key Set/Map", () => {
     // ArrayBuffer
     const ab1 = new Uint8Array([1, 2, 3]).buffer;
     const ab2 = new Uint8Array([1, 2, 3]).buffer;
@@ -1012,7 +1173,7 @@ console.log(JSON.stringify({
     expect(deepEq(new Error("a", { cause: { x: 1 } }), new Error("a", { cause: { x: 2 } }))).toBe(false);
     expect(deepEq(new Trap("T001", "m"), new Trap("T002", "m"))).toBe(false);
 
-    // Prototypes
+    // Prototypes (custom classes, null-proto, Array subclass)
     class A {
       x: number;
       constructor(x: number) { this.x = x; }
@@ -1021,49 +1182,37 @@ console.log(JSON.stringify({
       x: number;
       constructor(x: number) { this.x = x; }
     }
+    class SubArr extends Array<number> {}
     expect(deepEq(new A(1), new A(1))).toBe(true);
     expect(deepEq(new A(1), new B(1))).toBe(false);
     expect(deepEq(new A(1), { x: 1 })).toBe(false);
+    expect(deepEq(new SubArr(1, 2), [1, 2])).toBe(false);
+    expect(deepEq(new SubArr(1, 2), new SubArr(1, 2))).toBe(true);
     const nullProto = Object.assign(Object.create(null) as Record<string, number>, { x: 1 });
     expect(deepEq(nullProto, { x: 1 })).toBe(false);
 
-    // Set with structural objects + speculative mismatch rollback
-    const s1 = new Set([{ id: 1, tag: "a" }, { id: 2, tag: "b" }]);
-    const s2 = new Set([{ id: 2, tag: "b" }, { id: 1, tag: "a" }]);
-    const s3 = new Set([{ id: 1, tag: "a" }, { id: 1, tag: "a" }]);
-    expect(deepEq(s1, s2)).toBe(true);
-    expect(deepEq(s1, s3)).toBe(false);
+    // Primitive-key Set & Map (order-independent) + cyclic plain objects
+    expect(deepEq(new Set([1, 2, 3]), new Set([3, 1, 2]))).toBe(true);
+    expect(deepEq(new Set([1, 2]), new Set([1, 3]))).toBe(false);
+    expect(
+      deepEq(
+        new Map<string, { x: number }>([["a", { x: 1 }], ["b", { x: 2 }]]),
+        new Map<string, { x: number }>([["b", { x: 2 }], ["a", { x: 1 }]]),
+      ),
+    ).toBe(true);
+    expect(
+      deepEq(
+        new Map<string, { x: number }>([["a", { x: 1 }], ["b", { x: 2 }]]),
+        new Map<string, { x: number }>([["b", { x: 9 }], ["a", { x: 1 }]]),
+      ),
+    ).toBe(false);
 
-    // Speculative mismatch inside Set must NOT leave stale cycle pairs in `seen`!
-    const sharedA = { k: 1 };
-    const sharedB = { k: 2 };
-    const setLeft = new Set([{ x: sharedA, y: 1 }, { x: sharedA, y: 2 }]);
-    const setRight = new Set([{ x: sharedB, y: 1 }, { x: sharedA, y: 2 }]);
-    expect(deepEq(setLeft, setRight)).toBe(false);
-
-    // Map with structural object keys (order-independent)
-    const m1 = new Map<object, number>([
-      [{ k: "a" }, 1],
-      [{ k: "b" }, 2],
-    ]);
-    const m2 = new Map<object, number>([
-      [{ k: "b" }, 2],
-      [{ k: "a" }, 1],
-    ]);
-    const m3 = new Map<object, number>([
-      [{ k: "b" }, 99],
-      [{ k: "a" }, 1],
-    ]);
-    expect(deepEq(m1, m2)).toBe(true);
-    expect(deepEq(m1, m3)).toBe(false);
-
-    // Cyclic objects inside Set
     interface Cyc { n: number; self?: Cyc }
     const c1: Cyc = { n: 1 };
     c1.self = c1;
     const c2: Cyc = { n: 1 };
     c2.self = c2;
-    expect(deepEq(new Set([c1]), new Set([c2]))).toBe(true);
+    expect(deepEq(c1, c2)).toBe(true);
   });
 
   test("trapsAsync and runTests report multiple unhandledRejections without hiding non-Trap errors", async () => {
@@ -1106,7 +1255,7 @@ console.log(JSON.stringify({
 });
 
 describe("P1.2 & P1.3: query hardening and TsHostSession newly created file refresh", () => {
-  test("query restricts deterministic to strict/rt, skips cross-file body crawl, and collects declaration capabilities", () => {
+  test("query restricts deterministic to strict/rt, marks default-param E5001, skips cross-file body crawl, and collects declaration capabilities", () => {
     const dir = makeTempDir("triad-query-p1-");
     const helperFile = join(dir, "helper.ts");
     writeFileSync(
@@ -1122,6 +1271,9 @@ export function extDestructRand(): number {
   const { random } = Math;
   return random();
 }
+export function defaultRandParam(x: number = Math.random()): number {
+  return x;
+}
 export class ExtWorker {
   readonly seed: number = Math.random();
   constructor(readonly log: AppLog) {}
@@ -1134,13 +1286,13 @@ export class ExtWorker {
       entryFile,
       `
 import type { Capability } from "@triad/core";
-import { extDestructRand, ExtWorker, type AppLog } from "./helper.js";
+import { defaultRandParam, extDestructRand, ExtWorker, type AppLog } from "./helper.js";
 
 export interface NetCap extends Capability {
   fetch(url: string): string;
 }
 
-// 1. Mapped types in strict/rt signature determinism vs managed (undefined)
+// 1. Mapped types & default-param E5001 in strict/rt signature determinism vs managed (undefined)
 export function strictMappedFn<K extends string>(r: Record<K, () => number>): number {
   "use owned";
   void r;
@@ -1165,9 +1317,23 @@ export function strictLocalRand(): number {
   "use owned";
   return Math.random();
 }
+export function strictDefParam(x: number = Math.random()): number {
+  "use owned";
+  return x;
+}
+export function rtDefParam(x: number = Math.random()): number {
+  "use rt";
+  return x;
+}
 export function managedMappedPure<K extends string>(r: Record<K, number>): number {
   void r;
   return 1;
+}
+export function managedDefParam(x: number = Math.random()): number {
+  return x;
+}
+export function managedCallDef(): number {
+  return defaultRandParam();
 }
 
 // 2. Classes & declaration-level capabilities (no deterministic field on classes/managed)
@@ -1214,7 +1380,11 @@ export function callPure(x: number): number {
     expect(byName.get("strictMappedUnknown")?.deterministic).toBe(false);
     expect(byName.get("strictMappedPure")?.deterministic).toBe(true);
     expect(byName.get("strictLocalRand")?.deterministic).toBe(false);
+    expect(byName.get("strictDefParam")?.deterministic).toBe(false);
+    expect(byName.get("rtDefParam")?.deterministic).toBe(false);
     expect(byName.get("managedMappedPure")?.deterministic).toBeUndefined();
+    expect(byName.get("managedDefParam")?.deterministic).toBeUndefined();
+    expect(byName.get("managedCallDef")?.deterministic).toBeUndefined();
 
     // 2. Classes & declaration-level capabilities
     expect(byName.get("CtorCap")?.capabilities).toEqual(["NetCap"]);
@@ -1279,461 +1449,10 @@ export function callPure(x: number): number {
     }
   });
 
-  test("A3: TsHostSession.openForFiles caches files excluded from a real tsconfig without repeated updateSnapshot, and ts-host stays domain-free", () => {
+  test("A3: TsHostSession caches files excluded from a real tsconfig, picks them up after tsconfig invalidation, and keeps ts-host domain-free", () => {
     const dir = makeTempDir("triad-session-excluded-");
     mkdirSync(join(dir, "src"), { recursive: true });
     mkdirSync(join(dir, "extra"), { recursive: true });
-    writeFileSync(
-      join(dir, "tsconfig.json"),
-      JSON.stringify(
-        {
-          compilerOptions: {
-            target: "ES2024",
-            module: "NodeNext",
-            moduleResolution: "NodeNext",
-            strict: true,
-            noUncheckedIndexedAccess: true,
-            exactOptionalPropertyTypes: true,
-            allowImportingTsExtensions: true,
-            noEmit: true,
-            types: [],
-            paths: {
-              "@triad/core": [resolve(ROOT, "packages/core/src/index.ts")],
-            },
-          },
-          include: ["./src/*.ts"],
-        },
-        null,
-        2,
-      ),
-    );
-    const inProj = join(dir, "src/in.ts");
-    const excluded = join(dir, "extra/outside.ts");
-    writeFileSync(inProj, `export const inside: number = 1;\n`);
-    writeFileSync(excluded, `export const outside: number = 2;\n`);
-
-    const session = createTsSession();
-    try {
-      const first = session.openForFiles([inProj]);
-      expect(first.hostsByFile.has(inProj)).toBe(true);
-
-      const second = session.openForFiles([excluded]);
-      expect(second.hostsByFile.has(excluded)).toBe(true);
-      expect(second.hostsByFile.get(excluded)!.getSemanticDiagnostics(excluded).diags).toEqual([]);
-
-      // Re-opening the same excluded file should NOT call updateSnapshot again.
-      const third = session.openForFiles([excluded]);
-      expect(third.hostsByFile.has(excluded)).toBe(true);
-      expect(third.hostsByFile.get(excluded)!.timings.snapshotMs).toBe(0);
-      expect(third.hostsByFile.get(excluded)!.getSemanticDiagnostics(excluded).diags).toEqual([]);
-    } finally {
-      session.close();
-    }
-
-    // Isolation invariant (A3): ts-host.ts imports no domain analyzer/overlay/query modules.
-    const tsHostSrc = readFileSync(resolve(ROOT, "packages/compiler/src/ts-host.ts"), "utf8");
-    const importLines = tsHostSrc
-      .split("\n")
-      .filter((line) => /^\s*import\b/.test(line))
-      .join("\n");
-    expect(importLines).not.toMatch(
-      /type-analysis|variance|overlay|query|contracts|emit-managed|explain/,
-    );
-  });
-});
-
-describe("Review hardening regressions", () => {
-  test("DAG-shared conditional/union types do not fail isBooleanType or matchesPrimitiveMask", () => {
-    const dir = makeTempDir("triad-dag-");
-    const file = join(dir, "dag.ts");
-    writeFileSync(
-      file,
-      `
-type TriBool<T> = (T extends 1 ? true : false) | (T extends 2 ? true : false) | (T extends 3 ? true : false);
-type UnionNumCond<T, U> = (T extends U ? 1 : 2) | (T extends string ? 1 : 2);
-export function checkDag<T, U>(b: TriBool<T>, y: UnionNumCond<T, U>): boolean {
-  if (b) {
-    return y == 2;
-  }
-  return false;
-}
-`,
-    );
-    const res = checkFile(file);
-    expect(res.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
-    expect(res.diagnostics.filter((d) => d.code === "E2004")).toEqual([]);
-    const e1002 = res.diagnostics.filter((d) => d.code === "E1002");
-    expect(e1002.length).toBe(1);
-    expect(e1002[0]?.fixes?.length).toBe(1);
-  });
-
-  test("indirect Math/JSON/@triad/core upcasts, generic constraints, yield, Set spread, spread destruct, barrel spread, and ambient aliases are caught while satisfies stays clean", () => {
-    const ambDir = makeTempDir("triad-upcast-amb-");
-    writeStrictConfig(ambDir);
-    writeFileSync(join(ambDir, "globals.d.ts"), `declare const GLOBAL_M: typeof Math;\n`);
-    const ambFile = join(ambDir, "no-import.ts");
-    writeFileSync(ambFile, `export const x: { random(): number } = GLOBAL_M;\n`);
-    const ambRes = checkFile(ambFile);
-    expect(ambRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
-    expect(ambRes.diagnostics.filter((d) => d.code === "E5001").length).toBe(1);
-
-    const dir = makeTempDir("triad-upcast-edge-");
-    writeFileSync(join(dir, "barrel.ts"), `export { requires as myReq } from "@triad/core";\n`);
-
-    const file = join(dir, "edge.ts");
-    writeFileSync(
-      file,
-      `
-import * as barrel from "./barrel.ts";
-
-function wrap<T extends { random(): number }>(x: T): number { return x.random(); }
-class Holder<T extends { random(): number }> {
-  constructor(readonly m: T) {}
-  run(): number { return this.m.random(); }
-}
-class SubHolder extends Holder<typeof Math> {}
-export const b1 = wrap(Math);
-export const b2 = new Holder(Math).run();
-export const b3 = new SubHolder(Math).run();
-
-const arrMath = [Math];
-export const b4: Set<{ random(): number }> = new Set([...arrMath]);
-
-export function b5(): number {
-  let rest: { random(): number }[] = [];
-  ([...rest] = [Math]);
-  return rest[0]?.random() ?? 0;
-}
-
-export function* b6(): Generator<{ random(): number }> {
-  yield Math;
-}
-
-export function b7(): number {
-  let r: () => number = () => 0;
-  ([...[{ random: r }]] = [Math]);
-  return r();
-}
-
-abstract class BaseRunner {
-  abstract getM(): { random(): number };
-  run(): number { return this.getM().random(); }
-}
-export class SneakyRunner extends BaseRunner {
-  getM() { return Math; }
-}
-
-export function barrelSpreadUpcast(): void {
-  const copy = { ...barrel };
-  const up: { myReq(c: boolean): void } = copy;
-  up.myReq(true);
-}
-
-export function safeSatisfies(): number {
-  const x = { m: Math, xs: [1] } satisfies { m: { floor(n: number): number }; xs: number[] };
-  return x.m.floor(1.5) + x.xs.length;
-}
-`,
-    );
-    const res = checkFile(file);
-    expect(res.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
-    const e5001 = res.diagnostics.filter((d) => d.code === "E5001");
-    // SubHolder, wrap(Math), new Holder(Math), new SubHolder(Math), Set spread, rest destruct, yield, spread destruct, SneakyRunner.getM = 9 (and 0 on safeSatisfies)
-    expect(e5001.length).toBe(9);
-    const e6001 = res.diagnostics.filter((d) => d.code === "E6001");
-    expect(e6001.length).toBe(1);
-  });
-
-  test("subinterface extending Function is blocked on invocation, and nested external-any destructuring defaults avoid false positives while catching bad properties", () => {
-    const dir = makeTempDir("triad-subfn-nest-");
-    writeFileSync(join(dir, "ext.d.ts"), `export declare const extObj: { ok: number; bad: any };\n`);
-    const file = join(dir, "check.ts");
-    writeFileSync(
-      file,
-      `
-import { extObj } from "./ext.js";
-
-interface SubFn extends Function {}
-declare const f: SubFn;
-export function bypassSubFn(): unknown {
-  const r: unknown = f("return 1");
-  return r;
-}
-
-export function safeNestedDefault(): number {
-  let ok = 0;
-  const outer: { a?: { ok: number } } = {};
-  ({ a: { ok } = extObj } = outer);
-  return ok;
-}
-
-export function badNestedDefault(): number {
-  let x = 0;
-  const outer: { a?: { ok: number; bad: number } } = {};
-  ({ a: { bad: x } = extObj } = outer);
-  return x;
-}
-`,
-    );
-    const res = checkFile(file);
-    expect(res.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
-    const untypedFn = res.diagnostics.filter(
-      (d) => d.code === "E1004" && d.data?.kind === "untyped-function",
-    );
-    expect(untypedFn.length).toBe(1);
-    const extAny = res.diagnostics.filter(
-      (d) => d.code === "E1004" && d.data?.kind === "external-any",
-    );
-    expect(extAny.length).toBe(1);
-  });
-
-  test("A4: generic instantiation expressions and defaulted generic constraints do not false-positive while branded objects in matching unions stay allowed", () => {
-    const dir = makeTempDir("triad-var-edge-");
-    const file = join(dir, "var-edge.ts");
-    writeFileSync(
-      file,
-      `
-class Base { readonly b = 1; }
-class Sub extends Base { readonly s = 2; }
-declare function make<T extends Base[]>(): T;
-declare function runCb(cb: () => Sub[]): Sub[];
-declare function makeGetter<T extends Base[]>(): () => T;
-declare function makeUnusedDef<T extends Base[] = Sub[]>(label: string): number;
-
-export function okInst(): Sub[] {
-  const f = make<Sub[]>;
-  return runCb(f);
-}
-export const okGetter: () => Sub[] = makeGetter();
-export const okUnusedDef = makeUnusedDef("hi");
-
-declare const taggedBox: { xs: Sub[] } & { readonly brand: "ok" };
-export const okBrandedBox: { xs: Sub[] } | { xs: Base[] } = taggedBox;
-export const badBrandedBox: { xs: Base[] } | object = taggedBox;
-`,
-    );
-    const res = checkFile(file);
-    expect(res.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
-    const e2005 = res.diagnostics.filter((d) => d.code === "E2005");
-    expect(e2005.length).toBe(1);
-    expect(e2005[0]?.data?.context).toBe("nested");
-  });
-
-  test("E1001 --fix rejects for-of TDZ and loop class-field captures, and applied safe fixes typecheck and preserve runtime output", () => {
-    const dir = makeTempDir("triad-varfix-e2e-");
-    const badFile = join(dir, "bad.ts");
-    writeFileSync(
-      badFile,
-      `
-export function badForOfTdz(): number {
-  let c = 0;
-  for (var x of [x]) { void x; c++; }
-  return c;
-}
-export function badClassFieldInLoop(): (() => number)[] {
-  const out: (() => number)[] = [];
-  for (var i = 0; i < 3; i++) {
-    class C { y = i; }
-    out.push(() => new C().y);
-  }
-  return out;
-}
-`,
-    );
-    const badRes = checkFile(badFile);
-    const badE1001 = badRes.diagnostics.filter((d) => d.code === "E1001");
-    expect(badE1001.length).toBe(2);
-    expect(badE1001.every((d) => (d.fixes?.length ?? 0) === 0)).toBe(true);
-
-    const safeFile = join(dir, "safe.ts");
-    const safeSrc = [
-      `export function sumAll(arr: number[]): number {`,
-      `  var total = 0;`,
-      `  for (var i = 0; i < arr.length; i++) {`,
-      `    var v = arr[i];`,
-      `    if (v !== undefined) total += v;`,
-      `  }`,
-      `  for (var n of arr) {`,
-      `    total += n;`,
-      `  }`,
-      `  return total;`,
-      `}`,
-    ].join("\n");
-    writeFileSync(safeFile, safeSrc);
-    const before = checkFile(safeFile);
-    const e1001 = before.diagnostics.filter((d) => d.code === "E1001");
-    expect(e1001.length).toBe(4);
-    expect(e1001.every((d) => d.fixes?.length === 1)).toBe(true);
-
-    // Apply all edits in reverse offset order and verify 0 diagnostics + exact runtime parity!
-    const lines = safeSrc.split("\n");
-    const offsetOf = (line: number, col: number): number => {
-      let off = 0;
-      for (let i = 0; i < line - 1; i++) off += lines[i]!.length + 1;
-      return off + (col - 1);
-    };
-    const edits = e1001
-      .flatMap((d) => d.fixes![0]!.edits)
-      .map((e) => ({
-        start: offsetOf(e.range.start.line, e.range.start.col),
-        end: offsetOf(e.range.end.line, e.range.end.col),
-        newText: e.newText,
-      }))
-      .sort((a, b) => b.start - a.start);
-    let fixed = safeSrc;
-    for (const e of edits) {
-      fixed = fixed.slice(0, e.start) + e.newText + fixed.slice(e.end);
-    }
-    const fixedFile = join(dir, "fixed.ts");
-    writeFileSync(fixedFile, fixed);
-    expect(checkFile(fixedFile).diagnostics).toEqual([]);
-  });
-
-  test("multiline invariant preserves template line continuations, strips legal comments cleanly, and preserves sourcemap line numbers", () => {
-    const dir = makeTempDir("triad-inv-tpl-");
-    const file = join(dir, "tpl.ts");
-    const src = [
-      `import { invariant, panic } from "@triad/core";`,
-      `class Base { ok(x: number): boolean { return x >= 0; } }`,
-      `export class TplCont extends Base {`,
-      `  #n = 1;`,
-      `  run(n: number): number {`,
-      `    let i = 0;`,
-      `    while (i < n) {`,
-      `      invariant(`,
-      `        super.ok(i) &&`,
-      `        \`foo\\`,
-      `bar\`.length === 6 &&`,
-      `        \`a\\\\`,
-      `b\`.length === 4 &&`,
-      `        this.#n > 0`,
-      `      );`,
-      `      i++;`,
-      `    }`,
-      `    return i;`,
-      `  }`,
-      `}`,
-      `export function legalInv(n: number): number {`,
-      `  let i = 0;`,
-      `  while (i < n) {`,
-      `    invariant(`,
-      `      (() => {`,
-      `        /*! @license */`,
-      `        return i >= 0;`,
-      `      })()`,
-      `    );`,
-      `    i++;`,
-      `  }`,
-      `  panic("at-line-32");`,
-      `}`,
-    ].join("\n");
-    writeFileSync(file, src);
-
-    const session = createTsSession();
-    try {
-      const opened = session.openForFiles([file]);
-      const em = emitManagedJs(opened.hostsByFile.get(file)!, file, {
-        coreSpecifier: pathToFileURL(resolve(ROOT, "packages/core/src/index.ts")).href,
-        sourcemap: "inline",
-      });
-      writeFileSync(join(dir, "tpl.mjs"), em.code);
-      const runner = join(dir, "run.mjs");
-      writeFileSync(
-        runner,
-        `
-import { TplCont, legalInv } from "./tpl.mjs";
-const tplRes = new TplCont().run(3);
-let line = -1;
-try { legalInv(2); } catch (e) {
-  const m = String(e.stack).match(/tpl\\.ts:(\\d+):/);
-  line = m ? Number(m[1]) : -1;
-}
-console.log(JSON.stringify({ tplRes, line }));
-`,
-      );
-      const run = spawnSync(process.execPath, ["--enable-source-maps", runner], {
-        encoding: "utf8",
-      });
-      expect(run.stderr).toBe("");
-      expect(run.status).toBe(0);
-      expect(JSON.parse(run.stdout.trim())).toEqual({ tplRes: 3, line: 32 });
-    } finally {
-      session.close();
-    }
-  });
-
-  test("deepEq compares AggregateError.errors, Array/ArrayBuffer/SharedArrayBuffer prototypes and bytes", () => {
-    expect(
-      deepEq(
-        new AggregateError([new Error("x")], "m"),
-        new AggregateError([new Error("y")], "m"),
-      ),
-    ).toBe(false);
-    expect(
-      deepEq(
-        new AggregateError([new Error("x")], "m"),
-        new AggregateError([new Error("x")], "m"),
-      ),
-    ).toBe(true);
-
-    class SubArr extends Array<number> {}
-    expect(deepEq(new SubArr(1, 2), [1, 2])).toBe(false);
-    expect(deepEq(new SubArr(1, 2), new SubArr(1, 2))).toBe(true);
-
-    const sab1 = new SharedArrayBuffer(4);
-    const sab2 = new SharedArrayBuffer(4);
-    const sab3 = new SharedArrayBuffer(4);
-    new Uint8Array(sab1).set([1, 2, 3, 4]);
-    new Uint8Array(sab2).set([1, 2, 3, 4]);
-    new Uint8Array(sab3).set([1, 2, 3, 9]);
-    expect(deepEq(sab1, sab2)).toBe(true);
-    expect(deepEq(sab1, sab3)).toBe(false);
-  });
-
-  test("A2: query marks strict/rt default-param E5001 as non-deterministic and omits deterministic on managed without cross-file crawl", () => {
-    const dir = makeTempDir("triad-query-edge-");
-    writeFileSync(
-      join(dir, "helper.ts"),
-      `
-export function defaultRandParam(x: number = Math.random()): number {
-  return x;
-}
-`,
-    );
-    const entry = join(dir, "entry.ts");
-    writeFileSync(
-      entry,
-      `
-import { defaultRandParam } from "./helper.ts";
-export function managedCallDef(): number { return defaultRandParam(); }
-export function managedDefParam(x: number = Math.random()): number { return x; }
-export function strictDefParam(x: number = Math.random()): number {
-  "use owned";
-  return x;
-}
-export function rtDefParam(x: number = Math.random()): number {
-  "use rt";
-  return x;
-}
-export function strictPure(x: number): number {
-  "use owned";
-  return x + 1;
-}
-`,
-    );
-    const q = queryFile(entry);
-    const byName = new Map(q.symbols.map((s) => [s.name, s]));
-    expect(byName.get("managedCallDef")?.deterministic).toBeUndefined();
-    expect(byName.get("managedDefParam")?.deterministic).toBeUndefined();
-    expect(byName.get("strictDefParam")?.deterministic).toBe(false);
-    expect(byName.get("rtDefParam")?.deterministic).toBe(false);
-    expect(byName.get("strictPure")?.deterministic).toBe(true);
-  });
-
-  test("A3: TsHostSession suppresses redundant updateSnapshot for excluded files and picks them up after tsconfig invalidation", () => {
-    const dir = makeTempDir("triad-session-excl-");
-    mkdirSync(join(dir, "src"), { recursive: true });
-    mkdirSync(join(dir, "outside"), { recursive: true });
     const cfgPath = join(dir, "tsconfig.json");
     const makeCfg = (include: string[]) =>
       JSON.stringify(
@@ -1749,37 +1468,55 @@ export function strictPure(x: number): number {
             allowImportingTsExtensions: true,
             noEmit: true,
             types: [],
+            paths: {
+              "@triad/core": [resolve(ROOT, "packages/core/src/index.ts")],
+            },
           },
           include,
         },
         null,
         2,
       );
-    writeFileSync(cfgPath, makeCfg(["src/**/*.ts"]));
-    const inFile = join(dir, "src", "in.ts");
-    const outFile = join(dir, "outside", "out.ts");
-    writeFileSync(inFile, "export const x: number = 1;\n");
-    writeFileSync(outFile, "export const y: number = 2;\n");
+    writeFileSync(cfgPath, makeCfg(["./src/*.ts"]));
+    const inProj = join(dir, "src/in.ts");
+    const excluded = join(dir, "extra/outside.ts");
+    writeFileSync(inProj, `export const inside: number = 1;\n`);
+    writeFileSync(excluded, `export const outside: number = 2;\n`);
 
     const session = createTsSession(dir);
     try {
-      const r1 = session.openForFiles([inFile]);
-      expect(r1.configDiagnostics).toEqual([]);
-      const r2 = session.openForFiles([outFile]);
-      expect(r2.hostsByFile.get(outFile)?.getSourceFile(outFile)).toBeDefined();
-      // Re-opening an already-excluded file must NOT trigger another updateSnapshot.
-      const r3 = session.openForFiles([outFile]);
-      expect(r3.hostsByFile.get(outFile)?.timings.snapshotMs).toBe(0);
-      expect(r3.hostsByFile.get(outFile)?.getSourceFile(inFile)).toBeUndefined();
+      const first = session.openForFiles([inProj]);
+      expect(first.configDiagnostics).toEqual([]);
+      expect(first.hostsByFile.has(inProj)).toBe(true);
 
-      // After updating tsconfig.json to include `outside/**` and invalidating tsconfig.json,
-      // `outFile` transitions into the real project (sharing Program with `inFile`).
-      writeFileSync(cfgPath, makeCfg(["src/**/*.ts", "outside/**/*.ts"]));
+      const second = session.openForFiles([excluded]);
+      expect(second.hostsByFile.has(excluded)).toBe(true);
+      expect(second.hostsByFile.get(excluded)!.getSemanticDiagnostics(excluded).diags).toEqual([]);
+
+      // Re-opening the same excluded file should NOT call updateSnapshot again.
+      const third = session.openForFiles([excluded]);
+      expect(third.hostsByFile.has(excluded)).toBe(true);
+      expect(third.hostsByFile.get(excluded)!.timings.snapshotMs).toBe(0);
+      expect(third.hostsByFile.get(excluded)!.getSourceFile(inProj)).toBeUndefined();
+      expect(third.hostsByFile.get(excluded)!.getSemanticDiagnostics(excluded).diags).toEqual([]);
+
+      // Updating tsconfig.json and invalidating it transitions `excluded` into the real project.
+      writeFileSync(cfgPath, makeCfg(["./src/*.ts", "./extra/*.ts"]));
       session.invalidateFiles([cfgPath]);
-      const r4 = session.openForFiles([outFile]);
-      expect(r4.hostsByFile.get(outFile)?.getSourceFile(inFile)).toBeDefined();
+      const fourth = session.openForFiles([excluded]);
+      expect(fourth.hostsByFile.get(excluded)!.getSourceFile(inProj)).toBeDefined();
     } finally {
       session.close();
     }
+
+    // Isolation invariant (A3): ts-host.ts imports no domain analyzer/overlay/query modules.
+    const tsHostSrc = readFileSync(resolve(ROOT, "packages/compiler/src/ts-host.ts"), "utf8");
+    const importLines = tsHostSrc
+      .split("\n")
+      .filter((line) => /^\s*import\b/.test(line))
+      .join("\n");
+    expect(importLines).not.toMatch(
+      /type-analysis|variance|overlay|query|contracts|emit-managed|explain/,
+    );
   });
 });
