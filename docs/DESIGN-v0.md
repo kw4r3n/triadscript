@@ -153,7 +153,7 @@ TS の意味論（`?`、`undefined`、`indexOf === -1`、構造的部分型、`c
   - 完全なオーバーレイ検査（`E1xxx`/`E2xxx`/`E5xxx` + `data` / `fixes`）、薄い JS 出力（契約・`test` ランナー）、`--json` / `explain` / `query`。
 - **Stage 2: `strict` / `rt` 型付き IR・所有権・C/Wasm バックエンド**（詳細設計: [STAGE2-DESIGN.md](STAGE2-DESIGN.md)）
   - 全数値型（`i64`/`u64` 含む）、`OwnedStruct` / `Result` / tagged union、`Vec`/`Slice`/`Pool`/`Arena` の純ネイティブ実装と平坦 Drop、`ASan/UBSan` + C/Wasm テスト。
-- **Stage 3: C FFI（`*.c.d.ts`）・`Spawn` / `Ring`・RT Audio プリミティブ**
+- **Stage 3: C FFI（`*.c.d.ts`）・`Spawn` / `Ring`・RT Audio プリミティブ**（詳細設計: [STAGE3-DESIGN.md](STAGE3-DESIGN.md)）
   - `headercheck` 統合、Cross-thread trap、Node-API / Browser AudioWorklet ビルド。
 - **Stage 4: `forAll` / 単一 C ビルド `mutate` / IR ベース SMT `prove` / 薄い `mcp`**
   - 証明済み検査の `--release` 除去、witness 探索、MCP サーバ統合。
