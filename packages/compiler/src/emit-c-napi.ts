@@ -9,10 +9,8 @@ import {
   canonicalStrictTypeKey,
   handleT,
   isOwnedStrictType,
-  isOwnedStructReadonlyCompat,
   optionT,
   sliceT,
-  unwrapBorrow,
   vecT,
   type StrictType,
 } from "./strict-types.ts";
@@ -24,17 +22,17 @@ import {
   escapeCIdent,
 } from "./emit-c-types.ts";
 import { emitCCoreBundle, registerModuleTypes } from "./emit-c-core.ts";
+import {
+  HandleClassRegistry,
+  containsVecStrictType,
+  emitCountAllocsByLayoutSwitch,
+  emitDropByLayoutSwitch,
+  hasMutableOwnedField,
+  isHandleClassCompat,
+  type HandleClassRecord,
+} from "./emit-c-handles.ts";
 
-interface HandleClassSpec {
-  readonly classId: number;
-  readonly key: string;
-  readonly kind: "vec" | "slice" | "pool" | "arena" | "ownedStruct";
-  readonly kindEnum: string;
-  readonly ty: StrictType;
-  readonly layoutId: number;
-  readonly cTypeName: string;
-  readonly label: string;
-}
+type HandleClassSpec = HandleClassRecord;
 
 interface MarshalSpec {
   readonly id: number;
@@ -44,8 +42,7 @@ interface MarshalSpec {
 
 class NapiRegistry {
   readonly core: CTypeRegistry;
-  private readonly handleByKey = new Map<string, HandleClassSpec>();
-  readonly handleClasses: HandleClassSpec[] = [];
+  private readonly handles: HandleClassRegistry;
   private readonly marshalByKey = new Map<string, MarshalSpec>();
   readonly marshals: MarshalSpec[] = [];
   private readonly unmarshalByKey = new Map<string, MarshalSpec>();
@@ -53,95 +50,18 @@ class NapiRegistry {
 
   constructor(core: CTypeRegistry) {
     this.core = core;
+    this.handles = new HandleClassRegistry(core, "emit-c-napi", (ty, dir) => {
+      this.registerMarshal(ty);
+      if (dir === "both") this.registerUnmarshal(ty);
+    });
   }
 
-  private handleKey(t: StrictType): string {
-    return canonicalStrictTypeKey(t);
+  get handleClasses(): readonly HandleClassSpec[] {
+    return this.handles.classes;
   }
 
   registerHandleClass(t: StrictType): HandleClassSpec {
-    const u = unwrapBorrow(t);
-    const key = this.handleKey(u);
-    const existing = this.handleByKey.get(key);
-    if (existing) return existing;
-
-    // Ensure core C types exist for handles (e.g. Slice<E> needs Vec<E> typedef for parent pointer!).
-    this.core.register(u);
-    if (u.k === "slice") {
-      this.core.register(vecT(u.elem));
-    }
-
-    const lay = this.core.layoutOf(u);
-    if (!lay) throw new Error(`emit-c-napi: missing core layout for handle '${key}'`);
-
-    const classId = this.handleClasses.length;
-    let kind: HandleClassSpec["kind"];
-    let kindEnum: string;
-    let label: string;
-    if (u.k === "vec") {
-      kind = "vec";
-      kindEnum = "TRIAD_HK_VEC";
-      label = "TriadVec";
-    } else if (u.k === "slice") {
-      kind = "slice";
-      kindEnum = "TRIAD_HK_SLICE";
-      label = "TriadSlice";
-    } else if (u.k === "pool") {
-      kind = "pool";
-      kindEnum = "TRIAD_HK_POOL";
-      label = "TriadPool";
-    } else if (u.k === "arena") {
-      kind = "arena";
-      kindEnum = "TRIAD_HK_ARENA";
-      label = "TriadArena";
-    } else if (u.k === "record" && u.ownedStruct) {
-      kind = "ownedStruct";
-      kindEnum = "TRIAD_HK_OWNED_STRUCT";
-      label = "TriadOwnedStruct";
-    } else {
-      throw new Error(`emit-c-napi: unsupported handle type '${u.k}'`);
-    }
-
-    const spec: HandleClassSpec = {
-      classId,
-      key,
-      kind,
-      kindEnum,
-      ty: u,
-      layoutId: lay.id,
-      cTypeName: lay.cName,
-      label,
-    };
-    this.handleByKey.set(key, spec);
-    this.handleClasses.push(spec);
-
-    // Register dependencies for handle methods & fields.
-    if (u.k === "vec") {
-      this.registerHandleClass(sliceT(u.elem));
-      this.registerMarshal(u.elem);
-      this.registerUnmarshal(u.elem);
-      this.registerMarshal(optionT(u.elem, "undefined"));
-    } else if (u.k === "slice") {
-      this.registerMarshal(u.elem);
-      this.registerUnmarshal(u.elem);
-    } else if (u.k === "pool") {
-      this.registerMarshal(u.elem);
-      this.registerUnmarshal(u.elem);
-      this.registerMarshal(handleT(u.elem));
-      this.registerUnmarshal(handleT(u.elem));
-      this.registerMarshal(optionT(handleT(u.elem), "undefined"));
-    } else if (u.k === "record" && u.ownedStruct) {
-      for (const f of u.fields) {
-        if (isOwnedStrictType(f.type)) {
-          this.registerHandleClass(f.type);
-        } else {
-          this.registerMarshal(f.type);
-          if (!f.readonly) this.registerUnmarshal(f.type);
-        }
-      }
-    }
-
-    return spec;
+    return this.handles.register(t);
   }
 
   registerMarshal(t: StrictType): MarshalSpec {
@@ -242,30 +162,6 @@ class NapiRegistry {
   }
 }
 
-function isHandleClassCompat(src: HandleClassSpec, dst: HandleClassSpec, forMut = false): boolean {
-  if (src.classId === dst.classId) return true;
-  if (src.kind !== dst.kind || src.layoutId !== dst.layoutId) return false;
-  if (src.kind === "ownedStruct" && src.ty.k === "record" && dst.ty.k === "record") {
-    return isOwnedStructReadonlyCompat(src.ty, dst.ty, forMut);
-  }
-  return false;
-}
-
-function hasMutableOwnedField(t: StrictType): boolean {
-  if (t.k !== "record" || !t.ownedStruct) return false;
-  return t.fields.some(
-    (f) => (!f.readonly && isOwnedStrictType(f.type)) || hasMutableOwnedField(f.type),
-  );
-}
-
-function containsVecStrictType(t: StrictType): boolean {
-  if (t.k === "vec") return true;
-  if (t.k === "record" && t.ownedStruct) {
-    return t.fields.some((f) => containsVecStrictType(f.type));
-  }
-  return false;
-}
-
 function maxMovesInType(t: StrictType): number {
   switch (t.k) {
     case "vec":
@@ -295,7 +191,6 @@ function emitNapiRuntimePreamble(
   tagHi: string,
 ): string {
   const numClasses = Math.max(reg.handleClasses.length, 1);
-  const ownedLayouts = reg.core.layouts.filter((l) => l.owned);
   const compatPairs: { readonly src: number; readonly dst: number }[] = [];
   const mutCompatPairs: { readonly src: number; readonly dst: number }[] = [];
   for (const src of reg.handleClasses) {
@@ -418,26 +313,12 @@ function emitNapiRuntimePreamble(
     "",
     "static TRIAD_UNUSED void triad_napi_drop_by_layout_id(TriadCtx *ctx, uint32_t layout_id, void *ptr) {",
     "  (void)ctx; (void)ptr;",
-    "  switch (layout_id) {",
-  ];
-  for (const lay of ownedLayouts) {
-    out.push(`    case ${lay.id}u: triad_drop_${lay.id}(ctx, (${lay.cName} *)ptr); break;`);
-  }
-  out.push(
-    "    default: break;",
-    "  }",
+    ...emitDropByLayoutSwitch(reg.core, "ctx", "ptr"),
     "}",
     "",
     "static TRIAD_UNUSED int64_t triad_napi_count_allocs_by_layout_id(uint32_t layout_id, const void *ptr) {",
     "  (void)ptr;",
-    "  switch (layout_id) {",
-  );
-  for (const lay of ownedLayouts) {
-    out.push(`    case ${lay.id}u: return triad_count_allocs_${lay.id}((const ${lay.cName} *)ptr);`);
-  }
-  out.push(
-    "    default: return 0;",
-    "  }",
+    ...emitCountAllocsByLayoutSwitch(reg.core, "ptr"),
     "}",
     "",
     "static TRIAD_UNUSED void triad_handle_release(napi_env env, TriadHandle *h) {",
@@ -824,7 +705,7 @@ function emitNapiRuntimePreamble(
     "  return false;",
     "}",
     "",
-  );
+  ];
   return out.join("\n");
 }
 
@@ -836,7 +717,7 @@ function emitMarshalHelpers(reg: NapiRegistry): string {
     const cT = reg.core.cValType(t);
     out.push(
       `static TRIAD_UNUSED bool ${fn}(napi_env env, TriadNapiCtx *nctx, ${cT} val, napi_value *out) {`,
-      "  (void)nctx; (void)val;",
+      "  (void)env; (void)nctx; (void)val; (void)out;",
     );
     switch (t.k) {
       case "void":
@@ -942,7 +823,8 @@ function emitMarshalHelpers(reg: NapiRegistry): string {
               ...remDrops,
               "      return false;",
               "    }",
-              `    if (napi_set_named_property(env, obj, ${cStringLiteral(f.name)}, fv) != napi_ok) {`,
+              `    napi_property_descriptor fd = { ${cStringLiteral(f.name)}, NULL, NULL, NULL, NULL, fv, napi_default_jsproperty, NULL };`,
+              "    if (napi_define_properties(env, obj, 1u, &fd) != napi_ok) {",
               ...remDrops,
               "      return false;",
               "    }",
@@ -980,18 +862,20 @@ function emitMarshalHelpers(reg: NapiRegistry): string {
       }
       case "result": {
         const dropFn = reg.core.dropFnName(t);
-        out.push(
-          "  napi_value obj;",
-          "  if (napi_create_object(env, &obj) != napi_ok) {",
-          ...(dropFn ? [`    ${dropFn}(&nctx->core, &val);`] : []),
-          "    return false;",
-          "  }",
-        );
-        out.push("  if (val.tag == 1u) {");
+        if (t.ok.k !== "never" || t.err.k !== "never") {
+          out.push(
+            "  napi_value obj;",
+            "  if (napi_create_object(env, &obj) != napi_ok) {",
+            ...(dropFn ? [`    ${dropFn}(&nctx->core, &val);`] : []),
+            "    return false;",
+            "  }",
+          );
+        }
         if (t.ok.k !== "never") {
           const okFn = reg.marshalFn(t.ok);
           const okDrop = reg.core.dropFnName(t.ok);
           out.push(
+            "  if (val.tag == 1u) {",
             "    napi_value kv, vv;",
             '    if (napi_create_string_utf8(env, "ok", 2u, &kv) != napi_ok) {',
             ...(okDrop ? [`      ${okDrop}(&nctx->core, &val.u.ok);`] : []),
@@ -1000,13 +884,15 @@ function emitMarshalHelpers(reg: NapiRegistry): string {
             `    if (!${okFn}(env, nctx, val.u.ok, &vv)) return false;`,
             '    if (napi_set_named_property(env, obj, "kind", kv) != napi_ok ||',
             '        napi_set_named_property(env, obj, "value", vv) != napi_ok) return false;',
+            "    *out = obj; return true;",
+            "  }",
           );
         }
-        out.push("    *out = obj; return true;", "  } else if (val.tag == 2u) {");
         if (t.err.k !== "never") {
           const errFn = reg.marshalFn(t.err);
           const errDrop = reg.core.dropFnName(t.err);
           out.push(
+            "  if (val.tag == 2u) {",
             "    napi_value kv, ev;",
             '    if (napi_create_string_utf8(env, "err", 3u, &kv) != napi_ok) {',
             ...(errDrop ? [`      ${errDrop}(&nctx->core, &val.u.err);`] : []),
@@ -1015,11 +901,11 @@ function emitMarshalHelpers(reg: NapiRegistry): string {
             `    if (!${errFn}(env, nctx, val.u.err, &ev)) return false;`,
             '    if (napi_set_named_property(env, obj, "kind", kv) != napi_ok ||',
             '        napi_set_named_property(env, obj, "error", ev) != napi_ok) return false;',
+            "    *out = obj; return true;",
+            "  }",
           );
         }
         out.push(
-          "    *out = obj; return true;",
-          "  }",
           '  triad_set_trap(&nctx->core, 6, 0, 0, "uninitialized Result value", NULL);',
           "  return false;",
         );
@@ -1054,7 +940,8 @@ function emitMarshalHelpers(reg: NapiRegistry): string {
               ...remDrops,
               "          return false;",
               "        }",
-              `        if (napi_set_named_property(env, obj, ${cStringLiteral(f.name)}, fv) != napi_ok) {`,
+              `        napi_property_descriptor fd = { ${cStringLiteral(f.name)}, NULL, NULL, NULL, NULL, fv, napi_default_jsproperty, NULL };`,
+              "        if (napi_define_properties(env, obj, 1u, &fd) != napi_ok) {",
               ...remDrops,
               "          return false;",
               "        }",
@@ -2308,7 +2195,20 @@ function emitInstanceFactoryAndInit(mod: IrModule): string {
     "    triad_nctx_release(env, nctx);",
     "    return false;",
     "  }",
-    "  return napi_set_named_property(env, obj, name, fn) == napi_ok;",
+    "  napi_property_descriptor desc = { name, NULL, NULL, NULL, NULL, fn, napi_default_jsproperty, NULL };",
+    "  return napi_define_properties(env, obj, 1u, &desc) == napi_ok;",
+    "}",
+    "",
+    "static bool triad_napi_attach_sym_fn(napi_env env, napi_value obj, napi_value sym, const char *debug_name, napi_callback cb, TriadNapiCtx *nctx) {",
+    "  napi_value fn = NULL;",
+    "  if (napi_create_function(env, debug_name, NAPI_AUTO_LENGTH, cb, nctx, &fn) != napi_ok) return false;",
+    "  nctx->core.refcount++;",
+    "  if (napi_add_finalizer(env, fn, nctx, triad_nctx_finalize_cb, NULL, NULL) != napi_ok) {",
+    "    triad_nctx_release(env, nctx);",
+    "    return false;",
+    "  }",
+    "  napi_property_descriptor desc = { NULL, sym, NULL, NULL, NULL, fn, napi_default, NULL };",
+    "  return napi_define_properties(env, obj, 1u, &desc) == napi_ok;",
     "}",
     "",
     "static napi_value triad_napi_create_instance(napi_env env, napi_callback_info info) {",
@@ -2332,9 +2232,12 @@ function emitInstanceFactoryAndInit(mod: IrModule): string {
     "    }",
     "  }",
     "",
-    "  /* Lookup global symbol 'triad.nativeHandle' via N-API v9 and well-known Symbol.dispose */",
-    "  napi_value global_obj, sym_ctor, handle_sym, dispose_sym;",
+    "  /* Lookup global symbols via N-API v9 and well-known Symbol.dispose */",
+    "  napi_value global_obj, sym_ctor, handle_sym, dispose_sym, live_allocs_sym, live_handles_sym, overlap_sym;",
     '  if (node_api_symbol_for(env, "triad.nativeHandle", 18u, &handle_sym) != napi_ok ||',
+    '      node_api_symbol_for(env, "triad.liveAllocs", 16u, &live_allocs_sym) != napi_ok ||',
+    '      node_api_symbol_for(env, "triad.liveManagedHandles", 24u, &live_handles_sym) != napi_ok ||',
+    '      node_api_symbol_for(env, "triad.checkSliceOverlap", 23u, &overlap_sym) != napi_ok ||',
     "      napi_get_global(env, &global_obj) != napi_ok ||",
     '      napi_get_named_property(env, global_obj, "Symbol", &sym_ctor) != napi_ok ||',
     '      napi_get_named_property(env, sym_ctor, "dispose", &dispose_sym) != napi_ok) {',
@@ -2354,10 +2257,21 @@ function emitInstanceFactoryAndInit(mod: IrModule): string {
     "    return NULL;",
     "  }",
     "",
-    '  if (!triad_napi_attach_fn(env, inst, "triad_live_allocs", triad_napi_live_allocs, nctx)) return NULL;',
-    '  if (!triad_napi_attach_fn(env, inst, "triad_live_managed_handles", triad_napi_live_managed_handles, nctx)) return NULL;',
-    '  if (!triad_napi_attach_fn(env, inst, "triad_check_slice_overlap", triad_napi_check_slice_overlap, nctx)) return NULL;',
+    '  if (!triad_napi_attach_sym_fn(env, inst, live_allocs_sym, "triad_live_allocs", triad_napi_live_allocs, nctx)) return NULL;',
+    '  if (!triad_napi_attach_sym_fn(env, inst, live_handles_sym, "triad_live_managed_handles", triad_napi_live_managed_handles, nctx)) return NULL;',
+    '  if (!triad_napi_attach_sym_fn(env, inst, overlap_sym, "triad_check_slice_overlap", triad_napi_check_slice_overlap, nctx)) return NULL;',
   ];
+
+  const userFnNames = new Set(mod.fns.map((fn) => fn.name));
+  if (!userFnNames.has("triad_live_allocs")) {
+    out.push('  if (!triad_napi_attach_fn(env, inst, "triad_live_allocs", triad_napi_live_allocs, nctx)) return NULL;');
+  }
+  if (!userFnNames.has("triad_live_managed_handles")) {
+    out.push('  if (!triad_napi_attach_fn(env, inst, "triad_live_managed_handles", triad_napi_live_managed_handles, nctx)) return NULL;');
+  }
+  if (!userFnNames.has("triad_check_slice_overlap")) {
+    out.push('  if (!triad_napi_attach_fn(env, inst, "triad_check_slice_overlap", triad_napi_check_slice_overlap, nctx)) return NULL;');
+  }
 
   for (const fn of mod.fns) {
     const wName = `triad_napi_fn_${escapeCIdent(fn.name)}`;
@@ -2408,11 +2322,7 @@ export function emitNodeAddonC(mod: IrModule): string {
     }
   }
 
-  // Emit core using the enriched registry (re-registering module types preserves identical layout IDs!).
-  // Note: emitCCoreBundle builds its own registry; to guarantee exact layout ID alignment between
-  // core and NapiRegistry, we emit core directly from `coreReg` via a shared bundle helper!
-  // Let's make sure `coreCode` uses `coreReg` directly.
-  const coreBundle = emitCCoreWithRegistry(mod, coreReg);
+  const coreBundle = emitCCoreBundle(mod, { registry: coreReg }).code;
 
   // Derive a deterministic per-addon 128-bit Node-API type tag from the emitted core + handle classes.
   const h = createHash("sha256")
@@ -2442,9 +2352,4 @@ export function emitNodeAddonC(mod: IrModule): string {
   ];
 
   return sections.join("\n");
-}
-
-function emitCCoreWithRegistry(mod: IrModule, reg: CTypeRegistry): string {
-  // Use emitCCoreBundle's shared codegen by passing the pre-populated registry.
-  return emitCCoreBundle(mod, { registry: reg }).code;
 }

@@ -1,9 +1,10 @@
 // TypeNode, interface/alias hierarchy, module constant, signature resolution, and instantiated type validation for strict/rt.
-import { isAsConst, isAsyncFn, unwrapParens } from "./ast-utils.ts";
+import { isAsyncFn, unwrapConstExpr, unwrapParens } from "./ast-utils.ts";
 import {
   ALLOWED_MATH_CONSTS,
   ALLOWED_NUMBER_CONSTS,
   MAX_MONO_DEPTH,
+  RESERVED_OWNED_STRUCT_PROPS,
   getFunctionDeclLayer,
   getSourceFileOf,
   getStaticPropName,
@@ -71,6 +72,14 @@ function resolveMembers(
     const name = getStaticPropName(ps.name);
     if (!name) {
       ctx.emitStrict("E4002", tctx.reportNode, "Computed property names are not allowed in strict/rt records");
+      return false;
+    }
+    if (tctx.allowOwnedStructBody && RESERVED_OWNED_STRUCT_PROPS.has(name)) {
+      ctx.emitStrict(
+        "E4002",
+        getSourceFileOf(ps) === ctx.sf ? ps : tctx.reportNode,
+        `OwnedStruct field name '${name}' is reserved for native handle prototype methods`,
+      );
       return false;
     }
     if (ps.postfixToken?.kind === SyntaxKind.QuestionToken) {
@@ -316,6 +325,16 @@ function resolveCoreTypeRef(
       ctx.emitStrict("E4002", rNode, `'OwnedStruct<T>' requires a struct/record type (got '${formatStrictType(inner)}')`);
       return ERR_T;
     }
+    for (const f of inner.fields) {
+      if (RESERVED_OWNED_STRUCT_PROPS.has(f.name)) {
+        ctx.emitStrict(
+          "E4002",
+          rNode,
+          `OwnedStruct field name '${f.name}' is reserved for native handle prototype methods`,
+        );
+        return ERR_T;
+      }
+    }
     return { ...inner, ownedStruct: true };
   }
   if (name === "Ref" || name === "Mut") {
@@ -362,6 +381,18 @@ function resolveTypeRef(
       if (tr.typeArguments && tr.typeArguments.length > 0) {
         ctx.emitStrict("E4002", rNode, "Type parameter cannot take type arguments");
         return ERR_T;
+      }
+      if (tctx.allowOwnedStructBody && tp.k === "record") {
+        for (const f of tp.fields) {
+          if (RESERVED_OWNED_STRUCT_PROPS.has(f.name)) {
+            ctx.emitStrict(
+              "E4002",
+              tctx.reportNode,
+              `OwnedStruct field name '${f.name}' is reserved for native handle prototype methods`,
+            );
+            return ERR_T;
+          }
+        }
       }
       return tp;
     }
@@ -744,14 +775,6 @@ export function parseFnSig(
   }
 }
 
-function unwrapConstExpr(node: Node): Node {
-  let cur = unwrapParens(node);
-  while (cur.kind === SyntaxKind.AsExpression && isAsConst(cur as ts.AsExpression)) {
-    cur = unwrapParens((cur as ts.AsExpression).expression);
-  }
-  return cur;
-}
-
 function validateModuleConstInit(
   ctx: StrictCheckContext,
   expr: Node,
@@ -1014,6 +1037,14 @@ export function validateInstantiatedType(
     case "record":
       for (const f of t.fields) {
         if (t.ownedStruct) {
+          if (RESERVED_OWNED_STRUCT_PROPS.has(f.name)) {
+            ctx.emitStrict(
+              "E4002",
+              reportNode,
+              `OwnedStruct field name '${f.name}' is reserved for native handle prototype methods`,
+            );
+            return false;
+          }
           if (!isValidOwnedStructFieldType(f.type)) {
             ctx.emitStrict(
               "E4002",

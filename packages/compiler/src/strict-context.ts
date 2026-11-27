@@ -1,6 +1,7 @@
 // Shared context, constants, and pure AST/StrictType helpers for Stage 2A-1 strict/rt checking.
 import {
   TYPE_ONLY_NODE_KINDS,
+  isTopLevelCoreExport,
   scanLeadingLayerDirective,
   unwrapParens,
   type EmitNodeFn,
@@ -95,6 +96,7 @@ export interface StrictCheckResult {
 }
 
 export const STRICT_ONLY_ARITH_FNS = new Set(["divTrunc", "rem", "wrapAdd", "wrapSub", "wrapMul"]);
+export const RESERVED_OWNED_STRUCT_PROPS = new Set(["dispose", "toString", "constructor", "__proto__"]);
 export const STRICT_ONLY_CTORS = new Map<string, ReadonlySet<string>>([
   ["Vec", new Set(["create", "filled"])],
   ["Pool", new Set(["create"])],
@@ -154,13 +156,13 @@ export interface TypeResolveCtx {
   readonly expansionStack: readonly { readonly symId: number; readonly argsKey: string }[];
 }
 
-export interface GenericCallEdge {
+interface GenericCallEdge {
   readonly callee: ts.FunctionDeclaration;
   readonly argTypes: readonly StrictType[];
   readonly callNode: Node;
 }
 
-export interface StrictCheckHooks {
+interface StrictCheckHooks {
   readonly checkFnBody: (
     ctx: StrictCheckContext,
     fnDecl: ts.FunctionDeclaration,
@@ -237,7 +239,7 @@ export function getSourceFileOf(node: Node): SourceFile | undefined {
   return cur as SourceFile | undefined;
 }
 
-export function getFileLayer(sf: SourceFile): Layer {
+function getFileLayer(sf: SourceFile): Layer {
   return scanLeadingLayerDirective(sf.statements)?.layer ?? "managed";
 }
 
@@ -448,6 +450,39 @@ export function unifyTParams(
   }
 }
 
+function getValueSymbolAt(host: TsProjectHost, node: Node): TsSymbol | undefined {
+  if (
+    node.kind === SyntaxKind.Identifier &&
+    node.parent?.kind === SyntaxKind.ShorthandPropertyAssignment &&
+    (node.parent as ts.ShorthandPropertyAssignment).name === node
+  ) {
+    return host.getShorthandValueSymbol(node.parent);
+  }
+  const loc =
+    node.kind === SyntaxKind.PropertyAccessExpression
+      ? (node as ts.PropertyAccessExpression).name
+      : node.kind === SyntaxKind.QualifiedName
+        ? (node as ts.QualifiedName).right
+        : node;
+  return host.getSymbolAtLocation(loc);
+}
+
+export function resolveCoreNameInHost(
+  host: TsProjectHost,
+  ta: TypeAnalyzer,
+  node: Node,
+): string | undefined {
+  if (node.kind === SyntaxKind.PropertyAccessExpression) {
+    const pa = node as ts.PropertyAccessExpression;
+    const baseType = host.getTypeAtLocation(pa.expression);
+    if (!baseType || !ta.isModuleNamespaceType(baseType)) return undefined;
+  }
+  const sym = getValueSymbolAt(host, node);
+  const resolved = sym ? host.resolveAliased(sym) : undefined;
+  if (!resolved || !isTopLevelCoreExport(host, resolved)) return undefined;
+  return resolved.name;
+}
+
 export function createStrictCheckContext(
   params: StrictCheckParams,
   hooks: StrictCheckHooks,
@@ -555,43 +590,16 @@ export function createStrictCheckContext(
     },
 
     resolveSymbol(node) {
-      const loc =
-        node.kind === SyntaxKind.PropertyAccessExpression
-          ? (node as ts.PropertyAccessExpression).name
-          : node.kind === SyntaxKind.QualifiedName
-            ? (node as ts.QualifiedName).right
-            : node;
-      const sym = host.getSymbolAtLocation(loc);
+      const sym = getValueSymbolAt(host, node);
       return sym ? host.resolveAliased(sym) : undefined;
     },
 
     isTopLevelCoreExport(sym) {
-      return sym.declarations.some((d) => {
-        if (!host.isTriadCorePath(d.path)) return false;
-        const node = d.resolve();
-        if (!node) return false;
-        if (node.parent?.kind === SyntaxKind.SourceFile) return true;
-        if (
-          node.kind === SyntaxKind.VariableDeclaration &&
-          node.parent?.kind === SyntaxKind.VariableDeclarationList &&
-          node.parent.parent?.kind === SyntaxKind.VariableStatement &&
-          node.parent.parent.parent?.kind === SyntaxKind.SourceFile
-        ) {
-          return true;
-        }
-        return false;
-      });
+      return isTopLevelCoreExport(host, sym);
     },
 
     resolveCoreName(node) {
-      if (node.kind === SyntaxKind.PropertyAccessExpression) {
-        const pa = node as ts.PropertyAccessExpression;
-        const baseType = host.getTypeAtLocation(pa.expression);
-        if (!baseType || !ta.isModuleNamespaceType(baseType)) return undefined;
-      }
-      const sym = ctx.resolveSymbol(node);
-      if (!sym || !ctx.isTopLevelCoreExport(sym)) return undefined;
-      return sym.name;
+      return resolveCoreNameInHost(host, ta, node);
     },
 
     isAmbientDefaultLibId(node, expectedName) {

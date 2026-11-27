@@ -14,6 +14,7 @@ import {
   ALLOWED_MATH_UNARY,
   ALLOWED_MATH_VARIADIC,
   ALLOWED_NUMBER_PREDS,
+  RESERVED_OWNED_STRUCT_PROPS,
   STRICT_ONLY_ARITH_FNS,
   getFunctionDeclLayer,
   getSourceFileOf,
@@ -254,7 +255,7 @@ function checkCoreStaticMethodCall(
     const allocArg = call.arguments[0];
     if (allocArg) {
       const at = ops.checkExpr(env, allocArg, ALLOC_T);
-      if (at.k !== "error" && at.k !== "alloc") {
+      if (at.k !== "error" && at.k !== "alloc" && at.k !== "never") {
         env.ctx.emitStrict("E4002", errSite(env, allocArg), `'Vec.${methodName}' requires an 'Alloc' capability`);
       }
     }
@@ -287,7 +288,13 @@ function checkCoreStaticMethodCall(
     if (env.layer === "rt") {
       env.ctx.emitStrict("E4004", errSite(env, call), "'Pool.create' allocates and is forbidden in 'use rt'");
     }
-    if (call.arguments[0]) ops.checkExpr(env, call.arguments[0], ALLOC_T);
+    const allocArg = call.arguments[0];
+    if (allocArg) {
+      const at = ops.checkExpr(env, allocArg, ALLOC_T);
+      if (at.k !== "error" && at.k !== "alloc" && at.k !== "never") {
+        env.ctx.emitStrict("E4002", errSite(env, allocArg), "'Pool.create' requires an 'Alloc' capability");
+      }
+    }
     if (call.arguments[1]) {
       const ct = ops.checkExpr(env, call.arguments[1], USIZE_T);
       checkAssignCompat(env, ct, USIZE_T, call.arguments[1], "'Pool.create' capacity");
@@ -307,7 +314,13 @@ function checkCoreStaticMethodCall(
     if (env.layer === "rt") {
       env.ctx.emitStrict("E4004", errSite(env, call), "'Arena.create' allocates and is forbidden in 'use rt'");
     }
-    if (call.arguments[0]) ops.checkExpr(env, call.arguments[0], ALLOC_T);
+    const allocArg = call.arguments[0];
+    if (allocArg) {
+      const at = ops.checkExpr(env, allocArg, ALLOC_T);
+      if (at.k !== "error" && at.k !== "alloc" && at.k !== "never") {
+        env.ctx.emitStrict("E4002", errSite(env, allocArg), "'Arena.create' requires an 'Alloc' capability");
+      }
+    }
     if (call.arguments[1]) {
       const bt = ops.checkExpr(env, call.arguments[1], USIZE_T);
       checkAssignCompat(env, bt, USIZE_T, call.arguments[1], "'Arena.create' byte size");
@@ -326,8 +339,31 @@ function checkCoreStaticMethodCall(
     let target: StrictType | undefined;
     if (call.typeArguments?.[0]) {
       const parsed = resolveLocalType(env, call.typeArguments[0], { allowOwnedStructBody: true });
-      if (parsed.k === "record") target = { ...parsed, ownedStruct: true };
-      else if (parsed.k !== "error") {
+      if (parsed.k === "error") {
+        if (call.arguments[0]) ops.checkExpr(env, call.arguments[0], undefined);
+        return ERR_T;
+      }
+      if (parsed.k === "record") {
+        for (const f of parsed.fields) {
+          if (RESERVED_OWNED_STRUCT_PROPS.has(f.name)) {
+            env.ctx.emitStrict(
+              "E4002",
+              errSite(env, call.typeArguments[0]),
+              `OwnedStruct field name '${f.name}' is reserved for native handle prototype methods`,
+            );
+            return ERR_T;
+          }
+          if (!isValidOwnedStructFieldType(f.type)) {
+            env.ctx.emitStrict(
+              "E4002",
+              errSite(env, call.typeArguments[0]),
+              `OwnedStruct field '${f.name}' has invalid type '${formatStrictType(f.type)}'`,
+            );
+            return ERR_T;
+          }
+        }
+        target = { ...parsed, ownedStruct: true };
+      } else {
         env.ctx.emitStrict(
           "E4002",
           errSite(env, call.typeArguments[0]),
@@ -366,6 +402,14 @@ function checkCoreStaticMethodCall(
       return ERR_T;
     }
     for (const f of uAt.fields) {
+      if (RESERVED_OWNED_STRUCT_PROPS.has(f.name)) {
+        env.ctx.emitStrict(
+          "E4002",
+          errSite(env, arg),
+          `OwnedStruct field name '${f.name}' is reserved for native handle prototype methods`,
+        );
+        return ERR_T;
+      }
       if (!isValidOwnedStructFieldType(f.type)) {
         env.ctx.emitStrict(
           "E4002",

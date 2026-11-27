@@ -4,6 +4,7 @@ import {
   TYPE_ONLY_NODE_KINDS,
   getStaticObjectLitPropKey,
   getStaticStringLiteral,
+  isDeclarationOrMemberName,
   unwrapParens,
 } from "./ast-utils.ts";
 import { runManagedOwnershipChecks } from "./managed-ownership.ts";
@@ -423,32 +424,6 @@ function inferManagedArgStrictType(
   return ERR_T;
 }
 
-function isNonValueIdentifier(id: ts.Identifier): boolean {
-  const p = id.parent;
-  if (!p) return false;
-  if (p.kind === SyntaxKind.PropertyAccessExpression && (p as ts.PropertyAccessExpression).name === id) return true;
-  if (p.kind === SyntaxKind.PropertyAssignment && (p as ts.PropertyAssignment).name === id) return true;
-  if (
-    p.kind === SyntaxKind.BindingElement &&
-    ((p as ts.BindingElement).name === id || (p as ts.BindingElement).propertyName === id)
-  ) {
-    return true;
-  }
-  if (p.kind === SyntaxKind.VariableDeclaration && (p as ts.VariableDeclaration).name === id) return true;
-  if (p.kind === SyntaxKind.Parameter && (p as ts.ParameterDeclaration).name === id) return true;
-  if (p.kind === SyntaxKind.FunctionDeclaration && (p as ts.FunctionDeclaration).name === id) return true;
-  if (p.kind === SyntaxKind.MethodDeclaration && (p as ts.MethodDeclaration).name === id) return true;
-  if (p.kind === SyntaxKind.PropertyDeclaration && (p as ts.PropertyDeclaration).name === id) return true;
-  if (p.kind === SyntaxKind.LabeledStatement && (p as ts.LabeledStatement).label === id) return true;
-  if (
-    (p.kind === SyntaxKind.BreakStatement || p.kind === SyntaxKind.ContinueStatement) &&
-    (p as ts.BreakStatement | ts.ContinueStatement).label === id
-  ) {
-    return true;
-  }
-  return false;
-}
-
 /** Phase 4: Check managed-layer call/value sites (E4001 strict-only primitives/Arena.alloc+view, E4002 Vec<Option>.pop & uninferrable generics, E4003 generic value refs, and record managedCallTargets). */
 function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts.FunctionDeclaration[]): void {
   const strictTopSet = new Set<Node>(strictTopFns);
@@ -832,7 +807,7 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
 
     if (node.kind === SyntaxKind.Identifier) {
       const id = node as ts.Identifier;
-      if (!isNonValueIdentifier(id)) {
+      if (!isDeclarationOrMemberName(id, false)) {
         const coreName = ctx.resolveCoreName(id);
         if (coreName && STRICT_ONLY_ARITH_FNS.has(coreName)) {
           ctx.emitStrict(
@@ -853,11 +828,7 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
           return;
         }
         if (!isDirectCallCallee(id)) {
-          const rawSym =
-            id.parent?.kind === SyntaxKind.ShorthandPropertyAssignment
-              ? ctx.host.getShorthandValueSymbol(id.parent)
-              : ctx.host.getSymbolAtLocation(id);
-          const sym = rawSym ? ctx.host.resolveAliased(rawSym) : undefined;
+          const sym = ctx.resolveSymbol(id);
           const targetFn = resolveStrictFnFromSymbol(sym);
           if (targetFn && targetFn.typeParameters && targetFn.typeParameters.length > 0) {
             ctx.emitStrict(

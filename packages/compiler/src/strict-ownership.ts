@@ -97,6 +97,47 @@ function joinState(a: MoveState, b: MoveState): MoveState {
   return out;
 }
 
+export interface SliceUseLike {
+  readonly mode: UseMode;
+  readonly node: Node;
+  readonly path: readonly string[];
+  readonly slice: boolean;
+  readonly argIndex: number;
+  readonly sliceAnchor?: Node;
+}
+
+/** Groups same-root + same-field-path slice arguments where >= 2 args and at least one is `Mut` (runtime T013). */
+export function collectSliceOverlapGroups<T extends SliceUseLike>(
+  uses: readonly T[],
+  rootIdOf: (u: T) => number,
+): SliceOverlapGroup[] {
+  const byRootPath = new Map<string, T[]>();
+  for (const u of uses) {
+    if (!u.slice || u.argIndex < 0) continue;
+    const k = `${rootIdOf(u)}:${u.path.join(".")}`;
+    let list = byRootPath.get(k);
+    if (!list) {
+      list = [];
+      byRootPath.set(k, list);
+    }
+    list.push(u);
+  }
+  const groups: SliceOverlapGroup[] = [];
+  for (const list of byRootPath.values()) {
+    if (list.length < 2) continue;
+    const sorted = [...list].sort((a, b) => a.argIndex - b.argIndex);
+    if (sorted.some((u) => u.mode === "mut")) {
+      const entries: SliceOverlapArg[] = sorted.map((u) => ({
+        argIndex: u.argIndex,
+        mut: u.mode === "mut",
+        anchorNode: u.sliceAnchor ?? u.node,
+      }));
+      groups.push(entries);
+    }
+  }
+  return groups;
+}
+
 export function pathsOverlap(a: readonly string[], b: readonly string[]): boolean {
   const n = Math.min(a.length, b.length);
   for (let i = 0; i < n; i++) {
@@ -1004,30 +1045,7 @@ class StrictOwnershipChecker {
       }
 
       // T013: group same-root + same-field-path slice arguments where >= 2 args and at least one is Mut.
-      const byRootPath = new Map<string, CallUse[]>();
-      for (const u of uses) {
-        if (!u.slice || u.argIndex < 0) continue;
-        const k = `${u.local.id}:${u.path.join(".")}`;
-        let list = byRootPath.get(k);
-        if (!list) {
-          list = [];
-          byRootPath.set(k, list);
-        }
-        list.push(u);
-      }
-      const groups: SliceOverlapGroup[] = [];
-      for (const list of byRootPath.values()) {
-        if (list.length < 2) continue;
-        const sorted = [...list].sort((a, b) => a.argIndex - b.argIndex);
-        if (sorted.some((u) => u.mode === "mut")) {
-          const entries: SliceOverlapArg[] = sorted.map((u) => ({
-            argIndex: u.argIndex,
-            mut: u.mode === "mut",
-            anchorNode: u.sliceAnchor ?? u.node,
-          }));
-          groups.push(entries);
-        }
-      }
+      const groups = collectSliceOverlapGroups(uses, (u) => u.local.id);
       if (groups.length > 0) {
         this.body.sliceGroups.set(call, groups);
       }

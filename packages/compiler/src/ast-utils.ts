@@ -1,7 +1,15 @@
 // Shared AST classification, span/position, directive, and destructuring helpers for overlay and query.
 import { basename } from "node:path";
 import type { Fix, Range } from "./diagnostics.ts";
-import { NodeFlags, SyntaxKind, type Node, type SourceFile, type ts } from "./ts-host.ts";
+import {
+  NodeFlags,
+  SyntaxKind,
+  type Node,
+  type SourceFile,
+  type TsProjectHost,
+  type TsSymbol,
+  type ts,
+} from "./ts-host.ts";
 
 export function isTriadTsFile(filePath: string): boolean {
   const base = basename(filePath);
@@ -194,6 +202,92 @@ export function unwrapParens(node: Node): Node {
     cur = (cur as ts.ParenthesizedExpression).expression;
   }
   return cur;
+}
+
+export function unwrapConstExpr(node: Node): Node {
+  let cur = unwrapParens(node);
+  while (cur.kind === SyntaxKind.AsExpression && isAsConst(cur as ts.AsExpression)) {
+    cur = unwrapParens((cur as ts.AsExpression).expression);
+  }
+  return cur;
+}
+
+export function extractStringLiteralKeys(
+  host: TsProjectHost,
+  expr: Node,
+): readonly string[] | undefined {
+  const lit = getStaticStringLiteral(expr);
+  if (lit !== undefined) return [lit];
+  const ty = host.getTypeAtLocation(unwrapParens(expr));
+  if (!ty) return undefined;
+  if (ty.isStringLiteralType()) return [ty.value];
+  if (ty.isUnionType()) {
+    const members = ty.getTypes() ?? [];
+    if (members.length > 0 && members.every((m) => m.isStringLiteralType())) {
+      return members.map((m) => m.value);
+    }
+  }
+  return undefined;
+}
+
+export function isTopLevelCoreExport(host: TsProjectHost, sym: TsSymbol): boolean {
+  return sym.declarations.some((d) => {
+    if (!host.isTriadCorePath(d.path)) return false;
+    const node = d.resolve();
+    if (!node) return false;
+    if (node.parent?.kind === SyntaxKind.SourceFile) return true;
+    if (
+      node.kind === SyntaxKind.VariableDeclaration &&
+      node.parent?.kind === SyntaxKind.VariableDeclarationList &&
+      node.parent.parent?.kind === SyntaxKind.VariableStatement &&
+      node.parent.parent.parent?.kind === SyntaxKind.SourceFile
+    ) {
+      return true;
+    }
+    return false;
+  });
+}
+
+export function getCoreTypeAliasName(
+  host: TsProjectHost,
+  tn: ts.TypeNode | undefined,
+  seen = new Set<number>(),
+): string | undefined {
+  if (!tn) return undefined;
+  let cur: ts.TypeNode = tn;
+  while (cur.kind === SyntaxKind.ParenthesizedType) {
+    cur = (cur as ts.ParenthesizedTypeNode).type;
+  }
+  if (cur.kind !== SyntaxKind.TypeReference) return undefined;
+  const tr = cur as ts.TypeReferenceNode;
+  const loc =
+    tr.typeName.kind === SyntaxKind.QualifiedName
+      ? (tr.typeName as ts.QualifiedName).right
+      : tr.typeName;
+  const rawSym = host.getSymbolAtLocation(loc);
+  const sym = rawSym ? host.resolveAliased(rawSym) : undefined;
+  if (!sym) return undefined;
+  if (isTopLevelCoreExport(host, sym)) return sym.name;
+  if (seen.has(sym.id)) return undefined;
+  seen.add(sym.id);
+  for (const dh of sym.declarations) {
+    const d = dh.resolve();
+    if (d?.kind === SyntaxKind.TypeAliasDeclaration) {
+      const hit = getCoreTypeAliasName(host, (d as ts.TypeAliasDeclaration).type, seen);
+      if (hit !== undefined) return hit;
+    }
+  }
+  return undefined;
+}
+
+export function borrowModeFromTypeNode(
+  host: TsProjectHost,
+  tn: ts.TypeNode | undefined,
+): "ref" | "mut" | undefined {
+  const name = getCoreTypeAliasName(host, tn);
+  if (name === "Ref") return "ref";
+  if (name === "Mut") return "mut";
+  return undefined;
 }
 
 export function unwrapTrailingExpr(expr: Node): Node {
@@ -465,11 +559,7 @@ export function isSafeVarToLetFix(vdl: ts.VariableDeclarationList, sf: SourceFil
     }
     if (n.kind === SyntaxKind.Identifier && n !== targetId && (n as ts.Identifier).text === name) {
       const id = n as ts.Identifier;
-      const p = id.parent;
-      const isShorthand =
-        p?.kind === SyntaxKind.ShorthandPropertyAssignment &&
-        (p as ts.ShorthandPropertyAssignment).name === id;
-      if ((isShorthand || !isDeclarationOrMemberName(id)) && (nextHoisted || id.getStart(sf) < declEnd)) {
+      if (!isDeclarationOrMemberName(id, false) && (nextHoisted || id.getStart(sf) < declEnd)) {
         unsafe = true;
         return;
       }
@@ -530,7 +620,7 @@ export function getQuarantineTargetNode(node: Node): Node | undefined {
   return undefined;
 }
 
-export function isDeclarationOrMemberName(id: ts.Identifier): boolean {
+export function isDeclarationOrMemberName(id: ts.Identifier, includeShorthand = true): boolean {
   const p = id.parent;
   if (!p) return false;
   switch (p.kind) {
@@ -539,7 +629,7 @@ export function isDeclarationOrMemberName(id: ts.Identifier): boolean {
     case SyntaxKind.PropertyAssignment:
       return (p as ts.PropertyAssignment).name === id;
     case SyntaxKind.ShorthandPropertyAssignment:
-      return (p as ts.ShorthandPropertyAssignment).name === id;
+      return includeShorthand && (p as ts.ShorthandPropertyAssignment).name === id;
     case SyntaxKind.PropertyDeclaration:
     case SyntaxKind.MethodDeclaration:
     case SyntaxKind.GetAccessor:

@@ -3,30 +3,42 @@
 // distinguishing toolchain/environment failures (CLI exit 2) from generated C compilation failures (CLI exit 70).
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import {
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readdirSync,
-  realpathSync,
-  renameSync,
-  rmSync,
-  statSync,
-  utimesSync,
-  writeFileSync,
-} from "node:fs";
-import { homedir } from "node:os";
+import { existsSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
-import { threadId } from "node:worker_threads";
-import type { trap } from "@triad/core";
+import {
+  DEFAULT_PRUNE_MAX_AGE_MS,
+  DEFAULT_PRUNE_MAX_ENTRIES,
+  NativeBuildError,
+  TOOLCHAIN_SPAWN_ERRNOS,
+  ensurePrivateCacheDirWith,
+  errorDetail,
+  pruneCacheDir,
+  resolveToolCommand,
+  runAtomicCachedCompile,
+  safeRealpath,
+  touchCacheEntry,
+  type NativeBuildErrorKind,
+} from "./build-cache.ts";
+import {
+  CHECK_SLICE_OVERLAP_SYMBOL,
+  LIVE_ALLOCS_SYMBOL,
+  LIVE_MANAGED_HANDLES_SYMBOL,
+  type NativeAddon,
+  type NativeInstance,
+} from "./wasm-runtime.ts";
 
-function safeRealpath(p: string): string {
-  try {
-    return realpathSync(p);
-  } catch {
-    return resolve(p);
-  }
-}
+export {
+  CHECK_SLICE_OVERLAP_SYMBOL,
+  DEFAULT_PRUNE_MAX_AGE_MS,
+  DEFAULT_PRUNE_MAX_ENTRIES,
+  LIVE_ALLOCS_SYMBOL,
+  LIVE_MANAGED_HANDLES_SYMBOL,
+  NativeBuildError,
+  pruneCacheDir,
+  type NativeAddon,
+  type NativeBuildErrorKind,
+  type NativeInstance,
+};
 
 // shortcut: Linux-only `-shared -fPIC` Node-API flags in Stage 2; extend for macOS (`-dynamiclib -undefined dynamic_lookup`) and Windows when cross-platform native builds are added.
 export const NATIVE_CFLAGS: readonly string[] = [
@@ -39,44 +51,6 @@ export const NATIVE_CFLAGS: readonly string[] = [
   "-fPIC",
   "-w",
 ];
-
-export const DEFAULT_PRUNE_MAX_ENTRIES = 500;
-export const DEFAULT_PRUNE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
-
-export type NativeBuildErrorKind = "toolchain" | "compile";
-
-/**
- * Error raised while building or loading a native `.node` addon.
- * - `kind === "toolchain"`: missing C compiler, missing Node-API headers, unsupported platform, or unusable cache dir (CLI exit `2`).
- * - `kind === "compile"`: compiler invocation failed on generated C code or addon loading failed (CLI exit `70`).
- */
-export class NativeBuildError extends Error {
-  readonly kind: NativeBuildErrorKind;
-  readonly exitCode: 2 | 70;
-
-  constructor(kind: NativeBuildErrorKind, message: string) {
-    super(message);
-    this.name = "NativeBuildError";
-    this.kind = kind;
-    this.exitCode = kind === "toolchain" ? 2 : 70;
-  }
-}
-
-export type NativeInstance = {
-  readonly triad_live_allocs: () => number;
-  readonly triad_live_managed_handles: () => number;
-  readonly triad_check_slice_overlap: (
-    a: unknown,
-    b: unknown,
-    file?: string,
-    line?: number,
-    col?: number,
-  ) => void;
-} & Record<string, (...args: unknown[]) => unknown>;
-
-export interface NativeAddon {
-  createInstance(opts?: { readonly trap?: typeof trap }): NativeInstance;
-}
 
 export interface BuildNativeOptions {
   readonly cc?: string;
@@ -99,45 +73,9 @@ interface ResolvedToolchain {
   readonly inc: string;
 }
 
-const TOOLCHAIN_SPAWN_ERRNOS = new Set(["ENOENT", "EACCES", "ENOTDIR", "EISDIR"]);
 const loadedAddons = new Map<string, NativeAddon>();
-let tmpSeq = 0;
-
-/** Splits a shell-like compiler string (e.g. `CC="ccache gcc -m64"`) respecting quotes and backslash escapes. */
-function splitShellFlags(s: string): string[] {
-  const out: string[] = [];
-  let cur = "";
-  let inArg = false;
-  let quote: "'" | '"' | "" = "";
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i]!;
-    if (quote === "'") {
-      if (ch === "'") quote = "";
-      else cur += ch;
-      continue;
-    }
-    if (quote === '"') {
-      if (ch === '"') quote = "";
-      else if (ch === "\\" && i + 1 < s.length && /["\\$`\n]/.test(s[i + 1]!)) cur += s[++i]!;
-      else cur += ch;
-      continue;
-    }
-    if (/\s/.test(ch)) {
-      if (inArg) {
-        out.push(cur);
-        cur = "";
-        inArg = false;
-      }
-      continue;
-    }
-    inArg = true;
-    if (ch === "'" || ch === '"') quote = ch;
-    else if (ch === "\\" && i + 1 < s.length) cur += s[++i]!;
-    else cur += ch;
-  }
-  if (inArg) out.push(cur);
-  return out;
-}
+const makeNativeError = (kind: NativeBuildErrorKind, message: string): NativeBuildError =>
+  new NativeBuildError(kind, message);
 
 function resolveToolchain(opts?: BuildNativeOptions): ResolvedToolchain {
   const platform = opts?.platform ?? process.platform;
@@ -173,95 +111,19 @@ function resolveToolchain(opts?: BuildNativeOptions): ResolvedToolchain {
   }
 
   const rawCc = opts?.cc !== undefined ? opts.cc : (process.env.CC || "cc");
-  const trimmedCc = rawCc.trim();
-  if (trimmedCc.length > 0 && existsSync(trimmedCc)) {
-    try {
-      if (statSync(trimmedCc).isFile()) {
-        return { cc: trimmedCc, ccArgs: [], inc };
-      }
-    } catch {
-      // Fall through to shell flag splitting.
-    }
-  }
-  const parts = splitShellFlags(rawCc);
-  if (parts.length === 0) {
-    if (opts?.cc !== undefined) {
-      throw new NativeBuildError("toolchain", "C backend: empty C compiler command");
-    }
-    parts.push("cc");
-  }
-  return { cc: parts[0]!, ccArgs: parts.slice(1), inc };
+  const tool = resolveToolCommand(
+    rawCc,
+    opts?.cc !== undefined,
+    "cc",
+    "C backend: empty C compiler command",
+    makeNativeError,
+  );
+  return { cc: tool.bin, ccArgs: tool.args, inc };
 }
 
 /** Creates and verifies a private (`0o700`, owned by current uid, non-symlink) cache directory. */
 export function ensurePrivateCacheDir(overrideDir?: string): string {
-  const dir = resolve(
-    overrideDir ?? join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "triad-native"),
-  );
-  let st;
-  try {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    st = lstatSync(dir);
-  } catch (e) {
-    throw new NativeBuildError(
-      "toolchain",
-      `C backend: cache directory ${dir} is not usable: ${(e as Error).message}`,
-    );
-  }
-  if (!st.isDirectory()) {
-    throw new NativeBuildError(
-      "toolchain",
-      `C backend: cache directory ${dir} must be a real directory (not a file or symlink)`,
-    );
-  }
-  if ((process.getuid && st.uid !== process.getuid()) || (st.mode & 0o777) !== 0o700) {
-    throw new NativeBuildError(
-      "toolchain",
-      `C backend: cache directory ${dir} must be private (0700) and owned by the current user`,
-    );
-  }
-  return dir;
-}
-
-function touchCacheEntry(filePath: string): void {
-  const now = new Date();
-  try {
-    utimesSync(filePath, now, now);
-  } catch {
-    // Best-effort LRU refresh; ignore races with concurrent pruning.
-  }
-}
-
-/**
- * Deletes stale cache files (including orphaned `.tmp*`) older than `maxAgeMs` once the directory
- * exceeds `maxEntries` entries. Concurrent process/worker races are safely ignored.
- */
-export function pruneCacheDir(
-  dir: string,
-  keepName: string,
-  opts?: { readonly maxEntries?: number; readonly maxAgeMs?: number },
-): void {
-  const maxEntries = opts?.maxEntries ?? DEFAULT_PRUNE_MAX_ENTRIES;
-  const maxAgeMs = opts?.maxAgeMs ?? DEFAULT_PRUNE_MAX_AGE_MS;
-  try {
-    const names = readdirSync(dir);
-    if (names.length <= maxEntries) return;
-    const cutoff = Date.now() - maxAgeMs;
-    for (const name of names) {
-      if (name === keepName) continue;
-      const p = join(dir, name);
-      try {
-        const st = lstatSync(p);
-        if (st.isFile() && st.mtimeMs < cutoff) {
-          rmSync(p, { force: true });
-        }
-      } catch {
-        // Entry disappeared concurrently.
-      }
-    }
-  } catch {
-    // Cache pruning is purely an optimization.
-  }
+  return ensurePrivateCacheDirWith(overrideDir, "triad-native", "C backend", makeNativeError);
 }
 
 function computeCacheHash(cSource: string, tc: ResolvedToolchain): string {
@@ -288,57 +150,35 @@ function computeCacheHash(cSource: string, tc: ResolvedToolchain): string {
 }
 
 function compileToPath(cSource: string, outPath: string, tc: ResolvedToolchain): void {
-  const tmpBase = `${outPath}.${process.pid}.${threadId}.${++tmpSeq}.tmp`;
-  const srcPath = `${tmpBase}.c`;
-  const tmpOut = `${tmpBase}.node`;
-  let renamed = false;
-  try {
-    try {
-      writeFileSync(srcPath, cSource, { encoding: "utf8", mode: 0o600 });
-    } catch (e) {
-      throw new NativeBuildError(
-        "toolchain",
-        `C backend: failed to write temporary C source '${srcPath}': ${(e as Error).message}`,
-      );
-    }
-    try {
-      execFileSync(
-        tc.cc,
-        [...tc.ccArgs, ...NATIVE_CFLAGS, `-I${tc.inc}`, srcPath, "-o", tmpOut, "-lm"],
-        { stdio: ["ignore", "pipe", "pipe"] },
-      );
-    } catch (e) {
-      const err = e as { code?: string; stderr?: Buffer | string; message?: string };
-      if (err.code && TOOLCHAIN_SPAWN_ERRNOS.has(err.code)) {
+  runAtomicCachedCompile({
+    cSource,
+    outPath,
+    outExt: ".node",
+    backendLabel: "C backend",
+    artifactLabel: "cached addon",
+    makeError: makeNativeError,
+    compile({ srcPath, tmpOut }) {
+      try {
+        execFileSync(
+          tc.cc,
+          [...tc.ccArgs, ...NATIVE_CFLAGS, `-I${tc.inc}`, srcPath, "-o", tmpOut, "-lm"],
+          { stdio: ["ignore", "pipe", "pipe"] },
+        );
+      } catch (e) {
+        const err = e as { code?: string };
+        if (err.code && TOOLCHAIN_SPAWN_ERRNOS.has(err.code)) {
+          throw new NativeBuildError(
+            "toolchain",
+            `C backend: C compiler '${tc.cc}' is unavailable (${err.code})`,
+          );
+        }
         throw new NativeBuildError(
-          "toolchain",
-          `C backend: C compiler '${tc.cc}' is unavailable (${err.code})`,
+          "compile",
+          `C backend: failed to compile generated Node-API addon with '${tc.cc}':\n${errorDetail(e).trim()}`,
         );
       }
-      const detail =
-        typeof err.stderr === "string"
-          ? err.stderr
-          : err.stderr instanceof Buffer
-            ? err.stderr.toString("utf8")
-            : (err.message ?? String(e));
-      throw new NativeBuildError(
-        "compile",
-        `C backend: failed to compile generated Node-API addon with '${tc.cc}':\n${detail.trim()}`,
-      );
-    }
-    try {
-      renameSync(tmpOut, outPath);
-      renamed = true;
-    } catch (e) {
-      throw new NativeBuildError(
-        "toolchain",
-        `C backend: failed to install cached addon '${outPath}': ${(e as Error).message}`,
-      );
-    }
-  } finally {
-    rmSync(srcPath, { force: true });
-    if (!renamed) rmSync(tmpOut, { force: true });
-  }
+    },
+  });
 }
 
 /** Compiles (or fetches from private `0o700` cache) a Node-API `.node` shared library for `cSource`. */

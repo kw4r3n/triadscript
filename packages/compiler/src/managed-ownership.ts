@@ -4,20 +4,22 @@
 // Managed use-after-move / use-after-dispose is intentionally left to runtime T008 traps.
 import {
   TYPE_ONLY_NODE_KINDS,
+  borrowModeFromTypeNode,
+  extractStringLiteralKeys,
+  getCoreTypeAliasName,
   getStaticObjectLitPropKey,
   getStaticStringLiteral,
   isAsyncFn,
+  isDeclarationOrMemberName,
   rangeOfOffsets,
   unwrapParens,
 } from "./ast-utils.ts";
 import {
   getFunctionDeclLayer,
   type ParsedFnSig,
-  type SliceOverlapArg,
-  type SliceOverlapGroup,
   type StrictCheckContext,
 } from "./strict-context.ts";
-import { pathsOverlap } from "./strict-ownership.ts";
+import { collectSliceOverlapGroups, pathsOverlap } from "./strict-ownership.ts";
 import { parseFnSig } from "./strict-resolve.ts";
 import { isOwnedStrictType, type StrictType } from "./strict-types.ts";
 import { getVarianceAnalyzer } from "./variance.ts";
@@ -80,39 +82,6 @@ interface ManagedCallUse {
   readonly slice: boolean;
   readonly argIndex: number;
   readonly sliceAnchor?: Node;
-}
-
-function getCoreAliasName(
-  ctx: StrictCheckContext,
-  tn: ts.TypeNode | undefined,
-  seen = new Set<number>(),
-): string | undefined {
-  if (!tn) return undefined;
-  let cur: ts.TypeNode = tn;
-  while (cur.kind === SyntaxKind.ParenthesizedType) {
-    cur = (cur as ts.ParenthesizedTypeNode).type;
-  }
-  if (cur.kind !== SyntaxKind.TypeReference) return undefined;
-  const tr = cur as ts.TypeReferenceNode;
-  const sym = ctx.resolveSymbol(tr.typeName);
-  if (!sym) return undefined;
-  if (ctx.isTopLevelCoreExport(sym)) return sym.name;
-  if (seen.has(sym.id)) return undefined;
-  seen.add(sym.id);
-  for (const dHandle of sym.declarations) {
-    const d = dHandle.resolve();
-    if (d?.kind === SyntaxKind.TypeAliasDeclaration) {
-      return getCoreAliasName(ctx, (d as ts.TypeAliasDeclaration).type, seen);
-    }
-  }
-  return undefined;
-}
-
-function borrowModeFromTypeNode(ctx: StrictCheckContext, tn: ts.TypeNode | undefined): "ref" | "mut" | undefined {
-  const name = getCoreAliasName(ctx, tn);
-  if (name === "Ref") return "ref";
-  if (name === "Mut") return "mut";
-  return undefined;
 }
 
 function isOwnedStructTsType(ctx: StrictCheckContext, type: Type): boolean {
@@ -279,21 +248,6 @@ class ManagedOwnershipChecker {
     return ty?.isStringLiteralType() ? ty.value : undefined;
   }
 
-  private staticOrLiteralKeysOf(expr: Node): readonly string[] | undefined {
-    const lit = getStaticStringLiteral(expr);
-    if (lit !== undefined) return [lit];
-    const ty = this.ctx.host.getTypeAtLocation(unwrapParens(expr));
-    if (!ty) return undefined;
-    if (ty.isStringLiteralType()) return [ty.value];
-    if (ty.isUnionType()) {
-      const members = ty.getTypes() ?? [];
-      if (members.length > 0 && members.every((m) => m.isStringLiteralType())) {
-        return members.map((m) => m.value);
-      }
-    }
-    return undefined;
-  }
-
   private memberAccessOf(
     node: Node,
     allowOptional = false,
@@ -327,7 +281,7 @@ class ManagedOwnershipChecker {
     if (inner.kind === SyntaxKind.ElementAccessExpression) {
       const ea = inner as ts.ElementAccessExpression;
       if (!allowOptional && ea.questionDotToken) return undefined;
-      const keys = this.staticOrLiteralKeysOf(ea.argumentExpression);
+      const keys = extractStringLiteralKeys(this.ctx.host, ea.argumentExpression);
       if (!keys) return undefined;
       return { base: ea.expression, keys, keyNode: ea.argumentExpression };
     }
@@ -537,7 +491,7 @@ class ManagedOwnershipChecker {
       const fn = node as ts.FunctionLikeDeclaration;
       const nextDepth = fnDepth + 1;
       for (const p of fn.parameters) {
-        this.registerBinding(p.name, nextDepth, borrowModeFromTypeNode(this.ctx, p.type));
+        this.registerBinding(p.name, nextDepth, borrowModeFromTypeNode(this.ctx.host, p.type));
         if (p.initializer) this.collectLocals(p.initializer, nextDepth);
       }
       if (fn.body) this.collectLocals(fn.body, nextDepth);
@@ -561,7 +515,7 @@ class ManagedOwnershipChecker {
       if (sym && this.ctx.isTopLevelCoreExport(sym) && (sym.name === "Ref" || sym.name === "Mut")) {
         const innerNode = tr.typeArguments?.[0];
         if (innerNode) {
-          const innerCoreAlias = getCoreAliasName(this.ctx, innerNode);
+          const innerCoreAlias = getCoreTypeAliasName(this.ctx.host, innerNode);
           const innerTy = this.ctx.host.getTypeFromTypeNode(innerNode);
           if (
             innerCoreAlias === "Ref" ||
@@ -681,7 +635,7 @@ class ManagedOwnershipChecker {
       const nextMinDepth = exempt ? minCaptureDepth : nextDepth;
 
       for (const p of fn.parameters) {
-        const bMode = borrowModeFromTypeNode(this.ctx, p.type);
+        const bMode = borrowModeFromTypeNode(this.ctx.host, p.type);
         this.registerBinding(p.name, nextDepth, bMode);
         if (p.name.kind === SyntaxKind.ObjectBindingPattern) {
           this.checkObjectBindingPattern(
@@ -772,6 +726,22 @@ class ManagedOwnershipChecker {
         this.checkNestedBindingPatterns(vd.name);
       }
       this.registerBinding(vd.name, fnDepth);
+      return;
+    }
+
+    // `export default <expr>` / `export = <expr>`: cannot export an owned value or borrow at module top level
+    if (node.kind === SyntaxKind.ExportAssignment) {
+      const ea = node as ts.ExportAssignment;
+      this.checkNoBorrowEscapeValue(ea.expression);
+      if (this.exprIsOwned(ea.expression)) {
+        this.emit(
+          "E3007",
+          ea,
+          "Owned native value cannot be stored in a module default export",
+          { kind: "managed-container" },
+        );
+      }
+      this.walkNode(ea.expression, fnDepth, minCaptureDepth);
       return;
     }
 
@@ -996,7 +966,7 @@ class ManagedOwnershipChecker {
     // Identifier reference: check closure capture of owned values (E3007) or borrows (E3004)
     if (node.kind === SyntaxKind.Identifier) {
       const id = node as ts.Identifier;
-      if (!this.isDeclOrMemberName(id)) {
+      if (!isDeclarationOrMemberName(id, false)) {
         const symId = this.symIdOf(id);
         const loc = symId !== undefined ? this.locals.get(symId) : undefined;
         if (loc && loc.fnDepth < minCaptureDepth) {
@@ -1369,112 +1339,19 @@ class ManagedOwnershipChecker {
         this.walkNode(callee, fnDepth, minCaptureDepth);
         const resolvedCall = this.ctx.managedCallTargets.get(node);
         const paramList = resolvedCall?.concreteParams ?? strictTarget.sig.params;
-        const uses: ManagedCallUse[] = [];
-        const reportedE3005 = new Set<Node>();
-        for (let i = 0; i < args.length; i++) {
-          const arg = args[i]!;
-          const pTy: StrictType | undefined = paramList[i]?.type;
-          const bMode: "ref" | "mut" | undefined =
-            pTy?.k === "ref" ? "ref" : pTy?.k === "mut" ? "mut" : undefined;
-          if (bMode) {
-            const inner = unwrapParens(arg);
-            const place = this.placeOf(inner);
-            if (!place) {
-              this.emit(
-                "E3008",
-                inner,
-                "A borrowed argument to a strict/rt function must be a variable, field path, or 'v.borrowSlice(start, end)'",
-                { kind: "invalid-borrow-place" },
-              );
-              this.walkNode(arg, fnDepth, minCaptureDepth);
-            } else {
-              if (bMode === "mut" && place.borrow === "ref") {
-                this.emit(
-                  "E3006",
-                  inner,
-                  `'${place.name}' is borrowed as 'Ref' and cannot be passed as 'Mut'`,
-                  { variable: place.name, kind: "readonly-ref" },
-                );
-              }
-              if (bMode === "mut") {
-                this.checkMutOwnedStructInvariance(node, i, inner);
-              }
-              uses.push({
-                symId: place.symId,
-                name: place.name,
-                mode: bMode,
-                node: inner,
-                path: place.path,
-                slice: place.slice,
-                argIndex: i,
-                ...(place.sliceAnchor ? { sliceAnchor: place.sliceAnchor } : {}),
-              });
-              // Walk inner subexpressions without falsely flagging borrowSlice/view as escaping!
-              const sc = this.sliceCallInfo(inner);
-              if (sc) {
-                this.walkNode(sc.recvExpr, fnDepth, minCaptureDepth);
-                if (unwrapParens(sc.call.expression).kind === SyntaxKind.ElementAccessExpression) {
-                  this.walkNode(sc.nameNode, fnDepth, minCaptureDepth);
-                }
-                for (const sa of sc.call.arguments) this.walkNode(sa, fnDepth, minCaptureDepth);
-              } else {
-                this.walkNode(arg, fnDepth, minCaptureDepth);
-              }
-            }
-          } else {
-            this.checkNoBorrowEscapeValue(arg);
-            const inner = unwrapParens(arg);
-            const place = this.placeOf(inner);
-            if (
-              place &&
-              place.path.length === 0 &&
-              !place.slice &&
-              (this.exprIsOwned(inner) || (pTy !== undefined && isOwnedStrictType(pTy)))
-            ) {
-              uses.push({
-                symId: place.symId,
-                name: place.name,
-                mode: "move",
-                node: inner,
-                path: [],
-                slice: false,
-                argIndex: i,
-              });
-            }
-            this.walkNode(arg, fnDepth, minCaptureDepth);
-          }
-        }
-
-        // E3005 conflict check among arguments
-        for (let j = 0; j < uses.length; j++) {
-          const u = uses[j]!;
-          const conflict = uses
-            .slice(0, j)
-            .find(
-              (w) =>
-                w.symId === u.symId &&
-                (w.mode !== "ref" || u.mode !== "ref") &&
-                !(w.slice && u.slice) &&
-                pathsOverlap(w.path, u.path),
-            );
-          if (conflict && !reportedE3005.has(u.node)) {
-            reportedE3005.add(u.node);
-            const conflictPos = rangeOfOffsets(
-              this.ctx.sf,
-              conflict.node.getStart(this.ctx.sf),
-              conflict.node.getEnd(),
-            ).start;
-            this.emit(
-              "E3005",
-              u.node,
-              `'${u.name}' is borrowed/used mutably in another argument of this call`,
-              { variable: u.name, conflictAt: conflictPos },
-            );
-          }
-        }
-
-        // T013 slice overlap groups at managed -> strict/rt boundary
-        this.recordManagedSliceGroups(node, uses);
+        this.walkCallArgs(node, args, fnDepth, minCaptureDepth, {
+          getBorrowMode(i) {
+            const pTy: StrictType | undefined = paramList[i]?.type;
+            return pTy?.k === "ref" ? "ref" : pTy?.k === "mut" ? "mut" : undefined;
+          },
+          isParamOwned(i) {
+            const pTy: StrictType | undefined = paramList[i]?.type;
+            return pTy !== undefined && isOwnedStrictType(pTy);
+          },
+          invalidPlaceMsg:
+            "A borrowed argument to a strict/rt function must be a variable, field path, or 'v.borrowSlice(start, end)'",
+          checkConflicts: true,
+        });
         return;
       }
     }
@@ -1544,40 +1421,38 @@ class ManagedOwnershipChecker {
     //    Enforce E3004 / E3005 / E3006 / E3008 when the managed callee takes Ref/Mut parameters.
     const managedCalleeParamBorrows = this.getManagedCalleeParamBorrows(callee);
     this.walkNode(callee, fnDepth, minCaptureDepth);
+    this.walkCallArgs(node, args, fnDepth, minCaptureDepth, {
+      getBorrowMode: (i) => managedCalleeParamBorrows[i],
+      invalidPlaceMsg:
+        "A borrowed argument must be a variable, field path, or 'v.borrowSlice(start, end)'",
+      checkConflicts: managedCalleeParamBorrows.some(Boolean),
+    });
+  }
+
+  private walkCallArgs(
+    node: ts.CallExpression | ts.NewExpression,
+    args: readonly Node[],
+    fnDepth: number,
+    minCaptureDepth: number,
+    opts: {
+      readonly getBorrowMode: (i: number) => "ref" | "mut" | undefined;
+      readonly isParamOwned?: (i: number) => boolean;
+      readonly invalidPlaceMsg: string;
+      readonly checkConflicts: boolean;
+    },
+  ): void {
     const uses: ManagedCallUse[] = [];
-    const reportedE3005 = new Set<Node>();
     for (let i = 0; i < args.length; i++) {
       const arg = args[i]!;
-      const expectedBorrow = managedCalleeParamBorrows[i];
-      if (!expectedBorrow) {
-        this.checkNoBorrowEscapeValue(arg);
-        const inner = unwrapParens(arg);
-        const place = this.placeOf(inner);
-        if (place && place.path.length === 0 && !place.slice && this.exprIsOwned(inner)) {
-          uses.push({
-            symId: place.symId,
-            name: place.name,
-            mode: "move",
-            node: inner,
-            path: [],
-            slice: false,
-            argIndex: i,
-          });
-        }
-        this.walkNode(arg, fnDepth, minCaptureDepth);
-      } else {
+      const bMode = opts.getBorrowMode(i);
+      if (bMode) {
         const inner = unwrapParens(arg);
         const place = this.placeOf(inner);
         if (!place) {
-          this.emit(
-            "E3008",
-            inner,
-            "A borrowed argument must be a variable, field path, or 'v.borrowSlice(start, end)'",
-            { kind: "invalid-borrow-place" },
-          );
+          this.emit("E3008", inner, opts.invalidPlaceMsg, { kind: "invalid-borrow-place" });
           this.walkNode(arg, fnDepth, minCaptureDepth);
         } else {
-          if (expectedBorrow === "mut" && place.borrow === "ref") {
+          if (bMode === "mut" && place.borrow === "ref") {
             this.emit(
               "E3006",
               inner,
@@ -1585,19 +1460,20 @@ class ManagedOwnershipChecker {
               { variable: place.name, kind: "readonly-ref" },
             );
           }
-          if (expectedBorrow === "mut") {
+          if (bMode === "mut") {
             this.checkMutOwnedStructInvariance(node, i, inner);
           }
           uses.push({
             symId: place.symId,
             name: place.name,
-            mode: expectedBorrow,
+            mode: bMode,
             node: inner,
             path: place.path,
             slice: place.slice,
             argIndex: i,
             ...(place.sliceAnchor ? { sliceAnchor: place.sliceAnchor } : {}),
           });
+          // Walk inner subexpressions without falsely flagging borrowSlice/view as escaping.
           const sc = this.sliceCallInfo(inner);
           if (sc) {
             this.walkNode(sc.recvExpr, fnDepth, minCaptureDepth);
@@ -1609,68 +1485,65 @@ class ManagedOwnershipChecker {
             this.walkNode(arg, fnDepth, minCaptureDepth);
           }
         }
-      }
-    }
-    if (managedCalleeParamBorrows.some(Boolean)) {
-      for (let j = 0; j < uses.length; j++) {
-        const u = uses[j]!;
-        const conflict = uses
-          .slice(0, j)
-          .find(
-            (w) =>
-              w.symId === u.symId &&
-              (w.mode !== "ref" || u.mode !== "ref") &&
-              !(w.slice && u.slice) &&
-              pathsOverlap(w.path, u.path),
-          );
-        if (conflict && !reportedE3005.has(u.node)) {
-          reportedE3005.add(u.node);
-          const conflictPos = rangeOfOffsets(
-            this.ctx.sf,
-            conflict.node.getStart(this.ctx.sf),
-            conflict.node.getEnd(),
-          ).start;
-          this.emit(
-            "E3005",
-            u.node,
-            `'${u.name}' is borrowed/used mutably in another argument of this call`,
-            { variable: u.name, conflictAt: conflictPos },
-          );
+      } else {
+        this.checkNoBorrowEscapeValue(arg);
+        const inner = unwrapParens(arg);
+        const place = this.placeOf(inner);
+        if (
+          place &&
+          place.path.length === 0 &&
+          !place.slice &&
+          (this.exprIsOwned(inner) || (opts.isParamOwned?.(i) ?? false))
+        ) {
+          uses.push({
+            symId: place.symId,
+            name: place.name,
+            mode: "move",
+            node: inner,
+            path: [],
+            slice: false,
+            argIndex: i,
+          });
         }
-      }
-      if (node.kind === SyntaxKind.CallExpression) {
-        this.recordManagedSliceGroups(node, uses);
+        this.walkNode(arg, fnDepth, minCaptureDepth);
       }
     }
-  }
 
-  private recordManagedSliceGroups(call: ts.CallExpression, uses: readonly ManagedCallUse[]): void {
-    const byRootPath = new Map<string, ManagedCallUse[]>();
-    for (const u of uses) {
-      if (!u.slice || u.argIndex < 0) continue;
-      const k = `${u.symId}:${u.path.join(".")}`;
-      let list = byRootPath.get(k);
-      if (!list) {
-        list = [];
-        byRootPath.set(k, list);
+    if (!opts.checkConflicts) return;
+
+    const reportedE3005 = new Set<Node>();
+    for (let j = 0; j < uses.length; j++) {
+      const u = uses[j]!;
+      const conflict = uses
+        .slice(0, j)
+        .find(
+          (w) =>
+            w.symId === u.symId &&
+            (w.mode !== "ref" || u.mode !== "ref") &&
+            !(w.slice && u.slice) &&
+            pathsOverlap(w.path, u.path),
+        );
+      if (conflict && !reportedE3005.has(u.node)) {
+        reportedE3005.add(u.node);
+        const conflictPos = rangeOfOffsets(
+          this.ctx.sf,
+          conflict.node.getStart(this.ctx.sf),
+          conflict.node.getEnd(),
+        ).start;
+        this.emit(
+          "E3005",
+          u.node,
+          `'${u.name}' is borrowed/used mutably in another argument of this call`,
+          { variable: u.name, conflictAt: conflictPos },
+        );
       }
-      list.push(u);
     }
-    const groups: SliceOverlapGroup[] = [];
-    for (const list of byRootPath.values()) {
-      if (list.length < 2) continue;
-      const sorted = [...list].sort((a, b) => a.argIndex - b.argIndex);
-      if (sorted.some((u) => u.mode === "mut")) {
-        const entries: SliceOverlapArg[] = sorted.map((u) => ({
-          argIndex: u.argIndex,
-          mut: u.mode === "mut",
-          anchorNode: u.sliceAnchor ?? u.node,
-        }));
-        groups.push(entries);
+
+    if (node.kind === SyntaxKind.CallExpression) {
+      const groups = collectSliceOverlapGroups(uses, (u) => u.symId);
+      if (groups.length > 0) {
+        this.ctx.managedSliceGroups.set(node, groups);
       }
-    }
-    if (groups.length > 0) {
-      this.ctx.managedSliceGroups.set(call, groups);
     }
   }
 
@@ -1684,7 +1557,7 @@ class ManagedOwnershipChecker {
       cur = (cur as ts.ParenthesizedTypeNode).type;
     }
     if (cur.kind === SyntaxKind.FunctionType) {
-      return (cur as ts.FunctionTypeNode).parameters.map((p) => borrowModeFromTypeNode(this.ctx, p.type));
+      return (cur as ts.FunctionTypeNode).parameters.map((p) => borrowModeFromTypeNode(this.ctx.host, p.type));
     }
     if (cur.kind === SyntaxKind.UnionType) {
       const members = (cur as ts.UnionTypeNode).types.filter(
@@ -1771,7 +1644,7 @@ class ManagedOwnershipChecker {
     const inner = unwrapParens(callee);
     if (inner.kind === SyntaxKind.ArrowFunction || inner.kind === SyntaxKind.FunctionExpression) {
       return (inner as ts.ArrowFunction | ts.FunctionExpression).parameters.map((p) =>
-        borrowModeFromTypeNode(this.ctx, p.type),
+        borrowModeFromTypeNode(this.ctx.host, p.type),
       );
     }
     if (inner.kind === SyntaxKind.CallExpression) {
@@ -1819,7 +1692,7 @@ class ManagedOwnershipChecker {
         d.kind === SyntaxKind.MethodSignature
       ) {
         return (d as ts.SignatureDeclaration).parameters.map((p: ts.ParameterDeclaration) =>
-          borrowModeFromTypeNode(this.ctx, p.type),
+          borrowModeFromTypeNode(this.ctx.host, p.type),
         );
       }
       if (d.kind === SyntaxKind.VariableDeclaration || d.kind === SyntaxKind.PropertyDeclaration) {
@@ -1852,33 +1725,6 @@ class ManagedOwnershipChecker {
     let cur: Node = node;
     while (cur.parent?.kind === SyntaxKind.ParenthesizedExpression) cur = cur.parent;
     return cur.parent;
-  }
-
-  private isDeclOrMemberName(id: ts.Identifier): boolean {
-    const p = id.parent;
-    if (!p) return false;
-    if (p.kind === SyntaxKind.PropertyAccessExpression && (p as ts.PropertyAccessExpression).name === id) return true;
-    if (p.kind === SyntaxKind.PropertyAssignment && (p as ts.PropertyAssignment).name === id) return true;
-    if (
-      p.kind === SyntaxKind.BindingElement &&
-      ((p as ts.BindingElement).name === id || (p as ts.BindingElement).propertyName === id)
-    ) {
-      return true;
-    }
-    if (p.kind === SyntaxKind.VariableDeclaration && (p as ts.VariableDeclaration).name === id) return true;
-    if (p.kind === SyntaxKind.Parameter && (p as ts.ParameterDeclaration).name === id) return true;
-    if (p.kind === SyntaxKind.FunctionDeclaration && (p as ts.FunctionDeclaration).name === id) return true;
-    if (p.kind === SyntaxKind.MethodDeclaration && (p as ts.MethodDeclaration).name === id) return true;
-    if (p.kind === SyntaxKind.PropertyDeclaration && (p as ts.PropertyDeclaration).name === id) return true;
-    if (p.kind === SyntaxKind.ClassDeclaration && (p as ts.ClassDeclaration).name === id) return true;
-    if (p.kind === SyntaxKind.LabeledStatement && (p as ts.LabeledStatement).label === id) return true;
-    if (
-      (p.kind === SyntaxKind.BreakStatement || p.kind === SyntaxKind.ContinueStatement) &&
-      (p as ts.BreakStatement | ts.ContinueStatement).label === id
-    ) {
-      return true;
-    }
-    return false;
   }
 }
 

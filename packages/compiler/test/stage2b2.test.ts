@@ -30,27 +30,11 @@ import {
   pruneCacheDir,
   runTestFile,
 } from "../src/index.ts";
-import { main } from "../src/cli.ts";
 import { safeRealpath } from "../src/ts-host.ts";
-import { createTempDirFactory, REPO_ROOT as ROOT } from "./helpers.ts";
+import { createTempDirFactory, REPO_ROOT as ROOT, runCli } from "./helpers.ts";
 
 const CLI_PATH = join(ROOT, "packages/compiler/src/cli.ts");
 const makeTempDir = createTempDirFactory("triad-2b2-");
-
-async function runCli(argv: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
-  let stdout = "";
-  let stderr = "";
-  const code = await main(
-    argv,
-    (s) => {
-      stdout += s;
-    },
-    (s) => {
-      stderr += s;
-    },
-  );
-  return { code, stdout, stderr };
-}
 
 function expectNativeError(fn: () => unknown, kind: "toolchain" | "compile"): NativeBuildError {
   try {

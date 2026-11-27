@@ -1390,4 +1390,439 @@ export function badReadonlyStrip(): void {
     // 4 E2005: mutBox(ro), m = ro, mutNested(nested), mutDeepNested(deep)
     expect(badRes.diagnostics.filter((d) => d.code === "E2005").length).toBe(4);
   });
+
+  test("Phase 1 boost regressions: narrowing invalidation (&&/||, do..while/while/for cond, switch fallthrough/tags/case-expr mutations), Pool/Arena Alloc checks, and OwnedStruct reserved handle names", () => {
+    const dir = makeTempDir("triad-boost-p1-strict-");
+
+    // 1. Valid cases that must produce 0 diagnostics
+    const okFile = join(dir, "p1_ok.ts");
+    writeFileSync(
+      okFile,
+      `
+import { Arena, Pool, Vec, i32, panic, type i32 as I32 } from "@triad/core";
+
+type U =
+  | { readonly kind: "a"; readonly a: I32 }
+  | { readonly kind: "b"; readonly b: I32 }
+  | { readonly kind: "c"; readonly c: I32 };
+
+const TAG_A = "a" as const;
+
+export function okNarrowAndSwitch(x: I32 | undefined, u: U, flag: boolean): I32 {
+  "use rt";
+  let acc: I32 = 0;
+  if (x !== undefined && flag) {
+    acc = acc + x;
+  }
+  switch (u.kind) {
+    case TAG_A:
+      return acc + u.a;
+    case "b":
+      return acc + u.b;
+    default:
+      return acc + u.c;
+  }
+}
+
+export function okAllocNever(): I32 {
+  "use owned";
+  const v1 = Vec.create<I32>(panic("v1"), 4);
+  const v2 = Vec.filled<I32>(panic("v2"), 4, 1);
+  const p = Pool.create<I32>(panic("p"), 4);
+  const a = Arena.create(panic("a"), 64);
+  return i32(v1.length) + i32(v2.length) + i32(p.capacity) + i32(a.remaining);
+}
+
+export function okPlainRecordReservedNames(
+  r: { readonly toString: I32; readonly constructor: I32; readonly "__proto__": I32 },
+): { readonly toString: I32; readonly constructor: I32; readonly "__proto__": I32 } {
+  "use rt";
+  return r;
+}
+`,
+    );
+    expect(checkFile(okFile).diagnostics).toEqual([]);
+
+    // 2. Unsound narrowing invalidation bugs (all must be rejected!)
+    const badNarrowFile = join(dir, "p1_bad_narrow.ts");
+    writeFileSync(
+      badNarrowFile,
+      `
+import { type i32 as I32 } from "@triad/core";
+
+type U =
+  | { readonly kind: "a"; readonly a: I32 }
+  | { readonly kind: "b"; readonly b: I32 }
+  | { readonly kind: "c"; readonly c: I32 };
+
+const TAG_B = "b" as const;
+
+function makeA(): U { "use rt"; return { kind: "a", a: 1 }; }
+function makeB(): U { "use rt"; return { kind: "b", b: 2 }; }
+function makeC(): U { "use rt"; return { kind: "c", c: 3 }; }
+function useI32(n: I32): boolean { "use rt"; return n > 0; }
+
+export function badAndMutateRight(x: I32 | undefined): I32 {
+  "use rt";
+  if (x !== undefined && (x = undefined) === undefined) {
+    return x + 1;
+  }
+  return 0;
+}
+
+export function badOrMutateRight(x: I32 | undefined): I32 {
+  "use rt";
+  if (x === undefined || (x = undefined) !== undefined) {
+    return 0;
+  } else {
+    return x + 1;
+  }
+}
+
+export function badNestedAndLeftMut(u: U): I32 {
+  "use rt";
+  if (u.kind !== "c" && ((u = makeC()).kind === "a" && u.kind !== "b")) {
+    return u.a;
+  }
+  return 0;
+}
+
+export function badDoWhileCondMut(x: I32 | undefined, flag: boolean): I32 {
+  "use rt";
+  if (x !== undefined) {
+    do {
+      const y: I32 = x + 1;
+      void y;
+    } while ((x = undefined) === undefined && flag);
+  }
+  return 0;
+}
+
+export function badWhileCondMut(x: I32 | undefined): I32 {
+  "use rt";
+  if (x !== undefined) {
+    while (useI32(x + 1) && (x = undefined) === undefined) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+export function badForCondAndBodyMut(x: I32 | undefined, y: I32 | undefined): I32 {
+  "use rt";
+  if (x !== undefined) {
+    for (let i: I32 = 0; (x = undefined) === undefined && i < 1; i++) {
+      const bad1: I32 = x + 1;
+      void bad1;
+    }
+  }
+  if (y !== undefined) {
+    for (let i: I32 = 0; i < 1; i++) {
+      y = undefined;
+    }
+    return y + 1;
+  }
+  return 0;
+}
+
+export function badSwitchCaseFallthrough(u: U): I32 {
+  "use rt";
+  let t: I32 = 0;
+  switch (u.kind) {
+    case "a":
+      t = 1;
+    case "b":
+      return t + u.b;
+    default:
+      return 0;
+  }
+}
+
+export function badSwitchDefaultFallthrough(u: U): I32 {
+  "use rt";
+  let t: I32 = 0;
+  switch (u.kind) {
+    default:
+      t = 1;
+    case "a":
+      return t + u.a;
+  }
+}
+
+export function badSwitchEmptyDefaultFallthrough(u: U): I32 {
+  "use rt";
+  switch (u.kind) {
+    default:
+    case "a":
+      return u.a;
+  }
+}
+
+export function badSwitchFallthroughIntoDefault(u: U): I32 {
+  "use rt";
+  switch (u.kind) {
+    case "a":
+      return 1;
+    case "b":
+      u = makeA();
+    default:
+      return u.c;
+  }
+}
+
+export function badSwitchGroupedConstTag(u: U): I32 {
+  "use rt";
+  switch (u.kind) {
+    case "a":
+    case TAG_B:
+      return u.a;
+    default:
+      return 0;
+  }
+}
+
+export function badSwitchGroupedTemplateTag(u: U): I32 {
+  "use rt";
+  switch (u.kind) {
+    case "a":
+    case \`b\`:
+      return u.a;
+    default:
+      return 0;
+  }
+}
+
+export function badSwitchGroupedDynamicTag(u: U, dyn: "a" | "b"): I32 {
+  "use rt";
+  switch (u.kind) {
+    case "a":
+    case dyn:
+      return u.a;
+    default:
+      return 0;
+  }
+}
+
+export function badSwitchMutatingCaseExpr(u: U): I32 {
+  "use rt";
+  switch (u.kind) {
+    case (u = makeB()).kind:
+      return 0;
+    case "a":
+      return u.a;
+    default:
+      return 0;
+  }
+}
+
+export function badSwitchFallthroughMutatesOuterOpt(tag: I32, y: I32 | undefined): I32 {
+  "use rt";
+  if (y !== undefined) {
+    switch (tag) {
+      case 1:
+        y = undefined;
+      case 2:
+        return y + 1;
+      default:
+        return 0;
+    }
+  }
+  return 0;
+}
+
+export function badSwitchFallthroughThroughEmptyCase(tag: I32, u: U): I32 {
+  "use rt";
+  if (u.kind === "a") {
+    switch (tag) {
+      case 1:
+        u = makeB();
+      case 2:
+      case 3:
+        return u.a;
+      default:
+        return 0;
+    }
+  }
+  return 0;
+}
+
+export function badSwitchFallthroughOuterIntoDefault(tag: I32, u: U): I32 {
+  "use rt";
+  if (u.kind === "a") {
+    switch (tag) {
+      case 1:
+        u = makeB();
+      default:
+        return u.a;
+    }
+  }
+  return 0;
+}
+
+export function badNestedSwitchFallthrough(u: U, v: U): I32 {
+  "use rt";
+  switch (u.kind) {
+    case "a":
+      switch (v.kind) {
+        case "b":
+          u = makeB();
+        case "c":
+          return u.a;
+        default:
+          return 0;
+      }
+    default:
+      return 0;
+  }
+}
+`,
+    );
+    const badNarrowRes = checkFile(badNarrowFile);
+    // Every single unsound narrowing function above must produce a strict error (E2003/E4002), not silently pass!
+    const badNarrowFns = [
+      "badAndMutateRight",
+      "badOrMutateRight",
+      "badNestedAndLeftMut",
+      "badDoWhileCondMut",
+      "badWhileCondMut",
+      "badForCondAndBodyMut",
+      "badSwitchCaseFallthrough",
+      "badSwitchDefaultFallthrough",
+      "badSwitchEmptyDefaultFallthrough",
+      "badSwitchFallthroughIntoDefault",
+      "badSwitchGroupedConstTag",
+      "badSwitchGroupedTemplateTag",
+      "badSwitchGroupedDynamicTag",
+      "badSwitchMutatingCaseExpr",
+      "badSwitchFallthroughMutatesOuterOpt",
+      "badSwitchFallthroughThroughEmptyCase",
+      "badSwitchFallthroughOuterIntoDefault",
+      "badNestedSwitchFallthrough",
+    ];
+    const qa = queryFile(badNarrowFile);
+    const strictDiags = badNarrowRes.diagnostics.filter((d) => d.code.startsWith("E"));
+    for (const fnName of badNarrowFns) {
+      const sym = qa.symbols.find((s) => s.name === fnName);
+      expect(sym, `symbol ${fnName} should exist`).toBeDefined();
+      const hit = strictDiags.some(
+        (d) => d.range.start.line >= sym!.range.start.line && d.range.start.line <= sym!.range.end.line,
+      );
+      expect(hit, `expected strict diagnostic inside ${fnName}`).toBe(true);
+    }
+
+    // 3. OwnedStruct reserved handle property names (E4002, including via generic type alias!) + Pool/Arena non-Alloc arg (E4002)
+    const reservedFile = join(dir, "p1_reserved.ts");
+    writeFileSync(
+      reservedFile,
+      `
+import { Arena, OwnedStruct, Pool, i32, type i32 as I32 } from "@triad/core";
+
+interface BadIface {
+  dispose: I32;
+}
+
+interface PlainWithDispose {
+  readonly dispose: I32;
+}
+
+type IdAlias<T> = T;
+
+export function badTypeAnn(
+  a: OwnedStruct<{ dispose: I32 }>,
+  b: OwnedStruct<{ toString: I32 }>,
+  c: OwnedStruct<{ constructor: I32 }>,
+  d: OwnedStruct<{ "__proto__": I32 }>,
+  e: OwnedStruct<BadIface>,
+  f: OwnedStruct<IdAlias<{ readonly toString: I32 }>>,
+): void {
+  "use owned";
+  void a;
+  void b;
+  void c;
+  void d;
+  void e;
+  void f;
+}
+
+export function badInferredCreate(): void {
+  "use owned";
+  const a = OwnedStruct.create({ dispose: i32(1) });
+  const plain: { readonly toString: I32 } = { toString: 2 };
+  const b = OwnedStruct.create(plain);
+  const p2: PlainWithDispose = { dispose: 3 };
+  const c = OwnedStruct.create<IdAlias<PlainWithDispose>>(p2);
+  void a;
+  void b;
+  void c;
+}
+
+export function badNonAllocPoolArena(x: I32): void {
+  "use owned";
+  // @ts-expect-error testing strict E4002 on non-Alloc arg
+  const p = Pool.create<I32>(x, 4);
+  // @ts-expect-error testing strict E4002 on non-Alloc arg
+  const a = Arena.create(x, 64);
+  void p;
+  void a;
+}
+`,
+    );
+    const reservedRes = checkFile(reservedFile);
+    expect(reservedRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    const e4002s = reservedRes.diagnostics.filter((d) => d.code === "E4002");
+    // 6 type annotations + 3 OwnedStruct.create (literal + plain record + generic alias) + 2 non-Alloc Pool/Arena = 11 E4002
+    expect(e4002s.length).toBe(11);
+  });
+
+  test("shorthand property value resolution in managed boundary & ownership checks (and zero false positives on colliding decl/member names)", () => {
+    const dir = makeTempDir("triad-shorthand-");
+    const file = join(dir, "shorthand.ts");
+    writeFileSync(
+      file,
+      `
+import { divTrunc, Vec, type Alloc, type Ref, type Slice, type i32 } from "@triad/core";
+
+export function genId<T>(x: T): T { "use rt"; return x; }
+export function makeV(alloc: Alloc): Vec<i32> { "use owned"; return Vec.create<i32>(alloc, 4); }
+
+export function badShorthandStrictRefs() {
+  const a = { divTrunc };
+  const b = { Vec };
+  const c = { genId };
+  return [a, b, c];
+}
+
+export function badShorthandBorrowAndCapture(r: Ref<Slice<i32>>, alloc: Alloc, obj: { r: Slice<i32> }) {
+  const v = makeV(alloc);
+  const escaped = { r };
+  const f1 = () => ({ r });
+  const f2 = () => ({ v });
+  ({ r } = obj);
+  return [escaped, f1, f2];
+}
+
+export class CollideNames {
+  divTrunc = 1;
+  get Vec() { return 2; }
+  set Vec(_v: number) {}
+}
+export enum CollideEnum { divTrunc = 1, Vec = 2 }
+export const fnExpr = function divTrunc() { return 1; };
+export const clsExpr = class Vec {};
+`,
+    );
+    const res = checkFile(file);
+    const codes = res.diagnostics.map((d) => ({ code: d.code, line: d.range.start.line, kind: d.data?.kind }));
+    // Lines 8-10: E4001 for { divTrunc } and { Vec }, E4003 for { genId }
+    expect(codes.some((d) => d.code === "E4001" && d.line === 8)).toBe(true);
+    expect(codes.some((d) => d.code === "E4001" && d.line === 9)).toBe(true);
+    expect(codes.some((d) => d.code === "E4003" && d.line === 10)).toBe(true);
+    // Lines 16-19: borrow-escape, closure-capture (borrow + owned), and shorthand destructuring reassign-borrow
+    expect(codes.some((d) => d.code === "E3004" && d.line === 16 && d.kind === "borrow-escape")).toBe(true);
+    expect(codes.some((d) => d.code === "E3004" && d.line === 17 && d.kind === "closure-capture")).toBe(true);
+    expect(codes.some((d) => d.code === "E3007" && d.line === 18 && d.kind === "closure-capture")).toBe(true);
+    expect(codes.some((d) => d.code === "E3004" && d.line === 19 && d.kind === "reassign-borrow")).toBe(true);
+    // Lines 23-30: colliding class/enum/accessor/function-expr/class-expr names must produce zero errors
+    expect(codes.filter((d) => d.line >= 23)).toEqual([]);
+  });
 });

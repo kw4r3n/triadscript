@@ -6,13 +6,13 @@ import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { isTriadTsFile } from "./ast-utils.ts";
 import { dedupeDiagnostics, type Diagnostic } from "./diagnostics.ts";
-import { runTestFile, type TestBackend } from "./emit-managed.ts";
 import { explainCode } from "./explain.ts";
 import { NativeBuildError } from "./native.ts";
 import { checkFiles } from "./overlay.ts";
 import { queryFiles } from "./query.ts";
+import { runTestFile, type TestBackend } from "./test-runner.ts";
 import { createTsSession, safeRealpath } from "./ts-host.ts";
-import { WasmBuildError } from "./wasm.ts";
+import { WasmBuildError } from "./wasm-build.ts";
 
 const CLI_NAME = "triad";
 const USAGE = `usage: ${CLI_NAME} <check|test|query|explain> [--json] [--fix] [--all] [--filter=<pat>] [--backend=c|wasm|both] <file...|code...>`;

@@ -1,10 +1,12 @@
 import { execFileSync } from "node:child_process";
 import {
   chmodSync,
+  cpSync,
   existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
   statSync,
   symlinkSync,
   utimesSync,
@@ -37,6 +39,7 @@ import {
   WasmBuildError,
   buildAndLoadWasmModule,
   buildWasmBinary,
+  cStringLiteral,
   emitWasmBundle,
   ensureWasmCacheDir,
   loadWasmModule,
@@ -45,7 +48,7 @@ import {
   type IrModule,
 } from "../src/index.ts";
 import { numT, recordT, vecT } from "../src/strict-types.ts";
-import { createTempDirFactory, REPO_ROOT as ROOT } from "./helpers.ts";
+import { createTempDirFactory, expectTrapCode, REPO_ROOT as ROOT, runCli } from "./helpers.ts";
 
 const makeTempDir = createTempDirFactory("triad-2c1-wasm-");
 
@@ -106,17 +109,6 @@ function compileStrictWasm(dir: string, name: string, ir: IrModule) {
     schema: bundle.schema,
     addon: loadWasmModule(wasmPath, bundle.schema),
   };
-}
-
-function expectTrapCode(fn: () => unknown, code: string): Trap {
-  try {
-    fn();
-  } catch (e) {
-    expect(e).toBeInstanceOf(Trap);
-    expect((e as Trap).code).toBe(code);
-    return e as Trap;
-  }
-  expect.unreachable(`expected Trap(${code}), but no trap was thrown`);
 }
 
 function expectWasmError(fn: () => unknown, kind: "toolchain" | "compile"): WasmBuildError {
@@ -1592,5 +1584,396 @@ export function makeDeepRo(): OwnedStruct<{ readonly a: OwnedStruct<{ inner: Own
     }
     for (const p of pads) p.dispose();
     expect(sInst.triad_live_allocs!() - sInst.triad_live_managed_handles!()).toBe(0);
+  });
+
+  test("wasm-runtime.ts is zero-Node/Browser/AudioWorklet-ready, emit-managed.ts is isolated, and compiler/src has zero circular deps", async () => {
+    const dir = makeTempDir("triad-arch-invariants-");
+    const srcDir = join(ROOT, "packages/compiler/src");
+
+    // 1. esbuild bundle of wasm-runtime.ts under platform="browser" and platform="neutral" has zero node:* / typescript/unstable / Buffer.
+    const wasmRtSrc = join(srcDir, "wasm-runtime.ts");
+    for (const platform of ["browser", "neutral"] as const) {
+      const res = buildSync({
+        entryPoints: [wasmRtSrc],
+        bundle: true,
+        format: "esm",
+        target: "es2024",
+        platform,
+        write: false,
+      });
+      const text = res.outputFiles[0]!.text;
+      expect(text).not.toMatch(/["']node:/);
+      expect(text).not.toContain("typescript/unstable");
+      expect(text).not.toMatch(/\bBuffer\b/);
+    }
+
+    // 2. End-to-end execution of bundled wasm-runtime.mjs (Uint8Array, ArrayBuffer, and AudioWorklet TextDecoder-free trap decode).
+    const tsFile = join(dir, "rt_smoke.ts");
+    writeFileSync(
+      tsFile,
+      `
+import { Vec, panic, type Alloc, type i32, type usize } from "@triad/core";
+export function makeSum(alloc: Alloc, n: usize, v: i32): Vec<i32> {
+  "use owned";
+  return Vec.filled<i32>(alloc, n, v);
+}
+export function boomUtf8(): i32 {
+  "use rt";
+  panic("日本語🔥trap");
+}
+`,
+    );
+    const ir = lowerFileToIr(tsFile).ir!;
+    const { bytes, schema } = compileStrictWasm(dir, "rt_smoke", ir);
+    const bundled = buildSync({
+      entryPoints: [wasmRtSrc],
+      bundle: true,
+      format: "esm",
+      target: "es2024",
+      platform: "browser",
+      write: false,
+    }).outputFiles[0]!.text;
+    const bundledPath = join(dir, "wasm_runtime_browser.mjs");
+    writeFileSync(bundledPath, bundled, "utf8");
+
+    const rtMod = (await import(pathToFileURL(bundledPath).href)) as {
+      readonly createWasmAddon: (
+        src: ArrayBuffer | ArrayBufferView,
+        s: typeof schema,
+      ) => {
+        createInstance(opts?: { readonly trap?: typeof trap }): Record<string, (...args: unknown[]) => unknown>;
+      };
+      readonly instantiateWasmModule: (
+        src: ArrayBuffer | ArrayBufferView,
+        s: typeof schema,
+        opts?: { readonly trap?: typeof trap },
+      ) => Record<string, (...args: unknown[]) => unknown>;
+    };
+    const rawU8 = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const rawAb = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    const padded = new ArrayBuffer(bytes.byteLength + 17);
+    new Uint8Array(padded, 13, bytes.byteLength).set(rawU8);
+    const subU8 = new Uint8Array(padded, 13, bytes.byteLength);
+    const subDv = new DataView(padded, 13, bytes.byteLength);
+    for (const src of [rawU8, rawAb, subU8, subDv]) {
+      const inst = rtMod.instantiateWasmModule(src, schema, { trap });
+      const v = inst.makeSum!(createHostAlloc(), 3, 7) as Vec<number>;
+      expect(v.length).toBe(3);
+      expect(v.get(2)).toBe(7);
+      const vProto = Object.getPrototypeOf(v) as Record<string, { name?: string }>;
+      expect(vProto.get?.name).toBe("get");
+      expect(vProto.set?.name).toBe("set");
+      expect(vProto.push?.name).toBe("push");
+      expect(vProto.pop?.name).toBe("pop");
+      expect(vProto.clear?.name).toBe("clear");
+      expect(vProto.borrowSlice?.name).toBe("borrowSlice");
+      v.dispose();
+      expect(inst.triad_live_allocs!()).toBe(0);
+      const t = expectTrapCode(() => inst.boomUtf8!(), "T006");
+      expect(t.message).toContain("日本語🔥trap");
+    }
+    expect(() => rtMod.instantiateWasmModule(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0xff]), schema)).toThrow();
+
+    // Verify wasm-runtime.ts typechecks cleanly under pure ES2024 with zero @types/node or DOM lib.
+    const rtTsconfig = join(dir, "tsconfig.wasm-rt.json");
+    writeFileSync(
+      rtTsconfig,
+      JSON.stringify({
+        compilerOptions: {
+          target: "ES2024",
+          lib: ["ES2024", "ESNext.Disposable"],
+          module: "NodeNext",
+          moduleResolution: "NodeNext",
+          strict: true,
+          noUncheckedIndexedAccess: true,
+          allowImportingTsExtensions: true,
+          verbatimModuleSyntax: true,
+          noEmit: true,
+          skipLibCheck: true,
+          types: [],
+        },
+        files: [wasmRtSrc],
+      }),
+    );
+    execFileSync(join(ROOT, "node_modules/.bin/tsc"), ["-p", rtTsconfig], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    // Verify createWasmAddon from browser bundle preserves per-addon cross-instance T008 detection and throwing trap getter.
+    const browserAddon = rtMod.createWasmAddon(rawU8, schema);
+    expect(() =>
+      browserAddon.createInstance({
+        get trap(): typeof trap {
+          throw new Error("browser-trap-getter");
+        },
+      }),
+    ).toThrow("browser-trap-getter");
+    const bi1 = browserAddon.createInstance({ trap });
+    const bi2 = browserAddon.createInstance({ trap });
+    const bv1 = bi1.makeSum!(createHostAlloc(), 2, 5) as Vec<number>;
+    expectTrapCode(() => bi2.triad_check_slice_overlap!(bv1, bv1), "T008");
+    bv1.dispose();
+    expect(bi1.triad_live_allocs!()).toBe(0);
+
+    // Exercise the pure-JS UTF-8 fallback when TextDecoder is absent (AudioWorkletGlobalScope),
+    // including malformed/overlong/truncated byte sequences for exact WHATWG TextDecoder parity.
+    const badUtf8Bytes = new Uint8Array([
+      0xc2, 0x41, 0xc0, 0x80, 0xe0, 0x80, 0xaf, 0xed, 0xa0, 0x80, 0xe2, 0x82, 0x41, 0xf0, 0x9f,
+      0x94, 0x41, 0xe2, 0x82,
+    ]);
+    const badUtf8Expected = new TextDecoder("utf-8").decode(badUtf8Bytes);
+    const badBundle = emitWasmBundle(ir);
+    const badC = badBundle.code.replace(
+      cStringLiteral("日本語🔥trap"),
+      `"${Array.from(badUtf8Bytes, (b) => `\\${b.toString(8).padStart(3, "0")}`).join("")}"`,
+    );
+    expect(badC).not.toBe(badBundle.code);
+    const badBuilt = buildWasmBinary(badC, { cacheDir: dir });
+    const badWasmU8 = new Uint8Array(readFileSync(badBuilt.path));
+
+    const workerRes = await new Promise<{ trapMsg: string; trapCode: string; badMsg: string }>((resP, rejP) => {
+      const w = new Worker(
+        `
+        import { parentPort, workerData } from "node:worker_threads";
+        delete globalThis.TextDecoder;
+        const { instantiateWasmModule } = await import(workerData.rtUrl);
+        const inst = instantiateWasmModule(workerData.bytes, workerData.schema);
+        let trapMsg = "", trapCode = "", badMsg = "";
+        try {
+          inst.boomUtf8();
+        } catch (e) {
+          trapMsg = e.message;
+          trapCode = e.code;
+        }
+        const badInst = instantiateWasmModule(workerData.badBytes, workerData.schema);
+        try {
+          badInst.boomUtf8();
+        } catch (e) {
+          badMsg = e.message;
+        }
+        parentPort.postMessage({ trapMsg, trapCode, badMsg });
+        `,
+        {
+          eval: true,
+          workerData: {
+            rtUrl: pathToFileURL(bundledPath).href,
+            bytes: rawU8,
+            badBytes: badWasmU8,
+            schema,
+          },
+        },
+      );
+      w.once("message", resP);
+      w.once("error", rejP);
+    });
+    expect(workerRes.trapCode).toBe("T006");
+    expect(workerRes.trapMsg).toContain("日本語🔥trap");
+    expect(workerRes.badMsg).toContain(badUtf8Expected);
+
+    // 2b. Verify corrupt cached .wasm fails with WASM_COMPILE_ERROR (exit 70), not INTERNAL,
+    //     and verify test-runner.ts works from node_modules/@triad/compiler (.ts bundling + compiled .js/.mjs fallback).
+    const corruptCacheHome = join(dir, "corrupt-xdg");
+    const corruptWasmCache = join(corruptCacheHome, "triad-wasm");
+    mkdirSync(corruptWasmCache, { recursive: true, mode: 0o700 });
+    const cliTestTs = join(dir, "cli_corrupt.ts");
+    writeFileSync(
+      cliTestTs,
+      `
+import { test, type i32 } from "@triad/core";
+export function add(a: i32, b: i32): i32 { "use rt"; return a + b; }
+test("add", (t) => { t.eq(add(2, 3), 5); });
+`,
+    );
+    const cliIr = lowerFileToIr(cliTestTs).ir!;
+    const cliBuilt = buildWasmBinary(emitWasmBundle(cliIr).code, { cacheDir: corruptWasmCache });
+    writeFileSync(cliBuilt.path, new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0xff]));
+    const prevXdg = process.env.XDG_CACHE_HOME;
+    process.env.XDG_CACHE_HOME = corruptCacheHome;
+    try {
+      const cliRes = await runCli(["test", "--backend=wasm", "--json", cliTestTs]);
+      expect(cliRes.code).toBe(70);
+      const errJson = JSON.parse(cliRes.stderr.trim()) as { kind: string; code: string; message: string };
+      expect(errJson.kind).toBe("error");
+      expect(errJson.code).toBe("WASM_COMPILE_ERROR");
+      expect(errJson.message).toContain("Wasm backend:");
+    } finally {
+      if (prevXdg === undefined) delete process.env.XDG_CACHE_HOME;
+      else process.env.XDG_CACHE_HOME = prevXdg;
+    }
+
+    const nmRoot = join(dir, "nm_app");
+    const nmTriad = join(nmRoot, "node_modules", "@triad");
+    mkdirSync(nmTriad, { recursive: true });
+    cpSync(join(ROOT, "packages/core"), join(nmTriad, "core"), { recursive: true });
+    cpSync(join(ROOT, "packages/compiler/src"), join(nmTriad, "compiler/src"), { recursive: true });
+    writeFileSync(
+      join(nmTriad, "compiler/package.json"),
+      JSON.stringify({ name: "@triad/compiler", type: "module" }),
+    );
+    symlinkSync(
+      join(ROOT, "packages/compiler/node_modules/typescript"),
+      join(nmRoot, "node_modules/typescript"),
+    );
+    symlinkSync(
+      join(ROOT, "packages/compiler/node_modules/esbuild"),
+      join(nmRoot, "node_modules/esbuild"),
+    );
+    const nmAppFile = join(nmRoot, "app.ts");
+    writeFileSync(
+      nmAppFile,
+      `
+import { createHostAlloc, test, Vec, type Alloc, type i32, type usize } from "@triad/core";
+export function sumVec(alloc: Alloc): i32 {
+  "use owned";
+  const v = Vec.filled<i32>(alloc, 3, 4);
+  let acc: i32 = 0;
+  for (let i: usize = 0; i < v.length; i += 1) acc += v.get(i);
+  return acc;
+}
+test("nm-sum", (t) => { t.eq(sumVec(createHostAlloc()), 12); });
+`,
+    );
+    const nmCacheDir = join(dir, "nm-cache");
+    mkdirSync(nmCacheDir, { mode: 0o700 });
+
+    // (a) Compiled runner living inside node_modules/@triad/compiler/src/ next to wasm-runtime.ts -> triggers isInsideNodeModules(wasmRtPath) esbuild bundling.
+    const nmSrcRunner = join(nmTriad, "compiler/src/run_entry.mjs");
+    buildSync({
+      entryPoints: [join(nmTriad, "compiler/src/test-runner.ts")],
+      bundle: true,
+      format: "esm",
+      platform: "node",
+      target: "es2024",
+      packages: "external",
+      outfile: nmSrcRunner,
+    });
+    // Build @triad/core dist/index.js so Node can import it from inside node_modules.
+    mkdirSync(join(nmTriad, "core/dist"), { recursive: true });
+    buildSync({
+      entryPoints: [join(nmTriad, "core/src/index.ts")],
+      bundle: true,
+      format: "esm",
+      platform: "node",
+      target: "es2024",
+      outfile: join(nmTriad, "core/dist/index.js"),
+    });
+    writeFileSync(
+      join(nmTriad, "core/package.json"),
+      JSON.stringify({
+        name: "@triad/core",
+        type: "module",
+        exports: { ".": { types: "./src/index.ts", import: "./dist/index.js", default: "./dist/index.js" } },
+      }),
+    );
+    const nmSrcOut = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `
+          import { runTestFile } from ${JSON.stringify(pathToFileURL(nmSrcRunner).href)};
+          const w = await runTestFile(${JSON.stringify(nmAppFile)}, { backend: "wasm", wasmOptions: { cacheDir: ${JSON.stringify(nmCacheDir)} } });
+          const b = await runTestFile(${JSON.stringify(nmAppFile)}, { backend: "both", wasmOptions: { cacheDir: ${JSON.stringify(nmCacheDir)} }, nativeOptions: { cacheDir: ${JSON.stringify(nmCacheDir)} } });
+          console.log(JSON.stringify({ w: w.results, b: b.results }));
+          `,
+        ],
+        { encoding: "utf8" },
+      ),
+    ) as { w: { ok: boolean }[]; b: { ok: boolean }[] };
+    expect(nmSrcOut.w.every((r) => r.ok) && nmSrcOut.w.length === 1).toBe(true);
+    expect(nmSrcOut.b.every((r) => r.ok) && nmSrcOut.b.length === 1).toBe(true);
+
+    // (b) Compiled dist/ layout with test-runner.js + wasm-runtime.js and test-runner.mjs + wasm-runtime.mjs (no .ts wasm-runtime).
+    const nmDist = join(nmTriad, "compiler/dist");
+    mkdirSync(nmDist, { recursive: true });
+    buildSync({
+      entryPoints: [join(srcDir, "test-runner.ts")],
+      bundle: true,
+      format: "esm",
+      platform: "node",
+      target: "es2024",
+      packages: "external",
+      outfile: join(nmDist, "test-runner.js"),
+    });
+    buildSync({
+      entryPoints: [wasmRtSrc],
+      bundle: true,
+      format: "esm",
+      platform: "neutral",
+      target: "es2024",
+      outfile: join(nmDist, "wasm-runtime.js"),
+    });
+    for (const ext of [".js", ".mjs"] as const) {
+      if (ext === ".mjs") {
+        renameSync(join(nmDist, "test-runner.js"), join(nmDist, "test-runner.mjs"));
+        renameSync(join(nmDist, "wasm-runtime.js"), join(nmDist, "wasm-runtime.mjs"));
+      }
+      const distOut = JSON.parse(
+        execFileSync(
+          process.execPath,
+          [
+            "--input-type=module",
+            "-e",
+            `
+            import { runTestFile } from ${JSON.stringify(pathToFileURL(join(nmDist, `test-runner${ext}`)).href)};
+            const w = await runTestFile(${JSON.stringify(nmAppFile)}, { backend: "wasm", wasmOptions: { cacheDir: ${JSON.stringify(nmCacheDir)} } });
+            console.log(JSON.stringify(w.results));
+            `,
+          ],
+          { encoding: "utf8" },
+        ),
+      ) as { ok: boolean }[];
+      expect(distOut.length).toBe(1);
+      expect(distOut[0]!.ok).toBe(true);
+    }
+
+    // 3. Module boundary isolation checks: emit-managed.ts, build-cache.ts, and wasm-runtime.ts.
+    const importsOf = (fileName: string): string[] => {
+      const src = readFileSync(join(srcDir, fileName), "utf8");
+      const specs: string[] = [];
+      for (const m of src.matchAll(/^\s*(?:import|export)\b[^"']*?\bfrom\s+["']([^"']+)["']/gm)) {
+        specs.push(m[1]!);
+      }
+      return specs;
+    };
+    const emitManagedImports = importsOf("emit-managed.ts");
+    expect(emitManagedImports.join("\n")).not.toMatch(
+      /test-runner|emit-c-|native|wasm|overlay|ir-lower|node:fs|node:module|node:os/,
+    );
+    const buildCacheImports = importsOf("build-cache.ts");
+    expect(buildCacheImports.join("\n")).not.toMatch(/ts-host|typescript\/unstable/);
+    const wasmRuntimeImports = importsOf("wasm-runtime.ts");
+    expect(wasmRuntimeImports.join("\n")).not.toMatch(/node:|typescript\/unstable|ts-host|native|wasm-build/);
+
+    // 4. Zero circular dependencies across all packages/compiler/src/*.ts modules.
+    const tsFiles = readdirSync(srcDir).filter((f) => f.endsWith(".ts"));
+    const graph = new Map<string, string[]>();
+    for (const f of tsFiles) {
+      const deps = importsOf(f)
+        .filter((s) => s.startsWith("./"))
+        .map((s) => s.slice(2));
+      graph.set(f, deps);
+    }
+    const state = new Map<string, "visiting" | "done">();
+    const cycles: string[] = [];
+    const dfs = (u: string, stack: string[]): void => {
+      state.set(u, "visiting");
+      stack.push(u);
+      for (const v of graph.get(u) ?? []) {
+        if (state.get(v) === "visiting") {
+          cycles.push([...stack.slice(stack.indexOf(v)), v].join(" -> "));
+        } else if (!state.has(v) && graph.has(v)) {
+          dfs(v, stack);
+        }
+      }
+      stack.pop();
+      state.set(u, "done");
+    };
+    for (const f of tsFiles) {
+      if (!state.has(f)) dfs(f, []);
+    }
+    expect(cycles).toEqual([]);
   });
 });

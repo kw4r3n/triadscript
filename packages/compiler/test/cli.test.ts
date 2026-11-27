@@ -3,30 +3,14 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { transformSync } from "esbuild";
 import { describe, expect, test } from "vitest";
-import { main } from "../src/cli.ts";
 import { BUNDLED_CORE_ENTRY } from "../src/index.ts";
-import { createTempDirFactory, REPO_ROOT as ROOT } from "./helpers.ts";
+import { createTempDirFactory, REPO_ROOT as ROOT, runCli } from "./helpers.ts";
 
 const CLI_PATH = join(ROOT, "packages/compiler/src/cli.ts");
 const GOOD_FILE = join(ROOT, "packages/compiler/test/fixtures/sample/good.ts");
 const BAD_FILE = join(ROOT, "packages/compiler/test/fixtures/bad/bad.ts");
 
 const makeTempDir = createTempDirFactory("triad-cli-");
-
-async function runCli(argv: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
-  let stdout = "";
-  let stderr = "";
-  const code = await main(
-    argv,
-    (s) => {
-      stdout += s;
-    },
-    (s) => {
-      stderr += s;
-    },
-  );
-  return { code, stdout, stderr };
-}
 
 describe("triad CLI (Stage 1A: check & explain)", () => {
   test("check passes good.ts and emits human & NDJSON diagnostics on bad.ts", async () => {

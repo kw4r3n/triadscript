@@ -11,32 +11,24 @@ import { join, relative } from "node:path";
 import { transformSync } from "esbuild";
 import { describe, expect, test } from "vitest";
 import {
+  CHECK_SLICE_OVERLAP_SYMBOL,
+  LIVE_ALLOCS_SYMBOL,
+  LIVE_MANAGED_HANDLES_SYMBOL,
+  buildAndLoadNativeAddon,
+  buildAndLoadWasmModule,
   compareDifferentialBackendRuns,
+  emitNodeAddonC,
+  lowerFileToIr,
   runTestFile,
   type BackendTestRun,
 } from "../src/index.ts";
-import { main } from "../src/cli.ts";
+import { trap } from "@triad/core";
 import { safeRealpath } from "../src/ts-host.ts";
-import { createTempDirFactory, REPO_ROOT as ROOT } from "./helpers.ts";
+import { createTempDirFactory, REPO_ROOT as ROOT, runCli } from "./helpers.ts";
 
 const CLI_PATH = join(ROOT, "packages/compiler/src/cli.ts");
 const SAMPLE_DIR = join(ROOT, "packages/compiler/test/fixtures/sample");
 const makeTempDir = createTempDirFactory("triad-2c2-diff-");
-
-async function runCli(argv: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
-  let stdout = "";
-  let stderr = "";
-  const code = await main(
-    argv,
-    (s) => {
-      stdout += s;
-    },
-    (s) => {
-      stderr += s;
-    },
-  );
-  return { code, stdout, stderr };
-}
 
 describe("Stage 2C-2: C vs Wasm differential verification (--backend=wasm|both) and spike/ retirement", () => {
   test("comprehensive C vs Wasm differential suite: arithmetic, i64/u64, fmod, Math, contracts, containers, OwnedStruct, generics, traps, and zero leaks", async () => {
@@ -882,5 +874,513 @@ test("legacy core test 2", (t: Test) => { const a = createHostAlloc(); const v =
       { name: "legacy core test 1", ok: true },
       { name: "legacy core test 2", ok: true },
     ]);
+  }, 30_000);
+
+  test("Phase 1 boost differential regressions (--backend=both): OwnedStruct readonly-widen, expr-pos mutating methods, void expr, Alloc args, move-arg order, hook-name/__proto__ isolation, __proto__ record/TU fields, handle prototype descriptors, and Result<T,never>", async () => {
+    const dir = makeTempDir("triad-boost-p1-diff-");
+    const cCache = join(dir, "c-cache");
+    const wCache = join(dir, "w-cache");
+
+    // 1. End-to-end --backend=both test suite covering Items 1, 3, 4, 5, 6, 7, 10, 11, 12
+    const diffFile = join(dir, "p1_diff.ts");
+    writeFileSync(
+      diffFile,
+      `
+import {
+  Arena, OwnedStruct, Pool, Result, Vec, createHostAlloc, divTrunc, i32, panic, test,
+  type Alloc, type Arena as ArenaT, type Handle, type Mut, type Ref, type Slice, type Test, type i32 as I32, type usize,
+} from "@triad/core";
+
+type InnerMut = OwnedStruct<{ v: Vec<I32>; tag: I32 }>;
+type OuterMut = OwnedStruct<{ inner: InnerMut; extra: Vec<I32> }>;
+type InnerRo = OwnedStruct<{ readonly v: Vec<I32>; readonly tag: I32 }>;
+type OuterRo = OwnedStruct<{ readonly inner: InnerRo; readonly extra: Vec<I32> }>;
+
+// Item 1: OwnedStruct.create nested readonly-widening
+export function makeWidenedRo(alloc: Alloc, shouldTrap: boolean): OuterRo {
+  "use owned";
+  const inner = OwnedStruct.create<{ v: Vec<I32>; tag: I32 }>({
+    v: Vec.filled<I32>(alloc, 2, 13),
+    tag: 7,
   });
+  const outer: OuterMut = OwnedStruct.create({
+    inner,
+    extra: Vec.filled<I32>(alloc, 3, 5),
+  });
+  const ro: OuterRo = OwnedStruct.create<OuterRo>(outer);
+  if (shouldTrap) {
+    void divTrunc(i32(1), i32(0));
+  }
+  return ro;
+}
+
+// Item 3: Expression-position mutating container methods
+export function exprPush(v: Mut<Vec<I32>>, x: I32): void {
+  "use owned";
+  return v.push(x);
+}
+
+export function exprCondPush(v: Mut<Vec<I32>>, flag: boolean): void {
+  "use owned";
+  return flag ? v.push(10) : v.push(20);
+}
+
+export function exprSet(v: Mut<Vec<I32>>, idx: usize, val: I32): void {
+  "use rt";
+  return v.set(idx, val);
+}
+
+export function exprSliceFill(s: Mut<Slice<I32>>, val: I32): void {
+  "use rt";
+  return s.fill(val);
+}
+
+export function exprClear(v: Mut<Vec<I32>>): void {
+  "use rt";
+  return v.clear();
+}
+
+export function exprPoolSet(p: Mut<Pool<I32>>, h: Handle<I32>, val: I32): void {
+  "use rt";
+  return p.set(h, val);
+}
+
+export function exprArenaReset(a: Mut<ArenaT>): void {
+  "use rt";
+  return a.reset();
+}
+
+// Item 4: Expression-position VoidExpression
+function pushOne(v: Mut<Vec<I32>>): I32 {
+  "use owned";
+  v.push(42);
+  return i32(v.length);
+}
+
+export function retVoidPush(v: Mut<Vec<I32>>): void {
+  "use owned";
+  return void pushOne(v);
+}
+
+export function okVoidPanic(): Result<void, I32> {
+  "use rt";
+  return Result.ok(void panic("void-boom"));
+}
+
+export function okVoidOverflow(): Result<void, I32> {
+  "use rt";
+  const m: I32 = 2147483647;
+  return Result.ok(void (m + 1));
+}
+
+export function okVoidTempVec(alloc: Alloc): Result<void, I32> {
+  "use owned";
+  return Result.ok(void Vec.filled<I32>(alloc, 4, 3));
+}
+
+// Item 5: Alloc argument lowering
+export function allocPanicVec(): Vec<I32> {
+  "use owned";
+  return Vec.create<I32>(panic("alloc-vec"), 4);
+}
+
+export function allocPanicPool(): Pool<I32> {
+  "use owned";
+  return Pool.create<I32>(panic("alloc-pool"), 4);
+}
+
+export function allocPanicArena(): ArenaT {
+  "use owned";
+  return Arena.create(panic("alloc-arena"), 64);
+}
+
+export function allocSideEffect(alloc: Alloc): Vec<I32> {
+  "use owned";
+  let n: usize = 1;
+  return Vec.filled<I32>(((n = n + 2) > 0 ? alloc : alloc), n, i32(n));
+}
+
+// Item 6: lowerUserCall left-to-right eval order on mode === "move" args
+function combineMoveAndCopy(v: Vec<I32>, x: I32): I32 {
+  "use owned";
+  return v.get(0) * 100 + x;
+}
+
+export function moveOrderOk(alloc: Alloc): I32 {
+  "use owned";
+  let x: I32 = 4;
+  return combineMoveAndCopy(Vec.filled<I32>(alloc, 2, x), (x = 88));
+}
+
+export function moveOrderTrap(alloc: Alloc): I32 {
+  "use owned";
+  let x: I32 = 4;
+  return combineMoveAndCopy(Vec.filled<I32>(alloc, 3, x), x > 0 ? panic("arg2-trap") : (x = 9));
+}
+
+export function moveLocalReassign(alloc: Alloc): I32 {
+  "use owned";
+  let v = Vec.filled<I32>(alloc, 2, 7);
+  return combineMoveAndCopy(v, i32((v = Vec.filled<I32>(alloc, 3, 9)).length));
+}
+
+export function osPlainTernary(flag: boolean): I32 {
+  "use owned";
+  const os = OwnedStruct.create<{ a: I32; b: I32 }>(flag ? { a: 10, b: 20 } : { a: 30, b: 40 });
+  return os.a + os.b;
+}
+
+// Item 7: User functions colliding with internal runtime hook names and __proto__
+export function triad_live_allocs(): I32 {
+  "use rt";
+  return 111;
+}
+
+export function triad_live_managed_handles(): I32 {
+  "use rt";
+  return 222;
+}
+
+export function triad_check_slice_overlap(): I32 {
+  "use rt";
+  return 333;
+}
+
+export function __proto__(): I32 {
+  "use rt";
+  return 444;
+}
+
+export function writeTwoSlices(a: Mut<Slice<I32>>, b: Mut<Slice<I32>>): void {
+  "use rt";
+  a.set(0, 1);
+  b.set(0, 2);
+}
+
+// Item 10: "__proto__" field in plain record and taggedUnion
+type ProtoRec = { readonly "__proto__": I32; readonly x: I32 };
+type ProtoTu =
+  | { readonly kind: "p"; readonly "__proto__": I32 }
+  | { readonly kind: "q"; readonly y: I32 };
+
+export function echoProtoRec(r: ProtoRec): ProtoRec {
+  "use rt";
+  return r;
+}
+
+export function echoProtoTu(u: ProtoTu): ProtoTu {
+  "use rt";
+  return u;
+}
+
+// Item 11: Handles of all kinds for prototype descriptor parity
+export function makeEmptyVecH(alloc: Alloc): Vec<I32> {
+  "use owned";
+  return Vec.create<I32>(alloc, 4);
+}
+
+export function makeVecH(alloc: Alloc): Vec<I32> {
+  "use owned";
+  return Vec.filled<I32>(alloc, 3, 1);
+}
+
+export function makePoolH(alloc: Alloc): Pool<I32> {
+  "use owned";
+  return Pool.create<I32>(alloc, 2);
+}
+
+export function makeArenaH(alloc: Alloc): ArenaT {
+  "use owned";
+  return Arena.create(alloc, 64);
+}
+
+export function makeStructH(alloc: Alloc): OwnedStruct<{ n: I32; readonly r: I32; buf: Vec<I32> }> {
+  "use owned";
+  return OwnedStruct.create({ n: 5, r: 9, buf: Vec.filled<I32>(alloc, 2, 4) });
+}
+
+// Item 12a: Result<T, never> & Result<never, E>
+export function makeOkOnly(x: I32): Result<I32, never> {
+  "use rt";
+  return Result.ok(x);
+}
+
+export function makeErrOnly(x: I32): Result<never, I32> {
+  "use rt";
+  return Result.err(x);
+}
+
+test("Item 1: OwnedStruct.create nested readonly-widening has zero leaks on normal & trap exit", (t: Test) => {
+  const alloc = createHostAlloc();
+  using ro = makeWidenedRo(alloc, false);
+  t.eq(ro.inner.tag, i32(7));
+  t.eq(ro.inner.v.get(0), i32(13));
+  t.eq(ro.extra.get(2), i32(5));
+  t.traps("T007", () => {
+    using _x = makeWidenedRo(alloc, true);
+    void _x;
+  });
+});
+
+test("Item 3 & 4: expr-pos mutating container methods & void expr preserve side effects and traps", (t: Test) => {
+  const alloc = createHostAlloc();
+  using v = makeEmptyVecH(alloc);
+  exprPush(v, i32(1));
+  exprCondPush(v, true);
+  exprCondPush(v, false);
+  exprSet(v, 0, i32(5));
+  t.eq(v.get(0), i32(5));
+  t.eq(v.get(1), i32(10));
+  t.eq(v.get(2), i32(20));
+  t.traps("T002", () => exprSet(v, 999, i32(1)));
+  exprSliceFill(v.borrowSlice(0, 2), i32(8));
+  t.eq(v.get(0), i32(8));
+  t.eq(v.get(1), i32(8));
+  exprClear(v);
+  t.eq(v.length, 0);
+
+  using p = makePoolH(alloc);
+  const h = p.insert(i32(3));
+  t.ok(h !== undefined);
+  if (h !== undefined) {
+    exprPoolSet(p, h, i32(55));
+    t.eq(p.get(h), i32(55));
+    p.remove(h);
+    t.traps("T011", () => exprPoolSet(p, h, i32(1)));
+  }
+
+  using a = makeArenaH(alloc);
+  const remBefore = a.remaining;
+  exprArenaReset(a);
+  t.eq(a.remaining, remBefore);
+
+  retVoidPush(v);
+  t.eq(v.length, 1);
+  t.eq(v.get(0), i32(42));
+  t.traps("T006", () => { void okVoidPanic(); });
+  t.traps("T001", () => { void okVoidOverflow(); });
+  const okTmp = okVoidTempVec(alloc);
+  t.eq(okTmp.kind, "ok");
+});
+
+test("Item 5 & 6: Alloc arg lowering & move-arg left-to-right eval order with unwind drop", (t: Test) => {
+  const alloc = createHostAlloc();
+  t.traps("T006", () => { using _v = allocPanicVec(); void _v; });
+  t.traps("T006", () => { using _p = allocPanicPool(); void _p; });
+  t.traps("T006", () => { using _a = allocPanicArena(); void _a; });
+  using v = allocSideEffect(alloc);
+  t.eq(v.length, 3);
+  t.eq(v.get(0), i32(3));
+
+  t.eq(moveOrderOk(alloc), i32(488));
+  t.eq(moveLocalReassign(alloc), i32(703));
+  t.eq(osPlainTernary(true), i32(30));
+  t.eq(osPlainTernary(false), i32(70));
+  t.traps("T006", () => { void moveOrderTrap(alloc); });
+});
+
+test("Item 7: user fns named triad_live_allocs/triad_live_managed_handles/triad_check_slice_overlap/__proto__ do not hijack runtime hooks", (t: Test) => {
+  const alloc = createHostAlloc();
+  t.eq(triad_live_allocs(), i32(111));
+  t.eq(triad_live_managed_handles(), i32(222));
+  t.eq(triad_check_slice_overlap(), i32(333));
+  t.eq(__proto__(), i32(444));
+  using v = makeVecH(alloc);
+  t.traps("T013", () => writeTwoSlices(v.borrowSlice(0, 2), v.borrowSlice(1, 3)));
+});
+
+test("Item 10: __proto__ field in record and taggedUnion is an own data property matching across C and Wasm", (t: Test) => {
+  const recIn: ProtoRec = { ["__proto__"]: i32(42), x: i32(9) };
+  const recOut = echoProtoRec(recIn);
+  t.ok(Reflect.getPrototypeOf(recOut) === Object.prototype);
+  t.ok(Object.hasOwn(recOut, "__proto__"));
+  t.eq(recOut["__proto__"], i32(42));
+  t.eq(recOut.x, i32(9));
+  t.eq(Object.keys(recOut), ["__proto__", "x"]);
+
+  const tuIn: ProtoTu = { kind: "p", ["__proto__"]: i32(77) };
+  const tuOut = echoProtoTu(tuIn);
+  t.ok(Reflect.getPrototypeOf(tuOut) === Object.prototype);
+  t.ok(Object.hasOwn(tuOut, "__proto__"));
+  t.eq(tuOut.kind, "p");
+  if (tuOut.kind === "p") t.eq(tuOut["__proto__"], i32(77));
+  t.eq(Object.keys(tuOut), ["__proto__", "kind"]);
+});
+
+test("Item 11 & 12a: handle for..in enumerability matches C vs Wasm and Result<T,never> round-trips", (t: Test) => {
+  const alloc = createHostAlloc();
+  using v = makeVecH(alloc);
+  using p = makePoolH(alloc);
+  using a = makeArenaH(alloc);
+  using st = makeStructH(alloc);
+
+  const checkSlice = (s: Ref<Slice<I32>>): void => {
+    const sk: string[] = [];
+    for (const k in s) sk.push(k);
+    t.eq(sk, []);
+  };
+
+  const vk: string[] = [];
+  for (const k in v) vk.push(k);
+  t.eq(vk, []);
+  checkSlice(v.borrowSlice(0, 2));
+  const pk: string[] = [];
+  for (const k in p) pk.push(k);
+  t.eq(pk, []);
+  const ak: string[] = [];
+  for (const k in a) ak.push(k);
+  t.eq(ak, []);
+  const stk: string[] = [];
+  for (const k in st) stk.push(k);
+  t.eq(stk, []);
+
+  t.eq(makeOkOnly(i32(12)), { kind: "ok", value: i32(12) });
+  t.eq(makeErrOnly(i32(34)), { kind: "err", error: i32(34) });
+});
+`,
+    );
+    const diffRes = await runTestFile(diffFile, {
+      backend: "both",
+      nativeOptions: { cacheDir: cCache },
+      wasmOptions: { cacheDir: wCache },
+    });
+    expect(diffRes.diagnostics).toEqual([]);
+    expect(diffRes.results.length).toBe(6);
+    for (const r of diffRes.results) {
+      expect(r, `failed test: ${r.name} -> ${r.failure}`).toEqual({ name: r.name, ok: true });
+    }
+
+    // 2. Direct C & Wasm addon inspection for Item 7 (Symbol hooks + __proto__ own prop), Item 11 (exact prototype string+symbol descriptor parity), and Item 12a (Result<T, never> / Result<never, never> C emission under -Wall -Wextra -Werror)
+    const directFile = join(dir, "direct_hooks.ts");
+    writeFileSync(
+      directFile,
+      `
+import { Arena, OwnedStruct, Pool, Result, Vec, panic, type Alloc, type Arena as ArenaT, type i32 as I32 } from "@triad/core";
+export function triad_live_allocs(): I32 { "use rt"; return 10; }
+export function triad_live_managed_handles(): I32 { "use rt"; return 20; }
+export function triad_check_slice_overlap(): I32 { "use rt"; return 30; }
+export function __proto__(): I32 { "use rt"; return 40; }
+export function makeV(alloc: Alloc): Vec<I32> { "use owned"; return Vec.filled<I32>(alloc, 4, 1); }
+export function makeP(alloc: Alloc): Pool<I32> { "use owned"; return Pool.create<I32>(alloc, 2); }
+export function makeA(alloc: Alloc): ArenaT { "use owned"; return Arena.create(alloc, 64); }
+export function makeS(alloc: Alloc): OwnedStruct<{ n: I32; readonly r: I32; buf: Vec<I32> }> {
+  "use owned";
+  return OwnedStruct.create({ n: 5, r: 9, buf: Vec.filled<I32>(alloc, 2, 4) });
+}
+export function okOnly(x: I32): Result<I32, never> { "use rt"; return Result.ok(x); }
+export function errOnly(x: I32): Result<never, I32> { "use rt"; return Result.err(x); }
+export function neverOnly(): Result<never, never> { "use rt"; return panic("never-res"); }
+`,
+    );
+    const lowered = lowerFileToIr(directFile);
+    expect(lowered.diagnostics).toEqual([]);
+    const ir = lowered.ir!;
+    const cSrc = emitNodeAddonC(ir);
+    // Verify Item 12a: C marshaler for Result<T, never> / Result<never, E> only returns on valid arms and falls through to T006 trap
+    expect(cSrc).not.toContain('else if (val.tag == 2u) {\n    *out = obj; return true;');
+    expect(cSrc).not.toContain('if (val.tag == 1u) {\n    *out = obj; return true;');
+
+    // Compile the emitted Node-API C source under strict -Wall -Wextra -Werror (catches unused params on Result<never, never> & shadowed hooks!)
+    const strictCPath = join(dir, "direct_hooks_werror.c");
+    const nodeInc = join(process.execPath, "..", "..", "include", "node");
+    writeFileSync(strictCPath, cSrc);
+    if (existsSync(join(nodeInc, "node_api.h"))) {
+      const compilers = [process.env.CC || "cc", "clang"];
+      for (let i = 0; i < compilers.length; i++) {
+        execFileSync(
+          compilers[i]!,
+          [
+            "-std=gnu11",
+            "-O2",
+            "-shared",
+            "-fPIC",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            `-I${nodeInc}`,
+            strictCPath,
+            "-o",
+            join(dir, `direct_hooks_werror_${i}.node`),
+            "-lm",
+          ],
+          { stdio: "pipe" },
+        );
+      }
+    }
+
+    const cBuilt = buildAndLoadNativeAddon(cSrc, { cacheDir: cCache });
+    const wBuilt = buildAndLoadWasmModule(ir, { cacheDir: wCache });
+
+    const summarizeObj = (o: object): Record<string, { enumerable: boolean; configurable: boolean; writable?: boolean; hasGet: boolean; hasSet: boolean }> => {
+      const out: Record<string, { enumerable: boolean; configurable: boolean; writable?: boolean; hasGet: boolean; hasSet: boolean }> = {};
+      for (const key of [...Object.getOwnPropertyNames(o).sort(), ...Object.getOwnPropertySymbols(o)]) {
+        const d = Object.getOwnPropertyDescriptor(o, key)!;
+        out[String(key)] = {
+          enumerable: !!d.enumerable,
+          configurable: !!d.configurable,
+          ...(d.get === undefined && d.set === undefined ? { writable: !!d.writable } : {}),
+          hasGet: typeof d.get === "function",
+          hasSet: typeof d.set === "function",
+        };
+      }
+      return out;
+    };
+    const summarizeProto = (o: object) => summarizeObj(Object.getPrototypeOf(o) as object);
+
+    const protoSummaries: {
+      inst: ReturnType<typeof summarizeObj>;
+      vec: ReturnType<typeof summarizeProto>;
+      slice: ReturnType<typeof summarizeProto>;
+      pool: ReturnType<typeof summarizeProto>;
+      arena: ReturnType<typeof summarizeProto>;
+      struct: ReturnType<typeof summarizeProto>;
+    }[] = [];
+
+    for (const addon of [cBuilt.addon, wBuilt.addon]) {
+      const inst = addon.createInstance({ trap });
+      const userExports = inst as Record<string, (...args: unknown[]) => unknown>;
+      expect(Object.getPrototypeOf(inst)).toBe(Object.prototype);
+      expect(Object.prototype.hasOwnProperty.call(inst, "__proto__")).toBe(true);
+      expect(userExports["__proto__"]!()).toBe(40);
+      expect(userExports["triad_live_allocs"]!()).toBe(10);
+      expect(userExports["triad_live_managed_handles"]!()).toBe(20);
+      expect(userExports["triad_check_slice_overlap"]!()).toBe(30);
+      expect(inst[LIVE_ALLOCS_SYMBOL]()).toBe(0);
+      expect(inst[LIVE_MANAGED_HANDLES_SYMBOL]()).toBe(0);
+
+      const v = inst.makeV!({} as never) as { borrowSlice: (a: number, b: number) => object; dispose: () => void };
+      const sl = v.borrowSlice(0, 2);
+      const p = inst.makeP!({} as never) as { dispose: () => void };
+      const a = inst.makeA!({} as never) as { dispose: () => void };
+      const st = inst.makeS!({} as never) as { dispose: () => void };
+      expect(inst[LIVE_ALLOCS_SYMBOL]()).toBe(4);
+      expect(inst[LIVE_MANAGED_HANDLES_SYMBOL]()).toBe(4);
+      expect(() =>
+        inst[CHECK_SLICE_OVERLAP_SYMBOL](v.borrowSlice(0, 3), v.borrowSlice(2, 4)),
+      ).toThrow(/overlapping slice/);
+
+      protoSummaries.push({
+        inst: summarizeObj(inst),
+        vec: summarizeProto(v),
+        slice: summarizeProto(sl),
+        pool: summarizeProto(p),
+        arena: summarizeProto(a),
+        struct: summarizeProto(st),
+      });
+
+      st.dispose();
+      a.dispose();
+      p.dispose();
+      v.dispose();
+      expect(inst[LIVE_ALLOCS_SYMBOL]()).toBe(0);
+      expect(inst[LIVE_MANAGED_HANDLES_SYMBOL]()).toBe(0);
+    }
+
+    // Exact prototype + instance (string & symbol) descriptor parity between C Node-API and Wasm across ALL 5 handle kinds!
+    expect(protoSummaries[1]).toEqual(protoSummaries[0]);
+    expect(protoSummaries[1]!.vec.length).toEqual({ enumerable: false, configurable: false, hasGet: true, hasSet: false });
+    expect(protoSummaries[1]!.vec.push).toEqual({ enumerable: false, configurable: true, writable: true, hasGet: false, hasSet: false });
+    expect(protoSummaries[1]!.struct.n).toEqual({ enumerable: false, configurable: false, hasGet: true, hasSet: true });
+    expect(protoSummaries[1]!.struct.r).toEqual({ enumerable: false, configurable: false, hasGet: true, hasSet: false });
+  }, 60_000);
 });

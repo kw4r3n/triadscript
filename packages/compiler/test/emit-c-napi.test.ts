@@ -7,7 +7,6 @@ import {
   NATIVE_HANDLE_SYMBOL,
   Test,
   TestFailure,
-  Trap,
   createHostAlloc,
   deepEq,
   trap,
@@ -23,7 +22,7 @@ import {
   lowerFileToIr,
   type IrModule,
 } from "../src/index.ts";
-import { createTempDirFactory } from "./helpers.ts";
+import { createTempDirFactory, expectTrapCode } from "./helpers.ts";
 
 const makeTempDir = createTempDirFactory("triad-2b1-napi-");
 
@@ -74,17 +73,6 @@ function compileAndLoadAddon(dir: string, name: string, ir: IrModule, compiler =
   const mod = { exports: {} as NativeAddon };
   process.dlopen(mod, outPath);
   return { path: outPath, addon: mod.exports };
-}
-
-function expectTrapCode(fn: () => unknown, code: string): Trap {
-  try {
-    fn();
-  } catch (e) {
-    expect(e).toBeInstanceOf(Trap);
-    expect((e as Trap).code).toBe(code);
-    return e as Trap;
-  }
-  expect.unreachable(`expected Trap(${code}), but no trap was thrown`);
 }
 
 describe("Stage 2B-1: Thin Node-API wrapper (createInstance, handles, views, T003/T008/T013, Finalizer, instrumentation)", () => {

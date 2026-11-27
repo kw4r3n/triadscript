@@ -1,0 +1,187 @@
+// Shared opaque-handle class registry, compatibility/mutation metadata, and layout-dispatch C emitter
+// helpers used by both Node-API (`emit-c-napi.ts`) and freestanding Wasm (`emit-c-wasm.ts`) wrappers.
+import {
+  canonicalStrictTypeKey,
+  handleT,
+  isOwnedStrictType,
+  isOwnedStructReadonlyCompat,
+  optionT,
+  sliceT,
+  unwrapBorrow,
+  vecT,
+  type StrictType,
+} from "./strict-types.ts";
+import type { CTypeRegistry } from "./emit-c-types.ts";
+
+export type HandleKind = "vec" | "slice" | "pool" | "arena" | "ownedStruct";
+
+export interface HandleClassRecord {
+  readonly classId: number;
+  readonly key: string;
+  readonly kind: HandleKind;
+  readonly kindEnum: string;
+  readonly ty: StrictType;
+  readonly layoutId: number;
+  readonly cTypeName: string;
+  readonly label: string;
+  sliceClassId?: number;
+}
+
+export class HandleClassRegistry {
+  readonly core: CTypeRegistry;
+  private readonly byKey = new Map<string, HandleClassRecord>();
+  readonly classes: HandleClassRecord[] = [];
+  private readonly tag: string;
+  private readonly onBoundaryType: (t: StrictType, dir: "both" | "out") => void;
+
+  constructor(
+    core: CTypeRegistry,
+    tag: string,
+    onBoundaryType: (t: StrictType, dir: "both" | "out") => void,
+  ) {
+    this.core = core;
+    this.tag = tag;
+    this.onBoundaryType = onBoundaryType;
+  }
+
+  register(t: StrictType): HandleClassRecord {
+    const u = unwrapBorrow(t);
+    const key = canonicalStrictTypeKey(u);
+    const existing = this.byKey.get(key);
+    if (existing) return existing;
+
+    // Ensure core C types exist for handles (e.g. Slice<E> needs Vec<E> typedef for parent pointer).
+    this.core.register(u);
+    if (u.k === "slice") {
+      this.core.register(vecT(u.elem));
+    }
+
+    const lay = this.core.layoutOf(u);
+    if (!lay) throw new Error(`${this.tag}: missing core layout for handle '${key}'`);
+
+    let kind: HandleKind;
+    let kindEnum: string;
+    let label: string;
+    if (u.k === "vec") {
+      kind = "vec";
+      kindEnum = "TRIAD_HK_VEC";
+      label = "TriadVec";
+    } else if (u.k === "slice") {
+      kind = "slice";
+      kindEnum = "TRIAD_HK_SLICE";
+      label = "TriadSlice";
+    } else if (u.k === "pool") {
+      kind = "pool";
+      kindEnum = "TRIAD_HK_POOL";
+      label = "TriadPool";
+    } else if (u.k === "arena") {
+      kind = "arena";
+      kindEnum = "TRIAD_HK_ARENA";
+      label = "TriadArena";
+    } else if (u.k === "record" && u.ownedStruct) {
+      kind = "ownedStruct";
+      kindEnum = "TRIAD_HK_OWNED_STRUCT";
+      label = "TriadOwnedStruct";
+    } else {
+      throw new Error(`${this.tag}: unsupported handle type '${u.k}'`);
+    }
+
+    const spec: HandleClassRecord = {
+      classId: this.classes.length,
+      key,
+      kind,
+      kindEnum,
+      ty: u,
+      layoutId: lay.id,
+      cTypeName: lay.cName,
+      label,
+    };
+    this.byKey.set(key, spec);
+    this.classes.push(spec);
+
+    // Register dependencies for handle methods & fields.
+    if (u.k === "vec") {
+      const sl = this.register(sliceT(u.elem));
+      spec.sliceClassId = sl.classId;
+      this.onBoundaryType(u.elem, "both");
+      this.onBoundaryType(optionT(u.elem, "undefined"), "out");
+    } else if (u.k === "slice") {
+      this.onBoundaryType(u.elem, "both");
+    } else if (u.k === "pool") {
+      this.onBoundaryType(u.elem, "both");
+      this.onBoundaryType(handleT(u.elem), "both");
+      this.onBoundaryType(optionT(handleT(u.elem), "undefined"), "out");
+    } else if (u.k === "record" && u.ownedStruct) {
+      for (const f of u.fields) {
+        if (isOwnedStrictType(f.type)) {
+          this.register(f.type);
+        } else {
+          this.onBoundaryType(f.type, f.readonly ? "out" : "both");
+        }
+      }
+    }
+
+    return spec;
+  }
+}
+
+export function isHandleClassCompat(
+  src: HandleClassRecord,
+  dst: HandleClassRecord,
+  forMut = false,
+): boolean {
+  if (src.classId === dst.classId) return true;
+  if (src.kind !== dst.kind || src.layoutId !== dst.layoutId) return false;
+  if (src.kind === "ownedStruct" && src.ty.k === "record" && dst.ty.k === "record") {
+    return isOwnedStructReadonlyCompat(src.ty, dst.ty, forMut);
+  }
+  return false;
+}
+
+export function hasMutableOwnedField(t: StrictType): boolean {
+  if (t.k !== "record" || !t.ownedStruct) return false;
+  return t.fields.some(
+    (f) => (!f.readonly && isOwnedStrictType(f.type)) || hasMutableOwnedField(f.type),
+  );
+}
+
+export function containsVecStrictType(t: StrictType): boolean {
+  if (t.k === "vec") return true;
+  if (t.k === "record" && t.ownedStruct) {
+    return t.fields.some((f) => containsVecStrictType(f.type));
+  }
+  return false;
+}
+
+export function emitDropByLayoutSwitch(
+  coreReg: CTypeRegistry,
+  ctxExpr: string,
+  ptrExpr: string,
+): string[] {
+  const ownedLayouts = coreReg.layouts.filter((l) => l.owned);
+  return [
+    "  switch (layout_id) {",
+    ...ownedLayouts.map(
+      (lay) =>
+        `    case ${lay.id}u: triad_drop_${lay.id}(${ctxExpr}, (${lay.cName} *)${ptrExpr}); break;`,
+    ),
+    "    default: break;",
+    "  }",
+  ];
+}
+
+export function emitCountAllocsByLayoutSwitch(
+  coreReg: CTypeRegistry,
+  ptrExpr: string,
+): string[] {
+  const ownedLayouts = coreReg.layouts.filter((l) => l.owned);
+  return [
+    "  switch (layout_id) {",
+    ...ownedLayouts.map(
+      (lay) =>
+        `    case ${lay.id}u: return triad_count_allocs_${lay.id}((const ${lay.cName} *)${ptrExpr});`,
+    ),
+    "    default: return 0;",
+    "  }",
+  ];
+}

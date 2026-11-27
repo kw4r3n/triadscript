@@ -36,22 +36,27 @@ export {
   type RegisteredLayout,
 } from "./emit-c-types.ts";
 export {
-  compareDifferentialBackendRuns,
   emitManagedJs,
-  runTestFile,
-  type BackendTestRun,
-  type BackendTestSnapshot,
   type EmitManagedNativeBridge,
   type EmitManagedOptions,
   type EmitManagedResult,
+} from "./emit-managed.ts";
+export {
+  compareDifferentialBackendRuns,
+  runTestFile,
+  type BackendTestRun,
+  type BackendTestSnapshot,
   type RunTestFileOptions,
   type RunTestFileResult,
   type TestBackend,
-} from "./emit-managed.ts";
+} from "./test-runner.ts";
 export { explainCode, type ExplainEntry } from "./explain.ts";
 export {
+  CHECK_SLICE_OVERLAP_SYMBOL,
   DEFAULT_PRUNE_MAX_AGE_MS,
   DEFAULT_PRUNE_MAX_ENTRIES,
+  LIVE_ALLOCS_SYMBOL,
+  LIVE_MANAGED_HANDLES_SYMBOL,
   NATIVE_CFLAGS,
   NativeBuildError,
   buildAndLoadNativeAddon,
@@ -71,10 +76,15 @@ export {
   WasmBuildError,
   buildAndLoadWasmModule,
   buildWasmBinary,
+  createWasmAddon,
   ensureWasmCacheDir,
+  instantiateWasmModule,
   loadWasmModule,
   type BuildWasmOptions,
   type BuildWasmResult,
+  type CreateWasmAddonOptions,
+  type InstantiateWasmOptions,
+  type WasmModuleSource,
 } from "./wasm.ts";
 export {
   formatIrExpr,

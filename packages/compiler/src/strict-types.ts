@@ -152,7 +152,7 @@ export function isBigIntNum(name: NumType): boolean {
   return name === "i64" || name === "u64";
 }
 
-export function isDirectOwnedStrictType(t: StrictType): boolean {
+function isDirectOwnedStrictType(t: StrictType): boolean {
   return (
     t.k === "vec" ||
     t.k === "pool" ||
@@ -284,7 +284,7 @@ export function isValidOwnedStructFieldType(t: StrictType): boolean {
   return isDirectOwnedStrictType(t);
 }
 
-export function sameFields(a: readonly StrictField[], b: readonly StrictField[]): boolean {
+function sameFields(a: readonly StrictField[], b: readonly StrictField[]): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
     const fa = a[i]!;
@@ -872,4 +872,62 @@ export function checkNumericLiteralRange(
     return `literal ${numVal} is out of range for '${target}' (${min}..${max})`;
   }
   return undefined;
+}
+
+/**
+ * Canonical C/Wasm ABI layout key.
+ * Ignores `readonly` flags on record/taggedUnion fields (identical memory layout in C, allowing
+ * `OwnedStruct<{ x: i32 }>` pass-through to `OwnedStruct<{ readonly x: i32 }>`) and merges
+ * `T | null` / `T | undefined` options into a single `{ bool some; T val; }` C layout.
+ */
+export function cLayoutKey(t: StrictType): string {
+  switch (t.k) {
+    case "error":
+    case "void":
+    case "never":
+    case "alloc":
+    case "null":
+    case "undefined":
+    case "strLit":
+      return "unit";
+    case "bool":
+      return "bool";
+    case "num":
+      return t.name === "usize" ? "u32" : t.name;
+    case "strLitUnion":
+      return "u32";
+    case "arena":
+      return "Arena";
+    case "arenaBuf":
+      return "ArenaBuf";
+    case "vec":
+      return `Vec<${cLayoutKey(t.elem)}>`;
+    case "slice":
+      return `Slice<${cLayoutKey(t.elem)}>`;
+    case "pool":
+      return `Pool<${cLayoutKey(t.elem)}>`;
+    case "handle":
+      return `Handle<${cLayoutKey(t.elem)}>`;
+    case "record": {
+      const body = t.fields.map((f) => `${JSON.stringify(f.name)}:${cLayoutKey(f.type)}`).join(",");
+      return t.ownedStruct ? `OwnedStruct<{${body}}>` : `Rec<{${body}}>`;
+    }
+    case "option":
+      return `Opt<${cLayoutKey(t.inner)}>`;
+    case "result":
+      return `Res<${cLayoutKey(t.ok)},${cLayoutKey(t.err)}>`;
+    case "taggedUnion":
+      return `TU<${t.variants
+        .map(
+          (v) =>
+            `${JSON.stringify(v.tag)}:{${v.fields.map((f) => `${JSON.stringify(f.name)}:${cLayoutKey(f.type)}`).join(",")}}`,
+        )
+        .join("|")}>`;
+    case "ref":
+      return `Ref<${cLayoutKey(t.inner)}>`;
+    case "mut":
+      return `Mut<${cLayoutKey(t.inner)}>`;
+    case "tparam":
+      throw new Error(`emit-c: unexpected unresolved type parameter '${t.name}'`);
+  }
 }

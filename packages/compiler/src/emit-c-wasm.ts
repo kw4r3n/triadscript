@@ -3,13 +3,9 @@
 // explicit `import_module("env")` imports (zero `--allow-undefined`), and C-computed `sizeof`/`offsetof` metadata for exact wasm32 ABI parity.
 import type { IrFn, IrModule } from "./ir.ts";
 import {
-  canonicalStrictTypeKey,
   handleT,
-  isOwnedStrictType,
-  isOwnedStructReadonlyCompat,
   optionT,
   sliceT,
-  unwrapBorrow,
   vecT,
   type StrictType,
 } from "./strict-types.ts";
@@ -17,155 +13,55 @@ import {
   CTypeRegistry,
   cFieldName,
   cFnName,
-  cLayoutKey,
   type RegisteredLayout,
 } from "./emit-c-types.ts";
 import { emitCCoreBundle, registerModuleTypes } from "./emit-c-core.ts";
+import {
+  HandleClassRegistry,
+  containsVecStrictType,
+  emitCountAllocsByLayoutSwitch,
+  emitDropByLayoutSwitch,
+  hasMutableOwnedField,
+  isHandleClassCompat,
+  type HandleClassRecord,
+} from "./emit-c-handles.ts";
+import type {
+  WasmFnParamSchema,
+  WasmFnSchema,
+  WasmHandleClassSchema,
+  WasmHandleKind,
+  WasmLayoutMetaSpec,
+  WasmModuleSchema,
+} from "./wasm-runtime.ts";
 
-export type WasmHandleKind = "vec" | "slice" | "pool" | "arena" | "ownedStruct";
-
-export type WasmLayoutMetaSpec =
-  | {
-      readonly k: "handle";
-      readonly sizeIdx: number;
-      readonly poolIdIdx: number;
-      readonly indexIdx: number;
-      readonly genIdx: number;
-    }
-  | {
-      readonly k: "arenaBuf";
-      readonly sizeIdx: number;
-      readonly arenaIdIdx: number;
-      readonly offsetIdx: number;
-      readonly lenIdx: number;
-      readonly genIdx: number;
-    }
-  | {
-      readonly k: "slice";
-      readonly sizeIdx: number;
-      readonly dataIdx: number;
-      readonly lenIdx: number;
-      readonly elemSizeIdx: number;
-      readonly vecLayoutId: number;
-    }
-  | {
-      readonly k: "vec";
-      readonly sizeIdx: number;
-      readonly dataIdx: number;
-      readonly lenIdx: number;
-      readonly capIdx: number;
-      readonly elemSizeIdx: number;
-    }
-  | {
-      readonly k: "pool";
-      readonly sizeIdx: number;
-      readonly bufIdx: number;
-      readonly lenIdx: number;
-      readonly capIdx: number;
-    }
-  | {
-      readonly k: "arena";
-      readonly sizeIdx: number;
-      readonly bufIdx: number;
-      readonly capIdx: number;
-      readonly offsetIdx: number;
-    }
-  | {
-      readonly k: "record";
-      readonly sizeIdx: number;
-      readonly fieldOffsetIdxs: readonly number[];
-    }
-  | {
-      readonly k: "option";
-      readonly sizeIdx: number;
-      readonly someIdx: number;
-      readonly valIdx: number;
-    }
-  | {
-      readonly k: "result";
-      readonly sizeIdx: number;
-      readonly tagIdx: number;
-      readonly okIdx: number;
-      readonly errIdx: number;
-    }
-  | {
-      readonly k: "taggedUnion";
-      readonly sizeIdx: number;
-      readonly tagIdx: number;
-      readonly variantFieldOffsetIdxs: readonly (readonly number[])[];
-    };
-
-export interface WasmHandleClassSchema {
-  readonly classId: number;
-  readonly key: string;
-  readonly kind: WasmHandleKind;
-  readonly layoutId: number;
-  readonly ty: StrictType;
-  readonly label: string;
-  readonly payloadSizeIdx: number;
-  readonly compatTargets: readonly number[];
-  readonly mutCompatTargets: readonly number[];
-  readonly hasMutableOwnedField: boolean;
-  readonly containsVec: boolean;
-  readonly sliceClassId?: number;
-  readonly vecLayoutId?: number;
-  readonly elemSizeIdx?: number;
-  readonly optElemSizeIdx?: number;
-  readonly handleSizeIdx?: number;
-  readonly optHandleSizeIdx?: number;
-  readonly isOptionElem?: boolean;
-}
-
-export interface WasmFnParamSchema {
-  readonly ty: StrictType;
-  readonly mode: "value" | "ref" | "mut";
-  readonly offsetIdx: number;
-}
-
-export interface WasmFnSchema {
-  readonly index: number;
-  readonly name: string;
-  readonly exportName: string;
-  readonly params: readonly WasmFnParamSchema[];
-  readonly argsSizeIdx: number;
-  readonly ret: StrictType;
-  readonly retSizeIdx: number;
-}
-
-export interface WasmModuleSchema {
-  readonly metaLen: number;
-  readonly layoutIdByKey: Readonly<Record<string, number>>;
-  readonly layouts: Readonly<Record<number, WasmLayoutMetaSpec>>;
-  readonly handleClassIdByKey: Readonly<Record<string, number>>;
-  readonly handleClasses: readonly WasmHandleClassSchema[];
-  readonly fns: readonly WasmFnSchema[];
-  readonly hasArena: boolean;
-}
+export type {
+  WasmFnParamSchema,
+  WasmFnSchema,
+  WasmHandleClassSchema,
+  WasmHandleKind,
+  WasmLayoutMetaSpec,
+  WasmModuleSchema,
+};
 
 export interface EmittedWasmBundle {
   readonly code: string;
   readonly schema: WasmModuleSchema;
 }
 
-interface HandleClassBuild {
-  readonly classId: number;
-  readonly key: string;
-  readonly kind: WasmHandleKind;
-  readonly ty: StrictType;
-  readonly layoutId: number;
-  readonly cTypeName: string;
-  readonly label: string;
-  sliceClassId?: number;
-}
-
 class WasmSchemaBuilder {
   readonly core: CTypeRegistry;
-  private readonly handleByKey = new Map<string, HandleClassBuild>();
-  readonly handleClasses: HandleClassBuild[] = [];
+  private readonly handles: HandleClassRegistry;
   readonly metaExprs: string[] = [];
 
   constructor(core: CTypeRegistry) {
     this.core = core;
+    this.handles = new HandleClassRegistry(core, "emit-c-wasm", (ty) => {
+      this.registerBoundaryType(ty);
+    });
+  }
+
+  get handleClasses(): readonly HandleClassRecord[] {
+    return this.handles.classes;
   }
 
   addMeta(cExpr: string): number {
@@ -214,104 +110,9 @@ class WasmSchemaBuilder {
     }
   }
 
-  registerHandleClass(t: StrictType): HandleClassBuild {
-    const u = unwrapBorrow(t);
-    const key = canonicalStrictTypeKey(u);
-    const existing = this.handleByKey.get(key);
-    if (existing) return existing;
-
-    this.core.register(u);
-    if (u.k === "slice") {
-      this.core.register(vecT(u.elem));
-    }
-
-    const lay = this.core.layoutOf(u);
-    if (!lay) throw new Error(`emit-c-wasm: missing core layout for handle '${key}'`);
-
-    let kind: WasmHandleKind;
-    let label: string;
-    if (u.k === "vec") {
-      kind = "vec";
-      label = "TriadVec";
-    } else if (u.k === "slice") {
-      kind = "slice";
-      label = "TriadSlice";
-    } else if (u.k === "pool") {
-      kind = "pool";
-      label = "TriadPool";
-    } else if (u.k === "arena") {
-      kind = "arena";
-      label = "TriadArena";
-    } else if (u.k === "record" && u.ownedStruct) {
-      kind = "ownedStruct";
-      label = "TriadOwnedStruct";
-    } else {
-      throw new Error(`emit-c-wasm: unsupported handle type '${u.k}'`);
-    }
-
-    const spec: HandleClassBuild = {
-      classId: this.handleClasses.length,
-      key,
-      kind,
-      ty: u,
-      layoutId: lay.id,
-      cTypeName: lay.cName,
-      label,
-    };
-    this.handleByKey.set(key, spec);
-    this.handleClasses.push(spec);
-
-    if (u.k === "vec") {
-      const sl = this.registerHandleClass(sliceT(u.elem));
-      spec.sliceClassId = sl.classId;
-      this.registerBoundaryType(u.elem);
-      this.registerBoundaryType(optionT(u.elem, "undefined"));
-    } else if (u.k === "slice") {
-      this.registerBoundaryType(u.elem);
-    } else if (u.k === "pool") {
-      this.registerBoundaryType(u.elem);
-      this.registerBoundaryType(handleT(u.elem));
-      this.registerBoundaryType(optionT(handleT(u.elem), "undefined"));
-    } else if (u.k === "record" && u.ownedStruct) {
-      for (const f of u.fields) {
-        if (isOwnedStrictType(f.type)) {
-          this.registerHandleClass(f.type);
-        } else {
-          this.registerBoundaryType(f.type);
-        }
-      }
-    }
-
-    return spec;
+  registerHandleClass(t: StrictType): HandleClassRecord {
+    return this.handles.register(t);
   }
-}
-
-function isHandleClassCompat(
-  src: HandleClassBuild,
-  dst: HandleClassBuild,
-  forMut = false,
-): boolean {
-  if (src.classId === dst.classId) return true;
-  if (src.kind !== dst.kind || src.layoutId !== dst.layoutId) return false;
-  if (src.kind === "ownedStruct" && src.ty.k === "record" && dst.ty.k === "record") {
-    return isOwnedStructReadonlyCompat(src.ty, dst.ty, forMut);
-  }
-  return false;
-}
-
-function hasMutableOwnedField(t: StrictType): boolean {
-  if (t.k !== "record" || !t.ownedStruct) return false;
-  return t.fields.some(
-    (f) => (!f.readonly && isOwnedStrictType(f.type)) || hasMutableOwnedField(f.type),
-  );
-}
-
-function containsVecStrictType(t: StrictType): boolean {
-  if (t.k === "vec") return true;
-  if (t.k === "record" && t.ownedStruct) {
-    return t.fields.some((f) => containsVecStrictType(f.type));
-  }
-  return false;
 }
 
 function emitWasmFreestandingPreamble(): string {
@@ -818,7 +619,6 @@ function emitWasmFnThunk(
 }
 
 function emitWasmRuntimeExports(coreReg: CTypeRegistry): string {
-  const ownedLayouts = coreReg.layouts.filter((l) => l.owned);
   const out: string[] = [
     "/* ---- Wasm Global Context and Host ABI Exports ---- */",
     "static TriadCtx g_ctx;",
@@ -857,25 +657,16 @@ function emitWasmRuntimeExports(coreReg: CTypeRegistry): string {
     "TRIAD_EXP(triad_wasm_drop_by_layout) void triad_wasm_drop_by_layout(uint32_t layout_id, uint32_t ptr) {",
     "  void *p = (void *)(uintptr_t)ptr;",
     "  (void)p;",
-    "  switch (layout_id) {",
-  ];
-  for (const lay of ownedLayouts) {
-    out.push(`    case ${lay.id}u: triad_drop_${lay.id}(&g_ctx, (${lay.cName} *)p); break;`);
-  }
-  out.push(
-    "    default: break;",
-    "  }",
+    ...emitDropByLayoutSwitch(coreReg, "&g_ctx", "p"),
     "}",
     "",
     "TRIAD_EXP(triad_wasm_count_allocs_by_layout) int64_t triad_wasm_count_allocs_by_layout(uint32_t layout_id, uint32_t ptr) {",
     "  const void *p = (const void *)(uintptr_t)ptr;",
     "  (void)p;",
-    "  switch (layout_id) {",
-  );
-  for (const lay of ownedLayouts) {
-    out.push(`    case ${lay.id}u: return triad_count_allocs_${lay.id}((const ${lay.cName} *)p);`);
-  }
-  out.push("    default: return 0;", "  }", "}", "");
+    ...emitCountAllocsByLayoutSwitch(coreReg, "p"),
+    "}",
+    "",
+  ];
   return out.join("\n");
 }
 

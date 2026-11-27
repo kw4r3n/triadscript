@@ -1,7 +1,8 @@
 // Stage 1B contract (requires/ensures/invariant) & test(...) prologue resolution and checks (E6001/E6002/E6003/E2006).
 import {
   CORE_PRIMITIVE_NAMES,
-  getStaticStringLiteral,
+  borrowModeFromTypeNode,
+  extractStringLiteralKeys,
   hasContainedSpan,
   unwrapParens,
   type EmitFn,
@@ -295,35 +296,6 @@ interface RunContractChecksParams {
   readonly contractCapChecks: readonly ContractCapCheck[];
 }
 
-function isMutTypeNode(
-  host: TsProjectHost,
-  tn: ts.TypeNode | undefined,
-  seen = new Set<number>(),
-): boolean {
-  if (!tn) return false;
-  let cur: ts.TypeNode = tn;
-  while (cur.kind === SyntaxKind.ParenthesizedType) {
-    cur = (cur as ts.ParenthesizedTypeNode).type;
-  }
-  if (cur.kind !== SyntaxKind.TypeReference) return false;
-  const tr = cur as ts.TypeReferenceNode;
-  const rawSym = host.getSymbolAtLocation(tr.typeName);
-  const sym = rawSym ? host.resolveAliased(rawSym) : undefined;
-  if (!sym) return false;
-  if (sym.name === "Mut" && sym.declarations.some((d) => host.isTriadCorePath(d.path))) {
-    return true;
-  }
-  if (seen.has(sym.id)) return false;
-  seen.add(sym.id);
-  for (const dh of sym.declarations) {
-    const d = dh.resolve();
-    if (d?.kind === SyntaxKind.TypeAliasDeclaration) {
-      if (isMutTypeNode(host, (d as ts.TypeAliasDeclaration).type, seen)) return true;
-    }
-  }
-  return false;
-}
-
 function declHasMutParam(
   host: TsProjectHost,
   decl: Node | undefined,
@@ -335,28 +307,17 @@ function declHasMutParam(
   if (!params || params.length === 0) return false;
   const limit = hasSpread ? params.length : Math.min(argCount, params.length);
   for (let i = 0; i < limit; i++) {
-    if (isMutTypeNode(host, params[i]?.type)) return true;
+    if (borrowModeFromTypeNode(host, params[i]?.type) === "mut") return true;
   }
   const last = params[params.length - 1];
-  if ((hasSpread || argCount > params.length) && last?.dotDotDotToken && isMutTypeNode(host, last.type)) {
+  if (
+    (hasSpread || argCount > params.length) &&
+    last?.dotDotDotToken &&
+    borrowModeFromTypeNode(host, last.type) === "mut"
+  ) {
     return true;
   }
   return false;
-}
-
-function extractStringLiteralKeys(host: TsProjectHost, expr: Node): readonly string[] | undefined {
-  const lit = getStaticStringLiteral(expr);
-  if (lit !== undefined) return [lit];
-  const ty = host.getTypeAtLocation(unwrapParens(expr));
-  if (!ty) return undefined;
-  if (ty.isStringLiteralType()) return [ty.value];
-  if (ty.isUnionType()) {
-    const members = ty.getTypes() ?? [];
-    if (members.length > 0 && members.every((m) => m.isStringLiteralType())) {
-      return members.map((m) => m.value);
-    }
-  }
-  return undefined;
 }
 
 function extractMemberKeys(

@@ -23,6 +23,7 @@ import { checkCall, type BodyExprOps } from "./strict-calls.ts";
 import {
   ALLOWED_MATH_CONSTS,
   ALLOWED_NUMBER_CONSTS,
+  RESERVED_OWNED_STRUCT_PROPS,
   collectAssignedIdentNames,
   getFieldOfStrictType,
   getSourceFileOf,
@@ -488,6 +489,14 @@ function checkObjectLiteral(
     targetField: StrictField | undefined,
     reportAt: Node,
   ): void => {
+    if (asOwnedStruct && RESERVED_OWNED_STRUCT_PROPS.has(name)) {
+      env.ctx.emitStrict(
+        "E4002",
+        errSite(env, reportAt),
+        `OwnedStruct field name '${name}' is reserved for native handle prototype methods`,
+      );
+      return;
+    }
     if (targetField) {
       checkAssignCompat(env, valTy, targetField.type, reportAt, `field '${name}'`);
     } else if (!asOwnedStruct && valTy.k !== "error" && !isCopyStrictType(valTy)) {
@@ -1008,8 +1017,20 @@ function checkSwitchStmt(env: BodyCheckEnv, sw: ts.SwitchStatement): void {
       }
     }
   }
+  const allCaseExprMutatesKind =
+    kindVarName !== undefined &&
+    sw.caseBlock.clauses.some((cl) => {
+      if (cl.kind !== SyntaxKind.CaseClause) return false;
+      const m = new Set<string>();
+      collectAssignedIdentNames((cl as ts.CaseClause).expression, m);
+      return m.has(kindVarName);
+    });
   const matchedTags = new Set<string>();
   let pendingTags: string[] = [];
+  let pendingGroupValid = true;
+  let prevCanFallthrough = false;
+  let fallthroughMutated = new Set<string>();
+  let kindMutatedByCaseExpr = false;
   const switchMutated = new Set<string>();
   for (const clause of sw.caseBlock.clauses) {
     if (clause.kind === SyntaxKind.CaseClause) {
@@ -1018,13 +1039,28 @@ function checkSwitchStmt(env: BodyCheckEnv, sw: ts.SwitchStatement): void {
       if (discValid) {
         checkStrictEqualityTypes(env, cc.expression, SyntaxKind.EqualsEqualsEqualsToken, discTy, ct);
       }
-      const cInner = unwrapParens(cc.expression);
-      if (kindVarName && cInner.kind === SyntaxKind.StringLiteral) {
-        pendingTags.push((cInner as ts.StringLiteral).text);
+      const caseExprMutated = new Set<string>();
+      collectAssignedIdentNames(cc.expression, caseExprMutated);
+      for (const v of caseExprMutated) switchMutated.add(v);
+      if (kindVarName && caseExprMutated.has(kindVarName)) {
+        kindMutatedByCaseExpr = true;
+      }
+      if (kindVarName) {
+        if (ct.k === "strLit") {
+          if (!pendingTags.includes(ct.value)) pendingTags.push(ct.value);
+        } else {
+          pendingGroupValid = false;
+        }
       }
       if (cc.statements.length === 0) continue; // fallthrough label group
       pushScope(env);
-      if (kindVarName && kindBaseType && pendingTags.length > 0) {
+      for (const v of fallthroughMutated) clearNarrowing(env, v);
+      const canNarrowClause =
+        !prevCanFallthrough &&
+        !kindMutatedByCaseExpr &&
+        pendingGroupValid &&
+        pendingTags.length > 0;
+      if (kindVarName && kindBaseType && canNarrowClause) {
         if (pendingTags.length === 1) {
           const split = narrowTaggedByKind(kindBaseType, pendingTags[0]!);
           if (split) setNarrowing(env, kindVarName, split.matched);
@@ -1039,17 +1075,35 @@ function checkSwitchStmt(env: BodyCheckEnv, sw: ts.SwitchStatement): void {
       }
       const clauseTags = pendingTags;
       pendingTags = [];
+      pendingGroupValid = true;
       checkBlockStmts(env, cc.statements, false);
-      for (const v of popScope(env)) switchMutated.add(v);
-      // Only exclude tags from `default:` when the clause cannot fall through.
-      if (cc.statements.some((s) => stmtAlwaysTerminates(env, s))) {
-        for (const tag of clauseTags) matchedTags.add(tag);
+      const clauseMutated = popScope(env);
+      for (const v of clauseMutated) switchMutated.add(v);
+      // Only exclude tags from `default:` when the clause cannot fall through and had a clean label group.
+      const terminates = cc.statements.some((s) => stmtAlwaysTerminates(env, s));
+      if (terminates) {
+        prevCanFallthrough = false;
+        fallthroughMutated = new Set<string>();
+        if (canNarrowClause) {
+          for (const tag of clauseTags) matchedTags.add(tag);
+        }
+      } else {
+        prevCanFallthrough = true;
+        for (const v of clauseMutated) fallthroughMutated.add(v);
       }
     } else {
       const dc = clause as ts.DefaultClause;
       pendingTags = [];
+      pendingGroupValid = true;
       pushScope(env);
-      if (kindVarName && kindBaseType && matchedTags.size > 0) {
+      for (const v of fallthroughMutated) clearNarrowing(env, v);
+      if (
+        kindVarName &&
+        kindBaseType &&
+        !prevCanFallthrough &&
+        !allCaseExprMutatesKind &&
+        matchedTags.size > 0
+      ) {
         let rem = kindBaseType;
         for (const t of matchedTags) {
           const split = narrowTaggedByKind(rem, t);
@@ -1058,7 +1112,16 @@ function checkSwitchStmt(env: BodyCheckEnv, sw: ts.SwitchStatement): void {
         setNarrowing(env, kindVarName, rem);
       }
       checkBlockStmts(env, dc.statements, false);
-      for (const v of popScope(env)) switchMutated.add(v);
+      const clauseMutated = popScope(env);
+      for (const v of clauseMutated) switchMutated.add(v);
+      const defTerminates = dc.statements.some((s) => stmtAlwaysTerminates(env, s));
+      if (defTerminates) {
+        prevCanFallthrough = false;
+        fallthroughMutated = new Set<string>();
+      } else {
+        prevCanFallthrough = true;
+        for (const v of clauseMutated) fallthroughMutated.add(v);
+      }
     }
   }
   for (const v of switchMutated) clearNarrowing(env, v);
@@ -1091,6 +1154,7 @@ function checkStmt(env: BodyCheckEnv, stmt: ts.Statement, isLeadingPrologue: boo
       const ws = stmt as ts.WhileStatement;
       const loopMutated = new Set<string>();
       collectAssignedIdentNames(ws.statement, loopMutated);
+      collectAssignedIdentNames(ws.expression, loopMutated);
       for (const v of loopMutated) clearNarrowing(env, v);
       checkExpr(env, ws.expression, BOOL_T);
       const narr = extractNarrowing(env, ws.expression);
@@ -1105,6 +1169,7 @@ function checkStmt(env: BodyCheckEnv, stmt: ts.Statement, isLeadingPrologue: boo
       const ds = stmt as ts.DoStatement;
       const loopMutated = new Set<string>();
       collectAssignedIdentNames(ds.statement, loopMutated);
+      collectAssignedIdentNames(ds.expression, loopMutated);
       for (const v of loopMutated) clearNarrowing(env, v);
       pushScope(env);
       checkStmt(env, ds.statement, false);
@@ -1125,6 +1190,7 @@ function checkStmt(env: BodyCheckEnv, stmt: ts.Statement, isLeadingPrologue: boo
       }
       const loopMutated = new Set<string>();
       collectAssignedIdentNames(fs.statement, loopMutated);
+      if (fs.condition) collectAssignedIdentNames(fs.condition, loopMutated);
       if (fs.incrementor) collectAssignedIdentNames(fs.incrementor, loopMutated);
       for (const v of loopMutated) clearNarrowing(env, v);
       let condNarr: NarrowingSet | undefined;
@@ -1136,7 +1202,8 @@ function checkStmt(env: BodyCheckEnv, stmt: ts.Statement, isLeadingPrologue: boo
       pushScope(env);
       if (condNarr && condNarr.thenNarrow.size > 0) applyNarrowings(env, condNarr.thenNarrow);
       checkStmt(env, fs.statement, false);
-      popScope(env);
+      const bodyMutated = popScope(env);
+      for (const v of bodyMutated) clearNarrowing(env, v);
       const outerMutated = popScope(env);
       for (const v of outerMutated) clearNarrowing(env, v);
       return;

@@ -1,6 +1,7 @@
 // Function-body checking state: lexical scopes, narrowing, return inference, and assignability helpers.
 import { unwrapParens } from "./ast-utils.ts";
 import {
+  collectAssignedIdentNames,
   getSourceFileOf,
   narrowTaggedByKind,
   type ParsedFnSig,
@@ -29,7 +30,7 @@ export interface NarrowingSet {
   readonly elseNarrow: ReadonlyMap<string, StrictType>;
 }
 
-export interface ScopeFrame {
+interface ScopeFrame {
   readonly vars: Map<string, { type: StrictType; isConst: boolean }>;
   // `null` explicitly invalidates an outer scope's narrowing for this variable.
   readonly narrowings: Map<string, StrictType | null>;
@@ -272,34 +273,52 @@ export function extractNarrowing(env: BodyCheckEnv, condNode: Node): NarrowingSe
   const op = bin.operatorToken.kind;
 
   if (op === SyntaxKind.AmpersandAmpersandToken) {
+    const leftMutated = new Set<string>();
+    collectAssignedIdentNames(bin.left, leftMutated);
+    const rightMutated = new Set<string>();
+    collectAssignedIdentNames(bin.right, rightMutated);
     const l = extractNarrowing(env, bin.left);
     let r: NarrowingSet | undefined;
-    if (l && l.thenNarrow.size > 0) {
+    if ((l && l.thenNarrow.size > 0) || leftMutated.size > 0) {
       pushScope(env);
-      applyNarrowings(env, l.thenNarrow);
+      for (const name of leftMutated) clearNarrowing(env, name);
+      if (l) applyNarrowings(env, l.thenNarrow);
       r = extractNarrowing(env, bin.right);
       popScope(env);
     } else {
       r = extractNarrowing(env, bin.right);
     }
     const thenNarrow = new Map<string, StrictType>();
-    if (l) for (const [k, v] of l.thenNarrow) thenNarrow.set(k, v);
+    if (l) {
+      for (const [k, v] of l.thenNarrow) {
+        if (!rightMutated.has(k)) thenNarrow.set(k, v);
+      }
+    }
     if (r) for (const [k, v] of r.thenNarrow) thenNarrow.set(k, v);
     return thenNarrow.size > 0 ? { thenNarrow, elseNarrow: new Map() } : undefined;
   }
   if (op === SyntaxKind.BarBarToken) {
+    const leftMutated = new Set<string>();
+    collectAssignedIdentNames(bin.left, leftMutated);
+    const rightMutated = new Set<string>();
+    collectAssignedIdentNames(bin.right, rightMutated);
     const l = extractNarrowing(env, bin.left);
     let r: NarrowingSet | undefined;
-    if (l && l.elseNarrow.size > 0) {
+    if ((l && l.elseNarrow.size > 0) || leftMutated.size > 0) {
       pushScope(env);
-      applyNarrowings(env, l.elseNarrow);
+      for (const name of leftMutated) clearNarrowing(env, name);
+      if (l) applyNarrowings(env, l.elseNarrow);
       r = extractNarrowing(env, bin.right);
       popScope(env);
     } else {
       r = extractNarrowing(env, bin.right);
     }
     const elseNarrow = new Map<string, StrictType>();
-    if (l) for (const [k, v] of l.elseNarrow) elseNarrow.set(k, v);
+    if (l) {
+      for (const [k, v] of l.elseNarrow) {
+        if (!rightMutated.has(k)) elseNarrow.set(k, v);
+      }
+    }
     if (r) for (const [k, v] of r.elseNarrow) elseNarrow.set(k, v);
     return elseNarrow.size > 0 ? { thenNarrow: new Map(), elseNarrow } : undefined;
   }

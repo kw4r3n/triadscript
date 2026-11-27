@@ -1226,4 +1226,53 @@ export function badManagedUnionAndOptionalBypasses(
     // 2 managed container mutator bypasses (union key + optional chain) -> 2 E3007
     expect(mRes.diagnostics.filter((d) => d.code === "E3007").length).toBe(2);
   });
+
+  test("regression: export default <owned> emits top-level E3007 and export default <borrow> emits E3004", () => {
+    const dir = makeTempDir("triad-export-default-own-");
+
+    const badOwnedFile = join(dir, "export-default-owned.ts");
+    writeFileSync(
+      badOwnedFile,
+      `
+import { Vec, createHostAlloc, type Alloc, type i32 } from "@triad/core";
+
+function makeVec(alloc: Alloc): Vec<i32> {
+  "use owned";
+  return Vec.filled<i32>(alloc, 4, 1);
+}
+
+export default makeVec(createHostAlloc());
+`,
+    );
+    const badOwnedRes = checkFile(badOwnedFile);
+    expect(badOwnedRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    expect(badOwnedRes.diagnostics.filter((d) => d.code === "E3007").length).toBe(1);
+
+    const badBorrowFile = join(dir, "export-default-borrow.ts");
+    writeFileSync(
+      badBorrowFile,
+      `
+import { Vec, createHostAlloc, type Alloc, type i32 } from "@triad/core";
+
+function makeVec(alloc: Alloc): Vec<i32> {
+  "use owned";
+  return Vec.filled<i32>(alloc, 4, 1);
+}
+
+export default makeVec(createHostAlloc()).borrowSlice(0, 2);
+`,
+    );
+    const badBorrowRes = checkFile(badBorrowFile);
+    expect(badBorrowRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    expect(badBorrowRes.diagnostics.filter((d) => d.code === "E3004").length).toBe(1);
+
+    const okFile = join(dir, "export-default-ok.ts");
+    writeFileSync(
+      okFile,
+      `
+export default 42;
+`,
+    );
+    expect(checkFile(okFile).diagnostics).toEqual([]);
+  });
 });

@@ -1275,5 +1275,351 @@ int main(void) {
 `;
     expect(compileAndRunAsan(dir, "boost_gcc", wrapRes.ir!, cMain).trim()).toBe("BOOST_ASAN_OK");
     expect(compileAndRunAsan(dir, "boost_clang", wrapRes.ir!, cMain, "clang").trim()).toBe("BOOST_ASAN_OK");
+  }, 30_000);
+
+  test("Phase 1 boost regressions under ASan+UBSan: OwnedStruct readonly-widening, expr-pos mutating container methods, void expr, Alloc arg lowering, and move-arg eval order", () => {
+    const dir = makeTempDir("triad-boost-p1-asan-");
+    const file = join(dir, "p1_asan.ts");
+    writeFileSync(
+      file,
+      `
+import * as core from "@triad/core";
+import {
+  Arena, OwnedStruct, Pool, Result, Vec, divTrunc, i32, panic,
+  type Alloc, type Arena as ArenaT, type Handle, type Mut, type Ref, type Slice, type i32 as I32, type usize,
+} from "@triad/core";
+
+type InnerMut = OwnedStruct<{ v: Vec<I32>; tag: I32 }>;
+type OuterMut = OwnedStruct<{ inner: InnerMut; extra: Vec<I32> }>;
+type InnerRo = OwnedStruct<{ readonly v: Vec<I32>; readonly tag: I32 }>;
+type OuterRo = OwnedStruct<{ readonly inner: InnerRo; readonly extra: Vec<I32> }>;
+
+// 1. OwnedStruct.create readonly-widening (nested + normal return + post-widening trap)
+export function widenNestedRo(alloc: Alloc, shouldTrap: boolean): I32 {
+  "use owned";
+  const inner = OwnedStruct.create<{ v: Vec<I32>; tag: I32 }>({
+    v: Vec.filled<I32>(alloc, 3, 7),
+    tag: 11,
   });
+  const outer: OuterMut = OwnedStruct.create({
+    inner,
+    extra: Vec.filled<I32>(alloc, 2, 5),
+  });
+  const ro: OuterRo = OwnedStruct.create<OuterRo>(outer);
+  if (shouldTrap) {
+    return divTrunc(i32(1), i32(0));
+  }
+  return ro.inner.v.get(0) + ro.inner.tag + ro.extra.get(1);
+}
+
+export function widenFromCopyRecord(): I32 {
+  "use owned";
+  const plain: { readonly a: I32; readonly b: I32 } = { a: 10, b: 20 };
+  const os = OwnedStruct.create<{ a: I32; b: I32 }>(plain);
+  os.a = os.a + os.b;
+  return os.a;
+}
+
+// 3. Expression-position mutating container methods
+function pushReturn(v: Mut<Vec<I32>>, x: I32): void {
+  "use owned";
+  return v.push(x);
+}
+
+function condPush(v: Mut<Vec<I32>>, flag: boolean): void {
+  "use owned";
+  return flag ? v.push(10) : v.push(20);
+}
+
+function setReturn(v: Mut<Vec<I32>>, idx: usize, val: I32): void {
+  "use rt";
+  return v.set(idx, val);
+}
+
+function sliceSetReturn(s: Mut<Slice<I32>>, idx: usize, val: I32): void {
+  "use rt";
+  return s.set(idx, val);
+}
+
+function sliceFillReturn(s: Mut<Slice<I32>>, val: I32): void {
+  "use rt";
+  return s.fill(val);
+}
+
+function clearReturn(v: Mut<Vec<I32>>): void {
+  "use rt";
+  return v.clear();
+}
+
+function poolSetReturn(p: Mut<Pool<I32>>, h: Handle<I32>, val: I32): void {
+  "use rt";
+  return p.set(h, val);
+}
+
+function arenaResetReturn(a: Mut<ArenaT>): void {
+  "use rt";
+  return a.reset();
+}
+
+export function exprPosMutatingContainers(alloc: Alloc): I32 {
+  "use owned";
+  const v = Vec.create<I32>(alloc, 4);
+  pushReturn(v, 3);
+  condPush(v, true);
+  condPush(v, false);
+  setReturn(v, 0, 5);
+  sliceSetReturn(v.borrowSlice(1, 3), 1, 30);
+  const sum1 = v.get(0) + v.get(1) + v.get(2); // 5 + 10 + 30 = 45
+  sliceFillReturn(v.borrowSlice(0, 2), 9);
+  const sum2 = v.get(0) + v.get(1) + v.get(2); // 9 + 9 + 30 = 48
+  const rOk: Result<void, I32> = Result.ok(v.push(100));
+  const lenAfterResPush = i32(v.length); // 4
+  void rOk;
+  clearReturn(v);
+  const lenAfterClear = i32(v.length); // 0
+
+  const p = Pool.create<I32>(alloc, 2);
+  const h = p.insert(1);
+  let pVal: I32 = 0;
+  if (h !== undefined) {
+    poolSetReturn(p, h, 77);
+    pVal = p.get(h);
+  }
+
+  const a = Arena.create(alloc, 64);
+  const buf = a.alloc<I32>(4, 1);
+  const remBefore = i32(a.remaining);
+  void buf;
+  arenaResetReturn(a);
+  const remAfter = i32(a.remaining);
+  return sum1 + sum2 * 100 + lenAfterResPush * 10000 + lenAfterClear + pVal * 100000 + (remAfter > remBefore ? 1 : 0);
+}
+
+export function exprPosSetOobTrap(alloc: Alloc): void {
+  "use owned";
+  const v = Vec.filled<I32>(alloc, 2, 1);
+  return v.set(999, 1);
+}
+
+export function exprPosPoolStaleTrap(alloc: Alloc): void {
+  "use owned";
+  const p = Pool.create<I32>(alloc, 2);
+  const h = p.insert(1);
+  if (h !== undefined) {
+    void p.remove(h);
+    return p.set(h, 2);
+  }
+}
+
+// 4. Expression-position VoidExpression
+function pushOneAndRet(v: Mut<Vec<I32>>): I32 {
+  "use owned";
+  v.push(42);
+  return i32(v.length);
+}
+
+function retVoidPush(v: Mut<Vec<I32>>): void {
+  "use owned";
+  return void pushOneAndRet(v);
+}
+
+export function exprPosVoidEffects(alloc: Alloc): I32 {
+  "use owned";
+  const v = Vec.create<I32>(alloc, 4);
+  retVoidPush(v);
+  // Discarded owned temporary in void expr must drop cleanly (zero leak).
+  const r1: Result<void, I32> = Result.ok(void Vec.filled<I32>(alloc, 4, 9));
+  // Live local variable in void expr must NOT be dropped prematurely.
+  const r2: Result<void, I32> = Result.ok(void v);
+  void r1;
+  void r2;
+  return v.get(0) + i32(v.length);
+}
+
+export function exprPosVoidPanic(): Result<void, I32> {
+  "use rt";
+  return Result.ok(void panic("void-boom"));
+}
+
+export function exprPosVoidOverflow(): Result<void, I32> {
+  "use rt";
+  const maxI32: I32 = 2147483647;
+  return Result.ok(void (maxI32 + 1));
+}
+
+// 5. Alloc argument lowering in Vec.create / Vec.filled / Pool.create / Arena.create
+export function allocArgOrder(alloc: Alloc): I32 {
+  "use owned";
+  let n: usize = 2;
+  const v = core.Vec.filled<I32>(((n = n + 1) > 0 ? alloc : alloc), n, i32(n));
+  return i32(v.length) * 10 + v.get(0); // n became 3 before args[1]/args[2] -> 3*10 + 3 = 33
+}
+
+export function allocArgPanicVec(): I32 {
+  "use owned";
+  const v = Vec.create<I32>(panic("alloc-vec"), 4);
+  return i32(v.length);
+}
+
+export function allocArgPanicPool(): I32 {
+  "use owned";
+  const p = Pool.create<I32>(panic("alloc-pool"), 4);
+  return i32(p.capacity);
+}
+
+export function allocArgPanicArena(): I32 {
+  "use owned";
+  const a = Arena.create(panic("alloc-arena"), 64);
+  return i32(a.remaining);
+}
+
+// 6. lowerUserCall left-to-right eval order on mode === "move" args + trap unwind drop
+function consumeVecAndI32(v: Vec<I32>, x: I32): I32 {
+  "use owned";
+  return v.get(0) * 100 + x;
+}
+
+function makeTrappingVec(alloc: Alloc): Vec<I32> {
+  "use owned";
+  const cap = divTrunc(i32(1), i32(0));
+  return Vec.filled<I32>(alloc, 1, cap);
+}
+
+export function moveArgEvalOrder(alloc: Alloc): I32 {
+  "use owned";
+  let x: I32 = 7;
+  return consumeVecAndI32(Vec.filled<I32>(alloc, 2, x), (x = 99)); // 7*100 + 99 = 799
+}
+
+export function moveArgLaterTrapUnwind(alloc: Alloc, flag: boolean): I32 {
+  "use owned";
+  let x: I32 = 5;
+  return consumeVecAndI32(Vec.filled<I32>(alloc, 4, x), flag ? panic("later-arg") : (x = 8));
+}
+
+export function moveArgEarlierTrapOrder(alloc: Alloc, flag: boolean): I32 {
+  "use owned";
+  return consumeVecAndI32(makeTrappingVec(alloc), flag ? panic("second-arg") : 1);
+}
+
+// Regression: moving a local variable in arg 0 while arg 1 reassigns that same local variable must snapshot arg 0 first (zero leak + left-to-right semantics)
+export function moveLocalThenReassignInArg1(alloc: Alloc): I32 {
+  "use owned";
+  let v = Vec.filled<I32>(alloc, 2, 7);
+  return consumeVecAndI32(v, i32((v = Vec.filled<I32>(alloc, 3, 9)).length));
+}
+
+// Regression: OwnedStruct.create from plain-record ternary / object-literal ternary / nullish coalescing
+type PlainPair = { readonly a: I32; readonly b: I32 };
+
+export function osFromPlainTernary(flag: boolean): I32 {
+  "use owned";
+  const p1: PlainPair = { a: 1, b: 2 };
+  const p2: PlainPair = { a: 3, b: 4 };
+  const os = OwnedStruct.create<{ a: I32; b: I32 }>(flag ? p1 : p2);
+  const os2 = OwnedStruct.create<{ a: I32; b: I32 }>(flag ? { a: 10, b: 20 } : { a: 30, b: 40 });
+  return os.a + os.b + os2.a + os2.b;
+}
+
+export function osFromPlainCoalesce(flag: boolean): I32 {
+  "use owned";
+  const opt: PlainPair | undefined = flag ? { a: 5, b: 6 } : undefined;
+  const fb: PlainPair = { a: 7, b: 8 };
+  const os = OwnedStruct.create<{ a: I32; b: I32 }>(opt ?? fb);
+  return os.a + os.b;
+}
+
+// Regression: 4-arg mixture (move, Mut<Slice>, Option<move>, copy) with prelude + later trap unwind
+function takeFour(a: Vec<I32>, s: Mut<Slice<I32>>, b: Vec<I32> | undefined, c: I32): I32 {
+  "use owned";
+  let r = a.get(0) * 1000 + s.get(0) * 100 + c;
+  if (b !== undefined) r = r + b.get(0) * 10;
+  return r;
+}
+
+export function moveArgFourMix(alloc: Alloc, trapAt: I32): I32 {
+  "use owned";
+  const shared = Vec.filled<I32>(alloc, 2, 3);
+  const log = Vec.create<I32>(alloc, 4);
+  let x: I32 = 2;
+  return takeFour(
+    Vec.filled<I32>(alloc, 2, x),
+    shared.borrowSlice(0, 2),
+    trapAt === 2 ? panic("at2") : Vec.filled<I32>(alloc, 2, (x = 5)),
+    trapAt === 3 ? panic("at3") : pushOneAndRet(log) + x,
+  );
+}
+
+// Regression (Item 12c): non-namespace property accesses named like @triad/core exports
+export function nonNamespaceCoreLikeProps(): I32 {
+  "use rt";
+  const r: { readonly i32: I32; readonly panic: I32; readonly Vec: I32 } = { i32: 1, panic: 2, Vec: 3 };
+  return r.i32 + r.panic + r.Vec;
+}
+`,
+    );
+    const res = lowerFileToIr(file);
+    expect(res.diagnostics).toEqual([]);
+    expect(res.ir).toBeDefined();
+
+    const cMain = `
+int main(void) {
+  TriadCtx ctx;
+  triad_ctx_init(&ctx);
+
+  /* 1. OwnedStruct.create nested readonly-widening (no double-free on normal OR trap exit!) */
+  assert(${cFnName("widenNestedRo")}(&ctx, 0u, false) == 7 + 11 + 5 && ctx.trap_code == 0 && ctx.live_allocs == 0);
+  ${cFnName("widenNestedRo")}(&ctx, 0u, true);
+  assert(ctx.trap_code == 7 && ctx.live_allocs == 0); triad_clear_trap(&ctx);
+  assert(${cFnName("widenFromCopyRecord")}(&ctx) == 30 && ctx.trap_code == 0 && ctx.live_allocs == 0);
+  assert(${cFnName("osFromPlainTernary")}(&ctx, true) == 33 && ctx.trap_code == 0 && ctx.live_allocs == 0);
+  assert(${cFnName("osFromPlainTernary")}(&ctx, false) == 77 && ctx.trap_code == 0 && ctx.live_allocs == 0);
+  assert(${cFnName("osFromPlainCoalesce")}(&ctx, true) == 11 && ctx.trap_code == 0 && ctx.live_allocs == 0);
+  assert(${cFnName("osFromPlainCoalesce")}(&ctx, false) == 15 && ctx.trap_code == 0 && ctx.live_allocs == 0);
+
+  /* 3. Expression-position mutating container methods */
+  assert(${cFnName("exprPosMutatingContainers")}(&ctx, 0u) == 45 + 4800 + 40000 + 7700000 + 1 && ctx.trap_code == 0 && ctx.live_allocs == 0);
+  ${cFnName("exprPosSetOobTrap")}(&ctx, 0u);
+  assert(ctx.trap_code == 2 && ctx.live_allocs == 0); triad_clear_trap(&ctx);
+  ${cFnName("exprPosPoolStaleTrap")}(&ctx, 0u);
+  assert(ctx.trap_code == 11 && ctx.live_allocs == 0); triad_clear_trap(&ctx);
+
+  /* 4. Expression-position VoidExpression */
+  assert(${cFnName("exprPosVoidEffects")}(&ctx, 0u) == 43 && ctx.trap_code == 0 && ctx.live_allocs == 0);
+  ${cFnName("exprPosVoidPanic")}(&ctx);
+  assert(ctx.trap_code == 6 && ctx.live_allocs == 0); triad_clear_trap(&ctx);
+  ${cFnName("exprPosVoidOverflow")}(&ctx);
+  assert(ctx.trap_code == 1 && ctx.live_allocs == 0); triad_clear_trap(&ctx);
+
+  /* 5. Alloc argument lowering */
+  assert(${cFnName("allocArgOrder")}(&ctx, 0u) == 33 && ctx.trap_code == 0 && ctx.live_allocs == 0);
+  ${cFnName("allocArgPanicVec")}(&ctx);
+  assert(ctx.trap_code == 6 && ctx.live_allocs == 0); triad_clear_trap(&ctx);
+  ${cFnName("allocArgPanicPool")}(&ctx);
+  assert(ctx.trap_code == 6 && ctx.live_allocs == 0); triad_clear_trap(&ctx);
+  ${cFnName("allocArgPanicArena")}(&ctx);
+  assert(ctx.trap_code == 6 && ctx.live_allocs == 0); triad_clear_trap(&ctx);
+
+  /* 6. Move-arg left-to-right eval order + unwind drop */
+  assert(${cFnName("moveArgEvalOrder")}(&ctx, 0u) == 799 && ctx.trap_code == 0 && ctx.live_allocs == 0);
+  assert(${cFnName("moveArgLaterTrapUnwind")}(&ctx, 0u, false) == 508 && ctx.trap_code == 0 && ctx.live_allocs == 0);
+  ${cFnName("moveArgLaterTrapUnwind")}(&ctx, 0u, true);
+  assert(ctx.trap_code == 6 && ctx.live_allocs == 0); triad_clear_trap(&ctx);
+  ${cFnName("moveArgEarlierTrapOrder")}(&ctx, 0u, true);
+  assert(ctx.trap_code == 7 && ctx.live_allocs == 0); triad_clear_trap(&ctx);
+  assert(${cFnName("moveLocalThenReassignInArg1")}(&ctx, 0u) == 703 && ctx.trap_code == 0 && ctx.live_allocs == 0);
+  assert(${cFnName("moveArgFourMix")}(&ctx, 0u, 0) == 2000 + 300 + 50 + 6 && ctx.trap_code == 0 && ctx.live_allocs == 0);
+  ${cFnName("moveArgFourMix")}(&ctx, 0u, 2);
+  assert(ctx.trap_code == 6 && ctx.live_allocs == 0); triad_clear_trap(&ctx);
+  ${cFnName("moveArgFourMix")}(&ctx, 0u, 3);
+  assert(ctx.trap_code == 6 && ctx.live_allocs == 0); triad_clear_trap(&ctx);
+  assert(${cFnName("nonNamespaceCoreLikeProps")}(&ctx) == 6 && ctx.trap_code == 0 && ctx.live_allocs == 0);
+
+  printf("P1_ASAN_OK\\n");
+  return 0;
+}
+`;
+    expect(compileAndRunAsan(dir, "p1_gcc", res.ir!, cMain).trim()).toBe("P1_ASAN_OK");
+    expect(compileAndRunAsan(dir, "p1_clang", res.ir!, cMain, "clang").trim()).toBe("P1_ASAN_OK");
+  }, 30_000);
 });
