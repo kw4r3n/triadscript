@@ -29,6 +29,7 @@ import {
   emitDropByLayoutSwitch,
   hasMutableOwnedField,
   isHandleClassCompat,
+  visitBoundaryType,
   type HandleClassRecord,
 } from "./emit-c-handles.ts";
 
@@ -64,89 +65,33 @@ class NapiRegistry {
     return this.handles.register(t);
   }
 
-  registerMarshal(t: StrictType): MarshalSpec {
+  private registerCodec(
+    t: StrictType,
+    byKey: Map<string, MarshalSpec>,
+    list: MarshalSpec[],
+  ): MarshalSpec {
     const key = canonicalStrictTypeKey(t);
-    const existing = this.marshalByKey.get(key);
+    const existing = byKey.get(key);
     if (existing) return existing;
     this.core.register(t);
-
     // Register transitive dependencies first (post-order).
-    switch (t.k) {
-      case "vec":
-      case "slice":
-      case "pool":
-      case "arena":
-        this.registerHandleClass(t);
-        break;
-      case "record":
-        if (t.ownedStruct) {
-          this.registerHandleClass(t);
-        } else {
-          for (const f of t.fields) this.registerMarshal(f.type);
-        }
-        break;
-      case "option":
-        this.registerMarshal(t.inner);
-        break;
-      case "result":
-        if (t.ok.k !== "never") this.registerMarshal(t.ok);
-        if (t.err.k !== "never") this.registerMarshal(t.err);
-        break;
-      case "taggedUnion":
-        for (const v of t.variants) {
-          for (const f of v.fields) this.registerMarshal(f.type);
-        }
-        break;
-      default:
-        break;
-    }
-
-    const spec: MarshalSpec = { id: this.marshals.length, key, ty: t };
-    this.marshalByKey.set(key, spec);
-    this.marshals.push(spec);
+    visitBoundaryType(
+      t,
+      (h) => this.registerHandleClass(h),
+      (c) => this.registerCodec(c, byKey, list),
+    );
+    const spec: MarshalSpec = { id: list.length, key, ty: t };
+    byKey.set(key, spec);
+    list.push(spec);
     return spec;
   }
 
+  registerMarshal(t: StrictType): MarshalSpec {
+    return this.registerCodec(t, this.marshalByKey, this.marshals);
+  }
+
   registerUnmarshal(t: StrictType): MarshalSpec {
-    const key = canonicalStrictTypeKey(t);
-    const existing = this.unmarshalByKey.get(key);
-    if (existing) return existing;
-    this.core.register(t);
-
-    switch (t.k) {
-      case "vec":
-      case "slice":
-      case "pool":
-      case "arena":
-        this.registerHandleClass(t);
-        break;
-      case "record":
-        if (t.ownedStruct) {
-          this.registerHandleClass(t);
-        } else {
-          for (const f of t.fields) this.registerUnmarshal(f.type);
-        }
-        break;
-      case "option":
-        this.registerUnmarshal(t.inner);
-        break;
-      case "result":
-        if (t.ok.k !== "never") this.registerUnmarshal(t.ok);
-        if (t.err.k !== "never") this.registerUnmarshal(t.err);
-        break;
-      case "taggedUnion":
-        for (const v of t.variants) {
-          for (const f of v.fields) this.registerUnmarshal(f.type);
-        }
-        break;
-      default:
-        break;
-    }
-
-    const spec: MarshalSpec = { id: this.unmarshals.length, key, ty: t };
-    this.unmarshalByKey.set(key, spec);
-    this.unmarshals.push(spec);
-    return spec;
+    return this.registerCodec(t, this.unmarshalByKey, this.unmarshals);
   }
 
   marshalFn(t: StrictType): string {
@@ -767,11 +712,14 @@ function emitMarshalHelpers(reg: NapiRegistry): string {
           "      napi_get_boolean(env, true, &tv) != napi_ok ||",
           "      napi_create_uint32(env, val.pool_id, &pid) != napi_ok ||",
           "      napi_create_uint32(env, val.index, &idx) != napi_ok ||",
-          "      napi_create_uint32(env, val.gen, &gen) != napi_ok ||",
-          '      napi_set_named_property(env, obj, "__triadHandle", tv) != napi_ok ||',
-          '      napi_set_named_property(env, obj, "poolId", pid) != napi_ok ||',
-          '      napi_set_named_property(env, obj, "index", idx) != napi_ok ||',
-          '      napi_set_named_property(env, obj, "gen", gen) != napi_ok) return false;',
+          "      napi_create_uint32(env, val.gen, &gen) != napi_ok) return false;",
+          "  napi_property_descriptor props[4] = {",
+          '    { "__triadHandle", NULL, NULL, NULL, NULL, tv, napi_default_jsproperty, NULL },',
+          '    { "poolId", NULL, NULL, NULL, NULL, pid, napi_default_jsproperty, NULL },',
+          '    { "index", NULL, NULL, NULL, NULL, idx, napi_default_jsproperty, NULL },',
+          '    { "gen", NULL, NULL, NULL, NULL, gen, napi_default_jsproperty, NULL },',
+          "  };",
+          "  if (napi_define_properties(env, obj, 4u, props) != napi_ok) return false;",
           "  *out = obj;",
           "  return true;",
         );
@@ -784,12 +732,15 @@ function emitMarshalHelpers(reg: NapiRegistry): string {
           "      napi_create_uint32(env, val.arena_id, &aid) != napi_ok ||",
           "      napi_create_uint32(env, val.offset, &off) != napi_ok ||",
           "      napi_create_uint32(env, val.len, &len) != napi_ok ||",
-          "      napi_create_uint32(env, val.gen, &gen) != napi_ok ||",
-          '      napi_set_named_property(env, obj, "__triadArenaBuf", tv) != napi_ok ||',
-          '      napi_set_named_property(env, obj, "arenaId", aid) != napi_ok ||',
-          '      napi_set_named_property(env, obj, "offset", off) != napi_ok ||',
-          '      napi_set_named_property(env, obj, "length", len) != napi_ok ||',
-          '      napi_set_named_property(env, obj, "gen", gen) != napi_ok) return false;',
+          "      napi_create_uint32(env, val.gen, &gen) != napi_ok) return false;",
+          "  napi_property_descriptor props[5] = {",
+          '    { "__triadArenaBuf", NULL, NULL, NULL, NULL, tv, napi_default_jsproperty, NULL },',
+          '    { "arenaId", NULL, NULL, NULL, NULL, aid, napi_default_jsproperty, NULL },',
+          '    { "offset", NULL, NULL, NULL, NULL, off, napi_default_jsproperty, NULL },',
+          '    { "length", NULL, NULL, NULL, NULL, len, napi_default_jsproperty, NULL },',
+          '    { "gen", NULL, NULL, NULL, NULL, gen, napi_default_jsproperty, NULL },',
+          "  };",
+          "  if (napi_define_properties(env, obj, 5u, props) != napi_ok) return false;",
           "  *out = obj;",
           "  return true;",
         );
@@ -882,8 +833,11 @@ function emitMarshalHelpers(reg: NapiRegistry): string {
             "      return false;",
             "    }",
             `    if (!${okFn}(env, nctx, val.u.ok, &vv)) return false;`,
-            '    if (napi_set_named_property(env, obj, "kind", kv) != napi_ok ||',
-            '        napi_set_named_property(env, obj, "value", vv) != napi_ok) return false;',
+            "    napi_property_descriptor props[2] = {",
+            '      { "kind", NULL, NULL, NULL, NULL, kv, napi_default_jsproperty, NULL },',
+            '      { "value", NULL, NULL, NULL, NULL, vv, napi_default_jsproperty, NULL },',
+            "    };",
+            "    if (napi_define_properties(env, obj, 2u, props) != napi_ok) return false;",
             "    *out = obj; return true;",
             "  }",
           );
@@ -899,8 +853,11 @@ function emitMarshalHelpers(reg: NapiRegistry): string {
             "      return false;",
             "    }",
             `    if (!${errFn}(env, nctx, val.u.err, &ev)) return false;`,
-            '    if (napi_set_named_property(env, obj, "kind", kv) != napi_ok ||',
-            '        napi_set_named_property(env, obj, "error", ev) != napi_ok) return false;',
+            "    napi_property_descriptor props[2] = {",
+            '      { "kind", NULL, NULL, NULL, NULL, kv, napi_default_jsproperty, NULL },',
+            '      { "error", NULL, NULL, NULL, NULL, ev, napi_default_jsproperty, NULL },',
+            "    };",
+            "    if (napi_define_properties(env, obj, 2u, props) != napi_ok) return false;",
             "    *out = obj; return true;",
             "  }",
           );
@@ -1325,36 +1282,66 @@ function emitHandleClassMethods(reg: NapiRegistry): string {
     const cid = hc.classId;
     const t = hc.ty;
 
-    if (t.k === "vec") {
-      const V = hc.cTypeName;
+    if (t.k === "vec" || t.k === "slice") {
+      const isVec = t.k === "vec";
+      const vecTy = (isVec ? t : vecT(t.elem)) as Extract<StrictType, { readonly k: "vec" }>;
+      const slTy = (isVec ? sliceT(t.elem) : t) as Extract<StrictType, { readonly k: "slice" }>;
+      const V = reg.core.cValType(vecTy);
+      const S = reg.core.cValType(slTy);
       const E = reg.core.cValType(t.elem);
-      const vpfx = reg.core.vecHelperPrefix(t);
-      const slTy = sliceT(t.elem) as Extract<StrictType, { readonly k: "slice" }>;
+      const vpfx = reg.core.vecHelperPrefix(vecTy);
       const spfx = reg.core.sliceHelperPrefix(slTy);
-      const slClass = reg.handleClassOf(slTy);
+      const slClass = isVec ? reg.handleClassOf(slTy) : hc;
       const mElem = reg.marshalFn(t.elem);
       const uElem = reg.unmarshalFn(t.elem);
-      const mOpt = reg.marshalFn(optionT(t.elem, "undefined"));
+
+      if (!isVec) {
+        // Helper to dynamically resolve live Slice from parent Vec (safe across realloc/clear/pop/dispose!)
+        out.push(
+          `static TRIAD_UNUSED bool triad_hc_${cid}_resolve(const TriadHandle *h, ${S} *out) {`,
+          "  if (!triad_napi_handle_is_valid(h)) return false;",
+          `  const ${V} *v = (const ${V} *)h->payload_ptr;`,
+          "  if (!v || !v->data) return false;",
+          "  if ((uint64_t)h->slice_offset + (uint64_t)h->slice_len > (uint64_t)v->len) return false;",
+          `  ${E} *base = (h->slice_offset > 0u) ? (v->data + h->slice_offset) : v->data;`,
+          `  *out = (${S}){ base, h->slice_len };`,
+          "  return true;",
+          "}",
+        );
+      }
+
+      const emitSlicePrelude = (): void => {
+        if (isVec) {
+          emitCheckAlive(hc);
+        } else {
+          out.push(`  ${S} sl;`);
+          emitResolveSlice(cid);
+        }
+      };
+      const emitSliceRevalidate = (): void => {
+        if (isVec) emitCheckAlive(hc);
+        else emitResolveSlice(cid);
+      };
+      const sliceExpr = isVec ? `${vpfx}_as_slice((${V} *)h->payload_ptr)` : "sl";
+      const constSliceExpr = isVec ? `${vpfx}_as_slice((const ${V} *)h->payload_ptr)` : "sl";
+      const lenExpr = isVec ? `((const ${V} *)h->payload_ptr)->len` : "sl.len";
+      const offsetExpr = isVec ? "start" : "h->slice_offset + start";
 
       // length getter
       emitMethodHeader(hc, "get_length", 0);
-      emitCheckAlive(hc);
-      out.push(
-        `  napi_value r; napi_create_uint32(env, ((const ${V} *)h->payload_ptr)->len, &r); return r;`,
-        "}",
-      );
+      emitSlicePrelude();
+      out.push(`  napi_value r; napi_create_uint32(env, ${lenExpr}, &r); return r;`, "}");
 
       // get(i)
       emitMethodHeader(hc, "get", 1);
-      emitCheckAlive(hc);
+      emitSlicePrelude();
       out.push(
         "  uint32_t idx = 0u;",
         "  if (!triad_napi_get_u32(env, h->nctx, argc > 0u ? argv[0] : undef, &idx)) return triad_napi_throw_trap(env, h->nctx);",
       );
-      emitCheckAlive(hc);
+      emitSliceRevalidate();
       out.push(
-        `  const ${V} *v = (const ${V} *)h->payload_ptr;`,
-        `  ${E} val = ${spfx}_get(&h->nctx->core, ${vpfx}_as_slice(v), idx, true, 0, 0, NULL);`,
+        `  ${E} val = ${spfx}_get(&h->nctx->core, ${constSliceExpr}, idx, true, 0, 0, NULL);`,
         "  if (h->nctx->core.trap_code) return triad_napi_throw_trap(env, h->nctx);",
         "  napi_value out = NULL;",
         `  if (!${mElem}(env, h->nctx, val, &out)) return triad_napi_throw_trap(env, h->nctx);`,
@@ -1364,17 +1351,16 @@ function emitHandleClassMethods(reg: NapiRegistry): string {
 
       // set(i, val)
       emitMethodHeader(hc, "set", 2);
-      emitCheckAlive(hc);
+      emitSlicePrelude();
       out.push(
         "  uint32_t idx = 0u;",
         `  ${E} val = ${reg.core.cZeroInit(t.elem)};`,
         "  if (!triad_napi_get_u32(env, h->nctx, argc > 0u ? argv[0] : undef, &idx)) return triad_napi_throw_trap(env, h->nctx);",
         `  if (!${uElem}(env, h->nctx, argc > 1u ? argv[1] : undef, &val, NULL)) return triad_napi_throw_trap(env, h->nctx);`,
       );
-      emitCheckAlive(hc);
+      emitSliceRevalidate();
       out.push(
-        `  ${V} *v = (${V} *)h->payload_ptr;`,
-        `  ${spfx}_set(&h->nctx->core, ${vpfx}_as_slice(v), idx, val, true, 0, 0, NULL);`,
+        `  ${spfx}_set(&h->nctx->core, ${sliceExpr}, idx, val, true, 0, 0, NULL);`,
         "  if (h->nctx->core.trap_code) return triad_napi_throw_trap(env, h->nctx);",
         "  return undef;",
         "}",
@@ -1382,184 +1368,86 @@ function emitHandleClassMethods(reg: NapiRegistry): string {
 
       // fill(val)
       emitMethodHeader(hc, "fill", 1);
-      emitCheckAlive(hc);
+      emitSlicePrelude();
       out.push(
         `  ${E} val = ${reg.core.cZeroInit(t.elem)};`,
         `  if (!${uElem}(env, h->nctx, argc > 0u ? argv[0] : undef, &val, NULL)) return triad_napi_throw_trap(env, h->nctx);`,
       );
-      emitCheckAlive(hc);
-      out.push(
-        `  ${V} *v = (${V} *)h->payload_ptr;`,
-        `  ${spfx}_fill(${vpfx}_as_slice(v), val);`,
-        "  return undef;",
-        "}",
-      );
+      emitSliceRevalidate();
+      out.push(`  ${spfx}_fill(${sliceExpr}, val);`, "  return undef;", "}");
 
       // borrowSlice(start, end)
       emitMethodHeader(hc, "borrow_slice", 2);
-      emitCheckAlive(hc);
+      emitSlicePrelude();
       out.push(
         "  uint32_t start = 0u, end = 0u;",
         "  if (!triad_napi_get_u32(env, h->nctx, argc > 0u ? argv[0] : undef, &start)) return triad_napi_throw_trap(env, h->nctx);",
         "  if (!triad_napi_get_u32(env, h->nctx, argc > 1u ? argv[1] : undef, &end)) return triad_napi_throw_trap(env, h->nctx);",
       );
-      emitCheckAlive(hc);
+      emitSliceRevalidate();
       out.push(
-        `  const ${V} *v = (const ${V} *)h->payload_ptr;`,
-        "  if (start > end || end > v->len) {",
+        `  if (start > end || end > ${lenExpr}) {`,
         '    triad_set_trap(&h->nctx->core, 2, 0, 0, "slice range out of bounds", NULL);',
         "    return triad_napi_throw_trap(env, h->nctx);",
         "  }",
-        `  TriadHandle *sh = triad_napi_alloc_view_handle(h, TRIAD_HK_SLICE, ${slClass.classId}u, ${slClass.layoutId}u, (uint32_t)sizeof(${E}), h->payload_ptr, start, end - start, "TriadSlice");`,
+        `  TriadHandle *sh = triad_napi_alloc_view_handle(h, TRIAD_HK_SLICE, ${slClass.classId}u, ${slClass.layoutId}u, (uint32_t)sizeof(${E}), h->payload_ptr, ${offsetExpr}, end - start, "TriadSlice");`,
         '  if (!sh) { triad_set_trap(&h->nctx->core, 6, 0, 0, "out of memory", NULL); return triad_napi_throw_trap(env, h->nctx); }',
         `  return triad_napi_wrap_handle(env, h->nctx, ${slClass.classId}u, sh);`,
         "}",
       );
 
-      // push(val)
-      emitMethodHeader(hc, "push", 1);
-      emitCheckAlive(hc);
-      out.push(
-        `  ${E} val = ${reg.core.cZeroInit(t.elem)};`,
-        `  if (!${uElem}(env, h->nctx, argc > 0u ? argv[0] : undef, &val, NULL)) return triad_napi_throw_trap(env, h->nctx);`,
-      );
-      emitCheckAlive(hc);
-      out.push(
-        `  ${V} *v = (${V} *)h->payload_ptr;`,
-        `  ${vpfx}_push(&h->nctx->core, v, val, 0, 0, NULL);`,
-        "  if (h->nctx->core.trap_code) return triad_napi_throw_trap(env, h->nctx);",
-        "  return undef;",
-        "}",
-      );
+      if (isVec) {
+        const mOpt = reg.marshalFn(optionT(t.elem, "undefined"));
 
-      // pop() (Decision 9: Vec<Option>.pop() is forbidden; bumps slice_epoch on shrink so slices cannot revive)
-      const isOptElem = t.elem.k === "option" || t.elem.k === "null" || t.elem.k === "undefined";
-      emitMethodHeader(hc, "pop", 0);
-      emitCheckAlive(hc);
-      if (isOptElem) {
+        // push(val)
+        emitMethodHeader(hc, "push", 1);
+        emitCheckAlive(hc);
         out.push(
-          '  triad_set_trap(&h->nctx->core, 3, 0, 0, "Vec<Option>.pop() is forbidden", NULL);',
-          "  return triad_napi_throw_trap(env, h->nctx);",
-          "}",
+          `  ${E} val = ${reg.core.cZeroInit(t.elem)};`,
+          `  if (!${uElem}(env, h->nctx, argc > 0u ? argv[0] : undef, &val, NULL)) return triad_napi_throw_trap(env, h->nctx);`,
         );
-      } else {
+        emitCheckAlive(hc);
         out.push(
           `  ${V} *v = (${V} *)h->payload_ptr;`,
-          `  ${reg.core.cValType(optionT(t.elem, "undefined"))} res = ${vpfx}_pop(v);`,
-          "  if (res.some) triad_napi_bump_epoch(&h->root->slice_epoch);",
-          "  napi_value out = NULL;",
-          `  if (!${mOpt}(env, h->nctx, res, &out)) return triad_napi_throw_trap(env, h->nctx);`,
-          "  return out;",
+          `  ${vpfx}_push(&h->nctx->core, v, val, 0, 0, NULL);`,
+          "  if (h->nctx->core.trap_code) return triad_napi_throw_trap(env, h->nctx);",
+          "  return undef;",
+          "}",
+        );
+
+        // pop() (Decision 9: Vec<Option>.pop() is forbidden; bumps slice_epoch on shrink so slices cannot revive)
+        const isOptElem = t.elem.k === "option" || t.elem.k === "null" || t.elem.k === "undefined";
+        emitMethodHeader(hc, "pop", 0);
+        emitCheckAlive(hc);
+        if (isOptElem) {
+          out.push(
+            '  triad_set_trap(&h->nctx->core, 3, 0, 0, "Vec<Option>.pop() is forbidden", NULL);',
+            "  return triad_napi_throw_trap(env, h->nctx);",
+            "}",
+          );
+        } else {
+          out.push(
+            `  ${V} *v = (${V} *)h->payload_ptr;`,
+            `  ${reg.core.cValType(optionT(t.elem, "undefined"))} res = ${vpfx}_pop(v);`,
+            "  if (res.some) triad_napi_bump_epoch(&h->root->slice_epoch);",
+            "  napi_value out = NULL;",
+            `  if (!${mOpt}(env, h->nctx, res, &out)) return triad_napi_throw_trap(env, h->nctx);`,
+            "  return out;",
+            "}",
+          );
+        }
+
+        // clear() (bumps slice_epoch so invalidated slices cannot silently revive after subsequent push)
+        emitMethodHeader(hc, "clear", 0);
+        emitCheckAlive(hc);
+        out.push(
+          `  ${vpfx}_clear((${V} *)h->payload_ptr);`,
+          "  triad_napi_bump_epoch(&h->root->slice_epoch);",
+          "  napi_value undef; napi_get_undefined(env, &undef); return undef;",
           "}",
         );
       }
-
-      // clear() (bumps slice_epoch so invalidated slices cannot silently revive after subsequent push)
-      emitMethodHeader(hc, "clear", 0);
-      emitCheckAlive(hc);
-      out.push(
-        `  ${vpfx}_clear((${V} *)h->payload_ptr);`,
-        "  triad_napi_bump_epoch(&h->root->slice_epoch);",
-        "  napi_value undef; napi_get_undefined(env, &undef); return undef;",
-        "}",
-        "",
-      );
-    } else if (t.k === "slice") {
-      const S = hc.cTypeName;
-      const vecTy = vecT(t.elem) as Extract<StrictType, { readonly k: "vec" }>;
-      const V = reg.core.cValType(vecTy);
-      const E = reg.core.cValType(t.elem);
-      const spfx = reg.core.sliceHelperPrefix(t);
-      const mElem = reg.marshalFn(t.elem);
-      const uElem = reg.unmarshalFn(t.elem);
-
-      // Helper to dynamically resolve live Slice from parent Vec (safe across realloc/clear/pop/dispose!)
-      out.push(
-        `static TRIAD_UNUSED bool triad_hc_${cid}_resolve(const TriadHandle *h, ${S} *out) {`,
-        "  if (!triad_napi_handle_is_valid(h)) return false;",
-        `  const ${V} *v = (const ${V} *)h->payload_ptr;`,
-        "  if (!v || !v->data) return false;",
-        "  if ((uint64_t)h->slice_offset + (uint64_t)h->slice_len > (uint64_t)v->len) return false;",
-        `  ${E} *base = (h->slice_offset > 0u) ? (v->data + h->slice_offset) : v->data;`,
-        `  *out = (${S}){ base, h->slice_len };`,
-        "  return true;",
-        "}",
-      );
-
-      // length getter
-      emitMethodHeader(hc, "get_length", 0);
-      out.push(`  ${S} sl;`);
-      emitResolveSlice(cid);
-      out.push("  napi_value r; napi_create_uint32(env, sl.len, &r); return r;", "}");
-
-      // get(i)
-      emitMethodHeader(hc, "get", 1);
-      out.push(`  ${S} sl;`);
-      emitResolveSlice(cid);
-      out.push(
-        "  uint32_t idx = 0u;",
-        "  if (!triad_napi_get_u32(env, h->nctx, argc > 0u ? argv[0] : undef, &idx)) return triad_napi_throw_trap(env, h->nctx);",
-      );
-      emitResolveSlice(cid);
-      out.push(
-        `  ${E} val = ${spfx}_get(&h->nctx->core, sl, idx, true, 0, 0, NULL);`,
-        "  if (h->nctx->core.trap_code) return triad_napi_throw_trap(env, h->nctx);",
-        "  napi_value out = NULL;",
-        `  if (!${mElem}(env, h->nctx, val, &out)) return triad_napi_throw_trap(env, h->nctx);`,
-        "  return out;",
-        "}",
-      );
-
-      // set(i, val)
-      emitMethodHeader(hc, "set", 2);
-      out.push(`  ${S} sl;`);
-      emitResolveSlice(cid);
-      out.push(
-        "  uint32_t idx = 0u;",
-        `  ${E} val = ${reg.core.cZeroInit(t.elem)};`,
-        "  if (!triad_napi_get_u32(env, h->nctx, argc > 0u ? argv[0] : undef, &idx)) return triad_napi_throw_trap(env, h->nctx);",
-        `  if (!${uElem}(env, h->nctx, argc > 1u ? argv[1] : undef, &val, NULL)) return triad_napi_throw_trap(env, h->nctx);`,
-      );
-      emitResolveSlice(cid);
-      out.push(
-        `  ${spfx}_set(&h->nctx->core, sl, idx, val, true, 0, 0, NULL);`,
-        "  if (h->nctx->core.trap_code) return triad_napi_throw_trap(env, h->nctx);",
-        "  return undef;",
-        "}",
-      );
-
-      // fill(val)
-      emitMethodHeader(hc, "fill", 1);
-      out.push(`  ${S} sl;`);
-      emitResolveSlice(cid);
-      out.push(
-        `  ${E} val = ${reg.core.cZeroInit(t.elem)};`,
-        `  if (!${uElem}(env, h->nctx, argc > 0u ? argv[0] : undef, &val, NULL)) return triad_napi_throw_trap(env, h->nctx);`,
-      );
-      emitResolveSlice(cid);
-      out.push(`  ${spfx}_fill(sl, val);`, "  return undef;", "}");
-
-      // borrowSlice(start, end)
-      emitMethodHeader(hc, "borrow_slice", 2);
-      out.push(`  ${S} sl;`);
-      emitResolveSlice(cid);
-      out.push(
-        "  uint32_t start = 0u, end = 0u;",
-        "  if (!triad_napi_get_u32(env, h->nctx, argc > 0u ? argv[0] : undef, &start)) return triad_napi_throw_trap(env, h->nctx);",
-        "  if (!triad_napi_get_u32(env, h->nctx, argc > 1u ? argv[1] : undef, &end)) return triad_napi_throw_trap(env, h->nctx);",
-      );
-      emitResolveSlice(cid);
-      out.push(
-        "  if (start > end || end > sl.len) {",
-        '    triad_set_trap(&h->nctx->core, 2, 0, 0, "slice range out of bounds", NULL);',
-        "    return triad_napi_throw_trap(env, h->nctx);",
-        "  }",
-        `  TriadHandle *sh = triad_napi_alloc_view_handle(h, TRIAD_HK_SLICE, ${cid}u, ${hc.layoutId}u, (uint32_t)sizeof(${E}), h->payload_ptr, h->slice_offset + start, end - start, "TriadSlice");`,
-        '  if (!sh) { triad_set_trap(&h->nctx->core, 6, 0, 0, "out of memory", NULL); return triad_napi_throw_trap(env, h->nctx); }',
-        `  return triad_napi_wrap_handle(env, h->nctx, ${cid}u, sh);`,
-        "}",
-        "",
-      );
+      out.push("");
     } else if (t.k === "pool") {
       const P = hc.cTypeName;
       const E = reg.core.cValType(t.elem);
@@ -2187,19 +2075,7 @@ function emitInstanceFactoryAndInit(mod: IrModule): string {
     "  return undef;",
     "}",
     "",
-    "static bool triad_napi_attach_fn(napi_env env, napi_value obj, const char *name, napi_callback cb, TriadNapiCtx *nctx) {",
-    "  napi_value fn = NULL;",
-    "  if (napi_create_function(env, name, NAPI_AUTO_LENGTH, cb, nctx, &fn) != napi_ok) return false;",
-    "  nctx->core.refcount++;",
-    "  if (napi_add_finalizer(env, fn, nctx, triad_nctx_finalize_cb, NULL, NULL) != napi_ok) {",
-    "    triad_nctx_release(env, nctx);",
-    "    return false;",
-    "  }",
-    "  napi_property_descriptor desc = { name, NULL, NULL, NULL, NULL, fn, napi_default_jsproperty, NULL };",
-    "  return napi_define_properties(env, obj, 1u, &desc) == napi_ok;",
-    "}",
-    "",
-    "static bool triad_napi_attach_sym_fn(napi_env env, napi_value obj, napi_value sym, const char *debug_name, napi_callback cb, TriadNapiCtx *nctx) {",
+    "static bool triad_napi_attach_cb(napi_env env, napi_value obj, const char *utf8name, napi_value sym, const char *debug_name, napi_callback cb, napi_property_attributes attrs, TriadNapiCtx *nctx) {",
     "  napi_value fn = NULL;",
     "  if (napi_create_function(env, debug_name, NAPI_AUTO_LENGTH, cb, nctx, &fn) != napi_ok) return false;",
     "  nctx->core.refcount++;",
@@ -2207,8 +2083,16 @@ function emitInstanceFactoryAndInit(mod: IrModule): string {
     "    triad_nctx_release(env, nctx);",
     "    return false;",
     "  }",
-    "  napi_property_descriptor desc = { NULL, sym, NULL, NULL, NULL, fn, napi_default, NULL };",
+    "  napi_property_descriptor desc = { utf8name, sym, NULL, NULL, NULL, fn, attrs, NULL };",
     "  return napi_define_properties(env, obj, 1u, &desc) == napi_ok;",
+    "}",
+    "",
+    "static bool triad_napi_attach_fn(napi_env env, napi_value obj, const char *name, napi_callback cb, TriadNapiCtx *nctx) {",
+    "  return triad_napi_attach_cb(env, obj, name, NULL, name, cb, napi_default_jsproperty, nctx);",
+    "}",
+    "",
+    "static bool triad_napi_attach_sym_fn(napi_env env, napi_value obj, napi_value sym, const char *debug_name, napi_callback cb, TriadNapiCtx *nctx) {",
+    "  return triad_napi_attach_cb(env, obj, NULL, sym, debug_name, cb, napi_default, nctx);",
     "}",
     "",
     "static napi_value triad_napi_create_instance(napi_env env, napi_callback_info info) {",

@@ -2,13 +2,15 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import {
-  checkFile,
+  checkFile as rawCheckFile,
   checkLoadedSourceFileWithStrict,
   createTsSession,
 } from "../src/index.ts";
-import { createTempDirFactory, REPO_ROOT, writeStrictConfig } from "./helpers.ts";
+import { REPO_ROOT, useSharedTsSession, writeStrictConfig } from "./helpers.ts";
 
-const makeTempDir = createTempDirFactory("triad-2a2-own-");
+const { getSession, makeTempDir } = useSharedTsSession("triad-2a2-own-");
+const checkFile: typeof rawCheckFile = (file, opts) =>
+  rawCheckFile(file, { session: getSession(), ...opts });
 
 describe("Stage 2A-2: strict/rt ownership & linear move checks (E3001, E3002, E3003)", () => {
   test("E3001: detects use after move across init, assign, call, OwnedStruct, Result, and conditional branch joins; allows reassignment, early-return branches, Copy, and shadowing", () => {

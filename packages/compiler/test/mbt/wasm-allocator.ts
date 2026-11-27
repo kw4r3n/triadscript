@@ -924,15 +924,10 @@ export function registerWasmAllocatorSuite(
       const makeTarget = (
         name: string,
         addon: NativeAddon,
-        w: ReallocWitnesses,
       ): MbtTarget<ReallocState, ReallocAction, Outcome<number | undefined>> => {
         const inst = addon.createInstance({ trap });
         const alloc = createHostAlloc();
         const vecs: (Vec<number> | undefined)[] = [undefined, undefined, undefined, undefined];
-        const caps: (number | undefined)[] = [undefined, undefined, undefined, undefined];
-        const initCaps: (number | undefined)[] = [undefined, undefined, undefined, undefined];
-        const cleared = [false, false, false, false];
-        const disposed = [false, false, false, false];
         let seq = 1;
         return {
           name,
@@ -940,55 +935,27 @@ export function registerWasmAllocatorSuite(
             if (a.op === "create") {
               return captureOutcome(() => {
                 vecs[a.slot] = inst.makeByteVec!(alloc, a.cap) as Vec<number>;
-                caps[a.slot] = a.cap < 4 ? 4 : a.cap;
-                initCaps[a.slot] = a.cap;
-                cleared[a.slot] = false;
-                if (disposed[a.slot]) w.postDisposeCreate++;
                 return vecs[a.slot]!.length;
               });
             }
             const v = vecs[a.slot]!;
             if (a.op === "pushBatch") {
               return captureOutcome(() => {
-                if (initCaps[a.slot] === 16) w.postCap16Push++;
-                if (cleared[a.slot]) w.postClearPush++;
-                let curLen = v.length;
-                let curCap = caps[a.slot]!;
                 for (let k = 0; k < a.count; k++) {
-                  if (curLen >= curCap) {
-                    const nextCap = curCap * 2;
-                    // In Wasm's `triad_malloc`, every returned block for 16B-aligned `req` satisfies
-                    // `req <= b->size <= req + 16` (larger free blocks split when `b->size - req >= 32`):
-                    //   - `nextCap <= 16` (4->8, 8->16): `b->size >= 16 >= nextCap` => guaranteed in-place.
-                    //   - `nextCap >= 64` (32->64, ...): `b->size <= curCap + 16 < nextCap` => guaranteed relocating.
-                    // (16->32 is omitted because an unsplit 32B free block could satisfy it in-place; C libc realloc is excluded.)
-                    if (name === "Wasm") {
-                      if (nextCap <= 16) w.inPlaceGrowth++;
-                      else if (nextCap >= 64) w.relocatingGrowth++;
-                    }
-                    curCap = nextCap;
-                  }
                   v.push((seq++ * 29 + a.slot * 7) & 0xff);
-                  curLen++;
                 }
-                caps[a.slot] = curCap;
                 return v.length;
               });
             }
             if (a.op === "clear") {
               return captureOutcome(() => {
                 v.clear();
-                cleared[a.slot] = true;
                 return v.length;
               });
             }
             return captureOutcome(() => {
               v.dispose();
               vecs[a.slot] = undefined;
-              caps[a.slot] = undefined;
-              initCaps[a.slot] = undefined;
-              cleared[a.slot] = false;
-              disposed[a.slot] = true;
               return undefined;
             });
           },
@@ -1023,12 +990,160 @@ export function registerWasmAllocatorSuite(
         };
       };
 
+      // Direct Wasm linear-memory target that observes actual Vec<u8> `{ data, len, cap }` words
+      // in linear memory before/after every push to witness genuine in-place vs relocating realloc.
+      const WasmApi = (globalThis as unknown as { WebAssembly: RawWasmNamespace }).WebAssembly;
+      const wasmModForRealloc = new WasmApi.Module(fixtures.wasmBytes);
+      const makeByteVecSpec = fixtures.wasmSchema.fns.find((f) => f.name === "makeByteVec")!;
+      const byteVecHc = fixtures.wasmSchema.handleClasses.find(
+        (h) => h.kind === "vec" && h.ty.k === "vec" && h.ty.elem.k === "num" && h.ty.elem.name === "u8",
+      )!;
+      const byteVecLayout = fixtures.wasmSchema.layouts[byteVecHc.layoutId] as {
+        readonly k: "vec";
+        readonly sizeIdx: number;
+        readonly dataIdx: number;
+        readonly lenIdx: number;
+        readonly capIdx: number;
+      };
+
+      const makeWasmRawObserverTarget = (
+        w: ReallocWitnesses,
+      ): MbtTarget<ReallocState, ReallocAction, Outcome<number | undefined>> => {
+        const rawInst = new WasmApi.Instance(wasmModForRealloc, {
+          env: { triad_fmod: (a: number, b: number): number => a % b },
+        });
+        const exp = rawInst.exports as unknown as {
+          readonly memory: { readonly buffer: ArrayBuffer };
+          readonly triad_wasm_init: () => void;
+          readonly triad_wasm_meta_ptr: () => number;
+          readonly triad_wasm_alloc: (size: number) => number;
+          readonly triad_wasm_free: (ptr: number) => void;
+          readonly triad_wasm_live_allocs: () => bigint;
+          readonly triad_wasm_drop_by_layout: (layoutId: number, ptr: number) => void;
+          readonly [k: string]: unknown;
+        };
+        exp.triad_wasm_init();
+        const meta = new Uint32Array(
+          exp.memory.buffer,
+          exp.triad_wasm_meta_ptr() >>> 0,
+          fixtures.wasmSchema.metaLen,
+        ).slice();
+        const argsSize = meta[makeByteVecSpec.argsSizeIdx]!;
+        const capArgOff = meta[makeByteVecSpec.params[1]!.offsetIdx]!;
+        const vecSize = meta[byteVecLayout.sizeIdx]!;
+        const dataOff = meta[byteVecLayout.dataIdx]!;
+        const lenOff = meta[byteVecLayout.lenIdx]!;
+        const capOff = meta[byteVecLayout.capIdx]!;
+        const callMake = exp[makeByteVecSpec.exportName] as (argsPtr: number, retPtr: number) => void;
+        const callPush = exp[`triad_wv_${byteVecHc.layoutId}_push`] as (vPtr: number, valPtr: number) => void;
+        const callClear = exp[`triad_wv_${byteVecHc.layoutId}_clear`] as (vPtr: number) => void;
+
+        const argsPtr = exp.triad_wasm_alloc(Math.max(argsSize, 1)) >>> 0;
+        const valPtr = exp.triad_wasm_alloc(1) >>> 0;
+        const slotPtrs: (number | undefined)[] = [undefined, undefined, undefined, undefined];
+        const initCaps: (number | undefined)[] = [undefined, undefined, undefined, undefined];
+        const cleared = [false, false, false, false];
+        const disposed = [false, false, false, false];
+        let seq = 1;
+        const dv = (): DataView => new DataView(exp.memory.buffer);
+        const u8 = (): Uint8Array => new Uint8Array(exp.memory.buffer);
+
+        return {
+          name: "Wasm(LinearMem)",
+          exec(a) {
+            if (a.op === "create") {
+              const vPtr = exp.triad_wasm_alloc(vecSize) >>> 0;
+              u8().fill(0, argsPtr, argsPtr + argsSize);
+              dv().setUint32(argsPtr + capArgOff, a.cap >>> 0, true);
+              callMake(argsPtr, vPtr);
+              slotPtrs[a.slot] = vPtr;
+              initCaps[a.slot] = a.cap;
+              cleared[a.slot] = false;
+              if (disposed[a.slot]) w.postDisposeCreate++;
+              return ok(dv().getUint32(vPtr + lenOff, true));
+            }
+            const vPtr = slotPtrs[a.slot]!;
+            if (a.op === "pushBatch") {
+              if (initCaps[a.slot] === 16) w.postCap16Push++;
+              if (cleared[a.slot]) w.postClearPush++;
+              for (let k = 0; k < a.count; k++) {
+                const prevData = dv().getUint32(vPtr + dataOff, true);
+                const prevCap = dv().getUint32(vPtr + capOff, true);
+                u8()[valPtr] = (seq++ * 29 + a.slot * 7) & 0xff;
+                callPush(vPtr, valPtr);
+                const nextData = dv().getUint32(vPtr + dataOff, true);
+                const nextCap = dv().getUint32(vPtr + capOff, true);
+                if (nextCap > prevCap && prevData !== 0) {
+                  if (nextData === prevData) w.inPlaceGrowth++;
+                  else w.relocatingGrowth++;
+                }
+              }
+              return ok(dv().getUint32(vPtr + lenOff, true));
+            }
+            if (a.op === "clear") {
+              callClear(vPtr);
+              cleared[a.slot] = true;
+              return ok(dv().getUint32(vPtr + lenOff, true));
+            }
+            exp.triad_wasm_drop_by_layout(byteVecHc.layoutId, vPtr);
+            exp.triad_wasm_free(vPtr);
+            slotPtrs[a.slot] = undefined;
+            initCaps[a.slot] = undefined;
+            cleared[a.slot] = false;
+            disposed[a.slot] = true;
+            return ok(undefined);
+          },
+          checkInvariants(s) {
+            const liveCount = s.vecs.filter((v) => v !== undefined).length;
+            const liveAllocs = Number(exp.triad_wasm_live_allocs());
+            if (liveAllocs !== liveCount) {
+              return `Wasm(LinearMem) live_allocs=${liveAllocs}, expected=${liveCount}`;
+            }
+            const view = dv();
+            const bytes = u8();
+            for (let i = 0; i < numSlots; i++) {
+              const mv = s.vecs[i];
+              const vp = slotPtrs[i];
+              if (!mv && vp === undefined) continue;
+              if (!mv || vp === undefined) return `slot ${i} presence mismatch`;
+              const len = view.getUint32(vp + lenOff, true);
+              const cap = view.getUint32(vp + capOff, true);
+              const dataPtr = view.getUint32(vp + dataOff, true);
+              if (len !== mv.length) return `slot ${i} len=${len}, expected ${mv.length}`;
+              if (cap !== s.caps[i]) return `slot ${i} cap=${cap}, expected ${s.caps[i]}`;
+              for (let k = 0; k < mv.length; k++) {
+                if (bytes[dataPtr + k] !== mv[k]) {
+                  return `slot ${i}[${k}]=${bytes[dataPtr + k]}, expected ${mv[k]}`;
+                }
+              }
+            }
+            return undefined;
+          },
+          dispose(clean) {
+            for (let i = 0; i < numSlots; i++) {
+              const vp = slotPtrs[i];
+              if (vp !== undefined) {
+                exp.triad_wasm_drop_by_layout(byteVecHc.layoutId, vp);
+                exp.triad_wasm_free(vp);
+                slotPtrs[i] = undefined;
+              }
+            }
+            exp.triad_wasm_free(argsPtr);
+            exp.triad_wasm_free(valPtr);
+            if (clean && exp.triad_wasm_live_allocs() !== 0n) {
+              throw new Error(`Wasm(LinearMem) teardown leak: live_allocs=${exp.triad_wasm_live_allocs()}`);
+            }
+          },
+        };
+      };
+
       const bfsW = makeW();
       const bfsStats = runExhaustiveMbt(
         makeReallocModel("bfs"),
         () => [
-          makeTarget("C(Node-API)", fixtures.cAddon, bfsW),
-          makeTarget("Wasm", fixtures.wasmAddon, bfsW),
+          makeTarget("C(Node-API)", fixtures.cAddon),
+          makeTarget("Wasm", fixtures.wasmAddon),
+          makeWasmRawObserverTarget(bfsW),
         ],
         { maxDepth: 5, maxStates: 140, coverEdges: true, maxReplayTraces: 700 },
       );
@@ -1045,8 +1160,9 @@ export function registerWasmAllocatorSuite(
       const stats = runRandomMbt(
         makeReallocModel("random"),
         () => [
-          makeTarget("C(Node-API)", fixtures.cAddon, randW),
-          makeTarget("Wasm", fixtures.wasmAddon, randW),
+          makeTarget("C(Node-API)", fixtures.cAddon),
+          makeTarget("Wasm", fixtures.wasmAddon),
+          makeWasmRawObserverTarget(randW),
         ],
         {
           seeds: Array.from({ length: 15 }, (_, i) => 5001 + i),

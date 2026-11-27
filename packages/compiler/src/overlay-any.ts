@@ -94,10 +94,36 @@ export function runExternalAnyChecks(params: RunExternalAnyChecksParams): void {
     if (isSymbolLocallyReportedE1004(sym)) return true;
     const declType = host.getDeclaredSymbolType(sym);
     if (!declType || !ta.containsAnyValue(declType)) return false;
-    return (
+    if (
       isSymbolLocallyReportedE1004(declType.getAliasSymbol()) ||
       isSymbolLocallyReportedE1004(declType.getSymbol())
-    );
+    ) {
+      return true;
+    }
+    if (declType.isClassOrInterface() && ta.isSymbolDeclaredOnlyInFile(declType.getSymbol(), sf)) {
+      const props = host.checker.getPropertiesOfType(declType);
+      return (
+        props.length > 0 &&
+        props.every((p) => {
+          if (!ta.isSymbolDeclaredOnlyInFile(p, sf)) return false;
+          const pt = host.getDeclaredSymbolType(p);
+          if (!pt || !ta.containsAnyValue(pt)) return true;
+          return p.declarations.some((d) => {
+            const r = d.resolve();
+            if (!r) return false;
+            if (spanOverlapsAny(r.getStart(sf), r.getEnd(), e1004Spans)) return true;
+            const tn = (r as { readonly type?: ts.TypeNode }).type;
+            if (tn?.kind === SyntaxKind.TypeReference) {
+              return isSymbolLocallyReportedE1004(
+                host.getSymbolAtLocation((tn as ts.TypeReferenceNode).typeName),
+              );
+            }
+            return false;
+          });
+        })
+      );
+    }
+    return false;
   };
 
   // shortcut: only direct `.call`/`.apply`/`.bind` and `Reflect.apply`/`Reflect.construct`, not dynamic `u[k]`.
@@ -244,38 +270,8 @@ export function runExternalAnyChecks(params: RunExternalAnyChecksParams): void {
     );
   }
 
-  // E1004: Catch external `any` flowing through destructuring assignments (e.g. `({ a } = extObj)`).
-  const getDestructObjectPropTypes = (
-    prop: ts.ObjectLiteralElementLike,
-    rhsType: Type,
-    destructuredKeys: Set<string>,
-  ): readonly Type[] => {
-    if (prop.kind === SyntaxKind.ShorthandPropertyAssignment) {
-      const sp = prop as ts.ShorthandPropertyAssignment;
-      if (sp.name.kind !== SyntaxKind.Identifier) return [];
-      const key = (sp.name as ts.Identifier).text;
-      destructuredKeys.add(key);
-      return ta.getExternalPropertyTypes(rhsType, key, sf);
-    }
-    if (prop.kind === SyntaxKind.PropertyAssignment) {
-      const name = (prop as ts.PropertyAssignment).name;
-      const staticKey = getStaticObjectLitPropKey(name);
-      if (staticKey !== undefined) {
-        destructuredKeys.add(staticKey);
-        return ta.getExternalPropertyTypes(rhsType, staticKey, sf);
-      }
-      if (name.kind === SyntaxKind.ComputedPropertyName) {
-        const ct = typeOf((name as ts.ComputedPropertyName).expression);
-        if (ct) {
-          const ctKey = ta.getStaticPropertyKey(ct);
-          if (ctKey !== undefined) destructuredKeys.add(ctKey);
-          return ta.getExternalComputedPropertyTypes(rhsType, ct, sf);
-        }
-      }
-    }
-    return [];
-  };
-
+  // E1004: Catch external `any` flowing through non-declaring destructuring assignments and `for..of` destructuring.
+  // shortcut: non-declaring destructuring assignments and `for..of` destructuring reject external `any` anywhere in the RHS/element type rather than decomposing per property or tuple slot; bind to `: unknown` first.
   const emitDestructExternalAny = (target: Node): void => {
     if (!spanOverlapsAny(target.getStart(sf), target.getEnd(), e1004Spans)) {
       emitNode(
@@ -287,142 +283,38 @@ export function runExternalAnyChecks(params: RunExternalAnyChecksParams): void {
     }
   };
 
-  const checkDestructObjectPropTarget = (
-    prop: ts.ObjectLiteralElementLike,
-    propTypes: readonly Type[],
-  ): void => {
-    for (const propType of propTypes) {
-      if (prop.kind === SyntaxKind.ShorthandPropertyAssignment) {
-        const sym = host.getShorthandValueSymbol(prop);
-        const targetType = (sym ? host.getDeclaredSymbolType(sym) : undefined) ?? typeOf(prop);
-        if (targetType && host.isUnknownType(targetType)) continue;
-        if (ta.containsAnyValue(propType)) {
-          emitDestructExternalAny(prop);
-        }
-      } else if (prop.kind === SyntaxKind.PropertyAssignment) {
-        checkDestructAssignExternalAny((prop as ts.PropertyAssignment).initializer, propType, prop);
-      }
-    }
-  };
-
-  const checkDestructAssignExternalAny = (
-    lhsNode: Node,
-    rhsType: Type | undefined,
-    reportNode?: Node,
-    tupleOffset = 0,
-  ): void => {
-    if (!rhsType) return;
-    const inner = unwrapParens(lhsNode);
-    if (
-      inner.kind === SyntaxKind.BinaryExpression &&
-      (inner as ts.BinaryExpression).operatorToken.kind === SyntaxKind.EqualsToken
-    ) {
-      // shortcut: nested destructuring assignment default expressions (`({ a: { b } = extObj } = outer)`) are not recursively traversed.
-      checkDestructAssignExternalAny((inner as ts.BinaryExpression).left, rhsType, reportNode, tupleOffset);
-      return;
-    }
-    if (inner.kind === SyntaxKind.ObjectLiteralExpression) {
-      if (host.isAnyType(rhsType)) {
-        emitDestructExternalAny(reportNode ?? inner);
-        return;
-      }
-      const destructuredKeys = new Set<string>();
-      const spreadProps: ts.SpreadAssignment[] = [];
-      for (const prop of (inner as ts.ObjectLiteralExpression).properties) {
-        if (prop.kind === SyntaxKind.SpreadAssignment) {
-          spreadProps.push(prop as ts.SpreadAssignment);
-          continue;
-        }
-        if (e5001TargetNodes.has(prop)) continue;
-        const propTypes = getDestructObjectPropTypes(prop, rhsType, destructuredKeys);
-        if (propTypes.length > 0) {
-          checkDestructObjectPropTarget(prop, propTypes);
-        }
-      }
-      for (const sp of spreadProps) {
-        if (e5001TargetNodes.has(sp)) continue;
-        const restTarget = unwrapParens(sp.expression);
-        const restType = typeOf(restTarget);
-        if (restType && host.isUnknownType(restType)) continue;
-        if (ta.hasExternalAnyOutsideKeys(rhsType, destructuredKeys, sf)) {
-          emitDestructExternalAny(sp);
-        }
-      }
-      return;
-    }
-    if (inner.kind === SyntaxKind.ArrayLiteralExpression) {
-      if (host.isAnyType(rhsType)) {
-        emitDestructExternalAny(reportNode ?? inner);
-        return;
-      }
-      const els = (inner as ts.ArrayLiteralExpression).elements;
-      for (let i = 0; i < els.length; i++) {
-        const el = els[i]!;
-        if (el.kind === SyntaxKind.OmittedExpression) continue;
-        if (el.kind === SyntaxKind.SpreadElement) {
-          const spreadTarget = unwrapParens((el as ts.SpreadElement).expression);
-          if (spreadTarget.kind === SyntaxKind.ArrayLiteralExpression) {
-            checkDestructAssignExternalAny(spreadTarget, rhsType, undefined, tupleOffset + i);
-          } else if (spreadTarget.kind !== SyntaxKind.ObjectLiteralExpression) {
-            // shortcut: object destructuring inside array rest (`[...{ 0: a }]`) is not inspected.
-            for (const restElemType of ta.getIterableElementTypes(rhsType, tupleOffset + i, true)) {
-              checkDestructAssignExternalAny(spreadTarget, restElemType);
-            }
-          }
-          continue;
-        }
-        for (const elemType of ta.getIterableElementTypes(rhsType, tupleOffset + i, false)) {
-          checkDestructAssignExternalAny(el, elemType);
-        }
-      }
-      return;
-    }
-    // Leaf assignment target (Identifier, PropertyAccessExpression, ElementAccessExpression, etc.)
-    const targetType = typeOf(inner);
-    if (targetType && host.isUnknownType(targetType)) return;
-    if (ta.containsAnyValue(rhsType)) {
-      emitDestructExternalAny(reportNode ?? inner);
-    }
-  };
+  const skipDestructSource = (expr: Node): boolean =>
+    emittedExternalAnyNodes.has(expr) ||
+    (expr.kind === SyntaxKind.AwaitExpression &&
+      emittedExternalAnyNodes.has(unwrapParens((expr as ts.AwaitExpression).expression))) ||
+    isLocalAnyDeclaredExpr(expr) ||
+    spanOverlapsAny(expr.getStart(sf), expr.getEnd(), e1004Spans);
 
   for (const item of destructAssignChecks) {
     const rhs = unwrapParens(item.rhs);
-    if (
-      emittedExternalAnyNodes.has(rhs) ||
-      (rhs.kind === SyntaxKind.AwaitExpression &&
-        emittedExternalAnyNodes.has(unwrapParens((rhs as ts.AwaitExpression).expression))) ||
-      isLocalAnyDeclaredExpr(rhs) ||
-      spanOverlapsAny(rhs.getStart(sf), rhs.getEnd(), e1004Spans)
-    ) {
-      continue;
-    }
+    if (skipDestructSource(rhs)) continue;
     if (
       item.lhs.kind === SyntaxKind.ArrayLiteralExpression &&
       rhs.kind === SyntaxKind.ArrayLiteralExpression
     ) {
       continue;
     }
-    checkDestructAssignExternalAny(item.lhs, typeOf(item.rhs));
+    const rhsType = typeOf(item.rhs);
+    if (rhsType && ta.containsAnyValue(rhsType)) {
+      emitDestructExternalAny(item.lhs);
+    }
   }
 
   for (const item of forOfDestructChecks) {
     const expr = unwrapParens(item.expr);
-    if (
-      emittedExternalAnyNodes.has(expr) ||
-      (expr.kind === SyntaxKind.AwaitExpression &&
-        emittedExternalAnyNodes.has(unwrapParens((expr as ts.AwaitExpression).expression))) ||
-      isLocalAnyDeclaredExpr(expr) ||
-      spanOverlapsAny(expr.getStart(sf), expr.getEnd(), e1004Spans)
-    ) {
-      continue;
-    }
+    if (skipDestructSource(expr)) continue;
     const iterType = typeOf(item.expr);
     if (!iterType) continue;
     const elems = item.isAwait
       ? ta.getAsyncIterableElementTypes(iterType)
       : ta.getIterableElementTypes(iterType, 0, true);
-    for (const elemType of elems) {
-      checkDestructAssignExternalAny(item.lhs, elemType);
+    if (elems.some((elemType) => ta.containsAnyValue(elemType))) {
+      emitDestructExternalAny(item.lhs);
     }
   }
 }

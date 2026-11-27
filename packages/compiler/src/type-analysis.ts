@@ -10,6 +10,7 @@ import {
   SymbolFlags,
   SyntaxKind,
   TypeFlags,
+  getOwnerSymbol,
   isErrorType,
   type Node,
   type Signature,
@@ -37,6 +38,12 @@ export const PRIMITIVE_OR_BOTTOM_FLAGS =
   STRICT_PRIMITIVE_OR_NEVER_FLAGS | TypeFlags.Any | TypeFlags.Unknown;
 
 export const GENERATOR_TYPE_NAMES = new Set(["Generator", "AsyncGenerator"]);
+
+// Default-lib iterator/iterable/generator interfaces whose trailing TReturn/TNext type arguments default to `any`.
+const ITERATOR_DEFAULT_ANY_LIB_NAMES = new Set([
+  "Generator", "AsyncGenerator", "Iterable", "Iterator", "IterableIterator",
+  "AsyncIterable", "AsyncIterator", "AsyncIterableIterator",
+]);
 
 export const COVARIANT_ITERABLE_LIB_NAMES = new Set([
   "ReadonlySet", "Set", "ArrayLike", "Iterable", "Iterator", "IterableIterator",
@@ -124,9 +131,6 @@ function createTypeAnalyzer(host: TsProjectHost) {
     resolveAliased,
   } = host;
 
-  const getOwnerSymbol = (type: Type): TsSymbol | undefined =>
-    type.isTypeReference() ? (type.getTarget().getSymbol() ?? type.getSymbol()) : type.getSymbol();
-
   const getBaseTypesOf = (type: Type): readonly Type[] => {
     if (type.isClassOrInterface()) return checker.getBaseTypes(type);
     if (type.isTypeReference()) {
@@ -199,7 +203,10 @@ function createTypeAnalyzer(host: TsProjectHost) {
     if (type.isTypeReference()) {
       const typeArgs = safeGetTypeArguments(type);
       if (ownerSym && isPureDefaultLibrarySymbol(ownerSym)) {
-        if (opts.defaultLibTypeRefMode === "args-gen-first" && GENERATOR_TYPE_NAMES.has(ownerSym.name)) {
+        if (
+          opts.defaultLibTypeRefMode === "args-gen-first" &&
+          ITERATOR_DEFAULT_ANY_LIB_NAMES.has(ownerSym.name)
+        ) {
           return typeArgs[0] !== undefined && visit(typeArgs[0]);
         }
         return typeArgs.some((a) => a !== undefined && visit(a));
@@ -318,10 +325,10 @@ function createTypeAnalyzer(host: TsProjectHost) {
         return safeGetTypeArguments(type).some((a) => a !== undefined && next(a));
       }
       if (type.isTypeReference()) {
-        const targetSym = type.getTarget().getSymbol() ?? type.getSymbol();
+        const targetSym = getOwnerSymbol(type);
         if (targetSym && isPureDefaultLibrarySymbol(targetSym)) {
           const args = safeGetTypeArguments(type);
-          if (GENERATOR_TYPE_NAMES.has(targetSym.name)) {
+          if (ITERATOR_DEFAULT_ANY_LIB_NAMES.has(targetSym.name)) {
             return args[0] !== undefined && next(args[0]);
           }
           return args.some((a) => a !== undefined && next(a));
@@ -646,310 +653,10 @@ function createTypeAnalyzer(host: TsProjectHost) {
   const getArrayElementType = (type: Type, index: number): Type | undefined =>
     getIterableElementTypes(type, index, false)[0];
 
-  const hasIterableAnyOutsideIndices = (
-    type: Type,
-    startIndex: number,
-    excludedRelIndices: ReadonlySet<number>,
-    seen = new Set<number>(),
-  ): boolean => {
-    const nn = getNonNullableType(type);
-    if (seen.has(nn.id)) return false;
-    seen.add(nn.id);
-    if (isAnyType(nn)) return true;
-    if (isWrapperType(nn)) {
-      const base = checker.getBaseConstraintOfType(nn);
-      return base ? hasIterableAnyOutsideIndices(base, startIndex, excludedRelIndices, seen) : false;
-    }
-    if (nn.isUnionType() || nn.isIntersectionType()) {
-      return (nn.getTypes() ?? []).some((m) =>
-        hasIterableAnyOutsideIndices(m, startIndex, excludedRelIndices, seen),
-      );
-    }
-    const tupleTarget = getTupleTarget(nn);
-    if (tupleTarget && nn.isTypeReference()) {
-      const args = safeGetTypeArguments(nn);
-      const flags = tupleTarget.elementFlags;
-      const firstVariadic = flags.findIndex(
-        (f) => (f & (ElementFlags.Rest | ElementFlags.Variadic)) !== 0,
-      );
-      const fixedEnd = firstVariadic >= 0 ? firstVariadic : args.length;
-      for (let i = startIndex; i < fixedEnd; i++) {
-        if (excludedRelIndices.has(i - startIndex)) continue;
-        const arg = args[i];
-        if (arg && containsAnyValue(arg)) return true;
-      }
-      if (firstVariadic >= 0) {
-        const restElems: Type[] = [];
-        for (let i = firstVariadic; i < args.length; i++) {
-          pushTupleElement(args[i], flags[i], restElems, new Set<number>());
-        }
-        if (restElems.some((t) => containsAnyValue(t))) return true;
-      }
-      return false;
-    }
-    return getIterableElementTypes(nn, startIndex, true).some((t) => containsAnyValue(t));
-  };
-
   const parseCanonicalNumericKey = (name: string): number | undefined => {
     if (name.length === 0) return undefined;
     const n = Number(name);
     return Number.isFinite(n) && String(n) === name ? n : undefined;
-  };
-
-  const isObjectLiteralPropInFile = (sym: TsSymbol, sf: SourceFile): boolean =>
-    sym.declarations.some(
-      (d) =>
-        d.path === sf.path &&
-        (d.kind === SyntaxKind.PropertyAssignment ||
-          d.kind === SyntaxKind.ShorthandPropertyAssignment),
-    );
-
-  const isNonDefaultLibExternalSymbol = (sym: TsSymbol | undefined, sf: SourceFile): boolean =>
-    sym !== undefined && isDeclaredOutsideFile(sym, sf) && !isPureDefaultLibrarySymbol(sym);
-
-  const referencesExternalNonDefaultLibType = (
-    type: Type,
-    sf: SourceFile,
-    seen = new Set<number>(),
-  ): boolean => {
-    const nn = getNonNullableType(type);
-    if (seen.has(nn.id)) return false;
-    seen.add(nn.id);
-    if (
-      isNonDefaultLibExternalSymbol(nn.getSymbol(), sf) ||
-      isNonDefaultLibExternalSymbol(nn.getAliasSymbol(), sf)
-    ) {
-      return true;
-    }
-    if (nn.isUnionType() || nn.isIntersectionType()) {
-      return (nn.getTypes() ?? []).some((m) => referencesExternalNonDefaultLibType(m, sf, seen));
-    }
-    if (nn.isTypeReference()) {
-      if (isNonDefaultLibExternalSymbol(nn.getTarget().getSymbol(), sf)) return true;
-      return safeGetTypeArguments(nn).some(
-        (a) => a !== undefined && referencesExternalNonDefaultLibType(a, sf, seen),
-      );
-    }
-    return false;
-  };
-
-  const isExternalPropertyValue = (propSym: TsSymbol, pt: Type, sf: SourceFile): boolean => {
-    if (!isSymbolDeclaredOnlyInFile(propSym, sf)) return true;
-    if (isObjectLiteralPropInFile(propSym, sf)) return false;
-    return referencesExternalNonDefaultLibType(pt, sf);
-  };
-
-  const getStaticPropertyKey = (keyType: Type): string | undefined => {
-    const nn = getNonNullableType(keyType);
-    if (nn.isTypeParameter()) {
-      const base = checker.getBaseConstraintOfType(nn);
-      return base ? getStaticPropertyKey(base) : undefined;
-    }
-    if (nn.isStringLiteralType()) return nn.value;
-    if (nn.isNumberLiteralType()) return String(nn.value);
-    if ((nn.flags & TypeFlags.UniqueESSymbol) !== 0) {
-      const sym = nn.getSymbol();
-      return sym ? `__@${sym.name}@${sym.id}` : undefined;
-    }
-    return undefined;
-  };
-
-  const matchUniqueSymbolProperty = (nn: Type, keySym: TsSymbol): TsSymbol | undefined => {
-    const exactName = `__@${keySym.name}@${keySym.id}`;
-    const shortName = `__@${keySym.name}`;
-    const bracketName = `[Symbol.${keySym.name}]`;
-    for (const prop of checker.getPropertiesOfType(nn)) {
-      if (prop.name === exactName || prop.name === shortName || prop.name === bracketName) {
-        return prop;
-      }
-    }
-    return undefined;
-  };
-
-  const getExternalPropertyTypes = (
-    type: Type,
-    name: string,
-    sf: SourceFile,
-    out: Type[] = [],
-    seen = new Set<number>(),
-  ): readonly Type[] => {
-    const nn = getNonNullableType(type);
-    if (seen.has(nn.id)) return out;
-    seen.add(nn.id);
-    if (isWrapperType(nn)) {
-      const base = checker.getBaseConstraintOfType(nn);
-      return base ? getExternalPropertyTypes(base, name, sf, out, seen) : out;
-    }
-    if (nn.isUnionType()) {
-      for (const m of nn.getTypes() ?? []) {
-        getExternalPropertyTypes(m, name, sf, out, seen);
-      }
-      return out;
-    }
-    const propSym = checker.getPropertyOfType(nn, name);
-    if (propSym) {
-      const pt = safeGetTypeOfSymbol(propSym);
-      if (pt && isExternalPropertyValue(propSym, pt, sf)) {
-        out.push(pt);
-      }
-      return out;
-    }
-    if (nn.isIntersectionType()) {
-      for (const m of nn.getTypes() ?? []) {
-        getExternalPropertyTypes(m, name, sf, out, seen);
-      }
-      return out;
-    }
-    const numVal = parseCanonicalNumericKey(name);
-    if (numVal !== undefined) {
-      if (Number.isInteger(numVal) && numVal >= 0) {
-        const tupleTarget = getTupleTarget(nn);
-        if (tupleTarget && nn.isTypeReference()) {
-          collectIterableElementTypes(nn, numVal, false, out);
-        } else if (
-          nn.isTypeReference() &&
-          (checker.isArrayType(nn) || checker.isArrayLikeType(nn))
-        ) {
-          const arg = safeGetTypeArguments(nn)[0];
-          if (arg) out.push(arg);
-        }
-      }
-      for (const idx of checker.getIndexInfosOfType(nn)) {
-        if (idx.declaration?.path === sf.path && !referencesExternalNonDefaultLibType(idx.valueType, sf)) {
-          continue;
-        }
-        if ((idx.keyType.flags & (TypeFlags.Number | TypeFlags.String)) !== 0) {
-          out.push(idx.valueType);
-        }
-      }
-      return out;
-    }
-    // shortcut: template-literal index signatures (`[k: \`p_${string}\`]`) are not regex-matched against static keys.
-    for (const idx of checker.getIndexInfosOfType(nn)) {
-      if (idx.declaration?.path === sf.path && !referencesExternalNonDefaultLibType(idx.valueType, sf)) {
-        continue;
-      }
-      if ((idx.keyType.flags & TypeFlags.String) !== 0) {
-        out.push(idx.valueType);
-      }
-    }
-    return out;
-  };
-
-  const getExternalComputedPropertyTypes = (
-    type: Type,
-    keyType: Type,
-    sf: SourceFile,
-    out: Type[] = [],
-    seen = new Set<number>(),
-  ): readonly Type[] => {
-    const nn = getNonNullableType(type);
-    const keyNn = getNonNullableType(keyType);
-    if (keyNn.isTypeParameter()) {
-      const base = checker.getBaseConstraintOfType(keyNn);
-      return base ? getExternalComputedPropertyTypes(nn, base, sf, out, seen) : out;
-    }
-    if (keyNn.isUnionType()) {
-      for (const km of keyNn.getTypes() ?? []) {
-        getExternalComputedPropertyTypes(nn, km, sf, out, new Set(seen));
-      }
-      return out;
-    }
-    if (keyNn.isStringLiteralType()) {
-      return getExternalPropertyTypes(nn, keyNn.value, sf, out, seen);
-    }
-    if (keyNn.isNumberLiteralType()) {
-      return getExternalPropertyTypes(nn, String(keyNn.value), sf, out, seen);
-    }
-    if (seen.has(nn.id)) return out;
-    seen.add(nn.id);
-    if (isWrapperType(nn)) {
-      const base = checker.getBaseConstraintOfType(nn);
-      return base ? getExternalComputedPropertyTypes(base, keyNn, sf, out, seen) : out;
-    }
-    if (nn.isUnionType() || nn.isIntersectionType()) {
-      for (const m of nn.getTypes() ?? []) {
-        getExternalComputedPropertyTypes(m, keyNn, sf, out, seen);
-      }
-      return out;
-    }
-    if ((keyNn.flags & TypeFlags.UniqueESSymbol) !== 0) {
-      const keySym = keyNn.getSymbol();
-      if (keySym) {
-        const propSym = matchUniqueSymbolProperty(nn, keySym);
-        if (propSym) {
-          const pt = safeGetTypeOfSymbol(propSym);
-          if (pt && isExternalPropertyValue(propSym, pt, sf)) {
-            out.push(pt);
-          }
-          return out;
-        }
-      }
-    }
-    const isNumKey = (keyNn.flags & TypeFlags.NumberLike) !== 0;
-    if (isNumKey && getTupleTarget(nn) && nn.isTypeReference()) {
-      collectIterableElementTypes(nn, 0, true, out);
-    }
-    for (const idx of checker.getIndexInfosOfType(nn)) {
-      if (idx.declaration?.path === sf.path && !referencesExternalNonDefaultLibType(idx.valueType, sf)) {
-        continue;
-      }
-      if (
-        safeIsAssignableTo(keyNn, idx.keyType) ||
-        (isNumKey && (idx.keyType.flags & TypeFlags.String) !== 0)
-      ) {
-        out.push(idx.valueType);
-      }
-    }
-    return out;
-  };
-
-  const hasExternalAnyOutsideKeys = (
-    type: Type,
-    excludedKeys: ReadonlySet<string>,
-    sf: SourceFile,
-    seen = new Set<number>(),
-  ): boolean => {
-    const nn = getNonNullableType(type);
-    if (seen.has(nn.id)) return false;
-    seen.add(nn.id);
-    if (isWrapperType(nn)) {
-      const base = checker.getBaseConstraintOfType(nn);
-      return base ? hasExternalAnyOutsideKeys(base, excludedKeys, sf, seen) : false;
-    }
-    if (!containsAnyValue(nn)) return false;
-    if (isAnyType(nn)) return true;
-    if (nn.isUnionType() || nn.isIntersectionType()) {
-      return (nn.getTypes() ?? []).some((m) =>
-        hasExternalAnyOutsideKeys(m, excludedKeys, sf, seen),
-      );
-    }
-    if (getTupleTarget(nn) && nn.isTypeReference()) {
-      const excludedIndices = new Set<number>();
-      for (const k of excludedKeys) {
-        const n = parseCanonicalNumericKey(k);
-        if (n !== undefined && Number.isInteger(n) && n >= 0) excludedIndices.add(n);
-      }
-      return hasIterableAnyOutsideIndices(nn, 0, excludedIndices);
-    }
-    const ownerSym = nn.isTypeReference()
-      ? (nn.getTarget().getSymbol() ?? nn.getSymbol())
-      : nn.getSymbol();
-    for (const prop of checker.getPropertiesOfType(nn)) {
-      if (excludedKeys.has(prop.name)) continue;
-      const parent = prop.getParent();
-      if (parent && parent !== ownerSym && isPureDefaultLibrarySymbol(parent)) continue;
-      const pt = safeGetTypeOfSymbol(prop);
-      if (!pt || !isExternalPropertyValue(prop, pt, sf)) continue;
-      if (containsAnyValue(pt)) return true;
-    }
-    for (const idx of checker.getIndexInfosOfType(nn)) {
-      if (idx.declaration?.path === sf.path && !referencesExternalNonDefaultLibType(idx.valueType, sf)) {
-        continue;
-      }
-      if (containsAnyValue(idx.valueType)) return true;
-    }
-    return false;
   };
 
   const ambientMathOrJsonCache = new Map<number, "Math" | "JSON" | null>();
@@ -1324,7 +1031,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
       return;
     }
     if (nn.isTypeReference()) {
-      const sym = nn.getTarget().getSymbol() ?? nn.getSymbol();
+      const sym = getOwnerSymbol(nn);
       if (sym && isPureDefaultLibrarySymbol(sym) && ASYNC_ITERABLE_LIB_NAMES.has(sym.name)) {
         const arg = safeGetTypeArguments(nn)[0];
         if (arg) {
@@ -1493,9 +1200,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
     }
     if ((type.flags & TypeFlags.Object) !== 0) {
       const isDirectCap = checker.getPropertyOfType(type, "__triadCapability") !== undefined;
-      const ownerSym = type.isTypeReference()
-        ? (type.getTarget().getSymbol() ?? type.getSymbol())
-        : type.getSymbol();
+      const ownerSym = getOwnerSymbol(type);
       const isClassType = ownerSym !== undefined && (ownerSym.flags & SymbolFlags.Class) !== 0;
 
       if (isDirectCap) {
@@ -1706,10 +1411,6 @@ function createTypeAnalyzer(host: TsProjectHost) {
     collectIterableElementTypes,
     getIterableElementTypes,
     parseCanonicalNumericKey,
-    getStaticPropertyKey,
-    getExternalPropertyTypes,
-    getExternalComputedPropertyTypes,
-    hasExternalAnyOutsideKeys,
     getAmbientMathOrJsonOwner,
     getBannedAmbientMemberTypeOwner,
     isModuleNamespaceType,

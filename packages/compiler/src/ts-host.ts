@@ -1,7 +1,8 @@
 // The ONLY module importing typescript/unstable/*. Thin, cached tsgo adapter with zero domain dependencies.
-import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { safeRealpath } from "./build-cache.ts";
 import {
   API,
   ElementFlags,
@@ -60,11 +61,46 @@ const STRICT_SUB_FLAGS = [
   "strictBuiltinIteratorReturn",
 ] as const;
 
-export function safeRealpath(p: string): string {
+export { safeRealpath };
+
+/** Returns the target symbol of a TypeReference (falling back to the type's own symbol). */
+export function getOwnerSymbol(type: Type): TsSymbol | undefined {
+  return type.isTypeReference()
+    ? (type.getTarget().getSymbol() ?? type.getSymbol())
+    : type.getSymbol();
+}
+
+// tsgo internal CheckFlags bitmasks (isolated in ts-host.ts).
+const CHECK_FLAGS_READONLY = 1 << 3;
+const CHECK_FLAGS_SYNTHETIC = (1 << 1) | (1 << 2);
+const CHECK_FLAGS_MAPPED = 1 << 18;
+
+/** Inspects tsgo internal CheckFlags for readonly status on mapped/synthetic property symbols. */
+export function getPropertyReadonlyFlag(prop: TsSymbol): boolean | undefined {
+  if ((prop.checkFlags & CHECK_FLAGS_READONLY) !== 0) return true;
+  if ((prop.checkFlags & (CHECK_FLAGS_MAPPED | CHECK_FLAGS_SYNTHETIC)) !== 0) return false;
+  return undefined;
+}
+
+/** Symlink-resolving canonical path that still resolves ancestor symlinks even if the leaf or parent dirs were deleted. */
+function canonicalPath(p: string): string {
+  const abs = resolve(p);
   try {
-    return realpathSync(p);
+    return realpathSync(abs);
   } catch {
-    return resolve(p);
+    const tail: string[] = [];
+    let cur = abs;
+    while (true) {
+      const parent = dirname(cur);
+      if (parent === cur) return abs;
+      tail.push(basename(cur));
+      cur = parent;
+      try {
+        return join(realpathSync(cur), ...tail.reverse());
+      } catch {
+        // continue walking up until an existing ancestor is found
+      }
+    }
   }
 }
 
@@ -187,35 +223,72 @@ export function resolvePackageExportsTarget(exportsField: unknown, subPath: stri
   return undefined;
 }
 
+const isExistingFile = (p: string): boolean => existsSync(p) && statSync(p).isFile();
+
+/**
+ * Resolves a package entry file inside `pkgDir` for `subPath` (default `"."`).
+ * Respects Node ESM `exports` encapsulation: when `pkg.exports` is defined, never falls back to `module`/`main`.
+ */
+export function resolvePackageEntryFile(
+  pkgDir: string,
+  subPath = ".",
+  rootFallbacks: readonly string[] = ["index.mjs", "index.js"],
+): string | undefined {
+  const pkgJsonPath = join(pkgDir, "package.json");
+  let pkg: { exports?: unknown; module?: unknown; main?: unknown } | undefined;
+  if (existsSync(pkgJsonPath)) {
+    try {
+      pkg = JSON.parse(readFileSync(pkgJsonPath, "utf8")) as {
+        exports?: unknown;
+        module?: unknown;
+        main?: unknown;
+      };
+    } catch {
+      pkg = undefined;
+    }
+  }
+  if (pkg && pkg.exports !== undefined) {
+    const target = resolvePackageExportsTarget(pkg.exports, subPath);
+    if (target) {
+      const abs = resolve(pkgDir, target);
+      if (isExistingFile(abs)) return safeRealpath(abs);
+    }
+    return undefined;
+  }
+  if (subPath === ".") {
+    const cands = [
+      ...(typeof pkg?.module === "string" ? [pkg.module] : []),
+      ...(typeof pkg?.main === "string" ? [pkg.main] : []),
+      ...rootFallbacks,
+    ];
+    for (const rel of cands) {
+      const abs = resolve(pkgDir, rel);
+      if (isExistingFile(abs)) return safeRealpath(abs);
+    }
+    return undefined;
+  }
+  const relBase = resolve(pkgDir, subPath);
+  for (const cand of [
+    relBase,
+    `${relBase}.mjs`,
+    `${relBase}.js`,
+    join(relBase, "index.mjs"),
+    join(relBase, "index.js"),
+  ]) {
+    if (isExistingFile(cand)) return safeRealpath(cand);
+  }
+  return undefined;
+}
+
+const CORE_ROOT_FALLBACKS = ["src/index.ts", "dist/index.js", "index.mjs", "index.js", "index.ts"];
+
 function findInstalledCoreEntry(startDir: string): string | undefined {
   let cur = resolve(startDir);
   while (true) {
     const pkgDir = join(cur, "node_modules", "@triad", "core");
     if (existsSync(pkgDir)) {
-      const pkgJsonPath = join(pkgDir, "package.json");
-      if (existsSync(pkgJsonPath)) {
-        try {
-          const pkg = JSON.parse(readFileSync(pkgJsonPath, "utf8")) as {
-            exports?: unknown;
-            module?: unknown;
-            main?: unknown;
-          };
-          const rel =
-            resolvePackageExportsTarget(pkg.exports, ".") ??
-            (typeof pkg.module === "string" ? pkg.module : undefined) ??
-            (typeof pkg.main === "string" ? pkg.main : undefined);
-          if (rel) {
-            const candidate = resolve(pkgDir, rel);
-            if (existsSync(candidate)) return safeRealpath(candidate);
-          }
-        } catch {
-          // fall through to standard entry points
-        }
-      }
-      for (const rel of ["src/index.ts", "dist/index.js", "index.mjs", "index.js", "index.ts"]) {
-        const candidate = join(pkgDir, rel);
-        if (existsSync(candidate)) return safeRealpath(candidate);
-      }
+      const hit = resolvePackageEntryFile(pkgDir, ".", CORE_ROOT_FALLBACKS);
+      if (hit) return hit;
     }
     const parent = dirname(cur);
     if (parent === cur) return undefined;
@@ -302,11 +375,11 @@ export interface TsHostSession {
 }
 
 function findNearestTsconfig(startDir: string): string | undefined {
-  let cur = resolve(startDir);
+  let cur = canonicalPath(startDir);
   while (true) {
     if (isInsideNodeModules(cur)) return undefined;
     const candidate = join(cur, "tsconfig.json");
-    if (existsSync(candidate)) return candidate;
+    if (existsSync(candidate)) return canonicalPath(candidate);
     const parent = dirname(cur);
     if (parent === cur) return undefined;
     cur = parent;
@@ -408,28 +481,60 @@ function validateTsConfig(tsconfigPath: string, opts: CompilerOptions): Diagnost
   return diags;
 }
 
+const MAYBE_NULLABLE_MASK =
+  TypeFlags.Nullable |
+  TypeFlags.UnionOrIntersection |
+  TypeFlags.Instantiable |
+  TypeFlags.Unknown |
+  TypeFlags.Void;
+
 function buildProjectHost(
   project: Project,
-  timings: HostTimings,
+  timingsRef: { current: HostTimings },
   onClose: () => void,
+  isActive: () => boolean = () => true,
 ): TsProjectHost {
   const program: Program = project.program;
   const checker: Checker = project.checker;
   const emitter = project.emitter;
 
+  const assertActive = (): void => {
+    if (!isActive()) {
+      throw new Error("ts-host: TsProjectHost has been invalidated by a snapshot update or session close");
+    }
+  };
+
+  const typeAtLocCache = new Map<Node, Type | undefined>();
+  const symAtLocCache = new Map<Node, TsSymbol | undefined>();
+  const typeFromNodeCache = new Map<ast.TypeNode, Type | undefined>();
+  const nonNullableCache = new Map<number, Type>();
+  const propOfTypeCache = new Map<number, Map<string, TsSymbol | undefined>>();
+  const aliasedSymCache = new Map<number, TsSymbol>();
+  const symTypeCache = new Map<number, Type | undefined>();
+  const typeArgsCache = new Map<number, readonly (Type | undefined)[]>();
+
+  const resolveProgramFile = (filePath: string): string => {
+    const real = safeRealpath(filePath);
+    if (program.getSourceFile(real)) return real;
+    return resolve(filePath);
+  };
+
   const isFromDefaultLibrary = (
     nodeHandle: { path: TsSymbol["declarations"][number]["path"] } | undefined,
   ): boolean => {
+    assertActive();
     if (!nodeHandle) return false;
     return program.getSourceFileMetadataByPath(nodeHandle.path)?.isDefaultLibrary === true;
   };
 
   const isPureDefaultLibrarySymbol = (sym: TsSymbol | undefined): boolean => {
+    assertActive();
     if (!sym || sym.declarations.length === 0) return false;
     return sym.declarations.every((d) => isFromDefaultLibrary(d));
   };
 
   const hasDefaultLibraryDeclaration = (sym: TsSymbol | undefined): boolean => {
+    assertActive();
     if (!sym) return false;
     return sym.declarations.some((d) => isFromDefaultLibrary(d));
   };
@@ -453,26 +558,64 @@ function buildProjectHost(
   };
 
   const getDeclaredSymbolType = (sym: TsSymbol): Type | undefined => {
+    assertActive();
+    if (symTypeCache.has(sym.id)) return symTypeCache.get(sym.id);
+    let res: Type | undefined;
     try {
-      return checker.getTypeOfSymbol(sym);
+      res = checker.getTypeOfSymbol(sym);
     } catch (err) {
-      if (isTsgoEmptyTuplePanic(err)) return undefined;
-      throw err;
+      if (isTsgoEmptyTuplePanic(err)) res = undefined;
+      else throw err;
     }
+    symTypeCache.set(sym.id, res);
+    return res;
+  };
+
+  const getNonNullableType = (t: Type): Type => {
+    assertActive();
+    if ((t.flags & MAYBE_NULLABLE_MASK) === 0) return t;
+    const hit = nonNullableCache.get(t.id);
+    if (hit !== undefined) return hit;
+    const nn = checker.getNonNullableType(t) ?? t;
+    nonNullableCache.set(t.id, nn);
+    return nn;
+  };
+
+  const getPropertyOfType = (type: Type, name: string): TsSymbol | undefined => {
+    assertActive();
+    const nn = getNonNullableType(type);
+    let byName = propOfTypeCache.get(nn.id);
+    if (byName && byName.has(name)) return byName.get(name);
+    const sym = checker.getPropertyOfType(nn, name);
+    if (!byName) {
+      byName = new Map<string, TsSymbol | undefined>();
+      propOfTypeCache.set(nn.id, byName);
+    }
+    byName.set(name, sym);
+    return sym;
   };
 
   const getTypeArguments = (type: TypeReference): readonly (Type | undefined)[] => {
+    assertActive();
+    const hit = typeArgsCache.get(type.id);
+    if (hit !== undefined) return hit;
+    let res: readonly (Type | undefined)[];
     try {
-      return checker.getTypeArguments(type);
+      res = checker.getTypeArguments(type);
     } catch (err) {
       if (!isTsgoEmptyTuplePanic(err)) throw err;
       const tupleTarget = getTupleTarget(type);
-      if (!tupleTarget) return [];
-      return tupleTarget.elementFlags.map((_, i) => {
-        const sym = checker.getPropertyOfType(type, String(i));
-        return sym ? getDeclaredSymbolType(sym) : undefined;
-      });
+      if (!tupleTarget) {
+        res = [];
+      } else {
+        res = tupleTarget.elementFlags.map((_, i) => {
+          const sym = getPropertyOfType(type, String(i));
+          return sym ? getDeclaredSymbolType(sym) : undefined;
+        });
+      }
     }
+    typeArgsCache.set(type.id, res);
+    return res;
   };
 
   const fetchTypesResilient = (batch: readonly Node[]): (Type | undefined)[] => {
@@ -491,24 +634,43 @@ function buildProjectHost(
   };
 
   const getTypeAtLocation = (node: Node): Type | undefined => {
+    assertActive();
+    if (typeAtLocCache.has(node)) return typeAtLocCache.get(node);
+    let res: Type | undefined;
     try {
-      return checker.getTypeAtLocation(node);
+      res = checker.getTypeAtLocation(node);
     } catch (err) {
-      if (isTsgoEmptyTuplePanic(err)) return undefined;
-      throw err;
+      if (isTsgoEmptyTuplePanic(err)) res = undefined;
+      else throw err;
     }
+    typeAtLocCache.set(node, res);
+    return res;
+  };
+
+  const getSymbolAtLocation = (node: Node): TsSymbol | undefined => {
+    assertActive();
+    if (symAtLocCache.has(node)) return symAtLocCache.get(node);
+    const res = checker.getSymbolAtLocation(node);
+    symAtLocCache.set(node, res);
+    return res;
   };
 
   const getTypeFromTypeNode = (node: ast.TypeNode): Type | undefined => {
+    assertActive();
+    if (typeFromNodeCache.has(node)) return typeFromNodeCache.get(node);
+    let res: Type | undefined;
     try {
-      return checker.getTypeFromTypeNode(node);
+      res = checker.getTypeFromTypeNode(node);
     } catch (err) {
-      if (isTsgoEmptyTuplePanic(err)) return undefined;
-      throw err;
+      if (isTsgoEmptyTuplePanic(err)) res = undefined;
+      else throw err;
     }
+    typeFromNodeCache.set(node, res);
+    return res;
   };
 
   const isAssignableTo = (source: Type, target: Type): boolean => {
+    assertActive();
     try {
       return checker.isTypeAssignableTo(source, target);
     } catch (err) {
@@ -526,8 +688,10 @@ function buildProjectHost(
       cache: Map<number, boolean>,
     ) => boolean,
   ): ((type: Type) => boolean) => {
+    assertActive();
     const cache = new Map<number, boolean>();
     return (root: Type): boolean => {
+      assertActive();
       const hit = cache.get(root.id);
       if (hit !== undefined) return hit;
       const res = evalRoot(root, new Set<number>(), cache);
@@ -537,25 +701,35 @@ function buildProjectHost(
   };
 
   const resolveAliased = (sym: TsSymbol): TsSymbol => {
+    assertActive();
     if ((sym.flags & SymbolFlags.Alias) === 0) return sym;
+    const hit = aliasedSymCache.get(sym.id);
+    if (hit !== undefined) return hit;
     const aliased = checker.getAliasedSymbol(sym);
-    return checker.isUnknownSymbol(aliased) ? sym : aliased;
+    const resolved = checker.isUnknownSymbol(aliased) ? sym : aliased;
+    aliasedSymCache.set(sym.id, resolved);
+    return resolved;
   };
 
-  const getNonNullableType = (t: Type): Type => checker.getNonNullableType(t) ?? t;
-
-  const getPropertyOfType = (type: Type, name: string): TsSymbol | undefined =>
-    checker.getPropertyOfType(getNonNullableType(type), name);
-
   return {
-    timings,
-    checker,
-    emitter,
+    get timings() {
+      return timingsRef.current;
+    },
+    get checker() {
+      assertActive();
+      return checker;
+    },
+    get emitter() {
+      assertActive();
+      return emitter;
+    },
     getSourceFile(filePath) {
-      return program.getSourceFile(resolve(filePath));
+      assertActive();
+      return program.getSourceFile(safeRealpath(filePath)) ?? program.getSourceFile(resolve(filePath));
     },
     getSyntacticDiagnostics(filePath) {
-      return program.getSyntacticDiagnostics(resolve(filePath)).map((d) => ({
+      assertActive();
+      return program.getSyntacticDiagnostics(resolveProgramFile(filePath)).map((d) => ({
         pos: d.pos,
         end: d.end,
         code: d.code,
@@ -563,8 +737,9 @@ function buildProjectHost(
       }));
     },
     getSemanticDiagnostics(filePath) {
+      assertActive();
       const s0 = performance.now();
-      const raw = program.getSemanticDiagnostics(resolve(filePath));
+      const raw = program.getSemanticDiagnostics(resolveProgramFile(filePath));
       const s1 = performance.now();
       return {
         diags: raw.map((d) => ({ pos: d.pos, end: d.end, code: d.code, text: d.text })),
@@ -572,18 +747,48 @@ function buildProjectHost(
       };
     },
     batchGetTypes(nodes) {
+      assertActive();
       if (nodes.length === 0) return { types: [], elapsedMs: 0 };
-      const b0 = performance.now();
-      const types = fetchTypesResilient(nodes);
-      const b1 = performance.now();
-      return { types, elapsedMs: b1 - b0 };
+      const missing: Node[] = [];
+      const seenMissing = new Set<Node>();
+      for (const n of nodes) {
+        if (!typeAtLocCache.has(n) && !seenMissing.has(n)) {
+          seenMissing.add(n);
+          missing.push(n);
+        }
+      }
+      let elapsedMs = 0;
+      if (missing.length > 0) {
+        const b0 = performance.now();
+        const fetched = fetchTypesResilient(missing);
+        elapsedMs = performance.now() - b0;
+        for (let i = 0; i < missing.length; i++) {
+          typeAtLocCache.set(missing[i]!, fetched[i]);
+        }
+      }
+      return { types: nodes.map((n) => typeAtLocCache.get(n)), elapsedMs };
     },
     batchGetSymbols(nodes) {
+      assertActive();
       if (nodes.length === 0) return { symbols: [], elapsedMs: 0 };
-      const b0 = performance.now();
-      const symbols = checker.getSymbolAtLocation(nodes);
-      const b1 = performance.now();
-      return { symbols, elapsedMs: b1 - b0 };
+      const missing: Node[] = [];
+      const seenMissing = new Set<Node>();
+      for (const n of nodes) {
+        if (!symAtLocCache.has(n) && !seenMissing.has(n)) {
+          seenMissing.add(n);
+          missing.push(n);
+        }
+      }
+      let elapsedMs = 0;
+      if (missing.length > 0) {
+        const b0 = performance.now();
+        const fetched = checker.getSymbolAtLocation(missing);
+        elapsedMs = performance.now() - b0;
+        for (let i = 0; i < missing.length; i++) {
+          symAtLocCache.set(missing[i]!, fetched[i]);
+        }
+      }
+      return { symbols: nodes.map((n) => symAtLocCache.get(n)), elapsedMs };
     },
     isFromDefaultLibrary,
     isPureDefaultLibrarySymbol,
@@ -594,11 +799,15 @@ function buildProjectHost(
     isUnknownType: (t) => (t.flags & TypeFlags.Unknown) !== 0,
     isEvolvingArrayType,
     getTupleTarget,
-    getSymbolAtLocation: (node) => checker.getSymbolAtLocation(node),
-    getShorthandValueSymbol: (node) => checker.getShorthandAssignmentValueSymbol(node),
+    getSymbolAtLocation,
+    getShorthandValueSymbol: (node) => {
+      assertActive();
+      return checker.getShorthandAssignmentValueSymbol(node);
+    },
     getDeclaredSymbolType,
     getDeclaredTypeOfNode(node) {
-      const sym = checker.getSymbolAtLocation(node);
+      assertActive();
+      const sym = getSymbolAtLocation(node);
       if (!sym) return undefined;
       const t = checker.getDeclaredTypeOfSymbol(sym);
       return isErrorType(t) ? undefined : t;
@@ -610,9 +819,14 @@ function buildProjectHost(
     isAssignableTo,
     resolveAliased,
     getPropertyOfType,
-    getResolvedCallSourcePath: (callNode) => checker.getResolvedSignature(callNode)?.declaration?.path,
-    typeToString: (t, enclosingDecl) =>
-      checker.typeToString(t, enclosingDecl, NodeBuilderFlags.NoTruncation),
+    getResolvedCallSourcePath: (callNode) => {
+      assertActive();
+      return checker.getResolvedSignature(callNode)?.declaration?.path;
+    },
+    typeToString: (t, enclosingDecl) => {
+      assertActive();
+      return checker.typeToString(t, enclosingDecl, NodeBuilderFlags.NoTruncation);
+    },
     makeCachedTypePredicate,
     close: onClose,
   };
@@ -647,34 +861,49 @@ export function createTsSession(cwd?: string): TsHostSession {
   const virtualFiles = new Map<string, string>();
   const fs: FileSystem = {
     readFile(fileName) {
-      return virtualFiles.get(resolve(fileName));
+      if (virtualFiles.size === 0) return undefined;
+      return virtualFiles.get(canonicalPath(fileName)) ?? virtualFiles.get(resolve(fileName));
     },
     fileExists(fileName) {
-      return virtualFiles.has(resolve(fileName)) ? true : undefined;
+      if (virtualFiles.size === 0) return undefined;
+      return virtualFiles.has(canonicalPath(fileName)) || virtualFiles.has(resolve(fileName))
+        ? true
+        : undefined;
     },
   };
 
   let api: API | undefined;
   let snap: Snapshot | undefined;
-  let startupMs = 0;
+  let pendingStartupMs = 0;
+  let snapshotState = { active: true };
+  const cachedHostsByCfg = new Map<
+    string,
+    { readonly host: TsProjectHost; readonly timingsRef: { current: HostTimings } }
+  >();
   const openedRealProjects = new Set<string>();
   const excludedFromRealProject = new Map<string, Set<string>>();
   const virtualByDir = new Map<string, { configPath: string; files: Set<string> }>();
 
-  const markExcluded = (cfg: string, absFile: string): void => {
+  const invalidateCurrentSnapshotHosts = (): void => {
+    snapshotState.active = false;
+    snapshotState = { active: true };
+    cachedHostsByCfg.clear();
+  };
+
+  const markExcluded = (cfg: string, realFile: string): void => {
     let set = excludedFromRealProject.get(cfg);
     if (!set) {
       set = new Set<string>();
       excludedFromRealProject.set(cfg, set);
     }
-    set.add(absFile);
+    set.add(realFile);
   };
 
   const ensureApi = (): API => {
     if (!api) {
       const t0 = performance.now();
-      api = new API({ cwd: cwd ? resolve(cwd) : process.cwd(), fs });
-      startupMs = performance.now() - t0;
+      api = new API({ cwd: cwd ? canonicalPath(cwd) : process.cwd(), fs });
+      pendingStartupMs = performance.now() - t0;
     }
     return api;
   };
@@ -687,22 +916,44 @@ export function createTsSession(cwd?: string): TsHostSession {
     const t0 = performance.now();
     const next = client.updateSnapshot(params);
     const elapsedMs = performance.now() - t0;
+    invalidateCurrentSnapshotHosts();
     snap = next;
     prev?.dispose();
     return { snap: next, elapsedMs };
   };
 
+  const applyVirtualFsUpdate = (
+    updates: ReadonlyMap<string, string | undefined>,
+    params: Parameters<API["updateSnapshot"]>[0],
+  ): number => {
+    const prevSnapshots: [string, string | undefined][] = [];
+    for (const [cfgPath, nextJson] of updates) {
+      prevSnapshots.push([cfgPath, virtualFiles.get(cfgPath)]);
+      if (nextJson === undefined) virtualFiles.delete(cfgPath);
+      else virtualFiles.set(cfgPath, nextJson);
+    }
+    try {
+      return applySnapshotUpdate(params).elapsedMs;
+    } catch (err) {
+      for (const [cfgPath, prevJson] of prevSnapshots) {
+        if (prevJson === undefined) virtualFiles.delete(cfgPath);
+        else virtualFiles.set(cfgPath, prevJson);
+      }
+      throw err;
+    }
+  };
+
   return {
     openForFiles(filePaths, explicitTsconfig) {
-      const absFiles = filePaths.map((f) => resolve(f));
-      const absExplicit = explicitTsconfig ? resolve(explicitTsconfig) : undefined;
+      const normalized = filePaths.map((f) => ({ absFile: resolve(f), realFile: canonicalPath(f) }));
+      const absExplicit = explicitTsconfig ? canonicalPath(explicitTsconfig) : undefined;
       let snapshotMs = 0;
 
-      const candidateConfigByFile = new Map<string, string | undefined>();
+      const candidateConfigByReal = new Map<string, string | undefined>();
       const neededRealConfigs = new Set<string>();
-      for (const absFile of absFiles) {
-        const cfg = absExplicit ?? findNearestTsconfig(dirname(absFile));
-        candidateConfigByFile.set(absFile, cfg);
+      for (const { realFile } of normalized) {
+        const cfg = absExplicit ?? findNearestTsconfig(dirname(realFile));
+        candidateConfigByReal.set(realFile, cfg);
         if (cfg && !openedRealProjects.has(cfg)) {
           neededRealConfigs.add(cfg);
         }
@@ -720,13 +971,13 @@ export function createTsSession(cwd?: string): TsHostSession {
       // If an already-opened real project does not yet contain a newly created file on disk,
       // refresh once with `fileChanges.created` unless this file was already recorded as excluded.
       const newlyCreatedForRealProjects = new Set<string>();
-      for (const absFile of absFiles) {
-        const realCfg = candidateConfigByFile.get(absFile);
+      for (const { realFile } of normalized) {
+        const realCfg = candidateConfigByReal.get(realFile);
         if (!realCfg || neededRealConfigs.has(realCfg)) continue;
-        if (excludedFromRealProject.get(realCfg)?.has(absFile)) continue;
+        if (excludedFromRealProject.get(realCfg)?.has(realFile)) continue;
         const project = snap?.getProject(realCfg);
-        if (!project?.program.getSourceFile(absFile) && existsSync(absFile)) {
-          newlyCreatedForRealProjects.add(absFile);
+        if (!project?.program.getSourceFile(realFile) && existsSync(realFile)) {
+          newlyCreatedForRealProjects.add(realFile);
         }
       }
       if (newlyCreatedForRealProjects.size > 0) {
@@ -736,79 +987,122 @@ export function createTsSession(cwd?: string): TsHostSession {
         }).elapsedMs;
       }
 
-      const assignedConfigByFile = new Map<string, string>();
+      const assignedConfigByReal = new Map<string, string>();
       const neededVirtualByDir = new Map<string, Set<string>>();
+      const promotedFromVirtualByDir = new Map<string, Set<string>>();
 
-      for (const absFile of absFiles) {
-        const realCfg = candidateConfigByFile.get(absFile);
+      for (const { realFile } of normalized) {
+        const realCfg = candidateConfigByReal.get(realFile);
         if (realCfg) {
           const project = snap?.getProject(realCfg);
-          if (project?.program.getSourceFile(absFile)) {
-            excludedFromRealProject.get(realCfg)?.delete(absFile);
-            assignedConfigByFile.set(absFile, realCfg);
+          if (project?.program.getSourceFile(realFile)) {
+            excludedFromRealProject.get(realCfg)?.delete(realFile);
+            assignedConfigByReal.set(realFile, realCfg);
+            const vDir = dirname(realFile);
+            if (virtualByDir.get(vDir)?.files.has(realFile)) {
+              let set = promotedFromVirtualByDir.get(vDir);
+              if (!set) {
+                set = new Set<string>();
+                promotedFromVirtualByDir.set(vDir, set);
+              }
+              set.add(realFile);
+            }
             continue;
           }
           if (absExplicit) {
-            throw new Error(`ts-host: source file not found in project: ${absFile}`);
+            throw new Error(`ts-host: source file not found in project: ${realFile}`);
           }
-          markExcluded(realCfg, absFile);
+          markExcluded(realCfg, realFile);
         }
-        const dir = dirname(absFile);
+        const dir = dirname(realFile);
         let dirSet = neededVirtualByDir.get(dir);
         if (!dirSet) {
           dirSet = new Set<string>();
           neededVirtualByDir.set(dir, dirSet);
         }
-        dirSet.add(absFile);
+        dirSet.add(realFile);
       }
 
+      // Compute pending virtual project updates without mutating `virtualByDir` until snapshot succeeds.
       const openVirtual: string[] = [];
       const changedVirtual: string[] = [];
+      const closeVirtual: string[] = [];
+      const virtualFsUpdates = new Map<string, string | undefined>();
+      const nextVirtualEntries = new Map<string, { configPath: string; files: Set<string> } | undefined>();
 
-      for (const [dir, dirFiles] of neededVirtualByDir) {
-        let entry = virtualByDir.get(dir);
-        const isNew = !entry;
-        if (!entry) {
-          entry = {
-            configPath: join(dir, ".triad.virtual.tsconfig.json"),
-            files: new Set<string>(),
-          };
-          virtualByDir.set(dir, entry);
-        }
-        let modified = isNew;
-        for (const f of dirFiles) {
-          if (!entry.files.has(f)) {
-            entry.files.add(f);
-            modified = true;
+      const affectedDirs = new Set<string>([
+        ...neededVirtualByDir.keys(),
+        ...promotedFromVirtualByDir.keys(),
+      ]);
+
+      for (const dir of affectedDirs) {
+        const existing = virtualByDir.get(dir);
+        const added = neededVirtualByDir.get(dir);
+        const removed = promotedFromVirtualByDir.get(dir);
+        const nextFiles = new Set<string>(existing?.files ?? []);
+        let modified = !existing && (added?.size ?? 0) > 0;
+        if (removed) {
+          for (const f of removed) {
+            if (nextFiles.delete(f)) modified = true;
           }
-          assignedConfigByFile.set(f, entry.configPath);
         }
-        if (modified) {
-          virtualFiles.set(entry.configPath, makeVirtualConfigJson(dir, entry.files));
-          if (isNew) {
-            openVirtual.push(entry.configPath);
-          } else {
-            changedVirtual.push(entry.configPath);
+        if (added) {
+          for (const f of added) {
+            if (!nextFiles.has(f)) {
+              nextFiles.add(f);
+              modified = true;
+            }
           }
+        }
+        const configPath = existing?.configPath ?? join(dir, ".triad.virtual.tsconfig.json");
+        if (added) {
+          for (const f of added) {
+            assignedConfigByReal.set(f, configPath);
+          }
+        }
+        if (!modified) continue;
+        if (nextFiles.size === 0) {
+          if (existing) {
+            closeVirtual.push(configPath);
+            virtualFsUpdates.set(configPath, undefined);
+            nextVirtualEntries.set(dir, undefined);
+          }
+        } else {
+          virtualFsUpdates.set(configPath, makeVirtualConfigJson(dir, nextFiles));
+          nextVirtualEntries.set(dir, { configPath, files: nextFiles });
+          if (!existing) openVirtual.push(configPath);
+          else changedVirtual.push(configPath);
         }
       }
 
-      if (openVirtual.length > 0 || changedVirtual.length > 0) {
-        snapshotMs += applySnapshotUpdate({
+      if (openVirtual.length > 0 || changedVirtual.length > 0 || closeVirtual.length > 0) {
+        api?.clearSourceFileCache();
+        const fileChanges: { created?: string[]; changed?: string[]; deleted?: string[] } = {};
+        if (openVirtual.length > 0) fileChanges.created = openVirtual;
+        if (changedVirtual.length > 0) fileChanges.changed = changedVirtual;
+        if (closeVirtual.length > 0) fileChanges.deleted = closeVirtual;
+        snapshotMs += applyVirtualFsUpdate(virtualFsUpdates, {
           ...(openVirtual.length > 0 ? { openProjects: openVirtual } : {}),
-          ...(changedVirtual.length > 0 ? { fileChanges: { changed: changedVirtual } } : {}),
-        }).elapsedMs;
+          ...(closeVirtual.length > 0 ? { closeProjects: closeVirtual } : {}),
+          fileChanges,
+        });
+        for (const [dir, nextEntry] of nextVirtualEntries) {
+          if (nextEntry === undefined) virtualByDir.delete(dir);
+          else virtualByDir.set(dir, nextEntry);
+        }
       }
 
       const currentSnap = snap!;
+      const reportStartupMs = pendingStartupMs;
+      pendingStartupMs = 0;
+      const currentState = snapshotState;
       const hostsByFile = new Map<string, TsProjectHost>();
-      const projectHosts = new Map<string, TsProjectHost>();
       const configDiagnostics: Diagnostic[] = [];
       const configDiagsByCfg = new Map<string, readonly Diagnostic[]>();
       const configDiagnosticsByFile = new Map<string, readonly Diagnostic[]>();
 
-      for (const absFile of absFiles) {
-        const cfgPath = assignedConfigByFile.get(absFile)!;
+      for (const { absFile, realFile } of normalized) {
+        const cfgPath = assignedConfigByReal.get(realFile)!;
         const project = currentSnap.getProject(cfgPath);
         if (!project) {
           throw new Error(`ts-host: failed to load project for ${cfgPath}`);
@@ -822,12 +1116,16 @@ export function createTsSession(cwd?: string): TsHostSession {
           configDiagnostics.push(...cfgDiags);
         }
         configDiagnosticsByFile.set(absFile, cfgDiags);
-        let host = projectHosts.get(cfgPath);
-        if (!host) {
-          host = buildProjectHost(project, { startupMs, snapshotMs }, () => {});
-          projectHosts.set(cfgPath, host);
+        let cached = cachedHostsByCfg.get(cfgPath);
+        if (!cached) {
+          const timingsRef = { current: { startupMs: reportStartupMs, snapshotMs } };
+          const host = buildProjectHost(project, timingsRef, () => {}, () => currentState.active);
+          cached = { host, timingsRef };
+          cachedHostsByCfg.set(cfgPath, cached);
+        } else {
+          cached.timingsRef.current = { startupMs: reportStartupMs, snapshotMs };
         }
-        hostsByFile.set(absFile, host);
+        hostsByFile.set(absFile, cached.host);
       }
 
       return { hostsByFile, configDiagnostics, configDiagnosticsByFile };
@@ -835,55 +1133,93 @@ export function createTsSession(cwd?: string): TsHostSession {
 
     invalidateFiles(filePaths) {
       if (!api || filePaths.length === 0) return;
-      const absPaths = filePaths.map((p) => resolve(p));
-      for (const absPath of absPaths) {
-        if (excludedFromRealProject.has(absPath)) {
-          excludedFromRealProject.delete(absPath);
+      const realPaths = [...new Set(filePaths.map((p) => canonicalPath(p)))];
+      const closeProjects: string[] = [];
+      const closedRealConfigs: string[] = [];
+      const deletedFiles: string[] = [];
+      const changedFiles: string[] = [];
+      const virtualRemovalsByDir = new Map<string, Set<string>>();
+
+      for (const realPath of realPaths) {
+        if (!existsSync(realPath)) {
+          deletedFiles.push(realPath);
+          if (openedRealProjects.has(realPath)) {
+            closeProjects.push(realPath);
+            closedRealConfigs.push(realPath);
+          } else {
+            const vDir = dirname(realPath);
+            if (virtualByDir.get(vDir)?.files.has(realPath)) {
+              let set = virtualRemovalsByDir.get(vDir);
+              if (!set) {
+                set = new Set<string>();
+                virtualRemovalsByDir.set(vDir, set);
+              }
+              set.add(realPath);
+            }
+          }
+        } else {
+          changedFiles.push(realPath);
+        }
+      }
+
+      const virtualFsUpdates = new Map<string, string | undefined>();
+      const nextVirtualEntries = new Map<string, { configPath: string; files: Set<string> } | undefined>();
+      for (const [dir, removed] of virtualRemovalsByDir) {
+        const existing = virtualByDir.get(dir);
+        if (!existing) continue;
+        const nextFiles = new Set<string>(existing.files);
+        for (const f of removed) nextFiles.delete(f);
+        if (nextFiles.size === 0) {
+          closeProjects.push(existing.configPath);
+          deletedFiles.push(existing.configPath);
+          virtualFsUpdates.set(existing.configPath, undefined);
+          nextVirtualEntries.set(dir, undefined);
+        } else {
+          changedFiles.push(existing.configPath);
+          virtualFsUpdates.set(existing.configPath, makeVirtualConfigJson(dir, nextFiles));
+          nextVirtualEntries.set(dir, { configPath: existing.configPath, files: nextFiles });
+        }
+      }
+
+      api.clearSourceFileCache();
+      const fileChanges: { changed?: string[]; deleted?: string[] } = {};
+      if (changedFiles.length > 0) fileChanges.changed = changedFiles;
+      if (deletedFiles.length > 0) fileChanges.deleted = deletedFiles;
+      applyVirtualFsUpdate(virtualFsUpdates, {
+        ...(closeProjects.length > 0 ? { closeProjects } : {}),
+        ...(changedFiles.length > 0 || deletedFiles.length > 0 ? { fileChanges } : {}),
+      });
+
+      for (const cfg of closedRealConfigs) {
+        openedRealProjects.delete(cfg);
+        excludedFromRealProject.delete(cfg);
+      }
+      for (const realPath of realPaths) {
+        if (excludedFromRealProject.has(realPath)) {
+          excludedFromRealProject.delete(realPath);
         } else {
           for (const set of excludedFromRealProject.values()) {
-            set.delete(absPath);
+            set.delete(realPath);
           }
         }
       }
-      api.clearSourceFileCache();
-      applySnapshotUpdate({
-        fileChanges: { changed: absPaths },
-      });
+      for (const [dir, nextEntry] of nextVirtualEntries) {
+        if (nextEntry === undefined) virtualByDir.delete(dir);
+        else virtualByDir.set(dir, nextEntry);
+      }
     },
 
     close() {
+      invalidateCurrentSnapshotHosts();
       snap?.dispose();
       snap = undefined;
       api?.close();
       api = undefined;
+      pendingStartupMs = 0;
       openedRealProjects.clear();
       excludedFromRealProject.clear();
       virtualByDir.clear();
       virtualFiles.clear();
     },
   };
-}
-
-export function openTsProject(tsconfigPath: string): TsProjectHost {
-  const absConfig = resolve(tsconfigPath);
-  const t0 = performance.now();
-  const api = new API({ cwd: dirname(absConfig) });
-  const t1 = performance.now();
-  const snap = api.updateSnapshot({ openProjects: [absConfig] });
-  const t2 = performance.now();
-
-  const project = snap.getProject(absConfig) ?? snap.getProjects()[0];
-  if (!project) {
-    snap.dispose();
-    api.close();
-    throw new Error(`ts-host: failed to load project for ${absConfig}`);
-  }
-  return buildProjectHost(
-    project,
-    { startupMs: t1 - t0, snapshotMs: t2 - t1 },
-    () => {
-      snap.dispose();
-      api.close();
-    },
-  );
 }

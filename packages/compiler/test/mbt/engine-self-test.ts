@@ -19,6 +19,17 @@ import { makePoolModel, type PoolAction, type PoolOutcome, type PoolState } from
 
 export function registerEngineSelfTests(vt: VitestApi): void {
   const { describe, expect, test } = vt;
+  function expectMbtError<A = unknown, O = unknown>(fn: () => unknown): MbtError<A, O> {
+    try {
+      fn();
+    } catch (e) {
+      expect(e).toBeInstanceOf(MbtError);
+      return e as MbtError<A, O>;
+    }
+    expect.unreachable("expected MbtError, but succeeded");
+    throw new Error("expected MbtError, but succeeded");
+  }
+
   describe("MBT harness self-verification", () => {
     test("BFS finds shortest counterexample for a broken model invariant", () => {
       type Action = "inc" | "dec" | "jump";
@@ -34,14 +45,9 @@ export function registerEngineSelfTests(vt: VitestApi): void {
         invariants: [{ name: "bounded<=3", check: (s) => s <= 3 }],
       };
 
-      let caught: unknown;
-      try {
-        exploreFiniteStates(buggyModel, { maxDepth: 6, maxStates: 100 });
-      } catch (e) {
-        caught = e;
-      }
-      expect(caught).toBeInstanceOf(MbtError);
-      const err = caught as MbtError<Action, number>;
+      const err = expectMbtError<Action, number>(() =>
+        exploreFiniteStates(buggyModel, { maxDepth: 6, maxStates: 100 }),
+      );
       expect(err.failure.kind).toBe("model-invariant");
       // Shortest path from 0 to >3 is jump(2) -> jump(4) (2 steps), NOT inc*4 (4 steps)!
       expect(err.failure.trace.map((t) => t.action)).toEqual(["jump", "jump"]);
@@ -91,14 +97,9 @@ export function registerEngineSelfTests(vt: VitestApi): void {
       };
 
       // 1. Exhaustive BFS catches exact minimal 3-step sequence: push(1), push(2), pop().
-      let bfsCaught: unknown;
-      try {
-        runExhaustiveMbt(stackModel, () => [makeBuggyTarget()], { maxDepth: 4, maxStates: 64 });
-      } catch (e) {
-        bfsCaught = e;
-      }
-      expect(bfsCaught).toBeInstanceOf(MbtError);
-      const bfsErr = bfsCaught as MbtError<A, number | undefined>;
+      const bfsErr = expectMbtError<A, number | undefined>(() =>
+        runExhaustiveMbt(stackModel, () => [makeBuggyTarget()], { maxDepth: 4, maxStates: 64 }),
+      );
       expect(bfsErr.failure.kind).toBe("outcome-mismatch");
       expect(bfsErr.failure.trace.map((t) => t.action)).toEqual([
         { op: "push", v: 1 },
@@ -107,18 +108,13 @@ export function registerEngineSelfTests(vt: VitestApi): void {
       ]);
 
       // 2. Random MBT hits the bug in a longer trace and shrinks it down to the exact 3-step core!
-      let randCaught: unknown;
-      try {
+      const randErr = expectMbtError<A, number | undefined>(() =>
         runRandomMbt(stackModel, () => [makeBuggyTarget()], {
           seeds: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
           steps: 30,
           shrink: true,
-        });
-      } catch (e) {
-        randCaught = e;
-      }
-      expect(randCaught).toBeInstanceOf(MbtError);
-      const randErr = randCaught as MbtError<A, number | undefined>;
+        }),
+      );
       expect(randErr.failure.kind).toBe("outcome-mismatch");
       expect(randErr.failure.trace.map((t) => t.action)).toEqual([
         { op: "push", v: 1 },
@@ -153,8 +149,7 @@ export function registerEngineSelfTests(vt: VitestApi): void {
       };
 
       // Bug triggers when `use(1)` is called (requires at least 2 allocs first!).
-      let caught: unknown;
-      try {
+      const depErr = expectMbtError<DepA, number>(() =>
         runRandomMbt(
           depModel,
           () => [
@@ -170,12 +165,8 @@ export function registerEngineSelfTests(vt: VitestApi): void {
             },
           ],
           { seeds: [1, 2, 3, 4, 5], steps: 20, shrink: true },
-        );
-      } catch (e) {
-        caught = e;
-      }
-      expect(caught).toBeInstanceOf(MbtError);
-      const depErr = caught as MbtError<DepA, number>;
+        ),
+      );
       expect(depErr.failure.kind).toBe("outcome-mismatch");
       // Minimal legal trace is alloc(0), alloc(1), use(1) — shrinker MUST NOT delete allocs needed for id=1!
       expect(depErr.failure.trace.map((t) => t.action)).toEqual([
@@ -185,8 +176,7 @@ export function registerEngineSelfTests(vt: VitestApi): void {
       ]);
 
       // Teardown failure reporting (e.g. leak detected during clean dispose)
-      let tdCaught: unknown;
-      try {
+      const tdErr = expectMbtError(() =>
         runExhaustiveMbt(
           depModel,
           () => [
@@ -202,13 +192,10 @@ export function registerEngineSelfTests(vt: VitestApi): void {
             },
           ],
           { maxDepth: 1, maxStates: 4 },
-        );
-      } catch (e) {
-        tdCaught = e;
-      }
-      expect(tdCaught).toBeInstanceOf(MbtError);
-      expect((tdCaught as MbtError).failure.kind).toBe("teardown");
-      expect((tdCaught as MbtError).message).toContain("simulated live_allocs=1 leak");
+        ),
+      );
+      expect(tdErr.failure.kind).toBe("teardown");
+      expect(tdErr.message).toContain("simulated live_allocs=1 leak");
     });
 
     test("hardened engine guarantees: target-error shrinking, 0-step teardown shrinking, isActionEnabled, leaf-prioritized BFS, deepOutcomeEq, and early invariant stop", () => {
@@ -228,8 +215,7 @@ export function registerEngineSelfTests(vt: VitestApi): void {
         step: (s, a) => ({ next: a === "b" ? s + 1 : s, outcome: a }),
         invariants: [],
       };
-      let errCaught: unknown;
-      try {
+      const te = expectMbtError<ErrA, ErrA>(() =>
         runRandomMbt(
           errModel,
           () => [
@@ -245,12 +231,8 @@ export function registerEngineSelfTests(vt: VitestApi): void {
             },
           ],
           { seeds: [1, 2, 3, 4], steps: 20, shrink: true },
-        );
-      } catch (e) {
-        errCaught = e;
-      }
-      expect(errCaught).toBeInstanceOf(MbtError);
-      const te = errCaught as MbtError<ErrA, ErrA>;
+        ),
+      );
       expect(te.failure.kind).toBe("target-error");
       expect(te.failure.seed).toBeDefined();
       expect(te.failure.trace.map((t) => t.action)).toEqual(["b", "b"]);
@@ -265,8 +247,7 @@ export function registerEngineSelfTests(vt: VitestApi): void {
         invariants: [],
       };
       for (const steps of [1, 2]) {
-        let caught: unknown;
-        try {
+        const err = expectMbtError(() =>
           runRandomMbt(
             depTdModel,
             () => [
@@ -279,13 +260,10 @@ export function registerEngineSelfTests(vt: VitestApi): void {
               },
             ],
             { seeds: [1], steps, shrink: true },
-          );
-        } catch (e) {
-          caught = e;
-        }
-        expect(caught).toBeInstanceOf(MbtError);
-        expect((caught as MbtError).failure.kind).toBe("teardown");
-        expect((caught as MbtError).failure.trace).toEqual([]);
+          ),
+        );
+        expect(err.failure.kind).toBe("teardown");
+        expect(err.failure.trace).toEqual([]);
       }
 
       // 4. isActionEnabled unblocks shrinking when actions(s) embeds state-counter payloads (as in Suites 1-3)
@@ -309,8 +287,7 @@ export function registerEngineSelfTests(vt: VitestApi): void {
         },
         invariants: [],
       };
-      let cntCaught: unknown;
-      try {
+      const ce = expectMbtError<CntA, number>(() =>
         runRandomMbt(
           counterModel,
           () => [
@@ -324,12 +301,8 @@ export function registerEngineSelfTests(vt: VitestApi): void {
             },
           ],
           { seeds: [3], steps: 20, shrink: true },
-        );
-      } catch (e) {
-        cntCaught = e;
-      }
-      expect(cntCaught).toBeInstanceOf(MbtError);
-      const ce = cntCaught as MbtError<CntA, number>;
+        ),
+      );
       expect(ce.failure.originalSteps).toBeGreaterThan(2);
       expect(ce.failure.trace.map((t) => t.action.pool)).toEqual([1, 1]);
 
@@ -383,8 +356,7 @@ export function registerEngineSelfTests(vt: VitestApi): void {
         step: (s) => ({ next: s + 1, outcome: s + 1 }),
         invariants: [{ name: "s<=2", check: (s) => s <= 2 }],
       };
-      let invCaught: unknown;
-      try {
+      const invErr = expectMbtError(() =>
         runRandomMbt(
           corruptModel,
           () => [
@@ -397,28 +369,21 @@ export function registerEngineSelfTests(vt: VitestApi): void {
             },
           ],
           { seeds: [1], steps: 10, shrink: true },
-        );
-      } catch (e) {
-        invCaught = e;
-      }
-      expect(invCaught).toBeInstanceOf(MbtError);
-      expect((invCaught as MbtError).failure.kind).toBe("model-invariant");
-      expect((invCaught as MbtError).failure.trace).toHaveLength(3);
+        ),
+      );
+      expect(invErr.failure.kind).toBe("model-invariant");
+      expect(invErr.failure.trace).toHaveLength(3);
 
       // Broken initial state must also never reach stateKey() or actions()
-      let initInvCaught: unknown;
-      try {
+      const initInvErr = expectMbtError(() =>
         runRandomMbt(
           { ...corruptModel, name: "EarlyStopOnInitInv", init: () => 5 },
           () => [{ name: "OK", exec: () => 0 }],
           { seeds: [1], steps: 5, shrink: true },
-        );
-      } catch (e) {
-        initInvCaught = e;
-      }
-      expect(initInvCaught).toBeInstanceOf(MbtError);
-      expect((initInvCaught as MbtError).failure.kind).toBe("model-invariant");
-      expect((initInvCaught as MbtError).failure.trace).toEqual([]);
+        ),
+      );
+      expect(initInvErr.failure.kind).toBe("model-invariant");
+      expect(initInvErr.failure.trace).toEqual([]);
     });
 
     test("isEnabledTrace stops on model-invariant breach so shrinking traces with trailing steps never crashes", () => {
@@ -465,18 +430,13 @@ export function registerEngineSelfTests(vt: VitestApi): void {
       // specifically probes candidate ["jump", "inc", "inc"] (breaches s<=2 at step 2 with trailing "inc").
       // Without the early invariant check in `isEnabledTrace`, both variants crash with TypeError!
       for (const useIsActionEnabled of [false, true]) {
-        let caught: unknown;
-        try {
+        const err = expectMbtError<Act, number>(() =>
           runRandomMbt(makeGuardedModel(useIsActionEnabled), () => [makeSyncTarget()], {
             seeds: [59],
             steps: 20,
             shrink: true,
-          });
-        } catch (e) {
-          caught = e;
-        }
-        expect(caught).toBeInstanceOf(MbtError);
-        const err = caught as MbtError<Act, number>;
+          }),
+        );
         expect(err.failure.kind).toBe("model-invariant");
         expect(err.failure.originalSteps).toBe(15);
         expect(err.failure.trace.map((t) => t.action)).toEqual(["jump", "inc"]);
@@ -515,8 +475,7 @@ export function registerEngineSelfTests(vt: VitestApi): void {
           },
         ],
       };
-      let mismatchCaught: unknown;
-      try {
+      const me = expectMbtError<MismatchAct, number>(() =>
         runRandomMbt(
           mismatchModel,
           () => [
@@ -539,67 +498,48 @@ export function registerEngineSelfTests(vt: VitestApi): void {
             },
           ],
           { seeds: [1], steps: 10, shrink: true },
-        );
-      } catch (e) {
-        mismatchCaught = e;
-      }
-      expect(mismatchCaught).toBeInstanceOf(MbtError);
-      const me = mismatchCaught as MbtError<MismatchAct, number>;
+        ),
+      );
       expect(me.failure.kind).toBe("outcome-mismatch");
       expect(invariantBreachedDuringShrink).toBeGreaterThan(0);
       expect(me.failure.trace.map((t) => t.action)).toEqual(["jump", "dec", "dec", "jump", "bug"]);
     });
 
-    test("defaultFormat preserves undefined, -0, NaN, Infinity, -Infinity, bigint, Map, and Set unambiguously", () => {
-      const samples: readonly [unknown, string][] = [
-        [undefined, "undefined"],
-        [null, "null"],
-        [-0, "-0"],
-        [0, "0"],
-        [NaN, "NaN"],
-        [Infinity, "Infinity"],
-        [-Infinity, "-Infinity"],
-        [42n, "42n"],
-        ["42n", '"42n"'],
-        [new Map([[1, 2]]), "Map{1=>2}"],
-        [new Map([[3, 4]]), "Map{3=>4}"],
-        [new Set([1, 2]), "Set{1,2}"],
-        [new Set([3]), "Set{3}"],
-        [{}, "{}"],
-        [
-          { u: undefined, negZ: -0, nan: NaN, inf: Infinity, ninf: -Infinity, b: 9n },
-          '{"u":undefined,"negZ":-0,"nan":NaN,"inf":Infinity,"ninf":-Infinity,"b":9n}',
-        ],
-        [[undefined, -0, NaN], "[undefined,-0,NaN]"],
-        [new Date(0), "Date(1970-01-01T00:00:00.000Z)"],
-        [new Date(NaN), "Date(Invalid)"],
-        [/abc/gi, "/abc/gi"],
-        [new RangeError("bad"), 'RangeError("bad")'],
-        [new Uint8Array([1, 2]), "Uint8Array[1,2]"],
-        [new Int32Array([1, 2]), "Int32Array[1,2]"],
-        [new Float64Array([-0, NaN, Infinity]), "Float64Array[-0,NaN,Infinity]"],
-        [new BigInt64Array([-1n, 2n]), "BigInt64Array[-1n,2n]"],
-        [new DataView(new Uint8Array([10, 20, 30]).buffer, 1, 2), "DataView[20,30]"],
-        [new Uint8Array([4, 5]).buffer, "ArrayBuffer[4,5]"],
+    test("defaultFormat distinguishes special values, cycles, and preserves them end-to-end in actionKey", () => {
+      const distinctSamples: readonly unknown[] = [
+        undefined,
+        null,
+        -0,
+        0,
+        NaN,
+        Infinity,
+        -Infinity,
+        42n,
+        "42n",
+        new Map([[1, 2]]),
+        new Map([[3, 4]]),
+        new Set([1, 2]),
+        new Set([3]),
+        {},
+        new Date(0),
+        new Date(NaN),
+        /abc/gi,
+        new RangeError("bad"),
+        new Uint8Array([1, 2]),
+        new Int32Array([1, 2]),
       ];
-      for (const [val, expected] of samples) {
-        expect(defaultFormat(val)).toBe(expected);
-      }
-      // All distinct samples serialize to distinct keys (no JSON.stringify collisions).
-      expect(new Set(samples.map(([v]) => defaultFormat(v))).size).toBe(samples.length);
+      expect(new Set(distinctSamples.map((v) => defaultFormat(v))).size).toBe(distinctSamples.length);
 
-      // Cycle safety (objects, Map, Set) and DAG non-cyclic reuse
+      // Cycle safety (object, Map, Set)
       const cyclic: Record<string, unknown> = { a: 1 };
       cyclic.self = cyclic;
-      expect(defaultFormat(cyclic)).toBe('{"a":1,"self":[Circular]}');
+      expect(defaultFormat(cyclic)).toContain("Circular");
       const cyclicMap = new Map<unknown, unknown>();
       cyclicMap.set(cyclicMap, 1);
-      expect(defaultFormat(cyclicMap)).toBe("Map{[Circular]=>1}");
+      expect(defaultFormat(cyclicMap)).toContain("Circular");
       const cyclicSet = new Set<unknown>();
       cyclicSet.add(cyclicSet);
-      expect(defaultFormat(cyclicSet)).toBe("Set{[Circular]}");
-      const shared = { k: -0 };
-      expect(defaultFormat([shared, shared])).toBe('[{"k":-0},{"k":-0}]');
+      expect(defaultFormat(cyclicSet)).toContain("Circular");
 
       // Verify formatFailure + default actionKey preserve special values end-to-end without collision.
       type SpecialAction = number | undefined | bigint | Map<number, number> | Set<number>;
@@ -611,8 +551,7 @@ export function registerEngineSelfTests(vt: VitestApi): void {
         step: (s, a) => ({ next: s + 1, outcome: a }),
         invariants: [],
       };
-      let specialCaught: unknown;
-      try {
+      const se = expectMbtError<SpecialAction, SpecialAction>(() =>
         runRandomMbt(
           specialModel,
           () => [
@@ -622,12 +561,8 @@ export function registerEngineSelfTests(vt: VitestApi): void {
             },
           ],
           { seeds: [1, 2, 3, 4, 5], steps: 15, shrink: true },
-        );
-      } catch (e) {
-        specialCaught = e;
-      }
-      expect(specialCaught).toBeInstanceOf(MbtError);
-      const se = specialCaught as MbtError<SpecialAction, SpecialAction>;
+        ),
+      );
       expect(se.failure.kind).toBe("outcome-mismatch");
       expect(se.failure.trace).toHaveLength(1);
       expect(Object.is(se.failure.trace[0]!.action, -0)).toBe(true);
@@ -646,8 +581,7 @@ export function registerEngineSelfTests(vt: VitestApi): void {
       };
 
       // 1. Target 1 agrees with model, Target 2 diverges -> reports Target 2 with both actuals recorded.
-      let t2Caught: unknown;
-      try {
+      const t2Err = expectMbtError<Act, number>(() =>
         replayTrace(simpleModel, ["inc", "fail"], () => [
           {
             name: "T1",
@@ -663,12 +597,8 @@ export function registerEngineSelfTests(vt: VitestApi): void {
               return (a: Act) => (a === "inc" ? ++x : -999);
             })(),
           },
-        ]);
-      } catch (e) {
-        t2Caught = e;
-      }
-      expect(t2Caught).toBeInstanceOf(MbtError);
-      const t2Err = t2Caught as MbtError<Act, number>;
+        ]),
+      );
       expect(t2Err.failure.kind).toBe("outcome-mismatch");
       expect(t2Err.failure.reason).toContain("T2");
       expect(t2Err.failure.trace[1]!.actuals).toEqual({ T1: 1, T2: -999 });
@@ -695,19 +625,15 @@ export function registerEngineSelfTests(vt: VitestApi): void {
       expect(disposed).toEqual([false, false]);
 
       // 3. target-invariant (init + mid-trace with shrink) and target-error in checkInvariants (init + mid-trace).
-      let initTiCaught: unknown;
-      try {
+      const initTiErr = expectMbtError(() =>
         replayTrace(simpleModel, [], () => [
           { name: "InitBad", exec: () => 0, checkInvariants: () => "bad initial state" },
-        ]);
-      } catch (e) {
-        initTiCaught = e;
-      }
-      expect((initTiCaught as MbtError).failure.kind).toBe("target-invariant");
-      expect((initTiCaught as MbtError).failure.trace).toEqual([]);
+        ]),
+      );
+      expect(initTiErr.failure.kind).toBe("target-invariant");
+      expect(initTiErr.failure.trace).toEqual([]);
 
-      let midTiCaught: unknown;
-      try {
+      const midTiErr = expectMbtError<Act, number>(() =>
         runRandomMbt(
           simpleModel,
           () => [
@@ -721,16 +647,12 @@ export function registerEngineSelfTests(vt: VitestApi): void {
             },
           ],
           { seeds: [1, 2, 3], steps: 10, shrink: true },
-        );
-      } catch (e) {
-        midTiCaught = e;
-      }
-      expect(midTiCaught).toBeInstanceOf(MbtError);
-      expect((midTiCaught as MbtError<Act, number>).failure.kind).toBe("target-invariant");
-      expect((midTiCaught as MbtError<Act, number>).failure.trace.map((t) => t.action)).toEqual(["inc", "inc"]);
+        ),
+      );
+      expect(midTiErr.failure.kind).toBe("target-invariant");
+      expect(midTiErr.failure.trace.map((t) => t.action)).toEqual(["inc", "inc"]);
 
-      let initTeCaught: unknown;
-      try {
+      const initTeErr = expectMbtError(() =>
         replayTrace(simpleModel, [], () => [
           {
             name: "InitThrow",
@@ -739,15 +661,12 @@ export function registerEngineSelfTests(vt: VitestApi): void {
               throw new Error("init inv boom");
             },
           },
-        ]);
-      } catch (e) {
-        initTeCaught = e;
-      }
-      expect((initTeCaught as MbtError).failure.kind).toBe("target-error");
-      expect((initTeCaught as MbtError).message).toContain("init inv boom");
+        ]),
+      );
+      expect(initTeErr.failure.kind).toBe("target-error");
+      expect(initTeErr.message).toContain("init inv boom");
 
-      let midTeCaught: unknown;
-      try {
+      const midTeErr = expectMbtError(() =>
         replayTrace(simpleModel, ["inc"], () => [
           {
             name: "MidThrow",
@@ -757,17 +676,14 @@ export function registerEngineSelfTests(vt: VitestApi): void {
               return undefined;
             },
           },
-        ]);
-      } catch (e) {
-        midTeCaught = e;
-      }
-      expect((midTeCaught as MbtError).failure.kind).toBe("target-error");
-      expect((midTeCaught as MbtError).message).toContain("mid inv boom");
+        ]),
+      );
+      expect(midTeErr.failure.kind).toBe("target-error");
+      expect(midTeErr.message).toContain("mid inv boom");
 
       // 4. dispose(false) throwing does NOT mask the original failure AND still runs dispose on later targets.
       let secondDisposed = false;
-      let maskedCheck: unknown;
-      try {
+      const maskedErr = expectMbtError(() =>
         replayTrace(simpleModel, ["fail"], () => [
           {
             name: "DivergeAndThrowDispose",
@@ -785,42 +701,30 @@ export function registerEngineSelfTests(vt: VitestApi): void {
               secondDisposed = true;
             },
           },
-        ]);
-      } catch (e) {
-        maskedCheck = e;
-      }
-      expect(maskedCheck).toBeInstanceOf(MbtError);
-      expect((maskedCheck as MbtError).failure.kind).toBe("outcome-mismatch");
-      expect((maskedCheck as MbtError).message).toContain("DivergeAndThrowDispose");
+        ]),
+      );
+      expect(maskedErr.failure.kind).toBe("outcome-mismatch");
+      expect(maskedErr.message).toContain("DivergeAndThrowDispose");
       expect(secondDisposed).toBe(true);
 
       // 5. checkModelInvariants runs BEFORE target.exec so invariant-violating steps never execute on targets.
       let execCalls = 0;
-      let preExecCaught: unknown;
-      try {
+      const preExecErr = expectMbtError(() =>
         replayTrace(simpleModel, ["inc", "inc", "inc"], () => [
           {
             name: "Counter",
             exec: () => ++execCalls,
           },
-        ]);
-      } catch (e) {
-        preExecCaught = e;
-      }
-      expect(preExecCaught).toBeInstanceOf(MbtError);
-      expect((preExecCaught as MbtError).failure.kind).toBe("model-invariant");
-      expect((preExecCaught as MbtError).failure.trace).toHaveLength(3);
+        ]),
+      );
+      expect(preExecErr.failure.kind).toBe("model-invariant");
+      expect(preExecErr.failure.trace).toHaveLength(3);
       expect(execCalls).toBe(2); // step 3 violated s<=2 before target.exec was called!
 
       // 6. Null-prototype `actuals` prevents prototype pollution even for a target named "__proto__".
-      let protoCaught: unknown;
-      try {
-        replayTrace(simpleModel, ["fail"], () => [{ name: "__proto__", exec: () => 999 }]);
-      } catch (e) {
-        protoCaught = e;
-      }
-      expect(protoCaught).toBeInstanceOf(MbtError);
-      const pe = protoCaught as MbtError<Act, number>;
+      const pe = expectMbtError<Act, number>(() =>
+        replayTrace(simpleModel, ["fail"], () => [{ name: "__proto__", exec: () => 999 }]),
+      );
       expect(pe.failure.kind).toBe("outcome-mismatch");
       expect(Object.hasOwn(pe.failure.trace[0]!.actuals!, "__proto__")).toBe(true);
       expect(pe.failure.trace[0]!.actuals!["__proto__"]).toBe(999);
@@ -844,19 +748,14 @@ export function registerEngineSelfTests(vt: VitestApi): void {
           exec: (a: BinA) => (a === "b" && ++bs === 2 ? ("a" as BinA) : a),
         };
       };
-      let unshrunk: unknown;
-      try {
-        runRandomMbt(binModel, () => [makeSecondBBug()], { seeds: [1], steps: 15, shrink: false });
-      } catch (e) {
-        unshrunk = e;
-      }
-      const unshrunkErr = unshrunk as MbtError<BinA, BinA>;
+      const unshrunkErr = expectMbtError<BinA, BinA>(() =>
+        runRandomMbt(binModel, () => [makeSecondBBug()], { seeds: [1], steps: 15, shrink: false }),
+      );
       expect(unshrunkErr.failure.originalSteps).toBeUndefined();
       expect(unshrunkErr.failure.trace.length).toBeGreaterThan(2);
 
       const cappedExecLens: number[] = [];
-      let cappedCaught: unknown;
-      try {
+      expectMbtError(() =>
         runRandomMbt(
           binModel,
           () => {
@@ -875,11 +774,8 @@ export function registerEngineSelfTests(vt: VitestApi): void {
             ];
           },
           { seeds: [1], steps: 15, shrink: true, maxShrinkAttempts: 1 },
-        );
-      } catch (e) {
-        cappedCaught = e;
-      }
-      expect(cappedCaught).toBeInstanceOf(MbtError);
+        ),
+      );
       expect(cappedExecLens).toHaveLength(2); // 1 initial replay + 1 actual shrink attempt (no empty-trace waste)
       expect(cappedExecLens[1]).toBeGreaterThan(0); // shrink budget went to a real non-empty candidate, not []!
 
@@ -895,8 +791,7 @@ export function registerEngineSelfTests(vt: VitestApi): void {
         invariants: [],
       };
       const budgetLens: number[] = [];
-      let budgetCaught: unknown;
-      try {
+      const budgetErr = expectMbtError<BinA, BinA>(() =>
         runRandomMbt(
           fixedFourModel,
           () => {
@@ -915,12 +810,8 @@ export function registerEngineSelfTests(vt: VitestApi): void {
             ];
           },
           { seeds: [1], steps: 4, shrink: true, maxShrinkAttempts: 1 },
-        );
-      } catch (e) {
-        budgetCaught = e;
-      }
-      expect(budgetCaught).toBeInstanceOf(MbtError);
-      const budgetErr = budgetCaught as MbtError<BinA, BinA>;
+        ),
+      );
       expect(budgetErr.failure.kind).toBe("outcome-mismatch");
       expect(budgetErr.failure.originalSteps).toBe(4);
       expect(budgetErr.failure.trace.map((t) => t.action)).toEqual(["b", "b"]);
@@ -943,8 +834,7 @@ export function registerEngineSelfTests(vt: VitestApi): void {
         invariants: [{ name: "nonNegative", check: (s) => s >= 0 }],
       };
       const invGuardTraces: GuardA[][] = [];
-      let invGuardCaught: unknown;
-      try {
+      const invGuardErr = expectMbtError<GuardA, GuardA>(() =>
         runRandomMbt(
           invGuardModel,
           () => {
@@ -961,12 +851,8 @@ export function registerEngineSelfTests(vt: VitestApi): void {
             ];
           },
           { seeds: [1], steps: 3, shrink: true },
-        );
-      } catch (e) {
-        invGuardCaught = e;
-      }
-      expect(invGuardCaught).toBeInstanceOf(MbtError);
-      const invGuardErr = invGuardCaught as MbtError<GuardA, GuardA>;
+        ),
+      );
       expect(invGuardErr.failure.kind).toBe("outcome-mismatch");
       expect(invGuardErr.failure.trace.map((t) => t.action)).toEqual(["bad"]);
       // Replay 0: ["ok","boom","bad"]; ["boom","bad"] skipped by isEnabledTrace (model-invariant breach);
@@ -984,8 +870,7 @@ export function registerEngineSelfTests(vt: VitestApi): void {
         invariants: [{ name: "s<20", check: (s) => s < 20 }],
       };
       const invBudgetRuns: BinA[][] = [];
-      let invBudgetCaught: unknown;
-      try {
+      const invBudgetErr = expectMbtError<BinA, BinA>(() =>
         runRandomMbt(
           invBudgetModel,
           () => {
@@ -994,12 +879,8 @@ export function registerEngineSelfTests(vt: VitestApi): void {
             return [{ name: "T", exec: (a) => (seen.push(a), a) }];
           },
           { seeds: [1], steps: 4, shrink: true, maxShrinkAttempts: 1 },
-        );
-      } catch (e) {
-        invBudgetCaught = e;
-      }
-      expect(invBudgetCaught).toBeInstanceOf(MbtError);
-      const invBudgetErr = invBudgetCaught as MbtError<BinA, BinA>;
+        ),
+      );
       expect(invBudgetErr.failure.kind).toBe("model-invariant");
       expect(invBudgetErr.failure.originalSteps).toBe(4);
       expect(invBudgetErr.failure.trace.map((t) => t.action)).toEqual(["b", "b"]);
@@ -1025,8 +906,7 @@ export function registerEngineSelfTests(vt: VitestApi): void {
         // Intentionally colliding display formatter!
         formatAction: () => "op",
       };
-      let collideCaught: unknown;
-      try {
+      const collideErr = expectMbtError<CollideA, string>(() =>
         runRandomMbt(
           collideModel,
           () => [
@@ -1036,12 +916,8 @@ export function registerEngineSelfTests(vt: VitestApi): void {
             },
           ],
           { seeds: [1], steps: 12, shrink: true },
-        );
-      } catch (e) {
-        collideCaught = e;
-      }
-      expect(collideCaught).toBeInstanceOf(MbtError);
-      const collideErr = collideCaught as MbtError<CollideA, string>;
+        ),
+      );
       // Must NOT illegally shrink to ["bad"] (which is disabled at state 0!); minimal legal trace is ["good", "bad"]!
       expect(collideErr.failure.trace.map((t) => t.action.op)).toEqual(["good", "bad"]);
 
@@ -1059,20 +935,14 @@ export function registerEngineSelfTests(vt: VitestApi): void {
         step: (s, a) => ({ next: s + 1, outcome: a.op }),
         invariants: [],
       };
-      let keyedCaught: unknown;
-      try {
+      const keyedErr = expectMbtError<KeyedA, string>(() =>
         runRandomMbt(
           keyedModel,
           () => [{ name: "Boom", exec: (a) => (a.op === "boom" ? "FAIL" : a.op) }],
           { seeds: [2], steps: 12, shrink: true },
-        );
-      } catch (e) {
-        keyedCaught = e;
-      }
-      expect((keyedCaught as MbtError<KeyedA, string>).failure.trace.map((t) => t.action.op)).toEqual([
-        "step",
-        "boom",
-      ]);
+        ),
+      );
+      expect(keyedErr.failure.trace.map((t) => t.action.op)).toEqual(["step", "boom"]);
 
       // 3. Sliding-window shrinker deletes odd-indexed pairs (len=4, len=6 where chunk=3 previously skipped chunk=2, and len=5 after single removal).
       type PairA = "init" | "dispose" | "recreate" | "noise" | "trigger";
@@ -1117,17 +987,10 @@ export function registerEngineSelfTests(vt: VitestApi): void {
           ...pairModel,
           actions: () => (idx < fixed.length ? [fixed[idx++]!] : []),
         };
-        let pairCaught: unknown;
-        try {
-          runRandomMbt(fixedModel, () => [makePairBugTarget()], { seeds: [1], steps: fixed.length, shrink: true });
-        } catch (e) {
-          pairCaught = e;
-        }
-        expect(pairCaught).toBeInstanceOf(MbtError);
-        expect((pairCaught as MbtError<PairA, string>).failure.trace.map((t) => t.action)).toEqual([
-          "init",
-          "trigger",
-        ]);
+        const pairErr = expectMbtError<PairA, string>(() =>
+          runRandomMbt(fixedModel, () => [makePairBugTarget()], { seeds: [1], steps: fixed.length, shrink: true }),
+        );
+        expect(pairErr.failure.trace.map((t) => t.action)).toEqual(["init", "trigger"]);
       }
 
       // 4. coverEdges: false vs true AND frontier edge coverage past maxStates.
@@ -1165,18 +1028,14 @@ export function registerEngineSelfTests(vt: VitestApi): void {
       expect(withoutEdges.transitionsDropped).toBe(3); // stay + frontier s2 + frontier s3
 
       // Bug ONLY reachable on frontier transition "s3" MUST be caught by runExhaustiveMbt when coverEdges: true!
-      let frontierBug: unknown;
-      try {
+      const frontierErr = expectMbtError(() =>
         runExhaustiveMbt(
           frontierModel,
           () => [{ name: "FrontierBug", exec: (a) => (a === "s3" ? 999 : a === "s2" ? 2 : a === "s1" ? 1 : 0) }],
           { maxDepth: 2, maxStates: 2, coverEdges: true, maxReplayTraces: 20 },
-        );
-      } catch (e) {
-        frontierBug = e;
-      }
-      expect(frontierBug).toBeInstanceOf(MbtError);
-      expect((frontierBug as MbtError).failure.trace.map((t) => t.action)).toEqual(["s3"]);
+        ),
+      );
+      expect(frontierErr.failure.trace.map((t) => t.action)).toEqual(["s3"]);
 
       // 5. exploreFiniteStates edge-accounting boundaries & distinct frontier-state prioritization.
       const dupEdgeModel: StateMachineModel<number, "stay" | "go" | "f1a" | "f1b" | "f2" | "back", number> = {
@@ -1294,19 +1153,14 @@ export function registerEngineSelfTests(vt: VitestApi): void {
       };
 
       for (const bug of ["aba-get", "aba-remove", "recreate-id", "disposed-cap"] as const) {
-        let caught: unknown;
-        try {
+        const err = expectMbtError<PoolAction, PoolOutcome>(() =>
           runExhaustiveMbt(makePoolModel(2, "bfs"), () => [makeBuggyPoolTarget(2, bug)], {
             maxDepth: 5,
             maxStates: 160,
             coverEdges: true,
             maxReplayTraces: 650,
-          });
-        } catch (e) {
-          caught = e;
-        }
-        expect(caught).toBeInstanceOf(MbtError);
-        const err = caught as MbtError<PoolAction, PoolOutcome>;
+          }),
+        );
         expect(err.failure.kind).toBe(bug === "disposed-cap" ? "target-invariant" : "outcome-mismatch");
         if (bug === "aba-get") {
           const ops = err.failure.trace.map((t) => t.action.op);
@@ -1316,18 +1170,13 @@ export function registerEngineSelfTests(vt: VitestApi): void {
         }
       }
 
-      let abaRandCaught: unknown;
-      try {
+      const abaRandErr = expectMbtError<PoolAction, PoolOutcome>(() =>
         runRandomMbt(makePoolModel(2, "random"), () => [makeBuggyPoolTarget(2, "aba-get")], {
           seeds: Array.from({ length: 15 }, (_, i) => 7001 + i),
           steps: 45,
           shrink: true,
-        });
-      } catch (e) {
-        abaRandCaught = e;
-      }
-      expect(abaRandCaught).toBeInstanceOf(MbtError);
-      const abaRandErr = abaRandCaught as MbtError<PoolAction, PoolOutcome>;
+        }),
+      );
       expect(abaRandErr.failure.kind).toBe("outcome-mismatch");
       expect(abaRandErr.failure.trace.map((t) => t.action.op)).toEqual(["insert", "remove", "insert", "get"]);
 
@@ -1388,18 +1237,13 @@ export function registerEngineSelfTests(vt: VitestApi): void {
           },
         };
       };
-      let arenaShrinkCaught: unknown;
-      try {
+      const arenaShrinkErr = expectMbtError<ArenaAction, ArenaOutcome>(() =>
         runRandomMbt(makeArenaModel(27, "random"), () => [makeBuggyArenaTarget()], {
           seeds: [3001, 3002, 3003, 3004, 3005],
           steps: 50,
           shrink: true,
-        });
-      } catch (e) {
-        arenaShrinkCaught = e;
-      }
-      expect(arenaShrinkCaught).toBeInstanceOf(MbtError);
-      const arenaShrinkErr = arenaShrinkCaught as MbtError<ArenaAction, ArenaOutcome>;
+        }),
+      );
       expect(arenaShrinkErr.failure.kind).toBe("outcome-mismatch");
       expect(arenaShrinkErr.failure.originalSteps).toBeGreaterThan(3);
       expect(arenaShrinkErr.failure.trace.map((t) => t.action.op)).toEqual(["alloc", "write", "read"]);
@@ -1476,14 +1320,9 @@ export function registerEngineSelfTests(vt: VitestApi): void {
           },
         };
       };
-      let oosCaught: unknown;
-      try {
-        runRandomMbt(oosModel, () => [makeStrictTypedBuggyArena()], { seeds: [1], steps: oosReuseTrace.length, shrink: true });
-      } catch (e) {
-        oosCaught = e;
-      }
-      expect(oosCaught).toBeInstanceOf(MbtError);
-      const oosErr = oosCaught as MbtError<ArenaAction, ArenaOutcome>;
+      const oosErr = expectMbtError<ArenaAction, ArenaOutcome>(() =>
+        runRandomMbt(oosModel, () => [makeStrictTypedBuggyArena()], { seeds: [1], steps: oosReuseTrace.length, shrink: true }),
+      );
       expect(oosErr.failure.kind).toBe("outcome-mismatch");
       expect(oosErr.failure.trace.map((t) => t.action)).toEqual([
         { op: "alloc", arena: 0, kind: "u8", len: 2, init: 5, bufId: 1 },

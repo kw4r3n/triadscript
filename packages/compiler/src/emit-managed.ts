@@ -3,7 +3,12 @@
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { transformSync } from "esbuild";
-import { TYPE_ONLY_NODE_KINDS, forEachBoundIdentifier, unwrapParens } from "./ast-utils.ts";
+import {
+  FUNCTION_LIKE_SCOPE_KINDS,
+  forEachBoundIdentifier,
+  isAsyncFn,
+  unwrapParens,
+} from "./ast-utils.ts";
 import { createCorePrimitiveResolver } from "./contracts.ts";
 import type { IrModule } from "./ir.ts";
 import {
@@ -58,17 +63,6 @@ const TEST_METHOD_ARITY = new Map<string, number>([
   ["eqSlice", 2],
   ["traps", 2],
   ["trapsAsync", 2],
-]);
-
-const FUNCTION_BOUNDARY_KINDS = new Set<SyntaxKind>([
-  SyntaxKind.FunctionDeclaration,
-  SyntaxKind.FunctionExpression,
-  SyntaxKind.ArrowFunction,
-  SyntaxKind.MethodDeclaration,
-  SyntaxKind.Constructor,
-  SyntaxKind.GetAccessor,
-  SyntaxKind.SetAccessor,
-  SyntaxKind.ClassStaticBlockDeclaration,
 ]);
 
 const LOOP_KINDS = new Set<SyntaxKind>([
@@ -164,95 +158,6 @@ export function collectModuleSpecifiers(sf: SourceFile): ts.StringLiteral[] {
     }
   }
   return out;
-}
-
-type OptionalChainStep =
-  | { readonly kind: "prop"; readonly node: ts.PropertyAccessExpression; readonly optional: boolean }
-  | { readonly kind: "elem"; readonly node: ts.ElementAccessExpression; readonly optional: boolean }
-  | { readonly kind: "call"; readonly node: ts.CallExpression; readonly optional: boolean };
-
-function collectOptionalChain(call: ts.CallExpression): {
-  readonly base: Node;
-  readonly steps: readonly OptionalChainStep[];
-  readonly hasOptional: boolean;
-} {
-  const rev: OptionalChainStep[] = [];
-  let cur: Node = call;
-  let hasOptional = false;
-  // Do not unwrap ParenthesizedExpression: parentheses terminate JS optional chains (`(a?.b).c()`).
-  while (true) {
-    if (cur.kind === SyntaxKind.CallExpression) {
-      const ce = cur as ts.CallExpression;
-      const optional = ce.questionDotToken !== undefined;
-      if (optional) hasOptional = true;
-      rev.push({ kind: "call", node: ce, optional });
-      cur = ce.expression;
-    } else if (cur.kind === SyntaxKind.PropertyAccessExpression) {
-      const pa = cur as ts.PropertyAccessExpression;
-      const optional = pa.questionDotToken !== undefined;
-      if (optional) hasOptional = true;
-      rev.push({ kind: "prop", node: pa, optional });
-      cur = pa.expression;
-    } else if (cur.kind === SyntaxKind.ElementAccessExpression) {
-      const ea = cur as ts.ElementAccessExpression;
-      const optional = ea.questionDotToken !== undefined;
-      if (optional) hasOptional = true;
-      rev.push({ kind: "elem", node: ea, optional });
-      cur = ea.expression;
-    } else {
-      break;
-    }
-  }
-  const allSteps = rev.reverse();
-  if (!hasOptional) return { base: cur, steps: allSteps, hasOptional: false };
-  const firstOpt = allSteps.findIndex((s) => s.optional);
-  const startIdx =
-    firstOpt > 0 &&
-    allSteps[firstOpt]!.kind === "call" &&
-    (allSteps[firstOpt - 1]!.kind === "prop" || allSteps[firstOpt - 1]!.kind === "elem")
-      ? firstOpt - 1
-      : firstOpt;
-  return {
-    base: allSteps[startIdx]!.node.expression,
-    steps: allSteps.slice(startIdx),
-    hasOptional: true,
-  };
-}
-
-function hasUnparenQuestionDot(expr: Node): boolean {
-  let cur: Node = expr;
-  while (true) {
-    if (cur.kind === SyntaxKind.PropertyAccessExpression) {
-      const pa = cur as ts.PropertyAccessExpression;
-      if (pa.questionDotToken) return true;
-      cur = pa.expression;
-    } else if (cur.kind === SyntaxKind.ElementAccessExpression) {
-      const ea = cur as ts.ElementAccessExpression;
-      if (ea.questionDotToken) return true;
-      cur = ea.expression;
-    } else if (cur.kind === SyntaxKind.CallExpression) {
-      const ce = cur as ts.CallExpression;
-      if (ce.questionDotToken) return true;
-      cur = ce.expression;
-    } else {
-      return false;
-    }
-  }
-}
-
-function containsDirectAwaitOrYield(node: Node): boolean {
-  let found = false;
-  const walk = (n: Node): void => {
-    if (found || TYPE_ONLY_NODE_KINDS.has(n.kind)) return;
-    if (n.kind === SyntaxKind.AwaitExpression || n.kind === SyntaxKind.YieldExpression) {
-      found = true;
-      return;
-    }
-    if (FUNCTION_BOUNDARY_KINDS.has(n.kind)) return;
-    n.forEachChild(walk);
-  };
-  walk(node);
-  return found;
 }
 
 function findRuntimeInsertOffset(sf: SourceFile): number {
@@ -436,7 +341,7 @@ export function emitManagedJs(
 
   const registerReturnsInFn = (body: ts.Block, fnId: number, isAsync: boolean): void => {
     const walkRet = (n: Node): void => {
-      if (n !== body && FUNCTION_BOUNDARY_KINDS.has(n.kind)) return;
+      if (n !== body && FUNCTION_LIKE_SCOPE_KINDS.has(n.kind)) return;
       if (n.kind === SyntaxKind.ReturnStatement) {
         returnRewrites.set(n as ts.ReturnStatement, { fnId, isAsync });
         return;
@@ -452,7 +357,7 @@ export function emitManagedJs(
     entries: readonly InvariantEntry[],
   ): void => {
     const walkCont = (n: Node, loopDepth: number): void => {
-      if (n !== body && FUNCTION_BOUNDARY_KINDS.has(n.kind)) return;
+      if (n !== body && FUNCTION_LIKE_SCOPE_KINDS.has(n.kind)) return;
       if (n.kind === SyntaxKind.ContinueStatement) {
         const cont = n as ts.ContinueStatement;
         if (cont.label === undefined && loopDepth === 0) {
@@ -504,7 +409,7 @@ export function emitManagedJs(
           }
         }
         if (entries.length > 0) {
-          const isAsync = !!fn.modifiers?.some((m) => m.kind === SyntaxKind.AsyncKeyword);
+          const isAsync = isAsyncFn(fn);
           const plan: EnsuresFnPlan = { id: ensuresSeq++, entries };
           ensuresByBody.set(body, plan);
           for (let k = 0; k < entries.length; k++) {
@@ -733,95 +638,12 @@ export function emitManagedJs(
 
     const argsJoined = forwardedArgs.join(", ");
     const checksPrefix = checks.length > 0 ? `${checks.join(", ")}, ` : "";
-    const checksSemi = checks.length > 0 ? `${checks.join("; ")}; ` : "";
 
     if (genericIrName !== undefined) {
       const valTail = argValues.length > 0 ? `, ${argValues.join(", ")}` : "";
       return `${natId}.run((${paramNames.join(", ")}) => (${checksPrefix}${natId}.inst[${JSON.stringify(genericIrName)}](${argsJoined}))${valTail})`;
     }
 
-    const chain = collectOptionalChain(call);
-    if (chain.hasOptional) {
-      const stepHasAwaitOrYield = chain.steps.some((step) => {
-        if (step.kind === "elem") return containsDirectAwaitOrYield(step.node.argumentExpression);
-        if (step.kind === "call") return step.node.arguments.some(containsDirectAwaitOrYield);
-        return false;
-      });
-      if (!stepHasAwaitOrYield) {
-        const curVar = `${natId}_c${id}_v`;
-        const recvVar = `${natId}_c${id}_r`;
-        const stmts: string[] = [];
-        const baseIsSuper = unwrapParens(chain.base).kind === SyntaxKind.SuperKeyword;
-        let hasRecvVar = false;
-        let activeRecv: string | undefined;
-
-        for (let sIdx = 0; sIdx < chain.steps.length - 1; sIdx++) {
-          const step = chain.steps[sIdx]!;
-          const nextIsCall = chain.steps[sIdx + 1]!.kind === "call";
-          if (step.kind === "prop") {
-            const propText = sf.text.slice(step.node.name.getStart(sf), step.node.name.getEnd());
-            if (sIdx === 0 && baseIsSuper) {
-              stmts.push(`let ${curVar} = super.${propText};`);
-              activeRecv = nextIsCall ? "this" : undefined;
-            } else {
-              if (step.optional) stmts.push(`if (${curVar} == null) return undefined;`);
-              if (nextIsCall) {
-                stmts.push(`${hasRecvVar ? "" : "let "}${recvVar} = ${curVar};`);
-                hasRecvVar = true;
-                activeRecv = recvVar;
-              } else {
-                activeRecv = undefined;
-              }
-              stmts.push(`${curVar} = ${curVar}.${propText};`);
-            }
-          } else if (step.kind === "elem") {
-            const keyExpr = renderNode(step.node.argumentExpression);
-            if (sIdx === 0 && baseIsSuper) {
-              stmts.push(`let ${curVar} = super[${keyExpr}];`);
-              activeRecv = nextIsCall ? "this" : undefined;
-            } else {
-              if (step.optional) stmts.push(`if (${curVar} == null) return undefined;`);
-              if (nextIsCall) {
-                stmts.push(`${hasRecvVar ? "" : "let "}${recvVar} = ${curVar};`);
-                hasRecvVar = true;
-                activeRecv = recvVar;
-              } else {
-                activeRecv = undefined;
-              }
-              stmts.push(`${curVar} = ${curVar}[${keyExpr}];`);
-            }
-          } else {
-            if (step.optional) stmts.push(`if (${curVar} == null) return undefined;`);
-            const midArgs = step.node.arguments.map((a) => renderNode(a)).join(", ");
-            stmts.push(
-              activeRecv !== undefined
-                ? `${curVar} = ${curVar}.call(${activeRecv}${midArgs ? `, ${midArgs}` : ""});`
-                : `${curVar} = ${curVar}(${midArgs});`,
-            );
-            activeRecv = undefined;
-          }
-        }
-
-        const finalStep = chain.steps[chain.steps.length - 1]!;
-        if (finalStep.optional) stmts.push(`if (${curVar} == null) return undefined;`);
-        for (let i = 0; i < paramNames.length; i++) {
-          stmts.push(`const ${paramNames[i]!} = ${argValues[i]!};`);
-        }
-        stmts.push(`if (typeof ${curVar} !== "function") return ${curVar}();`);
-        for (const chk of checks) stmts.push(`${chk};`);
-        stmts.push(
-          activeRecv !== undefined
-            ? `return ${curVar}.call(${activeRecv}${argsJoined ? `, ${argsJoined}` : ""});`
-            : `return ${curVar}(${argsJoined});`,
-        );
-
-        return baseIsSuper
-          ? `${natId}.run(() => { ${stmts.join(" ")} })`
-          : `${natId}.run((${curVar}) => { ${stmts.join(" ")} }, ${renderNode(chain.base)})`;
-      }
-    }
-
-    // shortcut: optional-chain calls whose arguments directly contain `await`/`yield` evaluate arguments before checking nullishness so outer `await`/`yield` stays valid.
     const callee = unwrapParens(call.expression);
     if (callee.kind === SyntaxKind.PropertyAccessExpression) {
       const pa = callee as ts.PropertyAccessExpression;
@@ -829,24 +651,11 @@ export function emitManagedJs(
       const propText = sf.text.slice(pa.name.getStart(sf), pa.name.getEnd());
       if (recv.kind === SyntaxKind.SuperKeyword) {
         const valTail = argValues.length > 0 ? `, ${argValues.join(", ")}` : "";
-        if (call.questionDotToken) {
-          const fnParam = `${natId}_c${id}_f`;
-          return `${natId}.run((${paramNames.join(", ")}) => { const ${fnParam} = super.${propText}; if (${fnParam} == null) return undefined; ${checksSemi}return ${fnParam}.call(this${argsJoined ? `, ${argsJoined}` : ""}); }${valTail})`;
-        }
         return `${natId}.run((${paramNames.join(", ")}) => (${checksPrefix}super.${propText}(${argsJoined}))${valTail})`;
       }
       const recvParam = `${natId}_c${id}_r`;
       const allParams = [recvParam, ...paramNames].join(", ");
       const allValues = [renderNode(pa.expression), ...argValues].join(", ");
-      const recvOpt =
-        call.expression.kind !== SyntaxKind.ParenthesizedExpression &&
-        (Boolean(pa.questionDotToken) || hasUnparenQuestionDot(pa.expression));
-      if (call.questionDotToken || recvOpt) {
-        const fnParam = `${natId}_c${id}_f`;
-        const recvGuard = recvOpt ? `if (${recvParam} == null) return undefined; ` : "";
-        const callGuard = call.questionDotToken ? `if (${fnParam} == null) return undefined; ` : "";
-        return `${natId}.run((${allParams}) => { ${recvGuard}const ${fnParam} = ${recvParam}.${propText}; ${callGuard}if (typeof ${fnParam} !== "function") return ${fnParam}(); ${checksSemi}return ${fnParam}.call(${recvParam}${argsJoined ? `, ${argsJoined}` : ""}); }, ${allValues})`;
-      }
       return `${natId}.run((${allParams}) => (${checksPrefix}${recvParam}.${propText}(${argsJoined})), ${allValues})`;
     }
 
@@ -857,10 +666,6 @@ export function emitManagedJs(
       if (recv.kind === SyntaxKind.SuperKeyword) {
         const allParams = [keyParam, ...paramNames].join(", ");
         const allValues = [renderNode(ea.argumentExpression), ...argValues].join(", ");
-        if (call.questionDotToken) {
-          const fnParam = `${natId}_c${id}_f`;
-          return `${natId}.run((${allParams}) => { const ${fnParam} = super[${keyParam}]; if (${fnParam} == null) return undefined; ${checksSemi}return ${fnParam}.call(this${argsJoined ? `, ${argsJoined}` : ""}); }, ${allValues})`;
-        }
         return `${natId}.run((${allParams}) => (${checksPrefix}super[${keyParam}](${argsJoined})), ${allValues})`;
       }
       const recvParam = `${natId}_c${id}_r`;
@@ -870,28 +675,12 @@ export function emitManagedJs(
         renderNode(ea.argumentExpression),
         ...argValues,
       ].join(", ");
-      const recvOpt =
-        call.expression.kind !== SyntaxKind.ParenthesizedExpression &&
-        (Boolean(ea.questionDotToken) || hasUnparenQuestionDot(ea.expression));
-      if (call.questionDotToken || recvOpt) {
-        const fnParam = `${natId}_c${id}_f`;
-        const recvGuard = recvOpt ? `if (${recvParam} == null) return undefined; ` : "";
-        const callGuard = call.questionDotToken ? `if (${fnParam} == null) return undefined; ` : "";
-        return `${natId}.run((${allParams}) => { ${recvGuard}const ${fnParam} = ${recvParam}[${keyParam}]; ${callGuard}if (typeof ${fnParam} !== "function") return ${fnParam}(); ${checksSemi}return ${fnParam}.call(${recvParam}${argsJoined ? `, ${argsJoined}` : ""}); }, ${allValues})`;
-      }
       return `${natId}.run((${allParams}) => (${checksPrefix}${recvParam}[${keyParam}](${argsJoined})), ${allValues})`;
     }
 
     const fnParam = `${natId}_c${id}_f`;
     const allParams = [fnParam, ...paramNames].join(", ");
     const allValues = [renderNode(call.expression), ...argValues].join(", ");
-    const bareOpt =
-      Boolean(call.questionDotToken) ||
-      (call.expression.kind !== SyntaxKind.ParenthesizedExpression &&
-        hasUnparenQuestionDot(call.expression));
-    if (bareOpt) {
-      return `${natId}.run((${allParams}) => { if (${fnParam} == null) return undefined; if (typeof ${fnParam} !== "function") return ${fnParam}(); ${checksSemi}return ${fnParam}(${argsJoined}); }, ${allValues})`;
-    }
     return `${natId}.run((${allParams}) => (${checksPrefix}${fnParam}(${argsJoined})), ${allValues})`;
   };
 

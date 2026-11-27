@@ -1,27 +1,14 @@
 // Suite 5: Standalone ASan + UBSan + LSan Pure C Core Replay of Seeded MBT Traces (no -fwrapv)
 // Reuses the Pool, Arena, and Nested reference models (`makePoolModel`, `makeArenaModel`, `makeNestedModel`)
 // directly to emit exact C assertions calling compiled TriadScript functions under ASan+UBSan+LSan.
-import { execFileSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
-import { join } from "node:path";
 import type { TrapCode } from "@triad/core";
 import { cFnName, emitCCoreBundle } from "../../src/index.ts";
+import { compileAndRunAsanC } from "../helpers.ts";
 import { createPrng, type StateMachineModel } from "../mbt.ts";
 import { makeArenaModel, type ArenaBufStruct, type ElemKind } from "./arena.ts";
 import type { CompiledMbtFixtures, VitestApi } from "./fixtures.ts";
 import { makeNestedModel, type NestedAction } from "./nested-lifecycle.ts";
 import { makePoolModel, type PoolHandleStruct } from "./pool.ts";
-
-const ASAN_CFLAGS = [
-  "-std=gnu11",
-  "-O1",
-  "-fsanitize=address,undefined",
-  "-fno-sanitize-recover=all",
-  "-fno-omit-frame-pointer",
-  "-Wall",
-  "-Wextra",
-  "-Werror",
-];
 
 function trapCodeNum(code: TrapCode): number {
   return Number(code.slice(1));
@@ -775,38 +762,7 @@ export function registerAsanReplaySuite(getFixtures: () => CompiledMbtFixtures, 
       expect(nestedWitnesses.recreateRb).toBeGreaterThan(0);
       expect(nestedWitnesses.recreateSpare).toBeGreaterThan(0);
 
-      const cPath = join(fixtures.dir, "mbt_asan_replay.c");
-      const binPath = join(fixtures.dir, "mbt_asan_replay.bin");
-      writeFileSync(cPath, `${bundle.code}\n\n#include <stdio.h>\n#include <assert.h>\n\n${cLines.join("\n")}\n`);
-
-      const cc = process.env.CC || "cc";
-      try {
-        execFileSync(cc, [...ASAN_CFLAGS, cPath, "-o", binPath, "-lm"], {
-          stdio: ["ignore", "pipe", "pipe"],
-        });
-      } catch (e: unknown) {
-        const err = e as { stderr?: Buffer; message?: string };
-        throw new Error(
-          `ASan/UBSan C compile failed (${cc}):\n${err.stderr?.toString() ?? err.message}\n--- source saved at ${cPath} ---`,
-        );
-      }
-      let stdout: string;
-      try {
-        stdout = execFileSync(binPath, [], {
-          encoding: "utf8",
-          env: {
-            ...process.env,
-            ASAN_OPTIONS: "detect_leaks=1:abort_on_error=1",
-            UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1",
-          },
-          stdio: ["ignore", "pipe", "pipe"],
-        });
-      } catch (e: unknown) {
-        const err = e as { stdout?: string; stderr?: string; message?: string };
-        throw new Error(
-          `ASan/UBSan replay binary failed (${cc}):\nstdout:\n${err.stdout ?? ""}\nstderr:\n${err.stderr ?? err.message}`,
-        );
-      }
+      const stdout = compileAndRunAsanC(fixtures.dir, "mbt_asan_replay", bundle.code, cLines.join("\n"));
       expect(stdout.trim()).toBe("ASAN_MBT_OK");
     }, 30_000);
   });

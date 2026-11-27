@@ -38,6 +38,12 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     "'any' type is not allowed",
     "TriadScript forbids explicit and implicit 'any' to preserve soundness across managed and native boundaries.",
     "Replace 'any' with a concrete type, generic constraint, or 'unknown' with explicit type narrowing.",
+    {
+      explicit: "Remove explicit ': any' annotations and replace with a concrete type or 'unknown'.",
+      implicit: "Add explicit parameter, return, or binding type annotations so TypeScript does not infer 'any'.",
+      "untyped-function": "Annotate function parameters and return types rather than using the untyped 'Function' type.",
+      "external-any": "Narrow or wrap values coming from external/ambient declarations whose types contain 'any'.",
+    },
   ),
   e(
     "E1005",
@@ -131,13 +137,6 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     "A numeric literal does not fit cleanly into the target strict/rt integer or float type.",
     "Use an in-range literal or widen the target type.",
   ),
-  e(
-    "E2009",
-    "P4",
-    "C header verification failure",
-    "A C FFI declaration in '*.c.d.ts' does not match the installed C header verified by the C compiler.",
-    "Match the declared C struct layout, constant value, or function signature against the target C header.",
-  ),
 
   // P3 Ownership & Borrowing
   e(
@@ -146,6 +145,9 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     "Use of moved value",
     "An owned value in 'strict'/'rt' was moved and cannot be used again.",
     "Borrow with 'Ref<T>' / 'Mut<T>', copy if Copy, or reorder uses.",
+    {
+      "ensures-moved": "Do not reference an owned binding inside 'ensures(...)' if it may be moved before the function returns; inspect the return value parameter instead.",
+    },
   ),
   e(
     "E3002",
@@ -167,13 +169,28 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     "Borrow escapes allowed scope",
     "A borrowed 'Ref<T>', 'Mut<T>', or 'Slice<T>' cannot escape its call or scope lifetime.",
     "Return or store an owned value instead of a borrow, or finish borrowed operations synchronously.",
+    {
+      "borrow-position": "'Ref<T>'/'Mut<T>' may only appear as top-level function parameter types.",
+      "borrow-default": "Borrow parameters ('Ref<T>'/'Mut<T>') cannot have default initializers.",
+      "async-borrow": "'async' functions cannot accept 'Ref<T>'/'Mut<T>' borrow parameters.",
+      "borrow-return": "Functions cannot return a 'Ref<T>', 'Mut<T>', or 'Slice<T>' borrow.",
+      "slice-position": "'Slice<T>' parameters must be explicitly wrapped in 'Ref<Slice<T>>' or 'Mut<Slice<T>>'.",
+      "borrow-escape": "Do not store, return, or pass a borrow parameter by value outside borrowed parameter positions.",
+      "borrow-temp-position": "'borrowSlice'/'view' produces a temporary borrowed 'Slice' usable only as a direct borrowed argument or method receiver.",
+      "reassign-borrow": "Borrow parameters ('Ref<T>'/'Mut<T>') cannot be reassigned.",
+      "move-out-of-borrow": "Cannot move or extract an owned field out of a 'Ref<T>' or 'Mut<T>' borrow.",
+      "closure-capture": "Closures cannot capture 'Ref<T>' or 'Mut<T>' borrow parameters.",
+    },
   ),
   e(
     "E3005",
     "P3",
     "Exclusive Mut<T> aliasing conflict",
-    "Multiple overlapping mutable borrows or simultaneous mutable and shared borrows exist for the same root.",
-    "Separate borrow scopes sequentially or pass disjoint roots.",
+    "Multiple overlapping mutable borrows or simultaneous mutable and shared borrows exist for the same root, or optional chaining ('?.') was combined with potentially overlapping borrowed slices.",
+    "Separate borrow scopes sequentially, pass disjoint roots, or narrow optional receivers with 'if' before calling with borrowed slices.",
+    {
+      "optional-chain-slice-overlap": "Narrow the optional receiver/callee with an explicit 'if' check before passing potentially overlapping borrowed 'Slice' arguments.",
+    },
   ),
   e(
     "E3006",
@@ -181,6 +198,9 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     "Cannot pass Ref<T> where Mut<T> is expected",
     "A shared immutable borrow 'Ref<T>' cannot satisfy a mutable borrow 'Mut<T>'.",
     "Request 'Mut<T>' at the enclosing boundary or operate on a mutable owned binding.",
+    {
+      "readonly-ref": "Cannot mutate fields, call mutating methods, or escalate to 'Mut<T>' through a shared 'Ref<T>' borrow.",
+    },
   ),
   e(
     "E3007",
@@ -188,6 +208,10 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     "Owned value in managed container or closure",
     "Owned strict values cannot be stored inside managed collections or captured by closures.",
     "Store native handles explicitly or transfer ownership at strict/managed boundaries.",
+    {
+      "managed-container": "Do not store owned native values in managed arrays, tuples, Map/Set/Record, objects, classes, or module top-level bindings.",
+      "closure-capture": "Do not capture owned native values in closures; pass them as explicit arguments or 'Ref<T>'/'Mut<T>' parameters.",
+    },
   ),
   e(
     "E3008",
@@ -195,6 +219,9 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     "Invalid move or borrow place expression",
     "Borrow or move requires a valid variable or place expression.",
     "Bind intermediate expressions to a local variable first.",
+    {
+      "invalid-borrow-place": "Bind the temporary expression to a local variable before passing it to a 'Ref<T>' or 'Mut<T>' parameter.",
+    },
   ),
 
   // P2 Layers, Capabilities & FFI
@@ -241,20 +268,6 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     "Pass pure data or pre-allocated borrows into '\"use rt\"' and keep capability calls in 'managed'/'strict'.",
   ),
   e(
-    "E4007",
-    "P2",
-    "Invalid C FFI signature or type",
-    "A type used in a '*.c.d.ts' declaration cannot safely cross the C ABI boundary.",
-    "Restrict C FFI signatures to C-compatible primitives, structs, pointers, and void.",
-  ),
-  e(
-    "E4008",
-    "P2",
-    "Unsafe operation without '\"use unsafe\"'",
-    "Raw C FFI calls or pointer operations require explicit opt-in.",
-    "Wrap C FFI safely or mark the boundary appropriately.",
-  ),
-  e(
     "E4010",
     "P2",
     "Polymorphic recursion is not allowed in strict/rt",
@@ -277,6 +290,8 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     "Top-level 'let', 'var', 'using', 'await using', or module-level 'const'/'export default'/class 'static' fields holding a Capability introduce hidden module-global mutable state, lifecycle, or ambient authority.",
     "Use immutable non-Capability 'const' bindings at module top level and pass mutable state, resources, or Capabilities explicitly as parameters.",
     {
+      var: "Replace top-level mutable 'let'/'var' binding with an immutable 'const' or pass mutable state as a parameter.",
+      resource: "Move top-level 'using'/'await using' resource bindings inside a function body so their lifecycle is scoped.",
       "top-level-capability": "Do not bind a Capability value at module top level (const, export default, or static class field); create or pass Capabilities explicitly via function parameters.",
     },
   ),
@@ -288,6 +303,10 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     "Misplaced contract call",
     "'requires', 'ensures', or 'invariant' appeared outside an allowed leading function or loop contract position.",
     "Place 'requires'/'ensures' at the top of a function body and 'invariant' at the top of a loop body.",
+    {
+      arity: "Pass exactly 1 non-spread argument to 'requires(cond)', 'ensures(pred)', or 'invariant(cond)'.",
+      "value-ref": "Call 'requires'/'ensures'/'invariant' directly in contract position instead of referencing or destructuring them as values.",
+    },
   ),
   e(
     "E6002",
@@ -295,6 +314,15 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     "Impure contract expression",
     "Contract predicates must be deterministic and cannot reference capabilities or mutable effects.",
     "Restrict contracts to pure deterministic checks over parameters and return values.",
+    {
+      mutation: "Remove assignments, '++'/'--', and 'delete' expressions from contract predicates.",
+      "mutating-call": "Do not call mutating methods (e.g. push, set, fill, sort, dispose) inside contract predicates.",
+      "mut-borrow": "Do not call functions taking 'Mut<T>' parameters inside contract predicates.",
+      async: "Do not use 'await', 'async' functions, or Promise-returning calls inside contract predicates.",
+      capability: "Do not reference or pass Capability values inside contract predicates.",
+      panic: "Do not call 'panic(...)' inside contract predicates; return a boolean condition instead.",
+      resource: "Do not use 'using' or 'await using' resource declarations inside contract predicates.",
+    },
   ),
   e(
     "E6003",
@@ -302,6 +330,11 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     "Misplaced 'test(...)' declaration",
     "'test(...)' declarations must appear as top-level expression statements in a module.",
     "Move 'test(...)' to module top level.",
+    {
+      arity: "Pass exactly 2 non-spread arguments (name, fn) to 'test(name, fn)'.",
+      "value-ref": "Invoke 'test(name, fn)' directly at module top level instead of referencing or destructuring it as a value.",
+      "misplaced-test": "Move nested or conditional 'test(...)' calls to module top level.",
+    },
   ),
 
   // P1 Project Configuration
@@ -313,6 +346,14 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     "Set '\"strict\": true' (without explicit 'false' strict sub-flags), '\"noUncheckedIndexedAccess\": true', '\"exactOptionalPropertyTypes\": true', '\"types\": []', and include '\"ESNext.Disposable\"' in 'lib' (or '\"target\": \"ESNext\"') in tsconfig.json.",
     {
       strict: "Set '\"strict\": true' in compilerOptions without disabling strict sub-flags.",
+      noImplicitAny: "Remove '\"noImplicitAny\": false' so strict mode enforces explicit types.",
+      strictNullChecks: "Remove '\"strictNullChecks\": false' so null and undefined are checked strictly.",
+      strictFunctionTypes: "Remove '\"strictFunctionTypes\": false' to preserve sound function parameter variance.",
+      strictBindCallApply: "Remove '\"strictBindCallApply\": false' to keep bind/call/apply type-checked.",
+      strictPropertyInitialization: "Remove '\"strictPropertyInitialization\": false' to ensure class properties are initialized.",
+      noImplicitThis: "Remove '\"noImplicitThis\": false' to prevent untyped 'this'.",
+      useUnknownInCatchVariables: "Remove '\"useUnknownInCatchVariables\": false' to keep catch variables typed as 'unknown'.",
+      strictBuiltinIteratorReturn: "Remove '\"strictBuiltinIteratorReturn\": false' to keep built-in iterator return types sound.",
       noUncheckedIndexedAccess: "Set '\"noUncheckedIndexedAccess\": true' in compilerOptions.",
       exactOptionalPropertyTypes: "Set '\"exactOptionalPropertyTypes\": true' in compilerOptions.",
       types: "Set '\"types\": []' explicitly in compilerOptions to prevent silent ambient globals.",
@@ -320,7 +361,7 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     },
   ),
 
-  // Runtime Traps (T001-T015)
+  // Runtime Traps (T001-T013)
   e("T001", "runtime", "Integer overflow", "Checked integer arithmetic overflowed target bounds.", "Use wider types or validate bounds with 'requires'."),
   e("T002", "runtime", "Index out of bounds", "Slice, Vec, or buffer index fell outside valid bounds.", "Check bounds before indexing or iterate within '[0, length)'."),
   e("T003", "runtime", "Invalid numeric cast", "Checked cast from NaN, infinity, or out-of-range number failed.", "Validate finiteness and range before converting."),
@@ -334,8 +375,6 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
   e("T011", "runtime", "Invalid Pool Handle<T>", "Accessed a removed, foreign, or stale Pool Handle<T>.", "Check 'pool.has(h)' before accessing."),
   e("T012", "runtime", "Invalid ArenaBuf<T>", "Accessed an ArenaBuf<T> invalidated by 'arena.reset()'.", "Do not use ArenaBuf<T> across 'arena.reset()'."),
   e("T013", "runtime", "Overlapping slice arguments", "Overlapping views passed where an exclusive 'Mut' borrow was required.", "Pass disjoint slice ranges."),
-  e("T014", "runtime", "Invalid Ring buffer capacity", "'Ring.create' capacity was not a power of two.", "Pass a power-of-two capacity."),
-  e("T015", "runtime", "Null pointer dereference", "Dereferenced or offset a null raw C pointer.", "Check 'ptr.isNull()' before reading or writing."),
 ]);
 
 export function explainCode(code: string): ExplainEntry | undefined {

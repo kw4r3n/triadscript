@@ -148,7 +148,7 @@ export const TYPE_ONLY_NODE_KINDS = new Set<SyntaxKind>([
 
 export type Layer = "managed" | "strict" | "rt";
 
-function posOf(sf: SourceFile, offset: number): { line: number; col: number } {
+export function posOf(sf: SourceFile, offset: number): { line: number; col: number } {
   const lc = sf.getLineAndCharacterOfPosition(offset);
   return { line: lc.line + 1, col: lc.character + 1 };
 }
@@ -200,6 +200,14 @@ export function unwrapParens(node: Node): Node {
   let cur = node;
   while (cur.kind === SyntaxKind.ParenthesizedExpression) {
     cur = (cur as ts.ParenthesizedExpression).expression;
+  }
+  return cur;
+}
+
+export function unwrapParentParens(node: Node): Node {
+  let cur = node;
+  while (cur.parent?.kind === SyntaxKind.ParenthesizedExpression) {
+    cur = cur.parent;
   }
   return cur;
 }
@@ -318,10 +326,7 @@ export function isAssignmentExpr(node: Node): boolean {
 }
 
 export function isAccessBase(node: Node): boolean {
-  let cur = node;
-  while (cur.parent?.kind === SyntaxKind.ParenthesizedExpression) {
-    cur = cur.parent;
-  }
+  const cur = unwrapParentParens(node);
   const p = cur.parent;
   if (!p) return false;
   if (p.kind === SyntaxKind.PropertyAccessExpression) {
@@ -334,10 +339,7 @@ export function isAccessBase(node: Node): boolean {
 }
 
 export function isCallCallee(node: Node): boolean {
-  let cur = node;
-  while (cur.parent?.kind === SyntaxKind.ParenthesizedExpression) {
-    cur = cur.parent;
-  }
+  const cur = unwrapParentParens(node);
   const p = cur.parent;
   if (!p) return false;
   if (p.kind === SyntaxKind.CallExpression || p.kind === SyntaxKind.NewExpression) {
@@ -350,10 +352,7 @@ export function isCallCallee(node: Node): boolean {
 }
 
 export function isPropertyAccessBase(node: Node): boolean {
-  let cur = node;
-  while (cur.parent?.kind === SyntaxKind.ParenthesizedExpression) {
-    cur = cur.parent;
-  }
+  const cur = unwrapParentParens(node);
   const p = cur.parent;
   return p?.kind === SyntaxKind.PropertyAccessExpression && (p as ts.PropertyAccessExpression).expression === cur;
 }
@@ -370,10 +369,7 @@ export function getStaticStringLiteral(node: Node): string | undefined {
 }
 
 export function isPlainObjectBindingSource(node: Node): boolean {
-  let cur = node;
-  while (cur.parent?.kind === SyntaxKind.ParenthesizedExpression) {
-    cur = cur.parent;
-  }
+  const cur = unwrapParentParens(node);
   const p = cur.parent;
   if (
     p?.kind !== SyntaxKind.VariableDeclaration ||
@@ -390,18 +386,11 @@ export function isPlainObjectBindingSource(node: Node): boolean {
 }
 
 function isStandaloneExprStmt(node: Node): boolean {
-  let cur = node;
-  while (cur.parent?.kind === SyntaxKind.ParenthesizedExpression) {
-    cur = cur.parent;
-  }
-  return cur.parent?.kind === SyntaxKind.ExpressionStatement;
+  return unwrapParentParens(node).parent?.kind === SyntaxKind.ExpressionStatement;
 }
 
 export function isObjectDestructSource(node: Node): boolean {
-  let cur = node;
-  while (cur.parent?.kind === SyntaxKind.ParenthesizedExpression) {
-    cur = cur.parent;
-  }
+  const cur = unwrapParentParens(node);
   const p = cur.parent;
   if (!p) return false;
   if (
@@ -424,10 +413,7 @@ export function isObjectDestructSource(node: Node): boolean {
 }
 
 export function isDestructForOfSource(node: Node): boolean {
-  let cur = node;
-  while (cur.parent?.kind === SyntaxKind.ParenthesizedExpression) {
-    cur = cur.parent;
-  }
+  const cur = unwrapParentParens(node);
   const p = cur.parent;
   if (!p || p.kind !== SyntaxKind.ForOfStatement) return false;
   const fo = p as ts.ForOfStatement;
@@ -486,7 +472,7 @@ export function isDestructuringTargetNode(node: Node): boolean {
   return false;
 }
 
-const FUNCTION_LIKE_SCOPE_KINDS = new Set<SyntaxKind>([
+export const FUNCTION_LIKE_SCOPE_KINDS = new Set<SyntaxKind>([
   SyntaxKind.FunctionDeclaration,
   SyntaxKind.FunctionExpression,
   SyntaxKind.ArrowFunction,

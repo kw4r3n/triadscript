@@ -481,61 +481,7 @@ export function runVarianceChecks(params: RunVarianceChecksParams): void {
       return;
     }
 
-    if (inner.kind === SyntaxKind.CallExpression || inner.kind === SyntaxKind.NewExpression) {
-      const callOrNew = inner as ts.CallExpression | ts.NewExpression;
-      const args = callOrNew.arguments;
-      if (args && args.length === 1 && args[0]!.kind !== SyntaxKind.SpreadElement) {
-        const freshBuiltin = va.getFreshBuiltinContainerTarget(
-          callOrNew,
-          targetType,
-          unwrapSourcePromise,
-        );
-        if (freshBuiltin) {
-          const arg0 = unwrapParens(args[0]!);
-          if (freshBuiltin.kind === "promise") {
-            checkValueFlow(arg0, freshBuiltin.target, false, true);
-            return;
-          }
-          if (freshBuiltin.kind === "set" && arg0.kind === SyntaxKind.ArrayLiteralExpression) {
-            for (const el of flattenFreshArrayElements(
-              (arg0 as ts.ArrayLiteralExpression).elements,
-            )) {
-              if (el.kind === SyntaxKind.OmittedExpression) continue;
-              if (el.kind === SyntaxKind.SpreadElement) {
-                const sp = el as ts.SpreadElement;
-                const st = host.getTypeAtLocation(sp.expression);
-                if (st) checkSpreadElemVariance(sp, [freshBuiltin.elemTarget], st, 0, true);
-              } else {
-                checkValueFlow(el, freshBuiltin.elemTarget);
-              }
-            }
-            return;
-          }
-          if (freshBuiltin.kind === "map" && arg0.kind === SyntaxKind.ArrayLiteralExpression) {
-            const entries = flattenFreshArrayElements(
-              (arg0 as ts.ArrayLiteralExpression).elements,
-            );
-            let allTupleLiterals = true;
-            for (const ent of entries) {
-              const innerEnt = unwrapParens(ent);
-              if (innerEnt.kind !== SyntaxKind.ArrayLiteralExpression) {
-                allTupleLiterals = false;
-                break;
-              }
-              const pair = (innerEnt as ts.ArrayLiteralExpression).elements;
-              if (pair.some((p) => p.kind === SyntaxKind.SpreadElement)) {
-                allTupleLiterals = false;
-                break;
-              }
-              if (pair[0] && freshBuiltin.keyTarget) checkValueFlow(pair[0], freshBuiltin.keyTarget);
-              if (pair[1] && freshBuiltin.valTarget) checkValueFlow(pair[1], freshBuiltin.valTarget);
-            }
-            if (allTupleLiterals) return;
-          }
-        }
-      }
-    }
-
+    // shortcut: `new Map(...)`/`new Set(...)`/`Promise.resolve(...)` are variance-checked at type level; pass explicit type arguments (e.g. `new Map<K, Base[]>(...)`) when widening fresh literals.
     let srcType = typeOf(inner) ?? host.getTypeAtLocation(inner);
     if (!srcType) return;
     if (stripSourceNullish) srcType = host.getNonNullableType(srcType);
@@ -564,176 +510,32 @@ export function runVarianceChecks(params: RunVarianceChecksParams): void {
     if (targetType) checkValueFlow(item.rhs, targetType);
   }
 
-  const checkDestructAssignVariance = (
-    lhsNode: Node,
-    rhsType: Type | undefined,
-    rhsExpr?: Node,
-  ): void => {
-    const inner = unwrapParens(lhsNode);
-    if (
-      inner.kind === SyntaxKind.BinaryExpression &&
-      (inner as ts.BinaryExpression).operatorToken.kind === SyntaxKind.EqualsToken
-    ) {
-      const b = inner as ts.BinaryExpression;
-      checkDestructAssignVariance(b.left, rhsType, rhsExpr);
-      const leftInner = unwrapParens(b.left);
-      if (
-        leftInner.kind === SyntaxKind.ObjectLiteralExpression ||
-        leftInner.kind === SyntaxKind.ArrayLiteralExpression
-      ) {
-        checkDestructAssignVariance(
-          b.left,
-          typeOf(b.right) ?? host.getTypeAtLocation(b.right),
-          b.right,
-        );
-      } else {
-        const defTarget = va.getDeclaredTargetType(b.left);
-        if (defTarget) checkValueFlow(b.right, defTarget);
-      }
-      return;
-    }
-    if (inner.kind === SyntaxKind.ObjectLiteralExpression) {
-      const objProps = (inner as ts.ObjectLiteralExpression).properties;
-      const destructuredKeys = new Set<string>();
-      for (const prop of objProps) {
-        if (prop.kind === SyntaxKind.ShorthandPropertyAssignment) {
-          const sp = prop as ts.ShorthandPropertyAssignment;
-          if (sp.name.kind === SyntaxKind.Identifier) {
-            destructuredKeys.add((sp.name as ts.Identifier).text);
-          }
-        } else if (prop.kind === SyntaxKind.PropertyAssignment) {
-          const key = getStaticObjectLitPropKey((prop as ts.PropertyAssignment).name);
-          if (key !== undefined) destructuredKeys.add(key);
-        }
-      }
-      for (const prop of objProps) {
-        if (prop.kind === SyntaxKind.ShorthandPropertyAssignment) {
-          const sp = prop as ts.ShorthandPropertyAssignment;
-          const targetSym = host.getShorthandValueSymbol(sp);
-          const targetType = targetSym ? host.getDeclaredSymbolType(targetSym) : undefined;
-          if (targetType && sp.objectAssignmentInitializer) {
-            checkValueFlow(sp.objectAssignmentInitializer, targetType);
-          }
-          if (targetType && rhsType && sp.name.kind === SyntaxKind.Identifier) {
-            for (const propType of va.getTargetPropertyTypes(
-              rhsType,
-              (sp.name as ts.Identifier).text,
-            )) {
-              const v = va.findMutableVarianceViolation(propType, targetType);
-              if (v) {
-                emitVariance(sp, v);
-                break;
-              }
-            }
-          }
-        } else if (prop.kind === SyntaxKind.PropertyAssignment) {
-          const pa = prop as ts.PropertyAssignment;
-          if (!rhsType) {
-            checkDestructAssignVariance(pa.initializer, undefined);
-            continue;
-          }
-          const propTypes = getObjPropTargets(rhsType, pa.name);
-          if (propTypes.length === 0) {
-            checkDestructAssignVariance(pa.initializer, undefined);
-          } else {
-            for (const pt of propTypes) checkDestructAssignVariance(pa.initializer, pt);
-          }
-        } else if (prop.kind === SyntaxKind.SpreadAssignment && rhsType) {
-          const sp = prop as ts.SpreadAssignment;
-          const restExpr = unwrapParens(sp.expression);
-          const restTarget = va.getDeclaredTargetType(restExpr);
-          if (restTarget && va.containsMutableArrayOrTuple(restTarget)) {
-            const v = va.findMutableVarianceViolation(rhsType, restTarget, destructuredKeys);
-            if (v) emitVariance(restExpr, v);
-          }
-        }
-      }
-      return;
-    }
-    if (inner.kind === SyntaxKind.ArrayLiteralExpression) {
-      const rhsArr =
-        rhsExpr && unwrapParens(rhsExpr).kind === SyntaxKind.ArrayLiteralExpression
-          ? (unwrapParens(rhsExpr) as ts.ArrayLiteralExpression)
-          : undefined;
-      const els = (inner as ts.ArrayLiteralExpression).elements;
-      for (let i = 0; i < els.length; i++) {
-        const el = els[i]!;
-        if (el.kind === SyntaxKind.OmittedExpression) continue;
-        if (el.kind === SyntaxKind.SpreadElement) {
-          if (rhsType) {
-            const spExpr = unwrapParens((el as ts.SpreadElement).expression);
-            // shortcut: nested pattern inside array-rest assignment (`[, ...{ 0: x }]` / `[, ...[x]]`) is not variance-checked.
-            if (
-              spExpr.kind !== SyntaxKind.ArrayLiteralExpression &&
-              spExpr.kind !== SyntaxKind.ObjectLiteralExpression
-            ) {
-              const restTargetType = va.getDeclaredTargetType(spExpr);
-              if (restTargetType && va.containsMutableArrayOrTuple(restTargetType)) {
-                const targetElems = va.getTargetArrayElementTypes(restTargetType, 0, true);
-                for (const sElem of ta.getIterableElementTypes(rhsType, i, true)) {
-                  for (const te of targetElems) {
-                    const v = va.findMutableVarianceViolation(sElem, te);
-                    if (v) {
-                      emitVariance(spExpr, v);
-                      break;
-                    }
-                  }
-                }
-              }
-            }
-          }
-          continue;
-        }
-        const matchedRhsEl =
-          rhsArr &&
-          i < rhsArr.elements.length &&
-          !rhsArr.elements.slice(0, i + 1).some((re) => re.kind === SyntaxKind.SpreadElement)
-            ? rhsArr.elements[i]
-            : undefined;
-        if (matchedRhsEl && matchedRhsEl.kind !== SyntaxKind.OmittedExpression) {
-          const elInner = unwrapParens(el);
-          if (
-            elInner.kind !== SyntaxKind.ObjectLiteralExpression &&
-            elInner.kind !== SyntaxKind.ArrayLiteralExpression &&
-            !(
-              elInner.kind === SyntaxKind.BinaryExpression &&
-              (elInner as ts.BinaryExpression).operatorToken.kind === SyntaxKind.EqualsToken
-            )
-          ) {
-            const targetType = va.getDeclaredTargetType(elInner);
-            if (targetType) checkValueFlow(matchedRhsEl, targetType);
-            continue;
-          }
-          checkDestructAssignVariance(el, host.getTypeAtLocation(matchedRhsEl), matchedRhsEl);
-          continue;
-        }
-        if (rhsType) {
-          for (const elemType of ta.getIterableElementTypes(rhsType, i, false)) {
-            checkDestructAssignVariance(el, elemType);
-          }
-        }
-      }
-      return;
-    }
-    if (!rhsType) return;
-    const targetType = va.getDeclaredTargetType(inner);
-    if (!targetType) return;
-    const v = va.findMutableVarianceViolation(rhsType, targetType);
-    if (v) emitVariance(inner, v);
-  };
-
+  // shortcut: non-declaring destructuring assignments and `for..of` destructuring use type-level `findMutableVarianceViolation` against the pattern target type (array-to-tuple destructuring, index-sig destructuring, and pattern defaults are not decomposed element-by-element).
   for (const item of varianceDestructAssignChecks) {
-    checkDestructAssignVariance(item.lhs, typeOf(item.rhs) ?? host.getTypeAtLocation(item.rhs), item.rhs);
+    const lhsInner = unwrapParens(item.lhs);
+    const targetType = host.getTypeAtLocation(lhsInner);
+    if (targetType) checkValueFlow(item.rhs, targetType);
   }
 
   for (const item of varianceForOfChecks) {
     const iterType = typeOf(item.expr) ?? host.getTypeAtLocation(item.expr);
     if (!iterType) continue;
+    const lhsInner = unwrapParens(item.lhs);
+    const targetType =
+      lhsInner.kind === SyntaxKind.ObjectLiteralExpression ||
+      lhsInner.kind === SyntaxKind.ArrayLiteralExpression
+        ? host.getTypeAtLocation(lhsInner)
+        : va.getDeclaredTargetType(lhsInner);
+    if (!targetType) continue;
     const elems = item.isAwait
       ? ta.getAsyncIterableElementTypes(iterType)
       : ta.getIterableElementTypes(iterType, 0, true);
     for (const elemType of elems) {
-      checkDestructAssignVariance(item.lhs, elemType);
+      const v = va.findMutableVarianceViolation(elemType, targetType);
+      if (v) {
+        emitVariance(lhsInner, v);
+        break;
+      }
     }
   }
 

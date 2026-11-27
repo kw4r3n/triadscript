@@ -86,7 +86,7 @@ interface WasmCompileApi {
 }
 
 const WasmCompile = (globalThis as unknown as { readonly WebAssembly: WasmCompileApi }).WebAssembly;
-const loadedWasmModules = new Map<string, { readonly bytes: Buffer; readonly mod: WasmModule }>();
+const loadedWasmModules = new Map<string, { readonly digest: Buffer; readonly mod: WasmModule }>();
 
 function resolveWasmToolchain(opts?: BuildWasmOptions): ResolvedWasmToolchain {
   const rawClang = opts?.clang !== undefined ? opts.clang : (process.env.TRIAD_WASM_CC || "clang");
@@ -235,9 +235,10 @@ export function loadWasmModule(wasmPath: string, schema: WasmModuleSchema): Nati
       `Wasm backend: failed to load Wasm module '${canon}': ${(e as Error).message}`,
     );
   }
+  const digest = createHash("sha256").update(bytes).digest();
   const cached = loadedWasmModules.get(canon);
   let mod: WasmModule;
-  if (cached && cached.bytes.equals(bytes)) {
+  if (cached && cached.digest.equals(digest)) {
     mod = cached.mod;
   } else {
     try {
@@ -248,7 +249,7 @@ export function loadWasmModule(wasmPath: string, schema: WasmModuleSchema): Nati
         `Wasm backend: failed to load Wasm module '${canon}': ${(e as Error).message}`,
       );
     }
-    loadedWasmModules.set(canon, { bytes, mod });
+    loadedWasmModules.set(canon, { digest, mod });
   }
   return createWasmAddon(mod, schema, {
     wrapInstantiateError: (e) =>

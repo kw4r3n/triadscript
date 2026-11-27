@@ -293,7 +293,6 @@ export type IrStmt =
     }
   | { readonly k: "arenaReset"; readonly target: IrExpr }
   | { readonly k: "requires"; readonly cond: IrExpr; readonly pos: IrPos }
-  | { readonly k: "panic"; readonly message: string; readonly pos: IrPos }
   | {
       readonly k: "if";
       readonly cond: IrExpr;
@@ -309,6 +308,7 @@ export type IrStmt =
   | {
       readonly k: "doWhile";
       readonly body: readonly IrStmt[];
+      readonly condPre?: readonly IrStmt[];
       readonly cond: IrExpr;
       readonly invariants?: readonly IrLoopInvariant[];
     }
@@ -324,7 +324,6 @@ export type IrStmt =
       readonly k: "switch";
       readonly disc: IrExpr;
       readonly cases: readonly IrSwitchCase[];
-      readonly default?: readonly IrStmt[];
     }
   | { readonly k: "break"; readonly drops: readonly IrDropStmt[] }
   | { readonly k: "continue"; readonly drops: readonly IrDropStmt[] }
@@ -374,7 +373,7 @@ function fmtLit(v: number | bigint | boolean | string | null | undefined, ty: St
   return `${v}:${formatStrictType(ty)}`;
 }
 
-export function formatIrExpr(e: IrExpr, slots: ReadonlyMap<IrSlotId, IrSlot>): string {
+function formatIrExpr(e: IrExpr, slots: ReadonlyMap<IrSlotId, IrSlot>): string {
   const f = (x: IrExpr) => formatIrExpr(x, slots);
   switch (e.k) {
     case "lit":
@@ -531,9 +530,6 @@ function formatIrStmts(
       case "requires":
         out.push(`${indent}requires(${fe(s.cond)})`);
         break;
-      case "panic":
-        out.push(`${indent}panic(${JSON.stringify(s.message)})`);
-        break;
       case "drop":
       case "dropField":
         out.push(`${indent}${fd(s)}`);
@@ -557,6 +553,10 @@ function formatIrStmts(
         out.push(`${indent}do {`);
         formatInvariants(s.invariants, indent + "  ");
         formatIrStmts(s.body, slots, indent + "  ", out);
+        if (s.condPre && s.condPre.length > 0) {
+          out.push(`${indent}} condPre {`);
+          formatIrStmts(s.condPre, slots, indent + "  ", out);
+        }
         out.push(`${indent}} while (${fe(s.cond)})`);
         break;
       case "for": {
@@ -582,10 +582,6 @@ function formatIrStmts(
           out.push(c.isDefault ? `${indent}  default:` : `${indent}  case ${c.values.map(fe).join(", ")}:`);
           formatIrStmts(c.body, slots, indent + "    ", out);
           if (c.fallthrough) out.push(`${indent}    [fallthrough]`);
-        }
-        if (s.default) {
-          out.push(`${indent}  default:`);
-          formatIrStmts(s.default, slots, indent + "    ", out);
         }
         out.push(`${indent}}`);
         break;

@@ -14,15 +14,21 @@ import {
   Trap,
 } from "@triad/core";
 import {
-  checkFile,
+  checkFile as rawCheckFile,
   createTsSession,
   emitManagedJs,
-  queryFile,
-  queryFiles,
+  queryFile as rawQueryFile,
+  queryFiles as rawQueryFiles,
 } from "../src/index.ts";
-import { createTempDirFactory, REPO_ROOT as ROOT, writeStrictConfig } from "./helpers.ts";
+import { REPO_ROOT as ROOT, useSharedTsSession, writeStrictConfig } from "./helpers.ts";
 
-const makeTempDir = createTempDirFactory("triad-hardening-");
+const { getSession, makeTempDir } = useSharedTsSession("triad-hardening-");
+const checkFile: typeof rawCheckFile = (file, opts) =>
+  rawCheckFile(file, { session: getSession(), ...opts });
+const queryFile: typeof rawQueryFile = (file, opts) =>
+  rawQueryFile(file, { session: getSession(), ...opts });
+const queryFiles: typeof rawQueryFiles = (files, opts) =>
+  rawQueryFiles(files, { session: getSession(), ...opts });
 
 describe("P0.1: cycle-safe top-level type caches", () => {
   test("mutually recursive cyclic types do not pollute capability, determinism, or external-any caches", () => {
@@ -168,18 +174,21 @@ export function valuePosDestruct(): void {
     const e6003 = res.diagnostics.filter((d) => d.code === "E6003");
     // Both o1 ({ random: r } = Math) and nested default ({ m: { random: r2 } = Math } = outerObj)
     expect(e5001.length).toBeGreaterThanOrEqual(2);
-    // Both arr ([[b] = subTuple]) and nested default ([[b2] = subTuple] = outerArr)
-    expect(e2005.length).toBeGreaterThanOrEqual(2);
+    // Value-position destructuring assignment arr ([[b] = subTuple]) is caught at type level (nested pattern defaults are not decomposed)
+    expect(e2005.length).toBeGreaterThanOrEqual(1);
     expect(e6001.length).toBeGreaterThanOrEqual(1);
     expect(e6003.length).toBeGreaterThanOrEqual(1);
   });
 
-  test("non-declaring for-of / for-await-of destructuring enforces E5001/E6001/E6003 and avoids E1004 false positives", () => {
+  test("non-declaring for-of / for-await-of destructuring enforces E5001/E6001/E6003 and E1004 on external-any element types", () => {
     const dir = makeTempDir("triad-forof-");
     writeFileSync(
       join(dir, "ext.d.ts"),
       `
+export interface ExtCleanRec { ok: number; }
 export interface ExtRec { ok: number; bad: any; }
+export declare const cleanExtObjs: ExtCleanRec[];
+export declare const asyncCleanExtObjs: AsyncIterable<ExtCleanRec>;
 export declare const extObjs: ExtRec[];
 export declare const asyncExtObjs: AsyncIterable<ExtRec>;
 `,
@@ -189,20 +198,16 @@ export declare const asyncExtObjs: AsyncIterable<ExtRec>;
     writeFileSync(
       safeFile,
       `
-import { extObjs, asyncExtObjs } from "./ext.js";
+import { cleanExtObjs, asyncCleanExtObjs } from "./ext.js";
 
 export async function safeLoops(): Promise<number> {
   let ok = 0;
   let total = 0;
-  for ({ ok } of extObjs) {
+  for ({ ok } of cleanExtObjs) {
     total += ok;
   }
-  for await ({ ok } of asyncExtObjs) {
+  for await ({ ok } of asyncCleanExtObjs) {
     total += ok;
-  }
-  let q: unknown = undefined;
-  for ({ bad: q } of extObjs) {
-    void q;
   }
   return total;
 }

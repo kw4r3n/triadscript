@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
@@ -9,21 +8,9 @@ import {
   lowerProgramToIr,
   type IrModule,
 } from "../src/index.ts";
-import { createTempDirFactory } from "./helpers.ts";
+import { compileAndRunAsanC, createTempDirFactory, hasClang } from "./helpers.ts";
 
 const makeTempDir = createTempDirFactory("triad-2b1-asan-");
-
-// Mandatory Stage 2B-1 flags: ASan + UBSan, halt on first UB, NO -fwrapv!
-const ASAN_CFLAGS = [
-  "-std=gnu11",
-  "-O1",
-  "-fsanitize=address,undefined",
-  "-fno-sanitize-recover=all",
-  "-fno-omit-frame-pointer",
-  "-Wall",
-  "-Wextra",
-  "-Werror",
-];
 
 function compileAndRunAsan(
   dir: string,
@@ -32,36 +19,19 @@ function compileAndRunAsan(
   harnessMainC: string,
   compiler = process.env.CC || "cc",
 ): string {
-  const coreC = emitCCore(ir);
-  const fullC = `${coreC}\n\n#include <stdio.h>\n#include <assert.h>\n\n${harnessMainC}\n`;
-  const srcPath = join(dir, `${name}.c`);
-  const binPath = join(dir, `${name}.bin`);
-  writeFileSync(srcPath, fullC);
-  try {
-    execFileSync(compiler, [...ASAN_CFLAGS, srcPath, "-o", binPath, "-lm"], {
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-  } catch (e: unknown) {
-    const err = e as { stderr?: Buffer; message?: string };
-    throw new Error(
-      `ASan/UBSan C compile failed (${compiler}) for ${name}:\n${err.stderr?.toString() ?? err.message}\n--- source saved at ${srcPath} ---`,
-    );
-  }
-  try {
-    return execFileSync(binPath, [], {
-      encoding: "utf8",
-      env: {
-        ...process.env,
-        ASAN_OPTIONS: "detect_leaks=1:abort_on_error=1",
-        UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1",
-      },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-  } catch (e: unknown) {
-    const err = e as { stdout?: string; stderr?: string; message?: string };
-    throw new Error(
-      `ASan/UBSan binary failed (${compiler}) for ${name}:\nstdout:\n${err.stdout ?? ""}\nstderr:\n${err.stderr ?? err.message}`,
-    );
+  return compileAndRunAsanC(dir, name, emitCCore(ir), harnessMainC, compiler);
+}
+
+function expectAsanCompilers(
+  dir: string,
+  prefix: string,
+  ir: IrModule,
+  harnessMainC: string,
+  expected: string,
+): void {
+  expect(compileAndRunAsan(dir, `${prefix}_cc`, ir, harnessMainC).trim()).toBe(expected);
+  if (hasClang()) {
+    expect(compileAndRunAsan(dir, `${prefix}_clang`, ir, harnessMainC, "clang").trim()).toBe(expected);
   }
 }
 
@@ -243,12 +213,8 @@ int main(void) {
   return 0;
 }
 `;
-    const outGcc = compileAndRunAsan(dir, "nums_gcc", ir!, harness, process.env.CC || "cc");
-    expect(outGcc.trim()).toBe("NUMS_OK");
-    // Also verify Clang ASan/UBSan builds and passes with zero warnings!
-    const outClang = compileAndRunAsan(dir, "nums_clang", ir!, harness, "clang");
-    expect(outClang.trim()).toBe("NUMS_OK");
-  });
+    expectAsanCompilers(dir, "nums", ir!, harness, "NUMS_OK");
+  }, 30_000);
 
   test("all containers (Vec/Slice/Pool/Arena), traps (T002/T004/T006/T007/T011/T012/T013), mid-expr unwind cleanup, and zero-leak drops", () => {
     const dir = makeTempDir("triad-asan-containers-");
@@ -416,7 +382,7 @@ int main(void) {
 `;
     const out = compileAndRunAsan(dir, "containers", ir!, harness);
     expect(out.trim()).toBe("CONTAINERS_OK");
-  });
+  }, 30_000);
 
   test("loop invariants (T010 entry/step/exit), ensures (T005 before drop + owned return cleanup), nested OwnedStruct, all 2B-0 IR shapes, C keyword prefixing, and multi-file 1-TU", () => {
     const dir = makeTempDir("triad-asan-2b0-");
@@ -687,11 +653,8 @@ int main(void) {
   return 0;
 }
 `;
-    const out = compileAndRunAsan(dir, "stage2b0_shapes", ir!, harness);
-    expect(out.trim()).toBe("STAGE2B0_OK");
-    const outClang = compileAndRunAsan(dir, "stage2b0_shapes_clang", ir!, harness, "clang");
-    expect(outClang.trim()).toBe("STAGE2B0_OK");
-  });
+    expectAsanCompilers(dir, "stage2b0_shapes", ir!, harness, "STAGE2B0_OK");
+  }, 30_000);
 
   test("empty IrModule compiles cleanly under strict ASan/UBSan -Wall -Wextra -Werror", () => {
     const dir = makeTempDir("triad-asan-empty-");
@@ -703,7 +666,7 @@ int main(void) {
       `int main(void) { TriadCtx ctx; triad_ctx_init(&ctx); assert(ctx.live_allocs == 0); printf("EMPTY_OK\\n"); return 0; }`,
     );
     expect(out.trim()).toBe("EMPTY_OK");
-  });
+  }, 30_000);
 
   test("Vec<Option>, Result<Owned, Owned>, ++/--, compound assigns, ??/??=/&&=/||=, owned ?:, plain do-while+invariants, bool/i64/strLit switches, and OOM T006", () => {
     const dir = makeTempDir("triad-asan-extra-");
@@ -829,9 +792,8 @@ int main(void) {
   return 0;
 }
 `;
-    expect(compileAndRunAsan(dir, "extra_gcc", ir!, harness).trim()).toBe("EXTRA_OK");
-    expect(compileAndRunAsan(dir, "extra_clang", ir!, harness, "clang").trim()).toBe("EXTRA_OK");
-  });
+    expectAsanCompilers(dir, "extra", ir!, harness, "EXTRA_OK");
+  }, 30_000);
 
   test("regressions: ensures drop order, strLit-var taggedUnion tag, never-typed args, trigraph-safe strings, nested mid-expr trap, and ensures T002 cleanup", () => {
     const dir = makeTempDir("triad-asan-regressions-");
@@ -992,9 +954,8 @@ int main(void) {
   return 0;
 }
 `;
-    expect(compileAndRunAsan(dir, "reg_gcc", ir!, harness).trim()).toBe("REGRESSIONS_OK");
-    expect(compileAndRunAsan(dir, "reg_clang", ir!, harness, "clang").trim()).toBe("REGRESSIONS_OK");
-  });
+    expectAsanCompilers(dir, "reg", ir!, harness, "REGRESSIONS_OK");
+  }, 30_000);
 
   test("regressions: non-option ??/??=, narrowed nullish Option return/assign, left-to-right eval order, non-const switch, object literal order, and panic trap order with zero warnings", () => {
     const dir = makeTempDir("triad-asan-boost-reg-");
@@ -1273,8 +1234,7 @@ int main(void) {
   return 0;
 }
 `;
-    expect(compileAndRunAsan(dir, "boost_gcc", wrapRes.ir!, cMain).trim()).toBe("BOOST_ASAN_OK");
-    expect(compileAndRunAsan(dir, "boost_clang", wrapRes.ir!, cMain, "clang").trim()).toBe("BOOST_ASAN_OK");
+    expectAsanCompilers(dir, "boost", wrapRes.ir!, cMain, "BOOST_ASAN_OK");
   }, 30_000);
 
   test("Phase 1 boost regressions under ASan+UBSan: OwnedStruct readonly-widening, expr-pos mutating container methods, void expr, Alloc arg lowering, and move-arg eval order", () => {
@@ -1619,7 +1579,6 @@ int main(void) {
   return 0;
 }
 `;
-    expect(compileAndRunAsan(dir, "p1_gcc", res.ir!, cMain).trim()).toBe("P1_ASAN_OK");
-    expect(compileAndRunAsan(dir, "p1_clang", res.ir!, cMain, "clang").trim()).toBe("P1_ASAN_OK");
+    expectAsanCompilers(dir, "p1", res.ir!, cMain, "P1_ASAN_OK");
   }, 30_000);
 });

@@ -67,7 +67,7 @@
 2. **`managed` `OwnedStruct<T>` フィールドの振る舞い**
    - `Copy` フィールドは getter/setter を公開する（`readonly` フィールドは getter のみ）。
    - ネストした所有フィールド（例: `st.items`）は **親ハンドル束縛の借用ビュー** を返す（親のムーブ／`dispose` 後アクセスおよびビューに対する `.dispose()` は実行時 **`T008`**）。
-   - `managed` でも `OwnedStruct` 所有フィールドの抽出（部分ムーブ）は **`E3003`** で禁止する。
+   - `managed` でも `OwnedStruct` 所有フィールドの抽出（部分ムーブ）は **`E3003`** で禁止する。また、所有値・`OwnedStruct`・借用に対する非宣言分割代入（`({ items } = s)`）は **`E3003`/`E3004`** で一律禁止する（宣言分割代入 `const { count } = s` は引き続き許可）。
    - `st.items = newVec` による上書き代入は `managed` でも許可する（旧値を Drop し、`newVec` をムーブ／無効化する）。
 
 3. **`Ref<T>` / `Mut<T>` の許容内包型**
@@ -80,8 +80,9 @@
    - 不透明ネイティブハンドル（`Vec`・`Slice`・`Pool`・`Arena`・`OwnedStruct`）は専用シンボル `NATIVE_HANDLE_SYMBOL`（`Symbol.for("triad.nativeHandle")`）を保持し、`deepEq` は空 `Object.keys` 誤一致を防いで参照同一性（`===`）で比較する。
 
 5. **`managed` 層の `T013` スライス重複検査**
-   - 同一ルート `borrowSlice` 引数を持つ呼び出しについて、**`managed -> strict/rt` と `managed -> managed` の両方**で `managedSliceGroups` を記録する。
+   - 同一ルート `borrowSlice` 引数を持つ呼び出しについて、**`managed -> strict/rt` と `managed -> managed` の両方**で `managedSliceGroups` を記録する（`managed -> managed` の借用引数追跡は直接関数・メソッド・静的キー付き要素アクセス・関数型変数を対象とし、`getFn()(x)` のような多段高階呼び出し結果は型付き変数への束縛を要求）。
    - `emit-managed.ts` は引数を単一評価一時変数へ評価した直後に統一的な実行時 `T013` 重複検査を挿入する。
+   - 重複し得る借用 `Slice` 引数を持つ呼び出しでのオプショナルチェーン（`?.`）は **`E3005`**（`optional-chain-slice-overlap`）で静的禁止し、`if` による明示絞り込みを要求する。
 
 6. **数値キャスト（`i8..u64`, `f32`, `f64`）**
    - 整数/`f64` → 浮動小数（`f32`/`f64`）は IEEE-754 最近接偶数丸めとし、トラップしない。

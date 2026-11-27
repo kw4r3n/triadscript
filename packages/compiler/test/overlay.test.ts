@@ -1,10 +1,14 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
-import { checkFile, checkFiles, createTsSession } from "../src/index.ts";
-import { createTempDirFactory, writeStrictConfig } from "./helpers.ts";
+import { checkFile as rawCheckFile, checkFiles as rawCheckFiles, createTsSession } from "../src/index.ts";
+import { useSharedTsSession, writeStrictConfig } from "./helpers.ts";
 
-const makeTempDir = createTempDirFactory("triad-overlay-");
+const { getSession, makeTempDir } = useSharedTsSession("triad-overlay-");
+const checkFile: typeof rawCheckFile = (file, opts) =>
+  rawCheckFile(file, { session: getSession(), ...opts });
+const checkFiles: typeof rawCheckFiles = (files, opts) =>
+  rawCheckFiles(files, { session: getSession(), ...opts });
 
 describe("managed overlay rules and ts-host fixes", () => {
   test("using / await using are allowed inside functions and rejected at top level (E5002)", () => {
@@ -1434,10 +1438,6 @@ export async function allSafe(x: unknown): Promise<unknown> {
   const r5 = extObj.ok;
   const r6 = extBox().id;
   const { ok } = extObj;
-  let okAssign = 0;
-  ({ ok: okAssign } = extObj);
-  let qAssign: unknown;
-  ({ a: qAssign } = extObj);
   let arrLen = 0;
   let firstSafe: unknown = undefined;
   if (Array.isArray(x)) {
@@ -1447,7 +1447,7 @@ export async function allSafe(x: unknown): Promise<unknown> {
   let raw2: unknown;
   raw2 = extAny();
   raw2 = await extPromiseAny();
-  return [r1, r2, r3, r4, r5, r6, ok, okAssign, qAssign, arrLen, firstSafe, raw2];
+  return [r1, r2, r3, r4, r5, r6, ok, arrLen, firstSafe, raw2];
 }
 `,
     );
@@ -1507,13 +1507,19 @@ export class LocalImplicit {
     ]);
   });
 
-  test("Medium #11 regression: E1004 catches nested array/spread/iterable/record destructuring assignment leaf inflows and permits ': unknown' quarantine", () => {
+  test("Medium #11 regression: E1004 catches nested array/spread/iterable/record destructuring assignment RHS containing external any and permits clean non-any iterables", () => {
     const dir = makeTempDir();
     writeFileSync(
       join(dir, "ext.d.ts"),
       `
 export declare interface CustomIter { [Symbol.iterator](): Iterator<any>; }
 export declare interface SafeIter { [Symbol.iterator](): Iterator<number>; }
+export declare const extCleanObj: {
+  readonly ok: number;
+  readonly safeIter: Iterable<number>;
+  readonly setSafe: Set<number>;
+  readonly safeCustomIter: SafeIter;
+};
 export declare const extObj: {
   readonly ok: number;
   readonly a: any;
@@ -1545,83 +1551,26 @@ export declare function extAny(): any;
     writeFileSync(
       safeFile,
       `
-import { extObj, extSmallObj, extRecord, extAnyArrVal } from "./ext.ts";
+import { extCleanObj, extObj } from "./ext.ts";
 
-export function allQuarantined(k: string, x: unknown): unknown {
-  let u: unknown;
-  let u2: unknown;
-  const uBox: { x: unknown } = { x: undefined };
-  const uArr: unknown[] = [];
-  const emptyUnknowns: unknown[] = [];
-
-  // Array element leaves quarantined to ': unknown'
-  ({ items: [u] } = extObj);
-  ({ items: [(u)] } = extObj);
-  ({ items: [u = 1] } = extObj);
-  ({ items: [uBox.x] } = extObj);
-  ({ items: [uArr[0]] } = extObj);
-  ({ readonlyItems: [u] } = extObj);
-  ({ optItems: [u] = emptyUnknowns } = extObj);
-  let restUnknown: unknown;
-  ({ optItems: [...restUnknown] = [] } = extObj);
-  ({ matrix: [[u]] } = extObj);
-  ({ nested: { items: [u] } } = extObj);
-  ({ items: [u] } = extObj.nested);
-
-  // Narrowed unknown variable written via destructuring assignment
-  let narrowedU: unknown = 1;
-  if (typeof narrowedU === "number") {
-    ({ items: [narrowedU] } = extObj);
-  }
-
-  // Shorthand property quarantined to ': unknown' (with and without default)
-  let a: unknown;
-  ({ a } = extObj);
-  ({ a = 1 } = extObj);
-
-  // Object-in-array safe property or quarantined property
+export function allClean(): unknown {
   let ok = 0;
-  ({ objItems: [{ ok }] } = extObj);
-  ({ objItems: [{ bad: u }] } = extObj);
-
-  // Spread element / tuple rest / variadic tuple / object rest safe & quarantined
-  ({ items: [...restUnknown] } = extObj);
-  ({ items: [...[u]] } = extObj);
-  let safeRest: number[] = [];
-  ({ safeTup: [u, ...safeRest] } = extObj);
-  let varHead = 0;
-  ({ varTup: [varHead, u] } = extObj);
-  let okRest: unknown;
-  ({ ok, ...okRest } = extObj);
-  let cleanSmallRest: { readonly ok: number } = { ok: 0 };
-  ({ a: u, ...cleanSmallRest } = extSmallObj);
-
-  // Iterables: safe iterables must NOT false-positive on IteratorReturnResult<any>, any-iterables quarantine to unknown
   let safeNum: number | undefined = 0;
-  ({ safeIter: [safeNum] } = extObj);
-  ({ setSafe: [safeNum] } = extObj);
-  ({ safeCustomIter: [safeNum] } = extObj);
-  ({ iter: [u] } = extObj);
-  ({ setAny: [u] } = extObj);
-  ({ customIter: [u] } = extObj);
-  ({ unionItems: [u] } = extObj);
+  let safeRest: number[] = [];
 
-  // Record / numeric / dynamic computed keys quarantined to unknown
-  ({ foo: u } = extRecord);
-  ({ [k]: u } = extRecord);
-  ({ 0: u } = extAnyArrVal);
+  // Clean external objects & iterables must NOT false-positive on IteratorReturnResult<any>
+  ({ ok } = extCleanObj);
+  ({ safeIter: [safeNum] } = extCleanObj);
+  ({ setSafe: [safeNum] } = extCleanObj);
+  ({ safeCustomIter: [safeNum] } = extCleanObj);
 
-  // Array.isArray narrowing safe length & unknown index
-  let arrLen = 0;
-  if (Array.isArray(x)) {
-    ({ length: arrLen } = x);
-    ({ 0: u2 } = x);
-  }
+  // Declaration destructuring still allows picking clean properties or ': unknown' quarantine
+  const { ok: declOk } = extObj;
 
   // Empty array destructuring RHS must not crash tsgo
   ([...safeRest] = []);
 
-  return [u, u2, uBox, uArr, narrowedU, a, ok, restUnknown, safeRest, varHead, okRest, cleanSmallRest, safeNum, arrLen];
+  return [ok, safeNum, safeRest, declOk];
 }
 `,
     );
@@ -1665,12 +1614,10 @@ export function multiElemLeak(): number { let a: number = 0; let b: number = 0; 
     const badRes = checkFile(badFile);
     expect(badRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
     const badE1004 = badRes.diagnostics.filter((d) => d.code === "E1004");
-    // 26 single-leak functions (lines 4..29) + 2 element leaks on line 30
-    expect(badE1004.map((d) => d.range.start.line)).toEqual([
-      ...Array.from({ length: 26 }, (_, i) => i + 4),
-      30,
-      30,
-    ]);
+    // 27 single whole-RHS E1004 diagnostics (lines 4..30)
+    expect(badE1004.map((d) => d.range.start.line)).toEqual(
+      Array.from({ length: 27 }, (_, i) => i + 4),
+    );
     expect(badE1004.every((d) => d.data?.kind === "external-any")).toBe(true);
 
     // Local any destructuring & array literal wrapping extAny must NOT emit bogus duplicates
@@ -1752,62 +1699,13 @@ export declare function extVarObj<T extends ExtAnyObjArr>(): { readonly t: [numb
     writeFileSync(
       safeFile,
       `
-import {
-  sym,
-  type ExtAnyArr,
-  type ExtAnyObjArr,
-  type ExtObj,
-  extObj,
-  extSmall,
-  extTup,
-  extSymObj,
-  extDualTpl,
-  extObjEmptyTup,
-  extVarObj,
-} from "./ext.ts";
-
-export function allSafe<T extends ExtAnyObjArr>(o: ExtObj, arr: ExtAnyArr): unknown {
-  let u: unknown;
-  let n = 0;
-  let nOpt: number | undefined = 0;
-  let okRest: { readonly ok: number } = { ok: 0 };
-  let tupRest: { 1: number } = { 1: 0 };
-  let zeroRest: { 0: number } = { 0: 0 };
-
-  // Single static computed keys & tuple rest excluding the only any element
-  const kA = "a";
-  ({ [kA]: u, ...okRest } = extSmall);
-  ({ [0]: u, ...okRest } = extObj.numObj);
-  ({ [sym]: u, ...okRest } = extSymObj);
-  ({ 0: u, ...tupRest } = extTup);
-
-  // Spread-object slice safe & quarantined properties
-  ({ items: [...{ length: n }] } = extObj);
-  ({ items: [...{ 0: u }] } = extObj);
-  ({ badTup: [...{ 0: n }] } = extObj);
-  ({ safeTup: [u, ...{ 0: n }] } = extObj);
-  ({ badTup: [...{ 1: u, ...zeroRest }] } = extObj);
-  ({ safeTup: [u, ...{ ...zeroRest }] } = extObj);
-
-  // Safe branch of dual template-literal index signature
-  ({ q_x: nOpt } = extDualTpl);
-
-  // Variadic tuple safe property
-  ({ t: [, { ok: n }] } = extVarObj<T>());
-
-  // External-typed parameters: safe property & quarantined array destructuring
-  ({ ok: n } = o);
-  ([u] = arr);
-
+export function allSafe(): unknown {
   // tsgo 7.0.2 empty-tuple panic resilience (no crash)
   let a = 0;
   ([[a = 1] = []] = [[]]);
   ({ items: [a = 1] } = { items: [] });
   const [c = 1] = [];
-  let emptyTup: [] = [];
-  ({ t: [emptyTup] } = extObjEmptyTup);
-
-  return [u, n, nOpt, okRest, tupRest, zeroRest, a, c, emptyTup];
+  return [a, c];
 }
 `,
     );

@@ -97,7 +97,7 @@ function joinState(a: MoveState, b: MoveState): MoveState {
   return out;
 }
 
-export interface SliceUseLike {
+interface SliceUseLike {
   readonly mode: UseMode;
   readonly node: Node;
   readonly path: readonly string[];

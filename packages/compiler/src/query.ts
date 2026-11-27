@@ -8,7 +8,7 @@ import {
   unwrapParens,
   type Layer,
 } from "./ast-utils.ts";
-import type { Diagnostic, Range } from "./diagnostics.ts";
+import { dedupeDiagnostics, type Diagnostic, type Range } from "./diagnostics.ts";
 import { checkLoadedSourceFileWithStrict } from "./overlay.ts";
 import {
   SyntaxKind,
@@ -38,6 +38,7 @@ export interface QuerySymbol {
   readonly name: string;
   readonly kind: "function" | "const" | "type" | "class" | "method" | "interface" | "enum";
   readonly exported: boolean;
+  readonly static?: boolean;
   readonly type: string;
   readonly layer?: Layer;
   readonly deterministic?: boolean;
@@ -153,7 +154,7 @@ function queryLoadedSourceFile(
   }
   const ta = getTypeAnalyzer(host);
   const { result: checked, strict } = checkLoadedSourceFileWithStrict(host, absFile);
-  const diagnostics = [...configDiagnostics, ...checked.diagnostics];
+  const diagnostics = dedupeDiagnostics([...configDiagnostics, ...checked.diagnostics]);
 
   const fileDir = scanLeadingLayerDirective(sf.statements);
   const fileLayer: Layer = fileDir?.layer ?? "managed";
@@ -268,7 +269,9 @@ function queryLoadedSourceFile(
       exported: boolean;
       extendsList: string[];
       fields: QueryField[];
+      fieldNames: Set<string>;
       methods: QueryMethod[];
+      methodNames: Set<string>;
     }
   >();
   for (const stmt of sf.statements) {
@@ -278,7 +281,15 @@ function queryLoadedSourceFile(
     const isExp = hasModifier(iface, SyntaxKind.ExportKeyword) || exportedLocals.has(name);
     let rec = seenIfaces.get(name);
     if (!rec) {
-      rec = { decl: iface, exported: isExp, extendsList: [], fields: [], methods: [] };
+      rec = {
+        decl: iface,
+        exported: isExp,
+        extendsList: [],
+        fields: [],
+        fieldNames: new Set(),
+        methods: [],
+        methodNames: new Set(),
+      };
       seenIfaces.set(name, rec);
     } else if (isExp) {
       rec.exported = true;
@@ -291,6 +302,8 @@ function queryLoadedSourceFile(
       if (m.kind === SyntaxKind.PropertySignature) {
         const ps = m as ts.PropertySignatureDeclaration;
         const mName = propertyNameText(sf, ps.name);
+        if (rec.fieldNames.has(mName)) continue;
+        rec.fieldNames.add(mName);
         const propSym = ifaceType ? host.getPropertyOfType(ifaceType, mName) : undefined;
         const propType =
           (propSym ? host.getDeclaredSymbolType(propSym) : undefined) ??
@@ -306,6 +319,8 @@ function queryLoadedSourceFile(
       } else if (m.kind === SyntaxKind.MethodSignature) {
         const ms = m as ts.MethodSignatureDeclaration;
         const mName = propertyNameText(sf, ms.name);
+        if (rec.methodNames.has(mName)) continue;
+        rec.methodNames.add(mName);
         const propSym = ifaceType ? host.getPropertyOfType(ifaceType, mName) : undefined;
         const mType =
           (propSym ? host.getDeclaredSymbolType(propSym) : undefined) ?? host.getTypeAtLocation(ms);
@@ -453,6 +468,7 @@ function queryLoadedSourceFile(
         name: `${clsName}.${m.memberName}`,
         kind: "method",
         exported: m.exported,
+        static: m.isStatic,
         type: mType ? host.typeToString(mType, m.decl) : "unknown",
         layer: "managed",
         capabilities,
@@ -461,18 +477,26 @@ function queryLoadedSourceFile(
     }
   }
 
-  // 6. Top-level enums
+  // 6. Top-level enums (deduplicate declaration-merged enums)
+  const seenEnums = new Map<string, { decl: ts.EnumDeclaration; exported: boolean }>();
   for (const stmt of sf.statements) {
     if (stmt.kind !== SyntaxKind.EnumDeclaration) continue;
     const en = stmt as ts.EnumDeclaration;
-    const enumType = host.getDeclaredTypeOfNode(en.name);
+    const name = en.name.text;
+    const isExp = hasModifier(en, SyntaxKind.ExportKeyword) || exportedLocals.has(name);
+    const prev = seenEnums.get(name);
+    if (!prev) seenEnums.set(name, { decl: en, exported: isExp });
+    else if (isExp) prev.exported = true;
+  }
+  for (const [name, rec] of seenEnums) {
+    const enumType = host.getDeclaredTypeOfNode(rec.decl.name);
     symbols.push({
-      name: en.name.text,
+      name,
       kind: "enum",
-      exported: hasModifier(en, SyntaxKind.ExportKeyword) || exportedLocals.has(en.name.text),
-      type: enumType ? host.typeToString(enumType, en) : en.name.text,
+      exported: rec.exported,
+      type: enumType ? host.typeToString(enumType, rec.decl) : name,
       capabilities: [],
-      range: rangeOfNode(sf, en),
+      range: rangeOfNode(sf, rec.decl),
     });
   }
 
@@ -491,6 +515,7 @@ export function queryFiles(
   filePaths: readonly string[],
   opts?: QueryOptions,
 ): { readonly results: QueryResult[]; readonly diagnostics: Diagnostic[] } {
+  if (filePaths.length === 0) return { results: [], diagnostics: [] };
   const ownSession = opts?.session === undefined;
   const session = opts?.session ?? createTsSession();
   try {
@@ -505,7 +530,7 @@ export function queryFiles(
       results.push(res);
       allDiags.push(...res.diagnostics.slice(fileConfigDiags.length));
     }
-    return { results, diagnostics: allDiags };
+    return { results, diagnostics: dedupeDiagnostics(allDiags) };
   } finally {
     if (ownSession) session.close();
   }

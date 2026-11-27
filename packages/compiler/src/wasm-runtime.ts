@@ -8,7 +8,6 @@ import {
   handleT,
   isOwnedStrictType,
   optionT,
-  sliceT,
   unwrapBorrow,
   vecT,
   type StrictType,
@@ -163,11 +162,11 @@ export interface WasmModuleSchema {
   readonly hasArena: boolean;
 }
 
-export interface WasmMemory {
+interface WasmMemory {
   readonly buffer: ArrayBuffer;
 }
 export interface WasmModule {}
-export interface WasmInstance {
+interface WasmInstance {
   readonly exports: Record<string, unknown>;
 }
 interface WasmGlobal {

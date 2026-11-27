@@ -45,7 +45,7 @@ export class NativeBuildError extends Error {
   }
 }
 
-export type BuildErrorFactory = (kind: NativeBuildErrorKind, message: string) => NativeBuildError;
+type BuildErrorFactory = (kind: NativeBuildErrorKind, message: string) => NativeBuildError;
 
 export function safeRealpath(p: string): string {
   try {
@@ -56,7 +56,7 @@ export function safeRealpath(p: string): string {
 }
 
 /** Splits a shell-like compiler string (e.g. `CC="ccache gcc -m64"`) respecting quotes and backslash escapes. */
-export function splitShellFlags(s: string): string[] {
+function splitShellFlags(s: string): string[] {
   const out: string[] = [];
   let cur = "";
   let inArg = false;
@@ -171,7 +171,8 @@ export function touchCacheEntry(filePath: string): void {
 
 /**
  * Deletes stale cache files (including orphaned `.tmp*`) older than `maxAgeMs` once the directory
- * exceeds `maxEntries` entries. Concurrent process/worker races are safely ignored.
+ * exceeds `maxEntries` entries, and evicts oldest remaining files (`mtimeMs` ascending) down to
+ * `maxEntries` if still over limit. Concurrent process/worker races are safely ignored.
  */
 export function pruneCacheDir(
   dir: string,
@@ -184,16 +185,38 @@ export function pruneCacheDir(
     const names = readdirSync(dir);
     if (names.length <= maxEntries) return;
     const cutoff = Date.now() - maxAgeMs;
+    const survivors: { readonly path: string; readonly mtimeMs: number }[] = [];
+    let fixedCount = 0;
     for (const name of names) {
-      if (name === keepName) continue;
+      if (name === keepName) {
+        fixedCount++;
+        continue;
+      }
       const p = join(dir, name);
       try {
         const st = lstatSync(p);
-        if (st.isFile() && st.mtimeMs < cutoff) {
+        if (!st.isFile()) {
+          fixedCount++;
+          continue;
+        }
+        if (st.mtimeMs < cutoff) {
           rmSync(p, { force: true });
+        } else {
+          survivors.push({ path: p, mtimeMs: st.mtimeMs });
         }
       } catch {
         // Entry disappeared concurrently.
+      }
+    }
+    const excess = fixedCount + survivors.length - maxEntries;
+    if (excess > 0) {
+      survivors.sort((a, b) => a.mtimeMs - b.mtimeMs);
+      for (let i = 0; i < excess && i < survivors.length; i++) {
+        try {
+          rmSync(survivors[i]!.path, { force: true });
+        } catch {
+          // Entry disappeared concurrently.
+        }
       }
     }
   } catch {

@@ -4,6 +4,7 @@ import {
   borrowModeFromTypeNode,
   extractStringLiteralKeys,
   hasContainedSpan,
+  isAsyncFn,
   unwrapParens,
   type EmitFn,
   type EmitNodeFn,
@@ -143,19 +144,31 @@ export function createContractContext(
     return kind ? { call, kind } : undefined;
   };
 
+  const checkFixedArity = (
+    call: ts.CallExpression,
+    expectedArity: number,
+    code: "E6001" | "E6003",
+    message: string,
+    data: Record<string, unknown>,
+  ): boolean => {
+    handledCoreCallees.add(call.expression);
+    const hasSpread = call.arguments.some((a) => a.kind === SyntaxKind.SpreadElement);
+    if (call.arguments.length === expectedArity && !hasSpread) return true;
+    reportedCoreCalls.add(call);
+    emitNode(code, call, message, data);
+    return false;
+  };
+
   // Top-level test(...) declarations (E6003).
   for (const stmt of sf.statements) {
     const hit = extractDirectCoreStmtCall(stmt);
     if (hit?.kind !== "test") continue;
-    handledCoreCallees.add(hit.call.expression);
-    const hasSpread = hit.call.arguments.some((a) => a.kind === SyntaxKind.SpreadElement);
-    if (hit.call.arguments.length === 2 && !hasSpread) {
-      allowedTestCalls.add(hit.call);
-    } else {
-      reportedCoreCalls.add(hit.call);
-      emitNode("E6003", hit.call, "'test(...)' requires exactly 2 arguments (name, fn)", {
+    if (
+      checkFixedArity(hit.call, 2, "E6003", "'test(...)' requires exactly 2 arguments (name, fn)", {
         kind: "arity",
-      });
+      })
+    ) {
+      allowedTestCalls.add(hit.call);
     }
   }
 
@@ -164,7 +177,7 @@ export function createContractContext(
     const isGenerator = "asteriskToken" in fn && fn.asteriskToken !== undefined;
     const allowsEnsures =
       !isGenerator && fn.kind !== SyntaxKind.Constructor && fn.kind !== SyntaxKind.SetAccessor;
-    const isAsync = !!fn.modifiers?.some((m) => m.kind === SyntaxKind.AsyncKeyword);
+    const fnIsAsync = isAsyncFn(fn);
     const stmts = (fn.body as ts.Block).statements;
     let i = 0;
     while (
@@ -179,35 +192,32 @@ export function createContractContext(
       const hit = extractDirectCoreStmtCall(stmts[i]!);
       if (!hit) break;
       if (hit.kind === "requires" && !seenEnsures) {
-        handledCoreCallees.add(hit.call.expression);
-        const hasSpread = hit.call.arguments.some((a) => a.kind === SyntaxKind.SpreadElement);
-        if (hit.call.arguments.length === 1 && !hasSpread) {
+        if (
+          checkFixedArity(
+            hit.call,
+            1,
+            "E6001",
+            "'requires' takes exactly 1 boolean condition argument",
+            { contract: "requires", kind: "arity" },
+          )
+        ) {
           allowedContractCalls.add(hit.call);
-        } else {
-          reportedCoreCalls.add(hit.call);
-          emitNode("E6001", hit.call, "'requires' takes exactly 1 boolean condition argument", {
-            contract: "requires",
-            kind: "arity",
-          });
         }
       } else if (hit.kind === "ensures" && allowsEnsures) {
         seenEnsures = true;
-        handledCoreCallees.add(hit.call.expression);
-        const hasSpread = hit.call.arguments.some((a) => a.kind === SyntaxKind.SpreadElement);
-        if (hit.call.arguments.length === 1 && !hasSpread) {
+        if (
+          checkFixedArity(hit.call, 1, "E6001", "'ensures' takes exactly 1 predicate argument", {
+            contract: "ensures",
+            kind: "arity",
+          })
+        ) {
           allowedContractCalls.add(hit.call);
           const explicitTypeArg = hit.call.typeArguments?.[0];
           ensuresTypeChecks.push({
             fn,
             predExpr: hit.call.arguments[0]!,
-            isAsync,
+            isAsync: fnIsAsync,
             ...(explicitTypeArg ? { explicitTypeArg } : {}),
-          });
-        } else {
-          reportedCoreCalls.add(hit.call);
-          emitNode("E6001", hit.call, "'ensures' takes exactly 1 predicate argument", {
-            contract: "ensures",
-            kind: "arity",
           });
         }
       } else {
@@ -221,16 +231,16 @@ export function createContractContext(
     for (const stmt of (loopBody as ts.Block).statements) {
       const hit = extractDirectCoreStmtCall(stmt);
       if (hit?.kind !== "invariant") break;
-      handledCoreCallees.add(hit.call.expression);
-      const hasSpread = hit.call.arguments.some((a) => a.kind === SyntaxKind.SpreadElement);
-      if (hit.call.arguments.length === 1 && !hasSpread) {
+      if (
+        checkFixedArity(
+          hit.call,
+          1,
+          "E6001",
+          "'invariant' takes exactly 1 boolean condition argument",
+          { contract: "invariant", kind: "arity" },
+        )
+      ) {
         allowedContractCalls.add(hit.call);
-      } else {
-        reportedCoreCalls.add(hit.call);
-        emitNode("E6001", hit.call, "'invariant' takes exactly 1 boolean condition argument", {
-          contract: "invariant",
-          kind: "arity",
-        });
       }
     }
   };
@@ -309,14 +319,6 @@ function declHasMutParam(
   for (let i = 0; i < limit; i++) {
     if (borrowModeFromTypeNode(host, params[i]?.type) === "mut") return true;
   }
-  const last = params[params.length - 1];
-  if (
-    (hasSpread || argCount > params.length) &&
-    last?.dotDotDotToken &&
-    borrowModeFromTypeNode(host, last.type) === "mut"
-  ) {
-    return true;
-  }
   return false;
 }
 
@@ -390,18 +392,23 @@ export function runContractChecks(params: RunContractChecksParams): void {
 
   // E6002: Mutating method calls inside contracts (Array/Map/Set/TypedArray/Object/Reflect/Slice/Vec).
   const emittedMutCalls = new Set<Node>();
-  for (const item of contractMutChecks) {
-    if (emittedMutCalls.has(item.targetNode)) continue;
-    const recvType = typeOf(item.recvExpr);
-    if (recvType && ta.isMutatingContractCall(recvType, item.methodName)) {
-      emittedMutCalls.add(item.targetNode);
+  const tryEmitMutatingCall = (targetNode: Node, recvExpr: Node, keys: readonly string[]): void => {
+    if (emittedMutCalls.has(targetNode)) return;
+    const recvTy = typeOf(recvExpr) ?? host.getTypeAtLocation(unwrapParens(recvExpr));
+    const mutMethod = recvTy ? keys.find((k) => ta.isMutatingContractCall(recvTy, k)) : undefined;
+    if (mutMethod !== undefined) {
+      emittedMutCalls.add(targetNode);
       emitNode(
         "E6002",
-        item.targetNode,
-        `Contract expression cannot call mutating method '${item.methodName}'`,
-        { kind: "mutating-call", method: item.methodName },
+        targetNode,
+        `Contract expression cannot call mutating method '${mutMethod}'`,
+        { kind: "mutating-call", method: mutMethod },
       );
     }
+  };
+
+  for (const item of contractMutChecks) {
+    tryEmitMutatingCall(item.targetNode, item.recvExpr, [item.methodName]);
   }
 
   // E6002: Const/union bracket mutating method calls, bracketed `.call`/`.apply`, and functions taking `Mut<T>`.
@@ -411,33 +418,11 @@ export function runContractChecks(params: RunContractChecksParams): void {
 
     if (!emittedMutCalls.has(call) && calleeMem) {
       if (calleeMem.isElement) {
-        const recvTy = typeOf(calleeMem.base) ?? host.getTypeAtLocation(unwrapParens(calleeMem.base));
-        const mutMethod = recvTy ? calleeMem.keys.find((k) => ta.isMutatingContractCall(recvTy, k)) : undefined;
-        if (mutMethod !== undefined) {
-          emittedMutCalls.add(call);
-          emitNode(
-            "E6002",
-            call,
-            `Contract expression cannot call mutating method '${mutMethod}'`,
-            { kind: "mutating-call", method: mutMethod },
-          );
-        }
+        tryEmitMutatingCall(call, calleeMem.base, calleeMem.keys);
       }
       if (!emittedMutCalls.has(call) && usesCallOrApply) {
         const fnMem = extractMemberKeys(host, calleeMem.base);
-        if (fnMem) {
-          const recvTy = typeOf(fnMem.base) ?? host.getTypeAtLocation(unwrapParens(fnMem.base));
-          const mutMethod = recvTy ? fnMem.keys.find((k) => ta.isMutatingContractCall(recvTy, k)) : undefined;
-          if (mutMethod !== undefined) {
-            emittedMutCalls.add(call);
-            emitNode(
-              "E6002",
-              call,
-              `Contract expression cannot call mutating method '${mutMethod}'`,
-              { kind: "mutating-call", method: mutMethod },
-            );
-          }
-        }
+        if (fnMem) tryEmitMutatingCall(call, fnMem.base, fnMem.keys);
       }
     }
 
@@ -448,7 +433,7 @@ export function runContractChecks(params: RunContractChecksParams): void {
       const fnTy = host.getTypeAtLocation(unwrapParens(calleeMem.base));
       if (fnTy) {
         const usesApply = calleeMem.keys.includes("apply");
-        const effArgs = usesApply ? 1024 : Math.max(0, call.arguments.length - 1);
+        const effArgs = usesApply ? 0 : Math.max(0, call.arguments.length - 1);
         for (const fs of host.checker.getSignaturesOfType(fnTy, SignatureKind.Call)) {
           if (declHasMutParam(host, fs.declaration?.resolve(), effArgs, usesApply || hasSpread)) {
             takesMut = true;

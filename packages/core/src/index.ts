@@ -291,9 +291,7 @@ export type TrapCode =
   | "T010"
   | "T011"
   | "T012"
-  | "T013"
-  | "T014"
-  | "T015";
+  | "T013";
 
 export class Trap extends Error {
   readonly code: TrapCode;
@@ -354,8 +352,9 @@ const onBrowserRejection = (ev: { preventDefault?(): void; readonly reason?: unk
   onNodeRejection(ev.reason);
 };
 
-/** Runs `f`, drains pending microtasks/macrotask once, and returns any unhandled rejections captured. */
-export async function capturing(f: () => unknown): Promise<unknown[]> {
+async function captureRun(
+  f: () => unknown,
+): Promise<{ readonly thrown?: { readonly value: unknown }; readonly rejected: unknown[] }> {
   const sink: unknown[] = [];
   const proc = hostGlobals.process;
   const hasNodeProcess = proc !== undefined && typeof proc.on === "function";
@@ -367,8 +366,13 @@ export async function capturing(f: () => unknown): Promise<unknown[]> {
     }
   }
   rejectionSinks.push(sink);
+  let thrown: { readonly value: unknown } | undefined;
   try {
-    await f();
+    try {
+      await f();
+    } catch (err) {
+      thrown = { value: err };
+    }
     await new Promise<void>((r) => {
       if (typeof hostGlobals.setImmediate === "function") {
         hostGlobals.setImmediate(r);
@@ -378,9 +382,10 @@ export async function capturing(f: () => unknown): Promise<unknown[]> {
         r();
       }
     });
-    return sink;
+    return thrown !== undefined ? { thrown, rejected: sink } : { rejected: sink };
   } finally {
-    rejectionSinks.pop();
+    const idx = rejectionSinks.lastIndexOf(sink);
+    if (idx >= 0) rejectionSinks.splice(idx, 1);
     if (rejectionSinks.length === 0) {
       if (hasNodeProcess) {
         proc.off?.("unhandledRejection", onNodeRejection);
@@ -389,6 +394,20 @@ export async function capturing(f: () => unknown): Promise<unknown[]> {
       }
     }
   }
+}
+
+/** Runs `f`, drains pending microtasks/macrotask once, and returns any unhandled rejections captured. */
+export async function capturing(f: () => unknown): Promise<unknown[]> {
+  const { thrown, rejected } = await captureRun(f);
+  if (thrown !== undefined) {
+    const errors = [thrown.value, ...rejected];
+    const fatal = errors.find((r) => !(r instanceof TestFailure) && asTrap(r) === undefined);
+    if (fatal !== undefined) throw fatal;
+    const nonTrap = errors.find((r) => asTrap(r) === undefined);
+    if (nonTrap !== undefined) throw nonTrap;
+    throw thrown.value;
+  }
+  return rejected;
 }
 
 export function requires(cond: boolean, pos?: Pos): void {
@@ -439,13 +458,14 @@ export class TestFailure extends Error {
 /** Realm-global symbol attached to opaque native handles (Vec, Slice, Pool, Arena, OwnedStruct) so `deepEq` compares by identity (`===`). */
 export const NATIVE_HANDLE_SYMBOL: symbol = Symbol.for("triad.nativeHandle");
 
-// shortcut: Map/Set compare keys/values via SameValueZero (Map.has/Set.has) without structural object-key backtracking; SharedArrayBuffer, DataView, and AggregateError.errors are not special-cased.
+// shortcut: Map/Set compare keys/values via SameValueZero (Map.has/Set.has) without structural object-key backtracking.
 function deepEqInner(a: unknown, b: unknown, seen: Map<object, Set<object>>): boolean {
   if (a === b) return true;
   if (typeof a === "number" && typeof b === "number") return a !== a && b !== b;
   if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
   if (NATIVE_HANDLE_SYMBOL in a || NATIVE_HANDLE_SYMBOL in b) return false;
   if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
+  if (a instanceof WeakMap || a instanceof WeakSet) return false;
 
   const prev = seen.get(a);
   if (prev?.has(b)) return true;
@@ -467,16 +487,40 @@ function deepEqInner(a: unknown, b: unknown, seen: Map<object, Set<object>>): bo
   if (a instanceof RegExp && b instanceof RegExp) {
     return a.source === b.source && a.flags === b.flags;
   }
+  if (a instanceof Number && b instanceof Number) {
+    const va = a.valueOf();
+    const vb = b.valueOf();
+    return va === vb || (va !== va && vb !== vb);
+  }
+  if ((a instanceof Boolean && b instanceof Boolean) || (a instanceof String && b instanceof String)) {
+    return a.valueOf() === b.valueOf();
+  }
   if (
     (a instanceof ArrayBuffer && b instanceof ArrayBuffer) ||
-    (ArrayBuffer.isView(a) && ArrayBuffer.isView(b) && !(a instanceof DataView))
+    (typeof SharedArrayBuffer !== "undefined" &&
+      a instanceof SharedArrayBuffer &&
+      b instanceof SharedArrayBuffer)
   ) {
-    const ta = (a instanceof ArrayBuffer ? new Uint8Array(a) : a) as unknown as ArrayLike<
-      number | bigint
-    >;
-    const tb = (b instanceof ArrayBuffer ? new Uint8Array(b) : b) as unknown as ArrayLike<
-      number | bigint
-    >;
+    const ta = new Uint8Array(a);
+    const tb = new Uint8Array(b);
+    if (ta.length !== tb.length) return false;
+    for (let i = 0; i < ta.length; i++) {
+      if (ta[i] !== tb[i]) return false;
+    }
+    return true;
+  }
+  if (a instanceof DataView && b instanceof DataView) {
+    if (a.byteLength !== b.byteLength) return false;
+    const ta = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+    const tb = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+    for (let i = 0; i < ta.length; i++) {
+      if (ta[i] !== tb[i]) return false;
+    }
+    return true;
+  }
+  if (ArrayBuffer.isView(a) && ArrayBuffer.isView(b)) {
+    const ta = a as unknown as ArrayLike<number | bigint>;
+    const tb = b as unknown as ArrayLike<number | bigint>;
     if (ta.length !== tb.length) return false;
     for (let i = 0; i < ta.length; i++) {
       const x = ta[i];
@@ -489,6 +533,14 @@ function deepEqInner(a: unknown, b: unknown, seen: Map<object, Set<object>>): bo
     if (a.name !== b.name || a.message !== b.message) return false;
     if (("cause" in a) !== ("cause" in b)) return false;
     if ("cause" in a && !deepEqInner(a.cause, b.cause, seen)) return false;
+    if (
+      typeof AggregateError !== "undefined" &&
+      a instanceof AggregateError &&
+      b instanceof AggregateError &&
+      !deepEqInner(a.errors, b.errors, seen)
+    ) {
+      return false;
+    }
   }
   if (a instanceof Map && b instanceof Map) {
     if (a.size !== b.size) return false;
@@ -511,49 +563,144 @@ function deepEqInner(a: unknown, b: unknown, seen: Map<object, Set<object>>): bo
   return ka.every((k) => Object.hasOwn(b, k) && deepEqInner(ra[k], rb[k], seen));
 }
 
-/** SameValueZero for numbers; structural equality for arrays, objects, Map, Set, Date, RegExp, Error, ArrayBuffer, and typed arrays. */
+/** SameValueZero for numbers; structural equality for arrays, objects, Map, Set, Date, RegExp, Error, ArrayBuffer, SharedArrayBuffer, DataView, boxed primitives, and typed arrays. */
 export function deepEq(a: unknown, b: unknown): boolean {
   return deepEqInner(a, b, new Map());
 }
 
-function showVal(x: unknown): string {
-  if (x !== null && typeof x === "object" && NATIVE_HANDLE_SYMBOL in x) return String(x);
+function safeToString(v: unknown): string {
+  if (typeof v === "symbol") return v.toString();
   try {
-    return (
-      JSON.stringify(x, (_k, v: unknown) => {
-        if (typeof v === "bigint") return String(v);
-        if (v !== null && typeof v === "object" && NATIVE_HANDLE_SYMBOL in v) return String(v);
-        return v;
-      }) ?? String(x)
-    );
+    return String(v);
   } catch {
-    return String(x);
+    try {
+      return Object.prototype.toString.call(v);
+    } catch {
+      return "[Unprintable]";
+    }
+  }
+}
+
+function showVal(v: unknown, seen = new Set<unknown>()): string {
+  if (v === null) return "null";
+  if (v === undefined) return "undefined";
+  if (typeof v === "string") return JSON.stringify(v);
+  if (typeof v === "number") return Object.is(v, -0) ? "-0" : String(v);
+  if (typeof v === "boolean") return String(v);
+  if (typeof v === "bigint") return `${v}n`;
+  if (typeof v !== "object") return safeToString(v);
+  if (NATIVE_HANDLE_SYMBOL in v) return safeToString(v);
+  if (seen.has(v)) return "[Circular]";
+  seen.add(v);
+  try {
+    if (Array.isArray(v)) {
+      const items: string[] = [];
+      for (let i = 0; i < v.length; i++) items.push(i in v ? showVal(v[i], seen) : "<empty>");
+      return `[${items.join(", ")}]`;
+    }
+    if (v instanceof Date) {
+      return Number.isNaN(v.getTime()) ? "Invalid Date" : `Date(${v.toISOString()})`;
+    }
+    if (v instanceof RegExp) return v.toString();
+    if (v instanceof Number || v instanceof Boolean || v instanceof String) {
+      return `[${v.constructor.name}: ${showVal(v.valueOf(), seen)}]`;
+    }
+    if (v instanceof WeakMap) return "WeakMap { <items unknown> }";
+    if (v instanceof WeakSet) return "WeakSet { <items unknown> }";
+    if (v instanceof Error) {
+      const base = `${v.name}(${JSON.stringify(v.message)})`;
+      if (typeof AggregateError !== "undefined" && v instanceof AggregateError) {
+        return `${base} [${v.errors.map((e) => showVal(e, seen)).join(", ")}]`;
+      }
+      return base;
+    }
+    if (v instanceof Map) {
+      const entries = [...v.entries()].map(([k, val]) => `${showVal(k, seen)} => ${showVal(val, seen)}`);
+      return `Map(${v.size}) { ${entries.join(", ")} }`;
+    }
+    if (v instanceof Set) {
+      const vals = [...v.values()].map((val) => showVal(val, seen));
+      return `Set(${v.size}) { ${vals.join(", ")} }`;
+    }
+    if (
+      v instanceof ArrayBuffer ||
+      (typeof SharedArrayBuffer !== "undefined" && v instanceof SharedArrayBuffer)
+    ) {
+      const label = v instanceof ArrayBuffer ? "ArrayBuffer" : "SharedArrayBuffer";
+      return `${label}(${v.byteLength}) [${[...new Uint8Array(v)].join(", ")}]`;
+    }
+    if (v instanceof DataView) {
+      const bytes = new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+      return `DataView(${v.byteLength}) [${[...bytes].join(", ")}]`;
+    }
+    if (ArrayBuffer.isView(v)) {
+      const ta = v as unknown as ArrayLike<number | bigint>;
+      const elems: string[] = [];
+      for (let i = 0; i < ta.length; i++) elems.push(showVal(ta[i], seen));
+      const ctorName = (v as { constructor?: { name?: string } }).constructor?.name ?? "TypedArray";
+      return `${ctorName}(${ta.length}) [${elems.join(", ")}]`;
+    }
+    const entries = Object.entries(v).map(([k, val]) => `${JSON.stringify(k)}: ${showVal(val, seen)}`);
+    return `{ ${entries.join(", ")} }`;
+  } catch {
+    return safeToString(v);
+  } finally {
+    seen.delete(v);
   }
 }
 
 function safeDetailVal(v: unknown, seen = new Set<unknown>()): unknown {
   if (v === null || typeof v === "boolean" || typeof v === "string") return v;
   if (typeof v === "number") return Number.isFinite(v) ? v : String(v);
-  if (typeof v === "bigint" || typeof v === "symbol" || typeof v === "function") return String(v);
+  if (typeof v === "bigint" || typeof v === "symbol" || typeof v === "function") return safeToString(v);
   if (typeof v !== "object") return undefined;
-  if (NATIVE_HANDLE_SYMBOL in v) return String(v);
+  if (NATIVE_HANDLE_SYMBOL in v) return safeToString(v);
   if (seen.has(v)) return "[Circular]";
   seen.add(v);
   try {
     if (Array.isArray(v)) return v.map((x) => safeDetailVal(x, seen));
-    if (v instanceof Date) return v.toISOString();
+    if (v instanceof Date) return Number.isNaN(v.getTime()) ? "Invalid Date" : v.toISOString();
     if (v instanceof RegExp) return v.toString();
+    if (v instanceof Number || v instanceof Boolean || v instanceof String) {
+      return safeDetailVal(v.valueOf(), seen);
+    }
+    if (v instanceof WeakMap) return "[WeakMap]";
+    if (v instanceof WeakSet) return "[WeakSet]";
+    if (v instanceof Error) {
+      const errObj: Record<string, unknown> = { name: v.name, message: v.message };
+      if ("cause" in v) errObj.cause = safeDetailVal(v.cause, seen);
+      if (typeof AggregateError !== "undefined" && v instanceof AggregateError) {
+        errObj.errors = v.errors.map((x) => safeDetailVal(x, seen));
+      }
+      for (const [k, val] of Object.entries(v)) errObj[k] = safeDetailVal(val, seen);
+      return errObj;
+    }
     if (v instanceof Map) {
       return [...v.entries()].map(([k, val]) => [safeDetailVal(k, seen), safeDetailVal(val, seen)]);
     }
     if (v instanceof Set) return [...v.values()].map((x) => safeDetailVal(x, seen));
+    if (
+      v instanceof ArrayBuffer ||
+      (typeof SharedArrayBuffer !== "undefined" && v instanceof SharedArrayBuffer)
+    ) {
+      return [...new Uint8Array(v)];
+    }
+    if (v instanceof DataView) {
+      return [...new Uint8Array(v.buffer, v.byteOffset, v.byteLength)];
+    }
+    if (ArrayBuffer.isView(v)) {
+      const ta = v as unknown as ArrayLike<number | bigint>;
+      const elems: unknown[] = [];
+      for (let i = 0; i < ta.length; i++) elems.push(safeDetailVal(ta[i], seen));
+      return elems;
+    }
     const out: Record<string, unknown> = {};
     for (const [k, val] of Object.entries(v)) {
       out[k] = safeDetailVal(val, seen);
     }
     return out;
   } catch {
-    return String(v);
+    return safeToString(v);
   } finally {
     seen.delete(v);
   }
@@ -578,22 +725,24 @@ export class Test {
   }
 
   eqSlice<T>(a: Ref<Slice<T>>, b: Ref<Slice<T>>, pos?: Pos): void {
-    if (a.length !== b.length) {
-      throw new TestFailure(`t.eqSlice: length ${a.length} !== ${b.length}`, pos, {
+    const aLen = a.length;
+    const bLen = b.length;
+    if (aLen !== bLen) {
+      throw new TestFailure(`t.eqSlice: length ${aLen} !== ${bLen}`, pos, {
         kind: "eqSlice",
-        actualLength: a.length,
-        expectedLength: b.length,
+        actualLength: aLen,
+        expectedLength: bLen,
       });
     }
-    for (let i = 0; i < a.length; i++) {
+    for (let i = 0; i < aLen; i++) {
       const av = a.get(i);
       const bv = b.get(i);
       if (!deepEq(av, bv)) {
         throw new TestFailure(`t.eqSlice: [${i}] ${showVal(av)} !== ${showVal(bv)}`, pos, {
           kind: "eqSlice",
           index: i,
-          actualLength: a.length,
-          expectedLength: b.length,
+          actualLength: aLen,
+          expectedLength: bLen,
           actual: safeDetailVal(av),
           expected: safeDetailVal(bv),
         });
@@ -624,21 +773,13 @@ export class Test {
 
   /** Async counterpart to `traps`: catches async traps and unhandled rejections during `fn`. */
   async trapsAsync(code: TrapCode, fn: () => Promise<void>, pos?: Pos): Promise<void> {
-    let caught: Trap | undefined;
-    try {
-      const rejected = await capturing(() => fn());
-      if (rejected.length > 0) {
-        const nonTrap = rejected.find((r) => asTrap(r) === undefined);
-        if (nonTrap !== undefined) throw nonTrap;
-        const mismatch = rejected.find((r) => asTrap(r)?.code !== code);
-        if (mismatch !== undefined) throw mismatch;
-        throw rejected[0];
-      }
-    } catch (x) {
-      const e = asTrap(x);
-      if (!e) throw x;
-      caught = e;
-    }
+    const { thrown, rejected } = await captureRun(() => fn());
+    const errors = thrown !== undefined ? [thrown.value, ...rejected] : rejected;
+    const nonTrap = errors.find((r) => asTrap(r) === undefined);
+    if (nonTrap !== undefined) throw nonTrap;
+    const traps = errors.map((r) => asTrap(r)!);
+    const mismatch = traps.find((t) => t.code !== code);
+    const caught = mismatch ?? traps[0];
     if (!caught) {
       throw new TestFailure(`t.trapsAsync: expected ${code}, no trap`, pos, {
         kind: "trapsAsync",
@@ -682,6 +823,7 @@ export async function runTests(
   for (const { name, fn, file } of [...testRegistry]) {
     if (needle !== undefined && !name.toLowerCase().includes(needle)) continue;
     const withFile = (r: TestResult): TestResult => (file !== undefined ? { file, ...r } : r);
+    let res: TestResult;
     try {
       const rejected = await capturing(() => fn(new Test()));
       if (rejected.length > 0) {
@@ -697,35 +839,31 @@ export async function runTests(
         const firstTrap = asTrap(first)!;
         throw new Trap(firstTrap.code, `${firstTrap.message}${suffix}`, firstTrap.pos);
       }
-      const res = withFile({ name, ok: true });
-      out.push(res);
-      onAfterTest?.(res);
+      res = withFile({ name, ok: true });
     } catch (x) {
       const e = asTrap(x);
       if (x instanceof TestFailure) {
-        const res = withFile({
+        res = withFile({
           name,
           ok: false,
           failure: x.message,
           ...(x.pos !== undefined ? { pos: x.pos } : {}),
           ...(x.detail !== undefined ? { detail: x.detail } : {}),
         });
-        out.push(res);
-        onAfterTest?.(res);
       } else if (e) {
-        const res = withFile({
+        res = withFile({
           name,
           ok: false,
           failure: e.message,
           trap: { code: e.code, ...(e.pos !== undefined ? { pos: e.pos } : {}) },
           ...(e.pos !== undefined ? { pos: e.pos } : {}),
         });
-        out.push(res);
-        onAfterTest?.(res);
       } else {
         throw x;
       }
     }
+    out.push(res);
+    onAfterTest?.(res);
   }
   return out;
 }

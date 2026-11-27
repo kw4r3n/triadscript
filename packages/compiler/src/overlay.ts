@@ -26,6 +26,7 @@ import {
   rangeOfOffsets,
   scanLeadingLayerDirective,
   spanOverlapsAny,
+  unwrapParentParens,
   unwrapParens,
   unwrapTrailingExpr,
   type Layer,
@@ -442,10 +443,7 @@ export function checkLoadedSourceFileWithStrict(
   const getStaticElemAccessParent = (
     node: Node,
   ): { readonly ea: ts.ElementAccessExpression; readonly key: string } | undefined => {
-    let cur = node;
-    while (cur.parent?.kind === SyntaxKind.ParenthesizedExpression) {
-      cur = cur.parent;
-    }
+    const cur = unwrapParentParens(node);
     const p = cur.parent;
     if (p?.kind !== SyntaxKind.ElementAccessExpression) return undefined;
     const ea = p as ts.ElementAccessExpression;
@@ -1721,10 +1719,6 @@ export function checkLoadedSourceFileWithStrict(
   };
 }
 
-export function checkLoadedSourceFile(host: TsProjectHost, absFile: string): OverlayResult {
-  return checkLoadedSourceFileWithStrict(host, absFile).result;
-}
-
 export function checkFilesWithStrict(
   filePaths: readonly string[],
   opts?: CheckOptions,
@@ -1754,7 +1748,12 @@ export function checkFilesWithStrict(
       hostsByFile.set(absFile, host);
       allDiags.push(...result.diagnostics);
     }
-    return { diagnostics: allDiags, results, strictByFile, hostsByFile };
+    return {
+      diagnostics: allDiags,
+      results,
+      strictByFile,
+      hostsByFile: ownSession ? new Map() : hostsByFile,
+    };
   } finally {
     if (ownSession) session.close();
   }
@@ -1772,8 +1771,4 @@ export function checkFile(filePath: string, opts?: CheckOptions): OverlayResult 
   const { diagnostics, results } = checkFiles([filePath], opts);
   const first = results[0]!;
   return { diagnostics, timing: first.timing };
-}
-
-export function checkTriadProject(tsconfigPath: string, filePath: string): OverlayResult {
-  return checkFile(filePath, { tsconfigPath });
 }

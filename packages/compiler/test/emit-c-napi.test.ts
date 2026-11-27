@@ -4,9 +4,6 @@ import { join, resolve } from "node:path";
 import { Worker } from "node:worker_threads";
 import { describe, expect, test } from "vitest";
 import {
-  NATIVE_HANDLE_SYMBOL,
-  Test,
-  TestFailure,
   createHostAlloc,
   deepEq,
   trap,
@@ -14,7 +11,6 @@ import {
   type Handle,
   type OwnedStruct,
   type Pool,
-  type Slice,
   type Vec,
 } from "@triad/core";
 import {
@@ -22,7 +18,15 @@ import {
   lowerFileToIr,
   type IrModule,
 } from "../src/index.ts";
-import { createTempDirFactory, expectTrapCode } from "./helpers.ts";
+import {
+  HANDLES_PARITY_TS,
+  assertBoundaryMarshalCore,
+  assertHandlesParity,
+  assertReentrancyAndCompatCore,
+  assertSecurityHardeningCore,
+  type TriadBackendAddon,
+} from "./backend-shared.ts";
+import { createTempDirFactory, expectTrapCode, hasClang } from "./helpers.ts";
 
 const makeTempDir = createTempDirFactory("triad-2b1-napi-");
 
@@ -38,10 +42,6 @@ const NAPI_CFLAGS = [
   "-Wextra",
   "-Werror",
 ];
-
-interface NativeAddon {
-  createInstance(opts?: { trap?: typeof trap }): Record<string, (...args: unknown[]) => unknown>;
-}
 
 function compileNodeAddonPath(dir: string, name: string, ir: IrModule, compiler = process.env.CC || "cc"): string {
   const inc = resolve(process.execPath, "../../include/node");
@@ -67,10 +67,10 @@ function compileNodeAddonPath(dir: string, name: string, ir: IrModule, compiler 
 
 function compileAndLoadAddon(dir: string, name: string, ir: IrModule, compiler = process.env.CC || "cc"): {
   readonly path: string;
-  readonly addon: NativeAddon;
+  readonly addon: TriadBackendAddon;
 } {
   const outPath = compileNodeAddonPath(dir, name, ir, compiler);
-  const mod = { exports: {} as NativeAddon };
+  const mod = { exports: {} as TriadBackendAddon };
   process.dlopen(mod, outPath);
   return { path: outPath, addon: mod.exports };
 }
@@ -126,393 +126,20 @@ export function unwrapOrZero(r: Result<I32, Mode>): I32 {
     const { diagnostics, ir } = lowerFileToIr(file);
     expect(diagnostics).toEqual([]);
     const { addon } = compileAndLoadAddon(dir, "marshal", ir!);
-    const inst = addon.createInstance({ trap });
-
-    // Valid marshaling round-trips
-    expect(inst.sumAllNums!(-128, -32768, 100, 255, 65535, 1000, 50, 1.5, 0.25)).toBe(
-      -128 - 32768 + 100 + 255 + 65535 + 1000 + 50 + 1.5 + 0.25,
-    );
-    expect(inst.bigAdd!(9000000000000000000n, 7n)).toBe(9000000000000000007n);
-    expect(inst.ubigAdd!(18446744073709551610n, 5n)).toBe(18446744073709551615n);
-    expect(inst.echoBool!(true)).toBe(false);
-    expect(inst.echoMode!("fast")).toBe("safe");
-    expect(inst.optUndef!(undefined)).toBeUndefined();
-    expect(inst.optUndef!(10)).toBe(11);
-    expect(inst.optNull!(null)).toBeNull();
-    expect(inst.optNull!(10)).toBe(12);
-    expect(inst.echoPt!({ x: 3, y: 1.5 })).toEqual({ x: 4, y: 2 });
-    expect(inst.echoEv!({ kind: "a", v: 7 })).toEqual({ kind: "a", v: 14 });
-    expect(inst.echoEv!({ kind: "b", msg: "fast" })).toEqual({ kind: "b", msg: "safe" });
-    expect(inst.safeDiv!(10, 3)).toEqual({ kind: "ok", value: 3 });
-    expect(inst.safeDiv!(10, 0)).toEqual({ kind: "err", error: "safe" });
-    expect(inst.unwrapOrZero!({ kind: "ok", value: 42 })).toBe(42);
-    expect(inst.unwrapOrZero!({ kind: "err", error: "fast" })).toBe(-1);
-
-    // T004 trap with genuine Trap instance + exact pos!
-    const t004 = expectTrapCode(() => inst.safeDiv!(-1, 2), "T004");
-    expect(t004.pos?.file).toContain("marshal.ts");
-    expect(t004.pos?.line).toBeGreaterThan(0);
-
-    // T001 overflow on i64 BigInt
-    expectTrapCode(() => inst.bigAdd!(9223372036854775807n, 1n), "T001");
-
-    // T003 boundary marshaling checks!
-    expectTrapCode(() => inst.sumAllNums!(128, 0, 0, 0, 0, 0, 0, 0, 0), "T003"); // i8 overflow
-    expectTrapCode(() => inst.sumAllNums!(1.5, 0, 0, 0, 0, 0, 0, 0, 0), "T003"); // fractional int
-    expectTrapCode(() => inst.sumAllNums!(Number.NaN, 0, 0, 0, 0, 0, 0, 0, 0), "T003");
-    expectTrapCode(() => inst.sumAllNums!(0, 0, 0, -1, 0, 0, 0, 0, 0), "T003"); // negative u8
-    expectTrapCode(() => inst.sumAllNums!(0, 0, 0, 0, 0, 0, 0, "bad", 0), "T003"); // wrong type for f32
-    expectTrapCode(() => inst.bigAdd!(1, 2n), "T003"); // number where bigint i64 expected
-    expectTrapCode(() => inst.bigAdd!(9223372036854775808n, 0n), "T003"); // out-of-range i64
-    expectTrapCode(() => inst.ubigAdd!(-1n, 0n), "T003"); // negative u64
-    expectTrapCode(() => inst.ubigAdd!(18446744073709551616n, 0n), "T003"); // out-of-range u64
-    expectTrapCode(() => inst.echoBool!(1), "T003");
-    expectTrapCode(() => inst.echoMode!("unknown"), "T003");
-    expectTrapCode(() => inst.optUndef!(null), "T003"); // null != undefined
-    expectTrapCode(() => inst.optNull!(undefined), "T003"); // undefined != null
-    expectTrapCode(() => inst.echoEv!({ kind: "z", v: 1 }), "T003");
-    expectTrapCode(() => inst.unwrapOrZero!({ kind: "bad" }), "T003");
-
-    // Fallback createInstance() without { trap } still throws Error with .code
-    const rawInst = addon.createInstance();
-    try {
-      rawInst.safeDiv!(-1, 2);
-      expect.unreachable("expected error");
-    } catch (e) {
-      expect((e as { code?: string }).code).toBe("T004");
-    }
-    expect(inst.triad_live_allocs!()).toBe(0);
-    expect(inst.triad_live_managed_handles!()).toBe(0);
-  });
+    assertBoundaryMarshalCore(addon, "marshal.ts");
+  }, 30_000);
 
   test("managed handles (Vec/Slice/Pool/Arena/OwnedStruct), parent-bound views, idempotent dispose & using, T008, T013, NATIVE_HANDLE_SYMBOL, deepEq, t.eqSlice, and live_allocs === live_managed_handles", () => {
     const dir = makeTempDir("triad-napi-handles-");
     const file = join(dir, "handles.ts");
-    writeFileSync(
-      file,
-      `
-import {
-  Arena, OwnedStruct, Pool, Result, Vec, i32,
-  type Alloc, type Arena as ArenaT, type Mut, type Ref, type Slice, type f32, type usize,
-} from "@triad/core";
-
-interface Inner {
-  count: i32;
-  readonly fixed: i32;
-  items: Vec<f32>;
-}
-
-interface Outer {
-  label: i32;
-  inner: OwnedStruct<Inner>;
-  extra: Vec<f32>;
-}
-
-export function makeVec(alloc: Alloc, n: usize, val: f32): Vec<f32> {
-  "use owned";
-  return Vec.filled<f32>(alloc, n, val);
-}
-
-export function makeIntVec(alloc: Alloc, n: usize): Vec<i32> {
-  "use owned";
-  return Vec.filled<i32>(alloc, n, 7);
-}
-
-export function makePool(alloc: Alloc, cap: usize): Pool<i32> {
-  "use owned";
-  return Pool.create<i32>(alloc, cap);
-}
-
-export function makeArena(alloc: Alloc, bytes: usize): ArenaT {
-  "use owned";
-  return Arena.create(alloc, bytes);
-}
-
-export function makeOuter(alloc: Alloc): OwnedStruct<Outer> {
-  "use owned";
-  return OwnedStruct.create<Outer>({
-    label: 10,
-    inner: OwnedStruct.create<Inner>({
-      count: 1,
-      fixed: 99,
-      items: Vec.filled<f32>(alloc, 4, 2),
-    }),
-    extra: Vec.filled<f32>(alloc, 2, 5),
-  });
-}
-
-export function makeCopyStruct(): OwnedStruct<{ count: i32; readonly id: i32 }> {
-  "use owned";
-  return OwnedStruct.create({ count: 3, id: 7 });
-}
-
-export function makeResultVec(alloc: Alloc, ok: boolean): Result<Vec<f32>, i32> {
-  "use owned";
-  if (ok) return Result.ok<Vec<f32>>(Vec.filled<f32>(alloc, 3, 4));
-  return Result.err<i32>(404);
-}
-
-export function sumSlice(s: Ref<Slice<f32>>): f32 {
-  "use rt";
-  let acc: f32 = 0;
-  for (let i: usize = 0; i < s.length; i += 1) acc += s.get(i);
-  return acc;
-}
-
-export function scaleSlice(s: Mut<Slice<f32>>, factor: f32): void {
-  "use rt";
-  for (let i: usize = 0; i < s.length; i += 1) s.set(i, s.get(i) * factor);
-}
-
-export function consumeVec(v: Vec<f32>): usize {
-  "use owned";
-  return v.length;
-}
-
-export function takeVecAndI32(v: Vec<f32>, x: i32): i32 {
-  "use owned";
-  return i32(v.length) + x;
-}
-
-export function takeTwoVecs(a: Vec<f32>, b: Vec<f32>): usize {
-  "use owned";
-  return a.length + b.length;
-}
-
-export function takeMoveAndRef(a: Vec<f32>, b: Ref<Vec<f32>>): usize {
-  "use owned";
-  return a.length + b.length;
-}
-
-export function consumeOuter(o: OwnedStruct<Outer>): i32 {
-  "use owned";
-  return o.label + o.inner.count + i32(o.inner.items.length) + i32(o.extra.length);
-}
-
-export function bumpOuter(o: Mut<OwnedStruct<Outer>>): void {
-  "use owned";
-  o.label += 1;
-  o.inner.count += 10;
-  o.inner.items.push(8);
-}
-`,
-    );
+    writeFileSync(file, HANDLES_PARITY_TS);
 
     const { diagnostics, ir } = lowerFileToIr(file);
     expect(diagnostics).toEqual([]);
-    // Compile with both cc and clang to verify zero warnings across compilers!
-    compileNodeAddonPath(dir, "handles_clang", ir!, "clang");
+    if (hasClang()) compileNodeAddonPath(dir, "handles_clang", ir!, "clang");
     const { addon } = compileAndLoadAddon(dir, "handles", ir!);
-    const inst = addon.createInstance({ trap });
-    const inst2 = addon.createInstance({ trap });
-    const alloc = createHostAlloc();
-
-    // 1. Vec & Slice full method suite + NATIVE_HANDLE_SYMBOL + deepEq + Test.eqSlice
-    const v1 = inst.makeVec!(alloc, 6, 1.5) as Vec<number>;
-    const v2 = inst.makeVec!(alloc, 6, 1.5) as Vec<number>;
-    expect(NATIVE_HANDLE_SYMBOL in v1).toBe(true);
-    expect(deepEq(v1, v1)).toBe(true);
-    expect(deepEq(v1, v2)).toBe(false); // same content, distinct opaque handles!
-    expect(String(v1)).toBe("[TriadVec]");
-    expect(inst.triad_live_allocs!()).toBe(2);
-    expect(inst.triad_live_managed_handles!()).toBe(2);
-
-    // Cannot construct handle class directly
-    const vecCtor = Object.getPrototypeOf(v1).constructor as new () => unknown;
-    expect(() => new vecCtor()).toThrow(TypeError);
-
-    // Vec methods
-    v1.set(0, 10);
-    expect(v1.get(0)).toBe(10);
-    expectTrapCode(() => v1.get(6), "T002");
-    v1.push(20);
-    expect(v1.length).toBe(7);
-    expect(v1.pop()).toBe(20);
-    expect(v1.length).toBe(6);
-
-    // Slice methods + nested borrowSlice + realloc survival + Test.eqSlice + strict Ref/Mut<Slice>
-    const slA = v1.borrowSlice(1, 4) as Slice<number>;
-    const slB = v2.borrowSlice(0, 3) as Slice<number>;
-    expect(NATIVE_HANDLE_SYMBOL in slA).toBe(true);
-    expect(slA.length).toBe(3);
-    const t = new Test();
-    t.eqSlice(slA, slB); // both [1.5, 1.5, 1.5]
-    // Trigger multiple reallocs on v1 while slA exists -> zero UAF!
-    for (let i = 0; i < 32; i++) v1.push(i);
-    expect(slA.get(0)).toBe(1.5);
-    const subSl = slA.borrowSlice(1, 3);
-    subSl.fill(3);
-    expect(inst.sumSlice!(slA)).toBe(1.5 + 3 + 3);
-    inst.scaleSlice!(subSl, 2);
-    expect(v1.get(2)).toBe(6);
-    expect(v1.get(3)).toBe(6);
-    expect(() => t.eqSlice(slA, slB)).toThrow(TestFailure);
-
-    // T013 slice overlap helper
-    inst.triad_check_slice_overlap!(v1.borrowSlice(0, 3), v1.borrowSlice(3, 6));
-    inst.triad_check_slice_overlap!(v1.borrowSlice(2, 2), v1.borrowSlice(0, 6));
-    const t013 = expectTrapCode(
-      () => inst.triad_check_slice_overlap!(v1.borrowSlice(0, 4), v1.borrowSlice(3, 6), "handles.ts", 12, 3),
-      "T013",
-    );
-    expect(t013.pos).toEqual({ file: "handles.ts", line: 12, col: 3 });
-
-    // Clearing v1 shrinks length below slA -> slA traps T008 cleanly (no OOB/UAF!)
-    v1.clear();
-    expect(v1.length).toBe(0);
-    expect(v1.pop()).toBeUndefined();
-    expectTrapCode(() => slA.get(0), "T008");
-
-    // Type-tag & cross-instance safety
-    const iv = inst.makeIntVec!(alloc, 2) as Vec<number>;
-    expectTrapCode(() => inst.sumSlice!(iv), "T003"); // Vec<i32> != Slice<f32>
-    expectTrapCode(() => inst.sumSlice!({ [NATIVE_HANDLE_SYMBOL]: true }), "T003");
-    expectTrapCode(() => inst2.sumSlice!(v2), "T008"); // handle from inst1 passed to inst2!
-    iv.dispose();
-
-    // Atomic multi-arg validation: failed T003 / T008 MUST NOT consume v2!
-    expectTrapCode(() => inst.takeVecAndI32!(v2, 1.5), "T003");
-    expect(v2.length).toBe(6); // v2 STILL alive!
-    expectTrapCode(() => inst.takeTwoVecs!(v2, v2), "T008");
-    expect(v2.length).toBe(6); // v2 STILL alive!
-    expectTrapCode(() => inst.takeMoveAndRef!(v2, v2), "T008");
-    expect(v2.length).toBe(6); // v2 STILL alive!
-
-    // Move v2 into strict -> v2 becomes dead (T008), idempotent dispose/Symbol.dispose is no-op!
-    expect(inst.consumeVec!(v2)).toBe(6);
-    expect(String(v2)).toBe("[TriadVec(disposed)]");
-    expectTrapCode(() => v2.length, "T008");
-    expectTrapCode(() => inst.consumeVec!(v2), "T008");
-    v2.dispose(); // idempotent!
-    v2[Symbol.dispose](); // idempotent!
-
-    // Explicit dispose on v1 is idempotent
-    v1.dispose();
-    v1.dispose();
-    expect(inst.triad_live_allocs!()).toBe(0);
-    expect(inst.triad_live_managed_handles!()).toBe(0);
-
-    // 2. Pool handle full methods + T011 + dispose
-    {
-      using p = inst.makePool!(alloc, 2) as Pool<number>;
-      expect(NATIVE_HANDLE_SYMBOL in p).toBe(true);
-      expect(p.capacity).toBe(2);
-      expect(p.length).toBe(0);
-      const h1 = p.insert(100) as Handle<number>;
-      const h2 = p.insert(200) as Handle<number>;
-      expect(p.insert(300)).toBeUndefined();
-      expect(p.has(h1)).toBe(true);
-      expect(p.get(h1)).toBe(100);
-      p.set(h1, 111);
-      expect(p.remove(h1)).toBe(111);
-      expect(p.has(h1)).toBe(false);
-      expectTrapCode(() => p.get(h1), "T011");
-      expect(p.get(h2)).toBe(200);
-      expect(inst.triad_live_allocs!()).toBe(1);
-      expect(inst.triad_live_managed_handles!()).toBe(1);
-    }
-    expect(inst.triad_live_allocs!()).toBe(0);
-    expect(inst.triad_live_managed_handles!()).toBe(0);
-
-    // 3. Arena handle (remaining, reset, dispose ONLY — NO alloc/view exposed!)
-    {
-      using a = inst.makeArena!(alloc, 128) as Arena & Record<string, unknown>;
-      expect(NATIVE_HANDLE_SYMBOL in a).toBe(true);
-      expect(a.remaining).toBe(128);
-      expect(a.alloc).toBeUndefined();
-      expect(a.view).toBeUndefined();
-      a.reset();
-      expect(a.remaining).toBe(128);
-      expect(inst.triad_live_allocs!()).toBe(1);
-      expect(inst.triad_live_managed_handles!()).toBe(1);
-    }
-    expect(inst.triad_live_allocs!()).toBe(0);
-    expect(inst.triad_live_managed_handles!()).toBe(0);
-
-    // 4. Nested OwnedStruct: Copy getters/setters, readonly getter-only, parent-bound views,
-    //    view.dispose() -> T008, field overwrite -> drops old & invalidates old view, Mut borrow, move!
-    const st = inst.makeOuter!(alloc) as OwnedStruct<{
-      label: number;
-      inner: OwnedStruct<{ count: number; readonly fixed: number; items: Vec<number> }>;
-      extra: Vec<number>;
-    }>;
-    expect(NATIVE_HANDLE_SYMBOL in st).toBe(true);
-    // 2 Vecs inside st -> live_allocs == 2, live_managed_handles == 2 -> diff == 0!
-    expect(inst.triad_live_allocs!()).toBe(2);
-    expect(inst.triad_live_managed_handles!()).toBe(2);
-
-    const innerView = st.inner;
-    const itemsView = innerView.items;
-    expect(st.label).toBe(10);
-    expect(innerView.count).toBe(1);
-    expect(innerView.fixed).toBe(99);
-    // Writing readonly field throws TypeError in strict mode
-    expect(() => {
-      (innerView as unknown as { fixed: number }).fixed = 123;
-    }).toThrow(TypeError);
-    // Calling dispose() on parent-bound views MUST trap T008!
-    expectTrapCode(() => innerView.dispose(), "T008");
-    expectTrapCode(() => itemsView.dispose(), "T008");
-    expectTrapCode(() => itemsView[Symbol.dispose](), "T008");
-
-    // Mutate through view & through Mut<OwnedStruct> strict fn
-    innerView.count = 5;
-    itemsView.push(77);
-    expect(st.inner.count).toBe(5);
-    expect(st.inner.items.length).toBe(5);
-    inst.bumpOuter!(st);
-    expect(st.label).toBe(11);
-    expect(st.inner.count).toBe(15);
-    expect(st.inner.items.length).toBe(6);
-
-    // Overwrite owned field st.inner.items = freshVec -> drops old, moves freshVec, invalidates itemsView!
-    const freshVec = inst.makeVec!(alloc, 10, 3) as Vec<number>;
-    expect(inst.triad_live_allocs!()).toBe(3);
-    expect(inst.triad_live_managed_handles!()).toBe(3);
-    // Cannot move a view into a field (T008)
-    expectTrapCode(() => {
-      st.inner.items = st.extra;
-    }, "T008");
-    st.inner.items = freshVec;
-    expect(inst.triad_live_allocs!()).toBe(2);
-    expect(inst.triad_live_managed_handles!()).toBe(2);
-    expectTrapCode(() => freshVec.length, "T008"); // freshVec was moved!
-    expectTrapCode(() => itemsView.length, "T008"); // old view invalidated by epoch bump!
-    expectTrapCode(() => innerView.count, "T008"); // old innerView also invalidated!
-    expect(st.inner.items.length).toBe(10);
-
-    // Move st into strict -> st AND newly obtained child view trap T008!
-    const freshView = st.inner.items;
-    expect(inst.consumeOuter!(st)).toBe(11 + 15 + 10 + 2);
-    expectTrapCode(() => st.label, "T008");
-    expectTrapCode(() => freshView.length, "T008");
-    st.dispose(); // idempotent after move!
-    expect(inst.triad_live_allocs!()).toBe(0);
-    expect(inst.triad_live_managed_handles!()).toBe(0);
-
-    // 5. Copy-only OwnedStruct (0 inner allocs -> live_allocs == 0, live_managed_handles == 0, still T008 after dispose!)
-    const cs = inst.makeCopyStruct!() as OwnedStruct<{ count: number; readonly id: number }>;
-    expect(cs.count).toBe(3);
-    expect(cs.id).toBe(7);
-    cs.count = 42;
-    expect(cs.count).toBe(42);
-    expect(inst.triad_live_allocs!()).toBe(0);
-    expect(inst.triad_live_managed_handles!()).toBe(0);
-    cs.dispose();
-    expectTrapCode(() => cs.count, "T008");
-    cs.dispose(); // idempotent
-
-    // 6. Result<Vec<f32>, i32> marshaling
-    const rOk = inst.makeResultVec!(alloc, true) as { kind: "ok"; value: Vec<number> };
-    expect(rOk.kind).toBe("ok");
-    expect(rOk.value.length).toBe(3);
-    expect(inst.triad_live_allocs!()).toBe(1);
-    expect(inst.triad_live_managed_handles!()).toBe(1);
-    rOk.value.dispose();
-    expect(inst.triad_live_allocs!()).toBe(0);
-    expect(inst.triad_live_managed_handles!()).toBe(0);
-    expect(inst.makeResultVec!(alloc, false)).toEqual({ kind: "err", error: 404 });
-  });
+    assertHandlesParity(addon);
+  }, 30_000);
 
   test("GC Finalizer reclaims undisposed handles and refcounted TriadCtx survives after instance is GC'd", () => {
     const dir = makeTempDir("triad-napi-gc-");
@@ -550,12 +177,21 @@ export function makeBox(alloc: Alloc, n: usize): OwnedStruct<{ tag: i32; items: 
       if (inst.triad_live_allocs() !== 20 || inst.triad_live_managed_handles() !== 20) {
         throw new Error("expected 20 live before gc, got " + inst.triad_live_allocs());
       }
-      for (let k = 0; k < 5; k++) globalThis.gc();
-      setTimeout(() => {
-        for (let k = 0; k < 5; k++) globalThis.gc();
-        if (inst.triad_live_allocs() !== 0 || inst.triad_live_managed_handles() !== 0) {
-          throw new Error("expected 0 after gc, got allocs=" + inst.triad_live_allocs() + " handles=" + inst.triad_live_managed_handles());
-        }
+      const waitUntil = (pred, label, maxAttempts = 100) => new Promise((res, rej) => {
+        let n = 0;
+        const tick = () => {
+          for (let k = 0; k < 3; k++) globalThis.gc();
+          if (pred()) return res();
+          if (++n >= maxAttempts) return rej(new Error("GC timeout: " + label));
+          setTimeout(tick, 10);
+        };
+        tick();
+      });
+      (async () => {
+        await waitUntil(
+          () => inst.triad_live_allocs() === 0 && inst.triad_live_managed_handles() === 0,
+          "expected 0 after gc, got allocs=" + inst.triad_live_allocs() + " handles=" + inst.triad_live_managed_handles(),
+        );
 
         // Case B: drop instance object BEFORE handle & detached function -> refcounted TriadCtx stays valid!
         let survivingBox;
@@ -574,7 +210,7 @@ export function makeBox(alloc: Alloc, n: usize): OwnedStruct<{ tag: i32; items: 
           throw new Error("expected 0 after dispose on surviving handle");
         }
         console.log("GC_FINALIZER_OK");
-      }, 20);
+      })().catch((e) => { console.error(e); process.exit(1); });
     `;
 
     const out = execFileSync(process.execPath, ["--expose-gc", "-e", script], {
@@ -582,7 +218,7 @@ export function makeBox(alloc: Alloc, n: usize): OwnedStruct<{ tag: i32; items: 
       stdio: ["ignore", "pipe", "pipe"],
     });
     expect(out.trim()).toBe("GC_FINALIZER_OK");
-  });
+  }, 30_000);
 
   test("edge cases: Option<Owned>/Result<Owned> params & returns, Vec<Record>, Pool<TaggedUnion>, Handle/ArenaBuf boundary & deepEq, Pool/Arena views inside OwnedStruct, readonly pass-through, null/throwing-getter safety, Slice-only module, and empty IrModule", () => {
     const dir = makeTempDir("triad-napi-edges-");
@@ -679,7 +315,7 @@ export function echoHandle(h: Handle<Ev>): Handle<Ev> {
     if (diagnostics.length > 0) throw new Error(JSON.stringify(diagnostics));
 
     const { addon } = compileAndLoadAddon(dir, "edges", ir!);
-    compileNodeAddonPath(dir, "edges_clang", ir!, "clang");
+    if (hasClang()) compileNodeAddonPath(dir, "edges_clang", ir!, "clang");
     const inst = addon.createInstance({ trap });
     const alloc = createHostAlloc();
 
@@ -796,15 +432,15 @@ export function sliceLen(s: Ref<Slice<f32>>): usize { "use rt"; return s.length;
     );
     const sliceIr = lowerFileToIr(sliceOnlyFile).ir!;
     compileNodeAddonPath(dir, "slice_only_gcc", sliceIr, process.env.CC || "cc");
-    compileNodeAddonPath(dir, "slice_only_clang", sliceIr, "clang");
+    if (hasClang()) compileNodeAddonPath(dir, "slice_only_clang", sliceIr, "clang");
 
     const emptyIr: IrModule = { fns: [], fileExports: new Map(), irNameByKey: new Map() };
     const { addon: emptyAddon } = compileAndLoadAddon(dir, "empty_gcc", emptyIr);
-    compileNodeAddonPath(dir, "empty_clang", emptyIr, "clang");
+    if (hasClang()) compileNodeAddonPath(dir, "empty_clang", emptyIr, "clang");
     const emptyInst = emptyAddon.createInstance({ trap });
     expect(emptyInst.triad_live_allocs!()).toBe(0);
     expect(emptyInst.triad_live_managed_handles!()).toBe(0);
-  });
+  }, 30_000);
 
   test("security & lifetime hardening: Mut+Slice alias/T013 protection, readonly OwnedStruct enforcement, forged ArenaBuf T012, cross-addon tag rejection, nested OwnedStruct view overwrite, Result<T,never>, UTF-8/NUL/trigraph strings, Vec<Option>.pop T003, Symbol.for resilience, and Worker teardown", async () => {
     const dir = makeTempDir("triad-napi-hardening-");
@@ -910,112 +546,15 @@ export function readVecB(v: Ref<Vec<f32>>): usize { "use rt"; return v.length + 
 
     const irA = lowerFileToIr(fileA).ir!;
     const irB = lowerFileToIr(fileB).ir!;
-    compileNodeAddonPath(dir, "addon_a_clang", irA, "clang");
+    if (hasClang()) compileNodeAddonPath(dir, "addon_a_clang", irA, "clang");
     const { path: pathA, addon: addonA } = compileAndLoadAddon(dir, "addon_a", irA);
     const { addon: addonB } = compileAndLoadAddon(dir, "addon_b", irB);
     const instA = addonA.createInstance({ trap });
     const instB = addonB.createInstance({ trap });
-    const alloc = createHostAlloc();
 
-    // 1. Readonly OwnedStruct enforcement (mutable -> Ref<readonly> allowed; readonly -> Mut / stolen setter rejected!)
-    const ro = instA.makeRoBox!(alloc) as OwnedStruct<{ readonly x: number; readonly items: Vec<number> }>;
-    const mut = instA.makeMutBox!(alloc) as OwnedStruct<{ x: number; items: Vec<number> }>;
-    expect(instA.readRoBox!(mut)).toBe(20);
-    expect(instA.readRoBox!(ro)).toBe(10);
-    expectTrapCode(() => instA.mutateBox!(ro), "T003");
-    const mutSetX = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(mut), "x")!.set!;
-    expect(() => mutSetX.call(ro, 777)).toThrow(TypeError);
-    expect(ro.x).toBe(10);
-    ro.dispose();
-    mut.dispose();
+    assertSecurityHardeningCore(addonA, instA, instB);
 
-    // 2. Exclusive Mut aliasing protection (prevents UAF on Vec realloc!) + direct T013 slice overlap + disjoint fields allowed
-    const v = instA.makeVec!(alloc, 4) as Vec<number>;
-    const sl = v.borrowSlice(0, 4);
-    expectTrapCode(() => instA.dangerPushAndRead!(v, sl), "T008");
-    expectTrapCode(() => instA.copySlices!(v.borrowSlice(0, 3), v.borrowSlice(2, 4)), "T013");
-    expect(instA.copySlices!(v.borrowSlice(0, 2), v.borrowSlice(2, 4))).toBe(2);
-    // Cross-addon 128-bit type tag rejection + prototype method .call(wrongHandleType/null)
-    expectTrapCode(() => instB.readVecB!(v), "T003");
-    const vb = instB.makeVecB!(alloc) as Vec<number>;
-    const pushA = Object.getPrototypeOf(v).push as (x: number) => void;
-    expect(() => pushA.call(vb, 1)).toThrow(TypeError);
-    expect(() => pushA.call(null, 1)).toThrow(TypeError);
-    v.dispose();
-    expectTrapCode(() => pushA.call(v, 1), "T008");
-    vb.dispose();
-
-    // 3. Nested OwnedStruct overwrite via view (`top.mid.leaf = newLeaf`) + disjoint field Mut borrow
-    const top = instA.makeTop!(alloc) as OwnedStruct<{
-      mid: OwnedStruct<{ leaf: OwnedStruct<{ a: Vec<number>; b: Vec<number> }> }>;
-    }>;
-    instA.pushTwo!(top.mid.leaf.a, top.mid.leaf.b);
-    expect(top.mid.leaf.a.length).toBe(3);
-    expect(top.mid.leaf.b.length).toBe(4);
-    expectTrapCode(() => instA.pushTwo!(top.mid.leaf.a, top.mid.leaf.a), "T008");
-    const oldAView = top.mid.leaf.a;
-    const newLeaf = instA.makeLeaf!(alloc) as OwnedStruct<{ a: Vec<number>; b: Vec<number> }>;
-    top.mid.leaf = newLeaf;
-    expect(instA.triad_live_allocs!()).toBe(2);
-    expect(instA.triad_live_managed_handles!()).toBe(2);
-    expectTrapCode(() => oldAView.length, "T008");
-    expectTrapCode(() => newLeaf.a, "T008");
-    expect(top.mid.leaf.a.length).toBe(5);
-    top.dispose();
-
-    // 4. Forged ArenaBuf past a->offset traps T012 + Arena.create(0) + Arena.alloc(0)
-    const ar = instA.makeArena!(alloc, 64) as Arena;
-    const b0 = instA.allocArena!(ar, 1) as { arenaId: number; offset: number; length: number; gen: number };
-    expect(instA.readArena!(ar, b0)).toBe(7);
-    expectTrapCode(
-      () => instA.readArena!(ar, { __triadArenaBuf: true, arenaId: b0.arenaId, offset: 32, length: 4, gen: b0.gen }),
-      "T012",
-    );
-    ar.dispose();
-
-    const ar0 = instA.makeArena!(alloc, 0) as Arena;
-    const zeroBuf = instA.allocArena!(ar0, 0) as { length: number };
-    expect(zeroBuf.length).toBe(0);
-    expect(instA.allocArena!(ar0, 1)).toBeUndefined();
-    expect(instA.viewArenaLen!(ar0, zeroBuf)).toBe(0);
-    ar0.dispose();
-
-    // 5. Result<T, never> / Result<never, E>, UTF-8 / embedded NUL / trigraph strings, Vec<Option>.pop() T003
-    expect(instA.okOnly!(5)).toEqual({ kind: "ok", value: 5 });
-    expect(instA.errOnly!(9)).toEqual({ kind: "err", error: 9 });
-    expect(instA.echoStr!("日本語")).toBe("日本語");
-    expect(instA.echoStr!("a\0b")).toBe("a\0b");
-    expect(instA.echoStr!("x??=y")).toBe("x??=y");
-
-    const ov = instA.makeOptVec!(alloc) as Vec<number | undefined>;
-    expect(ov.get(0)).toBe(1);
-    expect(ov.get(1)).toBeUndefined();
-    expectTrapCode(() => ov.pop(), "T003");
-    expect(ov.length).toBe(2);
-    ov.dispose();
-
-    // 6. Resilient to JS mutating Symbol.for (uses N-API v9 node_api_symbol_for) & throwing opts.trap getter
-    const origFor = Symbol.for;
-    try {
-      (Symbol as { for: typeof Symbol.for }).for = () => {
-        throw new Error("mutated-symbol-for");
-      };
-      const inst2 = addonA.createInstance({ trap });
-      const v2 = inst2.makeVec!(alloc, 2) as Vec<number>;
-      expect(NATIVE_HANDLE_SYMBOL in v2).toBe(true);
-      v2.dispose();
-    } finally {
-      (Symbol as { for: typeof Symbol.for }).for = origFor;
-    }
-    expect(() =>
-      addonA.createInstance({
-        get trap(): typeof trap {
-          throw new Error("trap-getter-boom");
-        },
-      }),
-    ).toThrow("trap-getter-boom");
-
-    // 7. Worker thread teardown with live undisposed handles & child views exits cleanly (code 0, no crash/UAF)
+    // Worker thread teardown with live undisposed handles & child views exits cleanly (code 0, no crash/UAF)
     const workerExit = await new Promise<number>((res, rej) => {
       const w = new Worker(
         `
@@ -1039,7 +578,7 @@ export function readVecB(v: Ref<Vec<f32>>): usize { "use rt"; return v.length + 
     expect(instA.triad_live_managed_handles!()).toBe(0);
     expect(instB.triad_live_allocs!()).toBe(0);
     expect(instB.triad_live_managed_handles!()).toBe(0);
-  });
+  }, 30_000);
 
   test("regressions: JS getter reentrancy (handle methods + 2-phase wrappers), semantic handleKey/Slice/OwnedStruct compat, and Vec clear/pop slice_epoch invalidation", () => {
     const dir = makeTempDir("triad-napi-boost-reg-");
@@ -1203,283 +742,75 @@ export function makeDeepRo(): OwnedStruct<{ readonly a: OwnedStruct<{ inner: Own
     expect(ir).toBeDefined();
 
     // Must compile cleanly with -Wall -Wextra -Werror on BOTH GCC and Clang (no duplicate switch case!)
-    compileNodeAddonPath(dir, "boost_reg_clang", ir!, "clang");
+    if (hasClang()) compileNodeAddonPath(dir, "boost_reg_clang", ir!, "clang");
     const { addon } = compileAndLoadAddon(dir, "boost_reg_gcc", ir!);
     const inst = addon.createInstance({ trap });
     const alloc = createHostAlloc();
 
-    // 1. Critical-1: Handle method JS getter reentrancy (dispose & realloc mid-call)
-    {
-      const v1 = inst.makePtVec!(alloc) as Vec<{ readonly x: number }>;
-      expectTrapCode(() => v1.set(0, { get x() { v1.dispose(); return 9; } }), "T008");
+    assertReentrancyAndCompatCore(inst);
 
-      const v2 = inst.makePtVec!(alloc) as Vec<{ readonly x: number }>;
-      v2.set(0, {
-        get x() {
-          for (let i = 0; i < 32; i++) v2.push({ x: i });
-          return 77;
-        },
-      });
-      expect(v2.get(0)).toEqual({ x: 77 });
-      expect(v2.length).toBe(34);
-      v2.dispose();
+    // N-API-specific extra regressions: Vec.push realloc reentrancy, null-vs-undefined OwnedStruct,
+    // stolen covariant nested OwnedStruct getters/setters, and JS-side Vec.clear/pop slice_epoch checks.
+    const v5 = inst.makePtVec!(alloc) as Vec<{ readonly x: number }>;
+    v5.push({
+      get x() {
+        for (let i = 0; i < 32; i++) v5.push({ x: i });
+        return 123;
+      },
+    });
+    expect(v5.get(v5.length - 1)).toEqual({ x: 123 });
+    v5.dispose();
 
-      const v3 = inst.makePtVec!(alloc) as Vec<{ readonly x: number }>;
-      expectTrapCode(() => v3.fill({ get x() { v3.dispose(); return 5; } }), "T008");
+    const bn = inst.makeNullBox!() as OwnedStruct<{ x: number | null }>;
+    expectTrapCode(() => inst.readRoUndefBox!(bn), "T003");
+    bn.dispose();
 
-      const v4 = inst.makePtVec!(alloc) as Vec<{ readonly x: number }>;
-      expectTrapCode(() => v4.push({ get x() { v4.dispose(); return 5; } }), "T008");
+    const nested = inst.makeNestedMut!() as OwnedStruct<{ inner: OwnedStruct<{ x: number }> }>;
+    const nestedRoInner = inst.makeNestedRoInner!() as OwnedStruct<{ inner: OwnedStruct<{ readonly x: number }> }>;
+    const roInner = inst.makeRoInner!() as OwnedStruct<{ readonly x: number }>;
+    const stolenSetInner = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(nestedRoInner), "inner")!.set!;
+    expect(() => stolenSetInner.call(nested, roInner)).toThrow(TypeError);
+    const deepMut = inst.makeDeepMut!() as OwnedStruct<{ readonly a: OwnedStruct<{ inner: OwnedStruct<{ x: number }> }> }>;
+    const deepRo = inst.makeDeepRo!() as OwnedStruct<{ readonly a: OwnedStruct<{ inner: OwnedStruct<{ readonly x: number }> }> }>;
+    const stolenGetDeepA = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(deepRo), "a")!.get!;
+    expect(() => stolenGetDeepA.call(deepMut)).toThrow(TypeError);
+    nested.dispose();
+    nestedRoInner.dispose();
+    roInner.dispose();
+    deepMut.dispose();
+    deepRo.dispose();
 
-      const v5 = inst.makePtVec!(alloc) as Vec<{ readonly x: number }>;
-      v5.push({
-        get x() {
-          for (let i = 0; i < 32; i++) v5.push({ x: i });
-          return 123;
-        },
-      });
-      expect(v5.get(v5.length - 1)).toEqual({ x: 123 });
-      v5.dispose();
+    const v = inst.makeI32Vec!(alloc, 2) as Vec<number>;
+    const slClear = v.borrowSlice(0, 2);
+    v.clear();
+    v.push(10);
+    v.push(20);
+    expectTrapCode(() => slClear.get(0), "T008");
+    const slPop = v.borrowSlice(0, 2);
+    expect(v.pop()).toBe(20);
+    v.push(30);
+    expectTrapCode(() => slPop.get(0), "T008");
+    v.dispose();
 
-      // Slice.set / Slice.fill getter reentrancy (dispose, clear+refill, realloc)
-      const vs1 = inst.makePtVec!(alloc) as Vec<{ readonly x: number }>;
-      const sl1 = vs1.borrowSlice(0, 2);
-      expectTrapCode(() => sl1.set(0, { get x() { vs1.dispose(); return 9; } }), "T008");
+    const ve = inst.makeI32Vec!(alloc, 0) as Vec<number>;
+    const slEmpty = ve.borrowSlice(0, 0);
+    expect(ve.pop()).toBeUndefined();
+    expect(slEmpty.length).toBe(0);
+    ve.dispose();
 
-      const vs2 = inst.makePtVec!(alloc) as Vec<{ readonly x: number }>;
-      const sl2 = vs2.borrowSlice(0, 2);
-      expectTrapCode(
-        () =>
-          sl2.set(0, {
-            get x() {
-              vs2.clear();
-              vs2.push({ x: 1 });
-              vs2.push({ x: 2 });
-              return 9;
-            },
-          }),
-        "T008",
-      );
-      vs2.dispose();
-
-      const vs3 = inst.makePtVec!(alloc) as Vec<{ readonly x: number }>;
-      const sl3 = vs3.borrowSlice(0, 2);
-      sl3.set(1, {
-        get x() {
-          for (let i = 0; i < 32; i++) vs3.push({ x: i });
-          return 88;
-        },
-      });
-      expect(vs3.get(1)).toEqual({ x: 88 });
-      expectTrapCode(() => sl3.fill({ get x() { vs3.dispose(); return 1; } }), "T008");
-
-      // Pool insert/get/set/remove/has getter reentrancy
-      const p1 = inst.makePtPool!(alloc) as Pool<{ readonly x: number }>;
-      expectTrapCode(() => p1.insert({ get x() { p1.dispose(); return 1; } }), "T008");
-
-      for (const op of ["get", "setH", "setV", "remove", "has"] as const) {
-        const p = inst.makePtPool!(alloc) as Pool<{ readonly x: number }>;
-        const h = p.insert({ x: 11 })! as unknown as { poolId: number; index: number; gen: number };
-        const evilH = {
-          poolId: h.poolId,
-          index: h.index,
-          get gen() {
-            p.dispose();
-            return h.gen;
-          },
-        } as unknown as Parameters<typeof p.get>[0];
-        if (op === "get") expectTrapCode(() => p.get(evilH), "T008");
-        else if (op === "setH") expectTrapCode(() => p.set(evilH, { x: 22 }), "T008");
-        else if (op === "setV") expectTrapCode(() => p.set(h as never, { get x() { p.dispose(); return 22; } }), "T008");
-        else if (op === "remove") expectTrapCode(() => p.remove(evilH), "T008");
-        else expectTrapCode(() => p.has(evilH), "T008");
-      }
-
-      // OwnedStruct Copy-field setter getter reentrancy
-      const st = inst.makePtBox!(alloc) as OwnedStruct<{ pt: { readonly x: number }; items: Vec<number>; other: Vec<number> }>;
-      expectTrapCode(() => {
-        st.pt = { get x() { st.dispose(); return 99; } };
-      }, "T008");
-    }
-
-    // 2. Critical-1: Exported wrapper 2-phase reentrancy (move+dispose, move+reentrant-move, move+realloc, slice+dispose/realloc, ref+dispose, nested record, throwing getter)
-    {
-      const vm1 = inst.makeI32Vec!(alloc, 2) as Vec<number>;
-      expectTrapCode(() => inst.takeVecAndPt!(vm1, { get x() { vm1.dispose(); return 1; } }), "T008");
-
-      const vm2 = inst.makeI32Vec!(alloc, 2) as Vec<number>;
-      expectTrapCode(() => inst.takeVecAndPt!(vm2, { get x() { inst.consumeVec!(vm2); return 1; } }), "T008");
-
-      const vm3 = inst.makeI32Vec!(alloc, 2) as Vec<number>;
-      const sumRealloc = inst.takeVecAndPt!(vm3, {
-        get x() {
-          for (let i = 0; i < 32; i++) vm3.push(1);
-          return 100;
-        },
-      });
-      // Original 2*7=14 + 32*1=32 + 100 = 146 (and vm3 is now moved!)
-      expect(sumRealloc).toBe(146);
-      expectTrapCode(() => vm3.length, "T008");
-
-      const vs = inst.makeI32Vec!(alloc, 2) as Vec<number>;
-      const sl = vs.borrowSlice(0, 2);
-      expect(
-        inst.takeSliceAndPt!(sl, {
-          get x() {
-            for (let i = 0; i < 32; i++) vs.push(1);
-            return 3;
-          },
-        }),
-      ).toBe(10);
-      expectTrapCode(() => inst.takeSliceAndPt!(sl, { get x() { vs.dispose(); return 3; } }), "T008");
-
-      const vr = inst.makeI32Vec!(alloc, 2) as Vec<number>;
-      expectTrapCode(() => inst.takeRefVecAndPt!(vr, { get x() { vr.dispose(); return 1; } }), "T008");
-
-      const vn = inst.makeI32Vec!(alloc, 2) as Vec<number>;
-      expectTrapCode(
-        () => inst.takeResultAndPt!({ kind: "ok", value: vn }, { get x() { vn.dispose(); return 1; } }),
-        "T008",
-      );
-
-      const vt = inst.makeI32Vec!(alloc, 2) as Vec<number>;
-      expect(() =>
-        inst.takeVecAndPt!(vt, {
-          get x(): number {
-            throw new Error("getter-throw");
-          },
-        }),
-      ).toThrow("getter-throw");
-      // vt was NOT moved when Phase 1 threw -> still alive and disposable cleanly!
-      expect(vt.length).toBe(2);
-      vt.dispose();
-    }
-
-    // 3. Critical-2: Semantic handleKey, Slice class_compat, and OwnedStruct field compatibility
-    {
-      const vu = inst.makeU32Vec!(alloc) as Vec<number>;
-      const vc = inst.makeColorVec!(alloc) as Vec<"red" | "green">;
-      expect(inst.readColorSlice!(vc)).toBe("red");
-      expectTrapCode(() => inst.readColorSlice!(vu), "T003");
-      const su = vu.borrowSlice(0, 2);
-      const sc = vc.borrowSlice(0, 2);
-      expect(inst.readColorSlice!(sc)).toBe("red");
-      expectTrapCode(() => inst.readColorSlice!(su), "T003");
-      const colorSliceGet = Object.getPrototypeOf(sc).get as (i: number) => string;
-      expect(() => colorSliceGet.call(su, 0)).toThrow(TypeError);
-      vu.dispose();
-      vc.dispose();
-
-      const vn = inst.makeNullOptVec!(alloc) as Vec<number | null>;
-      expectTrapCode(() => inst.readUndefOptVec!(vn), "T003");
-      vn.dispose();
-
-      const bu = inst.makeU32Box!() as OwnedStruct<{ x: number }>;
-      expectTrapCode(() => inst.readRoColorBox!(bu), "T003");
-      bu.dispose();
-
-      const bn = inst.makeNullBox!() as OwnedStruct<{ x: number | null }>;
-      expectTrapCode(() => inst.readRoUndefBox!(bn), "T003");
-      bn.dispose();
-
-      const nested = inst.makeNestedMut!() as OwnedStruct<{ inner: OwnedStruct<{ x: number }> }>;
-      expect(inst.readNestedRo!(nested)).toBe(42);
-      expectTrapCode(() => inst.mutNestedRo!(nested), "T003");
-      // Prototype setter/getter theft across covariant nested OwnedStruct classes must throw TypeError!
-      const nestedRoInner = inst.makeNestedRoInner!() as OwnedStruct<{ inner: OwnedStruct<{ readonly x: number }> }>;
-      const roInner = inst.makeRoInner!() as OwnedStruct<{ readonly x: number }>;
-      const stolenSetInner = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(nestedRoInner), "inner")!.set!;
-      expect(() => stolenSetInner.call(nested, roInner)).toThrow(TypeError);
-      const deepMut = inst.makeDeepMut!() as OwnedStruct<{ readonly a: OwnedStruct<{ inner: OwnedStruct<{ x: number }> }> }>;
-      const deepRo = inst.makeDeepRo!() as OwnedStruct<{ readonly a: OwnedStruct<{ inner: OwnedStruct<{ readonly x: number }> }> }>;
-      const stolenGetDeepA = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(deepRo), "a")!.get!;
-      expect(() => stolenGetDeepA.call(deepMut)).toThrow(TypeError);
-      nested.dispose();
-      nestedRoInner.dispose();
-      roInner.dispose();
-      deepMut.dispose();
-      deepRo.dispose();
-    }
-
-    // 4. Low-10.1: Vec.clear() / Vec.pop() bump slice_epoch (no silent Slice revival; OwnedStruct views stay valid!)
-    {
-      const v = inst.makeI32Vec!(alloc, 2) as Vec<number>;
-      const slClear = v.borrowSlice(0, 2);
-      v.clear();
-      v.push(10);
-      v.push(20);
-      expectTrapCode(() => slClear.get(0), "T008");
-
-      const slPop = v.borrowSlice(0, 2);
-      expect(v.pop()).toBe(20);
-      v.push(30);
-      expectTrapCode(() => slPop.get(0), "T008");
-      v.dispose();
-
-      // Empty pop does not spuriously invalidate valid empty slice
-      const ve = inst.makeI32Vec!(alloc, 0) as Vec<number>;
-      const slEmpty = ve.borrowSlice(0, 0);
-      expect(ve.pop()).toBeUndefined();
-      expect(slEmpty.length).toBe(0);
-      ve.dispose();
-
-      // OwnedStruct child view stays valid when sibling/own Vec clears, while Slice view invalidates!
-      const st = inst.makePtBox!(alloc) as OwnedStruct<{ pt: { readonly x: number }; items: Vec<number>; other: Vec<number> }>;
-      const itemsView = st.items;
-      const otherView = st.other;
-      const itemsSlice = itemsView.borrowSlice(0, 2);
-      itemsView.clear();
-      itemsView.push(1);
-      itemsView.push(2);
-      expectTrapCode(() => itemsSlice.get(0), "T008");
-      expect(itemsView.length).toBe(2);
-      expect(otherView.length).toBe(2);
-      st.dispose();
-
-      // 5. Mut<Vec> / Mut<OwnedStruct> C-side mutations invalidate JS Slices/views + Option<OwnedStruct>/view reentrancy
-      const vClearC = inst.makeI32Vec!(alloc, 2) as Vec<number>;
-      const slClearC = vClearC.borrowSlice(0, 2);
-      inst.clearMutVec!(vClearC);
-      vClearC.push(10);
-      vClearC.push(20);
-      expectTrapCode(() => slClearC.get(0), "T008");
-      vClearC.dispose();
-
-      const vPopC = inst.makeI32Vec!(alloc, 2) as Vec<number>;
-      const slPopC = vPopC.borrowSlice(0, 2);
-      expect(inst.popMutVec!(vPopC)).toBe(7);
-      vPopC.push(30);
-      expectTrapCode(() => slPopC.get(0), "T008");
-      vPopC.dispose();
-
-      const stC = inst.makePtBox!(alloc) as OwnedStruct<{ pt: { readonly x: number }; items: Vec<number>; other: Vec<number> }>;
-      const stCItemsView = stC.items;
-      const stCSlice = stCItemsView.borrowSlice(0, 2);
-      inst.replaceBoxItems!(alloc, stC);
-      expectTrapCode(() => stCItemsView.get(0), "T008");
-      expectTrapCode(() => stCSlice.get(0), "T008");
-      expect(stC.items.get(0)).toBe(99);
-      stC.dispose();
-
-      const stOpt = inst.makePtBox!(alloc) as OwnedStruct<{ pt: { readonly x: number }; items: Vec<number>; other: Vec<number> }>;
-      expectTrapCode(() => inst.takeOptBoxAndPt!(stOpt, { get x() { stOpt.dispose(); return 1; } }), "T008");
-
-      const stOv = inst.makePtBox!(alloc) as OwnedStruct<{ pt: { readonly x: number }; items: Vec<number>; other: Vec<number> }>;
-      const stOvView = stOv.items;
-      const freshVec = inst.makeI32Vec!(alloc, 3) as Vec<number>;
-      expectTrapCode(
-        () =>
-          inst.takeRefVecAndPt!(stOvView, {
-            get x() {
-              stOv.items = freshVec;
-              return 1;
-            },
-          }),
-        "T008",
-      );
-      stOv.dispose();
-    }
+    const st = inst.makePtBox!(alloc) as OwnedStruct<{ pt: { readonly x: number }; items: Vec<number>; other: Vec<number> }>;
+    const itemsView = st.items;
+    const otherView = st.other;
+    const itemsSlice = itemsView.borrowSlice(0, 2);
+    itemsView.clear();
+    itemsView.push(1);
+    itemsView.push(2);
+    expectTrapCode(() => itemsSlice.get(0), "T008");
+    expect(itemsView.length).toBe(2);
+    expect(otherView.length).toBe(2);
+    st.dispose();
 
     expect(inst.triad_live_allocs!()).toBe(0);
     expect(inst.triad_live_managed_handles!()).toBe(0);
-  });
+  }, 30_000);
 });

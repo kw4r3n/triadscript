@@ -4,12 +4,14 @@ import { describe, expect, test } from "vitest";
 import {
   formatIrFn,
   formatIrModule,
-  lowerFileToIr,
+  lowerFileToIr as rawLowerFileToIr,
   type IrStmt,
 } from "../src/index.ts";
-import { createTempDirFactory, REPO_ROOT } from "./helpers.ts";
+import { REPO_ROOT, useSharedTsSession } from "./helpers.ts";
 
-const makeTempDir = createTempDirFactory("triad-2a3-ir-");
+const { getSession, makeTempDir } = useSharedTsSession("triad-2a3-ir-");
+const lowerFileToIr: typeof rawLowerFileToIr = (file, opts) =>
+  rawLowerFileToIr(file, { session: getSession(), ...opts });
 
 describe("Stage 2A-3: Production Typed IR & all-path flat drop lowering", () => {
   test("IR snapshot: sample/good.ts lowers cleanly with unique slots, checked ops, contracts, and all-path flat drops", () => {
@@ -544,13 +546,14 @@ export function loopOverwriteAndControlFlow(alloc: Alloc, x: I32): u64 {
     expect(condText).toContain("drop %4:y : Vec<f32>");
     expect(condText).toContain("if (%5:st.ok)");
 
-    // 3. Loop overwrite drops pre-moved outer `v` on iter 2+, do-while uses `__first` guard,
+    // 3. Loop overwrite drops pre-moved outer `v` on iter 2+, do-while lowers condPre natively,
     //    non-trailing `default:` keeps order + `[fallthrough]`, and `u64(u64_max)` uses `:u64` literal
     const ctrlFn = ir!.fns.find((f) => f.name === "loopOverwriteAndControlFlow")!;
     const ctrlText = formatIrFn(ctrlFn);
     expect(ctrlText).toContain("drop %2:v : Vec<f32>");
-    expect(ctrlText).toContain("let %8:__first : boolean = true");
-    expect(ctrlText).toContain("default:\n      %9:swAcc = (%9:swAcc +! 1:i32)\n      [fallthrough]\n    case 2:i32:");
+    expect(ctrlText).toContain("} condPre {\n    let %6:__recv : Vec<f32>");
+    expect(ctrlText).toContain("} while (%7:__tmp)");
+    expect(ctrlText).toContain("default:\n      %8:swAcc = (%8:swAcc +! 1:i32)\n      [fallthrough]\n    case 2:i32:");
     expect(ctrlText).toContain("u64(18446744073709551615n:u64)");
     expect(ctrlText).toContain("i32!(18446744073709551615n:u64)");
 

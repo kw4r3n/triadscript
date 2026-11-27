@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-// TriadScript CLI (Stage 1: check, test, query, explain). Exit codes: 0 ok, 1 compile/test errors, 2 usage / CLI error, 70 internal error.
+// TriadScript CLI (check, test, query, explain). Exit codes: 0 ok, 1 compile/test errors, 2 usage / CLI error, 70 internal error.
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { isTriadTsFile } from "./ast-utils.ts";
-import { dedupeDiagnostics, type Diagnostic } from "./diagnostics.ts";
+import { dedupeDiagnostics, diagnosticKey, type Diagnostic } from "./diagnostics.ts";
 import { explainCode } from "./explain.ts";
 import { NativeBuildError } from "./native.ts";
 import { checkFiles } from "./overlay.ts";
@@ -126,7 +126,9 @@ export async function main(
   out: (s: string) => void,
   err: (s: string) => void,
 ): Promise<number> {
-  const rawJson = argv.includes("--json");
+  const ddIdx = argv.indexOf("--");
+  const preDashArgs = ddIdx >= 0 ? argv.slice(0, ddIdx) : argv;
+  let jsonMode = preDashArgs.includes("--json");
   let args;
   try {
     args = parseArgs({
@@ -143,7 +145,7 @@ export async function main(
     });
   } catch (e) {
     err(
-      rawJson
+      jsonMode
         ? `${JSON.stringify({ kind: "error", code: "CLI_USAGE", message: (e as Error).message, usage: USAGE })}\n`
         : `${(e as Error).message}\n${USAGE}\n`,
     );
@@ -157,6 +159,7 @@ export async function main(
 
   const [cmd, ...targets] = args.positionals;
   const json = !!args.values.json;
+  jsonMode = json;
   const fix = !!args.values.fix;
   const all = !!args.values.all;
   const filter = args.values.filter as string | undefined;
@@ -233,14 +236,16 @@ export async function main(
       }
     }
 
-    const seenDiags: Diagnostic[] = [];
+    const seenDiagKeys = new Set<string>();
     const emitNovelDiags = (ds: readonly Diagnostic[]): void => {
       if (ds.length === 0) return;
-      const prevCount = seenDiags.length;
-      const merged = dedupeDiagnostics([...seenDiags, ...ds]);
-      seenDiags.length = 0;
-      seenDiags.push(...merged);
-      const novel = merged.slice(prevCount);
+      const novel: Diagnostic[] = [];
+      for (const d of ds) {
+        const k = diagnosticKey(d);
+        if (seenDiagKeys.has(k)) continue;
+        seenDiagKeys.add(k);
+        novel.push(d);
+      }
       if (novel.length > 0) out(formatDiags(novel));
     };
 
@@ -263,6 +268,7 @@ export async function main(
           } else {
             const tags = [
               sym.layer ?? "",
+              sym.static ? "static" : "",
               sym.deterministic !== undefined ? `deterministic=${sym.deterministic}` : "",
               sym.capabilities.length > 0 ? `capabilities=${sym.capabilities.join(",")}` : "",
               sym.extends?.length ? `extends=${sym.extends.join(",")}` : "",
@@ -308,8 +314,9 @@ export async function main(
         }
         skipped += res.skipped;
         const entryReal = safeRealpath(f);
+        const absF = resolve(f);
         for (const t of res.results) {
-          const outFile = all && t.file !== undefined && safeRealpath(t.file) !== entryReal ? t.file : f;
+          const outFile = all ? (t.file !== undefined ? resolve(t.file) : absF) : f;
           if (t.ok) passed++;
           else failed++;
           const pos = t.pos ? { file: t.pos.file, line: t.pos.line, col: t.pos.col } : undefined;
@@ -327,7 +334,7 @@ export async function main(
               }),
             );
           } else {
-            const prefix = all && outFile !== f ? `${outFile} > ` : "";
+            const prefix = all && safeRealpath(outFile) !== entryReal ? `${outFile} > ` : "";
             const detailSuffix = t.ok
               ? ""
               : `: ${t.failure ?? ""}${pos ? ` (${pos.file}:${pos.line}:${pos.col})` : ""}`;
@@ -363,7 +370,7 @@ export async function main(
   } catch (e) {
     if (e instanceof CliError) {
       err(
-        rawJson
+        jsonMode
           ? line({ kind: "error", code: "CLI_ERROR", message: e.message })
           : `${CLI_NAME}: ${e.message}\n`,
       );
@@ -377,7 +384,7 @@ export async function main(
             ? "WASM_COMPILE_ERROR"
             : "NATIVE_COMPILE_ERROR";
       err(
-        rawJson
+        jsonMode
           ? line({ kind: "error", code, message: e.message })
           : `${CLI_NAME}: ${e.message}\n`,
       );
@@ -385,7 +392,7 @@ export async function main(
     }
     const errObj = e as Error;
     err(
-      rawJson
+      jsonMode
         ? line({
             kind: "error",
             code: "INTERNAL",

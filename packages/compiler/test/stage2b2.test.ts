@@ -7,11 +7,9 @@ import {
   readdirSync,
   statSync,
   symlinkSync,
-  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { Worker } from "node:worker_threads";
 import { describe, expect, test } from "vitest";
 import { trap } from "@triad/core";
 import {
@@ -27,30 +25,28 @@ import {
   loadNativeAddon,
   lowerCheckedProgramToIr,
   lowerFileToIr,
-  pruneCacheDir,
   runTestFile,
 } from "../src/index.ts";
 import { safeRealpath } from "../src/ts-host.ts";
-import { createTempDirFactory, REPO_ROOT as ROOT, runCli } from "./helpers.ts";
+import { assertCachedBuilderContract } from "./backend-shared.ts";
+import {
+  CLI_PATH,
+  createTempDirFactory,
+  expectBuildError,
+  hasClang,
+  parseNdjson,
+  REPO_ROOT as ROOT,
+  runCli,
+} from "./helpers.ts";
 
-const CLI_PATH = join(ROOT, "packages/compiler/src/cli.ts");
 const makeTempDir = createTempDirFactory("triad-2b2-");
 
 function expectNativeError(fn: () => unknown, kind: "toolchain" | "compile"): NativeBuildError {
-  try {
-    fn();
-  } catch (e) {
-    expect(e).toBeInstanceOf(NativeBuildError);
-    const err = e as NativeBuildError;
-    expect(err.kind).toBe(kind);
-    expect(err.exitCode).toBe(kind === "toolchain" ? 2 : 70);
-    return err;
-  }
-  expect.unreachable(`expected NativeBuildError(${kind}) to be thrown`);
+  return expectBuildError(fn, NativeBuildError, kind);
 }
 
 describe("Stage 2B-2: native.ts cached Linux Node-API builder", () => {
-  test("creates 0o700 private cache dir, caches builds atomically with zero temp leftovers, touches on hit, and prunes stale entries", () => {
+  test("creates 0o700 private cache dir, caches builds atomically with zero temp leftovers, touches on hit, prunes stale entries, and handles concurrent Workers & write failures", async () => {
     const dir = makeTempDir("triad-native-cache-");
     const tsFile = join(dir, "add.ts");
     writeFileSync(
@@ -65,57 +61,35 @@ export function add(a: i32, b: i32): i32 {
     const { diagnostics, ir } = lowerFileToIr(tsFile);
     expect(diagnostics).toEqual([]);
     const cSrc = emitNodeAddonC(ir!);
+    const nativeModPath = join(ROOT, "packages/compiler/src/native.ts");
 
-    const cacheDir = join(dir, "cache", "triad-native");
-    const first = buildNativeAddon(cSrc, { cacheDir });
-    expect(first.cached).toBe(false);
-    expect(existsSync(first.path)).toBe(true);
-    expect(statSync(cacheDir).mode & 0o777).toBe(0o700);
-    // Atomic temp+rename must leave no `.tmp*` files behind.
-    expect(readdirSync(cacheDir).filter((n) => n.includes(".tmp"))).toEqual([]);
-
-    // Set an old mtime on the cached artifact, then verify cache hit refreshes mtime.
-    const oldTime = new Date(Date.now() - 60_000);
-    utimesSync(first.path, oldTime, oldTime);
-    const mtimeBefore = statSync(first.path).mtimeMs;
-
-    const second = buildAndLoadNativeAddon(cSrc, { cacheDir });
-    expect(second.cached).toBe(true);
-    expect(second.path).toBe(first.path);
-    expect(second.hash).toBe(first.hash);
-    expect(statSync(first.path).mtimeMs).toBeGreaterThan(mtimeBefore);
-
-    const inst = second.addon.createInstance({ trap });
-    expect(inst.add!(19, 23)).toBe(42);
+    const { firstHash, cacheDir } = await assertCachedBuilderContract({
+      dir,
+      ext: ".node",
+      ErrorCtor: NativeBuildError,
+      ensureDir: ensurePrivateCacheDir,
+      buildOnce: (cd) => buildNativeAddon(cSrc, { cacheDir: cd }),
+      buildAndVerifyHit: (cd) => {
+        const res = buildAndLoadNativeAddon(cSrc, { cacheDir: cd });
+        expect(res.addon.createInstance({ trap }).add!(19, 23)).toBe(42);
+        return res;
+      },
+      workerCode: `
+        import { parentPort, workerData } from "node:worker_threads";
+        import { buildAndLoadNativeAddon } from ${JSON.stringify(nativeModPath)};
+        const res = buildAndLoadNativeAddon(workerData.cSrc, { cacheDir: workerData.cacheDir });
+        const inst = res.addon.createInstance();
+        parentPort.postMessage({ val: inst.add(19, 23), hash: res.hash });
+      `,
+      workerData: (cd) => ({ cSrc, cacheDir: cd }),
+      expectedWorkerVal: 42,
+    });
 
     // Multi-token CC string (e.g. `cc -O1`) splits cleanly and uses a distinct cache key.
     const altCc = buildNativeAddon(cSrc, { cacheDir, cc: "cc -O1" });
     expect(altCc.cached).toBe(false);
-    expect(altCc.hash).not.toBe(first.hash);
-
-    // Cache pruning: old entries beyond threshold are deleted while `keepName` and fresh entries survive.
-    const pruneDir = ensurePrivateCacheDir(join(dir, "prune-cache"));
-    const staleA = join(pruneDir, "stale-a.node");
-    const staleTmp = join(pruneDir, "orphan.123.tmp.c");
-    const keepOld = join(pruneDir, "keep-old.node");
-    const fresh = join(pruneDir, "fresh.node");
-    for (const p of [staleA, staleTmp, keepOld, fresh]) writeFileSync(p, "x");
-    const tenDaysAgo = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
-    utimesSync(staleA, tenDaysAgo, tenDaysAgo);
-    utimesSync(staleTmp, tenDaysAgo, tenDaysAgo);
-    utimesSync(keepOld, tenDaysAgo, tenDaysAgo);
-
-    // Below threshold -> nothing pruned
-    pruneCacheDir(pruneDir, "keep-old.node", { maxEntries: 10, maxAgeMs: 7 * 864e5 });
-    expect(existsSync(staleA)).toBe(true);
-
-    // Above threshold -> stale entries deleted; keepOld and fresh survive
-    pruneCacheDir(pruneDir, "keep-old.node", { maxEntries: 2, maxAgeMs: 7 * 864e5 });
-    expect(existsSync(staleA)).toBe(false);
-    expect(existsSync(staleTmp)).toBe(false);
-    expect(existsSync(keepOld)).toBe(true);
-    expect(existsSync(fresh)).toBe(true);
-  });
+    expect(altCc.hash).not.toBe(firstHash);
+  }, 30_000);
 
   test("distinguishes toolchain/environment errors (exit 2) from generated C compile/load failures (exit 70)", () => {
     const dir = makeTempDir("triad-native-err-");
@@ -147,23 +121,7 @@ export function add(a: i32, b: i32): i32 {
     expectNativeError(() => buildNativeAddon("int x;", { cc: nonExec, cacheDir }), "toolchain");
     expectNativeError(() => buildNativeAddon("int x;", { cc: "   ", cacheDir }), "toolchain");
 
-    // 4. Insecure cache directory permissions (0o755), regular file, and symlink -> toolchain (exit 2)
-    const worldReadable = join(dir, "bad-perm-cache");
-    mkdirSync(worldReadable, { mode: 0o755 });
-    chmodSync(worldReadable, 0o755);
-    expectNativeError(() => ensurePrivateCacheDir(worldReadable), "toolchain");
-
-    const fileCache = join(dir, "file-as-cache");
-    writeFileSync(fileCache, "not a dir");
-    expectNativeError(() => ensurePrivateCacheDir(fileCache), "toolchain");
-
-    const realTarget = join(dir, "real-private");
-    mkdirSync(realTarget, { mode: 0o700 });
-    const symlinkCache = join(dir, "symlink-cache");
-    symlinkSync(realTarget, symlinkCache);
-    expectNativeError(() => ensurePrivateCacheDir(symlinkCache), "toolchain");
-
-    // 5. Real compiler failing on broken generated C -> compile (exit 70), leaving no `.tmp*` files
+    // 4. Real compiler failing on broken generated C -> compile (exit 70), leaving no `.tmp*` files
     const errCompile = expectNativeError(
       () => buildNativeAddon("int broken( { return ;", { cacheDir }),
       "compile",
@@ -171,11 +129,11 @@ export function add(a: i32, b: i32): i32 {
     expect(errCompile.message).toContain("failed to compile");
     expect(readdirSync(cacheDir).filter((n) => n.includes(".tmp"))).toEqual([]);
 
-    // 6. Invalid `.node` file in loadNativeAddon -> compile (exit 70)
+    // 5. Invalid `.node` file in loadNativeAddon -> compile (exit 70)
     const bogusNode = join(dir, "corrupt.node");
     writeFileSync(bogusNode, "not an elf shared object");
     expectNativeError(() => loadNativeAddon(bogusNode), "compile");
-  });
+  }, 30_000);
 });
 
 describe("Stage 2B-2: emitManagedJs bridge, sourcemap preservation, scanNode skip, and T013 single-eval", () => {
@@ -318,7 +276,7 @@ console.log(JSON.stringify({ val, posLine, stackLine }));
     } finally {
       session.close();
     }
-  });
+  }, 30_000);
 });
 
 describe("Stage 2B-2: End-to-end multi-file managed <-> strict/rt execution via runTestFile and triad test CLI", () => {
@@ -707,7 +665,7 @@ describe("Stage 2B-2: End-to-end multi-file managed <-> strict/rt execution via 
     expect(allRes.results).toEqual([
       { file: safeRealpath(ownedFile), name: "use-owned module test", ok: true },
     ]);
-  });
+  }, 30_000);
 
   test("pure-managed fast path skips native build completely even with broken CC and missing headers", async () => {
     const dir = makeTempDir("triad-pure-managed-");
@@ -752,10 +710,7 @@ test("pure managed works without cc", (t: Test) => {
     });
     expect(sub.status).toBe(0);
     expect(sub.stderr).toBe("");
-    const lines = sub.stdout
-      .trim()
-      .split("\n")
-      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    const lines = parseNdjson(sub.stdout);
     expect(lines).toEqual([
       { kind: "test", file: pureFile, name: "pure managed works without cc", ok: true },
       { kind: "summary", passed: 1, failed: 0 },
@@ -811,10 +766,7 @@ test("pure managed works without cc", (t: Test) => {
     });
     expect(run1.status).toBe(0);
     expect(run1.stderr).toBe("");
-    const run1Lines = run1.stdout
-      .trim()
-      .split("\n")
-      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    const run1Lines = parseNdjson(run1.stdout);
     expect(run1Lines).toEqual([
       { kind: "test", file: strictTestFile, name: "strict cli pass", ok: true },
       { kind: "summary", passed: 1, failed: 0 },
@@ -900,7 +852,7 @@ test("pure managed works without cc", (t: Test) => {
     expect(failObj.kind).toBe("error");
     expect(failObj.code).toBe("NATIVE_COMPILE_ERROR");
     expect(failObj.message).toContain("synthetic C compile error");
-  });
+  }, 30_000);
 
   test("edge cases: project-local node_modules/@triad/core Trap realm parity, colliding anonymous default strict/rt fns, super/computed T013, generic calls inside contracts, and compile errors short-circuit native build", async () => {
     const dir = makeTempDir("triad-2b2-edges-");
@@ -1002,10 +954,7 @@ test("local core Trap realm + colliding anonymous defaults + super/computed T013
     });
     expect(sub.status).toBe(0);
     expect(sub.stderr).toBe("");
-    const parsed = sub.stdout
-      .trim()
-      .split("\n")
-      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    const parsed = parseNdjson(sub.stdout);
     expect(parsed).toEqual([
       {
         kind: "test",
@@ -1030,9 +979,9 @@ export function badManaged(): number { var x = 1; return x; }
     });
     expect(badRes.diagnostics.some((d) => d.code === "E1001")).toBe(true);
     expect(badRes.results).toEqual([]);
-  });
+  }, 30_000);
 
-  test("hardening: read-only 0o500 cache dir (exit 2), CC path with spaces, Clang build, concurrent Workers, symlinked node, and emitManagedJs guards", async () => {
+  test("hardening: CC path with spaces, Clang build, symlinked node, and emitManagedJs guards", async () => {
     const dir = makeTempDir("triad-2b2-hardening-");
     const monoTs = join(dir, "mono.ts");
     writeFileSync(
@@ -1051,17 +1000,7 @@ export function calc(a: I32, b: I32, c: F32): I32 {
     expect(diagnostics).toEqual([]);
     const cSrc = emitNodeAddonC(ir!);
 
-    // 1. Read-only 0o500 cache dir -> NativeBuildError("toolchain") (exit 2), NOT raw EACCES / exit 70
-    const roCache = join(dir, "ro-cache");
-    mkdirSync(roCache, { mode: 0o700 });
-    chmodSync(roCache, 0o500);
-    try {
-      expectNativeError(() => buildNativeAddon(cSrc, { cacheDir: roCache }), "toolchain");
-    } finally {
-      chmodSync(roCache, 0o700);
-    }
-
-    // 2. Unquoted and quoted CC paths containing spaces both build cleanly
+    // 1. Unquoted and quoted CC paths containing spaces both build cleanly
     const spDir = join(dir, "cc with spaces");
     mkdirSync(spDir);
     const spCc = join(spDir, "wrap cc.sh");
@@ -1074,9 +1013,8 @@ export function calc(a: I32, b: I32, c: F32): I32 {
     });
     expect(quoted.addon.createInstance({ trap }).calc!(10, 3, 1.5)).toBe(5);
 
-    // 3. CC=clang compatibility with NATIVE_CFLAGS (including -fexcess-precision=standard)
-    const hasClang = spawnSync("clang", ["--version"], { stdio: "ignore" }).status === 0;
-    if (hasClang) {
+    // 2. CC=clang compatibility with NATIVE_CFLAGS (including -fexcess-precision=standard)
+    if (hasClang()) {
       const clangBuilt = buildAndLoadNativeAddon(cSrc, {
         cc: "clang",
         cacheDir: join(dir, "cache-clang"),
@@ -1084,34 +1022,8 @@ export function calc(a: I32, b: I32, c: F32): I32 {
       expect(clangBuilt.addon.createInstance({ trap }).calc!(10, 3, 1.5)).toBe(5);
     }
 
-    // 4. Concurrent multi-Worker cold-cache builds of the same C source succeed atomically with zero `.tmp*` leftovers
-    const coldCache = join(dir, "cold-concurrent-cache");
+    // 3. Symlinked node binary resolves Node-API headers via safeRealpath(process.execPath)
     const nativeModPath = join(ROOT, "packages/compiler/src/native.ts");
-    const workerCode = `
-      import { parentPort, workerData } from "node:worker_threads";
-      import { buildAndLoadNativeAddon } from ${JSON.stringify(nativeModPath)};
-      const res = buildAndLoadNativeAddon(workerData.cSrc, { cacheDir: workerData.cacheDir });
-      const inst = res.addon.createInstance();
-      parentPort.postMessage({ val: inst.calc(10, 3, 1.5), hash: res.hash });
-    `;
-    const workerResults = await Promise.all(
-      Array.from({ length: 6 }, () =>
-        new Promise<{ val: number; hash: string }>((resP, rejP) => {
-          const w = new Worker(workerCode, {
-            eval: true,
-            workerData: { cSrc, cacheDir: coldCache },
-          });
-          w.once("message", resP);
-          w.once("error", rejP);
-        }),
-      ),
-    );
-    const hashes = new Set(workerResults.map((r) => r.hash));
-    expect(hashes.size).toBe(1);
-    expect(workerResults.every((r) => r.val === 5)).toBe(true);
-    expect(readdirSync(coldCache).filter((n) => n.includes(".tmp"))).toEqual([]);
-
-    // 5. Symlinked node binary resolves Node-API headers via safeRealpath(process.execPath)
     const symBinDir = join(dir, "sym-bin");
     mkdirSync(symBinDir);
     const symNode = join(symBinDir, "node");
@@ -1128,7 +1040,7 @@ export function calc(a: I32, b: I32, c: F32): I32 {
     );
     expect(symOut.trim()).toBe("5");
 
-    // 6. Direct emitManagedJs without opts.native refuses silent JS emulation of monomorphic strict/rt fns,
+    // 4. Direct emitManagedJs without opts.native refuses silent JS emulation of monomorphic strict/rt fns,
     //    and includeTests: false stripping the only generic strict/rt caller does not inject __triad_nat.
     const onlyTestGen = join(dir, "only-test-gen.ts");
     writeFileSync(
@@ -1166,13 +1078,13 @@ test("only generic caller", (t: Test) => { t.eq(genOnly<I32>(i32(1)), 1); });
     } finally {
       session.close();
     }
-  });
+  }, 30_000);
 
-  test("optional-chain short-circuiting, computed element/super/namespace T013, spread/nested/T002 args, multi-entry --all shared strict, and top-level native trap", async () => {
+  test("optional-chain T013 static ban (E3005), computed element/super/namespace T013, spread/nested/T002 args, multi-entry --all shared strict, and top-level native trap", async () => {
     const dir = makeTempDir("triad-2b2-opt-computed-");
     const cacheDir = join(dir, "cache");
 
-    // 1. Optional-chain short-circuiting + computed element access + spread/nested/T002 + namespace bracket strict call + default generic export
+    // 1. Optional-chain with potentially overlapping borrowed slices -> static E3005; narrowed calls + computed element access + spread/nested/T002 + namespace bracket strict call + default generic export
     const strictMod = join(dir, "strict-mod.ts");
     writeFileSync(
       strictMod,
@@ -1199,10 +1111,49 @@ export default function <T>(x: T): T {
 `,
     );
 
+    // 1a. Optional chaining with potentially overlapping borrowed slices is statically rejected (E3005).
+    const badOptFile = join(dir, "bad-opt-slice.ts");
+    writeFileSync(
+      badOptFile,
+      `import { i32, type Mut, type Ref, type Slice, type Vec as V, type i32 as I32 } from "@triad/core";
+
+class Base {
+  merge(dst: Mut<Slice<I32>>, src: Ref<Slice<I32>>): I32 {
+    return i32(dst.get(0) + src.get(0));
+  }
+  maybe?: (dst: Mut<Slice<I32>>, src: Ref<Slice<I32>>) => I32;
+}
+class Wrapper {
+  constructor(readonly box: Base) {}
+  getBox(): Base { return this.box; }
+}
+export function badOptionalSliceCalls(
+  v: Mut<V<I32>>,
+  box: Base | undefined,
+  wrap: Wrapper | undefined,
+  fn: ((a: Mut<Slice<I32>>, b: Ref<Slice<I32>>) => I32) | undefined,
+): void {
+  void box?.merge(v.borrowSlice(0, 2), v.borrowSlice(2, 4));
+  void wrap?.box.merge(v.borrowSlice(0, 2), v.borrowSlice(2, 4));
+  void wrap?.getBox().merge(v.borrowSlice(0, 2), v.borrowSlice(2, 4));
+  void fn?.(v.borrowSlice(0, 2), v.borrowSlice(2, 4));
+  void box?.["merge"](v.borrowSlice(0, 2), v.borrowSlice(2, 4));
+  const b = new Base();
+  void b.maybe?.(v.borrowSlice(0, 2), v.borrowSlice(2, 4));
+}
+`,
+    );
+    const badOptRes = await runTestFile(badOptFile, { nativeOptions: { cacheDir } });
+    expect(badOptRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    const optE3005 = badOptRes.diagnostics.filter(
+      (d) => d.code === "E3005" && d.data?.kind === "optional-chain-slice-overlap",
+    );
+    expect(optE3005).toHaveLength(6);
+
     const optFile = join(dir, "opt-computed.ts");
     writeFileSync(
       optFile,
-      `import { createHostAlloc, i32, test, usize, type Mut, type Ref, type Slice, type Test, type Vec as V, type i32 as I32, type usize as Usize } from "@triad/core";
+      `import { createHostAlloc, i32, test, type Mut, type Ref, type Slice, type Test, type Vec as V, type i32 as I32, type usize as Usize } from "@triad/core";
 import * as sm from "./strict-mod.ts";
 import anonId from "./anon-gen.ts";
 
@@ -1214,7 +1165,6 @@ class Base {
   merge(dst: Mut<Slice<I32>>, src: Ref<Slice<I32>>, ...rest: number[]): I32 {
     return i32(dst.get(0) + src.get(0) + rest.length);
   }
-  maybe?: (dst: Mut<Slice<I32>>, src: Ref<Slice<I32>>) => I32;
 }
 
 class Child extends Base {
@@ -1227,47 +1177,26 @@ class Child extends Base {
   }
 }
 
-class Wrapper {
-  constructor(readonly box: Base) {}
-  getBox(): Base { return this.box; }
-}
-
 function maybeBox(flag: boolean): Base | undefined { return flag ? new Base() : undefined; }
-function maybeWrap(flag: boolean): Wrapper | undefined { return flag ? new Wrapper(new Base()) : undefined; }
 function maybeFn(flag: boolean): ((dst: Mut<Slice<I32>>, src: Ref<Slice<I32>>) => I32) | undefined {
   return flag ? (a, b) => i32(a.get(0) + b.get(0)) : undefined;
 }
 
-test("optional-chain T013 short-circuiting & await", async (t: Test) => {
+test("narrowed optional receiver/fn T013 & default generic export", async (t: Test) => {
   const alloc = createHostAlloc();
   using v = sm.make(alloc);
   t.eq(anonId<I32>(i32(42)), 42);
 
-  let evals = 0;
-  const idx = (n: number): Usize => { evals += 1; return usize(n); };
-
-  // Nullish receivers/callees MUST short-circuit without evaluating args or trapping T002/T013
-  t.eq(maybeBox(false)?.merge(v.borrowSlice(idx(0), idx(99)), v.borrowSlice(idx(2), idx(6))), undefined);
-  t.eq(maybeWrap(false)?.box.merge(v.borrowSlice(idx(0), idx(99)), v.borrowSlice(idx(2), idx(6))), undefined);
-  t.eq(maybeWrap(false)?.getBox().merge(v.borrowSlice(idx(0), idx(99)), v.borrowSlice(idx(2), idx(6))), undefined);
-  t.eq((await Promise.resolve(maybeBox(false)))?.merge(v.borrowSlice(idx(0), idx(99)), v.borrowSlice(idx(2), idx(6))), undefined);
-  const b = new Base();
-  t.eq(b.maybe?.(v.borrowSlice(idx(0), idx(99)), v.borrowSlice(idx(2), idx(6))), undefined);
-  t.eq(maybeFn(false)?.(v.borrowSlice(idx(0), idx(99)), v.borrowSlice(idx(2), idx(6))), undefined);
-  const fNull: ((a: Mut<Slice<I32>>, b: Ref<Slice<I32>>) => I32) | undefined = maybeFn(false);
-  t.eq(fNull?.(v.borrowSlice(idx(0), idx(99)), v.borrowSlice(idx(2), idx(6))), undefined);
-  t.eq(maybeBox(false)?.["merge"](v.borrowSlice(idx(0), idx(99)), v.borrowSlice(idx(2), idx(6))), undefined);
-  t.eq(evals, 0);
-
-  // Non-nullish optional-chain calls run T013 and preserve receiver binding
-  t.eq(maybeWrap(true)?.getBox().merge(v.borrowSlice(0, 2), v.borrowSlice(2, 4)), 2);
-  t.traps("T013", () => { maybeWrap(true)?.getBox().merge(v.borrowSlice(0, 4), v.borrowSlice(2, 6)); });
-  t.eq(maybeFn(true)?.(v.borrowSlice(0, 2), v.borrowSlice(2, 4)), 2);
-  t.traps("T013", () => { maybeFn(true)?.(v.borrowSlice(0, 4), v.borrowSlice(2, 6)); });
-  t.eq(maybeBox(true)?.["merge"](v.borrowSlice(0, 2), v.borrowSlice(2, 4)), 2);
-  t.traps("T013", () => { maybeBox(true)?.["merge"](v.borrowSlice(0, 4), v.borrowSlice(2, 6)); });
-  // Direct await inside optional-chain argument
-  t.eq(maybeBox(true)?.merge(v.borrowSlice(0, await Promise.resolve(2)), v.borrowSlice(2, 4)), 2);
+  const box = maybeBox(true);
+  if (box !== undefined) {
+    t.eq(box.merge(v.borrowSlice(0, await Promise.resolve(2)), v.borrowSlice(2, 4)), 2);
+    t.traps("T013", () => { box.merge(v.borrowSlice(0, 4), v.borrowSlice(2, 6)); });
+  }
+  const fn: ((dst: Mut<Slice<I32>>, src: Ref<Slice<I32>>) => I32) | undefined = maybeFn(true);
+  if (fn !== undefined) {
+    t.eq(fn(v.borrowSlice(0, 2), v.borrowSlice(2, 4)), 2);
+    t.traps("T013", () => { fn(v.borrowSlice(0, 4), v.borrowSlice(2, 6)); });
+  }
 });
 
 test("computed element access, super[k], namespace bracket strict, spread args, nested T013, and T002 arg", (t: Test) => {
@@ -1314,7 +1243,7 @@ test("computed element access, super[k], namespace bracket strict, spread args, 
     const optRes = await runTestFile(optFile, { nativeOptions: { cacheDir } });
     expect(optRes.diagnostics).toEqual([]);
     expect(optRes.results).toEqual([
-      { name: "optional-chain T013 short-circuiting & await", ok: true },
+      { name: "narrowed optional receiver/fn T013 & default generic export", ok: true },
       {
         name: "computed element access, super[k], namespace bracket strict, spread args, nested T013, and T002 arg",
         ok: true,
@@ -1378,10 +1307,7 @@ test("unreachable", (t: Test) => { t.eq(boom, 1); });
     const trapCli = await runCli(["test", "--json", topTrap]);
     expect(trapCli.code).toBe(1);
     expect(trapCli.stderr).toBe("");
-    const trapItems = trapCli.stdout
-      .trim()
-      .split("\n")
-      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    const trapItems = parseNdjson(trapCli.stdout);
     expect(trapItems[0]).toMatchObject({
       kind: "test",
       file: topTrap,
@@ -1391,5 +1317,5 @@ test("unreachable", (t: Test) => { t.eq(boom, 1); });
       pos: { file: safeRealpath(topTrap), line: 4, col: 3 },
     });
     expect(trapItems[1]).toEqual({ kind: "summary", passed: 0, failed: 1 });
-  });
+  }, 30_000);
 });

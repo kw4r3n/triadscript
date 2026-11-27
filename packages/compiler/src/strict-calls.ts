@@ -22,7 +22,7 @@ import {
   isSymbolDisposeExpr,
   unifyTParams,
 } from "./strict-context.ts";
-import { parseFnSig } from "./strict-resolve.ts";
+import { parseFnSig, resolveTypeNode } from "./strict-resolve.ts";
 import {
   ALLOC_T,
   ARENA_T,
@@ -800,7 +800,45 @@ function checkDirectUserFnCall(
     }
   }
 
-  const concreteArgs = calleeSig.tparams.map((tp) => inferred.get(tp.id) ?? ERR_T);
+  // Fill any omitted or still-unbound type parameters from their defaultType (with preceding callee type params in scope).
+  const resolvedByName = new Map<string, StrictType>();
+  for (let i = 0; i < calleeSig.tparams.length; i++) {
+    const tp = calleeSig.tparams[i]!;
+    let bound = inferred.get(tp.id);
+    if (!bound) {
+      const defNode = targetFn.typeParameters?.[i]?.defaultType;
+      if (defNode) {
+        bound = resolveTypeNode(env.ctx, defNode, {
+          layer: calleeSig.layer,
+          tparams: resolvedByName,
+          allowOwnedStructBody: false,
+          allowVoid: false,
+          allowAlloc: false,
+          reportNode: errSite(env, call),
+          expansionStack: [],
+        });
+        inferred.set(tp.id, bound);
+      }
+    }
+    if (bound) {
+      resolvedByName.set(tp.name, bound);
+    } else {
+      // Mask unbound type params so subsequent defaultType resolutions cannot capture an outer type of the same name.
+      resolvedByName.set(tp.name, ERR_T);
+    }
+  }
+
+  const missingNames: string[] = [];
+  const concreteArgs: StrictType[] = [];
+  for (const tp of calleeSig.tparams) {
+    const bound = inferred.get(tp.id);
+    if (!bound) {
+      missingNames.push(tp.name);
+      concreteArgs.push(ERR_T);
+    } else {
+      concreteArgs.push(bound);
+    }
+  }
 
   // Check all arguments against substituted parameter types (reuse pass 1 result if already assignable).
   for (let i = 0; i < call.arguments.length; i++) {
@@ -814,6 +852,18 @@ function checkDirectUserFnCall(
     if (pTy && !containsTParam(pTy)) {
       checkAssignCompat(env, at, pTy, call.arguments[i]!, `argument ${i + 1} of '${calleeSig.name}'`, true);
     }
+  }
+
+  if (missingNames.length > 0) {
+    env.ctx.emitStrict(
+      "E4002",
+      errSite(env, call),
+      `Cannot infer type argument${missingNames.length > 1 ? "s" : ""} '${missingNames.join(", ")}' for generic function '${calleeSig.name}'; specify explicit type arguments`,
+      { fn: calleeSig.name, missingTypeParams: missingNames },
+    );
+  }
+  if (concreteArgs.some((a) => a.k === "error")) {
+    return ERR_T;
   }
 
   if (env.isTemplate) {

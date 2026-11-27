@@ -2,23 +2,21 @@ import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
-import { Trap, f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, usize } from "@triad/core";
-import { checkFile, explainCode, queryFile } from "../src/index.ts";
-import { createTempDirFactory, REPO_ROOT, writeStrictConfig } from "./helpers.ts";
+import { f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, usize } from "@triad/core";
+import { checkFile as rawCheckFile, explainCode, queryFile as rawQueryFile } from "../src/index.ts";
+import { expectTrapCode, REPO_ROOT, useSharedTsSession, writeStrictConfig } from "./helpers.ts";
 
-const makeTempDir = createTempDirFactory("triad-2a1-");
+const { getSession, makeTempDir } = useSharedTsSession("triad-2a1-");
+const checkFile: typeof rawCheckFile = (file, opts) =>
+  rawCheckFile(file, { session: getSession(), ...opts });
+const queryFile: typeof rawQueryFile = (file, opts) =>
+  rawQueryFile(file, { session: getSession(), ...opts });
 const TSC_BIN = join(REPO_ROOT, "node_modules/.bin/tsc");
 
 describe("Stage 2A-1: @triad/core surface, E7003 Disposable, explain, and contract mutators", () => {
   test("numeric conversion helpers check range & integrality (T003) for integers and round-to-nearest-even without trapping for floats", () => {
     const expectT003 = (fn: () => unknown): void => {
-      try {
-        fn();
-        expect.unreachable("expected Trap(T003)");
-      } catch (e) {
-        expect(e).toBeInstanceOf(Trap);
-        expect((e as Trap).code).toBe("T003");
-      }
+      expectTrapCode(fn, "T003");
     };
 
     expect(i8(-128)).toBe(-128);

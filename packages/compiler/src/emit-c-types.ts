@@ -1,7 +1,6 @@
 // Stage 2B-1: Canonical C11 type layout registry, symbol escaping, core runtime preamble,
 // and container/drop/alloc-count helpers (Node-API and Wasm independent, zero -fwrapv reliance).
 import {
-  NUM_TYPES,
   arenaBufT,
   cLayoutKey,
   handleT,
@@ -536,7 +535,6 @@ export class CTypeRegistry {
         `static inline TRIAD_UNUSED ${T} triad_wrap_add_${s.name}(${T} a, ${T} b) { return (${T})(${U})((${W})(${U})a + (${W})(${U})b); }`,
         `static inline TRIAD_UNUSED ${T} triad_wrap_sub_${s.name}(${T} a, ${T} b) { return (${T})(${U})((${W})(${U})a - (${W})(${U})b); }`,
         `static inline TRIAD_UNUSED ${T} triad_wrap_mul_${s.name}(${T} a, ${T} b) { return (${T})(${U})((${W})(${U})a * (${W})(${U})b); }`,
-        `static inline TRIAD_UNUSED ${T} triad_wrap_neg_${s.name}(${T} a) { return (${T})(${U})((${W})0 - (${W})(${U})a); }`,
         `static inline TRIAD_UNUSED ${T} triad_bitand_${s.name}(${T} a, ${T} b) { return (${T})(${U})((${W})(${U})a & (${W})(${U})b); }`,
         `static inline TRIAD_UNUSED ${T} triad_bitor_${s.name}(${T} a, ${T} b) { return (${T})(${U})((${W})(${U})a | (${W})(${U})b); }`,
         `static inline TRIAD_UNUSED ${T} triad_bitxor_${s.name}(${T} a, ${T} b) { return (${T})(${U})((${W})(${U})a ^ (${W})(${U})b); }`,
@@ -1184,6 +1182,18 @@ export function canonicalIntHelperName(name: NumType): string {
   return name === "usize" ? "u32" : name;
 }
 
+const INT_BITS: Partial<Record<NumType, number>> = {
+  i8: 8,
+  u8: 8,
+  i16: 16,
+  u16: 16,
+  i32: 32,
+  u32: 32,
+  usize: 32,
+  i64: 64,
+  u64: 64,
+};
+
 /** Helper metadata for checked integer casts from `from` -> `to`. */
 export function emitCheckedCastCall(
   from: NumType,
@@ -1205,7 +1215,18 @@ export function emitCheckedCastCall(
       fallible: true,
     };
   }
-  if (isSignedIntNum(from)) {
+  const fromBits = INT_BITS[from];
+  const toBits = INT_BITS[to];
+  const fromSigned = isSignedIntNum(from);
+  const toSigned = isSignedIntNum(to);
+  if (
+    fromBits !== undefined &&
+    toBits !== undefined &&
+    ((fromSigned === toSigned && fromBits <= toBits) || (!fromSigned && toSigned && fromBits < toBits))
+  ) {
+    return { expr: `((${cNumType(to)})(${valExpr}))`, fallible: false };
+  }
+  if (fromSigned) {
     return {
       expr: `triad_cast_si64_to_${dst}(ctx, (int64_t)(${valExpr}), ${line}, ${col}, __triad_file)`,
       fallible: true,
@@ -1216,5 +1237,3 @@ export function emitCheckedCastCall(
     fallible: true,
   };
 }
-
-export { NUM_TYPES };

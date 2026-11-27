@@ -1,7 +1,7 @@
 // Multi-file TriadScript test runner: local TS import graph collection, overlay+strict checking,
 // 1-TU IR lowering, C (Node-API) and freestanding Wasm backend compilation, and `--backend=both`
 // differential verification.
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
@@ -20,7 +20,7 @@ import {
   SyntaxKind,
   createTsSession,
   isInsideNodeModules,
-  resolvePackageExportsTarget,
+  resolvePackageEntryFile,
   resolveTriadCoreEntry,
   safeRealpath,
   type Node,
@@ -103,48 +103,9 @@ function resolveBareSpecifierFrom(spec: string, fromFile: string): string | unde
   let cur = dirname(resolve(fromFile));
   while (true) {
     const pkgDir = join(cur, "node_modules", pkgName);
-    const pkgJsonPath = join(pkgDir, "package.json");
-    if (existsSync(pkgJsonPath)) {
-      try {
-        const pkg = JSON.parse(readFileSync(pkgJsonPath, "utf8")) as {
-          exports?: unknown;
-          module?: unknown;
-          main?: unknown;
-        };
-        const target = resolvePackageExportsTarget(pkg.exports, subPath);
-        if (target) {
-          const abs = resolve(pkgDir, target);
-          if (existsSync(abs) && statSync(abs).isFile()) {
-            return pathToFileURL(safeRealpath(abs)).href;
-          }
-        }
-        if (pkg.exports === undefined) {
-          if (subPath === ".") {
-            for (const rel of [pkg.module, pkg.main, "index.mjs", "index.js"]) {
-              if (typeof rel !== "string") continue;
-              const abs = resolve(pkgDir, rel);
-              if (existsSync(abs) && statSync(abs).isFile()) {
-                return pathToFileURL(safeRealpath(abs)).href;
-              }
-            }
-          } else {
-            const relBase = resolve(pkgDir, subPath);
-            for (const cand of [
-              relBase,
-              `${relBase}.mjs`,
-              `${relBase}.js`,
-              join(relBase, "index.mjs"),
-              join(relBase, "index.js"),
-            ]) {
-              if (existsSync(cand) && statSync(cand).isFile()) {
-                return pathToFileURL(safeRealpath(cand)).href;
-              }
-            }
-          }
-        }
-      } catch {
-        // fall through to createRequire
-      }
+    if (existsSync(join(pkgDir, "package.json"))) {
+      const hit = resolvePackageEntryFile(pkgDir, subPath);
+      if (hit) return pathToFileURL(hit).href;
       break;
     }
     const parent = dirname(cur);
@@ -163,17 +124,21 @@ function resolveBareSpecifierFrom(spec: string, fromFile: string): string | unde
   return undefined;
 }
 
+const BRIDGE_EXPORTS_TAIL = [
+  'export const checkSliceOverlap = inst[Symbol.for("triad.checkSliceOverlap")];',
+  'export const liveAllocs = inst[Symbol.for("triad.liveAllocs")];',
+  'export const liveManagedHandles = inst[Symbol.for("triad.liveManagedHandles")];',
+  "export const run = (fn, ...args) => fn(...args);",
+  "",
+];
+
 function renderNativeBridgeModule(coreUrl: string, addonPath: string): string {
   return [
     'import { createRequire } from "node:module";',
     `import { trap } from ${JSON.stringify(coreUrl)};`,
     `const __addon = createRequire(import.meta.url)(${JSON.stringify(addonPath)});`,
     "export const inst = __addon.createInstance({ trap });",
-    'export const checkSliceOverlap = inst[Symbol.for("triad.checkSliceOverlap")];',
-    'export const liveAllocs = inst[Symbol.for("triad.liveAllocs")];',
-    'export const liveManagedHandles = inst[Symbol.for("triad.liveManagedHandles")];',
-    "export const run = (fn, ...args) => fn(...args);",
-    "",
+    ...BRIDGE_EXPORTS_TAIL,
   ].join("\n");
 }
 
@@ -190,12 +155,30 @@ function renderWasmBridgeModule(
     `const __schema = JSON.parse(readFileSync(${JSON.stringify(schemaPath)}, "utf8"));`,
     `const __bytes = readFileSync(${JSON.stringify(wasmPath)});`,
     "export const inst = instantiateWasmModule(__bytes, __schema, { trap });",
-    'export const checkSliceOverlap = inst[Symbol.for("triad.checkSliceOverlap")];',
-    'export const liveAllocs = inst[Symbol.for("triad.liveAllocs")];',
-    'export const liveManagedHandles = inst[Symbol.for("triad.liveManagedHandles")];',
-    "export const run = (fn, ...args) => fn(...args);",
-    "",
+    ...BRIDGE_EXPORTS_TAIL,
   ].join("\n");
+}
+
+function transpileIfNodeModulesTs(
+  entryPath: string,
+  outFileName: string,
+  platform: "node" | "neutral",
+  tmpDir: string,
+): string {
+  if (!isTriadTsFile(entryPath) || !isInsideNodeModules(entryPath)) {
+    return pathToFileURL(entryPath).href;
+  }
+  const built = buildSync({
+    entryPoints: [entryPath],
+    bundle: true,
+    format: "esm",
+    target: "es2024",
+    platform,
+    write: false,
+  });
+  const outPath = join(tmpDir, outFileName);
+  writeFileSync(outPath, built.outputFiles[0]!.text, "utf8");
+  return pathToFileURL(outPath).href;
 }
 
 function resolveWasmRuntimeEntry(): string {
@@ -436,21 +419,8 @@ async function runTestFileNow(
     const runSingleBackend = async (mode: "js" | "c" | "wasm"): Promise<BackendTestRun> => {
       const tmpDir = mkdtempSync(join(tmpdir(), `triad-test-${mode}-`));
       try {
-        let coreUrl = pathToFileURL(coreEntry).href;
-        // Node forbids native TS type stripping under node_modules; transpile .ts core entries into tmpDir.
-        if (isTriadTsFile(coreEntry) && isInsideNodeModules(coreEntry)) {
-          const builtCore = buildSync({
-            entryPoints: [coreEntry],
-            bundle: true,
-            format: "esm",
-            target: "es2024",
-            platform: "node",
-            write: false,
-          });
-          const outCorePath = join(tmpDir, "__triad_core.mjs");
-          writeFileSync(outCorePath, builtCore.outputFiles[0]!.text, "utf8");
-          coreUrl = pathToFileURL(outCorePath).href;
-        }
+        // Node forbids native TS type stripping under node_modules; transpile .ts entries into tmpDir.
+        const coreUrl = transpileIfNodeModulesTs(coreEntry, "__triad_core.mjs", "node", tmpDir);
 
         let nativeUrl: string | undefined;
         if (mode === "c") {
@@ -466,20 +436,12 @@ async function runTestFileNow(
           writeFileSync(schemaPath, JSON.stringify(wasmBundle.schema), "utf8");
 
           const wasmRtPath = resolveWasmRuntimeEntry();
-          let wasmRuntimeUrl = pathToFileURL(wasmRtPath).href;
-          if (isTriadTsFile(wasmRtPath) && isInsideNodeModules(wasmRtPath)) {
-            const builtWasmRt = buildSync({
-              entryPoints: [wasmRtPath],
-              bundle: true,
-              format: "esm",
-              target: "es2024",
-              platform: "neutral",
-              write: false,
-            });
-            const outWasmRtPath = join(tmpDir, "__triad_wasm_rt.mjs");
-            writeFileSync(outWasmRtPath, builtWasmRt.outputFiles[0]!.text, "utf8");
-            wasmRuntimeUrl = pathToFileURL(outWasmRtPath).href;
-          }
+          const wasmRuntimeUrl = transpileIfNodeModulesTs(
+            wasmRtPath,
+            "__triad_wasm_rt.mjs",
+            "neutral",
+            tmpDir,
+          );
 
           const nativePath = join(tmpDir, "__triad_native.mjs");
           writeFileSync(
@@ -535,6 +497,7 @@ async function runTestFileNow(
           writeFileSync(outPathByFile.get(f)!, emitted.code, "utf8");
         }
 
+        // shortcut: dynamic ESM import() of temp `.mjs`/Wasm bridge URLs pins module records in V8's ESM cache for process lifetime; isolate in worker_threads if long-lived watch mode is added.
         const coreMod = (await import(coreUrl)) as typeof import("@triad/core");
         let nativeMod:
           | {
@@ -583,6 +546,21 @@ async function runTestFileNow(
           };
         };
 
+        const buildModuleTrapSnap = (
+          trapped: { readonly code: TestResult["trap"] extends { readonly code: infer C } | undefined ? C : never; readonly message: string; readonly pos?: Pos },
+          suffix = "",
+        ): BackendTestRun => {
+          const modFailure: TestResult = {
+            ...(all ? { file: trapped.pos?.file ?? entryFile } : {}),
+            name: "<module>",
+            ok: false,
+            failure: `${trapped.message}${suffix}`,
+            trap: { code: trapped.code, ...(trapped.pos ? { pos: trapped.pos } : {}) },
+            ...(trapped.pos ? { pos: trapped.pos } : {}),
+          };
+          return { snapshots: [captureSnap(modFailure)], skipped: 0 };
+        };
+
         coreMod.clearTests();
         try {
           try {
@@ -600,43 +578,24 @@ async function runTestFileNow(
               const nonTrap = rejected.find((r) => coreMod.asTrap(r) === undefined);
               if (nonTrap !== undefined) throw nonTrap;
               if (rejected.length === 1) throw rejected[0];
-              const firstTrap = coreMod.asTrap(rejected[0])!;
               const extra = rejected.length - 1;
-              const suffix = ` (+${extra} more unhandled rejection${extra === 1 ? "" : "s"})`;
-              const modFailure: TestResult = {
-                ...(all ? { file: firstTrap.pos?.file ?? entryFile } : {}),
-                name: "<module>",
-                ok: false,
-                failure: `${firstTrap.message}${suffix}`,
-                trap: { code: firstTrap.code, ...(firstTrap.pos ? { pos: firstTrap.pos } : {}) },
-                ...(firstTrap.pos ? { pos: firstTrap.pos } : {}),
-              };
-              return { snapshots: [captureSnap(modFailure)], skipped: 0 };
+              return buildModuleTrapSnap(
+                coreMod.asTrap(rejected[0])!,
+                ` (+${extra} more unhandled rejection${extra === 1 ? "" : "s"})`,
+              );
             }
           } catch (x) {
             const trapped = coreMod.asTrap(x);
             if (!trapped) throw x;
-            const modFailure: TestResult = {
-              ...(all ? { file: trapped.pos?.file ?? entryFile } : {}),
-              name: "<module>",
-              ok: false,
-              failure: trapped.message,
-              trap: { code: trapped.code, ...(trapped.pos ? { pos: trapped.pos } : {}) },
-              ...(trapped.pos ? { pos: trapped.pos } : {}),
-            };
-            return { snapshots: [captureSnap(modFailure)], skipped: 0 };
+            return buildModuleTrapSnap(trapped);
           }
 
           const total = coreMod.registeredTestCount();
           const snapshots: BackendTestSnapshot[] = [];
-          const rawResults = await coreMod.runTests(opts?.filter, (r) => {
+          await coreMod.runTests(opts?.filter, (r) => {
             snapshots.push(captureSnap(normalizeResult(r)));
           });
-          const results = rawResults.map(normalizeResult);
-          const finalSnaps =
-            snapshots.length === results.length ? snapshots : results.map(captureSnap);
-          const skipped = total - results.length;
-          return { snapshots: finalSnaps, skipped };
+          return { snapshots, skipped: total - snapshots.length };
         } finally {
           coreMod.clearTests();
         }

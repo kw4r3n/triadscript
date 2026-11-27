@@ -1,12 +1,11 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { checkFiles, createTsSession } from "../src/index.ts";
+import { REPO_ROOT as ROOT, createTempDirFactory } from "./helpers.ts";
 
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const FIXTURES_DIR = join(ROOT, "packages/compiler/test/fixtures/probe-ts");
+const makeTempDir = createTempDirFactory("triad-probe-ts-");
 
 function adaptProbeTs(src: string): string {
   const splitArgs = (s: string): string[] => {
@@ -90,7 +89,7 @@ function adaptProbeTs(src: string): string {
 
 describe("probe-ts 31-file regression", () => {
   test("passes exactly 27/31 files and rejects only the 4 intentional soundness violations", () => {
-    const dir = mkdtempSync(join(tmpdir(), "triad-probe-ts-"));
+    const dir = makeTempDir();
     const session = createTsSession(dir);
     try {
       const files = readdirSync(FIXTURES_DIR)
@@ -130,7 +129,6 @@ describe("probe-ts 31-file regression", () => {
       });
     } finally {
       session.close();
-      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

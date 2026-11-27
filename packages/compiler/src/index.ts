@@ -16,7 +16,6 @@ export {
 export { emitNodeAddonC } from "./emit-c-napi.ts";
 export {
   emitWasmBundle,
-  emitWasmC,
   type EmittedWasmBundle,
   type WasmFnParamSchema,
   type WasmFnSchema,
@@ -87,7 +86,6 @@ export {
   type WasmModuleSource,
 } from "./wasm.ts";
 export {
-  formatIrExpr,
   formatIrFn,
   formatIrModule,
   type IrBinOp,
@@ -111,18 +109,14 @@ export {
 } from "./ir.ts";
 export {
   lowerCheckedProgramToIr,
-  lowerCheckedToIr,
   lowerFileToIr,
-  lowerLoadedSourceFileToIr,
   lowerProgramToIr,
 } from "./ir-lower.ts";
 export {
   checkFile,
   checkFiles,
   checkFilesWithStrict,
-  checkLoadedSourceFile,
   checkLoadedSourceFileWithStrict,
-  checkTriadProject,
   type CheckOptions,
   type Layer,
   type OverlayResult,
@@ -159,7 +153,6 @@ export {
   BUNDLED_CORE_ENTRY,
   SyntaxKind,
   createTsSession,
-  openTsProject,
   resolveTriadCoreEntry,
   type HostTimings,
   type Node,

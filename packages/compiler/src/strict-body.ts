@@ -34,7 +34,7 @@ import {
   type ParsedFnSig,
   type StrictCheckContext,
 } from "./strict-context.ts";
-import { resolveModuleConstType } from "./strict-resolve.ts";
+import { isValidOptionInner, resolveModuleConstType } from "./strict-resolve.ts";
 import {
   BOOL_T,
   ERR_T,
@@ -718,10 +718,21 @@ function checkConditionalExpr(
     env.ctx.emitStrict("E4002", errSite(env, ce), "Cannot mix 'null' and 'undefined' in the same strict/rt union");
     return ERR_T;
   }
-  if (tt.k === "null" && ft.k !== "option") return optionT(ft, "null");
-  if (ft.k === "null" && tt.k !== "option") return optionT(tt, "null");
-  if (tt.k === "undefined" && ft.k !== "option") return optionT(ft, "undefined");
-  if (ft.k === "undefined" && tt.k !== "option") return optionT(tt, "undefined");
+  const formCondOption = (inner: StrictType, nullish: "null" | "undefined"): StrictType => {
+    if (!isValidOptionInner(inner)) {
+      env.ctx.emitStrict(
+        "E4002",
+        errSite(env, ce),
+        `Cannot form option type '${formatStrictType(inner)} | ${nullish}' in strict/rt`,
+      );
+      return ERR_T;
+    }
+    return optionT(inner, nullish);
+  };
+  if (tt.k === "null" && ft.k !== "option") return formCondOption(ft, "null");
+  if (ft.k === "null" && tt.k !== "option") return formCondOption(tt, "null");
+  if (tt.k === "undefined" && ft.k !== "option") return formCondOption(ft, "undefined");
+  if (ft.k === "undefined" && tt.k !== "option") return formCondOption(tt, "undefined");
   if (isNumericMismatch(tt, ft)) {
     env.ctx.emitStrict(
       "E2003",

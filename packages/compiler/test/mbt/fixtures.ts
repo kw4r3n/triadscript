@@ -16,6 +16,7 @@ import {
   type IrModule,
   type NativeAddon,
   type NativeInstance,
+  type WasmModuleSchema,
 } from "../../src/index.ts";
 
 export type VitestApi = Pick<typeof import("vitest"), "describe" | "expect" | "test">;
@@ -26,6 +27,7 @@ export interface CompiledMbtFixtures {
   readonly cAddon: NativeAddon;
   readonly wasmAddon: NativeAddon;
   readonly wasmBytes: Uint8Array;
+  readonly wasmSchema: WasmModuleSchema;
 }
 
 const MBT_RUNTIME_SOURCE = `
@@ -328,7 +330,7 @@ export function compileMbtFixtures(): CompiledMbtFixtures {
     const wasmAddon = loadWasmModule(wBuild.path, wBundle.schema);
     const wasmBytes = new Uint8Array(readFileSync(wBuild.path));
 
-    return { dir, ir: lowered.ir, cAddon, wasmAddon, wasmBytes };
+    return { dir, ir: lowered.ir, cAddon, wasmAddon, wasmBytes, wasmSchema: wBundle.schema };
   } catch (e) {
     rmSync(dir, { recursive: true, force: true });
     throw e;

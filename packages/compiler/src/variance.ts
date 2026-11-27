@@ -1,11 +1,12 @@
 // Stage 1C mutable array/tuple variance core (E2005).
 // Imports tsgo types/enums exclusively via ts-host.ts.
-import { unwrapParens } from "./ast-utils.ts";
+import { unwrapParentParens, unwrapParens } from "./ast-utils.ts";
 import {
   ElementFlags,
   SignatureKind,
   SyntaxKind,
   TypeFlags,
+  getPropertyReadonlyFlag,
   isErrorType,
   type Node,
   type Signature,
@@ -85,7 +86,6 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
     getBaseTypesOf,
     someObjectChildType,
     isBuiltinPromiseSymbol,
-    isPromiseType,
     collectIterableElementTypes,
     getIterableElementTypes,
     getAsyncIterableElementTypes,
@@ -179,14 +179,9 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
     return undefined;
   };
 
-  const CHECK_FLAGS_READONLY = 1 << 3;
-  const CHECK_FLAGS_SYNTHETIC = (1 << 1) | (1 << 2);
-  const CHECK_FLAGS_MAPPED = 1 << 18;
-
   const isReadonlyPropertySymbol = (prop: TsSymbol): boolean => {
-    if ((prop.checkFlags & CHECK_FLAGS_READONLY) !== 0) return true;
-    // Mapped/synthetic symbols encode final readonly status in CheckFlags.Readonly (even when `-readonly` strips an underlying decl modifier).
-    if ((prop.checkFlags & (CHECK_FLAGS_MAPPED | CHECK_FLAGS_SYNTHETIC)) !== 0) return false;
+    const flag = getPropertyReadonlyFlag(prop);
+    if (flag !== undefined) return flag;
     return prop.declarations.some((d) => {
       const r = d.resolve();
       if (!r) return false;
@@ -271,7 +266,7 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
     while (!seen.has(cur.id)) {
       seen.add(cur.id);
       if (cur.isTypeReference()) {
-        const targetSym = cur.getTarget().getSymbol() ?? cur.getSymbol();
+        const targetSym = getOwnerSymbol(cur);
         if (isBuiltinPromiseSymbol(targetSym)) {
           const arg = safeGetTypeArguments(cur)[0];
           if (arg) {
@@ -580,7 +575,7 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
     }
 
     if (target.isTypeReference()) {
-      const tSym = target.getTarget().getSymbol() ?? target.getSymbol();
+      const tSym = getOwnerSymbol(target);
       if (tSym && isPureDefaultLibrarySymbol(tSym)) {
         const tArgs = safeGetTypeArguments(target);
         if (isBuiltinPromiseSymbol(tSym)) {
@@ -595,7 +590,7 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
         }
         if (tSym.name === "ReadonlyMap" || tSym.name === "Map") {
           if (source.isTypeReference()) {
-            const sSym = source.getTarget().getSymbol() ?? source.getSymbol();
+            const sSym = getOwnerSymbol(source);
             if (
               sSym &&
               isPureDefaultLibrarySymbol(sSym) &&
@@ -616,7 +611,7 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
         if (COVARIANT_ITERABLE_LIB_NAMES.has(tSym.name)) {
           const tElem = tArgs[0];
           if (source.isTypeReference()) {
-            const sSym = source.getTarget().getSymbol() ?? source.getSymbol();
+            const sSym = getOwnerSymbol(source);
             if (
               sSym &&
               isPureDefaultLibrarySymbol(sSym) &&
@@ -678,9 +673,7 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
       const isNamedClassOrIface =
         target.isClassOrInterface() ||
         (target.isTypeReference() && target.getTarget().isClassOrInterface());
-      const ownerSym = target.isTypeReference()
-        ? (target.getTarget().getSymbol() ?? target.getSymbol())
-        : target.getSymbol();
+      const ownerSym = getOwnerSymbol(target);
       for (const tProp of checker.getPropertiesOfType(target)) {
         if (excludedTargetProps?.has(tProp.name)) continue;
         if (isNamedClassOrIface) {
@@ -700,9 +693,7 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
         const sIsNamed =
           source.isClassOrInterface() ||
           (source.isTypeReference() && source.getTarget().isClassOrInterface());
-        const sOwner = source.isTypeReference()
-          ? (source.getTarget().getSymbol() ?? source.getSymbol())
-          : source.getSymbol();
+        const sOwner = getOwnerSymbol(source);
         for (const tIdx of tIdxInfos) {
           if (!containsMutableArrayOrTuple(tIdx.valueType)) continue;
           const isStrIdx = (tIdx.keyType.flags & TypeFlags.String) !== 0;
@@ -762,10 +753,7 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
   };
 
   const isNullishAssignLhs = (node: Node): boolean => {
-    let cur = node;
-    while (cur.parent?.kind === SyntaxKind.ParenthesizedExpression) {
-      cur = cur.parent;
-    }
+    const cur = unwrapParentParens(node);
     const p = cur.parent;
     return (
       p?.kind === SyntaxKind.BinaryExpression &&
@@ -1024,7 +1012,7 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
     if (!clsType) return out;
     for (const { expr, type: bt } of info.heritageTypes) {
       if (!containsMutableArrayOrTuple(bt)) continue;
-      const btOwner = bt.isTypeReference() ? (bt.getTarget().getSymbol() ?? bt.getSymbol()) : bt.getSymbol();
+      const btOwner = getOwnerSymbol(bt);
       const btIsNamed =
         bt.isClassOrInterface() || (bt.isTypeReference() && bt.getTarget().isClassOrInterface());
       for (const baseProp of checker.getPropertiesOfType(bt)) {
@@ -1112,76 +1100,13 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
   const getGeneratorYieldTarget = (fnDecl: Node): Type | undefined => {
     const raw = getFunctionReturnTarget(fnDecl, false);
     if (!raw || !raw.isTypeReference()) return undefined;
-    const sym = raw.getTarget().getSymbol() ?? raw.getSymbol();
+    const sym = getOwnerSymbol(raw);
     if (
       sym &&
       isPureDefaultLibrarySymbol(sym) &&
       (GENERATOR_TYPE_NAMES.has(sym.name) || COVARIANT_ITERABLE_LIB_NAMES.has(sym.name))
     ) {
       return safeGetTypeArguments(raw)[0];
-    }
-    return undefined;
-  };
-
-  const getFreshBuiltinContainerTarget = (
-    callOrNew: ast.CallExpression | ast.NewExpression,
-    targetType: Type,
-    unwrapSourcePromise: boolean,
-  ):
-    | { readonly kind: "promise"; readonly target: Type }
-    | { readonly kind: "map"; readonly keyTarget?: Type; readonly valTarget?: Type }
-    | { readonly kind: "set"; readonly elemTarget: Type }
-    | undefined => {
-    const nn = getNonNullableType(targetType);
-    if (callOrNew.kind === SyntaxKind.CallExpression) {
-      const callee = callOrNew.expression;
-      if (
-        callee.kind === SyntaxKind.PropertyAccessExpression &&
-        (callee as ast.PropertyAccessExpression).name.text === "resolve"
-      ) {
-        const sigDecl = checker.getResolvedSignature(callOrNew)?.declaration;
-        if (sigDecl && isFromDefaultLibrary(sigDecl)) {
-          const ret = safeGetTypeAtLocation(callOrNew);
-          if (ret && isPromiseType(ret)) {
-            if (unwrapSourcePromise) return { kind: "promise", target: nn };
-            if (nn.isTypeReference()) {
-              const tSym = nn.getTarget().getSymbol() ?? nn.getSymbol();
-              if (isBuiltinPromiseSymbol(tSym)) {
-                const inner = safeGetTypeArguments(nn)[0];
-                if (inner) return { kind: "promise", target: inner };
-              }
-            }
-          }
-        }
-      }
-      return undefined;
-    }
-    const sigDecl = checker.getResolvedSignature(callOrNew)?.declaration;
-    if (!sigDecl || !isFromDefaultLibrary(sigDecl) || !nn.isTypeReference()) return undefined;
-    const tSym = nn.getTarget().getSymbol() ?? nn.getSymbol();
-    if (!tSym || !isPureDefaultLibrarySymbol(tSym)) return undefined;
-    const tArgs = safeGetTypeArguments(nn);
-    if (tSym.name === "Map" || tSym.name === "ReadonlyMap") {
-      const ret = safeGetTypeAtLocation(callOrNew);
-      const rSym = ret?.isTypeReference()
-        ? (ret.getTarget().getSymbol() ?? ret.getSymbol())
-        : undefined;
-      if (rSym?.name === "Map") {
-        return {
-          kind: "map",
-          ...(tArgs[0] ? { keyTarget: tArgs[0] } : {}),
-          ...(tArgs[1] ? { valTarget: tArgs[1] } : {}),
-        };
-      }
-    }
-    if (tSym.name === "Set" || tSym.name === "ReadonlySet") {
-      const ret = safeGetTypeAtLocation(callOrNew);
-      const rSym = ret?.isTypeReference()
-        ? (ret.getTarget().getSymbol() ?? ret.getSymbol())
-        : undefined;
-      if (rSym?.name === "Set" && tArgs[0]) {
-        return { kind: "set", elemTarget: tArgs[0] };
-      }
     }
     return undefined;
   };
@@ -1268,7 +1193,6 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
     getTargetPropertyTypes: (t: Type, name: string) => getTargetPropertyTypes(t, name),
     getTargetComputedPropertyTypes: (t: Type, k: Type) => getTargetComputedPropertyTypes(t, k),
     getTargetArrayElementTypes,
-    getFreshBuiltinContainerTarget,
     getCallVarianceTargets,
     getClassHeritageInfo,
     getClassInheritedViolations,

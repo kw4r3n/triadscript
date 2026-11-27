@@ -4,7 +4,6 @@
 import type {
   IrBinOp,
   IrDropStmt,
-  IrEnsures,
   IrExpr,
   IrFn,
   IrLoopInvariant,
@@ -16,7 +15,6 @@ import type {
 import {
   isFloatNum,
   isOwnedStrictType,
-  isSignedIntNum,
   sliceT,
   unwrapBorrow,
   type NumType,
@@ -212,8 +210,6 @@ function registerStmtTypes(stmts: readonly IrStmt[], reg: CTypeRegistry): void {
       case "requires":
         registerExprTypes(s.cond, reg);
         break;
-      case "panic":
-        break;
       case "if":
         registerExprTypes(s.cond, reg);
         registerStmtTypes(s.then, reg);
@@ -237,6 +233,7 @@ function registerStmtTypes(stmts: readonly IrStmt[], reg: CTypeRegistry): void {
           }
         }
         registerStmtTypes(s.body, reg);
+        if (s.condPre) registerStmtTypes(s.condPre, reg);
         registerExprTypes(s.cond, reg);
         break;
       case "for":
@@ -257,7 +254,6 @@ function registerStmtTypes(stmts: readonly IrStmt[], reg: CTypeRegistry): void {
           for (const v of c.values) registerExprTypes(v, reg);
           registerStmtTypes(c.body, reg);
         }
-        if (s.default) registerStmtTypes(s.default, reg);
         break;
       case "break":
       case "continue":
@@ -487,15 +483,12 @@ class FnEmitter {
           return `(-(${op}))`;
         }
         const numName = e.ty.k === "num" ? canonicalIntHelperName(e.ty.name) : "i32";
-        if (e.checked && e.ty.k === "num" && isSignedIntNum(e.ty.name)) {
-          const t = this.tmp("neg");
-          out.push(
-            `${indent}${this.reg.cValType(e.ty)} ${t} = triad_neg_${numName}(ctx, ${op}, ${e.pos.line}, ${e.pos.col}, __triad_file);`,
-          );
-          this.emitTrapCheck(out, indent);
-          return t;
-        }
-        return `triad_wrap_neg_${numName}(${op})`;
+        const t = this.tmp("neg");
+        out.push(
+          `${indent}${this.reg.cValType(e.ty)} ${t} = triad_neg_${numName}(ctx, ${op}, ${e.pos.line}, ${e.pos.col}, __triad_file);`,
+        );
+        this.emitTrapCheck(out, indent);
+        return t;
       }
 
       case "bin": {
@@ -1505,14 +1498,6 @@ class FnEmitter {
           break;
         }
 
-        case "panic": {
-          out.push(
-            `${indent}triad_set_trap(ctx, 6, ${s.pos.line}, ${s.pos.col}, ${cStringLiteral(s.message)}, __triad_file);`,
-          );
-          this.emitGotoCleanup(out, indent);
-          break;
-        }
-
         case "if": {
           const c = this.emitExpr(s.cond, out, indent);
           if (s.cond.ty.k === "never") break;
@@ -1543,14 +1528,14 @@ class FnEmitter {
           out.push(`${indent}  for (;;) {`);
           out.push(`${indent}    if (!${firstVar}) {`);
           this.emitInvariants(s.invariants, out, indent + "      ");
+          if (s.condPre && s.condPre.length > 0) {
+            this.emitStmts(s.condPre, out, indent + "      ");
+          }
           const c = this.emitExpr(s.cond, out, indent + "      ");
           if (s.cond.ty.k !== "never") out.push(`${indent}      if (!(${c})) break;`);
-          if (s.invariants && s.invariants.length > 0) {
-            out.push(`${indent}    } else {`);
-            this.emitInvariants(s.invariants, out, indent + "      ");
-          }
           out.push(`${indent}    }`);
           out.push(`${indent}    ${firstVar} = false;`);
+          this.emitInvariants(s.invariants, out, indent + "    ");
           this.emitStmts(s.body, out, indent + "    ");
           out.push(`${indent}  }`);
           out.push(`${indent}}`);
@@ -1590,7 +1575,7 @@ class FnEmitter {
           out.push(`${indent}switch (${isBool ? `(int)(${disc})` : disc}) {`);
           for (let ci = 0; ci < s.cases.length; ci++) {
             const c = s.cases[ci]!;
-            const hasNextClause = ci < s.cases.length - 1 || s.default !== undefined;
+            const hasNextClause = ci < s.cases.length - 1;
             if (c.isDefault) {
               out.push(`${indent}  default:`);
             } else {
@@ -1614,12 +1599,6 @@ class FnEmitter {
             } else if (!c.fallthrough) {
               out.push(`${indent}    break;`);
             }
-          }
-          if (s.default) {
-            out.push(`${indent}  default: {`);
-            this.emitStmts(s.default, out, indent + "    ");
-            out.push(`${indent}    break;`);
-            out.push(`${indent}  }`);
           }
           out.push(`${indent}}`);
           break;

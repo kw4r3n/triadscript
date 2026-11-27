@@ -4,9 +4,8 @@ import { join } from "node:path";
 import { transformSync } from "esbuild";
 import { describe, expect, test } from "vitest";
 import { BUNDLED_CORE_ENTRY } from "../src/index.ts";
-import { createTempDirFactory, REPO_ROOT as ROOT, runCli } from "./helpers.ts";
+import { CLI_PATH, createTempDirFactory, parseNdjson, REPO_ROOT as ROOT, runCli } from "./helpers.ts";
 
-const CLI_PATH = join(ROOT, "packages/compiler/src/cli.ts");
 const GOOD_FILE = join(ROOT, "packages/compiler/test/fixtures/sample/good.ts");
 const BAD_FILE = join(ROOT, "packages/compiler/test/fixtures/bad/bad.ts");
 
@@ -25,10 +24,7 @@ describe("triad CLI (Stage 1A: check & explain)", () => {
 
     const badJson = await runCli(["check", "--json", BAD_FILE]);
     expect(badJson.code).toBe(1);
-    const items = badJson.stdout
-      .trim()
-      .split("\n")
-      .map((l) => JSON.parse(l) as { kind: string; code: string });
+    const items = parseNdjson<{ kind: string; code: string }>(badJson.stdout);
     expect(items.every((i) => i.kind === "diagnostic")).toBe(true);
     const codes = new Set(items.map((i) => i.code));
     expect([...codes]).toEqual(
@@ -52,10 +48,7 @@ describe("triad CLI (Stage 1A: check & explain)", () => {
     const res = await runCli(["check", "--fix", "--json", safeFile]);
     expect(res.code).toBe(0);
     expect(res.stderr).toBe("");
-    const lines = res.stdout
-      .trim()
-      .split("\n")
-      .map((l) => JSON.parse(l) as { kind: string; applied?: number });
+    const lines = parseNdjson<{ kind: string; applied?: number }>(res.stdout);
     expect(lines).toEqual([{ kind: "fixed", file: safeFile, applied: 4 }]);
 
     const updated = readFileSync(safeFile, "utf8");
@@ -76,10 +69,7 @@ export function unsafeFixes(x: string | null | undefined, u: unknown): boolean {
     const unsafeRes = await runCli(["check", "--fix", "--json", unsafeFile]);
     expect(unsafeRes.code).toBe(1);
     expect(readFileSync(unsafeFile, "utf8")).toBe(unsafeSrc);
-    const unsafeItems = unsafeRes.stdout
-      .trim()
-      .split("\n")
-      .map((l) => JSON.parse(l) as { kind: string; code?: string; fixes?: unknown[] });
+    const unsafeItems = parseNdjson<{ kind: string; code?: string; fixes?: unknown[] }>(unsafeRes.stdout);
     expect(unsafeItems.some((i) => i.kind === "fixed")).toBe(false);
     expect(unsafeItems.every((i) => i.fixes === undefined)).toBe(true);
     const unsafeCodes = unsafeItems.map((i) => i.code);
@@ -195,10 +185,7 @@ test("will fail", (t: Test) => {
     const okJson = await runCli(["test", "--json", passFile]);
     expect(okJson.code).toBe(0);
     expect(okJson.stderr).toBe("");
-    const okLines = okJson.stdout
-      .trim()
-      .split("\n")
-      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    const okLines = parseNdjson(okJson.stdout);
     expect(okLines).toEqual([
       { kind: "test", file: passFile, name: "adds positive numbers", ok: true },
       { kind: "test", file: passFile, name: "traps negative", ok: true },
@@ -209,10 +196,7 @@ test("will fail", (t: Test) => {
     const multiJson = await runCli(["test", "--json", passFile, failFile]);
     expect(multiJson.code).toBe(1);
     expect(multiJson.stderr).toBe("");
-    const multiLines = multiJson.stdout
-      .trim()
-      .split("\n")
-      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    const multiLines = parseNdjson(multiJson.stdout);
     const failEntry = multiLines.find((x) => x.kind === "test" && x.name === "will fail");
     expect(failEntry).toMatchObject({
       kind: "test",
@@ -260,10 +244,7 @@ test("entry2 gamma", (t: Test) => { t.eq(mul(6, 7), 42); });
     // Without --all: only entry1's tests run
     const noAll = await runCli(["test", "--json", entry1]);
     expect(noAll.code).toBe(0);
-    const noAllNames = noAll.stdout
-      .trim()
-      .split("\n")
-      .map((l) => JSON.parse(l) as { kind: string; name?: string })
+    const noAllNames = parseNdjson<{ kind: string; name?: string }>(noAll.stdout)
       .filter((x) => x.kind === "test")
       .map((x) => x.name);
     expect(noAllNames).toEqual(["entry1 alpha", "entry1 beta"]);
@@ -271,10 +252,7 @@ test("entry2 gamma", (t: Test) => { t.eq(mul(6, 7), 42); });
     // With --all across entry1 and entry2: shared runs ONCE (deduped!)
     const withAll = await runCli(["test", "--all", "--json", entry1, entry2]);
     expect(withAll.code).toBe(0);
-    const allItems = withAll.stdout
-      .trim()
-      .split("\n")
-      .map((l) => JSON.parse(l) as { kind: string; name?: string; passed?: number; failed?: number });
+    const allItems = parseNdjson<{ kind: string; name?: string; passed?: number; failed?: number }>(withAll.stdout);
     const allNames = allItems.filter((x) => x.kind === "test").map((x) => x.name);
     expect(allNames).toEqual(["shared multiply", "entry1 alpha", "entry1 beta", "entry2 gamma"]);
     expect(allItems.at(-1)).toEqual({ kind: "summary", passed: 4, failed: 0 });
@@ -282,10 +260,7 @@ test("entry2 gamma", (t: Test) => { t.eq(mul(6, 7), 42); });
     // --filter (case-insensitive substring)
     const filtered = await runCli(["test", "--filter=ALPHA", "--json", entry1]);
     expect(filtered.code).toBe(0);
-    const filteredItems = filtered.stdout
-      .trim()
-      .split("\n")
-      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    const filteredItems = parseNdjson(filtered.stdout);
     expect(filteredItems).toEqual([
       { kind: "test", file: entry1, name: "entry1 alpha", ok: true },
       { kind: "summary", passed: 1, failed: 0, skipped: 1 },
@@ -333,10 +308,7 @@ test("entry2 gamma", (t: Test) => { t.eq(mul(6, 7), 42); });
     );
     const compileRes = await runCli(["test", "--json", badCompile]);
     expect(compileRes.code).toBe(1);
-    const compileItems = compileRes.stdout
-      .trim()
-      .split("\n")
-      .map((l) => JSON.parse(l) as { kind: string; code?: string });
+    const compileItems = parseNdjson<{ kind: string; code?: string }>(compileRes.stdout);
     expect(compileItems.some((x) => x.kind === "diagnostic" && x.code === "E6003")).toBe(true);
 
     // Internal non-Trap error inside test -> exit 70
@@ -533,10 +505,7 @@ test("built core + wildcard esm", (t: Test) => {
     writeFileSync(f2, `import { bad } from "./shared-bad.ts"; export const b = bad();\n`);
     const dedupRes = await runCli(["test", "--json", f1, f2]);
     expect(dedupRes.code).toBe(1);
-    const dedupItems = dedupRes.stdout
-      .trim()
-      .split("\n")
-      .map((l) => JSON.parse(l) as { kind: string; code?: string });
+    const dedupItems = parseNdjson<{ kind: string; code?: string }>(dedupRes.stdout);
     expect(dedupItems.filter((x) => x.kind === "diagnostic")).toHaveLength(1);
     expect(dedupItems.at(-1)).toEqual({ kind: "summary", passed: 0, failed: 0 });
   });
@@ -559,10 +528,7 @@ describe("triad CLI (Stage 1C: query & variance explain)", () => {
     const goodJson = await runCli(["query", "--json", GOOD_FILE]);
     expect(goodJson.code).toBe(0);
     expect(goodJson.stderr).toBe("");
-    const syms = goodJson.stdout
-      .trim()
-      .split("\n")
-      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    const syms = parseNdjson(goodJson.stdout);
     expect(syms.every((s) => s.kind === "symbol" && s.file === GOOD_FILE)).toBe(true);
     const formatTagSym = syms.find((s) => s.name === "formatTag");
     expect(formatTagSym).toMatchObject({
@@ -597,10 +563,7 @@ describe("triad CLI (Stage 1C: query & variance explain)", () => {
     const badJson = await runCli(["query", "--json", BAD_FILE]);
     expect(badJson.code).toBe(1);
     expect(badJson.stderr).toBe("");
-    const badItems = badJson.stdout
-      .trim()
-      .split("\n")
-      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    const badItems = parseNdjson(badJson.stdout);
     expect(badItems.some((x) => x.kind === "diagnostic" && x.code === "E5001")).toBe(true);
     expect(badItems.some((x) => x.kind === "symbol" && x.name === "badRtCap")).toBe(true);
 
@@ -629,10 +592,7 @@ describe("triad CLI (Stage 1C: query & variance explain)", () => {
     writeFileSync(b, "export const beta = 2;\n");
     const multiRes = await runCli(["query", "--json", a, b]);
     expect(multiRes.code).toBe(1);
-    const multiItems = multiRes.stdout
-      .trim()
-      .split("\n")
-      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    const multiItems = parseNdjson(multiRes.stdout);
     expect(multiItems.filter((x) => x.kind === "diagnostic" && x.code === "E7003")).toHaveLength(1);
     expect(multiItems.filter((x) => x.kind === "symbol").map((x) => x.name)).toEqual(["alpha", "beta"]);
 

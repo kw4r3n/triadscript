@@ -8,8 +8,9 @@ import {
   type ResolvedUserCallTarget,
   type StrictCheckContext,
 } from "./strict-context.ts";
-import { resolveTypeNode } from "./strict-resolve.ts";
+import { isValidOptionInner, resolveTypeNode } from "./strict-resolve.ts";
 import {
+  ERR_T,
   NULL_T,
   UNDEF_T,
   containsTParam,
@@ -156,21 +157,34 @@ export function recordInferredReturn(env: BodyCheckEnv, rt: StrictType, node: No
     env.inferredRet = rt;
     return;
   }
+  if (env.inferredRet.k === "error") return;
   if (sameStrictType(env.inferredRet, rt)) return;
+  const formRetOption = (inner: StrictType, nullish: "null" | "undefined"): void => {
+    if (!isValidOptionInner(inner)) {
+      env.ctx.emitStrict(
+        "E4002",
+        errSite(env, node),
+        `Cannot form option return type '${formatStrictType(inner)} | ${nullish}' in strict/rt`,
+      );
+      env.inferredRet = ERR_T;
+      return;
+    }
+    env.inferredRet = optionT(inner, nullish);
+  };
   if (env.inferredRet.k === "undefined" && rt.k !== "null" && rt.k !== "option") {
-    env.inferredRet = optionT(rt, "undefined");
+    formRetOption(rt, "undefined");
     return;
   }
   if (rt.k === "undefined" && env.inferredRet.k !== "null" && env.inferredRet.k !== "option") {
-    env.inferredRet = optionT(env.inferredRet, "undefined");
+    formRetOption(env.inferredRet, "undefined");
     return;
   }
   if (env.inferredRet.k === "null" && rt.k !== "undefined" && rt.k !== "option") {
-    env.inferredRet = optionT(rt, "null");
+    formRetOption(rt, "null");
     return;
   }
   if (rt.k === "null" && env.inferredRet.k !== "undefined" && env.inferredRet.k !== "option") {
-    env.inferredRet = optionT(env.inferredRet, "null");
+    formRetOption(env.inferredRet, "null");
     return;
   }
   const joined = joinStrictTypes(env.inferredRet, rt);
@@ -244,14 +258,13 @@ export function checkAssignCompat(
     );
     return;
   }
-  // Don't emit redundant type error if tsgo already handles standard TS incompatibilities unless it's a numeric/strict distinction.
+  // Don't emit redundant type error if tsgo already handles standard TS incompatibilities unless it's a strict-only distinction.
   if (
-    (src.k === "num" && dst.k === "num") ||
     (src.k === "option" && dst.k === "option" && src.nullish !== dst.nullish) ||
     (src.k === "record" && dst.k === "record" && src.ownedStruct !== dst.ownedStruct)
   ) {
     env.ctx.emitStrict(
-      "E2003",
+      "E4002",
       errSite(env, node),
       `Type mismatch in ${context}: cannot use '${formatStrictType(src)}' as '${formatStrictType(dst)}'`,
     );
@@ -272,55 +285,36 @@ export function extractNarrowing(env: BodyCheckEnv, condNode: Node): NarrowingSe
   const bin = inner as ts.BinaryExpression;
   const op = bin.operatorToken.kind;
 
-  if (op === SyntaxKind.AmpersandAmpersandToken) {
+  if (op === SyntaxKind.AmpersandAmpersandToken || op === SyntaxKind.BarBarToken) {
+    const isAnd = op === SyntaxKind.AmpersandAmpersandToken;
     const leftMutated = new Set<string>();
     collectAssignedIdentNames(bin.left, leftMutated);
     const rightMutated = new Set<string>();
     collectAssignedIdentNames(bin.right, rightMutated);
     const l = extractNarrowing(env, bin.left);
+    const lSide = l ? (isAnd ? l.thenNarrow : l.elseNarrow) : undefined;
     let r: NarrowingSet | undefined;
-    if ((l && l.thenNarrow.size > 0) || leftMutated.size > 0) {
+    if ((lSide && lSide.size > 0) || leftMutated.size > 0) {
       pushScope(env);
       for (const name of leftMutated) clearNarrowing(env, name);
-      if (l) applyNarrowings(env, l.thenNarrow);
+      if (lSide) applyNarrowings(env, lSide);
       r = extractNarrowing(env, bin.right);
       popScope(env);
     } else {
       r = extractNarrowing(env, bin.right);
     }
-    const thenNarrow = new Map<string, StrictType>();
-    if (l) {
-      for (const [k, v] of l.thenNarrow) {
-        if (!rightMutated.has(k)) thenNarrow.set(k, v);
+    const merged = new Map<string, StrictType>();
+    if (lSide) {
+      for (const [k, v] of lSide) {
+        if (!rightMutated.has(k)) merged.set(k, v);
       }
     }
-    if (r) for (const [k, v] of r.thenNarrow) thenNarrow.set(k, v);
-    return thenNarrow.size > 0 ? { thenNarrow, elseNarrow: new Map() } : undefined;
-  }
-  if (op === SyntaxKind.BarBarToken) {
-    const leftMutated = new Set<string>();
-    collectAssignedIdentNames(bin.left, leftMutated);
-    const rightMutated = new Set<string>();
-    collectAssignedIdentNames(bin.right, rightMutated);
-    const l = extractNarrowing(env, bin.left);
-    let r: NarrowingSet | undefined;
-    if ((l && l.elseNarrow.size > 0) || leftMutated.size > 0) {
-      pushScope(env);
-      for (const name of leftMutated) clearNarrowing(env, name);
-      if (l) applyNarrowings(env, l.elseNarrow);
-      r = extractNarrowing(env, bin.right);
-      popScope(env);
-    } else {
-      r = extractNarrowing(env, bin.right);
-    }
-    const elseNarrow = new Map<string, StrictType>();
-    if (l) {
-      for (const [k, v] of l.elseNarrow) {
-        if (!rightMutated.has(k)) elseNarrow.set(k, v);
-      }
-    }
-    if (r) for (const [k, v] of r.elseNarrow) elseNarrow.set(k, v);
-    return elseNarrow.size > 0 ? { thenNarrow: new Map(), elseNarrow } : undefined;
+    const rSide = r ? (isAnd ? r.thenNarrow : r.elseNarrow) : undefined;
+    if (rSide) for (const [k, v] of rSide) merged.set(k, v);
+    if (merged.size === 0) return undefined;
+    return isAnd
+      ? { thenNarrow: merged, elseNarrow: new Map() }
+      : { thenNarrow: new Map(), elseNarrow: merged };
   }
 
   if (op !== SyntaxKind.EqualsEqualsEqualsToken && op !== SyntaxKind.ExclamationEqualsEqualsToken) {

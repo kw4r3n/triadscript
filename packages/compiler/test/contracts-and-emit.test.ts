@@ -6,15 +6,17 @@ import { describe, expect, test } from "vitest";
 import { deepEq, Test, TestFailure } from "@triad/core";
 import {
   BUNDLED_CORE_ENTRY,
-  checkFile,
+  checkFile as rawCheckFile,
   createTsSession,
   emitManagedJs,
   resolveTriadCoreEntry,
   runTestFile,
 } from "../src/index.ts";
-import { createTempDirFactory, REPO_ROOT as ROOT } from "./helpers.ts";
+import { REPO_ROOT as ROOT, useSharedTsSession } from "./helpers.ts";
 
-const makeTempDir = createTempDirFactory("triad-1b-");
+const { getSession, makeTempDir } = useSharedTsSession("triad-1b-");
+const checkFile: typeof rawCheckFile = (file, opts) =>
+  rawCheckFile(file, { session: getSession(), ...opts });
 
 describe("Stage 1B overlay: contracts (E6001/E6002) and tests (E6003)", () => {
   test("E6001 allows valid leading contracts (incl. aliases/namespaces/shadowed locals) and rejects misplaced/arity/value-ref uses", () => {

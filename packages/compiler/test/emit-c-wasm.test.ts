@@ -1,15 +1,11 @@
 import { execFileSync } from "node:child_process";
 import {
-  chmodSync,
   cpSync,
-  existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   renameSync,
-  statSync,
   symlinkSync,
-  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -18,18 +14,10 @@ import { Worker } from "node:worker_threads";
 import { buildSync } from "esbuild";
 import { describe, expect, test } from "vitest";
 import {
-  NATIVE_HANDLE_SYMBOL,
-  Test,
-  TestFailure,
   Trap,
   createHostAlloc,
-  deepEq,
   trap,
-  type Arena,
-  type Handle,
   type OwnedStruct,
-  type Pool,
-  type Slice,
   type Vec,
 } from "@triad/core";
 import {
@@ -44,11 +32,18 @@ import {
   ensureWasmCacheDir,
   loadWasmModule,
   lowerFileToIr,
-  pruneCacheDir,
   type IrModule,
 } from "../src/index.ts";
 import { numT, recordT, vecT } from "../src/strict-types.ts";
-import { createTempDirFactory, expectTrapCode, REPO_ROOT as ROOT, runCli } from "./helpers.ts";
+import {
+  HANDLES_PARITY_TS,
+  assertBoundaryMarshalCore,
+  assertCachedBuilderContract,
+  assertHandlesParity,
+  assertReentrancyAndCompatCore,
+  assertSecurityHardeningCore,
+} from "./backend-shared.ts";
+import { createTempDirFactory, expectBuildError, expectTrapCode, REPO_ROOT as ROOT, runCli } from "./helpers.ts";
 
 const makeTempDir = createTempDirFactory("triad-2c1-wasm-");
 
@@ -112,17 +107,9 @@ function compileStrictWasm(dir: string, name: string, ir: IrModule) {
 }
 
 function expectWasmError(fn: () => unknown, kind: "toolchain" | "compile"): WasmBuildError {
-  try {
-    fn();
-  } catch (e) {
-    expect(e).toBeInstanceOf(WasmBuildError);
-    expect(e).toBeInstanceOf(NativeBuildError);
-    const err = e as WasmBuildError;
-    expect(err.kind).toBe(kind);
-    expect(err.exitCode).toBe(kind === "toolchain" ? 2 : 70);
-    return err;
-  }
-  expect.unreachable(`expected WasmBuildError(${kind}) to be thrown`);
+  const err = expectBuildError(fn, WasmBuildError, kind);
+  expect(err).toBeInstanceOf(NativeBuildError);
+  return err;
 }
 
 describe("Stage 2C-1: Production Freestanding Wasm backend & host runtime", () => {
@@ -222,56 +209,8 @@ export function unwrapOrZero(r: Result<i32, Mode>): i32 {
     expect(inst.fmod32!(5.5, 2.0)).toBe(1.5);
     expect(inst.fmod32!(-5.5, 2.0)).toBe(-1.5);
 
-    expect(inst.echoBool!(true)).toBe(false);
-    expect(inst.echoMode!("fast")).toBe("safe");
-    expect(inst.optUndef!(undefined)).toBeUndefined();
-    expect(inst.optUndef!(10)).toBe(11);
-    expect(inst.optNull!(null)).toBeNull();
-    expect(inst.optNull!(10)).toBe(12);
-    expect(inst.echoPt!({ x: 3, y: 1.5 })).toEqual({ x: 4, y: 2 });
-    expect(inst.echoEv!({ kind: "a", v: 7 })).toEqual({ kind: "a", v: 14 });
-    expect(inst.echoEv!({ kind: "b", msg: "fast" })).toEqual({ kind: "b", msg: "safe" });
-    expect(inst.safeDiv!(10, 3)).toEqual({ kind: "ok", value: 3 });
-    expect(inst.safeDiv!(10, 0)).toEqual({ kind: "err", error: "safe" });
-    expect(inst.unwrapOrZero!({ kind: "ok", value: 42 })).toBe(42);
-    expect(inst.unwrapOrZero!({ kind: "err", error: "fast" })).toBe(-1);
-
-    // T004 trap with genuine Trap instance + exact pos
-    const t004 = expectTrapCode(() => inst.safeDiv!(-1, 2), "T004");
-    expect(t004.pos?.file).toContain("marshal.ts");
-    expect(t004.pos?.line).toBeGreaterThan(0);
-
-    // T001 overflow on i64 BigInt
-    expectTrapCode(() => inst.bigAdd!(I64_MAX, 1n), "T001");
-
-    // T003 boundary marshaling checks
-    expectTrapCode(() => inst.sumAllNums!(128, 0, 0, 0, 0, 0, 0, 0, 0), "T003");
-    expectTrapCode(() => inst.sumAllNums!(1.5, 0, 0, 0, 0, 0, 0, 0, 0), "T003");
-    expectTrapCode(() => inst.sumAllNums!(Number.NaN, 0, 0, 0, 0, 0, 0, 0, 0), "T003");
-    expectTrapCode(() => inst.sumAllNums!(0, 0, 0, -1, 0, 0, 0, 0, 0), "T003");
-    expectTrapCode(() => inst.sumAllNums!(0, 0, 0, 0, 0, 0, 0, "bad", 0), "T003");
-    expectTrapCode(() => inst.bigAdd!(1, 2n), "T003");
-    expectTrapCode(() => inst.bigAdd!(9223372036854775808n, 0n), "T003");
-    expectTrapCode(() => inst.ubigAdd!(-1n, 0n), "T003");
-    expectTrapCode(() => inst.ubigAdd!(18446744073709551616n, 0n), "T003");
-    expectTrapCode(() => inst.echoBool!(1), "T003");
-    expectTrapCode(() => inst.echoMode!("unknown"), "T003");
-    expectTrapCode(() => inst.optUndef!(null), "T003");
-    expectTrapCode(() => inst.optNull!(undefined), "T003");
-    expectTrapCode(() => inst.echoEv!({ kind: "z", v: 1 }), "T003");
-    expectTrapCode(() => inst.unwrapOrZero!({ kind: "bad" }), "T003");
-
-    // Fallback createInstance() without { trap } still throws Error with .code
-    const rawInst = addon.createInstance();
-    try {
-      rawInst.safeDiv!(-1, 2);
-      expect.unreachable("expected error");
-    } catch (e) {
-      expect((e as { code?: string }).code).toBe("T004");
-    }
-    expect(inst.triad_live_allocs!()).toBe(0);
-    expect(inst.triad_live_managed_handles!()).toBe(0);
-  });
+    assertBoundaryMarshalCore(addon, "marshal.ts");
+  }, 30_000);
 
   test("32-bin allocator coalescing/splitting/reuse stress and OOM T006 without memory leak", () => {
     const dir = makeTempDir("triad-wasm-alloc-");
@@ -338,282 +277,18 @@ export function oomPool(alloc: Alloc, cap: usize): Pool<i32> {
     expectTrapCode(() => inst.oomPool!(alloc, 1073741824), "T006");
     expect(inst.triad_live_allocs!()).toBe(0);
     expect(inst.triad_live_managed_handles!()).toBe(0);
-  });
+  }, 30_000);
 
   test("full handle parity (Vec/Slice/Pool/Arena/OwnedStruct), parent-bound views, using, T008/T011/T013, NATIVE_HANDLE_SYMBOL, deepEq, and Test.eqSlice", () => {
     const dir = makeTempDir("triad-wasm-handles-");
     const file = join(dir, "handles.ts");
-    writeFileSync(
-      file,
-      `
-import {
-  Arena, OwnedStruct, Pool, Result, Vec, i32,
-  type Alloc, type Arena as ArenaT, type Mut, type Ref, type Slice, type f32, type usize,
-} from "@triad/core";
-
-interface Inner {
-  count: i32;
-  readonly fixed: i32;
-  items: Vec<f32>;
-}
-
-interface Outer {
-  label: i32;
-  inner: OwnedStruct<Inner>;
-  extra: Vec<f32>;
-}
-
-export function makeVec(alloc: Alloc, n: usize, val: f32): Vec<f32> {
-  "use owned";
-  return Vec.filled<f32>(alloc, n, val);
-}
-export function makeIntVec(alloc: Alloc, n: usize): Vec<i32> {
-  "use owned";
-  return Vec.filled<i32>(alloc, n, 7);
-}
-export function makePool(alloc: Alloc, cap: usize): Pool<i32> {
-  "use owned";
-  return Pool.create<i32>(alloc, cap);
-}
-export function makeArena(alloc: Alloc, bytes: usize): ArenaT {
-  "use owned";
-  return Arena.create(alloc, bytes);
-}
-export function makeOuter(alloc: Alloc): OwnedStruct<Outer> {
-  "use owned";
-  return OwnedStruct.create<Outer>({
-    label: 10,
-    inner: OwnedStruct.create<Inner>({
-      count: 1,
-      fixed: 99,
-      items: Vec.filled<f32>(alloc, 4, 2),
-    }),
-    extra: Vec.filled<f32>(alloc, 2, 5),
-  });
-}
-export function makeCopyStruct(): OwnedStruct<{ count: i32; readonly id: i32 }> {
-  "use owned";
-  return OwnedStruct.create({ count: 3, id: 7 });
-}
-export function makeResultVec(alloc: Alloc, ok: boolean): Result<Vec<f32>, i32> {
-  "use owned";
-  if (ok) return Result.ok<Vec<f32>>(Vec.filled<f32>(alloc, 3, 4));
-  return Result.err<i32>(404);
-}
-export function sumSlice(s: Ref<Slice<f32>>): f32 {
-  "use rt";
-  let acc: f32 = 0;
-  for (let i: usize = 0; i < s.length; i += 1) acc += s.get(i);
-  return acc;
-}
-export function scaleSlice(s: Mut<Slice<f32>>, factor: f32): void {
-  "use rt";
-  for (let i: usize = 0; i < s.length; i += 1) s.set(i, s.get(i) * factor);
-}
-export function consumeVec(v: Vec<f32>): usize { "use owned"; return v.length; }
-export function takeVecAndI32(v: Vec<f32>, x: i32): i32 { "use owned"; return i32(v.length) + x; }
-export function takeTwoVecs(a: Vec<f32>, b: Vec<f32>): usize { "use owned"; return a.length + b.length; }
-export function takeMoveAndRef(a: Vec<f32>, b: Ref<Vec<f32>>): usize { "use owned"; return a.length + b.length; }
-export function consumeOuter(o: OwnedStruct<Outer>): i32 {
-  "use owned";
-  return o.label + o.inner.count + i32(o.inner.items.length) + i32(o.extra.length);
-}
-export function bumpOuter(o: Mut<OwnedStruct<Outer>>): void {
-  "use owned";
-  o.label += 1;
-  o.inner.count += 10;
-  o.inner.items.push(8);
-}
-`,
-    );
+    writeFileSync(file, HANDLES_PARITY_TS);
 
     const { diagnostics, ir } = lowerFileToIr(file);
     expect(diagnostics).toEqual([]);
     const { addon } = compileStrictWasm(dir, "handles", ir!);
-    const inst = addon.createInstance({ trap });
-    const inst2 = addon.createInstance({ trap });
-    const alloc = createHostAlloc();
-
-    // 1. Vec & Slice
-    const v1 = inst.makeVec!(alloc, 6, 1.5) as Vec<number>;
-    const v2 = inst.makeVec!(alloc, 6, 1.5) as Vec<number>;
-    expect(NATIVE_HANDLE_SYMBOL in v1).toBe(true);
-    expect(deepEq(v1, v1)).toBe(true);
-    expect(deepEq(v1, v2)).toBe(false);
-    expect(String(v1)).toBe("[TriadVec]");
-    expect(inst.triad_live_allocs!()).toBe(2);
-    expect(inst.triad_live_managed_handles!()).toBe(2);
-
-    const vecCtor = Object.getPrototypeOf(v1).constructor as new () => unknown;
-    expect(() => new vecCtor()).toThrow(TypeError);
-
-    v1.set(0, 10);
-    expect(v1.get(0)).toBe(10);
-    expectTrapCode(() => v1.get(6), "T002");
-    v1.push(20);
-    expect(v1.length).toBe(7);
-    expect(v1.pop()).toBe(20);
-    expect(v1.length).toBe(6);
-
-    const slA = v1.borrowSlice(1, 4) as Slice<number>;
-    const slB = v2.borrowSlice(0, 3) as Slice<number>;
-    expect(NATIVE_HANDLE_SYMBOL in slA).toBe(true);
-    expect(slA.length).toBe(3);
-    const t = new Test();
-    t.eqSlice(slA, slB);
-    for (let i = 0; i < 32; i++) v1.push(i);
-    expect(slA.get(0)).toBe(1.5);
-    const subSl = slA.borrowSlice(1, 3);
-    subSl.fill(3);
-    expect(inst.sumSlice!(slA)).toBe(1.5 + 3 + 3);
-    inst.scaleSlice!(subSl, 2);
-    expect(v1.get(2)).toBe(6);
-    expect(v1.get(3)).toBe(6);
-    expect(() => t.eqSlice(slA, slB)).toThrow(TestFailure);
-
-    inst.triad_check_slice_overlap!(v1.borrowSlice(0, 3), v1.borrowSlice(3, 6));
-    inst.triad_check_slice_overlap!(v1.borrowSlice(2, 2), v1.borrowSlice(0, 6));
-    const t013 = expectTrapCode(
-      () => inst.triad_check_slice_overlap!(v1.borrowSlice(0, 4), v1.borrowSlice(3, 6), "handles.ts", 12, 3),
-      "T013",
-    );
-    expect(t013.pos).toEqual({ file: "handles.ts", line: 12, col: 3 });
-
-    v1.clear();
-    expect(v1.length).toBe(0);
-    expect(v1.pop()).toBeUndefined();
-    expectTrapCode(() => slA.get(0), "T008");
-
-    const iv = inst.makeIntVec!(alloc, 2) as Vec<number>;
-    expectTrapCode(() => inst.sumSlice!(iv), "T003");
-    expectTrapCode(() => inst.sumSlice!({ [NATIVE_HANDLE_SYMBOL]: true }), "T003");
-    expectTrapCode(() => inst2.sumSlice!(v2), "T008");
-    iv.dispose();
-
-    expectTrapCode(() => inst.takeVecAndI32!(v2, 1.5), "T003");
-    expect(v2.length).toBe(6);
-    expectTrapCode(() => inst.takeTwoVecs!(v2, v2), "T008");
-    expect(v2.length).toBe(6);
-    expectTrapCode(() => inst.takeMoveAndRef!(v2, v2), "T008");
-    expect(v2.length).toBe(6);
-
-    expect(inst.consumeVec!(v2)).toBe(6);
-    expect(String(v2)).toBe("[TriadVec(disposed)]");
-    expectTrapCode(() => v2.length, "T008");
-    expectTrapCode(() => inst.consumeVec!(v2), "T008");
-    v2.dispose();
-    v2[Symbol.dispose]();
-    v1.dispose();
-    v1.dispose();
-    expect(inst.triad_live_allocs!()).toBe(0);
-    expect(inst.triad_live_managed_handles!()).toBe(0);
-
-    // 2. Pool
-    {
-      using p = inst.makePool!(alloc, 2) as Pool<number>;
-      expect(NATIVE_HANDLE_SYMBOL in p).toBe(true);
-      expect(p.capacity).toBe(2);
-      expect(p.length).toBe(0);
-      const h1 = p.insert(100) as Handle<number>;
-      const h2 = p.insert(200) as Handle<number>;
-      expect(p.insert(300)).toBeUndefined();
-      expect(p.has(h1)).toBe(true);
-      expect(p.get(h1)).toBe(100);
-      p.set(h1, 111);
-      expect(p.remove(h1)).toBe(111);
-      expect(p.has(h1)).toBe(false);
-      expectTrapCode(() => p.get(h1), "T011");
-      expect(p.get(h2)).toBe(200);
-      expect(inst.triad_live_allocs!()).toBe(1);
-      expect(inst.triad_live_managed_handles!()).toBe(1);
-    }
-    expect(inst.triad_live_allocs!()).toBe(0);
-    expect(inst.triad_live_managed_handles!()).toBe(0);
-
-    // 3. Arena (remaining, reset, dispose ONLY)
-    {
-      using a = inst.makeArena!(alloc, 128) as Arena & Record<string, unknown>;
-      expect(NATIVE_HANDLE_SYMBOL in a).toBe(true);
-      expect(a.remaining).toBe(128);
-      expect(a.alloc).toBeUndefined();
-      expect(a.view).toBeUndefined();
-      a.reset();
-      expect(a.remaining).toBe(128);
-      expect(inst.triad_live_allocs!()).toBe(1);
-      expect(inst.triad_live_managed_handles!()).toBe(1);
-    }
-    expect(inst.triad_live_allocs!()).toBe(0);
-    expect(inst.triad_live_managed_handles!()).toBe(0);
-
-    // 4. Nested OwnedStruct
-    const st = inst.makeOuter!(alloc) as OwnedStruct<{
-      label: number;
-      inner: OwnedStruct<{ count: number; readonly fixed: number; items: Vec<number> }>;
-      extra: Vec<number>;
-    }>;
-    expect(inst.triad_live_allocs!()).toBe(2);
-    expect(inst.triad_live_managed_handles!()).toBe(2);
-
-    const innerView = st.inner;
-    const itemsView = innerView.items;
-    expect(st.label).toBe(10);
-    expect(innerView.count).toBe(1);
-    expect(innerView.fixed).toBe(99);
-    expect(() => {
-      (innerView as unknown as { fixed: number }).fixed = 123;
-    }).toThrow(TypeError);
-    expectTrapCode(() => innerView.dispose(), "T008");
-    expectTrapCode(() => itemsView.dispose(), "T008");
-    expectTrapCode(() => itemsView[Symbol.dispose](), "T008");
-
-    innerView.count = 5;
-    itemsView.push(77);
-    expect(st.inner.count).toBe(5);
-    expect(st.inner.items.length).toBe(5);
-    inst.bumpOuter!(st);
-    expect(st.label).toBe(11);
-    expect(st.inner.count).toBe(15);
-    expect(st.inner.items.length).toBe(6);
-
-    const freshVec = inst.makeVec!(alloc, 10, 3) as Vec<number>;
-    expectTrapCode(() => {
-      st.inner.items = st.extra;
-    }, "T008");
-    st.inner.items = freshVec;
-    expect(inst.triad_live_allocs!()).toBe(2);
-    expect(inst.triad_live_managed_handles!()).toBe(2);
-    expectTrapCode(() => freshVec.length, "T008");
-    expectTrapCode(() => itemsView.length, "T008");
-    expectTrapCode(() => innerView.count, "T008");
-    expect(st.inner.items.length).toBe(10);
-
-    const freshView = st.inner.items;
-    expect(inst.consumeOuter!(st)).toBe(11 + 15 + 10 + 2);
-    expectTrapCode(() => st.label, "T008");
-    expectTrapCode(() => freshView.length, "T008");
-    st.dispose();
-    expect(inst.triad_live_allocs!()).toBe(0);
-    expect(inst.triad_live_managed_handles!()).toBe(0);
-
-    // 5. Copy-only OwnedStruct
-    const cs = inst.makeCopyStruct!() as OwnedStruct<{ count: number; readonly id: number }>;
-    expect(cs.count).toBe(3);
-    expect(cs.id).toBe(7);
-    cs.count = 42;
-    expect(cs.count).toBe(42);
-    cs.dispose();
-    expectTrapCode(() => cs.count, "T008");
-    cs.dispose();
-
-    // 6. Result<Vec<f32>, i32>
-    const rOk = inst.makeResultVec!(alloc, true) as { kind: "ok"; value: Vec<number> };
-    expect(rOk.kind).toBe("ok");
-    expect(rOk.value.length).toBe(3);
-    rOk.value.dispose();
-    expect(inst.triad_live_allocs!()).toBe(0);
-    expect(inst.triad_live_managed_handles!()).toBe(0);
-    expect(inst.makeResultVec!(alloc, false)).toEqual({ kind: "err", error: 404 });
-  });
+    assertHandlesParity(addon);
+  }, 30_000);
 
   test("FinalizationRegistry GC reclamation (undisposed handles, surviving child view pinning root, and instance GC)", () => {
     const dir = makeTempDir("triad-wasm-gc-");
@@ -661,40 +336,43 @@ export function makeBox(alloc: Alloc, n: usize): OwnedStruct<{ tag: i32; items: 
         return b.items;
       })();
 
-      for (let k = 0; k < 5; k++) globalThis.gc();
-      setTimeout(() => {
-        for (let k = 0; k < 5; k++) globalThis.gc();
-        // 20 temporary boxes collected; survivingView keeps its 1 root alive!
-        if (survivingView.length !== 5 || inst.triad_live_allocs() !== 1 || inst.triad_live_managed_handles() !== 1) {
-          throw new Error("expected 1 pinned alloc for survivingView, got allocs=" + inst.triad_live_allocs() + " handles=" + inst.triad_live_managed_handles());
-        }
-        survivingView = null;
-        for (let k = 0; k < 5; k++) globalThis.gc();
-        setTimeout(() => {
-          for (let k = 0; k < 5; k++) globalThis.gc();
-          if (inst.triad_live_allocs() !== 0 || inst.triad_live_managed_handles() !== 0) {
-            throw new Error("expected 0 after view released, got allocs=" + inst.triad_live_allocs() + " handles=" + inst.triad_live_managed_handles());
-          }
+      const waitUntil = (pred, label, maxAttempts = 100) => new Promise((res, rej) => {
+        let n = 0;
+        const tick = () => {
+          for (let k = 0; k < 3; k++) globalThis.gc();
+          if (pred()) return res();
+          if (++n >= maxAttempts) return rej(new Error("GC timeout: " + label));
+          setTimeout(tick, 10);
+        };
+        tick();
+      });
+      await waitUntil(
+        () => survivingView.length === 5 && inst.triad_live_allocs() === 1 && inst.triad_live_managed_handles() === 1,
+        "expected 1 pinned alloc for survivingView, got allocs=" + inst.triad_live_allocs() + " handles=" + inst.triad_live_managed_handles(),
+      );
+      survivingView = null;
+      await waitUntil(
+        () => inst.triad_live_allocs() === 0 && inst.triad_live_managed_handles() === 0,
+        "expected 0 after view released, got allocs=" + inst.triad_live_allocs() + " handles=" + inst.triad_live_managed_handles(),
+      );
 
-          // Case B: drop instance object BEFORE handle & detached function
-          let survivingBox;
-          let detachedLive;
-          (() => {
-            const inst2 = addon.createInstance();
-            survivingBox = inst2.makeBox(null, 4);
-            detachedLive = inst2.triad_live_allocs;
-          })();
-          for (let k = 0; k < 5; k++) globalThis.gc();
-          if (survivingBox.tag !== 7 || survivingBox.items.length !== 4 || detachedLive() !== 1) {
-            throw new Error("surviving handle failed after instance GC");
-          }
-          survivingBox.dispose();
-          if (detachedLive() !== 0) {
-            throw new Error("expected 0 after dispose on surviving handle");
-          }
-          console.log("WASM_GC_FINALIZER_OK");
-        }, 30);
-      }, 30);
+      // Case B: drop instance object BEFORE handle & detached function
+      let survivingBox;
+      let detachedLive;
+      (() => {
+        const inst2 = addon.createInstance();
+        survivingBox = inst2.makeBox(null, 4);
+        detachedLive = inst2.triad_live_allocs;
+      })();
+      for (let k = 0; k < 5; k++) globalThis.gc();
+      if (survivingBox.tag !== 7 || survivingBox.items.length !== 4 || detachedLive() !== 1) {
+        throw new Error("surviving handle failed after instance GC");
+      }
+      survivingBox.dispose();
+      if (detachedLive() !== 0) {
+        throw new Error("expected 0 after dispose on surviving handle");
+      }
+      console.log("WASM_GC_FINALIZER_OK");
     `;
 
     const out = execFileSync(process.execPath, ["--expose-gc", "--input-type=module", "-e", script], {
@@ -702,7 +380,7 @@ export function makeBox(alloc: Alloc, n: usize): OwnedStruct<{ tag: i32; items: 
       stdio: ["ignore", "pipe", "pipe"],
     });
     expect(out.trim()).toBe("WASM_GC_FINALIZER_OK");
-  });
+  }, 30_000);
 
   test("security, lifetime hardening, 2-phase getter reentrancy, semantic handle compat, slice_epoch, Slice-only & empty IrModule, and Worker teardown", async () => {
     const dir = makeTempDir("triad-wasm-hardening-");
@@ -847,249 +525,19 @@ export function readVecB(v: Ref<Vec<f32>>): usize { "use rt"; return v.length + 
     const instB = addonB.createInstance({ trap });
     const alloc = createHostAlloc();
 
-    // 1. Readonly OwnedStruct enforcement + stolen setter
-    const ro = instA.makeRoBox!(alloc) as OwnedStruct<{ readonly x: number; readonly items: Vec<number> }>;
-    const mut = instA.makeMutBox!(alloc) as OwnedStruct<{ x: number; items: Vec<number> }>;
-    expect(instA.readRoBox!(mut)).toBe(20);
-    expect(instA.readRoBox!(ro)).toBe(10);
-    expectTrapCode(() => instA.mutateBox!(ro), "T003");
-    const mutSetX = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(mut), "x")!.set!;
-    expect(() => mutSetX.call(ro, 777)).toThrow(TypeError);
-    expect(ro.x).toBe(10);
-    ro.dispose();
-    mut.dispose();
+    assertSecurityHardeningCore(addonA, instA, instB);
 
-    // 2. Exclusive Mut aliasing + T013 + cross-module isolation
-    const v = instA.makeVec!(alloc, 4) as Vec<number>;
-    const sl = v.borrowSlice(0, 4);
-    expectTrapCode(() => instA.dangerPushAndRead!(v, sl), "T008");
-    expectTrapCode(() => instA.copySlices!(v.borrowSlice(0, 3), v.borrowSlice(2, 4)), "T013");
-    expect(instA.copySlices!(v.borrowSlice(0, 2), v.borrowSlice(2, 4))).toBe(2);
-    expectTrapCode(() => instB.readVecB!(v), "T003");
-    const vb = instB.makeVecB!(alloc) as Vec<number>;
-    const pushA = Object.getPrototypeOf(v).push as (x: number) => void;
-    expect(() => pushA.call(vb, 1)).toThrow(TypeError);
-    expect(() => pushA.call(null, 1)).toThrow(TypeError);
-    // Cross-instance prototype method theft within same Wasm module must throw TypeError (no linear-memory corruption!)
+    // Wasm-specific: cross-instance prototype method theft within same Wasm module must throw TypeError (no linear-memory corruption!)
+    const vSameMod = instA.makeVec!(alloc, 4) as Vec<number>;
+    const pushSameMod = Object.getPrototypeOf(vSameMod).push as (x: number) => void;
     const instA2 = addonA.createInstance({ trap });
     const vOtherInst = instA2.makeVec!(alloc, 4) as Vec<number>;
-    expect(() => pushA.call(vOtherInst, 1)).toThrow(TypeError);
+    expect(() => pushSameMod.call(vOtherInst, 1)).toThrow(TypeError);
     expect(vOtherInst.length).toBe(4);
     vOtherInst.dispose();
-    v.dispose();
-    expectTrapCode(() => pushA.call(v, 1), "T008");
-    vb.dispose();
+    vSameMod.dispose();
 
-    // 3. Nested OwnedStruct overwrite via view + disjoint field Mut borrow
-    const top = instA.makeTop!(alloc) as OwnedStruct<{
-      mid: OwnedStruct<{ leaf: OwnedStruct<{ a: Vec<number>; b: Vec<number> }> }>;
-    }>;
-    instA.pushTwo!(top.mid.leaf.a, top.mid.leaf.b);
-    expect(top.mid.leaf.a.length).toBe(3);
-    expect(top.mid.leaf.b.length).toBe(4);
-    expectTrapCode(() => instA.pushTwo!(top.mid.leaf.a, top.mid.leaf.a), "T008");
-    const oldAView = top.mid.leaf.a;
-    const newLeaf = instA.makeLeaf!(alloc) as OwnedStruct<{ a: Vec<number>; b: Vec<number> }>;
-    top.mid.leaf = newLeaf;
-    expect(instA.triad_live_allocs!()).toBe(2);
-    expect(instA.triad_live_managed_handles!()).toBe(2);
-    expectTrapCode(() => oldAView.length, "T008");
-    expectTrapCode(() => newLeaf.a, "T008");
-    expect(top.mid.leaf.a.length).toBe(5);
-    top.dispose();
-
-    // 4. Forged ArenaBuf T012 + Arena.create(0) + Arena.alloc(0)
-    const ar = instA.makeArena!(alloc, 64) as Arena;
-    const b0 = instA.allocArena!(ar, 1) as { arenaId: number; offset: number; length: number; gen: number };
-    expect(instA.readArena!(ar, b0)).toBe(7);
-    expectTrapCode(
-      () => instA.readArena!(ar, { __triadArenaBuf: true, arenaId: b0.arenaId, offset: 32, length: 4, gen: b0.gen }),
-      "T012",
-    );
-    ar.reset();
-    expectTrapCode(() => instA.readArena!(ar, b0), "T012");
-    ar.dispose();
-
-    const ar0 = instA.makeArena!(alloc, 0) as Arena;
-    const zeroBuf = instA.allocArena!(ar0, 0) as { length: number };
-    expect(zeroBuf.length).toBe(0);
-    expect(instA.allocArena!(ar0, 1)).toBeUndefined();
-    expect(instA.viewArenaLen!(ar0, zeroBuf)).toBe(0);
-    ar0.dispose();
-
-    // 5. Result<T, never>, UTF-8 / NUL / trigraph strings, Vec<Option>.pop T003, Symbol.for resilience, throwing opts.trap
-    expect(instA.okOnly!(5)).toEqual({ kind: "ok", value: 5 });
-    expect(instA.errOnly!(9)).toEqual({ kind: "err", error: 9 });
-    expect(instA.echoStr!("日本語")).toBe("日本語");
-    expect(instA.echoStr!("a\0b")).toBe("a\0b");
-    expect(instA.echoStr!("x??=y")).toBe("x??=y");
-    const ov = instA.makeOptVec!(alloc) as Vec<number | undefined>;
-    expect(ov.get(0)).toBe(1);
-    expect(ov.get(1)).toBeUndefined();
-    expectTrapCode(() => ov.pop(), "T003");
-    expect(ov.length).toBe(2);
-    ov.dispose();
-
-    const origFor = Symbol.for;
-    try {
-      (Symbol as { for: typeof Symbol.for }).for = () => {
-        throw new Error("mutated-symbol-for");
-      };
-      const inst2 = addonA.createInstance({ trap });
-      const v2 = inst2.makeVec!(alloc, 2) as Vec<number>;
-      expect(NATIVE_HANDLE_SYMBOL in v2).toBe(true);
-      v2.dispose();
-    } finally {
-      (Symbol as { for: typeof Symbol.for }).for = origFor;
-    }
-    expect(() =>
-      addonA.createInstance({
-        get trap(): typeof trap {
-          throw new Error("trap-getter-boom");
-        },
-      }),
-    ).toThrow("trap-getter-boom");
-
-    // 6. JS getter reentrancy on handle methods AND 2-phase wrappers
-    const v1 = instA.makePtVec!(alloc) as Vec<{ readonly x: number }>;
-    expectTrapCode(() => v1.set(0, { get x() { v1.dispose(); return 9; } }), "T008");
-
-    const v2 = instA.makePtVec!(alloc) as Vec<{ readonly x: number }>;
-    v2.set(0, { get x() { for (let i = 0; i < 32; i++) v2.push({ x: i }); return 77; } });
-    expect(v2.get(0)).toEqual({ x: 77 });
-    expect(v2.length).toBe(34);
-    v2.dispose();
-
-    const v3 = instA.makePtVec!(alloc) as Vec<{ readonly x: number }>;
-    expectTrapCode(() => v3.fill({ get x() { v3.dispose(); return 5; } }), "T008");
-
-    const v4 = instA.makePtVec!(alloc) as Vec<{ readonly x: number }>;
-    expectTrapCode(() => v4.push({ get x() { v4.dispose(); return 5; } }), "T008");
-
-    const vs1 = instA.makePtVec!(alloc) as Vec<{ readonly x: number }>;
-    const sl1 = vs1.borrowSlice(0, 2);
-    expectTrapCode(() => sl1.set(0, { get x() { vs1.dispose(); return 9; } }), "T008");
-
-    const vs2 = instA.makePtVec!(alloc) as Vec<{ readonly x: number }>;
-    const sl2 = vs2.borrowSlice(0, 2);
-    expectTrapCode(
-      () => sl2.set(0, { get x() { vs2.clear(); vs2.push({ x: 1 }); vs2.push({ x: 2 }); return 9; } }),
-      "T008",
-    );
-    vs2.dispose();
-
-    const vs3 = instA.makePtVec!(alloc) as Vec<{ readonly x: number }>;
-    const sl3 = vs3.borrowSlice(0, 2);
-    sl3.set(1, { get x() { for (let i = 0; i < 32; i++) vs3.push({ x: i }); return 88; } });
-    expect(vs3.get(1)).toEqual({ x: 88 });
-    expectTrapCode(() => sl3.fill({ get x() { vs3.dispose(); return 1; } }), "T008");
-
-    const p1 = instA.makePtPool!(alloc) as Pool<{ readonly x: number }>;
-    expectTrapCode(() => p1.insert({ get x() { p1.dispose(); return 1; } }), "T008");
-
-    for (const op of ["get", "setH", "setV", "remove", "has"] as const) {
-      const p = instA.makePtPool!(alloc) as Pool<{ readonly x: number }>;
-      const h = p.insert({ x: 11 })! as unknown as { poolId: number; index: number; gen: number };
-      const evilH = {
-        poolId: h.poolId,
-        index: h.index,
-        get gen() { p.dispose(); return h.gen; },
-      } as unknown as Parameters<typeof p.get>[0];
-      if (op === "get") expectTrapCode(() => p.get(evilH), "T008");
-      else if (op === "setH") expectTrapCode(() => p.set(evilH, { x: 22 }), "T008");
-      else if (op === "setV") expectTrapCode(() => p.set(h as never, { get x() { p.dispose(); return 22; } }), "T008");
-      else if (op === "remove") expectTrapCode(() => p.remove(evilH), "T008");
-      else expectTrapCode(() => p.has(evilH), "T008");
-    }
-
-    const stR = instA.makePtBox!(alloc) as OwnedStruct<{ pt: { readonly x: number }; items: Vec<number>; other: Vec<number> }>;
-    expectTrapCode(() => { stR.pt = { get x() { stR.dispose(); return 99; } }; }, "T008");
-
-    const vm1 = instA.makeI32Vec!(alloc, 2) as Vec<number>;
-    expectTrapCode(() => instA.takeVecAndPt!(vm1, { get x() { vm1.dispose(); return 1; } }), "T008");
-
-    const vm2 = instA.makeI32Vec!(alloc, 2) as Vec<number>;
-    expectTrapCode(() => instA.takeVecAndPt!(vm2, { get x() { instA.consumeVec!(vm2); return 1; } }), "T008");
-
-    const vm3 = instA.makeI32Vec!(alloc, 2) as Vec<number>;
-    expect(instA.takeVecAndPt!(vm3, { get x() { for (let i = 0; i < 32; i++) vm3.push(1); return 100; } })).toBe(146);
-    expectTrapCode(() => vm3.length, "T008");
-
-    const vsW = instA.makeI32Vec!(alloc, 2) as Vec<number>;
-    const slW = vsW.borrowSlice(0, 2);
-    expect(instA.takeSliceAndPt!(slW, { get x() { for (let i = 0; i < 32; i++) vsW.push(1); return 3; } })).toBe(10);
-    expectTrapCode(() => instA.takeSliceAndPt!(slW, { get x() { vsW.dispose(); return 3; } }), "T008");
-
-    const vrW = instA.makeI32Vec!(alloc, 2) as Vec<number>;
-    expectTrapCode(() => instA.takeRefVecAndPt!(vrW, { get x() { vrW.dispose(); return 1; } }), "T008");
-
-    const vnW = instA.makeI32Vec!(alloc, 2) as Vec<number>;
-    expectTrapCode(() => instA.takeResultAndPt!({ kind: "ok", value: vnW }, { get x() { vnW.dispose(); return 1; } }), "T008");
-
-    const vtW = instA.makeI32Vec!(alloc, 2) as Vec<number>;
-    expect(() => instA.takeVecAndPt!(vtW, { get x(): number { throw new Error("getter-throw"); } })).toThrow("getter-throw");
-    expect(vtW.length).toBe(2);
-    vtW.dispose();
-
-    // 7. Semantic handle compat + slice_epoch invalidation
-    const vu = instA.makeU32Vec!(alloc) as Vec<number>;
-    const vc = instA.makeColorVec!(alloc) as Vec<"red" | "green">;
-    expect(instA.readColorSlice!(vc)).toBe("red");
-    expectTrapCode(() => instA.readColorSlice!(vu), "T003");
-    const su = vu.borrowSlice(0, 2);
-    const sc = vc.borrowSlice(0, 2);
-    expect(instA.readColorSlice!(sc)).toBe("red");
-    expectTrapCode(() => instA.readColorSlice!(su), "T003");
-    const colorSliceGet = Object.getPrototypeOf(sc).get as (i: number) => string;
-    expect(() => colorSliceGet.call(su, 0)).toThrow(TypeError);
-    vu.dispose();
-    vc.dispose();
-
-    const vn = instA.makeNullOptVec!(alloc) as Vec<number | null>;
-    expectTrapCode(() => instA.readUndefOptVec!(vn), "T003");
-    vn.dispose();
-
-    const bu = instA.makeU32Box!() as OwnedStruct<{ x: number }>;
-    expectTrapCode(() => instA.readRoColorBox!(bu), "T003");
-    bu.dispose();
-
-    const nested = instA.makeNestedMut!() as OwnedStruct<{ inner: OwnedStruct<{ x: number }> }>;
-    expect(instA.readNestedRo!(nested)).toBe(42);
-    expectTrapCode(() => instA.mutNestedRo!(nested), "T003");
-    nested.dispose();
-
-    const vClear = instA.makeI32Vec!(alloc, 2) as Vec<number>;
-    const slClear = vClear.borrowSlice(0, 2);
-    instA.clearMutVec!(vClear);
-    vClear.push(10);
-    vClear.push(20);
-    expectTrapCode(() => slClear.get(0), "T008");
-    vClear.dispose();
-
-    const vPop = instA.makeI32Vec!(alloc, 2) as Vec<number>;
-    const slPop = vPop.borrowSlice(0, 2);
-    expect(instA.popMutVec!(vPop)).toBe(7);
-    vPop.push(30);
-    expectTrapCode(() => slPop.get(0), "T008");
-    vPop.dispose();
-
-    const stC = instA.makePtBox!(alloc) as OwnedStruct<{ pt: { readonly x: number }; items: Vec<number>; other: Vec<number> }>;
-    const stCItemsView = stC.items;
-    const stCSlice = stCItemsView.borrowSlice(0, 2);
-    instA.replaceBoxItems!(alloc, stC);
-    expectTrapCode(() => stCItemsView.get(0), "T008");
-    expectTrapCode(() => stCSlice.get(0), "T008");
-    expect(stC.items.get(0)).toBe(99);
-    stC.dispose();
-
-    const stOpt = instA.makePtBox!(alloc) as OwnedStruct<{ pt: { readonly x: number }; items: Vec<number>; other: Vec<number> }>;
-    expectTrapCode(() => instA.takeOptBoxAndPt!(stOpt, { get x() { stOpt.dispose(); return 1; } }), "T008");
-
-    const stOv = instA.makePtBox!(alloc) as OwnedStruct<{ pt: { readonly x: number }; items: Vec<number>; other: Vec<number> }>;
-    const stOvView = stOv.items;
-    const freshV = instA.makeI32Vec!(alloc, 3) as Vec<number>;
-    expectTrapCode(() => instA.takeRefVecAndPt!(stOvView, { get x() { stOv.items = freshV; return 1; } }), "T008");
-    stOv.dispose();
+    assertReentrancyAndCompatCore(instA);
 
     // 8. Slice-only & empty IrModule compile cleanly under -Wall -Wextra -Werror
     const sliceOnlyFile = join(dir, "slice_only.ts");
@@ -1127,9 +575,9 @@ export function readVecB(v: Ref<Vec<f32>>): usize { "use rt"; return v.length + 
     expect(instA.triad_live_managed_handles!()).toBe(0);
     expect(instB.triad_live_allocs!()).toBe(0);
     expect(instB.triad_live_managed_handles!()).toBe(0);
-  });
+  }, 30_000);
 
-  test("wasm.ts cached builder: 0o700 cache, atomic build, hit mtime touch, pruning, exit 2 (missing clang/wasm-ld/bad cache) vs exit 70 (compile/link/load), no --allow-undefined, and concurrent Workers", async () => {
+  test("wasm.ts cached builder: 0o700 cache, atomic build, hit mtime touch, pruning, exit 2 (missing clang/wasm-ld/bad cache/write failure) vs exit 70 (compile/link/load), no --allow-undefined, and concurrent Workers", async () => {
     const dir = makeTempDir("triad-wasm-cache-");
     const tsFile = join(dir, "add.ts");
     writeFileSync(
@@ -1144,24 +592,30 @@ export function add(a: i32, b: i32): i32 {
     const { diagnostics, ir } = lowerFileToIr(tsFile);
     expect(diagnostics).toEqual([]);
     const bundle = emitWasmBundle(ir!);
+    const wasmModPath = join(ROOT, "packages/compiler/src/wasm.ts");
 
-    const cacheDir = join(dir, "cache", "triad-wasm");
-    const first = buildWasmBinary(bundle.code, { cacheDir });
-    expect(first.cached).toBe(false);
-    expect(existsSync(first.path)).toBe(true);
-    expect(statSync(cacheDir).mode & 0o777).toBe(0o700);
-    expect(readdirSync(cacheDir).filter((n) => n.includes(".tmp"))).toEqual([]);
-
-    const oldTime = new Date(Date.now() - 60_000);
-    utimesSync(first.path, oldTime, oldTime);
-    const mtimeBefore = statSync(first.path).mtimeMs;
-
-    const second = buildAndLoadWasmModule(ir!, { cacheDir });
-    expect(second.cached).toBe(true);
-    expect(second.path).toBe(first.path);
-    expect(second.hash).toBe(first.hash);
-    expect(statSync(first.path).mtimeMs).toBeGreaterThan(mtimeBefore);
-    expect(second.addon.createInstance({ trap }).add!(19, 23)).toBe(42);
+    const { firstPath, cacheDir } = await assertCachedBuilderContract({
+      dir,
+      ext: ".wasm",
+      ErrorCtor: WasmBuildError,
+      ensureDir: ensureWasmCacheDir,
+      buildOnce: (cd) => buildWasmBinary(bundle.code, { cacheDir: cd }),
+      buildAndVerifyHit: (cd) => {
+        const res = buildAndLoadWasmModule(ir!, { cacheDir: cd });
+        expect(res.addon.createInstance({ trap }).add!(19, 23)).toBe(42);
+        return res;
+      },
+      workerCode: `
+        import { parentPort, workerData } from "node:worker_threads";
+        import { buildWasmBinary, loadWasmModule } from ${JSON.stringify(wasmModPath)};
+        const built = buildWasmBinary(workerData.cSrc, { cacheDir: workerData.cacheDir });
+        const addon = loadWasmModule(built.path, workerData.schema);
+        const inst = addon.createInstance();
+        parentPort.postMessage({ val: inst.add(20, 22), hash: built.hash });
+      `,
+      workerData: (cd) => ({ cSrc: bundle.code, schema: bundle.schema, cacheDir: cd }),
+      expectedWorkerVal: 42,
+    });
 
     // Path with spaces for clang / wasm-ld wrapper scripts
     const spDir = join(dir, "bin with spaces");
@@ -1177,20 +631,6 @@ export function add(a: i32, b: i32): i32 {
     });
     expect(spBuilt.addon.createInstance({ trap }).add!(10, 32)).toBe(42);
 
-    // Pruning
-    const pruneDir = ensureWasmCacheDir(join(dir, "prune-cache"));
-    const stale = join(pruneDir, "old.wasm");
-    const keep = join(pruneDir, "keep.wasm");
-    const fresh = join(pruneDir, "fresh.wasm");
-    for (const p of [stale, keep, fresh]) writeFileSync(p, "x");
-    const tenDaysAgo = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
-    utimesSync(stale, tenDaysAgo, tenDaysAgo);
-    utimesSync(keep, tenDaysAgo, tenDaysAgo);
-    pruneCacheDir(pruneDir, "keep.wasm", { maxEntries: 1, maxAgeMs: 7 * 864e5 });
-    expect(existsSync(stale)).toBe(false);
-    expect(existsSync(keep)).toBe(true);
-    expect(existsSync(fresh)).toBe(true);
-
     // Toolchain errors -> exit 2
     expectWasmError(() => buildWasmBinary("int x;", { clang: join(dir, "no-clang"), cacheDir }), "toolchain");
     expectWasmError(() => buildWasmBinary("int x;", { wasmLd: join(dir, "no-wasm-ld"), cacheDir }), "toolchain");
@@ -1200,28 +640,6 @@ export function add(a: i32, b: i32): i32 {
     writeFileSync(nonExec, "#!/bin/sh\nexit 0\n", { mode: 0o600 });
     expectWasmError(() => buildWasmBinary("int x;", { clang: nonExec, cacheDir }), "toolchain");
     expectWasmError(() => buildWasmBinary("int x;", { wasmLd: nonExec, cacheDir }), "toolchain");
-
-    // Insecure / read-only / file / symlink cache dir -> exit 2
-    const badPerm = join(dir, "bad-perm");
-    mkdirSync(badPerm, { mode: 0o755 });
-    chmodSync(badPerm, 0o755);
-    expectWasmError(() => ensureWasmCacheDir(badPerm), "toolchain");
-    const roCache = join(dir, "ro-cache");
-    mkdirSync(roCache, { mode: 0o700 });
-    chmodSync(roCache, 0o500);
-    try {
-      expectWasmError(() => buildWasmBinary("int x;", { cacheDir: roCache }), "toolchain");
-    } finally {
-      chmodSync(roCache, 0o700);
-    }
-    const fileCache = join(dir, "file-cache");
-    writeFileSync(fileCache, "x");
-    expectWasmError(() => ensureWasmCacheDir(fileCache), "toolchain");
-    const symTarget = join(dir, "sym-target");
-    mkdirSync(symTarget, { mode: 0o700 });
-    const symCache = join(dir, "sym-cache");
-    symlinkSync(symTarget, symCache);
-    expectWasmError(() => ensureWasmCacheDir(symCache), "toolchain");
 
     // Compile error (broken C) -> exit 70, zero .tmp leftovers
     const compileErr = expectWasmError(() => buildWasmBinary("int broken( { return ;", { cacheDir }), "compile");
@@ -1245,33 +663,6 @@ export function add(a: i32, b: i32): i32 {
     writeFileSync(bogusWasm, "not a wasm binary");
     expectWasmError(() => loadWasmModule(bogusWasm, bundle.schema), "compile");
 
-    // Concurrent multi-Worker cold-cache builds succeed atomically
-    const coldCache = join(dir, "cold-concurrent-wasm");
-    const wasmModPath = join(ROOT, "packages/compiler/src/wasm.ts");
-    const workerCode = `
-      import { parentPort, workerData } from "node:worker_threads";
-      import { buildWasmBinary, loadWasmModule } from ${JSON.stringify(wasmModPath)};
-      const built = buildWasmBinary(workerData.cSrc, { cacheDir: workerData.cacheDir });
-      const addon = loadWasmModule(built.path, workerData.schema);
-      const inst = addon.createInstance();
-      parentPort.postMessage({ val: inst.add(20, 22), hash: built.hash });
-    `;
-    const results = await Promise.all(
-      Array.from({ length: 6 }, () =>
-        new Promise<{ val: number; hash: string }>((resP, rejP) => {
-          const w = new Worker(workerCode, {
-            eval: true,
-            workerData: { cSrc: bundle.code, schema: bundle.schema, cacheDir: coldCache },
-          });
-          w.once("message", resP);
-          w.once("error", rejP);
-        }),
-      ),
-    );
-    expect(new Set(results.map((r) => r.hash)).size).toBe(1);
-    expect(results.every((r) => r.val === 42)).toBe(true);
-    expect(readdirSync(coldCache).filter((n) => n.includes(".tmp"))).toEqual([]);
-
     // Overwriting a .wasm file at the same path invalidates loadWasmModule's compiled cache
     const tsFile2 = join(dir, "add2.ts");
     writeFileSync(
@@ -1281,7 +672,7 @@ export function add(a: i32, b: i32): i32 {
     const bundle2 = emitWasmBundle(lowerFileToIr(tsFile2).ir!);
     const built2 = buildWasmBinary(bundle2.code, { cacheDir });
     const reusedPath = join(dir, "reused.wasm");
-    writeFileSync(reusedPath, readFileSync(first.path));
+    writeFileSync(reusedPath, readFileSync(firstPath));
     expect(loadWasmModule(reusedPath, bundle.schema).createInstance({ trap }).add!(1, 2)).toBe(3);
     writeFileSync(reusedPath, readFileSync(built2.path));
     expect(loadWasmModule(reusedPath, bundle2.schema).createInstance({ trap }).add!(1, 2)).toBe(103);
@@ -1312,7 +703,7 @@ export function add(a: i32, b: i32): i32 {
       readonly loadWasmModule: typeof loadWasmModule;
     };
     expect(bundledMod.loadWasmModule(built2.path, bundle2.schema).createInstance({ trap }).add!(10, 5)).toBe(115);
-  });
+  }, 30_000);
 
   test("real --max-memory linear-memory exhaustion (memory.grow -> -1), mid-compound-return OOM cleanup & memory.grow detachment, and stolen nested OwnedStruct accessor rejection", () => {
     const dir = makeTempDir("triad-wasm-maxmem-");
@@ -1584,7 +975,7 @@ export function makeDeepRo(): OwnedStruct<{ readonly a: OwnedStruct<{ inner: Own
     }
     for (const p of pads) p.dispose();
     expect(sInst.triad_live_allocs!() - sInst.triad_live_managed_handles!()).toBe(0);
-  });
+  }, 30_000);
 
   test("wasm-runtime.ts is zero-Node/Browser/AudioWorklet-ready, emit-managed.ts is isolated, and compiler/src has zero circular deps", async () => {
     const dir = makeTempDir("triad-arch-invariants-");
@@ -1975,5 +1366,5 @@ test("nm-sum", (t) => { t.eq(sumVec(createHostAlloc()), 12); });
       if (!state.has(f)) dfs(f, []);
     }
     expect(cycles).toEqual([]);
-  });
+  }, 30_000);
 });

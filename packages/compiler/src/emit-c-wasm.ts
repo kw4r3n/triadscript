@@ -23,6 +23,7 @@ import {
   emitDropByLayoutSwitch,
   hasMutableOwnedField,
   isHandleClassCompat,
+  visitBoundaryType,
   type HandleClassRecord,
 } from "./emit-c-handles.ts";
 import type {
@@ -72,42 +73,11 @@ class WasmSchemaBuilder {
 
   registerBoundaryType(t: StrictType): void {
     this.core.register(t);
-    switch (t.k) {
-      case "ref":
-      case "mut":
-        this.registerHandleClass(t.inner);
-        if (t.inner.k === "slice") {
-          this.registerHandleClass(vecT(t.inner.elem));
-        }
-        return;
-      case "vec":
-      case "slice":
-      case "pool":
-      case "arena":
-        this.registerHandleClass(t);
-        return;
-      case "record":
-        if (t.ownedStruct) {
-          this.registerHandleClass(t);
-        } else {
-          for (const f of t.fields) this.registerBoundaryType(f.type);
-        }
-        return;
-      case "option":
-        this.registerBoundaryType(t.inner);
-        return;
-      case "result":
-        if (t.ok.k !== "never") this.registerBoundaryType(t.ok);
-        if (t.err.k !== "never") this.registerBoundaryType(t.err);
-        return;
-      case "taggedUnion":
-        for (const v of t.variants) {
-          for (const f of v.fields) this.registerBoundaryType(f.type);
-        }
-        return;
-      default:
-        return;
-    }
+    visitBoundaryType(
+      t,
+      (h) => this.registerHandleClass(h),
+      (c) => this.registerBoundaryType(c),
+    );
   }
 
   registerHandleClass(t: StrictType): HandleClassRecord {
@@ -318,7 +288,7 @@ function emitWasmFreestandingPreamble(): string {
     "  if (b->size >= n) return p;",
     "  void *q = triad_malloc(n);",
     "  if (!q) return NULL;",
-    "  memcpy(q, p, b->size < n ? (size_t)b->size : n);",
+    "  memcpy(q, p, (size_t)b->size);",
     "  triad_free(p);",
     "  return q;",
     "}",
@@ -476,33 +446,30 @@ function emitWasmContainerThunks(builder: WasmSchemaBuilder): string {
       const spfx = builder.core.sliceHelperPrefix(t);
       const w = `triad_ws_${hc.layoutId}`;
       out.push(
-        `TRIAD_EXP(${w}_get) void ${w}_get(const void *vec_raw, uint32_t off, uint32_t len, uint32_t idx, void *ret_raw) {`,
+        `static bool ${w}_resolve(const void *vec_raw, uint32_t off, uint32_t len, ${S} *out) {`,
         `  const ${V} *v = (const ${V} *)vec_raw;`,
         "  if (!v || !v->data || (uint64_t)off + (uint64_t)len > (uint64_t)v->len) {",
         '    triad_set_trap(&g_ctx, 8, 0, 0, "use of invalidated Slice handle", NULL);',
-        "    return;",
+        "    return false;",
         "  }",
-        `  ${E} *base = (off > 0u) ? (v->data + off) : v->data;`,
-        `  ${E} val = ${spfx}_get(&g_ctx, (${S}){ base, len }, idx, true, 0, 0, NULL);`,
+        `  *out = (${S}){ (off > 0u) ? (v->data + off) : v->data, len };`,
+        "  return true;",
+        "}",
+        `TRIAD_EXP(${w}_get) void ${w}_get(const void *vec_raw, uint32_t off, uint32_t len, uint32_t idx, void *ret_raw) {`,
+        `  ${S} sl;`,
+        `  if (!${w}_resolve(vec_raw, off, len, &sl)) return;`,
+        `  ${E} val = ${spfx}_get(&g_ctx, sl, idx, true, 0, 0, NULL);`,
         `  if (!g_ctx.trap_code) *(${E} *)ret_raw = val;`,
         "}",
         `TRIAD_EXP(${w}_set) void ${w}_set(void *vec_raw, uint32_t off, uint32_t len, uint32_t idx, const void *val_raw) {`,
-        `  ${V} *v = (${V} *)vec_raw;`,
-        "  if (!v || !v->data || (uint64_t)off + (uint64_t)len > (uint64_t)v->len) {",
-        '    triad_set_trap(&g_ctx, 8, 0, 0, "use of invalidated Slice handle", NULL);',
-        "    return;",
-        "  }",
-        `  ${E} *base = (off > 0u) ? (v->data + off) : v->data;`,
-        `  ${spfx}_set(&g_ctx, (${S}){ base, len }, idx, *(const ${E} *)val_raw, true, 0, 0, NULL);`,
+        `  ${S} sl;`,
+        `  if (!${w}_resolve(vec_raw, off, len, &sl)) return;`,
+        `  ${spfx}_set(&g_ctx, sl, idx, *(const ${E} *)val_raw, true, 0, 0, NULL);`,
         "}",
         `TRIAD_EXP(${w}_fill) void ${w}_fill(void *vec_raw, uint32_t off, uint32_t len, const void *val_raw) {`,
-        `  ${V} *v = (${V} *)vec_raw;`,
-        "  if (!v || !v->data || (uint64_t)off + (uint64_t)len > (uint64_t)v->len) {",
-        '    triad_set_trap(&g_ctx, 8, 0, 0, "use of invalidated Slice handle", NULL);',
-        "    return;",
-        "  }",
-        `  ${E} *base = (off > 0u) ? (v->data + off) : v->data;`,
-        `  ${spfx}_fill((${S}){ base, len }, *(const ${E} *)val_raw);`,
+        `  ${S} sl;`,
+        `  if (!${w}_resolve(vec_raw, off, len, &sl)) return;`,
+        `  ${spfx}_fill(sl, *(const ${E} *)val_raw);`,
         "}",
         "",
       );
@@ -797,9 +764,4 @@ export function emitWasmBundle(mod: IrModule): EmittedWasmBundle {
   };
 
   return { code, schema };
-}
-
-/** Convenience wrapper returning only the freestanding Wasm C11 source. */
-export function emitWasmC(mod: IrModule): string {
-  return emitWasmBundle(mod).code;
 }

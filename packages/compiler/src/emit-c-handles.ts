@@ -13,7 +13,7 @@ import {
 } from "./strict-types.ts";
 import type { CTypeRegistry } from "./emit-c-types.ts";
 
-export type HandleKind = "vec" | "slice" | "pool" | "arena" | "ownedStruct";
+type HandleKind = "vec" | "slice" | "pool" | "arena" | "ownedStruct";
 
 export interface HandleClassRecord {
   readonly classId: number;
@@ -122,6 +122,49 @@ export class HandleClassRegistry {
     }
 
     return spec;
+  }
+}
+
+export function visitBoundaryType(
+  t: StrictType,
+  visitHandle: (h: StrictType) => void,
+  visitChild: (c: StrictType) => void,
+): void {
+  switch (t.k) {
+    case "ref":
+    case "mut":
+      visitHandle(t.inner);
+      if (t.inner.k === "slice") {
+        visitHandle(vecT(t.inner.elem));
+      }
+      return;
+    case "vec":
+    case "slice":
+    case "pool":
+    case "arena":
+      visitHandle(t);
+      return;
+    case "record":
+      if (t.ownedStruct) {
+        visitHandle(t);
+      } else {
+        for (const f of t.fields) visitChild(f.type);
+      }
+      return;
+    case "option":
+      visitChild(t.inner);
+      return;
+    case "result":
+      if (t.ok.k !== "never") visitChild(t.ok);
+      if (t.err.k !== "never") visitChild(t.err);
+      return;
+    case "taggedUnion":
+      for (const v of t.variants) {
+        for (const f of v.fields) visitChild(f.type);
+      }
+      return;
+    default:
+      return;
   }
 }
 

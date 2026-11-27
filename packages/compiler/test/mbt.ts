@@ -5,7 +5,7 @@
 //   3. Model-Based Testing replaying BFS covering traces and seeded random walks against
 //      one or more concrete runtime targets (e.g. C Node-API and freestanding Wasm simultaneously),
 //      with automatic counterexample trace shrinking on random-walk failures.
-import { isDeepStrictEqual } from "node:util";
+import { inspect, isDeepStrictEqual } from "node:util";
 import { Trap, type TrapCode } from "@triad/core";
 
 export type Outcome<T = unknown> =
@@ -32,7 +32,7 @@ export function captureOutcome<T>(fn: () => T): Outcome<T> {
   }
 }
 
-export interface InvariantRule<S> {
+interface InvariantRule<S> {
   readonly name: string;
   readonly check: (state: S) => boolean;
 }
@@ -60,14 +60,14 @@ export interface MbtTarget<S, A, O> {
   dispose?(clean: boolean): void;
 }
 
-export interface TraceStep<A, O> {
+interface TraceStep<A, O> {
   readonly step: number;
   readonly action: A;
   readonly expected: O;
   readonly actuals?: Readonly<Record<string, O>>;
 }
 
-export interface MbtFailure<A, O> {
+interface MbtFailure<A, O> {
   readonly model: string;
   readonly kind:
     | "model-invariant"
@@ -92,7 +92,7 @@ export class MbtError<A = unknown, O = unknown> extends Error {
   }
 }
 
-export interface ExploreOptions {
+interface ExploreOptions {
   readonly maxDepth: number;
   readonly maxStates: number;
   /** When true (default), covering traces also probe self-loops and back-edges up to `maxReplayTraces`. */
@@ -100,7 +100,7 @@ export interface ExploreOptions {
   readonly maxReplayTraces?: number;
 }
 
-export interface ExploreStats<A> {
+interface ExploreStats<A> {
   readonly statesExplored: number;
   readonly transitionsExplored: number;
   readonly transitionsReplayed: number;
@@ -112,20 +112,20 @@ export interface ExploreStats<A> {
   readonly coveringTraces: readonly (readonly A[])[];
 }
 
-export interface RandomMbtOptions {
+interface RandomMbtOptions {
   readonly seeds: readonly number[];
   readonly steps: number;
   readonly shrink?: boolean;
   readonly maxShrinkAttempts?: number;
 }
 
-export interface RandomMbtStats {
+interface RandomMbtStats {
   readonly seedsRun: number;
   readonly totalSteps: number;
   readonly uniqueStatesVisited: number;
 }
 
-export interface ExhaustiveMbtStats {
+interface ExhaustiveMbtStats {
   readonly statesExplored: number;
   readonly transitionsExplored: number;
   readonly transitionsReplayed: number;
@@ -154,62 +154,8 @@ export function deepOutcomeEq(a: unknown, b: unknown): boolean {
 }
 
 export function defaultFormat(v: unknown): string {
-  return formatValue(v, new Set());
-}
-
-function formatValue(v: unknown, seen: Set<object>): string {
-  if (v === undefined) return "undefined";
-  if (v === null) return "null";
-  switch (typeof v) {
-    case "boolean":
-      return v ? "true" : "false";
-    case "number":
-      return Object.is(v, -0) ? "-0" : String(v);
-    case "bigint":
-      return `${v}n`;
-    case "string":
-      return JSON.stringify(v);
-    case "symbol":
-      return String(v);
-    case "function":
-      return `[Function ${v.name || "anonymous"}]`;
-  }
-  if (seen.has(v)) return "[Circular]";
-  seen.add(v);
-  try {
-    if (Array.isArray(v)) {
-      return `[${Array.from(v, (el) => formatValue(el, seen)).join(",")}]`;
-    }
-    if (v instanceof Date) {
-      return Number.isNaN(v.getTime()) ? "Date(Invalid)" : `Date(${v.toISOString()})`;
-    }
-    if (v instanceof RegExp) {
-      return String(v);
-    }
-    if (v instanceof Error) {
-      return `${v.name}(${JSON.stringify(v.message)})`;
-    }
-    if (ArrayBuffer.isView(v)) {
-      const elems =
-        v instanceof DataView
-          ? new Uint8Array(v.buffer, v.byteOffset, v.byteLength)
-          : (v as unknown as ArrayLike<number | bigint>);
-      const tag = v.constructor?.name || "TypedArray";
-      return `${tag}[${Array.from(elems, (el) => formatValue(el, seen)).join(",")}]`;
-    }
-    if (v instanceof ArrayBuffer) {
-      return `ArrayBuffer[${Array.from(new Uint8Array(v), (el) => formatValue(el, seen)).join(",")}]`;
-    }
-    if (v instanceof Map) {
-      return `Map{${[...v.entries()].map(([k, val]) => `${formatValue(k, seen)}=>${formatValue(val, seen)}`).join(",")}}`;
-    }
-    if (v instanceof Set) {
-      return `Set{${[...v.values()].map((val) => formatValue(val, seen)).join(",")}}`;
-    }
-    return `{${Object.entries(v).map(([k, val]) => `${JSON.stringify(k)}:${formatValue(val, seen)}`).join(",")}}`;
-  } finally {
-    seen.delete(v);
-  }
+  if (v instanceof Error) return `${v.name}(${JSON.stringify(v.message)})`;
+  return inspect(v, { depth: 10, compact: true, breakLength: Infinity });
 }
 
 function formatFailure<A, O>(f: MbtFailure<A, O>, formatAction?: (a: A) => string): string {
@@ -495,25 +441,64 @@ export function replayTrace<S, A, O>(
   meta?: { readonly seed?: number; readonly originalSteps?: number },
 ): void {
   let state = model.init();
-  const initInv = checkModelInvariants(model, state);
-  if (initInv) {
-    throw new MbtError<A, O>(
+  const makeErr = (
+    kind: MbtFailure<A, O>["kind"],
+    reason: string,
+    errTrace: readonly TraceStep<A, O>[],
+    finalS: S,
+  ): MbtError<A, O> =>
+    new MbtError<A, O>(
       {
         model: model.name,
-        kind: "model-invariant",
-        reason: `${initInv} in initial state`,
+        kind,
+        reason,
         seed: meta?.seed,
         originalSteps: meta?.originalSteps,
-        trace: [],
-        finalState: model.formatState?.(state),
+        trace: errTrace,
+        finalState: model.formatState?.(finalS),
       },
       model.formatAction,
     );
+
+  const initInv = checkModelInvariants(model, state);
+  if (initInv) {
+    throw makeErr("model-invariant", `${initInv} in initial state`, [], state);
   }
 
   const targets = createTargets();
   const history: TraceStep<A, O>[] = [];
   let clean = false;
+
+  const checkAllTargetInvariants = (
+    curState: S,
+    curTrace: readonly TraceStep<A, O>[],
+    stepNum: number | undefined,
+  ): void => {
+    const loc = stepNum === undefined ? "initial " : "";
+    const atSuffix = stepNum === undefined ? "" : ` at step ${stepNum}`;
+    for (const target of targets) {
+      let viol: string | undefined;
+      try {
+        viol = target.checkInvariants?.(curState);
+      } catch (e: unknown) {
+        if (e instanceof MbtError) throw e;
+        throw makeErr(
+          "target-error",
+          `target '${target.name}' ${loc}checkInvariants threw${atSuffix}: ${e instanceof Error ? e.message : String(e)}`,
+          curTrace,
+          curState,
+        );
+      }
+      if (viol) {
+        throw makeErr(
+          "target-invariant",
+          `target '${target.name}' ${loc}invariant failed${atSuffix}: ${viol}`,
+          curTrace,
+          curState,
+        );
+      }
+    }
+  };
 
   try {
     const seenTargetNames = new Set<string>();
@@ -524,40 +509,7 @@ export function replayTrace<S, A, O>(
       seenTargetNames.add(target.name);
     }
 
-    for (const target of targets) {
-      let viol: string | undefined;
-      try {
-        viol = target.checkInvariants?.(state);
-      } catch (e: unknown) {
-        if (e instanceof MbtError) throw e;
-        throw new MbtError<A, O>(
-          {
-            model: model.name,
-            kind: "target-error",
-            reason: `target '${target.name}' initial checkInvariants threw: ${e instanceof Error ? e.message : String(e)}`,
-            seed: meta?.seed,
-            originalSteps: meta?.originalSteps,
-            trace: [],
-            finalState: model.formatState?.(state),
-          },
-          model.formatAction,
-        );
-      }
-      if (viol) {
-        throw new MbtError<A, O>(
-          {
-            model: model.name,
-            kind: "target-invariant",
-            reason: `target '${target.name}' initial invariant failed: ${viol}`,
-            seed: meta?.seed,
-            originalSteps: meta?.originalSteps,
-            trace: [],
-            finalState: model.formatState?.(state),
-          },
-          model.formatAction,
-        );
-      }
-    }
+    checkAllTargetInvariants(state, [], undefined);
 
     for (let i = 0; i < trace.length; i++) {
       const action = trace[i]!;
@@ -566,18 +518,7 @@ export function replayTrace<S, A, O>(
       if (invFail) {
         history.push({ step: i + 1, action, expected });
         state = next;
-        throw new MbtError<A, O>(
-          {
-            model: model.name,
-            kind: "model-invariant",
-            reason: `${invFail} at step ${i + 1}`,
-            seed: meta?.seed,
-            originalSteps: meta?.originalSteps,
-            trace: history,
-            finalState: model.formatState?.(state),
-          },
-          model.formatAction,
-        );
+        throw makeErr("model-invariant", `${invFail} at step ${i + 1}`, history, state);
       }
 
       const actuals = Object.create(null) as Record<string, O>;
@@ -587,17 +528,11 @@ export function replayTrace<S, A, O>(
         } catch (e: unknown) {
           if (e instanceof MbtError) throw e;
           history.push({ step: i + 1, action, expected, actuals });
-          throw new MbtError<A, O>(
-            {
-              model: model.name,
-              kind: "target-error",
-              reason: `target '${target.name}' threw at step ${i + 1}: ${e instanceof Error ? e.message : String(e)}`,
-              seed: meta?.seed,
-              originalSteps: meta?.originalSteps,
-              trace: history,
-              finalState: model.formatState?.(next),
-            },
-            model.formatAction,
+          throw makeErr(
+            "target-error",
+            `target '${target.name}' threw at step ${i + 1}: ${e instanceof Error ? e.message : String(e)}`,
+            history,
+            next,
           );
         }
       }
@@ -613,55 +548,16 @@ export function replayTrace<S, A, O>(
       for (const target of targets) {
         const actual = actuals[target.name]!;
         if (!deepOutcomeEq(actual, expected)) {
-          throw new MbtError<A, O>(
-            {
-              model: model.name,
-              kind: "outcome-mismatch",
-              reason: `target '${target.name}' diverged from model at step ${entry.step}`,
-              seed: meta?.seed,
-              originalSteps: meta?.originalSteps,
-              trace: history,
-              finalState: model.formatState?.(state),
-            },
-            model.formatAction,
+          throw makeErr(
+            "outcome-mismatch",
+            `target '${target.name}' diverged from model at step ${entry.step}`,
+            history,
+            state,
           );
         }
       }
 
-      for (const target of targets) {
-        let viol: string | undefined;
-        try {
-          viol = target.checkInvariants?.(state);
-        } catch (e: unknown) {
-          if (e instanceof MbtError) throw e;
-          throw new MbtError<A, O>(
-            {
-              model: model.name,
-              kind: "target-error",
-              reason: `target '${target.name}' checkInvariants threw at step ${entry.step}: ${e instanceof Error ? e.message : String(e)}`,
-              seed: meta?.seed,
-              originalSteps: meta?.originalSteps,
-              trace: history,
-              finalState: model.formatState?.(state),
-            },
-            model.formatAction,
-          );
-        }
-        if (viol) {
-          throw new MbtError<A, O>(
-            {
-              model: model.name,
-              kind: "target-invariant",
-              reason: `target '${target.name}' invariant failed at step ${entry.step}: ${viol}`,
-              seed: meta?.seed,
-              originalSteps: meta?.originalSteps,
-              trace: history,
-              finalState: model.formatState?.(state),
-            },
-            model.formatAction,
-          );
-        }
-      }
+      checkAllTargetInvariants(state, history, entry.step);
     }
 
     clean = true;
@@ -676,17 +572,11 @@ export function replayTrace<S, A, O>(
     }
     if (clean && teardownErr !== undefined) {
       if (teardownErr instanceof MbtError) throw teardownErr;
-      throw new MbtError<A, O>(
-        {
-          model: model.name,
-          kind: "teardown",
-          reason: teardownErr instanceof Error ? teardownErr.message : String(teardownErr),
-          seed: meta?.seed,
-          originalSteps: meta?.originalSteps,
-          trace: history,
-          finalState: model.formatState?.(state),
-        },
-        model.formatAction,
+      throw makeErr(
+        "teardown",
+        teardownErr instanceof Error ? teardownErr.message : String(teardownErr),
+        history,
+        state,
       );
     }
   }

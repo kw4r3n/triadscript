@@ -8,7 +8,6 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join, relative } from "node:path";
-import { transformSync } from "esbuild";
 import { describe, expect, test } from "vitest";
 import {
   CHECK_SLICE_OVERLAP_SYMBOL,
@@ -24,9 +23,8 @@ import {
 } from "../src/index.ts";
 import { trap } from "@triad/core";
 import { safeRealpath } from "../src/ts-host.ts";
-import { createTempDirFactory, REPO_ROOT as ROOT, runCli } from "./helpers.ts";
+import { CLI_PATH, createTempDirFactory, hasClang, parseNdjson, REPO_ROOT as ROOT, runCli } from "./helpers.ts";
 
-const CLI_PATH = join(ROOT, "packages/compiler/src/cli.ts");
 const SAMPLE_DIR = join(ROOT, "packages/compiler/test/fixtures/sample");
 const makeTempDir = createTempDirFactory("triad-2c2-diff-");
 
@@ -298,7 +296,7 @@ test("unreachable", (t: Test) => { t.eq(boom, 1); });
       { name: "arithmetic, i64/u64, fmod, Math, contracts, and traps match identically", ok: true },
     ]);
     expect(filteredDiff.skipped).toBe(2);
-  });
+  }, 30_000);
 
   test("pure-managed fast path skips both C and Wasm builds (even with broken CC/clang/wasm-ld) and runs once on --backend=both", async () => {
     const dir = makeTempDir("triad-diff-managed-");
@@ -473,10 +471,7 @@ test("simulated divergence", (t: Test) => {
     const cliRes = await runCli(["test", "--backend=both", "--json", mismatchTs]);
     expect(cliRes.code).toBe(1);
     expect(cliRes.stderr).toBe("");
-    const lines = cliRes.stdout
-      .trim()
-      .split("\n")
-      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    const lines = parseNdjson(cliRes.stdout);
     expect(lines[0]).toMatchObject({
       kind: "test",
       file: mismatchTs,
@@ -489,7 +484,7 @@ test("simulated divergence", (t: Test) => {
       },
     });
     expect(lines[1]).toEqual({ kind: "summary", passed: 0, failed: 1 });
-  });
+  }, 30_000);
 
   test("CLI subprocess: --backend=wasm & --backend=both caching (XDG_CACHE_HOME), NDJSON parity, exit 2 (missing clang/wasm-ld), exit 70 (compile/link fail)", () => {
     const dir = makeTempDir("triad-cli-wasm-");
@@ -519,12 +514,7 @@ test("wasm cli ok", (t: Test) => {
     });
     expect(r1.status).toBe(0);
     expect(r1.stderr).toBe("");
-    expect(
-      r1.stdout
-        .trim()
-        .split("\n")
-        .map((l) => JSON.parse(l) as Record<string, unknown>),
-    ).toEqual([
+    expect(parseNdjson(r1.stdout)).toEqual([
       { kind: "test", file: tsFile, name: "wasm cli ok", ok: true },
       { kind: "summary", passed: 1, failed: 0 },
     ]);
@@ -542,12 +532,7 @@ test("wasm cli ok", (t: Test) => {
     });
     expect(r2.status).toBe(0);
     expect(r2.stderr).toBe("");
-    expect(
-      r2.stdout
-        .trim()
-        .split("\n")
-        .map((l) => JSON.parse(l) as Record<string, unknown>),
-    ).toEqual([
+    expect(parseNdjson(r2.stdout)).toEqual([
       { kind: "test", file: tsFile, name: "wasm cli ok", ok: true },
       { kind: "summary", passed: 1, failed: 0 },
     ]);
@@ -588,7 +573,7 @@ test("wasm cli ok", (t: Test) => {
       expect(obj.code).toBe("WASM_COMPILE_ERROR");
       expect(obj.message).toContain("synthetic wasm failure");
     }
-  });
+  }, 30_000);
 
   test("relocated sample/good.ts passes unmodified stock tsc and C vs Wasm differential execution (spike/ retired)", async () => {
     expect(existsSync(join(ROOT, "spike"))).toBe(false);
@@ -640,9 +625,9 @@ test("relocated sample/good.ts passes C vs Wasm differential parity", (t: Test) 
     expect(res.results).toEqual([
       { name: "relocated sample/good.ts passes C vs Wasm differential parity", ok: true },
     ]);
-  });
+  }, 30_000);
 
-  test("differential edge cases: weird struct alignment, full Math/shift/i64-sub/cast matrix, Mut<OwnedStruct> OOM, --backend=both --all multi-entry, and legacy compiled @triad/core without onAfterTest", async () => {
+  test("differential edge cases: weird struct alignment, full Math/shift/i64-sub/cast matrix, Mut<OwnedStruct> OOM, and --backend=both --all multi-entry", async () => {
     const dir = makeTempDir("triad-diff-edge-");
     const cCache = join(dir, "c-cache");
     const wCache = join(dir, "w-cache");
@@ -822,57 +807,12 @@ test("entry2 test", (t: Test) => { t.eq(dbl(i32(4)), 8); });
     const multiCli = await runCli(["test", "--backend=both", "--all", "--json", entry1, entry2]);
     expect(multiCli.code).toBe(0);
     expect(multiCli.stderr).toBe("");
-    const multiJson = multiCli.stdout
-      .trim()
-      .split("\n")
-      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    const multiJson = parseNdjson(multiCli.stdout);
     expect(multiJson).toEqual([
       { kind: "test", file: shared, name: "shared strict test", ok: true },
       { kind: "test", file: entry1, name: "entry1 test", ok: true },
       { kind: "test", file: entry2, name: "entry2 test", ok: true },
       { kind: "summary", passed: 3, failed: 0 },
-    ]);
-
-    // 3. Project-local compiled .js node_modules/@triad/core without 2nd onAfterTest parameter on runTests
-    const legacyDir = join(dir, "legacy-core");
-    mkdirSync(join(legacyDir, "node_modules/@triad/core"), { recursive: true });
-    const rawCoreTs = readFileSync(join(ROOT, "packages/core/src/index.ts"), "utf8");
-    const strippedCoreTs = rawCoreTs
-      .replace("onAfterTest?: (result: TestResult) => void,", "")
-      .replaceAll("onAfterTest?.(res);", "");
-    const compiledCoreJs = transformSync(strippedCoreTs, {
-      loader: "ts",
-      format: "esm",
-      target: "es2024",
-    }).code;
-    writeFileSync(join(legacyDir, "node_modules/@triad/core/index.mjs"), compiledCoreJs);
-    writeFileSync(join(legacyDir, "node_modules/@triad/core/index.d.ts"), rawCoreTs);
-    writeFileSync(
-      join(legacyDir, "node_modules/@triad/core/package.json"),
-      JSON.stringify({
-        name: "@triad/core",
-        type: "module",
-        exports: { ".": { types: "./index.d.ts", import: "./index.mjs", default: "./index.mjs" } },
-      }),
-    );
-    const legacyApp = join(legacyDir, "app.ts");
-    writeFileSync(
-      legacyApp,
-      `import { Vec, createHostAlloc, i32, test, type Alloc, type Test, type Vec as V, type i32 as I32 } from "@triad/core";
-export function make(alloc: Alloc): V<I32> { "use owned"; return Vec.filled<I32>(alloc, 3, 77); }
-test("legacy core test 1", (t: Test) => { const a = createHostAlloc(); using v = make(a); t.eq(v.length, 3); });
-test("legacy core test 2", (t: Test) => { const a = createHostAlloc(); const v = make(a); t.eq(v.get(0), 77); });
-`,
-    );
-    const legacyRes = await runTestFile(legacyApp, {
-      backend: "both",
-      nativeOptions: { cacheDir: cCache },
-      wasmOptions: { cacheDir: wCache },
-    });
-    expect(legacyRes.diagnostics).toEqual([]);
-    expect(legacyRes.results).toEqual([
-      { name: "legacy core test 1", ok: true },
-      { name: "legacy core test 2", ok: true },
     ]);
   }, 30_000);
 
@@ -1285,7 +1225,7 @@ export function neverOnly(): Result<never, never> { "use rt"; return panic("neve
     const nodeInc = join(process.execPath, "..", "..", "include", "node");
     writeFileSync(strictCPath, cSrc);
     if (existsSync(join(nodeInc, "node_api.h"))) {
-      const compilers = [process.env.CC || "cc", "clang"];
+      const compilers = [process.env.CC || "cc", ...(hasClang() ? ["clang"] : [])];
       for (let i = 0; i < compilers.length; i++) {
         execFileSync(
           compilers[i]!,

@@ -622,7 +622,7 @@ export function resolveTypeNode(
         if (nonNullish.length === 0) return hasNull ? NULL_T : UNDEF_T;
         const inner = combineNonNullishUnion(ctx, nonNullish, rNode);
         if (inner.k === "error") return ERR_T;
-        if (isBorrowStrictType(inner) || inner.k === "option" || inner.k === "alloc" || inner.k === "void") {
+        if (!isValidOptionInner(inner)) {
           ctx.emitStrict(
             "E4002",
             rNode,
@@ -1013,6 +1013,18 @@ export function resolveModuleConstType(
   return resolveModuleConstTypeInner(ctx, vd, layer, reportNode, new Set());
 }
 
+/** True iff `t` is a valid inner type for `T | null` or `T | undefined` in strict/rt. */
+export function isValidOptionInner(t: StrictType): boolean {
+  return (
+    !isBorrowStrictType(t) &&
+    t.k !== "option" &&
+    t.k !== "alloc" &&
+    t.k !== "void" &&
+    t.k !== "null" &&
+    t.k !== "undefined"
+  );
+}
+
 /** Validate a monomorphized concrete type (catches e.g. Vec<Owned> or invalid Ref/Mut inner types when instantiated). */
 export function validateInstantiatedType(
   ctx: StrictCheckContext,
@@ -1076,13 +1088,13 @@ export function validateInstantiatedType(
       }
       return validateInstantiatedType(ctx, t.inner, reportNode);
     case "option":
-      if (isBorrowStrictType(t.inner) || t.inner.k === "option") {
+      if (!isValidOptionInner(t.inner)) {
         ctx.emitStrict("E4002", reportNode, `Invalid option type '${formatStrictType(t)}'`);
         return false;
       }
       return validateInstantiatedType(ctx, t.inner, reportNode);
     case "result":
-      if (isBorrowStrictType(t.ok) || isBorrowStrictType(t.err)) {
+      if (isBorrowStrictType(t.ok) || t.ok.k === "alloc" || isBorrowStrictType(t.err) || t.err.k === "alloc") {
         ctx.emitStrict("E4002", reportNode, `Invalid Result type '${formatStrictType(t)}'`);
         return false;
       }

@@ -662,17 +662,13 @@ export function isAssignableStrictType(src: StrictType, dst: StrictType, isArg =
         isAssignableStrictType(src.err, dst.err, false)
       );
     }
-    if (src.k === "record" && !src.ownedStruct) {
-      const kf = src.fields.find((f) => f.name === "kind");
-      if (kf?.type.k === "strLit") {
-        if (kf.type.value === "ok" && src.fields.length === 2) {
-          const vf = src.fields.find((f) => f.name === "value");
-          if (vf) return isAssignableStrictType(vf.type, dst.ok, false);
-        } else if (kf.type.value === "err" && src.fields.length === 2) {
-          const ef = src.fields.find((f) => f.name === "error");
-          if (ef) return isAssignableStrictType(ef.type, dst.err, false);
-        }
-      }
+    const br = isResultBranchRecord(src);
+    if (br === "ok" && src.k === "record") {
+      const vf = src.fields.find((f) => f.name === "value");
+      if (vf) return isAssignableStrictType(vf.type, dst.ok, false);
+    } else if (br === "err" && src.k === "record") {
+      const ef = src.fields.find((f) => f.name === "error");
+      if (ef) return isAssignableStrictType(ef.type, dst.err, false);
     }
   }
 
@@ -763,17 +759,13 @@ export function isNumericMismatch(src: StrictType, dst: StrictType): boolean {
     if (s.k === "result") {
       return isNumericMismatch(s.ok, d.ok) || isNumericMismatch(s.err, d.err);
     }
-    if (s.k === "record" && !s.ownedStruct && s.fields.length === 2) {
-      const kf = s.fields.find((f) => f.name === "kind");
-      if (kf?.type.k === "strLit") {
-        if (kf.type.value === "ok") {
-          const vf = s.fields.find((f) => f.name === "value");
-          if (vf) return isNumericMismatch(vf.type, d.ok);
-        } else if (kf.type.value === "err") {
-          const ef = s.fields.find((f) => f.name === "error");
-          if (ef) return isNumericMismatch(ef.type, d.err);
-        }
-      }
+    const br = isResultBranchRecord(s);
+    if (br === "ok" && s.k === "record") {
+      const vf = s.fields.find((f) => f.name === "value");
+      if (vf) return isNumericMismatch(vf.type, d.ok);
+    } else if (br === "err" && s.k === "record") {
+      const ef = s.fields.find((f) => f.name === "error");
+      if (ef) return isNumericMismatch(ef.type, d.err);
     }
   }
   if (s.k === "record" && d.k === "record" && s.fields.length === d.fields.length) {
