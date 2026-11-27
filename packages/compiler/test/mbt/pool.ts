@@ -1,5 +1,4 @@
 // Suite 1: Pool<i32> Generational Handles (ABA reuse, stale T011, cross-pool T011, strict+managed)
-import { describe, expect, test } from "vitest";
 import { createHostAlloc, trap, type Handle, type Pool } from "@triad/core";
 import type { NativeAddon } from "../../src/index.ts";
 import {
@@ -13,7 +12,7 @@ import {
   type Outcome,
   type StateMachineModel,
 } from "../mbt.ts";
-import { checkAllocAccounting, type CompiledMbtFixtures } from "./fixtures.ts";
+import { checkAllocAccounting, type CompiledMbtFixtures, type VitestApi } from "./fixtures.ts";
 
 export interface PoolToken {
   readonly id: number;
@@ -41,7 +40,7 @@ export interface PoolState {
 }
 
 export type PoolAction =
-  | { readonly op: "insert"; readonly pool: 0 | 1; readonly via: "managed" | "strict"; readonly val: number }
+  | { readonly op: "insert"; readonly pool: 0 | 1; readonly via: "managed" | "strict"; readonly val: number; readonly tokId: number }
   | { readonly op: "has"; readonly pool: 0 | 1; readonly via: "managed" | "strict"; readonly tok: number }
   | { readonly op: "get"; readonly pool: 0 | 1; readonly via: "managed" | "strict"; readonly tok: number }
   | { readonly op: "set"; readonly pool: 0 | 1; readonly via: "managed" | "strict"; readonly tok: number; readonly val: number }
@@ -66,6 +65,17 @@ function liveTokensFor(s: PoolState, pool: 0 | 1): readonly PoolToken[] {
   return s.tokens.filter((t) => t.poolIdx === pool && t.poolId === pid && t.alive);
 }
 
+function pickUniqueTokens(candidates: readonly (PoolToken | undefined)[]): readonly PoolToken[] {
+  const seen = new Set<number>();
+  const out: PoolToken[] = [];
+  for (const t of candidates) {
+    if (!t || seen.has(t.id)) continue;
+    seen.add(t.id);
+    out.push(t);
+  }
+  return out;
+}
+
 export function makePoolModel(
   cap: number,
   mode: "bfs" | "random",
@@ -77,57 +87,112 @@ export function makePoolModel(
       pools: [makeFreshPoolModel(1, cap), makeFreshPoolModel(2, cap)],
       nextPoolId: 3,
       cap,
-      nextTokenId: 0,
-      tokens: [],
+      // When cap === 0, seed one out-of-range probe handle matching P0's initial poolId (index=0 >= cap=0)
+      // so has/get/set/remove are exercised against NULL-backed cap=0 pools (same-poolId, cross-pool, and old-poolId).
+      nextTokenId: cap === 0 ? 1 : 0,
+      tokens:
+        cap === 0
+          ? [{ id: 0, poolIdx: 0, poolId: 1, index: 0, gen: 1, alive: false, value: 0 }]
+          : [],
     }),
     stateKey(s) {
-      // Canonical key capturing pool liveness, per-pool live multiset, and stale-token presence.
+      // Canonical structural key dropping values while distinguishing per-slot occupancy,
+      // ABA re-occupied slots ('B'), empty stale slots ('e'), old-poolId stale tokens ('P'), and recreated pools ('R').
       const part = (p: 0 | 1) => {
-        const live = liveTokensFor(s, p)
-          .map((t) => t.value)
-          .sort((a, b) => a - b)
-          .join(".");
-        const stale = s.tokens.some((t) => t.poolIdx === p && !t.alive) ? "S" : "-";
-        return `${s.pools[p].alive ? "A" : "D"}[${live}]${stale}`;
+        const pm = s.pools[p];
+        const liveSlots = new Set(liveTokensFor(s, p).map((t) => t.index));
+        const staleSamePoolSlots = new Set(
+          s.tokens
+            .filter((t) => t.poolIdx === p && t.poolId === pm.poolId && !t.alive)
+            .map((t) => t.index),
+        );
+        let slots = "";
+        for (let i = 0; i < s.cap; i++) {
+          const isLive = liveSlots.has(i);
+          const hasStale = staleSamePoolSlots.has(i);
+          slots += isLive ? (hasStale ? "B" : "L") : hasStale ? "e" : ".";
+        }
+        const hasOldPoolStale = s.tokens.some((t) => t.poolIdx === p && t.poolId !== pm.poolId)
+          ? "P"
+          : "-";
+        const recreated = pm.poolId > 2 ? "R" : "O";
+        return `${pm.alive ? "A" : "D"}${recreated}[${slots}]${hasOldPoolStale}`;
       };
       return `${part(0)}|${part(1)}`;
     },
     isActionEnabled(s, a) {
       if (a.op === "recreate") return !s.pools[a.pool].alive;
-      if (a.op === "insert" || a.op === "dispose") return true;
+      if (a.op === "dispose") return true;
+      if (a.op === "insert") return !s.tokens.some((t) => t.id === a.tokId);
       return s.tokens.some((t) => t.id === a.tok);
     },
     actions(s) {
       const acts: PoolAction[] = [];
       const pools: readonly (0 | 1)[] = [0, 1];
       for (const p of pools) {
+        const pm = s.pools[p];
         const v = vals[(s.nextTokenId + p) % vals.length]!;
-        acts.push({ op: "insert", pool: p, via: "managed", val: v });
+        acts.push({ op: "insert", pool: p, via: "managed", val: v, tokId: s.nextTokenId });
         if (mode === "random" || p === 0) {
-          acts.push({ op: "insert", pool: p, via: "strict", val: vals[(s.nextTokenId + 1) % vals.length]! });
+          acts.push({
+            op: "insert",
+            pool: p,
+            via: "strict",
+            val: vals[(s.nextTokenId + 1) % vals.length]!,
+            tokId: s.nextTokenId,
+          });
         }
-        // Pick representative tokens: live on this pool, stale on this pool, and foreign-pool token!
-        const liveMine = liveTokensFor(s, p);
-        const staleMine = s.tokens.filter((t) => t.poolIdx === p && !t.alive);
-        const foreign = s.tokens.filter((t) => t.poolIdx !== p);
-        const probeTokens =
-          mode === "bfs"
-            ? [...liveMine.slice(0, 2), ...staleMine.slice(-1), ...foreign.slice(0, 1)]
-            : [...liveMine, ...staleMine.slice(-3), ...foreign.slice(-2)];
-        for (const tok of probeTokens) {
-          const altVia = tok.id % 2 === 0 ? "managed" : "strict";
-          acts.push({ op: "has", pool: p, via: altVia, tok: tok.id });
-          acts.push({ op: "get", pool: p, via: "managed", tok: tok.id });
-          if (mode === "random" || tok.poolIdx === p) {
-            acts.push({ op: "get", pool: p, via: "strict", tok: tok.id });
+        if (pm.alive || mode === "random") {
+          const liveMine = liveTokensFor(s, p);
+          const liveSlotSet = new Set(liveMine.map((t) => t.index));
+          const staleMine = s.tokens.filter((t) => t.poolIdx === p && !t.alive);
+          const staleAba = staleMine.filter((t) => t.poolId === pm.poolId && liveSlotSet.has(t.index));
+          const staleEmpty = staleMine.filter((t) => t.poolId === pm.poolId && !liveSlotSet.has(t.index));
+          const staleOldPool = staleMine.filter((t) => t.poolId !== pm.poolId);
+          const foreign = s.tokens.filter((t) => t.poolIdx !== p);
+          const foreignLive = foreign.filter((t) => t.alive);
+          const probeTokens =
+            mode === "bfs"
+              ? pickUniqueTokens([
+                  liveMine[0],
+                  liveMine[1],
+                  staleAba[staleAba.length - 1],
+                  staleEmpty[staleEmpty.length - 1],
+                  staleOldPool[staleOldPool.length - 1],
+                  foreignLive[0] ?? foreign[0],
+                ])
+              : pickUniqueTokens([
+                  ...liveMine,
+                  ...staleAba.slice(-2),
+                  ...staleEmpty.slice(-2),
+                  ...staleOldPool.slice(-2),
+                  ...foreign.slice(-2),
+                ]);
+          for (const tok of probeTokens) {
+            // Mix `tok.id + p` so even cap=0 (single probe tok.id=0) exercises both managed and strict paths;
+            // on cap=0 P0, also emit strict has/set/remove so same-poolId NULL-backed strict paths are covered!
+            const altVia = (tok.id + p) % 2 === 0 ? "managed" : "strict";
+            acts.push({ op: "has", pool: p, via: altVia, tok: tok.id });
+            acts.push({ op: "get", pool: p, via: "managed", tok: tok.id });
+            if (mode === "random" || tok.poolIdx === p) {
+              acts.push({ op: "get", pool: p, via: "strict", tok: tok.id });
+            }
+            acts.push({ op: "set", pool: p, via: altVia, tok: tok.id, val: vals[(tok.id + 1) % vals.length]! });
+            acts.push({ op: "remove", pool: p, via: altVia, tok: tok.id });
+            if (s.cap === 0 && p === 0 && altVia === "managed") {
+              acts.push({ op: "has", pool: p, via: "strict", tok: tok.id });
+              acts.push({ op: "set", pool: p, via: "strict", tok: tok.id, val: vals[(tok.id + 1) % vals.length]! });
+              acts.push({ op: "remove", pool: p, via: "strict", tok: tok.id });
+            }
           }
-          acts.push({ op: "set", pool: p, via: altVia, tok: tok.id, val: vals[(tok.id + 1) % vals.length]! });
-          acts.push({ op: "remove", pool: p, via: altVia, tok: tok.id });
+        } else if (s.tokens.length > 0) {
+          // Dead pool in BFS: still probe one handle op for T008 without redundant blowup.
+          acts.push({ op: "get", pool: p, via: "managed", tok: s.tokens[s.tokens.length - 1]!.id });
         }
-        if (s.pools[p].alive || mode === "random") {
+        if (pm.alive || mode === "random") {
           acts.push({ op: "dispose", pool: p });
         }
-        if (!s.pools[p].alive) {
+        if (!pm.alive) {
           acts.push({ op: "recreate", pool: p });
         }
       }
@@ -162,7 +227,7 @@ export function makePoolModel(
         const nextPools: [PoolOneModel, PoolOneModel] = [s.pools[0], s.pools[1]];
         nextPools[a.pool] = { ...pm, freeStack: pm.freeStack.slice(0, -1) };
         const tok: PoolToken = {
-          id: s.nextTokenId,
+          id: a.tokId,
           poolIdx: a.pool,
           poolId: pm.poolId,
           index: idx,
@@ -174,7 +239,7 @@ export function makePoolModel(
           next: {
             ...s,
             pools: nextPools,
-            nextTokenId: s.nextTokenId + 1,
+            nextTokenId: Math.max(s.nextTokenId, a.tokId + 1),
             tokens: [...s.tokens, tok],
           },
           outcome: ok({ poolId: pm.poolId, index: idx, gen }),
@@ -186,6 +251,7 @@ export function makePoolModel(
         tok.alive &&
         tok.poolIdx === a.pool &&
         tok.poolId === pm.poolId &&
+        tok.index < s.cap &&
         pm.gens[tok.index] === tok.gen;
       if (a.op === "has") {
         return { next: s, outcome: ok(valid) };
@@ -239,7 +305,7 @@ export function makePoolModel(
     formatAction(a) {
       switch (a.op) {
         case "insert":
-          return `P${a.pool}.insert[${a.via}](${a.val})`;
+          return `P${a.pool}.insert[${a.via}](${a.val})->h${a.tokId}`;
         case "has":
           return `P${a.pool}.has[${a.via}](h${a.tok})`;
         case "get":
@@ -271,9 +337,11 @@ function makePoolTarget(
   ];
   const allPools: Pool<number>[] = [pools[0], pools[1]];
   const handles = new Map<number, Handle<number> & PoolHandleStruct>();
+  if (cap === 0) {
+    handles.set(0, { poolId: 1, index: 0, gen: 1 } as unknown as Handle<number> & PoolHandleStruct);
+  }
   // Track highest generation seen per concrete (poolId, slotIndex) to assert monotonic ABA generation safety!
   const maxGenSeen = new Map<string, number>();
-  let nextTokId = 0;
 
   return {
     name,
@@ -306,7 +374,7 @@ function makePoolTarget(
           }
           if (prevGen > 0) onAbaReuse?.();
           maxGenSeen.set(slotKey, h.gen);
-          handles.set(nextTokId++, h);
+          handles.set(a.tokId, h);
           return { poolId: h.poolId, index: h.index, gen: h.gen };
         });
       }
@@ -344,6 +412,10 @@ function makePoolTarget(
           if (lenRes.kind !== "trap" || lenRes.code !== "T008") {
             return `disposed P${pIdx}.length expected T008, got ${defaultFormat(lenRes)}`;
           }
+          const capRes = captureOutcome(() => p.capacity);
+          if (capRes.kind !== "trap" || capRes.code !== "T008") {
+            return `disposed P${pIdx}.capacity expected T008, got ${defaultFormat(capRes)}`;
+          }
           continue;
         }
         const expectedLive = liveTokensFor(s, pIdx);
@@ -351,15 +423,22 @@ function makePoolTarget(
         if (p.length !== expectedLive.length) {
           return `P${pIdx}.length=${p.length}, expected ${expectedLive.length}`;
         }
-        // Every token ever issued must agree on has() and live values!
+        // Every token ever issued must agree on has(), live get() values, and stale/foreign get() -> T011!
         for (const tok of s.tokens) {
           const h = handles.get(tok.id)!;
           const shouldBeLive = tok.alive && tok.poolIdx === pIdx && tok.poolId === s.pools[pIdx].poolId;
           if (p.has(h) !== shouldBeLive) {
             return `P${pIdx}.has(h${tok.id})=${p.has(h)}, expected ${shouldBeLive}`;
           }
-          if (shouldBeLive && p.get(h) !== tok.value) {
-            return `P${pIdx}.get(h${tok.id})=${p.get(h)}, expected ${tok.value}`;
+          if (shouldBeLive) {
+            if (p.get(h) !== tok.value) {
+              return `P${pIdx}.get(h${tok.id})=${p.get(h)}, expected ${tok.value}`;
+            }
+          } else {
+            const staleGet = captureOutcome(() => p.get(h));
+            if (staleGet.kind !== "trap" || staleGet.code !== "T011") {
+              return `P${pIdx}.get(stale/foreign h${tok.id}) expected T011, got ${defaultFormat(staleGet)}`;
+            }
           }
         }
       }
@@ -375,57 +454,164 @@ function makePoolTarget(
   };
 }
 
-export function registerPoolSuite(getFixtures: () => CompiledMbtFixtures): void {
+export function registerPoolSuite(getFixtures: () => CompiledMbtFixtures, vt: VitestApi): void {
+  const { describe, expect, test } = vt;
   describe("Suite 1: Pool<i32> generational handle state machine (C vs Wasm vs Model)", () => {
     test("exhaustive BFS + seeded random MBT: Pool generational ABA safety, cross-pool T011, cap=0, and zero leaks", () => {
       const fixtures = getFixtures();
-      // Track transition witnesses to prove key error/ABA/full-pool paths actually executed (not vacuously green!).
-      const observed = { full: 0, t011: 0, t008: 0, abaReuse: 0 };
-      const trackTarget = (name: string, addon: NativeAddon, cap: number): MbtTarget<PoolState, PoolAction, PoolOutcome> => {
+      interface PoolWitnesses {
+        full: number;
+        t011: number;
+        abaStaleT011: number;
+        oldPoolOccupiedT011: number;
+        t008: number;
+        abaReuse: number;
+        has: number;
+        get: number;
+        set: number;
+        remove: number;
+        strictHandleOps: number;
+        managedHandleOps: number;
+        recreate: number;
+        postRecreateOps: number;
+      }
+      const makeCounter = (): PoolWitnesses => ({
+        full: 0,
+        t011: 0,
+        abaStaleT011: 0,
+        oldPoolOccupiedT011: 0,
+        t008: 0,
+        abaReuse: 0,
+        has: 0,
+        get: 0,
+        set: 0,
+        remove: 0,
+        strictHandleOps: 0,
+        managedHandleOps: 0,
+        recreate: 0,
+        postRecreateOps: 0,
+      });
+      const trackTarget = (
+        name: string,
+        addon: NativeAddon,
+        cap: number,
+        w: PoolWitnesses,
+      ): MbtTarget<PoolState, PoolAction, PoolOutcome> => {
+        const recreated = [false, false];
+        const curPoolId = [1, 2];
+        let nextPid = 3;
+        const liveSlotGen: [Map<number, number>, Map<number, number>] = [new Map(), new Map()];
+        const tokMeta = new Map<number, { readonly poolIdx: 0 | 1; readonly poolId: number; readonly index: number; readonly gen: number }>();
+        if (cap === 0) tokMeta.set(0, { poolIdx: 0, poolId: 1, index: 0, gen: 1 });
         const inner = makePoolTarget(name, addon, cap, () => {
-          observed.abaReuse++;
+          w.abaReuse++;
         });
         return {
           ...inner,
           exec(a) {
             const out = inner.exec(a);
-            if (a.op === "insert" && out.kind === "ok" && out.value === undefined) observed.full++;
-            if (out.kind === "trap" && out.code === "T011") observed.t011++;
-            if (out.kind === "trap" && out.code === "T008") observed.t008++;
+            if (a.op === "recreate") {
+              recreated[a.pool] = true;
+              curPoolId[a.pool] = nextPid++;
+              liveSlotGen[a.pool].clear();
+              w.recreate++;
+            } else if (a.op === "dispose") {
+              liveSlotGen[a.pool].clear();
+              if (recreated[a.pool]) w.postRecreateOps++;
+            } else {
+              if (recreated[a.pool]) w.postRecreateOps++;
+            }
+            if (a.op === "insert" && out.kind === "ok" && out.value !== undefined) {
+              const h = out.value as PoolHandleStruct;
+              tokMeta.set(a.tokId, { poolIdx: a.pool, poolId: h.poolId, index: h.index, gen: h.gen });
+              liveSlotGen[a.pool].set(h.index, h.gen);
+            }
+            if (a.op === "remove" && out.kind === "ok") {
+              const m = tokMeta.get(a.tok);
+              if (m) liveSlotGen[a.pool].delete(m.index);
+            }
+            if (a.op === "has" || a.op === "get" || a.op === "set" || a.op === "remove") {
+              if (a.via === "strict") w.strictHandleOps++;
+              else w.managedHandleOps++;
+            }
+            if (a.op === "has") w.has++;
+            if (a.op === "get") w.get++;
+            if (a.op === "set") w.set++;
+            if (a.op === "remove") w.remove++;
+            if (a.op === "insert" && out.kind === "ok" && out.value === undefined) w.full++;
+            if (out.kind === "trap" && out.code === "T011") {
+              w.t011++;
+              if (a.op === "get" || a.op === "set" || a.op === "remove") {
+                const m = tokMeta.get(a.tok);
+                if (m && m.poolIdx === a.pool) {
+                  const occGen = liveSlotGen[a.pool].get(m.index);
+                  if (occGen !== undefined) {
+                    if (m.poolId === curPoolId[a.pool] && occGen > m.gen) w.abaStaleT011++;
+                    else if (m.poolId !== curPoolId[a.pool]) w.oldPoolOccupiedT011++;
+                  }
+                }
+              }
+            }
+            if (out.kind === "trap" && out.code === "T008") w.t008++;
             return out;
           },
         };
       };
 
-      // Edge case: zero-capacity Pool (every insert returns undefined, dispose/recreate/T008 still hold).
+      // Edge case: zero-capacity Pool (every insert returns undefined, has/get/set/remove probe cap=0 bounds via BOTH managed & strict).
+      const cap0W = makeCounter();
       const cap0BfsStats = runExhaustiveMbt(
         makePoolModel(0, "bfs"),
         () => [
-          trackTarget("C(Node-API)", fixtures.cAddon, 0),
-          trackTarget("Wasm", fixtures.wasmAddon, 0),
+          trackTarget("C(Node-API)", fixtures.cAddon, 0, cap0W),
+          trackTarget("Wasm", fixtures.wasmAddon, 0, cap0W),
         ],
-        { maxDepth: 3, maxStates: 20, coverEdges: true, maxReplayTraces: 40 },
+        { maxDepth: 3, maxStates: 32, coverEdges: true, maxReplayTraces: 140 },
       );
       expect(cap0BfsStats.leavesTruncated).toBe(false);
+      expect(cap0BfsStats.transitionsDropped).toBe(0);
+      expect(cap0W.full).toBeGreaterThan(0);
+      expect(cap0W.has).toBeGreaterThan(0);
+      expect(cap0W.get).toBeGreaterThan(0);
+      expect(cap0W.set).toBeGreaterThan(0);
+      expect(cap0W.remove).toBeGreaterThan(0);
+      expect(cap0W.strictHandleOps).toBeGreaterThan(0);
+      expect(cap0W.managedHandleOps).toBeGreaterThan(0);
+      expect(cap0W.t011).toBeGreaterThan(0);
+      expect(cap0W.t008).toBeGreaterThan(0);
+      expect(cap0W.recreate).toBeGreaterThan(0);
+      expect(cap0W.postRecreateOps).toBeGreaterThan(0);
 
+      // Cap=2 BFS (depth 5): reaches ABA re-occupancy (insert->remove->insert->stale T011) AND
+      // recreated-pool occupied-slot old-poolId T011 (insert->dispose->recreate->insert->old T011) with 100% replay!
+      const bfsW = makeCounter();
       const bfsStats = runExhaustiveMbt(
         makePoolModel(2, "bfs"),
         () => [
-          trackTarget("C(Node-API)", fixtures.cAddon, 2),
-          trackTarget("Wasm", fixtures.wasmAddon, 2),
+          trackTarget("C(Node-API)", fixtures.cAddon, 2, bfsW),
+          trackTarget("Wasm", fixtures.wasmAddon, 2, bfsW),
         ],
-        { maxDepth: 4, maxStates: 120, coverEdges: true, maxReplayTraces: 260 },
+        { maxDepth: 5, maxStates: 160, coverEdges: true, maxReplayTraces: 650 },
       );
       expect(bfsStats.leavesTruncated).toBe(false);
-      expect(bfsStats.statesExplored).toBeGreaterThanOrEqual(40);
-      expect(bfsStats.transitionsExplored).toBeGreaterThanOrEqual(300);
-      expect(bfsStats.stepsReplayed).toBeGreaterThanOrEqual(200);
+      expect(bfsStats.statesExplored).toBeGreaterThanOrEqual(120);
+      expect(bfsStats.transitionsExplored).toBeGreaterThanOrEqual(1000);
+      expect(bfsStats.transitionsDropped).toBe(0);
+      expect(bfsW.abaReuse).toBeGreaterThan(0);
+      expect(bfsW.abaStaleT011).toBeGreaterThan(0);
+      expect(bfsW.oldPoolOccupiedT011).toBeGreaterThan(0);
+      expect(bfsW.recreate).toBeGreaterThan(0);
+      expect(bfsW.postRecreateOps).toBeGreaterThan(0);
+      expect(bfsW.full).toBeGreaterThan(0);
+      expect(bfsW.t011).toBeGreaterThan(0);
+      expect(bfsW.t008).toBeGreaterThan(0);
 
+      const randW = makeCounter();
       const randStats = runRandomMbt(
         makePoolModel(3, "random"),
         () => [
-          trackTarget("C(Node-API)", fixtures.cAddon, 3),
-          trackTarget("Wasm", fixtures.wasmAddon, 3),
+          trackTarget("C(Node-API)", fixtures.cAddon, 3, randW),
+          trackTarget("Wasm", fixtures.wasmAddon, 3, randW),
         ],
         {
           seeds: Array.from({ length: 20 }, (_, i) => 1001 + i),
@@ -434,10 +620,12 @@ export function registerPoolSuite(getFixtures: () => CompiledMbtFixtures): void 
       );
       expect(randStats.totalSteps).toBe(20 * 45);
       expect(randStats.uniqueStatesVisited).toBeGreaterThan(100);
-      expect(observed.full).toBeGreaterThan(0);
-      expect(observed.t011).toBeGreaterThan(0);
-      expect(observed.t008).toBeGreaterThan(0);
-      expect(observed.abaReuse).toBeGreaterThan(0);
-    });
+      expect(randW.full).toBeGreaterThan(0);
+      expect(randW.t011).toBeGreaterThan(0);
+      expect(randW.abaStaleT011).toBeGreaterThan(0);
+      expect(randW.t008).toBeGreaterThan(0);
+      expect(randW.abaReuse).toBeGreaterThan(0);
+      expect(randW.recreate).toBeGreaterThan(0);
+    }, 20_000);
   });
 }

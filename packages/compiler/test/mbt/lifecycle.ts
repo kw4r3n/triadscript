@@ -1,5 +1,4 @@
 // Suite 2: Vec + Slice + OwnedStruct Handle Lifecycle, Views, Epochs, Overwrite, Move & T013
-import { describe, expect, test } from "vitest";
 import { createHostAlloc, trap, type OwnedStruct, type Slice, type Vec } from "@triad/core";
 import { CHECK_SLICE_OVERLAP_SYMBOL, type NativeAddon } from "../../src/index.ts";
 import {
@@ -13,7 +12,7 @@ import {
   type Outcome,
   type StateMachineModel,
 } from "../mbt.ts";
-import { checkAllocAccounting, type CompiledMbtFixtures } from "./fixtures.ts";
+import { checkAllocAccounting, type CompiledMbtFixtures, type VitestApi } from "./fixtures.ts";
 
 type BoxedHandle = OwnedStruct<{ tag: number; a: Vec<number>; b: Vec<number> }>;
 
@@ -31,6 +30,7 @@ interface SliceSpec {
   readonly sliceEpoch: number;
   readonly offset: number;
   readonly len: number;
+  readonly borrowedAtCap: number;
 }
 
 interface LifecycleState {
@@ -40,12 +40,15 @@ interface LifecycleState {
   readonly stSliceEpoch: number;
   readonly tag: number;
   readonly a: readonly number[];
+  readonly aCap: number;
   readonly b: readonly number[];
+  readonly bCap: number;
   readonly extraAlive: boolean;
   readonly extraInstance: number;
   readonly extraEpoch: number;
   readonly extraSliceEpoch: number;
   readonly extra: readonly number[];
+  readonly extraCap: number;
   readonly viewA: ViewSpec | undefined;
   readonly viewB: ViewSpec | undefined;
   readonly sl1: SliceSpec | undefined;
@@ -92,6 +95,20 @@ function backingVec(s: LifecycleState, field: "a" | "b" | "extra"): readonly num
   return field === "a" ? s.a : field === "b" ? s.b : s.extra;
 }
 
+function backingCap(s: LifecycleState, field: "a" | "b" | "extra"): number {
+  return field === "a" ? s.aCap : field === "b" ? s.bCap : s.extraCap;
+}
+
+function nextCapForPush(curLen: number, curCap: number, addCount: number): number {
+  let len = curLen;
+  let cap = curCap;
+  for (let i = 0; i < addCount; i++) {
+    if (len >= cap) cap = cap > 0 ? cap * 2 : 4;
+    len++;
+  }
+  return cap;
+}
+
 function isSliceValid(s: LifecycleState, sl: SliceSpec | undefined): sl is SliceSpec {
   if (!sl) return false;
   if (sl.root === "st") {
@@ -126,7 +143,7 @@ function sliceSummary(s: LifecycleState, sl: SliceSpec | undefined): string {
   return isSliceValid(s, sl) ? `${field}[${sl.offset}:${sl.offset + sl.len}]` : `DEAD(${field})`;
 }
 
-function makeLifecycleModel(
+export function makeLifecycleModel(
   mode: "bfs" | "random",
 ): StateMachineModel<LifecycleState, LifecycleAction, LifecycleOutcome> {
   const maxLen = mode === "bfs" ? 3 : 10; // random pushes past cap=4 to trigger real realloc!
@@ -139,12 +156,15 @@ function makeLifecycleModel(
       stSliceEpoch: 1,
       tag: 1,
       a: [10, 20],
+      aCap: 4,
       b: [30, 40],
+      bCap: 4,
       extraAlive: true,
       extraInstance: 1,
       extraEpoch: 1,
       extraSliceEpoch: 1,
       extra: [50, 60],
+      extraCap: 4,
       viewA: { field: "a", instance: 1, epoch: 1 },
       viewB: { field: "b", instance: 1, epoch: 1 },
       sl1: undefined,
@@ -193,6 +213,46 @@ function makeLifecycleModel(
     },
     actions(s) {
       const acts: LifecycleAction[] = [];
+      if (!s.stAlive) {
+        // When st is dead, keep a minimal set of T008 probes + recreateBox so random walks
+        // recover quickly instead of spinning on dead-st / extra actions (~14% dead steps vs 44%).
+        acts.push({ op: "recreateBox" });
+        acts.push({ op: "mutBoxSetTag", tag: (s.tag % 3) + 1 });
+        acts.push({ op: "disposeRoot", root: "st" });
+        if (s.viewA) acts.push({ op: "push", target: "a", val: 100 });
+        if (!s.extraAlive) acts.push({ op: "recreateExtra" });
+        else acts.push({ op: "consumeExtra" });
+        return acts;
+      }
+
+      const extraMaxLen = mode === "bfs" ? 2 : maxLen;
+      if (s.extra.length < extraMaxLen) {
+        acts.push({ op: "push", target: "extra", val: 300 + s.extra.length });
+      }
+      if (mode === "random" && s.extraAlive) {
+        acts.push({ op: "pop", target: "extra" });
+        acts.push({ op: "borrowSlice", slot: 2, src: "extra", start: 0, end: Math.min(2, s.extra.length) });
+      }
+      if (s.extraAlive) {
+        acts.push({ op: "consumeExtra" });
+        acts.push({ op: "disposeRoot", root: "extra" });
+      } else {
+        acts.push({ op: "recreateExtra" });
+        if (mode === "random") acts.push({ op: "consumeExtra" });
+      }
+
+      if (!isViewValid(s, s.viewA) || !isViewValid(s, s.viewB)) {
+        // Views are stale (e.g. after overwriteAWithExtra/mutBoxSetTag/recreateBox):
+        // probe T008 on stale views compactly and refreshViews promptly instead of spinning on dead views!
+        acts.push({ op: "refreshViews" });
+        acts.push({ op: "push", target: "a", val: 100 });
+        if (s.viewA) acts.push({ op: "mutVecPush", val: 55 });
+        if (s.sl1) acts.push({ op: "sliceGet", slot: 1, idx: 0 });
+        acts.push({ op: "mutBoxSetTag", tag: (s.tag % 3) + 1 });
+        acts.push({ op: "disposeRoot", root: "st" });
+        return acts;
+      }
+
       if (s.a.length < maxLen) acts.push({ op: "push", target: "a", val: 100 + s.a.length });
       if (mode === "random" && s.a.length < maxLen) {
         acts.push({ op: "pushBatchA", count: 3, base: 400 + s.a.length });
@@ -200,80 +260,88 @@ function makeLifecycleModel(
       if (mode === "random" && s.b.length < maxLen) {
         acts.push({ op: "push", target: "b", val: 200 + s.b.length });
       }
-      if (s.extra.length < maxLen) {
-        acts.push({ op: "push", target: "extra", val: 300 + s.extra.length });
-      }
       acts.push({ op: "pop", target: "a" });
       acts.push({ op: "clear", target: "a" });
       if (mode === "random") {
         acts.push({ op: "pop", target: "b" });
-        acts.push({ op: "pop", target: "extra" });
         acts.push({ op: "clear", target: "b" });
       }
-      if (s.stAlive && (!isViewValid(s, s.viewA) || !isViewValid(s, s.viewB))) {
-        acts.push({ op: "refreshViews" });
+
+      // Borrow slices: place disjoint viewB before overlapping viewA so BFS explores both disjoint and overlapping pairs!
+      acts.push({ op: "borrowSlice", slot: 1, src: "viewA", start: 0, end: Math.min(2, s.a.length) });
+      acts.push({ op: "borrowSlice", slot: 2, src: "viewB", start: 0, end: Math.min(2, s.b.length) });
+      acts.push({
+        op: "borrowSlice",
+        slot: 2,
+        src: "viewA",
+        start: s.a.length >= 2 ? 1 : 0,
+        end: s.a.length,
+      });
+      if (mode === "random") {
+        acts.push({ op: "borrowSlice", slot: 2, src: "viewA", start: 0, end: 0 });
+        acts.push({ op: "borrowSlice", slot: 1, src: "viewA", start: 0, end: s.a.length + 1 }); // T002
       }
 
-      // Borrow slices: valid disjoint, valid overlapping, empty [0,0], nested sub-slice, and OOB!
-      if (s.viewA) {
-        acts.push({ op: "borrowSlice", slot: 1, src: "viewA", start: 0, end: Math.min(2, s.a.length) });
-        acts.push({
-          op: "borrowSlice",
-          slot: 2,
-          src: "viewA",
-          start: s.a.length >= 2 ? 1 : 0,
-          end: s.a.length,
-        });
-        if (mode === "random") {
-          acts.push({ op: "borrowSlice", slot: 2, src: "viewA", start: 0, end: 0 });
-          acts.push({ op: "borrowSlice", slot: 1, src: "viewA", start: 0, end: s.a.length + 1 }); // T002
-        }
-      }
-      if (s.viewB) {
-        acts.push({ op: "borrowSlice", slot: 2, src: "viewB", start: 0, end: Math.min(2, s.b.length) });
-      }
+      const sl1Valid = isSliceValid(s, s.sl1);
+      const sl2Valid = isSliceValid(s, s.sl2);
       if (s.sl1) {
-        acts.push({ op: "borrowSlice", slot: 2, src: "sl1", start: 0, end: Math.min(1, s.sl1.len) });
-        acts.push({ op: "sliceGet", slot: 1, idx: 0 });
-        acts.push({ op: "sliceSet", slot: 1, idx: 0, val: 77 });
-        if (mode === "random") {
-          acts.push({ op: "sliceGet", slot: 1, idx: s.sl1.len }); // OOB T002 or stale T008
-          acts.push({ op: "sliceFill", slot: 1, val: 88 });
+        if (sl1Valid) {
+          acts.push({ op: "borrowSlice", slot: 2, src: "sl1", start: 0, end: Math.min(1, s.sl1.len) });
+          acts.push({ op: "sliceGet", slot: 1, idx: 0 });
+          acts.push({ op: "sliceSet", slot: 1, idx: 0, val: 77 });
+          if (s.sl1.len > 1) {
+            acts.push({ op: "sliceGet", slot: 1, idx: s.sl1.len - 1 });
+            acts.push({ op: "sliceSet", slot: 1, idx: s.sl1.len - 1, val: 78 });
+          }
+          if (mode === "random") {
+            acts.push({ op: "sliceGet", slot: 1, idx: s.sl1.len }); // OOB T002
+            acts.push({ op: "sliceSet", slot: 1, idx: s.sl1.len, val: 79 }); // OOB write T002
+            acts.push({ op: "sliceFill", slot: 1, val: 88 });
+          }
+        } else {
+          // Compact stale-slice T008 probe (checkInvariants already verifies every stale slice every step).
+          acts.push({ op: "sliceGet", slot: 1, idx: 0 });
         }
       }
       if (s.sl2) {
-        acts.push({ op: "sliceGet", slot: 2, idx: 0 });
-        if (mode === "random") acts.push({ op: "sliceSet", slot: 2, idx: 0, val: 99 });
+        if (sl2Valid) {
+          acts.push({ op: "sliceGet", slot: 2, idx: 0 });
+          if (mode === "random") {
+            acts.push({ op: "sliceSet", slot: 2, idx: 0, val: 99 });
+            if (s.sl2.len > 1) acts.push({ op: "sliceSet", slot: 2, idx: s.sl2.len - 1, val: 98 });
+            acts.push({ op: "sliceSet", slot: 2, idx: s.sl2.len, val: 97 }); // OOB write T002
+          }
+        } else {
+          acts.push({ op: "sliceGet", slot: 2, idx: 0 });
+        }
       }
       if (s.sl1 && s.sl2) {
         acts.push({ op: "copySlice", dst: 1, src: 2 });
+        if (mode === "random" && sl1Valid && sl2Valid) {
+          acts.push({ op: "copySlice", dst: 2, src: 1 });
+        }
       }
-      if (s.viewA && s.sl1) {
+      if (s.sl1 && (sl1Valid || mode === "bfs")) {
         acts.push({ op: "aliasMutVecAndSlice", sliceSlot: 1 });
-        if (mode === "random") acts.push({ op: "copyVecAndSlice", dstVec: "a", srcSlot: 1 });
+        if (sl1Valid) {
+          acts.push({ op: "copyVecAndSlice", dstVec: "b", srcSlot: 1 }); // disjoint (sl1 is on a!) -> ok
+          if (mode === "random") {
+            acts.push({ op: "copyVecAndSlice", dstVec: "a", srcSlot: 1 }); // overlapping -> T013
+          }
+        }
       }
-      if (s.viewA && s.sl2) {
+      if (s.sl2 && (sl2Valid || mode === "bfs")) {
         acts.push({ op: "aliasMutVecAndSlice", sliceSlot: 2 });
-        if (mode === "random") acts.push({ op: "copyVecAndSlice", dstVec: "b", srcSlot: 2 });
-      }
-      if (mode === "random") {
-        acts.push({ op: "borrowSlice", slot: 2, src: "extra", start: 0, end: Math.min(2, s.extra.length) });
+        if (mode === "random" && sl2Valid) {
+          acts.push({ op: "copyVecAndSlice", dstVec: "b", srcSlot: 2 });
+          acts.push({ op: "copyVecAndSlice", dstVec: "a", srcSlot: 2 });
+        }
       }
       acts.push({ op: "overwriteAWithExtra" });
-      acts.push({ op: "consumeExtra" });
-      acts.push({ op: "disposeRoot", root: "extra" });
-      if (!s.extraAlive) {
-        acts.push({ op: "recreateExtra" });
-      }
-      if (!s.stAlive) {
-        acts.push({ op: "recreateBox" });
-      }
-      if (s.viewB) acts.push({ op: "overwriteAWithViewB" });
-      if (s.viewA) {
-        acts.push({ op: "mutVecPush", val: 55 });
-        acts.push({ op: "mutVecClearTrap" });
-        acts.push({ op: "disposeViewA" });
-      }
+      acts.push({ op: "overwriteAWithViewB" });
+      acts.push({ op: "mutVecPush", val: 55 });
+      acts.push({ op: "mutVecClearTrap" });
+      acts.push({ op: "disposeViewA" });
       acts.push({ op: "mutBoxSetTag", tag: (s.tag % 3) + 1 });
       acts.push({ op: "disposeRoot", root: "st" });
       return acts;
@@ -283,18 +351,38 @@ function makeLifecycleModel(
         case "push": {
           if (a.target === "extra") {
             if (!s.extraAlive) return { next: s, outcome: trapped("T008") };
-            return { next: { ...s, extra: [...s.extra, a.val] }, outcome: ok(undefined) };
+            return {
+              next: {
+                ...s,
+                extra: [...s.extra, a.val],
+                extraCap: nextCapForPush(s.extra.length, s.extraCap, 1),
+              },
+              outcome: ok(undefined),
+            };
           }
           const view = a.target === "a" ? s.viewA : s.viewB;
           if (!isViewValid(s, view)) return { next: s, outcome: trapped("T008") };
           return a.target === "a"
-            ? { next: { ...s, a: [...s.a, a.val] }, outcome: ok(undefined) }
-            : { next: { ...s, b: [...s.b, a.val] }, outcome: ok(undefined) };
+            ? {
+                next: { ...s, a: [...s.a, a.val], aCap: nextCapForPush(s.a.length, s.aCap, 1) },
+                outcome: ok(undefined),
+              }
+            : {
+                next: { ...s, b: [...s.b, a.val], bCap: nextCapForPush(s.b.length, s.bCap, 1) },
+                outcome: ok(undefined),
+              };
         }
         case "pushBatchA": {
           if (!isViewValid(s, s.viewA)) return { next: s, outcome: trapped("T008") };
           const added = Array.from({ length: a.count }, (_, i) => a.base + i);
-          return { next: { ...s, a: [...s.a, ...added] }, outcome: ok(undefined) };
+          return {
+            next: {
+              ...s,
+              a: [...s.a, ...added],
+              aCap: nextCapForPush(s.a.length, s.aCap, a.count),
+            },
+            outcome: ok(undefined),
+          };
         }
         case "pop": {
           if (a.target === "extra") {
@@ -361,6 +449,7 @@ function makeLifecycleModel(
               sliceEpoch: s.stSliceEpoch,
               offset: a.start,
               len: a.end - a.start,
+              borrowedAtCap: backingCap(s, v.field),
             };
           } else if (a.src === "extra") {
             if (!s.extraAlive) return { next: s, outcome: trapped("T008") };
@@ -373,6 +462,7 @@ function makeLifecycleModel(
               sliceEpoch: s.extraSliceEpoch,
               offset: a.start,
               len: a.end - a.start,
+              borrowedAtCap: s.extraCap,
             };
           } else {
             if (!isSliceValid(s, s.sl1)) return { next: s, outcome: trapped("T008") };
@@ -385,6 +475,7 @@ function makeLifecycleModel(
               sliceEpoch: s.sl1.root === "st" ? s.stSliceEpoch : s.extraSliceEpoch,
               offset: s.sl1.offset + a.start,
               len: a.end - a.start,
+              borrowedAtCap: backingCap(s, s.sl1.field),
             };
           }
           return {
@@ -467,6 +558,7 @@ function makeLifecycleModel(
             sliceEpoch: s.stSliceEpoch,
             offset: 0,
             len: dstData.length,
+            borrowedAtCap: backingCap(s, a.dstVec),
           };
           if (slicesOverlap(dstAsSlice, src)) {
             return { next: s, outcome: trapped("T013") };
@@ -495,7 +587,12 @@ function makeLifecycleModel(
           for (let i = 0; i < sl.len; i++) sum = (sum + srcData[sl.offset + i]!) | 0;
           const nextA = [...s.a, sum];
           return {
-            next: { ...s, a: nextA, stSliceEpoch: s.stSliceEpoch + 1 },
+            next: {
+              ...s,
+              a: nextA,
+              aCap: nextCapForPush(s.a.length, s.aCap, 1),
+              stSliceEpoch: s.stSliceEpoch + 1,
+            },
             outcome: ok(nextA.length),
           };
         }
@@ -507,7 +604,9 @@ function makeLifecycleModel(
             next: {
               ...s,
               a: [...s.extra],
+              aCap: s.extraCap,
               extra: [],
+              extraCap: 0,
               extraAlive: false,
               stEpoch: s.stEpoch + 1,
             },
@@ -522,7 +621,12 @@ function makeLifecycleModel(
           if (!isViewValid(s, s.viewA)) return { next: s, outcome: trapped("T008") };
           const nextA = [...s.a, a.val];
           return {
-            next: { ...s, a: nextA, stSliceEpoch: s.stSliceEpoch + 1 },
+            next: {
+              ...s,
+              a: nextA,
+              aCap: nextCapForPush(s.a.length, s.aCap, 1),
+              stSliceEpoch: s.stSliceEpoch + 1,
+            },
             outcome: ok(nextA.length),
           };
         }
@@ -552,7 +656,7 @@ function makeLifecycleModel(
           let sum = 0;
           for (const x of s.extra) sum = (sum + x) | 0;
           return {
-            next: { ...s, extra: [], extraAlive: false },
+            next: { ...s, extra: [], extraCap: 0, extraAlive: false },
             outcome: ok(sum),
           };
         }
@@ -566,6 +670,7 @@ function makeLifecycleModel(
               extraEpoch: 1,
               extraSliceEpoch: 1,
               extra: [70],
+              extraCap: 4,
             },
             outcome: ok("ok"),
           };
@@ -581,7 +686,9 @@ function makeLifecycleModel(
               stSliceEpoch: 1,
               tag: 1,
               a: [10, 20],
+              aCap: 4,
               b: [30, 40],
+              bCap: 4,
             },
             outcome: ok("ok"),
           };
@@ -596,14 +703,17 @@ function makeLifecycleModel(
             return { next: { ...s, stAlive: false }, outcome: ok(undefined) };
           }
           if (!s.extraAlive) return { next: s, outcome: ok(undefined) };
-          return { next: { ...s, extraAlive: false }, outcome: ok(undefined) };
+          return { next: { ...s, extra: [], extraCap: 0, extraAlive: false }, outcome: ok(undefined) };
         }
       }
     },
     invariants: [
       {
-        name: "nonNegativeExpectedAllocs",
-        check: (s) => expectedLiveAllocs(s) >= 0 && expectedLiveAllocs(s) <= 3,
+        name: "vecLenWithinCap",
+        check: (s) =>
+          s.a.length <= s.aCap &&
+          s.b.length <= s.bCap &&
+          (s.extraAlive ? s.extra.length <= s.extraCap : s.extra.length === 0 && s.extraCap === 0),
       },
       {
         // Non-tautological safety property: every epoch-valid slice MUST remain within its backing Vec!
@@ -781,14 +891,39 @@ function makeLifecycleTarget(
       } else {
         const r = captureOutcome(() => st.tag);
         if (r.kind !== "trap" || r.code !== "T008") return `dead st.tag expected T008, got ${defaultFormat(r)}`;
+        const rA = captureOutcome(() => st.a);
+        if (rA.kind !== "trap" || rA.code !== "T008") return `dead st.a expected T008, got ${defaultFormat(rA)}`;
+        const rB = captureOutcome(() => st.b);
+        if (rB.kind !== "trap" || rB.code !== "T008") return `dead st.b expected T008, got ${defaultFormat(rB)}`;
       }
 
-      // Verify stale views stay dead (no resurrection!)
-      for (const [label, vSpec, vHandle] of [
-        ["viewA", s.viewA, viewA],
-        ["viewB", s.viewB, viewB],
+      // Verify extra root Vec length, exact elements, and T008 after dispose/move
+      if (s.extraAlive) {
+        if (extra.length !== s.extra.length) return `extra.length=${extra.length}, expected ${s.extra.length}`;
+        for (let i = 0; i < s.extra.length; i++) {
+          if (extra.get(i) !== s.extra[i]) return `extra[${i}]=${extra.get(i)}, expected ${s.extra[i]}`;
+        }
+      } else {
+        const r = captureOutcome(() => extra.length);
+        if (r.kind !== "trap" || r.code !== "T008") return `dead extra.length expected T008, got ${defaultFormat(r)}`;
+      }
+
+      // Verify views: valid ones match backing Vec elements; stale ones stay dead (no resurrection!)
+      for (const [label, vSpec, vHandle, expectedVec] of [
+        ["viewA", s.viewA, viewA, s.a],
+        ["viewB", s.viewB, viewB, s.b],
       ] as const) {
-        if (vSpec && !isViewValid(s, vSpec)) {
+        if (!vSpec) continue;
+        if (isViewValid(s, vSpec)) {
+          if (vHandle.length !== expectedVec.length) {
+            return `${label}.length=${vHandle.length}, expected ${expectedVec.length}`;
+          }
+          for (let i = 0; i < expectedVec.length; i++) {
+            if (vHandle.get(i) !== expectedVec[i]) {
+              return `${label}[${i}]=${vHandle.get(i)}, expected ${expectedVec[i]}`;
+            }
+          }
+        } else {
           const r = captureOutcome(() => vHandle.length);
           if (r.kind !== "trap" || r.code !== "T008") {
             return `stale ${label}.length expected T008, got ${defaultFormat(r)}`;
@@ -801,7 +936,10 @@ function makeLifecycleTarget(
         ["sl1", s.sl1, sl1],
         ["sl2", s.sl2, sl2],
       ] as const) {
-        if (!slSpec || !slHandle) continue;
+        if (!slSpec && !slHandle) continue;
+        if (!slSpec || !slHandle) {
+          return `${label} presence mismatch: model=${slSpec !== undefined}, concrete=${slHandle !== undefined}`;
+        }
         if (isSliceValid(s, slSpec)) {
           if (slHandle.length !== slSpec.len) {
             return `${label}.length=${slHandle.length}, expected ${slSpec.len}`;
@@ -821,6 +959,9 @@ function makeLifecycleTarget(
       }
 
       // Verify managed CHECK_SLICE_OVERLAP_SYMBOL parity (T008 on stale, T013 on overlap, ok otherwise)
+      if ((s.sl1 !== undefined) !== (sl1 !== undefined) || (s.sl2 !== undefined) !== (sl2 !== undefined)) {
+        return `slice overlap check presence mismatch: model=(${s.sl1 !== undefined},${s.sl2 !== undefined}), concrete=(${sl1 !== undefined},${sl2 !== undefined})`;
+      }
       if (s.sl1 && s.sl2 && sl1 && sl2) {
         const overlapRes = captureOutcome(() => {
           inst[CHECK_SLICE_OVERLAP_SYMBOL](sl1, sl2);
@@ -851,83 +992,120 @@ function makeLifecycleTarget(
   };
 }
 
-export function registerLifecycleSuite(getFixtures: () => CompiledMbtFixtures): void {
+export function registerLifecycleSuite(getFixtures: () => CompiledMbtFixtures, vt: VitestApi): void {
+  const { describe, expect, test } = vt;
   describe("Suite 2: Vec + Slice + OwnedStruct handle lifecycle & T013 state machine (C vs Wasm vs Model)", () => {
     test("exhaustive BFS + seeded random MBT: handle views, epoch/sliceEpoch invalidation, realloc, overwrite, T008/T013", () => {
       const fixtures = getFixtures();
-      const observed = {
+      interface LifecycleWitnesses {
+        t013: number;
+        t008: number;
+        t006: number;
+        t002: number;
+        disjointCopySlice: number;
+        disjointCopyVecAndSlice: number;
+        aliasOk: number;
+        reallocWithLiveSlice: number;
+        nonZeroSliceSet: number;
+        oobSliceSetT002: number;
+      }
+      const makeWitness = (): LifecycleWitnesses => ({
         t013: 0,
         t008: 0,
         t006: 0,
         t002: 0,
-        disjointCopy: 0,
+        disjointCopySlice: 0,
+        disjointCopyVecAndSlice: 0,
         aliasOk: 0,
         reallocWithLiveSlice: 0,
-      };
+        nonZeroSliceSet: 0,
+        oobSliceSetT002: 0,
+      });
       const trackTarget = (
         name: string,
         addon: NativeAddon,
+        w: LifecycleWitnesses,
       ): MbtTarget<LifecycleState, LifecycleAction, LifecycleOutcome> => {
         const inner = makeLifecycleTarget(name, addon);
         return {
           ...inner,
           exec(a) {
             const out = inner.exec(a);
-            if (out.kind === "trap" && out.code === "T013") observed.t013++;
-            if (out.kind === "trap" && out.code === "T008") observed.t008++;
-            if (out.kind === "trap" && out.code === "T006") observed.t006++;
-            if (out.kind === "trap" && out.code === "T002") observed.t002++;
-            if ((a.op === "copySlice" || a.op === "copyVecAndSlice") && out.kind === "ok") {
-              observed.disjointCopy++;
+            if (out.kind === "trap" && out.code === "T013") w.t013++;
+            if (out.kind === "trap" && out.code === "T008") w.t008++;
+            if (out.kind === "trap" && out.code === "T006") w.t006++;
+            if (out.kind === "trap" && out.code === "T002") w.t002++;
+            if (a.op === "copySlice" && out.kind === "ok" && typeof out.value === "number" && out.value > 0) {
+              w.disjointCopySlice++;
             }
-            if (a.op === "aliasMutVecAndSlice" && out.kind === "ok") observed.aliasOk++;
+            if (a.op === "copyVecAndSlice" && out.kind === "ok" && typeof out.value === "number" && out.value > 0) {
+              w.disjointCopyVecAndSlice++;
+            }
+            if (a.op === "aliasMutVecAndSlice" && out.kind === "ok") w.aliasOk++;
+            if (a.op === "sliceSet" && a.idx > 0 && out.kind === "ok") w.nonZeroSliceSet++;
+            if (a.op === "sliceSet" && out.kind === "trap" && out.code === "T002") w.oobSliceSetT002++;
             return out;
           },
           checkInvariants(s) {
+            // Only count true realloc-with-live-slice: non-empty slice was borrowed BEFORE s.aCap doubled!
             if (
-              s.a.length >= 5 &&
-              ((s.sl1?.field === "a" && isSliceValid(s, s.sl1)) || (s.sl2?.field === "a" && isSliceValid(s, s.sl2)))
+              (s.sl1?.field === "a" && s.sl1.len > 0 && isSliceValid(s, s.sl1) && s.sl1.borrowedAtCap < s.aCap) ||
+              (s.sl2?.field === "a" && s.sl2.len > 0 && isSliceValid(s, s.sl2) && s.sl2.borrowedAtCap < s.aCap)
             ) {
-              observed.reallocWithLiveSlice++;
+              w.reallocWithLiveSlice++;
             }
             return inner.checkInvariants?.(s);
           },
         };
       };
 
+      const bfsW = makeWitness();
       const bfsStats = runExhaustiveMbt(
         makeLifecycleModel("bfs"),
         () => [
-          trackTarget("C(Node-API)", fixtures.cAddon),
-          trackTarget("Wasm", fixtures.wasmAddon),
+          trackTarget("C(Node-API)", fixtures.cAddon, bfsW),
+          trackTarget("Wasm", fixtures.wasmAddon, bfsW),
         ],
-        { maxDepth: 4, maxStates: 140, coverEdges: true, maxReplayTraces: 300 },
+        { maxDepth: 4, maxStates: 150, coverEdges: true, maxReplayTraces: 1100 },
       );
       expect(bfsStats.leavesTruncated).toBe(false);
       expect(bfsStats.statesExplored).toBeGreaterThanOrEqual(60);
       expect(bfsStats.transitionsExplored).toBeGreaterThanOrEqual(500);
       expect(bfsStats.stepsReplayed).toBeGreaterThanOrEqual(300);
+      expect(bfsStats.transitionsReplayed / bfsStats.transitionsExplored).toBeGreaterThanOrEqual(0.8);
+      expect(bfsW.t013).toBeGreaterThan(0);
+      expect(bfsW.t008).toBeGreaterThan(0);
+      expect(bfsW.t006).toBeGreaterThan(0);
+      expect(bfsW.t002).toBeGreaterThan(0);
+      expect(bfsW.disjointCopySlice).toBeGreaterThan(0);
+      expect(bfsW.disjointCopyVecAndSlice).toBeGreaterThan(0);
+      expect(bfsW.aliasOk).toBeGreaterThan(0);
+      expect(bfsW.nonZeroSliceSet).toBeGreaterThan(0);
 
+      const randW = makeWitness();
       const randStats = runRandomMbt(
         makeLifecycleModel("random"),
         () => [
-          trackTarget("C(Node-API)", fixtures.cAddon),
-          trackTarget("Wasm", fixtures.wasmAddon),
+          trackTarget("C(Node-API)", fixtures.cAddon, randW),
+          trackTarget("Wasm", fixtures.wasmAddon, randW),
         ],
         {
-          seeds: Array.from({ length: 24 }, (_, i) => 2001 + i),
-          steps: 50,
+          seeds: Array.from({ length: 28 }, (_, i) => 2001 + i),
+          steps: 55,
         },
       );
-      expect(randStats.totalSteps).toBe(24 * 50);
+      expect(randStats.totalSteps).toBe(28 * 55);
       expect(randStats.uniqueStatesVisited).toBeGreaterThan(150);
-      expect(observed.t013).toBeGreaterThan(0);
-      expect(observed.t008).toBeGreaterThan(0);
-      expect(observed.t006).toBeGreaterThan(0);
-      expect(observed.t002).toBeGreaterThan(0);
-      expect(observed.disjointCopy).toBeGreaterThan(0);
-      expect(observed.aliasOk).toBeGreaterThan(0);
-      expect(observed.reallocWithLiveSlice).toBeGreaterThan(0);
-    });
+      expect(randW.t013).toBeGreaterThan(0);
+      expect(randW.t008).toBeGreaterThan(0);
+      expect(randW.t006).toBeGreaterThan(0);
+      expect(randW.t002).toBeGreaterThan(0);
+      expect(randW.disjointCopySlice).toBeGreaterThan(0);
+      expect(randW.disjointCopyVecAndSlice).toBeGreaterThan(0);
+      expect(randW.aliasOk).toBeGreaterThan(0);
+      expect(randW.reallocWithLiveSlice).toBeGreaterThan(0);
+      expect(randW.nonZeroSliceSet).toBeGreaterThan(0);
+      expect(randW.oobSliceSetT002).toBeGreaterThan(0);
+    }, 20_000);
   });
 }

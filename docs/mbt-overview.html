@@ -928,15 +928,15 @@
         </div>
         <div class="fact-cell">
           <dt>追加ファイル数</dt>
-          <dd>10 ファイル (計 5,261 行)</dd>
+          <dd>10 ファイル (計 7,932 行)</dd>
         </div>
         <div class="fact-cell">
           <dt>MBT スイート / テスト数</dt>
-          <dd>7 スイート / 13 テスト</dd>
+          <dd>7 スイート / 15 テスト</dd>
         </div>
         <div class="fact-cell">
           <dt>全リポジトリ回帰結果</dt>
-          <dd>16 ファイル / 195 テスト合格</dd>
+          <dd>16 ファイル / 197 テスト合格</dd>
         </div>
       </dl>
     </div>
@@ -963,7 +963,7 @@
         <p class="toc-group-title">第3部: TriadScript 実装編</p>
         <ul class="toc-list">
           <li><a href="#architecture">6. 4系統同時検証の構造</a></li>
-          <li><a href="#suites">7. ハーネスと全6スイート</a></li>
+          <li><a href="#suites">7. ハーネスと全7スイート</a></li>
           <li><a href="#files-and-limits">8. ファイル一覧と適用境界</a></li>
         </ul>
       </div>
@@ -1058,7 +1058,7 @@
           </div>
 
           <p>
-            今回のハーネス <code>mbt.ts</code> では、①〜④ を <code>StateMachineModel&lt;S, A, O&gt;</code> という 1 つの型で表します。たとえば Zenn 記事のチケット販売（バグがない理想モデル）をそのままこの型で書くと、次の十数行になります。
+            今回のハーネス <code>mbt.ts</code> では、①〜④ を <code>StateMachineModel&lt;S, A, O&gt;</code> という 1 つの型で表します。たとえば定番の例題であるチケット販売（在庫 2 枚・3 ユーザの同時購入、バグがない理想モデル）をそのままこの型で書くと、次の十数行になります。
           </p>
           <pre><code>const ticketModel: StateMachineModel&lt;TicketState, TicketAction, Outcome&gt; = {
   name: "TicketService",
@@ -1083,7 +1083,7 @@
             BFS はスタート（深さ 0）から「1 手で行ける状態」をすべて調べ、次に「2 手で行ける状態」、その次に「3 手…」と浅い順に網羅する探索法です。一度見た状態は <code>stateKey</code> で記憶してスキップするため、同じ場所をぐるぐる回りません。
           </p>
           <p>
-            最大の利点は<strong>バグが見つかったとき、必ず一番短い手順（最短反例）を返してくれる</strong>ことです。さらに、発見したすべての状態と枝を回る「被覆トレース（問題集）」を自動生成し、それを C や Wasm の実機ターゲットにリプレイします。ただし組み合わせが増えると状態数が急増（状態爆発）するため、モデル検査では「容量 2・3 ユーザ」のように世界を小さく区切って全探索します。
+            最大の利点は、<code>exploreFiniteStates</code> の<strong>モデル不変条件違反を検出したとき、必ず一番短い手順（最短反例）を返してくれる</strong>ことです。さらに、発見したすべての状態と枝を回る「被覆トレース（問題集）」を自動生成し、それを <code>runExhaustiveMbt</code> で C や Wasm の実機ターゲットにリプレイします（なお、被覆トレースはリーフ優先の再生順かつ各状態に自己ループを連結して効率化しているため、<code>runExhaustiveMbt</code> の実機リプレイで見つかる失敗手順自体は必ずしも最短手数になるとは限りません）。ただし組み合わせが増えると状態数が急増（状態爆発）するため、モデル検査では「容量 2・3 ユーザ」のように世界を小さく区切って全探索します。
           </p>
 
           <figure>
@@ -1221,7 +1221,7 @@
                 <tr>
                   <th scope="row"><code>T002</code></th>
                   <td>配列・スライス・バッファの境界外アクセス</td>
-                  <td><code>borrowSlice</code> / <code>sliceGet</code> / <code>Arena</code> の <code>idx &gt;= len</code> アクセス（Suite 2, 3, 5）</td>
+                  <td><code>borrowSlice</code> / <code>sliceGet</code> / <code>sliceSet</code> / <code>Arena</code> の <code>read</code>・<code>write</code> における <code>idx &gt;= len</code> アクセス（Suite 2, 3, 5）</td>
                 </tr>
                 <tr>
                   <th scope="row"><code>T003</code></th>
@@ -1263,7 +1263,7 @@
       <div class="part-block">
         <h2>第2部: 対話式ラボ（動かして体感する）</h2>
         <p class="part-intro">
-          Zenn 記事と同じ「チケット販売」から始めて、そのあと TriadScript の「<code>Pool&lt;i32&gt;</code>」へ切り替えて、BFS 全探索と乱数ウォーク＋シュリンクが実際にどう動くかを手元で確認できます。
+          定番の例題である「チケット販売」から始めて、そのあと TriadScript の「<code>Pool&lt;i32&gt;</code>」へ切り替えて、BFS 全探索と乱数ウォーク＋シュリンクが実際にどう動くかを手元で確認できます。
         </p>
 
         <section id="interactive-demo">
@@ -1429,9 +1429,9 @@
         </section>
 
         <section id="suites">
-          <h3>7. ハーネス <code>mbt.ts</code> と全 6 スイート（13 テスト）</h3>
+          <h3>7. ハーネス <code>mbt.ts</code> と全 7 スイート（15 テスト）</h3>
           <p>
-            <code>packages/compiler/test/mbt.ts</code>（776 行）は汎用エンジンで、<code>engine-self-test.ts</code> を含む 7 スイート（13 テスト）の土台です。
+            <code>packages/compiler/test/mbt.ts</code>（874 行）は汎用エンジンで、<code>engine-self-test.ts</code> を含む全 7 スイート（15 テスト）の土台です。純粋モデル定義はトップレベル <code>vitest</code> 依存を持たないため、Node 単体からも直接 import できます。
           </p>
 
           <div tabindex="0" role="region" aria-labelledby="cap-apis" class="table-wrapper">
@@ -1448,17 +1448,17 @@
                 <tr>
                   <th scope="row"><code>exploreFiniteStates</code></th>
                   <td>有限状態 BFS モデル検査</td>
-                  <td><code>maxDepth</code> / <code>maxStates</code> / <code>maxReplayTraces</code> を受け取り、全到達状態の不変条件を検証して被覆トレースを返す。</td>
+                  <td><code>maxDepth</code> / <code>maxStates</code> / <code>maxReplayTraces</code> を受け取り、全到達状態の不変条件を検証。リーフ → 内部自己ループ → 異なる未訪問先優先のフロンティア辺 → 後退辺の 4 パスで被覆トレースを組み、<code>transitionsReplayed</code> / <code>transitionsDropped</code> を可視化。</td>
                 </tr>
                 <tr>
                   <th scope="row"><code>replayTrace</code></th>
                   <td>複数ターゲット同時リプレイ</td>
-                  <td>Model と全ターゲット（C・Wasm 等）を 1 ステップずつ同期実行し、結果一致・ターゲット不変条件・<code>dispose(clean)</code> リークゼロを検査。</td>
+                  <td>重複 <code>target.name</code> を入口で拒否しつつ、毎ステップ <code>target.exec</code> より先にモデル不変条件を評価し、結果一致・ターゲット不変条件・<code>dispose(clean)</code> リークゼロを検査。</td>
                 </tr>
                 <tr>
                   <th scope="row"><code>runExhaustiveMbt</code></th>
                   <td>BFS 全探索 + 実機リプレイ</td>
-                  <td><code>exploreFiniteStates</code> で得た被覆トレースを全ターゲットへ再生し、<code>leavesTruncated</code> や <code>stepsReplayed</code> を集計。</td>
+                  <td><code>exploreFiniteStates</code> で得た被覆トレースを全ターゲットへ再生し、<code>leavesTruncated</code>・<code>transitionsReplayed</code>・<code>transitionsDropped</code>・<code>stepsReplayed</code> を集計。</td>
                 </tr>
                 <tr>
                   <th scope="row"><code>runRandomMbt</code></th>
@@ -1468,12 +1468,12 @@
                 <tr>
                   <th scope="row"><code>shrinkFailingTrace</code></th>
                   <td>デルタデバッグ縮小器</td>
-                  <td><code>[]</code> の先行プローブ＋チャンク半減削除で、同種失敗を維持したまま最小合法トレースへ縮める。</td>
+                  <td><code>outcome-mismatch</code>・<code>model-invariant</code> 以外での <code>[]</code> 先行プローブ＋半減削除＋小チャンク（<code>chunk &lt;= 2</code>、<code>chunk === 3 → 2</code>）スライディングウィンドウの不動点反復で、奇数位置の対（<code>[dispose, recreate]</code> 等）も取り除き、長さ 1 到達時は即終了して最小合法トレースへ縮める。</td>
                 </tr>
                 <tr>
                   <th scope="row"><code>isEnabledTrace</code></th>
                   <td>縮小候補の合法性判定</td>
-                  <td><code>isActionEnabled</code>（または <code>actions(s)</code>）で事前条件を満たす列のみ許可し、不変条件違反時は即時打ち切る。</td>
+                  <td>表示用 <code>formatAction</code> ではなく単射な <code>model.actionKey ?? defaultFormat</code> と <code>isActionEnabled</code> で合法性を判定。<code>model-invariant</code> 縮小時は不変条件違反へ到達する候補のみ通過させて無駄な実機リプレイを回避し、それ以外の縮小時は途中モデル不変条件違反を弾く。</td>
                 </tr>
                 <tr>
                   <th scope="row"><code>deepOutcomeEq</code> / <code>defaultFormat</code></th>
@@ -1485,10 +1485,10 @@
           </div>
 
           <ul>
-            <li><strong>リーフ優先 3 パス被覆トレース</strong>: 全域木リーフ → 内部自己ループ → 後退辺 の順に採用し、浅い自己ループによる深い葉状態の欠落を防ぎつつ <code>leavesTruncated === false</code> を全 BFS でアサート。</li>
-            <li><strong><code>isActionEnabled</code> と 0 ステップ縮小</strong>: 連番カウンタがアクションに埋まるモデルでも縮小でき、<code>[]</code> 先行プローブで初期・終了処理のみの失敗は 0 ステップへ即縮小。</li>
-            <li><strong>例外捕捉と不変条件違反時の即時停止</strong>: ターゲット例外は <code>MbtError("target-error")</code> に包んでシードとトレースを保持し、<code>runRandomMbt</code> と <code>isEnabledTrace</code> は不変条件違反の瞬間に <code>stateKey()</code> / <code>actions()</code> を呼ばず停止。</li>
-            <li><strong>証人アサーション</strong>: 全スイートで各エッジ・エラー経路が実際に 1 回以上通過したかをカウントし、空振りの緑を防止。</li>
+            <li><strong>リーフ優先 4 パス被覆トレース＋実機リプレイ率可視化</strong>: 全域木リーフ → 内部自己ループ → <code>maxStates</code> 外フロンティア辺 → 後退辺 の順に採用し、<code>leavesTruncated === false</code> と 80%〜100% の実機リプレイ率（<code>Pool(0/2)</code>・<code>Arena(0)</code> は <code>transitionsDropped === 0</code>）をアサート。</li>
+            <li><strong>単射キー・スライディングウィンドウ縮小・明示 ID 安定化</strong>: 非単射 <code>formatAction</code> への依存を排除し、小チャンクのスライディングウィンドウと <code>Pool</code> の <code>tokId</code>・<code>Arena</code> の <code>bufId</code> で ABA 反例を 4 手・Arena 書込反例を 3 手へ縮小可能に。</li>
+            <li><strong>例外捕捉・事前不変条件評価・重複ターゲット拒否</strong>: 重複 <code>target.name</code> を即時拒否して <code>dispose(false)</code> を確実に走らせ、<code>replayTrace</code> は <code>target.exec</code> より先にモデル不変条件を評価し、ターゲット例外は <code>MbtError("target-error")</code> としてシード付きで縮小。</li>
+            <li><strong>偽陽性排除済みの厳格な証人アサーション</strong>: step-0 空加算・既死 <code>spare</code>・<code>clear()</code> 後再 <code>push</code>・アライン一致 <code>len=0</code>・再確保後借用などの偽陽性を取り除き、分離した証人が実際に <code>&gt; 0</code> 回通過したことを確認。</li>
           </ul>
 
           <div tabindex="0" role="region" aria-labelledby="cap-suites" class="table-wrapper">
@@ -1505,60 +1505,60 @@
               </thead>
               <tbody>
                 <tr>
-                  <th scope="row">Suite 0 (6 tests)</th>
+                  <th scope="row">Suite 0 (8 tests)</th>
                   <td><code>mbt.ts</code> ハーネス自体</td>
                   <td>純 TS 模擬ターゲット</td>
                   <td>BFS / 乱数回帰</td>
-                  <td>最短反例、シュリンク、<code>target-error</code>、0 ステップ、リーフ優先、<code>defaultFormat</code></td>
+                  <td>最短反例、複数ターゲット、重複名・<code>__proto__</code> 耐性、非単射 <code>formatAction</code>、スライディング縮小、フロンティア優先被覆、<code>Pool</code> ABA BFS+4 手縮小、<code>Arena</code> 3 手縮小</td>
                 </tr>
                 <tr>
                   <th scope="row">Suite 1 (1 test)</th>
                   <td><code>Pool&lt;i32&gt;</code></td>
                   <td>Model / C / Wasm</td>
-                  <td><code>cap=0,2</code> BFS + <code>20×45</code> 乱数</td>
-                  <td>LIFO <code>freeStack</code> と <code>{poolId,index,gen}</code> 三者一致、ABA 単調増加、<code>T011</code>/<code>T008</code></td>
+                  <td><code>cap=0</code> (d=3) / <code>cap=2</code> (d=5) BFS (100% リプレイ) + <code>20×45</code> 乱数</td>
+                  <td>スロット別 ABA/空/旧 <code>poolId</code> 状態キー、<code>cap=0</code> managed+strict 全操作、<code>abaStaleT011</code> / <code>oldPoolOccupiedT011</code> 証人、stale <code>get → T011</code>、破棄後 <code>capacity → T008</code></td>
                 </tr>
                 <tr>
                   <th scope="row">Suite 2 (1 test)</th>
                   <td><code>Vec</code> / <code>Slice</code> / <code>OwnedStruct</code></td>
                   <td>Model / C / Wasm</td>
-                  <td><code>depth=4, states=140</code> BFS + <code>24×50</code> 乱数</td>
-                  <td>ビュー/スライス、<code>epoch</code>/<code>sliceEpoch</code>、<code>T013</code> 重複、上書き Drop、途中 Trap</td>
+                  <td><code>depth=4, states=150</code> BFS (&gt;=80% リプレイ) + <code>28×55</code> 乱数</td>
+                  <td>非空（<code>n &gt; 0</code>）<code>copySlice</code>/<code>copyVecAndSlice</code> 分離証人、<code>sl.len &gt; 0 &amp;&amp; borrowedAtCap &lt; aCap</code> 真の非空再確保証人、BFS/Random 証人分離、非 0/OOB <code>sliceSet</code>、片側 <code>undefined</code> 検出</td>
                 </tr>
                 <tr>
                   <th scope="row">Suite 2B (1 test)</th>
                   <td>多段 <code>OwnedStruct</code> / <code>readonly</code> / Getter</td>
                   <td>Model / C / Wasm</td>
-                  <td><code>depth=4, states=100</code> BFS + <code>16×40</code> 乱数</td>
-                  <td><code>top.mid.leaf</code>、<code>readonly</code> の <code>sliceEpoch</code> 限定更新、<code>T003</code> 原子的ムーブ保護、JS 再入</td>
+                  <td><code>depth=4, states=100</code> BFS (&gt;=90% リプレイ) + <code>16×40</code> 乱数</td>
+                  <td><code>topInst</code>/<code>rbInst</code> 再生成区別（<code>postRecreateTop</code>/<code>postRecreateRb</code>）、<code>rbSliceEpoch</code> 差分厳格証人、真の Phase 2 再入（<code>takeVecAndResultI32</code>）、<code>makeResultVec(false)</code>、BFS/Random 証人分離</td>
                 </tr>
                 <tr>
                   <th scope="row">Suite 3 (1 test)</th>
                   <td><code>Arena</code></td>
                   <td>Model / C / Wasm</td>
-                  <td><code>cap=0,24</code> BFS + <code>24×45</code> 乱数 (<code>cap=27</code>)</td>
-                  <td><code>u8/i32/i64</code> 整列、<code>len=0</code> アライン確保・溢れ、<code>reset</code> 世代、<code>T012</code>/<code>T002</code>/<code>T008</code></td>
+                  <td><code>cap=0</code> (100%) / <code>cap=24</code> (&gt;=85%) BFS + <code>28×50</code> 乱数 (<code>cap=27</code>)</td>
+                  <td><code>recreate</code> 状態区別、<code>ElemKind</code>＋値域検証付き明示 <code>bufId</code> 縮小、<code>arenaResetStrict</code>、厳格 <code>len=0</code> パディング/溢れ証人、非 0/OOB <code>write</code>、<code>len=0</code> <code>viewLen</code> 検査</td>
                 </tr>
                 <tr>
                   <th scope="row">Suite 4A (1 test)</th>
                   <td>Wasm 32 ビン結合アロケータ</td>
                   <td>Raw Wasm リニアメモリ</td>
-                  <td><code>depth=5, states=160</code> BFS + <code>30×60</code> 乱数</td>
-                  <td>16B ヘッダ込み非重複、末尾回収、<code>lim=16u</code> bin-7 走査上限のヘッダ直接検査</td>
+                  <td><code>depth=7, states=240</code> BFS (&gt;=85%) + <code>24×55</code> 乱数</td>
+                  <td>物理 <code>triad_blk</code>＋32 ビン <code>triad_fnode</code> 双方向フリーリスト直検証（隣接 <code>free==1</code> 禁止）、BFS での reuse/split/前・後・両側結合、<code>memory.grow</code>、<code>lim=16u</code> 両側境界</td>
                 </tr>
                 <tr>
                   <th scope="row">Suite 4B (1 test)</th>
                   <td>交互 <code>Vec&lt;u8&gt;</code> 伸長</td>
                   <td>Model / C / Wasm</td>
-                  <td><code>depth=5, states=100</code> BFS + <code>15×35</code> 乱数</td>
-                  <td>in-place 伸長 (<code>cap=0</code>→4→8→16) と relocating <code>triad_realloc</code> (<code>&gt;=64</code>)</td>
+                  <td><code>depth=5, states=140</code> BFS (&gt;=85%) + <code>15×35</code> 乱数 + 75KB 差動</td>
+                  <td><code>initCaps</code>/<code>caps</code>/<code>clear</code>/<code>dispose</code> 状態区別、Wasm 厳格 in-place (<code>&lt;=16</code>) / relocating (<code>&gt;=64</code>) 証人、75KB 期待式照合＋<code>memory.grow</code> 跨ぎ C vs Wasm 差動</td>
                 </tr>
                 <tr>
                   <th scope="row">Suite 5 (1 test)</th>
                   <td>純 C コア全体</td>
                   <td>GCC / Clang + ASan/UBSan/LSan</td>
-                  <td>Pool <code>4×50</code> + Arena <code>4×50</code> + Nested <code>4×35</code></td>
-                  <td>モデル駆動リプレイ、<code>realloc</code> 後全要素検証、トラップ巻き戻し Drop、UB/リークゼロ</td>
+                  <td>Pool <code>cap=0,3</code> + Arena <code>cap=0,27</code> + 共有 Nested モデル</td>
+                  <td>毎ステップ <code>len</code>/<code>cap</code>/<code>offset</code>/<code>live_allocs</code> 検証、共有 <code>makeNestedModel</code>＋全エッジ証人アサート、UB/リークゼロ</td>
                 </tr>
               </tbody>
             </table>
@@ -1576,15 +1576,14 @@
             <details>
               <summary>
                 <span>Suite 0: ハーネス自己検証 (<code>engine-self-test.ts</code>)</span>
-                <span class="suite-tag">6 tests</span>
+                <span class="suite-tag">8 tests</span>
               </summary>
               <div class="suite-body">
                 <p class="suite-summary-line">一言でいうと: 「テストする側（<code>mbt.ts</code> 自体）にバグがないこと」を模擬モデルで実証するスイートです。</p>
                 <ul>
-                  <li><strong>最短反例探索</strong>: <code>BuggyCounter</code> で <code>s &lt;= 3</code> 違反を最短 2 手 <code>["jump", "jump"]</code> で検出。</li>
-                  <li><strong>乖離検出と縮小</strong>: <code>BoundedStack</code>（<code>[1, 2]</code> 積載後の <code>pop</code> のみバグ）を BFS と乱数双方で 3 手へ縮小。</li>
-                  <li><strong>状態依存の合法性維持</strong>: <code>DependentIds</code> で <code>use(1)</code> に必要な 2 回の <code>alloc</code> を消さずに最小 3 手へ縮小し、<code>dispose(clean)</code> リークも <code>teardown</code> として検出。</li>
-                  <li><strong>堅牢化 6 点・<code>isEnabledTrace</code> 回帰・<code>defaultFormat</code> 無損失性</strong>: <code>target-error</code> のシード保持＋シュリンク、0 ステップ <code>[]</code> 縮小、<code>isActionEnabled</code>、リーフ優先、初期・途中不変条件違反時の <code>stateKey()</code>/<code>actions()</code> 非呼出、特殊値（<code>-0</code>, <code>NaN</code>, <code>bigint</code>, TypedArray, 循環参照等）を検証。</li>
+                  <li><strong>最短反例・乖離・合法縮小</strong>: <code>BuggyCounter</code> の最短 2 手反例、<code>BoundedStack</code> の 3 手縮小、<code>DependentIds</code> の状態依存縮小と <code>teardown</code> 報告。</li>
+                  <li><strong>複数ターゲット・エラー処理・オプション</strong>: Target 1 一致＋Target 2 乖離、重複 <code>target.name</code> 拒否＋確実な <code>dispose(false)</code>、<code>target-invariant</code>/<code>target-error</code>、<code>dispose(false)</code> 例外時の元エラー保持、<code>target.exec</code> 前のモデル不変条件評価、<code>shrink: false</code> / <code>actionKey</code> / <code>maxShrinkAttempts</code> / <code>coverEdges: false</code>。</li>
+                  <li><strong>回帰証明</strong>: 非単射 <code>formatAction</code> 衝突耐性、奇数位置・長さ 6 のスライディングウィンドウ縮小、<code>maxStates</code> 外フロンティア優先被覆と境界集計、<code>makePoolModel(2)</code> による ABA/<code>recreate</code>/<code>capacity</code> バグ検出＋4 手縮小、および <code>makeArenaModel(27)</code> の明示 <code>bufId</code> による 3 手縮小。</li>
                 </ul>
               </div>
             </details>
@@ -1597,8 +1596,8 @@
               <div class="suite-body">
                 <p class="suite-summary-line">一言でいうと: 要素を削除した枠を再利用しても、古いハンドルが誤って新しい要素を指さない（ABA 安全）かを検証します。</p>
                 <ul>
-                  <li><strong>モデルとの厳密一致</strong>: 決定論 LIFO <code>freeStack</code> とスロット別 <code>gens</code>・単調増加 <code>poolId</code> を持ち、<code>insert</code> が返す <code>{ poolId, index, gen }</code> まで Model === C === Wasm の三者一致を検査。</li>
-                  <li><strong>全境界網羅</strong>: <code>managed</code> / <code>strict</code> 両経路、破棄後 <code>T008</code>、無効世代・別 Pool 渡し <code>T011</code>、容量 0（<code>cap=0</code>）BFS、<code>cap=2</code> BFS（<code>leavesTruncated === false</code>）、<code>cap=3</code> 乱数（20 seeds × 45 steps）。</li>
+                  <li><strong>ABA 非衝突 <code>stateKey</code> と <code>tokId</code> 縮小性</strong>: 値を落としてスロット別占有＋ABA 再占有 (<code>B</code>) / 空 stale (<code>e</code>) / 旧 <code>poolId</code> (<code>P</code>) / 再生成 (<code>R</code>) を区別し、<code>insert</code> に安定 <code>tokId</code> を持たせて縮小可能に。</li>
+                  <li><strong>全境界網羅（100% リプレイ）</strong>: <code>cap=0</code> では範囲外プローブハンドルで managed/strict 両経路の <code>has/get/set/remove</code> を網羅し、<code>cap=2</code> 深さ 5 BFS では ABA 再占有（<code>abaStaleT011</code>）および再生成済み占有スロットへの旧 <code>poolId</code> アクセス（<code>oldPoolOccupiedT011</code>）を <code>transitionsDropped === 0</code> で再生。毎ステップ stale <code>get → T011</code> と破棄後 <code>capacity → T008</code> を検査。</li>
                 </ul>
               </div>
             </details>
@@ -1611,8 +1610,8 @@
               <div class="suite-body">
                 <p class="suite-summary-line">一言でいうと: 配列の縮小・再確保・構造体上書き・重複スライスが混ざっても、古いビューやスライスが復活しないかを検証します。</p>
                 <ul>
-                  <li><strong>非トートロジー不変条件</strong>: <code>isSliceValid</code> は生存と <code>epoch</code>/<code>sliceEpoch</code> のみを判定し、<code>epochValidSliceInBounds</code> が境界内であることを独立検証。</li>
-                  <li><strong>網羅操作</strong>: <code>pushBatchA</code> での実 <code>realloc</code>、<code>pop</code>/<code>clear</code> 後の <code>sliceEpoch</code> 更新、<code>aliasMutVecAndSlice</code>（同一コンテナでは空スライスでも <code>T008</code>）、<code>st.a = viewB</code> (<code>T008</code>)、<code>mutVecClearTrap</code> (<code>T006</code>)、<code>CHECK_SLICE_OVERLAP_SYMBOL</code> (<code>T013</code>)。</li>
+                  <li><strong>厳格な不変条件と証人</strong>: <code>epochValidSliceInBounds</code> と <code>vecLenWithinCap</code> に加え、非空コピー（<code>n &gt; 0</code>）限定の <code>disjointCopySlice</code> / <code>disjointCopyVecAndSlice</code>、非空スライス（<code>sl.len &gt; 0 &amp;&amp; sl.borrowedAtCap &lt; s.aCap</code>）限定の <code>reallocWithLiveSlice</code>、および BFS/Random の証人分離を検証。</li>
+                  <li><strong>拡張検証</strong>: 非 0 添字および OOB の <code>sliceSet</code>、<code>sl1</code>/<code>sl2</code> の片側 <code>undefined</code> 明示エラー、<code>extra</code> の要素値・破棄後 <code>T008</code>、破棄後 <code>st.tag</code>/<code>st.a</code>/<code>st.b</code> の <code>T008</code>、有効な <code>viewA</code>/<code>viewB</code> 経由の読取整合を毎ステップ検査。</li>
                 </ul>
               </div>
             </details>
@@ -1623,10 +1622,10 @@
                 <span class="suite-tag">1 test</span>
               </summary>
               <div class="suite-body">
-                <p class="suite-summary-line">一言でいうと: 入れ子の構造体・<code>readonly</code> フィールド・JS 境界での引数失敗や getter 再入という意地悪な操作順を検証します。</p>
+                <p class="suite-summary-line">一言でいうと: 入れ子の構造体・<code>readonly</code> フィールド・JS 境界での引数失敗や Phase 2 getter 再入という意地悪な操作順を検証します。</p>
                 <ul>
-                  <li><strong>多段構造と <code>readonly</code></strong>: <code>Outer → mid → leaf</code> の上書き/破棄連動、<code>ReadonlyBox</code> が <code>sliceEpoch</code> のみ更新しビューは生かしたままスライスだけ無効化する挙動を確認。</li>
-                  <li><strong>境界安全性</strong>: <code>takeVecAndI32(spare, 1.5)</code> の第 2 引数 <code>T003</code> 失敗時に <code>spare</code> が失われない原子性と、<code>Result.kind</code> getter 内での <code>spare.dispose()</code> 再入で二重解放なしに <code>T008</code> になることを確認。</li>
+                  <li><strong>多段構造・再生成・<code>readonly</code></strong>: <code>stateKey</code> に <code>topInst</code>/<code>rbInst</code> の再生成フラグ（<code>R</code>/<code>O</code>）を入れて BFS/Random 双方の <code>postRecreateTop</code>/<code>postRecreateRb</code> を分離検証。<code>s.rbSliceEpoch - s.rbSl.sliceEpoch === s.rbMutEpoch - s.rbSl.mutEpoch</code> により <code>pop</code>/<code>clear</code> 混入ゼロで <code>readonlyViewKeptWhileSliceInvalidated</code> を計上し、<code>leafSl</code>/<code>rbSl</code> の片側 <code>undefined</code> 検出・有効ビュー/スライス要素値・旧 <code>rbView</code> 非復活を検証。</li>
+                  <li><strong>真の Phase 2 再入と <code>Result.err</code></strong>: 第 1 引数 <code>spare</code> ムーブ＋第 2 引数 <code>Result.kind</code> getter で <code>spare.dispose()</code> する <code>takeVecAndResultI32</code> を追加し、事前生存時限定で <code>reentrantPhase2T008</code> / <code>reentrantResultGetterT008</code> を計上。<code>makeResultVec(alloc, false)</code> の <code>"empty"</code> 分岐も検証。</li>
                 </ul>
               </div>
             </details>
@@ -1639,8 +1638,8 @@
               <div class="suite-body">
                 <p class="suite-summary-line">一言でいうと: 1B・4B・8B 型を混ぜて確保したときのアラインメント計算、<code>reset()</code>、長さ 0 境界が C と Wasm で食い違わないか検証します。</p>
                 <ul>
-                  <li><strong>アラインメントと溢れ</strong>: <code>{ arenaId, offset, length, gen }</code> 三者一致、<code>cap=0</code> BFS、さらに <code>cap=27</code> 乱数で「<code>len=0</code> の <code>i64</code> がアラインメントパディングだけで容量 27 を超えて溢れる」現象を証人付きで確認。</li>
-                  <li><strong>無効化</strong>: <code>reset()</code> 後・<code>dispose()</code> 後・別 Arena へ渡した全バッファ（<code>len=0</code> 含む）が <code>T012</code> になることを毎ステップ検査。</li>
+                  <li><strong>アラインメント・型安全な縮小・<code>recreate</code> 網羅</strong>: <code>stateKey</code> に再生成 (<code>R</code>) と <code>staleGen</code> (<code>G</code>) / <code>staleOldArena</code> (<code>P</code>) を含め、<code>write</code> への <code>ElemKind</code> 付与＋<code>isValForKind</code> 値域検証で OOS/死 Arena 後の異種 <code>bufId</code> 再利用を防止。<code>managed</code> / <code>strict</code>（<code>arenaResetStrict</code>）両方のリセット、非 0・OOB <code>write</code>、<code>offset &gt; prevOffset</code> 厳格 <code>zeroLenAlignedPadding</code>、<code>cap=27</code> での <code>zeroLenAlignOverflow</code> を検証。</li>
+                  <li><strong>生存・破棄境界</strong>: 生存中 <code>len=0</code> 含む全バッファの <code>arenaViewLen*</code> 一致、無効バッファの <code>T012</code>、破棄後 <code>remaining</code> / <code>reset()</code> / <code>arenaResetStrict</code> の <code>T008</code> を毎ステップ検査。</li>
                 </ul>
               </div>
             </details>
@@ -1653,8 +1652,8 @@
               <div class="suite-body">
                 <p class="suite-summary-line">一言でいうと: 自立 Wasm 内部の自前メモリアロケータ（<code>malloc</code>/<code>free</code>/<code>realloc</code> 相当）がメモリ破壊・リーク・断片化バグを起こさないか検証します。</p>
                 <ul>
-                  <li><strong>4A (32 ビン分離フリーリスト)</strong>: 16B ヘッダ込み区間 <code>[ptr - 16, ptr + alignedPayload)</code> の非重複、全バイト整合、全解放時の末尾回収（<code>probe === basePtr</code>）に加え、<code>lim=16u</code> bin-7 走査上限を Wasm メモリヘッダ直読みで実測検証。</li>
-                  <li><strong>4B (<code>Vec&lt;u8&gt;</code> 交互伸長)</strong>: <code>cap=0</code>（16B ブロック内の 4→8→16 in-place 伸長）と <code>&gt;=64</code> 再配置伸長を C と Wasm で同時検証。</li>
+                  <li><strong>4A (32 ビン分離フリーリスト)</strong>: 物理ブロック列を状態キーに持ち、BFS（<code>depth=7, states=240</code>）自体で reuse・split・前方/後方/両側結合・<code>seenAlloc</code> ガード付き末尾回収を通過。毎ステップ Wasm 線形メモリ上の物理 <code>triad_blk</code> 連結リストと 32 ビン <code>triad_fnode</code> 双方向フリーリストを直走査し、32 KiB 確保による <code>memory.grow</code> と <code>lim=16u</code> bin-7 両側境界（16 番目ヒット / 17 番目スキップ＋bin 8 フォールバック）を直接検証。</li>
+                  <li><strong>4B (<code>Vec&lt;u8&gt;</code> 交互伸長)</strong>: <code>initCaps</code>・<code>caps</code>・<code>clear</code>・<code>dispose</code> 再利用を <code>stateKey</code> に含めて BFS で網羅し、片側 <code>undefined</code> 検出と Wasm 専用 in-place (<code>nextCap &lt;= 16</code>) / relocating (<code>nextCap &gt;= 64</code>) 証人を分離計上。75,000B 交互 <code>push</code> では期待式 <code>(idx * 31 + 3) &amp; 0xff</code> / <code>(idx * 17 + 11) &amp; 0xff</code> との直接照合を含め <code>memory.grow</code> 跨ぎ C vs Wasm 差動を実行。</li>
                 </ul>
               </div>
             </details>
@@ -1667,8 +1666,8 @@
               <div class="suite-body">
                 <p class="suite-summary-line">一言でいうと: Node-API を外した純 C コアに、モデルが生成した乱数手順をそのまま流して未定義動作やメモリリークがゼロかを検査します。</p>
                 <ul>
-                  <li><strong>厳格ビルド</strong>: <code>-std=gnu11 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror</code>＋<code>detect_leaks=1</code>（GCC と Clang 両方で通過）。</li>
-                  <li><strong>モデル駆動リプレイ</strong>: <code>makePoolModel</code> (4×50) / <code>makeArenaModel</code> (4×50) と多段 <code>OwnedStruct</code>/<code>Vec</code>/<code>realloc</code> 全要素検証/トラップ巻き戻し乱数 (4×35) を実行し、全終了時 <code>ctx.live_allocs == 0</code> を確認。</li>
+                  <li><strong>厳格ビルド</strong>: <code>-std=gnu11 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror</code>＋<code>detect_leaks=1</code>（GCC と Clang 両方で通過、明示タイムアウト 30s）。</li>
+                  <li><strong>全 3 部モデル駆動リプレイ</strong>: <code>makePoolModel</code>（<code>cap=0</code> + <code>cap=3</code>、<code>abaStaleT011</code>/<code>oldPoolOccupiedT011</code> 証人）、<code>makeArenaModel</code>（<code>cap=0</code> + <code>cap=27</code>、<code>zeroLenAlignedPadding</code>/<code>zeroLenAlignOverflow</code>/<code>nonZeroWriteOk</code>/<code>oobWriteT002</code> 証人）、および共有 <code>makeNestedModel</code>（<code>popRbViaView</code>/<code>clearRbViaView</code> 含む全ステップ <code>ctx.live_allocs</code> 照合）を実行し、全終了時 <code>ctx.live_allocs == 0</code> を確認。</li>
                 </ul>
               </div>
             </details>
@@ -1680,7 +1679,7 @@
 
           <div tabindex="0" role="region" aria-labelledby="cap-files" class="table-wrapper">
             <table class="tbl-files">
-              <caption id="cap-files">今回追加した MBT ファイル一覧 (計 10 ファイル / 5,261 行)</caption>
+              <caption id="cap-files">MBT ファイル一覧 (計 10 ファイル / 7,932 行)</caption>
               <thead>
                 <tr>
                   <th scope="col">ファイルパス</th>
@@ -1691,53 +1690,53 @@
               <tbody>
                 <tr>
                   <th scope="row"><code>packages/compiler/test/mbt.ts</code></th>
-                  <td>776</td>
-                  <td>汎用状態機械ハーネス（BFS・乱数 MBT・<code>isActionEnabled</code> 縮小・整形器）</td>
+                  <td>874</td>
+                  <td>汎用状態機械ハーネス（4 パス BFS・フロンティア優先被覆・リプレイ率集計・乱数 MBT・スライディング縮小・重複ターゲット拒否）</td>
                 </tr>
                 <tr>
                   <th scope="row"><code>packages/compiler/test/mbt-state-machines.test.ts</code></th>
-                  <td>34</td>
-                  <td>Vitest エントリポイント（共有 <code>beforeAll</code> ビルド＋全スイート登録）</td>
+                  <td>35</td>
+                  <td>Vitest エントリポイント（60s タイムアウト付き共有 <code>beforeAll</code>＋<code>vt</code> 注入で全 7 スイート登録）</td>
                 </tr>
                 <tr>
                   <th scope="row"><code>packages/compiler/test/mbt/fixtures.ts</code></th>
-                  <td>325</td>
-                  <td>共有 <code>MBT_RUNTIME_SOURCE</code>・IR/C/Wasm 1 回コンパイル・<code>live_allocs</code> 整合ヘルパ</td>
+                  <td>353</td>
+                  <td>共有 <code>MBT_RUNTIME_SOURCE</code>・IR/C/Wasm 1 回コンパイル・<code>VitestApi</code> 型・<code>live_allocs</code> 整合ヘルパ</td>
                 </tr>
                 <tr>
                   <th scope="row"><code>packages/compiler/test/mbt/engine-self-test.ts</code></th>
-                  <td>631</td>
-                  <td>Suite 0: エンジン自己検証・回帰 6 テスト</td>
+                  <td>1,495</td>
+                  <td>Suite 0: エンジン自己検証・回帰 8 テスト（複数ターゲット・非単射キー・予算保護・スライディング縮小・フロンティア被覆・Pool/Arena 縮小含む）</td>
                 </tr>
                 <tr>
                   <th scope="row"><code>packages/compiler/test/mbt/pool.ts</code></th>
-                  <td>443</td>
-                  <td>Suite 1: <code>Pool&lt;i32&gt;</code> LIFO / ABA / <code>T011</code> / <code>T008</code> モデル・ターゲット</td>
+                  <td>631</td>
+                  <td>Suite 1: <code>Pool&lt;i32&gt;</code> ABA 非衝突キー・<code>tokId</code>・<code>cap=0</code> managed+strict・depth 5 <code>abaStaleT011</code>/<code>oldPoolOccupiedT011</code></td>
                 </tr>
                 <tr>
                   <th scope="row"><code>packages/compiler/test/mbt/lifecycle.ts</code></th>
-                  <td>933</td>
-                  <td>Suite 2: <code>Vec</code> / <code>Slice</code> / <code>OwnedStruct</code> ライフサイクルと <code>T013</code></td>
+                  <td>1,111</td>
+                  <td>Suite 2: <code>Vec</code> / <code>Slice</code> / <code>OwnedStruct</code> ライフサイクル・非空分離コピー証人・非空再確保証人・BFS/Random 証人分離・<code>T013</code></td>
                 </tr>
                 <tr>
                   <th scope="row"><code>packages/compiler/test/mbt/nested-lifecycle.ts</code></th>
-                  <td>566</td>
-                  <td>Suite 2B: 多段構造・<code>readonly</code>・<code>Option</code>/<code>Result</code> 原子的ムーブ・JS 再入</td>
+                  <td>884</td>
+                  <td>Suite 2B: 多段構造・<code>topInst</code>/<code>rbInst</code> 再生成区別・<code>rbSliceEpoch</code> 差分厳格証人・真の Phase 2 再入・BFS/Random 証人分離</td>
                 </tr>
                 <tr>
                   <th scope="row"><code>packages/compiler/test/mbt/arena.ts</code></th>
-                  <td>464</td>
-                  <td>Suite 3: <code>Arena</code> 混在アラインメント・長さ 0・世代リセット</td>
+                  <td>628</td>
+                  <td>Suite 3: <code>Arena</code> 混在アラインメント・<code>recreate</code> 区別・型安全な明示 <code>bufId</code> 縮小・<code>arenaResetStrict</code>・<code>len=0</code> パディング・非 0/OOB 書込</td>
                 </tr>
                 <tr>
                   <th scope="row"><code>packages/compiler/test/mbt/wasm-allocator.ts</code></th>
-                  <td>511</td>
-                  <td>Suite 4: Wasm 32 ビンアロケータ（<code>lim=16u</code> 証人含む）と <code>triad_realloc</code></td>
+                  <td>1,108</td>
+                  <td>Suite 4: 物理 <code>triad_blk</code>＋32 ビン <code>triad_fnode</code> 検証・BFS 結合/分割・<code>memory.grow</code>・<code>lim=16u</code> 両側境界と <code>triad_realloc</code></td>
                 </tr>
                 <tr>
                   <th scope="row"><code>packages/compiler/test/mbt/asan-replay.ts</code></th>
-                  <td>578</td>
-                  <td>Suite 5: スタンドアロン純 C <code>ASan+UBSan+LSan</code> モデル駆動リプレイ</td>
+                  <td>813</td>
+                  <td>Suite 5: <code>cap=0</code> 含む純 C <code>ASan+UBSan+LSan</code> モデル駆動リプレイ（Pool/Arena/Nested 全共有・全エッジ証人アサート）</td>
                 </tr>
               </tbody>
             </table>
@@ -1753,7 +1752,7 @@ pnpm test</code></pre>
           <div class="callout">
             <h4>現在の適用境界と次のステップ</h4>
             <ul>
-              <li><strong>有界モデル検査の前提</strong>: 各スイートの BFS は小容量・有限深さ（<code>maxDepth=3..5</code>、<code>maxStates=20..160</code>）に絞っており、無界状態空間の数学的証明ではありません（固定シード乱数と併用して補完）。</li>
+              <li><strong>有界モデル検査の前提</strong>: 各スイートの BFS は小容量・有限深さ（<code>maxDepth=3..7</code>、<code>maxStates=32..240</code>）に絞っており、無界状態空間の数学的証明ではありません（固定シード乱数と併用して補完）。</li>
               <li><strong>今回のスコープ外</strong>: GC ファイナライザ回収（<code>FinalizationRegistry</code> / N-API Finalizer）、<code>UINT32_MAX</code> 世代ラップアラウンド、実 OOM (<code>T006</code>)、およびコンパイラフロントエンドの静的解析 CFG（<code>strict-ownership.ts</code> / <code>ir-lower.ts</code>）自体は今回の MBT 対象外です。</li>
               <li><strong>今後の展開</strong>: Stage 3（<code>Spawn</code> / <code>Ring</code> の並行・割り込み状態遷移）および Stage 4（<code>@triad/core</code> 公開 <code>forAll</code> と NDJSON レポート統合）の基盤としてそのまま活用できます。</li>
             </ul>
@@ -1782,7 +1781,7 @@ pnpm test</code></pre>
       }
 
       /* ----------------------------------------------------------------
-       * 1. Ticket-Selling Model (mirrors Zenn article: 3 users, stock=2)
+       * 1. Ticket-Selling Model (classic concurrency example: 3 users, stock=2)
        * ---------------------------------------------------------------- */
       const TICKET_USERS = ["alice", "bob", "carol"];
       const TICKET_INITIAL_STOCK = 2;
@@ -1918,25 +1917,32 @@ pnpm test</code></pre>
               const originalSteps = initial.steps.length;
               let bestTrace = trace.slice(0, originalSteps);
               let bestSteps = initial.steps;
-              let chunk = Math.max(1, Math.floor(bestTrace.length / 2));
-              while (chunk >= 1 && bestTrace.length > 1) {
-                let reduced = false;
-                for (let start = 0; start < bestTrace.length; ) {
-                  const end = Math.min(bestTrace.length, start + chunk);
-                  const cand = [...bestTrace.slice(0, start), ...bestTrace.slice(end)];
-                  if (cand.length > 0 && cand.length < bestTrace.length) {
-                    const r = replayTicket(model, cand);
-                    if (r.enabled && !r.ok) {
-                      bestTrace = cand.slice(0, r.steps.length);
-                      bestSteps = r.steps;
-                      reduced = true;
-                      chunk = Math.min(chunk, Math.max(1, Math.floor(bestTrace.length / 2)));
-                      continue;
+              let anyReduced = true;
+              while (anyReduced && bestTrace.length > 1) {
+                anyReduced = false;
+                let chunk = Math.max(1, Math.floor(bestTrace.length / 2));
+                while (chunk >= 1 && bestTrace.length > 1) {
+                  let reduced = false;
+                  for (let start = 0; start < bestTrace.length && bestTrace.length > 1; ) {
+                    const step = chunk <= 2 ? 1 : chunk;
+                    const end = Math.min(bestTrace.length, start + chunk);
+                    if (step === 1 && end - start < chunk) break;
+                    const cand = [...bestTrace.slice(0, start), ...bestTrace.slice(end)];
+                    if (cand.length > 0 && cand.length < bestTrace.length) {
+                      const r = replayTicket(model, cand);
+                      if (r.enabled && !r.ok) {
+                        bestTrace = cand.slice(0, r.steps.length);
+                        bestSteps = r.steps;
+                        reduced = true;
+                        anyReduced = true;
+                        chunk = Math.min(chunk, Math.max(1, Math.floor(bestTrace.length / 2)));
+                        continue;
+                      }
                     }
+                    start += step;
                   }
-                  start += chunk;
+                  if (!reduced) chunk = chunk === 3 ? 2 : Math.floor(chunk / 2);
                 }
-                if (!reduced) chunk = Math.floor(chunk / 2);
               }
               return {
                 ok: false,
@@ -1981,23 +1987,31 @@ pnpm test</code></pre>
         stateKey(s) {
           return [0, 1].map((p) => {
             const pm = s.pools[p];
-            const live = s.tokens
-              .filter((t) => t.poolIdx === p && t.poolId === pm.poolId && t.alive)
-              .map((t) => `${t.index}:${t.val}`)
-              .join(".");
-            const stale = s.tokens.some((t) => t.poolIdx === p && !t.alive) ? "S" : "-";
-            return `${pm.alive ? "A" : "D"}[${live}]${stale}`;
+            const liveSlots = new Set(
+              s.tokens.filter((t) => t.poolIdx === p && t.poolId === pm.poolId && t.alive).map((t) => t.index),
+            );
+            const staleSameSlots = new Set(
+              s.tokens.filter((t) => t.poolIdx === p && t.poolId === pm.poolId && !t.alive).map((t) => t.index),
+            );
+            let slots = "";
+            for (let i = 0; i < 2; i++) {
+              slots += liveSlots.has(i) ? (staleSameSlots.has(i) ? "B" : "L") : staleSameSlots.has(i) ? "e" : ".";
+            }
+            const oldP = s.tokens.some((t) => t.poolIdx === p && t.poolId !== pm.poolId) ? "P" : "-";
+            const rec = pm.poolId > 2 ? "R" : "O";
+            return `${pm.alive ? "A" : "D"}${rec}[${slots}]${oldP}`;
           }).join("|");
         },
         isActionEnabled(s, a) {
           if (a.op === "recreate") return !s.pools[a.pool].alive;
-          if (a.op === "insert" || a.op === "dispose") return true;
+          if (a.op === "dispose") return true;
+          if (a.op === "insert") return !s.tokens.some((t) => t.id === a.tokId);
           return s.tokens.some((t) => t.id === a.tok);
         },
         actions(s) {
           const acts = [];
           for (const p of [0, 1]) {
-            acts.push({ op: "insert", pool: p, val: 10 + s.nextTokenId });
+            acts.push({ op: "insert", pool: p, val: 10 + s.nextTokenId, tokId: s.nextTokenId });
             const pm = s.pools[p];
             const liveMine = s.tokens.filter((t) => t.poolIdx === p && t.poolId === pm.poolId && t.alive);
             const staleMine = s.tokens.filter((t) => t.poolIdx === p && !t.alive);
@@ -2032,9 +2046,9 @@ pnpm test</code></pre>
             const gen = pm.gens[idx];
             const nextPools = [s.pools[0], s.pools[1]];
             nextPools[a.pool] = { ...pm, freeStack: pm.freeStack.slice(0, -1) };
-            const tok = { id: s.nextTokenId, poolIdx: a.pool, poolId: pm.poolId, index: idx, gen, alive: true, val: a.val };
+            const tok = { id: a.tokId, poolIdx: a.pool, poolId: pm.poolId, index: idx, gen, alive: true, val: a.val };
             return {
-              next: { ...s, pools: nextPools, nextTokenId: s.nextTokenId + 1, tokens: [...s.tokens, tok] },
+              next: { ...s, pools: nextPools, nextTokenId: Math.max(s.nextTokenId, a.tokId + 1), tokens: [...s.tokens, tok] },
               outcome: { kind: "ok", value: { poolId: pm.poolId, index: idx, gen } },
             };
           }
@@ -2050,7 +2064,7 @@ pnpm test</code></pre>
           return { next: { ...s, pools: nextPools, tokens: nextTokens }, outcome: { kind: "ok", value: tok.val } };
         },
         formatAction(a) {
-          if (a.op === "insert") return `P${a.pool}.insert(${a.val})`;
+          if (a.op === "insert") return `P${a.pool}.insert(${a.val})->h${a.tokId}`;
           if (a.op === "get") return `P${a.pool}.get(h${a.tok})`;
           if (a.op === "remove") return `P${a.pool}.remove(h${a.tok})`;
           if (a.op === "recreate") return `P${a.pool}.recreate()`;
@@ -2064,7 +2078,7 @@ pnpm test</code></pre>
           { alive: true, poolId: 2, gens: [1, 1], occ: [false, false], vals: [0, 0], freeStack: [1, 0] },
         ];
         let nextPoolId = 3;
-        const handles = [];
+        const handles = new Map();
         return {
           exec(a) {
             if (a.op === "recreate") {
@@ -2084,10 +2098,10 @@ pnpm test</code></pre>
               p.occ[idx] = true;
               p.vals[idx] = a.val;
               const h = { poolId: p.poolId, index: idx, gen };
-              handles.push(h);
+              handles.set(a.tokId, h);
               return { kind: "ok", value: h };
             }
-            const h = handles[a.tok];
+            const h = handles.get(a.tok);
             if (a.op === "get") {
               const poolOk = mode === "pool-cross" ? true : h.poolId === p.poolId;
               const genOk = mode === "pool-aba" ? true : p.gens[h.index] === h.gen;
@@ -2201,25 +2215,32 @@ pnpm test</code></pre>
             const originalSteps = res.steps.length;
             let bestTrace = trace.slice(0, originalSteps);
             let bestSteps = res.steps;
-            let chunk = Math.max(1, Math.floor(bestTrace.length / 2));
-            while (chunk >= 1 && bestTrace.length > 1) {
-              let reduced = false;
-              for (let start = 0; start < bestTrace.length; ) {
-                const end = Math.min(bestTrace.length, start + chunk);
-                const cand = [...bestTrace.slice(0, start), ...bestTrace.slice(end)];
-                if (cand.length > 0 && cand.length < bestTrace.length && isEnabledPoolTrace(cand)) {
-                  const r = replayPool(cand, mode);
-                  if (!r.ok) {
-                    bestTrace = cand.slice(0, r.steps.length);
-                    bestSteps = r.steps;
-                    reduced = true;
-                    chunk = Math.min(chunk, Math.max(1, Math.floor(bestTrace.length / 2)));
-                    continue;
+            let anyReduced = true;
+            while (anyReduced && bestTrace.length > 1) {
+              anyReduced = false;
+              let chunk = Math.max(1, Math.floor(bestTrace.length / 2));
+              while (chunk >= 1 && bestTrace.length > 1) {
+                let reduced = false;
+                for (let start = 0; start < bestTrace.length && bestTrace.length > 1; ) {
+                  const step = chunk <= 2 ? 1 : chunk;
+                  const end = Math.min(bestTrace.length, start + chunk);
+                  if (step === 1 && end - start < chunk) break;
+                  const cand = [...bestTrace.slice(0, start), ...bestTrace.slice(end)];
+                  if (cand.length > 0 && cand.length < bestTrace.length && isEnabledPoolTrace(cand)) {
+                    const r = replayPool(cand, mode);
+                    if (!r.ok) {
+                      bestTrace = cand.slice(0, r.steps.length);
+                      bestSteps = r.steps;
+                      reduced = true;
+                      anyReduced = true;
+                      chunk = Math.min(chunk, Math.max(1, Math.floor(bestTrace.length / 2)));
+                      continue;
+                    }
                   }
+                  start += step;
                 }
-                start += chunk;
+                if (!reduced) chunk = chunk === 3 ? 2 : Math.floor(chunk / 2);
               }
-              if (!reduced) chunk = Math.floor(chunk / 2);
             }
             return {
               ok: false,

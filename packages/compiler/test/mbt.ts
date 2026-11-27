@@ -103,6 +103,8 @@ export interface ExploreOptions {
 export interface ExploreStats<A> {
   readonly statesExplored: number;
   readonly transitionsExplored: number;
+  readonly transitionsReplayed: number;
+  readonly transitionsDropped: number;
   readonly maxDepthReached: number;
   readonly truncated: boolean;
   readonly leavesTruncated: boolean;
@@ -126,6 +128,8 @@ export interface RandomMbtStats {
 export interface ExhaustiveMbtStats {
   readonly statesExplored: number;
   readonly transitionsExplored: number;
+  readonly transitionsReplayed: number;
+  readonly transitionsDropped: number;
   readonly maxDepthReached: number;
   readonly truncated: boolean;
   readonly leavesTruncated: boolean;
@@ -270,6 +274,8 @@ export function exploreFiniteStates<S, A, O>(
   }
 
   interface Node {
+    readonly id: number;
+    readonly parent: Node | null;
     readonly state: S;
     readonly key: string;
     readonly trace: readonly A[];
@@ -279,8 +285,15 @@ export function exploreFiniteStates<S, A, O>(
     selfLoops: A[];
   }
 
+  interface EdgeTrace {
+    readonly parent: Node;
+    readonly trace: readonly A[];
+  }
+
   const initKey = model.stateKey(initState);
   const root: Node = {
+    id: 0,
+    parent: null,
     state: initState,
     key: initKey,
     trace: [],
@@ -291,7 +304,10 @@ export function exploreFiniteStates<S, A, O>(
   };
   const visited = new Set<string>([initKey]);
   const queue: Node[] = [root];
-  const backEdgeTraces: (readonly A[])[] = [];
+  const seenFrontierKeys = new Set<string>();
+  const primaryFrontierEdges: EdgeTrace[] = [];
+  const secondaryFrontierEdges: EdgeTrace[] = [];
+  const backEdges: EdgeTrace[] = [];
   const coverEdges = opts.coverEdges ?? true;
   const maxReplayTraces = opts.maxReplayTraces ?? 250;
 
@@ -299,7 +315,7 @@ export function exploreFiniteStates<S, A, O>(
   let transitionsExplored = 0;
   let maxDepthReached = 0;
   let truncated = false;
-  let backEdgesTruncated = false;
+  let edgesTruncated = false;
 
   while (head < queue.length) {
     const cur = queue[head++]!;
@@ -338,10 +354,26 @@ export function exploreFiniteStates<S, A, O>(
       } else if (!visited.has(nextKey)) {
         if (visited.size >= opts.maxStates) {
           truncated = true;
+          if (coverEdges) {
+            if (!seenFrontierKeys.has(nextKey)) {
+              seenFrontierKeys.add(nextKey);
+              if (primaryFrontierEdges.length < maxReplayTraces) {
+                primaryFrontierEdges.push({ parent: cur, trace: [...cur.trace, action] });
+              } else {
+                edgesTruncated = true;
+              }
+            } else if (primaryFrontierEdges.length + secondaryFrontierEdges.length < maxReplayTraces) {
+              secondaryFrontierEdges.push({ parent: cur, trace: [...cur.trace, action] });
+            } else {
+              edgesTruncated = true;
+            }
+          }
         } else {
           visited.add(nextKey);
           cur.hasTreeChild = true;
           queue.push({
+            id: queue.length,
+            parent: cur,
             state: next,
             key: nextKey,
             trace: [...cur.trace, action],
@@ -352,23 +384,33 @@ export function exploreFiniteStates<S, A, O>(
           });
         }
       } else if (coverEdges) {
-        if (backEdgeTraces.length < maxReplayTraces) {
-          backEdgeTraces.push([...cur.trace, action]);
+        if (backEdges.length < maxReplayTraces) {
+          backEdges.push({ parent: cur, trace: [...cur.trace, action] });
         } else {
-          backEdgesTruncated = true;
+          edgesTruncated = true;
         }
       }
     }
   }
 
   // Build compact covering traces in strict priority order so spanning-tree leaves (100% of
-  // discovered states) are never evicted by internal self-loop probes or back-edges:
+  // discovered states) are never evicted by internal self-loop probes, frontier edges, or back-edges:
   //   1. BFS spanning-tree leaves (with any self-loops on that leaf appended)
   //   2. Internal nodes with self-loops
-  //   3. Back-edges
+  //   3. Frontier edges (transitions reaching unseen states past maxStates)
+  //   4. Back-edges (transitions to already-visited states)
   const coveringTraces: (readonly A[])[] = [];
+  const coveredNodes = new Set<number>();
+  const markPath = (node: Node): void => {
+    let cur: Node | null = node;
+    while (cur !== null && !coveredNodes.has(cur.id)) {
+      coveredNodes.add(cur.id);
+      cur = cur.parent;
+    }
+  };
   let leavesTruncated = false;
-  let tracesTruncated = backEdgesTruncated;
+  let tracesTruncated = edgesTruncated;
+  let extraTransitionsReplayed = 0;
 
   for (const node of queue) {
     if (node.hasTreeChild) continue;
@@ -380,6 +422,8 @@ export function exploreFiniteStates<S, A, O>(
       break;
     }
     coveringTraces.push(t);
+    markPath(node);
+    extraTransitionsReplayed += node.selfLoops.length;
   }
   if (coverEdges) {
     for (const node of queue) {
@@ -389,20 +433,48 @@ export function exploreFiniteStates<S, A, O>(
         break;
       }
       coveringTraces.push([...node.trace, ...node.selfLoops]);
+      markPath(node);
+      extraTransitionsReplayed += node.selfLoops.length;
     }
-    for (const bt of backEdgeTraces) {
+    for (const fe of primaryFrontierEdges) {
       if (coveringTraces.length >= maxReplayTraces) {
         tracesTruncated = true;
         break;
       }
-      coveringTraces.push(bt);
+      coveringTraces.push(fe.trace);
+      markPath(fe.parent);
+      extraTransitionsReplayed++;
+    }
+    for (const fe of secondaryFrontierEdges) {
+      if (coveringTraces.length >= maxReplayTraces) {
+        tracesTruncated = true;
+        break;
+      }
+      coveringTraces.push(fe.trace);
+      markPath(fe.parent);
+      extraTransitionsReplayed++;
+    }
+    for (const be of backEdges) {
+      if (coveringTraces.length >= maxReplayTraces) {
+        tracesTruncated = true;
+        break;
+      }
+      coveringTraces.push(be.trace);
+      markPath(be.parent);
+      extraTransitionsReplayed++;
     }
   }
   if (coveringTraces.length === 0) coveringTraces.push([]);
 
+  const treeEdgesReplayed = coveredNodes.size - (coveredNodes.has(0) ? 1 : 0);
+  const transitionsReplayed = treeEdgesReplayed + extraTransitionsReplayed;
+  const transitionsDropped = transitionsExplored - transitionsReplayed;
+
   return {
     statesExplored: visited.size,
     transitionsExplored,
+    transitionsReplayed,
+    transitionsDropped,
     maxDepthReached,
     truncated,
     leavesTruncated,
@@ -444,6 +516,14 @@ export function replayTrace<S, A, O>(
   let clean = false;
 
   try {
+    const seenTargetNames = new Set<string>();
+    for (const target of targets) {
+      if (seenTargetNames.has(target.name)) {
+        throw new Error(`[MBT:${model.name}] duplicate target name '${target.name}'`);
+      }
+      seenTargetNames.add(target.name);
+    }
+
     for (const target of targets) {
       let viol: string | undefined;
       try {
@@ -482,7 +562,25 @@ export function replayTrace<S, A, O>(
     for (let i = 0; i < trace.length; i++) {
       const action = trace[i]!;
       const { next, outcome: expected } = model.step(state, action);
-      const actuals: Record<string, O> = {};
+      const invFail = checkModelInvariants(model, next);
+      if (invFail) {
+        history.push({ step: i + 1, action, expected });
+        state = next;
+        throw new MbtError<A, O>(
+          {
+            model: model.name,
+            kind: "model-invariant",
+            reason: `${invFail} at step ${i + 1}`,
+            seed: meta?.seed,
+            originalSteps: meta?.originalSteps,
+            trace: history,
+            finalState: model.formatState?.(state),
+          },
+          model.formatAction,
+        );
+      }
+
+      const actuals = Object.create(null) as Record<string, O>;
       for (const target of targets) {
         try {
           actuals[target.name] = target.exec(action);
@@ -511,22 +609,6 @@ export function replayTrace<S, A, O>(
       };
       history.push(entry);
       state = next;
-
-      const invFail = checkModelInvariants(model, state);
-      if (invFail) {
-        throw new MbtError<A, O>(
-          {
-            model: model.name,
-            kind: "model-invariant",
-            reason: `${invFail} at step ${entry.step}`,
-            seed: meta?.seed,
-            originalSteps: meta?.originalSteps,
-            trace: history,
-            finalState: model.formatState?.(state),
-          },
-          model.formatAction,
-        );
-      }
 
       for (const target of targets) {
         const actual = actuals[target.name]!;
@@ -625,6 +707,8 @@ export function runExhaustiveMbt<S, A, O>(
   return {
     statesExplored: stats.statesExplored,
     transitionsExplored: stats.transitionsExplored,
+    transitionsReplayed: stats.transitionsReplayed,
+    transitionsDropped: stats.transitionsDropped,
     maxDepthReached: stats.maxDepthReached,
     truncated: stats.truncated,
     leavesTruncated: stats.leavesTruncated,
@@ -634,10 +718,14 @@ export function runExhaustiveMbt<S, A, O>(
   };
 }
 
-function isEnabledTrace<S, A, O>(model: StateMachineModel<S, A, O>, trace: readonly A[]): boolean {
-  const keyFn = model.actionKey ?? model.formatAction ?? defaultFormat;
+function isEnabledTrace<S, A, O>(
+  model: StateMachineModel<S, A, O>,
+  trace: readonly A[],
+  expectModelInvariantBreach: boolean,
+): boolean {
+  const keyFn = model.actionKey ?? defaultFormat;
   let s = model.init();
-  if (checkModelInvariants(model, s)) return true;
+  if (checkModelInvariants(model, s)) return expectModelInvariantBreach;
   for (const a of trace) {
     if (model.isActionEnabled) {
       if (!model.isActionEnabled(s, a)) return false;
@@ -647,10 +735,12 @@ function isEnabledTrace<S, A, O>(model: StateMachineModel<S, A, O>, trace: reado
       if (!enabled.some((cand) => keyFn(cand) === want)) return false;
     }
     s = model.step(s, a).next;
-    // Stop cleanly on invariant breach: replayTrace reports it immediately without executing trailing steps.
-    if (checkModelInvariants(model, s)) return true;
+    // On invariant breach, replayTrace aborts immediately with "model-invariant":
+    // accept early when shrinking a model-invariant failure, otherwise reject to avoid a wasted attempt.
+    if (checkModelInvariants(model, s)) return expectModelInvariantBreach;
   }
-  return true;
+  // When shrinking a model-invariant failure, a candidate that never breaches any invariant cannot reproduce it.
+  return !expectModelInvariantBreach;
 }
 
 function shrinkFailingTrace<S, A, O>(
@@ -665,7 +755,7 @@ function shrinkFailingTrace<S, A, O>(
   let bestTrace = initialTrace.slice(0, originalSteps);
   let bestErr = initialErr;
   const targetKind = initialErr.failure.kind;
-  const keyFn = model.actionKey ?? model.formatAction ?? defaultFormat;
+  const keyFn = model.actionKey ?? defaultFormat;
   const tried = new Set<string>([bestTrace.map(keyFn).join("\0")]);
   let attempts = 0;
 
@@ -674,7 +764,7 @@ function shrinkFailingTrace<S, A, O>(
     const sig = cand.map(keyFn).join("\0");
     if (tried.has(sig)) return false;
     tried.add(sig);
-    if (!isEnabledTrace(model, cand)) return false;
+    if (!isEnabledTrace(model, cand, targetKind === "model-invariant")) return false;
     attempts++;
     try {
       replayTrace(model, cand, createTargets, { seed, originalSteps });
@@ -691,25 +781,33 @@ function shrinkFailingTrace<S, A, O>(
   };
 
   // Probe the empty trace first so 0-step-reproducible teardown/init failures shrink immediately to [].
-  if (bestTrace.length > 0) {
+  // Skip outcome-mismatch (requires >= 1 action) and model-invariant (init() already passed when trace.length > 0).
+  if (bestTrace.length > 0 && targetKind !== "outcome-mismatch" && targetKind !== "model-invariant") {
     tryCandidate([]);
   }
 
-  // Delta-debugging chunk deletion down to single-step removal until fixed point.
-  let chunk = Math.max(1, Math.floor(bestTrace.length / 2));
-  while (chunk >= 1 && attempts < maxAttempts && bestTrace.length > 1) {
-    let reduced = false;
-    for (let start = 0; start < bestTrace.length && attempts < maxAttempts; ) {
-      const end = Math.min(bestTrace.length, start + chunk);
-      const cand = [...bestTrace.slice(0, start), ...bestTrace.slice(end)];
-      if (tryCandidate(cand)) {
-        reduced = true;
-        chunk = Math.min(chunk, Math.max(1, Math.floor(bestTrace.length / 2)));
-      } else {
-        start += chunk;
+  // Delta-debugging chunk deletion with sliding-window passes for small chunks (chunk <= 2) until fixed point.
+  let anyReduced = true;
+  while (anyReduced && attempts < maxAttempts && bestTrace.length > 1) {
+    anyReduced = false;
+    let chunk = Math.max(1, Math.floor(bestTrace.length / 2));
+    while (chunk >= 1 && attempts < maxAttempts && bestTrace.length > 1) {
+      let reduced = false;
+      for (let start = 0; start < bestTrace.length && attempts < maxAttempts && bestTrace.length > 1; ) {
+        const step = chunk <= 2 ? 1 : chunk;
+        const end = Math.min(bestTrace.length, start + chunk);
+        if (step === 1 && end - start < chunk) break;
+        const cand = [...bestTrace.slice(0, start), ...bestTrace.slice(end)];
+        if (tryCandidate(cand)) {
+          reduced = true;
+          anyReduced = true;
+          chunk = Math.min(chunk, Math.max(1, Math.floor(bestTrace.length / 2)));
+        } else {
+          start += step;
+        }
       }
+      if (!reduced) chunk = chunk === 3 ? 2 : Math.floor(chunk / 2);
     }
-    if (!reduced) chunk = Math.floor(chunk / 2);
   }
 
   return new MbtError<A, O>(

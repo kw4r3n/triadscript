@@ -1,5 +1,4 @@
 // Suite 4: Freestanding Wasm 32-Bin Segregated Free-List Coalescing Allocator & triad_realloc
-import { describe, expect, test } from "vitest";
 import { createHostAlloc, trap, type Vec } from "@triad/core";
 import type { NativeAddon } from "../../src/index.ts";
 import {
@@ -11,15 +10,26 @@ import {
   type Outcome,
   type StateMachineModel,
 } from "../mbt.ts";
-import { checkAllocAccounting, type CompiledMbtFixtures } from "./fixtures.ts";
+import { checkAllocAccounting, type CompiledMbtFixtures, type VitestApi } from "./fixtures.ts";
 
 interface RawSlotModel {
   readonly size: number;
+  readonly req: number;
   readonly tag: number;
+}
+
+interface PhysBlockModel {
+  readonly id: number;
+  readonly req: number;
+  readonly free: boolean;
+  readonly slot: number | undefined;
 }
 
 interface RawAllocState {
   readonly slots: readonly (RawSlotModel | undefined)[];
+  readonly blocks: readonly PhysBlockModel[];
+  readonly freeBins: readonly (readonly number[])[];
+  readonly nextBlockId: number;
   readonly nextTag: number;
 }
 
@@ -42,56 +52,244 @@ interface RawWasmNamespace {
   ) => { readonly exports: RawWasmExports };
 }
 
+interface AllocatorWitnesses {
+  reuse: number;
+  split: number;
+  forwardCoalesce: number;
+  backwardCoalesce: number;
+  bothSidesCoalesce: number;
+  retracts: number;
+  memoryGrown: number;
+}
+
 const WasmNs = (globalThis as unknown as { readonly WebAssembly: RawWasmNamespace }).WebAssembly;
 
 function patternByte(tag: number, idx: number): number {
   return (tag * 37 + idx * 13 + 7) & 0xff;
 }
 
-function makeRawAllocModel(
+function alignReq(size: number): number {
+  return size === 0 ? 16 : (size + 15) & ~15;
+}
+
+function binOf(req: number): number {
+  return req <= 112 ? (req >> 4) - 1 : 31 - Math.clz32(req);
+}
+
+function emptyBins(): (readonly number[])[] {
+  return Array.from({ length: 32 }, () => []);
+}
+
+function binAdd(bins: number[][], req: number, id: number): void {
+  const k = binOf(req);
+  bins[k] = [id, ...bins[k]!];
+}
+
+function binDel(bins: number[][], req: number, id: number): void {
+  const k = binOf(req);
+  bins[k] = bins[k]!.filter((x) => x !== id);
+}
+
+function modelAllocBlock(
+  blocksIn: readonly PhysBlockModel[],
+  binsIn: readonly (readonly number[])[],
+  nextBlockId: number,
+  slot: number,
+  req: number,
+): { readonly blocks: readonly PhysBlockModel[]; readonly freeBins: readonly (readonly number[])[]; readonly nextBlockId: number } {
+  const blocks = [...blocksIn];
+  const bins = binsIn.map((b) => [...b]);
+  const k = binOf(req);
+  let chosenId: number | undefined;
+  const binK = bins[k]!;
+  if (binK.length > 0) {
+    if (k < 7) {
+      chosenId = binK[0];
+    } else {
+      const lim = Math.min(16, binK.length);
+      for (let i = 0; i < lim; i++) {
+        const id = binK[i]!;
+        const blk = blocks.find((b) => b.id === id)!;
+        if (blk.req >= req) {
+          chosenId = id;
+          break;
+        }
+      }
+    }
+  }
+  if (chosenId === undefined) {
+    for (let hi = k + 1; hi < 32; hi++) {
+      if (bins[hi]!.length > 0) {
+        chosenId = bins[hi]![0];
+        break;
+      }
+    }
+  }
+
+  let nid = nextBlockId;
+  if (chosenId !== undefined) {
+    const idx = blocks.findIndex((b) => b.id === chosenId);
+    const b = blocks[idx]!;
+    binDel(bins, b.req, b.id);
+    if (b.req - req >= 32) {
+      const remReq = b.req - req - 16;
+      const remId = nid++;
+      blocks.splice(
+        idx,
+        1,
+        { id: b.id, req, free: false, slot },
+        { id: remId, req: remReq, free: true, slot: undefined },
+      );
+      binAdd(bins, remReq, remId);
+    } else {
+      blocks[idx] = { id: b.id, req: b.req, free: false, slot };
+    }
+  } else {
+    blocks.push({ id: nid++, req, free: false, slot });
+  }
+  return { blocks, freeBins: bins, nextBlockId: nid };
+}
+
+function modelFreeBlock(
+  blocksIn: readonly PhysBlockModel[],
+  binsIn: readonly (readonly number[])[],
+  slot: number,
+): { readonly blocks: readonly PhysBlockModel[]; readonly freeBins: readonly (readonly number[])[] } {
+  const blocks = [...blocksIn];
+  const bins = binsIn.map((b) => [...b]);
+  let idx = blocks.findIndex((b) => !b.free && b.slot === slot);
+  if (idx < 0) return { blocks, freeBins: bins };
+  let cur: PhysBlockModel = { id: blocks[idx]!.id, req: blocks[idx]!.req, free: true, slot: undefined };
+  blocks[idx] = cur;
+
+  while (idx + 1 < blocks.length && blocks[idx + 1]!.free) {
+    const nx = blocks[idx + 1]!;
+    binDel(bins, nx.req, nx.id);
+    cur = { id: cur.id, req: cur.req + 16 + nx.req, free: true, slot: undefined };
+    blocks.splice(idx, 2, cur);
+  }
+  while (idx > 0 && blocks[idx - 1]!.free) {
+    const pv = blocks[idx - 1]!;
+    binDel(bins, pv.req, pv.id);
+    cur = { id: pv.id, req: pv.req + 16 + cur.req, free: true, slot: undefined };
+    blocks.splice(idx - 1, 2, cur);
+    idx--;
+  }
+  if (idx === blocks.length - 1) {
+    blocks.pop();
+  } else {
+    binAdd(bins, cur.req, cur.id);
+  }
+  return { blocks, freeBins: bins };
+}
+
+export function makeRawAllocModel(
   numSlots: number,
   sizes: readonly number[],
+  mode: "bfs" | "random",
 ): StateMachineModel<RawAllocState, RawAllocAction, "ok"> {
   return {
-    name: `WasmAllocator(slots=${numSlots})`,
-    init: () => ({ slots: Array.from({ length: numSlots }, () => undefined), nextTag: 1 }),
-    stateKey: (s) => s.slots.map((x) => (x ? String(x.size) : "-")).join(","),
+    name: `WasmAllocator(slots=${numSlots},${mode})`,
+    init: () => ({
+      slots: Array.from({ length: numSlots }, () => undefined),
+      blocks: [],
+      freeBins: emptyBins(),
+      nextBlockId: 1,
+      nextTag: 1,
+    }),
+    stateKey: (s) =>
+      s.blocks.length === 0
+        ? "EMPTY"
+        : s.blocks.map((b) => `${b.free ? "F" : "L"}${b.req}`).join(","),
+    isActionEnabled: (s, a) => {
+      if (a.op === "alloc") return s.slots[a.slot] === undefined;
+      if (a.op === "free") return s.slots[a.slot] !== undefined;
+      return s.slots.some((x) => x !== undefined);
+    },
     actions(s) {
       const acts: RawAllocAction[] = [];
       let live = 0;
+      const firstEmpty = s.slots.indexOf(undefined);
       for (let i = 0; i < numSlots; i++) {
         if (s.slots[i]) {
           live++;
           acts.push({ op: "free", slot: i });
-        } else {
+        } else if (mode === "random" || i === firstEmpty) {
+          // In BFS, allocating into the lowest empty slot removes symmetric slot-index permutations
+          // so BFS reaches depth 7 (split, forward/backward/both-sides coalesce, and tail retraction).
           for (const sz of sizes) {
             acts.push({ op: "alloc", slot: i, size: sz });
           }
+          if (mode === "bfs" && s.blocks.length === 0) {
+            acts.push({ op: "alloc", slot: i, size: 0 });
+          }
         }
       }
-      if (live >= 2) acts.push({ op: "freeAll" });
+      if (live >= 2 && (mode === "random" || live === numSlots)) acts.push({ op: "freeAll" });
       return acts;
     },
     step(s, a) {
       if (a.op === "alloc") {
-        const next = [...s.slots];
-        next[a.slot] = { size: a.size, tag: s.nextTag };
-        return { next: { slots: next, nextTag: s.nextTag + 1 }, outcome: "ok" };
+        const req = alignReq(a.size);
+        const nextSlots = [...s.slots];
+        nextSlots[a.slot] = { size: a.size, req, tag: s.nextTag };
+        const res = modelAllocBlock(s.blocks, s.freeBins, s.nextBlockId, a.slot, req);
+        return {
+          next: {
+            slots: nextSlots,
+            blocks: res.blocks,
+            freeBins: res.freeBins,
+            nextBlockId: res.nextBlockId,
+            nextTag: s.nextTag + 1,
+          },
+          outcome: "ok",
+        };
       }
       if (a.op === "free") {
-        const next = [...s.slots];
-        next[a.slot] = undefined;
-        return { next: { ...s, slots: next }, outcome: "ok" };
+        const nextSlots = [...s.slots];
+        nextSlots[a.slot] = undefined;
+        const res = modelFreeBlock(s.blocks, s.freeBins, a.slot);
+        return {
+          next: { ...s, slots: nextSlots, blocks: res.blocks, freeBins: res.freeBins },
+          outcome: "ok",
+        };
       }
       return {
-        next: { ...s, slots: Array.from({ length: numSlots }, () => undefined) },
+        next: {
+          ...s,
+          slots: Array.from({ length: numSlots }, () => undefined),
+          blocks: [],
+          freeBins: emptyBins(),
+        },
         outcome: "ok",
       };
     },
     invariants: [
       {
-        name: "validSizes",
-        check: (s) => s.slots.every((x) => x === undefined || x.size >= 0),
+        name: "noAdjacentFreeBlocks",
+        check: (s) => {
+          for (let i = 1; i < s.blocks.length; i++) {
+            if (s.blocks[i - 1]!.free && s.blocks[i]!.free) return false;
+          }
+          return true;
+        },
+      },
+      {
+        name: "tailNeverFree",
+        check: (s) => s.blocks.length === 0 || !s.blocks[s.blocks.length - 1]!.free,
+      },
+      {
+        name: "liveSlotsMatchBlocks",
+        check: (s) => {
+          const liveBlocks = s.blocks.filter((b) => !b.free);
+          const liveSlots = s.slots.map((v, idx) => (v ? { idx, req: v.req } : undefined)).filter((x) => x !== undefined);
+          if (liveBlocks.length !== liveSlots.length) return false;
+          for (const ls of liveSlots) {
+            const blk = liveBlocks.find((b) => b.slot === ls.idx);
+            if (!blk || blk.req < ls.req) return false;
+          }
+          return true;
+        },
       },
     ],
     formatAction: (a) =>
@@ -99,10 +297,113 @@ function makeRawAllocModel(
   };
 }
 
+interface PhysicalBlkView {
+  readonly hdr: number;
+  readonly size: number;
+  readonly free: number;
+  readonly prev: number;
+  readonly next: number;
+}
+
+function walkPhysicalBlocks(u32: Uint32Array, baseHdr: number, memBytes: number): PhysicalBlkView[] | string {
+  const out: PhysicalBlkView[] = [];
+  let cur = baseHdr;
+  let prev = 0;
+  let guard = 0;
+  while (cur !== 0) {
+    if (++guard > 4096) return "cycle or excessive length in triad_blk physical list";
+    if (cur % 16 !== 0 || cur + 16 > memBytes) {
+      return `corrupted triad_blk header ptr=0x${cur.toString(16)} (memBytes=${memBytes})`;
+    }
+    const size = u32[cur >>> 2]!;
+    const free = u32[(cur + 4) >>> 2]!;
+    const blkPrev = u32[(cur + 8) >>> 2]!;
+    const blkNext = u32[(cur + 12) >>> 2]!;
+    if (size < 16 || size % 16 !== 0) {
+      return `invalid triad_blk size=${size} at 0x${cur.toString(16)}`;
+    }
+    if (free !== 0 && free !== 1) {
+      return `invalid triad_blk free flag=${free} at 0x${cur.toString(16)}`;
+    }
+    if (blkPrev !== prev) {
+      return `triad_blk prev mismatch at 0x${cur.toString(16)}: got 0x${blkPrev.toString(16)}, expected 0x${prev.toString(16)}`;
+    }
+    if (cur + 16 + size > memBytes) {
+      return `triad_blk payload exceeds linear memory at 0x${cur.toString(16)} (size=${size})`;
+    }
+    if (blkNext !== 0 && blkNext !== cur + 16 + size) {
+      return `non-contiguous triad_blk next at 0x${cur.toString(16)}: got 0x${blkNext.toString(16)}, expected 0x${(cur + 16 + size).toString(16)}`;
+    }
+    if (out.length > 0 && out[out.length - 1]!.free === 1 && free === 1) {
+      return `adjacent free blocks not coalesced at 0x${out[out.length - 1]!.hdr.toString(16)} and 0x${cur.toString(16)}`;
+    }
+    out.push({ hdr: cur, size, free, prev: blkPrev, next: blkNext });
+    prev = cur;
+    cur = blkNext;
+  }
+
+  // Also validate the 32-bin segregated free-list (`triad_fnode` {fprev, fnext} at hdr+16) in Wasm linear memory:
+  // every free block must link only to same-bin free blocks with symmetric back-pointers, <=1 head per bin, and no cycles.
+  const freeByHdr = new Map<number, PhysicalBlkView>();
+  for (const b of out) {
+    if (b.free === 1) freeByHdr.set(b.hdr, b);
+  }
+  const headsPerBin = new Map<number, number[]>();
+  for (const b of freeByHdr.values()) {
+    const fprev = u32[(b.hdr + 16) >>> 2]!;
+    const fnext = u32[(b.hdr + 20) >>> 2]!;
+    const bin = binOf(b.size);
+    if (fprev === b.hdr || fnext === b.hdr) {
+      return `triad_fnode self-loop on free block 0x${b.hdr.toString(16)}`;
+    }
+    if (fprev === 0) {
+      const hs = headsPerBin.get(bin) ?? [];
+      hs.push(b.hdr);
+      headsPerBin.set(bin, hs);
+    } else {
+      const pb = freeByHdr.get(fprev);
+      if (!pb) return `triad_fnode fprev=0x${fprev.toString(16)} from 0x${b.hdr.toString(16)} is not a live free block`;
+      if (binOf(pb.size) !== bin) {
+        return `triad_fnode cross-bin fprev from 0x${b.hdr.toString(16)} (bin ${bin}) to 0x${fprev.toString(16)} (bin ${binOf(pb.size)})`;
+      }
+      if (u32[(fprev + 20) >>> 2]! !== b.hdr) {
+        return `triad_fnode asymmetric fprev->fnext at 0x${b.hdr.toString(16)}`;
+      }
+    }
+    if (fnext !== 0) {
+      const nb = freeByHdr.get(fnext);
+      if (!nb) return `triad_fnode fnext=0x${fnext.toString(16)} from 0x${b.hdr.toString(16)} is not a live free block`;
+      if (binOf(nb.size) !== bin) {
+        return `triad_fnode cross-bin fnext from 0x${b.hdr.toString(16)} (bin ${bin}) to 0x${fnext.toString(16)} (bin ${binOf(nb.size)})`;
+      }
+      if (u32[(fnext + 16) >>> 2]! !== b.hdr) {
+        return `triad_fnode asymmetric fnext->fprev at 0x${b.hdr.toString(16)}`;
+      }
+    }
+  }
+  const visitedFree = new Set<number>();
+  for (const [bin, heads] of headsPerBin) {
+    if (heads.length !== 1) {
+      return `bin ${bin} has ${heads.length} free-list heads (expected 1)`;
+    }
+    let node = heads[0]!;
+    while (node !== 0) {
+      if (visitedFree.has(node)) return `cycle detected in bin ${bin} free list at 0x${node.toString(16)}`;
+      visitedFree.add(node);
+      node = u32[(node + 20) >>> 2]!;
+    }
+  }
+  if (visitedFree.size !== freeByHdr.size) {
+    return `unreachable free block cycle: ${freeByHdr.size - visitedFree.size} free blocks not reachable from bin heads`;
+  }
+
+  return out;
+}
+
 function makeRawWasmAllocTarget(
   wasmMod: object,
   numSlots: number,
-  onRetract?: () => void,
+  w?: AllocatorWitnesses,
 ): MbtTarget<RawAllocState, RawAllocAction, "ok"> {
   const inst = new WasmNs.Instance(wasmMod, {
     env: { triad_fmod: (a: number, b: number) => a % b },
@@ -113,15 +414,41 @@ function makeRawWasmAllocTarget(
   // Measure baseline initial heap pointer once via alloc(16)+free.
   const basePtr = exp.triad_wasm_alloc(16) >>> 0;
   exp.triad_wasm_free(basePtr);
+  const baseHdr = basePtr - 16;
+  const initialMemBytes = exp.memory.buffer.byteLength;
   let nextTag = 1;
+  let seenAlloc = false;
 
   return {
     name: "WasmSegregatedAllocator",
     exec(a) {
       if (a.op === "alloc") {
+        // Snapshot free blocks before alloc so reuse and split are witnessed directly from Wasm headers.
+        const prevFreeSizes = new Map<number, number>();
+        if (live.some((x) => x !== undefined)) {
+          const u32Before = new Uint32Array(exp.memory.buffer);
+          const physBefore = walkPhysicalBlocks(u32Before, baseHdr, exp.memory.buffer.byteLength);
+          if (Array.isArray(physBefore)) {
+            for (const b of physBefore) {
+              if (b.free === 1) prevFreeSizes.set(b.hdr, b.size);
+            }
+          }
+        }
         const ptr = exp.triad_wasm_alloc(a.size) >>> 0;
         const tag = nextTag++;
         if (ptr === 0) throw new Error(`unexpected NULL from triad_wasm_alloc(${a.size})`);
+        seenAlloc = true;
+        if (w) {
+          const hdr = ptr - 16;
+          const prevSz = prevFreeSizes.get(hdr);
+          if (prevSz !== undefined) {
+            w.reuse++;
+            const u32After = new Uint32Array(exp.memory.buffer);
+            const newSz = u32After[hdr >>> 2]!;
+            if (newSz < prevSz) w.split++;
+          }
+          if (exp.memory.buffer.byteLength > initialMemBytes) w.memoryGrown++;
+        }
         const u8 = new Uint8Array(exp.memory.buffer);
         for (let i = 0; i < a.size; i++) u8[ptr + i] = patternByte(tag, i);
         live[a.slot] = { ptr, size: a.size, tag };
@@ -129,6 +456,17 @@ function makeRawWasmAllocTarget(
       }
       if (a.op === "free") {
         const cur = live[a.slot]!;
+        if (w) {
+          const u32 = new Uint32Array(exp.memory.buffer);
+          const hdr = cur.ptr - 16;
+          const prevHdr = u32[(hdr + 8) >>> 2]!;
+          const nextHdr = u32[(hdr + 12) >>> 2]!;
+          const prevFree = prevHdr !== 0 && u32[(prevHdr + 4) >>> 2]! === 1;
+          const nextFree = nextHdr !== 0 && u32[(nextHdr + 4) >>> 2]! === 1;
+          if (prevFree && nextFree) w.bothSidesCoalesce++;
+          else if (nextFree) w.forwardCoalesce++;
+          else if (prevFree) w.backwardCoalesce++;
+        }
         exp.triad_wasm_free(cur.ptr);
         live[a.slot] = undefined;
         return "ok";
@@ -144,6 +482,7 @@ function makeRawWasmAllocTarget(
     },
     checkInvariants(s) {
       const u8 = new Uint8Array(exp.memory.buffer);
+      const u32 = new Uint32Array(exp.memory.buffer);
       const blocks: { readonly slot: number; readonly ptr: number; readonly size: number; readonly tag: number }[] = [];
       for (let i = 0; i < numSlots; i++) {
         const ms = s.slots[i];
@@ -170,12 +509,12 @@ function makeRawWasmAllocTarget(
       // Disjointness of all live blocks INCLUDING each block's 16-byte `triad_blk` header and 16B-aligned payload!
       for (let i = 0; i < blocks.length; i++) {
         const a = blocks[i]!;
-        const alignedA = a.size === 0 ? 16 : (a.size + 15) & ~15;
+        const alignedA = alignReq(a.size);
         const startA = a.ptr - 16;
         const endA = a.ptr + alignedA;
         for (let j = i + 1; j < blocks.length; j++) {
           const b = blocks[j]!;
-          const alignedB = b.size === 0 ? 16 : (b.size + 15) & ~15;
+          const alignedB = alignReq(b.size);
           const startB = b.ptr - 16;
           const endB = b.ptr + alignedB;
           if (startA < endB && startB < endA) {
@@ -192,7 +531,37 @@ function makeRawWasmAllocTarget(
         if (probe !== basePtr) {
           return `heap did not retract after freeing all blocks: probe=0x${probe.toString(16)}, expected base=0x${basePtr.toString(16)}`;
         }
-        onRetract?.();
+        // Only witness real retraction after at least one allocation occurred (no step-0 false positive!).
+        if (seenAlloc) {
+          w && (w.retracts += 1);
+          seenAlloc = false;
+        }
+        return undefined;
+      }
+
+      // Walk the full physical triad_blk doubly-linked list in Wasm linear memory:
+      // verifies prev/next integrity, contiguity, zero adjacent free blocks, non-free tail,
+      // exact live-pointer match, AND parity with the model's physical block sequence!
+      const phys = walkPhysicalBlocks(u32, baseHdr, u8.byteLength);
+      if (typeof phys === "string") return phys;
+      if (phys.length === 0) return "non-empty live set produced empty physical block list";
+      if (phys[phys.length - 1]!.free !== 0) {
+        return `tail triad_blk at 0x${phys[phys.length - 1]!.hdr.toString(16)} is free (failed tail retraction)`;
+      }
+      const livePtrs = new Set(blocks.map((b) => b.ptr));
+      const physLivePtrs = new Set(phys.filter((b) => b.free === 0).map((b) => b.hdr + 16));
+      if (physLivePtrs.size !== livePtrs.size || [...livePtrs].some((p) => !physLivePtrs.has(p))) {
+        return `physical live block set (${physLivePtrs.size}) diverged from tracked live slots (${livePtrs.size})`;
+      }
+      if (phys.length !== s.blocks.length) {
+        return `physical block count=${phys.length} diverged from model blocks=${s.blocks.length}`;
+      }
+      for (let i = 0; i < phys.length; i++) {
+        const p = phys[i]!;
+        const m = s.blocks[i]!;
+        if (p.size !== m.req || (p.free === 1) !== m.free) {
+          return `physical block[${i}]={size:${p.size},free:${p.free}} diverged from model={req:${m.req},free:${m.free}}`;
+        }
       }
       return undefined;
     },
@@ -215,40 +584,70 @@ function makeRawWasmAllocTarget(
   };
 }
 
-export function registerWasmAllocatorSuite(getFixtures: () => CompiledMbtFixtures): void {
+export function registerWasmAllocatorSuite(
+  getFixtures: () => CompiledMbtFixtures,
+  vt: VitestApi,
+): void {
+  const { describe, expect, test } = vt;
   describe("Suite 4: Freestanding Wasm 32-bin coalescing allocator state machine", () => {
-    test("exhaustive BFS + seeded random MBT + direct lim=16u bin-7 overflow witness: alignment, 16B-header non-overlap, byte integrity, split/coalesce, and exact tail retraction", () => {
+    test("exhaustive BFS + seeded random MBT + direct lim=16u bin-7 overflow witness: alignment, 16B-header non-overlap, physical triad_blk invariants, split/coalesce, memory.grow, and exact tail retraction", () => {
       const fixtures = getFixtures();
       const wasmMod = new WasmNs.Module(fixtures.wasmBytes);
-      let retracts = 0;
+      const makeWitness = (): AllocatorWitnesses => ({
+        reuse: 0,
+        split: 0,
+        forwardCoalesce: 0,
+        backwardCoalesce: 0,
+        bothSidesCoalesce: 0,
+        retracts: 0,
+        memoryGrown: 0,
+      });
 
-      // Exhaustive BFS over 4 slots spanning 0-byte, exact bin (16B), and segregated bin (160B):
-      // exercises every forward/backward/both-sides coalesce, block split, and tail-retraction order!
+      // Exhaustive BFS over 4 slots with physical-layout stateKey & lowest-empty-slot symmetry reduction:
+      // reaches reuse, split, forward/backward/both-sides coalesce, and tail retraction in BFS itself!
+      const bfsW = makeWitness();
       const bfsStats = runExhaustiveMbt(
-        makeRawAllocModel(4, [0, 16, 160]),
-        () => [makeRawWasmAllocTarget(wasmMod, 4, () => retracts++)],
-        { maxDepth: 5, maxStates: 160, coverEdges: true, maxReplayTraces: 320 },
+        makeRawAllocModel(4, [16, 160], "bfs"),
+        () => [makeRawWasmAllocTarget(wasmMod, 4, bfsW)],
+        { maxDepth: 7, maxStates: 240, coverEdges: true, maxReplayTraces: 900 },
       );
       expect(bfsStats.leavesTruncated).toBe(false);
       expect(bfsStats.statesExplored).toBeGreaterThanOrEqual(80);
       expect(bfsStats.transitionsExplored).toBeGreaterThanOrEqual(500);
+      expect(bfsStats.transitionsReplayed / bfsStats.transitionsExplored).toBeGreaterThanOrEqual(0.85);
+      expect(bfsW.reuse).toBeGreaterThan(0);
+      expect(bfsW.split).toBeGreaterThan(0);
+      expect(bfsW.forwardCoalesce).toBeGreaterThan(0);
+      expect(bfsW.backwardCoalesce).toBeGreaterThan(0);
+      expect(bfsW.bothSidesCoalesce).toBeGreaterThan(0);
+      expect(bfsW.retracts).toBeGreaterThan(0);
 
-      // Deep seeded random walks across 10 slots and 13 sizes spanning exact bins (0..112B) & power-of-2 bins (128..2048B)
+      // Deep seeded random walks across 10 slots and 14 sizes spanning exact bins (0..112B),
+      // power-of-2 bins (128..2048B), and 32 KiB allocations crossing Wasm memory.grow!
+      const randW = makeWitness();
       const randStats = runRandomMbt(
-        makeRawAllocModel(10, [0, 1, 16, 32, 48, 80, 112, 128, 176, 240, 256, 512, 2048]),
-        () => [makeRawWasmAllocTarget(wasmMod, 10, () => retracts++)],
+        makeRawAllocModel(10, [0, 1, 16, 32, 48, 80, 112, 128, 176, 240, 256, 512, 2048, 32768], "random"),
+        () => [makeRawWasmAllocTarget(wasmMod, 10, randW)],
         {
-          seeds: Array.from({ length: 30 }, (_, i) => 4001 + i),
-          steps: 60,
+          seeds: Array.from({ length: 24 }, (_, i) => 4001 + i),
+          steps: 55,
         },
       );
-      expect(randStats.totalSteps).toBe(30 * 60);
+      expect(randStats.totalSteps).toBe(24 * 55);
+      expect(randW.reuse).toBeGreaterThan(0);
+      expect(randW.split).toBeGreaterThan(0);
+      expect(randW.forwardCoalesce).toBeGreaterThan(0);
+      expect(randW.backwardCoalesce).toBeGreaterThan(0);
+      expect(randW.bothSidesCoalesce).toBeGreaterThan(0);
+      expect(randW.retracts).toBeGreaterThan(0);
+      expect(randW.memoryGrown).toBeGreaterThan(0);
 
-      // Direct instrumented witness for `triad_malloc`'s 16-block scan cap (`lim = 16u`) in non-exact bin 7 (128..240B):
-      //   Case 1: 20 non-adjacent free 128B blocks in bin 7 + 1 free 256B block in bin 8 -> alloc(240) exhausts
-      //           `lim = 16u` in bin 7 and MUST fall back to bin 8 (returning the exact 256B block pointer!).
-      //   Case 2: 18 free 128B blocks ahead of 1 free 240B block in bin 7 (position #19 > lim=16) with bin 8 empty ->
-      //           alloc(240) stops at lim=16 and grows cleanly from heap without corrupting any pinned block!
+      // Direct two-sided boundary witness for `triad_malloc`'s 16-block scan cap (`lim = 16u`) in non-exact bin 7 (128..240B):
+      //   Case 1 (exact hit at #16): 15 free 128B blocks ahead of 1 free 240B block (`hit240`) in bin 7 + 1 free 256B block
+      //           in bin 8 -> alloc(240) scans 16 nodes, MUST reuse `hit240` (and leave `blk256` free in bin 8).
+      //   Case 2 (exact miss at #17): 16 free 128B blocks ahead of 1 free 240B block (`deep240`) in bin 7 + 1 free 256B block
+      //           in bin 8 -> alloc(240) stops at lim=16, MUST skip `deep240` and fall back to `blk256`; a second alloc(240)
+      //           with bin 8 empty MUST also skip `deep240` and grow cleanly from heap without corrupting any pinned block!
       {
         const inst = new WasmNs.Instance(wasmMod, {
           env: { triad_fmod: (a: number, b: number) => a % b },
@@ -257,97 +656,124 @@ export function registerWasmAllocatorSuite(getFixtures: () => CompiledMbtFixture
         const basePtr = exp.triad_wasm_alloc(16) >>> 0;
         exp.triad_wasm_free(basePtr);
 
-        // Case 1: 20 non-adjacent 128B blocks separated by 16B pins, plus one 256B block pinned by a trailing 16B block.
-        const holes: number[] = [];
-        const pins: { readonly ptr: number; readonly tag: number }[] = [];
         let tag = 1;
-        for (let i = 0; i < 20; i++) {
-          const h = exp.triad_wasm_alloc(128) >>> 0;
-          const p = exp.triad_wasm_alloc(16) >>> 0;
-          const u8 = new Uint8Array(exp.memory.buffer);
-          const t = tag++;
-          for (let b = 0; b < 16; b++) u8[p + b] = patternByte(t, b);
-          holes.push(h);
-          pins.push({ ptr: p, tag: t });
-        }
-        const blk256 = exp.triad_wasm_alloc(256) >>> 0;
-        const tailPin = exp.triad_wasm_alloc(16) >>> 0;
-        {
-          const u8 = new Uint8Array(exp.memory.buffer);
-          const t = tag++;
-          for (let b = 0; b < 16; b++) u8[tailPin + b] = patternByte(t, b);
-          pins.push({ ptr: tailPin, tag: t });
-        }
-        // Free all 20 128B blocks (entering bin 7 LIFO) and the 256B block (entering bin 8).
-        for (const h of holes) exp.triad_wasm_free(h);
-        exp.triad_wasm_free(blk256);
-
-        // Inspect raw Wasm triad_blk headers { uint32_t size; uint32_t free; ... } to prove 20 free bin-7 blocks exist!
-        const u32 = new Uint32Array(exp.memory.buffer);
-        let freeBin7Count = 0;
-        for (const h of holes) {
-          const sz = u32[(h - 16) >>> 2]!;
-          const isFree = u32[(h - 12) >>> 2]!;
-          if (sz === 128 && isFree === 1) freeBin7Count++;
-        }
-        expect(freeBin7Count).toBe(20);
-        expect(u32[(blk256 - 16) >>> 2]).toBe(256);
-        expect(u32[(blk256 - 12) >>> 2]).toBe(1);
-
-        // Request 240B (bin 7): MUST exhaust lim=16u and reuse blk256 from bin 8!
-        const fallbackPtr = exp.triad_wasm_alloc(240) >>> 0;
-        expect(fallbackPtr).toBe(blk256);
-
-        // Case 2: Place one 240B free block in bin 7, then push 18 smaller 128B free blocks in front of it (LIFO).
-        // Now bin 7 head has 18 blocks of 128B before the 240B block (at depth 19 > lim=16) and bin 8 is empty!
-        const deep240 = exp.triad_wasm_alloc(240) >>> 0;
-        const deepPin = exp.triad_wasm_alloc(16) >>> 0;
-        {
-          const u8 = new Uint8Array(exp.memory.buffer);
-          const t = tag++;
-          for (let b = 0; b < 16; b++) u8[deepPin + b] = patternByte(t, b);
-          pins.push({ ptr: deepPin, tag: t });
-        }
-        const front128: number[] = [];
-        for (let i = 0; i < 18; i++) {
-          front128.push(exp.triad_wasm_alloc(128) >>> 0);
+        const allocPin = (pins: { readonly ptr: number; readonly tag: number }[]): void => {
           const p = exp.triad_wasm_alloc(16) >>> 0;
           const u8 = new Uint8Array(exp.memory.buffer);
           const t = tag++;
           for (let b = 0; b < 16; b++) u8[p + b] = patternByte(t, b);
           pins.push({ ptr: p, tag: t });
-        }
-        exp.triad_wasm_free(deep240); // pushed first -> deepest in bin 7
-        for (const f of front128) exp.triad_wasm_free(f); // pushed after -> 18 blocks ahead of deep240!
-        const pastCapPtr = exp.triad_wasm_alloc(240) >>> 0;
-        expect(pastCapPtr).not.toBe(0);
-        expect(pastCapPtr).not.toBe(deep240); // proves lim=16u stopped before reaching depth 19!
-        expect(pastCapPtr % 16).toBe(0);
-
-        // Verify every pinned block kept its exact bytes, free everything, and assert exact tail retraction to basePtr!
-        const finalU8 = new Uint8Array(exp.memory.buffer);
-        for (const pin of pins) {
-          for (let b = 0; b < 16; b++) {
-            expect(finalU8[pin.ptr + b]).toBe(patternByte(pin.tag, b));
+        };
+        const assertPinsIntact = (pins: readonly { readonly ptr: number; readonly tag: number }[]): void => {
+          const u8 = new Uint8Array(exp.memory.buffer);
+          for (const pin of pins) {
+            for (let b = 0; b < 16; b++) {
+              expect(u8[pin.ptr + b]).toBe(patternByte(pin.tag, b));
+            }
           }
+        };
+
+        // Case 1: 15 free 128B blocks ahead of `hit240` (position #16 === lim=16u) + `blk256` in bin 8.
+        {
+          const pins: { readonly ptr: number; readonly tag: number }[] = [];
+          const hit240 = exp.triad_wasm_alloc(240) >>> 0;
+          allocPin(pins);
+          const front15: number[] = [];
+          for (let i = 0; i < 15; i++) {
+            front15.push(exp.triad_wasm_alloc(128) >>> 0);
+            allocPin(pins);
+          }
+          const blk256 = exp.triad_wasm_alloc(256) >>> 0;
+          allocPin(pins);
+
+          // Free hit240 first, then 15x 128B (LIFO head push puts hit240 at 1-based index #16 in bin 7).
+          exp.triad_wasm_free(hit240);
+          for (const h of front15) exp.triad_wasm_free(h);
+          exp.triad_wasm_free(blk256);
+
+          const u32 = new Uint32Array(exp.memory.buffer);
+          expect(front15.filter((h) => u32[(h - 16) >>> 2] === 128 && u32[(h - 12) >>> 2] === 1)).toHaveLength(15);
+          expect(u32[(hit240 - 16) >>> 2]).toBe(240);
+          expect(u32[(hit240 - 12) >>> 2]).toBe(1);
+          expect(u32[(blk256 - 16) >>> 2]).toBe(256);
+          expect(u32[(blk256 - 12) >>> 2]).toBe(1);
+
+          const hitPtr = exp.triad_wasm_alloc(240) >>> 0;
+          expect(hitPtr).toBe(hit240);
+          const u32Hit = new Uint32Array(exp.memory.buffer);
+          expect(u32Hit[(hitPtr - 12) >>> 2]).toBe(0);
+          expect(u32Hit[(blk256 - 12) >>> 2]).toBe(1); // bin 8 untouched!
+          new Uint8Array(exp.memory.buffer, hitPtr, 240).fill(0x5a);
+
+          assertPinsIntact(pins);
+          exp.triad_wasm_free(hitPtr);
+          for (const pin of pins) exp.triad_wasm_free(pin.ptr);
+          const probe = exp.triad_wasm_alloc(16) >>> 0;
+          exp.triad_wasm_free(probe);
+          expect(probe).toBe(basePtr);
         }
-        exp.triad_wasm_free(fallbackPtr);
-        exp.triad_wasm_free(pastCapPtr);
-        for (const pin of pins) exp.triad_wasm_free(pin.ptr);
-        const probe = exp.triad_wasm_alloc(16) >>> 0;
-        exp.triad_wasm_free(probe);
-        expect(probe).toBe(basePtr);
-        retracts++;
+
+        // Case 2: 16 free 128B blocks ahead of `deep240` (position #17 > lim=16u) + `blk256` in bin 8.
+        {
+          const pins: { readonly ptr: number; readonly tag: number }[] = [];
+          const deep240 = exp.triad_wasm_alloc(240) >>> 0;
+          allocPin(pins);
+          const front16: number[] = [];
+          for (let i = 0; i < 16; i++) {
+            front16.push(exp.triad_wasm_alloc(128) >>> 0);
+            allocPin(pins);
+          }
+          const blk256 = exp.triad_wasm_alloc(256) >>> 0;
+          allocPin(pins);
+
+          // Free deep240 first, then 16x 128B (LIFO puts deep240 at 1-based index #17, just past lim=16u).
+          exp.triad_wasm_free(deep240);
+          for (const h of front16) exp.triad_wasm_free(h);
+          exp.triad_wasm_free(blk256);
+
+          const u32 = new Uint32Array(exp.memory.buffer);
+          expect(front16.filter((h) => u32[(h - 16) >>> 2] === 128 && u32[(h - 12) >>> 2] === 1)).toHaveLength(16);
+          expect(u32[(deep240 - 16) >>> 2]).toBe(240);
+          expect(u32[(deep240 - 12) >>> 2]).toBe(1);
+          expect(u32[(blk256 - 16) >>> 2]).toBe(256);
+          expect(u32[(blk256 - 12) >>> 2]).toBe(1);
+
+          // With blk256 in bin 8, lim=16 stops before deep240 and falls back to blk256.
+          const fallbackPtr = exp.triad_wasm_alloc(240) >>> 0;
+          expect(fallbackPtr).not.toBe(deep240);
+          expect(fallbackPtr).toBe(blk256);
+          new Uint8Array(exp.memory.buffer, fallbackPtr, 240).fill(0xa5);
+          expect(new Uint32Array(exp.memory.buffer)[(deep240 - 12) >>> 2]).toBe(1);
+
+          // Now bin 8 is empty while deep240 is still #17 in bin 7: alloc(240) must grow cleanly without reusing deep240.
+          const pastCapPtr = exp.triad_wasm_alloc(240) >>> 0;
+          expect(pastCapPtr).not.toBe(0);
+          expect(pastCapPtr).not.toBe(deep240);
+          expect(pastCapPtr % 16).toBe(0);
+          new Uint8Array(exp.memory.buffer, pastCapPtr, 240).fill(0x3c);
+          const u32After = new Uint32Array(exp.memory.buffer);
+          expect(u32After[(pastCapPtr - 12) >>> 2]).toBe(0);
+          expect(u32After[(deep240 - 12) >>> 2]).toBe(1);
+
+          assertPinsIntact(pins);
+          exp.triad_wasm_free(fallbackPtr);
+          exp.triad_wasm_free(pastCapPtr);
+          for (const pin of pins) exp.triad_wasm_free(pin.ptr);
+          const probe = exp.triad_wasm_alloc(16) >>> 0;
+          exp.triad_wasm_free(probe);
+          expect(probe).toBe(basePtr);
+        }
       }
+    }, 20_000);
 
-      expect(retracts).toBeGreaterThan(20);
-    });
-
-    test("exhaustive BFS + seeded random MBT: interleaved Vec<u8> growth (in-place + relocating triad_realloc) across C and Wasm", () => {
+    test("exhaustive BFS + seeded random MBT: interleaved Vec<u8> growth (in-place + relocating triad_realloc + memory.grow) across C and Wasm", () => {
       const fixtures = getFixtures();
       interface ReallocState {
         readonly vecs: readonly (readonly number[] | undefined)[];
+        readonly caps: readonly (number | undefined)[];
         readonly initCaps: readonly (number | undefined)[];
+        readonly cleared: readonly boolean[];
+        readonly reusedSlot: readonly boolean[];
         readonly seq: number;
       }
       type ReallocAction =
@@ -359,68 +785,154 @@ export function registerWasmAllocatorSuite(getFixtures: () => CompiledMbtFixture
       const numSlots = 4;
       const makeReallocModel = (
         mode: "bfs" | "random",
-      ): StateMachineModel<ReallocState, ReallocAction, Outcome<number | undefined>> => ({
-        name: `VecReallocInterleaved(${mode})`,
-        init: () => ({
-          vecs: [undefined, undefined, undefined, undefined],
-          initCaps: [undefined, undefined, undefined, undefined],
-          seq: 1,
-        }),
-        stateKey: (s) => s.vecs.map((v) => (v ? String(v.length) : "-")).join(","),
-        isActionEnabled: (s, a) => (a.op === "create" ? s.vecs[a.slot] === undefined : s.vecs[a.slot] !== undefined),
-        actions(s) {
-          const acts: ReallocAction[] = [];
-          const slotsToUse = mode === "bfs" ? 2 : numSlots;
-          for (let i = 0; i < slotsToUse; i++) {
-            const v = s.vecs[i];
-            if (!v) {
-              acts.push({ op: "create", slot: i, cap: 0 });
-              if (mode === "random" || i === 0) acts.push({ op: "create", slot: i, cap: 16 });
-            } else {
-              if (v.length < (mode === "bfs" ? 40 : 200)) {
-                acts.push({ op: "pushBatch", slot: i, count: 5 });
-                acts.push({ op: "pushBatch", slot: i, count: 33 });
+      ): StateMachineModel<ReallocState, ReallocAction, Outcome<number | undefined>> => {
+        const slotsToUse = mode === "bfs" ? 2 : numSlots;
+        return {
+          name: `VecReallocInterleaved(${mode})`,
+          init: () => ({
+            vecs: [undefined, undefined, undefined, undefined],
+            caps: [undefined, undefined, undefined, undefined],
+            initCaps: [undefined, undefined, undefined, undefined],
+            cleared: [false, false, false, false],
+            reusedSlot: [false, false, false, false],
+            seq: 1,
+          }),
+          // Include initCap, current cap, length, cleared flag, and disposed/reused slot flag
+          // so cap=16, clear->push, and dispose->create never collide in BFS!
+          stateKey: (s) =>
+            s.vecs
+              .slice(0, slotsToUse)
+              .map((v, i) =>
+                v === undefined
+                  ? s.reusedSlot[i]
+                    ? "D"
+                    : "-"
+                  : `${s.initCaps[i]}:${s.caps[i]}:${v.length}:${s.cleared[i] ? "C" : ""}${s.reusedSlot[i] ? "R" : ""}`,
+              )
+              .join(","),
+          isActionEnabled: (s, a) => (a.op === "create" ? s.vecs[a.slot] === undefined : s.vecs[a.slot] !== undefined),
+          actions(s) {
+            const acts: ReallocAction[] = [];
+            for (let i = 0; i < slotsToUse; i++) {
+              const v = s.vecs[i];
+              if (!v) {
+                acts.push({ op: "create", slot: i, cap: 0 });
+                if (mode === "random" || i === 0) acts.push({ op: "create", slot: i, cap: 16 });
+              } else {
+                if (v.length < (mode === "bfs" ? 40 : 200)) {
+                  acts.push({ op: "pushBatch", slot: i, count: 5 });
+                  acts.push({ op: "pushBatch", slot: i, count: 33 });
+                }
+                acts.push({ op: "clear", slot: i });
+                acts.push({ op: "dispose", slot: i });
               }
-              acts.push({ op: "clear", slot: i });
-              acts.push({ op: "dispose", slot: i });
             }
-          }
-          return acts;
-        },
-        step(s, a) {
-          const next = [...s.vecs];
-          const nextCaps = [...s.initCaps];
-          if (a.op === "create") {
-            next[a.slot] = [];
-            nextCaps[a.slot] = a.cap;
-            return { next: { ...s, vecs: next, initCaps: nextCaps }, outcome: ok(0) };
-          }
-          if (a.op === "pushBatch") {
-            const cur = [...s.vecs[a.slot]!];
-            let seq = s.seq;
-            for (let k = 0; k < a.count; k++) cur.push((seq++ * 29 + a.slot * 7) & 0xff);
-            next[a.slot] = cur;
-            return { next: { vecs: next, initCaps: nextCaps, seq }, outcome: ok(cur.length) };
-          }
-          if (a.op === "clear") {
-            next[a.slot] = [];
-            return { next: { ...s, vecs: next }, outcome: ok(0) };
-          }
-          next[a.slot] = undefined;
-          nextCaps[a.slot] = undefined;
-          return { next: { ...s, vecs: next, initCaps: nextCaps }, outcome: ok(undefined) };
-        },
-        invariants: [{ name: "slotCountFixed", check: (s) => s.vecs.length === numSlots }],
+            return acts;
+          },
+          step(s, a) {
+            const next = [...s.vecs];
+            const nextCaps = [...s.caps];
+            const nextInitCaps = [...s.initCaps];
+            const nextCleared = [...s.cleared];
+            const nextReused = [...s.reusedSlot];
+            if (a.op === "create") {
+              next[a.slot] = [];
+              nextCaps[a.slot] = a.cap < 4 ? 4 : a.cap;
+              nextInitCaps[a.slot] = a.cap;
+              nextCleared[a.slot] = false;
+              return {
+                next: { ...s, vecs: next, caps: nextCaps, initCaps: nextInitCaps, cleared: nextCleared },
+                outcome: ok(0),
+              };
+            }
+            if (a.op === "pushBatch") {
+              const cur = [...s.vecs[a.slot]!];
+              let cap = s.caps[a.slot]!;
+              let seq = s.seq;
+              for (let k = 0; k < a.count; k++) {
+                if (cur.length >= cap) cap *= 2;
+                cur.push((seq++ * 29 + a.slot * 7) & 0xff);
+              }
+              next[a.slot] = cur;
+              nextCaps[a.slot] = cap;
+              return {
+                next: { ...s, vecs: next, caps: nextCaps, seq },
+                outcome: ok(cur.length),
+              };
+            }
+            if (a.op === "clear") {
+              next[a.slot] = [];
+              nextCleared[a.slot] = true;
+              return { next: { ...s, vecs: next, cleared: nextCleared }, outcome: ok(0) };
+            }
+            next[a.slot] = undefined;
+            nextCaps[a.slot] = undefined;
+            nextInitCaps[a.slot] = undefined;
+            nextCleared[a.slot] = false;
+            nextReused[a.slot] = true;
+            return {
+              next: {
+                ...s,
+                vecs: next,
+                caps: nextCaps,
+                initCaps: nextInitCaps,
+                cleared: nextCleared,
+                reusedSlot: nextReused,
+              },
+              outcome: ok(undefined),
+            };
+          },
+          invariants: [
+            {
+              name: "lenWithinCap",
+              check: (s) =>
+                s.vecs.every((v, i) => {
+                  if (v === undefined) return true;
+                  const c = s.caps[i]!;
+                  return c >= 4 && (c & (c - 1)) === 0 && v.length <= c;
+                }),
+            },
+            {
+              name: "slotFieldsConsistent",
+              check: (s) =>
+                s.vecs.every(
+                  (v, i) =>
+                    (v === undefined) === (s.caps[i] === undefined) &&
+                    (v === undefined) === (s.initCaps[i] === undefined) &&
+                    (v !== undefined || !s.cleared[i]),
+                ),
+            },
+          ],
+        };
+      };
+
+      interface ReallocWitnesses {
+        inPlaceGrowth: number;
+        relocatingGrowth: number;
+        postCap16Push: number;
+        postClearPush: number;
+        postDisposeCreate: number;
+      }
+      const makeW = (): ReallocWitnesses => ({
+        inPlaceGrowth: 0,
+        relocatingGrowth: 0,
+        postCap16Push: 0,
+        postClearPush: 0,
+        postDisposeCreate: 0,
       });
 
-      const witnesses = { inPlaceGrowth: 0, relocatingGrowth: 0 };
       const makeTarget = (
         name: string,
         addon: NativeAddon,
+        w: ReallocWitnesses,
       ): MbtTarget<ReallocState, ReallocAction, Outcome<number | undefined>> => {
         const inst = addon.createInstance({ trap });
         const alloc = createHostAlloc();
         const vecs: (Vec<number> | undefined)[] = [undefined, undefined, undefined, undefined];
+        const caps: (number | undefined)[] = [undefined, undefined, undefined, undefined];
+        const initCaps: (number | undefined)[] = [undefined, undefined, undefined, undefined];
+        const cleared = [false, false, false, false];
+        const disposed = [false, false, false, false];
         let seq = 1;
         return {
           name,
@@ -428,25 +940,55 @@ export function registerWasmAllocatorSuite(getFixtures: () => CompiledMbtFixture
             if (a.op === "create") {
               return captureOutcome(() => {
                 vecs[a.slot] = inst.makeByteVec!(alloc, a.cap) as Vec<number>;
+                caps[a.slot] = a.cap < 4 ? 4 : a.cap;
+                initCaps[a.slot] = a.cap;
+                cleared[a.slot] = false;
+                if (disposed[a.slot]) w.postDisposeCreate++;
                 return vecs[a.slot]!.length;
               });
             }
             const v = vecs[a.slot]!;
             if (a.op === "pushBatch") {
               return captureOutcome(() => {
-                for (let k = 0; k < a.count; k++) v.push((seq++ * 29 + a.slot * 7) & 0xff);
+                if (initCaps[a.slot] === 16) w.postCap16Push++;
+                if (cleared[a.slot]) w.postClearPush++;
+                let curLen = v.length;
+                let curCap = caps[a.slot]!;
+                for (let k = 0; k < a.count; k++) {
+                  if (curLen >= curCap) {
+                    const nextCap = curCap * 2;
+                    // In Wasm's `triad_malloc`, every returned block for 16B-aligned `req` satisfies
+                    // `req <= b->size <= req + 16` (larger free blocks split when `b->size - req >= 32`):
+                    //   - `nextCap <= 16` (4->8, 8->16): `b->size >= 16 >= nextCap` => guaranteed in-place.
+                    //   - `nextCap >= 64` (32->64, ...): `b->size <= curCap + 16 < nextCap` => guaranteed relocating.
+                    // (16->32 is omitted because an unsplit 32B free block could satisfy it in-place; C libc realloc is excluded.)
+                    if (name === "Wasm") {
+                      if (nextCap <= 16) w.inPlaceGrowth++;
+                      else if (nextCap >= 64) w.relocatingGrowth++;
+                    }
+                    curCap = nextCap;
+                  }
+                  v.push((seq++ * 29 + a.slot * 7) & 0xff);
+                  curLen++;
+                }
+                caps[a.slot] = curCap;
                 return v.length;
               });
             }
             if (a.op === "clear") {
               return captureOutcome(() => {
                 v.clear();
+                cleared[a.slot] = true;
                 return v.length;
               });
             }
             return captureOutcome(() => {
               v.dispose();
               vecs[a.slot] = undefined;
+              caps[a.slot] = undefined;
+              initCaps[a.slot] = undefined;
+              cleared[a.slot] = false;
+              disposed[a.slot] = true;
               return undefined;
             });
           },
@@ -457,10 +999,10 @@ export function registerWasmAllocatorSuite(getFixtures: () => CompiledMbtFixture
             for (let i = 0; i < numSlots; i++) {
               const mv = s.vecs[i];
               const cv = vecs[i];
-              if (!mv || !cv) continue;
-              // cap=0 allocates init_cap=4 inside a 16B Wasm block: growing 4->8->16 exercises in-place triad_realloc (b->size >= n)!
-              if (s.initCaps[i] === 0 && mv.length >= 5 && mv.length <= 16) witnesses.inPlaceGrowth++;
-              if (mv.length >= 64) witnesses.relocatingGrowth++;
+              if (!mv && !cv) continue;
+              if (!mv || !cv) {
+                return `slot ${i} presence mismatch: model=${mv !== undefined}, concrete=${cv !== undefined}`;
+              }
               if (cv.length !== mv.length) return `slot ${i} len=${cv.length}, expected ${mv.length}`;
               for (let k = 0; k < mv.length; k++) {
                 if (cv.get(k) !== mv[k]) return `slot ${i}[${k}]=${cv.get(k)}, expected ${mv[k]}`;
@@ -481,22 +1023,30 @@ export function registerWasmAllocatorSuite(getFixtures: () => CompiledMbtFixture
         };
       };
 
+      const bfsW = makeW();
       const bfsStats = runExhaustiveMbt(
         makeReallocModel("bfs"),
         () => [
-          makeTarget("C(Node-API)", fixtures.cAddon),
-          makeTarget("Wasm", fixtures.wasmAddon),
+          makeTarget("C(Node-API)", fixtures.cAddon, bfsW),
+          makeTarget("Wasm", fixtures.wasmAddon, bfsW),
         ],
-        { maxDepth: 5, maxStates: 100, coverEdges: true, maxReplayTraces: 220 },
+        { maxDepth: 5, maxStates: 140, coverEdges: true, maxReplayTraces: 700 },
       );
       expect(bfsStats.leavesTruncated).toBe(false);
       expect(bfsStats.statesExplored).toBeGreaterThanOrEqual(50);
+      expect(bfsStats.transitionsReplayed / bfsStats.transitionsExplored).toBeGreaterThanOrEqual(0.85);
+      expect(bfsW.inPlaceGrowth).toBeGreaterThan(0);
+      expect(bfsW.relocatingGrowth).toBeGreaterThan(0);
+      expect(bfsW.postCap16Push).toBeGreaterThan(0);
+      expect(bfsW.postClearPush).toBeGreaterThan(0);
+      expect(bfsW.postDisposeCreate).toBeGreaterThan(0);
 
+      const randW = makeW();
       const stats = runRandomMbt(
         makeReallocModel("random"),
         () => [
-          makeTarget("C(Node-API)", fixtures.cAddon),
-          makeTarget("Wasm", fixtures.wasmAddon),
+          makeTarget("C(Node-API)", fixtures.cAddon, randW),
+          makeTarget("Wasm", fixtures.wasmAddon, randW),
         ],
         {
           seeds: Array.from({ length: 15 }, (_, i) => 5001 + i),
@@ -504,8 +1054,55 @@ export function registerWasmAllocatorSuite(getFixtures: () => CompiledMbtFixture
         },
       );
       expect(stats.totalSteps).toBe(15 * 35);
-      expect(witnesses.inPlaceGrowth).toBeGreaterThan(0);
-      expect(witnesses.relocatingGrowth).toBeGreaterThan(0);
-    });
+      expect(randW.inPlaceGrowth).toBeGreaterThan(0);
+      expect(randW.relocatingGrowth).toBeGreaterThan(0);
+      expect(randW.postCap16Push).toBeGreaterThan(0);
+      expect(randW.postClearPush).toBeGreaterThan(0);
+      expect(randW.postDisposeCreate).toBeGreaterThan(0);
+
+      // Direct C vs Wasm differential witness for interleaved Vec<u8> growth crossing Wasm memory.grow (>128 KiB)!
+      {
+        const cInst = fixtures.cAddon.createInstance({ trap });
+        const wInst = fixtures.wasmAddon.createInstance({ trap });
+        const alloc = createHostAlloc();
+        const cA = cInst.makeByteVec!(alloc, 0) as Vec<number>;
+        const cB = cInst.makeByteVec!(alloc, 16) as Vec<number>;
+        const wA = wInst.makeByteVec!(alloc, 0) as Vec<number>;
+        const wB = wInst.makeByteVec!(alloc, 16) as Vec<number>;
+        try {
+          const totalBytes = 75_000;
+          for (let i = 0; i < totalBytes; i++) {
+            const bA = (i * 31 + 3) & 0xff;
+            const bB = (i * 17 + 11) & 0xff;
+            cA.push(bA);
+            wA.push(bA);
+            cB.push(bB);
+            wB.push(bB);
+          }
+          expect(cA.length).toBe(totalBytes);
+          expect(wA.length).toBe(totalBytes);
+          expect(cB.length).toBe(totalBytes);
+          expect(wB.length).toBe(totalBytes);
+          // Spot-check boundaries across every power-of-2 realloc & 64 KiB Wasm page growth.
+          for (const idx of [0, 1, 3, 4, 15, 16, 4095, 16384, 32767, 32768, 65535, 65536, totalBytes - 1]) {
+            const wantA = (idx * 31 + 3) & 0xff;
+            const wantB = (idx * 17 + 11) & 0xff;
+            expect(cA.get(idx)).toBe(wantA);
+            expect(wA.get(idx)).toBe(wantA);
+            expect(cB.get(idx)).toBe(wantB);
+            expect(wB.get(idx)).toBe(wantB);
+          }
+          expect(checkAllocAccounting(cInst, 2)).toBeUndefined();
+          expect(checkAllocAccounting(wInst, 2)).toBeUndefined();
+        } finally {
+          cA.dispose();
+          cB.dispose();
+          wA.dispose();
+          wB.dispose();
+        }
+        expect(checkAllocAccounting(cInst, 0)).toBeUndefined();
+        expect(checkAllocAccounting(wInst, 0)).toBeUndefined();
+      }
+    }, 20_000);
   });
 }

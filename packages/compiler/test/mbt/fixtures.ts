@@ -18,6 +18,8 @@ import {
   type NativeInstance,
 } from "../../src/index.ts";
 
+export type VitestApi = Pick<typeof import("vitest"), "describe" | "expect" | "test">;
+
 export interface CompiledMbtFixtures {
   readonly dir: string;
   readonly ir: IrModule;
@@ -93,6 +95,16 @@ export function mutVecPush(v: Mut<Vec<i32>>, x: i32): usize {
   return v.length;
 }
 
+export function mutVecPop(v: Mut<Vec<i32>>): i32 | undefined {
+  "use owned";
+  return v.pop();
+}
+
+export function mutVecClear(v: Mut<Vec<i32>>): void {
+  "use owned";
+  v.clear();
+}
+
 export function mutVecClearAndTrap(v: Mut<Vec<i32>>): void {
   "use owned";
   v.clear();
@@ -154,6 +166,16 @@ export function mutInnerPush(m: Mut<Inner>, v: i32): usize {
   return m.leaf.length;
 }
 
+export function setOuterMid(o: Mut<Outer>, fresh: Inner): void {
+  "use owned";
+  o.mid = fresh;
+}
+
+export function setInnerLeaf(m: Mut<Inner>, fresh: Vec<i32>): void {
+  "use owned";
+  m.leaf = fresh;
+}
+
 export function makeReadonlyBox(alloc: Alloc, initVal: i32): ReadonlyBox {
   "use owned";
   const items = Vec.filled<i32>(alloc, 2, initVal);
@@ -173,6 +195,12 @@ export function takeVecAndI32(v: Vec<i32>, delta: i32): i32 {
     acc = wrapAdd(acc, v.get(i));
   }
   return acc;
+}
+
+export function takeVecAndResultI32(v: Vec<i32>, r: Result<i32, "none">): i32 {
+  "use owned";
+  const base: i32 = r.kind === "ok" ? r.value : 0;
+  return wrapAdd(consumeVecSum(v), base);
 }
 
 export function takeResultVec(r: Result<Vec<i32>, "none">): i32 {

@@ -4,7 +4,7 @@
 // exhaustively over a bounded finite world and fuzz-tested with seeded random walks against BOTH
 // compiled C (Node-API) and freestanding Wasm backends simultaneously, plus standalone ASan/UBSan/LSan
 // pure C core replay.
-import { afterAll, beforeAll } from "vitest";
+import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { registerArenaSuite } from "./mbt/arena.ts";
 import { registerAsanReplaySuite } from "./mbt/asan-replay.ts";
 import { registerEngineSelfTests } from "./mbt/engine-self-test.ts";
@@ -14,21 +14,22 @@ import { registerNestedLifecycleSuite } from "./mbt/nested-lifecycle.ts";
 import { registerPoolSuite } from "./mbt/pool.ts";
 import { registerWasmAllocatorSuite } from "./mbt/wasm-allocator.ts";
 
+const vt = { describe, expect, test };
 let fixtures: CompiledMbtFixtures;
 const getFixtures = (): CompiledMbtFixtures => fixtures;
 
 beforeAll(() => {
   fixtures = compileMbtFixtures();
-});
+}, 60_000);
 
 afterAll(() => {
   if (fixtures) disposeMbtFixtures(fixtures);
 });
 
-registerEngineSelfTests();
-registerPoolSuite(getFixtures);
-registerLifecycleSuite(getFixtures);
-registerNestedLifecycleSuite(getFixtures);
-registerArenaSuite(getFixtures);
-registerWasmAllocatorSuite(getFixtures);
-registerAsanReplaySuite(getFixtures);
+registerEngineSelfTests(vt);
+registerPoolSuite(getFixtures, vt);
+registerLifecycleSuite(getFixtures, vt);
+registerNestedLifecycleSuite(getFixtures, vt);
+registerArenaSuite(getFixtures, vt);
+registerWasmAllocatorSuite(getFixtures, vt);
+registerAsanReplaySuite(getFixtures, vt);
