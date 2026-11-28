@@ -13,7 +13,7 @@ import {
 } from "./strict-types.ts";
 import type { CTypeRegistry } from "./emit-c-types.ts";
 
-type HandleKind = "vec" | "slice" | "pool" | "arena" | "ownedStruct";
+type HandleKind = "vec" | "slice" | "pool" | "arena" | "ownedStruct" | "chandle" | "ringTx" | "ringRx";
 
 export interface HandleClassRecord {
   readonly classId: number;
@@ -78,6 +78,18 @@ export class HandleClassRegistry {
       kind = "arena";
       kindEnum = "TRIAD_HK_ARENA";
       label = "TriadArena";
+    } else if (u.k === "chandle") {
+      kind = "chandle";
+      kindEnum = "TRIAD_HK_CHANDLE";
+      label = "TriadCHandle";
+    } else if (u.k === "ringTx") {
+      kind = "ringTx";
+      kindEnum = "TRIAD_HK_RING_TX";
+      label = "TriadRingTx";
+    } else if (u.k === "ringRx") {
+      kind = "ringRx";
+      kindEnum = "TRIAD_HK_RING_RX";
+      label = "TriadRingRx";
     } else if (u.k === "record" && u.ownedStruct) {
       kind = "ownedStruct";
       kindEnum = "TRIAD_HK_OWNED_STRUCT";
@@ -111,6 +123,11 @@ export class HandleClassRegistry {
       this.onBoundaryType(u.elem, "both");
       this.onBoundaryType(handleT(u.elem), "both");
       this.onBoundaryType(optionT(handleT(u.elem), "undefined"), "out");
+    } else if (u.k === "ringTx") {
+      this.onBoundaryType(u.elem, "both");
+    } else if (u.k === "ringRx") {
+      this.onBoundaryType(u.elem, "both");
+      this.onBoundaryType(optionT(u.elem, "undefined"), "out");
     } else if (u.k === "record" && u.ownedStruct) {
       for (const f of u.fields) {
         if (isOwnedStrictType(f.type)) {
@@ -142,6 +159,9 @@ export function visitBoundaryType(
     case "slice":
     case "pool":
     case "arena":
+    case "ringTx":
+    case "ringRx":
+    case "chandle":
       visitHandle(t);
       return;
     case "record":

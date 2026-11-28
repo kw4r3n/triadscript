@@ -15,6 +15,7 @@ import {
   MAX_MONO_PER_FN,
   STRICT_ONLY_ARITH_FNS,
   STRICT_ONLY_CTORS,
+  STRICT_ONLY_FFI_FNS,
   createStrictCheckContext,
   getFnLocationKey,
   getFunctionDeclLayer,
@@ -43,6 +44,7 @@ import {
   canonicalStrictTypeKey,
   containsTParam,
   formatStrictType,
+  hasRawPtrStrictType,
   isOwnedStrictType,
   numT,
   sliceT,
@@ -54,7 +56,7 @@ import {
   type NumType,
   type StrictType,
 } from "./strict-types.ts";
-import { SyntaxKind, TypeFlags, getOwnerSymbol, safeRealpath, type Node, type TsSymbol, type Type, type ts } from "./ts-host.ts";
+import { NodeFlags, SyntaxKind, TypeFlags, getOwnerSymbol, safeRealpath, type Node, type TsSymbol, type Type, type ts } from "./ts-host.ts";
 
 export type {
   CheckedFnBody,
@@ -123,7 +125,7 @@ function instantiateGenericFn(
     tpByName.set(tp.name, arg);
   }
 
-  // Validate instantiated parameter/return types against Copy / OwnedStruct / rt rules.
+  // Validate instantiated parameter/return types against Copy / OwnedStruct / rt / unsafe rules.
   for (const p of sig.params) {
     const pt = substStrictType(p.type, substMap);
     validateInstantiatedType(ctx, pt, callNode);
@@ -134,6 +136,14 @@ function instantiateGenericFn(
         `Instantiated 'use rt' parameter '${p.name}' has owned type '${formatStrictType(pt)}', which requires Drop`,
       );
     }
+    if (!sig.unsafe && hasRawPtrStrictType(pt)) {
+      ctx.noteUnsafeOp(callNode);
+      ctx.emitStrict(
+        "E4008",
+        callNode,
+        `Instantiated parameter '${p.name}' of '${sig.name}' has raw C pointer/struct type '${formatStrictType(pt)}', which requires '"use unsafe"'`,
+      );
+    }
   }
   const instRet = substStrictType(sig.ret, substMap);
   validateInstantiatedType(ctx, instRet, callNode);
@@ -142,6 +152,14 @@ function instantiateGenericFn(
       "E4004",
       callNode,
       `Instantiated 'use rt' return type '${formatStrictType(instRet)}' is owned`,
+    );
+  }
+  if (!sig.unsafe && hasRawPtrStrictType(instRet)) {
+    ctx.noteUnsafeOp(callNode);
+    ctx.emitStrict(
+      "E4008",
+      callNode,
+      `Instantiated return type '${formatStrictType(instRet)}' of '${sig.name}' uses raw C pointer/struct type, which requires '"use unsafe"'`,
     );
   }
 
@@ -258,6 +276,27 @@ interface ManagedInferState {
   reportedTypeError: boolean;
 }
 
+function isCoreTypeNamed(ctx: StrictCheckContext, type: Type, names: ReadonlySet<string>): boolean {
+  if (type.isUnionType()) {
+    return (type.getTypes() ?? []).some((m) => isCoreTypeNamed(ctx, m, names));
+  }
+  const sym = getOwnerSymbol(type);
+  return sym !== undefined && names.has(sym.name) && ctx.isTopLevelCoreExport(sym);
+}
+
+const CORE_PTR_NAMES = new Set(["Ptr", "ConstPtr"]);
+const CORE_CHANDLE_NAMES = new Set(["CHandle"]);
+
+function isDirectUsingInitializer(node: Node): boolean {
+  const cur = unwrapParentParens(node);
+  const p = cur.parent;
+  if (p?.kind !== SyntaxKind.VariableDeclaration || (p as ts.VariableDeclaration).initializer !== cur) {
+    return false;
+  }
+  const vdl = p.parent;
+  return vdl?.kind === SyntaxKind.VariableDeclarationList && (vdl.flags & NodeFlags.Using) !== 0;
+}
+
 function isCoreArenaTsType(ctx: StrictCheckContext, type: Type): boolean {
   if (type.isUnionType()) {
     return (type.getTypes() ?? []).some((m) => isCoreArenaTsType(ctx, m));
@@ -277,6 +316,20 @@ function getCoreVecElemTsType(ctx: StrictCheckContext, type: Type): Type | undef
   if (!type.isTypeReference()) return undefined;
   const sym = getOwnerSymbol(type);
   if (!sym || sym.name !== "Vec" || !ctx.isTopLevelCoreExport(sym)) return undefined;
+  return ctx.host.getTypeArguments(type)[0];
+}
+
+function getCoreRingRxElemTsType(ctx: StrictCheckContext, type: Type): Type | undefined {
+  if (type.isUnionType()) {
+    for (const m of type.getTypes() ?? []) {
+      const hit = getCoreRingRxElemTsType(ctx, m);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+  if (!type.isTypeReference()) return undefined;
+  const sym = getOwnerSymbol(type);
+  if (!sym || sym.name !== "RingRx" || !ctx.isTopLevelCoreExport(sym)) return undefined;
   return ctx.host.getTypeArguments(type)[0];
 }
 
@@ -518,7 +571,11 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
       const propSym = ctx.host.getPropertyOfType(containerTy, memberName);
       const resolved = propSym ? ctx.host.resolveAliased(propSym) : undefined;
       if (resolved && ctx.isTopLevelCoreExport(resolved)) {
-        if (STRICT_ONLY_ARITH_FNS.has(resolved.name) || STRICT_ONLY_CTORS.has(resolved.name)) {
+        if (
+          STRICT_ONLY_ARITH_FNS.has(resolved.name) ||
+          STRICT_ONLY_FFI_FNS.has(resolved.name) ||
+          STRICT_ONLY_CTORS.has(resolved.name)
+        ) {
           ctx.emitStrict(
             "E4001",
             reportNode,
@@ -541,7 +598,10 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
       }
       return false;
     }
-    if ((memberName === "alloc" || memberName === "view") && isCoreArenaTsType(ctx, containerTy)) {
+    if (
+      (memberName === "alloc" || memberName === "view" || memberName === "mark" || memberName === "rewind") &&
+      isCoreArenaTsType(ctx, containerTy)
+    ) {
       ctx.emitStrict(
         "E4001",
         reportNode,
@@ -557,6 +617,15 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
           "E4002",
           reportNode,
           `'Vec<${ctx.host.typeToString(elemTy)}>.pop()' is forbidden because the element type is already optional/nullish`,
+        );
+        return true;
+      }
+      const ringElemTy = getCoreRingRxElemTsType(ctx, containerTy);
+      if (ringElemTy && isNullishOrOptionTsType(ringElemTy)) {
+        ctx.emitStrict(
+          "E4002",
+          reportNode,
+          `'RingRx<${ctx.host.typeToString(ringElemTy)}>.pop()' is forbidden because the element type is already optional/nullish`,
         );
         return true;
       }
@@ -609,9 +678,12 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
       const isElem = callee.kind === SyntaxKind.ElementAccessExpression;
       const calleeCoreCheckNeeded =
         callee.kind === SyntaxKind.Identifier ||
-        (isProp && STRICT_ONLY_ARITH_FNS.has((callee as ts.PropertyAccessExpression).name.text));
+        (isProp &&
+          (STRICT_ONLY_ARITH_FNS.has((callee as ts.PropertyAccessExpression).name.text) ||
+            STRICT_ONLY_FFI_FNS.has((callee as ts.PropertyAccessExpression).name.text)));
       const coreName = calleeCoreCheckNeeded ? ctx.resolveCoreName(callee) : undefined;
-      if (coreName && STRICT_ONLY_ARITH_FNS.has(coreName)) {
+      if (coreName && (STRICT_ONLY_ARITH_FNS.has(coreName) || STRICT_ONLY_FFI_FNS.has(coreName))) {
+        if (STRICT_ONLY_FFI_FNS.has(coreName)) ctx.noteUnsafeOp(call);
         ctx.emitStrict(
           "E4001",
           call,
@@ -620,6 +692,20 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
         );
         for (const arg of call.arguments) walkManaged(arg);
         return;
+      }
+      if (callee.kind === SyntaxKind.Identifier) {
+        const cdecl = ctx.resolveCDecl(callee);
+        if (cdecl?.k === "cfn") {
+          ctx.noteUnsafeOp(call);
+          ctx.emitStrict(
+            "E4008",
+            call,
+            `C function '${cdecl.name}' cannot be called from managed code; wrap it in a '"use owned"' + '"use unsafe"' function`,
+            { op: cdecl.name },
+          );
+          for (const arg of call.arguments) walkManaged(arg);
+          return;
+        }
       }
       let cachedRecvTy: Type | undefined;
       let hasCachedRecvTy = false;
@@ -640,12 +726,19 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
           ? (callee as ts.PropertyAccessExpression).name.text
           : getStaticStringLiteral((callee as ts.ElementAccessExpression).argumentExpression);
         if (memberName !== undefined) {
-          if (memberName === "create" || memberName === "filled") {
+          if (
+            memberName === "create" ||
+            memberName === "filled" ||
+            memberName === "box" ||
+            memberName === "null" ||
+            memberName === "sizeOf"
+          ) {
             const coreRecv =
               recv.kind === SyntaxKind.Identifier || recv.kind === SyntaxKind.PropertyAccessExpression
                 ? ctx.resolveCoreName(recv)
                 : undefined;
             if (coreRecv && STRICT_ONLY_CTORS.get(coreRecv)?.has(memberName)) {
+              if (coreRecv === "Ptr" || coreRecv === "CHandle") ctx.noteUnsafeOp(call);
               ctx.emitStrict(
                 "E4001",
                 call,
@@ -656,11 +749,71 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
               return;
             }
           }
-          if (memberName === "alloc" || memberName === "view" || memberName === "pop" || !isProp) {
+          if (memberName === "own" || memberName === "ownWith") {
+            const coreRecv =
+              recv.kind === SyntaxKind.Identifier || recv.kind === SyntaxKind.PropertyAccessExpression
+                ? ctx.resolveCoreName(recv)
+                : undefined;
+            if (coreRecv === "Resource") {
+              if (!isDirectUsingInitializer(call)) {
+                ctx.emitStrict(
+                  "E3004",
+                  call,
+                  `'Resource.${memberName}' can only appear as the direct initializer of a 'using' declaration`,
+                  { kind: "resource-position" },
+                );
+              }
+              const arg0 = call.arguments[0];
+              if (arg0) {
+                const a0Ty = ctx.host.getTypeAtLocation(arg0);
+                if (a0Ty && isCoreTypeNamed(ctx, a0Ty, CORE_PTR_NAMES)) {
+                  ctx.noteUnsafeOp(call);
+                  ctx.emitStrict(
+                    "E4008",
+                    call,
+                    `'Resource.${memberName}' on raw 'Ptr'/'ConstPtr' requires '"use unsafe"' in a strict/rt function`,
+                  );
+                }
+              }
+            }
+          }
+          const recvTyForPtr = getRecvTy(recv);
+          if (recvTyForPtr && isCoreTypeNamed(ctx, recvTyForPtr, CORE_PTR_NAMES)) {
+            ctx.noteUnsafeOp(call);
+            ctx.emitStrict(
+              "E4008",
+              call,
+              `'Ptr.${memberName}' requires '"use unsafe"' in a strict/rt function`,
+            );
+            walkManaged(recv);
+            for (const arg of call.arguments) walkManaged(arg);
+            return;
+          }
+          if (memberName === "get" && recvTyForPtr && isCoreTypeNamed(ctx, recvTyForPtr, CORE_CHANDLE_NAMES)) {
+            ctx.noteUnsafeOp(call);
+            ctx.emitStrict(
+              "E4008",
+              call,
+              "'CHandle.get()' requires '\"use unsafe\"' in a strict/rt function",
+            );
+            walkManaged(recv);
+            for (const arg of call.arguments) walkManaged(arg);
+            return;
+          }
+          if (
+            memberName === "alloc" ||
+            memberName === "view" ||
+            memberName === "mark" ||
+            memberName === "rewind" ||
+            memberName === "pop" ||
+            !isProp
+          ) {
             const recvTy = getRecvTy(recv);
             if (
               memberName === "alloc" ||
               memberName === "view" ||
+              memberName === "mark" ||
+              memberName === "rewind" ||
               memberName === "pop" ||
               (!isProp && recvTy && ctx.ta.isModuleNamespaceType(recvTy))
             ) {
@@ -689,11 +842,32 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
       if (targetFn) {
         const targetLayer = getFunctionDeclLayer(targetFn) as "strict" | "rt";
         const calleeSig = parseFnSig(ctx, targetFn, call);
+        if (calleeSig.layer === "rt" && calleeSig.unsafe) {
+          ctx.emitStrict(
+            "E4001",
+            call,
+            `Managed code cannot call 'rt+unsafe' function '${calleeSig.name}' (call from 'rt+unsafe' or pass to 'cfn')`,
+            { callerLayer: "managed", calleeLayer: "rt+unsafe", callee: calleeSig.name },
+          );
+        }
+        if (
+          calleeSig.params.some((p) => hasRawPtrStrictType(p.type)) ||
+          hasRawPtrStrictType(calleeSig.ret)
+        ) {
+          ctx.noteUnsafeOp(call);
+          ctx.emitStrict(
+            "E4008",
+            call,
+            `Managed code cannot call '${calleeSig.name}' because its signature uses raw C pointer/struct types`,
+            { op: calleeSig.name },
+          );
+        }
         if (calleeSig.tparams.length === 0) {
           ctx.managedCallTargets.set(call, {
             fnDecl: targetFn,
             fnName: calleeSig.name,
             layer: calleeSig.layer,
+            unsafe: calleeSig.unsafe,
             monoKey: ctx.getMonoKey(targetFn, []),
             irName: ctx.getIrName(targetFn, []),
             concreteParams: calleeSig.params.map((p) => ({ name: p.name, type: p.type })),
@@ -733,6 +907,7 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
               fnDecl: targetFn,
               fnName: calleeSig.name,
               layer: calleeSig.layer,
+              unsafe: calleeSig.unsafe,
               monoKey: ctx.getMonoKey(targetFn, concreteArgs),
               irName: ctx.getIrName(targetFn, concreteArgs),
               concreteParams: calleeSig.params.map((p) => ({
@@ -779,7 +954,8 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
     if (node.kind === SyntaxKind.PropertyAccessExpression) {
       const pa = node as ts.PropertyAccessExpression;
       const coreName = ctx.resolveCoreName(pa);
-      if (coreName && STRICT_ONLY_ARITH_FNS.has(coreName)) {
+      if (coreName && (STRICT_ONLY_ARITH_FNS.has(coreName) || STRICT_ONLY_FFI_FNS.has(coreName))) {
+        if (STRICT_ONLY_FFI_FNS.has(coreName)) ctx.noteUnsafeOp(pa);
         ctx.emitStrict(
           "E4001",
           pa,
@@ -816,6 +992,8 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
         recvTy &&
         (pa.name.text === "alloc" ||
           pa.name.text === "view" ||
+          pa.name.text === "mark" ||
+          pa.name.text === "rewind" ||
           pa.name.text === "pop" ||
           (ctx.ta.isModuleNamespaceType(recvTy) && !isDirectCallCallee(pa)))
       ) {
@@ -845,7 +1023,8 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
       const id = node as ts.Identifier;
       if (!isDeclarationOrMemberName(id, false)) {
         const coreName = ctx.resolveCoreName(id);
-        if (coreName && STRICT_ONLY_ARITH_FNS.has(coreName)) {
+        if (coreName && (STRICT_ONLY_ARITH_FNS.has(coreName) || STRICT_ONLY_FFI_FNS.has(coreName))) {
+          if (STRICT_ONLY_FFI_FNS.has(coreName)) ctx.noteUnsafeOp(id);
           ctx.emitStrict(
             "E4001",
             id,
@@ -855,11 +1034,23 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
           return;
         }
         if (coreName && STRICT_ONLY_CTORS.has(coreName)) {
+          if (coreName === "Ptr" || coreName === "CHandle") ctx.noteUnsafeOp(id);
           ctx.emitStrict(
             "E4001",
             id,
             `'${coreName}' constructor namespace is strict-only and cannot be referenced from managed code`,
             { callee: coreName, callerLayer: "managed" },
+          );
+          return;
+        }
+        const cdecl = ctx.resolveCDecl(id);
+        if (cdecl && (cdecl.k === "cfn" || cdecl.k === "cconst")) {
+          ctx.noteUnsafeOp(id);
+          ctx.emitStrict(
+            "E4008",
+            id,
+            `C ${cdecl.k === "cfn" ? "function" : "constant"} '${cdecl.name}' cannot be used from managed code; wrap in a '"use owned"' + '"use unsafe"' function`,
+            { op: cdecl.name },
           );
           return;
         }
@@ -984,7 +1175,13 @@ export function runStrictChecks(params: StrictCheckParams): StrictCheckResult {
     checkedBodies: ctx.checkedBodies,
     managedCallTargets: ctx.managedCallTargets,
     managedSliceGroups: ctx.managedSliceGroups,
+    consumingDestructs: ctx.consumingDestructs,
+    isolateEntries: ctx.isolateEntries,
+    rtAudioKernels: ctx.rtAudioKernels,
     moduleConstTypes: ctx.moduleConstCache,
     errorFns: ctx.errorFns,
+    unsafeOps: ctx.unsafeOps,
+    ptrSizeOfs: ctx.ptrSizeOfs,
+    importedCSpecs: ctx.importedCSpecs,
   };
 }

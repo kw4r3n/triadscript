@@ -709,7 +709,7 @@ test("panic T006", (t: Test) => {
         `  t.eq(a, b);`, // line 18
         `}`,
         `function makeSlice(xs: readonly number[]): Slice<number> {`,
-        `  return { length: xs.length, get(i: number): number { return xs[i] ?? 0; }, set(_i: number, _v: number): void {}, fill(_v: number): void {}, borrowSlice(s: number, e: number): Slice<number> { return makeSlice(xs.slice(s, e)); } };`,
+        `  return { length: xs.length, get(i: number): number { return xs[i] ?? 0; }, set(_i: number, _v: number): void {}, fill(_v: number): void {}, copyFrom(_src: Slice<number>): void {}, borrowSlice(s: number, e: number): Slice<number> { return makeSlice(xs.slice(s, e)); } };`,
         `}`,
         `test("t004 pos", () => { needPos(0); });`,
         `test("t005 pos", () => { badEns(5); });`,

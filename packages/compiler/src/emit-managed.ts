@@ -17,6 +17,7 @@ import {
   type StrictCheckResult,
 } from "./strict-context.ts";
 import {
+  NodeFlags,
   SyntaxKind,
   resolveTriadCoreEntry,
   safeRealpath,
@@ -35,6 +36,8 @@ export interface EmitManagedNativeBridge {
   readonly ir: IrModule;
   /** Per-file strict check result for this source file (provides `managedCallTargets` and `managedSliceGroups`). */
   readonly strict?: StrictCheckResult;
+  /** When true (C backend), inserts external trap-bus checks at `await`, `for await`, and `await using` boundaries. */
+  readonly checkTrapBus?: boolean;
 }
 
 export interface EmitManagedOptions {
@@ -50,6 +53,10 @@ export interface EmitManagedOptions {
   readonly sourcemap?: boolean | "inline" | "external";
   /** Optional 1-TU native bridge (replaces strict/rt declarations, rewrites generic calls, and inserts runtime T013 checks). */
   readonly native?: EmitManagedNativeBridge;
+  /** Top-level managed function names in this file used as `Spawn.isolate` entry points (exported & registered statically). */
+  readonly isolateEntryNames?: ReadonlySet<string>;
+  /** Optional deterministic ID prefix for `registerIsolateEntry` (avoids collisions across files in bundled builds). */
+  readonly isolatePrefix?: string;
 }
 
 export interface EmitManagedResult {
@@ -63,6 +70,9 @@ const TEST_METHOD_ARITY = new Map<string, number>([
   ["eqSlice", 2],
   ["traps", 2],
   ["trapsAsync", 2],
+  ["withAllocBudget", 2],
+  ["ffi", 0],
+  ["spawn", 0],
 ]);
 
 const LOOP_KINDS = new Set<SyntaxKind>([
@@ -295,6 +305,7 @@ export function emitManagedJs(
   };
 
   for (const lit of collectModuleSpecifiers(sf)) {
+    if (lit.text.startsWith("c:")) continue;
     registerSpecifier(lit);
   }
 
@@ -317,14 +328,34 @@ export function emitManagedJs(
   const continueRewrites = new Map<ts.ContinueStatement, readonly InvariantEntry[]>();
   const testMethodCandidates: { call: ts.CallExpression; recvExpr: Node }[] = [];
   const genericCallRewrites = new Map<ts.CallExpression, string>();
+  const rtKernelRewrites = new Map<ts.CallExpression, string>();
   const sliceGroupCalls = new Map<ts.CallExpression, readonly SliceOverlapGroup[]>();
+  const awaitExprs = new Set<ts.AwaitExpression>();
+  const forAwaitBodies = new Set<ts.Block>();
+  const forAwaitNonBlockBodies = new Set<ts.Statement>();
+  const forAwaitWrappedTargets = new Set<Node>();
+  const forAwaitUsingWrappedTargets = new Set<Node>();
+  const firstAwaitUsingStmts = new Set<ts.VariableStatement>();
+  const consumingVarDecls = new Set<ts.VariableDeclaration>();
+  const enableTrapBusHooks = Boolean(nativeBridge?.checkTrapBus);
 
   let ensuresSeq = 0;
   let sliceCheckSeq = 0;
+  let awaitUsingSeq = 0;
   let needsRuntime = false;
 
   const hasSpreadArg = (call: ts.CallExpression): boolean =>
     call.arguments.some((a) => a.kind === SyntaxKind.SpreadElement);
+
+  // Strip `import ... from "c:..."` declarations (compile-time C FFI bindings have no JS runtime module).
+  for (const stmt of sf.statements) {
+    if (stmt.kind === SyntaxKind.ImportDeclaration) {
+      const ms = (stmt as ts.ImportDeclaration).moduleSpecifier;
+      if (ms.kind === SyntaxKind.StringLiteral && (ms as ts.StringLiteral).text.startsWith("c:")) {
+        droppedStmts.add(stmt);
+      }
+    }
+  }
 
   // Top-level test(...) calls.
   for (const stmt of sf.statements) {
@@ -373,6 +404,77 @@ export function emitManagedJs(
 
   const scanNode = (n: Node): void => {
     if (droppedTestStmts.has(n) || strictTopFns.has(n as ts.FunctionDeclaration)) return;
+    if (enableTrapBusHooks) {
+      if (n.kind === SyntaxKind.AwaitExpression) {
+        awaitExprs.add(n as ts.AwaitExpression);
+        needsNative = true;
+      } else if (n.kind === SyntaxKind.ForOfStatement) {
+        const fo = n as ts.ForOfStatement;
+        const isForAwait = fo.awaitModifier !== undefined;
+        const hasAwaitUsingInit =
+          fo.initializer.kind === SyntaxKind.VariableDeclarationList &&
+          ((fo.initializer as ts.VariableDeclarationList).flags & NodeFlags.AwaitUsing) ===
+            NodeFlags.AwaitUsing;
+        if (isForAwait || hasAwaitUsingInit) {
+          if (fo.statement.kind === SyntaxKind.Block) {
+            forAwaitBodies.add(fo.statement as ts.Block);
+          } else {
+            forAwaitNonBlockBodies.add(fo.statement);
+          }
+          let wrapTarget: Node = fo;
+          while (wrapTarget.parent?.kind === SyntaxKind.LabeledStatement) {
+            wrapTarget = wrapTarget.parent;
+          }
+          if (hasAwaitUsingInit) {
+            forAwaitUsingWrappedTargets.add(wrapTarget);
+          } else {
+            forAwaitWrappedTargets.add(wrapTarget);
+          }
+          needsNative = true;
+        }
+      } else if (
+        n.kind === SyntaxKind.ForStatement &&
+        (n as ts.ForStatement).initializer?.kind === SyntaxKind.VariableDeclarationList &&
+        (((n as ts.ForStatement).initializer as ts.VariableDeclarationList).flags &
+          NodeFlags.AwaitUsing) ===
+          NodeFlags.AwaitUsing
+      ) {
+        let wrapTarget: Node = n;
+        while (wrapTarget.parent?.kind === SyntaxKind.LabeledStatement) {
+          wrapTarget = wrapTarget.parent;
+        }
+        forAwaitUsingWrappedTargets.add(wrapTarget);
+        needsNative = true;
+      } else if (
+        n.kind === SyntaxKind.Block ||
+        n.kind === SyntaxKind.CaseClause ||
+        n.kind === SyntaxKind.DefaultClause ||
+        n.kind === SyntaxKind.SourceFile
+      ) {
+        const stmts = (n as ts.Block | ts.CaseClause | ts.DefaultClause | SourceFile).statements;
+        for (const st of stmts) {
+          if (
+            st.kind === SyntaxKind.VariableStatement &&
+            ((st as ts.VariableStatement).declarationList.flags & NodeFlags.AwaitUsing) ===
+              NodeFlags.AwaitUsing
+          ) {
+            firstAwaitUsingStmts.add(st as ts.VariableStatement);
+            needsNative = true;
+            break;
+          }
+        }
+      }
+    }
+    if (
+      n.kind === SyntaxKind.VariableDeclaration &&
+      nativeBridge?.strict?.consumingDestructs.has(n as ts.VariableDeclaration)
+    ) {
+      const vd = n as ts.VariableDeclaration;
+      if (vd.initializer) {
+        consumingVarDecls.add(vd);
+        needsNative = true;
+      }
+    }
     if (
       n.kind === SyntaxKind.FunctionDeclaration ||
       n.kind === SyntaxKind.FunctionExpression ||
@@ -514,6 +616,17 @@ export function emitManagedJs(
             }
           }
           if (nativeBridge?.strict) {
+            const rk = nativeBridge.strict.rtAudioKernels.get(call);
+            if (rk) {
+              const irName = nativeBridge.ir.irNameByKey.get(rk.monoKey);
+              if (!irName) {
+                throw new Error(
+                  `emit-managed: missing lowered IR function '${rk.monoKey}' for rtAudioKernel in ${absFile}`,
+                );
+              }
+              rtKernelRewrites.set(call, irName);
+              needsNative = true;
+            }
             const target = nativeBridge.strict.managedCallTargets.get(call);
             if (target && (target.fnDecl.typeParameters?.length ?? 0) > 0) {
               const irName = nativeBridge.ir.irNameByKey.get(target.monoKey);
@@ -579,7 +692,20 @@ export function emitManagedJs(
   for (const n of testMethodCalls) markDirty(n);
   for (const n of strictFnReplacements.keys()) markDirty(n);
   for (const n of genericCallRewrites.keys()) markDirty(n);
+  for (const n of rtKernelRewrites.keys()) markDirty(n);
   for (const n of sliceGroupCalls.keys()) markDirty(n);
+  for (const n of awaitExprs) markDirty(n);
+  for (const n of forAwaitBodies) markDirty(n);
+  for (const n of forAwaitNonBlockBodies) markDirty(n);
+  for (const n of forAwaitWrappedTargets) markDirty(n);
+  for (const n of forAwaitUsingWrappedTargets) markDirty(n);
+  for (const n of firstAwaitUsingStmts) markDirty(n);
+  for (const n of consumingVarDecls) markDirty(n);
+  if (enableTrapBusHooks) {
+    for (const r of returnRewrites.values()) {
+      if (r.isAsync) needsNative = true;
+    }
+  }
 
   const renderInvCallInPlace = (entry: InvariantEntry): string =>
     `${rtId}.invariant(${renderNode(entry.condExpr)}, ${posLit(entry.call)})`;
@@ -761,6 +887,23 @@ export function emitManagedJs(
     if (invStmt) {
       return preserveNewlines(origText, `${renderInvCallInPlace(invStmt)};`);
     }
+    if (n.kind === SyntaxKind.AwaitExpression && awaitExprs.has(n as ts.AwaitExpression)) {
+      const ae = n as ts.AwaitExpression;
+      return preserveNewlines(origText, `(${natId}.afterAwait(await (${renderNode(ae.expression)})))`);
+    }
+    if (n.kind === SyntaxKind.VariableStatement && firstAwaitUsingStmts.has(n as ts.VariableStatement)) {
+      const vs = n as ts.VariableStatement;
+      const body = spliceChildren(vs, vs.getStart(sf), vs.getEnd());
+      const guard = `await using ${natId}_au${awaitUsingSeq++} = { [Symbol.asyncDispose]() { ${natId}.checkTrapBus(); } }; `;
+      return `${guard}${body}`;
+    }
+    if (n.kind === SyntaxKind.VariableDeclaration && consumingVarDecls.has(n as ts.VariableDeclaration)) {
+      const vd = n as ts.VariableDeclaration;
+      const init = vd.initializer!;
+      const prefix = spliceChildren(vd, vd.getStart(sf), init.getStart(sf));
+      const suffix = sf.text.slice(init.getEnd(), vd.getEnd());
+      return `${prefix}${natId}.consumeOwnedStruct((${renderNode(init)}))${suffix}`;
+    }
     if (n.kind === SyntaxKind.ReturnStatement) {
       const retInfo = returnRewrites.get(n as ts.ReturnStatement);
       if (retInfo) {
@@ -773,7 +916,9 @@ export function emitManagedJs(
         return preserveNewlines(
           origText,
           retInfo.isAsync
-            ? `return ${retHelper}(await (${renderedExpr}));`
+            ? enableTrapBusHooks
+              ? `return ${retHelper}(${natId}.afterAwait(await (${renderedExpr})));`
+              : `return ${retHelper}(await (${renderedExpr}));`
             : `return ${retHelper}((${renderedExpr}));`,
         );
       }
@@ -805,6 +950,10 @@ export function emitManagedJs(
           `${rtId}.panic(${renderNode(call.arguments[0]!)}, ${posLit(call)})`,
         );
       }
+      const rtKernelId = rtKernelRewrites.get(call);
+      if (rtKernelId !== undefined) {
+        return preserveNewlines(origText, `${natId}.rtKernel(${JSON.stringify(rtKernelId)})`);
+      }
       const sliceGroups = sliceGroupCalls.get(call);
       const genericIrName = genericCallRewrites.get(call);
       if (sliceGroups && sliceGroups.length > 0) {
@@ -824,7 +973,10 @@ export function emitManagedJs(
         const calleeStr = renderNode(call.expression);
         const argsStr = call.arguments.map((a) => renderNode(a)).join(", ");
         const qdot = call.questionDotToken ? "?." : "";
-        return preserveNewlines(origText, `${calleeStr}${qdot}(${argsStr}, ${posLit(call)})`);
+        return preserveNewlines(
+          origText,
+          `${calleeStr}${qdot}(${argsStr ? `${argsStr}, ` : ""}${posLit(call)})`,
+        );
       }
     }
     if (n.kind === SyntaxKind.ForStatement) {
@@ -846,16 +998,22 @@ export function emitManagedJs(
       const b = n as ts.Block;
       const ensPlan = ensuresByBody.get(b);
       const endInvs = loopBodyEndInvs.get(b);
-      if (ensPlan || endInvs) {
+      const isForAwaitBody = forAwaitBodies.has(b);
+      if (ensPlan || endInvs || isForAwaitBody) {
         const start = b.getStart(sf);
         const end = b.getEnd();
-        const inner = spliceChildren(b, start, end - 1);
+        const inner = isForAwaitBody
+          ? `{ ${natId}.checkTrapBus(); ${spliceChildren(b, start + 1, end - 1)}`
+          : spliceChildren(b, start, end - 1);
         const tailParts: string[] = [];
         if (endInvs) {
           tailParts.push(endInvs.map((e) => `${renderInvCallSingleLine(e)};`).join(" "));
         }
         if (ensPlan) {
           tailParts.push(`return ${rtId}_ret${ensPlan.id}(undefined);`);
+        }
+        if (tailParts.length === 0) {
+          return `${inner} }`;
         }
         return `${inner}; ${tailParts.join(" ")} }`;
       }
@@ -867,18 +1025,51 @@ export function emitManagedJs(
   const renderNode = (n: Node): string => {
     const condInvs = loopCondOverrides.get(n);
     const rendered = renderNodeInner(n);
-    const wrappedCond = condInvs
-      ? `(${condInvs.map(renderInvCallSingleLine).join(", ")}, (${rendered}))`
+    const bodyWrapped = forAwaitNonBlockBodies.has(n as ts.Statement)
+      ? `{ ${natId}.checkTrapBus(); ${rendered} }`
       : rendered;
+    const wrappedCond = condInvs
+      ? `(${condInvs.map(renderInvCallSingleLine).join(", ")}, (${bodyWrapped}))`
+      : bodyWrapped;
     const preEntries = loopWrappedTargets.get(n);
+    let out = wrappedCond;
     if (preEntries && preEntries.length > 0) {
       const preChecks = preEntries.map((e) => `${renderInvCallSingleLine(e)};`).join(" ");
-      return `{ ${preChecks} ${wrappedCond} }`;
+      out = `{ ${preChecks} ${out} }`;
     }
-    return wrappedCond;
+    if (forAwaitUsingWrappedTargets.has(n)) {
+      out = `{ await using ${natId}_au${awaitUsingSeq++} = { [Symbol.asyncDispose]() { ${natId}.checkTrapBus(); } }; ${out}; }`;
+    } else if (forAwaitWrappedTargets.has(n)) {
+      out = `{ ${out}; ${natId}.checkTrapBus(); }`;
+    }
+    return out;
   };
 
+  const isolateExportSuffixes: string[] = [];
+  if (opts?.isolateEntryNames && opts.isolateEntryNames.size > 0) {
+    let isoIdx = 0;
+    const prefix = opts.isolatePrefix ?? "";
+    const seenIso = new Set<string>();
+    for (const stmt of sf.statements) {
+      if (stmt.kind !== SyntaxKind.FunctionDeclaration) continue;
+      const fn = stmt as ts.FunctionDeclaration;
+      if (!fn.body || !fn.name) continue;
+      const name = fn.name.text;
+      if (!opts.isolateEntryNames.has(name) || seenIso.has(name)) continue;
+      seenIso.add(name);
+      const exportName = `__triad_iso_${isoIdx++}`;
+      const entryId = `${prefix}${exportName}_${name}`;
+      needsRuntime = true;
+      isolateExportSuffixes.push(
+        `export { ${name} as ${exportName} };\n${rtId}.registerIsolateEntry(${JSON.stringify(entryId)}, ${name}, import.meta.url, ${JSON.stringify(exportName)});`,
+      );
+    }
+  }
+
   let patchedTs = dirtyNodes.has(sf) ? spliceChildren(sf, 0, sf.text.length) : sf.text;
+  if (isolateExportSuffixes.length > 0) {
+    patchedTs = `${patchedTs}\n${isolateExportSuffixes.join("\n")}\n`;
+  }
   const injectedImports: string[] = [];
   if (needsRuntime) {
     injectedImports.push(`import * as ${rtId} from ${JSON.stringify(coreSpecifier)};`);

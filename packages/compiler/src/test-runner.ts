@@ -7,15 +7,31 @@ import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { buildSync } from "esbuild";
-import { deepEq, type Pos, type TestResult } from "@triad/core";
-import { isTriadTsFile } from "./ast-utils.ts";
+import {
+  deepEq,
+  type AllocStats,
+  type Ffi,
+  type Pos,
+  type TestAllocHooks,
+  type TestResult,
+  type TransferNativeInstance,
+} from "@triad/core";
+import { isTriadTsFile, rangeOfNode, unwrapParens } from "./ast-utils.ts";
 import { dedupeDiagnostics, type Diagnostic } from "./diagnostics.ts";
 import { emitNodeAddonC } from "./emit-c-napi.ts";
 import { emitWasmBundle } from "./emit-c-wasm.ts";
 import { collectModuleSpecifiers, emitManagedJs } from "./emit-managed.ts";
 import { lowerCheckedProgramToIr } from "./ir-lower.ts";
-import { NativeBuildError, buildNativeAddon, type BuildNativeOptions } from "./native.ts";
+import {
+  NativeBuildError,
+  buildNativeAddon,
+  type AllocBudgetPrev,
+  type AllocLeakSite,
+  type BuildNativeOptions,
+} from "./native.ts";
 import { checkFilesWithStrict } from "./overlay.ts";
+import { createNodeSpawnHost, renderNodeWorkerBootstrapModule } from "./spawn-node.ts";
+import { hasAnyPtrOrCHandleStrictType } from "./strict-types.ts";
 import {
   SyntaxKind,
   createTsSession,
@@ -24,9 +40,12 @@ import {
   resolveTriadCoreEntry,
   safeRealpath,
   type Node,
+  type SourceFile,
   type TsHostSession,
+  type TsProjectHost,
   type ts,
 } from "./ts-host.ts";
+import { getTypeAnalyzer } from "./type-analysis.ts";
 import { WasmBuildError, buildWasmBinary, type BuildWasmOptions } from "./wasm-build.ts";
 
 export type TestBackend = "c" | "wasm" | "both";
@@ -36,6 +55,7 @@ export interface BackendTestSnapshot {
   readonly liveAllocs: number;
   readonly liveManagedHandles: number;
   readonly strictInternalLive: number;
+  readonly leakSites?: readonly AllocLeakSite[];
 }
 
 export interface BackendTestRun {
@@ -52,6 +72,8 @@ export interface RunTestFileOptions {
   readonly skipTestFiles?: ReadonlySet<string>;
   readonly nativeOptions?: BuildNativeOptions;
   readonly wasmOptions?: BuildWasmOptions;
+  /** Forces Wasm `Ring<T>` to use non-COI credit-based `MessagePort` fallback (for testing non-SAB paths). */
+  readonly forceMessagePortRing?: boolean;
 }
 
 export interface RunTestFileResult {
@@ -61,7 +83,7 @@ export interface RunTestFileResult {
   readonly files: readonly string[];
 }
 
-function resolveLocalSpecifier(
+export function resolveLocalSpecifier(
   spec: string,
   fromFile: string,
 ): { readonly kind: "local-ts" | "local-other"; readonly path: string } | undefined {
@@ -128,17 +150,37 @@ const BRIDGE_EXPORTS_TAIL = [
   'export const checkSliceOverlap = inst[Symbol.for("triad.checkSliceOverlap")];',
   'export const liveAllocs = inst[Symbol.for("triad.liveAllocs")];',
   'export const liveManagedHandles = inst[Symbol.for("triad.liveManagedHandles")];',
+  'export const allocStats = inst[Symbol.for("triad.allocStats")];',
+  'export const allocLeakSites = inst[Symbol.for("triad.allocLeakSites")];',
+  'export const setAllocBudget = inst[Symbol.for("triad.setAllocBudget")];',
+  'export const consumeOwnedStruct = inst[Symbol.for("triad.consumeOwnedStruct")];',
+  'export const packHandle = inst[Symbol.for("triad.packHandle")];',
+  'export const unpackHandle = inst[Symbol.for("triad.unpackHandle")];',
+  'export const reclaimRingToken = inst[Symbol.for("triad.reclaimRingToken")];',
+  'export const rtKernel = inst[Symbol.for("triad.rtKernel")];',
   "export const run = (fn, ...args) => fn(...args);",
+  "let __hostTrapChecker = null;",
+  "export const setHostTrapChecker = (fn) => { __hostTrapChecker = fn; };",
   "",
 ];
 
 function renderNativeBridgeModule(coreUrl: string, addonPath: string): string {
   return [
     'import { createRequire } from "node:module";',
-    `import { trap } from ${JSON.stringify(coreUrl)};`,
+    `import { registerActiveNativeInstance, trap } from ${JSON.stringify(coreUrl)};`,
+    'const __wInit = globalThis[Symbol.for("triad.workerInit")];',
     `const __addon = createRequire(import.meta.url)(${JSON.stringify(addonPath)});`,
-    "export const inst = __addon.createInstance({ trap });",
+    "export const inst = __addon.createInstance({ trap, ...(__wInit && __wInit.trapBusPtr ? { trapBusPtr: __wInit.trapBusPtr } : {}), ...(__wInit && __wInit.containerIdBase ? { containerIdBase: __wInit.containerIdBase } : {}) });",
+    "registerActiveNativeInstance(inst);",
     ...BRIDGE_EXPORTS_TAIL,
+    'const __nativeCheckTrapBus = inst[Symbol.for("triad.checkTrapBus")];',
+    "export const checkNativeTrapBus = () => __nativeCheckTrapBus();",
+    "export const checkTrapBus = () => { if (__hostTrapChecker) __hostTrapChecker(); else __nativeCheckTrapBus(); };",
+    'export const trapBusPtr = inst[Symbol.for("triad.trapBusPtr")];',
+    'export const retainTrapBus = inst[Symbol.for("triad.retainTrapBus")];',
+    'export const releaseTrapBus = inst[Symbol.for("triad.releaseTrapBus")];',
+    "export const afterAwait = (v) => { checkTrapBus(); return v; };",
+    "",
   ].join("\n");
 }
 
@@ -147,16 +189,69 @@ function renderWasmBridgeModule(
   wasmRuntimeUrl: string,
   wasmPath: string,
   schemaPath: string,
+  forceMessagePortRing: boolean,
 ): string {
   return [
     'import { readFileSync } from "node:fs";',
-    `import { trap } from ${JSON.stringify(coreUrl)};`,
+    `import { registerActiveNativeInstance, trap } from ${JSON.stringify(coreUrl)};`,
     `import { instantiateWasmModule } from ${JSON.stringify(wasmRuntimeUrl)};`,
+    'const __wInit = globalThis[Symbol.for("triad.workerInit")];',
     `const __schema = JSON.parse(readFileSync(${JSON.stringify(schemaPath)}, "utf8"));`,
     `const __bytes = readFileSync(${JSON.stringify(wasmPath)});`,
-    "export const inst = instantiateWasmModule(__bytes, __schema, { trap });",
+    `const __forceMp = ${forceMessagePortRing ? "true" : "Boolean(__wInit && __wInit.forceMessagePortRing)"};`,
+    "export const inst = instantiateWasmModule(__bytes, __schema, { trap, forceMessagePortRing: __forceMp, ...(__wInit && __wInit.containerIdBase ? { containerIdBase: __wInit.containerIdBase } : {}) });",
+    "registerActiveNativeInstance(inst);",
     ...BRIDGE_EXPORTS_TAIL,
+    "export const checkNativeTrapBus = () => {};",
+    "export const checkTrapBus = () => { if (__hostTrapChecker) __hostTrapChecker(); };",
+    "export const trapBusPtr = 0n;",
+    "export const retainTrapBus = () => 0n;",
+    "export const releaseTrapBus = () => {};",
+    "export const afterAwait = (v) => { checkTrapBus(); return v; };",
+    "",
   ].join("\n");
+}
+
+function renderJsHostBridgeModule(): string {
+  return [
+    "export const inst = undefined;",
+    "let __hostTrapChecker = null;",
+    "export const setHostTrapChecker = (fn) => { __hostTrapChecker = fn; };",
+    "export const checkNativeTrapBus = () => {};",
+    "export const checkTrapBus = () => { if (__hostTrapChecker) __hostTrapChecker(); };",
+    "export const trapBusPtr = 0n;",
+    "export const retainTrapBus = () => 0n;",
+    "export const releaseTrapBus = () => {};",
+    "export const afterAwait = (v) => { checkTrapBus(); return v; };",
+    "",
+  ].join("\n");
+}
+
+function findTestFfiCalls(host: TsProjectHost, sf: SourceFile): ts.CallExpression[] {
+  const cands: { readonly call: ts.CallExpression; readonly recv: Node }[] = [];
+  const walk = (n: Node): void => {
+    if (n.kind === SyntaxKind.CallExpression) {
+      const call = n as ts.CallExpression;
+      const callee = unwrapParens(call.expression);
+      if (callee.kind === SyntaxKind.PropertyAccessExpression) {
+        const pa = callee as ts.PropertyAccessExpression;
+        if (pa.name.text === "ffi" && call.arguments.length === 0) {
+          cands.push({ call, recv: pa.expression });
+        }
+      }
+    }
+    n.forEachChild(walk);
+  };
+  walk(sf);
+  if (cands.length === 0) return [];
+  const ta = getTypeAnalyzer(host);
+  const { types } = host.batchGetTypes(cands.map((c) => c.recv));
+  const out: ts.CallExpression[] = [];
+  for (let i = 0; i < cands.length; i++) {
+    const t = types[i];
+    if (t && ta.isTriadTestType(t)) out.push(cands[i]!.call);
+  }
+  return out;
 }
 
 function transpileIfNodeModulesTs(
@@ -181,7 +276,7 @@ function transpileIfNodeModulesTs(
   return pathToFileURL(outPath).href;
 }
 
-function resolveWasmRuntimeEntry(): string {
+export function resolveWasmRuntimeEntry(): string {
   const selfExt = extname(fileURLToPath(import.meta.url));
   const cands =
     selfExt === ".ts"
@@ -193,7 +288,7 @@ function resolveWasmRuntimeEntry(): string {
   );
 }
 
-function collectLocalTsGraph(
+export function collectLocalTsGraph(
   entryFile: string,
   session: TsHostSession,
   tsconfigPath?: string,
@@ -274,6 +369,7 @@ function summarizeBackendSnap(s: BackendTestSnapshot): Record<string, unknown> {
     liveAllocs: s.liveAllocs,
     liveManagedHandles: s.liveManagedHandles,
     strictInternalLive: s.strictInternalLive,
+    ...(s.leakSites && s.leakSites.length > 0 ? { leakSites: s.leakSites } : {}),
   };
 }
 
@@ -381,6 +477,97 @@ export function compareDifferentialBackendRuns(
   return { results, skipped: cRun.skipped };
 }
 
+export function collectE4009Diagnostics(
+  graphFiles: readonly string[],
+  hostsByFile: ReadonlyMap<string, TsProjectHost>,
+  strictByFile: ReadonlyMap<string, import("./strict-context.ts").StrictCheckResult>,
+  reasonLabel: string,
+): Diagnostic[] {
+  const e4009: Diagnostic[] = [];
+  for (const f of graphFiles) {
+    const absF = resolve(f);
+    const host = hostsByFile.get(absF);
+    const sf = host?.getSourceFile(absF);
+    const strict = strictByFile.get(absF);
+    if (!host || !sf || !strict) continue;
+    const file = safeRealpath(sf.fileName);
+    for (const stmt of sf.statements) {
+      if (stmt.kind === SyntaxKind.ImportDeclaration) {
+        const ms = (stmt as ts.ImportDeclaration).moduleSpecifier;
+        if (ms.kind === SyntaxKind.StringLiteral && (ms as ts.StringLiteral).text.startsWith("c:")) {
+          e4009.push({
+            code: "E4009",
+            severity: "error",
+            message: `C FFI import '${(ms as ts.StringLiteral).text}' requires '--backend=c' (cannot run on '${reasonLabel}')`,
+            file,
+            range: rangeOfNode(sf, stmt),
+            data: { target: reasonLabel, feature: "c-import" },
+          });
+        }
+      }
+    }
+    for (const op of strict.unsafeOps) {
+      e4009.push({
+        code: "E4009",
+        severity: "error",
+        message: `C-only unsafe operation requires '--backend=c' (cannot run on '${reasonLabel}')`,
+        file,
+        range: rangeOfNode(sf, op.node),
+        data: { target: reasonLabel, feature: "unsafe" },
+      });
+    }
+    for (const body of strict.checkedBodies) {
+      if (
+        body.unsafe ||
+        body.params.some((p) => hasAnyPtrOrCHandleStrictType(p.type)) ||
+        hasAnyPtrOrCHandleStrictType(body.ret)
+      ) {
+        e4009.push({
+          code: "E4009",
+          severity: "error",
+          message: `Function '${body.fnName}' uses C-only unsafe/FFI features and requires '--backend=c' (cannot run on '${reasonLabel}')`,
+          file,
+          range: rangeOfNode(sf, body.fnDecl),
+          data: { target: reasonLabel, feature: "unsafe-fn", fn: body.fnName },
+        });
+      }
+    }
+    for (const ffiCall of findTestFfiCalls(host, sf)) {
+      e4009.push({
+        code: "E4009",
+        severity: "error",
+        message: `'t.ffi()' requires '--backend=c' (cannot run on '${reasonLabel}')`,
+        file,
+        range: rangeOfNode(sf, ffiCall),
+        data: { target: reasonLabel, feature: "t.ffi" },
+      });
+    }
+  }
+  return e4009;
+}
+
+export function collectIsolateEntryNamesByFile(
+  graphFiles: readonly string[],
+  strictByFile: ReadonlyMap<string, import("./strict-context.ts").StrictCheckResult>,
+): Map<string, Set<string>> {
+  const out = new Map<string, Set<string>>();
+  for (const f of graphFiles) {
+    const strict = strictByFile.get(resolve(f));
+    if (!strict) continue;
+    for (const fnDecl of strict.isolateEntries) {
+      if (!fnDecl.name) continue;
+      const declFile = safeRealpath(fnDecl.getSourceFile().fileName);
+      let set = out.get(declFile);
+      if (!set) {
+        set = new Set<string>();
+        out.set(declFile, set);
+      }
+      set.add(fnDecl.name.text);
+    }
+  }
+  return out;
+}
+
 async function runTestFileNow(
   entryFile: string,
   opts?: RunTestFileOptions,
@@ -402,6 +589,23 @@ async function runTestFileNow(
       return { diagnostics, results: [], skipped: 0, files: graphFiles };
     }
 
+    if (backend === "wasm" || backend === "both") {
+      const e4009 = collectE4009Diagnostics(
+        graphFiles,
+        checked.hostsByFile,
+        checked.strictByFile,
+        `--backend=${backend}`,
+      );
+      if (e4009.length > 0) {
+        return {
+          diagnostics: dedupeDiagnostics([...diagnostics, ...e4009]),
+          results: [],
+          skipped: 0,
+          files: graphFiles,
+        };
+      }
+    }
+
     const irEntries = graphFiles.map((f) => {
       const absF = resolve(f);
       return {
@@ -416,16 +620,31 @@ async function runTestFileNow(
       canonicalSkip.add(safeRealpath(s));
     }
 
+    const isolateEntryNamesByFile = collectIsolateEntryNamesByFile(graphFiles, checked.strictByFile);
+    const hasIsolates = isolateEntryNamesByFile.size > 0;
+
     const runSingleBackend = async (mode: "js" | "c" | "wasm"): Promise<BackendTestRun> => {
       const tmpDir = mkdtempSync(join(tmpdir(), `triad-test-${mode}-`));
+      let spawnHost: ReturnType<typeof createNodeSpawnHost> | undefined;
+      let coreModRef: typeof import("@triad/core") | undefined;
+      let registeredNativeInst: TransferNativeInstance | undefined;
       try {
         // Node forbids native TS type stripping under node_modules; transpile .ts entries into tmpDir.
         const coreUrl = transpileIfNodeModulesTs(coreEntry, "__triad_core.mjs", "node", tmpDir);
+        const workerPath = join(tmpDir, "__triad_worker.mjs");
+        writeFileSync(workerPath, renderNodeWorkerBootstrapModule(coreUrl), "utf8");
+        const workerUrl = pathToFileURL(workerPath).href;
 
+        const hasNativeRuntime = mode === "c" || mode === "wasm";
         let nativeUrl: string | undefined;
         if (mode === "c") {
           const cSource = emitNodeAddonC(ir);
-          const built = buildNativeAddon(cSource, opts?.nativeOptions);
+          const irPkgs = [...new Set((ir.cSpecs ?? []).map((s) => s.pkg))];
+          const mergedPkgs = [...new Set([...(opts?.nativeOptions?.cPackages ?? []), ...irPkgs])];
+          const built = buildNativeAddon(cSource, {
+            ...opts?.nativeOptions,
+            ...(mergedPkgs.length > 0 ? { cPackages: mergedPkgs } : {}),
+          });
           const nativePath = join(tmpDir, "__triad_native.mjs");
           writeFileSync(nativePath, renderNativeBridgeModule(coreUrl, built.path), "utf8");
           nativeUrl = pathToFileURL(nativePath).href;
@@ -446,9 +665,19 @@ async function runTestFileNow(
           const nativePath = join(tmpDir, "__triad_native.mjs");
           writeFileSync(
             nativePath,
-            renderWasmBridgeModule(coreUrl, wasmRuntimeUrl, built.path, schemaPath),
+            renderWasmBridgeModule(
+              coreUrl,
+              wasmRuntimeUrl,
+              built.path,
+              schemaPath,
+              Boolean(opts?.forceMessagePortRing),
+            ),
             "utf8",
           );
+          nativeUrl = pathToFileURL(nativePath).href;
+        } else if (hasIsolates) {
+          const nativePath = join(tmpDir, "__triad_native.mjs");
+          writeFileSync(nativePath, renderJsHostBridgeModule(), "utf8");
           nativeUrl = pathToFileURL(nativePath).href;
         }
 
@@ -465,21 +694,33 @@ async function runTestFileNow(
           canonicalToGraph.set(safeRealpath(f), f);
         }
 
-        for (const f of graphFiles) {
+        for (let fi = 0; fi < graphFiles.length; fi++) {
+          const f = graphFiles[fi]!;
           const absF = resolve(f);
           const host = checked.hostsByFile.get(absF)!;
           const strict = checked.strictByFile.get(absF);
           const realF = safeRealpath(absF);
           const includeFileTests = all ? !canonicalSkip.has(realF) : f === absEntry;
           const displayFile = f === absEntry ? entryFile : f;
+          const fileIsoNames = isolateEntryNamesByFile.get(realF);
 
           const emitted = emitManagedJs(host, absF, {
             includeTests: includeFileTests,
             displayFile,
             coreSpecifier: coreUrl,
             sourcemap: "inline",
+            ...(fileIsoNames && fileIsoNames.size > 0
+              ? { isolateEntryNames: fileIsoNames, isolatePrefix: `m${fi}_` }
+              : {}),
             ...(nativeUrl
-              ? { native: { specifier: nativeUrl, ir, ...(strict ? { strict } : {}) } }
+              ? {
+                  native: {
+                    specifier: nativeUrl,
+                    ir,
+                    ...(strict ? { strict } : {}),
+                    checkTrapBus: true,
+                  },
+                }
               : {}),
             resolveImport(spec, fromFile) {
               if (spec === "@triad/core") return coreUrl;
@@ -499,18 +740,30 @@ async function runTestFileNow(
 
         // shortcut: dynamic ESM import() of temp `.mjs`/Wasm bridge URLs pins module records in V8's ESM cache for process lifetime; isolate in worker_threads if long-lived watch mode is added.
         const coreMod = (await import(coreUrl)) as typeof import("@triad/core");
-        let nativeMod:
-          | {
-              readonly liveAllocs: () => number;
-              readonly liveManagedHandles: () => number;
-            }
-          | undefined;
+        coreModRef = coreMod;
+        interface BridgeMod {
+          readonly inst?: TransferNativeInstance;
+          readonly liveAllocs?: () => number;
+          readonly liveManagedHandles?: () => number;
+          readonly allocStats?: () => AllocStats;
+          readonly allocLeakSites?: () => AllocLeakSite[];
+          readonly setAllocBudget?: (
+            liveLimit: number,
+            totalLimit: number,
+            forbidAny: boolean,
+          ) => AllocBudgetPrev;
+          readonly checkNativeTrapBus: () => void;
+          readonly checkTrapBus: () => void;
+          readonly setHostTrapChecker: (fn: (() => void) | null) => void;
+          readonly trapBusPtr: bigint;
+          readonly retainTrapBus: () => bigint;
+          readonly releaseTrapBus: () => void;
+        }
+        let nativeMod: BridgeMod | undefined;
         if (nativeUrl) {
           try {
-            nativeMod = (await import(nativeUrl)) as {
-              readonly liveAllocs: () => number;
-              readonly liveManagedHandles: () => number;
-            };
+            nativeMod = (await import(nativeUrl)) as BridgeMod;
+            registeredNativeInst = nativeMod.inst;
           } catch (e) {
             if (e instanceof NativeBuildError) throw e;
             if (mode === "wasm") {
@@ -529,6 +782,17 @@ async function runTestFileNow(
           }
         }
 
+        spawnHost = createNodeSpawnHost({
+          workerUrl,
+          getInst: () => nativeMod?.inst,
+          getTrapBusPtr: () => nativeMod?.trapBusPtr ?? 0n,
+          retainTrapBus: () => nativeMod?.retainTrapBus() ?? 0n,
+          releaseTrapBus: () => nativeMod?.releaseTrapBus(),
+          checkNativeTrapBus: () => nativeMod?.checkNativeTrapBus(),
+          forceMessagePortRing: Boolean(opts?.forceMessagePortRing),
+        });
+        nativeMod?.setHostTrapChecker(() => spawnHost!.checkTrap());
+
         const normalizeResult = (r: TestResult): TestResult => {
           if (all) return r;
           const { file: _f, ...rest } = r;
@@ -536,15 +800,94 @@ async function runTestFileNow(
         };
 
         const captureSnap = (r: TestResult): BackendTestSnapshot => {
-          const liveAllocs = nativeMod ? nativeMod.liveAllocs() : 0;
-          const liveManagedHandles = nativeMod ? nativeMod.liveManagedHandles() : 0;
+          const liveAllocs = hasNativeRuntime && nativeMod?.liveAllocs ? nativeMod.liveAllocs() : 0;
+          const liveManagedHandles =
+            hasNativeRuntime && nativeMod?.liveManagedHandles ? nativeMod.liveManagedHandles() : 0;
+          const strictInternalLive = liveAllocs - liveManagedHandles;
+          const leakSites =
+            hasNativeRuntime &&
+            nativeMod?.allocLeakSites &&
+            (strictInternalLive !== 0 || (liveManagedHandles === 0 && liveAllocs !== 0))
+              ? nativeMod.allocLeakSites()
+              : undefined;
           return {
             result: r,
             liveAllocs,
             liveManagedHandles,
-            strictInternalLive: liveAllocs - liveManagedHandles,
+            strictInternalLive,
+            ...(leakSites && leakSites.length > 0 ? { leakSites } : {}),
           };
         };
+
+        let curLiveLimit = -1;
+        let curTotalLimit = -1;
+        let curForbidAny = false;
+        const makeFfiCap = (): Ffi => ({ __triadCapability: true, __triadFfi: true }) as Ffi;
+        const allocHooks: TestAllocHooks =
+          hasNativeRuntime && nativeMod
+            ? {
+                allocStats: () => nativeMod!.allocStats!(),
+                withAllocBudget: (bOpts, fn) => {
+                  const base = nativeMod!.allocStats!();
+                  const reqLive =
+                    bOpts.maxLiveDelta !== undefined
+                      ? Math.min(Number.MAX_SAFE_INTEGER, base.liveBytes + bOpts.maxLiveDelta)
+                      : -1;
+                  const reqTotal =
+                    bOpts.maxTotalBytes !== undefined
+                      ? Math.min(Number.MAX_SAFE_INTEGER, base.totalAllocBytes + bOpts.maxTotalBytes)
+                      : -1;
+                  const reqForbid = bOpts.maxTotalBytes === 0;
+                  const nextLive =
+                    curLiveLimit >= 0 && reqLive >= 0
+                      ? Math.min(curLiveLimit, reqLive)
+                      : curLiveLimit >= 0
+                        ? curLiveLimit
+                        : reqLive;
+                  const nextTotal =
+                    curTotalLimit >= 0 && reqTotal >= 0
+                      ? Math.min(curTotalLimit, reqTotal)
+                      : curTotalLimit >= 0
+                        ? curTotalLimit
+                        : reqTotal;
+                  const nextForbid = curForbidAny || reqForbid;
+                  const prev = nativeMod!.setAllocBudget!(nextLive, nextTotal, nextForbid);
+                  curLiveLimit = nextLive;
+                  curTotalLimit = nextTotal;
+                  curForbidAny = nextForbid;
+                  try {
+                    fn();
+                  } finally {
+                    nativeMod!.setAllocBudget!(
+                      prev.prevLiveLimit,
+                      prev.prevTotalLimit,
+                      prev.prevForbidAny,
+                    );
+                    curLiveLimit = prev.prevLiveLimit;
+                    curTotalLimit = prev.prevTotalLimit;
+                    curForbidAny = prev.prevForbidAny;
+                  }
+                },
+                ...(mode === "c" ? { ffi: makeFfiCap } : {}),
+                spawn: () => spawnHost!.spawn,
+                stopIsolates: () => spawnHost!.stop(),
+                checkTrapBus: () => spawnHost!.checkTrap(),
+              }
+            : {
+                allocStats: () => ({
+                  liveAllocs: 0,
+                  liveBytes: 0,
+                  peakBytes: 0,
+                  totalAllocs: 0,
+                  totalAllocBytes: 0,
+                  totalReallocs: 0,
+                }),
+                withAllocBudget: (_opts, fn) => fn(),
+                ...(backend === "c" ? { ffi: makeFfiCap } : {}),
+                spawn: () => spawnHost!.spawn,
+                stopIsolates: () => spawnHost!.stop(),
+                checkTrapBus: () => spawnHost!.checkTrap(),
+              };
 
         const buildModuleTrapSnap = (
           trapped: { readonly code: TestResult["trap"] extends { readonly code: infer C } | undefined ? C : never; readonly message: string; readonly pos?: Pos },
@@ -592,14 +935,28 @@ async function runTestFileNow(
 
           const total = coreMod.registeredTestCount();
           const snapshots: BackendTestSnapshot[] = [];
-          await coreMod.runTests(opts?.filter, (r) => {
-            snapshots.push(captureSnap(normalizeResult(r)));
-          });
+          await coreMod.runTests(
+            opts?.filter,
+            (r) => {
+              snapshots.push(captureSnap(normalizeResult(r)));
+            },
+            allocHooks,
+          );
           return { snapshots, skipped: total - snapshots.length };
         } finally {
           coreMod.clearTests();
         }
       } finally {
+        if (spawnHost) {
+          try {
+            await spawnHost.stop();
+          } catch {
+            // ensure temp dir is cleaned even if worker shutdown throws
+          }
+        }
+        if (registeredNativeInst) {
+          coreModRef?.unregisterActiveNativeInstance(registeredNativeInst);
+        }
         rmSync(tmpDir, { recursive: true, force: true });
       }
     };
@@ -619,7 +976,23 @@ async function runTestFileNow(
       const run = await runSingleBackend(backend);
       return {
         diagnostics,
-        results: run.snapshots.map((s) => s.result),
+        results: run.snapshots.map((s) => {
+          if (s.strictInternalLive === 0 || !s.result.ok) return s.result;
+          return {
+            ...(s.result.file !== undefined ? { file: s.result.file } : {}),
+            name: s.result.name,
+            ok: false,
+            failure: `native internal allocation leak (${backend}): strictInternalLive=${s.strictInternalLive}`,
+            detail: {
+              kind: "alloc-leak",
+              backend,
+              liveAllocs: s.liveAllocs,
+              liveManagedHandles: s.liveManagedHandles,
+              strictInternalLive: s.strictInternalLive,
+              ...(s.leakSites && s.leakSites.length > 0 ? { leakSites: s.leakSites } : {}),
+            },
+          };
+        }),
         skipped: run.skipped,
         files: graphFiles,
       };

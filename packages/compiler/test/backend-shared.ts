@@ -420,11 +420,50 @@ export function assertSecurityHardeningCore(
 
   // 4. Forged ArenaBuf T012 + Arena.create(0) + Arena.alloc(0)
   const ar = instA.makeArena!(alloc, 64) as Arena;
-  const b0 = instA.allocArena!(ar, 1) as { arenaId: number; offset: number; length: number; gen: number };
+  const b0 = instA.allocArena!(ar, 1) as {
+    arenaId: number;
+    offset: number;
+    length: number;
+    depth: number;
+    gen: bigint;
+  };
+  expect(typeof b0.gen).toBe("bigint");
+  expect(b0.depth).toBe(0);
   expect(instA.readArena!(ar, b0)).toBe(7);
   expectTrapCode(
-    () => instA.readArena!(ar, { __triadArenaBuf: true, arenaId: b0.arenaId, offset: 32, length: 4, gen: b0.gen }),
+    () =>
+      instA.readArena!(ar, {
+        __triadArenaBuf: true,
+        arenaId: b0.arenaId,
+        offset: 32,
+        length: 4,
+        depth: b0.depth,
+        gen: b0.gen,
+      }),
     "T012",
+  );
+  expectTrapCode(
+    () =>
+      instA.readArena!(ar, {
+        __triadArenaBuf: true,
+        arenaId: b0.arenaId,
+        offset: b0.offset,
+        length: b0.length,
+        depth: 1,
+        gen: b0.gen,
+      }),
+    "T012",
+  );
+  expectTrapCode(
+    () =>
+      instA.readArena!(ar, {
+        __triadArenaBuf: true,
+        arenaId: b0.arenaId,
+        offset: b0.offset,
+        length: b0.length,
+        gen: b0.gen,
+      }),
+    "T003",
   );
   ar.reset();
   expectTrapCode(() => instA.readArena!(ar, b0), "T012");

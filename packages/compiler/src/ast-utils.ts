@@ -17,6 +17,11 @@ export function isTriadTsFile(filePath: string): boolean {
   return base.length > 3 && base.endsWith(".ts") && !lower.endsWith(".d.ts");
 }
 
+export function isCDeclFile(filePath: string): boolean {
+  const lower = basename(filePath).toLowerCase();
+  return lower.length > 7 && lower.endsWith(".c.d.ts");
+}
+
 export type EmitFn = (
   code: string,
   start: number,
@@ -171,9 +176,26 @@ export function directiveKind(stmt: ts.Statement): Layer | undefined {
   return undefined;
 }
 
-export function scanLeadingLayerDirective(
-  statements: readonly ts.Statement[],
-): { readonly layer: Layer; readonly stmt: ts.Statement } | undefined {
+export function isUnsafeDirective(stmt: ts.Statement): boolean {
+  if (stmt.kind !== SyntaxKind.ExpressionStatement) return false;
+  const expr = (stmt as ts.ExpressionStatement).expression;
+  return expr.kind === SyntaxKind.StringLiteral && (expr as ts.StringLiteral).text === "use unsafe";
+}
+
+export interface LeadingDirectives {
+  readonly layer?: Layer;
+  readonly layerStmt?: ts.Statement;
+  readonly unsafeStmt?: ts.Statement;
+  readonly duplicateLayerStmts: readonly ts.Statement[];
+  readonly duplicateUnsafeStmts: readonly ts.Statement[];
+}
+
+export function scanLeadingDirectives(statements: readonly ts.Statement[]): LeadingDirectives {
+  let layer: Layer | undefined;
+  let layerStmt: ts.Statement | undefined;
+  let unsafeStmt: ts.Statement | undefined;
+  const duplicateLayerStmts: ts.Statement[] = [];
+  const duplicateUnsafeStmts: ts.Statement[] = [];
   for (const stmt of statements) {
     if (
       stmt.kind !== SyntaxKind.ExpressionStatement ||
@@ -182,9 +204,39 @@ export function scanLeadingLayerDirective(
       break;
     }
     const dir = directiveKind(stmt);
-    if (dir !== undefined) return { layer: dir, stmt };
+    if (dir !== undefined) {
+      if (layer === undefined) {
+        layer = dir;
+        layerStmt = stmt;
+      } else {
+        duplicateLayerStmts.push(stmt);
+      }
+      continue;
+    }
+    if (isUnsafeDirective(stmt)) {
+      if (unsafeStmt === undefined) {
+        unsafeStmt = stmt;
+      } else {
+        duplicateUnsafeStmts.push(stmt);
+      }
+    }
   }
-  return undefined;
+  return {
+    ...(layer !== undefined ? { layer } : {}),
+    ...(layerStmt !== undefined ? { layerStmt } : {}),
+    ...(unsafeStmt !== undefined ? { unsafeStmt } : {}),
+    duplicateLayerStmts,
+    duplicateUnsafeStmts,
+  };
+}
+
+export function scanLeadingLayerDirective(
+  statements: readonly ts.Statement[],
+): { readonly layer: Layer; readonly stmt: ts.Statement } | undefined {
+  const d = scanLeadingDirectives(statements);
+  return d.layer !== undefined && d.layerStmt !== undefined
+    ? { layer: d.layer, stmt: d.layerStmt }
+    : undefined;
 }
 
 export function isAsConst(node: ts.AsExpression): boolean {

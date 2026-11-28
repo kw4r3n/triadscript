@@ -10,6 +10,7 @@ import {
 } from "./ast-utils.ts";
 import { dedupeDiagnostics, type Diagnostic, type Range } from "./diagnostics.ts";
 import { checkLoadedSourceFileWithStrict } from "./overlay.ts";
+import { getFunctionDeclUnsafe } from "./strict-context.ts";
 import {
   SyntaxKind,
   createTsSession,
@@ -41,6 +42,7 @@ export interface QuerySymbol {
   readonly static?: boolean;
   readonly type: string;
   readonly layer?: Layer;
+  readonly unsafe?: boolean;
   readonly deterministic?: boolean;
   readonly capabilities: readonly string[];
   readonly ctor?: string;
@@ -207,10 +209,14 @@ function queryLoadedSourceFile(
       (entry.decl.name ? host.getTypeAtLocation(entry.decl.name) : undefined) ??
       host.getTypeAtLocation(entry.decl);
     const capabilities = ta.collectFunctionCapabilities(entry.decl);
+    const isUnsafe =
+      (entry.layer === "strict" || entry.layer === "rt") && getFunctionDeclUnsafe(entry.decl);
     // `deterministic` is emitted exclusively for strict/rt functions (undefined for managed).
     const deterministic =
       entry.layer === "strict" || entry.layer === "rt"
-        ? capabilities.length === 0 &&
+        ? !isUnsafe &&
+          capabilities.length === 0 &&
+          !ta.hasNonDeterministicSignature(entry.decl) &&
           !e5001Locs.some((loc) => spanContainsPos(sf, entry.decl, loc.line, loc.col)) &&
           strict.validStrictFns.has(entry.decl)
         : undefined;
@@ -220,6 +226,7 @@ function queryLoadedSourceFile(
       exported: entry.exported,
       type: fnType ? host.typeToString(fnType, entry.decl) : "unknown",
       layer: entry.layer,
+      ...(isUnsafe ? { unsafe: true } : {}),
       ...(deterministic !== undefined ? { deterministic } : {}),
       capabilities,
       range: rangeOfNode(sf, entry.decl),

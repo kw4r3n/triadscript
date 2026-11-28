@@ -132,7 +132,13 @@ export type IrExpr =
       readonly fields: readonly { readonly name: string; readonly value: IrExpr }[];
       readonly pos: IrPos;
     }
-  | { readonly k: "fieldGet"; readonly ty: StrictType; readonly target: IrExpr; readonly field: string }
+  | {
+      readonly k: "fieldGet";
+      readonly ty: StrictType;
+      readonly target: IrExpr;
+      readonly field: string;
+      readonly pos?: IrPos;
+    }
   | { readonly k: "optionSome"; readonly ty: StrictType; readonly value: IrExpr }
   | { readonly k: "optionNone"; readonly ty: StrictType }
   | { readonly k: "optionIsSome"; readonly ty: StrictType; readonly target: IrExpr }
@@ -159,6 +165,15 @@ export type IrExpr =
       readonly pos: IrPos;
     }
   | { readonly k: "vecPop"; readonly ty: StrictType; readonly target: IrExpr; readonly pos: IrPos }
+  | { readonly k: "vecTryPush"; readonly ty: StrictType; readonly target: IrExpr; readonly value: IrExpr }
+  | {
+      readonly k: "vecSwapRemove";
+      readonly ty: StrictType;
+      readonly target: IrExpr;
+      readonly index: IrExpr;
+      readonly checked: boolean;
+      readonly pos: IrPos;
+    }
   | {
       readonly k: "sliceGet";
       readonly ty: StrictType;
@@ -201,6 +216,14 @@ export type IrExpr =
       readonly pos: IrPos;
     }
   | { readonly k: "poolHas"; readonly ty: StrictType; readonly target: IrExpr; readonly handle: IrExpr }
+  | { readonly k: "poolFirstHandle"; readonly ty: StrictType; readonly target: IrExpr }
+  | {
+      readonly k: "poolNextHandle";
+      readonly ty: StrictType;
+      readonly target: IrExpr;
+      readonly handle: IrExpr;
+      readonly pos: IrPos;
+    }
   | { readonly k: "arenaCreate"; readonly ty: StrictType; readonly bytes: IrExpr; readonly pos: IrPos }
   | {
       readonly k: "arenaAlloc";
@@ -217,11 +240,15 @@ export type IrExpr =
       readonly buf: IrExpr;
       readonly pos: IrPos;
     }
+  | { readonly k: "arenaMark"; readonly ty: StrictType; readonly target: IrExpr }
+  | { readonly k: "ringCreate"; readonly ty: StrictType; readonly cap: IrExpr; readonly pos: IrPos }
+  | { readonly k: "ringPush"; readonly ty: StrictType; readonly target: IrExpr; readonly value: IrExpr }
+  | { readonly k: "ringPop"; readonly ty: StrictType; readonly target: IrExpr }
   | {
       readonly k: "containerProp";
       readonly ty: StrictType;
       readonly target: IrExpr;
-      readonly prop: "length" | "capacity" | "remaining";
+      readonly prop: "length" | "capacity" | "used" | "remaining";
     }
   | {
       readonly k: "call";
@@ -231,7 +258,82 @@ export type IrExpr =
       readonly sliceOverlapGroups?: readonly IrSliceOverlapGroup[];
       readonly pos: IrPos;
     }
+  | { readonly k: "cConst"; readonly ty: StrictType; readonly cName: string; readonly pos: IrPos }
+  | {
+      readonly k: "cCall";
+      readonly ty: StrictType;
+      readonly cName: string;
+      readonly paramTypes: readonly StrictType[];
+      readonly args: readonly IrExpr[];
+      readonly pos: IrPos;
+    }
+  | {
+      readonly k: "cStructLit";
+      readonly ty: StrictType;
+      readonly fields: readonly {
+        readonly name: string;
+        readonly fieldTy: StrictType;
+        readonly value: IrExpr;
+      }[];
+    }
+  | { readonly k: "cfn"; readonly ty: StrictType; readonly wrapperName: string }
+  | { readonly k: "ptrBox"; readonly ty: StrictType; readonly value: IrExpr; readonly pos: IrPos }
+  | { readonly k: "ptrNull"; readonly ty: StrictType }
+  | { readonly k: "ptrSizeOf"; readonly ty: StrictType; readonly targetTy: StrictType; readonly pos: IrPos }
+  | { readonly k: "ptrIsNull"; readonly ty: StrictType; readonly target: IrExpr }
+  | { readonly k: "ptrCast"; readonly ty: StrictType; readonly target: IrExpr }
+  | { readonly k: "ptrRead"; readonly ty: StrictType; readonly target: IrExpr; readonly pos: IrPos }
+  | {
+      readonly k: "ptrOffset";
+      readonly ty: StrictType;
+      readonly target: IrExpr;
+      readonly count: IrExpr;
+      readonly pos: IrPos;
+    }
+  | {
+      readonly k: "ptrSlice";
+      readonly ty: StrictType;
+      readonly target: IrExpr;
+      readonly len: IrExpr;
+      readonly pos: IrPos;
+    }
+  | { readonly k: "ptrBorrow"; readonly ty: StrictType; readonly target: IrExpr; readonly pos: IrPos }
+  | { readonly k: "ptrUnbox"; readonly ty: StrictType; readonly target: IrExpr; readonly pos: IrPos }
+  | { readonly k: "cHandleCreate"; readonly ty: StrictType; readonly ptr: IrExpr }
+  | { readonly k: "cHandleGet"; readonly ty: StrictType; readonly target: IrExpr }
+  | { readonly k: "resourceBorrow"; readonly ty: StrictType; readonly slot: IrSlotId }
+  | { readonly k: "resourceGet"; readonly ty: StrictType; readonly slot: IrSlotId }
+  | { readonly k: "resourceTake"; readonly ty: StrictType; readonly slot: IrSlotId }
   | { readonly k: "panic"; readonly ty: StrictType; readonly message: string; readonly pos: IrPos };
+
+export interface IrResourceSlot {
+  readonly slot: IrSlotId;
+  readonly valTy: StrictType;
+  readonly ctxTy?: StrictType;
+  readonly cleanupFn: string;
+  readonly pos: IrPos;
+}
+
+export interface IrCSpecRef {
+  readonly spec: string;
+  readonly pkg: string;
+  readonly header: string;
+}
+
+export interface IrCfnWrapper {
+  readonly irName: string;
+  readonly wrapperName: string;
+  readonly params: readonly StrictType[];
+  readonly ret: StrictType;
+  readonly file: string;
+}
+
+export interface IrRtAudioKernel {
+  readonly id: string;
+  readonly irName: string;
+  readonly stateTy: StrictType;
+  readonly stateByMut: boolean;
+}
 
 export type IrDropStmt =
   | { readonly k: "drop"; readonly slot: IrSlotId; readonly ty: StrictType }
@@ -240,6 +342,14 @@ export type IrDropStmt =
       readonly target: IrExpr;
       readonly field: string;
       readonly ty: StrictType;
+    }
+  | {
+      readonly k: "resourceDrop";
+      readonly slot: IrSlotId;
+      readonly valTy: StrictType;
+      readonly ctxTy?: StrictType;
+      readonly cleanupFn: string;
+      readonly pos: IrPos;
     };
 
 export interface IrSwitchCase {
@@ -268,6 +378,14 @@ export type IrStmt =
     }
   | { readonly k: "expr"; readonly expr: IrExpr }
   | { readonly k: "vecPush"; readonly target: IrExpr; readonly value: IrExpr; readonly pos: IrPos }
+  | { readonly k: "vecReserve"; readonly target: IrExpr; readonly minCap: IrExpr; readonly pos: IrPos }
+  | {
+      readonly k: "vecExtendFromSlice";
+      readonly target: IrExpr;
+      readonly src: IrExpr;
+      readonly srcIsVec: boolean;
+      readonly pos: IrPos;
+    }
   | { readonly k: "vecClear"; readonly target: IrExpr }
   | {
       readonly k: "sliceSet";
@@ -285,13 +403,37 @@ export type IrStmt =
       readonly isVec: boolean;
     }
   | {
+      readonly k: "sliceCopyFrom";
+      readonly target: IrExpr;
+      readonly src: IrExpr;
+      readonly targetIsVec: boolean;
+      readonly srcIsVec: boolean;
+      readonly pos: IrPos;
+    }
+  | {
       readonly k: "poolSet";
       readonly target: IrExpr;
       readonly handle: IrExpr;
       readonly value: IrExpr;
       readonly pos: IrPos;
     }
+  | { readonly k: "poolClear"; readonly target: IrExpr }
   | { readonly k: "arenaReset"; readonly target: IrExpr }
+  | { readonly k: "arenaRewind"; readonly target: IrExpr; readonly mark: IrExpr; readonly pos: IrPos }
+  | {
+      readonly k: "resourceInit";
+      readonly slot: IrSlotId;
+      readonly valTy: StrictType;
+      readonly value: IrExpr;
+      readonly ctxTy?: StrictType;
+      readonly ctx?: IrExpr;
+    }
+  | {
+      readonly k: "ptrWrite";
+      readonly target: IrExpr;
+      readonly value: IrExpr;
+      readonly pos: IrPos;
+    }
   | { readonly k: "requires"; readonly cond: IrExpr; readonly pos: IrPos }
   | {
       readonly k: "if";
@@ -340,11 +482,14 @@ export interface IrFn {
   readonly sourceName: string;
   readonly file: string;
   readonly layer: IrLayer;
+  readonly unsafe?: boolean;
   readonly params: readonly IrSlot[];
   readonly ret: StrictType;
   readonly slots: readonly IrSlot[];
   /** Every owned slot in this function; backends zero-init on entry and idempotently drop in reverse order on trap unwind. */
   readonly ownedSlots: readonly IrSlot[];
+  /** Every `using` Resource slot in this function; backends unwind in static LIFO order interleaved with `ownedSlots`. */
+  readonly resourceSlots?: readonly IrResourceSlot[];
   readonly ensures: readonly IrEnsures[];
   readonly body: readonly IrStmt[];
 }
@@ -355,6 +500,12 @@ export interface IrModule {
   readonly fileExports: ReadonlyMap<string, ReadonlyMap<string, string>>;
   /** Globally unique monoKey -> unique IR name (covers both monomorphic functions and generic instantiations). */
   readonly irNameByKey: ReadonlyMap<string, string>;
+  /** Deduplicated referenced C header specs (`c:<pkg>:<header>`) needed by the C backend. */
+  readonly cSpecs?: readonly IrCSpecRef[];
+  /** Zero-alloc C callback trampolines generated for `cfn(rtFn)` uses. */
+  readonly cfnWrappers?: readonly IrCfnWrapper[];
+  /** Compiled RT audio callback kernels registered via `rtAudioKernel<S>(render)`. */
+  readonly rtAudioKernels?: readonly IrRtAudioKernel[];
 }
 
 // ---- Deterministic human-readable IR formatter (for snapshots and debugging)
@@ -426,6 +577,10 @@ function formatIrExpr(e: IrExpr, slots: ReadonlyMap<IrSlotId, IrSlot>): string {
       return `Vec.filled<${formatStrictType(e.ty)}>(${f(e.len)}, ${f(e.value)})`;
     case "vecPop":
       return `${f(e.target)}.pop()`;
+    case "vecTryPush":
+      return `${f(e.target)}.tryPush(${f(e.value)})`;
+    case "vecSwapRemove":
+      return `${f(e.target)}.swapRemove${e.checked ? "!" : ""}(${f(e.index)})`;
     case "sliceGet":
       return `${f(e.target)}.get${e.checked ? "!" : ""}(${f(e.index)})`;
     case "borrowSlice":
@@ -440,12 +595,24 @@ function formatIrExpr(e: IrExpr, slots: ReadonlyMap<IrSlotId, IrSlot>): string {
       return `${f(e.target)}.remove(${f(e.handle)})`;
     case "poolHas":
       return `${f(e.target)}.has(${f(e.handle)})`;
+    case "poolFirstHandle":
+      return `${f(e.target)}.firstHandle()`;
+    case "poolNextHandle":
+      return `${f(e.target)}.nextHandle(${f(e.handle)})`;
     case "arenaCreate":
       return `Arena.create(${f(e.bytes)})`;
     case "arenaAlloc":
       return `${f(e.target)}.alloc(${f(e.len)}, ${f(e.init)})`;
     case "arenaView":
       return `${f(e.target)}.view(${f(e.buf)})`;
+    case "arenaMark":
+      return `${f(e.target)}.mark()`;
+    case "ringCreate":
+      return `Ring.create(${f(e.cap)})`;
+    case "ringPush":
+      return `${f(e.target)}.push(${f(e.value)})`;
+    case "ringPop":
+      return `${f(e.target)}.pop()`;
     case "containerProp":
       return `${f(e.target)}.${e.prop}`;
     case "call": {
@@ -462,6 +629,44 @@ function formatIrExpr(e: IrExpr, slots: ReadonlyMap<IrSlotId, IrSlot>): string {
           : "";
       return `call ${e.fn}(${args.join(", ")})${t013}`;
     }
+    case "cConst":
+      return `cConst(${e.cName})`;
+    case "cCall":
+      return `cCall ${e.cName}(${e.args.map(f).join(", ")})`;
+    case "cStructLit":
+      return `CStruct<${formatStrictType(e.ty)}>{ ${e.fields.map((fl) => `${fl.name}: ${f(fl.value)}`).join(", ")} }`;
+    case "cfn":
+      return `cfn(${e.wrapperName})`;
+    case "ptrBox":
+      return `Ptr.box<${formatStrictType(e.ty)}>(${f(e.value)})`;
+    case "ptrNull":
+      return `Ptr.null<${formatStrictType(e.ty)}>()`;
+    case "ptrSizeOf":
+      return `Ptr.sizeOf<${formatStrictType(e.targetTy)}>()`;
+    case "ptrIsNull":
+      return `${f(e.target)}.isNull()`;
+    case "ptrCast":
+      return `${f(e.target)}.cast<${formatStrictType(e.ty)}>()`;
+    case "ptrRead":
+      return `${f(e.target)}.read()`;
+    case "ptrOffset":
+      return `${f(e.target)}.offset(${f(e.count)})`;
+    case "ptrSlice":
+      return `${f(e.target)}.slice(${f(e.len)})`;
+    case "ptrBorrow":
+      return `${f(e.target)}.borrow()`;
+    case "ptrUnbox":
+      return `${f(e.target)}.unbox()`;
+    case "cHandleCreate":
+      return `CHandle.create(${f(e.ptr)})`;
+    case "cHandleGet":
+      return `${f(e.target)}.get()`;
+    case "resourceBorrow":
+      return `${fmtSlot(slots, e.slot)}.borrow()`;
+    case "resourceGet":
+      return `${fmtSlot(slots, e.slot)}.get()`;
+    case "resourceTake":
+      return `${fmtSlot(slots, e.slot)}.take()`;
     case "panic":
       return `panic(${JSON.stringify(e.message)})`;
   }
@@ -477,7 +682,9 @@ function formatIrStmts(
   const fd = (d: IrDropStmt) =>
     d.k === "drop"
       ? `drop ${fmtSlot(slots, d.slot)} : ${formatStrictType(d.ty)}`
-      : `dropField ${fe(d.target)}.${d.field} : ${formatStrictType(d.ty)}`;
+      : d.k === "resourceDrop"
+        ? `resourceDrop ${fmtSlot(slots, d.slot)} (${d.cleanupFn})`
+        : `dropField ${fe(d.target)}.${d.field} : ${formatStrictType(d.ty)}`;
 
   const formatInvariants = (
     invs: readonly IrLoopInvariant[] | undefined,
@@ -512,6 +719,12 @@ function formatIrStmts(
       case "vecPush":
         out.push(`${indent}${fe(s.target)}.push(${fe(s.value)})`);
         break;
+      case "vecReserve":
+        out.push(`${indent}${fe(s.target)}.reserve(${fe(s.minCap)})`);
+        break;
+      case "vecExtendFromSlice":
+        out.push(`${indent}${fe(s.target)}.extendFromSlice(${fe(s.src)})`);
+        break;
       case "vecClear":
         out.push(`${indent}${fe(s.target)}.clear()`);
         break;
@@ -521,17 +734,35 @@ function formatIrStmts(
       case "sliceFill":
         out.push(`${indent}${fe(s.target)}.fill(${fe(s.value)})`);
         break;
+      case "sliceCopyFrom":
+        out.push(`${indent}${fe(s.target)}.copyFrom(${fe(s.src)})`);
+        break;
       case "poolSet":
         out.push(`${indent}${fe(s.target)}.set(${fe(s.handle)}, ${fe(s.value)})`);
         break;
+      case "poolClear":
+        out.push(`${indent}${fe(s.target)}.clear()`);
+        break;
       case "arenaReset":
         out.push(`${indent}${fe(s.target)}.reset()`);
+        break;
+      case "arenaRewind":
+        out.push(`${indent}${fe(s.target)}.rewind(${fe(s.mark)})`);
+        break;
+      case "resourceInit":
+        out.push(
+          `${indent}resourceInit ${fmtSlot(slots, s.slot)} = ${fe(s.value)}${s.ctx ? `, ctx=${fe(s.ctx)}` : ""}`,
+        );
+        break;
+      case "ptrWrite":
+        out.push(`${indent}${fe(s.target)}.write(${fe(s.value)})`);
         break;
       case "requires":
         out.push(`${indent}requires(${fe(s.cond)})`);
         break;
       case "drop":
       case "dropField":
+      case "resourceDrop":
         out.push(`${indent}${fd(s)}`);
         break;
       case "if":

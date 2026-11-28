@@ -1,5 +1,6 @@
-// Call expression checking for strict/rt: @triad/core primitives, container constructors/methods, Math/Number subset, user functions, and ensures predicates.
+// Call expression checking for strict/rt: @triad/core primitives, container constructors/methods, Math/Number subset, user functions, C FFI, Resource, and ensures predicates.
 import { BANNED_AMBIENT_GLOBALS, BANNED_AMBIENT_MEMBERS, unwrapParens } from "./ast-utils.ts";
+import { isCAbiParamType, isCAbiReturnType, type CFnDecl } from "./cdecl.ts";
 import {
   checkAssignCompat,
   declareVar,
@@ -25,6 +26,7 @@ import {
 import { parseFnSig, resolveTypeNode } from "./strict-resolve.ts";
 import {
   ALLOC_T,
+  ARENA_MARK_T,
   ARENA_T,
   BOOL_T,
   ERR_T,
@@ -35,21 +37,37 @@ import {
   USIZE_T,
   VOID_T,
   arenaBufT,
+  chandleT,
   checkNumericLiteralRange,
+  constPtrT,
   containsTParam,
+  fnT,
   formatStrictType,
   handleT,
+  hasPtrStrictType,
+  hasRawPtrStrictType,
   isAssignableStrictType,
   isBorrowStrictType,
+  isBorrowableStrictType,
+  isBoxableStrictType,
   isCopyStrictType,
   isFloatNum,
   isIntNum,
   isNumType,
+  isOwnedStrictType,
+  isPtrTargetStrictType,
+  isSendStrictType,
   isValidOwnedStructFieldType,
+  mutT,
   numT,
   optionT,
   poolT,
+  ptrT,
+  refT,
+  resourceT,
   resultT,
+  ringPairT,
+  sameStrictType,
   sliceT,
   substStrictType,
   unwrapBorrow,
@@ -57,7 +75,7 @@ import {
   type NumType,
   type StrictType,
 } from "./strict-types.ts";
-import { SyntaxKind, type Node, type TsSymbol, type ts } from "./ts-host.ts";
+import { SyntaxKind, safeRealpath, type Node, type TsSymbol, type ts } from "./ts-host.ts";
 
 export interface BodyExprOps {
   readonly checkExpr: (env: BodyCheckEnv, node: Node, want: StrictType | undefined) => StrictType;
@@ -120,6 +138,85 @@ function checkEnsuresPredicate(env: BodyCheckEnv, predNode: Node, ops: BodyExprO
   ops.checkExpr(env, inner, undefined);
 }
 
+function resolveModuleFnDeclArg(env: BodyCheckEnv, arg: Node): ts.FunctionDeclaration | undefined {
+  const inner = unwrapParens(arg);
+  let sym: TsSymbol | undefined;
+  if (inner.kind === SyntaxKind.Identifier) {
+    const id = inner as ts.Identifier;
+    if (lookupVar(env, id.text)) return undefined;
+    sym = env.ctx.resolveSymbol(id);
+  } else if (inner.kind === SyntaxKind.PropertyAccessExpression) {
+    const pa = inner as ts.PropertyAccessExpression;
+    if (pa.questionDotToken) return undefined;
+    const recvTy = env.ctx.host.getTypeAtLocation(unwrapParens(pa.expression));
+    if (recvTy && env.ctx.ta.isModuleNamespaceType(recvTy)) {
+      sym = env.ctx.resolveSymbol(pa);
+    }
+  }
+  if (!sym) return undefined;
+  const fnDecls = sym.declarations
+    .map((d) => d.resolve())
+    .filter((d): d is ts.FunctionDeclaration => d?.kind === SyntaxKind.FunctionDeclaration);
+  return fnDecls.find((d) => d.body !== undefined) ?? fnDecls[0];
+}
+
+function checkDirectCFnCall(
+  env: BodyCheckEnv,
+  call: ts.CallExpression,
+  cdecl: CFnDecl,
+  viaCCallRt: boolean,
+  ops: BodyExprOps,
+): StrictType {
+  env.ctx.noteUnsafeOp(errSite(env, call));
+  if (!env.unsafe) {
+    env.ctx.emitStrict(
+      "E4008",
+      errSite(env, call),
+      viaCCallRt
+        ? `'cCallRt(${cdecl.name}, ...)' requires '"use unsafe"'`
+        : `Calling C function '${cdecl.name}' requires '"use unsafe"'`,
+      { op: viaCCallRt ? "cCallRt" : cdecl.name },
+    );
+  }
+  if (env.inContractDepth > 0) {
+    env.ctx.emitStrict(
+      "E6002",
+      errSite(env, call),
+      `Contract cannot call C function '${cdecl.name}'`,
+      { kind: "nondet-call", name: cdecl.name },
+    );
+  }
+  if (!viaCCallRt && env.layer === "rt") {
+    env.ctx.emitStrict(
+      "E4001",
+      errSite(env, call),
+      `Cannot call C function '${cdecl.name}' directly from 'use rt'; use 'cCallRt(${cdecl.name}, ...)' instead`,
+      { callee: cdecl.name, callerLayer: "rt" },
+    );
+  }
+  const argOffset = viaCCallRt ? 1 : 0;
+  const paramOffset = viaCCallRt ? 1 : 0;
+  const expectedCount = Math.max(0, cdecl.params.length - paramOffset);
+  const actualCount = Math.max(0, call.arguments.length - argOffset);
+  if (actualCount !== expectedCount) {
+    env.ctx.emitStrict(
+      "E4007",
+      errSite(env, call),
+      `C function '${cdecl.name}' expects ${expectedCount} argument(s)${viaCCallRt ? " after callee" : ""}, got ${actualCount}`,
+    );
+  }
+  for (let i = argOffset; i < call.arguments.length; i++) {
+    const arg = call.arguments[i]!;
+    const pTy = cdecl.params[i - argOffset + paramOffset];
+    const at = ops.checkExpr(env, arg, pTy);
+    if (pTy) {
+      checkAssignCompat(env, at, pTy, arg, `argument ${i + 1 - argOffset} of C function '${cdecl.name}'`, true);
+    }
+  }
+  env.cFnCallTargets.set(call, cdecl);
+  return cdecl.ret;
+}
+
 function checkCoreFunctionCall(
   env: BodyCheckEnv,
   call: ts.CallExpression,
@@ -128,13 +225,101 @@ function checkCoreFunctionCall(
   ops: BodyExprOps,
 ): StrictType {
   if (coreCalleeName === "requires" || coreCalleeName === "invariant") {
-    for (const arg of call.arguments) ops.checkExpr(env, arg, BOOL_T);
+    env.inContractDepth++;
+    try {
+      for (const arg of call.arguments) ops.checkExpr(env, arg, BOOL_T);
+    } finally {
+      env.inContractDepth--;
+    }
     return VOID_T;
   }
   if (coreCalleeName === "ensures") {
     const pred = call.arguments[0];
-    if (pred) checkEnsuresPredicate(env, pred, ops);
+    if (pred) {
+      env.inContractDepth++;
+      try {
+        checkEnsuresPredicate(env, pred, ops);
+      } finally {
+        env.inContractDepth--;
+      }
+    }
     return VOID_T;
+  }
+  if (coreCalleeName === "cfn") {
+    env.ctx.noteUnsafeOp(errSite(env, call));
+    if (!env.unsafe) {
+      env.ctx.emitStrict("E4008", errSite(env, call), "'cfn' requires '\"use unsafe\"'", { op: "cfn" });
+    }
+    if (env.inContractDepth > 0) {
+      env.ctx.emitStrict("E6002", errSite(env, call), "Contract cannot call 'cfn'");
+    }
+    const arg0 = call.arguments[0];
+    if (!arg0 || call.arguments.length !== 1) {
+      env.ctx.emitStrict("E4007", errSite(env, call), "'cfn' expects exactly 1 argument");
+      return ERR_T;
+    }
+    const targetFn = resolveModuleFnDeclArg(env, arg0);
+    if (!targetFn) {
+      env.ctx.emitStrict(
+        "E4003",
+        errSite(env, arg0),
+        "'cfn' takes the name of a module-level non-generic 'use rt' function",
+      );
+      return ERR_T;
+    }
+    const targetLayer = getFunctionDeclLayer(targetFn);
+    if (targetLayer !== "rt") {
+      env.ctx.emitStrict(
+        "E4001",
+        errSite(env, arg0),
+        `'cfn' requires a 'use rt' function, not '${targetLayer}' function '${targetFn.name?.text ?? "<fn>"}'`,
+        { callerLayer: env.layer, calleeLayer: targetLayer },
+      );
+      return ERR_T;
+    }
+    const sig = parseFnSig(env.ctx, targetFn, errSite(env, arg0));
+    if (sig.tparams.length > 0) {
+      env.ctx.emitStrict("E4003", errSite(env, arg0), `'cfn' cannot take generic function '${sig.name}'`);
+      return ERR_T;
+    }
+    const badParam = sig.params.find((p) => !isCAbiParamType(p.type));
+    if (badParam || !isCAbiReturnType(sig.ret)) {
+      env.ctx.emitStrict(
+        "E4007",
+        errSite(env, arg0),
+        `Signature of '${sig.name}' cannot cross the C ABI boundary in 'cfn'`,
+      );
+      return ERR_T;
+    }
+    env.cfnTargets.set(call, targetFn);
+    return ptrT(fnT(sig.params.map((p) => p.type), sig.ret));
+  }
+  if (coreCalleeName === "cCallRt") {
+    env.ctx.noteUnsafeOp(errSite(env, call));
+    if (env.layer !== "rt") {
+      env.ctx.emitStrict(
+        "E4001",
+        errSite(env, call),
+        "'cCallRt' is only allowed inside '\"use rt\"' + '\"use unsafe\"' functions; call C functions directly with 'Ffi' in '\"use owned\"'",
+        { callee: "cCallRt", callerLayer: env.layer },
+      );
+    }
+    const arg0 = call.arguments[0];
+    if (!arg0) {
+      env.ctx.emitStrict("E4007", errSite(env, call), "'cCallRt' requires a C function as its first argument");
+      return ERR_T;
+    }
+    const cdecl = env.ctx.resolveCDecl(unwrapParens(arg0));
+    if (cdecl?.k !== "cfn") {
+      env.ctx.emitStrict(
+        "E4003",
+        errSite(env, arg0),
+        "First argument to 'cCallRt' must be a C function imported from '\"c:...\"'",
+      );
+      for (let i = 1; i < call.arguments.length; i++) ops.checkExpr(env, call.arguments[i]!, undefined);
+      return ERR_T;
+    }
+    return checkDirectCFnCall(env, call, cdecl, true, ops);
   }
   if (coreCalleeName === "panic") {
     // Allow string literal message argument in panic("...").
@@ -225,6 +410,14 @@ function checkCoreFunctionCall(
       return ERR_T;
     }
     return t0;
+  }
+  if (coreCalleeName === "rtAudioKernel") {
+    env.ctx.emitStrict(
+      "E2013",
+      errSite(env, call),
+      "'rtAudioKernel' must be called in the managed layer (cannot be called inside strict/rt)",
+    );
+    return ERR_T;
   }
   if (coreCalleeName === "createHostAlloc") {
     if (env.layer === "rt") return ERR_T; // Overlay emits E4006.
@@ -326,6 +519,52 @@ function checkCoreStaticMethodCall(
       checkAssignCompat(env, bt, USIZE_T, call.arguments[1], "'Arena.create' byte size");
     }
     return ARENA_T;
+  }
+
+  if (coreRecv === "Ring" && methodName === "create") {
+    if (env.layer === "rt") {
+      env.ctx.emitStrict("E4004", errSite(env, call), "'Ring.create' allocates and is forbidden in 'use rt'");
+    }
+    const allocArg = call.arguments[0];
+    if (allocArg) {
+      const at = ops.checkExpr(env, allocArg, ALLOC_T);
+      if (at.k !== "error" && at.k !== "alloc" && at.k !== "never") {
+        env.ctx.emitStrict("E4002", errSite(env, allocArg), "'Ring.create' requires an 'Alloc' capability");
+      }
+    }
+    if (call.arguments[1]) {
+      const ct = ops.checkExpr(env, call.arguments[1], USIZE_T);
+      checkAssignCompat(env, ct, USIZE_T, call.arguments[1], "'Ring.create' capacity");
+    }
+    let elem: StrictType = ERR_T;
+    if (call.typeArguments?.[0]) {
+      elem = resolveLocalType(env, call.typeArguments[0]);
+    } else if (want?.k === "record" && want.ownedStruct) {
+      const txField = want.fields.find((f) => f.name === "tx");
+      if (txField?.type.k === "ringTx") elem = txField.type.elem;
+    } else if (want?.k === "option" && want.inner.k === "record" && want.inner.ownedStruct) {
+      const txField = want.inner.fields.find((f) => f.name === "tx");
+      if (txField?.type.k === "ringTx") elem = txField.type.elem;
+    }
+    if (elem.k !== "error") {
+      if (!isCopyStrictType(elem)) {
+        env.ctx.emitStrict(
+          "E4002",
+          errSite(env, call),
+          `'Ring<${formatStrictType(elem)}>' element type must be Native & Copy & Send`,
+        );
+        return ERR_T;
+      }
+      if (!isSendStrictType(elem)) {
+        env.ctx.emitStrict(
+          "E2010",
+          errSite(env, call),
+          `'Ring<${formatStrictType(elem)}>' element type is not Send`,
+        );
+        return ERR_T;
+      }
+    }
+    return elem.k === "error" ? ERR_T : ringPairT(elem);
   }
 
   if (coreRecv === "OwnedStruct" && methodName === "create") {
@@ -449,6 +688,396 @@ function checkCoreStaticMethodCall(
     return isOk ? resultT(finalPayload, NEVER_T) : resultT(NEVER_T, finalPayload);
   }
 
+  if (coreRecv === "Ptr") {
+    env.ctx.noteUnsafeOp(errSite(env, call));
+    if (!env.unsafe) {
+      env.ctx.emitStrict("E4008", errSite(env, call), `'Ptr.${methodName}' requires '"use unsafe"'`, {
+        op: `Ptr.${methodName}`,
+      });
+    }
+    if (env.inContractDepth > 0) {
+      env.ctx.emitStrict("E6002", errSite(env, call), `Contract cannot call 'Ptr.${methodName}'`);
+    }
+    if (methodName === "box") {
+      if (env.layer === "rt") {
+        env.ctx.emitStrict("E4004", errSite(env, call), "'Ptr.box' allocates and is forbidden in 'use rt'");
+      }
+      const allocArg = call.arguments[0];
+      if (allocArg) {
+        const at = ops.checkExpr(env, allocArg, ALLOC_T);
+        if (at.k !== "error" && at.k !== "alloc" && at.k !== "never") {
+          env.ctx.emitStrict("E4002", errSite(env, allocArg), "'Ptr.box' requires an 'Alloc' capability");
+        }
+      }
+      let target: StrictType = ERR_T;
+      if (call.typeArguments?.[0]) {
+        target = resolveLocalType(env, call.typeArguments[0]);
+      } else if (want?.k === "ptr") {
+        target = want.inner;
+      } else if (want?.k === "option" && want.inner.k === "ptr") {
+        target = want.inner.inner;
+      }
+      const valArg = call.arguments[1];
+      if (valArg) {
+        const vt = ops.checkExpr(env, valArg, target.k !== "error" ? target : undefined);
+        if (target.k === "error") target = vt;
+        else checkAssignCompat(env, vt, target, valArg, "'Ptr.box' value");
+      }
+      if (target.k !== "error" && !(env.isTemplate && target.k === "tparam")) {
+        const anchor = call.typeArguments?.[0] ?? valArg ?? call;
+        if (isBorrowStrictType(target) || target.k === "resource") {
+          env.ctx.emitStrict(
+            "E3004",
+            errSite(env, anchor),
+            `'Ptr.box' cannot box borrow or Resource type '${formatStrictType(target)}'`,
+          );
+          return ERR_T;
+        }
+        if (!isBoxableStrictType(target)) {
+          env.ctx.emitStrict(
+            "E4007",
+            errSite(env, anchor),
+            `'${formatStrictType(target)}' cannot be boxed with 'Ptr.box'`,
+          );
+          return ERR_T;
+        }
+      }
+      return target.k === "error" ? ERR_T : ptrT(target);
+    }
+    if (methodName === "null") {
+      let target: StrictType = ERR_T;
+      if (call.typeArguments?.[0]) {
+        target = resolveLocalType(env, call.typeArguments[0], {
+          allowVoid: true,
+          allowPtrFn: true,
+          allowCType: true,
+        });
+      } else if (want?.k === "ptr") {
+        target = want.inner;
+      } else if (want?.k === "option" && want.inner.k === "ptr") {
+        target = want.inner.inner;
+      }
+      if (target.k !== "error" && !isPtrTargetStrictType(target, true)) {
+        env.ctx.emitStrict(
+          "E4007",
+          errSite(env, call.typeArguments?.[0] ?? call),
+          `'Ptr.null<${formatStrictType(target)}>' target type is not valid behind 'Ptr'`,
+        );
+        return ERR_T;
+      }
+      return target.k === "error" ? ERR_T : ptrT(target);
+    }
+    if (methodName === "sizeOf") {
+      const ta = call.typeArguments?.[0];
+      if (!ta) {
+        env.ctx.emitStrict("E4007", errSite(env, call), "'Ptr.sizeOf<T>()' requires a type argument");
+        return USIZE_T;
+      }
+      const target = resolveLocalType(env, ta, { allowCType: true });
+      const okSize =
+        target.k === "error" ||
+        target.k === "cstruct" ||
+        target.k === "ctype" ||
+        target.k === "ptr" ||
+        (isCopyStrictType(target) &&
+          target.k !== "null" &&
+          target.k !== "undefined" &&
+          target.k !== "never");
+      if (!okSize) {
+        env.ctx.emitStrict(
+          "E4007",
+          errSite(env, ta),
+          `'Ptr.sizeOf' cannot size '${formatStrictType(target)}'`,
+        );
+      } else {
+        if (target.k !== "error") env.ptrSizeOfTargets.set(call, target);
+        if (target.k === "ctype") {
+          env.ctx.ptrSizeOfs.push({
+            sf: env.ctx.sf,
+            file: safeRealpath(env.ctx.sf.fileName),
+            node: errSite(env, ta),
+            cname: target.name,
+            importedCSpecs: env.ctx.importedCSpecs,
+          });
+        }
+      }
+      return USIZE_T;
+    }
+    env.ctx.emitStrict("E4001", errSite(env, call), `'Ptr.${methodName}' is not a valid Ptr operation`);
+    return ERR_T;
+  }
+
+  if (coreRecv === "CHandle" && methodName === "create") {
+    env.ctx.noteUnsafeOp(errSite(env, call));
+    if (!env.unsafe) {
+      env.ctx.emitStrict("E4008", errSite(env, call), "'CHandle.create' requires '\"use unsafe\"'", {
+        op: "CHandle.create",
+      });
+    }
+    if (env.inContractDepth > 0) {
+      env.ctx.emitStrict("E6002", errSite(env, call), "Contract cannot call 'CHandle.create'");
+    }
+    if (env.layer === "rt") {
+      env.ctx.emitStrict("E4004", errSite(env, call), "'CHandle.create' produces an owned value and is forbidden in 'use rt'");
+    }
+    let target: StrictType = ERR_T;
+    if (call.typeArguments?.[0]) {
+      target = resolveLocalType(env, call.typeArguments[0], { allowVoid: true, allowCType: true });
+    } else if (want?.k === "chandle") {
+      target = want.inner;
+    } else if (want?.k === "option" && want.inner.k === "chandle") {
+      target = want.inner.inner;
+    }
+    const ptrArg = call.arguments[0];
+    if (ptrArg) {
+      const pt = ops.checkExpr(env, ptrArg, target.k !== "error" ? ptrT(target) : undefined);
+      if (pt.k === "ptr") {
+        if (pt.isConst) {
+          env.ctx.emitStrict(
+            "E4007",
+            errSite(env, ptrArg),
+            "'CHandle.create' requires mutable 'Ptr<T>', not 'ConstPtr<T>'",
+          );
+          return ERR_T;
+        }
+        if (target.k === "error") target = pt.inner;
+        else checkAssignCompat(env, pt, ptrT(target), ptrArg, "'CHandle.create' pointer");
+      } else if (pt.k !== "error" && pt.k !== "never") {
+        env.ctx.emitStrict(
+          "E4007",
+          errSite(env, ptrArg),
+          `'CHandle.create' requires 'Ptr<T>' (got '${formatStrictType(pt)}')`,
+        );
+        return ERR_T;
+      }
+    }
+    if (target.k !== "error") {
+      const anchor = call.typeArguments?.[0] ?? ptrArg ?? call;
+      if (target.k === "fn" || hasPtrStrictType(target)) {
+        env.ctx.emitStrict(
+          "E4008",
+          errSite(env, anchor),
+          `'CHandle<${formatStrictType(target)}>' cannot wrap function pointers or raw pointer types`,
+        );
+        return ERR_T;
+      }
+      if (!isPtrTargetStrictType(target, false)) {
+        env.ctx.emitStrict(
+          "E4007",
+          errSite(env, anchor),
+          `'CHandle<${formatStrictType(target)}>' target type is not valid`,
+        );
+        return ERR_T;
+      }
+    }
+    return target.k === "error" ? ERR_T : chandleT(target);
+  }
+
+  if (coreRecv === "Resource" && (methodName === "own" || methodName === "ownWith")) {
+    if (env.inContractDepth > 0) {
+      env.ctx.emitStrict("E6002", errSite(env, call), `Contract cannot call 'Resource.${methodName}'`);
+    }
+    if (!env.usingInitNodes.has(call)) {
+      env.ctx.emitStrict(
+        "E3004",
+        errSite(env, call),
+        `'Resource.${methodName}' can only appear as the direct initializer of a 'using' declaration`,
+        { kind: "resource-position" },
+      );
+    }
+    const isWith = methodName === "ownWith";
+    const wantArgs = isWith ? 3 : 2;
+    if (call.arguments.length !== wantArgs) {
+      env.ctx.emitStrict(
+        "E4002",
+        errSite(env, call),
+        `'Resource.${methodName}' expects ${wantArgs} arguments`,
+      );
+      return ERR_T;
+    }
+    const valArg = call.arguments[0]!;
+    const ctxArg = isWith ? call.arguments[1]! : undefined;
+    const cleanupArg = call.arguments[wantArgs - 1]!;
+
+    const cleanupFn = resolveModuleFnDeclArg(env, cleanupArg);
+    let cleanupSig = undefined;
+    if (!cleanupFn) {
+      env.ctx.emitStrict(
+        "E4003",
+        errSite(env, cleanupArg),
+        `'Resource.${methodName}' cleanup must be the name of a module-level strict/rt function`,
+      );
+    } else {
+      const cleanupLayer = getFunctionDeclLayer(cleanupFn);
+      if (cleanupLayer === "managed") {
+        env.ctx.emitStrict(
+          "E4001",
+          errSite(env, cleanupArg),
+          `'${env.layer}' function cannot use managed function '${cleanupFn.name?.text ?? "<fn>"}' as Resource cleanup`,
+          { callerLayer: env.layer, calleeLayer: "managed" },
+        );
+      } else if (env.layer === "rt" && cleanupLayer !== "rt") {
+        env.ctx.emitStrict(
+          "E4001",
+          errSite(env, cleanupArg),
+          `'use rt' function cannot use 'use owned' function '${cleanupFn.name?.text ?? "<fn>"}' as Resource cleanup`,
+          { callerLayer: "rt", calleeLayer: "strict" },
+        );
+      } else {
+        cleanupSig = parseFnSig(env.ctx, cleanupFn, errSite(env, cleanupArg));
+        if (cleanupSig.tparams.length > 0) {
+          env.ctx.emitStrict(
+            "E4003",
+            errSite(env, cleanupArg),
+            `Generic function '${cleanupSig.name}' cannot be used as Resource cleanup`,
+          );
+        }
+        if (cleanupSig.layer === "rt" && cleanupSig.unsafe && !(env.layer === "rt" && env.unsafe)) {
+          env.ctx.emitStrict(
+            "E4001",
+            errSite(env, cleanupArg),
+            `'rt+unsafe' function '${cleanupSig.name}' can only be used as Resource cleanup from 'rt+unsafe'`,
+            { callerLayer: env.layer, calleeLayer: "rt+unsafe" },
+          );
+        }
+        if (
+          cleanupSig.params.some((p) => hasRawPtrStrictType(p.type)) ||
+          hasRawPtrStrictType(cleanupSig.ret)
+        ) {
+          env.ctx.noteUnsafeOp(errSite(env, cleanupArg));
+          if (!env.unsafe) {
+            env.ctx.emitStrict(
+              "E4008",
+              errSite(env, cleanupArg),
+              `Cleanup function '${cleanupSig.name}' uses raw C pointer/struct types and requires '"use unsafe"'`,
+            );
+          }
+        }
+        if (env.layer === "rt" && cleanupSig.layer === "rt") {
+          env.ctx.recordRtEdge(env.fnDecl, cleanupFn, errSite(env, cleanupArg));
+        }
+      }
+    }
+
+    const valParamIdx = isWith ? 1 : 0;
+    const cleanupValTy =
+      cleanupSig && cleanupSig.tparams.length === 0 && cleanupSig.params.length === (isWith ? 2 : 1)
+        ? cleanupSig.params[valParamIdx]?.type
+        : undefined;
+    let valTy: StrictType = ERR_T;
+    if (call.typeArguments?.[0]) {
+      valTy = resolveLocalType(env, call.typeArguments[0]);
+      const actualVal = ops.checkExpr(env, valArg, valTy);
+      checkAssignCompat(env, actualVal, valTy, valArg, `'Resource.${methodName}' value`);
+    } else if (want?.k === "resource") {
+      valTy = want.inner;
+      const actualVal = ops.checkExpr(env, valArg, valTy);
+      checkAssignCompat(env, actualVal, valTy, valArg, `'Resource.${methodName}' value`);
+    } else {
+      const hint = cleanupValTy && !isBorrowStrictType(cleanupValTy) ? cleanupValTy : undefined;
+      valTy = ops.checkExpr(env, valArg, hint);
+    }
+    if (valTy.k !== "error") {
+      if (valTy.k === "ptr") {
+        env.ctx.noteUnsafeOp(errSite(env, valArg));
+        if (!env.unsafe) {
+          env.ctx.emitStrict(
+            "E4008",
+            errSite(env, valArg),
+            `'Resource.${methodName}' on '${formatStrictType(valTy)}' requires '"use unsafe"'`,
+          );
+        }
+      } else if (!isOwnedStrictType(valTy)) {
+        env.ctx.emitStrict(
+          "E4002",
+          errSite(env, call.typeArguments?.[0] ?? valArg),
+          `'Resource.${methodName}' requires an Owned value or (in '"use unsafe"') Ptr/ConstPtr (got '${formatStrictType(valTy)}')`,
+        );
+      }
+    }
+
+    let ctxTy: StrictType | undefined;
+    if (isWith && ctxArg) {
+      const cleanupCtxTy =
+        cleanupSig && cleanupSig.tparams.length === 0 && cleanupSig.params.length === 2
+          ? cleanupSig.params[0]?.type
+          : undefined;
+      if (call.typeArguments?.[1]) {
+        ctxTy = resolveLocalType(env, call.typeArguments[1], {
+          allowAlloc: env.layer === "strict",
+          allowFfi: env.layer === "strict",
+        });
+        const actualCtx = ops.checkExpr(env, ctxArg, ctxTy);
+        checkAssignCompat(env, actualCtx, ctxTy, ctxArg, "'Resource.ownWith' context");
+      } else {
+        const hint = cleanupCtxTy && !isBorrowStrictType(cleanupCtxTy) ? cleanupCtxTy : undefined;
+        ctxTy = ops.checkExpr(env, ctxArg, hint);
+      }
+      if (ctxTy.k !== "error") {
+        const cNode = call.typeArguments?.[1] ?? ctxArg;
+        if (hasRawPtrStrictType(ctxTy)) {
+          env.ctx.noteUnsafeOp(errSite(env, cNode));
+          if (!env.unsafe) {
+            env.ctx.emitStrict(
+              "E4008",
+              errSite(env, cNode),
+              "'Resource.ownWith' context with raw C pointer/struct requires '\"use unsafe\"'",
+            );
+          }
+        }
+        const isCap = ctxTy.k === "alloc" || ctxTy.k === "ffi";
+        if (env.layer === "rt") {
+          if (!isCopyStrictType(ctxTy) && !isCap) {
+            env.ctx.emitStrict(
+              "E4002",
+              errSite(env, cNode),
+              `'Resource.ownWith' context in 'use rt' must be Copy & Native (got '${formatStrictType(ctxTy)}')`,
+            );
+          }
+        } else if (!isCap && !isCopyStrictType(ctxTy)) {
+          env.ctx.emitStrict(
+            "E4002",
+            errSite(env, cNode),
+            `'Resource.ownWith' context in 'use owned' must be Alloc/Ffi or Copy & Native (got '${formatStrictType(ctxTy)}')`,
+          );
+        }
+      }
+    }
+
+    if (
+      cleanupSig &&
+      cleanupSig.tparams.length === 0 &&
+      valTy.k !== "error" &&
+      (!isWith || (ctxTy !== undefined && ctxTy.k !== "error"))
+    ) {
+      const expectedParams = isWith ? [ctxTy!, valTy] : [valTy];
+      const okSig =
+        cleanupSig.params.length === expectedParams.length &&
+        cleanupSig.params.every(
+          (p, i) => !isBorrowStrictType(p.type) && sameStrictType(p.type, expectedParams[i]!),
+        ) &&
+        cleanupSig.ret.k === "void";
+      if (!okSig) {
+        env.ctx.emitStrict(
+          "E4002",
+          errSite(env, cleanupArg),
+          `Cleanup function '${cleanupSig.name}' must have signature (${expectedParams.map(formatStrictType).join(", ")}) => void`,
+        );
+      }
+    }
+
+    if (valTy.k === "error") return ERR_T;
+    if (cleanupFn) {
+      env.resourceInitCalls.set(call, {
+        kind: methodName,
+        valType: valTy,
+        ...(ctxTy ? { ctxType: ctxTy } : {}),
+        cleanupFn,
+      });
+    }
+    return resourceT(valTy);
+  }
+
   if (coreRecv === "Json") {
     env.ctx.emitStrict("E4001", errSite(env, call), "'Json' is managed-only and cannot be called in strict/rt");
     return ERR_T;
@@ -567,6 +1196,14 @@ function checkContainerMethodCall(
       }
       return VOID_T;
     }
+    if (methodName === "copyFrom") {
+      if (call.arguments[0]) {
+        const wantSrc = refT(sliceT(elem));
+        const st = ops.checkExpr(env, call.arguments[0], wantSrc);
+        checkAssignCompat(env, st, wantSrc, call.arguments[0], "'.copyFrom' source", true);
+      }
+      return VOID_T;
+    }
     if (methodName === "borrowSlice") {
       if (call.arguments[0]) {
         const st = ops.checkExpr(env, call.arguments[0], USIZE_T);
@@ -589,6 +1226,23 @@ function checkContainerMethodCall(
         }
         return VOID_T;
       }
+      if (methodName === "tryPush") {
+        if (call.arguments[0]) {
+          const vt = ops.checkExpr(env, call.arguments[0], elem);
+          checkAssignCompat(env, vt, elem, call.arguments[0], "'Vec.tryPush' value");
+        }
+        return BOOL_T;
+      }
+      if (methodName === "reserve") {
+        if (env.layer === "rt") {
+          env.ctx.emitStrict("E4004", errSite(env, call), "'Vec.reserve' can allocate and is forbidden in 'use rt'");
+        }
+        if (call.arguments[0]) {
+          const ct = ops.checkExpr(env, call.arguments[0], USIZE_T);
+          checkAssignCompat(env, ct, USIZE_T, call.arguments[0], "'Vec.reserve' capacity");
+        }
+        return VOID_T;
+      }
       if (methodName === "pop") {
         if (elem.k === "option" || elem.k === "null" || elem.k === "undefined") {
           env.ctx.emitStrict(
@@ -599,6 +1253,28 @@ function checkContainerMethodCall(
           return ERR_T;
         }
         return optionT(elem, "undefined");
+      }
+      if (methodName === "swapRemove") {
+        if (call.arguments[0]) {
+          const it = ops.checkExpr(env, call.arguments[0], USIZE_T);
+          checkAssignCompat(env, it, USIZE_T, call.arguments[0], "'Vec.swapRemove' index");
+        }
+        return elem;
+      }
+      if (methodName === "extendFromSlice") {
+        if (env.layer === "rt") {
+          env.ctx.emitStrict(
+            "E4004",
+            errSite(env, call),
+            "'Vec.extendFromSlice' can allocate and is forbidden in 'use rt'",
+          );
+        }
+        if (call.arguments[0]) {
+          const wantSrc = refT(sliceT(elem));
+          const st = ops.checkExpr(env, call.arguments[0], wantSrc);
+          checkAssignCompat(env, st, wantSrc, call.arguments[0], "'Vec.extendFromSlice' source", true);
+        }
+        return VOID_T;
       }
       if (methodName === "clear") return VOID_T;
     }
@@ -646,6 +1322,15 @@ function checkContainerMethodCall(
       }
       return BOOL_T;
     }
+    if (methodName === "clear") return VOID_T;
+    if (methodName === "firstHandle") return optionT(hTy, "undefined");
+    if (methodName === "nextHandle") {
+      if (call.arguments[0]) {
+        const ht = ops.checkExpr(env, call.arguments[0], hTy);
+        checkAssignCompat(env, ht, hTy, call.arguments[0], "'Pool.nextHandle' handle");
+      }
+      return optionT(hTy, "undefined");
+    }
   }
 
   if (unwrapped.k === "arena") {
@@ -685,7 +1370,212 @@ function checkContainerMethodCall(
       }
       return elem.k === "error" ? ERR_T : sliceT(elem);
     }
+    if (methodName === "mark") return optionT(ARENA_MARK_T, "undefined");
+    if (methodName === "rewind") {
+      if (call.arguments[0]) {
+        const mt = ops.checkExpr(env, call.arguments[0], ARENA_MARK_T);
+        checkAssignCompat(env, mt, ARENA_MARK_T, call.arguments[0], "'Arena.rewind' mark");
+      }
+      return VOID_T;
+    }
     if (methodName === "reset") return VOID_T;
+  }
+
+  if (unwrapped.k === "ringTx") {
+    if (methodName === "push") {
+      if (call.arguments[0]) {
+        const vt = ops.checkExpr(env, call.arguments[0], unwrapped.elem);
+        checkAssignCompat(env, vt, unwrapped.elem, call.arguments[0], "'RingTx.push' value");
+      }
+      return BOOL_T;
+    }
+  }
+
+  if (unwrapped.k === "ringRx") {
+    if (methodName === "pop") {
+      const elem = unwrapped.elem;
+      if (elem.k === "option" || elem.k === "null" || elem.k === "undefined") {
+        env.ctx.emitStrict(
+          "E4002",
+          errSite(env, call),
+          `'RingRx<${formatStrictType(elem)}>.pop()' is forbidden because the element type is already optional/nullish`,
+        );
+        return ERR_T;
+      }
+      return optionT(elem, "undefined");
+    }
+  }
+
+  if (unwrapped.k === "ptr") {
+    env.ctx.noteUnsafeOp(errSite(env, call));
+    if (!env.unsafe) {
+      env.ctx.emitStrict("E4008", errSite(env, call), `'${unwrapped.isConst ? "ConstPtr" : "Ptr"}.${methodName}' requires '"use unsafe"'`, {
+        op: `Ptr.${methodName}`,
+      });
+    }
+    if (env.inContractDepth > 0) {
+      env.ctx.emitStrict("E6002", errSite(env, call), `Contract cannot call 'Ptr.${methodName}'`);
+    }
+    const target = unwrapped.inner;
+    if (methodName === "isNull") return BOOL_T;
+    if (methodName === "cast") {
+      const ta = call.typeArguments?.[0];
+      if (!ta) {
+        env.ctx.emitStrict("E4007", errSite(env, call), "'Ptr.cast<U>()' requires a target type argument");
+        return ERR_T;
+      }
+      const next = resolveLocalType(env, ta, { allowVoid: true, allowCType: true });
+      if (next.k === "error") return ERR_T;
+      if (next.k === "fn" || !isPtrTargetStrictType(next, false)) {
+        env.ctx.emitStrict(
+          "E4007",
+          errSite(env, ta),
+          `Cannot cast pointer to '${formatStrictType(next)}'`,
+        );
+        return ERR_T;
+      }
+      return unwrapped.isConst ? constPtrT(next) : ptrT(next);
+    }
+    const isReadablePointee =
+      target.k === "cstruct" ||
+      (isCopyStrictType(target) &&
+        target.k !== "null" &&
+        target.k !== "undefined" &&
+        target.k !== "never");
+    if (methodName === "read") {
+      if (!isReadablePointee) {
+        env.ctx.emitStrict(
+          "E4007",
+          errSite(env, call),
+          `'${unwrapped.isConst ? "ConstPtr" : "Ptr"}<${formatStrictType(target)}>.read()' requires a Copy or CStruct pointee`,
+        );
+        return ERR_T;
+      }
+      return target;
+    }
+    if (methodName === "write") {
+      if (unwrapped.isConst) {
+        env.ctx.emitStrict("E4007", errSite(env, call), "Cannot call '.write()' on 'ConstPtr<T>'");
+        return VOID_T;
+      }
+      if (!isReadablePointee) {
+        env.ctx.emitStrict(
+          "E4007",
+          errSite(env, call),
+          `'Ptr<${formatStrictType(target)}>.write()' requires a Copy or CStruct pointee`,
+        );
+        return VOID_T;
+      }
+      if (call.arguments[0]) {
+        const vt = ops.checkExpr(env, call.arguments[0], target);
+        checkAssignCompat(env, vt, target, call.arguments[0], "'Ptr.write' value");
+      }
+      return VOID_T;
+    }
+    if (methodName === "offset") {
+      if (!isReadablePointee) {
+        env.ctx.emitStrict(
+          "E4007",
+          errSite(env, call),
+          `'${unwrapped.isConst ? "ConstPtr" : "Ptr"}<${formatStrictType(target)}>.offset()' requires a sized Copy or CStruct pointee`,
+        );
+      }
+      if (call.arguments[0]) {
+        const nt = ops.checkExpr(env, call.arguments[0], USIZE_T);
+        checkAssignCompat(env, nt, USIZE_T, call.arguments[0], "'Ptr.offset' count");
+      }
+      return unwrapped;
+    }
+    if (methodName === "slice") {
+      if (call.arguments[0]) {
+        const lt = ops.checkExpr(env, call.arguments[0], USIZE_T);
+        checkAssignCompat(env, lt, USIZE_T, call.arguments[0], "'Ptr.slice' length");
+      }
+      if (!isCopyStrictType(target)) {
+        env.ctx.emitStrict(
+          "E4007",
+          errSite(env, call),
+          `'${unwrapped.isConst ? "ConstPtr" : "Ptr"}<${formatStrictType(target)}>.slice()' requires a Native & Copy element type`,
+        );
+        return ERR_T;
+      }
+      return sliceT(target);
+    }
+    if (methodName === "borrow") {
+      if (!isBorrowableStrictType(target)) {
+        env.ctx.emitStrict(
+          "E4007",
+          errSite(env, call),
+          `'${unwrapped.isConst ? "ConstPtr" : "Ptr"}<${formatStrictType(target)}>.borrow()' requires a borrowable pointee (Vec, Pool, Arena, CHandle, or OwnedStruct)`,
+        );
+        return ERR_T;
+      }
+      return unwrapped.isConst ? refT(target) : mutT(target);
+    }
+    if (methodName === "unbox") {
+      if (unwrapped.isConst) {
+        env.ctx.emitStrict("E4007", errSite(env, call), "Cannot call '.unbox()' on 'ConstPtr<T>'");
+        return ERR_T;
+      }
+      if (env.layer === "rt") {
+        env.ctx.emitStrict("E4004", errSite(env, call), "'Ptr.unbox' frees heap memory and is forbidden in 'use rt'");
+      }
+      if (!isBoxableStrictType(target)) {
+        env.ctx.emitStrict(
+          "E4007",
+          errSite(env, call),
+          `'Ptr<${formatStrictType(target)}>.unbox()' requires a boxable Native value pointee`,
+        );
+        return ERR_T;
+      }
+      return target;
+    }
+  }
+
+  if (unwrapped.k === "chandle") {
+    if (methodName === "get") {
+      env.ctx.noteUnsafeOp(errSite(env, call));
+      if (!env.unsafe) {
+        env.ctx.emitStrict("E4008", errSite(env, call), "'CHandle.get()' requires '\"use unsafe\"'", {
+          op: "CHandle.get",
+        });
+      }
+      if (env.inContractDepth > 0) {
+        env.ctx.emitStrict("E6002", errSite(env, call), "Contract cannot call 'CHandle.get()'");
+      }
+      return ptrT(unwrapped.inner);
+    }
+  }
+
+  if (unwrapped.k === "resource") {
+    if (methodName === "borrow") {
+      if (!isOwnedStrictType(unwrapped.inner)) {
+        env.ctx.emitStrict(
+          "E4002",
+          errSite(env, call),
+          `'Resource<${formatStrictType(unwrapped.inner)}>.borrow()' requires an Owned payload; use '.get()' for Ptr/ConstPtr`,
+        );
+        return ERR_T;
+      }
+      return unwrapped.inner;
+    }
+    if (methodName === "get") {
+      if (!isCopyStrictType(unwrapped.inner)) {
+        env.ctx.emitStrict(
+          "E4002",
+          errSite(env, call),
+          `'Resource<${formatStrictType(unwrapped.inner)}>.get()' requires a Ptr/ConstPtr payload; use '.borrow()' or '.take()' for Owned values`,
+        );
+        return ERR_T;
+      }
+      return unwrapped.inner;
+    }
+    if (methodName === "take") {
+      if (env.inContractDepth > 0) {
+        env.ctx.emitStrict("E6002", errSite(env, call), "Contract cannot call 'Resource.take()'");
+      }
+      return unwrapped.inner;
+    }
   }
 
   env.ctx.emitStrict("E4001", errSite(env, call), `Method '.${methodName}' is not allowed in strict/rt`);
@@ -738,6 +1628,37 @@ function checkDirectUserFnCall(
 
   const calleeSig = parseFnSig(env.ctx, targetFn, errSite(env, call));
 
+  if (calleeSig.layer === "rt" && calleeSig.unsafe && !(env.layer === "rt" && env.unsafe)) {
+    env.ctx.emitStrict(
+      "E4001",
+      errSite(env, call),
+      `'${env.layer}' function '${env.sig.name}' cannot call 'rt+unsafe' function '${calleeSig.name}' (call from 'rt+unsafe' or pass to 'cfn')`,
+      { callerLayer: env.layer, calleeLayer: "rt+unsafe", callee: calleeSig.name },
+    );
+  }
+  if (
+    calleeSig.params.some((p) => hasRawPtrStrictType(p.type)) ||
+    hasRawPtrStrictType(calleeSig.ret)
+  ) {
+    env.ctx.noteUnsafeOp(errSite(env, call));
+    if (!env.unsafe) {
+      env.ctx.emitStrict(
+        "E4008",
+        errSite(env, call),
+        `Calling '${calleeSig.name}' with raw C pointer/struct in its signature requires '"use unsafe"'`,
+        { op: calleeSig.name },
+      );
+    }
+  }
+  if (env.inContractDepth > 0 && calleeSig.unsafe) {
+    env.ctx.emitStrict(
+      "E6002",
+      errSite(env, call),
+      `Contract cannot call '"use unsafe"' function '${calleeSig.name}'`,
+      { kind: "nondet-call", name: calleeSig.name },
+    );
+  }
+
   // Handle monomorphic vs generic callee.
   if (calleeSig.tparams.length === 0) {
     for (let i = 0; i < call.arguments.length; i++) {
@@ -751,6 +1672,7 @@ function checkDirectUserFnCall(
       fnDecl: targetFn,
       fnName: calleeSig.name,
       layer: calleeSig.layer,
+      unsafe: calleeSig.unsafe,
       monoKey: env.ctx.getMonoKey(targetFn, []),
       irName: env.ctx.getIrName(targetFn, []),
       concreteParams: calleeSig.params.map((p) => ({ name: p.name, type: p.type })),
@@ -877,6 +1799,7 @@ function checkDirectUserFnCall(
     fnDecl: targetFn,
     fnName: calleeSig.name,
     layer: calleeSig.layer,
+    unsafe: calleeSig.unsafe,
     monoKey: env.ctx.getMonoKey(targetFn, concreteArgs),
     irName: env.ctx.getIrName(targetFn, concreteArgs),
     concreteParams: calleeSig.params.map((p) => ({
@@ -954,7 +1877,7 @@ export function checkCall(
     return checkContainerMethodCall(env, call, unwrapped, methodName, want, ops);
   }
 
-  // C. Direct user function call (Identifier)
+  // C. Direct user function call or C FFI function call (Identifier)
   if (callee.kind === SyntaxKind.Identifier) {
     const calleeId = callee as ts.Identifier;
     // Check if it's a local variable / parameter (indirect call -> E4003).
@@ -965,6 +1888,10 @@ export function checkCall(
         `Indirect call through value '${calleeId.text}' is not supported in strict/rt`,
       );
       return ERR_T;
+    }
+    const cdecl = env.ctx.resolveCDecl(calleeId);
+    if (cdecl?.k === "cfn") {
+      return checkDirectCFnCall(env, call, cdecl, false, ops);
     }
     const sym = env.ctx.resolveSymbol(calleeId);
     if (!sym) return ERR_T;

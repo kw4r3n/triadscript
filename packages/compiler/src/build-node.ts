@@ -1,0 +1,521 @@
+// Stage 3E: `triad build --target=node [--backend=c|wasm] [--mode=lib] [-o <dir>]`
+// Emits pure ESM `app.js` (`await load(opts?) -> { exports, createHostCaps, stop }`), static ESM `triad-worker.js`,
+// and `native.node` (C backend) or `module.wasm` (Wasm backend).
+// Bundles `@triad/core` + local `.ts` files only; leaves external `npm` packages as ESM external imports (Decision 12).
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { build, type Plugin } from "esbuild";
+import { dedupeDiagnostics, type Diagnostic } from "./diagnostics.ts";
+import { emitNodeAddonC } from "./emit-c-napi.ts";
+import { emitWasmBundle } from "./emit-c-wasm.ts";
+import { emitManagedJs } from "./emit-managed.ts";
+import type { IrModule } from "./ir.ts";
+import { lowerCheckedProgramToIr } from "./ir-lower.ts";
+import { buildNativeAddon, type BuildNativeOptions } from "./native.ts";
+import { checkFilesWithStrict } from "./overlay.ts";
+import {
+  collectE4009Diagnostics,
+  collectIsolateEntryNamesByFile,
+  collectLocalTsGraph,
+  resolveLocalSpecifier,
+  resolveWasmRuntimeEntry,
+} from "./test-runner.ts";
+import { createTsSession, resolveTriadCoreEntry, safeRealpath, type TsHostSession } from "./ts-host.ts";
+import { buildWasmBinary, type BuildWasmOptions } from "./wasm-build.ts";
+
+export type BuildTarget = "node" | "browser";
+export type BuildBackend = "c" | "wasm";
+export type BuildMode = "lib";
+
+export interface BuildProjectOptions {
+  readonly entryFile: string;
+  readonly outDir: string;
+  readonly target: BuildTarget;
+  readonly backend?: BuildBackend;
+  readonly mode?: BuildMode;
+  readonly session?: TsHostSession;
+  readonly tsconfigPath?: string;
+  readonly nativeOptions?: BuildNativeOptions;
+  readonly wasmOptions?: BuildWasmOptions;
+}
+
+export interface BuildProjectResult {
+  readonly diagnostics: Diagnostic[];
+  readonly outDir: string;
+  readonly target: BuildTarget;
+  readonly backend: BuildBackend;
+  readonly outputs: readonly string[];
+}
+
+export function toPosixRelPath(rootDir: string, filePath: string): string {
+  const rel = relative(rootDir, filePath).split(sep).join("/");
+  if (!rel || rel.startsWith("../") || rel.startsWith("/")) {
+    return basename(filePath);
+  }
+  return rel;
+}
+
+/** Replaces absolute host paths in `IrModule` (`IrFn.file`, `IrPos.file`, `IrCfnWrapper.file`) with relative POSIX paths. */
+export function relativizeIrPaths(ir: IrModule, rootDir: string): IrModule {
+  const seen = new WeakMap<object, unknown>();
+  const mapPath = (p: string): string => (p && (p.startsWith("/") || p.includes(sep)) ? toPosixRelPath(rootDir, p) : p);
+  const clone = (val: unknown): unknown => {
+    if (val === null || val === undefined || typeof val !== "object") return val;
+    if (val instanceof Map || val instanceof Set) return val;
+    const hit = seen.get(val);
+    if (hit !== undefined) return hit;
+    if (Array.isArray(val)) {
+      const arr: unknown[] = [];
+      seen.set(val, arr);
+      for (const el of val) arr.push(clone(el));
+      return arr;
+    }
+    const out: Record<string, unknown> = {};
+    seen.set(val, out);
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      if (k === "file" && typeof v === "string") {
+        out[k] = mapPath(v);
+      } else {
+        out[k] = clone(v);
+      }
+    }
+    return out;
+  };
+  return {
+    ...ir,
+    fns: clone(ir.fns) as IrModule["fns"],
+    ...(ir.cfnWrappers ? { cfnWrappers: clone(ir.cfnWrappers) as NonNullable<IrModule["cfnWrappers"]> } : {}),
+  };
+}
+
+/** Renders the lazy native/Wasm bridge module bundled into `app.js` (shared by Node and Browser builds). */
+export function renderBuildNativeBridge(opts?: { readonly useAsyncLocalStorage?: boolean }): string {
+  const useAls = Boolean(opts?.useAsyncLocalStorage);
+  return [
+    ...(useAls
+      ? [
+          'import { AsyncLocalStorage } from "node:async_hooks";',
+          "const __als = new AsyncLocalStorage();",
+          "let __defaultCtx = null;",
+          "function __curCtx() { return __als.getStore() ?? __defaultCtx; }",
+          "export function __runWithTriadCtx(ctx, fn) { return __als.run(ctx, fn); }",
+        ]
+      : [
+          "const __ctxStack = [];",
+          "let __defaultCtx = null;",
+          "function __curCtx() { return __ctxStack.length > 0 ? __ctxStack[__ctxStack.length - 1] : __defaultCtx; }",
+          "export function __runWithTriadCtx(ctx, fn) {",
+          "  __ctxStack.push(ctx);",
+          "  try { return fn(); } finally { __ctxStack.pop(); }",
+          "}",
+        ]),
+    'const __RT_KERNEL_ID_SYM = Symbol.for("triad.rtKernelId");',
+    "",
+    "export function __createTriadLoadCtx(realInst) {",
+    '  const checkNative = realInst && typeof realInst[Symbol.for("triad.checkTrapBus")] === "function"',
+    '    ? realInst[Symbol.for("triad.checkTrapBus")]',
+    "    : () => {};",
+    "  const ctx = { inst: realInst, checkNative, checkHost: null };",
+    "  __defaultCtx = ctx;",
+    "  return ctx;",
+    "}",
+    "export function __clearTriadLoadCtx(ctx) {",
+    "  if (__defaultCtx === ctx) __defaultCtx = null;",
+    "}",
+    "export function __bindUserExports(mod, ctx) {",
+    "  const out = {};",
+    "  for (const k of Object.keys(mod)) {",
+    '    if (k.startsWith("__triad_iso_")) continue;',
+    "    const v = mod[k];",
+    '    if (typeof v === "function") {',
+    "      out[k] = new Proxy(v, {",
+    "        apply(target, thisArg, argArray) {",
+    "          return __runWithTriadCtx(ctx, () => Reflect.apply(target, thisArg, argArray));",
+    "        },",
+    "        construct(target, argArray, newTarget) {",
+    "          return __runWithTriadCtx(ctx, () => Reflect.construct(target, argArray, newTarget));",
+    "        },",
+    "      });",
+    '    } else if (v && typeof v === "object" && typeof v[__RT_KERNEL_ID_SYM] === "string") {',
+    "      const kid = v[__RT_KERNEL_ID_SYM];",
+    "      out[k] = {",
+    "        id: kid,",
+    "        [__RT_KERNEL_ID_SYM]: kid,",
+    '        get renderCAddr() { return ctx.inst[Symbol.for("triad.rtKernel")](kid).renderCAddr; },',
+    '        init(state) { return ctx.inst[Symbol.for("triad.rtKernel")](kid).init(state); },',
+    '        render(box, outBuf, frames) { return ctx.inst[Symbol.for("triad.rtKernel")](kid).render(box, outBuf, frames); },',
+    '        free(box) { return ctx.inst[Symbol.for("triad.rtKernel")](kid).free(box); },',
+    "      };",
+    "    } else {",
+    "      out[k] = v;",
+    "    }",
+    "  }",
+    "  return out;",
+    "}",
+    "export function __getTriadInstance() {",
+    "  const c = __curCtx();",
+    '  if (!c || !c.inst) throw new Error("TriadScript library not initialized: call await load() first");',
+    "  return c.inst;",
+    "}",
+    "export function __getTriadInstanceOrNull() { const c = __curCtx(); return c ? c.inst : null; }",
+    "export function checkNativeTrapBus() { const c = __curCtx(); if (c) c.checkNative(); }",
+    "export function checkTrapBus() { const c = __curCtx(); if (c) { if (c.checkHost) c.checkHost(); else c.checkNative(); } }",
+    "export function afterAwait(v) { checkTrapBus(); return v; }",
+    "export function run(fn, ...args) { return fn(...args); }",
+    "export const inst = new Proxy({}, {",
+    "  get(_t, prop) { return __getTriadInstance()[prop]; },",
+    "});",
+    "export function checkSliceOverlap(a, b, f, l, c) {",
+    '  return __getTriadInstance()[Symbol.for("triad.checkSliceOverlap")](a, b, f, l, c);',
+    "}",
+    "export function consumeOwnedStruct(h) {",
+    '  return __getTriadInstance()[Symbol.for("triad.consumeOwnedStruct")](h);',
+    "}",
+    "export function rtKernel(id) {",
+    "  return {",
+    "    id,",
+    "    [__RT_KERNEL_ID_SYM]: id,",
+    '    get renderCAddr() { return __getTriadInstance()[Symbol.for("triad.rtKernel")](id).renderCAddr; },',
+    '    init(state) { return __getTriadInstance()[Symbol.for("triad.rtKernel")](id).init(state); },',
+    '    render(box, out, frames) { return __getTriadInstance()[Symbol.for("triad.rtKernel")](id).render(box, out, frames); },',
+    '    free(box) { return __getTriadInstance()[Symbol.for("triad.rtKernel")](id).free(box); },',
+    "  };",
+    "}",
+    "",
+  ].join("\n");
+}
+
+function resolveSpawnNodeEntry(): string {
+  const selfExt = basename(fileURLToPath(import.meta.url)).endsWith(".ts") ? ".ts" : ".js";
+  return fileURLToPath(new URL(`./spawn-node${selfExt}`, import.meta.url));
+}
+
+/** Builds a TriadScript project for Node.js (`--mode=lib`, `--backend=c|wasm`). */
+export async function buildNodeLibrary(opts: BuildProjectOptions): Promise<BuildProjectResult> {
+  const absEntry = resolve(opts.entryFile);
+  const outDir = resolve(opts.outDir);
+  const backend: BuildBackend = opts.backend ?? "c";
+  const ownSession = opts.session === undefined;
+  const session = opts.session ?? createTsSession();
+
+  try {
+    const graphFiles = collectLocalTsGraph(absEntry, session, opts.tsconfigPath);
+    const checked = checkFilesWithStrict(graphFiles, {
+      session,
+      ...(opts.tsconfigPath ? { tsconfigPath: opts.tsconfigPath } : {}),
+    });
+    const diagnostics = dedupeDiagnostics(checked.diagnostics);
+    if (diagnostics.some((d) => d.severity === "error")) {
+      return { diagnostics, outDir, target: "node", backend, outputs: [] };
+    }
+
+    if (backend === "wasm") {
+      const e4009 = collectE4009Diagnostics(
+        graphFiles,
+        checked.hostsByFile,
+        checked.strictByFile,
+        "--backend=wasm",
+      );
+      if (e4009.length > 0) {
+        return {
+          diagnostics: dedupeDiagnostics([...diagnostics, ...e4009]),
+          outDir,
+          target: "node",
+          backend,
+          outputs: [],
+        };
+      }
+    }
+
+    const irEntries = graphFiles.map((f) => {
+      const absF = resolve(f);
+      return {
+        host: checked.hostsByFile.get(absF)!,
+        strict: checked.strictByFile.get(absF)!,
+      };
+    });
+    const rawIr = lowerCheckedProgramToIr(irEntries);
+    const rootDir = dirname(absEntry);
+    const ir = relativizeIrPaths(rawIr, rootDir);
+    const hasNative = ir.fns.length > 0;
+    const isolateEntryNamesByFile = collectIsolateEntryNamesByFile(graphFiles, checked.strictByFile);
+    const coreEntry = resolveTriadCoreEntry(rootDir);
+    const spawnNodeEntry = resolveSpawnNodeEntry();
+    const wasmRtEntry = resolveWasmRuntimeEntry();
+
+    mkdirSync(outDir, { recursive: true });
+    const outputs: string[] = [];
+
+    let wasmSchemaJson = "null";
+    if (hasNative && backend === "c") {
+      const cSource = emitNodeAddonC(ir);
+      const irPkgs = [...new Set((ir.cSpecs ?? []).map((s) => s.pkg))];
+      const mergedPkgs = [...new Set([...(opts.nativeOptions?.cPackages ?? []), ...irPkgs])];
+      const built = buildNativeAddon(cSource, {
+        ...opts.nativeOptions,
+        ...(mergedPkgs.length > 0 ? { cPackages: mergedPkgs } : {}),
+      });
+      const nativeDest = join(outDir, "native.node");
+      copyFileSync(built.path, nativeDest);
+      outputs.push(nativeDest);
+    } else if (hasNative && backend === "wasm") {
+      const wasmBundle = emitWasmBundle(ir);
+      const built = buildWasmBinary(wasmBundle.code, opts.wasmOptions);
+      const wasmDest = join(outDir, "module.wasm");
+      copyFileSync(built.path, wasmDest);
+      outputs.push(wasmDest);
+      wasmSchemaJson = JSON.stringify(wasmBundle.schema);
+    }
+
+    const tmpDir = mkdtempSync(join(tmpdir(), "triad-build-node-"));
+    try {
+      const nativeBridgePath = join(tmpDir, "__triad_native.mjs");
+      writeFileSync(nativeBridgePath, renderBuildNativeBridge({ useAsyncLocalStorage: true }), "utf8");
+
+      const outPathByFile = new Map<string, string>();
+      const relSpecByFile = new Map<string, string>();
+      const canonicalToGraph = new Map<string, string>();
+      for (let i = 0; i < graphFiles.length; i++) {
+        const f = graphFiles[i]!;
+        const stem = basename(f, ".ts").replace(/[^a-zA-Z0-9._-]/g, "_");
+        const name = `m${i}_${stem}.mjs`;
+        outPathByFile.set(f, join(tmpDir, name));
+        relSpecByFile.set(f, `./${name}`);
+        canonicalToGraph.set(safeRealpath(f), f);
+      }
+
+      for (let fi = 0; fi < graphFiles.length; fi++) {
+        const f = graphFiles[fi]!;
+        const absF = resolve(f);
+        const host = checked.hostsByFile.get(absF)!;
+        const strict = checked.strictByFile.get(absF);
+        const realF = safeRealpath(absF);
+        const fileIsoNames = isolateEntryNamesByFile.get(realF);
+        const emitted = emitManagedJs(host, absF, {
+          includeTests: false,
+          displayFile: toPosixRelPath(rootDir, absF),
+          coreSpecifier: "@triad/core",
+          sourcemap: false,
+          ...(fileIsoNames && fileIsoNames.size > 0
+            ? { isolateEntryNames: fileIsoNames, isolatePrefix: `m${fi}_` }
+            : {}),
+          native: {
+            specifier: "./__triad_native.mjs",
+            ir,
+            ...(strict ? { strict } : {}),
+            checkTrapBus: true,
+          },
+          resolveImport(spec, fromFile) {
+            if (spec === "@triad/core") return "@triad/core";
+            const local = resolveLocalSpecifier(spec, fromFile);
+            if (local) {
+              if (local.kind === "local-ts") {
+                const targetGraphFile = canonicalToGraph.get(local.path) ?? resolve(local.path);
+                return relSpecByFile.get(targetGraphFile);
+              }
+              return local.path;
+            }
+            // Leave external npm packages and node:* built-ins untouched (externalized by esbuild plugin).
+            return spec;
+          },
+        });
+        writeFileSync(outPathByFile.get(f)!, emitted.code, "utf8");
+      }
+
+      const entryRel = relSpecByFile.get(absEntry)!;
+      const appEntryPath = join(tmpDir, "__triad_app_entry.mjs");
+      const loadNativeBlock = !hasNative
+        ? "  const inst = undefined;\n  const __loadCtx = __createTriadLoadCtx(undefined);"
+        : backend === "c"
+          ? [
+              '  const __addonPath = fileURLToPath(new URL("./native.node", import.meta.url));',
+              "  const __addon = createRequire(import.meta.url)(__addonPath);",
+              "  const inst = __addon.createInstance({",
+              "    trap,",
+              "    ...(opts.trapBusPtr ? { trapBusPtr: opts.trapBusPtr } : {}),",
+              "    ...(opts.containerIdBase ? { containerIdBase: opts.containerIdBase } : {}),",
+              "  });",
+              "  const __loadCtx = __createTriadLoadCtx(inst);",
+              "  registerActiveNativeInstance(inst);",
+            ].join("\n")
+          : [
+              '  const __wasmBytes = opts.wasmBytes ?? readFileSync(new URL("./module.wasm", import.meta.url));',
+              "  const inst = await instantiateWasmModuleAsync(__wasmBytes, __TRIAD_WASM_SCHEMA, {",
+              "    trap,",
+              "    forceMessagePortRing: Boolean(opts.forceMessagePortRing),",
+              "    ...(opts.containerIdBase ? { containerIdBase: opts.containerIdBase } : {}),",
+              "  });",
+              "  const __loadCtx = __createTriadLoadCtx(inst);",
+              "  registerActiveNativeInstance(inst);",
+            ].join("\n");
+
+      const appEntrySrc = [
+        ...(hasNative && backend === "c"
+          ? ['import { createRequire } from "node:module";', 'import { fileURLToPath } from "node:url";']
+          : []),
+        ...(hasNative && backend === "wasm"
+          ? [
+              'import { readFileSync } from "node:fs";',
+              `import { instantiateWasmModuleAsync } from ${JSON.stringify(wasmRtEntry)};`,
+            ]
+          : []),
+        'import { asTrap, createHostAlloc, createMessagePortTriadPort, getActiveNativeInstance, getIsolateEntryById, reclaimTransferTokens, registerActiveNativeInstance, trap, unregisterActiveNativeInstance, unpackTransferMessage } from "@triad/core";',
+        `import { createNodeSpawnHost } from ${JSON.stringify(spawnNodeEntry)};`,
+        'import { __bindUserExports, __clearTriadLoadCtx, __createTriadLoadCtx } from "./__triad_native.mjs";',
+        `import * as __userMod from ${JSON.stringify(entryRel)};`,
+        "",
+        ...(hasNative && backend === "wasm" ? [`const __TRIAD_WASM_SCHEMA = ${wasmSchemaJson};`, ""] : []),
+        "export const __triadWorkerRuntime = {",
+        "  asTrap,",
+        "  createMessagePortTriadPort,",
+        "  getActiveNativeInstance,",
+        "  getIsolateEntryById,",
+        "  reclaimTransferTokens,",
+        "  unregisterActiveNativeInstance,",
+        "  unpackTransferMessage,",
+        "};",
+        "",
+        "export async function load(opts = {}) {",
+        loadNativeBlock,
+        '  const workerUrl = opts.workerUrl ?? new URL("./triad-worker.js", import.meta.url).href;',
+        "  const spawnHost = createNodeSpawnHost({",
+        "    workerUrl,",
+        "    getInst: () => inst,",
+        '    getTrapBusPtr: () => (inst && typeof inst[Symbol.for("triad.trapBusPtr")] === "bigint" ? inst[Symbol.for("triad.trapBusPtr")] : 0n),',
+        '    retainTrapBus: () => (inst && typeof inst[Symbol.for("triad.retainTrapBus")] === "function" ? inst[Symbol.for("triad.retainTrapBus")]() : 0n),',
+        '    releaseTrapBus: () => { if (inst && typeof inst[Symbol.for("triad.releaseTrapBus")] === "function") inst[Symbol.for("triad.releaseTrapBus")](); },',
+        "    checkNativeTrapBus: () => __loadCtx.checkNative(),",
+        "    forceMessagePortRing: Boolean(opts.forceMessagePortRing),",
+        "  });",
+        "  __loadCtx.checkHost = () => spawnHost.checkTrap();",
+        "  const exportsObj = __bindUserExports(__userMod, __loadCtx);",
+        "  return {",
+        "    exports: exportsObj,",
+        "    createHostCaps() {",
+        "      return {",
+        "        alloc: createHostAlloc(),",
+        "        spawn: spawnHost.spawn,",
+        ...(backend === "c" ? ["        ffi: { __triadCapability: true, __triadFfi: true },"] : []),
+        "      };",
+        "    },",
+        "    async stop() {",
+        "      try {",
+        "        await spawnHost.stop();",
+        "        spawnHost.checkTrap();",
+        "      } finally {",
+        "        if (inst) unregisterActiveNativeInstance(inst);",
+        "        __clearTriadLoadCtx(__loadCtx);",
+        "      }",
+        "    },",
+        "  };",
+        "}",
+        "",
+      ].join("\n");
+      writeFileSync(appEntryPath, appEntrySrc, "utf8");
+
+      const nodeExternalPlugin: Plugin = {
+        name: "triad-node-externals",
+        setup(build) {
+          build.onResolve({ filter: /^[^./]/ }, (args) => {
+            if (args.path === "@triad/core") return { path: coreEntry };
+            if (args.path.startsWith("node:")) return { path: args.path, external: true };
+            // External npm packages stay external per Decision 12.
+            return { path: args.path, external: true };
+          });
+        },
+      };
+
+      const appOutPath = join(outDir, "app.js");
+      await build({
+        entryPoints: [appEntryPath],
+        bundle: true,
+        format: "esm",
+        platform: "node",
+        target: "es2024",
+        minifyWhitespace: true,
+        legalComments: "none",
+        outfile: appOutPath,
+        plugins: [nodeExternalPlugin],
+      });
+      outputs.push(appOutPath);
+
+      const workerOutPath = join(outDir, "triad-worker.js");
+      const workerSrc = [
+        'import { threadId, workerData, parentPort } from "node:worker_threads";',
+        'import { load, __triadWorkerRuntime } from "./app.js";',
+        "",
+        "const { asTrap, createMessagePortTriadPort, getActiveNativeInstance, getIsolateEntryById, reclaimTransferTokens, unpackTransferMessage } = __triadWorkerRuntime;",
+        "const __containerIdBase = ((((threadId > 0 ? threadId : 1) - 1) % 4095) + 1) << 20;",
+        "",
+        "async function runIsolate() {",
+        "  let loaded = null;",
+        "  let port = null;",
+        "  let argsUnpacked = false;",
+        "  let checkTrapBus = () => {};",
+        "  try {",
+        "    loaded = await load({",
+        "      trapBusPtr: workerData.trapBusPtr ?? 0n,",
+        "      forceMessagePortRing: Boolean(workerData.forceMessagePortRing),",
+        "      containerIdBase: __containerIdBase,",
+        "    });",
+        "    const fn = getIsolateEntryById(workerData.entryId);",
+        '    if (typeof fn !== "function") {',
+        '      throw new Error(`Triad isolate entry not found: ${workerData.entryId}`);',
+        "    }",
+        "    const getInst = () => getActiveNativeInstance();",
+        "    const inst = getInst();",
+        '    const rawCheck = inst && typeof inst[Symbol.for("triad.checkTrapBus")] === "function" ? inst[Symbol.for("triad.checkTrapBus")] : null;',
+        "    if (rawCheck) checkTrapBus = () => rawCheck();",
+        "    port = createMessagePortTriadPort(workerData.childPort, { getInst, checkTrapBus });",
+        "    parentPort?.postMessage({ __triadArgsClaimed: true });",
+        "    const unpackedArgs = unpackTransferMessage(workerData.args, getInst(), (tok) =>",
+        "      createMessagePortTriadPort(tok.port, { getInst, checkTrapBus, ...(tok.trapId !== undefined ? { trapId: tok.trapId } : {}) }),",
+        "    );",
+        "    argsUnpacked = true;",
+        "    await fn(port, ...unpackedArgs);",
+        "    checkTrapBus();",
+        "    port.close();",
+        "    if (loaded) { const l = loaded; loaded = null; await l.stop(); }",
+        "    parentPort?.postMessage({ __triadDone: true });",
+        "  } catch (err) {",
+        "    let reclaimMeta = {};",
+        "    if (!argsUnpacked) {",
+        "      const reclaimInst = getActiveNativeInstance();",
+        "      try { reclaimTransferTokens(workerData.args, reclaimInst); } catch {}",
+        "      reclaimMeta = reclaimInst ? { __triadArgsClaimed: true } : { __triadChildReclaimedNonC: true };",
+        "    }",
+        "    if (loaded) { const l = loaded; loaded = null; try { await l.stop(); } catch {} }",
+        "    if (!port && workerData.childPort) {",
+        "      port = createMessagePortTriadPort(workerData.childPort);",
+        "    }",
+        "    const t = asTrap(err);",
+        "    if (t) {",
+        "      port?.closeWithTrap(t);",
+        "      parentPort?.postMessage({",
+        "        ...reclaimMeta,",
+        "        __triadTrap: { code: t.code, message: t.message, ...(t.pos ? { pos: t.pos } : {}) },",
+        "      });",
+        "    } else {",
+        "      const e = err instanceof Error ? err : new Error(String(err));",
+        "      port?.closeWithError(e);",
+        "      parentPort?.postMessage({ ...reclaimMeta, __triadError: { name: e.name, message: e.message } });",
+        "    }",
+        "  }",
+        "}",
+        "",
+        "void runIsolate();",
+        "",
+      ].join("\n");
+      writeFileSync(workerOutPath, workerSrc, "utf8");
+      outputs.push(workerOutPath);
+
+      return { diagnostics, outDir, target: "node", backend, outputs };
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  } finally {
+    if (ownSession) session.close();
+  }
+}

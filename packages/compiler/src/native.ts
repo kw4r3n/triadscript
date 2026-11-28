@@ -20,25 +20,124 @@ import {
   type NativeBuildErrorKind,
 } from "./build-cache.ts";
 import {
+  ALLOC_LEAK_SITES_SYMBOL,
+  ALLOC_STATS_SYMBOL,
   CHECK_SLICE_OVERLAP_SYMBOL,
+  CHECK_TRAP_BUS_SYMBOL,
+  CONSUME_OWNED_STRUCT_SYMBOL,
   LIVE_ALLOCS_SYMBOL,
   LIVE_MANAGED_HANDLES_SYMBOL,
+  OWNS_HANDLE_SYMBOL,
+  PACK_HANDLE_SYMBOL,
+  RECLAIM_RING_TOKEN_SYMBOL,
+  RELEASE_TRAP_BUS_SYMBOL,
+  RETAIN_TRAP_BUS_SYMBOL,
+  RT_KERNEL_SYMBOL,
+  SET_ALLOC_BUDGET_SYMBOL,
+  TRAP_BUS_PTR_SYMBOL,
+  UNPACK_HANDLE_SYMBOL,
+  type AllocBudgetPrev,
+  type AllocLeakSite,
   type NativeAddon,
   type NativeInstance,
 } from "./wasm-runtime.ts";
+import { isValidPkgName, pkgConfigEnvKey, sanitizeCflags, splitFlags } from "./cdecl.ts";
+import { pkgConfigCflags } from "./headercheck.ts";
 
 export {
+  ALLOC_LEAK_SITES_SYMBOL,
+  ALLOC_STATS_SYMBOL,
   CHECK_SLICE_OVERLAP_SYMBOL,
+  CHECK_TRAP_BUS_SYMBOL,
+  CONSUME_OWNED_STRUCT_SYMBOL,
   DEFAULT_PRUNE_MAX_AGE_MS,
   DEFAULT_PRUNE_MAX_ENTRIES,
   LIVE_ALLOCS_SYMBOL,
   LIVE_MANAGED_HANDLES_SYMBOL,
+  OWNS_HANDLE_SYMBOL,
+  PACK_HANDLE_SYMBOL,
+  RECLAIM_RING_TOKEN_SYMBOL,
+  RELEASE_TRAP_BUS_SYMBOL,
+  RETAIN_TRAP_BUS_SYMBOL,
+  RT_KERNEL_SYMBOL,
+  SET_ALLOC_BUDGET_SYMBOL,
+  TRAP_BUS_PTR_SYMBOL,
+  UNPACK_HANDLE_SYMBOL,
   NativeBuildError,
   pruneCacheDir,
+  type AllocBudgetPrev,
+  type AllocLeakSite,
   type NativeAddon,
   type NativeBuildErrorKind,
   type NativeInstance,
 };
+
+const TWO_TOKEN_LDFLAGS = new Set(["-L", "-l", "-framework"]);
+const SAFE_LDFLAG = /^(?:-[Ll][^\s@-][^\s@]*|-pthread|-Wl,-rpath(?:,|=)[^\s@,-][^\s@,]*|-Wl,-rpath-link(?:,|=)[^\s@,-][^\s@,]*|-Wl,--(?:as-needed|no-as-needed|enable-new-dtags|disable-new-dtags|Bdynamic|Bstatic|whole-archive|no-whole-archive)|\/[^\s@]+(?:\.so(?:\.[0-9]+)*|\.a))$/;
+const SAFE_XLINKER_ARG = /^(?:--(?:as-needed|no-as-needed|enable-new-dtags|disable-new-dtags|Bdynamic|Bstatic|whole-archive|no-whole-archive|export-dynamic)|-export-dynamic|-rpath=[^\s@-][^\s@]*|-rpath-link=[^\s@-][^\s@]*)$/;
+const SAFE_XLINKER_PATH = /^[^\s@-][^\s@]*$/;
+
+/** Keeps only benign linker flags from `pkg-config --libs` (blocks compiler/linker plugins, scripts, output overrides, and `@file` response files). */
+export function sanitizeLdflags(flags: readonly string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < flags.length; i++) {
+    const f = flags[i]!;
+    if (f === "-Xlinker") {
+      const next = flags[i + 1];
+      if (next === undefined) continue;
+      if ((next === "-rpath" || next === "-rpath-link") && flags[i + 2] === "-Xlinker") {
+        const pathArg = flags[i + 3];
+        if (pathArg !== undefined && SAFE_XLINKER_PATH.test(pathArg)) {
+          out.push(f, next, "-Xlinker", pathArg);
+        }
+        i += pathArg !== undefined ? 3 : 2;
+        continue;
+      }
+      if (SAFE_XLINKER_ARG.test(next)) {
+        out.push(f, next);
+      }
+      i++;
+      continue;
+    }
+    if (TWO_TOKEN_LDFLAGS.has(f)) {
+      const next = flags[i + 1];
+      if (next !== undefined) {
+        if (!next.startsWith("@") && !next.startsWith("-")) out.push(f, next);
+        i++;
+      }
+      continue;
+    }
+    if (SAFE_LDFLAG.test(f)) {
+      out.push(f);
+    }
+  }
+  return out;
+}
+
+const MAX_PKG_LIBS_CACHE = 256;
+const pkgLibsCache = new Map<string, readonly string[]>();
+
+/** Fetches sanitized `--libs` linker flags for `pkg-config` package `pkg` (cached with `PKG_CONFIG_*` env vars). */
+export function pkgConfigLibs(pkg: string): readonly string[] {
+  if (!isValidPkgName(pkg)) return [];
+  const k = pkgConfigEnvKey(pkg);
+  let flags = pkgLibsCache.get(k);
+  if (flags === undefined) {
+    try {
+      flags = sanitizeLdflags(
+        splitFlags(execFileSync("pkg-config", ["--libs", "--", pkg], { encoding: "utf8" })),
+      );
+    } catch {
+      flags = [];
+    }
+    if (!pkgLibsCache.has(k) && pkgLibsCache.size >= MAX_PKG_LIBS_CACHE) {
+      const first = pkgLibsCache.keys().next().value;
+      if (first !== undefined) pkgLibsCache.delete(first);
+    }
+    pkgLibsCache.set(k, flags);
+  }
+  return flags;
+}
 
 // shortcut: Linux-only `-shared -fPIC` Node-API flags in Stage 2; extend for macOS (`-dynamiclib -undefined dynamic_lookup`) and Windows when cross-platform native builds are added.
 export const NATIVE_CFLAGS: readonly string[] = [
@@ -59,6 +158,9 @@ export interface BuildNativeOptions {
   readonly platform?: NodeJS.Platform;
   readonly pruneMaxEntries?: number;
   readonly pruneMaxAgeMs?: number;
+  readonly cPackages?: readonly string[];
+  readonly extraCflags?: readonly string[];
+  readonly extraLdflags?: readonly string[];
 }
 
 export interface BuildNativeResult {
@@ -126,7 +228,30 @@ export function ensurePrivateCacheDir(overrideDir?: string): string {
   return ensurePrivateCacheDirWith(overrideDir, "triad-native", "C backend", makeNativeError);
 }
 
-function computeCacheHash(cSource: string, tc: ResolvedToolchain): string {
+function resolvePkgFlags(opts?: BuildNativeOptions): {
+  readonly cflags: readonly string[];
+  readonly ldflags: readonly string[];
+} {
+  const cflags: string[] = [];
+  const ldflags: string[] = [];
+  if (opts?.cPackages && opts.cPackages.length > 0) {
+    const uniqPkgs = [...new Set(opts.cPackages)].sort();
+    for (const pkg of uniqPkgs) {
+      cflags.push(...pkgConfigCflags(pkg));
+      ldflags.push(...pkgConfigLibs(pkg));
+    }
+  }
+  if (opts?.extraCflags) cflags.push(...sanitizeCflags(opts.extraCflags));
+  if (opts?.extraLdflags) ldflags.push(...sanitizeLdflags(opts.extraLdflags));
+  return { cflags, ldflags };
+}
+
+function computeCacheHash(
+  cSource: string,
+  tc: ResolvedToolchain,
+  cflags: readonly string[],
+  ldflags: readonly string[],
+): string {
   return createHash("sha256")
     .update(tc.cc)
     .update("\0")
@@ -135,6 +260,10 @@ function computeCacheHash(cSource: string, tc: ResolvedToolchain): string {
     .update(tc.inc)
     .update("\0")
     .update(NATIVE_CFLAGS.join(" "))
+    .update("\0")
+    .update(cflags.join("\0"))
+    .update("\0")
+    .update(ldflags.join("\0"))
     .update("\0")
     .update(process.platform)
     .update("\0")
@@ -149,7 +278,13 @@ function computeCacheHash(cSource: string, tc: ResolvedToolchain): string {
     .slice(0, 32);
 }
 
-function compileToPath(cSource: string, outPath: string, tc: ResolvedToolchain): void {
+function compileToPath(
+  cSource: string,
+  outPath: string,
+  tc: ResolvedToolchain,
+  cflags: readonly string[],
+  ldflags: readonly string[],
+): void {
   runAtomicCachedCompile({
     cSource,
     outPath,
@@ -161,7 +296,18 @@ function compileToPath(cSource: string, outPath: string, tc: ResolvedToolchain):
       try {
         execFileSync(
           tc.cc,
-          [...tc.ccArgs, ...NATIVE_CFLAGS, `-I${tc.inc}`, srcPath, "-o", tmpOut, "-lm"],
+          [
+            ...tc.ccArgs,
+            ...NATIVE_CFLAGS,
+            `-I${tc.inc}`,
+            ...cflags,
+            srcPath,
+            "-o",
+            tmpOut,
+            ...ldflags,
+            "-lm",
+            "-pthread",
+          ],
           { stdio: ["ignore", "pipe", "pipe"] },
         );
       } catch (e) {
@@ -184,7 +330,8 @@ function compileToPath(cSource: string, outPath: string, tc: ResolvedToolchain):
 /** Compiles (or fetches from private `0o700` cache) a Node-API `.node` shared library for `cSource`. */
 export function buildNativeAddon(cSource: string, opts?: BuildNativeOptions): BuildNativeResult {
   const tc = resolveToolchain(opts);
-  const hash = computeCacheHash(cSource, tc);
+  const { cflags, ldflags } = resolvePkgFlags(opts);
+  const hash = computeCacheHash(cSource, tc, cflags, ldflags);
   const dir = ensurePrivateCacheDir(opts?.cacheDir);
   const fileName = `${hash}.node`;
   const outPath = join(dir, fileName);
@@ -194,7 +341,7 @@ export function buildNativeAddon(cSource: string, opts?: BuildNativeOptions): Bu
     return { path: outPath, hash, cached: true };
   }
 
-  compileToPath(cSource, outPath, tc);
+  compileToPath(cSource, outPath, tc, cflags, ldflags);
   pruneCacheDir(dir, basename(outPath), {
     ...(opts?.pruneMaxEntries !== undefined ? { maxEntries: opts.pruneMaxEntries } : {}),
     ...(opts?.pruneMaxAgeMs !== undefined ? { maxAgeMs: opts.pruneMaxAgeMs } : {}),

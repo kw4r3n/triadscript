@@ -27,7 +27,7 @@ export interface BufModel {
   readonly arenaIdx: 0 | 1;
   readonly arenaId: number;
   readonly kind: ElemKind;
-  readonly gen: number;
+  readonly gen: bigint;
   readonly offset: number;
   readonly len: number;
   readonly values: readonly (number | bigint)[];
@@ -37,7 +37,7 @@ export interface ArenaOne {
   readonly alive: boolean;
   readonly arenaId: number;
   readonly offset: number;
-  readonly gen: number;
+  readonly gen: bigint;
 }
 
 export interface ArenaState {
@@ -74,7 +74,8 @@ export type ArenaBufStruct = {
   readonly arenaId: number;
   readonly offset: number;
   readonly length: number;
-  readonly gen: number;
+  readonly depth: number;
+  readonly gen: bigint;
 };
 
 export type ArenaOutcome = Outcome<number | bigint | undefined | ArenaBufStruct>;
@@ -115,8 +116,8 @@ export function makeArenaModel(
     init: () => ({
       cap,
       arenas: [
-        { alive: true, arenaId: 1, offset: 0, gen: 1 },
-        { alive: true, arenaId: 2, offset: 0, gen: 1 },
+        { alive: true, arenaId: 1, offset: 0, gen: 1n },
+        { alive: true, arenaId: 2, offset: 0, gen: 1n },
       ],
       nextArenaId: 3,
       nextBufId: 0,
@@ -221,7 +222,7 @@ export function makeArenaModel(
           acts.push({ op: "reset", arena: aIdx, via: "managed" });
           acts.push({ op: "reset", arena: aIdx, via: "strict" });
         } else {
-          acts.push({ op: "reset", arena: aIdx, via: (aIdx + a.gen) % 2 === 0 ? "managed" : "strict" });
+          acts.push({ op: "reset", arena: aIdx, via: (aIdx + Number(a.gen)) % 2 === 0 ? "managed" : "strict" });
         }
         if (a.alive || mode === "random") acts.push({ op: "dispose", arena: aIdx });
         if (!a.alive) acts.push({ op: "recreate", arena: aIdx });
@@ -238,7 +239,7 @@ export function makeArenaModel(
       }
       if (act.op === "recreate") {
         const nextArenas: [ArenaOne, ArenaOne] = [s.arenas[0], s.arenas[1]];
-        nextArenas[act.arena] = { alive: true, arenaId: s.nextArenaId, offset: 0, gen: 1 };
+        nextArenas[act.arena] = { alive: true, arenaId: s.nextArenaId, offset: 0, gen: 1n };
         return {
           next: { ...s, arenas: nextArenas, nextArenaId: s.nextArenaId + 1 },
           outcome: ok(undefined),
@@ -248,7 +249,7 @@ export function makeArenaModel(
 
       if (act.op === "reset") {
         const nextArenas: [ArenaOne, ArenaOne] = [s.arenas[0], s.arenas[1]];
-        nextArenas[act.arena] = { ...a, offset: 0, gen: a.gen + 1 };
+        nextArenas[act.arena] = { ...a, offset: 0, gen: a.gen + 1n };
         return { next: { ...s, arenas: nextArenas }, outcome: ok(undefined) };
       }
       if (act.op === "alloc") {
@@ -275,7 +276,7 @@ export function makeArenaModel(
             nextBufId: Math.max(s.nextBufId, act.bufId + 1),
             bufs: [...s.bufs, buf],
           },
-          outcome: ok({ arenaId: a.arenaId, offset: aligned, length: act.len, gen: a.gen }),
+          outcome: ok({ arenaId: a.arenaId, offset: aligned, length: act.len, depth: 0, gen: a.gen }),
         };
       }
       const b = s.bufs.find((x) => x.id === act.bufId)!;
@@ -380,7 +381,13 @@ function makeArenaTarget(
             onAllocPaddedZeroLen?.();
           }
           bufs.set(act.bufId, { kind: act.kind, handle: raw });
-          return { arenaId: raw.arenaId, offset: raw.offset, length: raw.length, gen: raw.gen };
+          return {
+            arenaId: raw.arenaId,
+            offset: raw.offset,
+            length: raw.length,
+            depth: raw.depth,
+            gen: raw.gen,
+          };
         });
       }
       const entry = bufs.get(act.bufId)!;
@@ -407,7 +414,14 @@ function makeArenaTarget(
         const ar = arenas[aIdx];
         const am = s.arenas[aIdx];
         if (!am.alive) {
-          // Arena intentionally exposes only remaining/reset/dispose in managed (no capacity getter).
+          const capRes = captureOutcome(() => ar.capacity);
+          if (capRes.kind !== "trap" || capRes.code !== "T008") {
+            return `disposed A${aIdx}.capacity expected T008, got ${defaultFormat(capRes)}`;
+          }
+          const usedRes = captureOutcome(() => ar.used);
+          if (usedRes.kind !== "trap" || usedRes.code !== "T008") {
+            return `disposed A${aIdx}.used expected T008, got ${defaultFormat(usedRes)}`;
+          }
           const rem = captureOutcome(() => ar.remaining);
           if (rem.kind !== "trap" || rem.code !== "T008") {
             return `disposed A${aIdx}.remaining expected T008, got ${defaultFormat(rem)}`;
@@ -421,6 +435,12 @@ function makeArenaTarget(
             return `disposed arenaResetStrict(A${aIdx}) expected T008, got ${defaultFormat(rstStrict)}`;
           }
           continue;
+        }
+        if (ar.capacity !== s.cap) {
+          return `A${aIdx}.capacity=${ar.capacity}, expected ${s.cap}`;
+        }
+        if (ar.used !== am.offset) {
+          return `A${aIdx}.used=${ar.used}, expected ${am.offset}`;
         }
         const wantRem = s.cap - am.offset;
         if (ar.remaining !== wantRem) {

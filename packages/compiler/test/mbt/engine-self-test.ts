@@ -1183,20 +1183,20 @@ export function registerEngineSelfTests(vt: VitestApi): void {
       // 7. Arena(cap=27, random) shrinks an injected non-zero write bug cleanly to 3 steps thanks to explicit bufId!
       const makeBuggyArenaTarget = (): MbtTarget<ArenaState, ArenaAction, ArenaOutcome> => {
         const ars = [
-          { alive: true, id: 1, off: 0, gen: 1 },
-          { alive: true, id: 2, off: 0, gen: 1 },
+          { alive: true, id: 1, off: 0, gen: 1n },
+          { alive: true, id: 2, off: 0, gen: 1n },
         ];
         let nextId = 3;
         const bufs = new Map<
           number,
-          { arenaIdx: 0 | 1; arenaId: number; gen: number; len: number; vals: (number | bigint)[] }
+          { arenaIdx: 0 | 1; arenaId: number; gen: bigint; len: number; vals: (number | bigint)[] }
         >();
         const lay = { u8: [1, 1], i32: [4, 4], i64: [8, 8] } as const;
         return {
           name: "BuggyArenaWrite",
           exec(act) {
             if (act.op === "recreate") {
-              ars[act.arena] = { alive: true, id: nextId++, off: 0, gen: 1 };
+              ars[act.arena] = { alive: true, id: nextId++, off: 0, gen: 1n };
               return ok(undefined);
             }
             const a = ars[act.arena]!;
@@ -1207,7 +1207,7 @@ export function registerEngineSelfTests(vt: VitestApi): void {
             if (!a.alive) return trapped("T008");
             if (act.op === "reset") {
               a.off = 0;
-              a.gen++;
+              a.gen += 1n;
               return ok(undefined);
             }
             if (act.op === "alloc") {
@@ -1223,7 +1223,7 @@ export function registerEngineSelfTests(vt: VitestApi): void {
                 len: act.len,
                 vals: Array.from({ length: act.len }, () => act.init),
               });
-              return ok({ arenaId: a.id, offset: aligned, length: act.len, gen: a.gen });
+              return ok({ arenaId: a.id, offset: aligned, length: act.len, depth: 0, gen: a.gen });
             }
             const b = bufs.get(act.bufId)!;
             if (b.arenaIdx !== act.arena || b.arenaId !== a.id || b.gen !== a.gen) return trapped("T012");

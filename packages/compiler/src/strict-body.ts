@@ -31,6 +31,7 @@ import {
   isSimpleLiteralExpr,
   isSymbolDisposeExpr,
   narrowTaggedByKind,
+  type CheckedDestructBinding,
   type ParsedFnSig,
   type StrictCheckContext,
 } from "./strict-context.ts";
@@ -46,6 +47,7 @@ import {
   checkNumericLiteralRange,
   containsTParam,
   formatStrictType,
+  hasRawPtrStrictType,
   isAssignableStrictType,
   isBigIntNum,
   isCopyStrictType,
@@ -144,7 +146,7 @@ function checkStrictEqualityTypes(
     env.ctx.emitStrict(
       "E4002",
       errSite(env, node),
-      `Strict equality '${opStr}' is not allowed on '${formatStrictType(lt)}' and '${formatStrictType(rt)}' in strict/rt; only scalars, Handle<T>, ArenaBuf<T>, and their Option/nullish comparisons are supported`,
+      `Strict equality '${opStr}' is not allowed on '${formatStrictType(lt)}' and '${formatStrictType(rt)}' in strict/rt; only scalars, Handle<T>, ArenaBuf<T>, ArenaMark, and their Option/nullish comparisons are supported`,
     );
     return;
   }
@@ -331,26 +333,39 @@ function checkBinaryOp(
       env.ctx.emitStrict("E4001", errSite(env, bin), "Exponentiation '**=' is non-deterministic and not allowed in strict/rt");
       return ERR_T;
     }
-    if (lhsInner.kind === SyntaxKind.Identifier) {
-      clearNarrowing(env, (lhsInner as ts.Identifier).text);
-    }
-    const lt = checkExpr(env, bin.left, undefined);
+    const lhsIdentName = lhsInner.kind === SyntaxKind.Identifier ? (lhsInner as ts.Identifier).text : undefined;
+    const clearLhsNarrowing = (): void => {
+      if (lhsIdentName !== undefined) clearNarrowing(env, lhsIdentName);
+    };
     if (op === SyntaxKind.EqualsToken) {
+      // Evaluate RHS while pre-assignment narrowing of `lhs` is still active (e.g. `cur = p.nextHandle(cur)`),
+      // while typing the assignment target against the un-narrowed declared slot type.
+      const decl = lhsIdentName !== undefined ? lookupVar(env, lhsIdentName) : undefined;
+      const lt = decl ? decl.type : checkExpr(env, bin.left, undefined);
+      if (decl) {
+        env.exprTypes.set(bin.left, lt);
+        if (lhsInner !== bin.left) env.exprTypes.set(lhsInner, lt);
+      }
       const rt = checkExpr(env, bin.right, lt.k !== "error" ? lt : undefined);
+      clearLhsNarrowing();
       checkAssignCompat(env, rt, lt, bin.right, "assignment");
       return lt;
     }
+    const lt = checkExpr(env, bin.left, undefined);
     if (op === SyntaxKind.AmpersandAmpersandEqualsToken || op === SyntaxKind.BarBarEqualsToken) {
       checkExpr(env, bin.right, BOOL_T);
+      clearLhsNarrowing();
       return BOOL_T;
     }
     if (op === SyntaxKind.QuestionQuestionEqualsToken) {
       const inner = lt.k === "option" ? lt.inner : lt;
       const rt = checkExpr(env, bin.right, inner.k !== "error" ? inner : undefined);
+      clearLhsNarrowing();
       if (lt.k === "option") checkAssignCompat(env, rt, lt, bin.right, "'??='");
       return lt;
     }
     const rt = checkExpr(env, bin.right, lt.k !== "error" ? lt : undefined);
+    clearLhsNarrowing();
     if (op === SyntaxKind.SlashEqualsToken) {
       if (lt.k === "num" && isIntNum(lt.name) && (rt.k === "error" || (rt.k === "num" && rt.name === lt.name))) {
         env.ctx.emitStrict("E2007", errSite(env, bin), "Integer '/=' is forbidden in strict/rt; use 'divTrunc'");
@@ -456,10 +471,29 @@ function checkObjectLiteral(
   want: StrictType | undefined,
   asOwnedStruct: boolean,
 ): StrictType {
-  // Determine target record fields if `want` provides contextual typing.
+  // Determine target record or CStruct fields if `want` provides contextual typing.
   let targetRec: Extract<StrictType, { readonly k: "record" }> | undefined;
+  let targetCStruct: Extract<StrictType, { readonly k: "cstruct" }> | undefined;
   const wantInner = want?.k === "option" ? want.inner : want;
-  if (wantInner?.k === "record") {
+  if (wantInner?.k === "cstruct") {
+    targetCStruct = wantInner;
+    if (asOwnedStruct) {
+      env.ctx.emitStrict(
+        "E4007",
+        errSite(env, ol),
+        `'OwnedStruct.create' cannot construct CStruct '${wantInner.name}'`,
+      );
+      return ERR_T;
+    }
+    env.ctx.noteUnsafeOp(errSite(env, ol));
+    if (!env.unsafe) {
+      env.ctx.emitStrict(
+        "E4008",
+        errSite(env, ol),
+        `Constructing CStruct '${wantInner.name}' requires '"use unsafe"'`,
+      );
+    }
+  } else if (wantInner?.k === "record") {
     targetRec = wantInner;
   } else if (wantInner?.k === "taggedUnion") {
     // Match by `kind` string literal property in the object literal.
@@ -476,6 +510,7 @@ function checkObjectLiteral(
       }
     }
   }
+  const targetFields = targetCStruct?.fields ?? targetRec?.fields;
 
   if (ol.properties.length === 0) {
     env.ctx.emitStrict("E4002", errSite(env, ol), "Empty object literal '{}' is not allowed in strict/rt");
@@ -483,17 +518,27 @@ function checkObjectLiteral(
   }
 
   const fields: StrictField[] = [];
+  const seenNames = new Set<string>();
   const validateFieldValue = (
     name: string,
     valTy: StrictType,
     targetField: StrictField | undefined,
     reportAt: Node,
   ): void => {
+    seenNames.add(name);
     if (asOwnedStruct && RESERVED_OWNED_STRUCT_PROPS.has(name)) {
       env.ctx.emitStrict(
         "E4002",
         errSite(env, reportAt),
         `OwnedStruct field name '${name}' is reserved for native handle prototype methods`,
+      );
+      return;
+    }
+    if (targetCStruct && !targetField) {
+      env.ctx.emitStrict(
+        "E4007",
+        errSite(env, reportAt),
+        `CStruct '${targetCStruct.name}' has no field '${name}'`,
       );
       return;
     }
@@ -522,7 +567,7 @@ function checkObjectLiteral(
         env.ctx.emitStrict("E4002", errSite(env, pa), "Computed property names are not allowed in strict/rt object literals");
         return ERR_T;
       }
-      const targetField = targetRec?.fields.find((f) => f.name === name);
+      const targetField = targetFields?.find((f) => f.name === name);
       const valTy = checkExpr(env, pa.initializer, targetField?.type);
       validateFieldValue(name, valTy, targetField, pa.initializer);
       fields.push({
@@ -537,7 +582,7 @@ function checkObjectLiteral(
         return ERR_T;
       }
       const name = (sp.name as ts.Identifier).text;
-      const targetField = targetRec?.fields.find((f) => f.name === name);
+      const targetField = targetFields?.find((f) => f.name === name);
       const valTy = checkExpr(env, sp.name, targetField?.type);
       validateFieldValue(name, valTy, targetField, sp);
       fields.push({
@@ -553,6 +598,18 @@ function checkObjectLiteral(
       );
       return ERR_T;
     }
+  }
+  if (targetCStruct) {
+    for (const f of targetCStruct.fields) {
+      if (!seenNames.has(f.name)) {
+        env.ctx.emitStrict(
+          "E4007",
+          errSite(env, ol),
+          `CStruct '${targetCStruct.name}' literal is missing required field '${f.name}'`,
+        );
+      }
+    }
+    return targetCStruct;
   }
   return recordT(fields, asOwnedStruct);
 }
@@ -574,6 +631,30 @@ function checkIdentifierExpr(env: BodyCheckEnv, id: ts.Identifier): StrictType {
   if (coreName) {
     if (coreName === "createHostAlloc") return ERR_T;
     env.ctx.emitStrict("E4003", errSite(env, id), `'${coreName}' cannot be used as a first-class value in strict/rt`);
+    return ERR_T;
+  }
+  const cdecl = env.ctx.resolveCDecl(id);
+  if (cdecl?.k === "cconst") {
+    env.ctx.noteUnsafeOp(errSite(env, id));
+    if (!env.unsafe) {
+      env.ctx.emitStrict(
+        "E4008",
+        errSite(env, id),
+        `Reading C constant '${cdecl.name}' requires '"use unsafe"'`,
+      );
+    }
+    if (env.inContractDepth > 0) {
+      env.ctx.emitStrict("E6002", errSite(env, id), `Contract cannot refer to C constant '${cdecl.name}'`);
+    }
+    env.cConstReads.set(id, cdecl);
+    return cdecl.type;
+  }
+  if (cdecl?.k === "cfn") {
+    env.ctx.emitStrict(
+      "E4003",
+      errSite(env, id),
+      `C function '${cdecl.name}' can only be called directly or via 'cCallRt'`,
+    );
     return ERR_T;
   }
   const vd = sym.declarations
@@ -777,17 +858,45 @@ function checkPropertyAccessExpr(env: BodyCheckEnv, pa: ts.PropertyAccessExpress
     env.ctx.emitStrict("E4001", errSite(env, pa), "'.dispose' is managed-only and not allowed in strict/rt");
     return ERR_T;
   }
-  if (u.k === "vec" || u.k === "slice" || u.k === "arenaBuf") {
+  if (u.k === "vec") {
+    if (prop === "length" || prop === "capacity") return USIZE_T;
+  }
+  if (u.k === "slice" || u.k === "arenaBuf") {
     if (prop === "length") return USIZE_T;
   }
   if (u.k === "pool") {
     if (prop === "length" || prop === "capacity") return USIZE_T;
   }
   if (u.k === "arena") {
-    if (prop === "remaining") return USIZE_T;
+    if (prop === "capacity" || prop === "used" || prop === "remaining") return USIZE_T;
+  }
+  if (u.k === "ringTx" || u.k === "ringRx") {
+    if (prop === "capacity") return USIZE_T;
+  }
+  if (u.k === "cstruct") {
+    env.ctx.noteUnsafeOp(errSite(env, pa));
+    if (!env.unsafe) {
+      env.ctx.emitStrict(
+        "E4008",
+        errSite(env, pa),
+        `Accessing field '.${prop}' on CStruct '${u.name}' requires '"use unsafe"'`,
+      );
+    }
   }
   const f = getFieldOfStrictType(u, prop);
-  if (f) return f.type;
+  if (f) {
+    if (hasRawPtrStrictType(f.type)) {
+      env.ctx.noteUnsafeOp(errSite(env, pa));
+      if (!env.unsafe) {
+        env.ctx.emitStrict(
+          "E4008",
+          errSite(env, pa),
+          `Accessing raw C pointer/struct field '.${prop}' requires '"use unsafe"'`,
+        );
+      }
+    }
+    return f.type;
+  }
   if (env.isTemplate && u.k === "tparam") return ERR_T;
   env.ctx.emitStrict(
     "E4002",
@@ -910,22 +1019,177 @@ function checkExprInner(env: BodyCheckEnv, node: Node, want: StrictType | undefi
 }
 
 function checkVarDeclList(env: BodyCheckEnv, vdl: ts.VariableDeclarationList): void {
-  if ((vdl.flags & NodeFlags.Using) !== 0) {
+  const isAwaitUsing = (vdl.flags & NodeFlags.AwaitUsing) === NodeFlags.AwaitUsing;
+  const isUsing = (vdl.flags & NodeFlags.Using) !== 0 && !isAwaitUsing;
+  if (isAwaitUsing) {
     env.ctx.emitStrict(
       "E4002",
       errSite(env, vdl),
-      "'using' / 'await using' is only allowed at the managed boundary; strict/rt uses automatic flat Drop",
+      "'await using' is not allowed in strict/rt",
     );
     return;
   }
-  const isConst = (vdl.flags & NodeFlags.Const) !== 0;
+  const isConst = isUsing || (vdl.flags & NodeFlags.Const) !== 0;
   for (const decl of vdl.declarations) {
+    if (decl.name.kind === SyntaxKind.ObjectBindingPattern) {
+      if (isUsing) {
+        env.ctx.emitStrict("E4002", errSite(env, decl.name), "'using' cannot use destructuring in strict/rt");
+        continue;
+      }
+      const obp = decl.name as ts.ObjectBindingPattern;
+      const explicitTy = decl.type ? resolveLocalType(env, decl.type) : undefined;
+      if (!decl.initializer) {
+        env.ctx.emitStrict(
+          "E4002",
+          errSite(env, decl),
+          "Destructuring declaration requires an initializer in strict/rt",
+        );
+        continue;
+      }
+      const actualInit = checkExpr(env, decl.initializer, explicitTy);
+      let initTy: StrictType;
+      if (explicitTy) {
+        checkAssignCompat(env, actualInit, explicitTy, decl.initializer, "destructuring initializer");
+        initTy = explicitTy;
+      } else {
+        initTy = actualInit;
+      }
+      const uInit = unwrapBorrow(initTy);
+      if (uInit.k === "error") continue;
+      if (uInit.k !== "record" || !uInit.ownedStruct) {
+        env.ctx.emitStrict(
+          "E4002",
+          errSite(env, obp),
+          `Destructuring in strict/rt is only supported on OwnedStruct (got '${formatStrictType(initTy)}')`,
+        );
+        continue;
+      }
+      const isBorrowedInit = initTy.k === "ref" || initTy.k === "mut";
+      const bindings: CheckedDestructBinding[] = [];
+      const extractedOwned = new Set<string>();
+      const boundFields = new Set<string>();
+      let hasInvalid = false;
+      for (const el of obp.elements) {
+        if (el.dotDotDotToken) {
+          env.ctx.emitStrict(
+            uInit.ownedStruct ? "E3003" : "E4002",
+            errSite(env, el),
+            "Rest pattern ('...') is not allowed in strict/rt destructuring",
+          );
+          hasInvalid = true;
+          continue;
+        }
+        if (el.initializer) {
+          env.ctx.emitStrict("E4002", errSite(env, el), "Default values are not allowed in strict/rt destructuring");
+          hasInvalid = true;
+          continue;
+        }
+        if (!el.name || el.name.kind !== SyntaxKind.Identifier) {
+          env.ctx.emitStrict(
+            uInit.ownedStruct ? "E3003" : "E4002",
+            errSite(env, el.name ?? el),
+            "Nested destructuring is not allowed in strict/rt; use flat '{ a, b } = ...'",
+          );
+          hasInvalid = true;
+          continue;
+        }
+        const localName = (el.name as ts.Identifier).text;
+        const fieldName = el.propertyName ? getStaticPropName(el.propertyName) : localName;
+        if (fieldName === undefined) {
+          env.ctx.emitStrict(
+            "E4002",
+            errSite(env, el),
+            "Computed property destructuring is not supported in strict/rt",
+          );
+          hasInvalid = true;
+          continue;
+        }
+        const field = uInit.fields.find((f) => f.name === fieldName);
+        if (!field) {
+          env.ctx.emitStrict(
+            "E4002",
+            errSite(env, el),
+            `Property '${fieldName}' does not exist on '${formatStrictType(uInit)}'`,
+          );
+          hasInvalid = true;
+          continue;
+        }
+        const fOwned = isOwnedStrictType(field.type);
+        if (fOwned) {
+          if (isBorrowedInit) {
+            env.ctx.emitStrict(
+              "E3004",
+              errSite(env, el),
+              `Cannot move owned field '${fieldName}' out of a '${initTy.k === "ref" ? "Ref" : "Mut"}' borrow`,
+              { field: fieldName, kind: "move-out-of-borrow" },
+            );
+            hasInvalid = true;
+            continue;
+          }
+          if (extractedOwned.has(fieldName)) {
+            env.ctx.emitStrict(
+              "E3003",
+              errSite(env, el),
+              `Duplicate extraction of owned field '${fieldName}' in destructuring`,
+              { field: fieldName },
+            );
+            hasInvalid = true;
+            continue;
+          }
+          extractedOwned.add(fieldName);
+          if (env.layer === "rt") {
+            env.ctx.emitStrict(
+              "E4004",
+              errSite(env, el),
+              `Owned local '${localName}' of type '${formatStrictType(field.type)}' requires Drop and is forbidden in 'use rt'`,
+            );
+          }
+        }
+        if (hasRawPtrStrictType(field.type)) {
+          env.ctx.noteUnsafeOp(errSite(env, el));
+          if (!env.unsafe) {
+            env.ctx.emitStrict(
+              "E4008",
+              errSite(env, el),
+              `Destructured field '${fieldName}' of raw C pointer/struct type requires '"use unsafe"'`,
+            );
+          }
+        }
+        boundFields.add(fieldName);
+        bindings.push({ fieldName, localName, type: field.type, element: el });
+        declareVar(env, localName, field.type, isConst);
+      }
+      if (!hasInvalid && uInit.ownedStruct && extractedOwned.size > 0) {
+        const missing = uInit.fields.filter((f) => !boundFields.has(f.name));
+        if (missing.length > 0) {
+          env.ctx.emitStrict(
+            "E3003",
+            errSite(env, obp),
+            `Destructuring OwnedStruct must consume all fields together (missing: ${missing.map((m) => `'${m.name}'`).join(", ")})`,
+            { missing: missing.map((m) => m.name) },
+          );
+        }
+      }
+      env.varTypes.set(decl, initTy);
+      env.destructDecls.set(decl, {
+        initType: initTy,
+        consumesOwned: extractedOwned.size > 0,
+        bindings,
+      });
+      continue;
+    }
     if (decl.name.kind !== SyntaxKind.Identifier) {
       env.ctx.emitStrict("E4002", errSite(env, decl.name), "Destructuring declarations are not supported in strict/rt");
       continue;
     }
     const name = (decl.name as ts.Identifier).text;
-    const explicitTy = decl.type ? resolveLocalType(env, decl.type) : undefined;
+    const explicitTy = decl.type
+      ? resolveLocalType(env, decl.type, { allowResource: isUsing })
+      : undefined;
+    if (isUsing && decl.initializer) {
+      env.usingInitNodes.add(decl.initializer);
+      env.usingInitNodes.add(unwrapParens(decl.initializer));
+    }
     let finalTy: StrictType;
     if (decl.initializer) {
       const initTy = checkExpr(env, decl.initializer, explicitTy);
@@ -938,12 +1202,36 @@ function checkVarDeclList(env: BodyCheckEnv, vdl: ts.VariableDeclarationList): v
     } else {
       finalTy = explicitTy ?? ERR_T;
     }
-    if (env.layer === "rt" && isOwnedStrictType(finalTy)) {
+    if (isUsing) {
+      if (finalTy.k !== "resource" && finalTy.k !== "error") {
+        env.ctx.emitStrict(
+          "E4002",
+          errSite(env, decl),
+          `'using' in strict/rt requires a 'Resource.own(...)' or 'Resource.ownWith(...)' initializer (got '${formatStrictType(finalTy)}'); plain owned containers use automatic flat Drop`,
+        );
+      } else if (finalTy.k === "resource" && env.layer === "rt" && isOwnedStrictType(finalTy.inner)) {
+        env.ctx.emitStrict(
+          "E4004",
+          errSite(env, decl),
+          `Owned Resource payload '${formatStrictType(finalTy.inner)}' is forbidden in 'use rt'`,
+        );
+      }
+    } else if (env.layer === "rt" && isOwnedStrictType(finalTy)) {
       env.ctx.emitStrict(
         "E4004",
         errSite(env, decl),
         `Owned local '${name}' of type '${formatStrictType(finalTy)}' requires Drop and is forbidden in 'use rt'`,
       );
+    }
+    if (hasRawPtrStrictType(finalTy) && !(isUsing && !decl.type)) {
+      env.ctx.noteUnsafeOp(errSite(env, decl.type ?? decl));
+      if (!env.unsafe) {
+        env.ctx.emitStrict(
+          "E4008",
+          errSite(env, decl.type ?? decl),
+          `Local '${name}' of raw C pointer/struct type '${formatStrictType(finalTy)}' requires '"use unsafe"'`,
+        );
+      }
     }
     env.varTypes.set(decl, finalTy);
     declareVar(env, name, finalTy, isConst);
@@ -1322,13 +1610,20 @@ export function checkFnBody(
     fnDecl,
     fnName: sig.name,
     layer: sig.layer,
+    unsafe: env.unsafe,
     isTemplate: env.isTemplate,
     typeArgs: env.typeArgs,
     params: concreteParams,
     ret: finalRet,
     exprTypes: env.exprTypes,
     varTypes: env.varTypes,
+    destructDecls: env.destructDecls,
     callTargets: env.callTargets,
+    cFnCallTargets: env.cFnCallTargets,
+    cConstReads: env.cConstReads,
+    cfnTargets: env.cfnTargets,
+    resourceInitCalls: env.resourceInitCalls,
+    ptrSizeOfTargets: env.ptrSizeOfTargets,
     sliceGroups: new Map(),
     ...(monoCallSite ? { monoCallSite } : {}),
   });

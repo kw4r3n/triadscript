@@ -48,6 +48,7 @@ export type StrictType =
   | { readonly k: "void" }
   | { readonly k: "never" }
   | { readonly k: "alloc" }
+  | { readonly k: "ffi" }
   | { readonly k: "null" }
   | { readonly k: "undefined" }
   | { readonly k: "strLit"; readonly value: string }
@@ -59,6 +60,20 @@ export type StrictType =
   | { readonly k: "handle"; readonly elem: StrictType }
   | { readonly k: "arena" }
   | { readonly k: "arenaBuf"; readonly elem: StrictType }
+  | { readonly k: "arenaMark" }
+  | { readonly k: "ringTx"; readonly elem: StrictType }
+  | { readonly k: "ringRx"; readonly elem: StrictType }
+  | { readonly k: "ctype"; readonly name: string }
+  | {
+      readonly k: "cstruct";
+      readonly name: string;
+      readonly spec: string;
+      readonly fields: readonly StrictField[];
+    }
+  | { readonly k: "fn"; readonly params: readonly StrictType[]; readonly ret: StrictType }
+  | { readonly k: "ptr"; readonly inner: StrictType; readonly isConst: boolean }
+  | { readonly k: "chandle"; readonly inner: StrictType }
+  | { readonly k: "resource"; readonly inner: StrictType }
   | { readonly k: "ref"; readonly inner: StrictType }
   | { readonly k: "mut"; readonly inner: StrictType }
   | { readonly k: "option"; readonly inner: StrictType; readonly nullish: "null" | "undefined" }
@@ -71,9 +86,11 @@ export const BOOL_T: StrictType = { k: "bool" };
 export const VOID_T: StrictType = { k: "void" };
 export const NEVER_T: StrictType = { k: "never" };
 export const ALLOC_T: StrictType = { k: "alloc" };
+export const FFI_T: StrictType = { k: "ffi" };
 export const NULL_T: StrictType = { k: "null" };
 export const UNDEF_T: StrictType = { k: "undefined" };
 export const ARENA_T: StrictType = { k: "arena" };
+export const ARENA_MARK_T: StrictType = { k: "arenaMark" };
 
 const numCache = new Map<NumType, Extract<StrictType, { readonly k: "num" }>>();
 export function numT(name: NumType): Extract<StrictType, { readonly k: "num" }> {
@@ -107,6 +124,51 @@ export const sliceT = (elem: StrictType): StrictType => ({ k: "slice", elem });
 export const poolT = (elem: StrictType): StrictType => ({ k: "pool", elem });
 export const handleT = (elem: StrictType): StrictType => ({ k: "handle", elem });
 export const arenaBufT = (elem: StrictType): StrictType => ({ k: "arenaBuf", elem });
+export const ringTxT = (elem: StrictType): Extract<StrictType, { readonly k: "ringTx" }> => ({
+  k: "ringTx",
+  elem,
+});
+export const ringRxT = (elem: StrictType): Extract<StrictType, { readonly k: "ringRx" }> => ({
+  k: "ringRx",
+  elem,
+});
+export const ringPairT = (elem: StrictType): StrictType =>
+  recordT(
+    [
+      { name: "tx", type: ringTxT(elem), readonly: true },
+      { name: "rx", type: ringRxT(elem), readonly: true },
+    ],
+    true,
+  );
+export const ctypeT = (name: string): StrictType => ({ k: "ctype", name });
+export const cstructT = (
+  name: string,
+  spec: string,
+  fields: readonly StrictField[],
+): Extract<StrictType, { readonly k: "cstruct" }> => ({ k: "cstruct", name, spec, fields });
+export const fnT = (params: readonly StrictType[], ret: StrictType): Extract<StrictType, { readonly k: "fn" }> => ({
+  k: "fn",
+  params,
+  ret,
+});
+export const ptrT = (inner: StrictType): Extract<StrictType, { readonly k: "ptr" }> => ({
+  k: "ptr",
+  inner,
+  isConst: false,
+});
+export const constPtrT = (inner: StrictType): Extract<StrictType, { readonly k: "ptr" }> => ({
+  k: "ptr",
+  inner,
+  isConst: true,
+});
+export const chandleT = (inner: StrictType): Extract<StrictType, { readonly k: "chandle" }> => ({
+  k: "chandle",
+  inner,
+});
+export const resourceT = (inner: StrictType): Extract<StrictType, { readonly k: "resource" }> => ({
+  k: "resource",
+  inner,
+});
 export const refT = (inner: StrictType): StrictType => ({ k: "ref", inner });
 export const mutT = (inner: StrictType): StrictType => ({ k: "mut", inner });
 export const optionT = (inner: StrictType, nullish: "null" | "undefined"): StrictType => ({
@@ -157,6 +219,9 @@ function isDirectOwnedStrictType(t: StrictType): boolean {
     t.k === "vec" ||
     t.k === "pool" ||
     t.k === "arena" ||
+    t.k === "ringTx" ||
+    t.k === "ringRx" ||
+    t.k === "chandle" ||
     (t.k === "record" && t.ownedStruct)
   );
 }
@@ -172,7 +237,7 @@ export function isOwnedStrictType(t: StrictType): boolean {
   return false;
 }
 
-/** True iff `t` is allowed inside `Ref<T>` or `Mut<T>`: strictly `Slice`, `Vec`, `Pool`, `Arena`, or `OwnedStruct` (`tparam` is re-validated upon monomorphization). */
+/** True iff `t` is allowed inside `Ref<T>` or `Mut<T>`: strictly `Slice`, `Vec`, `Pool`, `Arena`, `RingTx`, `RingRx`, `CHandle`, or `OwnedStruct` (`tparam` is re-validated upon monomorphization). */
 export function isBorrowableStrictType(t: StrictType): boolean {
   return (
     t.k === "error" ||
@@ -181,11 +246,14 @@ export function isBorrowableStrictType(t: StrictType): boolean {
     t.k === "vec" ||
     t.k === "pool" ||
     t.k === "arena" ||
+    t.k === "ringTx" ||
+    t.k === "ringRx" ||
+    t.k === "chandle" ||
     (t.k === "record" && t.ownedStruct)
   );
 }
 
-/** True iff `t` supports strict equality (`===`/`!==`) directly in `strict`/`rt`: scalars, string literals/unions, `Handle<T>`, and `ArenaBuf<T>`. */
+/** True iff `t` supports strict equality (`===`/`!==`) directly in `strict`/`rt`: scalars, string literals/unions, `Handle<T>`, `ArenaBuf<T>`, and `ArenaMark`. */
 export function isEquatableScalarStrictType(t: StrictType): boolean {
   return (
     t.k === "num" ||
@@ -193,7 +261,8 @@ export function isEquatableScalarStrictType(t: StrictType): boolean {
     t.k === "strLit" ||
     t.k === "strLitUnion" ||
     t.k === "handle" ||
-    t.k === "arenaBuf"
+    t.k === "arenaBuf" ||
+    t.k === "arenaMark"
   );
 }
 
@@ -255,6 +324,8 @@ export function isCopyStrictType(t: StrictType): boolean {
     case "strLitUnion":
     case "handle":
     case "arenaBuf":
+    case "arenaMark":
+    case "ptr":
     case "tparam":
       return true;
     case "record":
@@ -269,34 +340,351 @@ export function isCopyStrictType(t: StrictType): boolean {
     case "slice":
     case "pool":
     case "arena":
+    case "ringTx":
+    case "ringRx":
+    case "chandle":
+    case "resource":
+    case "ctype":
+    case "cstruct":
+    case "fn":
     case "ref":
     case "mut":
     case "alloc":
+    case "ffi":
     case "void":
       return false;
   }
 }
 
-/** True iff `t` is valid as a field inside `OwnedStruct<T>` (Copy or direct Owned: Vec/Pool/Arena/OwnedStruct; NO Slice or owned union/option). */
+/** True iff `t` is valid as a `Send` type across `Ring<T>` / `Spawn.isolate` / `Port<S, R>` (excludes `ArenaBuf`, `ArenaMark`, `Ptr*`, `CHandle`, `CType`, `CStruct`, `fn`, `Resource`, borrows, and capabilities). */
+export function isSendStrictType(t: StrictType): boolean {
+  switch (t.k) {
+    case "error":
+    case "tparam":
+    case "num":
+    case "bool":
+    case "null":
+    case "undefined":
+    case "never":
+    case "strLit":
+    case "strLitUnion":
+    case "arena":
+      return true;
+    case "handle":
+    case "vec":
+    case "pool":
+    case "ringTx":
+    case "ringRx":
+      return isSendStrictType(t.elem);
+    case "record":
+      return t.fields.every((f) => isSendStrictType(f.type));
+    case "option":
+      return isSendStrictType(t.inner);
+    case "result":
+      return isSendStrictType(t.ok) && isSendStrictType(t.err);
+    case "taggedUnion":
+      return t.variants.every((v) => v.fields.every((f) => isSendStrictType(f.type)));
+    case "arenaBuf":
+    case "arenaMark":
+    case "ptr":
+    case "chandle":
+    case "ctype":
+    case "cstruct":
+    case "fn":
+    case "resource":
+    case "slice":
+    case "ref":
+    case "mut":
+    case "alloc":
+    case "ffi":
+    case "void":
+      return false;
+  }
+}
+
+/** True iff `t` is valid as an `rtAudioKernel<S>` state type: `Native & Send`, excluding `Ptr*`, `CType`, `CStruct`, `CHandle`, `ArenaBuf`, `ArenaMark`, `Result<Owned, E>`, `Option<Owned>`, `void`, `never`, and capabilities/borrows. */
+export function isValidRtAudioStateStrictType(t: StrictType): boolean {
+  if (!isSendStrictType(t)) return false;
+  switch (t.k) {
+    case "error":
+    case "tparam":
+    case "void":
+    case "never":
+    case "alloc":
+    case "ffi":
+    case "ref":
+    case "mut":
+    case "slice":
+    case "resource":
+    case "arenaBuf":
+    case "arenaMark":
+    case "ptr":
+    case "chandle":
+    case "ctype":
+    case "cstruct":
+    case "fn":
+      return false;
+    case "option":
+      return !isOwnedStrictType(t.inner) && isValidRtAudioStateStrictType(t.inner);
+    case "result":
+      return (
+        !isOwnedStrictType(t.ok) &&
+        !isOwnedStrictType(t.err) &&
+        isValidRtAudioStateStrictType(t.ok) &&
+        isValidRtAudioStateStrictType(t.err)
+      );
+    case "record":
+      return t.fields.every((f) => isValidRtAudioStateStrictType(f.type));
+    case "taggedUnion":
+      return t.variants.every((v) => v.fields.every((f) => isValidRtAudioStateStrictType(f.type)));
+    case "num":
+    case "bool":
+    case "null":
+    case "undefined":
+    case "strLit":
+    case "strLitUnion":
+    case "handle":
+    case "vec":
+    case "pool":
+    case "arena":
+    case "ringTx":
+    case "ringRx":
+      return true;
+  }
+}
+
+/** True iff `t` is valid as a field inside `OwnedStruct<T>` (Copy, direct Owned, or CType/CStruct; NO Slice, Resource, or owned union/option). */
 export function isValidOwnedStructFieldType(t: StrictType): boolean {
   if (t.k === "error" || t.k === "tparam") return true;
   if (isCopyStrictType(t)) return true;
   return isDirectOwnedStrictType(t);
 }
 
-function sameFields(a: readonly StrictField[], b: readonly StrictField[]): boolean {
+/** True iff `t` is valid behind `Ptr<T>` / `ConstPtr<T>`. Function types (`fn`) are `Ptr`-only (`allowFn = true`). */
+export function isPtrTargetStrictType(t: StrictType, allowFn = false): boolean {
+  switch (t.k) {
+    case "error":
+    case "tparam":
+    case "num":
+    case "bool":
+    case "void":
+    case "null":
+    case "undefined":
+    case "strLit":
+    case "strLitUnion":
+    case "ctype":
+    case "cstruct":
+    case "vec":
+    case "pool":
+    case "handle":
+    case "arena":
+    case "arenaBuf":
+    case "arenaMark":
+    case "ringTx":
+    case "ringRx":
+    case "chandle":
+      return true;
+    case "ptr":
+      return isPtrTargetStrictType(t.inner, !t.isConst);
+    case "fn":
+      return allowFn;
+    case "record":
+      return t.fields.every((f) => isPtrTargetStrictType(f.type, false));
+    case "option":
+      return isPtrTargetStrictType(t.inner, false);
+    case "result":
+      return isPtrTargetStrictType(t.ok, false) && isPtrTargetStrictType(t.err, false);
+    case "taggedUnion":
+      return t.variants.every((v) => v.fields.every((f) => isPtrTargetStrictType(f.type, false)));
+    case "slice":
+    case "ref":
+    case "mut":
+    case "resource":
+    case "alloc":
+    case "ffi":
+    case "never":
+      return false;
+  }
+}
+
+/** Decision 5: `Ptr.box<T>` accepts ALL Native value types (`Copy`, `Vec`, `Pool`, `Arena`, `CHandle`, `OwnedStruct`, `CStruct`, `Option`/`Result`/`taggedUnion` of Native); excludes borrows (`Ref`/`Mut`/`Slice`), `Resource`, `void`/`never`, capabilities, `CType`, and `fn`. */
+export function isBoxableStrictType(t: StrictType): boolean {
+  switch (t.k) {
+    case "error":
+    case "tparam":
+    case "num":
+    case "bool":
+    case "null":
+    case "undefined":
+    case "strLit":
+    case "strLitUnion":
+    case "handle":
+    case "arenaBuf":
+    case "arenaMark":
+    case "ptr":
+    case "vec":
+    case "pool":
+    case "arena":
+    case "ringTx":
+    case "ringRx":
+    case "chandle":
+    case "cstruct":
+      return true;
+    case "record":
+      return t.fields.every((f) => isBoxableStrictType(f.type));
+    case "option":
+      return isBoxableStrictType(t.inner);
+    case "result":
+      return isBoxableStrictType(t.ok) && isBoxableStrictType(t.err);
+    case "taggedUnion":
+      return t.variants.every((v) => v.fields.every((f) => isBoxableStrictType(f.type)));
+    case "slice":
+    case "ref":
+    case "mut":
+    case "resource":
+    case "alloc":
+    case "ffi":
+    case "ctype":
+    case "fn":
+    case "void":
+    case "never":
+      return false;
+  }
+}
+
+/** True iff `t` mentions raw `Ptr`, `ConstPtr`, `CType`, or `CStruct` outside a `CHandle` wrapper (used for `E4008` unsafe call enforcement). */
+export function hasRawPtrStrictType(t: StrictType): boolean {
+  switch (t.k) {
+    case "ptr":
+    case "ctype":
+    case "cstruct":
+      return true;
+    case "chandle":
+      return false;
+    case "record":
+      return t.fields.some((f) => hasRawPtrStrictType(f.type));
+    case "option":
+    case "ref":
+    case "mut":
+    case "resource":
+      return hasRawPtrStrictType(t.inner);
+    case "vec":
+    case "slice":
+    case "pool":
+    case "handle":
+    case "arenaBuf":
+    case "ringTx":
+    case "ringRx":
+      return hasRawPtrStrictType(t.elem);
+    case "result":
+      return hasRawPtrStrictType(t.ok) || hasRawPtrStrictType(t.err);
+    case "taggedUnion":
+      return t.variants.some((v) => v.fields.some((f) => hasRawPtrStrictType(f.type)));
+    case "fn":
+      return t.params.some(hasRawPtrStrictType) || hasRawPtrStrictType(t.ret);
+    default:
+      return false;
+  }
+}
+
+function hasPtrStrictTypeInner(t: StrictType, seen?: Set<string>): boolean {
+  switch (t.k) {
+    case "ptr":
+    case "chandle":
+      return true;
+    case "record":
+      return t.fields.some((f) => hasPtrStrictTypeInner(f.type, seen));
+    case "cstruct": {
+      const ck = `${t.spec}\0${t.name}`;
+      if (seen?.has(ck)) return false;
+      const nextSeen = seen ?? new Set<string>();
+      nextSeen.add(ck);
+      return t.fields.some((f) => hasPtrStrictTypeInner(f.type, nextSeen));
+    }
+    case "option":
+    case "ref":
+    case "mut":
+    case "resource":
+      return hasPtrStrictTypeInner(t.inner, seen);
+    case "vec":
+    case "slice":
+    case "pool":
+    case "handle":
+    case "arenaBuf":
+    case "ringTx":
+    case "ringRx":
+      return hasPtrStrictTypeInner(t.elem, seen);
+    case "result":
+      return hasPtrStrictTypeInner(t.ok, seen) || hasPtrStrictTypeInner(t.err, seen);
+    case "taggedUnion":
+      return t.variants.some((v) => v.fields.some((f) => hasPtrStrictTypeInner(f.type, seen)));
+    case "fn":
+      return t.params.some((p) => hasPtrStrictTypeInner(p, seen)) || hasPtrStrictTypeInner(t.ret, seen);
+    default:
+      return false;
+  }
+}
+
+/** True iff `t` mentions `Ptr`, `ConstPtr`, or `CHandle` anywhere (used to forbid nested pointers inside `CHandle<T>`). */
+export function hasPtrStrictType(t: StrictType): boolean {
+  return hasPtrStrictTypeInner(t, undefined);
+}
+
+/** True iff `t` mentions `Ptr`, `ConstPtr`, `CType`, `CStruct`, or `CHandle` anywhere (for determinism classification). */
+export function hasAnyPtrOrCHandleStrictType(t: StrictType): boolean {
+  switch (t.k) {
+    case "ptr":
+    case "ctype":
+    case "cstruct":
+    case "chandle":
+      return true;
+    case "record":
+      return t.fields.some((f) => hasAnyPtrOrCHandleStrictType(f.type));
+    case "option":
+    case "ref":
+    case "mut":
+    case "resource":
+      return hasAnyPtrOrCHandleStrictType(t.inner);
+    case "vec":
+    case "slice":
+    case "pool":
+    case "handle":
+    case "arenaBuf":
+    case "ringTx":
+    case "ringRx":
+      return hasAnyPtrOrCHandleStrictType(t.elem);
+    case "result":
+      return hasAnyPtrOrCHandleStrictType(t.ok) || hasAnyPtrOrCHandleStrictType(t.err);
+    case "taggedUnion":
+      return t.variants.some((v) => v.fields.some((f) => hasAnyPtrOrCHandleStrictType(f.type)));
+    case "fn":
+      return t.params.some(hasAnyPtrOrCHandleStrictType) || hasAnyPtrOrCHandleStrictType(t.ret);
+    default:
+      return false;
+  }
+}
+
+function sameFields(
+  a: readonly StrictField[],
+  b: readonly StrictField[],
+  seen?: Set<string>,
+): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
     const fa = a[i]!;
     const fb = b[i]!;
-    if (fa.name !== fb.name || fa.readonly !== fb.readonly || !sameStrictType(fa.type, fb.type)) {
+    if (
+      fa.name !== fb.name ||
+      fa.readonly !== fb.readonly ||
+      !sameStrictTypeInner(fa.type, fb.type, seen)
+    ) {
       return false;
     }
   }
   return true;
 }
 
-export function sameStrictType(a: StrictType, b: StrictType): boolean {
+function sameStrictTypeInner(a: StrictType, b: StrictType, seen?: Set<string>): boolean {
   if (a === b) return true;
   if (a.k !== b.k) return false;
   switch (a.k) {
@@ -305,9 +693,11 @@ export function sameStrictType(a: StrictType, b: StrictType): boolean {
     case "void":
     case "never":
     case "alloc":
+    case "ffi":
     case "null":
     case "undefined":
     case "arena":
+    case "arenaMark":
       return true;
     case "num":
       return a.name === (b as Extract<StrictType, { readonly k: "num" }>).name;
@@ -319,35 +709,71 @@ export function sameStrictType(a: StrictType, b: StrictType): boolean {
     }
     case "record": {
       const br = b as Extract<StrictType, { readonly k: "record" }>;
-      return a.ownedStruct === br.ownedStruct && sameFields(a.fields, br.fields);
+      return a.ownedStruct === br.ownedStruct && sameFields(a.fields, br.fields, seen);
     }
+    case "ctype":
+      return a.name === (b as Extract<StrictType, { readonly k: "ctype" }>).name;
+    case "cstruct": {
+      const bc = b as Extract<StrictType, { readonly k: "cstruct" }>;
+      if (a.name !== bc.name || a.spec !== bc.spec) return false;
+      const ck = `${a.spec}\0${a.name}`;
+      if (seen?.has(ck)) return true;
+      const nextSeen = seen ?? new Set<string>();
+      nextSeen.add(ck);
+      try {
+        return sameFields(a.fields, bc.fields, nextSeen);
+      } finally {
+        nextSeen.delete(ck);
+      }
+    }
+    case "fn": {
+      const bf = b as Extract<StrictType, { readonly k: "fn" }>;
+      return (
+        a.params.length === bf.params.length &&
+        a.params.every((p, i) => sameStrictTypeInner(p, bf.params[i]!, seen)) &&
+        sameStrictTypeInner(a.ret, bf.ret, seen)
+      );
+    }
+    case "ptr": {
+      const bp = b as Extract<StrictType, { readonly k: "ptr" }>;
+      return a.isConst === bp.isConst && sameStrictTypeInner(a.inner, bp.inner, seen);
+    }
+    case "chandle":
+    case "resource":
+      return sameStrictTypeInner(a.inner, (b as typeof a).inner, seen);
     case "vec":
     case "slice":
     case "pool":
     case "handle":
     case "arenaBuf":
-      return sameStrictType(a.elem, (b as typeof a).elem);
+    case "ringTx":
+    case "ringRx":
+      return sameStrictTypeInner(a.elem, (b as typeof a).elem, seen);
     case "ref":
     case "mut":
-      return sameStrictType(a.inner, (b as typeof a).inner);
+      return sameStrictTypeInner(a.inner, (b as typeof a).inner, seen);
     case "option": {
       const bo = b as Extract<StrictType, { readonly k: "option" }>;
-      return a.nullish === bo.nullish && sameStrictType(a.inner, bo.inner);
+      return a.nullish === bo.nullish && sameStrictTypeInner(a.inner, bo.inner, seen);
     }
     case "result": {
       const br = b as Extract<StrictType, { readonly k: "result" }>;
-      return sameStrictType(a.ok, br.ok) && sameStrictType(a.err, br.err);
+      return sameStrictTypeInner(a.ok, br.ok, seen) && sameStrictTypeInner(a.err, br.err, seen);
     }
     case "taggedUnion": {
       const bu = b as Extract<StrictType, { readonly k: "taggedUnion" }>;
       if (a.variants.length !== bu.variants.length) return false;
       return a.variants.every(
-        (v, i) => v.tag === bu.variants[i]!.tag && sameFields(v.fields, bu.variants[i]!.fields),
+        (v, i) => v.tag === bu.variants[i]!.tag && sameFields(v.fields, bu.variants[i]!.fields, seen),
       );
     }
     case "tparam":
       return a.id === (b as Extract<StrictType, { readonly k: "tparam" }>).id;
   }
+}
+
+export function sameStrictType(a: StrictType, b: StrictType): boolean {
+  return sameStrictTypeInner(a, b, undefined);
 }
 
 export function canonicalStrictTypeKey(t: StrictType): string {
@@ -364,12 +790,28 @@ export function canonicalStrictTypeKey(t: StrictType): string {
       return "never";
     case "alloc":
       return "Alloc";
+    case "ffi":
+      return "Ffi";
     case "null":
       return "null";
     case "undefined":
       return "undefined";
     case "arena":
       return "Arena";
+    case "arenaMark":
+      return "ArenaMark";
+    case "ctype":
+      return `CType<${JSON.stringify(t.name)}>`;
+    case "cstruct":
+      return `CStruct<${JSON.stringify(t.spec)}:${t.name}>`;
+    case "fn":
+      return `(${t.params.map(canonicalStrictTypeKey).join(",")})=>${canonicalStrictTypeKey(t.ret)}`;
+    case "ptr":
+      return `${t.isConst ? "ConstPtr" : "Ptr"}<${canonicalStrictTypeKey(t.inner)}>`;
+    case "chandle":
+      return `CHandle<${canonicalStrictTypeKey(t.inner)}>`;
+    case "resource":
+      return `Resource<${canonicalStrictTypeKey(t.inner)}>`;
     case "strLit":
       return JSON.stringify(t.value);
     case "strLitUnion":
@@ -388,6 +830,10 @@ export function canonicalStrictTypeKey(t: StrictType): string {
       return `Handle<${canonicalStrictTypeKey(t.elem)}>`;
     case "arenaBuf":
       return `ArenaBuf<${canonicalStrictTypeKey(t.elem)}>`;
+    case "ringTx":
+      return `RingTx<${canonicalStrictTypeKey(t.elem)}>`;
+    case "ringRx":
+      return `RingRx<${canonicalStrictTypeKey(t.elem)}>`;
     case "ref":
       return `Ref<${canonicalStrictTypeKey(t.inner)}>`;
     case "mut":
@@ -417,12 +863,28 @@ export function formatStrictType(t: StrictType): string {
       return "never";
     case "alloc":
       return "Alloc";
+    case "ffi":
+      return "Ffi";
     case "null":
       return "null";
     case "undefined":
       return "undefined";
     case "arena":
       return "Arena";
+    case "arenaMark":
+      return "ArenaMark";
+    case "ctype":
+      return `CType<${JSON.stringify(t.name)}>`;
+    case "cstruct":
+      return t.name;
+    case "fn":
+      return `(${t.params.map(formatStrictType).join(", ")}) => ${formatStrictType(t.ret)}`;
+    case "ptr":
+      return `${t.isConst ? "ConstPtr" : "Ptr"}<${formatStrictType(t.inner)}>`;
+    case "chandle":
+      return `CHandle<${formatStrictType(t.inner)}>`;
+    case "resource":
+      return `Resource<${formatStrictType(t.inner)}>`;
     case "strLit":
       return JSON.stringify(t.value);
     case "strLitUnion":
@@ -441,6 +903,10 @@ export function formatStrictType(t: StrictType): string {
       return `Handle<${formatStrictType(t.elem)}>`;
     case "arenaBuf":
       return `ArenaBuf<${formatStrictType(t.elem)}>`;
+    case "ringTx":
+      return `RingTx<${formatStrictType(t.elem)}>`;
+    case "ringRx":
+      return `RingRx<${formatStrictType(t.elem)}>`;
     case "ref":
       return `Ref<${formatStrictType(t.inner)}>`;
     case "mut":
@@ -471,6 +937,17 @@ export function substStrictType(t: StrictType, map: ReadonlyMap<number, StrictTy
         t.fields.map((f) => ({ ...f, type: substStrictType(f.type, map) })),
         t.ownedStruct,
       );
+    case "fn":
+      return fnT(
+        t.params.map((p) => substStrictType(p, map)),
+        substStrictType(t.ret, map),
+      );
+    case "ptr":
+      return t.isConst ? constPtrT(substStrictType(t.inner, map)) : ptrT(substStrictType(t.inner, map));
+    case "chandle":
+      return chandleT(substStrictType(t.inner, map));
+    case "resource":
+      return resourceT(substStrictType(t.inner, map));
     case "vec":
       return vecT(substStrictType(t.elem, map));
     case "slice":
@@ -481,6 +958,10 @@ export function substStrictType(t: StrictType, map: ReadonlyMap<number, StrictTy
       return handleT(substStrictType(t.elem, map));
     case "arenaBuf":
       return arenaBufT(substStrictType(t.elem, map));
+    case "ringTx":
+      return ringTxT(substStrictType(t.elem, map));
+    case "ringRx":
+      return ringRxT(substStrictType(t.elem, map));
     case "ref":
       return refT(substStrictType(t.inner, map));
     case "mut":
@@ -507,16 +988,23 @@ export function containsTParam(t: StrictType): boolean {
       return true;
     case "record":
       return t.fields.some((f) => containsTParam(f.type));
+    case "fn":
+      return t.params.some(containsTParam) || containsTParam(t.ret);
+    case "ptr":
+    case "chandle":
+    case "resource":
+    case "ref":
+    case "mut":
+    case "option":
+      return containsTParam(t.inner);
     case "vec":
     case "slice":
     case "pool":
     case "handle":
     case "arenaBuf":
+    case "ringTx":
+    case "ringRx":
       return containsTParam(t.elem);
-    case "ref":
-    case "mut":
-    case "option":
-      return containsTParam(t.inner);
     case "result":
       return containsTParam(t.ok) || containsTParam(t.err);
     case "taggedUnion":
@@ -530,16 +1018,23 @@ export function strictTypeDepth(t: StrictType): number {
   switch (t.k) {
     case "record":
       return 1 + Math.max(0, ...t.fields.map((f) => strictTypeDepth(f.type)));
+    case "fn":
+      return 1 + Math.max(strictTypeDepth(t.ret), ...t.params.map(strictTypeDepth));
+    case "ptr":
+    case "chandle":
+    case "resource":
+    case "ref":
+    case "mut":
+    case "option":
+      return 1 + strictTypeDepth(t.inner);
     case "vec":
     case "slice":
     case "pool":
     case "handle":
     case "arenaBuf":
+    case "ringTx":
+    case "ringRx":
       return 1 + strictTypeDepth(t.elem);
-    case "ref":
-    case "mut":
-    case "option":
-      return 1 + strictTypeDepth(t.inner);
     case "result":
       return 1 + Math.max(strictTypeDepth(t.ok), strictTypeDepth(t.err));
     case "taggedUnion":
@@ -642,6 +1137,18 @@ export function findOwnedStructReadonlyViolation(
 export function isAssignableStrictType(src: StrictType, dst: StrictType, isArg = false): boolean {
   if (src.k === "error" || dst.k === "error" || sameStrictType(src, dst)) return true;
   if (src.k === "never") return true;
+
+  if (src.k === "ptr" && dst.k === "ptr" && !src.isConst && dst.isConst) {
+    return sameStrictType(src.inner, dst.inner);
+  }
+
+  if (src.k === "record" && !src.ownedStruct && dst.k === "cstruct") {
+    if (src.fields.length !== dst.fields.length) return false;
+    return dst.fields.every((df) => {
+      const sf = src.fields.find((f) => f.name === df.name);
+      return sf !== undefined && isAssignableStrictType(sf.type, df.type, false);
+    });
+  }
 
   if (src.k === "record" && dst.k === "record" && src.ownedStruct && dst.ownedStruct) {
     return isOwnedStructReadonlyCompat(src, dst, false);
@@ -751,7 +1258,9 @@ export function isNumericMismatch(src: StrictType, dst: StrictType): boolean {
     (s.k === "slice" && d.k === "slice") ||
     (s.k === "pool" && d.k === "pool") ||
     (s.k === "handle" && d.k === "handle") ||
-    (s.k === "arenaBuf" && d.k === "arenaBuf")
+    (s.k === "arenaBuf" && d.k === "arenaBuf") ||
+    (s.k === "ringTx" && d.k === "ringTx") ||
+    (s.k === "ringRx" && d.k === "ringRx")
   ) {
     return isNumericMismatch(s.elem, d.elem);
   }
@@ -802,7 +1311,7 @@ export function isNumericMismatch(src: StrictType, dst: StrictType): boolean {
   return false;
 }
 
-const INT_RANGES: Readonly<Record<string, readonly [bigint, bigint]>> = {
+export const INT_RANGES: Readonly<Record<string, readonly [bigint, bigint]>> = {
   i8: [-128n, 127n],
   i16: [-32768n, 32767n],
   i32: [-2147483648n, 2147483647n],
@@ -878,10 +1387,23 @@ export function cLayoutKey(t: StrictType): string {
     case "void":
     case "never":
     case "alloc":
+    case "ffi":
     case "null":
     case "undefined":
     case "strLit":
       return "unit";
+    case "ctype":
+      return `CType<${JSON.stringify(t.name)}>`;
+    case "cstruct":
+      return `CStruct<${JSON.stringify(t.spec)}:${t.name}>`;
+    case "fn":
+      return `Fn<(${t.params.map(cLayoutKey).join(",")})=>${cLayoutKey(t.ret)}>`;
+    case "ptr":
+      return `${t.isConst ? "ConstPtr" : "Ptr"}<${cLayoutKey(t.inner)}>`;
+    case "chandle":
+      return `CHandle<${cLayoutKey(t.inner)}>`;
+    case "resource":
+      return `Resource<${cLayoutKey(t.inner)}>`;
     case "bool":
       return "bool";
     case "num":
@@ -890,6 +1412,8 @@ export function cLayoutKey(t: StrictType): string {
       return "u32";
     case "arena":
       return "Arena";
+    case "arenaMark":
+      return "ArenaMark";
     case "arenaBuf":
       return "ArenaBuf";
     case "vec":
@@ -900,6 +1424,10 @@ export function cLayoutKey(t: StrictType): string {
       return `Pool<${cLayoutKey(t.elem)}>`;
     case "handle":
       return `Handle<${cLayoutKey(t.elem)}>`;
+    case "ringTx":
+      return `RingTx<${cLayoutKey(t.elem)}>`;
+    case "ringRx":
+      return `RingRx<${cLayoutKey(t.elem)}>`;
     case "record": {
       const body = t.fields.map((f) => `${JSON.stringify(f.name)}:${cLayoutKey(f.type)}`).join(",");
       return t.ownedStruct ? `OwnedStruct<{${body}}>` : `Rec<{${body}}>`;

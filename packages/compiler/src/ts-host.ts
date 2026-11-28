@@ -1,5 +1,5 @@
 // The ONLY module importing typescript/unstable/*. Thin, cached tsgo adapter with zero domain dependencies.
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { safeRealpath } from "./build-cache.ts";
@@ -319,6 +319,7 @@ export interface TsProjectHost {
   readonly checker: Checker;
   readonly emitter: Project["emitter"];
   getSourceFile(filePath: string): SourceFile | undefined;
+  getAmbientCDeclFiles(): readonly SourceFile[];
   getSyntacticDiagnostics(filePath: string): readonly TsDiag[];
   getSemanticDiagnostics(filePath: string): {
     readonly diags: readonly TsDiag[];
@@ -605,10 +606,11 @@ function buildProjectHost(
     } catch (err) {
       if (!isTsgoEmptyTuplePanic(err)) throw err;
       const tupleTarget = getTupleTarget(type);
-      if (!tupleTarget) {
+      const flags = tupleTarget?.elementFlags;
+      if (!flags) {
         res = [];
       } else {
-        res = tupleTarget.elementFlags.map((_, i) => {
+        res = flags.map((_, i) => {
           const sym = getPropertyOfType(type, String(i));
           return sym ? getDeclaredSymbolType(sym) : undefined;
         });
@@ -726,6 +728,16 @@ function buildProjectHost(
     getSourceFile(filePath) {
       assertActive();
       return program.getSourceFile(safeRealpath(filePath)) ?? program.getSourceFile(resolve(filePath));
+    },
+    getAmbientCDeclFiles() {
+      assertActive();
+      const out: SourceFile[] = [];
+      for (const name of program.getSourceFileNames()) {
+        if (!name.toLowerCase().endsWith(".c.d.ts")) continue;
+        const sf = program.getSourceFile(name);
+        if (sf) out.push(sf);
+      }
+      return out;
     },
     getSyntacticDiagnostics(filePath) {
       assertActive();
@@ -857,6 +869,88 @@ function makeVirtualConfigJson(dir: string, files: ReadonlySet<string>): string 
   );
 }
 
+const REL_IMPORT_RE =
+  /(?:import|export)\s+(?:type\s+)?(?:[^"'`]*?\s+from\s+)?["'](\.\.?\/[^"'`]+)["']|\bimport\s*\(\s*["'](\.\.?\/[^"'`]+)["']\s*\)/g;
+
+function sameStringSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const x of a) if (!b.has(x)) return false;
+  return true;
+}
+
+/** Discovers all `*.c.d.ts` ambient C declaration files across `rootFiles`' local relative-import graph directories. */
+function discoverVirtualCDeclFiles(rootFiles: Iterable<string>): Set<string> {
+  const dirs = new Set<string>();
+  const visitedTs = new Set<string>();
+  const queue: string[] = [];
+  for (const f of rootFiles) {
+    const canon = canonicalPath(f);
+    dirs.add(dirname(canon));
+    if (!visitedTs.has(canon) && !canon.toLowerCase().endsWith(".d.ts")) {
+      visitedTs.add(canon);
+      queue.push(canon);
+    }
+  }
+  while (queue.length > 0) {
+    const cur = queue.pop()!;
+    let src: string;
+    try {
+      src = readFileSync(cur, "utf8");
+    } catch {
+      continue;
+    }
+    const curDir = dirname(cur);
+    REL_IMPORT_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = REL_IMPORT_RE.exec(src)) !== null) {
+      const spec = m[1] ?? m[2];
+      if (!spec) continue;
+      const base = resolve(curDir, spec);
+      const cands = [
+        base,
+        ...(spec.endsWith(".js") || spec.endsWith(".mjs") ? [base.replace(/\.(?:m?js)$/, ".ts")] : []),
+        `${base}.ts`,
+        join(base, "index.ts"),
+      ];
+      for (const c of cands) {
+        if (!existsSync(c)) continue;
+        try {
+          if (!statSync(c).isFile()) continue;
+        } catch {
+          continue;
+        }
+        const real = canonicalPath(c);
+        dirs.add(dirname(real));
+        if (!visitedTs.has(real) && !real.toLowerCase().endsWith(".d.ts")) {
+          visitedTs.add(real);
+          queue.push(real);
+        }
+        break;
+      }
+    }
+  }
+  const cdecls = new Set<string>();
+  for (const d of dirs) {
+    let entries: string[];
+    try {
+      entries = readdirSync(d);
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (ent.toLowerCase().endsWith(".c.d.ts")) {
+        const full = join(d, ent);
+        try {
+          if (statSync(full).isFile()) cdecls.add(canonicalPath(full));
+        } catch {
+          // ignore transient fs errors
+        }
+      }
+    }
+  }
+  return cdecls;
+}
+
 export function createTsSession(cwd?: string): TsHostSession {
   const virtualFiles = new Map<string, string>();
   const fs: FileSystem = {
@@ -882,7 +976,10 @@ export function createTsSession(cwd?: string): TsHostSession {
   >();
   const openedRealProjects = new Set<string>();
   const excludedFromRealProject = new Map<string, Set<string>>();
-  const virtualByDir = new Map<string, { configPath: string; files: Set<string> }>();
+  const virtualByDir = new Map<
+    string,
+    { configPath: string; files: Set<string>; cdecls: Set<string> }
+  >();
 
   const invalidateCurrentSnapshotHosts = (): void => {
     snapshotState.active = false;
@@ -1027,8 +1124,12 @@ export function createTsSession(cwd?: string): TsHostSession {
       const openVirtual: string[] = [];
       const changedVirtual: string[] = [];
       const closeVirtual: string[] = [];
+      const createdCDecls: string[] = [];
       const virtualFsUpdates = new Map<string, string | undefined>();
-      const nextVirtualEntries = new Map<string, { configPath: string; files: Set<string> } | undefined>();
+      const nextVirtualEntries = new Map<
+        string,
+        { configPath: string; files: Set<string>; cdecls: Set<string> } | undefined
+      >();
 
       const affectedDirs = new Set<string>([
         ...neededVirtualByDir.keys(),
@@ -1060,6 +1161,13 @@ export function createTsSession(cwd?: string): TsHostSession {
             assignedConfigByReal.set(f, configPath);
           }
         }
+        const nextCDecls = nextFiles.size > 0 ? discoverVirtualCDeclFiles(nextFiles) : new Set<string>();
+        if (!sameStringSet(existing?.cdecls ?? new Set(), nextCDecls)) {
+          modified = true;
+          for (const c of nextCDecls) {
+            if (!existing?.cdecls.has(c)) createdCDecls.push(c);
+          }
+        }
         if (!modified) continue;
         if (nextFiles.size === 0) {
           if (existing) {
@@ -1068,8 +1176,9 @@ export function createTsSession(cwd?: string): TsHostSession {
             nextVirtualEntries.set(dir, undefined);
           }
         } else {
-          virtualFsUpdates.set(configPath, makeVirtualConfigJson(dir, nextFiles));
-          nextVirtualEntries.set(dir, { configPath, files: nextFiles });
+          const allFiles = new Set<string>([...nextFiles, ...nextCDecls]);
+          virtualFsUpdates.set(configPath, makeVirtualConfigJson(dir, allFiles));
+          nextVirtualEntries.set(dir, { configPath, files: nextFiles, cdecls: nextCDecls });
           if (!existing) openVirtual.push(configPath);
           else changedVirtual.push(configPath);
         }
@@ -1078,7 +1187,8 @@ export function createTsSession(cwd?: string): TsHostSession {
       if (openVirtual.length > 0 || changedVirtual.length > 0 || closeVirtual.length > 0) {
         api?.clearSourceFileCache();
         const fileChanges: { created?: string[]; changed?: string[]; deleted?: string[] } = {};
-        if (openVirtual.length > 0) fileChanges.created = openVirtual;
+        const created = [...openVirtual, ...createdCDecls];
+        if (created.length > 0) fileChanges.created = created;
         if (changedVirtual.length > 0) fileChanges.changed = changedVirtual;
         if (closeVirtual.length > 0) fileChanges.deleted = closeVirtual;
         snapshotMs += applyVirtualFsUpdate(virtualFsUpdates, {
@@ -1136,6 +1246,7 @@ export function createTsSession(cwd?: string): TsHostSession {
       const realPaths = [...new Set(filePaths.map((p) => canonicalPath(p)))];
       const closeProjects: string[] = [];
       const closedRealConfigs: string[] = [];
+      const createdFiles: string[] = [];
       const deletedFiles: string[] = [];
       const changedFiles: string[] = [];
       const virtualRemovalsByDir = new Map<string, Set<string>>();
@@ -1158,17 +1269,35 @@ export function createTsSession(cwd?: string): TsHostSession {
             }
           }
         } else {
-          changedFiles.push(realPath);
+          // If a newly created *.c.d.ts is not yet present in any loaded project, signal `created`.
+          const isNewCDecl =
+            realPath.toLowerCase().endsWith(".c.d.ts") &&
+            ![...(snap?.getProjects() ?? [])].some((p) => p.program.getSourceFile(realPath) !== undefined);
+          if (isNewCDecl) createdFiles.push(realPath);
+          else changedFiles.push(realPath);
         }
       }
 
       const virtualFsUpdates = new Map<string, string | undefined>();
-      const nextVirtualEntries = new Map<string, { configPath: string; files: Set<string> } | undefined>();
-      for (const [dir, removed] of virtualRemovalsByDir) {
-        const existing = virtualByDir.get(dir);
-        if (!existing) continue;
+      const nextVirtualEntries = new Map<
+        string,
+        { configPath: string; files: Set<string>; cdecls: Set<string> } | undefined
+      >();
+      // Re-scan virtual projects whose root files changed/removed or whose directory tree may have added/removed *.c.d.ts.
+      for (const [dir, existing] of virtualByDir) {
+        const removed = virtualRemovalsByDir.get(dir);
         const nextFiles = new Set<string>(existing.files);
-        for (const f of removed) nextFiles.delete(f);
+        let modified = false;
+        if (removed) {
+          for (const f of removed) {
+            if (nextFiles.delete(f)) modified = true;
+          }
+        }
+        const nextCDecls = nextFiles.size > 0 ? discoverVirtualCDeclFiles(nextFiles) : new Set<string>();
+        if (!sameStringSet(existing.cdecls, nextCDecls)) {
+          modified = true;
+        }
+        if (!modified) continue;
         if (nextFiles.size === 0) {
           closeProjects.push(existing.configPath);
           deletedFiles.push(existing.configPath);
@@ -1176,18 +1305,22 @@ export function createTsSession(cwd?: string): TsHostSession {
           nextVirtualEntries.set(dir, undefined);
         } else {
           changedFiles.push(existing.configPath);
-          virtualFsUpdates.set(existing.configPath, makeVirtualConfigJson(dir, nextFiles));
-          nextVirtualEntries.set(dir, { configPath: existing.configPath, files: nextFiles });
+          const allFiles = new Set<string>([...nextFiles, ...nextCDecls]);
+          virtualFsUpdates.set(existing.configPath, makeVirtualConfigJson(dir, allFiles));
+          nextVirtualEntries.set(dir, { configPath: existing.configPath, files: nextFiles, cdecls: nextCDecls });
         }
       }
 
       api.clearSourceFileCache();
-      const fileChanges: { changed?: string[]; deleted?: string[] } = {};
+      const fileChanges: { created?: string[]; changed?: string[]; deleted?: string[] } = {};
+      if (createdFiles.length > 0) fileChanges.created = createdFiles;
       if (changedFiles.length > 0) fileChanges.changed = changedFiles;
       if (deletedFiles.length > 0) fileChanges.deleted = deletedFiles;
       applyVirtualFsUpdate(virtualFsUpdates, {
         ...(closeProjects.length > 0 ? { closeProjects } : {}),
-        ...(changedFiles.length > 0 || deletedFiles.length > 0 ? { fileChanges } : {}),
+        ...(createdFiles.length > 0 || changedFiles.length > 0 || deletedFiles.length > 0
+          ? { fileChanges }
+          : {}),
       });
 
       for (const cfg of closedRealConfigs) {

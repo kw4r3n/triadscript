@@ -920,11 +920,12 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
       if (arg.kind === SyntaxKind.SpreadElement) {
         const spreadType = safeGetTypeAtLocation((arg as ast.SpreadElement).expression);
         const tt = spreadType ? getTupleTarget(spreadType) : undefined;
+        const elemFlags = tt?.elementFlags;
         const isFixedTuple =
-          tt !== undefined &&
-          tt.elementFlags.every((f) => (f & (ElementFlags.Rest | ElementFlags.Variadic)) === 0);
+          elemFlags !== undefined &&
+          elemFlags.every((f) => (f & (ElementFlags.Rest | ElementFlags.Variadic)) === 0);
         if (isFixedTuple) {
-          const len = tt.elementFlags.length;
+          const len = elemFlags.length;
           const elemTargets: (Type | undefined)[] = [];
           for (let k = 0; k < len; k++) {
             elemTargets.push(checker.getParameterType(sig, paramPos + k));
@@ -1114,9 +1115,10 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
   const getFixedTupleLength = (type: Type): number | undefined => {
     const nn = getNonNullableType(type);
     const tt = getTupleTarget(nn);
-    if (!tt) return undefined;
-    return tt.elementFlags.every((f) => (f & (ElementFlags.Rest | ElementFlags.Variadic)) === 0)
-      ? tt.elementFlags.length
+    const flags = tt?.elementFlags;
+    if (!flags) return undefined;
+    return flags.every((f) => (f & (ElementFlags.Rest | ElementFlags.Variadic)) === 0)
+      ? flags.length
       : undefined;
   };
 

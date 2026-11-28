@@ -339,7 +339,7 @@ export function registerAsanReplaySuite(getFixtures: () => CompiledMbtFixtures, 
                   }
                 }
                 stepLines.push(
-                  `    { ${optT} r = ${allocFn}(&ctx, &${aExpr}, ${act.len}u, ${initExpr}); assert(ctx.trap_code == 0 && r.some && r.val.arena_id == ${v.arenaId}u && r.val.offset == ${v.offset}u && r.val.len == ${v.length}u && r.val.gen == ${v.gen}u); bs[${act.bufId}] = r.val; }`,
+                  `    { ${optT} r = ${allocFn}(&ctx, &${aExpr}, ${act.len}u, ${initExpr}); assert(ctx.trap_code == 0 && r.some && r.val.arena_id == ${v.arenaId}u && r.val.offset == ${v.offset}u && r.val.len == ${v.length}u && r.val.depth == 0u && r.val.gen == ${v.gen}ULL); bs[${act.bufId}] = r.val; }`,
                 );
               }
             } else if (act.op === "read" || act.op === "write") {
@@ -402,7 +402,7 @@ export function registerAsanReplaySuite(getFixtures: () => CompiledMbtFixtures, 
               const am = next.arenas[aIdx];
               if (!am.alive) continue;
               const vn = aIdx === 0 ? "a0" : "a1";
-              checks.push(`${vn}.offset == ${am.offset}u && ${vn}.cap == ${cap}u && ${vn}.gen == ${am.gen}u`);
+              checks.push(`${vn}.offset == ${am.offset}u && ${vn}.cap == ${cap}u && ${vn}.depth == 0u && ((const triad_arena_meta *)(const void *)${vn}.buf)->epoch_at[0] == ${am.gen}ULL`);
             }
             if (checks.length > 0) {
               stepLines.push(`    assert(${checks.join(" && ")});`);

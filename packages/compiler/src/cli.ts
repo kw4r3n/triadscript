@@ -5,6 +5,8 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { isTriadTsFile } from "./ast-utils.ts";
+import { buildProject } from "./build-browser.ts";
+import type { BuildBackend, BuildMode, BuildTarget } from "./build-node.ts";
 import { dedupeDiagnostics, diagnosticKey, type Diagnostic } from "./diagnostics.ts";
 import { explainCode } from "./explain.ts";
 import { NativeBuildError } from "./native.ts";
@@ -15,7 +17,7 @@ import { createTsSession, safeRealpath } from "./ts-host.ts";
 import { WasmBuildError } from "./wasm-build.ts";
 
 const CLI_NAME = "triad";
-const USAGE = `usage: ${CLI_NAME} <check|test|query|explain> [--json] [--fix] [--all] [--filter=<pat>] [--backend=c|wasm|both] <file...|code...>`;
+const USAGE = `usage: ${CLI_NAME} <check|test|build|query|explain> [--json] [--fix] [--all] [--filter=<pat>] [--backend=c|wasm|both] [--target=node|browser] [--mode=lib] [-o <dir>] <file...|code...>`;
 
 class CliError extends Error {
   constructor(message: string) {
@@ -141,6 +143,9 @@ export async function main(
         all: { type: "boolean" },
         filter: { type: "string" },
         backend: { type: "string" },
+        target: { type: "string" },
+        mode: { type: "string" },
+        out: { type: "string", short: "o" },
       },
     });
   } catch (e) {
@@ -164,6 +169,9 @@ export async function main(
   const all = !!args.values.all;
   const filter = args.values.filter as string | undefined;
   const rawBackend = args.values.backend as string | undefined;
+  const rawTarget = args.values.target as string | undefined;
+  const rawMode = args.values.mode as string | undefined;
+  const rawOut = args.values.out as string | undefined;
   const line = (o: unknown): string => `${JSON.stringify(o)}\n`;
   const formatDiags = (ds: readonly Diagnostic[]): string =>
     ds
@@ -176,7 +184,7 @@ export async function main(
 
   const session = createTsSession();
   try {
-    if (cmd !== "check" && cmd !== "test" && cmd !== "query" && cmd !== "explain") {
+    if (cmd !== "check" && cmd !== "test" && cmd !== "build" && cmd !== "query" && cmd !== "explain") {
       throw new CliError(cmd ? `unknown command '${cmd}'\n${USAGE}` : USAGE);
     }
     if (fix && cmd !== "check") {
@@ -191,17 +199,56 @@ export async function main(
     if (filter === "") {
       throw new CliError(`test: --filter requires a non-empty pattern\n${USAGE}`);
     }
-    if (rawBackend !== undefined && cmd !== "test") {
-      throw new CliError(`${cmd}: --backend is only supported for test\n${USAGE}`);
+    if (rawTarget !== undefined && cmd !== "build") {
+      throw new CliError(`${cmd}: --target is only supported for build\n${USAGE}`);
+    }
+    if (rawMode !== undefined && cmd !== "build") {
+      throw new CliError(`${cmd}: --mode is only supported for build\n${USAGE}`);
+    }
+    if (rawOut !== undefined && cmd !== "build") {
+      throw new CliError(`${cmd}: -o/--out is only supported for build\n${USAGE}`);
+    }
+    if (rawBackend !== undefined && cmd !== "test" && cmd !== "build") {
+      throw new CliError(`${cmd}: --backend is only supported for test and build\n${USAGE}`);
     }
     let backend: TestBackend = "c";
-    if (rawBackend !== undefined) {
+    if (cmd === "test" && rawBackend !== undefined) {
       if (rawBackend === "c" || rawBackend === "wasm" || rawBackend === "both") {
         backend = rawBackend;
       } else {
         throw new CliError(
           `test: invalid --backend '${rawBackend}' (expected 'c', 'wasm', or 'both')\n${USAGE}`,
         );
+      }
+    }
+    let buildTarget: BuildTarget = "node";
+    let buildBackend: BuildBackend | undefined;
+    let buildMode: BuildMode = "lib";
+    if (cmd === "build") {
+      if (rawTarget === undefined) {
+        throw new CliError(`build: --target=node|browser is required\n${USAGE}`);
+      }
+      if (rawTarget === "node" || rawTarget === "browser") {
+        buildTarget = rawTarget;
+      } else {
+        throw new CliError(`build: invalid --target '${rawTarget}' (expected 'node' or 'browser')\n${USAGE}`);
+      }
+      if (rawBackend !== undefined) {
+        if (rawBackend === "c" || rawBackend === "wasm") {
+          buildBackend = rawBackend;
+        } else {
+          throw new CliError(`build: invalid --backend '${rawBackend}' (expected 'c' or 'wasm')\n${USAGE}`);
+        }
+      }
+      if (rawMode !== undefined) {
+        if (rawMode === "lib") {
+          buildMode = "lib";
+        } else {
+          throw new CliError(`build: unsupported --mode '${rawMode}' (Stage 3 supports '--mode=lib' only)\n${USAGE}`);
+        }
+      }
+      if (targets.length !== 1) {
+        throw new CliError(`build: expected exactly 1 entry '.ts' file\n${USAGE}`);
       }
     }
     if (cmd === "explain") {
@@ -249,6 +296,37 @@ export async function main(
       if (novel.length > 0) out(formatDiags(novel));
     };
 
+    if (cmd === "build") {
+      const entry = targets[0]!;
+      const outDir = resolve(rawOut ?? "dist");
+      const res = await buildProject({
+        entryFile: entry,
+        outDir,
+        target: buildTarget,
+        ...(buildBackend !== undefined ? { backend: buildBackend } : {}),
+        mode: buildMode,
+        session,
+      });
+      if (res.diagnostics.length > 0) {
+        emitNovelDiags(res.diagnostics);
+        if (res.diagnostics.some((d) => d.severity === "error")) {
+          return 1;
+        }
+      }
+      out(
+        json
+          ? line({
+              kind: "build",
+              target: res.target,
+              backend: res.backend,
+              outDir: res.outDir,
+              outputs: res.outputs,
+            })
+          : `built (${res.target}/${res.backend}) -> ${res.outDir}\n${res.outputs.map((p) => `  ${p}\n`).join("")}`,
+      );
+      return 0;
+    }
+
     if (cmd === "query") {
       const { results } = queryFiles(targets, { session });
       let bad = false;
@@ -268,6 +346,7 @@ export async function main(
           } else {
             const tags = [
               sym.layer ?? "",
+              sym.unsafe ? "unsafe" : "",
               sym.static ? "static" : "",
               sym.deterministic !== undefined ? `deterministic=${sym.deterministic}` : "",
               sym.capabilities.length > 0 ? `capabilities=${sym.capabilities.join(",")}` : "",

@@ -1,4 +1,22 @@
 export {
+  collectCDecls,
+  collectImportedCSpecs,
+  parseCSpec,
+  sanitizeCflags,
+  type CConstDecl,
+  type CDeclRegistry,
+  type CFnDecl,
+  type CStructDecl,
+  type MergedCSpec,
+} from "./cdecl.ts";
+export {
+  clearHeaderCheckCache,
+  pkgConfigCflags,
+  pkgConfigExists,
+  runHeaderCheck,
+  type PtrSizeOfSite,
+} from "./headercheck.ts";
+export {
   dedupeDiagnostics,
   type Diagnostic,
   type Edit,
@@ -23,6 +41,7 @@ export {
   type WasmHandleKind,
   type WasmLayoutMetaSpec,
   type WasmModuleSchema,
+  type WasmRtAudioKernelSchema,
 } from "./emit-c-wasm.ts";
 export {
   CTypeRegistry,
@@ -51,18 +70,35 @@ export {
 } from "./test-runner.ts";
 export { explainCode, type ExplainEntry } from "./explain.ts";
 export {
+  ALLOC_LEAK_SITES_SYMBOL,
+  ALLOC_STATS_SYMBOL,
   CHECK_SLICE_OVERLAP_SYMBOL,
+  CHECK_TRAP_BUS_SYMBOL,
+  CONSUME_OWNED_STRUCT_SYMBOL,
   DEFAULT_PRUNE_MAX_AGE_MS,
   DEFAULT_PRUNE_MAX_ENTRIES,
   LIVE_ALLOCS_SYMBOL,
   LIVE_MANAGED_HANDLES_SYMBOL,
   NATIVE_CFLAGS,
   NativeBuildError,
+  OWNS_HANDLE_SYMBOL,
+  PACK_HANDLE_SYMBOL,
+  RECLAIM_RING_TOKEN_SYMBOL,
+  RELEASE_TRAP_BUS_SYMBOL,
+  RETAIN_TRAP_BUS_SYMBOL,
+  RT_KERNEL_SYMBOL,
+  SET_ALLOC_BUDGET_SYMBOL,
+  TRAP_BUS_PTR_SYMBOL,
+  UNPACK_HANDLE_SYMBOL,
   buildAndLoadNativeAddon,
   buildNativeAddon,
   ensurePrivateCacheDir,
   loadNativeAddon,
+  pkgConfigLibs,
   pruneCacheDir,
+  sanitizeLdflags,
+  type AllocBudgetPrev,
+  type AllocLeakSite,
   type BuildNativeOptions,
   type BuildNativeResult,
   type NativeAddon,
@@ -76,15 +112,36 @@ export {
   buildAndLoadWasmModule,
   buildWasmBinary,
   createWasmAddon,
+  createWasmAddonAsync,
   ensureWasmCacheDir,
   instantiateWasmModule,
+  instantiateWasmModuleAsync,
   loadWasmModule,
+  type AsyncNativeAddon,
   type BuildWasmOptions,
   type BuildWasmResult,
   type CreateWasmAddonOptions,
   type InstantiateWasmOptions,
   type WasmModuleSource,
 } from "./wasm.ts";
+export {
+  createNodeSpawnHost,
+  renderNodeWorkerBootstrapModule,
+  type NodeSpawnHost,
+  type NodeSpawnHostOptions,
+} from "./spawn-node.ts";
+export {
+  buildNodeLibrary,
+  type BuildBackend,
+  type BuildMode,
+  type BuildProjectOptions,
+  type BuildProjectResult,
+  type BuildTarget,
+} from "./build-node.ts";
+export {
+  buildBrowserLibrary,
+  buildProject,
+} from "./build-browser.ts";
 export {
   formatIrFn,
   formatIrModule,
@@ -99,6 +156,7 @@ export {
   type IrMathOp,
   type IrModule,
   type IrPos,
+  type IrRtAudioKernel,
   type IrSliceOverlapArg,
   type IrSliceOverlapGroup,
   type IrSlot,

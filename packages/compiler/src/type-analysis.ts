@@ -67,6 +67,23 @@ const DEFAULT_LIB_MAPPED_UTILITY_NAMES = new Set([
   "Readonly", "Partial", "Required", "Pick", "Omit", "Record",
 ]);
 
+/** `@triad/core` generic data/FFI interfaces whose structural children are solely their type arguments (prevents polymorphic self-recursion through methods like `ConstPtr<T>.cast<U>()`). */
+const CORE_GENERIC_VALUE_TYPES = new Set([
+  "Vec",
+  "Slice",
+  "Pool",
+  "Handle",
+  "ArenaBuf",
+  "Ptr",
+  "ConstPtr",
+  "CHandle",
+  "Resource",
+  "CType",
+  "RingTx",
+  "RingRx",
+  "Port",
+]);
+
 export function isWrapperType(type: Type): boolean {
   return (
     type.isTypeParameter() ||
@@ -96,11 +113,39 @@ const SHARED_ARRAY_BUFFER_MUTATORS = new Set(["grow"]);
 
 /** Mutating methods on @triad/core native containers (single extensible table for contract purity). */
 const CORE_CONTAINER_MUTATORS = new Map<string, ReadonlySet<string>>([
-  ["Slice", new Set(["set", "fill"])],
-  ["Vec", new Set(["set", "fill", "push", "pop", "clear", "dispose"])],
+  ["Slice", new Set(["set", "fill", "copyFrom"])],
+  ["Vec", new Set(["set", "fill", "copyFrom", "push", "tryPush", "reserve", "pop", "swapRemove", "extendFromSlice", "clear", "dispose"])],
   ["Pool", new Set(["set", "remove", "clear", "insert", "dispose"])],
-  ["Arena", new Set(["alloc", "reset", "dispose"])],
+  ["Arena", new Set(["alloc", "mark", "rewind", "reset", "dispose"])],
+  ["Ptr", new Set(["write", "unbox"])],
+  ["CHandle", new Set(["dispose"])],
+  ["Resource", new Set(["take"])],
+  ["RingTx", new Set(["push", "dispose"])],
+  ["RingRx", new Set(["pop", "dispose"])],
+  ["Port", new Set(["send", "close", "dispose"])],
 ]);
+
+const NON_DETERMINISTIC_CORE_TYPE_NAMES = new Set([
+  "CHandle",
+  "Ptr",
+  "ConstPtr",
+  "CType",
+  "CStruct",
+  "RingTx",
+  "RingRx",
+  "Port",
+]);
+
+const NON_DETERMINISTIC_CORE_MARKERS = [
+  "__triadCHandle",
+  "__triadConstPtr",
+  "__triadPtr",
+  "__triadCType",
+  "__triadCStruct",
+  "__triadRingTx",
+  "__triadRingRx",
+  "__triadPort",
+] as const;
 
 const TYPE_ONLY_DECL_KINDS = new Set<SyntaxKind>([
   SyntaxKind.InterfaceDeclaration, SyntaxKind.TypeAliasDeclaration, SyntaxKind.TypeParameter,
@@ -202,6 +247,13 @@ function createTypeAnalyzer(host: TsProjectHost) {
     const ownerSym = getOwnerSymbol(type);
     if (type.isTypeReference()) {
       const typeArgs = safeGetTypeArguments(type);
+      if (
+        ownerSym &&
+        CORE_GENERIC_VALUE_TYPES.has(ownerSym.name) &&
+        ownerSym.declarations.some((d) => isTriadCorePath(d.path))
+      ) {
+        return typeArgs.some((a) => a !== undefined && visit(a));
+      }
       if (ownerSym && isPureDefaultLibrarySymbol(ownerSym)) {
         if (
           opts.defaultLibTypeRefMode === "args-gen-first" &&
@@ -610,7 +662,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
     const tupleTarget = getTupleTarget(nn);
     if (tupleTarget && nn.isTypeReference()) {
       const args = safeGetTypeArguments(nn);
-      const flags = tupleTarget.elementFlags;
+      const flags = tupleTarget.elementFlags ?? [];
       const firstVariadic = flags.findIndex(
         (f) => (f & (ElementFlags.Rest | ElementFlags.Variadic)) !== 0,
       );
@@ -1304,6 +1356,246 @@ function createTypeAnalyzer(host: TsProjectHost) {
     return sigs;
   };
 
+  const hasNonDeterministicType = makeCachedTypePredicate((root, seen, cache) => {
+    const check = (t: Type): boolean => {
+      const hit = cache.get(t.id);
+      if (hit !== undefined) return hit;
+      if (seen.has(t.id)) return false;
+      seen.add(t.id);
+      if ((t.flags & (TypeFlags.Object | TypeFlags.UnionOrIntersection)) === 0) return false;
+      const ownerSym = getOwnerSymbol(t);
+      if (
+        ownerSym &&
+        NON_DETERMINISTIC_CORE_TYPE_NAMES.has(ownerSym.name) &&
+        ownerSym.declarations.some((d) => isTriadCorePath(d.path))
+      ) {
+        return true;
+      }
+      const aliasSym = t.getAliasSymbol();
+      if (
+        aliasSym &&
+        NON_DETERMINISTIC_CORE_TYPE_NAMES.has(aliasSym.name) &&
+        aliasSym.declarations.some((d) => isTriadCorePath(d.path))
+      ) {
+        return true;
+      }
+      if ((t.flags & TypeFlags.Object) !== 0) {
+        for (const marker of NON_DETERMINISTIC_CORE_MARKERS) {
+          const prop = checker.getPropertyOfType(t, marker);
+          if (prop && prop.declarations.some((d) => isTriadCorePath(d.path))) {
+            return true;
+          }
+        }
+      }
+      if (t.isUnionType() || t.isIntersectionType()) {
+        return (t.getTypes() ?? []).some(check);
+      }
+      return someObjectChildType(t, { includeBaseTypes: true, includeSignatures: "full-with-predicate" }, check);
+    };
+    return check(root);
+  });
+
+  const SEND_TYPED_ARRAY_NAMES = new Set([
+    "ArrayBuffer",
+    "SharedArrayBuffer",
+    "DataView",
+    "Uint8Array",
+    "Int8Array",
+    "Uint8ClampedArray",
+    "Int16Array",
+    "Uint16Array",
+    "Int32Array",
+    "Uint32Array",
+    "Float32Array",
+    "Float64Array",
+    "BigInt64Array",
+    "BigUint64Array",
+  ]);
+  const NON_SEND_CORE_NAMES = new Set([
+    "Ptr",
+    "ConstPtr",
+    "CType",
+    "CStruct",
+    "CHandle",
+    "Resource",
+    "Slice",
+    "ArenaBuf",
+    "ArenaMark",
+  ]);
+  const NON_SEND_CORE_MARKERS = [
+    "__triadCapability",
+    "__triadPtr",
+    "__triadConstPtr",
+    "__triadCType",
+    "__triadCStruct",
+    "__triadCHandle",
+    "__triadResource",
+    "__triadArenaBuf",
+    "__triadArenaMark",
+  ] as const;
+  const SEND_CORE_GENERIC_1 = new Set(["Vec", "Pool", "Handle", "RingTx", "RingRx"]);
+
+  const typeIncludesUndefined = (type: Type, seen = new Set<number>()): boolean => {
+    if (seen.has(type.id)) return false;
+    seen.add(type.id);
+    if ((type.flags & TypeFlags.Undefined) !== 0) return true;
+    if (type.isUnionType()) {
+      return (type.getTypes() ?? []).some((m) => typeIncludesUndefined(m, seen));
+    }
+    return false;
+  };
+
+  const isSendType = makeCachedTypePredicate((root, seen, cache) => {
+    const check = (t: Type): boolean => {
+      const hit = cache.get(t.id);
+      if (hit !== undefined) return hit;
+      if (seen.has(t.id)) return true;
+      seen.add(t.id);
+
+      if (isErrorType(t) || (t.flags & TypeFlags.Never) !== 0) return true;
+      if (
+        (t.flags &
+          (TypeFlags.Any |
+            TypeFlags.Unknown |
+            TypeFlags.ESSymbolLike |
+            TypeFlags.NonPrimitive |
+            TypeFlags.Void)) !==
+        0
+      ) {
+        return false;
+      }
+      if (
+        (t.flags &
+          (TypeFlags.StringLike |
+            TypeFlags.NumberLike |
+            TypeFlags.BooleanLike |
+            TypeFlags.BigIntLike |
+            TypeFlags.Null |
+            TypeFlags.Undefined |
+            TypeFlags.EnumLike)) !==
+        0
+      ) {
+        return true;
+      }
+      if (t.isUnionType()) {
+        return (t.getTypes() ?? []).every(check);
+      }
+
+      if ((t.flags & (TypeFlags.Object | TypeFlags.Intersection)) !== 0) {
+        for (const marker of NON_SEND_CORE_MARKERS) {
+          const prop = checker.getPropertyOfType(t, marker);
+          if (prop && (marker === "__triadCapability" || prop.declarations.some((d) => isTriadCorePath(d.path)))) {
+            return false;
+          }
+        }
+      }
+
+      const isOwnedStruct =
+        (t.flags & (TypeFlags.Object | TypeFlags.Intersection)) !== 0 &&
+        (() => {
+          const m = checker.getPropertyOfType(t, "__triadOwnedStruct");
+          return m !== undefined && m.declarations.some((d) => isTriadCorePath(d.path));
+        })();
+      if (isOwnedStruct) {
+        for (const prop of checker.getPropertiesOfType(t)) {
+          if (
+            prop.name === "__triadOwnedStruct" ||
+            prop.name === "dispose" ||
+            prop.name.startsWith("__@")
+          ) {
+            continue;
+          }
+          const pt = safeGetTypeOfSymbol(prop);
+          if (pt && !check(pt)) return false;
+        }
+        return true;
+      }
+
+      if (t.isIntersectionType()) {
+        const members = t.getTypes() ?? [];
+        if (members.some((m) => !check(m))) return false;
+        return true;
+      }
+
+      if ((t.flags & TypeFlags.Object) === 0) return false;
+
+      // Functions / closures / constructors are not Send
+      if (
+        checker.getSignaturesOfType(t, SignatureKind.Call).length > 0 ||
+        checker.getSignaturesOfType(t, SignatureKind.Construct).length > 0
+      ) {
+        return false;
+      }
+
+      const ownerSym = getOwnerSymbol(t);
+      const aliasSym = t.getAliasSymbol();
+      const isCoreOwner = ownerSym !== undefined && ownerSym.declarations.some((d) => isTriadCorePath(d.path));
+      const isCoreAlias = aliasSym !== undefined && aliasSym.declarations.some((d) => isTriadCorePath(d.path));
+
+      if (isCoreOwner && NON_SEND_CORE_NAMES.has(ownerSym.name)) return false;
+      if (isCoreAlias && NON_SEND_CORE_NAMES.has(aliasSym.name)) return false;
+
+      if (isCoreOwner && ownerSym.name === "Arena") return true;
+      if (isCoreOwner && SEND_CORE_GENERIC_1.has(ownerSym.name)) {
+        const targs = t.isTypeReference() ? checker.getTypeArguments(t) : [];
+        return targs.length > 0 ? targs.every(check) : true;
+      }
+      if (isCoreOwner && ownerSym.name === "Port") {
+        const targs = t.isTypeReference() ? checker.getTypeArguments(t) : [];
+        return targs.every((ta) => check(ta) && !typeIncludesUndefined(ta));
+      }
+      if (isCoreAlias && aliasSym.name === "Result") {
+        return t.getAliasTypeArguments().every(check);
+      }
+
+      if (ownerSym && host.isPureDefaultLibrarySymbol(ownerSym)) {
+        if (SEND_TYPED_ARRAY_NAMES.has(ownerSym.name)) return true;
+        if (ownerSym.name === "Array" || ownerSym.name === "ReadonlyArray") {
+          const targs = t.isTypeReference() ? checker.getTypeArguments(t) : [];
+          return targs.every(check);
+        }
+        return false;
+      }
+
+      if (checker.isTupleType(t) || checker.isArrayType(t)) {
+        const targs = t.isTypeReference() ? checker.getTypeArguments(t) : [];
+        return targs.every(check);
+      }
+
+      // Reject all class instances (structuredClone strips prototypes, packTransferMessage only traverses plain records, and FakeSpawn shares class references).
+      if (ownerSym && (ownerSym.flags & SymbolFlags.Class) !== 0) {
+        return false;
+      }
+
+      // Plain record / interface: every property (no getters/setters) and index value must be Send.
+      for (const prop of checker.getPropertiesOfType(t)) {
+        if (
+          prop.declarations.some(
+            (d) => d.kind === SyntaxKind.GetAccessor || d.kind === SyntaxKind.SetAccessor,
+          )
+        ) {
+          return false;
+        }
+        const pt = safeGetTypeOfSymbol(prop);
+        if (pt && !check(pt)) return false;
+      }
+      for (const idx of checker.getIndexInfosOfType(t)) {
+        if (!check(idx.valueType)) return false;
+      }
+      return true;
+    };
+    return check(root);
+  });
+
+  const hasNonDeterministicSignature = (fnDecl: Node): boolean => {
+    for (const sig of getAllFunctionSignatures(fnDecl)) {
+      if (someSignatureType(sig, "full-with-predicate", hasNonDeterministicType)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   const collectFunctionCapabilities = (fnDecl: Node): readonly string[] => {
     const out = new Set<string>();
     const seen = new Set<number>();
@@ -1429,6 +1721,9 @@ function createTypeAnalyzer(host: TsProjectHost) {
     collectHeldCapabilityNames,
     collectConstructorCapabilities,
     collectFunctionCapabilities,
+    hasNonDeterministicSignature,
+    isSendType,
+    typeIncludesUndefined,
     getTypeAliasString,
     getConstructorSignatureString,
   };

@@ -77,9 +77,9 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
   e(
     "E1009",
     "P1",
-    "Invalid or misplaced layer directive",
-    "Layer directives '\"use owned\"' and '\"use rt\"' are valid only once at file top or at the top of a named top-level function declaration (and a '\"use rt\"' file cannot downgrade a function to '\"use owned\"').",
-    "Place '\"use owned\"' or '\"use rt\"' as the first statement of the file or of a named top-level function body, never in arrows, methods, nested functions, or mid-body.",
+    "Invalid or misplaced layer or unsafe directive",
+    "Layer directives '\"use owned\"' and '\"use rt\"' are valid only once at file top or at the top of a named top-level function declaration (and a '\"use rt\"' file cannot downgrade a function to '\"use owned\"'). The modifier '\"use unsafe\"' is valid only once at the top of a named top-level '\"use owned\"' or '\"use rt\"' function (never at file top, in managed functions, or in arrows/methods).",
+    "Place '\"use owned\"' or '\"use rt\"' at file top or at the top of a named top-level function body, and place '\"use unsafe\"' only at the top of a named top-level strict/rt function.",
   ),
 
   // P2 Types, Contracts & Capabilities
@@ -136,6 +136,34 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     "Numeric literal out of range",
     "A numeric literal does not fit cleanly into the target strict/rt integer or float type.",
     "Use an in-range literal or widen the target type.",
+  ),
+  e(
+    "E2009",
+    "P4",
+    "C header verification failure",
+    "A C FFI declaration ('declare module \"c:<pkg>:<header>\"') or 'Ptr.sizeOf<CType<...>>()' failed pkg-config or C compiler header verification.",
+    "Install the system headers/pkg-config package and align the declared C function signature, constant type/range, or CStruct layout with the header (inspect 'ccStderr' in diagnostic data).",
+  ),
+  e(
+    "E2010",
+    "P3",
+    "Non-Send type across isolate or Ring boundary",
+    "Types crossing 'Spawn.isolate', 'Port<S, R>', or 'Ring<T>' must satisfy 'Send' (no capabilities, borrows, raw pointers, CHandle, Resource, ArenaBuf/ArenaMark, functions, or closures), and 'Port<S, R>' message types cannot include 'undefined'.",
+    "Pass plain data, typed arrays, owned native containers ('Vec'/'Pool'/'Arena'/'OwnedStruct'), 'RingTx'/'RingRx', or 'Port' values across isolate boundaries.",
+  ),
+  e(
+    "E2011",
+    "P2",
+    "Invalid Spawn.isolate entry function",
+    "'Spawn.isolate(entry, ...args)' requires a direct reference to a non-generic top-level managed function declaration.",
+    "Define a top-level managed 'async function worker(port: Port<R, S>, ...args)' and pass its identifier directly to 'spawn.isolate(...)'.",
+  ),
+  e(
+    "E2013",
+    "P2",
+    "Invalid RT audio kernel signature",
+    "'rtAudioKernel<S>(render)' requires a non-generic top-level safe '\"use rt\"' function '(state: Mut<S> | S, out: Mut<Slice<f32>>, frames: usize) => void' where 'S' is Native & Send without raw pointers, CHandle, ArenaBuf, or owned Result.",
+    "Use a top-level safe '\"use rt\"' render function with a Native & Send state type 'S'.",
   ),
 
   // P3 Ownership & Borrowing
@@ -268,6 +296,27 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     "Pass pure data or pre-allocated borrows into '\"use rt\"' and keep capability calls in 'managed'/'strict'.",
   ),
   e(
+    "E4007",
+    "P2",
+    "Invalid C FFI signature or type",
+    "A type or signature used in 'declare module \"c:...\"', 'Ptr.box', 'Ptr.null', 'Ptr.sizeOf', 'CHandle', or 'cfn' cannot safely cross the C ABI boundary.",
+    "Restrict C FFI signatures to C-compatible primitives, CStruct, Ptr<T>, ConstPtr<T>, and void; pass Native non-borrow non-Resource types to Ptr.box.",
+  ),
+  e(
+    "E4008",
+    "P2",
+    "Unsafe operation without '\"use unsafe\"'",
+    "Calling C functions, manipulating raw Ptr<T>/ConstPtr<T>, calling CHandle.create/get, invoking cfn/cCallRt, or calling functions with raw Ptr/CType/CStruct signatures requires '\"use unsafe\"'.",
+    "Mark the enclosing named top-level strict/rt function with '\"use unsafe\"' or encapsulate raw pointers inside CHandle/Resource wrappers.",
+  ),
+  e(
+    "E4009",
+    "P2",
+    "C-only feature requires C backend",
+    "C FFI ('declare module \"c:...\"'), '\"use unsafe\"', raw 'Ptr'/'ConstPtr'/'CHandle', or 't.ffi()' cannot run on Wasm or Browser targets.",
+    "Build or test with '--backend=c' on Node.",
+  ),
+  e(
     "E4010",
     "P2",
     "Polymorphic recursion is not allowed in strict/rt",
@@ -337,7 +386,14 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     },
   ),
 
-  // P1 Project Configuration
+  // P1 Project Configuration & Ambient C Declarations
+  e(
+    "E7002",
+    "P1",
+    "Invalid 'c:' ambient module declaration or import/export",
+    "Ambient 'declare module \"c:<pkg>:<header>\"' is only allowed in '*.c.d.ts' files without top-level import/export, cannot be placed in regular '.ts' files, cannot have duplicate symbol names within the same spec, and 'c:...' symbols cannot be re-exported or namespace/default-imported.",
+    "Define 'declare module \"c:<pkg>:<header>\"' in an ambient '*.c.d.ts' file (putting 'import type { ... } from \"@triad/core\"' inside the module block), and use named imports in '.ts' files without re-exporting them.",
+  ),
   e(
     "E7003",
     "P1",
@@ -373,8 +429,10 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
   e("T009", "runtime", "Invalid bitwise shift amount", "Shift amount was negative or >= bit width.", "Validate or mask shift count to [0, bitWidth - 1]."),
   e("T010", "runtime", "Loop 'invariant' failed", "A loop 'invariant(cond)' evaluated to false.", "Fix loop state updates or the invariant predicate."),
   e("T011", "runtime", "Invalid Pool Handle<T>", "Accessed a removed, foreign, or stale Pool Handle<T>.", "Check 'pool.has(h)' before accessing."),
-  e("T012", "runtime", "Invalid ArenaBuf<T>", "Accessed an ArenaBuf<T> invalidated by 'arena.reset()'.", "Do not use ArenaBuf<T> across 'arena.reset()'."),
+  e("T012", "runtime", "Invalid ArenaBuf<T> or ArenaMark", "Accessed an ArenaBuf<T> or ArenaMark invalidated by 'arena.reset()' or 'arena.rewind()', or belonging to a different Arena.", "Do not use ArenaBuf<T> or ArenaMark across 'arena.reset()', after 'arena.rewind()' to an enclosing mark, or with another Arena."),
   e("T013", "runtime", "Overlapping slice arguments", "Overlapping views passed where an exclusive 'Mut' borrow was required.", "Pass disjoint slice ranges."),
+  e("T014", "runtime", "Invalid Ring buffer capacity", "'Ring.create' was called with a capacity that is not a power of two in '1..2^31'.", "Pass a power-of-two capacity in '1..2^31' (e.g. 16, 64, 1024)."),
+  e("T015", "runtime", "Null pointer dereference", "Called 'read', 'write', 'offset', 'slice', 'borrow', or 'unbox' on a null Ptr<T> or ConstPtr<T>.", "Check 'ptr.isNull()' before dereferencing or offsetting raw pointers."),
 ]);
 
 export function explainCode(code: string): ExplainEntry | undefined {

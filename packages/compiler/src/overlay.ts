@@ -17,13 +17,16 @@ import {
   isAsConst,
   isAssignmentExpr,
   isAsyncFn,
+  isCDeclFile,
   isDeclarationOrMemberName,
   isDestructuringTargetNode,
   isPlainObjectBindingSource,
   isPropertyAccessBase,
   isSafeVarToLetFix,
+  isUnsafeDirective,
   rangeOfNode,
   rangeOfOffsets,
+  scanLeadingDirectives,
   scanLeadingLayerDirective,
   spanOverlapsAny,
   unwrapParentParens,
@@ -31,6 +34,7 @@ import {
   unwrapTrailingExpr,
   type Layer,
 } from "./ast-utils.ts";
+import { collectCDecls } from "./cdecl.ts";
 import {
   createContractContext,
   runContractChecks,
@@ -38,7 +42,8 @@ import {
   type ContractMutCheck,
   type CoreMemberDestructCheck,
 } from "./contracts.ts";
-import type { Diagnostic, Fix } from "./diagnostics.ts";
+import { dedupeDiagnostics, type Diagnostic, type Fix } from "./diagnostics.ts";
+import { runHeaderCheck } from "./headercheck.ts";
 import {
   runExternalAnyChecks,
   type DestructAssignCheck,
@@ -56,6 +61,7 @@ import {
   type VarianceYieldCheck,
 } from "./overlay-variance.ts";
 import { runStrictChecks, type StrictCheckResult } from "./strict-check.ts";
+import { getSourceFileOf, resolveCoreNameInHost } from "./strict-context.ts";
 import {
   NodeFlags,
   SyntaxKind,
@@ -143,11 +149,11 @@ export function checkLoadedSourceFileWithStrict(
     emit(`TS${d.code}`, d.pos, Math.max(d.pos, d.end), d.text);
   }
 
-  // Scan leading file-level directive ("use owned" / "use rt").
+  // Scan leading file-level directive ("use owned" / "use rt"; "use unsafe" is forbidden at file top).
   const acceptedDirectiveStmts = new Set<Node>();
-  const fileDir = scanLeadingLayerDirective(sf.statements);
-  const fileLayer: Layer = fileDir?.layer ?? "managed";
-  if (fileDir) acceptedDirectiveStmts.add(fileDir.stmt);
+  const fileDirs = scanLeadingDirectives(sf.statements);
+  const fileLayer: Layer = fileDirs.layer ?? "managed";
+  if (fileDirs.layerStmt) acceptedDirectiveStmts.add(fileDirs.layerStmt);
 
   // Pre-scan top-level named FunctionDeclarations so overload declarations inherit "use rt".
   const rtOverloadFnNames = new Set<string>();
@@ -159,6 +165,117 @@ export function checkLoadedSourceFileWithStrict(
       rtOverloadFnNames.add(fn.name.text);
     }
   }
+
+  // Validate C FFI module declarations / imports / re-exports (E7002).
+  const cImportedLocals = new Set<string>();
+  for (const stmt of sf.statements) {
+    if (stmt.kind === SyntaxKind.ModuleDeclaration) {
+      const md = stmt as ts.ModuleDeclaration;
+      if (md.name.kind === SyntaxKind.StringLiteral && (md.name as ts.StringLiteral).text.startsWith("c:")) {
+        emitNode(
+          "E7002",
+          md,
+          `'declare module "${(md.name as ts.StringLiteral).text}"' is only allowed in ambient '*.c.d.ts' files`,
+          { kind: "cdecl-in-ts", spec: (md.name as ts.StringLiteral).text },
+        );
+      }
+    } else if (stmt.kind === SyntaxKind.ImportDeclaration) {
+      const imp = stmt as ts.ImportDeclaration;
+      if (imp.moduleSpecifier.kind === SyntaxKind.StringLiteral) {
+        const spec = (imp.moduleSpecifier as ts.StringLiteral).text;
+        if (spec.startsWith("c:")) {
+          const ic = imp.importClause;
+          if (!ic) {
+            emitNode("E7002", imp, `Side-effect import from '${spec}' is forbidden; use named imports`, {
+              kind: "c-import-side-effect",
+              spec,
+            });
+          } else {
+            if (ic.name) {
+              emitNode("E7002", ic.name, `Default import from '${spec}' is forbidden; use named imports`, {
+                kind: "c-import-default",
+                spec,
+              });
+            }
+            if (ic.namedBindings?.kind === SyntaxKind.NamespaceImport) {
+              emitNode(
+                "E7002",
+                ic.namedBindings,
+                `Namespace import from '${spec}' is forbidden; use named imports`,
+                { kind: "c-import-namespace", spec },
+              );
+            } else if (ic.namedBindings?.kind === SyntaxKind.NamedImports) {
+              for (const el of (ic.namedBindings as ts.NamedImports).elements) {
+                cImportedLocals.add(el.name.text);
+              }
+            }
+          }
+        }
+      }
+    } else if (stmt.kind === SyntaxKind.ExportDeclaration) {
+      const ed = stmt as ts.ExportDeclaration;
+      if (ed.moduleSpecifier?.kind === SyntaxKind.StringLiteral) {
+        const spec = (ed.moduleSpecifier as ts.StringLiteral).text;
+        if (spec.startsWith("c:")) {
+          emitNode(
+            "E7002",
+            ed,
+            `Re-exporting from C module '${spec}' is forbidden; wrap C symbols in TriadScript functions`,
+            { kind: "c-reexport", spec },
+          );
+        }
+      } else if (!ed.moduleSpecifier && ed.exportClause?.kind === SyntaxKind.NamedExports) {
+        for (const el of (ed.exportClause as ts.NamedExports).elements) {
+          const localName = (el.propertyName ?? el.name).text;
+          if (cImportedLocals.has(localName)) {
+            emitNode(
+              "E7002",
+              el,
+              `Re-exporting imported C symbol '${localName}' is forbidden; wrap it in a TriadScript function`,
+              { kind: "c-reexport", name: localName },
+            );
+          }
+        }
+      }
+    } else if (stmt.kind === SyntaxKind.ExportAssignment) {
+      const ea = stmt as ts.ExportAssignment;
+      const inner = unwrapParens(ea.expression);
+      if (inner.kind === SyntaxKind.Identifier && cImportedLocals.has((inner as ts.Identifier).text)) {
+        emitNode(
+          "E7002",
+          ea,
+          `Re-exporting imported C symbol '${(inner as ts.Identifier).text}' is forbidden; wrap it in a TriadScript function`,
+          { kind: "c-reexport", name: (inner as ts.Identifier).text },
+        );
+      }
+    }
+  }
+
+  const cCallRtExemptNodes = new Set<Node>();
+  const isCModuleFnNode = (node: Node): boolean => {
+    if (node.kind !== SyntaxKind.Identifier) return false;
+    const rawSym = host.getSymbolAtLocation(node);
+    const sym = rawSym ? host.resolveAliased(rawSym) : undefined;
+    if (!sym) return false;
+    for (const d of sym.declarations) {
+      const resolved = d.resolve();
+      if (!resolved) continue;
+      if (resolved.kind === SyntaxKind.FunctionDeclaration) {
+        const declSf = getSourceFileOf(resolved);
+        if (declSf && isCDeclFile(declSf.fileName)) {
+          let cur: Node | undefined = resolved.parent;
+          while (cur) {
+            if (cur.kind === SyntaxKind.ModuleDeclaration) {
+              const md = cur as ts.ModuleDeclaration;
+              return md.name.kind === SyntaxKind.StringLiteral && (md.name as ts.StringLiteral).text.startsWith("c:");
+            }
+            cur = cur.parent;
+          }
+        }
+      }
+    }
+    return false;
+  };
 
   const {
     resolveCorePrimitiveNode,
@@ -465,6 +582,7 @@ export function checkLoadedSourceFileWithStrict(
   const visit = (
     node: Node,
     currentLayer: Layer,
+    currentFnUnsafe: boolean,
     inType: boolean,
     rtRootId: number | undefined,
     rtFnName: string | undefined,
@@ -472,6 +590,7 @@ export function checkLoadedSourceFileWithStrict(
     enclosingFn: ts.FunctionLikeDeclaration | undefined,
   ): void => {
     let nextLayer = currentLayer;
+    let nextFnUnsafe = currentFnUnsafe;
     let nextInType = inType || TYPE_ONLY_NODE_KINDS.has(node.kind);
     let nextRtRootId = rtRootId;
     let nextRtFnName = rtFnName;
@@ -486,6 +605,7 @@ export function checkLoadedSourceFileWithStrict(
       visit(
         child,
         nextLayer,
+        nextFnUnsafe,
         inTypeOverride,
         nextRtRootId,
         nextRtFnName,
@@ -497,7 +617,12 @@ export function checkLoadedSourceFileWithStrict(
       target: Node,
       opts?: { readonly skipIfNamespace?: boolean; readonly isShorthand?: boolean },
     ): void => {
-      if (nextLayer === "rt" && nextRtRootId !== undefined && nextRtFnName) {
+      if (
+        nextLayer === "rt" &&
+        nextRtRootId !== undefined &&
+        nextRtFnName &&
+        !cCallRtExemptNodes.has(target)
+      ) {
         queueType(target);
         rtExprChecks.push({
           node: target,
@@ -535,21 +660,28 @@ export function checkLoadedSourceFileWithStrict(
     ) {
       const fn = node as ts.FunctionLikeDeclaration;
       nextEnclosingFn = fn;
+      nextFnUnsafe = false;
       let nestedOwner: ts.Identifier | undefined;
       if (node.kind === SyntaxKind.FunctionDeclaration) {
         const fd = fn as ts.FunctionDeclaration;
         const isTopLevelNamed = node.parent === sf && fd.name !== undefined;
         let fnDirective: Layer | undefined;
+        let bodyUnsafeStmt: ts.Statement | undefined;
         if (isTopLevelNamed && fd.body) {
-          const bodyDir = scanLeadingLayerDirective(fd.body.statements);
-          if (bodyDir && !(currentLayer === "rt" && bodyDir.layer === "strict")) {
-            fnDirective = bodyDir.layer;
-            acceptedDirectiveStmts.add(bodyDir.stmt);
+          const bodyDirs = scanLeadingDirectives(fd.body.statements);
+          if (bodyDirs.layer !== undefined && bodyDirs.layerStmt && !(currentLayer === "rt" && bodyDirs.layer === "strict")) {
+            fnDirective = bodyDirs.layer;
+            acceptedDirectiveStmts.add(bodyDirs.layerStmt);
           }
+          bodyUnsafeStmt = bodyDirs.unsafeStmt;
         } else if (isTopLevelNamed && !fd.body && fd.name && rtOverloadFnNames.has(fd.name.text)) {
           fnDirective = "rt";
         }
         nextLayer = fnDirective ?? currentLayer;
+        if (bodyUnsafeStmt && (nextLayer === "strict" || nextLayer === "rt")) {
+          acceptedDirectiveStmts.add(bodyUnsafeStmt);
+          nextFnUnsafe = true;
+        }
         if (currentLayer === "rt" && fd.name) nestedOwner = fd.name;
       }
       if (!nextInType) {
@@ -796,11 +928,14 @@ export function checkLoadedSourceFileWithStrict(
       const es = node as ts.ExpressionStatement;
       if (es.expression.kind === SyntaxKind.StringLiteral) {
         const dir = directiveKind(es);
-        if (dir !== undefined && !acceptedDirectiveStmts.has(es)) {
+        const isUnsafe = isUnsafeDirective(es);
+        if ((dir !== undefined || isUnsafe) && !acceptedDirectiveStmts.has(es)) {
           emitNode(
             "E1009",
             es,
-            `Misplaced or conflicting '${(es.expression as ts.StringLiteral).text}' directive; place once at file top or at the start of a named top-level function`,
+            isUnsafe
+              ? `Misplaced or duplicate '"use unsafe"' directive; place once at the start of a named top-level '"use owned"' or '"use rt"' function`
+              : `Misplaced or conflicting '${(es.expression as ts.StringLiteral).text}' directive; place once at file top or at the start of a named top-level function`,
           );
         }
       } else if (!nextInType) {
@@ -1028,6 +1163,26 @@ export function checkLoadedSourceFileWithStrict(
       }
       if (node.kind === SyntaxKind.CallExpression) {
         const call = node as ts.CallExpression;
+        // Decision 3: inside `"use rt"` + `"use unsafe"`, exempt `cCallRt(c_fn, ...)` callee and arg 0
+        // (when arg 0 is an imported C function) from the `Ffi` Capability E4006 scan.
+        if (nextLayer === "rt" && nextFnUnsafe) {
+          const innerCallee = unwrapParens(call.expression);
+          if (
+            (innerCallee.kind === SyntaxKind.Identifier ||
+              innerCallee.kind === SyntaxKind.PropertyAccessExpression) &&
+            resolveCoreNameInHost(host, ta, innerCallee) === "cCallRt"
+          ) {
+            cCallRtExemptNodes.add(call.expression);
+            cCallRtExemptNodes.add(innerCallee);
+            if (call.arguments[0]) {
+              const arg0 = unwrapParens(call.arguments[0]);
+              if (isCModuleFnNode(arg0)) {
+                cCallRtExemptNodes.add(call.arguments[0]);
+                cCallRtExemptNodes.add(arg0);
+              }
+            }
+          }
+        }
         const coreKind = resolveCoreCallKind(call);
         if (coreKind === "requires" || coreKind === "ensures" || coreKind === "invariant") {
           handledCoreCallees.add(unwrapParens(call.expression));
@@ -1156,6 +1311,7 @@ export function checkLoadedSourceFileWithStrict(
   visit(
     sf,
     fileLayer,
+    false,
     false,
     fileLayer === "rt" ? 0 : undefined,
     fileLayer === "rt" ? "<module>" : undefined,
@@ -1695,8 +1851,27 @@ export function checkLoadedSourceFileWithStrict(
     emitNode,
   });
 
-  out.sort(
+  // C FFI ambient `*.c.d.ts` diagnostics (E7002/E4007) and real C header verification (E2009),
+  // anchored directly to each offending `*.c.d.ts` declaration or `Ptr.sizeOf` call site.
+  const referencedSpecs = new Set<string>(strict.importedCSpecs);
+  if (referencedSpecs.size > 0 || strict.ptrSizeOfs.length > 0) {
+    const cDecls = collectCDecls(host);
+    if (cDecls.fileDiagnostics.length > 0) {
+      out.push(...cDecls.fileDiagnostics);
+    }
+    for (const spec of referencedSpecs) {
+      const merged = cDecls.specs.get(spec);
+      if (merged && merged.diagnostics.length > 0) {
+        out.push(...merged.diagnostics);
+      }
+    }
+    out.push(...runHeaderCheck(cDecls, referencedSpecs, strict.ptrSizeOfs));
+  }
+
+  const finalOut = dedupeDiagnostics(out);
+  finalOut.sort(
     (a, b) =>
+      a.file.localeCompare(b.file) ||
       a.range.start.line - b.range.start.line ||
       a.range.start.col - b.range.start.col ||
       a.code.localeCompare(b.code),
@@ -1704,7 +1879,7 @@ export function checkLoadedSourceFileWithStrict(
 
   return {
     result: {
-      diagnostics: out,
+      diagnostics: finalOut,
       timing: {
         startupMs: host.timings.startupMs,
         snapshotMs: host.timings.snapshotMs,
@@ -1749,7 +1924,7 @@ export function checkFilesWithStrict(
       allDiags.push(...result.diagnostics);
     }
     return {
-      diagnostics: allDiags,
+      diagnostics: dedupeDiagnostics(allDiags),
       results,
       strictByFile,
       hostsByFile: ownSession ? new Map() : hostsByFile,

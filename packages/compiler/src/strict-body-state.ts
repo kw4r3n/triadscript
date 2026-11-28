@@ -4,10 +4,13 @@ import {
   collectAssignedIdentNames,
   getSourceFileOf,
   narrowTaggedByKind,
+  type CheckedDestructDecl,
   type ParsedFnSig,
+  type ResolvedResourceInit,
   type ResolvedUserCallTarget,
   type StrictCheckContext,
 } from "./strict-context.ts";
+import type { CConstDecl, CFnDecl } from "./cdecl.ts";
 import { isValidOptionInner, resolveTypeNode } from "./strict-resolve.ts";
 import {
   ERR_T,
@@ -43,6 +46,7 @@ export interface BodyCheckEnv {
   readonly fnDecl: ts.FunctionDeclaration;
   readonly sig: ParsedFnSig;
   readonly layer: "strict" | "rt";
+  readonly unsafe: boolean;
   readonly isTemplate: boolean;
   readonly typeArgs: readonly StrictType[];
   readonly expectedRet: StrictType;
@@ -53,7 +57,15 @@ export interface BodyCheckEnv {
   readonly scopes: ScopeFrame[];
   readonly exprTypes: Map<Node, StrictType>;
   readonly varTypes: Map<ts.VariableDeclaration, StrictType>;
+  readonly destructDecls: Map<ts.VariableDeclaration, CheckedDestructDecl>;
   readonly callTargets: Map<ts.CallExpression, ResolvedUserCallTarget>;
+  readonly cFnCallTargets: Map<ts.CallExpression, CFnDecl>;
+  readonly cConstReads: Map<Node, CConstDecl>;
+  readonly cfnTargets: Map<ts.CallExpression, ts.FunctionDeclaration>;
+  readonly resourceInitCalls: Map<ts.CallExpression, ResolvedResourceInit>;
+  readonly ptrSizeOfTargets: Map<ts.CallExpression, StrictType>;
+  readonly usingInitNodes: Set<Node>;
+  inContractDepth: number;
   inferredRet: StrictType | undefined;
 }
 
@@ -75,6 +87,7 @@ export function createBodyCheckEnv(
     fnDecl,
     sig,
     layer: sig.layer,
+    unsafe: sig.unsafe,
     isTemplate: !isMonomorphizing && sig.tparams.length > 0,
     typeArgs,
     expectedRet,
@@ -85,7 +98,15 @@ export function createBodyCheckEnv(
     scopes: [{ vars: new Map(), narrowings: new Map(), mutatedOuter: new Set() }],
     exprTypes: new Map(),
     varTypes: new Map(),
+    destructDecls: new Map(),
     callTargets: new Map(),
+    cFnCallTargets: new Map(),
+    cConstReads: new Map(),
+    cfnTargets: new Map(),
+    resourceInitCalls: new Map(),
+    ptrSizeOfTargets: new Map(),
+    usingInitNodes: new Set(),
+    inContractDepth: 0,
     inferredRet: undefined,
   };
   for (const p of sig.params) {
@@ -212,14 +233,26 @@ export function recordInferredReturn(env: BodyCheckEnv, rt: StrictType, node: No
 export function resolveLocalType(
   env: BodyCheckEnv,
   tn: ts.TypeNode,
-  opts?: { allowOwnedStructBody?: boolean; allowVoid?: boolean },
+  opts?: {
+    allowOwnedStructBody?: boolean;
+    allowVoid?: boolean;
+    allowAlloc?: boolean;
+    allowFfi?: boolean;
+    allowPtrFn?: boolean;
+    allowCType?: boolean;
+    allowResource?: boolean;
+  },
 ): StrictType {
   return resolveTypeNode(env.ctx, tn, {
     layer: env.layer,
     tparams: env.tpByName,
     allowOwnedStructBody: opts?.allowOwnedStructBody ?? false,
     allowVoid: opts?.allowVoid ?? false,
-    allowAlloc: false,
+    allowAlloc: opts?.allowAlloc ?? false,
+    allowFfi: opts?.allowFfi ?? false,
+    allowPtrFn: opts?.allowPtrFn ?? false,
+    allowCType: opts?.allowCType ?? false,
+    allowResource: opts?.allowResource ?? false,
     reportNode: errSite(env, tn),
     expansionStack: [],
   });

@@ -1,6 +1,8 @@
 // Stage 2B-1: Canonical C11 type layout registry, symbol escaping, core runtime preamble,
 // and container/drop/alloc-count helpers (Node-API and Wasm independent, zero -fwrapv reliance).
+import { cDecl, cTypeOf } from "./cdecl.ts";
 import {
+  ARENA_MARK_T,
   arenaBufT,
   cLayoutKey,
   handleT,
@@ -8,6 +10,10 @@ import {
   isOwnedStrictType,
   isSignedIntNum,
   optionT,
+  ptrT,
+  ringPairT,
+  ringRxT,
+  ringTxT,
   sliceT,
   type NumType,
   type StrictField,
@@ -103,8 +109,10 @@ export class CTypeRegistry {
   private nextId = 1;
   private readonly byKey = new Map<string, RegisteredLayout>();
   private readonly ordered: RegisteredLayout[] = [];
+  private readonly registeredCStructs = new Set<string>();
   private readonly arenaElemKeys = new Map<string, StrictType>();
   private usesArena = false;
+  private usesRing = false;
 
   get layouts(): readonly RegisteredLayout[] {
     return this.ordered;
@@ -118,6 +126,10 @@ export class CTypeRegistry {
     return this.usesArena;
   }
 
+  get hasRing(): boolean {
+    return this.usesRing;
+  }
+
   /** Registers `t` and all its transitive C layout dependencies in post-order (topologically sorted). */
   register(t: StrictType): void {
     switch (t.k) {
@@ -125,12 +137,36 @@ export class CTypeRegistry {
       case "void":
       case "never":
       case "alloc":
+      case "ffi":
       case "null":
       case "undefined":
       case "strLit":
       case "strLitUnion":
       case "bool":
       case "num":
+      case "ctype":
+        return;
+      case "cstruct": {
+        const key = cLayoutKey(t);
+        if (this.registeredCStructs.has(key)) return;
+        this.registeredCStructs.add(key);
+        for (const f of t.fields) this.register(f.type);
+        return;
+      }
+      case "fn":
+        for (const p of t.params) this.register(p);
+        this.register(t.ret);
+        return;
+      case "ptr":
+        this.register(t.inner);
+        this.ensureLayout(t);
+        return;
+      case "chandle":
+        this.register(ptrT(t.inner));
+        this.ensureLayout(t);
+        return;
+      case "resource":
+        this.register(t.inner);
         return;
       case "ref":
       case "mut":
@@ -138,12 +174,18 @@ export class CTypeRegistry {
         return;
       case "arena":
         this.usesArena = true;
+        this.register(ARENA_MARK_T);
+        this.register(optionT(ARENA_MARK_T, "undefined"));
         this.ensureLayout(t, "triad_arena");
         return;
       case "arenaBuf":
         this.usesArena = true;
         this.register(t.elem);
         this.ensureLayout(t, "triad_arenabuf");
+        return;
+      case "arenaMark":
+        this.usesArena = true;
+        this.ensureLayout(t, "triad_arenamark");
         return;
       case "slice": {
         this.register(t.elem);
@@ -166,6 +208,19 @@ export class CTypeRegistry {
         this.register(t.elem);
         this.register(handleT(t.elem));
         this.register(optionT(handleT(t.elem), "undefined"));
+        this.ensureLayout(t);
+        return;
+      }
+      case "ringTx": {
+        this.usesRing = true;
+        this.register(t.elem);
+        this.ensureLayout(t);
+        return;
+      }
+      case "ringRx": {
+        this.usesRing = true;
+        this.register(t.elem);
+        this.register(optionT(t.elem, "undefined"));
         this.ensureLayout(t);
         return;
       }
@@ -239,6 +294,7 @@ export class CTypeRegistry {
       case "void":
       case "never":
       case "alloc":
+      case "ffi":
       case "null":
       case "undefined":
       case "strLit":
@@ -249,6 +305,9 @@ export class CTypeRegistry {
         return cNumType(t.name);
       case "strLitUnion":
         return "uint32_t";
+      case "ctype":
+      case "cstruct":
+        return t.name;
       case "ref":
         if (t.inner.k === "slice") return this.cValType(t.inner);
         return `const ${this.cValType(t.inner)} *`;
@@ -274,6 +333,7 @@ export class CTypeRegistry {
       case "void":
       case "never":
       case "alloc":
+      case "ffi":
       case "null":
       case "undefined":
       case "strLit":
@@ -289,6 +349,11 @@ export class CTypeRegistry {
         if (t.name === "i64") return "0LL";
         if (t.name === "u32" || t.name === "usize" || t.name === "u16" || t.name === "u8") return "0u";
         return "0";
+      case "ptr":
+        return "NULL";
+      case "cstruct":
+      case "ctype":
+        return `(${t.name}){0}`;
       case "ref":
       case "mut":
         if (t.inner.k === "slice") return `(${this.cValType(t.inner)}){0}`;
@@ -324,6 +389,14 @@ export class CTypeRegistry {
     return `triad_pool_${this.layoutOf(poolTy)!.id}`;
   }
 
+  ringTxHelperPrefix(txTy: Extract<StrictType, { readonly k: "ringTx" }>): string {
+    return `triad_ring_tx_${this.layoutOf(txTy)!.id}`;
+  }
+
+  ringRxHelperPrefix(rxTy: Extract<StrictType, { readonly k: "ringRx" }>): string {
+    return `triad_ring_rx_${this.layoutOf(rxTy)!.id}`;
+  }
+
   arenaAllocFnName(elemTy: StrictType): string {
     const key = cLayoutKey(elemTy);
     const lay = this.byKey.get(key);
@@ -338,19 +411,30 @@ export class CTypeRegistry {
     return `triad_arena_view_${suffix}`;
   }
 
-  emitPreamble(): string {
+  emitPreamble(cIncludes?: readonly string[]): string {
     const out: string[] = [
-      "/* Generated by TriadScript C11 Core Emitter (Stage 2B-1). Pure C11, zero -fwrapv reliance. */",
+      "/* Generated by TriadScript C11 Core Emitter (Stage 2B-1 / 3B). Pure C11, zero -fwrapv reliance. */",
+      "#if defined(__linux__) && !defined(TRIAD_FREESTANDING) && !defined(_GNU_SOURCE)",
+      "#define _GNU_SOURCE",
+      "#endif",
       "#include <stdbool.h>",
       "#include <stddef.h>",
       "#include <stdint.h>",
       "#include <limits.h>",
       "#ifndef TRIAD_FREESTANDING",
       "#include <math.h>",
+      "#include <stdatomic.h>",
       "#include <stdlib.h>",
       "#include <string.h>",
+      "#if defined(__linux__)",
+      "#include <pthread.h>",
+      "#endif",
+      ...(cIncludes ? cIncludes.map((hdr) => `#include <${hdr}>`) : []),
       "#ifndef triad_malloc",
       "#define triad_malloc malloc",
+      "#endif",
+      "#ifndef triad_calloc",
+      "#define triad_calloc calloc",
       "#endif",
       "#ifndef triad_realloc",
       "#define triad_realloc realloc",
@@ -358,6 +442,13 @@ export class CTypeRegistry {
       "#ifndef triad_free",
       "#define triad_free free",
       "#endif",
+      "#define triad_memcpy(d, s, n) memcpy((d), (s), (n))",
+      "#define triad_memmove(d, s, n) memmove((d), (s), (n))",
+      "#define triad_memset(d, c, n) memset((d), (c), (n))",
+      "#else",
+      "#define triad_memcpy(d, s, n) __builtin_memcpy((d), (s), (n))",
+      "#define triad_memmove(d, s, n) __builtin_memmove((d), (s), (n))",
+      "#define triad_memset(d, c, n) __builtin_memset((d), (c), (n))",
       "#endif",
       "",
       "#if defined(__GNUC__) || defined(__clang__)",
@@ -368,6 +459,30 @@ export class CTypeRegistry {
       "#define TRIAD_FALLTHROUGH ((void)0)",
       "#endif",
       "",
+      "#ifndef TRIAD_MAX_CALL_DEPTH",
+      "#define TRIAD_MAX_CALL_DEPTH 2048u",
+      "#endif",
+      "",
+      "#ifndef TRIAD_PUBLISH_EXTERNAL_TRAP",
+      "#define TRIAD_PUBLISH_EXTERNAL_TRAP(ctx_ptr) ((void)(ctx_ptr))",
+      "#endif",
+      "",
+      "#ifndef TRIAD_POLL_EXTERNAL_TRAP",
+      "#define TRIAD_POLL_EXTERNAL_TRAP(ctx_ptr) ((void)(ctx_ptr))",
+      "#endif",
+      "",
+      "#ifndef TRIAD_SYNC_EXT_TRAP_SEQ",
+      "#define TRIAD_SYNC_EXT_TRAP_SEQ(ctx_ptr) ((void)(ctx_ptr))",
+      "#endif",
+      "",
+      "typedef struct TriadAllocSite {",
+      "  uintptr_t addr;",
+      "  uint64_t bytes;",
+      "  const char *file;",
+      "  int32_t line;",
+      "  int32_t col;",
+      "} TriadAllocSite;",
+      "",
       "typedef struct TriadCtx {",
       "  int32_t trap_code;",
       "  int32_t trap_line;",
@@ -376,8 +491,26 @@ export class CTypeRegistry {
       "  const char *trap_file;",
       "  int64_t live_allocs;",
       "  int64_t live_managed_handles;",
+      "  int64_t live_bytes;",
+      "  int64_t peak_bytes;",
+      "  uint64_t total_allocs;",
+      "  uint64_t total_alloc_bytes;",
+      "  uint64_t total_reallocs;",
+      "  int64_t budget_live_limit;",
+      "  int64_t budget_total_limit;",
+      "  bool budget_forbid_alloc;",
       "  uint32_t next_container_id;",
       "  uint32_t refcount;",
+      "  uint32_t call_depth;",
+      "  uint32_t unwinding;",
+      "  uint64_t ext_trap_seq;",
+      "  uintptr_t stack_base;",
+      "  uintptr_t stack_limit;",
+      "#ifdef TRIAD_TRACK_ALLOCS",
+      "  TriadAllocSite *alloc_sites;",
+      "  uint32_t alloc_sites_len;",
+      "  uint32_t alloc_sites_cap;",
+      "#endif",
       "} TriadCtx;",
       "",
       "static inline TRIAD_UNUSED void triad_ctx_init(TriadCtx *ctx) {",
@@ -388,8 +521,78 @@ export class CTypeRegistry {
       "  ctx->trap_file = NULL;",
       "  ctx->live_allocs = 0;",
       "  ctx->live_managed_handles = 0;",
+      "  ctx->live_bytes = 0;",
+      "  ctx->peak_bytes = 0;",
+      "  ctx->total_allocs = 0ULL;",
+      "  ctx->total_alloc_bytes = 0ULL;",
+      "  ctx->total_reallocs = 0ULL;",
+      "  ctx->budget_live_limit = -1;",
+      "  ctx->budget_total_limit = -1;",
+      "  ctx->budget_forbid_alloc = false;",
       "  ctx->next_container_id = 0u;",
       "  ctx->refcount = 1u;",
+      "  ctx->call_depth = 0u;",
+      "  ctx->unwinding = 0u;",
+      "  ctx->ext_trap_seq = 0ULL;",
+      "  ctx->stack_base = 0u;",
+      "  ctx->stack_limit = 0u;",
+      "#ifdef TRIAD_TRACK_ALLOCS",
+      "  ctx->alloc_sites = NULL;",
+      "  ctx->alloc_sites_len = 0u;",
+      "  ctx->alloc_sites_cap = 0u;",
+      "#endif",
+      "}",
+      "",
+      "#if defined(__linux__) && !defined(TRIAD_FREESTANDING)",
+      "static _Thread_local bool triad_tls_stack_inited = false;",
+      "static _Thread_local uintptr_t triad_tls_stack_base = 0u;",
+      "static _Thread_local uintptr_t triad_tls_stack_limit = 0u;",
+      "#endif",
+      "",
+      "static inline TRIAD_UNUSED void triad_ctx_init_stack_limit(TriadCtx *ctx) {",
+      "#if defined(__linux__) && !defined(TRIAD_FREESTANDING)",
+      "  if (!triad_tls_stack_inited) {",
+      "    pthread_attr_t attr;",
+      "    if (pthread_getattr_np(pthread_self(), &attr) == 0) {",
+      "      void *stack_addr = NULL;",
+      "      size_t stack_size = 0u;",
+      "      if (pthread_attr_getstack(&attr, &stack_addr, &stack_size) == 0 && stack_addr != NULL && stack_size > 0u) {",
+      "        uintptr_t base = (uintptr_t)stack_addr;",
+      "        size_t redzone = stack_size > (256u * 1024u) ? (128u * 1024u) : (stack_size / 4u);",
+      "        triad_tls_stack_base = base;",
+      "        triad_tls_stack_limit = base + (uintptr_t)redzone;",
+      "      }",
+      "      pthread_attr_destroy(&attr);",
+      "    }",
+      "    triad_tls_stack_inited = true;",
+      "  }",
+      "  ctx->stack_base = triad_tls_stack_base;",
+      "  ctx->stack_limit = triad_tls_stack_limit;",
+      "#else",
+      "  (void)ctx;",
+      "#endif",
+      "}",
+      "",
+      "static inline TRIAD_UNUSED uintptr_t triad_current_sp(void) {",
+      "#if defined(__GNUC__) || defined(__clang__)",
+      "  return (uintptr_t)__builtin_frame_address(0);",
+      "#else",
+      "  volatile uint8_t probe = 0u;",
+      "  return (uintptr_t)&probe;",
+      "#endif",
+      "}",
+      "",
+      "static inline TRIAD_UNUSED void triad_ctx_destroy(TriadCtx *ctx) {",
+      "#ifdef TRIAD_TRACK_ALLOCS",
+      "  if (ctx->alloc_sites) {",
+      "    triad_free(ctx->alloc_sites);",
+      "    ctx->alloc_sites = NULL;",
+      "    ctx->alloc_sites_len = 0u;",
+      "    ctx->alloc_sites_cap = 0u;",
+      "  }",
+      "#else",
+      "  (void)ctx;",
+      "#endif",
       "}",
       "",
       "static inline TRIAD_UNUSED void triad_clear_trap(TriadCtx *ctx) {",
@@ -410,6 +613,132 @@ export class CTypeRegistry {
       "    ctx->trap_msg = msg;",
       "    ctx->trap_file = file;",
       "  }",
+      "}",
+      "",
+      "static inline TRIAD_UNUSED uint32_t triad_size_to_usize(",
+      "  TriadCtx *ctx, size_t v, int32_t line, int32_t col, const char *file",
+      ") {",
+      "  if (v > (size_t)UINT32_MAX) {",
+      '    triad_set_trap(ctx, 3, line, col, "C size_t value exceeds usize range", file);',
+      "    return 0u;",
+      "  }",
+      "  return (uint32_t)v;",
+      "}",
+      "",
+      "static inline TRIAD_UNUSED bool triad_ctx_check_budget_alloc(",
+      "  TriadCtx *ctx, uint64_t bytes, int32_t line, int32_t col, const char *file",
+      ") {",
+      "  if (ctx->budget_forbid_alloc) {",
+      '    triad_set_trap(ctx, 6, line, col, "allocation budget exceeded", file);',
+      "    return false;",
+      "  }",
+      "  if (ctx->budget_total_limit >= 0) {",
+      "    uint64_t lim = (uint64_t)ctx->budget_total_limit;",
+      "    if (ctx->total_alloc_bytes > lim || bytes > lim - ctx->total_alloc_bytes) {",
+      '      triad_set_trap(ctx, 6, line, col, "allocation budget exceeded", file);',
+      "      return false;",
+      "    }",
+      "  }",
+      "  if (ctx->budget_live_limit >= 0) {",
+      "    int64_t lim = ctx->budget_live_limit;",
+      "    if (ctx->live_bytes > lim || bytes > (uint64_t)(lim - ctx->live_bytes)) {",
+      '      triad_set_trap(ctx, 6, line, col, "allocation budget exceeded", file);',
+      "      return false;",
+      "    }",
+      "  }",
+      "  return true;",
+      "}",
+      "",
+      "static inline TRIAD_UNUSED bool triad_ctx_check_budget_realloc(",
+      "  TriadCtx *ctx, uint64_t old_bytes, uint64_t new_bytes, int32_t line, int32_t col, const char *file",
+      ") {",
+      "  uint64_t delta = new_bytes > old_bytes ? (new_bytes - old_bytes) : 0ULL;",
+      "  if (ctx->budget_forbid_alloc) {",
+      '    triad_set_trap(ctx, 6, line, col, "allocation budget exceeded", file);',
+      "    return false;",
+      "  }",
+      "  if (ctx->budget_total_limit >= 0) {",
+      "    uint64_t lim = (uint64_t)ctx->budget_total_limit;",
+      "    if (ctx->total_alloc_bytes > lim || new_bytes > lim - ctx->total_alloc_bytes) {",
+      '      triad_set_trap(ctx, 6, line, col, "allocation budget exceeded", file);',
+      "      return false;",
+      "    }",
+      "  }",
+      "  if (ctx->budget_live_limit >= 0) {",
+      "    int64_t lim = ctx->budget_live_limit;",
+      "    if (ctx->live_bytes > lim || delta > (uint64_t)(lim - ctx->live_bytes)) {",
+      '      triad_set_trap(ctx, 6, line, col, "allocation budget exceeded", file);',
+      "      return false;",
+      "    }",
+      "  }",
+      "  return true;",
+      "}",
+      "",
+      "static inline TRIAD_UNUSED void triad_ctx_on_alloc(",
+      "  TriadCtx *ctx, const void *ptr, uint64_t bytes, const char *file, int32_t line, int32_t col",
+      ") {",
+      "  ctx->live_allocs++;",
+      "  ctx->live_bytes += (int64_t)bytes;",
+      "  if (ctx->live_bytes > ctx->peak_bytes) ctx->peak_bytes = ctx->live_bytes;",
+      "  ctx->total_allocs++;",
+      "  ctx->total_alloc_bytes += bytes;",
+      "#ifdef TRIAD_TRACK_ALLOCS",
+      "  if (ctx->alloc_sites_len >= ctx->alloc_sites_cap) {",
+      "    uint32_t ncap = ctx->alloc_sites_cap ? ctx->alloc_sites_cap * 2u : 16u;",
+      "    TriadAllocSite *ns = (TriadAllocSite *)triad_realloc(ctx->alloc_sites, (size_t)ncap * sizeof(TriadAllocSite));",
+      "    if (ns) { ctx->alloc_sites = ns; ctx->alloc_sites_cap = ncap; }",
+      "  }",
+      "  if (ctx->alloc_sites_len < ctx->alloc_sites_cap) {",
+      "    ctx->alloc_sites[ctx->alloc_sites_len++] = (TriadAllocSite){ (uintptr_t)ptr, bytes, file, line, col };",
+      "  }",
+      "#else",
+      "  (void)ptr; (void)file; (void)line; (void)col;",
+      "#endif",
+      "}",
+      "",
+      "static inline TRIAD_UNUSED void triad_ctx_on_realloc(",
+      "  TriadCtx *ctx, uintptr_t old_addr, const void *new_ptr, uint64_t old_bytes, uint64_t new_bytes,",
+      "  const char *file, int32_t line, int32_t col",
+      ") {",
+      "  ctx->live_bytes += (int64_t)new_bytes - (int64_t)old_bytes;",
+      "  if (ctx->live_bytes > ctx->peak_bytes) ctx->peak_bytes = ctx->live_bytes;",
+      "  ctx->total_reallocs++;",
+      "  ctx->total_alloc_bytes += new_bytes;",
+      "#ifdef TRIAD_TRACK_ALLOCS",
+      "  uintptr_t new_addr = (uintptr_t)new_ptr;",
+      "  for (uint32_t i = 0u; i < ctx->alloc_sites_len; i++) {",
+      "    if (ctx->alloc_sites[i].addr == old_addr) {",
+      "      ctx->alloc_sites[i] = (TriadAllocSite){ new_addr, new_bytes, file, line, col };",
+      "      return;",
+      "    }",
+      "  }",
+      "  if (ctx->alloc_sites_len >= ctx->alloc_sites_cap) {",
+      "    uint32_t ncap = ctx->alloc_sites_cap ? ctx->alloc_sites_cap * 2u : 16u;",
+      "    TriadAllocSite *ns = (TriadAllocSite *)triad_realloc(ctx->alloc_sites, (size_t)ncap * sizeof(TriadAllocSite));",
+      "    if (ns) { ctx->alloc_sites = ns; ctx->alloc_sites_cap = ncap; }",
+      "  }",
+      "  if (ctx->alloc_sites_len < ctx->alloc_sites_cap) {",
+      "    ctx->alloc_sites[ctx->alloc_sites_len++] = (TriadAllocSite){ new_addr, new_bytes, file, line, col };",
+      "  }",
+      "#else",
+      "  (void)old_addr; (void)new_ptr; (void)file; (void)line; (void)col;",
+      "#endif",
+      "}",
+      "",
+      "static inline TRIAD_UNUSED void triad_ctx_on_free(TriadCtx *ctx, const void *ptr, uint64_t bytes) {",
+      "  ctx->live_allocs--;",
+      "  ctx->live_bytes -= (int64_t)bytes;",
+      "#ifdef TRIAD_TRACK_ALLOCS",
+      "  uintptr_t addr = (uintptr_t)ptr;",
+      "  for (uint32_t i = 0u; i < ctx->alloc_sites_len; i++) {",
+      "    if (ctx->alloc_sites[i].addr == addr) {",
+      "      ctx->alloc_sites[i] = ctx->alloc_sites[--ctx->alloc_sites_len];",
+      "      return;",
+      "    }",
+      "  }",
+      "#else",
+      "  (void)ptr;",
+      "#endif",
       "}",
       "",
       "static inline TRIAD_UNUSED bool triad_ranges_overlap(",
@@ -673,16 +1002,150 @@ export class CTypeRegistry {
   emitTypeDefsAndHelpers(): string {
     const out: string[] = ["/* ---- Registered C Types, Containers, and Drop Helpers ---- */"];
 
+    if (this.usesRing) {
+      out.push(
+        "#ifndef TRIAD_FREESTANDING",
+        "typedef struct TriadRing {",
+        "  _Alignas(64) _Atomic uint32_t head;",
+        "  _Alignas(64) _Atomic uint32_t tail;",
+        "  _Alignas(64) _Atomic uint32_t refcount;",
+        "  uint32_t cap;",
+        "  uint32_t mask;",
+        "  uint32_t elem_size;",
+        "  uint32_t data_off;",
+        "  void *raw_base;",
+        "  uint64_t total_bytes;",
+        "} TriadRing;",
+        "static inline TRIAD_UNUSED void *triad_ring_tag(const TriadRing *r, bool is_tx) {",
+        "  return (void *)((uintptr_t)r | (is_tx ? (uintptr_t)1u : (uintptr_t)2u));",
+        "}",
+        "static inline TRIAD_UNUSED uint64_t triad_ring_half_bytes(uint64_t total, bool is_tx) {",
+        "  uint64_t hi = (total + 1ULL) / 2ULL;",
+        "  return is_tx ? hi : (total - hi);",
+        "}",
+        "static TRIAD_UNUSED TriadRing *triad_ring_create_raw(TriadCtx *ctx, uint32_t cap, uint32_t elem_size, uint32_t elem_align, int32_t line, int32_t col, const char *file) {",
+        "  if (cap == 0u || cap > 0x80000000u || (cap & (cap - 1u)) != 0u) {",
+        '    triad_set_trap(ctx, 14, line, col, "Ring capacity must be a power of 2 in 1..2^31", file);',
+        "    return NULL;",
+        "  }",
+        "  uint32_t a = elem_align < 64u ? 64u : elem_align;",
+        "  uint64_t hdr = ((uint64_t)sizeof(TriadRing) + (uint64_t)a - 1ULL) & ~((uint64_t)a - 1ULL);",
+        "  uint64_t data_bytes = (uint64_t)cap * (uint64_t)elem_size;",
+        "  uint64_t body = hdr + data_bytes;",
+        "  if (body < hdr || body >= 4294967296ULL) {",
+        '    triad_set_trap(ctx, 6, line, col, "allocation size overflow", file);',
+        "    return NULL;",
+        "  }",
+        "  if (!triad_ctx_check_budget_alloc(ctx, body, line, col, file)) return NULL;",
+        "  void *raw = triad_calloc(1u, (size_t)(body + (uint64_t)a));",
+        '  if (!raw) { triad_set_trap(ctx, 6, line, col, "out of memory", file); return NULL; }',
+        "  TriadRing *r = (TriadRing *)(void *)(((uintptr_t)raw + (uintptr_t)a - 1u) & ~((uintptr_t)a - 1u));",
+        "  atomic_init(&r->head, 0u);",
+        "  atomic_init(&r->tail, 0u);",
+        "  atomic_init(&r->refcount, 2u);",
+        "  r->cap = cap;",
+        "  r->mask = cap - 1u;",
+        "  r->elem_size = elem_size;",
+        "  r->data_off = (uint32_t)hdr;",
+        "  r->raw_base = raw;",
+        "  r->total_bytes = body;",
+        "  triad_ctx_on_alloc(ctx, triad_ring_tag(r, true), triad_ring_half_bytes(body, true), file, line, col);",
+        "  triad_ctx_on_alloc(ctx, triad_ring_tag(r, false), triad_ring_half_bytes(body, false), file, line, col);",
+        "  return r;",
+        "}",
+        "static TRIAD_UNUSED void triad_ring_drop_raw(TriadCtx *ctx, TriadRing *r, bool is_tx) {",
+        "  if (!r) return;",
+        "  triad_ctx_on_free(ctx, triad_ring_tag(r, is_tx), triad_ring_half_bytes(r->total_bytes, is_tx));",
+        "  if (atomic_fetch_sub_explicit(&r->refcount, 1u, memory_order_acq_rel) == 1u) {",
+        "    triad_free(r->raw_base);",
+        "  }",
+        "}",
+        "static TRIAD_UNUSED void triad_ring_reclaim_raw(TriadRing *r) {",
+        "  if (!r) return;",
+        "  if (atomic_fetch_sub_explicit(&r->refcount, 1u, memory_order_acq_rel) == 1u) {",
+        "    triad_free(r->raw_base);",
+        "  }",
+        "}",
+        "static TRIAD_UNUSED void triad_ring_untrack_raw(TriadCtx *ctx, const TriadRing *r, bool is_tx) {",
+        "  if (!r) return;",
+        "  triad_ctx_on_free(ctx, triad_ring_tag(r, is_tx), triad_ring_half_bytes(r->total_bytes, is_tx));",
+        "}",
+        "static TRIAD_UNUSED void triad_ring_track_raw(TriadCtx *ctx, const TriadRing *r, bool is_tx, const char *file, int32_t line, int32_t col) {",
+        "  if (!r) return;",
+        "  triad_ctx_on_alloc(ctx, triad_ring_tag(r, is_tx), triad_ring_half_bytes(r->total_bytes, is_tx), file, line, col);",
+        "}",
+        "static TRIAD_UNUSED bool triad_ring_push_raw(TriadRing *r, const void *val_ptr) {",
+        "  if (!r) return false;",
+        "  uint32_t tail = atomic_load_explicit(&r->tail, memory_order_relaxed);",
+        "  uint32_t head = atomic_load_explicit(&r->head, memory_order_acquire);",
+        "  if ((uint32_t)(tail - head) >= r->cap) return false;",
+        "  uint32_t idx = tail & r->mask;",
+        "  if (r->elem_size > 0u) {",
+        "    triad_memcpy((uint8_t *)r + r->data_off + (size_t)idx * (size_t)r->elem_size, val_ptr, (size_t)r->elem_size);",
+        "  }",
+        "  atomic_store_explicit(&r->tail, tail + 1u, memory_order_release);",
+        "  return true;",
+        "}",
+        "static TRIAD_UNUSED bool triad_ring_pop_raw(TriadRing *r, void *out_ptr) {",
+        "  if (!r) return false;",
+        "  uint32_t head = atomic_load_explicit(&r->head, memory_order_relaxed);",
+        "  uint32_t tail = atomic_load_explicit(&r->tail, memory_order_acquire);",
+        "  if (head == tail) return false;",
+        "  uint32_t idx = head & r->mask;",
+        "  if (r->elem_size > 0u) {",
+        "    triad_memcpy(out_ptr, (const uint8_t *)r + r->data_off + (size_t)idx * (size_t)r->elem_size, (size_t)r->elem_size);",
+        "  }",
+        "  atomic_store_explicit(&r->head, head + 1u, memory_order_release);",
+        "  return true;",
+        "}",
+        "#else",
+        "static inline TRIAD_UNUSED void *triad_ring_tag_wasm(uint32_t id, bool is_tx) {",
+        "  return (void *)(uintptr_t)(((id) << 2) | (is_tx ? 1u : 2u));",
+        "}",
+        "static inline TRIAD_UNUSED uint64_t triad_ring_half_bytes_wasm(uint64_t total, bool is_tx) {",
+        "  uint64_t hi = (total + 1ULL) / 2ULL;",
+        "  return is_tx ? hi : (total - hi);",
+        "}",
+        "static TRIAD_UNUSED uint32_t triad_ring_create_wasm(TriadCtx *ctx, uint32_t cap, uint32_t elem_size, uint32_t elem_align, int32_t line, int32_t col, const char *file) {",
+        "  if (cap == 0u || cap > 0x80000000u || (cap & (cap - 1u)) != 0u) {",
+        '    triad_set_trap(ctx, 14, line, col, "Ring capacity must be a power of 2 in 1..2^31", file);',
+        "    return 0u;",
+        "  }",
+        "  uint64_t body = 192ULL + (uint64_t)cap * (uint64_t)elem_size;",
+        "  if (body >= 4294967296ULL) {",
+        '    triad_set_trap(ctx, 6, line, col, "allocation size overflow", file);',
+        "    return 0u;",
+        "  }",
+        "  if (!triad_ctx_check_budget_alloc(ctx, body, line, col, file)) return 0u;",
+        "  uint32_t id = triad_host_ring_create(cap, elem_size, elem_align);",
+        '  if (id == 0u) { triad_set_trap(ctx, 6, line, col, "out of memory", file); return 0u; }',
+        "  triad_ctx_on_alloc(ctx, triad_ring_tag_wasm(id, true), triad_ring_half_bytes_wasm(body, true), file, line, col);",
+        "  triad_ctx_on_alloc(ctx, triad_ring_tag_wasm(id, false), triad_ring_half_bytes_wasm(body, false), file, line, col);",
+        "  return id;",
+        "}",
+        "#endif",
+        "",
+      );
+    }
+
     // 1. Emit struct typedefs in topological order
     for (const lay of this.ordered) {
       const t = lay.ty;
       if (t.k === "arena") {
         out.push(
+          "#define TRIAD_ARENA_MAX_DEPTH 16u",
+          "#define TRIAD_ARENA_HEADER_SIZE 144u",
+          "typedef struct {",
+          "  uint64_t next_gen;",
+          "  uint64_t epoch_at[TRIAD_ARENA_MAX_DEPTH + 1u];",
+          "} triad_arena_meta;",
+          '_Static_assert(sizeof(triad_arena_meta) == TRIAD_ARENA_HEADER_SIZE, "triad_arena_meta size mismatch");',
+          '_Static_assert((TRIAD_ARENA_HEADER_SIZE % 16u) == 0u, "TRIAD_ARENA_HEADER_SIZE must be 16B aligned");',
           "typedef struct {",
           "  uint8_t *buf;",
           "  uint32_t cap;",
           "  uint32_t offset;",
-          "  uint32_t gen;",
+          "  uint32_t depth;",
           "  uint32_t id;",
           "} triad_arena;",
           "",
@@ -693,8 +1156,19 @@ export class CTypeRegistry {
           "  uint32_t arena_id;",
           "  uint32_t offset;",
           "  uint32_t len;",
-          "  uint32_t gen;",
+          "  uint32_t depth;",
+          "  uint64_t gen;",
           "} triad_arenabuf;",
+          "",
+        );
+      } else if (t.k === "arenaMark") {
+        out.push(
+          "typedef struct {",
+          "  uint32_t arena_id;",
+          "  uint32_t offset;",
+          "  uint32_t depth;",
+          "  uint64_t gen;",
+          "} triad_arenamark;",
           "",
         );
       } else if (t.k === "slice") {
@@ -724,7 +1198,27 @@ export class CTypeRegistry {
           "  uint32_t len;",
           "  uint32_t cap;",
           "  uint32_t id;",
+          "  uint32_t alloc_bytes;",
           `} ${lay.cName};`,
+          "",
+        );
+      } else if (t.k === "ptr") {
+        if (t.inner.k === "fn") {
+          out.push(`typedef ${cDecl(t, lay.cName)};`, "");
+        } else if (t.inner.k === "void") {
+          out.push(`typedef ${t.isConst ? "const " : ""}void *${lay.cName};`, "");
+        } else {
+          out.push(`typedef ${t.isConst ? "const " : ""}${this.cValType(t.inner)} *${lay.cName};`, "");
+        }
+      } else if (t.k === "chandle") {
+        out.push(`typedef struct { ${this.cValType(ptrT(t.inner))} ptr; } ${lay.cName};`, "");
+      } else if (t.k === "ringTx" || t.k === "ringRx") {
+        out.push(
+          "#ifndef TRIAD_FREESTANDING",
+          `typedef struct { TriadRing *ring; } ${lay.cName};`,
+          "#else",
+          `typedef struct { uint32_t ring_id; uint32_t cap; } ${lay.cName};`,
+          "#endif",
           "",
         );
       } else if (t.k === "record") {
@@ -793,6 +1287,10 @@ export class CTypeRegistry {
         this.emitPoolHelpers(lay, lay.ty, out);
       } else if (lay.ty.k === "arena") {
         this.emitArenaBaseHelpers(out);
+      } else if (lay.ty.k === "ringTx") {
+        this.emitRingTxHelpers(lay, lay.ty, out);
+      } else if (lay.ty.k === "ringRx") {
+        this.emitRingRxHelpers(lay, lay.ty, out);
       }
     }
 
@@ -810,14 +1308,16 @@ export class CTypeRegistry {
     const countName = `triad_count_allocs_${lay.id}`;
 
     if (t.k === "vec") {
+      const E = this.cValType(t.elem);
       out.push(
         `static TRIAD_UNUSED void ${dropName}(TriadCtx *ctx, ${T} *v) {`,
         "  if (v->data) {",
+        `    uint64_t bytes = (uint64_t)v->cap * (uint64_t)sizeof(${E});`,
+        "    triad_ctx_on_free(ctx, v->data, bytes);",
         "    triad_free(v->data);",
         "    v->data = NULL;",
         "    v->len = 0u;",
         "    v->cap = 0u;",
-        "    ctx->live_allocs--;",
         "  }",
         "}",
         `static TRIAD_UNUSED int64_t ${countName}(const ${T} *v) {`,
@@ -832,9 +1332,9 @@ export class CTypeRegistry {
       out.push(
         `static TRIAD_UNUSED void ${dropName}(TriadCtx *ctx, ${T} *p) {`,
         "  if (p->buf) {",
+        "    triad_ctx_on_free(ctx, p->buf, (uint64_t)p->alloc_bytes);",
         "    triad_free(p->buf);",
         `    *p = (${T}){0};`,
-        "    ctx->live_allocs--;",
         "  }",
         "}",
         `static TRIAD_UNUSED int64_t ${countName}(const ${T} *p) {`,
@@ -849,13 +1349,60 @@ export class CTypeRegistry {
       out.push(
         `static TRIAD_UNUSED void ${dropName}(TriadCtx *ctx, triad_arena *a) {`,
         "  if (a->buf) {",
+        "    triad_ctx_on_free(ctx, a->buf, (uint64_t)a->cap);",
         "    triad_free(a->buf);",
         "    *a = (triad_arena){0};",
-        "    ctx->live_allocs--;",
         "  }",
         "}",
         `static TRIAD_UNUSED int64_t ${countName}(const triad_arena *a) {`,
         "  return a->buf ? 1 : 0;",
+        "}",
+        "",
+      );
+      return;
+    }
+
+    if (t.k === "chandle") {
+      out.push(
+        `static TRIAD_UNUSED void ${dropName}(TriadCtx *ctx, ${T} *h) {`,
+        "  (void)ctx;",
+        "  h->ptr = NULL;",
+        "}",
+        `static TRIAD_UNUSED int64_t ${countName}(const ${T} *h) {`,
+        "  (void)h;",
+        "  return 0;",
+        "}",
+        "",
+      );
+      return;
+    }
+
+    if (t.k === "ringTx" || t.k === "ringRx") {
+      const isTx = t.k === "ringTx";
+      const E = this.cValType(t.elem);
+      out.push(
+        `static TRIAD_UNUSED void ${dropName}(TriadCtx *ctx, ${T} *r) {`,
+        "#ifndef TRIAD_FREESTANDING",
+        "  if (r->ring) {",
+        `    triad_ring_drop_raw(ctx, r->ring, ${isTx ? "true" : "false"});`,
+        "    r->ring = NULL;",
+        "  }",
+        "#else",
+        "  if (r->ring_id) {",
+        `    uint64_t body = 192ULL + (uint64_t)r->cap * (uint64_t)sizeof(${E});`,
+        `    triad_ctx_on_free(ctx, triad_ring_tag_wasm(r->ring_id, ${isTx ? "true" : "false"}), triad_ring_half_bytes_wasm(body, ${isTx ? "true" : "false"}));`,
+        `    triad_host_ring_drop(r->ring_id, ${isTx ? "1u" : "0u"});`,
+        "    r->ring_id = 0u;",
+        "    r->cap = 0u;",
+        "  }",
+        "#endif",
+        "}",
+        `static TRIAD_UNUSED int64_t ${countName}(const ${T} *r) {`,
+        "#ifndef TRIAD_FREESTANDING",
+        "  return r->ring ? 1 : 0;",
+        "#else",
+        "  return r->ring_id ? 1 : 0;",
+        "#endif",
         "}",
         "",
       );
@@ -869,7 +1416,7 @@ export class CTypeRegistry {
         const f = ownedFields[i]!;
         out.push(`  ${this.dropFnName(f.type)!}(ctx, &v->${cFieldName(f.name)});`);
       }
-      out.push("  memset(v, 0, sizeof(*v));", "}");
+      out.push("  triad_memset(v, 0, sizeof(*v));", "}");
       out.push(`static TRIAD_UNUSED int64_t ${countName}(const ${T} *v) {`, "  (void)v;", "  int64_t n = 0;");
       for (const f of ownedFields) {
         out.push(`  n += ${this.countAllocsFnName(f.type)!}(&v->${cFieldName(f.name)});`);
@@ -885,7 +1432,7 @@ export class CTypeRegistry {
         `static TRIAD_UNUSED void ${dropName}(TriadCtx *ctx, ${T} *v) {`,
         "  if (v->some) {",
         `    ${innerDrop}(ctx, &v->val);`,
-        "    memset(v, 0, sizeof(*v));",
+        "    triad_memset(v, 0, sizeof(*v));",
         "  }",
         "}",
         `static TRIAD_UNUSED int64_t ${countName}(const ${T} *v) {`,
@@ -904,7 +1451,7 @@ export class CTypeRegistry {
       out.push(`static TRIAD_UNUSED void ${dropName}(TriadCtx *ctx, ${T} *v) {`, "  (void)ctx;");
       if (okDrop) out.push(`  if (v->tag == 1u) { ${okDrop}(ctx, &v->u.ok); }`);
       if (errDrop) out.push(`  if (v->tag == 2u) { ${errDrop}(ctx, &v->u.err); }`);
-      out.push("  memset(v, 0, sizeof(*v));", "}");
+      out.push("  triad_memset(v, 0, sizeof(*v));", "}");
       out.push(`static TRIAD_UNUSED int64_t ${countName}(const ${T} *v) {`, "  (void)v;");
       if (okCount) out.push(`  if (v->tag == 1u) return ${okCount}(&v->u.ok);`);
       if (errCount) out.push(`  if (v->tag == 2u) return ${errCount}(&v->u.err);`);
@@ -925,7 +1472,7 @@ export class CTypeRegistry {
         }
         out.push("      break;");
       }
-      out.push("    default: break;", "  }", "  memset(v, 0, sizeof(*v));", "}");
+      out.push("    default: break;", "  }", "  triad_memset(v, 0, sizeof(*v));", "}");
       out.push(`static TRIAD_UNUSED int64_t ${countName}(const ${T} *v) {`, "  (void)v;", "  int64_t n = 0;");
       out.push("  switch (v->tag) {");
       for (let i = 0; i < t.variants.length; i++) {
@@ -962,6 +1509,20 @@ export class CTypeRegistry {
       `static TRIAD_UNUSED void ${pfx}_fill(${S} s, ${E} val) {`,
       "  for (uint32_t i = 0u; i < s.len; i++) s.data[i] = val;",
       "}",
+      `static TRIAD_UNUSED void ${pfx}_fill_zero(${S} s) {`,
+      `  if (s.len > 0u) triad_memset(s.data, 0, (size_t)s.len * sizeof(${E}));`,
+      "}",
+      `static TRIAD_UNUSED void ${pfx}_copy_from(TriadCtx *ctx, ${S} dst, ${S} src, int32_t line, int32_t col, const char *file) {`,
+      '  if (dst.len != src.len) { triad_set_trap(ctx, 2, line, col, "slice length mismatch in copyFrom", file); return; }',
+      "  if (dst.len > 0u) {",
+      `    size_t bytes = (size_t)dst.len * sizeof(${E});`,
+      "    if (triad_ranges_overlap(dst.data, bytes, src.data, bytes)) {",
+      '      triad_set_trap(ctx, 13, line, col, "overlapping slices in copyFrom", file);',
+      "      return;",
+      "    }",
+      "    triad_memcpy(dst.data, src.data, bytes);",
+      "  }",
+      "}",
       `static TRIAD_UNUSED ${S} ${pfx}_borrow(TriadCtx *ctx, ${S} s, uint32_t start, uint32_t end, bool checked, int32_t line, int32_t col, const char *file) {`,
       `  if (checked && (start > end || end > s.len)) { triad_set_trap(ctx, 2, line, col, "slice range out of bounds", file); return (${S}){ NULL, 0u }; }`,
       `  ${E} *base = (s.data && start > 0u) ? (s.data + start) : s.data;`,
@@ -980,17 +1541,20 @@ export class CTypeRegistry {
     const S = this.cValType(sliceT(ty.elem));
     const O = this.cValType(optionT(ty.elem, "undefined"));
     const E = this.cValType(ty.elem);
+    const ez = this.cZeroInit(ty.elem);
     const pfx = `triad_vec_${lay.id}`;
     out.push(
       `static TRIAD_UNUSED ${V} ${pfx}_create(TriadCtx *ctx, uint32_t cap, int32_t line, int32_t col, const char *file) {`,
       "  uint32_t init_cap = cap < 4u ? 4u : cap;",
-      `  if ((uint64_t)init_cap * (uint64_t)sizeof(${E}) >= 4294967296ULL) {`,
+      `  uint64_t bytes = (uint64_t)init_cap * (uint64_t)sizeof(${E});`,
+      "  if (bytes >= 4294967296ULL) {",
       `    triad_set_trap(ctx, 6, line, col, "allocation size overflow", file);`,
       `    return (${V}){ NULL, 0u, 0u };`,
       "  }",
-      `  ${E} *p = (${E} *)triad_malloc((size_t)init_cap * sizeof(${E}));`,
+      `  if (!triad_ctx_check_budget_alloc(ctx, bytes, line, col, file)) return (${V}){ NULL, 0u, 0u };`,
+      `  ${E} *p = (${E} *)triad_malloc((size_t)bytes);`,
       `  if (!p) { triad_set_trap(ctx, 6, line, col, "out of memory", file); return (${V}){ NULL, 0u, 0u }; }`,
-      "  ctx->live_allocs++;",
+      "  triad_ctx_on_alloc(ctx, p, bytes, file, line, col);",
       `  return (${V}){ p, 0u, init_cap };`,
       "}",
       `static TRIAD_UNUSED ${V} ${pfx}_filled(TriadCtx *ctx, uint32_t len, ${E} val, int32_t line, int32_t col, const char *file) {`,
@@ -1000,19 +1564,50 @@ export class CTypeRegistry {
       "  v.len = len;",
       "  return v;",
       "}",
+      `static TRIAD_UNUSED ${V} ${pfx}_filled_zero(TriadCtx *ctx, uint32_t len, int32_t line, int32_t col, const char *file) {`,
+      "  uint32_t init_cap = len < 4u ? 4u : len;",
+      `  uint64_t bytes = (uint64_t)init_cap * (uint64_t)sizeof(${E});`,
+      "  if (bytes >= 4294967296ULL) {",
+      `    triad_set_trap(ctx, 6, line, col, "allocation size overflow", file);`,
+      `    return (${V}){ NULL, 0u, 0u };`,
+      "  }",
+      `  if (!triad_ctx_check_budget_alloc(ctx, bytes, line, col, file)) return (${V}){ NULL, 0u, 0u };`,
+      `  ${E} *p = (${E} *)triad_calloc((size_t)init_cap, sizeof(${E}));`,
+      `  if (!p) { triad_set_trap(ctx, 6, line, col, "out of memory", file); return (${V}){ NULL, 0u, 0u }; }`,
+      "  triad_ctx_on_alloc(ctx, p, bytes, file, line, col);",
+      `  return (${V}){ p, len, init_cap };`,
+      "}",
+      `static TRIAD_UNUSED void ${pfx}_reserve(TriadCtx *ctx, ${V} *v, uint32_t min_cap, int32_t line, int32_t col, const char *file) {`,
+      "  if (min_cap <= v->cap) return;",
+      `  uint64_t new_bytes = (uint64_t)min_cap * (uint64_t)sizeof(${E});`,
+      "  if (new_bytes >= 4294967296ULL) {",
+      `    triad_set_trap(ctx, 6, line, col, "allocation size overflow", file);`,
+      "    return;",
+      "  }",
+      `  uint64_t old_bytes = (uint64_t)v->cap * (uint64_t)sizeof(${E});`,
+      "  if (!triad_ctx_check_budget_realloc(ctx, old_bytes, new_bytes, line, col, file)) return;",
+      `  uintptr_t old_addr = (uintptr_t)v->data;`,
+      `  ${E} *np = (${E} *)triad_realloc(v->data, (size_t)new_bytes);`,
+      `  if (!np) { triad_set_trap(ctx, 6, line, col, "out of memory", file); return; }`,
+      "  triad_ctx_on_realloc(ctx, old_addr, np, old_bytes, new_bytes, file, line, col);",
+      "  v->data = np;",
+      "  v->cap = min_cap;",
+      "}",
       `static TRIAD_UNUSED void ${pfx}_push(TriadCtx *ctx, ${V} *v, ${E} val, int32_t line, int32_t col, const char *file) {`,
       "  if (v->len >= v->cap) {",
       "    uint64_t next64 = v->cap ? (uint64_t)v->cap * 2ULL : 4ULL;",
       `    if (next64 > UINT32_MAX || next64 * (uint64_t)sizeof(${E}) >= 4294967296ULL) {`,
       `      triad_set_trap(ctx, 6, line, col, "allocation size overflow", file); return;`,
       "    }",
-      "    uint32_t next_cap = (uint32_t)next64;",
-      `    ${E} *np = (${E} *)triad_realloc(v->data, (size_t)next_cap * sizeof(${E}));`,
-      `    if (!np) { triad_set_trap(ctx, 6, line, col, "out of memory", file); return; }`,
-      "    v->data = np;",
-      "    v->cap = next_cap;",
+      `    ${pfx}_reserve(ctx, v, (uint32_t)next64, line, col, file);`,
+      "    if (ctx->trap_code) return;",
       "  }",
       "  v->data[v->len++] = val;",
+      "}",
+      `static TRIAD_UNUSED bool ${pfx}_try_push(${V} *v, ${E} val) {`,
+      "  if (v->len >= v->cap) return false;",
+      "  v->data[v->len++] = val;",
+      "  return true;",
       "}",
       `static TRIAD_UNUSED ${O} ${pfx}_pop(${V} *v) {`,
       `  if (v->len == 0u) return (${O}){0};`,
@@ -1022,8 +1617,45 @@ export class CTypeRegistry {
       "  r.val = v->data[v->len];",
       "  return r;",
       "}",
+      `static TRIAD_UNUSED ${E} ${pfx}_swap_remove(TriadCtx *ctx, ${V} *v, uint32_t i, bool checked, int32_t line, int32_t col, const char *file) {`,
+      `  if (checked && i >= v->len) { triad_set_trap(ctx, 2, line, col, "index out of bounds", file); return ${ez}; }`,
+      `  ${E} out = v->data[i];`,
+      "  v->len--;",
+      "  if (i < v->len) v->data[i] = v->data[v->len];",
+      "  return out;",
+      "}",
+      `static TRIAD_UNUSED void ${pfx}_extend_from_slice(TriadCtx *ctx, ${V} *v, ${S} src, int32_t line, int32_t col, const char *file) {`,
+      "  if (src.len == 0u) return;",
+      `  size_t src_bytes = (size_t)src.len * sizeof(${E});`,
+      `  size_t dst_cap_bytes = (size_t)v->cap * sizeof(${E});`,
+      "  if (triad_ranges_overlap(v->data, dst_cap_bytes, src.data, src_bytes)) {",
+      '    triad_set_trap(ctx, 13, line, col, "overlapping slice in extendFromSlice", file);',
+      "    return;",
+      "  }",
+      "  uint64_t need64 = (uint64_t)v->len + (uint64_t)src.len;",
+      `  if (need64 > UINT32_MAX || need64 * (uint64_t)sizeof(${E}) >= 4294967296ULL) {`,
+      `    triad_set_trap(ctx, 6, line, col, "allocation size overflow", file);`,
+      "    return;",
+      "  }",
+      "  uint32_t need_len = (uint32_t)need64;",
+      "  if (need_len > v->cap) {",
+      "    uint64_t dbl = v->cap ? (uint64_t)v->cap * 2ULL : 4ULL;",
+      `    uint32_t next_cap = (dbl > UINT32_MAX || dbl * (uint64_t)sizeof(${E}) >= 4294967296ULL || dbl < need64) ? need_len : (uint32_t)dbl;`,
+      `    ${pfx}_reserve(ctx, v, next_cap, line, col, file);`,
+      "    if (ctx->trap_code) return;",
+      "  }",
+      "  triad_memcpy(v->data + v->len, src.data, src_bytes);",
+      "  v->len = need_len;",
+      "}",
       `static TRIAD_UNUSED void ${pfx}_clear(${V} *v) { v->len = 0u; }`,
       `static inline TRIAD_UNUSED ${S} ${pfx}_as_slice(const ${V} *v) { return (${S}){ v->data, v->len }; }`,
+      `static TRIAD_UNUSED ${V} ${pfx}_restore(TriadCtx *ctx, const void *src, uint32_t len, uint32_t cap, int32_t line, int32_t col, const char *file) {`,
+      `  if (len > cap) { triad_set_trap(ctx, 3, line, col, "invalid transferred Vec", file); return (${V}){ NULL, 0u, 0u }; }`,
+      `  ${V} v = ${pfx}_create(ctx, cap, line, col, file);`,
+      `  if (ctx->trap_code) return (${V}){ NULL, 0u, 0u };`,
+      `  if (len > 0u) { triad_memcpy(v.data, src, (size_t)len * sizeof(${E})); v.len = len; }`,
+      "  return v;",
+      "}",
       "",
     );
   }
@@ -1041,7 +1673,7 @@ export class CTypeRegistry {
     const pfx = `triad_pool_${lay.id}`;
     out.push(
       `static TRIAD_UNUSED ${P} ${pfx}_create(TriadCtx *ctx, uint32_t cap, int32_t line, int32_t col, const char *file) {`,
-      "  if (ctx->next_container_id == UINT32_MAX) {",
+      "  if ((ctx->next_container_id & 0xFFFFFu) == 0xFFFFFu) {",
       `    triad_set_trap(ctx, 6, line, col, "container id overflow", file);`,
       `    return (${P}){0};`,
       "  }",
@@ -1055,6 +1687,7 @@ export class CTypeRegistry {
       `    triad_set_trap(ctx, 6, line, col, "allocation size overflow", file);`,
       `    return (${P}){0};`,
       "  }",
+      `  if (!triad_ctx_check_budget_alloc(ctx, total, line, col, file)) return (${P}){0};`,
       "  size_t alloc_sz = total == 0ULL ? 1u : (size_t)total;",
       "  uint8_t *raw = (uint8_t *)triad_malloc(alloc_sz);",
       `  if (!raw) { triad_set_trap(ctx, 6, line, col, "out of memory", file); return (${P}){0}; }`,
@@ -1062,19 +1695,20 @@ export class CTypeRegistry {
       "  p.buf = raw;",
       "  p.cap = cap;",
       "  p.id = ++ctx->next_container_id;",
+      "  p.alloc_bytes = (uint32_t)total;",
       "  if (cap > 0u) {",
       `    p.values = (${E} *)(void *)raw;`,
       "    p.gens = (uint32_t *)(void *)(raw + off_gens);",
       "    p.free_stack = (uint32_t *)(void *)(raw + off_free);",
       "    p.used = raw + off_used;",
-      "    memset(p.used, 0, (size_t)cap);",
+      "    triad_memset(p.used, 0, (size_t)cap);",
       "    for (uint32_t i = 0u; i < cap; i++) {",
       "      p.gens[i] = 1u;",
       "      p.free_stack[i] = cap - 1u - i;",
       "    }",
       "    p.free_top = cap;",
       "  }",
-      "  ctx->live_allocs++;",
+      "  triad_ctx_on_alloc(ctx, raw, total, file, line, col);",
       "  return p;",
       "}",
       `static TRIAD_UNUSED bool ${pfx}_has(const ${P} *p, ${H} h) {`,
@@ -1110,27 +1744,152 @@ export class CTypeRegistry {
       "  }",
       "  return val;",
       "}",
+      `static TRIAD_UNUSED void ${pfx}_clear(${P} *p) {`,
+      "  if (!p->buf || p->len == 0u) return;",
+      "  for (uint32_t i = 0u; i < p->cap; i++) {",
+      "    if (p->used[i] != 0u) {",
+      "      p->used[i] = 0u;",
+      "      if (p->gens[i] < UINT32_MAX) {",
+      "        p->gens[i]++;",
+      "        p->free_stack[p->free_top++] = i;",
+      "      }",
+      "    }",
+      "  }",
+      "  p->len = 0u;",
+      "}",
+      `static TRIAD_UNUSED ${OH} ${pfx}_first_handle(const ${P} *p) {`,
+      `  if (!p->buf || p->len == 0u) return (${OH}){0};`,
+      "  for (uint32_t i = 0u; i < p->cap; i++) {",
+      "    if (p->used[i] != 0u) {",
+      `      ${OH} r = {0};`,
+      "      r.some = true;",
+      `      r.val = (${H}){ p->id, i, p->gens[i] };`,
+      "      return r;",
+      "    }",
+      "  }",
+      `  return (${OH}){0};`,
+      "}",
+      `static TRIAD_UNUSED ${OH} ${pfx}_next_handle(TriadCtx *ctx, const ${P} *p, ${H} h, int32_t line, int32_t col, const char *file) {`,
+      "  if (!p->buf || h.pool_id != p->id || h.index >= p->cap || h.gen == 0u) {",
+      `    triad_set_trap(ctx, 11, line, col, "invalid Pool handle", file);`,
+      `    return (${OH}){0};`,
+      "  }",
+      "  for (uint32_t i = h.index + 1u; i < p->cap; i++) {",
+      "    if (p->used[i] != 0u) {",
+      `      ${OH} r = {0};`,
+      "      r.some = true;",
+      `      r.val = (${H}){ p->id, i, p->gens[i] };`,
+      "      return r;",
+      "    }",
+      "  }",
+      `  return (${OH}){0};`,
+      "}",
+      `static TRIAD_UNUSED ${P} ${pfx}_restore(TriadCtx *ctx, const void *src, uint32_t alloc_bytes, uint32_t cap, uint32_t len, uint32_t free_top, uint32_t id, int32_t line, int32_t col, const char *file) {`,
+      `  uint64_t val_bytes = (uint64_t)cap * (uint64_t)sizeof(${E});`,
+      "  uint64_t align_u32 = (uint64_t)_Alignof(uint32_t);",
+      "  uint64_t off_gens = (val_bytes + align_u32 - 1ULL) & ~(align_u32 - 1ULL);",
+      "  uint64_t off_free = off_gens + (uint64_t)cap * (uint64_t)sizeof(uint32_t);",
+      "  uint64_t off_used = off_free + (uint64_t)cap * (uint64_t)sizeof(uint32_t);",
+      "  uint64_t total = off_used + (uint64_t)cap;",
+      `  if (total != (uint64_t)alloc_bytes || len > cap || free_top > cap) { triad_set_trap(ctx, 3, line, col, "invalid transferred Pool", file); return (${P}){0}; }`,
+      `  if (!triad_ctx_check_budget_alloc(ctx, total, line, col, file)) return (${P}){0};`,
+      "  size_t alloc_sz = total == 0ULL ? 1u : (size_t)total;",
+      "  uint8_t *raw = (uint8_t *)triad_malloc(alloc_sz);",
+      `  if (!raw) { triad_set_trap(ctx, 6, line, col, "out of memory", file); return (${P}){0}; }`,
+      "  if (total > 0ULL && src) triad_memcpy(raw, src, (size_t)total);",
+      `  ${P} p = {0};`,
+      "  p.buf = raw;",
+      "  p.cap = cap;",
+      "  p.len = len;",
+      "  p.free_top = free_top;",
+      "  p.id = id;",
+      "  p.alloc_bytes = alloc_bytes;",
+      "  if ((id & 0xFFF00000u) == (ctx->next_container_id & 0xFFF00000u) && id > ctx->next_container_id) ctx->next_container_id = id;",
+      "  if (cap > 0u) {",
+      `    p.values = (${E} *)(void *)raw;`,
+      "    p.gens = (uint32_t *)(void *)(raw + off_gens);",
+      "    p.free_stack = (uint32_t *)(void *)(raw + off_free);",
+      "    p.used = raw + off_used;",
+      "  }",
+      "  triad_ctx_on_alloc(ctx, raw, total, file, line, col);",
+      "  return p;",
+      "}",
       "",
     );
   }
 
   private emitArenaBaseHelpers(out: string[]): void {
+    const OM = this.cValType(optionT(ARENA_MARK_T, "undefined"));
     out.push(
       "static TRIAD_UNUSED triad_arena triad_arena_create(TriadCtx *ctx, uint32_t bytes, int32_t line, int32_t col, const char *file) {",
-      "  if (ctx->next_container_id == UINT32_MAX) {",
+      "  if ((ctx->next_container_id & 0xFFFFFu) == 0xFFFFFu) {",
       '    triad_set_trap(ctx, 6, line, col, "container id overflow", file);',
       "    return (triad_arena){0};",
       "  }",
-      "  size_t alloc_sz = bytes == 0u ? 1u : (size_t)bytes;",
-      "  uint8_t *p = (uint8_t *)triad_malloc(alloc_sz);",
+      "  uint64_t total = (uint64_t)TRIAD_ARENA_HEADER_SIZE + (uint64_t)bytes;",
+      "  if (total >= 4294967296ULL) {",
+      '    triad_set_trap(ctx, 6, line, col, "allocation size overflow", file);',
+      "    return (triad_arena){0};",
+      "  }",
+      "  if (!triad_ctx_check_budget_alloc(ctx, (uint64_t)bytes, line, col, file)) return (triad_arena){0};",
+      "  uint8_t *p = (uint8_t *)triad_malloc((size_t)total);",
       '  if (!p) { triad_set_trap(ctx, 6, line, col, "out of memory", file); return (triad_arena){0}; }',
-      "  ctx->live_allocs++;",
-      "  return (triad_arena){ p, bytes, 0u, 1u, ++ctx->next_container_id };",
+      "  triad_arena_meta *meta = (triad_arena_meta *)(void *)p;",
+      "  triad_memset(meta, 0, sizeof(*meta));",
+      "  meta->next_gen = 1ULL;",
+      "  meta->epoch_at[0] = 1ULL;",
+      "  triad_ctx_on_alloc(ctx, p, (uint64_t)bytes, file, line, col);",
+      "  return (triad_arena){ p, bytes, 0u, 0u, ++ctx->next_container_id };",
       "}",
       "static TRIAD_UNUSED void triad_arena_reset(triad_arena *a) {",
+      "  if (!a->buf) return;",
+      "  triad_arena_meta *meta = (triad_arena_meta *)(void *)a->buf;",
       "  a->offset = 0u;",
-      "  a->gen++;",
-      "  if (a->gen == 0u) a->gen = 1u;",
+      "  a->depth = 0u;",
+      "  meta->epoch_at[0] = ++meta->next_gen;",
+      "}",
+      `static TRIAD_UNUSED ${OM} triad_arena_mark(triad_arena *a) {`,
+      `  if (!a->buf || a->depth >= TRIAD_ARENA_MAX_DEPTH) return (${OM}){0};`,
+      "  triad_arena_meta *meta = (triad_arena_meta *)(void *)a->buf;",
+      "  uint32_t new_depth = a->depth + 1u;",
+      "  uint64_t gen = ++meta->next_gen;",
+      "  a->depth = new_depth;",
+      "  meta->epoch_at[new_depth] = gen;",
+      `  ${OM} r = {0};`,
+      "  r.some = true;",
+      "  r.val = (triad_arenamark){ a->id, a->offset, new_depth, gen };",
+      "  return r;",
+      "}",
+      "static TRIAD_UNUSED void triad_arena_rewind(TriadCtx *ctx, triad_arena *a, triad_arenamark m, int32_t line, int32_t col, const char *file) {",
+      "  if (!a->buf || m.arena_id != a->id || m.depth == 0u || m.depth > a->depth || m.depth > TRIAD_ARENA_MAX_DEPTH || m.offset > a->offset) {",
+      '    triad_set_trap(ctx, 12, line, col, "invalid ArenaMark", file);',
+      "    return;",
+      "  }",
+      "  const triad_arena_meta *meta = (const triad_arena_meta *)(const void *)a->buf;",
+      "  if (meta->epoch_at[m.depth] != m.gen) {",
+      '    triad_set_trap(ctx, 12, line, col, "invalid ArenaMark", file);',
+      "    return;",
+      "  }",
+      "  a->offset = m.offset;",
+      "  a->depth = m.depth - 1u;",
+      "}",
+      "static TRIAD_UNUSED triad_arena triad_arena_restore(TriadCtx *ctx, const void *src, uint32_t cap, uint32_t offset, uint32_t depth, uint32_t id, int32_t line, int32_t col, const char *file) {",
+      "  if (offset > cap || depth > TRIAD_ARENA_MAX_DEPTH) {",
+      '    triad_set_trap(ctx, 3, line, col, "invalid transferred Arena", file);',
+      "    return (triad_arena){0};",
+      "  }",
+      "  uint64_t total = (uint64_t)TRIAD_ARENA_HEADER_SIZE + (uint64_t)cap;",
+      "  if (total >= 4294967296ULL) {",
+      '    triad_set_trap(ctx, 6, line, col, "allocation size overflow", file);',
+      "    return (triad_arena){0};",
+      "  }",
+      "  if (!triad_ctx_check_budget_alloc(ctx, (uint64_t)cap, line, col, file)) return (triad_arena){0};",
+      "  uint8_t *p = (uint8_t *)triad_malloc((size_t)total);",
+      '  if (!p) { triad_set_trap(ctx, 6, line, col, "out of memory", file); return (triad_arena){0}; }',
+      "  if (src) triad_memcpy(p, src, (size_t)total);",
+      "  if ((id & 0xFFF00000u) == (ctx->next_container_id & 0xFFF00000u) && id > ctx->next_container_id) ctx->next_container_id = id;",
+      "  triad_ctx_on_alloc(ctx, p, (uint64_t)cap, file, line, col);",
+      "  return (triad_arena){ p, cap, offset, depth, id };",
       "}",
       "",
     );
@@ -1144,23 +1903,47 @@ export class CTypeRegistry {
     const viewFn = this.arenaViewFnName(elem);
     out.push(
       `static TRIAD_UNUSED ${OB} ${allocFn}(triad_arena *a, uint32_t len, ${E} init) {`,
+      `  if (!a->buf) return (${OB}){0};`,
       `  uint64_t align = (uint64_t)_Alignof(${E});`,
       "  uint64_t aligned = ((uint64_t)a->offset + align - 1ULL) & ~(align - 1ULL);",
       `  uint64_t need = (uint64_t)len * (uint64_t)sizeof(${E});`,
       "  uint64_t end = aligned + need;",
       `  if (end < aligned || end > (uint64_t)a->cap) return (${OB}){0};`,
       "  if (len > 0u) {",
-      `    ${E} *dst = (${E} *)(void *)(a->buf + aligned);`,
+      `    ${E} *dst = (${E} *)(void *)(a->buf + TRIAD_ARENA_HEADER_SIZE + aligned);`,
       "    for (uint32_t i = 0u; i < len; i++) dst[i] = init;",
       "  }",
       "  a->offset = (uint32_t)end;",
+      "  const triad_arena_meta *meta = (const triad_arena_meta *)(const void *)a->buf;",
       `  ${OB} r = {0};`,
       "  r.some = true;",
-      "  r.val = (triad_arenabuf){ a->id, (uint32_t)aligned, len, a->gen };",
+      "  r.val = (triad_arenabuf){ a->id, (uint32_t)aligned, len, a->depth, meta->epoch_at[a->depth] };",
+      "  return r;",
+      "}",
+      `static TRIAD_UNUSED ${OB} ${allocFn}_zero(triad_arena *a, uint32_t len) {`,
+      `  if (!a->buf) return (${OB}){0};`,
+      `  uint64_t align = (uint64_t)_Alignof(${E});`,
+      "  uint64_t aligned = ((uint64_t)a->offset + align - 1ULL) & ~(align - 1ULL);",
+      `  uint64_t need = (uint64_t)len * (uint64_t)sizeof(${E});`,
+      "  uint64_t end = aligned + need;",
+      `  if (end < aligned || end > (uint64_t)a->cap) return (${OB}){0};`,
+      "  if (len > 0u) {",
+      "    triad_memset(a->buf + TRIAD_ARENA_HEADER_SIZE + aligned, 0, (size_t)need);",
+      "  }",
+      "  a->offset = (uint32_t)end;",
+      "  const triad_arena_meta *meta = (const triad_arena_meta *)(const void *)a->buf;",
+      `  ${OB} r = {0};`,
+      "  r.some = true;",
+      "  r.val = (triad_arenabuf){ a->id, (uint32_t)aligned, len, a->depth, meta->epoch_at[a->depth] };",
       "  return r;",
       "}",
       `static TRIAD_UNUSED ${S} ${viewFn}(TriadCtx *ctx, const triad_arena *a, triad_arenabuf buf, int32_t line, int32_t col, const char *file) {`,
-      "  if (!a->buf || buf.arena_id != a->id || buf.gen != a->gen) {",
+      "  if (!a->buf || buf.arena_id != a->id || buf.depth > a->depth || buf.depth > TRIAD_ARENA_MAX_DEPTH) {",
+      `    triad_set_trap(ctx, 12, line, col, "invalid ArenaBuf", file);`,
+      `    return (${S}){ NULL, 0u };`,
+      "  }",
+      "  const triad_arena_meta *meta = (const triad_arena_meta *)(const void *)a->buf;",
+      "  if (meta->epoch_at[buf.depth] != buf.gen) {",
       `    triad_set_trap(ctx, 12, line, col, "invalid ArenaBuf", file);`,
       `    return (${S}){ NULL, 0u };`,
       "  }",
@@ -1169,8 +1952,91 @@ export class CTypeRegistry {
       `    triad_set_trap(ctx, 12, line, col, "invalid ArenaBuf", file);`,
       `    return (${S}){ NULL, 0u };`,
       "  }",
-      `  ${E} *ptr = buf.len > 0u ? (${E} *)(void *)(a->buf + buf.offset) : NULL;`,
+      `  ${E} *ptr = buf.len > 0u ? (${E} *)(void *)(a->buf + TRIAD_ARENA_HEADER_SIZE + buf.offset) : NULL;`,
       `  return (${S}){ ptr, buf.len };`,
+      "}",
+      "",
+    );
+  }
+
+  private emitRingTxHelpers(
+    lay: RegisteredLayout,
+    ty: Extract<StrictType, { readonly k: "ringTx" }>,
+    out: string[],
+  ): void {
+    const T = lay.cName;
+    const E = this.cValType(ty.elem);
+    const pfx = `triad_ring_tx_${lay.id}`;
+    out.push(
+      `static TRIAD_UNUSED uint32_t ${pfx}_cap(const ${T} *r) {`,
+      "#ifndef TRIAD_FREESTANDING",
+      "  return r->ring ? r->ring->cap : 0u;",
+      "#else",
+      "  return r->cap;",
+      "#endif",
+      "}",
+      `static TRIAD_UNUSED bool ${pfx}_push(${T} *r, ${E} val) {`,
+      "#ifndef TRIAD_FREESTANDING",
+      "  return triad_ring_push_raw(r->ring, &val);",
+      "#else",
+      `  return r->ring_id ? (triad_host_ring_push(r->ring_id, &val, (uint32_t)sizeof(${E})) != 0u) : false;`,
+      "#endif",
+      "}",
+      "",
+    );
+    const pairLay = this.layoutOf(ringPairT(ty.elem));
+    if (pairLay) {
+      const P = pairLay.cName;
+      out.push(
+        `static TRIAD_UNUSED ${P} ${pfx}_create_pair(TriadCtx *ctx, uint32_t cap, int32_t line, int32_t col, const char *file) {`,
+        "#ifndef TRIAD_FREESTANDING",
+        `  TriadRing *r = triad_ring_create_raw(ctx, cap, (uint32_t)sizeof(${E}), (uint32_t)_Alignof(${E}), line, col, file);`,
+        `  if (!r) return (${P}){0};`,
+        `  ${P} p = {0};`,
+        "  p.f_tx.ring = r;",
+        "  p.f_rx.ring = r;",
+        "  return p;",
+        "#else",
+        `  uint32_t id = triad_ring_create_wasm(ctx, cap, (uint32_t)sizeof(${E}), (uint32_t)_Alignof(${E}), line, col, file);`,
+        `  if (!id) return (${P}){0};`,
+        `  ${P} p = {0};`,
+        "  p.f_tx.ring_id = id;",
+        "  p.f_tx.cap = cap;",
+        "  p.f_rx.ring_id = id;",
+        "  p.f_rx.cap = cap;",
+        "  return p;",
+        "#endif",
+        "}",
+        "",
+      );
+    }
+  }
+
+  private emitRingRxHelpers(
+    lay: RegisteredLayout,
+    ty: Extract<StrictType, { readonly k: "ringRx" }>,
+    out: string[],
+  ): void {
+    const T = lay.cName;
+    const E = this.cValType(ty.elem);
+    const OE = this.cValType(optionT(ty.elem, "undefined"));
+    const pfx = `triad_ring_rx_${lay.id}`;
+    out.push(
+      `static TRIAD_UNUSED uint32_t ${pfx}_cap(const ${T} *r) {`,
+      "#ifndef TRIAD_FREESTANDING",
+      "  return r->ring ? r->ring->cap : 0u;",
+      "#else",
+      "  return r->cap;",
+      "#endif",
+      "}",
+      `static TRIAD_UNUSED ${OE} ${pfx}_pop(${T} *r) {`,
+      `  ${OE} out = {0};`,
+      "#ifndef TRIAD_FREESTANDING",
+      "  if (triad_ring_pop_raw(r->ring, &out.val)) out.some = true;",
+      "#else",
+      `  if (r->ring_id && triad_host_ring_pop(r->ring_id, &out.val, (uint32_t)sizeof(${E})) != 0u) out.some = true;`,
+      "#endif",
+      "  return out;",
       "}",
       "",
     );

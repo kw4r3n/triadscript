@@ -3,11 +3,13 @@
 // zero `-fwrapv` reliance, and flat idempotent Drop on all normal, early-exit, and trap paths.
 import type {
   IrBinOp,
+  IrCfnWrapper,
   IrDropStmt,
   IrExpr,
   IrFn,
   IrLoopInvariant,
   IrModule,
+  IrResourceSlot,
   IrSlot,
   IrSlotId,
   IrStmt,
@@ -51,7 +53,16 @@ function registerExprTypes(e: IrExpr, reg: CTypeRegistry): void {
     case "var":
     case "move":
     case "optionNone":
+    case "cConst":
+    case "cfn":
+    case "ptrNull":
+    case "resourceBorrow":
+    case "resourceGet":
+    case "resourceTake":
     case "panic":
+      return;
+    case "ptrSizeOf":
+      reg.register(e.targetTy);
       return;
     case "un":
       registerExprTypes(e.expr, reg);
@@ -67,6 +78,10 @@ function registerExprTypes(e: IrExpr, reg: CTypeRegistry): void {
     case "math":
       for (const a of e.args) registerExprTypes(a, reg);
       return;
+    case "cCall":
+      for (const pt of e.paramTypes) reg.register(pt);
+      for (const a of e.args) registerExprTypes(a, reg);
+      return;
     case "cond":
       registerExprTypes(e.cond, reg);
       registerExprTypes(e.then, reg);
@@ -75,6 +90,12 @@ function registerExprTypes(e: IrExpr, reg: CTypeRegistry): void {
     case "recordLit":
     case "ownedStructCreate":
       for (const f of e.fields) registerExprTypes(f.value, reg);
+      return;
+    case "cStructLit":
+      for (const f of e.fields) {
+        reg.register(f.fieldTy);
+        registerExprTypes(f.value, reg);
+      }
       return;
     case "fieldGet":
     case "optionIsSome":
@@ -85,8 +106,40 @@ function registerExprTypes(e: IrExpr, reg: CTypeRegistry): void {
     case "taggedKind":
     case "taggedFieldGet":
     case "vecPop":
+    case "poolFirstHandle":
+    case "arenaMark":
+    case "ringPop":
     case "containerProp":
+    case "ptrIsNull":
+    case "ptrCast":
+    case "ptrRead":
+    case "ptrBorrow":
+    case "ptrUnbox":
+    case "cHandleGet":
       registerExprTypes(e.target, reg);
+      return;
+    case "ptrBox":
+      registerExprTypes(e.value, reg);
+      return;
+    case "cHandleCreate":
+      registerExprTypes(e.ptr, reg);
+      return;
+    case "ptrOffset":
+      registerExprTypes(e.target, reg);
+      registerExprTypes(e.count, reg);
+      return;
+    case "ptrSlice":
+      registerExprTypes(e.target, reg);
+      registerExprTypes(e.len, reg);
+      return;
+    case "vecTryPush":
+    case "ringPush":
+      registerExprTypes(e.target, reg);
+      registerExprTypes(e.value, reg);
+      return;
+    case "vecSwapRemove":
+      registerExprTypes(e.target, reg);
+      registerExprTypes(e.index, reg);
       return;
     case "optionSome":
     case "resultOk":
@@ -97,6 +150,7 @@ function registerExprTypes(e: IrExpr, reg: CTypeRegistry): void {
       return;
     case "vecCreate":
     case "poolCreate":
+    case "ringCreate":
       registerExprTypes(e.cap, reg);
       return;
     case "vecFilled":
@@ -119,6 +173,7 @@ function registerExprTypes(e: IrExpr, reg: CTypeRegistry): void {
     case "poolGet":
     case "poolRemove":
     case "poolHas":
+    case "poolNextHandle":
       registerExprTypes(e.target, reg);
       registerExprTypes(e.handle, reg);
       return;
@@ -158,6 +213,11 @@ function registerExprTypes(e: IrExpr, reg: CTypeRegistry): void {
 }
 
 function registerDropTypes(d: IrDropStmt, reg: CTypeRegistry): void {
+  if (d.k === "resourceDrop") {
+    reg.register(d.valTy);
+    if (d.ctxTy) reg.register(d.ctxTy);
+    return;
+  }
   reg.register(d.ty);
   if (d.k === "dropField") registerExprTypes(d.target, reg);
 }
@@ -167,6 +227,7 @@ function registerStmtTypes(stmts: readonly IrStmt[], reg: CTypeRegistry): void {
     switch (s.k) {
       case "drop":
       case "dropField":
+      case "resourceDrop":
         registerDropTypes(s, reg);
         break;
       case "let":
@@ -189,9 +250,33 @@ function registerStmtTypes(stmts: readonly IrStmt[], reg: CTypeRegistry): void {
         registerExprTypes(s.target, reg);
         registerExprTypes(s.value, reg);
         break;
+      case "vecReserve":
+        registerExprTypes(s.target, reg);
+        registerExprTypes(s.minCap, reg);
+        break;
+      case "vecExtendFromSlice":
+      case "sliceCopyFrom":
+        registerExprTypes(s.target, reg);
+        registerExprTypes(s.src, reg);
+        break;
       case "vecClear":
+      case "poolClear":
       case "arenaReset":
         registerExprTypes(s.target, reg);
+        break;
+      case "arenaRewind":
+        registerExprTypes(s.target, reg);
+        registerExprTypes(s.mark, reg);
+        break;
+      case "resourceInit":
+        reg.register(s.valTy);
+        registerExprTypes(s.value, reg);
+        if (s.ctxTy) reg.register(s.ctxTy);
+        if (s.ctx) registerExprTypes(s.ctx, reg);
+        break;
+      case "ptrWrite":
+        registerExprTypes(s.target, reg);
+        registerExprTypes(s.value, reg);
         break;
       case "sliceSet":
         registerExprTypes(s.target, reg);
@@ -273,8 +358,16 @@ export function registerModuleTypes(mod: IrModule, reg: CTypeRegistry): void {
     reg.register(fn.ret);
     for (const s of fn.slots) reg.register(s.ty);
     for (const s of fn.ownedSlots) reg.register(s.ty);
+    for (const rs of fn.resourceSlots ?? []) {
+      reg.register(rs.valTy);
+      if (rs.ctxTy) reg.register(rs.ctxTy);
+    }
     for (const ens of fn.ensures) registerStmtTypes(ens.body, reg);
     registerStmtTypes(fn.body, reg);
+  }
+  for (const w of mod.cfnWrappers ?? []) {
+    for (const p of w.params) reg.register(p);
+    reg.register(w.ret);
   }
 }
 
@@ -319,6 +412,8 @@ function formatNumLit(v: number | bigint, ty: NumType): string {
 function isAddressablePlace(e: IrExpr): boolean {
   switch (e.k) {
     case "var":
+    case "resourceBorrow":
+    case "ptrBorrow":
       return true;
     case "fieldGet":
     case "optionUnwrap":
@@ -335,6 +430,46 @@ function isVoidOrNever(t: StrictType): boolean {
   return t.k === "void" || t.k === "never";
 }
 
+/**
+ * Returns true iff `e` is a side-effect-free constant whose valid C/Wasm representation is all-bits-zero.
+ * Deliberately rejects `-0.0` (sign bit 1), `Result` (`tag != 0`), and `taggedUnion` (`tag != 0`).
+ */
+export function isAllBitsZeroIrExpr(e: IrExpr): boolean {
+  switch (e.k) {
+    case "lit":
+      switch (e.ty.k) {
+        case "bool":
+          return e.value === false;
+        case "num":
+          if (typeof e.value === "bigint") return e.value === 0n;
+          return typeof e.value === "number" && e.value === 0 && !Object.is(e.value, -0);
+        case "strLit":
+        case "null":
+        case "undefined":
+        case "void":
+          return true;
+        case "strLitUnion":
+          return e.ty.values.indexOf(String(e.value)) === 0;
+        default:
+          return false;
+      }
+    case "optionNone":
+    case "ptrNull":
+      return true;
+    case "recordLit":
+      return (
+        e.ty.k === "record" &&
+        !e.ty.ownedStruct &&
+        e.fields.length === e.ty.fields.length &&
+        e.fields.every((f) => isAllBitsZeroIrExpr(f.value))
+      );
+    case "cast":
+      return e.expr.k === "lit" && isAllBitsZeroIrExpr(e.expr);
+    default:
+      return false;
+  }
+}
+
 interface EnsuresReturnTarget {
   readonly okVar: string;
   readonly doneLabel: string;
@@ -346,6 +481,7 @@ class FnEmitter {
   private readonly fnByName: ReadonlyMap<string, IrFn>;
   private readonly reg: CTypeRegistry;
   private readonly slotMap: ReadonlyMap<IrSlotId, IrSlot>;
+  private readonly resourceSlotById: ReadonlyMap<IrSlotId, IrResourceSlot>;
   private nextTmp = 0;
   private nextLabel = 0;
   private usedCleanup = false;
@@ -357,6 +493,7 @@ class FnEmitter {
     this.fnByName = fnByName;
     this.reg = reg;
     this.slotMap = new Map(fn.slots.map((s) => [s.id, s]));
+    this.resourceSlotById = new Map((fn.resourceSlots ?? []).map((rs) => [rs.slot, rs]));
   }
 
   private tmp(prefix = "t"): string {
@@ -413,9 +550,14 @@ class FnEmitter {
         }
         return `(&s_${e.slot})`;
       }
+      case "resourceBorrow":
+        return `(&s_${e.slot}.val)`;
+      case "ptrBorrow":
+        return this.emitExpr(e, out, indent);
       case "fieldGet": {
         const base = this.emitLValueAddr(e.target, out, indent);
-        return `(&(${base}->${cFieldName(e.field)}))`;
+        const fname = unwrapBorrow(e.target.ty).k === "cstruct" ? e.field : cFieldName(e.field);
+        return `(&(${base}->${fname}))`;
       }
       case "optionUnwrap": {
         const base = this.emitLValueAddr(e.target, out, indent);
@@ -465,7 +607,7 @@ class FnEmitter {
       case "move": {
         const t = this.tmp("mv");
         out.push(`${indent}${this.reg.cValType(e.ty)} ${t} = s_${e.slot};`);
-        out.push(`${indent}memset(&s_${e.slot}, 0, sizeof(s_${e.slot}));`);
+        out.push(`${indent}triad_memset(&s_${e.slot}, 0, sizeof(s_${e.slot}));`);
         return t;
       }
 
@@ -677,12 +819,22 @@ class FnEmitter {
           this.emitExpr(e.target, out, indent);
           return this.reg.cZeroInit(e.ty);
         }
-        if (isAddressablePlace(e.target)) {
-          const addr = this.emitLValueAddr(e.target, out, indent);
-          return `(${addr}->${cFieldName(e.field)})`;
+        const isCStruct = unwrapBorrow(e.target.ty).k === "cstruct";
+        const fname = isCStruct ? e.field : cFieldName(e.field);
+        const raw = isAddressablePlace(e.target)
+          ? `(${this.emitLValueAddr(e.target, out, indent)}->${fname})`
+          : `(${this.emitExpr(e.target, out, indent)}.${fname})`;
+        if (isCStruct && e.ty.k === "num" && e.ty.name === "usize") {
+          const t = this.tmp("csz");
+          const line = e.pos?.line ?? 0;
+          const col = e.pos?.col ?? 0;
+          out.push(
+            `${indent}uint32_t ${t} = triad_size_to_usize(ctx, (size_t)(${raw}), ${line}, ${col}, __triad_file);`,
+          );
+          this.emitTrapCheck(out, indent);
+          return t;
         }
-        const base = this.emitExpr(e.target, out, indent);
-        return `(${base}.${cFieldName(e.field)})`;
+        return raw;
       }
 
       case "optionSome": {
@@ -846,10 +998,18 @@ class FnEmitter {
       case "vecFilled": {
         const len = this.emitExpr(e.len, out, indent);
         if (e.len.ty.k === "never") return this.reg.cZeroInit(e.ty);
+        const vecTy = e.ty as Extract<StrictType, { readonly k: "vec" }>;
+        if (isAllBitsZeroIrExpr(e.value)) {
+          const t = this.tmp("vec");
+          out.push(
+            `${indent}${this.reg.cValType(e.ty)} ${t} = ${this.reg.vecHelperPrefix(vecTy)}_filled_zero(ctx, ${len}, ${e.pos.line}, ${e.pos.col}, __triad_file);`,
+          );
+          this.emitTrapCheck(out, indent);
+          return t;
+        }
         if (e.value.ty.k === "never") out.push(`${indent}(void)(${len});`);
         const val = this.emitExpr(e.value, out, indent);
         if (e.value.ty.k === "never") return this.reg.cZeroInit(e.ty);
-        const vecTy = e.ty as Extract<StrictType, { readonly k: "vec" }>;
         const t = this.tmp("vec");
         out.push(
           `${indent}${this.reg.cValType(e.ty)} ${t} = ${this.reg.vecHelperPrefix(vecTy)}_filled(ctx, ${len}, ${val}, ${e.pos.line}, ${e.pos.col}, __triad_file);`,
@@ -867,6 +1027,39 @@ class FnEmitter {
         const vecTy = unwrapBorrow(e.target.ty) as Extract<StrictType, { readonly k: "vec" }>;
         const t = this.tmp("pop");
         out.push(`${indent}${this.reg.cValType(e.ty)} ${t} = ${this.reg.vecHelperPrefix(vecTy)}_pop(${addr});`);
+        return t;
+      }
+
+      case "vecTryPush": {
+        if (e.target.ty.k === "never") {
+          this.emitExpr(e.target, out, indent);
+          return "false";
+        }
+        const addr = this.emitLValueAddr(e.target, out, indent);
+        if (e.value.ty.k === "never") out.push(`${indent}(void)(${addr});`);
+        const val = this.emitExpr(e.value, out, indent);
+        if (e.value.ty.k === "never") return "false";
+        const vecTy = unwrapBorrow(e.target.ty) as Extract<StrictType, { readonly k: "vec" }>;
+        const t = this.tmp("tpush");
+        out.push(`${indent}bool ${t} = ${this.reg.vecHelperPrefix(vecTy)}_try_push(${addr}, ${val});`);
+        return t;
+      }
+
+      case "vecSwapRemove": {
+        if (e.target.ty.k === "never") {
+          this.emitExpr(e.target, out, indent);
+          return this.reg.cZeroInit(e.ty);
+        }
+        const addr = this.emitLValueAddr(e.target, out, indent);
+        if (e.index.ty.k === "never") out.push(`${indent}(void)(${addr});`);
+        const idx = this.emitExpr(e.index, out, indent);
+        if (e.index.ty.k === "never") return this.reg.cZeroInit(e.ty);
+        const vecTy = unwrapBorrow(e.target.ty) as Extract<StrictType, { readonly k: "vec" }>;
+        const t = this.tmp("srem");
+        out.push(
+          `${indent}${this.reg.cValType(e.ty)} ${t} = ${this.reg.vecHelperPrefix(vecTy)}_swap_remove(ctx, ${addr}, ${idx}, ${e.checked ? "true" : "false"}, ${e.pos.line}, ${e.pos.col}, __triad_file);`,
+        );
+        if (e.checked) this.emitTrapCheck(out, indent);
         return t;
       }
 
@@ -991,6 +1184,38 @@ class FnEmitter {
         return `${this.reg.poolHelperPrefix(poolTy)}_has(${addr}, ${h})`;
       }
 
+      case "poolFirstHandle": {
+        if (e.target.ty.k === "never") {
+          this.emitExpr(e.target, out, indent);
+          return this.reg.cZeroInit(e.ty);
+        }
+        const addr = this.emitLValueAddr(e.target, out, indent);
+        const poolTy = unwrapBorrow(e.target.ty) as Extract<StrictType, { readonly k: "pool" }>;
+        const t = this.tmp("pfh");
+        out.push(
+          `${indent}${this.reg.cValType(e.ty)} ${t} = ${this.reg.poolHelperPrefix(poolTy)}_first_handle(${addr});`,
+        );
+        return t;
+      }
+
+      case "poolNextHandle": {
+        if (e.target.ty.k === "never") {
+          this.emitExpr(e.target, out, indent);
+          return this.reg.cZeroInit(e.ty);
+        }
+        const addr = this.emitLValueAddr(e.target, out, indent);
+        if (e.handle.ty.k === "never") out.push(`${indent}(void)(${addr});`);
+        const h = this.emitExpr(e.handle, out, indent);
+        if (e.handle.ty.k === "never") return this.reg.cZeroInit(e.ty);
+        const poolTy = unwrapBorrow(e.target.ty) as Extract<StrictType, { readonly k: "pool" }>;
+        const t = this.tmp("pnh");
+        out.push(
+          `${indent}${this.reg.cValType(e.ty)} ${t} = ${this.reg.poolHelperPrefix(poolTy)}_next_handle(ctx, ${addr}, ${h}, ${e.pos.line}, ${e.pos.col}, __triad_file);`,
+        );
+        this.emitTrapCheck(out, indent);
+        return t;
+      }
+
       case "arenaCreate": {
         const bytes = this.emitExpr(e.bytes, out, indent);
         if (e.bytes.ty.k === "never") return this.reg.cZeroInit(e.ty);
@@ -1011,18 +1236,25 @@ class FnEmitter {
         if (e.len.ty.k === "never") out.push(`${indent}(void)(${addr});`);
         const len = this.emitExpr(e.len, out, indent);
         if (e.len.ty.k === "never") return this.reg.cZeroInit(e.ty);
-        if (e.init.ty.k === "never") {
-          out.push(`${indent}(void)(${addr});`);
-          out.push(`${indent}(void)(${len});`);
-        }
-        const init = this.emitExpr(e.init, out, indent);
-        if (e.init.ty.k === "never") return this.reg.cZeroInit(e.ty);
         const elem =
           e.ty.k === "option" && e.ty.inner.k === "arenaBuf"
             ? e.ty.inner.elem
             : e.ty.k === "arenaBuf"
               ? e.ty.elem
               : e.init.ty;
+        if (isAllBitsZeroIrExpr(e.init)) {
+          const t = this.tmp("abuf");
+          out.push(
+            `${indent}${this.reg.cValType(e.ty)} ${t} = ${this.reg.arenaAllocFnName(elem)}_zero(${addr}, ${len});`,
+          );
+          return t;
+        }
+        if (e.init.ty.k === "never") {
+          out.push(`${indent}(void)(${addr});`);
+          out.push(`${indent}(void)(${len});`);
+        }
+        const init = this.emitExpr(e.init, out, indent);
+        if (e.init.ty.k === "never") return this.reg.cZeroInit(e.ty);
         const t = this.tmp("abuf");
         out.push(
           `${indent}${this.reg.cValType(e.ty)} ${t} = ${this.reg.arenaAllocFnName(elem)}(${addr}, ${len}, ${init});`,
@@ -1048,6 +1280,59 @@ class FnEmitter {
         return t;
       }
 
+      case "arenaMark": {
+        if (e.target.ty.k === "never") {
+          this.emitExpr(e.target, out, indent);
+          return this.reg.cZeroInit(e.ty);
+        }
+        const addr = this.emitLValueAddr(e.target, out, indent);
+        const t = this.tmp("amrk");
+        out.push(`${indent}${this.reg.cValType(e.ty)} ${t} = triad_arena_mark(${addr});`);
+        return t;
+      }
+
+      case "ringCreate": {
+        const cap = this.emitExpr(e.cap, out, indent);
+        if (e.cap.ty.k === "never") return this.reg.cZeroInit(e.ty);
+        const rec = e.ty as Extract<StrictType, { readonly k: "record" }>;
+        const txTy = rec.fields.find((f) => f.name === "tx")!.type as Extract<StrictType, { readonly k: "ringTx" }>;
+        const pfx = this.reg.ringTxHelperPrefix(txTy);
+        const t = this.tmp("ring");
+        out.push(
+          `${indent}${this.reg.cValType(e.ty)} ${t} = ${pfx}_create_pair(ctx, ${cap}, ${e.pos.line}, ${e.pos.col}, __triad_file);`,
+        );
+        this.emitTrapCheck(out, indent);
+        return t;
+      }
+
+      case "ringPush": {
+        if (e.target.ty.k === "never") {
+          this.emitExpr(e.target, out, indent);
+          return "false";
+        }
+        const addr = this.emitLValueAddr(e.target, out, indent);
+        const val = this.emitExpr(e.value, out, indent);
+        if (e.value.ty.k === "never") return "false";
+        const txTy = unwrapBorrow(e.target.ty) as Extract<StrictType, { readonly k: "ringTx" }>;
+        const pfx = this.reg.ringTxHelperPrefix(txTy);
+        const t = this.tmp("rpush");
+        out.push(`${indent}bool ${t} = ${pfx}_push(${addr}, ${val});`);
+        return t;
+      }
+
+      case "ringPop": {
+        if (e.target.ty.k === "never") {
+          this.emitExpr(e.target, out, indent);
+          return this.reg.cZeroInit(e.ty);
+        }
+        const addr = this.emitLValueAddr(e.target, out, indent);
+        const rxTy = unwrapBorrow(e.target.ty) as Extract<StrictType, { readonly k: "ringRx" }>;
+        const pfx = this.reg.ringRxHelperPrefix(rxTy);
+        const t = this.tmp("rpop");
+        out.push(`${indent}${this.reg.cValType(e.ty)} ${t} = ${pfx}_pop(${addr});`);
+        return t;
+      }
+
       case "containerProp": {
         if (e.target.ty.k === "never") {
           this.emitExpr(e.target, out, indent);
@@ -1061,8 +1346,11 @@ class FnEmitter {
           return val;
         }
         const addr = this.emitLValueAddr(e.target, out, indent);
+        if (u.k === "ringTx") return `${this.reg.ringTxHelperPrefix(u)}_cap(${addr})`;
+        if (u.k === "ringRx") return `${this.reg.ringRxHelperPrefix(u)}_cap(${addr})`;
         if (e.prop === "length") return `(${addr}->len)`;
         if (e.prop === "capacity") return `(${addr}->cap)`;
+        if (e.prop === "used") return `(${addr}->offset)`;
         return `(${addr}->cap - ${addr}->offset)`;
       }
 
@@ -1186,6 +1474,261 @@ class FnEmitter {
         this.emitTrapCheck(out, indent);
         return tRes;
       }
+
+      case "cConst": {
+        if (e.ty.k === "num" && e.ty.name === "usize") {
+          const t = this.tmp("cconst");
+          out.push(
+            `${indent}uint32_t ${t} = triad_size_to_usize(ctx, (size_t)(${e.cName}), ${e.pos.line}, ${e.pos.col}, __triad_file);`,
+          );
+          this.emitTrapCheck(out, indent);
+          return t;
+        }
+        if (e.ty.k === "bool") {
+          return `((bool)((${e.cName}) != 0))`;
+        }
+        return `((${this.reg.cValType(e.ty)})(${e.cName}))`;
+      }
+
+      case "cCall": {
+        const cArgs: string[] = [];
+        for (let i = 0; i < e.args.length; i++) {
+          const a = e.args[i]!;
+          if (a.ty.k === "never") {
+            for (const prev of cArgs) out.push(`${indent}(void)(${prev});`);
+            this.emitExpr(a, out, indent);
+            return this.reg.cZeroInit(e.ty);
+          }
+          const av = this.emitExpr(a, out, indent);
+          const pTy = e.paramTypes[i];
+          if (pTy?.k === "num" && pTy.name === "usize") {
+            cArgs.push(`((size_t)(${av}))`);
+          } else {
+            cArgs.push(av);
+          }
+        }
+        const callExpr = `${e.cName}(${cArgs.join(", ")})`;
+        if (isVoidOrNever(e.ty)) {
+          out.push(`${indent}${callExpr};`);
+          out.push(`${indent}TRIAD_POLL_EXTERNAL_TRAP(ctx);`);
+          this.emitTrapCheck(out, indent);
+          return "((uint8_t)0u)";
+        }
+        if (e.ty.k === "num" && e.ty.name === "usize") {
+          const tSz = this.tmp("csz");
+          const tRes = this.tmp("cres");
+          out.push(`${indent}size_t ${tSz} = (size_t)(${callExpr});`);
+          out.push(`${indent}TRIAD_POLL_EXTERNAL_TRAP(ctx);`);
+          this.emitTrapCheck(out, indent);
+          out.push(
+            `${indent}uint32_t ${tRes} = triad_size_to_usize(ctx, ${tSz}, ${e.pos.line}, ${e.pos.col}, __triad_file);`,
+          );
+          this.emitTrapCheck(out, indent);
+          return tRes;
+        }
+        const tRes = this.tmp("cres");
+        out.push(`${indent}${this.reg.cValType(e.ty)} ${tRes} = (${this.reg.cValType(e.ty)})(${callExpr});`);
+        out.push(`${indent}TRIAD_POLL_EXTERNAL_TRAP(ctx);`);
+        this.emitTrapCheck(out, indent);
+        return tRes;
+      }
+
+      case "cStructLit": {
+        const evalFields: { readonly name: string; readonly fieldTy: StrictType; readonly val: string }[] = [];
+        for (const f of e.fields) {
+          if (f.value.ty.k === "never") {
+            for (const ef of evalFields) out.push(`${indent}(void)(${ef.val});`);
+          }
+          const fv = this.emitExpr(f.value, out, indent);
+          if (f.value.ty.k === "never") return this.reg.cZeroInit(e.ty);
+          evalFields.push({ name: f.name, fieldTy: f.fieldTy, val: fv });
+        }
+        const t = this.tmp("cs");
+        out.push(`${indent}${this.reg.cValType(e.ty)} ${t} = ${this.reg.cZeroInit(e.ty)};`);
+        for (const ef of evalFields) {
+          const rhs =
+            ef.fieldTy.k === "num" && ef.fieldTy.name === "usize" ? `((size_t)(${ef.val}))` : ef.val;
+          out.push(`${indent}${t}.${ef.name} = ${rhs};`);
+        }
+        return t;
+      }
+
+      case "cfn":
+        return `((${this.reg.cValType(e.ty)})${e.wrapperName})`;
+
+      case "ptrBox": {
+        const valTy = e.ty.k === "ptr" ? e.ty.inner : e.value.ty;
+        const valC = this.reg.cValType(valTy);
+        const ptrC = this.reg.cValType(e.ty);
+        const v = this.emitExpr(e.value, out, indent);
+        if (e.value.ty.k === "never") return "NULL";
+        const cleanupStart = this.activeTempCleanup.length;
+        const tVal = this.tmp("boxv");
+        out.push(`${indent}${valC} ${tVal} = ${v};`);
+        if (isOwnedStrictType(valTy)) {
+          this.activeTempCleanup.push({ cVar: tVal, ty: valTy });
+        }
+        out.push(
+          `${indent}if (!triad_ctx_check_budget_alloc(ctx, (uint64_t)sizeof(${valC}), ${e.pos.line}, ${e.pos.col}, __triad_file)) {`,
+        );
+        this.emitGotoCleanup(out, indent + "  ");
+        out.push(`${indent}}`);
+        const tPtr = this.tmp("boxp");
+        out.push(`${indent}${ptrC} ${tPtr} = (${ptrC})triad_malloc(sizeof(${valC}));`);
+        out.push(`${indent}if (!${tPtr}) {`);
+        out.push(
+          `${indent}  triad_set_trap(ctx, 6, ${e.pos.line}, ${e.pos.col}, "out of memory", __triad_file);`,
+        );
+        this.emitGotoCleanup(out, indent + "  ");
+        out.push(`${indent}}`);
+        out.push(
+          `${indent}triad_ctx_on_alloc(ctx, (void *)${tPtr}, (uint64_t)sizeof(${valC}), __triad_file, ${e.pos.line}, ${e.pos.col});`,
+        );
+        out.push(`${indent}*${tPtr} = ${tVal};`);
+        this.activeTempCleanup.length = cleanupStart;
+        return tPtr;
+      }
+
+      case "ptrNull":
+        return `((${this.reg.cValType(e.ty)})NULL)`;
+
+      case "ptrSizeOf": {
+        const t = this.tmp("sz");
+        out.push(
+          `${indent}uint32_t ${t} = triad_size_to_usize(ctx, sizeof(${this.reg.cValType(e.targetTy)}), ${e.pos.line}, ${e.pos.col}, __triad_file);`,
+        );
+        this.emitTrapCheck(out, indent);
+        return t;
+      }
+
+      case "ptrIsNull": {
+        const p = this.emitExpr(e.target, out, indent);
+        if (e.target.ty.k === "never") return "false";
+        return `((${p}) == NULL)`;
+      }
+
+      case "ptrCast": {
+        const p = this.emitExpr(e.target, out, indent);
+        if (e.target.ty.k === "never") return "NULL";
+        const isConst = e.ty.k === "ptr" && e.ty.isConst;
+        return `((${this.reg.cValType(e.ty)})(${isConst ? "const void *" : "void *"})(${p}))`;
+      }
+
+      case "ptrRead": {
+        const p = this.emitExpr(e.target, out, indent);
+        if (e.target.ty.k === "never") return this.reg.cZeroInit(e.ty);
+        const tP = this.tmp("prp");
+        out.push(`${indent}${this.reg.cValType(e.target.ty)} ${tP} = ${p};`);
+        out.push(`${indent}if (!${tP}) {`);
+        out.push(
+          `${indent}  triad_set_trap(ctx, 15, ${e.pos.line}, ${e.pos.col}, "null pointer dereference in read", __triad_file);`,
+        );
+        this.emitGotoCleanup(out, indent + "  ");
+        out.push(`${indent}}`);
+        const tV = this.tmp("prv");
+        out.push(`${indent}${this.reg.cValType(e.ty)} ${tV} = *${tP};`);
+        return tV;
+      }
+
+      case "ptrOffset": {
+        const p = this.emitExpr(e.target, out, indent);
+        if (e.target.ty.k === "never") return "NULL";
+        if (e.count.ty.k === "never") out.push(`${indent}(void)(${p});`);
+        const cnt = this.emitExpr(e.count, out, indent);
+        if (e.count.ty.k === "never") return "NULL";
+        const tP = this.tmp("pop");
+        out.push(`${indent}${this.reg.cValType(e.ty)} ${tP} = ${p};`);
+        out.push(`${indent}if (!${tP}) {`);
+        out.push(
+          `${indent}  triad_set_trap(ctx, 15, ${e.pos.line}, ${e.pos.col}, "null pointer arithmetic in offset", __triad_file);`,
+        );
+        this.emitGotoCleanup(out, indent + "  ");
+        out.push(`${indent}}`);
+        return `(${tP} + (size_t)(${cnt}))`;
+      }
+
+      case "ptrSlice": {
+        const p = this.emitExpr(e.target, out, indent);
+        if (e.target.ty.k === "never") return this.reg.cZeroInit(e.ty);
+        if (e.len.ty.k === "never") out.push(`${indent}(void)(${p});`);
+        const len = this.emitExpr(e.len, out, indent);
+        if (e.len.ty.k === "never") return this.reg.cZeroInit(e.ty);
+        const tP = this.tmp("psp");
+        const tL = this.tmp("psl");
+        const isConst = e.target.ty.k === "ptr" && e.target.ty.isConst;
+        const elemC = this.reg.cValType(e.ty.k === "slice" ? e.ty.elem : e.ty);
+        out.push(`${indent}${this.reg.cValType(e.target.ty)} ${tP} = ${p};`);
+        out.push(`${indent}uint32_t ${tL} = ${len};`);
+        out.push(`${indent}if (!${tP} && ${tL} > 0u) {`);
+        out.push(
+          `${indent}  triad_set_trap(ctx, 15, ${e.pos.line}, ${e.pos.col}, "null pointer in slice", __triad_file);`,
+        );
+        this.emitGotoCleanup(out, indent + "  ");
+        out.push(`${indent}}`);
+        return `((${this.reg.cValType(e.ty)}){ (${elemC} *)(${isConst ? "const void *" : "void *"})${tP}, ${tL} })`;
+      }
+
+      case "ptrBorrow": {
+        const p = this.emitExpr(e.target, out, indent);
+        if (e.target.ty.k === "never") return "NULL";
+        const tP = this.tmp("pbp");
+        out.push(`${indent}${this.reg.cValType(e.target.ty)} ${tP} = ${p};`);
+        out.push(`${indent}if (!${tP}) {`);
+        out.push(
+          `${indent}  triad_set_trap(ctx, 15, ${e.pos.line}, ${e.pos.col}, "null pointer dereference in borrow", __triad_file);`,
+        );
+        this.emitGotoCleanup(out, indent + "  ");
+        out.push(`${indent}}`);
+        return tP;
+      }
+
+      case "ptrUnbox": {
+        const p = this.emitExpr(e.target, out, indent);
+        if (e.target.ty.k === "never") return this.reg.cZeroInit(e.ty);
+        const tP = this.tmp("ubp");
+        const valC = this.reg.cValType(e.ty);
+        out.push(`${indent}${this.reg.cValType(e.target.ty)} ${tP} = ${p};`);
+        out.push(`${indent}if (!${tP}) {`);
+        out.push(
+          `${indent}  triad_set_trap(ctx, 15, ${e.pos.line}, ${e.pos.col}, "null pointer dereference in unbox", __triad_file);`,
+        );
+        this.emitGotoCleanup(out, indent + "  ");
+        out.push(`${indent}}`);
+        const tV = this.tmp("ubv");
+        out.push(`${indent}${valC} ${tV} = *${tP};`);
+        out.push(`${indent}triad_ctx_on_free(ctx, (void *)${tP}, (uint64_t)sizeof(${valC}));`);
+        out.push(`${indent}triad_free((void *)${tP});`);
+        return tV;
+      }
+
+      case "cHandleCreate": {
+        const p = this.emitExpr(e.ptr, out, indent);
+        if (e.ptr.ty.k === "never") return this.reg.cZeroInit(e.ty);
+        return `((${this.reg.cValType(e.ty)}){ .ptr = ${p} })`;
+      }
+
+      case "cHandleGet": {
+        if (e.target.ty.k === "never") {
+          this.emitExpr(e.target, out, indent);
+          return "NULL";
+        }
+        if (isAddressablePlace(e.target)) {
+          return `(${this.emitLValueAddr(e.target, out, indent)}->ptr)`;
+        }
+        return `(${this.emitExpr(e.target, out, indent)}.ptr)`;
+      }
+
+      case "resourceBorrow":
+      case "resourceGet":
+        return `(s_${e.slot}.val)`;
+
+      case "resourceTake": {
+        const t = this.tmp("rtk");
+        out.push(`${indent}${this.reg.cValType(e.ty)} ${t} = s_${e.slot}.val;`);
+        out.push(`${indent}s_${e.slot}.active = false;`);
+        out.push(`${indent}triad_memset(&s_${e.slot}.val, 0, sizeof(s_${e.slot}.val));`);
+        return t;
+      }
     }
   }
 
@@ -1196,7 +1739,11 @@ class FnEmitter {
       return isEq ? cmp : `(!${cmp})`;
     }
     if (u.k === "arenaBuf") {
-      const cmp = `(${l}.arena_id == ${r}.arena_id && ${l}.offset == ${r}.offset && ${l}.len == ${r}.len && ${l}.gen == ${r}.gen)`;
+      const cmp = `(${l}.arena_id == ${r}.arena_id && ${l}.offset == ${r}.offset && ${l}.len == ${r}.len && ${l}.depth == ${r}.depth && ${l}.gen == ${r}.gen)`;
+      return isEq ? cmp : `(!${cmp})`;
+    }
+    if (u.k === "arenaMark") {
+      const cmp = `(${l}.arena_id == ${r}.arena_id && ${l}.offset == ${r}.offset && ${l}.depth == ${r}.depth && ${l}.gen == ${r}.gen)`;
       return isEq ? cmp : `(!${cmp})`;
     }
     return `(${l} ${isEq ? "==" : "!="} ${r})`;
@@ -1259,6 +1806,24 @@ class FnEmitter {
   }
 
   private emitDrop(d: IrDropStmt, out: string[], indent: string): void {
+    if (d.k === "resourceDrop") {
+      const rv = this.tmp("rv");
+      out.push(`${indent}if (s_${d.slot}.active) {`);
+      out.push(`${indent}  s_${d.slot}.active = false;`);
+      out.push(`${indent}  ${this.reg.cValType(d.valTy)} ${rv} = s_${d.slot}.val;`);
+      out.push(`${indent}  triad_memset(&s_${d.slot}.val, 0, sizeof(s_${d.slot}.val));`);
+      if (d.ctxTy) {
+        const rc = this.tmp("rc");
+        out.push(`${indent}  ${this.reg.cValType(d.ctxTy)} ${rc} = s_${d.slot}.ctx;`);
+        out.push(`${indent}  triad_memset(&s_${d.slot}.ctx, 0, sizeof(s_${d.slot}.ctx));`);
+        out.push(`${indent}  ${cFnName(d.cleanupFn)}(ctx, ${rc}, ${rv});`);
+      } else {
+        out.push(`${indent}  ${cFnName(d.cleanupFn)}(ctx, ${rv});`);
+      }
+      this.emitTrapCheck(out, indent + "  ");
+      out.push(`${indent}}`);
+      return;
+    }
     const dropFn = this.reg.dropFnName(d.ty);
     if (!dropFn) return;
     if (d.k === "drop") {
@@ -1340,8 +1905,56 @@ class FnEmitter {
       switch (s.k) {
         case "drop":
         case "dropField":
+        case "resourceDrop":
           this.emitDrop(s, out, indent);
           break;
+
+        case "resourceInit": {
+          const cleanupStart = this.activeTempCleanup.length;
+          const v = this.emitExpr(s.value, out, indent);
+          if (s.value.ty.k === "never") break;
+          const tVal = this.tmp("rinit");
+          out.push(`${indent}${this.reg.cValType(s.valTy)} ${tVal} = ${v};`);
+          if (isOwnedStrictType(s.valTy)) {
+            this.activeTempCleanup.push({ cVar: tVal, ty: s.valTy });
+          }
+          if (s.ctxTy && s.ctx) {
+            const c = this.emitExpr(s.ctx, out, indent);
+            if (s.ctx.ty.k === "never") {
+              this.activeTempCleanup.length = cleanupStart;
+              break;
+            }
+            out.push(`${indent}s_${s.slot}.ctx = ${c};`);
+          }
+          out.push(`${indent}s_${s.slot}.val = ${tVal};`);
+          out.push(`${indent}s_${s.slot}.active = true;`);
+          this.activeTempCleanup.length = cleanupStart;
+          break;
+        }
+
+        case "ptrWrite": {
+          if (s.target.ty.k === "never") {
+            this.emitExpr(s.target, out, indent);
+            break;
+          }
+          const p = this.emitExpr(s.target, out, indent);
+          if (s.value.ty.k === "never") {
+            out.push(`${indent}(void)(${p});`);
+            this.emitExpr(s.value, out, indent);
+            break;
+          }
+          const v = this.emitExpr(s.value, out, indent);
+          const tP = this.tmp("pwp");
+          out.push(`${indent}${this.reg.cValType(s.target.ty)} ${tP} = ${p};`);
+          out.push(`${indent}if (!${tP}) {`);
+          out.push(
+            `${indent}  triad_set_trap(ctx, 15, ${s.pos.line}, ${s.pos.col}, "null pointer dereference in write", __triad_file);`,
+          );
+          this.emitGotoCleanup(out, indent + "  ");
+          out.push(`${indent}}`);
+          out.push(`${indent}*${tP} = ${v};`);
+          break;
+        }
 
         case "let":
           if (s.init) {
@@ -1371,7 +1984,10 @@ class FnEmitter {
           if (s.value.ty.k === "never") out.push(`${indent}(void)(${addr});`);
           const v = this.emitExpr(s.value, out, indent);
           if (s.value.ty.k !== "never") {
-            out.push(`${indent}${addr}->${cFieldName(s.field)} = ${v};`);
+            const isCStruct = unwrapBorrow(s.target.ty).k === "cstruct";
+            const fname = isCStruct ? s.field : cFieldName(s.field);
+            const rhs = isCStruct && s.ty.k === "num" && s.ty.name === "usize" ? `((size_t)(${v}))` : v;
+            out.push(`${indent}${addr}->${fname} = ${rhs};`);
           }
           break;
         }
@@ -1396,6 +2012,43 @@ class FnEmitter {
           const vecTy = unwrapBorrow(s.target.ty) as Extract<StrictType, { readonly k: "vec" }>;
           out.push(
             `${indent}${this.reg.vecHelperPrefix(vecTy)}_push(ctx, ${addr}, ${val}, ${s.pos.line}, ${s.pos.col}, __triad_file);`,
+          );
+          this.emitTrapCheck(out, indent);
+          break;
+        }
+
+        case "vecReserve": {
+          if (s.target.ty.k === "never") {
+            this.emitExpr(s.target, out, indent);
+            break;
+          }
+          const addr = this.emitLValueAddr(s.target, out, indent);
+          if (s.minCap.ty.k === "never") out.push(`${indent}(void)(${addr});`);
+          const minCap = this.emitExpr(s.minCap, out, indent);
+          if (s.minCap.ty.k === "never") break;
+          const vecTy = unwrapBorrow(s.target.ty) as Extract<StrictType, { readonly k: "vec" }>;
+          out.push(
+            `${indent}${this.reg.vecHelperPrefix(vecTy)}_reserve(ctx, ${addr}, ${minCap}, ${s.pos.line}, ${s.pos.col}, __triad_file);`,
+          );
+          this.emitTrapCheck(out, indent);
+          break;
+        }
+
+        case "vecExtendFromSlice": {
+          if (s.target.ty.k === "never") {
+            this.emitExpr(s.target, out, indent);
+            break;
+          }
+          const addr = this.emitLValueAddr(s.target, out, indent);
+          if (s.src.ty.k === "never") {
+            out.push(`${indent}(void)(${addr});`);
+            this.emitExpr(s.src, out, indent);
+            break;
+          }
+          const srcSl = this.emitSliceArg(s.src, s.srcIsVec, out, indent);
+          const vecTy = unwrapBorrow(s.target.ty) as Extract<StrictType, { readonly k: "vec" }>;
+          out.push(
+            `${indent}${this.reg.vecHelperPrefix(vecTy)}_extend_from_slice(ctx, ${addr}, ${srcSl}, ${s.pos.line}, ${s.pos.col}, __triad_file);`,
           );
           this.emitTrapCheck(out, indent);
           break;
@@ -1443,13 +2096,39 @@ class FnEmitter {
             break;
           }
           const sl = this.emitSliceArg(s.target, s.isVec, out, indent);
-          if (s.value.ty.k === "never") out.push(`${indent}(void)(${sl});`);
-          const val = this.emitExpr(s.value, out, indent);
-          if (s.value.ty.k === "never") break;
           const u = unwrapBorrow(s.target.ty);
           const slTy = u.k === "vec" ? sliceT(u.elem) : u;
           const pfx = this.reg.sliceHelperPrefix(slTy as Extract<StrictType, { readonly k: "slice" }>);
+          if (isAllBitsZeroIrExpr(s.value)) {
+            out.push(`${indent}${pfx}_fill_zero(${sl});`);
+            break;
+          }
+          if (s.value.ty.k === "never") out.push(`${indent}(void)(${sl});`);
+          const val = this.emitExpr(s.value, out, indent);
+          if (s.value.ty.k === "never") break;
           out.push(`${indent}${pfx}_fill(${sl}, ${val});`);
+          break;
+        }
+
+        case "sliceCopyFrom": {
+          if (s.target.ty.k === "never") {
+            this.emitExpr(s.target, out, indent);
+            break;
+          }
+          const dstSl = this.emitSliceArg(s.target, s.targetIsVec, out, indent);
+          if (s.src.ty.k === "never") {
+            out.push(`${indent}(void)(${dstSl});`);
+            this.emitExpr(s.src, out, indent);
+            break;
+          }
+          const srcSl = this.emitSliceArg(s.src, s.srcIsVec, out, indent);
+          const u = unwrapBorrow(s.target.ty);
+          const slTy = u.k === "vec" ? sliceT(u.elem) : u;
+          const pfx = this.reg.sliceHelperPrefix(slTy as Extract<StrictType, { readonly k: "slice" }>);
+          out.push(
+            `${indent}${pfx}_copy_from(ctx, ${dstSl}, ${srcSl}, ${s.pos.line}, ${s.pos.col}, __triad_file);`,
+          );
+          this.emitTrapCheck(out, indent);
           break;
         }
 
@@ -1476,6 +2155,17 @@ class FnEmitter {
           break;
         }
 
+        case "poolClear": {
+          if (s.target.ty.k === "never") {
+            this.emitExpr(s.target, out, indent);
+            break;
+          }
+          const addr = this.emitLValueAddr(s.target, out, indent);
+          const poolTy = unwrapBorrow(s.target.ty) as Extract<StrictType, { readonly k: "pool" }>;
+          out.push(`${indent}${this.reg.poolHelperPrefix(poolTy)}_clear(${addr});`);
+          break;
+        }
+
         case "arenaReset": {
           if (s.target.ty.k === "never") {
             this.emitExpr(s.target, out, indent);
@@ -1483,6 +2173,22 @@ class FnEmitter {
           }
           const addr = this.emitLValueAddr(s.target, out, indent);
           out.push(`${indent}triad_arena_reset(${addr});`);
+          break;
+        }
+
+        case "arenaRewind": {
+          if (s.target.ty.k === "never") {
+            this.emitExpr(s.target, out, indent);
+            break;
+          }
+          const addr = this.emitLValueAddr(s.target, out, indent);
+          if (s.mark.ty.k === "never") out.push(`${indent}(void)(${addr});`);
+          const mark = this.emitExpr(s.mark, out, indent);
+          if (s.mark.ty.k === "never") break;
+          out.push(
+            `${indent}triad_arena_rewind(ctx, ${addr}, ${mark}, ${s.pos.line}, ${s.pos.col}, __triad_file);`,
+          );
+          this.emitTrapCheck(out, indent);
           break;
         }
 
@@ -1638,6 +2344,7 @@ class FnEmitter {
           // Decision 9: evaluate `ensures` AFTER return value computation and BEFORE dropping owned slots!
           this.emitEnsuresChecks(out, indent);
           for (const d of s.drops) this.emitDrop(d, out, indent);
+          out.push(`${indent}ctx->call_depth--;`);
           out.push(hasRetVal ? `${indent}return __triad_ret;` : `${indent}return;`);
           break;
         }
@@ -1654,6 +2361,7 @@ class FnEmitter {
     const params = ["TriadCtx *ctx", ...this.fn.params.map((p) => `${this.reg.cValType(p.ty)} s_${p.id}`)];
     const hasRetVal = !isVoidOrNever(this.fn.ret);
     const bodyOut: string[] = [];
+    this.usedCleanup = true;
     this.emitStmts(this.fn.body, bodyOut, "  ");
 
     const out: string[] = [];
@@ -1670,11 +2378,27 @@ class FnEmitter {
     }
     for (const s of this.fn.slots) {
       if (s.isParam) continue;
-      out.push(`  ${this.reg.cValType(s.ty)} s_${s.id} = ${this.reg.cZeroInit(s.ty)};`);
+      const rs = this.resourceSlotById.get(s.id);
+      if (rs) {
+        const ctxField = rs.ctxTy ? ` ${this.reg.cValType(rs.ctxTy)} ctx;` : "";
+        out.push(`  struct { bool active; ${this.reg.cValType(rs.valTy)} val;${ctxField} } s_${s.id} = {0};`);
+      } else {
+        out.push(`  ${this.reg.cValType(s.ty)} s_${s.id} = ${this.reg.cZeroInit(s.ty)};`);
+      }
       out.push(`  (void)s_${s.id};`);
     }
+    // Call-depth and C stack lower-bound guard (T006); jumps to __triad_cleanup so owned params still drop!
+    out.push("  uintptr_t __triad_sp = triad_current_sp();");
+    out.push("  ctx->call_depth++;");
+    out.push(
+      "  if (ctx->call_depth > TRIAD_MAX_CALL_DEPTH || (ctx->stack_limit != 0u && __triad_sp >= ctx->stack_base && __triad_sp < ctx->stack_limit)) {",
+    );
+    out.push('    triad_set_trap(ctx, 6, 0, 0, "call stack limit exceeded", __triad_file);');
+    out.push("    goto __triad_cleanup;");
+    out.push("  }");
     out.push(...bodyOut);
     // Ensure normal fallthrough never runs __triad_cleanup and satisfies -Wreturn-type.
+    out.push("  ctx->call_depth--;");
     out.push(hasRetVal ? `  return ${this.reg.cZeroInit(this.fn.ret)};` : "  return;");
 
     if (this.usedCleanup) {
@@ -1683,16 +2407,136 @@ class FnEmitter {
         const retDrop = this.reg.dropFnName(this.fn.ret);
         if (retDrop) out.push(`  ${retDrop}(ctx, &__triad_ret);`);
       }
-      for (let i = this.fn.ownedSlots.length - 1; i >= 0; i--) {
-        const s = this.fn.ownedSlots[i]!;
-        const dropFn = this.reg.dropFnName(s.ty);
-        if (dropFn) out.push(`  ${dropFn}(ctx, &s_${s.id});`);
+      // Interleave owned slots and Resource slots in exact reverse LIFO declaration order!
+      type UnwindItem =
+        | { readonly slotId: IrSlotId; readonly kind: "owned"; readonly slot: IrSlot }
+        | { readonly slotId: IrSlotId; readonly kind: "resource"; readonly rs: IrResourceSlot };
+      const unwindItems: UnwindItem[] = [
+        ...this.fn.ownedSlots.map((slot) => ({ slotId: slot.id, kind: "owned" as const, slot })),
+        ...(this.fn.resourceSlots ?? []).map((rs) => ({
+          slotId: rs.slot,
+          kind: "resource" as const,
+          rs,
+        })),
+      ];
+      unwindItems.sort((a, b) => b.slotId - a.slotId);
+      for (const item of unwindItems) {
+        if (item.kind === "owned") {
+          const dropFn = this.reg.dropFnName(item.slot.ty);
+          if (dropFn) out.push(`  ${dropFn}(ctx, &s_${item.slot.id});`);
+        } else {
+          const rs = item.rs;
+          const rv = this.tmp("crv");
+          out.push(`  if (s_${rs.slot}.active) {`);
+          out.push(`    s_${rs.slot}.active = false;`);
+          out.push(`    ${this.reg.cValType(rs.valTy)} ${rv} = s_${rs.slot}.val;`);
+          out.push(`    triad_memset(&s_${rs.slot}.val, 0, sizeof(s_${rs.slot}.val));`);
+          let rcVar = "";
+          if (rs.ctxTy) {
+            rcVar = this.tmp("crc");
+            out.push(`    ${this.reg.cValType(rs.ctxTy)} ${rcVar} = s_${rs.slot}.ctx;`);
+            out.push(`    triad_memset(&s_${rs.slot}.ctx, 0, sizeof(s_${rs.slot}.ctx));`);
+          }
+          // Decision 7 & Trap 1: save/clear trap and relax stack/depth guards so cleanup runs to completion,
+          // then restore the original first trap (discarding any secondary trap thrown by cleanup during unwind).
+          out.push("    int32_t __tc = ctx->trap_code;");
+          out.push("    int32_t __tl = ctx->trap_line;");
+          out.push("    int32_t __tcol = ctx->trap_col;");
+          out.push("    const char *__tm = ctx->trap_msg;");
+          out.push("    const char *__tf = ctx->trap_file;");
+          out.push("    uint32_t __cd = ctx->call_depth;");
+          out.push("    uintptr_t __sl = ctx->stack_limit;");
+          out.push("    triad_clear_trap(ctx);");
+          out.push("    ctx->call_depth = 0u;");
+          out.push("    ctx->stack_limit = 0u;");
+          out.push("    ctx->unwinding++;");
+          if (rs.ctxTy) {
+            out.push(`    ${cFnName(rs.cleanupFn)}(ctx, ${rcVar}, ${rv});`);
+          } else {
+            out.push(`    ${cFnName(rs.cleanupFn)}(ctx, ${rv});`);
+          }
+          out.push("    ctx->unwinding--;");
+          out.push("    ctx->call_depth = __cd;");
+          out.push("    ctx->stack_limit = __sl;");
+          out.push("    if (__tc) {");
+          out.push("      ctx->trap_code = __tc;");
+          out.push("      ctx->trap_line = __tl;");
+          out.push("      ctx->trap_col = __tcol;");
+          out.push("      ctx->trap_msg = __tm;");
+          out.push("      ctx->trap_file = __tf;");
+          out.push("    }");
+          out.push("  }");
+        }
       }
+      out.push("  ctx->call_depth--;");
       out.push(hasRetVal ? `  return ${this.reg.cZeroInit(this.fn.ret)};` : "  return;");
     }
     out.push("}");
     return out.join("\n");
   }
+}
+
+function cfnAbiParamType(t: StrictType, reg: CTypeRegistry): string {
+  if (t.k === "num" && t.name === "usize") return "size_t";
+  return reg.cValType(t);
+}
+
+function cfnAbiRetType(t: StrictType, reg: CTypeRegistry): string {
+  if (t.k === "void" || t.k === "never") return "void";
+  if (t.k === "num" && t.name === "usize") return "size_t";
+  return reg.cValType(t);
+}
+
+function emitCfnWrapperDecl(w: IrCfnWrapper, reg: CTypeRegistry): string {
+  const params =
+    w.params.length === 0 ? "void" : w.params.map((p, i) => `${cfnAbiParamType(p, reg)} a_${i}`).join(", ");
+  return `static TRIAD_UNUSED ${cfnAbiRetType(w.ret, reg)} ${w.wrapperName}(${params});`;
+}
+
+function emitCfnWrapperDef(w: IrCfnWrapper, reg: CTypeRegistry): string {
+  const hasRet = !isVoidOrNever(w.ret);
+  const retIsUsize = w.ret.k === "num" && w.ret.name === "usize";
+  const zeroRet = !hasRet ? "" : retIsUsize ? "0u" : reg.cZeroInit(w.ret);
+  const params =
+    w.params.length === 0 ? "void" : w.params.map((p, i) => `${cfnAbiParamType(p, reg)} a_${i}`).join(", ");
+  const out: string[] = [
+    `static TRIAD_UNUSED ${cfnAbiRetType(w.ret, reg)} ${w.wrapperName}(${params}) {`,
+    "  TriadCtx local_ctx;",
+    "  triad_ctx_init(&local_ctx);",
+    "  triad_ctx_init_stack_limit(&local_ctx);",
+    "  TRIAD_SYNC_EXT_TRAP_SEQ(&local_ctx);",
+    `  static const char *const __triad_file = ${cStringLiteral(w.file)};`,
+    "  (void)__triad_file;",
+  ];
+  const callArgs: string[] = ["&local_ctx"];
+  for (let i = 0; i < w.params.length; i++) {
+    const p = w.params[i]!;
+    if (p.k === "num" && p.name === "usize") {
+      out.push(`  uint32_t __p_${i} = triad_size_to_usize(&local_ctx, a_${i}, 0, 0, __triad_file);`);
+      out.push("  if (local_ctx.trap_code) {");
+      out.push("    TRIAD_PUBLISH_EXTERNAL_TRAP(&local_ctx);");
+      out.push(hasRet ? `    return ${zeroRet};` : "    return;");
+      out.push("  }");
+      callArgs.push(`__p_${i}`);
+    } else {
+      callArgs.push(`a_${i}`);
+    }
+  }
+  const cTarget = cFnName(w.irName);
+  if (!hasRet) {
+    out.push(`  ${cTarget}(${callArgs.join(", ")});`);
+    out.push("  if (local_ctx.trap_code) TRIAD_PUBLISH_EXTERNAL_TRAP(&local_ctx);");
+    out.push("  return;");
+  } else {
+    out.push(`  ${reg.cValType(w.ret)} __ret = ${cTarget}(${callArgs.join(", ")});`);
+    out.push("  if (local_ctx.trap_code) {");
+    out.push("    TRIAD_PUBLISH_EXTERNAL_TRAP(&local_ctx);");
+    out.push(`    return ${zeroRet};`);
+    out.push("  }");
+    out.push(retIsUsize ? "  return (size_t)__ret;" : "  return __ret;");
+  }
+  out.push("}");
+  return out.join("\n");
 }
 
 /** Emits pure C11 core source along with its populated `CTypeRegistry` (shared by Node-API and Wasm wrappers). */
@@ -1704,21 +2548,35 @@ export function emitCCoreBundle(mod: IrModule, opts?: EmitCCoreOptions): Emitted
 
   const fnByName = new Map<string, IrFn>(mod.fns.map((f) => [f.name, f]));
   const emitters = mod.fns.map((fn) => new FnEmitter(fn, fnByName, reg));
+  const cIncludes = mod.cSpecs ? [...new Set(mod.cSpecs.map((s) => s.header))] : undefined;
+  const cfnWrappers = mod.cfnWrappers ?? [];
 
   const sections: string[] = [];
   if (includePreamble) {
-    sections.push(reg.emitPreamble());
+    sections.push(reg.emitPreamble(cIncludes));
   }
   sections.push(reg.emitTypeDefsAndHelpers());
 
-  if (emitters.length > 0) {
+  if (emitters.length > 0 || cfnWrappers.length > 0) {
     sections.push("/* ---- Forward Declarations ---- */");
-    sections.push(emitters.map((em) => em.emitForwardDecl(linkage)).join("\n"));
+    if (emitters.length > 0) {
+      sections.push(emitters.map((em) => em.emitForwardDecl(linkage)).join("\n"));
+    }
+    if (cfnWrappers.length > 0) {
+      sections.push(cfnWrappers.map((w) => emitCfnWrapperDecl(w, reg)).join("\n"));
+    }
     sections.push("");
     sections.push("/* ---- Function Definitions ---- */");
     for (const em of emitters) {
       sections.push(em.emitDefinition(linkage));
       sections.push("");
+    }
+    if (cfnWrappers.length > 0) {
+      sections.push("/* ---- Zero-Alloc C Callback Trampolines (cfn) ---- */");
+      for (const w of cfnWrappers) {
+        sections.push(emitCfnWrapperDef(w, reg));
+        sections.push("");
+      }
     }
   }
 

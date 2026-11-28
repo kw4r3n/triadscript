@@ -1,11 +1,13 @@
 // TypeNode, interface/alias hierarchy, module constant, signature resolution, and instantiated type validation for strict/rt.
 import { isAsyncFn, unwrapConstExpr, unwrapParens } from "./ast-utils.ts";
+import { C_IDENT, isCAbiParamType, isCAbiReturnType } from "./cdecl.ts";
 import {
   ALLOWED_MATH_CONSTS,
   ALLOWED_NUMBER_CONSTS,
   MAX_MONO_DEPTH,
   RESERVED_OWNED_STRUCT_PROPS,
   getFunctionDeclLayer,
+  getFunctionDeclUnsafe,
   getSourceFileOf,
   getStaticPropName,
   isResultLikeRecord,
@@ -16,10 +18,12 @@ import {
 } from "./strict-context.ts";
 import {
   ALLOC_T,
+  ARENA_MARK_T,
   ARENA_T,
   BOOL_T,
   ERR_T,
   F64_T,
+  FFI_T,
   NEVER_T,
   NULL_T,
   NUM_TYPE_SET,
@@ -27,23 +31,36 @@ import {
   VOID_T,
   arenaBufT,
   canonicalStrictTypeKey,
+  chandleT,
   checkNumericLiteralRange,
+  constPtrT,
+  ctypeT,
+  fnT,
   formatStrictType,
   handleT,
+  hasPtrStrictType,
+  hasRawPtrStrictType,
   isAssignableStrictType,
   isBorrowStrictType,
   isBorrowableStrictType,
   isCopyStrictType,
   isNumericMismatch,
   isOwnedStrictType,
+  isPtrTargetStrictType,
+  isSendStrictType,
   isValidOwnedStructFieldType,
   mutT,
   numT,
   optionT,
   poolT,
+  ptrT,
   recordT,
   refT,
+  resourceT,
   resultT,
+  ringPairT,
+  ringRxT,
+  ringTxT,
   sliceT,
   strLitT,
   strLitUnionT,
@@ -108,6 +125,10 @@ function resolveMembers(
       allowOwnedStructBody: false,
       allowVoid: false,
       allowAlloc: false,
+      allowFfi: false,
+      allowPtrFn: false,
+      allowCType: false,
+      allowResource: false,
       reportNode: getSourceFileOf(ps.type) === ctx.sf ? ps.type : tctx.reportNode,
     });
     if (ft.k === "error") return false;
@@ -228,6 +249,10 @@ function collectInterfaceHierarchy(
             allowOwnedStructBody: false,
             allowVoid: false,
             allowAlloc: false,
+            allowFfi: false,
+            allowPtrFn: false,
+            allowCType: false,
+            allowResource: false,
             reportNode: getSourceFileOf(argNode) === ctx.sf ? argNode : rNode,
             expansionStack: curStack,
           });
@@ -294,7 +319,10 @@ function resolveCoreTypeRef(
   sym: TsSymbol,
   tctx: TypeResolveCtx,
   rNode: Node,
-  resolveArg: (idx: number, opts?: { allowOwnedStructBody?: boolean; allowVoid?: boolean }) => StrictType,
+  resolveArg: (
+    idx: number,
+    opts?: { allowOwnedStructBody?: boolean; allowVoid?: boolean; allowPtrFn?: boolean; allowCType?: boolean },
+  ) => StrictType,
 ): StrictType {
   const name = sym.name;
   if (NUM_TYPE_SET.has(name)) return numT(name as NumType);
@@ -304,7 +332,105 @@ function resolveCoreTypeRef(
     ctx.emitStrict("E4002", rNode, "'Alloc' capability can only appear as a strict function parameter");
     return ERR_T;
   }
+  if (name === "Ffi") {
+    if (tctx.layer === "rt") return ERR_T; // Overlay already emits E4006.
+    if (tctx.allowFfi) return FFI_T;
+    ctx.emitStrict("E4002", rNode, "'Ffi' capability can only appear as a strict function parameter");
+    return ERR_T;
+  }
+  if (name === "CType") {
+    const arg0 = tr.typeArguments?.[0];
+    if (
+      tr.typeArguments?.length !== 1 ||
+      !arg0 ||
+      arg0.kind !== SyntaxKind.LiteralType ||
+      (arg0 as ts.LiteralTypeNode).literal.kind !== SyntaxKind.StringLiteral
+    ) {
+      ctx.emitStrict("E4007", rNode, "'CType' requires a single string literal C type name");
+      return ERR_T;
+    }
+    const cname = ((arg0 as ts.LiteralTypeNode).literal as ts.StringLiteral).text;
+    if (!C_IDENT.test(cname)) {
+      ctx.emitStrict("E4007", arg0, `'${cname}' is not a valid C type identifier`);
+      return ERR_T;
+    }
+    if (!tctx.allowCType) {
+      ctx.emitStrict(
+        "E4007",
+        rNode,
+        `Opaque 'CType<"${cname}">' cannot be used by value; wrap in 'Ptr', 'ConstPtr', 'CHandle', or pass to 'Ptr.sizeOf'`,
+      );
+      return ERR_T;
+    }
+    return ctypeT(cname);
+  }
+  if (name === "CStruct") {
+    ctx.emitStrict(
+      "E4007",
+      rNode,
+      "'CStruct<T>' can only be declared inside 'declare module \"c:...\"' in '*.c.d.ts'",
+    );
+    return ERR_T;
+  }
+  if (name === "Ptr" || name === "ConstPtr") {
+    const isConst = name === "ConstPtr";
+    const inner = resolveArg(0, { allowVoid: true, allowPtrFn: !isConst, allowCType: true });
+    if (inner.k === "error") return ERR_T;
+    if (!isPtrTargetStrictType(inner, !isConst)) {
+      ctx.emitStrict(
+        "E4007",
+        rNode,
+        `'${name}<${formatStrictType(inner)}>' target type is not valid for '${name}'`,
+      );
+      return ERR_T;
+    }
+    return isConst ? constPtrT(inner) : ptrT(inner);
+  }
+  if (name === "CHandle") {
+    const inner = resolveArg(0, { allowVoid: true, allowCType: true });
+    if (inner.k === "error") return ERR_T;
+    if (inner.k === "fn" || hasPtrStrictType(inner)) {
+      ctx.emitStrict(
+        "E4008",
+        rNode,
+        `'CHandle<${formatStrictType(inner)}>' cannot wrap function pointers or raw pointer types`,
+      );
+      return ERR_T;
+    }
+    if (!isPtrTargetStrictType(inner, false)) {
+      ctx.emitStrict(
+        "E4007",
+        rNode,
+        `'CHandle<${formatStrictType(inner)}>' target type is not valid for 'CHandle'`,
+      );
+      return ERR_T;
+    }
+    return chandleT(inner);
+  }
+  if (name === "Resource") {
+    if (!tctx.allowResource) {
+      ctx.emitStrict("E3004", rNode, "'Resource<T>' can only appear as a 'using' local binding");
+      return ERR_T;
+    }
+    const inner = resolveArg(0);
+    if (inner.k === "error") return ERR_T;
+    if (
+      inner.k === "resource" ||
+      isBorrowStrictType(inner) ||
+      inner.k === "alloc" ||
+      inner.k === "ffi"
+    ) {
+      ctx.emitStrict(
+        "E4002",
+        rNode,
+        `'Resource<${formatStrictType(inner)}>' cannot wrap '${formatStrictType(inner)}'`,
+      );
+      return ERR_T;
+    }
+    return resourceT(inner);
+  }
   if (name === "Arena") return ARENA_T;
+  if (name === "ArenaMark") return ARENA_MARK_T;
   if (name === "Vec" || name === "Slice" || name === "Pool" || name === "Handle" || name === "ArenaBuf") {
     const elem = resolveArg(0);
     if (elem.k === "error") return ERR_T;
@@ -317,6 +443,21 @@ function resolveCoreTypeRef(
     if (name === "Pool") return poolT(elem);
     if (name === "Handle") return handleT(elem);
     return arenaBufT(elem);
+  }
+  if (name === "RingTx" || name === "RingRx" || name === "RingPair") {
+    const elem = resolveArg(0);
+    if (elem.k === "error") return ERR_T;
+    if (!isCopyStrictType(elem)) {
+      ctx.emitStrict("E4002", rNode, `'${name}<${formatStrictType(elem)}>' element type must be Native & Copy & Send`);
+      return ERR_T;
+    }
+    if (!isSendStrictType(elem)) {
+      ctx.emitStrict("E2010", rNode, `'${name}<${formatStrictType(elem)}>' element type is not Send`);
+      return ERR_T;
+    }
+    if (name === "RingTx") return ringTxT(elem);
+    if (name === "RingRx") return ringRxT(elem);
+    return ringPairT(elem);
   }
   if (name === "OwnedStruct") {
     const inner = resolveArg(0, { allowOwnedStructBody: true });
@@ -344,7 +485,7 @@ function resolveCoreTypeRef(
       ctx.emitStrict(
         "E4002",
         rNode,
-        `'${name}<T>' can only wrap Slice, Vec, Pool, Arena, or OwnedStruct (got '${formatStrictType(inner)}')`,
+        `'${name}<T>' can only wrap Slice, Vec, Pool, Arena, RingTx, RingRx, CHandle, or OwnedStruct (got '${formatStrictType(inner)}')`,
       );
       return ERR_T;
     }
@@ -354,11 +495,11 @@ function resolveCoreTypeRef(
     const ok = resolveArg(0, { allowVoid: true });
     const err = resolveArg(1, { allowVoid: true });
     if (ok.k === "error" || err.k === "error") return ERR_T;
-    if (isBorrowStrictType(ok) || ok.k === "alloc") {
+    if (isBorrowStrictType(ok) || ok.k === "alloc" || ok.k === "ffi" || ok.k === "resource" || ok.k === "ctype" || ok.k === "fn") {
       ctx.emitStrict("E4002", rNode, `'Result' ok type cannot be '${formatStrictType(ok)}'`);
       return ERR_T;
     }
-    if (isBorrowStrictType(err) || err.k === "alloc") {
+    if (isBorrowStrictType(err) || err.k === "alloc" || err.k === "ffi" || err.k === "resource" || err.k === "ctype" || err.k === "fn") {
       ctx.emitStrict("E4002", rNode, `'Result' error type cannot be '${formatStrictType(err)}'`);
       return ERR_T;
     }
@@ -398,12 +539,22 @@ function resolveTypeRef(
     }
   }
 
+  // 0. CStruct imported from ambient `*.c.d.ts` `declare module "c:..."`
+  const cdecl = ctx.resolveCDecl(tr.typeName);
+  if (cdecl?.k === "cstruct") {
+    if (tr.typeArguments && tr.typeArguments.length > 0) {
+      ctx.emitStrict("E4007", rNode, `CStruct '${cdecl.name}' takes no type arguments`);
+      return ERR_T;
+    }
+    return cdecl.type;
+  }
+
   const sym = ctx.resolveSymbol(tr.typeName);
   if (!sym) return ERR_T; // TS already reports unresolved name.
 
   const resolveArg = (
     idx: number,
-    opts?: { allowOwnedStructBody?: boolean; allowVoid?: boolean },
+    opts?: { allowOwnedStructBody?: boolean; allowVoid?: boolean; allowPtrFn?: boolean; allowCType?: boolean },
   ): StrictType => {
     const arg = tr.typeArguments?.[idx];
     if (!arg) {
@@ -415,6 +566,10 @@ function resolveTypeRef(
       allowOwnedStructBody: opts?.allowOwnedStructBody ?? false,
       allowVoid: opts?.allowVoid ?? false,
       allowAlloc: false,
+      allowFfi: false,
+      allowPtrFn: opts?.allowPtrFn ?? false,
+      allowCType: opts?.allowCType ?? false,
+      allowResource: false,
       reportNode: getSourceFileOf(arg) === ctx.sf ? arg : rNode,
     });
   };
@@ -463,6 +618,10 @@ function resolveTypeRef(
       allowOwnedStructBody: false,
       allowVoid: false,
       allowAlloc: false,
+      allowFfi: false,
+      allowPtrFn: false,
+      allowCType: false,
+      allowResource: false,
       reportNode: getSourceFileOf(argNode) === ctx.sf ? argNode : rNode,
     });
     if (argTy.k === "error") return ERR_T;
@@ -558,10 +717,79 @@ export function resolveTypeNode(
       ctx.emitStrict("E4002", rNode, "Unsupported literal type in strict/rt");
       return ERR_T;
     }
-    case SyntaxKind.FunctionType:
+    case SyntaxKind.FunctionType: {
+      if (tctx.allowPtrFn) {
+        const ft = node as ts.FunctionTypeNode;
+        if (ft.typeParameters && ft.typeParameters.length > 0) {
+          ctx.emitStrict("E4007", rNode, "C function pointer types cannot have type parameters");
+          return ERR_T;
+        }
+        const paramTypes: StrictType[] = [];
+        for (const p of ft.parameters) {
+          if (p.dotDotDotToken || p.questionToken) {
+            ctx.emitStrict("E4007", getSourceFileOf(p) === ctx.sf ? p : rNode, "C function pointer parameters cannot be optional or rest");
+            return ERR_T;
+          }
+          if (!p.type) {
+            ctx.emitStrict("E4007", getSourceFileOf(p) === ctx.sf ? p : rNode, "C function pointer parameters require explicit types");
+            return ERR_T;
+          }
+          const pt = resolveTypeNode(ctx, p.type, {
+            ...tctx,
+            allowOwnedStructBody: false,
+            allowVoid: false,
+            allowAlloc: false,
+            allowFfi: false,
+            allowPtrFn: false,
+            allowCType: false,
+            allowResource: false,
+            reportNode: getSourceFileOf(p.type) === ctx.sf ? p.type : rNode,
+          });
+          if (pt.k === "error") return ERR_T;
+          if (!isCAbiParamType(pt)) {
+            ctx.emitStrict(
+              "E4007",
+              getSourceFileOf(p.type) === ctx.sf ? p.type : rNode,
+              `C function pointer parameter type '${formatStrictType(pt)}' is not C-ABI compatible`,
+            );
+            return ERR_T;
+          }
+          paramTypes.push(pt);
+        }
+        if (!ft.type) {
+          ctx.emitStrict("E4007", rNode, "C function pointer requires an explicit return type");
+          return ERR_T;
+        }
+        const ftRetNode = ft.type;
+        const rt = resolveTypeNode(ctx, ftRetNode, {
+          ...tctx,
+          allowOwnedStructBody: false,
+          allowVoid: true,
+          allowAlloc: false,
+          allowFfi: false,
+          allowPtrFn: false,
+          allowCType: false,
+          allowResource: false,
+          reportNode: getSourceFileOf(ftRetNode) === ctx.sf ? ftRetNode : rNode,
+        });
+        if (rt.k === "error") return ERR_T;
+        if (!isCAbiReturnType(rt)) {
+          ctx.emitStrict(
+            "E4007",
+            getSourceFileOf(ftRetNode) === ctx.sf ? ftRetNode : rNode,
+            `C function pointer return type '${formatStrictType(rt)}' is not C-ABI compatible`,
+          );
+          return ERR_T;
+        }
+        return fnT(paramTypes, rt);
+      }
+      if (ctx.hasRtCapabilityType(node, tctx.layer)) return ERR_T;
+      ctx.emitStrict("E4003", rNode, "Function values and callbacks are not supported in strict/rt; use Ptr<(...) => R> with cfn(...) for C callbacks");
+      return ERR_T;
+    }
     case SyntaxKind.ConstructorType:
       if (ctx.hasRtCapabilityType(node, tctx.layer)) return ERR_T;
-      ctx.emitStrict("E4003", rNode, "Function values and callbacks are not supported in strict/rt in Stage 2");
+      ctx.emitStrict("E4003", rNode, "Function values and callbacks are not supported in strict/rt");
       return ERR_T;
     case SyntaxKind.ArrayType:
     case SyntaxKind.TupleType:
@@ -605,6 +833,10 @@ export function resolveTypeNode(
           allowOwnedStructBody: false,
           allowVoid: false,
           allowAlloc: false,
+          allowFfi: false,
+          allowPtrFn: false,
+          allowCType: false,
+          allowResource: false,
           reportNode: getSourceFileOf(m) === ctx.sf ? m : rNode,
         });
         if (mt.k === "error") return ERR_T;
@@ -653,10 +885,14 @@ export function parseFnSig(
   if (cached) return cached;
   const layer = getFunctionDeclLayer(fn);
   const strictLayer: "strict" | "rt" = layer === "rt" ? "rt" : "strict";
+  const unsafe = getFunctionDeclUnsafe(fn);
   const name = fn.name?.text ?? "default";
   const inThisFile = getSourceFileOf(fn) === ctx.sf;
   const prevTop = ctx.activeCheckedTopFn;
-  if (inThisFile) ctx.activeCheckedTopFn = fn;
+  if (inThisFile) {
+    ctx.activeCheckedTopFn = fn;
+    if (unsafe) ctx.noteUnsafeOp(fn);
+  }
   try {
     if (inThisFile) {
       if (isAsyncFn(fn)) {
@@ -683,6 +919,7 @@ export function parseFnSig(
             allowOwnedStructBody: false,
             allowVoid: false,
             allowAlloc: false,
+            allowFfi: false,
             reportNode: tp.constraint,
             expansionStack: [],
           });
@@ -712,6 +949,7 @@ export function parseFnSig(
             allowOwnedStructBody: false,
             allowVoid: false,
             allowAlloc: strictLayer === "strict",
+            allowFfi: strictLayer === "strict",
             reportNode: inThisFile ? p.type : pReport,
             expansionStack: [],
           })
@@ -722,6 +960,16 @@ export function parseFnSig(
           p,
           `Owned parameter '${pName}' of type '${formatStrictType(pTy)}' requires Drop and is forbidden in 'use rt'; borrow with Ref<T> or Mut<T>`,
         );
+      }
+      if (inThisFile && hasRawPtrStrictType(pTy)) {
+        ctx.noteUnsafeOp(p.type ?? p);
+        if (!unsafe) {
+          ctx.emitStrict(
+            "E4008",
+            p.type ?? p,
+            `Parameter '${pName}' uses raw C pointer/struct type '${formatStrictType(pTy)}', which requires '"use unsafe"'`,
+          );
+        }
       }
       params.push({ name: pName, type: pTy, node: p });
     }
@@ -735,6 +983,7 @@ export function parseFnSig(
         allowOwnedStructBody: false,
         allowVoid: true,
         allowAlloc: false,
+        allowFfi: false,
         reportNode: inThisFile ? fn.type : reportSite ?? fn,
         expansionStack: [],
       });
@@ -745,9 +994,19 @@ export function parseFnSig(
           `Returning owned type '${formatStrictType(ret)}' is forbidden in 'use rt'`,
         );
       }
+      if (inThisFile && hasRawPtrStrictType(ret)) {
+        ctx.noteUnsafeOp(fn.type);
+        if (!unsafe) {
+          ctx.emitStrict(
+            "E4008",
+            fn.type,
+            `Return type '${formatStrictType(ret)}' uses raw C pointer/struct type, which requires '"use unsafe"'`,
+          );
+        }
+      }
     }
 
-    const sig: ParsedFnSig = { decl: fn, name, layer: strictLayer, tparams, params, ret, explicitRet };
+    const sig: ParsedFnSig = { decl: fn, name, layer: strictLayer, unsafe, tparams, params, ret, explicitRet };
     ctx.parsedSigCache.set(fn, sig);
     if (!explicitRet && fn.body && !ctx.inferringRetFns.has(fn)) {
       ctx.inferringRetFns.add(fn);
@@ -761,6 +1020,16 @@ export function parseFnSig(
             fn,
             `Returning owned type '${formatStrictType(inferredRet)}' is forbidden in 'use rt'`,
           );
+        }
+        if (inThisFile && hasRawPtrStrictType(inferredRet)) {
+          ctx.noteUnsafeOp(fn);
+          if (!unsafe) {
+            ctx.emitStrict(
+              "E4008",
+              fn,
+              `Inferred return type '${formatStrictType(inferredRet)}' uses raw C pointer/struct type, which requires '"use unsafe"'`,
+            );
+          }
         }
         const updatedSig: ParsedFnSig = { ...sig, ret: inferredRet };
         ctx.parsedSigCache.set(fn, updatedSig);
@@ -1019,6 +1288,10 @@ export function isValidOptionInner(t: StrictType): boolean {
     !isBorrowStrictType(t) &&
     t.k !== "option" &&
     t.k !== "alloc" &&
+    t.k !== "ffi" &&
+    t.k !== "resource" &&
+    t.k !== "ctype" &&
+    t.k !== "fn" &&
     t.k !== "void" &&
     t.k !== "null" &&
     t.k !== "undefined"
@@ -1046,6 +1319,53 @@ export function validateInstantiatedType(
         return false;
       }
       return validateInstantiatedType(ctx, t.elem, reportNode);
+    case "ringTx":
+    case "ringRx":
+      if (!isCopyStrictType(t.elem)) {
+        ctx.emitStrict(
+          "E4002",
+          reportNode,
+          `Instantiated '${formatStrictType(t)}' requires a Native & Copy & Send element type`,
+        );
+        return false;
+      }
+      if (!isSendStrictType(t.elem)) {
+        ctx.emitStrict(
+          "E2010",
+          reportNode,
+          `Instantiated '${formatStrictType(t)}' element type is not Send`,
+        );
+        return false;
+      }
+      return validateInstantiatedType(ctx, t.elem, reportNode);
+    case "ptr":
+      if (!isPtrTargetStrictType(t.inner, !t.isConst)) {
+        ctx.emitStrict(
+          "E4007",
+          reportNode,
+          `Instantiated '${formatStrictType(t)}' has invalid pointer target type`,
+        );
+        return false;
+      }
+      return validateInstantiatedType(ctx, t.inner, reportNode);
+    case "chandle":
+      if (t.inner.k === "fn" || hasPtrStrictType(t.inner)) {
+        ctx.emitStrict(
+          "E4008",
+          reportNode,
+          `Instantiated '${formatStrictType(t)}' cannot wrap function pointers or raw pointer types`,
+        );
+        return false;
+      }
+      if (!isPtrTargetStrictType(t.inner, false)) {
+        ctx.emitStrict(
+          "E4007",
+          reportNode,
+          `Instantiated '${formatStrictType(t)}' has invalid CHandle target type`,
+        );
+        return false;
+      }
+      return validateInstantiatedType(ctx, t.inner, reportNode);
     case "record":
       for (const f of t.fields) {
         if (t.ownedStruct) {
@@ -1082,7 +1402,7 @@ export function validateInstantiatedType(
         ctx.emitStrict(
           "E4002",
           reportNode,
-          `Instantiated '${formatStrictType(t)}' can only wrap Slice, Vec, Pool, Arena, or OwnedStruct`,
+          `Instantiated '${formatStrictType(t)}' can only wrap Slice, Vec, Pool, Arena, CHandle, or OwnedStruct`,
         );
         return false;
       }
@@ -1094,7 +1414,20 @@ export function validateInstantiatedType(
       }
       return validateInstantiatedType(ctx, t.inner, reportNode);
     case "result":
-      if (isBorrowStrictType(t.ok) || t.ok.k === "alloc" || isBorrowStrictType(t.err) || t.err.k === "alloc") {
+      if (
+        isBorrowStrictType(t.ok) ||
+        t.ok.k === "alloc" ||
+        t.ok.k === "ffi" ||
+        t.ok.k === "resource" ||
+        t.ok.k === "ctype" ||
+        t.ok.k === "fn" ||
+        isBorrowStrictType(t.err) ||
+        t.err.k === "alloc" ||
+        t.err.k === "ffi" ||
+        t.err.k === "resource" ||
+        t.err.k === "ctype" ||
+        t.err.k === "fn"
+      ) {
         ctx.emitStrict("E4002", reportNode, `Invalid Result type '${formatStrictType(t)}'`);
         return false;
       }

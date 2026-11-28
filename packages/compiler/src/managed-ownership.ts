@@ -17,24 +17,43 @@ import {
 } from "./ast-utils.ts";
 import {
   getFunctionDeclLayer,
+  getSourceFileOf,
   type ParsedFnSig,
   type StrictCheckContext,
 } from "./strict-context.ts";
 import { collectSliceOverlapGroups, pathsOverlap } from "./strict-ownership.ts";
 import { parseFnSig } from "./strict-resolve.ts";
-import { isOwnedStrictType, type StrictType } from "./strict-types.ts";
+import {
+  formatStrictType,
+  isBorrowableStrictType,
+  isCopyStrictType,
+  isOwnedStrictType,
+  isValidRtAudioStateStrictType,
+  type StrictType,
+} from "./strict-types.ts";
 import { getVarianceAnalyzer } from "./variance.ts";
 import {
+  NodeFlags,
+  SignatureKind,
   SyntaxKind,
   TypeFlags,
   getOwnerSymbol,
+  safeRealpath,
   type Node,
   type TsSymbol,
   type Type,
   type ts,
 } from "./ts-host.ts";
 
-const DIRECT_OWNED_CORE_NAMES = new Set(["Vec", "Pool", "Arena"]);
+const DIRECT_OWNED_CORE_NAMES = new Set([
+  "Vec",
+  "Pool",
+  "Arena",
+  "RingTx",
+  "RingRx",
+  "CHandle",
+  "RtAudioBox",
+]);
 
 const MANAGED_CONTAINER_MUTATORS = new Set([
   "push",
@@ -48,12 +67,19 @@ const MANAGED_CONTAINER_MUTATORS = new Set([
 const REF_MUTATING_METHODS = new Set([
   "set",
   "fill",
+  "copyFrom",
   "push",
+  "tryPush",
+  "reserve",
   "pop",
+  "swapRemove",
+  "extendFromSlice",
   "clear",
   "insert",
   "remove",
   "alloc",
+  "mark",
+  "rewind",
   "reset",
   "dispose",
 ]);
@@ -114,7 +140,15 @@ function isDirectOwnedTsType(ctx: StrictCheckContext, type: Type): boolean {
   return false;
 }
 
-/** True iff `type` is one of the 5 allowed inner types for `Ref<T>`/`Mut<T>`: Slice, Vec, Pool, Arena, or OwnedStruct. */
+function isResourceTsType(ctx: StrictCheckContext, type: Type): boolean {
+  if (type.isUnionType()) {
+    return (type.getTypes() ?? []).some((m) => isResourceTsType(ctx, m));
+  }
+  const ownerSym = getOwnerSymbol(type);
+  return ownerSym !== undefined && ownerSym.name === "Resource" && ctx.isTopLevelCoreExport(ownerSym);
+}
+
+/** True iff `type` is one of the 6 allowed inner types for `Ref<T>`/`Mut<T>`: Slice, Vec, Pool, Arena, CHandle, or OwnedStruct. */
 function isBorrowableManagedTsType(ctx: StrictCheckContext, type: Type): boolean {
   if (ctx.host.isErrorType(type)) return true;
   if (type.isUnionType()) return false;
@@ -197,11 +231,12 @@ function isSyncExemptCallback(ctx: StrictCheckContext, fnNode: Node): boolean {
   ) {
     return true;
   }
-  // 2. `t.traps(code, () => ...)` on `@triad/core` `Test` (synchronous trap assertion)
+  // 2. `t.traps(code, () => ...)` and `t.withAllocBudget(opts, () => ...)` on `@triad/core` `Test` (synchronous callbacks)
   if (
     call.arguments[1] === cur &&
     callee.kind === SyntaxKind.PropertyAccessExpression &&
-    (callee as ts.PropertyAccessExpression).name.text === "traps"
+    ((callee as ts.PropertyAccessExpression).name.text === "traps" ||
+      (callee as ts.PropertyAccessExpression).name.text === "withAllocBudget")
   ) {
     const recvTy = ctx.host.getTypeAtLocation(unwrapParens((callee as ts.PropertyAccessExpression).expression));
     const recvSym = recvTy?.getSymbol();
@@ -239,6 +274,60 @@ class ManagedOwnershipChecker {
   private exprIsOwned(node: Node): boolean {
     const t = this.ctx.host.getTypeAtLocation(unwrapParens(node));
     return t !== undefined && this.isOwnedType(t);
+  }
+
+  private containsOwnedPayload(type: Type, seen = new Set<number>()): boolean {
+    if (seen.has(type.id)) return false;
+    seen.add(type.id);
+    if (this.isOwnedType(type)) return true;
+    if (type.isUnionType() || type.isIntersectionType()) {
+      return (type.getTypes() ?? []).some((m) => this.containsOwnedPayload(m, seen));
+    }
+    if ((type.flags & TypeFlags.Object) === 0) return false;
+    const ownerSym = getOwnerSymbol(type);
+    if (ownerSym && this.ctx.isTopLevelCoreExport(ownerSym)) return false;
+    if (ownerSym && this.ctx.host.isPureDefaultLibrarySymbol(ownerSym)) {
+      if (type.isTypeReference()) {
+        return this.ctx.host.checker.getTypeArguments(type).some((a) => this.containsOwnedPayload(a, seen));
+      }
+      return false;
+    }
+    if (this.ctx.host.checker.isTupleType(type) || this.ctx.host.checker.isArrayType(type)) {
+      return type.isTypeReference()
+        ? this.ctx.host.checker.getTypeArguments(type).some((a) => this.containsOwnedPayload(a, seen))
+        : false;
+    }
+    if (
+      this.ctx.host.checker.getSignaturesOfType(type, SignatureKind.Call).length > 0 ||
+      this.ctx.host.checker.getSignaturesOfType(type, SignatureKind.Construct).length > 0
+    ) {
+      return false;
+    }
+    for (const prop of this.ctx.host.checker.getPropertiesOfType(type)) {
+      const pt = this.ctx.host.getDeclaredSymbolType(prop);
+      if (pt && this.containsOwnedPayload(pt, seen)) return true;
+    }
+    return false;
+  }
+
+  private isResourceWithOwnedPayload(type: Type): boolean {
+    if (type.isUnionType()) {
+      return (type.getTypes() ?? []).some((m) => this.isResourceWithOwnedPayload(m));
+    }
+    if (!isResourceTsType(this.ctx, type)) return false;
+    if (type.isTypeReference()) {
+      const arg0 = this.ctx.host.checker.getTypeArguments(type)[0];
+      if (arg0 && this.containsOwnedPayload(arg0)) return true;
+    }
+    const getProp = this.ctx.host.getPropertyOfType(type, "get");
+    const getTy = getProp ? this.ctx.host.getDeclaredSymbolType(getProp) : undefined;
+    if (getTy) {
+      for (const sig of this.ctx.host.checker.getSignaturesOfType(getTy, SignatureKind.Call)) {
+        const ret = this.ctx.host.checker.getReturnTypeOfSignature(sig);
+        if (ret && this.containsOwnedPayload(ret)) return true;
+      }
+    }
+    return false;
   }
 
   private symIdOf(node: Node): number | undefined {
@@ -395,20 +484,24 @@ class ManagedOwnershipChecker {
         readonly call: ts.CallExpression;
         readonly recvExpr: Node;
         readonly nameNode: Node;
-        readonly method: "borrowSlice";
+        readonly method: "borrowSlice" | "borrow";
+        readonly isSlice: boolean;
       }
     | undefined {
     const inner = unwrapParens(node);
     if (inner.kind !== SyntaxKind.CallExpression) return undefined;
     const call = inner as ts.CallExpression;
     const mem = this.memberKeysOf(call.expression, true);
-    if (!mem || !mem.keys.includes("borrowSlice")) return undefined;
+    if (!mem) return undefined;
     const recvTy = this.ctx.host.getTypeAtLocation(unwrapParens(mem.base));
     if (!recvTy) return undefined;
     const ownerSym = getOwnerSymbol(recvTy);
     if (!ownerSym || !this.ctx.isTopLevelCoreExport(ownerSym)) return undefined;
-    if (ownerSym.name === "Vec" || ownerSym.name === "Slice") {
-      return { call, recvExpr: mem.base, nameNode: mem.keyNode, method: "borrowSlice" };
+    if (mem.keys.includes("borrowSlice") && (ownerSym.name === "Vec" || ownerSym.name === "Slice")) {
+      return { call, recvExpr: mem.base, nameNode: mem.keyNode, method: "borrowSlice", isSlice: true };
+    }
+    if (mem.keys.includes("borrow") && ownerSym.name === "Resource") {
+      return { call, recvExpr: mem.base, nameNode: mem.keyNode, method: "borrow", isSlice: false };
     }
     return undefined;
   }
@@ -431,9 +524,11 @@ class ManagedOwnershipChecker {
     }
     const sc = this.sliceCallInfo(inner);
     if (sc) {
-      const anchor = sliceAnchor ?? sc.nameNode;
+      const anchor = sc.isSlice ? sliceAnchor ?? sc.nameNode : sliceAnchor;
       const base = this.placeOf(sc.recvExpr, anchor);
-      return base ? { ...base, slice: true, sliceAnchor: anchor } : undefined;
+      return base
+        ? { ...base, slice: sc.isSlice, ...(sc.isSlice && anchor ? { sliceAnchor: anchor } : {}) }
+        : undefined;
     }
     return undefined;
   }
@@ -443,13 +538,15 @@ class ManagedOwnershipChecker {
       const id = name as ts.Identifier;
       const t = this.ctx.host.getTypeAtLocation(id);
       const owned = borrow === undefined && t !== undefined && this.isOwnedType(t);
+      const isResource = borrow === undefined && t !== undefined && isResourceTsType(this.ctx, t);
       const isSlice =
         !owned &&
+        !isResource &&
         borrow === undefined &&
         t !== undefined &&
         !this.ctx.host.isErrorType(t) &&
         isBorrowableManagedTsType(this.ctx, t);
-      if (!owned && borrow === undefined && !isSlice) return;
+      if (!owned && !isResource && borrow === undefined && !isSlice) return;
       const symId = this.symIdOf(id);
       if (symId === undefined) return;
       this.locals.set(symId, { symId, name: id.text, fnDepth, owned, borrow });
@@ -536,7 +633,7 @@ class ManagedOwnershipChecker {
             this.emit(
               "E4002",
               tr,
-              `'${sym.name}<T>' can only wrap Slice, Vec, Pool, Arena, or OwnedStruct`,
+              `'${sym.name}<T>' can only wrap Slice, Vec, Pool, Arena, RingTx, RingRx, CHandle, or OwnedStruct`,
               { type: sym.name },
             );
           }
@@ -572,6 +669,81 @@ class ManagedOwnershipChecker {
               { kind: "async-borrow", type: sym.name },
             );
           }
+        }
+      } else if (sym && this.ctx.isTopLevelCoreExport(sym) && sym.name === "Port") {
+        const sNode = tr.typeArguments?.[0];
+        const rNode = tr.typeArguments?.[1];
+        if (sNode) {
+          const sTy = this.ctx.host.getTypeFromTypeNode(sNode);
+          if (sTy) {
+            if (this.ctx.ta.typeIncludesUndefined(sTy)) {
+              this.emit(
+                "E2010",
+                sNode,
+                `'Port<S, R>' send type '${this.ctx.host.typeToString(sTy)}' cannot include 'undefined'`,
+                { kind: "port-undefined" },
+              );
+            } else if (!this.ctx.ta.isSendType(sTy)) {
+              this.emit(
+                "E2010",
+                sNode,
+                `'Port<S, R>' send type '${this.ctx.host.typeToString(sTy)}' is not Send`,
+                { kind: "non-send" },
+              );
+            }
+          }
+        }
+        if (rNode) {
+          const rTy = this.ctx.host.getTypeFromTypeNode(rNode);
+          if (rTy) {
+            if (this.ctx.ta.typeIncludesUndefined(rTy)) {
+              this.emit(
+                "E2010",
+                rNode,
+                `'Port<S, R>' receive type '${this.ctx.host.typeToString(rTy)}' cannot include 'undefined'`,
+                { kind: "port-undefined" },
+              );
+            } else if (!this.ctx.ta.isSendType(rTy)) {
+              this.emit(
+                "E2010",
+                rNode,
+                `'Port<S, R>' receive type '${this.ctx.host.typeToString(rTy)}' is not Send`,
+                { kind: "non-send" },
+              );
+            }
+          }
+        }
+      } else if (
+        sym &&
+        this.ctx.isTopLevelCoreExport(sym) &&
+        (sym.name === "RingTx" || sym.name === "RingRx" || sym.name === "RingPair")
+      ) {
+        const elemNode = tr.typeArguments?.[0];
+        if (elemNode) {
+          const elemTy = this.ctx.host.getTypeFromTypeNode(elemNode);
+          if (elemTy && !this.ctx.ta.isSendType(elemTy)) {
+            this.emit(
+              "E2010",
+              elemNode,
+              `'${sym.name}<${this.ctx.host.typeToString(elemTy)}>' element type is not Send`,
+              { kind: "non-send" },
+            );
+          }
+        }
+      } else if (sym && this.ctx.isTopLevelCoreExport(sym) && sym.name === "Resource") {
+        const parent = tr.parent;
+        const isUsingVarType =
+          parent?.kind === SyntaxKind.VariableDeclaration &&
+          (parent as ts.VariableDeclaration).type === tr &&
+          parent.parent?.kind === SyntaxKind.VariableDeclarationList &&
+          (parent.parent.flags & NodeFlags.Using) !== 0;
+        if (!isUsingVarType) {
+          this.emit(
+            "E3004",
+            tr,
+            "'Resource<T>' can only appear as a 'using' local binding",
+            { kind: "resource-position" },
+          );
         }
       } else if (
         sym &&
@@ -698,23 +870,35 @@ class ManagedOwnershipChecker {
     // Variable declarations
     if (node.kind === SyntaxKind.VariableDeclaration) {
       const vd = node as ts.VariableDeclaration;
+      const isUsingDecl =
+        vd.parent?.kind === SyntaxKind.VariableDeclarationList &&
+        (vd.parent.flags & NodeFlags.Using) !== 0;
       if (vd.initializer) {
         if (vd.name.kind === SyntaxKind.ObjectBindingPattern) {
           const initInner = unwrapParens(vd.initializer);
           const initTy =
             this.ctx.host.getTypeAtLocation(vd.name) ?? this.ctx.host.getTypeAtLocation(initInner);
+          if (initTy && isResourceTsType(this.ctx, initTy)) {
+            this.emit(
+              "E3004",
+              initInner,
+              "'Resource<T>' cannot escape its 'using' binding; call '.borrow()', '.get()', or '.take()'",
+              { kind: "resource-escape" },
+            );
+          }
           const basePlace = this.placeOf(initInner);
           this.checkObjectBindingPattern(
             vd.name as ts.ObjectBindingPattern,
             initTy,
             basePlace?.borrow,
             basePlace?.name,
+            vd,
           );
         } else {
           if (vd.name.kind === SyntaxKind.ArrayBindingPattern) {
             this.checkNestedBindingPatterns(vd.name);
           }
-          this.checkNoBorrowEscapeValue(vd.initializer);
+          this.checkNoBorrowEscapeValue(vd.initializer, isUsingDecl);
         }
         if (fnDepth === 0 && this.exprIsOwned(vd.initializer)) {
           this.emit(
@@ -864,6 +1048,13 @@ class ManagedOwnershipChecker {
               `Cannot destructure-assign out of a '${rhsPlace.borrow === "ref" ? "Ref" : "Mut"}' borrow '${rhsPlace.name}'; use explicit member access or a 'const' binding`,
               { variable: rhsPlace.name, kind: "move-out-of-borrow" },
             );
+          } else if (rhsTy && isResourceTsType(this.ctx, rhsTy)) {
+            this.emit(
+              "E3004",
+              rhsInner,
+              "'Resource<T>' cannot escape its 'using' binding; call '.borrow()', '.get()', or '.take()'",
+              { kind: "resource-escape" },
+            );
           } else if (rhsTy && (isOwnedStructTsType(this.ctx, rhsTy) || this.isOwnedType(rhsTy))) {
             this.emit(
               "E3003",
@@ -925,6 +1116,25 @@ class ManagedOwnershipChecker {
     if (node.kind === SyntaxKind.CallExpression || node.kind === SyntaxKind.NewExpression) {
       this.walkCallOrNew(node as ts.CallExpression | ts.NewExpression, fnDepth, minCaptureDepth);
       return;
+    }
+
+    // Disallow `Resource<Owned>.get` (matching `strict`, where `.get()` is Copy/Ptr only)
+    if (
+      node.kind === SyntaxKind.PropertyAccessExpression ||
+      node.kind === SyntaxKind.ElementAccessExpression
+    ) {
+      const mem = this.memberKeysOf(node, true);
+      if (mem && mem.keys.includes("get")) {
+        const recvTy = this.ctx.host.getTypeAtLocation(unwrapParens(mem.base));
+        if (recvTy && this.isResourceWithOwnedPayload(recvTy)) {
+          this.emit(
+            "E4002",
+            mem.keyNode,
+            "'Resource<T>.get()' cannot be called on an Owned payload; use '.borrow()' or '.take()'",
+            { kind: "resource-get-owned" },
+          );
+        }
+      }
     }
 
     // Identifier reference: check closure capture of owned values (E3007) or borrows (E3004)
@@ -999,8 +1209,141 @@ class ManagedOwnershipChecker {
     containerTy: Type | undefined,
     borrowMode: "ref" | "mut" | undefined,
     borrowVarName: string | undefined,
+    varDecl?: ts.VariableDeclaration,
   ): void {
     const isOwnedStruct = containerTy !== undefined && isOwnedStructTsType(this.ctx, containerTy);
+    if (isOwnedStruct && containerTy) {
+      const allFields: string[] = [];
+      const allOwnedFields: string[] = [];
+      for (const prop of this.ctx.host.checker.getPropertiesOfType(containerTy)) {
+        if (
+          prop.name === "__triadOwnedStruct" ||
+          prop.name === "dispose" ||
+          prop.name.startsWith("__@")
+        ) {
+          continue;
+        }
+        allFields.push(prop.name);
+        const pt = this.ctx.host.getDeclaredSymbolType(prop);
+        if (pt && this.isOwnedType(pt)) allOwnedFields.push(prop.name);
+      }
+
+      if (allOwnedFields.length > 0) {
+        const ownedFieldSet = new Set(allOwnedFields);
+        const extractedOwned = new Set<string>();
+        const boundFields = new Set<string>();
+        let hasRest = false;
+        let hasOwnedNestedOrDefaultOrDup = false;
+        let hasNonStatic = false;
+        let hasComputedProp = false;
+        let extractsAnyOwned = false;
+
+        for (const el of obp.elements) {
+          if ((el as Node).kind !== SyntaxKind.BindingElement) continue;
+          const be = el as ts.BindingElement;
+          if (be.dotDotDotToken) {
+            hasRest = true;
+            continue;
+          }
+          if (be.propertyName?.kind === SyntaxKind.ComputedPropertyName) {
+            hasComputedProp = true;
+          }
+          const fieldName = be.propertyName
+            ? this.propKeyOf(be.propertyName)
+            : be.name?.kind === SyntaxKind.Identifier
+              ? (be.name as ts.Identifier).text
+              : undefined;
+          if (fieldName === undefined) {
+            hasNonStatic = true;
+            continue;
+          }
+          boundFields.add(fieldName);
+          if (ownedFieldSet.has(fieldName)) {
+            extractsAnyOwned = true;
+            if (borrowMode !== undefined) {
+              this.emitOwnedFieldExtractError(be, fieldName, borrowMode, borrowVarName);
+              continue;
+            }
+            if (varDecl === undefined) {
+              this.emitOwnedFieldExtractError(be, fieldName, undefined, undefined);
+              continue;
+            }
+            if (be.name?.kind !== SyntaxKind.Identifier || be.initializer !== undefined) {
+              this.emit(
+                "E3003",
+                be,
+                `OwnedStruct destructuring of owned field '${fieldName}' must be a flat identifier binding without defaults`,
+                { field: fieldName },
+              );
+              hasOwnedNestedOrDefaultOrDup = true;
+              continue;
+            }
+            if (extractedOwned.has(fieldName)) {
+              this.emit(
+                "E3003",
+                be,
+                `Duplicate extraction of owned field '${fieldName}' in OwnedStruct destructuring`,
+                { field: fieldName },
+              );
+              hasOwnedNestedOrDefaultOrDup = true;
+              continue;
+            }
+            extractedOwned.add(fieldName);
+          } else {
+            const p = this.ctx.host.getPropertyOfType(containerTy, fieldName);
+            const elTy = p ? this.ctx.host.getDeclaredSymbolType(p) : undefined;
+            if (be.name?.kind === SyntaxKind.ObjectBindingPattern) {
+              this.checkObjectBindingPattern(
+                be.name as ts.ObjectBindingPattern,
+                elTy,
+                borrowMode,
+                borrowVarName,
+              );
+            } else if (be.name?.kind === SyntaxKind.ArrayBindingPattern) {
+              this.checkNestedBindingPatterns(be.name);
+            }
+          }
+        }
+
+        if (borrowMode === undefined && varDecl !== undefined) {
+          if (hasRest) {
+            this.emit(
+              "E3003",
+              obp,
+              "Rest pattern ('...') cannot be used when destructuring an OwnedStruct with owned fields",
+            );
+            return;
+          }
+          if (extractsAnyOwned) {
+            if (hasComputedProp || hasNonStatic) {
+              this.emit(
+                "E3003",
+                obp,
+                "Computed property names cannot be used in consuming OwnedStruct destructuring",
+              );
+              return;
+            }
+            if (!hasOwnedNestedOrDefaultOrDup) {
+              const missing = allFields.filter((f) => !boundFields.has(f));
+              if (missing.length > 0) {
+                this.emit(
+                  "E3003",
+                  obp,
+                  `Destructuring OwnedStruct must consume all fields together (missing: ${missing.map((m) => `'${m}'`).join(", ")})`,
+                  { missing },
+                );
+              } else {
+                this.ctx.consumingDestructs.add(varDecl);
+              }
+            }
+          }
+        } else if (hasRest) {
+          this.emitOwnedFieldExtractError(obp, undefined, borrowMode, borrowVarName);
+        }
+        return;
+      }
+    }
+
     for (const el of obp.elements) {
       if ((el as Node).kind !== SyntaxKind.BindingElement) continue;
       const be = el as ts.BindingElement;
@@ -1167,17 +1510,31 @@ class ManagedOwnershipChecker {
     this.walkNode(inner, fnDepth, minCaptureDepth);
   }
 
-  private checkNoBorrowEscapeValue(expr: Node): void {
+  private checkNoBorrowEscapeValue(expr: Node, allowUsingResource = false): void {
     const inner = unwrapParens(expr);
     const sc = this.sliceCallInfo(inner);
     if (sc) {
       this.emit(
         "E3004",
         sc.nameNode,
-        `'${sc.method}' produces a borrowed 'Slice' and can only be used as a borrowed argument or method receiver`,
+        sc.isSlice
+          ? `'${sc.method}' produces a borrowed 'Slice' and can only be used as a borrowed argument or method receiver`
+          : `'Resource.${sc.method}' produces a temporary borrow and can only be used as a borrowed argument or method receiver`,
         { kind: "borrow-temp-position" },
       );
       return;
+    }
+    if (!allowUsingResource) {
+      const exprTy = this.ctx.host.getTypeAtLocation(inner);
+      if (exprTy && isResourceTsType(this.ctx, exprTy)) {
+        this.emit(
+          "E3004",
+          inner,
+          "'Resource<T>' cannot escape its 'using' binding; call '.borrow()', '.get()', or '.take()'",
+          { kind: "resource-escape" },
+        );
+        return;
+      }
     }
     if (inner.kind === SyntaxKind.Identifier) {
       const place = this.placeOf(inner);
@@ -1296,6 +1653,15 @@ class ManagedOwnershipChecker {
       }
     }
 
+    // 2b. `rtAudioKernel<S>(render)` validation (E2013)
+    if (
+      node.kind === SyntaxKind.CallExpression &&
+      (callee.kind === SyntaxKind.Identifier || callee.kind === SyntaxKind.PropertyAccessExpression) &&
+      this.ctx.resolveCoreName(callee) === "rtAudioKernel"
+    ) {
+      this.checkRtAudioKernelCall(node, args);
+    }
+
     // 3. Container mutator call on managed Array/Map/Set (`arr.push(v)`, `map.set(k, v)`, `set.add(v)`) -> E3007
     //    AND mutating method on a `Ref<...>` borrow in managed -> E3006.
     const calleeMem = this.memberKeysOf(callee, true);
@@ -1310,6 +1676,13 @@ class ManagedOwnershipChecker {
           `Cannot call mutating method '.${mutMethod}' through 'Ref' borrow '${recvPlace.name}'`,
           { variable: recvPlace.name, kind: "readonly-ref" },
         );
+      }
+      if (calleeMem.keys.includes("isolate") && node.kind === SyntaxKind.CallExpression) {
+        const recvTy = this.ctx.host.getTypeAtLocation(recv);
+        const spawnMarker = recvTy ? this.ctx.host.getPropertyOfType(recvTy, "__triadSpawn") : undefined;
+        if (spawnMarker && spawnMarker.declarations.some((d) => this.ctx.host.isTriadCorePath(d.path))) {
+          this.checkSpawnIsolateCall(node, args);
+        }
       }
       if (calleeMem.keys.some((k) => MANAGED_CONTAINER_MUTATORS.has(k))) {
         const recvTy = this.ctx.host.getTypeAtLocation(recv);
@@ -1602,6 +1975,289 @@ class ManagedOwnershipChecker {
       }
     }
     return [];
+  }
+
+  private checkSpawnIsolateCall(call: ts.CallExpression, args: readonly Node[]): void {
+    const entryArg = args[0];
+    if (!entryArg) return;
+    const inner = unwrapParens(entryArg);
+    let sym: TsSymbol | undefined;
+    if (inner.kind === SyntaxKind.Identifier) {
+      sym = this.ctx.resolveSymbol(inner);
+    } else if (inner.kind === SyntaxKind.PropertyAccessExpression) {
+      const pa = inner as ts.PropertyAccessExpression;
+      const baseTy = this.ctx.host.getTypeAtLocation(unwrapParens(pa.expression));
+      if (baseTy && this.ctx.ta.isModuleNamespaceType(baseTy)) {
+        sym = this.ctx.resolveSymbol(pa);
+      }
+    }
+    const fnDecl = sym?.declarations
+      .map((d) => d.resolve())
+      .find(
+        (d): d is ts.FunctionDeclaration =>
+          d?.kind === SyntaxKind.FunctionDeclaration &&
+          (d as ts.FunctionDeclaration).body !== undefined &&
+          d.parent?.kind === SyntaxKind.SourceFile,
+      );
+    if (!fnDecl) {
+      this.emit(
+        "E2011",
+        entryArg,
+        "'Spawn.isolate' entry must be a direct reference to a top-level managed function declaration",
+        { kind: "non-static-entry" },
+      );
+    } else {
+      const layer = getFunctionDeclLayer(fnDecl);
+      if (layer !== "managed") {
+        this.emit(
+          "E2011",
+          entryArg,
+          `'Spawn.isolate' entry '${fnDecl.name?.text ?? "<fn>"}' must be a managed function (got '${layer}')`,
+          { kind: "non-managed-entry", layer },
+        );
+      } else if ((fnDecl.typeParameters?.length ?? 0) > 0) {
+        this.emit(
+          "E2011",
+          entryArg,
+          `'Spawn.isolate' entry '${fnDecl.name?.text ?? "<fn>"}' cannot be generic`,
+          { kind: "generic-entry" },
+        );
+      } else {
+        this.ctx.isolateEntries.add(fnDecl);
+      }
+
+      // Check entry function's extra parameters for Ref/Mut borrows or non-Send types.
+      for (let i = 1; i < fnDecl.parameters.length; i++) {
+        const param = fnDecl.parameters[i]!;
+        const bMode = borrowModeFromTypeNode(this.ctx.host, param.type);
+        if (bMode !== undefined) {
+          this.emit(
+            "E2010",
+            args[i] ?? entryArg,
+            `'Spawn.isolate' entry parameter cannot be a '${bMode === "ref" ? "Ref" : "Mut"}' borrow (not Send)`,
+            { kind: "non-send-borrow" },
+          );
+        }
+      }
+    }
+
+    // Check Port<S, R> return type (covers both S and R inferred from entry).
+    const retTy = this.ctx.host.getTypeAtLocation(call);
+    if (retTy && retTy.isTypeReference()) {
+      const owner = getOwnerSymbol(retTy);
+      if (owner?.name === "Port" && this.ctx.isTopLevelCoreExport(owner)) {
+        const targs = this.ctx.host.getTypeArguments(retTy);
+        const sTy = targs[0];
+        const rTy = targs[1];
+        if (sTy && this.ctx.ta.typeIncludesUndefined(sTy)) {
+          this.emit(
+            "E2010",
+            entryArg,
+            `'Spawn.isolate' Port send type '${this.ctx.host.typeToString(sTy)}' cannot include 'undefined'`,
+            { kind: "port-undefined" },
+          );
+        } else if (sTy && !this.ctx.ta.isSendType(sTy)) {
+          this.emit(
+            "E2010",
+            entryArg,
+            `'Spawn.isolate' Port send type '${this.ctx.host.typeToString(sTy)}' is not Send`,
+            { kind: "non-send" },
+          );
+        }
+        if (rTy && this.ctx.ta.typeIncludesUndefined(rTy)) {
+          this.emit(
+            "E2010",
+            entryArg,
+            `'Spawn.isolate' Port receive type '${this.ctx.host.typeToString(rTy)}' cannot include 'undefined'`,
+            { kind: "port-undefined" },
+          );
+        } else if (rTy && !this.ctx.ta.isSendType(rTy)) {
+          this.emit(
+            "E2010",
+            entryArg,
+            `'Spawn.isolate' Port receive type '${this.ctx.host.typeToString(rTy)}' is not Send`,
+            { kind: "non-send" },
+          );
+        }
+      }
+    }
+
+    // Check every extra argument passed to Spawn.isolate(entry, ...args) is Send.
+    for (let i = 1; i < args.length; i++) {
+      const arg = args[i]!;
+      const argTy = this.ctx.host.getTypeAtLocation(unwrapParens(arg));
+      if (argTy && !this.ctx.ta.isSendType(argTy)) {
+        this.emit(
+          "E2010",
+          arg,
+          `'Spawn.isolate' argument of type '${this.ctx.host.typeToString(argTy)}' is not Send`,
+          { kind: "non-send" },
+        );
+      }
+    }
+  }
+
+  private checkRtAudioKernelCall(call: ts.CallExpression, args: readonly Node[]): void {
+    const renderArg = args[0];
+    if (!renderArg || args.length !== 1 || renderArg.kind === SyntaxKind.SpreadElement) {
+      this.emit(
+        "E2013",
+        call,
+        "'rtAudioKernel' expects exactly 1 argument: a top-level safe 'use rt' render function",
+        { kind: "invalid-arity" },
+      );
+      return;
+    }
+    const inner = unwrapParens(renderArg);
+    let sym: TsSymbol | undefined;
+    if (inner.kind === SyntaxKind.Identifier) {
+      sym = this.ctx.resolveSymbol(inner);
+    } else if (inner.kind === SyntaxKind.PropertyAccessExpression) {
+      const pa = inner as ts.PropertyAccessExpression;
+      const baseTy = this.ctx.host.getTypeAtLocation(unwrapParens(pa.expression));
+      if (baseTy && this.ctx.ta.isModuleNamespaceType(baseTy)) {
+        sym = this.ctx.resolveSymbol(pa);
+      }
+    }
+    const fnDecl = sym?.declarations
+      .map((d) => d.resolve())
+      .find(
+        (d): d is ts.FunctionDeclaration =>
+          d?.kind === SyntaxKind.FunctionDeclaration &&
+          (d as ts.FunctionDeclaration).body !== undefined &&
+          d.parent?.kind === SyntaxKind.SourceFile,
+      );
+    if (!fnDecl) {
+      this.emit(
+        "E2013",
+        renderArg,
+        "'rtAudioKernel' argument must be a direct reference to a top-level 'use rt' function declaration",
+        { kind: "non-static-render" },
+      );
+      return;
+    }
+    const layer = getFunctionDeclLayer(fnDecl);
+    if (layer !== "rt") {
+      this.emit(
+        "E2013",
+        renderArg,
+        `'rtAudioKernel' render function '${fnDecl.name?.text ?? "<fn>"}' must be a 'use rt' function (got '${layer}')`,
+        { kind: "non-rt", layer },
+      );
+      return;
+    }
+    if ((fnDecl.typeParameters?.length ?? 0) > 0) {
+      this.emit(
+        "E2013",
+        renderArg,
+        `'rtAudioKernel' render function '${fnDecl.name?.text ?? "<fn>"}' cannot be generic`,
+        { kind: "generic-render" },
+      );
+      return;
+    }
+    const sig = parseFnSig(this.ctx, fnDecl, call);
+    if (sig.unsafe) {
+      this.emit(
+        "E2013",
+        renderArg,
+        `'rtAudioKernel' render function '${sig.name}' cannot be '"use unsafe"'`,
+        { kind: "unsafe-render" },
+      );
+      return;
+    }
+    if (sig.params.length !== 3) {
+      this.emit(
+        "E2013",
+        renderArg,
+        `'rtAudioKernel' render function '${sig.name}' must have signature '(state: Mut<S> | S, out: Mut<Slice<f32>>, frames: usize) => void' (got ${sig.params.length} parameters)`,
+        { kind: "bad-signature" },
+      );
+      return;
+    }
+    const p0 = sig.params[0]!.type;
+    const p1 = sig.params[1]!.type;
+    const p2 = sig.params[2]!.type;
+    const stateByMut = p0.k === "mut";
+    const stateTy = stateByMut ? p0.inner : p0;
+    let valid = true;
+    if (p0.k === "ref") {
+      this.emit(
+        "E2013",
+        renderArg,
+        `'rtAudioKernel' state parameter cannot be 'Ref<S>'; use 'Mut<S>' or Copy value 'S'`,
+        { kind: "bad-state-param" },
+      );
+      valid = false;
+    } else if (stateByMut && !isBorrowableStrictType(stateTy)) {
+      this.emit(
+        "E2013",
+        renderArg,
+        `'rtAudioKernel' state type '${formatStrictType(stateTy)}' cannot be passed as 'Mut<S>'`,
+        { kind: "bad-state-type" },
+      );
+      valid = false;
+    } else if (!stateByMut && !isCopyStrictType(stateTy)) {
+      this.emit(
+        "E2013",
+        renderArg,
+        `'rtAudioKernel' by-value state type '${formatStrictType(stateTy)}' must be Copy (use 'Mut<S>' for owned state)`,
+        { kind: "bad-state-type" },
+      );
+      valid = false;
+    } else if (!isValidRtAudioStateStrictType(stateTy)) {
+      this.emit(
+        "E2013",
+        renderArg,
+        `'rtAudioKernel' state type '${formatStrictType(stateTy)}' must be Native & Send (excluding Ptr, CType, CStruct, CHandle, ArenaBuf, Result<Owned, E>)`,
+        { kind: "non-send-state" },
+      );
+      valid = false;
+    }
+    if (
+      p1.k !== "mut" ||
+      p1.inner.k !== "slice" ||
+      p1.inner.elem.k !== "num" ||
+      p1.inner.elem.name !== "f32"
+    ) {
+      this.emit(
+        "E2013",
+        renderArg,
+        `'rtAudioKernel' second parameter must be 'Mut<Slice<f32>>' (got '${formatStrictType(p1)}')`,
+        { kind: "bad-out-param" },
+      );
+      valid = false;
+    }
+    if (p2.k !== "num" || p2.name !== "usize") {
+      this.emit(
+        "E2013",
+        renderArg,
+        `'rtAudioKernel' third parameter must be 'usize' (got '${formatStrictType(p2)}')`,
+        { kind: "bad-frames-param" },
+      );
+      valid = false;
+    }
+    if (sig.ret.k !== "void") {
+      this.emit(
+        "E2013",
+        renderArg,
+        `'rtAudioKernel' render function must return 'void' (got '${formatStrictType(sig.ret)}')`,
+        { kind: "bad-return" },
+      );
+      valid = false;
+    }
+    if (!valid) return;
+
+    const declSf = getSourceFileOf(fnDecl);
+    const declFile = declSf ? safeRealpath(declSf.fileName) : safeRealpath(this.ctx.sf.fileName);
+    const monoKey = `${fnDecl.name?.text ?? "anon"}@${declFile}:${fnDecl.pos}`;
+    this.ctx.rtAudioKernels.set(call, {
+      call,
+      fnDecl,
+      fnName: sig.name,
+      monoKey,
+      stateTy,
+      stateByMut,
+    });
   }
 
   private nonParenParent(node: Node): Node | undefined {

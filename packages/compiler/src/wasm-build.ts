@@ -28,6 +28,7 @@ import {
 
 export const WASM_CFLAGS: readonly string[] = [
   "--target=wasm32",
+  "-mbulk-memory",
   "-std=gnu11",
   "-O2",
   "-nostdlib",

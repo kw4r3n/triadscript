@@ -1,12 +1,23 @@
 // Shared context, constants, and pure AST/StrictType helpers for Stage 2A-1 strict/rt checking.
 import {
   TYPE_ONLY_NODE_KINDS,
+  isCDeclFile,
   isTopLevelCoreExport,
+  scanLeadingDirectives,
   scanLeadingLayerDirective,
   unwrapParens,
   type EmitNodeFn,
   type Layer,
 } from "./ast-utils.ts";
+import {
+  collectCDecls,
+  collectImportedCSpecs,
+  type CConstDecl,
+  type CDeclRegistry,
+  type CFnDecl,
+  type CStructDecl,
+} from "./cdecl.ts";
+import type { PtrSizeOfSite } from "./headercheck.ts";
 import {
   NEVER_T,
   canonicalStrictTypeKey,
@@ -57,10 +68,31 @@ export interface ResolvedUserCallTarget {
   readonly fnDecl: ts.FunctionDeclaration;
   readonly fnName: string;
   readonly layer: "strict" | "rt";
+  readonly unsafe: boolean;
   readonly monoKey: string;
   readonly irName: string;
   readonly concreteParams: readonly { readonly name: string; readonly type: StrictType }[];
   readonly concreteRet: StrictType;
+}
+
+export interface ResolvedResourceInit {
+  readonly kind: "own" | "ownWith";
+  readonly valType: StrictType;
+  readonly ctxType?: StrictType;
+  readonly cleanupFn: ts.FunctionDeclaration;
+}
+
+export interface CheckedDestructBinding {
+  readonly fieldName: string;
+  readonly localName: string;
+  readonly type: StrictType;
+  readonly element: ts.BindingElement;
+}
+
+export interface CheckedDestructDecl {
+  readonly initType: StrictType;
+  readonly consumesOwned: boolean;
+  readonly bindings: readonly CheckedDestructBinding[];
 }
 
 export interface CheckedFnBody {
@@ -69,6 +101,7 @@ export interface CheckedFnBody {
   readonly fnDecl: ts.FunctionDeclaration;
   readonly fnName: string;
   readonly layer: "strict" | "rt";
+  readonly unsafe: boolean;
   readonly isTemplate: boolean;
   readonly typeArgs: readonly StrictType[];
   readonly params: readonly {
@@ -79,9 +112,24 @@ export interface CheckedFnBody {
   readonly ret: StrictType;
   readonly exprTypes: ReadonlyMap<Node, StrictType>;
   readonly varTypes: ReadonlyMap<ts.VariableDeclaration, StrictType>;
+  readonly destructDecls: ReadonlyMap<ts.VariableDeclaration, CheckedDestructDecl>;
   readonly callTargets: ReadonlyMap<ts.CallExpression, ResolvedUserCallTarget>;
+  readonly cFnCallTargets: ReadonlyMap<ts.CallExpression, CFnDecl>;
+  readonly cConstReads: ReadonlyMap<Node, CConstDecl>;
+  readonly cfnTargets: ReadonlyMap<ts.CallExpression, ts.FunctionDeclaration>;
+  readonly resourceInitCalls: ReadonlyMap<ts.CallExpression, ResolvedResourceInit>;
+  readonly ptrSizeOfTargets: ReadonlyMap<ts.CallExpression, StrictType>;
   readonly sliceGroups: Map<ts.CallExpression, readonly SliceOverlapGroup[]>;
   readonly monoCallSite?: Node;
+}
+
+export interface CheckedRtAudioKernel {
+  readonly call: ts.CallExpression;
+  readonly fnDecl: ts.FunctionDeclaration;
+  readonly fnName: string;
+  readonly monoKey: string;
+  readonly stateTy: StrictType;
+  readonly stateByMut: boolean;
 }
 
 export interface StrictCheckResult {
@@ -91,17 +139,27 @@ export interface StrictCheckResult {
   readonly checkedBodies: readonly CheckedFnBody[];
   readonly managedCallTargets: ReadonlyMap<ts.CallExpression, ResolvedUserCallTarget>;
   readonly managedSliceGroups: ReadonlyMap<ts.CallExpression, readonly SliceOverlapGroup[]>;
+  readonly consumingDestructs: ReadonlySet<ts.VariableDeclaration>;
+  readonly isolateEntries: ReadonlySet<ts.FunctionDeclaration>;
+  readonly rtAudioKernels: ReadonlyMap<ts.CallExpression, CheckedRtAudioKernel>;
   readonly moduleConstTypes: ReadonlyMap<ts.VariableDeclaration, StrictType>;
   readonly errorFns: ReadonlySet<ts.FunctionDeclaration>;
+  readonly unsafeOps: readonly { readonly node: Node }[];
+  readonly ptrSizeOfs: readonly PtrSizeOfSite[];
+  readonly importedCSpecs: readonly string[];
 }
 
 export const STRICT_ONLY_ARITH_FNS = new Set(["divTrunc", "rem", "wrapAdd", "wrapSub", "wrapMul"]);
+export const STRICT_ONLY_FFI_FNS = new Set(["cfn", "cCallRt"]);
 export const RESERVED_OWNED_STRUCT_PROPS = new Set(["dispose", "toString", "constructor", "__proto__"]);
 export const STRICT_ONLY_CTORS = new Map<string, ReadonlySet<string>>([
   ["Vec", new Set(["create", "filled"])],
   ["Pool", new Set(["create"])],
   ["Arena", new Set(["create"])],
+  ["Ring", new Set(["create"])],
   ["OwnedStruct", new Set(["create"])],
+  ["Ptr", new Set(["box", "null", "sizeOf"])],
+  ["CHandle", new Set(["create"])],
 ]);
 
 export const ALLOWED_MATH_UNARY = new Set(["abs", "sqrt", "floor", "ceil", "trunc", "round", "sign"]);
@@ -129,6 +187,9 @@ const INVALIDATING_STRICT_CODES = new Set([
   "E4004",
   "E4005",
   "E4006",
+  "E4007",
+  "E4008",
+  "E4009",
   "E4010",
 ]);
 
@@ -136,6 +197,7 @@ export interface ParsedFnSig {
   readonly decl: ts.FunctionDeclaration;
   readonly name: string;
   readonly layer: "strict" | "rt";
+  readonly unsafe: boolean;
   readonly tparams: readonly { readonly name: string; readonly id: number }[];
   readonly params: readonly {
     readonly name: string;
@@ -152,6 +214,10 @@ export interface TypeResolveCtx {
   readonly allowOwnedStructBody: boolean;
   readonly allowVoid: boolean;
   readonly allowAlloc: boolean;
+  readonly allowFfi?: boolean;
+  readonly allowPtrFn?: boolean;
+  readonly allowCType?: boolean;
+  readonly allowResource?: boolean;
   readonly reportNode: Node;
   readonly expansionStack: readonly { readonly symId: number; readonly argsKey: string }[];
 }
@@ -186,6 +252,8 @@ export interface StrictCheckContext {
   readonly fileLayer: Layer;
   readonly ta: TypeAnalyzer;
   readonly hooks: StrictCheckHooks;
+  readonly cDecls: CDeclRegistry;
+  readonly importedCSpecs: readonly string[];
 
   readonly invalidStrictFns: Set<ts.FunctionDeclaration>;
   readonly errorFns: Set<ts.FunctionDeclaration>;
@@ -199,7 +267,12 @@ export interface StrictCheckContext {
   readonly templateBodies: CheckedFnBody[];
   readonly managedCallTargets: Map<ts.CallExpression, ResolvedUserCallTarget>;
   readonly managedSliceGroups: Map<ts.CallExpression, readonly SliceOverlapGroup[]>;
+  readonly consumingDestructs: Set<ts.VariableDeclaration>;
+  readonly isolateEntries: Set<ts.FunctionDeclaration>;
+  readonly rtAudioKernels: Map<ts.CallExpression, CheckedRtAudioKernel>;
   readonly moduleConstCache: Map<ts.VariableDeclaration, StrictType>;
+  readonly unsafeOps: { readonly node: Node }[];
+  readonly ptrSizeOfs: PtrSizeOfSite[];
 
   readonly rtCallEdges: Map<ts.FunctionDeclaration, { callee: ts.FunctionDeclaration; callNode: Node }[]>;
   readonly scannedExternalRtFns: Set<ts.FunctionDeclaration>;
@@ -219,6 +292,8 @@ export interface StrictCheckContext {
   getIrName(fnDecl: ts.FunctionDeclaration, typeArgs: readonly StrictType[]): string;
   registerCheckedBody(body: CheckedFnBody): void;
   emitStrict(code: string, node: Node, message: string, data?: Record<string, unknown>): void;
+  noteUnsafeOp(node: Node): void;
+  resolveCDecl(node: Node): CFnDecl | CConstDecl | CStructDecl | undefined;
   resolveSymbol(node: Node): TsSymbol | undefined;
   isTopLevelCoreExport(sym: TsSymbol): boolean;
   resolveCoreName(node: Node): string | undefined;
@@ -253,6 +328,14 @@ export function getFunctionDeclLayer(fn: ts.FunctionDeclaration): Layer {
     }
   }
   return fLayer;
+}
+
+export function getFunctionDeclUnsafe(fn: ts.FunctionDeclaration): boolean {
+  const declSf = getSourceFileOf(fn);
+  if (!declSf || fn.parent !== declSf || !fn.name || !fn.body) return false;
+  const layer = getFunctionDeclLayer(fn);
+  if (layer === "managed") return false;
+  return scanLeadingDirectives(fn.body.statements).unsafeStmt !== undefined;
 }
 
 export function getFnLocationKey(fn: ts.FunctionDeclaration): string {
@@ -335,7 +418,7 @@ export function isResultLikeRecord(t: StrictType): t is Extract<StrictType, { re
 
 export function getFieldOfStrictType(t: StrictType, name: string): StrictField | undefined {
   const u = unwrapBorrow(t);
-  if (u.k === "record") {
+  if (u.k === "record" || u.k === "cstruct") {
     return u.fields.find((f) => f.name === name);
   }
   if (u.k === "result") {
@@ -423,7 +506,9 @@ export function unifyTParams(
     (pattern.k === "vec" && actual.k === "vec") ||
     (pattern.k === "pool" && actual.k === "pool") ||
     (pattern.k === "handle" && actual.k === "handle") ||
-    (pattern.k === "arenaBuf" && actual.k === "arenaBuf")
+    (pattern.k === "arenaBuf" && actual.k === "arenaBuf") ||
+    (pattern.k === "ringTx" && actual.k === "ringTx") ||
+    (pattern.k === "ringRx" && actual.k === "ringRx")
   ) {
     unifyTParams(pattern.elem, actual.elem, targetIds, out);
     return;
@@ -439,6 +524,13 @@ export function unifyTParams(
   if (pattern.k === "result" && actual.k === "result") {
     unifyTParams(pattern.ok, actual.ok, targetIds, out);
     unifyTParams(pattern.err, actual.err, targetIds, out);
+    return;
+  }
+  if (
+    (pattern.k === "ptr" && actual.k === "ptr") ||
+    (pattern.k === "chandle" && actual.k === "chandle")
+  ) {
+    unifyTParams(pattern.inner, actual.inner, targetIds, out);
     return;
   }
   if (pattern.k === "record" && actual.k === "record" && pattern.fields.length === actual.fields.length) {
@@ -489,6 +581,8 @@ export function createStrictCheckContext(
 ): StrictCheckContext {
   const { host, sf, fileLayer, emitNode } = params;
   const ta = getTypeAnalyzer(host);
+  const cDecls = collectCDecls(host);
+  const importedCSpecs = collectImportedCSpecs(sf);
 
   let nextTParamId = 1;
   const emittedDedup = new Set<string>();
@@ -506,6 +600,8 @@ export function createStrictCheckContext(
     fileLayer,
     ta,
     hooks,
+    cDecls,
+    importedCSpecs,
 
     invalidStrictFns: new Set<ts.FunctionDeclaration>(),
     errorFns: new Set<ts.FunctionDeclaration>(),
@@ -519,7 +615,12 @@ export function createStrictCheckContext(
     templateBodies: [],
     managedCallTargets: new Map(),
     managedSliceGroups: new Map(),
+    consumingDestructs: new Set(),
+    isolateEntries: new Set(),
+    rtAudioKernels: new Map(),
     moduleConstCache: new Map(),
+    unsafeOps: [],
+    ptrSizeOfs: [],
 
     rtCallEdges: new Map(),
     scannedExternalRtFns: new Set(),
@@ -587,6 +688,61 @@ export function createStrictCheckContext(
       if (emittedDedup.has(dedupKey)) return;
       emittedDedup.add(dedupKey);
       emitNode(code, target, message, data);
+    },
+
+    noteUnsafeOp(node) {
+      ctx.unsafeOps.push({ node });
+    },
+
+    resolveCDecl(node) {
+      const sym = ctx.resolveSymbol(node);
+      if (!sym) return undefined;
+      for (const d of sym.declarations) {
+        const resolved = d.resolve();
+        if (!resolved) continue;
+        const declSf = getSourceFileOf(resolved);
+        if (declSf && isCDeclFile(declSf.fileName)) {
+          let cur: Node | undefined = resolved.parent;
+          while (cur) {
+            if (cur.kind === SyntaxKind.ModuleDeclaration) {
+              const md = cur as ts.ModuleDeclaration;
+              if (md.name.kind === SyntaxKind.StringLiteral) {
+                const spec = (md.name as ts.StringLiteral).text;
+                const merged = cDecls.specs.get(spec);
+                if (merged) {
+                  return (
+                    merged.fns.get(sym.name) ??
+                    merged.consts.get(sym.name) ??
+                    merged.structs.get(sym.name)
+                  );
+                }
+              }
+              break;
+            }
+            cur = cur.parent;
+          }
+        }
+        if (resolved.kind === SyntaxKind.ImportSpecifier) {
+          const ispec = resolved as ts.ImportSpecifier;
+          const impDecl = ispec.parent?.parent?.parent;
+          if (impDecl?.kind === SyntaxKind.ImportDeclaration) {
+            const modSpec = (impDecl as ts.ImportDeclaration).moduleSpecifier;
+            if (modSpec.kind === SyntaxKind.StringLiteral) {
+              const spec = (modSpec as ts.StringLiteral).text;
+              const merged = cDecls.specs.get(spec);
+              const origName = (ispec.propertyName ?? ispec.name).text;
+              if (merged) {
+                return (
+                  merged.fns.get(origName) ??
+                  merged.consts.get(origName) ??
+                  merged.structs.get(origName)
+                );
+              }
+            }
+          }
+        }
+      }
+      return undefined;
     },
 
     resolveSymbol(node) {

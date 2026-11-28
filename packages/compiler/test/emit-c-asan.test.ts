@@ -941,8 +941,12 @@ int main(void) {
     triad_arena a = triad_arena_create(&ctx, 64u, 1, 1, "test");
     __auto_type bOpt = ${cFnName("arenaAllocAndView")}(&ctx, &a, 1u);
     assert(bOpt.some && ctx.trap_code == 0);
-    triad_arenabuf forged = { bOpt.val.arena_id, 32u, 4u, bOpt.val.gen };
+    triad_arenabuf forged = { bOpt.val.arena_id, 32u, 4u, bOpt.val.depth, bOpt.val.gen };
     ${cFnName("arenaReadView")}(&ctx, &a, forged);
+    assert(ctx.trap_code == 12);
+    triad_clear_trap(&ctx);
+    triad_arenabuf forgedDepth = { bOpt.val.arena_id, bOpt.val.offset, bOpt.val.len, 1u, bOpt.val.gen };
+    ${cFnName("arenaReadView")}(&ctx, &a, forgedDepth);
     assert(ctx.trap_code == 12);
     triad_clear_trap(&ctx);
     triad_free(a.buf);
