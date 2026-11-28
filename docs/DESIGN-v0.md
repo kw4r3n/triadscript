@@ -155,7 +155,7 @@ TS の意味論（`?`、`undefined`、`indexOf === -1`、構造的部分型、`c
   - 全数値型（`i64`/`u64` 含む）、`OwnedStruct` / `Result` / tagged union、`Vec`/`Slice`/`Pool`/`Arena` の純ネイティブ実装と平坦 Drop、`ASan/UBSan` + C/Wasm テスト。
 - **Stage 3: C FFI（`*.c.d.ts`）・`Spawn` / `Ring`・RT Audio プリミティブ**（詳細設計: [STAGE3-DESIGN.md](STAGE3-DESIGN.md)）
   - `headercheck` 統合、Cross-thread trap、Node-API / Browser AudioWorklet ビルド。
-- **Stage 4: `forAll` / 単一 C ビルド `mutate` / IR ベース SMT `prove` / 薄い `mcp`**
+- **Stage 4: `forAll` / 単一 C ビルド `mutate` / IR ベース SMT `prove` / 薄い `mcp`**（詳細設計: [STAGE4-DESIGN.md](STAGE4-DESIGN.md)）
   - 証明済み検査の `--release` 除去、witness 探索、MCP サーバ統合。
 - **Stage 5: `@triad/std`・拡張パッケージ・実アプリ移植**
   - `Fs`/`Net`/`Proc`/`Clock`/`Random`/`Log`/`Fake*` と `Display`/`Audio` の分離実装、および実アプリの移植検証。
