@@ -3,19 +3,22 @@
 import { MessageChannel, Worker, type TransferListItem } from "node:worker_threads";
 import {
   Trap,
+  trap,
+  type Alloc,
+  type Pos,
+  type Port,
+  type Spawn,
+  type TrapCode,
+} from "@triad/core";
+import {
   createMessagePortTriadPort,
   getIsolateEntryMeta,
   packTransferMessage,
   reclaimTransferTokens,
-  trap,
   type ManagedTriadPort,
   type MessagePortLike,
-  type Pos,
-  type Port,
-  type Spawn,
   type TransferNativeInstance,
-  type TrapCode,
-} from "@triad/core";
+} from "@triad/core/internal";
 
 export interface NodeSpawnHostOptions {
   /** `file://` URL to the generated static ESM worker bootstrap script (`__triad_worker.mjs` or `triad-worker.js`). */
@@ -70,6 +73,7 @@ interface WorkerControlMsg {
  */
 export function renderNodeWorkerBootstrapModule(
   coreSpecifier: string,
+  coreInternalSpecifier: string,
   staticAppSpecifier?: string,
 ): string {
   const staticImport = staticAppSpecifier
@@ -89,10 +93,11 @@ export function renderNodeWorkerBootstrapModule(
 
   return [
     'import { threadId, workerData, parentPort } from "node:worker_threads";',
-    `import { asTrap, createMessagePortTriadPort, getActiveNativeInstance, getIsolateEntryById, reclaimTransferTokens, unpackTransferMessage } from ${JSON.stringify(coreSpecifier)};`,
+    `import { asTrap } from ${JSON.stringify(coreSpecifier)};`,
+    `import { createHostAlloc, createMessagePortTriadPort, getActiveNativeInstance, getIsolateEntryById, reclaimTransferTokens, unpackTransferMessage } from ${JSON.stringify(coreInternalSpecifier)};`,
     ...(staticImport ? [staticImport] : []),
     "",
-    "const __containerIdBase = ((((threadId > 0 ? threadId : 1) - 1) % 4095) + 1) << 20;",
+    "const __containerIdBase = (((((threadId > 0 ? threadId : 1) - 1) % 4095) + 1) << 20) >>> 0;",
     'globalThis[Symbol.for("triad.workerInit")] = {',
     "  trapBusPtr: workerData.trapBusPtr ?? 0n,",
     "  forceMessagePortRing: Boolean(workerData.forceMessagePortRing),",
@@ -119,7 +124,11 @@ export function renderNodeWorkerBootstrapModule(
     "      createMessagePortTriadPort(tok.port, { getInst, checkTrapBus, ...(tok.trapId !== undefined ? { trapId: tok.trapId } : {}) }),",
     "    );",
     "    argsUnpacked = true;",
-    "    await fn(port, ...unpackedArgs);",
+    "    if (workerData.withAlloc) {",
+    "      await fn(port, createHostAlloc(), ...unpackedArgs);",
+    "    } else {",
+    "      await fn(port, ...unpackedArgs);",
+    "    }",
     "    checkTrapBus();",
     "    port.close();",
     "    parentPort?.postMessage({ __triadDone: true });",
@@ -181,71 +190,70 @@ export function createNodeSpawnHost(opts: NodeSpawnHostOptions): NodeSpawnHost {
     }
   };
 
-  const spawn: Spawn = {
-    __triadCapability: true,
-    __triadSpawn: true,
-    isolate<S, R, Args extends readonly unknown[]>(
-      entry: (port: Port<R, S>, ...args: Args) => void | Promise<void>,
-      ...args: Args
-    ): Port<S, R> {
-      const meta = getIsolateEntryMeta(entry);
-      if (!meta) {
-        trap(
-          "T006",
-          "Spawn.isolate requires a statically registered top-level managed function",
-        );
+  const spawnIsolate = <S, R, Args extends readonly unknown[]>(
+    withAlloc: boolean,
+    entry: unknown,
+    args: Args,
+  ): Port<S, R> => {
+    const meta = getIsolateEntryMeta(entry);
+    if (!meta) {
+      trap(
+        "T006",
+        "Spawn.isolate requires a statically registered top-level managed function",
+      );
+    }
+    checkTrap();
+    const inst = opts.getInst?.();
+    const transferList: unknown[] = [];
+    const packedArgs = packTransferMessage(args, transferList, inst) as unknown[];
+    const { port1, port2 } = new MessageChannel();
+
+    const wState: WorkerTrapState = { delivered: false };
+    const trapId = nextTrapId++;
+    trapStates.push(wState);
+    trapStateById.set(trapId, wState);
+
+    const parentPort = createMessagePortTriadPort<S, R>(port1 as unknown as MessagePortLike, {
+      ...(opts.getInst ? { getInst: opts.getInst } : {}),
+      checkTrapBus: checkTrap,
+      trapId,
+      onTrapIdDelivered,
+      onExternalTrap(t) {
+        if (!wState.trap) wState.trap = t;
+      },
+      onErrorDelivered() {
+        wState.delivered = true;
+      },
+    });
+
+    let worker: Worker;
+    let busRetained = false;
+    const releaseBusOnce = (): void => {
+      if (!busRetained) return;
+      busRetained = false;
+      opts.releaseTrapBus?.();
+    };
+    try {
+      let busPtr = 0n;
+      if (opts.retainTrapBus) {
+        busPtr = opts.retainTrapBus();
+        if (busPtr !== 0n) busRetained = true;
+      } else {
+        busPtr = opts.getTrapBusPtr?.() ?? 0n;
       }
-      checkTrap();
-      const inst = opts.getInst?.();
-      const transferList: unknown[] = [];
-      const packedArgs = packTransferMessage(args, transferList, inst) as unknown[];
-      const { port1, port2 } = new MessageChannel();
-
-      const wState: WorkerTrapState = { delivered: false };
-      const trapId = nextTrapId++;
-      trapStates.push(wState);
-      trapStateById.set(trapId, wState);
-
-      const parentPort = createMessagePortTriadPort<S, R>(port1 as unknown as MessagePortLike, {
-        ...(opts.getInst ? { getInst: opts.getInst } : {}),
-        checkTrapBus: checkTrap,
-        trapId,
-        onTrapIdDelivered,
-        onExternalTrap(t) {
-          if (!wState.trap) wState.trap = t;
+      worker = new Worker(new URL(opts.workerUrl), {
+        workerData: {
+          moduleUrl: meta.moduleUrl,
+          exportName: meta.exportName,
+          entryId: meta.id,
+          trapBusPtr: busPtr,
+          forceMessagePortRing: Boolean(opts.forceMessagePortRing),
+          withAlloc,
+          args: packedArgs,
+          childPort: port2,
         },
-        onErrorDelivered() {
-          wState.delivered = true;
-        },
+        transferList: [port2, ...transferList] as TransferListItem[],
       });
-
-      let worker: Worker;
-      let busRetained = false;
-      const releaseBusOnce = (): void => {
-        if (!busRetained) return;
-        busRetained = false;
-        opts.releaseTrapBus?.();
-      };
-      try {
-        let busPtr = 0n;
-        if (opts.retainTrapBus) {
-          busPtr = opts.retainTrapBus();
-          if (busPtr !== 0n) busRetained = true;
-        } else {
-          busPtr = opts.getTrapBusPtr?.() ?? 0n;
-        }
-        worker = new Worker(new URL(opts.workerUrl), {
-          workerData: {
-            moduleUrl: meta.moduleUrl,
-            exportName: meta.exportName,
-            entryId: meta.id,
-            trapBusPtr: busPtr,
-            forceMessagePortRing: Boolean(opts.forceMessagePortRing),
-            args: packedArgs,
-            childPort: port2,
-          },
-          transferList: [port2, ...transferList] as TransferListItem[],
-        });
       } catch (err) {
         releaseBusOnce();
         reclaimTransferTokens(packedArgs, inst);
@@ -317,6 +325,23 @@ export function createNodeSpawnHost(opts: NodeSpawnHostOptions): NodeSpawnHost {
       });
 
       return parentPort;
+  };
+
+  const spawn: Spawn = {
+    __triadCapability: true,
+    __triadSpawn: true,
+    isolate<S, R, Args extends readonly unknown[]>(
+      entry: (port: Port<R, S>, ...args: Args) => void | Promise<void>,
+      ...args: Args
+    ): Port<S, R> {
+      return spawnIsolate(false, entry, args);
+    },
+    isolateWithAlloc<S, R, Args extends readonly unknown[]>(
+      _alloc: Alloc,
+      entry: (port: Port<R, S>, alloc: Alloc, ...args: Args) => void | Promise<void>,
+      ...args: Args
+    ): Port<S, R> {
+      return spawnIsolate(true, entry, args);
     },
   };
 

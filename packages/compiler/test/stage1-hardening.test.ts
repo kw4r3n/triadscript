@@ -5,14 +5,13 @@ import { pathToFileURL } from "node:url";
 import { describe, expect, test } from "vitest";
 import {
   asTrap,
-  clearTests,
   deepEq,
   isTrap,
-  runTests,
   Test,
   test as triadTest,
   Trap,
 } from "@triad/core";
+import { clearTests, runTests } from "@triad/core/internal";
 import {
   checkFile as rawCheckFile,
   createTsSession,

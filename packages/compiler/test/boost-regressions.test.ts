@@ -5,13 +5,11 @@ import {
   Test,
   TestFailure,
   Trap,
-  capturing,
-  clearTests,
   deepEq,
-  runTests,
   test as triadTest,
   type Slice,
 } from "@triad/core";
+import { capturing, clearTests, runTests } from "@triad/core/internal";
 import {
   checkFile,
   checkFilesWithStrict,
@@ -202,7 +200,6 @@ test("generic defaults in strict and managed", (t: Test) => {
       `
 import {
   Vec,
-  createHostAlloc,
   i32,
   invariant,
   test,
@@ -246,7 +243,7 @@ export function condPreInvariant(alloc: Alloc, mode: I32): I32 {
 }
 
 test("do-while invariant C+Wasm parity", (t: Test) => {
-  const alloc = createHostAlloc();
+  const alloc = t.alloc();
   // Normal completion with condPre
   t.eq(condPreInvariant(alloc, i32(4)), 2);
   // Entry violation with condPre

@@ -33,7 +33,6 @@ describe("Stage 3C: Ring<T>, Send (E2010/E2011), OwnedStruct destructuring, Spaw
   OwnedStruct,
   Ring,
   Vec,
-  createHostAlloc,
   f32,
   i32,
   test,
@@ -107,7 +106,7 @@ function strictDestructureMixed(alloc: Alloc): i32 {
 }
 
 test("strict & rt Ring push/pop/wrap/capacity + destructuring", (t: Test) => {
-  const alloc = createHostAlloc();
+  const alloc = t.alloc();
   // rounds 0..4, k 1..4 => sum = 5*(1+2+3+4) + 4*(0+10+20+30+40) = 50 + 400 = 450
   t.eq(strictDestructureRing(alloc), 450);
   // 9 + 7 + 42 + 58 = 116
@@ -115,7 +114,7 @@ test("strict & rt Ring push/pop/wrap/capacity + destructuring", (t: Test) => {
 });
 
 test("managed Ring & consuming OwnedStruct destructuring + T008 on consumed parent + T014 bounds", (t: Test) => {
-  const alloc = createHostAlloc();
+  const alloc = t.alloc();
   // Invalid capacities trap T014
   t.traps("T014", () => {
     using _r = makeI32Ring(alloc, usize(0));
@@ -215,7 +214,6 @@ test("managed Ring & consuming OwnedStruct destructuring + T008 on consumed pare
         entry,
         `import {
   Ring,
-  createHostAlloc,
   i32,
   test,
   usize,
@@ -275,7 +273,7 @@ async function consumerWorker(port: Port<{ readonly sum: number; readonly ok: bo
 }
 
 test("2-worker SPSC stress (cap=16, N=600)", async (t: Test) => {
-  const alloc = createHostAlloc();
+  const alloc = t.alloc();
   const spawn = t.spawn();
   const N = 600;
   const { tx, rx } = makeRing(alloc, usize(16));
@@ -337,7 +335,6 @@ test("2-worker SPSC stress (cap=16, N=600)", async (t: Test) => {
   Pool,
   Ring,
   Vec,
-  createHostAlloc,
   f32,
   i32,
   panic,
@@ -449,8 +446,7 @@ async function outerWorker(port: Port<OwnedStruct<Outer>, OwnedStruct<Outer>>): 
   port.send(o);
 }
 
-async function unreadRingSender(port: Port<RingTx<i32>, i32>): Promise<void> {
-  const alloc = createHostAlloc();
+async function unreadRingSender(port: Port<RingTx<i32>, i32>, alloc: Alloc): Promise<void> {
   const { tx, rx } = makeRing(alloc);
   using _rx = rx;
   port.send(tx);
@@ -459,7 +455,7 @@ async function unreadRingSender(port: Port<RingTx<i32>, i32>): Promise<void> {
 }
 
 test("transfer Vec, Pool+Handle, Arena, nested OwnedStruct across isolates", async (t: Test) => {
-  const alloc = createHostAlloc();
+  const alloc = t.alloc();
   const spawn = t.spawn();
 
   // 1. Vec round-trip + T008 on moved sender handle
@@ -546,7 +542,7 @@ test("transfer Vec, Pool+Handle, Arena, nested OwnedStruct across isolates", asy
 
 test("unread RingTx in closed Port is reclaimed with 0 leaks", async (t: Test) => {
   const spawn = t.spawn();
-  const p = spawn.isolate(unreadRingSender);
+  const p = spawn.isolateWithAlloc(t.alloc(), unreadRingSender);
   // Give worker a moment to enqueue RingTx on parent's MessagePort, then close without calling recv()
   await sleepMs(40);
   p.close();
@@ -582,7 +578,6 @@ test("unread RingTx in closed Port is reclaimed with 0 leaks", async (t: Test) =
         `import {
   Vec,
   createFakeSpawn,
-  createHostAlloc,
   i32,
   panic,
   test,
@@ -644,7 +639,7 @@ test("uncaught background worker trap surfaces at test teardown", async (t: Test
 });
 
 test("FakeSpawn deterministic Vec move (T008) + 2-party & 3-party deadlock (T006)", async (t: Test) => {
-  const alloc = createHostAlloc();
+  const alloc = t.alloc();
   // 1. Vec transfer + T008 on moved handle
   {
     const fake = createFakeSpawn();

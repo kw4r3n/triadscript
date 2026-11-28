@@ -804,28 +804,59 @@ export function createStrictCheckContext(
 function scanExternalRtBody(ctx: StrictCheckContext, fn: ts.FunctionDeclaration): void {
   if (!fn.body || ctx.scannedExternalRtFns.has(fn) || getSourceFileOf(fn) === ctx.sf) return;
   ctx.scannedExternalRtFns.add(fn);
+  const resolveExternalRtFn = (expr: Node): ts.FunctionDeclaration | undefined => {
+    const inner = unwrapParens(expr);
+    let sym: TsSymbol | undefined;
+    if (inner.kind === SyntaxKind.Identifier) {
+      sym = ctx.resolveSymbol(inner);
+    } else if (inner.kind === SyntaxKind.PropertyAccessExpression) {
+      const pa = inner as ts.PropertyAccessExpression;
+      const recvType = ctx.host.getTypeAtLocation(unwrapParens(pa.expression));
+      if (recvType && ctx.ta.isModuleNamespaceType(recvType)) {
+        sym = ctx.resolveSymbol(pa);
+      }
+    }
+    if (!sym) return undefined;
+    const fnDecls = sym.declarations
+      .map((d) => d.resolve())
+      .filter((d): d is ts.FunctionDeclaration => d?.kind === SyntaxKind.FunctionDeclaration);
+    const targetFn = fnDecls.find((d) => d.body !== undefined) ?? fnDecls[0];
+    return targetFn && getFunctionDeclLayer(targetFn) === "rt" ? targetFn : undefined;
+  };
   const visit = (n: Node): void => {
     if (TYPE_ONLY_NODE_KINDS.has(n.kind)) return;
     if (n.kind === SyntaxKind.CallExpression) {
       const call = n as ts.CallExpression;
       const callee = unwrapParens(call.expression);
-      let sym: TsSymbol | undefined;
-      if (callee.kind === SyntaxKind.Identifier) {
-        sym = ctx.resolveSymbol(callee);
+      const directTarget = resolveExternalRtFn(callee);
+      if (directTarget) {
+        ctx.recordRtEdge(fn, directTarget, call);
+      }
+      const coreCallee =
+        callee.kind === SyntaxKind.Identifier || callee.kind === SyntaxKind.PropertyAccessExpression
+          ? ctx.resolveCoreName(callee)
+          : undefined;
+      if (coreCallee === "cfn" && call.arguments[0]) {
+        const cfnTarget = resolveExternalRtFn(call.arguments[0]);
+        if (cfnTarget) ctx.recordRtEdge(fn, cfnTarget, call.arguments[0]);
       } else if (callee.kind === SyntaxKind.PropertyAccessExpression) {
         const pa = callee as ts.PropertyAccessExpression;
-        const recvType = ctx.host.getTypeAtLocation(unwrapParens(pa.expression));
-        if (recvType && ctx.ta.isModuleNamespaceType(recvType)) {
-          sym = ctx.resolveSymbol(pa);
-        }
-      }
-      if (sym) {
-        const fnDecls = sym.declarations
-          .map((d) => d.resolve())
-          .filter((d): d is ts.FunctionDeclaration => d?.kind === SyntaxKind.FunctionDeclaration);
-        const targetFn = fnDecls.find((d) => d.body !== undefined) ?? fnDecls[0];
-        if (targetFn && getFunctionDeclLayer(targetFn) === "rt") {
-          ctx.recordRtEdge(fn, targetFn, call);
+        const recv = unwrapParens(pa.expression);
+        const coreRecv =
+          recv.kind === SyntaxKind.Identifier || recv.kind === SyntaxKind.PropertyAccessExpression
+            ? ctx.resolveCoreName(recv)
+            : undefined;
+        if (coreRecv === "Resource") {
+          const cleanupArg =
+            pa.name.text === "own"
+              ? call.arguments[1]
+              : pa.name.text === "ownWith"
+                ? call.arguments[2]
+                : undefined;
+          if (cleanupArg) {
+            const cleanupTarget = resolveExternalRtFn(cleanupArg);
+            if (cleanupTarget) ctx.recordRtEdge(fn, cleanupTarget, cleanupArg);
+          }
         }
       }
     }

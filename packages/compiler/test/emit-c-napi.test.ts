@@ -4,7 +4,6 @@ import { join, resolve } from "node:path";
 import { Worker } from "node:worker_threads";
 import { describe, expect, test } from "vitest";
 import {
-  createHostAlloc,
   deepEq,
   trap,
   type Arena,
@@ -13,6 +12,7 @@ import {
   type Pool,
   type Vec,
 } from "@triad/core";
+import { createHostAlloc } from "@triad/core/internal";
 import {
   emitNodeAddonC,
   lowerFileToIr,

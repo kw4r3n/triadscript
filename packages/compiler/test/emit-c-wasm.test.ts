@@ -15,11 +15,11 @@ import { buildSync } from "esbuild";
 import { describe, expect, test } from "vitest";
 import {
   Trap,
-  createHostAlloc,
   trap,
   type OwnedStruct,
   type Vec,
 } from "@triad/core";
+import { createHostAlloc } from "@triad/core/internal";
 import {
   NativeBuildError,
   WASM_CFLAGS,
@@ -1214,7 +1214,7 @@ test("add", (t) => { t.eq(add(2, 3), 5); });
     writeFileSync(
       nmAppFile,
       `
-import { createHostAlloc, test, Vec, type Alloc, type i32, type usize } from "@triad/core";
+import { test, Vec, type Alloc, type i32, type usize } from "@triad/core";
 export function sumVec(alloc: Alloc): i32 {
   "use owned";
   const v = Vec.filled<i32>(alloc, 3, 4);
@@ -1222,7 +1222,7 @@ export function sumVec(alloc: Alloc): i32 {
   for (let i: usize = 0; i < v.length; i += 1) acc += v.get(i);
   return acc;
 }
-test("nm-sum", (t) => { t.eq(sumVec(createHostAlloc()), 12); });
+test("nm-sum", (t) => { t.eq(sumVec(t.alloc()), 12); });
 `,
     );
     const nmCacheDir = join(dir, "nm-cache");
@@ -1239,7 +1239,7 @@ test("nm-sum", (t) => { t.eq(sumVec(createHostAlloc()), 12); });
       packages: "external",
       outfile: nmSrcRunner,
     });
-    // Build @triad/core dist/index.js so Node can import it from inside node_modules.
+    // Build @triad/core dist/index.js & dist/internal.js so Node can import them from inside node_modules.
     mkdirSync(join(nmTriad, "core/dist"), { recursive: true });
     buildSync({
       entryPoints: [join(nmTriad, "core/src/index.ts")],
@@ -1249,12 +1249,27 @@ test("nm-sum", (t) => { t.eq(sumVec(createHostAlloc()), 12); });
       target: "es2024",
       outfile: join(nmTriad, "core/dist/index.js"),
     });
+    buildSync({
+      entryPoints: [join(nmTriad, "core/src/internal.ts")],
+      bundle: true,
+      format: "esm",
+      platform: "node",
+      target: "es2024",
+      outfile: join(nmTriad, "core/dist/internal.js"),
+    });
     writeFileSync(
       join(nmTriad, "core/package.json"),
       JSON.stringify({
         name: "@triad/core",
         type: "module",
-        exports: { ".": { types: "./src/index.ts", import: "./dist/index.js", default: "./dist/index.js" } },
+        exports: {
+          ".": { types: "./src/index.ts", import: "./dist/index.js", default: "./dist/index.js" },
+          "./internal": {
+            types: "./src/internal.ts",
+            import: "./dist/internal.js",
+            default: "./dist/internal.js",
+          },
+        },
       }),
     );
     const nmSrcOut = JSON.parse(

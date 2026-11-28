@@ -578,6 +578,9 @@ class FnEmitter {
         return `(&(${base}->u.v_${vIdx >= 0 ? vIdx : 0}.${cFieldName(e.field)}))`;
       }
       default: {
+        if ((e.ty.k === "ref" || e.ty.k === "mut") && e.ty.inner.k !== "slice") {
+          return this.emitExpr(e, out, indent);
+        }
         const v = this.emitExpr(e, out, indent);
         const t = this.tmp("lv");
         out.push(`${indent}${this.reg.cValType(e.ty)} ${t} = ${v};`);

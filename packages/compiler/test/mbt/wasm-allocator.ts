@@ -1,5 +1,6 @@
 // Suite 4: Freestanding Wasm 32-Bin Segregated Free-List Coalescing Allocator & triad_realloc
-import { createHostAlloc, trap, type Vec } from "@triad/core";
+import { trap, type Vec } from "@triad/core";
+import { createHostAlloc } from "@triad/core/internal";
 import type { NativeAddon } from "../../src/index.ts";
 import {
   captureOutcome,

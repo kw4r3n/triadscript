@@ -291,6 +291,9 @@ function checkCoreFunctionCall(
       );
       return ERR_T;
     }
+    if (env.layer === "rt") {
+      env.ctx.recordRtEdge(env.fnDecl, targetFn, errSite(env, arg0));
+    }
     env.cfnTargets.set(call, targetFn);
     return ptrT(fnT(sig.params.map((p) => p.type), sig.ret));
   }
@@ -1636,10 +1639,10 @@ function checkDirectUserFnCall(
       { callerLayer: env.layer, calleeLayer: "rt+unsafe", callee: calleeSig.name },
     );
   }
-  if (
+  const hasRawSig =
     calleeSig.params.some((p) => hasRawPtrStrictType(p.type)) ||
-    hasRawPtrStrictType(calleeSig.ret)
-  ) {
+    hasRawPtrStrictType(calleeSig.ret);
+  if (hasRawSig) {
     env.ctx.noteUnsafeOp(errSite(env, call));
     if (!env.unsafe) {
       env.ctx.emitStrict(
@@ -1794,7 +1797,25 @@ function checkDirectUserFnCall(
     env.ctx.hooks.instantiateGenericFn(env.ctx, targetFn, concreteArgs, errSite(env, call));
   }
 
+  const concreteParams = calleeSig.params.map((p) => ({
+    name: p.name,
+    type: substStrictType(p.type, inferred),
+  }));
   const concreteRet = substStrictType(calleeSig.ret, inferred);
+  if (
+    !hasRawSig &&
+    (concreteParams.some((p) => hasRawPtrStrictType(p.type)) || hasRawPtrStrictType(concreteRet))
+  ) {
+    env.ctx.noteUnsafeOp(errSite(env, call));
+    if (!env.unsafe) {
+      env.ctx.emitStrict(
+        "E4008",
+        errSite(env, call),
+        `Calling '${calleeSig.name}' with raw C pointer/struct in its instantiated signature requires '"use unsafe"'`,
+        { op: calleeSig.name },
+      );
+    }
+  }
   env.callTargets.set(call, {
     fnDecl: targetFn,
     fnName: calleeSig.name,
@@ -1802,10 +1823,7 @@ function checkDirectUserFnCall(
     unsafe: calleeSig.unsafe,
     monoKey: env.ctx.getMonoKey(targetFn, concreteArgs),
     irName: env.ctx.getIrName(targetFn, concreteArgs),
-    concreteParams: calleeSig.params.map((p) => ({
-      name: p.name,
-      type: substStrictType(p.type, inferred),
-    })),
+    concreteParams,
     concreteRet,
   });
 

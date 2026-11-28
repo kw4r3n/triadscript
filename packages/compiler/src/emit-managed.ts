@@ -16,10 +16,12 @@ import {
   type SliceOverlapGroup,
   type StrictCheckResult,
 } from "./strict-context.ts";
+import { hasRawPtrStrictType } from "./strict-types.ts";
 import {
   NodeFlags,
   SyntaxKind,
   resolveTriadCoreEntry,
+  resolveTriadCoreInternalEntry,
   safeRealpath,
   type Node,
   type SourceFile,
@@ -38,6 +40,8 @@ export interface EmitManagedNativeBridge {
   readonly strict?: StrictCheckResult;
   /** When true (C backend), inserts external trap-bus checks at `await`, `for await`, and `await using` boundaries. */
   readonly checkTrapBus?: boolean;
+  /** When true (browser non-ALS builds), captures & restores the active load context across `await`/`catch`/`finally`. */
+  readonly preserveAsyncCtx?: boolean;
 }
 
 export interface EmitManagedOptions {
@@ -47,6 +51,8 @@ export interface EmitManagedOptions {
   readonly displayFile?: string;
   /** Module specifier/URL for `@triad/core` (defaults to project `node_modules/@triad/core` or bundled fallback). */
   readonly coreSpecifier?: string;
+  /** Module specifier/URL for `@triad/core/internal` (defaults to project `node_modules/@triad/core/internal` or bundled fallback). */
+  readonly coreInternalSpecifier?: string;
   /** Optional hook to rewrite import/export module specifiers. */
   readonly resolveImport?: (specifier: string, fromFile: string) => string | undefined;
   /** Sourcemap generation mode passed to esbuild (defaults to `true`, producing `.map`). */
@@ -223,8 +229,12 @@ export function emitManagedJs(
   const displayFile = opts?.displayFile ?? absFile;
   const coreSpecifier =
     opts?.coreSpecifier ?? pathToFileURL(resolveTriadCoreEntry(dirname(absFile))).href;
+  const coreInternalSpecifier =
+    opts?.coreInternalSpecifier ??
+    pathToFileURL(resolveTriadCoreInternalEntry(dirname(absFile))).href;
 
   const rtId = pickUniquePrefix(sf.text, "__triad_rt");
+  const rtInternalId = pickUniquePrefix(sf.text, "__triad_rti");
   const natId = pickUniquePrefix(sf.text, "__triad_nat");
   const posLit = (node: Node): string => {
     const lc = sf.getLineAndCharacterOfPosition(node.getStart(sf));
@@ -238,8 +248,10 @@ export function emitManagedJs(
     ts.FunctionDeclaration,
     | { readonly kind: "bridge"; readonly prefix: string; readonly name: string; readonly irName: string }
     | { readonly kind: "genericStub"; readonly prefix: string; readonly name: string }
+    | { readonly kind: "unmanagedStub"; readonly prefix: string; readonly name: string; readonly reason: string }
   >();
   let needsNative = false;
+  let needsRuntime = false;
 
   for (const stmt of sf.statements) {
     if (stmt.kind !== SyntaxKind.FunctionDeclaration) continue;
@@ -271,8 +283,22 @@ export function emitManagedJs(
           `emit-managed: missing lowered IR function for strict/rt declaration '${fn.name?.text ?? "<anon>"}' in ${absFile}`,
         );
       }
-      strictFnReplacements.set(fn, { kind: "bridge", prefix, name, irName });
-      needsNative = true;
+      const irFn = nativeBridge.ir.fns.find((f) => f.name === irName);
+      const isRtUnsafe = irFn?.layer === "rt" && irFn.unsafe === true;
+      const isRawPtrSig =
+        irFn !== undefined &&
+        (hasRawPtrStrictType(irFn.ret) || irFn.params.some((p) => hasRawPtrStrictType(p.ty)));
+      if (isRtUnsafe || isRawPtrSig) {
+        const label = name || "<anonymous>";
+        const reason = isRtUnsafe
+          ? `'rt+unsafe' function '${label}' cannot be invoked from managed JS`
+          : `Function '${label}' with raw C pointer/struct signature cannot be invoked from managed JS`;
+        strictFnReplacements.set(fn, { kind: "unmanagedStub", prefix, name, reason });
+        needsRuntime = true;
+      } else {
+        strictFnReplacements.set(fn, { kind: "bridge", prefix, name, irName });
+        needsNative = true;
+      }
     }
   }
 
@@ -319,7 +345,10 @@ export function emitManagedJs(
     ts.ExpressionStatement,
     { readonly plan: EnsuresFnPlan; readonly entryIndex: number; readonly isLast: boolean }
   >();
-  const returnRewrites = new Map<ts.ReturnStatement, { readonly fnId: number; readonly isAsync: boolean }>();
+  const returnRewrites = new Map<
+    ts.ReturnStatement,
+    { readonly fnId: number; readonly isAsync: boolean; readonly ctxVar?: string }
+  >();
   const forNoCondInvs = new Map<ts.ForStatement, readonly InvariantEntry[]>();
   const loopWrappedTargets = new Map<Node, readonly InvariantEntry[]>();
   const loopCondOverrides = new Map<Node, readonly InvariantEntry[]>();
@@ -338,11 +367,22 @@ export function emitManagedJs(
   const firstAwaitUsingStmts = new Set<ts.VariableStatement>();
   const consumingVarDecls = new Set<ts.VariableDeclaration>();
   const enableTrapBusHooks = Boolean(nativeBridge?.checkTrapBus);
+  const enableAsyncCtx = Boolean(nativeBridge?.preserveAsyncCtx);
+  const asyncCtxInitBodies = new Map<ts.Block, string>();
+  const asyncCtxInitExprBodies = new Map<Node, string>();
+  const awaitCtxVar = new Map<ts.AwaitExpression, string>();
+  const resumeCtxBlocks = new Map<ts.Block, string>();
+  const forAwaitCtxVar = new Map<Node, string>();
+  const forAwaitWrapCtxVar = new Map<Node, string>();
+  const firstAwaitUsingCtxVar = new Map<ts.VariableStatement, string>();
+  const usingResumeCtxStmts = new Map<ts.VariableStatement, string>();
 
   let ensuresSeq = 0;
   let sliceCheckSeq = 0;
   let awaitUsingSeq = 0;
-  let needsRuntime = false;
+  let usingGuardSeq = 0;
+  let asyncCtxSeq = 0;
+  let currentAsyncCtxVar: string | undefined;
 
   const hasSpreadArg = (call: ts.CallExpression): boolean =>
     call.arguments.some((a) => a.kind === SyntaxKind.SpreadElement);
@@ -370,11 +410,16 @@ export function emitManagedJs(
     }
   }
 
-  const registerReturnsInFn = (body: ts.Block, fnId: number, isAsync: boolean): void => {
+  const registerReturnsInFn = (
+    body: ts.Block,
+    fnId: number,
+    isAsync: boolean,
+    ctxVar?: string,
+  ): void => {
     const walkRet = (n: Node): void => {
       if (n !== body && FUNCTION_LIKE_SCOPE_KINDS.has(n.kind)) return;
       if (n.kind === SyntaxKind.ReturnStatement) {
-        returnRewrites.set(n as ts.ReturnStatement, { fnId, isAsync });
+        returnRewrites.set(n as ts.ReturnStatement, { fnId, isAsync, ...(ctxVar ? { ctxVar } : {}) });
         return;
       }
       n.forEachChild(walkRet);
@@ -404,251 +449,298 @@ export function emitManagedJs(
 
   const scanNode = (n: Node): void => {
     if (droppedTestStmts.has(n) || strictTopFns.has(n as ts.FunctionDeclaration)) return;
-    if (enableTrapBusHooks) {
-      if (n.kind === SyntaxKind.AwaitExpression) {
-        awaitExprs.add(n as ts.AwaitExpression);
+    const isFnScope = FUNCTION_LIKE_SCOPE_KINDS.has(n.kind);
+    const prevAsyncCtx = currentAsyncCtxVar;
+    if (isFnScope) {
+      const fnLike = n as ts.FunctionLikeDeclaration;
+      if (enableAsyncCtx && isAsyncFn(fnLike) && fnLike.body) {
+        const ctxVar = `${natId}_c${asyncCtxSeq++}`;
+        currentAsyncCtxVar = ctxVar;
+        if (fnLike.body.kind === SyntaxKind.Block) {
+          asyncCtxInitBodies.set(fnLike.body as ts.Block, ctxVar);
+        } else {
+          asyncCtxInitExprBodies.set(fnLike.body, ctxVar);
+        }
         needsNative = true;
-      } else if (n.kind === SyntaxKind.ForOfStatement) {
-        const fo = n as ts.ForOfStatement;
-        const isForAwait = fo.awaitModifier !== undefined;
-        const hasAwaitUsingInit =
-          fo.initializer.kind === SyntaxKind.VariableDeclarationList &&
-          ((fo.initializer as ts.VariableDeclarationList).flags & NodeFlags.AwaitUsing) ===
-            NodeFlags.AwaitUsing;
-        if (isForAwait || hasAwaitUsingInit) {
-          if (fo.statement.kind === SyntaxKind.Block) {
-            forAwaitBodies.add(fo.statement as ts.Block);
-          } else {
-            forAwaitNonBlockBodies.add(fo.statement);
+      } else {
+        currentAsyncCtxVar = undefined;
+      }
+    }
+    try {
+      if (currentAsyncCtxVar && n.kind === SyntaxKind.TryStatement) {
+        const tsNode = n as ts.TryStatement;
+        if (tsNode.catchClause?.block) {
+          resumeCtxBlocks.set(tsNode.catchClause.block, currentAsyncCtxVar);
+          needsNative = true;
+        }
+        if (tsNode.finallyBlock) {
+          resumeCtxBlocks.set(tsNode.finallyBlock, currentAsyncCtxVar);
+          needsNative = true;
+        }
+      }
+      if (enableTrapBusHooks) {
+        if (n.kind === SyntaxKind.AwaitExpression) {
+          awaitExprs.add(n as ts.AwaitExpression);
+          if (currentAsyncCtxVar) awaitCtxVar.set(n as ts.AwaitExpression, currentAsyncCtxVar);
+          needsNative = true;
+        } else if (n.kind === SyntaxKind.ForOfStatement) {
+          const fo = n as ts.ForOfStatement;
+          const isForAwait = fo.awaitModifier !== undefined;
+          const hasAwaitUsingInit =
+            fo.initializer.kind === SyntaxKind.VariableDeclarationList &&
+            ((fo.initializer as ts.VariableDeclarationList).flags & NodeFlags.AwaitUsing) ===
+              NodeFlags.AwaitUsing;
+          if (isForAwait || hasAwaitUsingInit) {
+            if (fo.statement.kind === SyntaxKind.Block) {
+              forAwaitBodies.add(fo.statement as ts.Block);
+            } else {
+              forAwaitNonBlockBodies.add(fo.statement);
+            }
+            if (currentAsyncCtxVar) forAwaitCtxVar.set(fo.statement, currentAsyncCtxVar);
+            let wrapTarget: Node = fo;
+            while (wrapTarget.parent?.kind === SyntaxKind.LabeledStatement) {
+              wrapTarget = wrapTarget.parent;
+            }
+            if (hasAwaitUsingInit) {
+              forAwaitUsingWrappedTargets.add(wrapTarget);
+            } else {
+              forAwaitWrappedTargets.add(wrapTarget);
+            }
+            if (currentAsyncCtxVar) forAwaitWrapCtxVar.set(wrapTarget, currentAsyncCtxVar);
+            needsNative = true;
           }
-          let wrapTarget: Node = fo;
+        } else if (
+          n.kind === SyntaxKind.ForStatement &&
+          (n as ts.ForStatement).initializer?.kind === SyntaxKind.VariableDeclarationList &&
+          (((n as ts.ForStatement).initializer as ts.VariableDeclarationList).flags &
+            NodeFlags.AwaitUsing) ===
+            NodeFlags.AwaitUsing
+        ) {
+          let wrapTarget: Node = n;
           while (wrapTarget.parent?.kind === SyntaxKind.LabeledStatement) {
             wrapTarget = wrapTarget.parent;
           }
-          if (hasAwaitUsingInit) {
-            forAwaitUsingWrappedTargets.add(wrapTarget);
-          } else {
-            forAwaitWrappedTargets.add(wrapTarget);
+          forAwaitUsingWrappedTargets.add(wrapTarget);
+          if (currentAsyncCtxVar) forAwaitWrapCtxVar.set(wrapTarget, currentAsyncCtxVar);
+          needsNative = true;
+        } else if (
+          n.kind === SyntaxKind.Block ||
+          n.kind === SyntaxKind.CaseClause ||
+          n.kind === SyntaxKind.DefaultClause ||
+          n.kind === SyntaxKind.SourceFile
+        ) {
+          const stmts = (n as ts.Block | ts.CaseClause | ts.DefaultClause | SourceFile).statements;
+          for (const st of stmts) {
+            if (
+              st.kind === SyntaxKind.VariableStatement &&
+              ((st as ts.VariableStatement).declarationList.flags & NodeFlags.AwaitUsing) ===
+                NodeFlags.AwaitUsing
+            ) {
+              firstAwaitUsingStmts.add(st as ts.VariableStatement);
+              if (currentAsyncCtxVar) {
+                firstAwaitUsingCtxVar.set(st as ts.VariableStatement, currentAsyncCtxVar);
+              }
+              needsNative = true;
+              break;
+            }
           }
+        }
+      }
+      if (
+        currentAsyncCtxVar &&
+        n.kind === SyntaxKind.VariableStatement &&
+        ((n as ts.VariableStatement).declarationList.flags & NodeFlags.Using) !== 0
+      ) {
+        usingResumeCtxStmts.set(n as ts.VariableStatement, currentAsyncCtxVar);
+        needsNative = true;
+      }
+      if (
+        n.kind === SyntaxKind.VariableDeclaration &&
+        nativeBridge?.strict?.consumingDestructs.has(n as ts.VariableDeclaration)
+      ) {
+        const vd = n as ts.VariableDeclaration;
+        if (vd.initializer) {
+          consumingVarDecls.add(vd);
           needsNative = true;
         }
-      } else if (
-        n.kind === SyntaxKind.ForStatement &&
-        (n as ts.ForStatement).initializer?.kind === SyntaxKind.VariableDeclarationList &&
-        (((n as ts.ForStatement).initializer as ts.VariableDeclarationList).flags &
-          NodeFlags.AwaitUsing) ===
-          NodeFlags.AwaitUsing
-      ) {
-        let wrapTarget: Node = n;
-        while (wrapTarget.parent?.kind === SyntaxKind.LabeledStatement) {
-          wrapTarget = wrapTarget.parent;
-        }
-        forAwaitUsingWrappedTargets.add(wrapTarget);
-        needsNative = true;
-      } else if (
-        n.kind === SyntaxKind.Block ||
-        n.kind === SyntaxKind.CaseClause ||
-        n.kind === SyntaxKind.DefaultClause ||
-        n.kind === SyntaxKind.SourceFile
-      ) {
-        const stmts = (n as ts.Block | ts.CaseClause | ts.DefaultClause | SourceFile).statements;
-        for (const st of stmts) {
-          if (
-            st.kind === SyntaxKind.VariableStatement &&
-            ((st as ts.VariableStatement).declarationList.flags & NodeFlags.AwaitUsing) ===
-              NodeFlags.AwaitUsing
-          ) {
-            firstAwaitUsingStmts.add(st as ts.VariableStatement);
-            needsNative = true;
-            break;
-          }
-        }
       }
-    }
-    if (
-      n.kind === SyntaxKind.VariableDeclaration &&
-      nativeBridge?.strict?.consumingDestructs.has(n as ts.VariableDeclaration)
-    ) {
-      const vd = n as ts.VariableDeclaration;
-      if (vd.initializer) {
-        consumingVarDecls.add(vd);
-        needsNative = true;
-      }
-    }
-    if (
-      n.kind === SyntaxKind.FunctionDeclaration ||
-      n.kind === SyntaxKind.FunctionExpression ||
-      n.kind === SyntaxKind.ArrowFunction ||
-      n.kind === SyntaxKind.MethodDeclaration ||
-      n.kind === SyntaxKind.GetAccessor
-    ) {
-      const fn = n as ts.FunctionLikeDeclaration;
-      const isGen = "asteriskToken" in fn && fn.asteriskToken !== undefined;
-      if (!isGen && fn.body?.kind === SyntaxKind.Block) {
-        const body = fn.body as ts.Block;
-        const stmts = body.statements;
-        let i = 0;
-        while (
-          i < stmts.length &&
-          stmts[i]!.kind === SyntaxKind.ExpressionStatement &&
-          (stmts[i] as ts.ExpressionStatement).expression.kind === SyntaxKind.StringLiteral
-        ) {
-          i++;
-        }
-        while (i < stmts.length) {
-          const hit = directCoreStmt(stmts[i]!);
-          if (hit?.kind === "requires") i++;
-          else break;
-        }
-        const entries: EnsuresEntry[] = [];
-        while (i < stmts.length) {
-          const hit = directCoreStmt(stmts[i]!);
-          if (hit?.kind === "ensures" && hit.call.arguments.length === 1 && !hasSpreadArg(hit.call)) {
-            entries.push({ stmt: hit.stmt, call: hit.call, predExpr: hit.call.arguments[0]! });
-            i++;
-          } else {
-            break;
-          }
-        }
-        if (entries.length > 0) {
-          const isAsync = isAsyncFn(fn);
-          const plan: EnsuresFnPlan = { id: ensuresSeq++, entries };
-          ensuresByBody.set(body, plan);
-          for (let k = 0; k < entries.length; k++) {
-            ensuresStmtRewrites.set(entries[k]!.stmt, {
-              plan,
-              entryIndex: k,
-              isLast: k === entries.length - 1,
-            });
-          }
-          registerReturnsInFn(body, plan.id, isAsync);
-          needsRuntime = true;
-        }
-      }
-    } else if (LOOP_KINDS.has(n.kind)) {
-      const loopStmt = n as
-        | ts.WhileStatement
-        | ts.DoStatement
-        | ts.ForStatement
-        | ts.ForOfStatement
-        | ts.ForInStatement;
-      if (loopStmt.statement.kind === SyntaxKind.Block) {
-        const body = loopStmt.statement as ts.Block;
-        const entries: InvariantEntry[] = [];
-        for (const s of body.statements) {
-          const hit = directCoreStmt(s);
-          if (hit?.kind === "invariant" && hit.call.arguments.length === 1 && !hasSpreadArg(hit.call)) {
-            entries.push({ stmt: hit.stmt, call: hit.call, condExpr: hit.call.arguments[0]! });
-          } else {
-            break;
-          }
-        }
-        if (entries.length > 0) {
-          needsRuntime = true;
-          if (n.kind === SyntaxKind.WhileStatement) {
-            const w = n as ts.WhileStatement;
-            for (const e of entries) droppedStmts.add(e.stmt);
-            loopCondOverrides.set(w.expression, entries);
-          } else if (n.kind === SyntaxKind.ForStatement) {
-            const f = n as ts.ForStatement;
-            for (const e of entries) droppedStmts.add(e.stmt);
-            if (f.condition) loopCondOverrides.set(f.condition, entries);
-            else forNoCondInvs.set(f, entries);
-          } else if (n.kind === SyntaxKind.DoStatement) {
-            const d = n as ts.DoStatement;
-            for (const e of entries) loopInvStmtRewrites.set(e.stmt, e);
-            loopCondOverrides.set(d.expression, entries);
-          } else {
-            // ForOfStatement / ForInStatement
-            const fi = n as ts.ForOfStatement | ts.ForInStatement;
-            const boundNames = new Set<string>();
-            if (fi.initializer.kind === SyntaxKind.VariableDeclarationList) {
-              for (const vd of (fi.initializer as ts.VariableDeclarationList).declarations) {
-                forEachBoundIdentifier(vd.name, (id) => boundNames.add(id.text));
-              }
-            } else {
-              // shortcut: non-declaring destructuring `for-of`/`for-in` initializers only track simple identifiers for pre-loop invariant hoisting.
-              const initInner = unwrapParens(fi.initializer);
-              if (initInner.kind === SyntaxKind.Identifier) {
-                boundNames.add((initInner as ts.Identifier).text);
-              }
-            }
-            const preEntries = entries.filter((e) => !exprReferencesAnyName(e.condExpr, boundNames));
-            for (const e of entries) loopInvStmtRewrites.set(e.stmt, e);
-            loopBodyEndInvs.set(body, entries);
-            registerContinuesInIterLoop(body, entries);
-            if (preEntries.length > 0) {
-              let wrapTarget: Node = fi;
-              while (wrapTarget.parent?.kind === SyntaxKind.LabeledStatement) {
-                wrapTarget = wrapTarget.parent;
-              }
-              loopWrappedTargets.set(wrapTarget, preEntries);
-            }
-          }
-        }
-      }
-    } else if (n.kind === SyntaxKind.CallExpression) {
-      const call = n as ts.CallExpression;
       if (
-        call.expression.kind === SyntaxKind.ImportKeyword &&
-        call.arguments[0]?.kind === SyntaxKind.StringLiteral
+        n.kind === SyntaxKind.FunctionDeclaration ||
+        n.kind === SyntaxKind.FunctionExpression ||
+        n.kind === SyntaxKind.ArrowFunction ||
+        n.kind === SyntaxKind.MethodDeclaration ||
+        n.kind === SyntaxKind.GetAccessor
       ) {
-        registerSpecifier(call.arguments[0] as ts.StringLiteral);
-      } else {
-        const ck = coreKindOf(call.expression);
-        if (ck === "requires" && call.arguments.length === 1 && !hasSpreadArg(call)) {
-          requiresCalls.add(call);
-          needsRuntime = true;
-        } else if (ck === "panic" && call.arguments.length === 1 && !hasSpreadArg(call)) {
-          panicCalls.add(call);
-          needsRuntime = true;
-        } else {
-          const callee = unwrapParens(call.expression);
-          if (callee.kind === SyntaxKind.PropertyAccessExpression) {
-            const pa = callee as ts.PropertyAccessExpression;
-            const arity = TEST_METHOD_ARITY.get(pa.name.text);
-            if (
-              arity !== undefined &&
-              call.arguments.length === arity &&
-              !call.arguments.some((a) => a.kind === SyntaxKind.SpreadElement)
-            ) {
-              testMethodCandidates.push({ call, recvExpr: pa.expression });
+        const fn = n as ts.FunctionLikeDeclaration;
+        const isGen = "asteriskToken" in fn && fn.asteriskToken !== undefined;
+        if (!isGen && fn.body?.kind === SyntaxKind.Block) {
+          const body = fn.body as ts.Block;
+          const stmts = body.statements;
+          let i = 0;
+          while (
+            i < stmts.length &&
+            stmts[i]!.kind === SyntaxKind.ExpressionStatement &&
+            (stmts[i] as ts.ExpressionStatement).expression.kind === SyntaxKind.StringLiteral
+          ) {
+            i++;
+          }
+          while (i < stmts.length) {
+            const hit = directCoreStmt(stmts[i]!);
+            if (hit?.kind === "requires") i++;
+            else break;
+          }
+          const entries: EnsuresEntry[] = [];
+          while (i < stmts.length) {
+            const hit = directCoreStmt(stmts[i]!);
+            if (hit?.kind === "ensures" && hit.call.arguments.length === 1 && !hasSpreadArg(hit.call)) {
+              entries.push({ stmt: hit.stmt, call: hit.call, predExpr: hit.call.arguments[0]! });
+              i++;
+            } else {
+              break;
             }
           }
-          if (nativeBridge?.strict) {
-            const rk = nativeBridge.strict.rtAudioKernels.get(call);
-            if (rk) {
-              const irName = nativeBridge.ir.irNameByKey.get(rk.monoKey);
-              if (!irName) {
-                throw new Error(
-                  `emit-managed: missing lowered IR function '${rk.monoKey}' for rtAudioKernel in ${absFile}`,
-                );
-              }
-              rtKernelRewrites.set(call, irName);
-              needsNative = true;
+          if (entries.length > 0) {
+            const isAsync = isAsyncFn(fn);
+            const plan: EnsuresFnPlan = { id: ensuresSeq++, entries };
+            ensuresByBody.set(body, plan);
+            for (let k = 0; k < entries.length; k++) {
+              ensuresStmtRewrites.set(entries[k]!.stmt, {
+                plan,
+                entryIndex: k,
+                isLast: k === entries.length - 1,
+              });
             }
-            const target = nativeBridge.strict.managedCallTargets.get(call);
-            if (target && (target.fnDecl.typeParameters?.length ?? 0) > 0) {
-              const irName = nativeBridge.ir.irNameByKey.get(target.monoKey);
-              if (!irName) {
-                throw new Error(
-                  `emit-managed: missing lowered IR instantiation '${target.monoKey}' for generic strict/rt call in ${absFile}`,
-                );
-              }
-              genericCallRewrites.set(call, irName);
-              needsNative = true;
+            registerReturnsInFn(body, plan.id, isAsync, currentAsyncCtxVar);
+            needsRuntime = true;
+          }
+        }
+      } else if (LOOP_KINDS.has(n.kind)) {
+        const loopStmt = n as
+          | ts.WhileStatement
+          | ts.DoStatement
+          | ts.ForStatement
+          | ts.ForOfStatement
+          | ts.ForInStatement;
+        if (loopStmt.statement.kind === SyntaxKind.Block) {
+          const body = loopStmt.statement as ts.Block;
+          const entries: InvariantEntry[] = [];
+          for (const s of body.statements) {
+            const hit = directCoreStmt(s);
+            if (hit?.kind === "invariant" && hit.call.arguments.length === 1 && !hasSpreadArg(hit.call)) {
+              entries.push({ stmt: hit.stmt, call: hit.call, condExpr: hit.call.arguments[0]! });
+            } else {
+              break;
             }
-            const groups = nativeBridge.strict.managedSliceGroups.get(call);
-            if (groups && groups.length > 0) {
-              sliceGroupCalls.set(call, groups);
-              needsNative = true;
+          }
+          if (entries.length > 0) {
+            needsRuntime = true;
+            if (n.kind === SyntaxKind.WhileStatement) {
+              const w = n as ts.WhileStatement;
+              for (const e of entries) droppedStmts.add(e.stmt);
+              loopCondOverrides.set(w.expression, entries);
+            } else if (n.kind === SyntaxKind.ForStatement) {
+              const f = n as ts.ForStatement;
+              for (const e of entries) droppedStmts.add(e.stmt);
+              if (f.condition) loopCondOverrides.set(f.condition, entries);
+              else forNoCondInvs.set(f, entries);
+            } else if (n.kind === SyntaxKind.DoStatement) {
+              const d = n as ts.DoStatement;
+              for (const e of entries) loopInvStmtRewrites.set(e.stmt, e);
+              loopCondOverrides.set(d.expression, entries);
+            } else {
+              // ForOfStatement / ForInStatement
+              const fi = n as ts.ForOfStatement | ts.ForInStatement;
+              const boundNames = new Set<string>();
+              if (fi.initializer.kind === SyntaxKind.VariableDeclarationList) {
+                for (const vd of (fi.initializer as ts.VariableDeclarationList).declarations) {
+                  forEachBoundIdentifier(vd.name, (id) => boundNames.add(id.text));
+                }
+              } else {
+                // shortcut: non-declaring destructuring `for-of`/`for-in` initializers only track simple identifiers for pre-loop invariant hoisting.
+                const initInner = unwrapParens(fi.initializer);
+                if (initInner.kind === SyntaxKind.Identifier) {
+                  boundNames.add((initInner as ts.Identifier).text);
+                }
+              }
+              const preEntries = entries.filter((e) => !exprReferencesAnyName(e.condExpr, boundNames));
+              for (const e of entries) loopInvStmtRewrites.set(e.stmt, e);
+              loopBodyEndInvs.set(body, entries);
+              registerContinuesInIterLoop(body, entries);
+              if (preEntries.length > 0) {
+                let wrapTarget: Node = fi;
+                while (wrapTarget.parent?.kind === SyntaxKind.LabeledStatement) {
+                  wrapTarget = wrapTarget.parent;
+                }
+                loopWrappedTargets.set(wrapTarget, preEntries);
+              }
+            }
+          }
+        }
+      } else if (n.kind === SyntaxKind.CallExpression) {
+        const call = n as ts.CallExpression;
+        if (
+          call.expression.kind === SyntaxKind.ImportKeyword &&
+          call.arguments[0]?.kind === SyntaxKind.StringLiteral
+        ) {
+          registerSpecifier(call.arguments[0] as ts.StringLiteral);
+        } else {
+          const ck = coreKindOf(call.expression);
+          if (ck === "requires" && call.arguments.length === 1 && !hasSpreadArg(call)) {
+            requiresCalls.add(call);
+            needsRuntime = true;
+          } else if (ck === "panic" && call.arguments.length === 1 && !hasSpreadArg(call)) {
+            panicCalls.add(call);
+            needsRuntime = true;
+          } else {
+            const callee = unwrapParens(call.expression);
+            if (callee.kind === SyntaxKind.PropertyAccessExpression) {
+              const pa = callee as ts.PropertyAccessExpression;
+              const arity = TEST_METHOD_ARITY.get(pa.name.text);
+              if (
+                arity !== undefined &&
+                call.arguments.length === arity &&
+                !call.arguments.some((a) => a.kind === SyntaxKind.SpreadElement)
+              ) {
+                testMethodCandidates.push({ call, recvExpr: pa.expression });
+              }
+            }
+            if (nativeBridge?.strict) {
+              const rk = nativeBridge.strict.rtAudioKernels.get(call);
+              if (rk) {
+                const irName = nativeBridge.ir.irNameByKey.get(rk.monoKey);
+                if (!irName) {
+                  throw new Error(
+                    `emit-managed: missing lowered IR function '${rk.monoKey}' for rtAudioKernel in ${absFile}`,
+                  );
+                }
+                rtKernelRewrites.set(call, irName);
+                needsNative = true;
+              }
+              const target = nativeBridge.strict.managedCallTargets.get(call);
+              if (target && (target.fnDecl.typeParameters?.length ?? 0) > 0) {
+                const irName = nativeBridge.ir.irNameByKey.get(target.monoKey);
+                if (!irName) {
+                  throw new Error(
+                    `emit-managed: missing lowered IR instantiation '${target.monoKey}' for generic strict/rt call in ${absFile}`,
+                  );
+                }
+                genericCallRewrites.set(call, irName);
+                needsNative = true;
+              }
+              const groups = nativeBridge.strict.managedSliceGroups.get(call);
+              if (groups && groups.length > 0) {
+                sliceGroupCalls.set(call, groups);
+                needsNative = true;
+              }
             }
           }
         }
       }
-    }
 
-    n.forEachChild(scanNode);
+      n.forEachChild(scanNode);
+    } finally {
+      if (isFnScope) currentAsyncCtxVar = prevAsyncCtx;
+    }
   };
 
   scanNode(sf);
@@ -700,7 +792,11 @@ export function emitManagedJs(
   for (const n of forAwaitWrappedTargets) markDirty(n);
   for (const n of forAwaitUsingWrappedTargets) markDirty(n);
   for (const n of firstAwaitUsingStmts) markDirty(n);
+  for (const n of usingResumeCtxStmts.keys()) markDirty(n);
   for (const n of consumingVarDecls) markDirty(n);
+  for (const n of asyncCtxInitBodies.keys()) markDirty(n);
+  for (const n of asyncCtxInitExprBodies.keys()) markDirty(n);
+  for (const n of resumeCtxBlocks.keys()) markDirty(n);
   if (enableTrapBusHooks) {
     for (const r of returnRewrites.values()) {
       if (r.isAsync) needsNative = true;
@@ -858,6 +954,12 @@ export function emitManagedJs(
           `${strictRepl.prefix}function${namePart}(...${argParam}) { return ${natId}.inst[${JSON.stringify(strictRepl.irName)}](...${argParam}); }`,
         );
       }
+      if (strictRepl.kind === "unmanagedStub") {
+        return preserveNewlines(
+          origText,
+          `${strictRepl.prefix}function${namePart}() { ${rtId}.trap("T003", ${JSON.stringify(strictRepl.reason)}); }`,
+        );
+      }
       const label = strictRepl.name || "<anonymous>";
       return preserveNewlines(
         origText,
@@ -889,13 +991,34 @@ export function emitManagedJs(
     }
     if (n.kind === SyntaxKind.AwaitExpression && awaitExprs.has(n as ts.AwaitExpression)) {
       const ae = n as ts.AwaitExpression;
-      return preserveNewlines(origText, `(${natId}.afterAwait(await (${renderNode(ae.expression)})))`);
+      const cVar = awaitCtxVar.get(ae);
+      return preserveNewlines(
+        origText,
+        cVar
+          ? `(${natId}.afterAwait(await (${renderNode(ae.expression)}), ${cVar}))`
+          : `(${natId}.afterAwait(await (${renderNode(ae.expression)})))`,
+      );
     }
-    if (n.kind === SyntaxKind.VariableStatement && firstAwaitUsingStmts.has(n as ts.VariableStatement)) {
+    if (
+      n.kind === SyntaxKind.VariableStatement &&
+      (firstAwaitUsingStmts.has(n as ts.VariableStatement) ||
+        usingResumeCtxStmts.has(n as ts.VariableStatement))
+    ) {
       const vs = n as ts.VariableStatement;
       const body = spliceChildren(vs, vs.getStart(sf), vs.getEnd());
-      const guard = `await using ${natId}_au${awaitUsingSeq++} = { [Symbol.asyncDispose]() { ${natId}.checkTrapBus(); } }; `;
-      return `${guard}${body}`;
+      let prefix = "";
+      let suffix = "";
+      if (firstAwaitUsingStmts.has(vs)) {
+        const cVar = firstAwaitUsingCtxVar.get(vs);
+        const resumePrefix = cVar ? `${natId}.resumeCtx(${cVar}); ` : "";
+        prefix = `await using ${natId}_au${awaitUsingSeq++} = { [Symbol.asyncDispose]() { ${resumePrefix}${natId}.checkTrapBus(); } }; `;
+      }
+      const usingCtx = usingResumeCtxStmts.get(vs);
+      if (usingCtx) {
+        const semi = body.trimEnd().endsWith(";") ? "" : ";";
+        suffix = `${semi} using ${natId}_ug${usingGuardSeq++} = { [Symbol.dispose]() { ${natId}.resumeCtx(${usingCtx}); } };`;
+      }
+      return `${prefix}${body}${suffix}`;
     }
     if (n.kind === SyntaxKind.VariableDeclaration && consumingVarDecls.has(n as ts.VariableDeclaration)) {
       const vd = n as ts.VariableDeclaration;
@@ -913,11 +1036,12 @@ export function emitManagedJs(
           return preserveNewlines(origText, `return ${retHelper}(undefined);`);
         }
         const renderedExpr = renderNode(ret.expression);
+        const afterArg = retInfo.ctxVar ? `, ${retInfo.ctxVar}` : "";
         return preserveNewlines(
           origText,
           retInfo.isAsync
             ? enableTrapBusHooks
-              ? `return ${retHelper}(${natId}.afterAwait(await (${renderedExpr})));`
+              ? `return ${retHelper}(${natId}.afterAwait(await (${renderedExpr})${afterArg}));`
               : `return ${retHelper}(await (${renderedExpr}));`
             : `return ${retHelper}((${renderedExpr}));`,
         );
@@ -999,12 +1123,19 @@ export function emitManagedJs(
       const ensPlan = ensuresByBody.get(b);
       const endInvs = loopBodyEndInvs.get(b);
       const isForAwaitBody = forAwaitBodies.has(b);
-      if (ensPlan || endInvs || isForAwaitBody) {
+      const initCtxVar = asyncCtxInitBodies.get(b);
+      const resumeVar = resumeCtxBlocks.get(b) ?? (isForAwaitBody ? forAwaitCtxVar.get(b) : undefined);
+      if (ensPlan || endInvs || isForAwaitBody || initCtxVar || resumeVar) {
         const start = b.getStart(sf);
         const end = b.getEnd();
-        const inner = isForAwaitBody
-          ? `{ ${natId}.checkTrapBus(); ${spliceChildren(b, start + 1, end - 1)}`
-          : spliceChildren(b, start, end - 1);
+        const headParts: string[] = [];
+        if (initCtxVar) headParts.push(`const ${initCtxVar} = ${natId}.captureCtx();`);
+        if (resumeVar) headParts.push(`${natId}.resumeCtx(${resumeVar});`);
+        if (isForAwaitBody) headParts.push(`${natId}.checkTrapBus();`);
+        const inner =
+          headParts.length > 0
+            ? `{ ${headParts.join(" ")} ${spliceChildren(b, start + 1, end - 1)}`
+            : spliceChildren(b, start, end - 1);
         const tailParts: string[] = [];
         if (endInvs) {
           tailParts.push(endInvs.map((e) => `${renderInvCallSingleLine(e)};`).join(" "));
@@ -1025,8 +1156,10 @@ export function emitManagedJs(
   const renderNode = (n: Node): string => {
     const condInvs = loopCondOverrides.get(n);
     const rendered = renderNodeInner(n);
+    const faBodyCtx = forAwaitCtxVar.get(n);
+    const faBodyResume = faBodyCtx ? `${natId}.resumeCtx(${faBodyCtx}); ` : "";
     const bodyWrapped = forAwaitNonBlockBodies.has(n as ts.Statement)
-      ? `{ ${natId}.checkTrapBus(); ${rendered} }`
+      ? `{ ${faBodyResume}${natId}.checkTrapBus(); ${rendered} }`
       : rendered;
     const wrappedCond = condInvs
       ? `(${condInvs.map(renderInvCallSingleLine).join(", ")}, (${bodyWrapped}))`
@@ -1037,14 +1170,21 @@ export function emitManagedJs(
       const preChecks = preEntries.map((e) => `${renderInvCallSingleLine(e)};`).join(" ");
       out = `{ ${preChecks} ${out} }`;
     }
+    const wrapCtx = forAwaitWrapCtxVar.get(n);
+    const wrapResume = wrapCtx ? `${natId}.resumeCtx(${wrapCtx}); ` : "";
     if (forAwaitUsingWrappedTargets.has(n)) {
-      out = `{ await using ${natId}_au${awaitUsingSeq++} = { [Symbol.asyncDispose]() { ${natId}.checkTrapBus(); } }; ${out}; }`;
+      out = `{ await using ${natId}_au${awaitUsingSeq++} = { [Symbol.asyncDispose]() { ${wrapResume}${natId}.checkTrapBus(); } }; ${out}; }`;
     } else if (forAwaitWrappedTargets.has(n)) {
-      out = `{ ${out}; ${natId}.checkTrapBus(); }`;
+      out = `{ ${out}; ${wrapResume}${natId}.checkTrapBus(); }`;
+    }
+    const exprCtxVar = asyncCtxInitExprBodies.get(n);
+    if (exprCtxVar) {
+      out = `{ const ${exprCtxVar} = ${natId}.captureCtx(); return (${out}); }`;
     }
     return out;
   };
 
+  let needsInternalRuntime = false;
   const isolateExportSuffixes: string[] = [];
   if (opts?.isolateEntryNames && opts.isolateEntryNames.size > 0) {
     let isoIdx = 0;
@@ -1059,9 +1199,9 @@ export function emitManagedJs(
       seenIso.add(name);
       const exportName = `__triad_iso_${isoIdx++}`;
       const entryId = `${prefix}${exportName}_${name}`;
-      needsRuntime = true;
+      needsInternalRuntime = true;
       isolateExportSuffixes.push(
-        `export { ${name} as ${exportName} };\n${rtId}.registerIsolateEntry(${JSON.stringify(entryId)}, ${name}, import.meta.url, ${JSON.stringify(exportName)});`,
+        `export { ${name} as ${exportName} };\n${rtInternalId}.registerIsolateEntry(${JSON.stringify(entryId)}, ${name}, import.meta.url, ${JSON.stringify(exportName)});`,
       );
     }
   }
@@ -1073,6 +1213,9 @@ export function emitManagedJs(
   const injectedImports: string[] = [];
   if (needsRuntime) {
     injectedImports.push(`import * as ${rtId} from ${JSON.stringify(coreSpecifier)};`);
+  }
+  if (needsInternalRuntime) {
+    injectedImports.push(`import * as ${rtInternalId} from ${JSON.stringify(coreInternalSpecifier)};`);
   }
   if (needsNative && nativeBridge) {
     injectedImports.push(`import * as ${natId} from ${JSON.stringify(nativeBridge.specifier)};`);

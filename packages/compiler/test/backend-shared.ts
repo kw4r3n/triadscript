@@ -12,10 +12,8 @@ import { join } from "node:path";
 import { Worker } from "node:worker_threads";
 import { expect } from "vitest";
 import {
-  NATIVE_HANDLE_SYMBOL,
   Test,
   TestFailure,
-  createHostAlloc,
   deepEq,
   trap,
   type Arena,
@@ -25,6 +23,7 @@ import {
   type Slice,
   type Vec,
 } from "@triad/core";
+import { NATIVE_HANDLE_SYMBOL, createHostAlloc } from "@triad/core/internal";
 import { NativeBuildError, pruneCacheDir, runAtomicCachedCompile } from "../src/build-cache.ts";
 import { expectBuildError, expectTrapCode } from "./helpers.ts";
 

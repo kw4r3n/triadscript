@@ -151,7 +151,7 @@ export function arenaRoundTrip(alloc: Alloc, n: usize): I32 {
     writeFileSync(
       mainFile,
       `
-import { createHostAlloc, f32, i32, i64, test, u64, type Test, type i32 as I32 } from "@triad/core";
+import { f32, i32, i64, test, u64, type Test, type i32 as I32 } from "@triad/core";
 import {
   addSlices, arenaRoundTrip, arithSuite, bigOps, divIntMin, floatOps, idGen, loopContract,
   makeGraph, panicHere, remIntMin, shiftLeft, sumSlice, tryLookup, ubigOps,
@@ -175,7 +175,7 @@ test("arithmetic, i64/u64, fmod, Math, contracts, and traps match identically", 
 });
 
 test("containers, OwnedStruct, views, using, T008, T011, T013, and Arena match identically", (t: Test) => {
-  const alloc = createHostAlloc();
+  const alloc = t.alloc();
   using g = makeGraph(alloc, 4);
   t.eq(g.tag, 7);
   t.eq(sumSlice(g.nums), 100);
@@ -205,7 +205,7 @@ test("containers, OwnedStruct, views, using, T008, T011, T013, and Arena match i
 });
 
 test("intentionally undisposed handle preserves strict_internal_live === 0 without GC flake", (t: Test) => {
-  const alloc = createHostAlloc();
+  const alloc = t.alloc();
   const res = tryLookup(alloc, true);
   t.eq(res.kind, "ok");
   if (res.kind === "ok") {
@@ -492,13 +492,13 @@ test("simulated divergence", (t: Test) => {
     const tsFile = join(dir, "app.ts");
     writeFileSync(
       tsFile,
-      `import { Vec, createHostAlloc, i32, test, type Alloc, type Test, type Vec as V, type i32 as I32 } from "@triad/core";
+      `import { Vec, i32, test, type Alloc, type Test, type Vec as V, type i32 as I32 } from "@triad/core";
 export function make(alloc: Alloc): V<I32> {
   "use owned";
   return Vec.filled<I32>(alloc, 3, 14);
 }
 test("wasm cli ok", (t: Test) => {
-  const alloc = createHostAlloc();
+  const alloc = t.alloc();
   using v = make(alloc);
   t.eq(v.length, 3);
   t.eq(v.get(0), 14);
@@ -594,14 +594,14 @@ test("wasm cli ok", (t: Test) => {
     const relGood = relRaw.startsWith(".") ? relRaw : `./${relRaw}`;
     writeFileSync(
       driver,
-      `import { createHostAlloc, test, type Test } from "@triad/core";
+      `import { test, type Test } from "@triad/core";
 import { dotWithScratch, formatTag, runWorkflow, type AppLog } from ${JSON.stringify(relGood)};
 
 test("relocated sample/good.ts passes C vs Wasm differential parity", (t: Test) => {
   t.eq(formatTag({}, [], "{}"), { kind: "err", error: "empty" });
   t.eq(formatTag({ prefix: "xy" }, [42], "{\\"ok\\":true}"), { kind: "ok", value: "xy:42:hit:1" });
 
-  const alloc = createHostAlloc();
+  const alloc = t.alloc();
   t.eq(dotWithScratch(alloc, 10, false), 55);
   t.eq(dotWithScratch(alloc, 5000, false), 12502500);
   t.eq(dotWithScratch(alloc, 10, true), 1);
@@ -638,7 +638,7 @@ test("relocated sample/good.ts passes C vs Wasm differential parity", (t: Test) 
       edgeFile,
       `
 import {
-  OwnedStruct, Pool, Result, Vec, createHostAlloc, divTrunc, f32, f64, i8, i16, i32, i64, rem, test, u8, u16, u64,
+  OwnedStruct, Pool, Result, Vec, divTrunc, f32, f64, i8, i16, i32, i64, rem, test, u8, u16, u64,
   type Alloc, type Mut, type Pool as PoolT, type Test,
   type f32 as F32, type f64 as F64, type i8 as I8, type i16 as I16, type i32 as I32, type i64 as I64,
   type u8 as U8, type u16 as U16, type u64 as U64,
@@ -712,7 +712,7 @@ export function shiftI16(a: I16, b: I16): I16 { "use rt"; return (a << b) ^ (a >
 export function divRemI64(a: I64, b: I64): I64 { "use rt"; return divTrunc(a, b) + rem(a, b); }
 
 test("weirdly aligned structs, containers, and Result<Owned, Owned> match C vs Wasm", (t: Test) => {
-  const alloc = createHostAlloc();
+  const alloc = t.alloc();
   const wr: WeirdRec = {
     a: i8(-10), b: i64(-5000000000n), c: u8(200), d: 1.25,
     e: true, f: f32(2.5), g: u16(60000), h: u64(18446744073709551600n),
@@ -827,7 +827,7 @@ test("entry2 test", (t: Test) => { t.eq(dbl(i32(4)), 8); });
       diffFile,
       `
 import {
-  Arena, OwnedStruct, Pool, Result, Vec, createHostAlloc, divTrunc, i32, panic, test,
+  Arena, OwnedStruct, Pool, Result, Vec, divTrunc, i32, panic, test,
   type Alloc, type Arena as ArenaT, type Handle, type Mut, type Ref, type Slice, type Test, type i32 as I32, type usize,
 } from "@triad/core";
 
@@ -1051,7 +1051,7 @@ export function makeErrOnly(x: I32): Result<never, I32> {
 }
 
 test("Item 1: OwnedStruct.create nested readonly-widening has zero leaks on normal & trap exit", (t: Test) => {
-  const alloc = createHostAlloc();
+  const alloc = t.alloc();
   using ro = makeWidenedRo(alloc, false);
   t.eq(ro.inner.tag, i32(7));
   t.eq(ro.inner.v.get(0), i32(13));
@@ -1063,7 +1063,7 @@ test("Item 1: OwnedStruct.create nested readonly-widening has zero leaks on norm
 });
 
 test("Item 3 & 4: expr-pos mutating container methods & void expr preserve side effects and traps", (t: Test) => {
-  const alloc = createHostAlloc();
+  const alloc = t.alloc();
   using v = makeEmptyVecH(alloc);
   exprPush(v, i32(1));
   exprCondPush(v, true);
@@ -1104,7 +1104,7 @@ test("Item 3 & 4: expr-pos mutating container methods & void expr preserve side 
 });
 
 test("Item 5 & 6: Alloc arg lowering & move-arg left-to-right eval order with unwind drop", (t: Test) => {
-  const alloc = createHostAlloc();
+  const alloc = t.alloc();
   t.traps("T006", () => { using _v = allocPanicVec(); void _v; });
   t.traps("T006", () => { using _p = allocPanicPool(); void _p; });
   t.traps("T006", () => { using _a = allocPanicArena(); void _a; });
@@ -1120,7 +1120,7 @@ test("Item 5 & 6: Alloc arg lowering & move-arg left-to-right eval order with un
 });
 
 test("Item 7: user fns named triad_live_allocs/triad_live_managed_handles/triad_check_slice_overlap/__proto__ do not hijack runtime hooks", (t: Test) => {
-  const alloc = createHostAlloc();
+  const alloc = t.alloc();
   t.eq(triad_live_allocs(), i32(111));
   t.eq(triad_live_managed_handles(), i32(222));
   t.eq(triad_check_slice_overlap(), i32(333));
@@ -1148,7 +1148,7 @@ test("Item 10: __proto__ field in record and taggedUnion is an own data property
 });
 
 test("Item 11 & 12a: handle for..in enumerability matches C vs Wasm and Result<T,never> round-trips", (t: Test) => {
-  const alloc = createHostAlloc();
+  const alloc = t.alloc();
   using v = makeVecH(alloc);
   using p = makePoolH(alloc);
   using a = makeArenaH(alloc);

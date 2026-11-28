@@ -5,6 +5,11 @@
 import { execFileSync } from "node:child_process";
 import { rangeOfNode } from "./ast-utils.ts";
 import {
+  clearToolVersionCache,
+  fingerprintCIncludes,
+  getToolVersionFingerprint,
+} from "./build-cache.ts";
+import {
   C_IDENT,
   TWO_TOKEN_CFLAGS,
   ccCommand,
@@ -80,16 +85,27 @@ export function pkgConfigCflags(pkg: string): readonly string[] {
   return flags;
 }
 
+const cacheClearers: (() => void)[] = [];
+
+/** Registers a module-local cache clearer to be invoked by `clearHeaderCheckCache()`. */
+export function registerHeaderCheckCacheClearer(fn: () => void): void {
+  cacheClearers.push(fn);
+}
+
 /** Clears process-local pkg-config and cc probe caches (primarily for deterministic tests). */
 export function clearHeaderCheckCache(): void {
   pkgKnown.clear();
   pkgFlags.clear();
   probeCache.clear();
+  clearToolVersionCache();
+  for (const fn of cacheClearers) fn();
 }
 
 function probeC(source: string, cflags: readonly string[]): ProbeRes {
   const [cc, ccArgs] = ccCommand();
-  const key = `${cc}\0${ccArgs.join("\0")}\0${cflags.join("\0")}\0${source}`;
+  const toolVer = getToolVersionFingerprint(cc, ccArgs);
+  const hdrFp = fingerprintCIncludes(source, cflags);
+  const key = `${cc}\0${ccArgs.join("\0")}\0${toolVer}\0${cflags.join("\0")}\0${hdrFp}\0${source}`;
   let res = probeCache.get(key);
   if (res === undefined) {
     try {

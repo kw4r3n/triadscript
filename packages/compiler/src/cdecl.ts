@@ -846,6 +846,7 @@ export function collectCDecls(host: TsProjectHost): CDeclRegistry {
               );
               return ERR_T;
             }
+            if (!structShell.valid) return ERR_T;
             // Return live placeholder view; fields are mutated in place during Pass 2 before sealing.
             return cstructT(structShell.name, structShell.spec, structShell.fields);
           }
@@ -978,6 +979,33 @@ export function collectCDecls(host: TsProjectHost): CDeclRegistry {
           diagAt(rs.sf, rs.file, "E4007", rs.nameNode, `CStruct '${rs.name}' contains itself by value`),
         );
         shell.valid = false;
+      }
+    }
+
+    // Propagate invalidity to any CStruct that references an invalid CStruct (directly or via Ptr/ConstPtr).
+    const referencesInvalidStruct = (t: StrictType, seen = new Set<string>()): boolean => {
+      if (t.k === "ptr") return referencesInvalidStruct(t.inner, seen);
+      if (t.k === "fn") {
+        return t.params.some((p) => referencesInvalidStruct(p, seen)) || referencesInvalidStruct(t.ret, seen);
+      }
+      if (t.k !== "cstruct") return false;
+      const other = structPlaceholders.get(t.name);
+      if (!other) return false;
+      if (!other.valid) return true;
+      if (seen.has(t.name)) return false;
+      seen.add(t.name);
+      return other.fields.some((f) => referencesInvalidStruct(f.type, seen));
+    };
+    let propagated = true;
+    while (propagated) {
+      propagated = false;
+      for (const rs of pending.rawStructs) {
+        const shell = structPlaceholders.get(rs.name)!;
+        if (!shell.valid) continue;
+        if (shell.fields.some((f) => referencesInvalidStruct(f.type))) {
+          shell.valid = false;
+          propagated = true;
+        }
       }
     }
 

@@ -50,6 +50,7 @@ import {
   hasRawPtrStrictType,
   isAssignableStrictType,
   isBigIntNum,
+  isBorrowStrictType,
   isCopyStrictType,
   isEquatableScalarStrictType,
   isFloatNum,
@@ -785,10 +786,21 @@ function checkConditionalExpr(
   if (tt.k === "error" || ft.k === "error") return tt.k !== "error" ? tt : ft;
   if (tt.k === "never") return ft;
   if (ft.k === "never") return tt;
-  if (sameStrictType(tt, ft)) return tt;
-  if (want && isAssignableStrictType(tt, want) && isAssignableStrictType(ft, want)) return want;
+  const checkCondResult = (res: StrictType): StrictType => {
+    if (isBorrowStrictType(res) || res.k === "resource") {
+      env.ctx.emitStrict(
+        "E3004",
+        errSite(env, ce),
+        "Conditional expression cannot produce a borrowed 'Ref'/'Mut' or 'Resource' value",
+        { kind: "borrow-escape" },
+      );
+    }
+    return res;
+  };
+  if (sameStrictType(tt, ft)) return checkCondResult(tt);
+  if (want && isAssignableStrictType(tt, want) && isAssignableStrictType(ft, want)) return checkCondResult(want);
   const joined = joinStrictTypes(tt, ft);
-  if (joined) return joined;
+  if (joined) return checkCondResult(joined);
   if (
     (tt.k === "null" && (ft.k === "undefined" || (ft.k === "option" && ft.nullish === "undefined"))) ||
     (ft.k === "null" && (tt.k === "undefined" || (tt.k === "option" && tt.nullish === "undefined"))) ||

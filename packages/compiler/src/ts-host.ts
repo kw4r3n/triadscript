@@ -112,13 +112,17 @@ export const BUNDLED_CORE_ENTRY = safeRealpath(
   resolve(fileURLToPath(new URL("../../core/src/index.ts", import.meta.url))),
 );
 
+export const BUNDLED_CORE_INTERNAL_ENTRY = safeRealpath(
+  resolve(fileURLToPath(new URL("../../core/src/internal.ts", import.meta.url))),
+);
+
 const corePathCache = new Map<string, boolean>();
 
 function isTriadCorePath(filePath: string): boolean {
   const cached = corePathCache.get(filePath);
   if (cached !== undefined) return cached;
   const real = safeRealpath(filePath);
-  if (real === BUNDLED_CORE_ENTRY) {
+  if (real === BUNDLED_CORE_ENTRY || real === BUNDLED_CORE_INTERNAL_ENTRY) {
     corePathCache.set(filePath, true);
     return true;
   }
@@ -281,13 +285,24 @@ export function resolvePackageEntryFile(
 }
 
 const CORE_ROOT_FALLBACKS = ["src/index.ts", "dist/index.js", "index.mjs", "index.js", "index.ts"];
+const CORE_INTERNAL_FALLBACKS = [
+  "src/internal.ts",
+  "dist/internal.js",
+  "internal.mjs",
+  "internal.js",
+  "internal.ts",
+];
 
-function findInstalledCoreEntry(startDir: string): string | undefined {
+function findInstalledCoreSubpathEntry(
+  startDir: string,
+  subpath: "." | "./internal",
+  fallbacks: readonly string[],
+): string | undefined {
   let cur = resolve(startDir);
   while (true) {
     const pkgDir = join(cur, "node_modules", "@triad", "core");
     if (existsSync(pkgDir)) {
-      const hit = resolvePackageEntryFile(pkgDir, ".", CORE_ROOT_FALLBACKS);
+      const hit = resolvePackageEntryFile(pkgDir, subpath, fallbacks);
       if (hit) return hit;
     }
     const parent = dirname(cur);
@@ -298,7 +313,15 @@ function findInstalledCoreEntry(startDir: string): string | undefined {
 
 /** Resolves project-installed `node_modules/@triad/core` first, falling back to compiler-bundled `@triad/core`. */
 export function resolveTriadCoreEntry(fromDir: string): string {
-  return findInstalledCoreEntry(fromDir) ?? BUNDLED_CORE_ENTRY;
+  return findInstalledCoreSubpathEntry(fromDir, ".", CORE_ROOT_FALLBACKS) ?? BUNDLED_CORE_ENTRY;
+}
+
+/** Resolves project-installed `node_modules/@triad/core/internal` first, falling back to compiler-bundled `@triad/core/internal`. */
+export function resolveTriadCoreInternalEntry(fromDir: string): string {
+  return (
+    findInstalledCoreSubpathEntry(fromDir, "./internal", CORE_INTERNAL_FALLBACKS) ??
+    BUNDLED_CORE_INTERNAL_ENTRY
+  );
 }
 
 export interface TsDiag {
@@ -388,7 +411,7 @@ function findNearestTsconfig(startDir: string): string | undefined {
 }
 
 function hasInstalledCore(startDir: string): boolean {
-  return findInstalledCoreEntry(startDir) !== undefined;
+  return findInstalledCoreSubpathEntry(startDir, ".", CORE_ROOT_FALLBACKS) !== undefined;
 }
 
 function findOptionRange(configText: string | undefined, optionKey: string): Range {

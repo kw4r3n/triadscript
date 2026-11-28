@@ -12,11 +12,17 @@ import {
   type AllocStats,
   type Ffi,
   type Pos,
-  type TestAllocHooks,
   type TestResult,
-  type TransferNativeInstance,
 } from "@triad/core";
-import { isTriadTsFile, rangeOfNode, unwrapParens } from "./ast-utils.ts";
+import type { TestAllocHooks, TransferNativeInstance } from "@triad/core/internal";
+import {
+  TYPE_ONLY_NODE_KINDS,
+  extractStringLiteralKeys,
+  getStaticStringLiteral,
+  isTriadTsFile,
+  rangeOfNode,
+  unwrapParens,
+} from "./ast-utils.ts";
 import { dedupeDiagnostics, type Diagnostic } from "./diagnostics.ts";
 import { emitNodeAddonC } from "./emit-c-napi.ts";
 import { emitWasmBundle } from "./emit-c-wasm.ts";
@@ -38,6 +44,7 @@ import {
   isInsideNodeModules,
   resolvePackageEntryFile,
   resolveTriadCoreEntry,
+  resolveTriadCoreInternalEntry,
   safeRealpath,
   type Node,
   type SourceFile,
@@ -164,10 +171,15 @@ const BRIDGE_EXPORTS_TAIL = [
   "",
 ];
 
-function renderNativeBridgeModule(coreUrl: string, addonPath: string): string {
+function renderNativeBridgeModule(
+  coreUrl: string,
+  coreInternalUrl: string,
+  addonPath: string,
+): string {
   return [
     'import { createRequire } from "node:module";',
-    `import { registerActiveNativeInstance, trap } from ${JSON.stringify(coreUrl)};`,
+    `import { trap } from ${JSON.stringify(coreUrl)};`,
+    `import { registerActiveNativeInstance } from ${JSON.stringify(coreInternalUrl)};`,
     'const __wInit = globalThis[Symbol.for("triad.workerInit")];',
     `const __addon = createRequire(import.meta.url)(${JSON.stringify(addonPath)});`,
     "export const inst = __addon.createInstance({ trap, ...(__wInit && __wInit.trapBusPtr ? { trapBusPtr: __wInit.trapBusPtr } : {}), ...(__wInit && __wInit.containerIdBase ? { containerIdBase: __wInit.containerIdBase } : {}) });",
@@ -186,6 +198,7 @@ function renderNativeBridgeModule(coreUrl: string, addonPath: string): string {
 
 function renderWasmBridgeModule(
   coreUrl: string,
+  coreInternalUrl: string,
   wasmRuntimeUrl: string,
   wasmPath: string,
   schemaPath: string,
@@ -193,7 +206,8 @@ function renderWasmBridgeModule(
 ): string {
   return [
     'import { readFileSync } from "node:fs";',
-    `import { registerActiveNativeInstance, trap } from ${JSON.stringify(coreUrl)};`,
+    `import { trap } from ${JSON.stringify(coreUrl)};`,
+    `import { registerActiveNativeInstance } from ${JSON.stringify(coreInternalUrl)};`,
     `import { instantiateWasmModule } from ${JSON.stringify(wasmRuntimeUrl)};`,
     'const __wInit = globalThis[Symbol.for("triad.workerInit")];',
     `const __schema = JSON.parse(readFileSync(${JSON.stringify(schemaPath)}, "utf8"));`,
@@ -227,29 +241,137 @@ function renderJsHostBridgeModule(): string {
   ].join("\n");
 }
 
-function findTestFfiCalls(host: TsProjectHost, sf: SourceFile): ts.CallExpression[] {
-  const cands: { readonly call: ts.CallExpression; readonly recv: Node }[] = [];
+function findTestFfiCalls(host: TsProjectHost, sf: SourceFile): Node[] {
+  const cands: { readonly node: Node; readonly container: Node }[] = [];
+  const deferredElemCands: { readonly node: Node; readonly keyExpr: Node; readonly container: Node }[] = [];
+  const deferredDestructCands: { readonly lhs: Node; readonly rhs: Node }[] = [];
+  const propNameKeys = (name: ts.PropertyName): readonly string[] | undefined => {
+    if (name.kind === SyntaxKind.Identifier) return [(name as ts.Identifier).text];
+    if (name.kind === SyntaxKind.StringLiteral || name.kind === SyntaxKind.NoSubstitutionTemplateLiteral) {
+      return [(name as ts.StringLiteral).text];
+    }
+    if (name.kind === SyntaxKind.ComputedPropertyName) {
+      return extractStringLiteralKeys(host, (name as ts.ComputedPropertyName).expression);
+    }
+    return undefined;
+  };
   const walk = (n: Node): void => {
-    if (n.kind === SyntaxKind.CallExpression) {
-      const call = n as ts.CallExpression;
-      const callee = unwrapParens(call.expression);
-      if (callee.kind === SyntaxKind.PropertyAccessExpression) {
-        const pa = callee as ts.PropertyAccessExpression;
-        if (pa.name.text === "ffi" && call.arguments.length === 0) {
-          cands.push({ call, recv: pa.expression });
+    if (TYPE_ONLY_NODE_KINDS.has(n.kind)) return;
+    if (n.kind === SyntaxKind.PropertyAccessExpression) {
+      const pa = n as ts.PropertyAccessExpression;
+      if (pa.name.text === "ffi") {
+        const reportNode =
+          pa.parent?.kind === SyntaxKind.CallExpression &&
+          (pa.parent as ts.CallExpression).expression === pa
+            ? pa.parent
+            : pa;
+        cands.push({ node: reportNode, container: unwrapParens(pa.expression) });
+      }
+    } else if (n.kind === SyntaxKind.ElementAccessExpression) {
+      const ea = n as ts.ElementAccessExpression;
+      const reportNode =
+        ea.parent?.kind === SyntaxKind.CallExpression &&
+        (ea.parent as ts.CallExpression).expression === ea
+          ? ea.parent
+          : ea;
+      const staticKey = getStaticStringLiteral(ea.argumentExpression);
+      if (staticKey === "ffi") {
+        cands.push({ node: reportNode, container: unwrapParens(ea.expression) });
+      } else if (staticKey === undefined) {
+        deferredElemCands.push({
+          node: reportNode,
+          keyExpr: ea.argumentExpression,
+          container: unwrapParens(ea.expression),
+        });
+      }
+    } else if (n.kind === SyntaxKind.ObjectBindingPattern) {
+      const obp = n as ts.ObjectBindingPattern;
+      const container =
+        obp.parent?.kind === SyntaxKind.VariableDeclaration &&
+        (obp.parent as ts.VariableDeclaration).initializer
+          ? unwrapParens((obp.parent as ts.VariableDeclaration).initializer!)
+          : obp;
+      for (const el of obp.elements) {
+        if (el.propertyName) {
+          const keys = propNameKeys(el.propertyName);
+          if (keys?.includes("ffi")) {
+            cands.push({ node: el, container });
+          }
+        } else if (el.name?.kind === SyntaxKind.Identifier && (el.name as ts.Identifier).text === "ffi") {
+          cands.push({ node: el, container });
+        }
+      }
+    } else if (n.kind === SyntaxKind.BinaryExpression) {
+      const bin = n as ts.BinaryExpression;
+      if (bin.operatorToken.kind === SyntaxKind.EqualsToken) {
+        const lhs = unwrapParens(bin.left);
+        if (lhs.kind === SyntaxKind.ObjectLiteralExpression || lhs.kind === SyntaxKind.ArrayLiteralExpression) {
+          deferredDestructCands.push({ lhs, rhs: unwrapParens(bin.right) });
         }
       }
     }
     n.forEachChild(walk);
   };
   walk(sf);
-  if (cands.length === 0) return [];
+  for (const item of deferredElemCands) {
+    if (extractStringLiteralKeys(host, item.keyExpr)?.includes("ffi")) {
+      cands.push({ node: item.node, container: item.container });
+    }
+  }
   const ta = getTypeAnalyzer(host);
-  const { types } = host.batchGetTypes(cands.map((c) => c.recv));
-  const out: ts.CallExpression[] = [];
-  for (let i = 0; i < cands.length; i++) {
-    const t = types[i];
-    if (t && ta.isTriadTestType(t)) out.push(cands[i]!.call);
+  const out: Node[] = [];
+  const walkDestructAssignFfi = (lhs: Node, rhsTy: import("./ts-host.ts").Type | undefined): void => {
+    if (!rhsTy) return;
+    const inner = unwrapParens(lhs);
+    if (
+      inner.kind === SyntaxKind.BinaryExpression &&
+      (inner as ts.BinaryExpression).operatorToken.kind === SyntaxKind.EqualsToken
+    ) {
+      walkDestructAssignFfi((inner as ts.BinaryExpression).left, rhsTy);
+      return;
+    }
+    if (inner.kind === SyntaxKind.ObjectLiteralExpression) {
+      const isTest = ta.isTriadTestType(rhsTy);
+      for (const prop of (inner as ts.ObjectLiteralExpression).properties) {
+        if (prop.kind === SyntaxKind.ShorthandPropertyAssignment) {
+          const sp = prop as ts.ShorthandPropertyAssignment;
+          if (isTest && sp.name.kind === SyntaxKind.Identifier && (sp.name as ts.Identifier).text === "ffi") {
+            out.push(sp);
+          }
+        } else if (prop.kind === SyntaxKind.PropertyAssignment) {
+          const pa = prop as ts.PropertyAssignment;
+          const keys = propNameKeys(pa.name);
+          if (!keys) continue;
+          if (isTest && keys.includes("ffi")) {
+            out.push(pa);
+          } else {
+            for (const k of keys) {
+              const sym = host.getPropertyOfType(rhsTy, k);
+              const propTy = sym ? host.getDeclaredSymbolType(sym) : undefined;
+              if (propTy) walkDestructAssignFfi(pa.initializer, propTy);
+            }
+          }
+        }
+      }
+    } else if (inner.kind === SyntaxKind.ArrayLiteralExpression) {
+      const elems = ta.getIterableElementTypes(rhsTy, 0, true);
+      for (let i = 0; i < (inner as ts.ArrayLiteralExpression).elements.length; i++) {
+        const el = (inner as ts.ArrayLiteralExpression).elements[i]!;
+        if (el.kind === SyntaxKind.OmittedExpression) continue;
+        const elemTy = elems[i] ?? elems[0];
+        walkDestructAssignFfi(el.kind === SyntaxKind.SpreadElement ? (el as ts.SpreadElement).expression : el, elemTy);
+      }
+    }
+  };
+  for (const item of deferredDestructCands) {
+    walkDestructAssignFfi(item.lhs, host.getTypeAtLocation(item.rhs));
+  }
+  if (cands.length > 0) {
+    const { types } = host.batchGetTypes(cands.map((c) => c.container));
+    for (let i = 0; i < cands.length; i++) {
+      const t = types[i];
+      if (t && ta.isTriadTestType(t)) out.push(cands[i]!.node);
+    }
   }
   return out;
 }
@@ -615,6 +737,7 @@ async function runTestFileNow(
     });
     const ir = lowerCheckedProgramToIr(irEntries);
     const coreEntry = resolveTriadCoreEntry(dirname(absEntry));
+    const coreInternalEntry = resolveTriadCoreInternalEntry(dirname(absEntry));
     const canonicalSkip = new Set<string>();
     for (const s of opts?.skipTestFiles ?? []) {
       canonicalSkip.add(safeRealpath(s));
@@ -626,13 +749,19 @@ async function runTestFileNow(
     const runSingleBackend = async (mode: "js" | "c" | "wasm"): Promise<BackendTestRun> => {
       const tmpDir = mkdtempSync(join(tmpdir(), `triad-test-${mode}-`));
       let spawnHost: ReturnType<typeof createNodeSpawnHost> | undefined;
-      let coreModRef: typeof import("@triad/core") | undefined;
+      let coreInternalModRef: typeof import("@triad/core/internal") | undefined;
       let registeredNativeInst: TransferNativeInstance | undefined;
       try {
         // Node forbids native TS type stripping under node_modules; transpile .ts entries into tmpDir.
         const coreUrl = transpileIfNodeModulesTs(coreEntry, "__triad_core.mjs", "node", tmpDir);
+        const coreInternalUrl = transpileIfNodeModulesTs(
+          coreInternalEntry,
+          "__triad_core_internal.mjs",
+          "node",
+          tmpDir,
+        );
         const workerPath = join(tmpDir, "__triad_worker.mjs");
-        writeFileSync(workerPath, renderNodeWorkerBootstrapModule(coreUrl), "utf8");
+        writeFileSync(workerPath, renderNodeWorkerBootstrapModule(coreUrl, coreInternalUrl), "utf8");
         const workerUrl = pathToFileURL(workerPath).href;
 
         const hasNativeRuntime = mode === "c" || mode === "wasm";
@@ -646,7 +775,7 @@ async function runTestFileNow(
             ...(mergedPkgs.length > 0 ? { cPackages: mergedPkgs } : {}),
           });
           const nativePath = join(tmpDir, "__triad_native.mjs");
-          writeFileSync(nativePath, renderNativeBridgeModule(coreUrl, built.path), "utf8");
+          writeFileSync(nativePath, renderNativeBridgeModule(coreUrl, coreInternalUrl, built.path), "utf8");
           nativeUrl = pathToFileURL(nativePath).href;
         } else if (mode === "wasm") {
           const wasmBundle = emitWasmBundle(ir);
@@ -667,6 +796,7 @@ async function runTestFileNow(
             nativePath,
             renderWasmBridgeModule(
               coreUrl,
+              coreInternalUrl,
               wasmRuntimeUrl,
               built.path,
               schemaPath,
@@ -708,6 +838,7 @@ async function runTestFileNow(
             includeTests: includeFileTests,
             displayFile,
             coreSpecifier: coreUrl,
+            coreInternalSpecifier: coreInternalUrl,
             sourcemap: "inline",
             ...(fileIsoNames && fileIsoNames.size > 0
               ? { isolateEntryNames: fileIsoNames, isolatePrefix: `m${fi}_` }
@@ -724,6 +855,7 @@ async function runTestFileNow(
               : {}),
             resolveImport(spec, fromFile) {
               if (spec === "@triad/core") return coreUrl;
+              if (spec === "@triad/core/internal") return coreInternalUrl;
               const local = resolveLocalSpecifier(spec, fromFile);
               if (local) {
                 if (local.kind === "local-ts") {
@@ -740,7 +872,8 @@ async function runTestFileNow(
 
         // shortcut: dynamic ESM import() of temp `.mjs`/Wasm bridge URLs pins module records in V8's ESM cache for process lifetime; isolate in worker_threads if long-lived watch mode is added.
         const coreMod = (await import(coreUrl)) as typeof import("@triad/core");
-        coreModRef = coreMod;
+        const coreInternalMod = (await import(coreInternalUrl)) as typeof import("@triad/core/internal");
+        coreInternalModRef = coreInternalMod;
         interface BridgeMod {
           readonly inst?: TransferNativeInstance;
           readonly liveAllocs?: () => number;
@@ -904,10 +1037,10 @@ async function runTestFileNow(
           return { snapshots: [captureSnap(modFailure)], skipped: 0 };
         };
 
-        coreMod.clearTests();
+        coreInternalMod.clearTests();
         try {
           try {
-            const rejected = await coreMod.capturing(async () => {
+            const rejected = await coreInternalMod.capturing(async () => {
               await import(outUrlByFile.get(absEntry)!);
               if (all) {
                 for (const f of graphFiles) {
@@ -933,9 +1066,9 @@ async function runTestFileNow(
             return buildModuleTrapSnap(trapped);
           }
 
-          const total = coreMod.registeredTestCount();
+          const total = coreInternalMod.registeredTestCount();
           const snapshots: BackendTestSnapshot[] = [];
-          await coreMod.runTests(
+          await coreInternalMod.runTests(
             opts?.filter,
             (r) => {
               snapshots.push(captureSnap(normalizeResult(r)));
@@ -944,7 +1077,7 @@ async function runTestFileNow(
           );
           return { snapshots, skipped: total - snapshots.length };
         } finally {
-          coreMod.clearTests();
+          coreInternalMod.clearTests();
         }
       } finally {
         if (spawnHost) {
@@ -955,7 +1088,7 @@ async function runTestFileNow(
           }
         }
         if (registeredNativeInst) {
-          coreModRef?.unregisterActiveNativeInstance(registeredNativeInst);
+          coreInternalModRef?.unregisterActiveNativeInstance(registeredNativeInst);
         }
         rmSync(tmpDir, { recursive: true, force: true });
       }

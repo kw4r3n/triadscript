@@ -560,6 +560,48 @@ function inferManagedArgStrictType(
 function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts.FunctionDeclaration[]): void {
   const strictTopSet = new Set<Node>(strictTopFns);
 
+  const checkManagedStrictFnRef = (
+    targetFn: ts.FunctionDeclaration,
+    reportNode: Node,
+    verb: "called" | "referenced" | "destructured",
+  ): boolean => {
+    const fnName = targetFn.name?.text ?? "<fn>";
+    if (targetFn.typeParameters && targetFn.typeParameters.length > 0) {
+      if (verb !== "called") {
+        ctx.emitStrict(
+          "E4003",
+          reportNode,
+          `Generic strict/rt function '${fnName}' cannot be ${verb === "destructured" ? "destructured as a value" : "used as a first-class value"} in managed code; call it directly`,
+          { fn: fnName },
+        );
+        return true;
+      }
+      return false;
+    }
+    const sig = parseFnSig(ctx, targetFn, reportNode);
+    let blocked = false;
+    if (sig.layer === "rt" && sig.unsafe) {
+      ctx.emitStrict(
+        "E4001",
+        reportNode,
+        `Managed code cannot ${verb === "called" ? "call" : verb === "destructured" ? "destructure" : "reference"} 'rt+unsafe' function '${sig.name}' (call from 'rt+unsafe' or pass to 'cfn')`,
+        { callerLayer: "managed", calleeLayer: "rt+unsafe", callee: sig.name },
+      );
+      blocked = true;
+    }
+    if (sig.params.some((p) => hasRawPtrStrictType(p.type)) || hasRawPtrStrictType(sig.ret)) {
+      ctx.noteUnsafeOp(reportNode);
+      ctx.emitStrict(
+        "E4008",
+        reportNode,
+        `Managed code cannot ${verb === "called" ? "call" : verb === "destructured" ? "destructure" : "reference"} '${sig.name}' because its signature uses raw C pointer/struct types`,
+        { op: sig.name },
+      );
+      blocked = true;
+    }
+    return blocked;
+  };
+
   const checkMemberOnType = (
     containerTy: Type | undefined,
     memberName: string,
@@ -576,6 +618,9 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
           STRICT_ONLY_FFI_FNS.has(resolved.name) ||
           STRICT_ONLY_CTORS.has(resolved.name)
         ) {
+          if (STRICT_ONLY_FFI_FNS.has(resolved.name) || resolved.name === "Ptr" || resolved.name === "CHandle") {
+            ctx.noteUnsafeOp(reportNode);
+          }
           ctx.emitStrict(
             "E4001",
             reportNode,
@@ -586,17 +631,31 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
         }
       } else {
         const targetFn = resolveStrictFnFromSymbol(resolved);
-        if (targetFn && targetFn.typeParameters && targetFn.typeParameters.length > 0) {
-          ctx.emitStrict(
-            "E4003",
-            reportNode,
-            `Generic strict/rt function '${targetFn.name?.text ?? memberName}' cannot be ${verb === "destructured" ? "destructured as a value" : "used as a first-class value"} in managed code; call it directly`,
-            { fn: targetFn.name?.text ?? memberName },
-          );
+        if (targetFn && checkManagedStrictFnRef(targetFn, reportNode, verb)) {
           return true;
         }
       }
       return false;
+    }
+    if (isCoreTypeNamed(ctx, containerTy, CORE_PTR_NAMES)) {
+      ctx.noteUnsafeOp(reportNode);
+      ctx.emitStrict(
+        "E4008",
+        reportNode,
+        `'Ptr.${memberName}' requires '"use unsafe"' in a strict/rt function and cannot be ${verb} in managed code`,
+        { op: `Ptr.${memberName}` },
+      );
+      return true;
+    }
+    if (memberName === "get" && isCoreTypeNamed(ctx, containerTy, CORE_CHANDLE_NAMES)) {
+      ctx.noteUnsafeOp(reportNode);
+      ctx.emitStrict(
+        "E4008",
+        reportNode,
+        `'CHandle.get' requires '"use unsafe"' in a strict/rt function and cannot be ${verb} in managed code`,
+        { op: "CHandle.get" },
+      );
+      return true;
     }
     if (
       (memberName === "alloc" || memberName === "view" || memberName === "mark" || memberName === "rewind") &&
@@ -850,10 +909,10 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
             { callerLayer: "managed", calleeLayer: "rt+unsafe", callee: calleeSig.name },
           );
         }
-        if (
+        const hasRawSig =
           calleeSig.params.some((p) => hasRawPtrStrictType(p.type)) ||
-          hasRawPtrStrictType(calleeSig.ret)
-        ) {
+          hasRawPtrStrictType(calleeSig.ret);
+        if (hasRawSig) {
           ctx.noteUnsafeOp(call);
           ctx.emitStrict(
             "E4008",
@@ -903,6 +962,23 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
             for (let i = 0; i < calleeSig.tparams.length; i++) {
               substMap.set(calleeSig.tparams[i]!.id, concreteArgs[i]!);
             }
+            const concreteParams = calleeSig.params.map((p) => ({
+              name: p.name,
+              type: substStrictType(p.type, substMap),
+            }));
+            const concreteRet = substStrictType(calleeSig.ret, substMap);
+            if (
+              !hasRawSig &&
+              (concreteParams.some((p) => hasRawPtrStrictType(p.type)) || hasRawPtrStrictType(concreteRet))
+            ) {
+              ctx.noteUnsafeOp(call);
+              ctx.emitStrict(
+                "E4008",
+                call,
+                `Managed code cannot call '${calleeSig.name}' because its instantiated signature uses raw C pointer/struct types`,
+                { op: calleeSig.name },
+              );
+            }
             ctx.managedCallTargets.set(call, {
               fnDecl: targetFn,
               fnName: calleeSig.name,
@@ -910,11 +986,8 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
               unsafe: calleeSig.unsafe,
               monoKey: ctx.getMonoKey(targetFn, concreteArgs),
               irName: ctx.getIrName(targetFn, concreteArgs),
-              concreteParams: calleeSig.params.map((p) => ({
-                name: p.name,
-                type: substStrictType(p.type, substMap),
-              })),
-              concreteRet: substStrictType(calleeSig.ret, substMap),
+              concreteParams,
+              concreteRet,
             });
           }
         }
@@ -933,6 +1006,7 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
             ? ctx.resolveCoreName(recv)
             : undefined;
         if (coreRecv && STRICT_ONLY_CTORS.get(coreRecv)?.has(memberName)) {
+          if (coreRecv === "Ptr" || coreRecv === "CHandle") ctx.noteUnsafeOp(ea);
           ctx.emitStrict(
             "E4001",
             ea,
@@ -965,6 +1039,7 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
         return;
       }
       if (coreName && STRICT_ONLY_CTORS.has(coreName)) {
+        if (coreName === "Ptr" || coreName === "CHandle") ctx.noteUnsafeOp(pa);
         ctx.emitStrict(
           "E4001",
           pa,
@@ -979,6 +1054,7 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
           ? ctx.resolveCoreName(recv)
           : undefined;
       if (coreRecv && STRICT_ONLY_CTORS.get(coreRecv)?.has(pa.name.text)) {
+        if (coreRecv === "Ptr" || coreRecv === "CHandle") ctx.noteUnsafeOp(pa);
         ctx.emitStrict(
           "E4001",
           pa,
@@ -995,6 +1071,8 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
           pa.name.text === "mark" ||
           pa.name.text === "rewind" ||
           pa.name.text === "pop" ||
+          pa.name.text === "get" ||
+          isCoreTypeNamed(ctx, recvTy, CORE_PTR_NAMES) ||
           (ctx.ta.isModuleNamespaceType(recvTy) && !isDirectCallCallee(pa)))
       ) {
         if (checkMemberOnType(recvTy, pa.name.text, pa, "referenced")) {
@@ -1057,13 +1135,7 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
         if (!isDirectCallCallee(id)) {
           const sym = ctx.resolveSymbol(id);
           const targetFn = resolveStrictFnFromSymbol(sym);
-          if (targetFn && targetFn.typeParameters && targetFn.typeParameters.length > 0) {
-            ctx.emitStrict(
-              "E4003",
-              id,
-              `Generic strict/rt function '${targetFn.name?.text ?? id.text}' cannot be used as a first-class value in managed code; call it directly`,
-              { fn: targetFn.name?.text ?? id.text },
-            );
+          if (targetFn && checkManagedStrictFnRef(targetFn, id, "referenced")) {
             return;
           }
         }

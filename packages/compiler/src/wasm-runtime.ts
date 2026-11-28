@@ -717,10 +717,10 @@ function createWasmRingHostTable(forceMessagePortRing: boolean): WasmRingHostTab
         }
         if (entry.mode === "txPort") {
           if (entry.inFlight >= entry.cap) return 0;
-          entry.inFlight++;
           const copy = new Uint8Array(es);
           if (es > 0) copy.set(getU8().subarray(ptr, ptr + es));
           entry.port.postMessage(copy.buffer, [copy.buffer]);
+          entry.inFlight++;
           return 1;
         }
         return 0;

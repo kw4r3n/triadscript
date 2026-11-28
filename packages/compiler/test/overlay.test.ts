@@ -151,7 +151,9 @@ export function badAssign(n: number, b: boolean): number {
     writeFileSync(
       file,
       `
-import { type Capability, createHostAlloc } from "@triad/core";
+import { type Alloc, type Capability } from "@triad/core";
+
+declare function hostAlloc(): Alloc;
 
 export interface AppLog extends Capability {
   info(msg: string): void;
@@ -164,7 +166,7 @@ export interface CycleNode {
   readonly log: AppLog;
 }
 
-const topAlloc = createHostAlloc();
+const topAlloc = hostAlloc();
 
 export function okRt(xs: readonly number[]): number {
   "use rt";
@@ -229,7 +231,9 @@ export function nestedFnInheritsRt(): void {
     writeFileSync(
       badFile,
       `
-import { type Alloc, type Capability, createHostAlloc } from "@triad/core";
+import { type Alloc, type Capability } from "@triad/core";
+
+declare function hostAlloc(): Alloc;
 
 export interface AppLog extends Capability {
   info(msg: string): void;
@@ -238,18 +242,18 @@ class Service {
   constructor(readonly alloc: Alloc) {}
 }
 
-const direct = createHostAlloc();
-export const exportedCap = createHostAlloc();
-const boxed = { nested: createHostAlloc() };
-const arr = [createHostAlloc()];
-const tup: [number, Alloc] = [1, createHostAlloc()];
-const { alloc: destAlloc, ok: destOk } = { alloc: createHostAlloc(), ok: 1 };
-const [arrCap, arrNum] = [createHostAlloc(), 2];
-const svc = new Service(createHostAlloc());
-const upcastUnknown: unknown = createHostAlloc();
-const getterObj = { get a(): Alloc { return createHostAlloc(); } };
-const capMap = new Map<string, Alloc>([["a", createHostAlloc()]]);
-const capPromise = Promise.resolve(createHostAlloc());
+const direct = hostAlloc();
+export const exportedCap = hostAlloc();
+const boxed = { nested: hostAlloc() };
+const arr = [hostAlloc()];
+const tup: [number, Alloc] = [1, hostAlloc()];
+const { alloc: destAlloc, ok: destOk } = { alloc: hostAlloc(), ok: 1 };
+const [arrCap, arrNum] = [hostAlloc(), 2];
+const svc = new Service(hostAlloc());
+const upcastUnknown: unknown = hostAlloc();
+const getterObj = { get a(): Alloc { return hostAlloc(); } };
+const capMap = new Map<string, Alloc>([["a", hostAlloc()]]);
+const capPromise = Promise.resolve(hostAlloc());
 void [direct, exportedCap, boxed, arr, tup, destAlloc, destOk, arrCap, arrNum, svc, upcastUnknown, getterObj, capMap, capPromise];
 `,
     );
@@ -266,7 +270,7 @@ void [direct, exportedCap, boxed, arr, tup, destAlloc, destOk, arrCap, arrNum, s
     writeFileSync(
       okFile,
       `
-import { type Alloc, type Capability, createHostAlloc } from "@triad/core";
+import { type Alloc, type Capability } from "@triad/core";
 
 export interface AppLog extends Capability {
   info(msg: string): void;
@@ -284,8 +288,8 @@ export const apiObj = {
   pure(x: number): number { return x + 1; },
 };
 export const calc = new Calc(2);
-export function insideFn(): void {
-  const localAlloc = createHostAlloc();
+export function insideFn(alloc: Alloc): void {
+  const localAlloc = alloc;
   void [localAlloc, ambientAlloc];
 }
 `,
@@ -298,7 +302,8 @@ export function insideFn(): void {
     writeFileSync(
       edgeBad,
       `
-import { type Alloc, type Capability, createHostAlloc } from "@triad/core";
+import { type Alloc, type Capability } from "@triad/core";
+declare function hostAlloc(): Alloc;
 export interface AppLog extends Capability { info(msg: string): void; }
 class PrivHolder {
   #alloc: Alloc;
@@ -306,15 +311,15 @@ class PrivHolder {
   work(): number { void this.#alloc; return 1; }
 }
 export class StaticCaps {
-  static readonly a = createHostAlloc();
-  static readonly hidden: unknown = createHostAlloc();
+  static readonly a = hostAlloc();
+  static readonly hidden: unknown = hostAlloc();
 }
-export const privInst = new PrivHolder(createHostAlloc());
-export const [defArr = createHostAlloc()]: unknown[] = [];
-export const { a: defObj = createHostAlloc() }: { a?: unknown } = {};
-export const { x: [deepDef = createHostAlloc()] = [] }: { x?: unknown[] } = {};
+export const privInst = new PrivHolder(hostAlloc());
+export const [defArr = hostAlloc()]: unknown[] = [];
+export const { a: defObj = hostAlloc() }: { a?: unknown } = {};
+export const { x: [deepDef = hostAlloc()] = [] }: { x?: unknown[] } = {};
 void [privInst, defArr, defObj, deepDef];
-export default createHostAlloc();
+export default hostAlloc();
 `,
     );
     const edgeBadRes = checkFile(edgeBad);
@@ -554,7 +559,7 @@ import * as core from "@triad/core";
 
 export function badNsCall(): void {
   "use rt";
-  const a = core.createHostAlloc();
+  const a = core.createFakeSpawn();
   void a;
 }
 export function badNsValue(): unknown {
@@ -572,14 +577,15 @@ export function badNsValue(): unknown {
     writeFileSync(
       bypasses,
       `
-import { type Capability, createHostAlloc } from "@triad/core";
+import { type Alloc, type Capability } from "@triad/core";
+declare function hostAlloc(): Alloc;
 
 export interface AppLog extends Capability {
   info(msg: string): void;
 }
 declare function make<T>(): T;
 declare function isLog(x: unknown): x is AppLog;
-const topAlloc = createHostAlloc();
+const topAlloc = hostAlloc();
 
 export class MySet extends Set<AppLog> {}
 export interface UserMap<K, V> {
@@ -692,10 +698,10 @@ export function restCapFn(fn: (...logs: AppLog[]) => void): void {
     writeFileSync(
       closureRt,
       `
-import { createHostAlloc } from "@triad/core";
+import type { Alloc } from "@triad/core";
 
-export function outerManaged(): () => void {
-  const localAlloc = createHostAlloc();
+export function outerManaged(alloc: Alloc): () => void {
+  const localAlloc = alloc;
   return function innerRt(): void {
     "use rt";
     void localAlloc;
@@ -755,9 +761,10 @@ export function badUserMap(m: Map<string, number>): void {
     writeFileSync(
       baseFile,
       `
-import { type Alloc, createHostAlloc } from "@triad/core";
+import { type Alloc } from "@triad/core";
+declare function hostAlloc(): Alloc;
 export class BaseWithCap {
-  protected readonly alloc: Alloc = createHostAlloc();
+  protected readonly alloc: Alloc = hostAlloc();
 }
 `,
     );
@@ -766,12 +773,13 @@ export class BaseWithCap {
       fileTopRt,
       `
 "use rt";
-import { type Alloc, createHostAlloc } from "@triad/core";
+import { type Alloc } from "@triad/core";
 import { BaseWithCap } from "./base-cap.ts";
+declare function hostAlloc(): Alloc;
 
-export const leakedTop = createHostAlloc();
+export const leakedTop = hostAlloc();
 export class FieldCap {
-  readonly a: Alloc = createHostAlloc();
+  readonly a: Alloc = hostAlloc();
   static {
     void leakedTop;
   }

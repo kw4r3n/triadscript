@@ -1,5 +1,6 @@
 // Suite 1: Pool<i32> Generational Handles (ABA reuse, stale T011, cross-pool T011, strict+managed)
-import { createHostAlloc, trap, type Handle, type Pool } from "@triad/core";
+import { trap, type Handle, type Pool } from "@triad/core";
+import { createHostAlloc } from "@triad/core/internal";
 import type { NativeAddon } from "../../src/index.ts";
 import {
   captureOutcome,

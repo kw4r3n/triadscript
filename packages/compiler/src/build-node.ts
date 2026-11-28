@@ -22,7 +22,13 @@ import {
   resolveLocalSpecifier,
   resolveWasmRuntimeEntry,
 } from "./test-runner.ts";
-import { createTsSession, resolveTriadCoreEntry, safeRealpath, type TsHostSession } from "./ts-host.ts";
+import {
+  createTsSession,
+  resolveTriadCoreEntry,
+  resolveTriadCoreInternalEntry,
+  safeRealpath,
+  type TsHostSession,
+} from "./ts-host.ts";
 import { buildWasmBinary, type BuildWasmOptions } from "./wasm-build.ts";
 
 export type BuildTarget = "node" | "browser";
@@ -94,22 +100,39 @@ export function relativizeIrPaths(ir: IrModule, rootDir: string): IrModule {
 export function renderBuildNativeBridge(opts?: { readonly useAsyncLocalStorage?: boolean }): string {
   const useAls = Boolean(opts?.useAsyncLocalStorage);
   return [
+    "const __activeCtxs = [];",
     ...(useAls
       ? [
           'import { AsyncLocalStorage } from "node:async_hooks";',
           "const __als = new AsyncLocalStorage();",
-          "let __defaultCtx = null;",
-          "function __curCtx() { return __als.getStore() ?? __defaultCtx; }",
+          "function __curCtx() {",
+          "  const s = __als.getStore();",
+          "  if (s) return s;",
+          "  return __activeCtxs.length > 0 ? __activeCtxs[__activeCtxs.length - 1] : null;",
+          "}",
           "export function __runWithTriadCtx(ctx, fn) { return __als.run(ctx, fn); }",
+          "export function captureCtx() { return __curCtx(); }",
+          "export function resumeCtx(_ctx) {}",
         ]
       : [
           "const __ctxStack = [];",
-          "let __defaultCtx = null;",
-          "function __curCtx() { return __ctxStack.length > 0 ? __ctxStack[__ctxStack.length - 1] : __defaultCtx; }",
-          "export function __runWithTriadCtx(ctx, fn) {",
-          "  __ctxStack.push(ctx);",
-          "  try { return fn(); } finally { __ctxStack.pop(); }",
+          "let __resumedCtx = null;",
+          "function __curCtx() {",
+          "  if (__ctxStack.length > 0) return __ctxStack[__ctxStack.length - 1];",
+          "  if (__resumedCtx) return __resumedCtx;",
+          "  return __activeCtxs.length > 0 ? __activeCtxs[__activeCtxs.length - 1] : null;",
           "}",
+          "export function __runWithTriadCtx(ctx, fn) {",
+          "  const prev = __resumedCtx;",
+          "  __ctxStack.push(ctx);",
+          "  __resumedCtx = ctx;",
+          "  try { return fn(); } finally {",
+          "    __ctxStack.pop();",
+          "    if (prev && __activeCtxs.includes(prev)) __resumedCtx = prev;",
+          "  }",
+          "}",
+          "export function captureCtx() { return __curCtx(); }",
+          "export function resumeCtx(ctx) { if (ctx) __resumedCtx = ctx; }",
         ]),
     'const __RT_KERNEL_ID_SYM = Symbol.for("triad.rtKernelId");',
     "",
@@ -118,11 +141,15 @@ export function renderBuildNativeBridge(opts?: { readonly useAsyncLocalStorage?:
     '    ? realInst[Symbol.for("triad.checkTrapBus")]',
     "    : () => {};",
     "  const ctx = { inst: realInst, checkNative, checkHost: null };",
-    "  __defaultCtx = ctx;",
+    "  __activeCtxs.push(ctx);",
+    ...(useAls ? [] : ["  __resumedCtx = ctx;"]),
     "  return ctx;",
     "}",
     "export function __clearTriadLoadCtx(ctx) {",
-    "  if (__defaultCtx === ctx) __defaultCtx = null;",
+    "  if (!ctx) return;",
+    "  const idx = __activeCtxs.lastIndexOf(ctx);",
+    "  if (idx >= 0) __activeCtxs.splice(idx, 1);",
+    ...(useAls ? [] : ["  if (__resumedCtx === ctx) __resumedCtx = null;"]),
     "}",
     "export function __bindUserExports(mod, ctx) {",
     "  const out = {};",
@@ -162,7 +189,7 @@ export function renderBuildNativeBridge(opts?: { readonly useAsyncLocalStorage?:
     "export function __getTriadInstanceOrNull() { const c = __curCtx(); return c ? c.inst : null; }",
     "export function checkNativeTrapBus() { const c = __curCtx(); if (c) c.checkNative(); }",
     "export function checkTrapBus() { const c = __curCtx(); if (c) { if (c.checkHost) c.checkHost(); else c.checkNative(); } }",
-    "export function afterAwait(v) { checkTrapBus(); return v; }",
+    "export function afterAwait(v, ctx) { if (ctx) resumeCtx(ctx); checkTrapBus(); return v; }",
     "export function run(fn, ...args) { return fn(...args); }",
     "export const inst = new Proxy({}, {",
     "  get(_t, prop) { return __getTriadInstance()[prop]; },",
@@ -185,6 +212,92 @@ export function renderBuildNativeBridge(opts?: { readonly useAsyncLocalStorage?:
     "}",
     "",
   ].join("\n");
+}
+
+/**
+ * Emits `__triad_native.mjs` and all managed `.mjs` modules in `graphFiles` into `tmpDir`,
+ * returning the relative ESM specifier for `absEntry` (shared by Node and Browser builds).
+ */
+export function emitBuildManagedGraph(params: {
+  readonly tmpDir: string;
+  readonly rootDir: string;
+  readonly absEntry: string;
+  readonly graphFiles: readonly string[];
+  readonly hostsByFile: ReadonlyMap<string, import("./ts-host.ts").TsProjectHost>;
+  readonly strictByFile: ReadonlyMap<string, import("./strict-context.ts").StrictCheckResult>;
+  readonly ir: IrModule;
+  readonly isolateEntryNamesByFile: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly useAsyncLocalStorage: boolean;
+  readonly preserveAsyncCtx: boolean;
+}): string {
+  const {
+    tmpDir,
+    rootDir,
+    absEntry,
+    graphFiles,
+    hostsByFile,
+    strictByFile,
+    ir,
+    isolateEntryNamesByFile,
+    useAsyncLocalStorage,
+    preserveAsyncCtx,
+  } = params;
+  const nativeBridgePath = join(tmpDir, "__triad_native.mjs");
+  writeFileSync(nativeBridgePath, renderBuildNativeBridge({ useAsyncLocalStorage }), "utf8");
+
+  const outPathByFile = new Map<string, string>();
+  const relSpecByFile = new Map<string, string>();
+  const canonicalToGraph = new Map<string, string>();
+  for (let i = 0; i < graphFiles.length; i++) {
+    const f = graphFiles[i]!;
+    const stem = basename(f, ".ts").replace(/[^a-zA-Z0-9._-]/g, "_");
+    const name = `m${i}_${stem}.mjs`;
+    outPathByFile.set(f, join(tmpDir, name));
+    relSpecByFile.set(f, `./${name}`);
+    canonicalToGraph.set(safeRealpath(f), f);
+  }
+
+  for (let fi = 0; fi < graphFiles.length; fi++) {
+    const f = graphFiles[fi]!;
+    const absF = resolve(f);
+    const host = hostsByFile.get(absF)!;
+    const strict = strictByFile.get(absF);
+    const realF = safeRealpath(absF);
+    const fileIsoNames = isolateEntryNamesByFile.get(realF);
+    const emitted = emitManagedJs(host, absF, {
+      includeTests: false,
+      displayFile: toPosixRelPath(rootDir, absF),
+      coreSpecifier: "@triad/core",
+      coreInternalSpecifier: "@triad/core/internal",
+      sourcemap: false,
+      ...(fileIsoNames && fileIsoNames.size > 0
+        ? { isolateEntryNames: fileIsoNames, isolatePrefix: `m${fi}_` }
+        : {}),
+      native: {
+        specifier: "./__triad_native.mjs",
+        ir,
+        ...(strict ? { strict } : {}),
+        checkTrapBus: true,
+        preserveAsyncCtx,
+      },
+      resolveImport(spec, fromFile) {
+        if (spec === "@triad/core") return "@triad/core";
+        if (spec === "@triad/core/internal") return "@triad/core/internal";
+        const local = resolveLocalSpecifier(spec, fromFile);
+        if (local) {
+          if (local.kind === "local-ts") {
+            const targetGraphFile = canonicalToGraph.get(local.path) ?? resolve(local.path);
+            return relSpecByFile.get(targetGraphFile);
+          }
+          return local.path;
+        }
+        return spec;
+      },
+    });
+    writeFileSync(outPathByFile.get(f)!, emitted.code, "utf8");
+  }
+
+  return relSpecByFile.get(absEntry)!;
 }
 
 function resolveSpawnNodeEntry(): string {
@@ -242,6 +355,7 @@ export async function buildNodeLibrary(opts: BuildProjectOptions): Promise<Build
     const hasNative = ir.fns.length > 0;
     const isolateEntryNamesByFile = collectIsolateEntryNamesByFile(graphFiles, checked.strictByFile);
     const coreEntry = resolveTriadCoreEntry(rootDir);
+    const coreInternalEntry = resolveTriadCoreInternalEntry(rootDir);
     const spawnNodeEntry = resolveSpawnNodeEntry();
     const wasmRtEntry = resolveWasmRuntimeEntry();
 
@@ -271,60 +385,18 @@ export async function buildNodeLibrary(opts: BuildProjectOptions): Promise<Build
 
     const tmpDir = mkdtempSync(join(tmpdir(), "triad-build-node-"));
     try {
-      const nativeBridgePath = join(tmpDir, "__triad_native.mjs");
-      writeFileSync(nativeBridgePath, renderBuildNativeBridge({ useAsyncLocalStorage: true }), "utf8");
-
-      const outPathByFile = new Map<string, string>();
-      const relSpecByFile = new Map<string, string>();
-      const canonicalToGraph = new Map<string, string>();
-      for (let i = 0; i < graphFiles.length; i++) {
-        const f = graphFiles[i]!;
-        const stem = basename(f, ".ts").replace(/[^a-zA-Z0-9._-]/g, "_");
-        const name = `m${i}_${stem}.mjs`;
-        outPathByFile.set(f, join(tmpDir, name));
-        relSpecByFile.set(f, `./${name}`);
-        canonicalToGraph.set(safeRealpath(f), f);
-      }
-
-      for (let fi = 0; fi < graphFiles.length; fi++) {
-        const f = graphFiles[fi]!;
-        const absF = resolve(f);
-        const host = checked.hostsByFile.get(absF)!;
-        const strict = checked.strictByFile.get(absF);
-        const realF = safeRealpath(absF);
-        const fileIsoNames = isolateEntryNamesByFile.get(realF);
-        const emitted = emitManagedJs(host, absF, {
-          includeTests: false,
-          displayFile: toPosixRelPath(rootDir, absF),
-          coreSpecifier: "@triad/core",
-          sourcemap: false,
-          ...(fileIsoNames && fileIsoNames.size > 0
-            ? { isolateEntryNames: fileIsoNames, isolatePrefix: `m${fi}_` }
-            : {}),
-          native: {
-            specifier: "./__triad_native.mjs",
-            ir,
-            ...(strict ? { strict } : {}),
-            checkTrapBus: true,
-          },
-          resolveImport(spec, fromFile) {
-            if (spec === "@triad/core") return "@triad/core";
-            const local = resolveLocalSpecifier(spec, fromFile);
-            if (local) {
-              if (local.kind === "local-ts") {
-                const targetGraphFile = canonicalToGraph.get(local.path) ?? resolve(local.path);
-                return relSpecByFile.get(targetGraphFile);
-              }
-              return local.path;
-            }
-            // Leave external npm packages and node:* built-ins untouched (externalized by esbuild plugin).
-            return spec;
-          },
-        });
-        writeFileSync(outPathByFile.get(f)!, emitted.code, "utf8");
-      }
-
-      const entryRel = relSpecByFile.get(absEntry)!;
+      const entryRel = emitBuildManagedGraph({
+        tmpDir,
+        rootDir,
+        absEntry,
+        graphFiles,
+        hostsByFile: checked.hostsByFile,
+        strictByFile: checked.strictByFile,
+        ir,
+        isolateEntryNamesByFile,
+        useAsyncLocalStorage: true,
+        preserveAsyncCtx: false,
+      });
       const appEntryPath = join(tmpDir, "__triad_app_entry.mjs");
       const loadNativeBlock = !hasNative
         ? "  const inst = undefined;\n  const __loadCtx = __createTriadLoadCtx(undefined);"
@@ -361,7 +433,8 @@ export async function buildNodeLibrary(opts: BuildProjectOptions): Promise<Build
               `import { instantiateWasmModuleAsync } from ${JSON.stringify(wasmRtEntry)};`,
             ]
           : []),
-        'import { asTrap, createHostAlloc, createMessagePortTriadPort, getActiveNativeInstance, getIsolateEntryById, reclaimTransferTokens, registerActiveNativeInstance, trap, unregisterActiveNativeInstance, unpackTransferMessage } from "@triad/core";',
+        'import { asTrap, trap } from "@triad/core";',
+        'import { createHostAlloc, createMessagePortTriadPort, getActiveNativeInstance, getIsolateEntryById, reclaimTransferTokens, registerActiveNativeInstance, unregisterActiveNativeInstance, unpackTransferMessage } from "@triad/core/internal";',
         `import { createNodeSpawnHost } from ${JSON.stringify(spawnNodeEntry)};`,
         'import { __bindUserExports, __clearTriadLoadCtx, __createTriadLoadCtx } from "./__triad_native.mjs";',
         `import * as __userMod from ${JSON.stringify(entryRel)};`,
@@ -369,6 +442,7 @@ export async function buildNodeLibrary(opts: BuildProjectOptions): Promise<Build
         ...(hasNative && backend === "wasm" ? [`const __TRIAD_WASM_SCHEMA = ${wasmSchemaJson};`, ""] : []),
         "export const __triadWorkerRuntime = {",
         "  asTrap,",
+        "  createHostAlloc,",
         "  createMessagePortTriadPort,",
         "  getActiveNativeInstance,",
         "  getIsolateEntryById,",
@@ -420,6 +494,7 @@ export async function buildNodeLibrary(opts: BuildProjectOptions): Promise<Build
         setup(build) {
           build.onResolve({ filter: /^[^./]/ }, (args) => {
             if (args.path === "@triad/core") return { path: coreEntry };
+            if (args.path === "@triad/core/internal") return { path: coreInternalEntry };
             if (args.path.startsWith("node:")) return { path: args.path, external: true };
             // External npm packages stay external per Decision 12.
             return { path: args.path, external: true };
@@ -446,8 +521,8 @@ export async function buildNodeLibrary(opts: BuildProjectOptions): Promise<Build
         'import { threadId, workerData, parentPort } from "node:worker_threads";',
         'import { load, __triadWorkerRuntime } from "./app.js";',
         "",
-        "const { asTrap, createMessagePortTriadPort, getActiveNativeInstance, getIsolateEntryById, reclaimTransferTokens, unpackTransferMessage } = __triadWorkerRuntime;",
-        "const __containerIdBase = ((((threadId > 0 ? threadId : 1) - 1) % 4095) + 1) << 20;",
+        "const { asTrap, createHostAlloc, createMessagePortTriadPort, getActiveNativeInstance, getIsolateEntryById, reclaimTransferTokens, unpackTransferMessage } = __triadWorkerRuntime;",
+        "const __containerIdBase = (((((threadId > 0 ? threadId : 1) - 1) % 4095) + 1) << 20) >>> 0;",
         "",
         "async function runIsolate() {",
         "  let loaded = null;",
@@ -474,7 +549,11 @@ export async function buildNodeLibrary(opts: BuildProjectOptions): Promise<Build
         "      createMessagePortTriadPort(tok.port, { getInst, checkTrapBus, ...(tok.trapId !== undefined ? { trapId: tok.trapId } : {}) }),",
         "    );",
         "    argsUnpacked = true;",
-        "    await fn(port, ...unpackedArgs);",
+        "    if (workerData.withAlloc) {",
+        "      await fn(port, createHostAlloc(), ...unpackedArgs);",
+        "    } else {",
+        "      await fn(port, ...unpackedArgs);",
+        "    }",
         "    checkTrapBus();",
         "    port.close();",
         "    if (loaded) { const l = loaded; loaded = null; await l.stop(); }",

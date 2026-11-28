@@ -10,25 +10,27 @@ import { basename, dirname, join, resolve } from "node:path";
 import { build, type Plugin } from "esbuild";
 import {
   buildNodeLibrary,
+  emitBuildManagedGraph,
   relativizeIrPaths,
-  renderBuildNativeBridge,
-  toPosixRelPath,
   type BuildProjectOptions,
   type BuildProjectResult,
 } from "./build-node.ts";
 import { dedupeDiagnostics, type Diagnostic } from "./diagnostics.ts";
 import { emitWasmBundle } from "./emit-c-wasm.ts";
-import { emitManagedJs } from "./emit-managed.ts";
 import { lowerCheckedProgramToIr } from "./ir-lower.ts";
 import { checkFilesWithStrict } from "./overlay.ts";
 import {
   collectE4009Diagnostics,
   collectIsolateEntryNamesByFile,
   collectLocalTsGraph,
-  resolveLocalSpecifier,
   resolveWasmRuntimeEntry,
 } from "./test-runner.ts";
-import { createTsSession, resolveTriadCoreEntry, safeRealpath } from "./ts-host.ts";
+import {
+  createTsSession,
+  resolveTriadCoreEntry,
+  resolveTriadCoreInternalEntry,
+  safeRealpath,
+} from "./ts-host.ts";
 import { buildWasmBinary } from "./wasm-build.ts";
 
 function renderBrowserSpawnHelper(): string {
@@ -52,103 +54,122 @@ function renderBrowserSpawnHelper(): string {
     "      if (st.error) { st.delivered = true; throw st.error; }",
     "    }",
     "  };",
-    "  const spawn = {",
-    "    __triadCapability: true,",
-    "    __triadSpawn: true,",
-    "    isolate(entry, ...args) {",
-    "      const meta = getIsolateEntryMeta(entry);",
-    "      if (!meta) {",
-    '        trap("T006", "Spawn.isolate requires a statically registered top-level managed function");',
-    "      }",
-    "      checkTrap();",
-    "      const inst = opts.getInst ? opts.getInst() : undefined;",
-    "      const transferList = [];",
-    "      const packedArgs = packTransferMessage(args, transferList, inst);",
-    "      const wState = { trap: undefined, error: undefined, delivered: false };",
-    "      const trapId = nextTrapId++;",
-    "      let mc;",
-    "      let parentPort;",
-    "      let worker;",
-    "      let tracked;",
-    "      try {",
-    "        mc = new MessageChannel();",
-    "        parentPort = createMessagePortTriadPort(mc.port1, {",
-    "          getInst: opts.getInst,",
-    "          checkTrapBus: checkTrap,",
-    "          trapId,",
-    "          onTrapIdDelivered,",
-    "          onExternalTrap(t) { if (!wState.trap) wState.trap = t; },",
-    "          onErrorDelivered() { wState.delivered = true; },",
-    "        });",
-    '        worker = new Worker(opts.workerUrl, { type: "module" });',
-    "        let resolveDone;",
-    "        const donePromise = new Promise((r) => { resolveDone = r; });",
-    "        tracked = { worker, port: parentPort, donePromise, done: false };",
-    '        worker.addEventListener("message", (ev) => {',
-    "          const msg = ev.data;",
-    '          if (!msg || typeof msg !== "object") return;',
-    "          if (msg.__triadDone) {",
-    "            tracked.done = true;",
-    "            parentPort.notifyPeerExited();",
-    "            worker.terminate();",
-    "            resolveDone();",
-    "          } else if (msg.__triadTrap) {",
-    "            const t = new Trap(msg.__triadTrap.code, msg.__triadTrap.message, msg.__triadTrap.pos);",
-    "            if (!wState.trap) wState.trap = t;",
-    "            parentPort.notifyPeerTrap(t);",
-    "            tracked.done = true;",
-    "            worker.terminate();",
-    "            resolveDone();",
-    "          } else if (msg.__triadError) {",
-    "            const e = new Error(msg.__triadError.message);",
-    "            e.name = msg.__triadError.name;",
-    "            if (!wState.error) wState.error = e;",
-    "            parentPort.notifyPeerError(e);",
-    "            tracked.done = true;",
-    "            worker.terminate();",
-    "            resolveDone();",
-    "          }",
-    "        });",
-    '        worker.addEventListener("error", (ev) => {',
-    '          const e = new Error(ev.message || "Browser isolate worker error");',
-    "          if (!wState.error && !wState.trap) wState.error = e;",
+    "  const spawnIsolate = (withAlloc, entry, args) => {",
+    "    const meta = getIsolateEntryMeta(entry);",
+    "    if (!meta) {",
+    '      trap("T006", "Spawn.isolate requires a statically registered top-level managed function");',
+    "    }",
+    "    checkTrap();",
+    "    const inst = opts.getInst ? opts.getInst() : undefined;",
+    "    const transferList = [];",
+    "    const packedArgs = packTransferMessage(args, transferList, inst);",
+    "    const wState = { trap: undefined, error: undefined, delivered: false };",
+    "    const trapId = nextTrapId++;",
+    "    let mc;",
+    "    let parentPort;",
+    "    let worker;",
+    "    let tracked;",
+    "    try {",
+    "      mc = new MessageChannel();",
+    "      parentPort = createMessagePortTriadPort(mc.port1, {",
+    "        getInst: opts.getInst,",
+    "        checkTrapBus: checkTrap,",
+    "        trapId,",
+    "        onTrapIdDelivered,",
+    "        onExternalTrap(t) { if (!wState.trap) wState.trap = t; },",
+    "        onErrorDelivered() { wState.delivered = true; },",
+    "      });",
+    '      worker = new Worker(opts.workerUrl, { type: "module" });',
+    "      let resolveDone;",
+    "      const donePromise = new Promise((r) => { resolveDone = r; });",
+    "      let argsClaimedByChild = false;",
+    "      let reclaimed = false;",
+    "      const reclaimIfUnclaimed = () => {",
+    "        if (argsClaimedByChild || reclaimed) return;",
+    "        reclaimed = true;",
+    "        try { reclaimTransferTokens(packedArgs, inst); } catch {}",
+    "      };",
+    "      tracked = { worker, port: parentPort, donePromise, done: false, reclaimIfUnclaimed };",
+    '      worker.addEventListener("message", (ev) => {',
+    "        const msg = ev.data;",
+    '        if (!msg || typeof msg !== "object") return;',
+    "        if (msg.__triadArgsClaimed) argsClaimedByChild = true;",
+    "        if (msg.__triadDone) {",
+    "          reclaimIfUnclaimed();",
+    "          tracked.done = true;",
+    "          parentPort.notifyPeerExited();",
+    "          worker.terminate();",
+    "          resolveDone();",
+    "        } else if (msg.__triadTrap) {",
+    "          reclaimIfUnclaimed();",
+    "          const t = new Trap(msg.__triadTrap.code, msg.__triadTrap.message, msg.__triadTrap.pos);",
+    "          if (!wState.trap) wState.trap = t;",
+    "          parentPort.notifyPeerTrap(t);",
+    "          tracked.done = true;",
+    "          worker.terminate();",
+    "          resolveDone();",
+    "        } else if (msg.__triadError) {",
+    "          reclaimIfUnclaimed();",
+    "          const e = new Error(msg.__triadError.message);",
+    "          e.name = msg.__triadError.name;",
+    "          if (!wState.error) wState.error = e;",
     "          parentPort.notifyPeerError(e);",
     "          tracked.done = true;",
     "          worker.terminate();",
     "          resolveDone();",
-    "        });",
-    "        const wasmCopy = opts.getWasmBytes ? opts.getWasmBytes() : null;",
-    "        worker.postMessage(",
-    "          {",
-    "            __triadInit: true,",
-    "            entryId: meta.id,",
-    "            wasmBytes: wasmCopy,",
-    "            forceMessagePortRing: Boolean(opts.forceMessagePortRing),",
-    "            containerIdBase: __allocBrowserContainerIdBase(),",
-    "            args: packedArgs,",
-    "            childPort: mc.port2,",
-    "          },",
-    "          [mc.port2, ...transferList],",
-    "        );",
-    "      } catch (err) {",
-    "        reclaimTransferTokens(packedArgs, inst);",
-    "        if (parentPort) {",
-    "          try { parentPort.close(); } catch {}",
-    "        } else if (mc) {",
-    "          try { mc.port1.close(); } catch {}",
     "        }",
-    "        if (mc) {",
-    "          try { mc.port2.close(); } catch {}",
-    "        }",
-    "        if (worker) {",
-    "          try { worker.terminate(); } catch {}",
-    "        }",
-    "        throw err;",
+    "      });",
+    '      worker.addEventListener("error", (ev) => {',
+    "        reclaimIfUnclaimed();",
+    '        const e = new Error(ev.message || "Browser isolate worker error");',
+    "        if (!wState.error && !wState.trap) wState.error = e;",
+    "        parentPort.notifyPeerError(e);",
+    "        tracked.done = true;",
+    "        worker.terminate();",
+    "        resolveDone();",
+    "      });",
+    "      const wasmCopy = opts.getWasmBytes ? opts.getWasmBytes() : null;",
+    "      worker.postMessage(",
+    "        {",
+    "          __triadInit: true,",
+    "          entryId: meta.id,",
+    "          wasmBytes: wasmCopy,",
+    "          forceMessagePortRing: Boolean(opts.forceMessagePortRing),",
+    "          containerIdBase: __allocBrowserContainerIdBase(),",
+    "          withAlloc,",
+    "          args: packedArgs,",
+    "          childPort: mc.port2,",
+    "        },",
+    "        [mc.port2, ...transferList],",
+    "      );",
+    "    } catch (err) {",
+    "      reclaimTransferTokens(packedArgs, inst);",
+    "      if (parentPort) {",
+    "        try { parentPort.close(); } catch {}",
+    "      } else if (mc) {",
+    "        try { mc.port1.close(); } catch {}",
     "      }",
-    "      trapStates.push(wState);",
-    "      trapStateById.set(trapId, wState);",
-    "      workers.push(tracked);",
-    "      return parentPort;",
+    "      if (mc) {",
+    "        try { mc.port2.close(); } catch {}",
+    "      }",
+    "      if (worker) {",
+    "        try { worker.terminate(); } catch {}",
+    "      }",
+    "      throw err;",
+    "    }",
+    "    trapStates.push(wState);",
+    "    trapStateById.set(trapId, wState);",
+    "    workers.push(tracked);",
+    "    return parentPort;",
+    "  };",
+    "  const spawn = {",
+    "    __triadCapability: true,",
+    "    __triadSpawn: true,",
+    "    isolate(entry, ...args) {",
+    "      return spawnIsolate(false, entry, args);",
+    "    },",
+    "    isolateWithAlloc(_alloc, entry, ...args) {",
+    "      return spawnIsolate(true, entry, args);",
     "    },",
     "  };",
     "  const stop = async () => {",
@@ -157,13 +178,14 @@ function renderBrowserSpawnHelper(): string {
     "    const pending = active.filter((w) => !w.done);",
     "    if (pending.length > 0) {",
     "      let timer;",
+    "      const stopTimeoutMs = typeof opts.stopTimeoutMs === \"number\" && opts.stopTimeoutMs >= 0 ? opts.stopTimeoutMs : 2000;",
     "      await Promise.race([",
     "        Promise.all(pending.map((w) => w.donePromise)),",
-    "        new Promise((r) => { timer = setTimeout(r, 2000); }),",
+    "        new Promise((r) => { timer = setTimeout(r, stopTimeoutMs); }),",
     "      ]);",
     "      if (timer !== undefined) clearTimeout(timer);",
     "      for (const w of pending) {",
-    "        if (!w.done) { w.worker.terminate(); w.done = true; }",
+    "        if (!w.done) { w.worker.terminate(); w.done = true; w.reclaimIfUnclaimed(); }",
     "      }",
     "    }",
     "    for (let i = trapStates.length - 1; i >= 0; i--) {",
@@ -182,7 +204,8 @@ function renderBrowserSpawnHelper(): string {
 
 function renderBrowserWorkletEntry(wasmRtEntry: string, wasmSchemaJson: string): string {
   return [
-    'import { asTrap, reclaimTransferTokens, registerActiveNativeInstance, trap, unregisterActiveNativeInstance, unpackTransferMessage } from "@triad/core";',
+    'import { asTrap, trap } from "@triad/core";',
+    'import { reclaimTransferTokens, registerActiveNativeInstance, unregisterActiveNativeInstance, unpackTransferMessage } from "@triad/core/internal";',
     `import { RT_KERNEL_SYMBOL, instantiateWasmModuleAsync } from ${JSON.stringify(wasmRtEntry)};`,
     "",
     `const __TRIAD_WASM_SCHEMA = ${wasmSchemaJson};`,
@@ -422,6 +445,7 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
     const hasNative = ir.fns.length > 0;
     const isolateEntryNamesByFile = collectIsolateEntryNamesByFile(graphFiles, checked.strictByFile);
     const coreEntry = resolveTriadCoreEntry(rootDir);
+    const coreInternalEntry = resolveTriadCoreInternalEntry(rootDir);
     const wasmRtEntry = resolveWasmRuntimeEntry();
 
     mkdirSync(outDir, { recursive: true });
@@ -439,65 +463,25 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
 
     const tmpDir = mkdtempSync(join(tmpdir(), "triad-build-browser-"));
     try {
-      const nativeBridgePath = join(tmpDir, "__triad_native.mjs");
-      writeFileSync(nativeBridgePath, renderBuildNativeBridge(), "utf8");
-
-      const outPathByFile = new Map<string, string>();
-      const relSpecByFile = new Map<string, string>();
-      const canonicalToGraph = new Map<string, string>();
-      for (let i = 0; i < graphFiles.length; i++) {
-        const f = graphFiles[i]!;
-        const stem = basename(f, ".ts").replace(/[^a-zA-Z0-9._-]/g, "_");
-        const name = `m${i}_${stem}.mjs`;
-        outPathByFile.set(f, join(tmpDir, name));
-        relSpecByFile.set(f, `./${name}`);
-        canonicalToGraph.set(safeRealpath(f), f);
-      }
-
-      for (let fi = 0; fi < graphFiles.length; fi++) {
-        const f = graphFiles[fi]!;
-        const absF = resolve(f);
-        const host = checked.hostsByFile.get(absF)!;
-        const strict = checked.strictByFile.get(absF);
-        const realF = safeRealpath(absF);
-        const fileIsoNames = isolateEntryNamesByFile.get(realF);
-        const emitted = emitManagedJs(host, absF, {
-          includeTests: false,
-          displayFile: toPosixRelPath(rootDir, absF),
-          coreSpecifier: "@triad/core",
-          sourcemap: false,
-          ...(fileIsoNames && fileIsoNames.size > 0
-            ? { isolateEntryNames: fileIsoNames, isolatePrefix: `m${fi}_` }
-            : {}),
-          native: {
-            specifier: "./__triad_native.mjs",
-            ir,
-            ...(strict ? { strict } : {}),
-            checkTrapBus: true,
-          },
-          resolveImport(spec, fromFile) {
-            if (spec === "@triad/core") return "@triad/core";
-            const local = resolveLocalSpecifier(spec, fromFile);
-            if (local) {
-              if (local.kind === "local-ts") {
-                const targetGraphFile = canonicalToGraph.get(local.path) ?? resolve(local.path);
-                return relSpecByFile.get(targetGraphFile);
-              }
-              return local.path;
-            }
-            return spec;
-          },
-        });
-        writeFileSync(outPathByFile.get(f)!, emitted.code, "utf8");
-      }
-
-      const entryRel = relSpecByFile.get(absEntry)!;
+      const entryRel = emitBuildManagedGraph({
+        tmpDir,
+        rootDir,
+        absEntry,
+        graphFiles,
+        hostsByFile: checked.hostsByFile,
+        strictByFile: checked.strictByFile,
+        ir,
+        isolateEntryNamesByFile,
+        useAsyncLocalStorage: false,
+        preserveAsyncCtx: true,
+      });
       const appEntryPath = join(tmpDir, "__triad_browser_app_entry.mjs");
       const appEntrySrc = [
         ...(hasNative
           ? [`import { instantiateWasmModuleAsync } from ${JSON.stringify(wasmRtEntry)};`]
           : []),
-        'import { Trap, asTrap, createHostAlloc, createMessagePortTriadPort, getActiveNativeInstance, getIsolateEntryById, getIsolateEntryMeta, packTransferMessage, reclaimTransferTokens, registerActiveNativeInstance, trap, unregisterActiveNativeInstance, unpackTransferMessage } from "@triad/core";',
+        'import { Trap, asTrap, trap } from "@triad/core";',
+        'import { createHostAlloc, createMessagePortTriadPort, getActiveNativeInstance, getIsolateEntryById, getIsolateEntryMeta, packTransferMessage, reclaimTransferTokens, registerActiveNativeInstance, unregisterActiveNativeInstance, unpackTransferMessage } from "@triad/core/internal";',
         'import { __bindUserExports, __clearTriadLoadCtx, __createTriadLoadCtx } from "./__triad_native.mjs";',
         `import * as __userMod from ${JSON.stringify(entryRel)};`,
         "",
@@ -506,6 +490,7 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
         "",
         "export const __triadWorkerRuntime = {",
         "  asTrap,",
+        "  createHostAlloc,",
         "  createMessagePortTriadPort,",
         "  getActiveNativeInstance,",
         "  getIsolateEntryById,",
@@ -544,6 +529,7 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
         "    getInst: () => inst,",
         "    getWasmBytes: () => wasmBytes,",
         "    forceMessagePortRing: Boolean(opts.forceMessagePortRing),",
+        '    ...(typeof opts.stopTimeoutMs === "number" ? { stopTimeoutMs: opts.stopTimeoutMs } : {}),',
         "  });",
         "  let stopped = false;",
         "  let workletTrap = null;",
@@ -726,6 +712,7 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
         name: "triad-browser-resolve",
         setup(build) {
           build.onResolve({ filter: /^@triad\/core$/ }, () => ({ path: coreEntry }));
+          build.onResolve({ filter: /^@triad\/core\/internal$/ }, () => ({ path: coreInternalEntry }));
           build.onResolve({ filter: /^node:/ }, (args) => ({
             errors: [{ text: `Browser target forbids Node built-in module '${args.path}'` }],
           }));
@@ -752,7 +739,7 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
       const workerSrc = [
         'import { load, __triadWorkerRuntime } from "./app.js";',
         "",
-        "const { asTrap, createMessagePortTriadPort, getActiveNativeInstance, getIsolateEntryById, reclaimTransferTokens, unpackTransferMessage } = __triadWorkerRuntime;",
+        "const { asTrap, createHostAlloc, createMessagePortTriadPort, getActiveNativeInstance, getIsolateEntryById, reclaimTransferTokens, unpackTransferMessage } = __triadWorkerRuntime;",
         "",
         'self.addEventListener("message", async (ev) => {',
         "  const data = ev.data;",
@@ -772,17 +759,24 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
         "    }",
         "    const getInst = () => getActiveNativeInstance();",
         "    port = createMessagePortTriadPort(data.childPort, { getInst });",
+        "    self.postMessage({ __triadArgsClaimed: true });",
         "    const unpackedArgs = unpackTransferMessage(data.args, getInst(), (tok) =>",
         "      createMessagePortTriadPort(tok.port, { getInst, ...(tok.trapId !== undefined ? { trapId: tok.trapId } : {}) }),",
         "    );",
         "    argsUnpacked = true;",
-        "    await fn(port, ...unpackedArgs);",
+        "    if (data.withAlloc) {",
+        "      await fn(port, createHostAlloc(), ...unpackedArgs);",
+        "    } else {",
+        "      await fn(port, ...unpackedArgs);",
+        "    }",
         "    port.close();",
         "    if (loaded) { const l = loaded; loaded = null; await l.stop(); }",
         "    self.postMessage({ __triadDone: true });",
         "  } catch (err) {",
+        "    let reclaimMeta = {};",
         "    if (!argsUnpacked) {",
         "      try { reclaimTransferTokens(data.args, getActiveNativeInstance()); } catch {}",
+        "      reclaimMeta = { __triadArgsClaimed: true };",
         "    }",
         "    if (loaded) { const l = loaded; loaded = null; try { await l.stop(); } catch {} }",
         "    if (!port && data.childPort) {",
@@ -792,12 +786,13 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
         "    if (t) {",
         "      port?.closeWithTrap(t);",
         "      self.postMessage({",
+        "        ...reclaimMeta,",
         "        __triadTrap: { code: t.code, message: t.message, ...(t.pos ? { pos: t.pos } : {}) },",
         "      });",
         "    } else {",
         "      const e = err instanceof Error ? err : new Error(String(err));",
         "      port?.closeWithError(e);",
-        "      self.postMessage({ __triadError: { name: e.name, message: e.message } });",
+        "      self.postMessage({ ...reclaimMeta, __triadError: { name: e.name, message: e.message } });",
         "    }",
         "  }",
         "});",

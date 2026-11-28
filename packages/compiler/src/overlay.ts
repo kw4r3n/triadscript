@@ -1,4 +1,4 @@
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import {
   ALL_ASSIGNMENT_OPS,
   BANNED_AMBIENT_GLOBALS,
@@ -8,6 +8,7 @@ import {
   SUPPRESSED_AMBIENT_TS_CODES,
   TYPE_ONLY_NODE_KINDS,
   directiveKind,
+  extractStringLiteralKeys,
   forEachBoundIdentifier,
   getQuarantineTargetNode,
   getStaticObjectLitPropKey,
@@ -63,9 +64,12 @@ import {
 import { runStrictChecks, type StrictCheckResult } from "./strict-check.ts";
 import { getSourceFileOf, resolveCoreNameInHost } from "./strict-context.ts";
 import {
+  BUNDLED_CORE_INTERNAL_ENTRY,
   NodeFlags,
   SyntaxKind,
   createTsSession,
+  resolveTriadCoreInternalEntry,
+  safeRealpath,
   type Node,
   type TsHostSession,
   type TsProjectHost,
@@ -166,7 +170,17 @@ export function checkLoadedSourceFileWithStrict(
     }
   }
 
-  // Validate C FFI module declarations / imports / re-exports (E7002).
+  // Validate C FFI module declarations / imports / re-exports (E7002) and forbid `@triad/core/internal` imports (E5003).
+  const sfDir = dirname(sf.fileName);
+  const installedCoreInternal = safeRealpath(resolveTriadCoreInternalEntry(sfDir));
+  const isCoreInternalSpec = (spec: string): boolean => {
+    if (spec === "@triad/core/internal" || spec.startsWith("@triad/core/internal/")) return true;
+    if (spec.startsWith("./") || spec.startsWith("../") || spec.startsWith("/")) {
+      const target = safeRealpath(resolve(sfDir, spec));
+      return target === BUNDLED_CORE_INTERNAL_ENTRY || target === installedCoreInternal;
+    }
+    return false;
+  };
   const cImportedLocals = new Set<string>();
   for (const stmt of sf.statements) {
     if (stmt.kind === SyntaxKind.ModuleDeclaration) {
@@ -183,6 +197,14 @@ export function checkLoadedSourceFileWithStrict(
       const imp = stmt as ts.ImportDeclaration;
       if (imp.moduleSpecifier.kind === SyntaxKind.StringLiteral) {
         const spec = (imp.moduleSpecifier as ts.StringLiteral).text;
+        if (isCoreInternalSpec(spec)) {
+          emitNode(
+            "E5003",
+            imp,
+            `Importing internal runtime module '${spec}' is forbidden in user code`,
+            { kind: "internal-import", spec },
+          );
+        }
         if (spec.startsWith("c:")) {
           const ic = imp.importClause;
           if (!ic) {
@@ -216,6 +238,14 @@ export function checkLoadedSourceFileWithStrict(
       const ed = stmt as ts.ExportDeclaration;
       if (ed.moduleSpecifier?.kind === SyntaxKind.StringLiteral) {
         const spec = (ed.moduleSpecifier as ts.StringLiteral).text;
+        if (isCoreInternalSpec(spec)) {
+          emitNode(
+            "E5003",
+            ed,
+            `Re-exporting internal runtime module '${spec}' is forbidden in user code`,
+            { kind: "internal-import", spec },
+          );
+        }
         if (spec.startsWith("c:")) {
           emitNode(
             "E7002",
@@ -579,6 +609,132 @@ export function checkLoadedSourceFileWithStrict(
     });
   };
 
+  const HOST_CAPABILITY_MARKERS = new Set([
+    "__triadAlloc",
+    "__triadFfi",
+    "__triadJs",
+    "__triadSpawn",
+  ]);
+  const CORE_INTERNAL_MARKERS = new Set([
+    ...HOST_CAPABILITY_MARKERS,
+    "__triadOwnedStruct",
+    "__triadHandle",
+    "__triadArenaBuf",
+    "__triadArenaMark",
+    "__triadCType",
+    "__triadCStruct",
+    "__triadConstPtr",
+    "__triadPtr",
+    "__triadCHandle",
+    "__triadResource",
+    "__triadRingTx",
+    "__triadRingRx",
+    "__triadPort",
+    "__triadRtAudioBox",
+    "__triadRtAudioKernel",
+    "__triadPackedHandle",
+    "__triadPackedPort",
+  ]);
+  const CAP_MINTER_NAMES = new Set(["createHostAlloc", "createHostFfi", "createFakeSpawn"]);
+
+  // Pre-scan imported value bindings so renamed/aliased capability minters (e.g. `import { createFakeSpawn as cfs }`) are checked in Batch 2.
+  const importedValueIds = new Set<string>();
+  const importedNsIds = new Set<string>();
+  for (const stmt of sf.statements) {
+    if (stmt.kind !== SyntaxKind.ImportDeclaration) continue;
+    const ic = (stmt as ts.ImportDeclaration).importClause;
+    if (!ic || ic.phaseModifier === SyntaxKind.TypeKeyword) continue;
+    if (ic.name) importedValueIds.add(ic.name.text);
+    const nb = ic.namedBindings;
+    if (nb?.kind === SyntaxKind.NamespaceImport) {
+      importedNsIds.add((nb as ts.NamespaceImport).name.text);
+    } else if (nb?.kind === SyntaxKind.NamedImports) {
+      for (const el of (nb as ts.NamedImports).elements) {
+        if (!el.isTypeOnly) importedValueIds.add(el.name.text);
+      }
+    }
+  }
+
+  const emitForgedMarker = (key: string, reportNode: Node, inTestBlock: boolean): boolean => {
+    if (CORE_INTERNAL_MARKERS.has(key)) {
+      emitNode(
+        "E5003",
+        reportNode,
+        `Forging internal TriadScript capability/handle marker '${key}' is forbidden in user code`,
+        { kind: "capability-forge", marker: key },
+      );
+      return true;
+    }
+    if (key === "__triadCapability" && !inTestBlock) {
+      emitNode(
+        "E5003",
+        reportNode,
+        "Forging Capability marker '__triadCapability' is forbidden outside top-level 'test(...)'; pass capabilities as parameters",
+        { kind: "capability-forge", marker: key },
+      );
+      return true;
+    }
+    return false;
+  };
+
+  const forgedComputedKeyChecks: {
+    readonly expr: Node;
+    readonly reportNode: Node;
+    readonly inTestBlock: boolean;
+  }[] = [];
+  const dynamicInternalImportChecks: { readonly call: ts.CallExpression; readonly arg: Node }[] = [];
+  const definePropCallChecks: {
+    readonly call: ts.CallExpression;
+    readonly keyExpr: Node;
+    readonly inTestBlock: boolean;
+    readonly directObjOrReflect: boolean;
+  }[] = [];
+  const inTestCapObjChecks: Node[] = [];
+  const capMintSymbolChecks: {
+    readonly node: Node;
+    readonly shorthandNode?: Node;
+    readonly inTestBlock: boolean;
+  }[] = [];
+  const capMintMemberChecks: {
+    readonly baseExpr: Node;
+    readonly staticKey?: string;
+    readonly keyExpr?: Node;
+    readonly reportNode: Node;
+    readonly inTestBlock: boolean;
+  }[] = [];
+  const capMintDestructChecks: {
+    readonly containerNode: Node;
+    readonly staticMember?: string;
+    readonly keyExpr?: Node;
+    readonly targetNode: Node;
+    readonly inTestBlock: boolean;
+  }[] = [];
+  const capMintDestructAssignChecks: {
+    readonly lhs: Node;
+    readonly rhs: Node;
+    readonly inTestBlock: boolean;
+  }[] = [];
+
+  const checkPropNameForForge = (
+    propName: ts.PropertyName,
+    reportNode: Node,
+    inTestBlock: boolean,
+  ): string | undefined => {
+    const staticKey = getStaticObjectLitPropKey(propName);
+    if (staticKey !== undefined) {
+      emitForgedMarker(staticKey, reportNode, inTestBlock);
+      return staticKey;
+    }
+    if (propName.kind === SyntaxKind.ComputedPropertyName) {
+      forgedComputedKeyChecks.push({
+        expr: (propName as ts.ComputedPropertyName).expression,
+        reportNode,
+        inTestBlock,
+      });
+    }
+    return undefined;
+  };
+
   const visit = (
     node: Node,
     currentLayer: Layer,
@@ -588,6 +744,7 @@ export function checkLoadedSourceFileWithStrict(
     rtFnName: string | undefined,
     contractRootId: number | undefined,
     enclosingFn: ts.FunctionLikeDeclaration | undefined,
+    inTestBlock: boolean,
   ): void => {
     let nextLayer = currentLayer;
     let nextFnUnsafe = currentFnUnsafe;
@@ -601,6 +758,7 @@ export function checkLoadedSourceFileWithStrict(
       child: Node,
       inTypeOverride = nextInType,
       contractOverride = nextContractRootId,
+      testBlockOverride = inTestBlock,
     ): void =>
       visit(
         child,
@@ -611,6 +769,7 @@ export function checkLoadedSourceFileWithStrict(
         nextRtFnName,
         contractOverride,
         nextEnclosingFn,
+        testBlockOverride,
       );
 
     const queueScopedExprChecks = (
@@ -732,6 +891,41 @@ export function checkLoadedSourceFileWithStrict(
       node.kind === SyntaxKind.ClassExpression
     ) {
       const cls = node as ts.ClassDeclaration | ts.ClassExpression;
+      const isAmbientClass =
+        (cls.flags & NodeFlags.Ambient) !== 0 ||
+        !!cls.modifiers?.some((m) => m.kind === SyntaxKind.DeclareKeyword);
+      if (!nextInType && !isAmbientClass) {
+        for (const member of cls.members) {
+          if (
+            member.kind === SyntaxKind.PropertyDeclaration ||
+            member.kind === SyntaxKind.MethodDeclaration ||
+            member.kind === SyntaxKind.GetAccessor ||
+            member.kind === SyntaxKind.SetAccessor
+          ) {
+            const m = member as
+              | ts.PropertyDeclaration
+              | ts.MethodDeclaration
+              | ts.GetAccessorDeclaration
+              | ts.SetAccessorDeclaration;
+            const isDecl = !!m.modifiers?.some((mod) => mod.kind === SyntaxKind.DeclareKeyword);
+            if (!isDecl && m.name) checkPropNameForForge(m.name, m, inTestBlock);
+          } else if (member.kind === SyntaxKind.Constructor) {
+            const ctor = member as ts.ConstructorDeclaration;
+            for (const p of ctor.parameters) {
+              const isParamProp = !!p.modifiers?.some(
+                (mod) =>
+                  mod.kind === SyntaxKind.PublicKeyword ||
+                  mod.kind === SyntaxKind.PrivateKeyword ||
+                  mod.kind === SyntaxKind.ProtectedKeyword ||
+                  mod.kind === SyntaxKind.ReadonlyKeyword,
+              );
+              if (isParamProp && p.name.kind === SyntaxKind.Identifier) {
+                emitForgedMarker((p.name as ts.Identifier).text, p, inTestBlock);
+              }
+            }
+          }
+        }
+      }
       if (!nextInType && cls.heritageClauses && cls.heritageClauses.length > 0) {
         varianceClassHeritageChecks.push(cls);
       }
@@ -840,6 +1034,12 @@ export function checkLoadedSourceFileWithStrict(
             staticMember: staticKey,
             targetNode: be,
           });
+          capMintDestructChecks.push({
+            containerNode: pat,
+            staticMember: staticKey,
+            targetNode: be,
+            inTestBlock,
+          });
           if (staticKey === "constructor") {
             fnConstructorDestructChecks.push({
               containerNode: pat,
@@ -854,6 +1054,14 @@ export function checkLoadedSourceFileWithStrict(
               ...(ambientBaseId ? { ambientBaseId } : {}),
             });
           }
+        } else if (be.propertyName?.kind === SyntaxKind.ComputedPropertyName) {
+          queueType(pat);
+          capMintDestructChecks.push({
+            containerNode: pat,
+            keyExpr: (be.propertyName as ts.ComputedPropertyName).expression,
+            targetNode: be,
+            inTestBlock,
+          });
         }
       }
       if (
@@ -948,6 +1156,24 @@ export function checkLoadedSourceFileWithStrict(
     } else if (node.kind === SyntaxKind.BinaryExpression) {
       const bin = node as ts.BinaryExpression;
       const op = bin.operatorToken.kind;
+      if (!nextInType && ALL_ASSIGNMENT_OPS.has(op)) {
+        const lhsInner = unwrapParens(bin.left);
+        if (lhsInner.kind === SyntaxKind.PropertyAccessExpression) {
+          emitForgedMarker((lhsInner as ts.PropertyAccessExpression).name.text, bin, inTestBlock);
+        } else if (lhsInner.kind === SyntaxKind.ElementAccessExpression) {
+          const ea = lhsInner as ts.ElementAccessExpression;
+          const staticKey = getStaticStringLiteral(ea.argumentExpression);
+          if (staticKey !== undefined) {
+            emitForgedMarker(staticKey, bin, inTestBlock);
+          } else {
+            forgedComputedKeyChecks.push({
+              expr: ea.argumentExpression,
+              reportNode: bin,
+              inTestBlock,
+            });
+          }
+        }
+      }
       if (!nextInType && nextContractRootId !== undefined && ALL_ASSIGNMENT_OPS.has(op)) {
         emitNode("E6002", bin, "Contract expression cannot contain assignments", {
           kind: "mutation",
@@ -982,6 +1208,7 @@ export function checkLoadedSourceFileWithStrict(
           queueType(bin.right);
           queueDestructAssignTypes(bin.left);
           destructAssignChecks.push({ lhs: bin.left, rhs: bin.right });
+          capMintDestructAssignChecks.push({ lhs: bin.left, rhs: bin.right, inTestBlock });
           varianceDestructAssignChecks.push({ lhs: bin.left, rhs: bin.right });
         }
       } else if (
@@ -1100,6 +1327,22 @@ export function checkLoadedSourceFileWithStrict(
       boolChecks.push(cond);
     } else if (!nextInType && node.kind === SyntaxKind.PropertyAccessExpression) {
       const pa = node as ts.PropertyAccessExpression;
+      const paBaseInner = unwrapParens(pa.expression);
+      if (
+        CAP_MINTER_NAMES.has(pa.name.text) ||
+        (paBaseInner.kind === SyntaxKind.Identifier &&
+          importedNsIds.has((paBaseInner as ts.Identifier).text))
+      ) {
+        capMintSymbolChecks.push({ node: pa, inTestBlock });
+      } else {
+        queueType(pa.expression);
+        capMintMemberChecks.push({
+          baseExpr: pa.expression,
+          staticKey: pa.name.text,
+          reportNode: pa,
+          inTestBlock,
+        });
+      }
       if (!handledCoreCallees.has(pa)) {
         const coreKind = resolveCorePrimitiveNode(pa);
         if (coreKind) emitCoreMemberValueRef(coreKind, pa);
@@ -1126,6 +1369,13 @@ export function checkLoadedSourceFileWithStrict(
       const ea = node as ts.ElementAccessExpression;
       // shortcut: element-access member checks match static string/template literals (`Math["random"]`, `JSON["parse"]`, `f["constructor"]`); dynamic `Math[k]` / `core[k]` are blocked by the bare namespace ban.
       const staticKey = getStaticStringLiteral(ea.argumentExpression);
+      queueType(ea.expression);
+      capMintMemberChecks.push({
+        baseExpr: ea.expression,
+        ...(staticKey !== undefined ? { staticKey } : { keyExpr: ea.argumentExpression }),
+        reportNode: ea,
+        inTestBlock,
+      });
       if (staticKey === "constructor") {
         queueType(ea.expression);
         fnConstructorPropChecks.push({ baseExpr: ea.expression, targetNode: ea });
@@ -1163,6 +1413,71 @@ export function checkLoadedSourceFileWithStrict(
       }
       if (node.kind === SyntaxKind.CallExpression) {
         const call = node as ts.CallExpression;
+        // Forbid dynamic `import("@triad/core/internal")` (literal or const string variable) (E5003).
+        if (call.expression.kind === SyntaxKind.ImportKeyword && call.arguments[0]) {
+          const dynSpec = getStaticStringLiteral(call.arguments[0]);
+          if (dynSpec !== undefined) {
+            if (isCoreInternalSpec(dynSpec)) {
+              emitNode(
+                "E5003",
+                call,
+                `Importing internal runtime module '${dynSpec}' is forbidden in user code`,
+                { kind: "internal-import", spec: dynSpec },
+              );
+            }
+          } else {
+            dynamicInternalImportChecks.push({ call, arg: call.arguments[0] });
+          }
+        }
+        // Forbid `Object.defineProperty(x, "__triad...", ...)` / `Reflect.defineProperty` / `Reflect.set` (including bracket access & aliases).
+        if (call.arguments.length >= 2 && call.arguments.length <= 4 && call.arguments[1]) {
+          const innerCallee = unwrapParens(call.expression);
+          let directObjOrReflect = false;
+          if (
+            innerCallee.kind === SyntaxKind.PropertyAccessExpression ||
+            innerCallee.kind === SyntaxKind.ElementAccessExpression
+          ) {
+            const baseInner = unwrapParens(
+              innerCallee.kind === SyntaxKind.PropertyAccessExpression
+                ? (innerCallee as ts.PropertyAccessExpression).expression
+                : (innerCallee as ts.ElementAccessExpression).expression,
+            );
+            const mName =
+              innerCallee.kind === SyntaxKind.PropertyAccessExpression
+                ? (innerCallee as ts.PropertyAccessExpression).name.text
+                : getStaticStringLiteral((innerCallee as ts.ElementAccessExpression).argumentExpression);
+            const baseName =
+              baseInner.kind === SyntaxKind.Identifier ? (baseInner as ts.Identifier).text : undefined;
+            if (
+              (baseName === "Object" && mName === "defineProperty") ||
+              (baseName === "Reflect" && (mName === "defineProperty" || mName === "set"))
+            ) {
+              directObjOrReflect = true;
+            }
+          }
+          const keyArg = call.arguments[1];
+          const staticKey = getStaticStringLiteral(keyArg);
+          if (directObjOrReflect) {
+            if (staticKey !== undefined) {
+              emitForgedMarker(staticKey, call, inTestBlock);
+            } else {
+              forgedComputedKeyChecks.push({ expr: keyArg, reportNode: call, inTestBlock });
+            }
+          } else {
+            const keyInner = unwrapParens(keyArg);
+            if (
+              (staticKey !== undefined &&
+                (CORE_INTERNAL_MARKERS.has(staticKey) ||
+                  (staticKey === "__triadCapability" && !inTestBlock))) ||
+              keyInner.kind === SyntaxKind.Identifier ||
+              keyInner.kind === SyntaxKind.PropertyAccessExpression ||
+              keyInner.kind === SyntaxKind.ElementAccessExpression ||
+              keyInner.kind === SyntaxKind.ConditionalExpression
+            ) {
+              definePropCallChecks.push({ call, keyExpr: keyArg, inTestBlock, directObjOrReflect: false });
+            }
+          }
+        }
         // Decision 3: inside `"use rt"` + `"use unsafe"`, exempt `cCallRt(c_fn, ...)` callee and arg 0
         // (when arg 0 is an imported C function) from the `Ffi` Capability E4006 scan.
         if (nextLayer === "rt" && nextFnUnsafe) {
@@ -1210,6 +1525,17 @@ export function checkLoadedSourceFileWithStrict(
             emitNode("E6003", call, "'test(...)' is only allowed as a top-level statement", {
               kind: "misplaced-test",
             });
+          } else if (allowedTestCalls.has(call)) {
+            visitChild(call.expression);
+            for (const typeArg of call.typeArguments ?? []) {
+              visitChild(typeArg, true);
+            }
+            if (call.arguments[0]) visitChild(call.arguments[0]);
+            if (call.arguments[1]) visitChild(call.arguments[1], nextInType, nextContractRootId, true);
+            for (let ai = 2; ai < call.arguments.length; ai++) {
+              visitChild(call.arguments[ai]!);
+            }
+            return;
           }
         }
         if (coreKind === "panic" && nextContractRootId !== undefined) {
@@ -1271,11 +1597,47 @@ export function checkLoadedSourceFileWithStrict(
         node.kind === SyntaxKind.ObjectLiteralExpression ||
         node.kind === SyntaxKind.ExpressionWithTypeArguments)
     ) {
+      if (node.kind === SyntaxKind.ObjectLiteralExpression && !isDestructuringTargetNode(node)) {
+        const objLit = node as ts.ObjectLiteralExpression;
+        let hasGenericCapProp = false;
+        for (const prop of objLit.properties) {
+          if (prop.kind === SyntaxKind.ShorthandPropertyAssignment) {
+            const spNameNode = (prop as ts.ShorthandPropertyAssignment).name;
+            if (spNameNode.kind === SyntaxKind.Identifier) {
+              const spName = (spNameNode as ts.Identifier).text;
+              emitForgedMarker(spName, prop, inTestBlock);
+              if (spName === "__triadCapability") hasGenericCapProp = true;
+            }
+          } else if (
+            prop.kind === SyntaxKind.PropertyAssignment ||
+            prop.kind === SyntaxKind.MethodDeclaration ||
+            prop.kind === SyntaxKind.GetAccessor ||
+            prop.kind === SyntaxKind.SetAccessor
+          ) {
+            const p = prop as
+              | ts.PropertyAssignment
+              | ts.MethodDeclaration
+              | ts.GetAccessorDeclaration
+              | ts.SetAccessorDeclaration;
+            if (p.name) {
+              const key = checkPropNameForForge(p.name, p, inTestBlock);
+              if (key === "__triadCapability") hasGenericCapProp = true;
+            }
+          }
+        }
+        if (inTestBlock && hasGenericCapProp) {
+          queueType(objLit);
+          inTestCapObjChecks.push(objLit);
+        }
+      }
       queueScopedExprChecks(node);
     } else if (!nextInType && node.kind === SyntaxKind.ShorthandPropertyAssignment) {
       const sp = node as ts.ShorthandPropertyAssignment;
       if (sp.name.kind === SyntaxKind.Identifier) {
         const id = sp.name as ts.Identifier;
+        if (CAP_MINTER_NAMES.has(id.text) || importedValueIds.has(id.text)) {
+          capMintSymbolChecks.push({ node: sp, shorthandNode: sp, inTestBlock });
+        }
         const shSym = resolveCorePrimitiveNode(sp);
         if (shSym) emitCoreMemberValueRef(shSym, sp);
         if (BANNED_AMBIENT_GLOBALS.has(id.text)) {
@@ -1292,6 +1654,9 @@ export function checkLoadedSourceFileWithStrict(
     } else if (!nextInType && node.kind === SyntaxKind.Identifier) {
       const id = node as ts.Identifier;
       if (!isDeclarationOrMemberName(id)) {
+        if (CAP_MINTER_NAMES.has(id.text) || importedValueIds.has(id.text)) {
+          capMintSymbolChecks.push({ node: id, inTestBlock });
+        }
         if (!handledCoreCallees.has(id)) {
           const coreKind = resolveCorePrimitiveNode(id);
           if (coreKind) emitCoreMemberValueRef(coreKind, id);
@@ -1317,6 +1682,7 @@ export function checkLoadedSourceFileWithStrict(
     fileLayer === "rt" ? "<module>" : undefined,
     undefined,
     undefined,
+    false,
   );
 
   // Batch 1: All type queries in one IPC round-trip.
@@ -1596,12 +1962,192 @@ export function checkLoadedSourceFileWithStrict(
   for (const m of memberDestructChecks) {
     if (m.ambientBaseId) queueSymbol(m.ambientBaseId);
   }
+  for (const c of capMintSymbolChecks) {
+    if (!c.shorthandNode) queueSymbol(c.node);
+  }
 
   const { symbols, elapsedMs: batchSymbolsMs } = host.batchGetSymbols(symbolNodes);
   const symbolOf = (n: Node) => {
     const idx = symbolIndex.get(n);
     return idx === undefined ? undefined : symbols[idx];
   };
+
+  // E5003: Computed property key capability/handle marker forgery, dynamic internal imports, aliased defineProperty/Reflect.set, in-test host capability forgery, and capability minters.
+  for (const item of dynamicInternalImportChecks) {
+    const keys = extractStringLiteralKeys(host, item.arg);
+    if (!keys) continue;
+    for (const k of keys) {
+      if (isCoreInternalSpec(k)) {
+        emitNode(
+          "E5003",
+          item.call,
+          `Importing internal runtime module '${k}' is forbidden in user code`,
+          { kind: "internal-import", spec: k },
+        );
+        break;
+      }
+    }
+  }
+  const isBuiltinDefinePropOrReflectSet = (call: ts.CallExpression): boolean => {
+    const sig = host.checker.getResolvedSignature(call);
+    const decl = sig?.declaration?.resolve();
+    if (!decl) return false;
+    const declSf = getSourceFileOf(decl);
+    if (!declSf || !declSf.fileName.endsWith(".d.ts")) return false;
+    if (decl.kind === SyntaxKind.MethodSignature) {
+      const ms = decl as ts.MethodSignatureDeclaration;
+      const mName = ms.name.kind === SyntaxKind.Identifier ? (ms.name as ts.Identifier).text : undefined;
+      if (
+        mName === "defineProperty" &&
+        ms.parent?.kind === SyntaxKind.InterfaceDeclaration &&
+        (ms.parent as ts.InterfaceDeclaration).name.text === "ObjectConstructor"
+      ) {
+        return true;
+      }
+    } else if (decl.kind === SyntaxKind.FunctionDeclaration) {
+      const fd = decl as ts.FunctionDeclaration;
+      const fName = fd.name?.text;
+      if (fName === "defineProperty" || fName === "set") {
+        let cur: Node | undefined = fd.parent;
+        while (cur) {
+          if (cur.kind === SyntaxKind.ModuleDeclaration) {
+            const md = cur as ts.ModuleDeclaration;
+            if (md.name.kind === SyntaxKind.Identifier && (md.name as ts.Identifier).text === "Reflect") {
+              return true;
+            }
+          }
+          cur = cur.parent;
+        }
+      }
+    }
+    return false;
+  };
+  for (const item of definePropCallChecks) {
+    const keys = extractStringLiteralKeys(host, item.keyExpr);
+    if (!keys) continue;
+    const forgedKey = keys.find(
+      (k) => CORE_INTERNAL_MARKERS.has(k) || (k === "__triadCapability" && !item.inTestBlock),
+    );
+    if (!forgedKey) continue;
+    if (item.directObjOrReflect || isBuiltinDefinePropOrReflectSet(item.call)) {
+      emitForgedMarker(forgedKey, item.call, item.inTestBlock);
+    }
+  }
+  for (const item of forgedComputedKeyChecks) {
+    const keys = extractStringLiteralKeys(host, item.expr);
+    if (!keys) continue;
+    for (const k of keys) {
+      if (emitForgedMarker(k, item.reportNode, item.inTestBlock)) break;
+    }
+  }
+  for (const objLit of inTestCapObjChecks) {
+    const objTy = typeOf(objLit);
+    if (!objTy) continue;
+    for (const hostMarker of HOST_CAPABILITY_MARKERS) {
+      if (host.getPropertyOfType(objTy, hostMarker) !== undefined) {
+        emitNode(
+          "E5003",
+          objLit,
+          `Forging built-in host capability marker '${hostMarker}' is forbidden in user code`,
+          { kind: "capability-forge", marker: hostMarker },
+        );
+        break;
+      }
+    }
+  }
+  const emitCapMintIfCore = (
+    sym: ReturnType<typeof symbolOf>,
+    reportNode: Node,
+    inTestBlock: boolean,
+  ): void => {
+    const resolved = sym ? host.resolveAliased(sym) : undefined;
+    if (
+      !resolved ||
+      !CAP_MINTER_NAMES.has(resolved.name) ||
+      !resolved.declarations.some((d) => host.isTriadCorePath(d.path))
+    ) {
+      return;
+    }
+    if (resolved.name === "createFakeSpawn" && inTestBlock) return;
+    emitNode(
+      "E5003",
+      reportNode,
+      resolved.name === "createFakeSpawn"
+        ? "'createFakeSpawn()' is only allowed inside top-level 'test(...)' blocks; accept 'Spawn' as a parameter"
+        : `'${resolved.name}()' is a host-only capability minter and cannot be used in user code`,
+      { kind: "capability-mint", name: resolved.name },
+    );
+  };
+  for (const item of capMintSymbolChecks) {
+    const sym = item.shorthandNode
+      ? host.getShorthandValueSymbol(item.shorthandNode)
+      : symbolOf(item.node);
+    emitCapMintIfCore(sym, item.node, item.inTestBlock);
+  }
+  for (const item of capMintMemberChecks) {
+    const baseTy = typeOf(item.baseExpr);
+    if (!baseTy) continue;
+    const isNs = ta.isModuleNamespaceType(baseTy);
+    const keys =
+      item.staticKey !== undefined
+        ? [item.staticKey]
+        : item.keyExpr
+          ? extractStringLiteralKeys(host, item.keyExpr)
+          : undefined;
+    if (!keys) continue;
+    for (const k of keys) {
+      if (!isNs && !CAP_MINTER_NAMES.has(k)) continue;
+      const prop = host.getPropertyOfType(baseTy, k);
+      emitCapMintIfCore(prop, item.reportNode, item.inTestBlock);
+    }
+  }
+  for (const item of capMintDestructChecks) {
+    const containerTy = typeOf(item.containerNode);
+    if (!containerTy) continue;
+    const isNs = ta.isModuleNamespaceType(containerTy);
+    const keys =
+      item.staticMember !== undefined
+        ? [item.staticMember]
+        : item.keyExpr
+          ? extractStringLiteralKeys(host, item.keyExpr)
+          : undefined;
+    if (!keys) continue;
+    for (const k of keys) {
+      if (!isNs && !CAP_MINTER_NAMES.has(k)) continue;
+      const prop = host.getPropertyOfType(containerTy, k);
+      emitCapMintIfCore(prop, item.targetNode, item.inTestBlock);
+    }
+  }
+  for (const item of capMintDestructAssignChecks) {
+    const rhsTy = typeOf(item.rhs);
+    if (!rhsTy) continue;
+    const inner = unwrapParens(item.lhs);
+    if (inner.kind !== SyntaxKind.ObjectLiteralExpression) continue;
+    const isNs = ta.isModuleNamespaceType(rhsTy);
+    for (const prop of (inner as ts.ObjectLiteralExpression).properties) {
+      let keys: readonly string[] | undefined;
+      if (
+        prop.kind === SyntaxKind.ShorthandPropertyAssignment &&
+        (prop as ts.ShorthandPropertyAssignment).name.kind === SyntaxKind.Identifier
+      ) {
+        keys = [((prop as ts.ShorthandPropertyAssignment).name as ts.Identifier).text];
+      } else if (prop.kind === SyntaxKind.PropertyAssignment) {
+        const pn = (prop as ts.PropertyAssignment).name;
+        const sk = getStaticObjectLitPropKey(pn);
+        keys =
+          sk !== undefined
+            ? [sk]
+            : pn.kind === SyntaxKind.ComputedPropertyName
+              ? extractStringLiteralKeys(host, (pn as ts.ComputedPropertyName).expression)
+              : undefined;
+      }
+      if (!keys) continue;
+      for (const k of keys) {
+        if (!isNs && !CAP_MINTER_NAMES.has(k)) continue;
+        emitCapMintIfCore(host.getPropertyOfType(rhsTy, k), prop, item.inTestBlock);
+      }
+    }
+  }
 
   const ambientErrorSpans = new Set<number>();
   const e5001TargetNodes = new Set<Node>();

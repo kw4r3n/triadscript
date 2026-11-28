@@ -209,9 +209,11 @@ export {
 } from "./query.ts";
 export {
   BUNDLED_CORE_ENTRY,
+  BUNDLED_CORE_INTERNAL_ENTRY,
   SyntaxKind,
   createTsSession,
   resolveTriadCoreEntry,
+  resolveTriadCoreInternalEntry,
   type HostTimings,
   type Node,
   type OpenedProjectFiles,

@@ -12,6 +12,7 @@ import {
   TOOLCHAIN_SPAWN_ERRNOS,
   ensurePrivateCacheDirWith,
   errorDetail,
+  getToolVersionFingerprint,
   pruneCacheDir,
   resolveToolCommand,
   runAtomicCachedCompile,
@@ -120,14 +121,20 @@ export function ensureWasmCacheDir(overrideDir?: string): string {
 }
 
 function computeWasmCacheHash(cSource: string, tc: ResolvedWasmToolchain): string {
+  const clangVer = getToolVersionFingerprint(tc.clang, tc.clangArgs);
+  const ldVer = getToolVersionFingerprint(tc.wasmLd, tc.wasmLdArgs);
   return createHash("sha256")
     .update(tc.clang)
     .update("\0")
     .update(tc.clangArgs.join("\0"))
     .update("\0")
+    .update(clangVer)
+    .update("\0")
     .update(tc.wasmLd)
     .update("\0")
     .update(tc.wasmLdArgs.join("\0"))
+    .update("\0")
+    .update(ldVer)
     .update("\0")
     .update(WASM_CFLAGS.join(" "))
     .update("\0")

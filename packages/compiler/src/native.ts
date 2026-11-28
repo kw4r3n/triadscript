@@ -12,6 +12,8 @@ import {
   TOOLCHAIN_SPAWN_ERRNOS,
   ensurePrivateCacheDirWith,
   errorDetail,
+  fingerprintCIncludes,
+  getToolVersionFingerprint,
   pruneCacheDir,
   resolveToolCommand,
   runAtomicCachedCompile,
@@ -42,7 +44,7 @@ import {
   type NativeInstance,
 } from "./wasm-runtime.ts";
 import { isValidPkgName, pkgConfigEnvKey, sanitizeCflags, splitFlags } from "./cdecl.ts";
-import { pkgConfigCflags } from "./headercheck.ts";
+import { pkgConfigCflags, registerHeaderCheckCacheClearer } from "./headercheck.ts";
 
 export {
   ALLOC_LEAK_SITES_SYMBOL,
@@ -116,6 +118,7 @@ export function sanitizeLdflags(flags: readonly string[]): string[] {
 
 const MAX_PKG_LIBS_CACHE = 256;
 const pkgLibsCache = new Map<string, readonly string[]>();
+registerHeaderCheckCacheClearer(() => pkgLibsCache.clear());
 
 /** Fetches sanitized `--libs` linker flags for `pkg-config` package `pkg` (cached with `PKG_CONFIG_*` env vars). */
 export function pkgConfigLibs(pkg: string): readonly string[] {
@@ -252,10 +255,14 @@ function computeCacheHash(
   cflags: readonly string[],
   ldflags: readonly string[],
 ): string {
+  const ccVer = getToolVersionFingerprint(tc.cc, tc.ccArgs);
+  const hdrFp = fingerprintCIncludes(cSource, [...cflags, `-I${tc.inc}`]);
   return createHash("sha256")
     .update(tc.cc)
     .update("\0")
     .update(tc.ccArgs.join("\0"))
+    .update("\0")
+    .update(ccVer)
     .update("\0")
     .update(tc.inc)
     .update("\0")
@@ -264,6 +271,8 @@ function computeCacheHash(
     .update(cflags.join("\0"))
     .update("\0")
     .update(ldflags.join("\0"))
+    .update("\0")
+    .update(hdrFp)
     .update("\0")
     .update(process.platform)
     .update("\0")

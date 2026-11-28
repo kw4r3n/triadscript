@@ -1,7 +1,8 @@
 import { symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
-import { NATIVE_HANDLE_SYMBOL, Result, Test, TestFailure, deepEq } from "@triad/core";
+import { Result, Test, TestFailure, deepEq } from "@triad/core";
+import { NATIVE_HANDLE_SYMBOL } from "@triad/core/internal";
 import {
   checkFile,
   checkFilesWithStrict,
@@ -731,7 +732,7 @@ export function badManaged(
     writeFileSync(
       file,
       `
-import { Vec, createHostAlloc, test, type Alloc, type f32 } from "@triad/core";
+import { Vec, test, type Alloc, type f32 } from "@triad/core";
 
 function makeVec(alloc: Alloc): Vec<f32> {
   "use owned";
@@ -739,7 +740,7 @@ function makeVec(alloc: Alloc): Vec<f32> {
 }
 
 test("eqSlice borrowSlice ok", (t) => {
-  using v = makeVec(createHostAlloc());
+  using v = makeVec(t.alloc());
   t.eqSlice(v.borrowSlice(0, 3), v.borrowSlice(3, 6));
   t.eqSlice(v, v);
 });

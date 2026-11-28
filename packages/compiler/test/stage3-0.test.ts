@@ -2,7 +2,8 @@ import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
-import { createHostAlloc, trap, type Vec } from "@triad/core";
+import { trap, type Vec } from "@triad/core";
+import { createHostAlloc } from "@triad/core/internal";
 import {
   ALLOC_LEAK_SITES_SYMBOL,
   ALLOC_STATS_SYMBOL,
@@ -265,7 +266,7 @@ export function poolIterAndClearRt(p: Mut<Pool<I32>>): I32 {
     writeFileSync(
       mainFile,
       `
-import { createHostAlloc, test, type Test } from "@triad/core";
+import { test, type Test } from "@triad/core";
 import {
   arenaAllocI32, arenaEmptyCopyFromRt, arenaMarkApi, arenaMarkFlow, arenaMaxDepthTest,
   arenaOverlapCopyFromRt, arenaPropsRt, arenaReadI32, arenaRewindApi, budgetOomUnwind,
@@ -275,7 +276,7 @@ import {
 } from "./ops.ts";
 
 test("Arena.mark/rewind nested, skip inner, monotonic 64-bit gen, depth=16 limit, reset, cross-arena T012", (t: Test) => {
-  const alloc = createHostAlloc();
+  const alloc = t.alloc();
   t.eq(arenaMarkFlow(alloc), 169);
   t.eq(arenaMaxDepthTest(alloc), 161);
 
@@ -328,7 +329,7 @@ test("Arena.mark/rewind nested, skip inner, monotonic 64-bit gen, depth=16 limit
 });
 
 test("Vec/Slice/Pool new APIs in rt, strict, and managed (including slice_epoch & T013)", (t: Test) => {
-  const alloc = createHostAlloc();
+  const alloc = t.alloc();
   using v = makeVec(alloc, 4);
   using src = makeVec(alloc, 4);
   src.push(77);
@@ -355,8 +356,7 @@ test("Vec/Slice/Pool new APIs in rt, strict, and managed (including slice_epoch 
   v.borrowSlice(0, 1).copyFrom(v.borrowSlice(2, 3));
   t.eq(v.get(0), 30);
 
-  // Managed Vec.extendFromSlice & T013 self-overlap
-  t.traps("T013", () => { v.extendFromSlice(v.borrowSlice(0, 2)); });
+  // Managed Vec.extendFromSlice (self-aliasing v.extendFromSlice(v.borrowSlice(...)) is now rejected statically by E3005; runtime T013 is tested directly in host parity test below)
   v.extendFromSlice(src);
   t.eq(v.length, 5);
   t.eq(v.get(3), 77);
@@ -398,7 +398,7 @@ test("Vec/Slice/Pool new APIs in rt, strict, and managed (including slice_epoch 
 });
 
 test("allocStats exact C vs Wasm parity and withAllocBudget (0-byte, nested, unwind, T003)", (t: Test) => {
-  const alloc = createHostAlloc();
+  const alloc = t.alloc();
   const s0 = t.allocStats();
   t.eq(s0.liveAllocs, 0);
   t.eq(s0.liveBytes, 0);
@@ -464,7 +464,7 @@ test("allocStats exact C vs Wasm parity and withAllocBudget (0-byte, nested, unw
 });
 
 test("all-bits-zero optimization preserves -0.0, Option.Some(0), Result.ok(0), and taggedUnion tags", (t: Test) => {
-  const alloc = createHostAlloc();
+  const alloc = t.alloc();
   using vi = makeZeroVecI32(alloc, 3);
   t.eq(vi.get(0), 0);
   t.eq(vi.get(2), 0);
@@ -680,6 +680,7 @@ export function rtClean(v: Mut<Vec<I32>>, p: Mut<Pool<I32>>, a: Mut<ArenaT>): us
         v.push(10);
         v.push(20);
         const sl = v.borrowSlice(0, 2);
+        expect(() => v.extendFromSlice(sl)).toThrow(/T013/);
         expect(v.swapRemove(0)).toBe(10);
         expect(() => sl.get(0)).toThrow(/T008/);
         v.dispose();

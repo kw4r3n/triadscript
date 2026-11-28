@@ -345,7 +345,6 @@ export function callWithForged(fn: Function, ffi: Ffi): number;
   Vec,
   cCallRt,
   cfn,
-  createHostAlloc,
   f64,
   i32,
   test,
@@ -505,7 +504,7 @@ function liveObjCount(ffi: Ffi): i32 {
 }
 
 test("FFI primitives, cCallRt, CStruct, Ptr.*, and CHandle boundary", (t) => {
-  const alloc = createHostAlloc();
+  const alloc = t.alloc();
   const ffi = t.ffi();
 
   t.eq(basicFfi(ffi), 25 + 128);
@@ -575,7 +574,6 @@ test("FFI primitives, cCallRt, CStruct, Ptr.*, and CHandle boundary", (t) => {
   CHandle,
   Resource,
   Vec,
-  createHostAlloc,
   i32,
   panic,
   test,
@@ -715,7 +713,7 @@ function readLogLen(ffi: Ffi): i32 {
 }
 
 test("Resource LIFO cleanup on all paths", (t) => {
-  const alloc = createHostAlloc();
+  const alloc = t.alloc();
   const ffi = t.ffi();
 
   const collectLog = (): number[] => {
@@ -979,7 +977,7 @@ test("all 4 usize <-> size_t overflow boundaries trap T003", (t) => {
       const recEntry = join(dir, "recursion_depth.ts");
       writeFileSync(
         recEntry,
-        `import { Vec, createHostAlloc, i32, test, type Alloc } from "@triad/core";
+        `import { Vec, i32, test, type Alloc } from "@triad/core";
 
 function deepRec(n: i32): i32 {
   "use owned";
@@ -1001,7 +999,7 @@ function makeVec1(alloc: Alloc): Vec<i32> {
 }
 
 test("deep recursion traps T006 cleanly without SIGSEGV or leaking owned params/locals", (t) => {
-  const alloc = createHostAlloc();
+  const alloc = t.alloc();
   t.eq(deepRec(i32(50)), 50);
   t.traps("T006", () => {
     deepRec(i32(5000));

@@ -1,5 +1,6 @@
 // Suite 3: Arena Multi-Alignment Bump Allocator + Generation Reset + Cross-Arena T012
-import { createHostAlloc, trap, type Arena, type ArenaBuf } from "@triad/core";
+import { trap, type Arena, type ArenaBuf } from "@triad/core";
+import { createHostAlloc } from "@triad/core/internal";
 import type { NativeAddon } from "../../src/index.ts";
 import {
   captureOutcome,

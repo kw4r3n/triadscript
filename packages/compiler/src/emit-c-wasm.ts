@@ -5,6 +5,7 @@ import type { IrFn, IrModule } from "./ir.ts";
 import {
   F32_T,
   handleT,
+  hasRawPtrStrictType,
   isOwnedStrictType,
   isSendStrictType,
   optionT,
@@ -627,12 +628,40 @@ function emitWasmContainerThunks(builder: WasmSchemaBuilder): string {
   return out.join("\n");
 }
 
+function isManagedCallableWasmFn(fn: IrFn): boolean {
+  return (
+    !(fn.layer === "rt" && fn.unsafe) &&
+    !hasRawPtrStrictType(fn.ret) &&
+    fn.params.every((p) => !hasRawPtrStrictType(p.ty))
+  );
+}
+
 function emitWasmFnThunk(
   fn: IrFn,
   index: number,
   builder: WasmSchemaBuilder,
 ): { readonly code: string; readonly schema: WasmFnSchema } {
   const exportName = `triad_wfn_${index}`;
+  if (!isManagedCallableWasmFn(fn)) {
+    return {
+      code: [
+        `TRIAD_EXP(${exportName}) void ${exportName}(void *args_raw, void *ret_raw) {`,
+        "  (void)args_raw; (void)ret_raw;",
+        '  triad_set_trap(&g_ctx, 3, 0, 0, "rt+unsafe or raw pointer function cannot be called from managed JS", NULL);',
+        "}",
+        "",
+      ].join("\n"),
+      schema: {
+        index,
+        name: fn.name,
+        exportName,
+        params: [],
+        argsSizeIdx: -1,
+        ret: { k: "void" },
+        retSizeIdx: -1,
+      },
+    };
+  }
   const argsStruct = `triad_wargs_${index}`;
   const out: string[] = [];
   const paramsSchema: WasmFnParamSchema[] = [];
@@ -705,6 +734,7 @@ function emitWasmRuntimeExports(coreReg: CTypeRegistry): string {
     "",
     "TRIAD_EXP(triad_wasm_init) void triad_wasm_init(void) {",
     "  triad_ctx_init(&g_ctx);",
+    "  triad_ctx_init_stack_limit(&g_ctx);",
     "}",
     "",
     "TRIAD_EXP(triad_wasm_set_container_id_base) void triad_wasm_set_container_id_base(uint32_t base) {",
@@ -828,6 +858,7 @@ export function emitWasmBundle(mod: IrModule): EmittedWasmBundle {
   const builder = new WasmSchemaBuilder(coreReg);
 
   for (const fn of mod.fns) {
+    if (!isManagedCallableWasmFn(fn)) continue;
     for (const p of fn.params) {
       builder.registerBoundaryType(p.ty);
     }

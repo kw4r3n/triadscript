@@ -412,7 +412,7 @@ describe("Stage 2B-2: End-to-end multi-file managed <-> strict/rt execution via 
       ownedFile,
       [
         `"use owned";`,
-        `import { Vec, createHostAlloc, test, type Alloc, type Test, type i32, type usize } from "@triad/core";`,
+        `import { Vec, test, type Alloc, type Test, type i32, type usize } from "@triad/core";`,
         ``,
         `export default function sumRange(alloc: Alloc, n: i32): i32 {`,
         `  const v = Vec.create<i32>(alloc, 8);`,
@@ -429,7 +429,7 @@ describe("Stage 2B-2: End-to-end multi-file managed <-> strict/rt execution via 
         `}`,
         ``,
         `test("use-owned module test", (t: Test) => {`,
-        `  const alloc = createHostAlloc();`,
+        `  const alloc = t.alloc();`,
         `  t.eq(sumRange(alloc, 5), 15);`,
         `});`,
         ``,
@@ -439,7 +439,7 @@ describe("Stage 2B-2: End-to-end multi-file managed <-> strict/rt execution via 
     writeFileSync(
       mainFile,
       [
-        `import { createHostAlloc, i32, test, usize, type Mut, type Ref, type Slice, type Test, type i32 as I32, type usize as Usize } from "@triad/core";`,
+        `import { i32, test, usize, type Mut, type Ref, type Slice, type Test, type i32 as I32, type usize as Usize } from "@triad/core";`,
         `import { bump as bumpA, safeDiv } from "./modA.ts";`,
         `import * as b from "./modB.ts";`,
         `import { copySliceGen } from "./gen.ts";`,
@@ -476,7 +476,7 @@ describe("Stage 2B-2: End-to-end multi-file managed <-> strict/rt execution via 
         `}`,
         ``,
         `test("1-TU colliding names, hoisting, first-class mono ref, generics, re-exports, and file-level use owned", (t: Test) => {`,
-        `  const alloc = createHostAlloc();`,
+        `  const alloc = t.alloc();`,
         `  const fnRef = b.bump;`,
         `  t.eq(bumpA(i32(5)), 6);`,
         `  t.eq(b.bump(i32(5)), 105);`,
@@ -488,7 +488,7 @@ describe("Stage 2B-2: End-to-end multi-file managed <-> strict/rt execution via 
         `});`,
         ``,
         `test("handles (Vec/Pool/Arena/OwnedStruct), using disposal, t.eqSlice, and T008", (t: Test) => {`,
-        `  const alloc = createHostAlloc();`,
+        `  const alloc = t.alloc();`,
         `  {`,
         `    using v1 = b.makeVec(alloc, 4, i32(1));`,
         `    using v2 = b.makeVec(alloc, 4, i32(1));`,
@@ -538,7 +538,7 @@ describe("Stage 2B-2: End-to-end multi-file managed <-> strict/rt execution via 
         `});`,
         ``,
         `test("T013 unified checks on managed->strict/rt (mono & generic) and managed->managed (direct, method+this, cross-file, OwnedStruct, 3-arg, empty, single-eval, await, ASI)", async (t: Test) => {`,
-        `  const alloc = createHostAlloc();`,
+        `  const alloc = t.alloc();`,
         `  using v = b.makeVec(alloc, 6, i32(0));`,
         `  for (let i: Usize = 0; i < 6; i += 1) v.set(i, i32(i + 1));`,
         ``,
@@ -588,18 +588,18 @@ describe("Stage 2B-2: End-to-end multi-file managed <-> strict/rt execution via 
         `// Failing tests specifically to verify exact Pos propagation for C traps AND managed T013 traps!`,
         `test("exact pos: strict T004 requires", () => { bumpA(i32(-1)); });`,
         `test("exact pos: strict T007 div by zero", () => { safeDiv(i32(10), i32(0)); });`,
-        `test("exact pos: generic strict T004 requires", () => {`,
-        `  const alloc = createHostAlloc();`,
+        `test("exact pos: generic strict T004 requires", (t) => {`,
+        `  const alloc = t.alloc();`,
         `  using v = b.makeVec(alloc, 4, i32(1));`,
         `  copySliceGen<I32>(v.borrowSlice(0, 1), v.borrowSlice(1, 3));`,
         `});`,
-        `test("exact pos: managed->strict T013", () => {`,
-        `  const alloc = createHostAlloc();`,
+        `test("exact pos: managed->strict T013", (t) => {`,
+        `  const alloc = t.alloc();`,
         `  using v = b.makeVec(alloc, 6, i32(1));`,
         `  b.addSlicesRt(v.borrowSlice(0, 4), v.borrowSlice(2, 6));`, // line 158
         `});`,
-        `test("exact pos: cross-file managed->managed T013", () => {`,
-        `  const alloc = createHostAlloc();`,
+        `test("exact pos: cross-file managed->managed T013", (t) => {`,
+        `  const alloc = t.alloc();`,
         `  using v = b.makeVec(alloc, 6, i32(1));`,
         `  crossFileManagedOverlap(v, 0, 4, 2, 6);`,
         `});`,
@@ -725,7 +725,7 @@ test("pure managed works without cc", (t: Test) => {
     writeFileSync(
       strictTestFile,
       [
-        `import { Vec, createHostAlloc, i32, test, type Alloc, type Mut, type Ref, type Slice, type Test, type Vec as V, type i32 as I32, type usize } from "@triad/core";`,
+        `import { Vec, i32, test, type Alloc, type Mut, type Ref, type Slice, type Test, type Vec as V, type i32 as I32, type usize } from "@triad/core";`,
         ``,
         `export function make(alloc: Alloc): V<I32> {`,
         `  "use owned";`,
@@ -748,7 +748,7 @@ test("pure managed works without cc", (t: Test) => {
         `}`,
         ``,
         `test("strict cli pass", (t: Test) => {`,
-        `  const alloc = createHostAlloc();`,
+        `  const alloc = t.alloc();`,
         `  using v = make(alloc);`,
         `  t.eq(sumPair<I32>(v.borrowSlice(0, 3)), 3);`,
         `  t.eq(touchBoth(v.borrowSlice(0, 2), v.borrowSlice(2, 4)), 40);`,
@@ -861,10 +861,20 @@ test("pure managed works without cc", (t: Test) => {
     // 1. Project-local node_modules/@triad/core (.ts) must share Trap identity with __triad_native.mjs!
     const projDir = join(dir, "proj");
     const nmCore = join(projDir, "node_modules", "@triad", "core");
+    const coreSrcDir = join(BUNDLED_CORE_ENTRY, "..");
     mkdirSync(join(nmCore, "src"), { recursive: true });
     writeFileSync(
       join(nmCore, "package.json"),
-      JSON.stringify({ name: "@triad/core", type: "module", exports: { ".": "./src/index.ts" } }),
+      JSON.stringify({
+        name: "@triad/core",
+        type: "module",
+        exports: { ".": "./src/index.ts", "./internal": "./src/internal.ts" },
+      }),
+    );
+    writeFileSync(join(nmCore, "src", "trap.ts"), readFileSync(join(coreSrcDir, "trap.ts"), "utf8"));
+    writeFileSync(
+      join(nmCore, "src", "internal.ts"),
+      readFileSync(join(coreSrcDir, "internal.ts"), "utf8"),
     );
     writeFileSync(join(nmCore, "src", "index.ts"), readFileSync(BUNDLED_CORE_ENTRY, "utf8"));
 
@@ -893,7 +903,7 @@ export default function (x: i32): i32 {
     );
     writeFileSync(
       app,
-      `import { Vec, createHostAlloc, ensures, i32, invariant, requires, test, type Alloc, type Mut, type Ref, type Slice, type Test, type Vec as V, type i32 as I32, type usize } from "@triad/core";
+      `import { Vec, ensures, i32, invariant, requires, test, type Alloc, type Mut, type Ref, type Slice, type Test, type Vec as V, type i32 as I32, type usize } from "@triad/core";
 import f1 from "./anon1.ts";
 import f2 from "./anon2.ts";
 
@@ -938,7 +948,7 @@ test("local core Trap realm + colliding anonymous defaults + super/computed T013
   t.eq(checkedWithGenericContracts(i32(7)), 7);
   t.traps("T004", () => { checkedWithGenericContracts(i32(-1)); });
 
-  const alloc = createHostAlloc();
+  const alloc = t.alloc();
   using v = make(alloc);
   const child = new ChildOps();
   t.eq(child.runSuper(v, 0, 3, 3, 6), 2);
@@ -1153,7 +1163,7 @@ export function badOptionalSliceCalls(
     const optFile = join(dir, "opt-computed.ts");
     writeFileSync(
       optFile,
-      `import { createHostAlloc, i32, test, type Mut, type Ref, type Slice, type Test, type Vec as V, type i32 as I32, type usize as Usize } from "@triad/core";
+      `import { i32, test, type Mut, type Ref, type Slice, type Test, type Vec as V, type i32 as I32, type usize as Usize } from "@triad/core";
 import * as sm from "./strict-mod.ts";
 import anonId from "./anon-gen.ts";
 
@@ -1183,7 +1193,7 @@ function maybeFn(flag: boolean): ((dst: Mut<Slice<I32>>, src: Ref<Slice<I32>>) =
 }
 
 test("narrowed optional receiver/fn T013 & default generic export", async (t: Test) => {
-  const alloc = createHostAlloc();
+  const alloc = t.alloc();
   using v = sm.make(alloc);
   t.eq(anonId<I32>(i32(42)), 42);
 
@@ -1200,7 +1210,7 @@ test("narrowed optional receiver/fn T013 & default generic export", async (t: Te
 });
 
 test("computed element access, super[k], namespace bracket strict, spread args, nested T013, and T002 arg", (t: Test) => {
-  const alloc = createHostAlloc();
+  const alloc = t.alloc();
   using v = sm.make(alloc);
 
   const ops = {

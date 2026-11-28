@@ -148,7 +148,6 @@ export function renderGain(cfg: GainCfg, out: Mut<Slice<f32>>, frames: usize): v
         `import {
   OwnedStruct,
   Ring,
-  createHostAlloc,
   f32,
   rtAudioKernel,
   test,
@@ -205,7 +204,7 @@ export const gainKernel = rtAudioKernel(renderGain);
 export const trapKernel = rtAudioKernel(renderTrapping);
 
 test("Mut<OwnedStruct> kernel with RingRx, by-value Copy cross-file kernel, and view offset", (t: Test) => {
-  const alloc = createHostAlloc();
+  const alloc = t.alloc();
   const { tx, state } = makeSynthBundle(alloc);
   using _tx = tx;
   using box = synthKernel.init(state);
@@ -278,7 +277,6 @@ test("RT trap zero-fills output buffer (silence) and latches silence on subseque
   Ptr,
   Resource,
   Ring,
-  createHostAlloc,
   f32,
   rtAudioKernel,
   test,
@@ -358,7 +356,7 @@ const oscKernel = rtAudioKernel(renderOsc);
 const boomKernel = rtAudioKernel(renderBoom);
 
 test("C pthread calls renderC directly without JS/N-API and reads RingRx", (t: Test) => {
-  const alloc = createHostAlloc();
+  const alloc = t.alloc();
   const ffi = t.ffi();
   const { tx, st } = makeOscBundle(alloc);
   using _tx = tx;
@@ -373,7 +371,7 @@ test("C pthread calls renderC directly without JS/N-API and reads RingRx", (t: T
 });
 
 test("C pthread RT trap silences buffer and propagates T002 via TriadTrapBus", (t: Test) => {
-  const alloc = createHostAlloc();
+  const alloc = t.alloc();
   const ffi = t.ffi();
   const { tx, st } = makeOscBundle(alloc);
   using _tx = tx;

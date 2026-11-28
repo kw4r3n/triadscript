@@ -201,13 +201,16 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
       "borrow-position": "'Ref<T>'/'Mut<T>' may only appear as top-level function parameter types.",
       "borrow-default": "Borrow parameters ('Ref<T>'/'Mut<T>') cannot have default initializers.",
       "async-borrow": "'async' functions cannot accept 'Ref<T>'/'Mut<T>' borrow parameters.",
+      "generator-borrow": "Generator functions ('function*') cannot accept 'Ref<T>'/'Mut<T>' borrow parameters.",
       "borrow-return": "Functions cannot return a 'Ref<T>', 'Mut<T>', or 'Slice<T>' borrow.",
       "slice-position": "'Slice<T>' parameters must be explicitly wrapped in 'Ref<Slice<T>>' or 'Mut<Slice<T>>'.",
-      "borrow-escape": "Do not store, return, or pass a borrow parameter by value outside borrowed parameter positions.",
-      "borrow-temp-position": "'borrowSlice'/'view' produces a temporary borrowed 'Slice' usable only as a direct borrowed argument or method receiver.",
+      "borrow-escape": "Do not store, return, yield, or pass a borrow parameter by value outside borrowed parameter positions.",
+      "borrow-temp-position": "'borrowSlice'/'view'/'Resource.borrow' produces a temporary borrow usable only as a direct borrowed argument or method receiver.",
+      "resource-position": "'Resource<T>' can only appear as a 'using' local binding.",
+      "resource-escape": "'Resource<T>' cannot escape its 'using' binding or be captured by a closure.",
       "reassign-borrow": "Borrow parameters ('Ref<T>'/'Mut<T>') cannot be reassigned.",
       "move-out-of-borrow": "Cannot move or extract an owned field out of a 'Ref<T>' or 'Mut<T>' borrow.",
-      "closure-capture": "Closures cannot capture 'Ref<T>' or 'Mut<T>' borrow parameters.",
+      "closure-capture": "Closures cannot capture 'Ref<T>', 'Mut<T>', 'Slice<T>', or 'Resource<T>' bindings.",
     },
   ),
   e(
@@ -344,6 +347,18 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
       "top-level-capability": "Do not bind a Capability value at module top level (const, export default, or static class field); create or pass Capabilities explicitly via function parameters.",
     },
   ),
+  e(
+    "E5003",
+    "P2",
+    "Unauthorized Capability forgery or internal runtime import",
+    "User code cannot mint host capabilities directly, forge internal '__triad*' capability/handle marker properties, or import '@triad/core/internal'.",
+    "Receive capabilities explicitly as function parameters from the host, or use 't.alloc()' / 't.ffi()' / 't.spawn()' / 'createFakeSpawn()' inside top-level 'test(...)' blocks.",
+    {
+      "internal-import": "Remove '@triad/core/internal' imports from user code; only host harnesses and compiler-generated glue may import internal runtime APIs.",
+      "capability-mint": "Do not call host capability minters ('createHostAlloc', 'createHostFfi') in user code, or 'createFakeSpawn' outside top-level 'test(...)'; accept capabilities as parameters or use 't.alloc()' / 't.spawn()' in tests.",
+      "capability-forge": "Do not define '__triadCapability' (outside top-level 'test(...)') or built-in '__triad*' capability/handle marker properties on object literals, classes, or via property mutation.",
+    },
+  ),
 
   // P1/P2 Contracts & Tests
   e(
@@ -417,7 +432,7 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     },
   ),
 
-  // Runtime Traps (T001-T013)
+  // Runtime Traps (T001-T015)
   e("T001", "runtime", "Integer overflow", "Checked integer arithmetic overflowed target bounds.", "Use wider types or validate bounds with 'requires'."),
   e("T002", "runtime", "Index out of bounds", "Slice, Vec, or buffer index fell outside valid bounds.", "Check bounds before indexing or iterate within '[0, length)'."),
   e("T003", "runtime", "Invalid numeric cast", "Checked cast from NaN, infinity, or out-of-range number failed.", "Validate finiteness and range before converting."),

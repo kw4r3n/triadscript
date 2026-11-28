@@ -563,6 +563,9 @@ class StrictOwnershipChecker {
 
   private isReadOnly(node: Node): boolean {
     const inner = unwrapParens(node);
+    if (inner.kind === SyntaxKind.SatisfiesExpression) {
+      return this.isReadOnly((inner as ts.SatisfiesExpression).expression);
+    }
     if (inner.kind === SyntaxKind.Identifier) {
       const local = this.lookupLocal((inner as ts.Identifier).text);
       return local ? this.effectiveBorrow(local) === "ref" : false;
@@ -581,6 +584,9 @@ class StrictOwnershipChecker {
 
   private placeOf(node: Node, sliceAnchor?: Node): Place | undefined {
     const inner = unwrapParens(node);
+    if (inner.kind === SyntaxKind.SatisfiesExpression) {
+      return this.placeOf((inner as ts.SatisfiesExpression).expression, sliceAnchor);
+    }
     if (inner.kind === SyntaxKind.Identifier) {
       const id = inner as ts.Identifier;
       const local = this.lookupLocal(id.text);
@@ -607,6 +613,10 @@ class StrictOwnershipChecker {
 
   private walkPlace(node: Node): void {
     const inner = unwrapParens(node);
+    if (inner.kind === SyntaxKind.SatisfiesExpression) {
+      this.walkPlace((inner as ts.SatisfiesExpression).expression);
+      return;
+    }
     if (inner.kind === SyntaxKind.Identifier) {
       this.walkIdent(inner as ts.Identifier, "read");
       return;
@@ -721,9 +731,10 @@ class StrictOwnershipChecker {
   private walkBorrow(
     expr: Node,
     mode: BorrowMode,
+    uses: CallUse[],
     memberNode?: ts.Identifier,
     argIndex = -1,
-  ): CallUse | undefined {
+  ): void {
     const inner = unwrapParens(expr);
     const place = this.placeOf(inner);
     if (!place) {
@@ -737,22 +748,110 @@ class StrictOwnershipChecker {
           );
         }
         this.walkPlace(inner);
-        return undefined;
+        return;
       }
-      if (!memberNode) {
+      if (!memberNode || mode === "mut" || isBorrowStrictType(this.exprType(inner))) {
         this.emit(
           "E3008",
           inner,
-          "A borrowed argument must be a local variable, field path, or 'v.borrowSlice(start, end)'",
+          memberNode
+            ? "A mutable or borrowed method receiver must be a local variable, field path, or 'v.borrowSlice(start, end)'"
+            : "A borrowed argument must be a local variable, field path, or 'v.borrowSlice(start, end)'",
           { kind: "invalid-borrow-place" },
         );
-      } else if (mode === "mut" && this.isReadOnly(inner)) {
-        this.emit("E3006", memberNode, "Cannot mutate through a 'Ref<T>' borrow", {
+      }
+      if (mode === "mut" && this.isReadOnly(inner)) {
+        this.emit("E3006", memberNode ?? inner, "Cannot mutate through a 'Ref<T>' borrow", {
           kind: "readonly-ref",
         });
       }
+      const branchPlaces: { readonly node: Node; readonly place: Place }[] = [];
+      const collectBranchPlaces = (
+        n: Node,
+        pathSuffix: readonly string[] = [],
+        sliceFlag = false,
+        sliceAnchor?: Node,
+      ): void => {
+        const u = unwrapParens(n);
+        if (u.kind === SyntaxKind.ConditionalExpression) {
+          const ce = u as ts.ConditionalExpression;
+          collectBranchPlaces(ce.whenTrue, pathSuffix, sliceFlag, sliceAnchor);
+          collectBranchPlaces(ce.whenFalse, pathSuffix, sliceFlag, sliceAnchor);
+          return;
+        }
+        if (u.kind === SyntaxKind.SatisfiesExpression) {
+          collectBranchPlaces((u as ts.SatisfiesExpression).expression, pathSuffix, sliceFlag, sliceAnchor);
+          return;
+        }
+        if (u.kind === SyntaxKind.PropertyAccessExpression) {
+          const pa = u as ts.PropertyAccessExpression;
+          collectBranchPlaces(pa.expression, [pa.name.text, ...pathSuffix], sliceFlag, sliceAnchor);
+          return;
+        }
+        const tb = this.tempBorrowCallInfo(u);
+        if (tb && (tb.kind === "slice" || tb.kind === "resourceBorrow")) {
+          const nextSlice = sliceFlag || tb.kind === "slice";
+          const nextAnchor = tb.kind === "slice" ? (sliceAnchor ?? tb.pa.name) : sliceAnchor;
+          collectBranchPlaces(tb.pa.expression, pathSuffix, nextSlice, nextAnchor);
+          return;
+        }
+        const bp = this.placeOf(u, sliceAnchor);
+        if (bp) {
+          branchPlaces.push({
+            node: u,
+            place: {
+              ...bp,
+              path: pathSuffix.length > 0 ? [...bp.path, ...pathSuffix] : bp.path,
+              slice: bp.slice || sliceFlag,
+              ...(bp.sliceAnchor ?? sliceAnchor ? { sliceAnchor: bp.sliceAnchor ?? sliceAnchor } : {}),
+            },
+          });
+        }
+      };
+      collectBranchPlaces(inner);
+      const activeSnap = this.active.length;
+      for (const { node: bNode, place: bp } of branchPlaces) {
+        const conflictIdx = this.active.findIndex(
+          (a, i) =>
+            i < activeSnap &&
+            a.local.id === bp.local.id &&
+            pathsOverlap(a.path, bp.path) &&
+            (mode === "mut" || (i >= this.callMark && a.mode === "mut")) &&
+            !(i >= this.callMark && a.slice && bp.slice),
+        );
+        if (conflictIdx >= 0) {
+          this.emitExclusive(bNode, bp.local, this.active[conflictIdx]!.node, conflictIdx < this.callMark);
+        }
+        if (mode === "mut" && (this.effectiveBorrow(bp.local) === "ref" || this.isReadOnly(bNode))) {
+          this.emit(
+            "E3006",
+            memberNode ?? bNode,
+            `'${bp.local.name}' is borrowed as 'Ref' and cannot be passed as 'Mut' or mutated`,
+            { variable: bp.local.name, kind: "readonly-ref" },
+          );
+        }
+      }
       this.walkPlace(inner);
-      return undefined;
+      for (const { node: bNode, place: bp } of branchPlaces) {
+        this.active.push({
+          local: bp.local,
+          mode,
+          node: bNode,
+          base: false,
+          path: bp.path,
+          slice: bp.slice,
+        });
+        uses.push({
+          local: bp.local,
+          mode,
+          node: bNode,
+          path: bp.path,
+          slice: bp.slice,
+          argIndex,
+          ...(bp.sliceAnchor ? { sliceAnchor: bp.sliceAnchor } : {}),
+        });
+      }
+      return;
     }
 
     // Check active borrows:
@@ -788,7 +887,7 @@ class StrictOwnershipChecker {
       );
     }
 
-    return {
+    uses.push({
       local: place.local,
       mode,
       node: inner,
@@ -796,7 +895,7 @@ class StrictOwnershipChecker {
       slice: place.slice,
       argIndex,
       ...(place.sliceAnchor ? { sliceAnchor: place.sliceAnchor } : {}),
-    };
+    });
   }
 
   private walkAssignLhs(lhs: Node): void {
@@ -822,6 +921,14 @@ class StrictOwnershipChecker {
       );
     }
     const root = this.placeOf(pa.expression);
+    if (!root && !this.isPtrBorrowChain(pa.expression) && this.exprType(pa.expression).k !== "error") {
+      this.emit(
+        "E3008",
+        pa.expression,
+        "Field assignment target must be a local variable, field path, or pointer/resource borrow",
+        { kind: "invalid-borrow-place" },
+      );
+    }
     this.walkPlace(pa.expression);
     const target = this.placeOf(pa);
     if (root) {
@@ -1074,8 +1181,7 @@ class StrictOwnershipChecker {
           const pTy = target.concreteParams[i]?.type;
           const bMode = pTy ? borrowModeOf(pTy) : undefined;
           if (bMode) {
-            const u = this.walkBorrow(arg, bMode, undefined, i);
-            if (u) uses.push(u);
+            this.walkBorrow(arg, bMode, uses, undefined, i);
           } else {
             const innerArg = unwrapParens(arg);
             if (innerArg.kind === SyntaxKind.Identifier) {
@@ -1119,19 +1225,16 @@ class StrictOwnershipChecker {
             this.walkExpr(recvNode, "read");
           }
         } else if (isMutMethod) {
-          const u = this.walkBorrow(recvNode, "mut", pa.name as ts.Identifier);
-          if (u) uses.push(u);
+          this.walkBorrow(recvNode, "mut", uses, pa.name as ts.Identifier);
         } else if (isRefMethod) {
-          const u = this.walkBorrow(recvNode, "ref", pa.name as ts.Identifier);
-          if (u) uses.push(u);
+          this.walkBorrow(recvNode, "ref", uses, pa.name as ts.Identifier);
         } else {
           this.walkExpr(recvNode, "read");
         }
         for (let i = 0; i < call.arguments.length; i++) {
           const a = call.arguments[i]!;
           if (i === 0 && hasRefArg0) {
-            const u = this.walkBorrow(a, "ref", undefined, 0);
-            if (u) uses.push(u);
+            this.walkBorrow(a, "ref", uses, undefined, 0);
           } else {
             this.walkExpr(a, "read");
           }
@@ -1149,6 +1252,7 @@ class StrictOwnershipChecker {
           .find(
             (w) =>
               w.local.id === u.local.id &&
+              w.argIndex !== u.argIndex &&
               (w.mode !== "ref" || u.mode !== "ref") &&
               !(w.slice && u.slice) &&
               pathsOverlap(w.path, u.path),

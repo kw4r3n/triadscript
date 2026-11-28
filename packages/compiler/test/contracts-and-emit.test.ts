@@ -227,7 +227,7 @@ export function okUnknown(x: number): number {
     writeFileSync(
       file,
       `
-import { type Capability, createHostAlloc, ensures, invariant, panic, requires } from "@triad/core";
+import { type Capability, createFakeSpawn, ensures, invariant, panic, requires } from "@triad/core";
 import * as core from "@triad/core";
 
 interface AppLog extends Capability {
@@ -260,8 +260,8 @@ export function pureOk(
 export function capDirect(log: AppLog, ctx: Ctx): void {
   requires(log.ready());
   requires(ctx.log.ready());
-  requires(createHostAlloc() !== undefined);
-  requires(core.createHostAlloc() !== undefined);
+  requires(createFakeSpawn() !== undefined);
+  requires(core.createFakeSpawn() !== undefined);
   void log;
   void ctx;
 }
@@ -689,7 +689,7 @@ test("panic T006", (t: Test) => {
     writeFileSync(
       file,
       [
-        `import { requires, ensures, invariant, panic, test, type Test, type Slice } from "@triad/core";`,
+        `import { requires, ensures, invariant, panic, test, type Test, type Ref, type Slice } from "@triad/core";`,
         `function needPos(x: number): number {`,
         `  requires(x > 0);`, // line 3
         `  return x;`,
@@ -709,7 +709,7 @@ test("panic T006", (t: Test) => {
         `  t.eq(a, b);`, // line 18
         `}`,
         `function makeSlice(xs: readonly number[]): Slice<number> {`,
-        `  return { length: xs.length, get(i: number): number { return xs[i] ?? 0; }, set(_i: number, _v: number): void {}, fill(_v: number): void {}, copyFrom(_src: Slice<number>): void {}, borrowSlice(s: number, e: number): Slice<number> { return makeSlice(xs.slice(s, e)); } };`,
+        `  return { length: xs.length, get(i: number): number { return xs[i] ?? 0; }, set(_i: number, _v: number): void {}, fill(_v: number): void {}, copyFrom(_src: Ref<Slice<number>>): void {}, borrowSlice(s: number, e: number): Slice<number> { return makeSlice(xs.slice(s, e)); } };`,
         `}`,
         `test("t004 pos", () => { needPos(0); });`,
         `test("t005 pos", () => { badEns(5); });`,
@@ -794,10 +794,24 @@ test("standalone works", (t: Test) => {
     // 2. Project with its own node_modules/@triad/core -> project copy wins!
     const projDir = makeTempDir("triad-proj-core-");
     const installedCoreDir = join(projDir, "node_modules", "@triad", "core");
+    const coreSrcDir = join(BUNDLED_CORE_ENTRY, "..");
     mkdirSync(join(installedCoreDir, "src"), { recursive: true });
     writeFileSync(
       join(installedCoreDir, "package.json"),
-      JSON.stringify({ name: "@triad/core", version: "0.0.1-local", type: "module", exports: { ".": "./src/index.ts" } }),
+      JSON.stringify({
+        name: "@triad/core",
+        version: "0.0.1-local",
+        type: "module",
+        exports: { ".": "./src/index.ts", "./internal": "./src/internal.ts" },
+      }),
+    );
+    writeFileSync(
+      join(installedCoreDir, "src", "trap.ts"),
+      readFileSync(join(coreSrcDir, "trap.ts"), "utf8"),
+    );
+    writeFileSync(
+      join(installedCoreDir, "src", "internal.ts"),
+      readFileSync(join(coreSrcDir, "internal.ts"), "utf8"),
     );
     const coreSrc = readFileSync(BUNDLED_CORE_ENTRY, "utf8");
     const customCorePath = join(installedCoreDir, "src", "index.ts");

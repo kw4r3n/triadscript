@@ -95,7 +95,6 @@ int32_t reg_add(int32_t a, int32_t b) { return a + b; }
   OwnedStruct,
   Ring,
   Vec,
-  createHostAlloc,
   i32,
   panic,
   test,
@@ -121,7 +120,7 @@ export function destrRingTrap(a: Alloc): i32 {
 }
 
 test("strict destructuring followed by trap unwinds cleanly without double-free", (t: Test) => {
-  const a = createHostAlloc();
+  const a = t.alloc();
   t.traps("T006", () => { void destrVecTrap(a); });
   t.traps("T006", () => { void destrRingTrap(a); });
 });
@@ -183,7 +182,6 @@ int main(void) {
   OwnedStruct,
   Ring,
   Vec,
-  createHostAlloc,
   f64,
   i32,
   i64,
@@ -246,7 +244,7 @@ async function hugeWorker(p: Port<i32, i32>, h: OwnedStruct<Huge>): Promise<void
 }
 
 test("multi-RingTx/RingRx move args, aligned i64/nested Ring<T>, and >512B classKey unpack", async (t: Test) => {
-  const a = createHostAlloc();
+  const a = t.alloc();
   const { tx: tx1, rx: rx1 } = mkI32Ring(a);
   const { tx: tx2, rx: rx2 } = mkI32Ring(a);
   t.eq(takeTwoRingTx(tx1, tx2), 30);
@@ -292,7 +290,6 @@ test("multi-RingTx/RingRx move args, aligned i64/nested Ring<T>, and >512B class
         `import {
   Arena,
   Pool,
-  createHostAlloc,
   i32,
   test,
   type Alloc,
@@ -314,8 +311,7 @@ function readArenaVal(ar: Mut<Arena>, b: ArenaBuf<i32>): i32 {
   return ar.view(b).get(0);
 }
 
-async function workerPool(port: Port<PoolT<i32>, PoolT<i32>>): Promise<void> {
-  const a = createHostAlloc();
+async function workerPool(port: Port<PoolT<i32>, PoolT<i32>>, a: Alloc): Promise<void> {
   const lp = mkPool(a);
   const lh = lp.insert(i32(777));
   const fp = await port.recv();
@@ -331,8 +327,7 @@ async function workerPool(port: Port<PoolT<i32>, PoolT<i32>>): Promise<void> {
   }
 }
 
-async function workerArena(port: Port<Arena, Arena>): Promise<void> {
-  const a = createHostAlloc();
+async function workerArena(port: Port<Arena, Arena>, a: Alloc): Promise<void> {
   const la = mkArena(a);
   const lb = allocArenaVal(la, i32(555));
   const fa = await port.recv();
@@ -346,13 +341,13 @@ async function workerArena(port: Port<Arena, Arena>): Promise<void> {
 }
 
 test("cross-worker Pool & Arena container IDs never collide in either direction", async (t: Test) => {
-  const a = createHostAlloc();
+  const a = t.alloc();
   const sp = t.spawn();
 
   const pMain = mkPool(a);
   const hMain = pMain.insert(i32(111));
   t.ok(hMain !== undefined);
-  using portP = sp.isolate(workerPool);
+  using portP = sp.isolateWithAlloc(a, workerPool);
   portP.send(pMain);
   const wp = await portP.recv();
   t.ok(wp !== undefined);
@@ -370,7 +365,7 @@ test("cross-worker Pool & Arena container IDs never collide in either direction"
   const aMain = mkArena(a);
   const bMain = allocArenaVal(aMain, i32(333));
   t.ok(bMain !== undefined);
-  using portA = sp.isolate(workerArena);
+  using portA = sp.isolateWithAlloc(a, workerArena);
   portA.send(aMain);
   const wa = await portA.recv();
   t.ok(wa !== undefined);
@@ -993,7 +988,6 @@ int main(void) {
         appPath,
         `import {
   Ptr,
-  createHostAlloc,
   i32,
   test,
   u32,
@@ -1133,7 +1127,7 @@ export function zlibRoundtrip(alloc: Alloc, ffi: Ffi): ZlibSummary {
 }
 
 test("system zlib FFI checksums, compress/uncompress round-trip, and constants", (t: Test) => {
-  const res = zlibRoundtrip(createHostAlloc(), t.ffi());
+  const res = zlibRoundtrip(t.alloc(), t.ffi());
   t.eq(res.crc, 0xcbf43926n);
   t.eq(res.adler, 0x11e60398n);
   t.ok(res.bound >= 32n && res.bound <= 64n);
@@ -1238,7 +1232,7 @@ export function bad(ffi: Ffi): f64 {
   }, 60_000);
 
   test("9. Transfer token reclamation idempotency, inst=undefined SAB fallback, and partial unpackTransferMessage safety (JS + real C TriadRing*)", async () => {
-    const core = await import("@triad/core");
+    const core = { ...(await import("@triad/core")), ...(await import("@triad/core/internal")) };
 
     // 1. inst === undefined COI SharedArrayBuffer fallback decrements ctrl[32] exactly once (idempotent on repeat calls).
     const sab = new SharedArrayBuffer(256);
@@ -1434,7 +1428,7 @@ int32_t rec_sum_mut(MutA *a) {
       const entry = join(dir, "rec_app.ts");
       writeFileSync(
         entry,
-        `import { Ptr, Resource, createHostAlloc, i32, test, type Alloc, type Ffi, type Test } from "@triad/core";
+        `import { Ptr, Resource, i32, test, type Alloc, type Ffi, type Test } from "@triad/core";
 import { rec_free_list, rec_make_list, rec_sum_mut, type MutA, type MutB, type RecNode } from "c:reclib:reclib.h";
 
 function freeList(ffi: Ffi, p: Ptr<RecNode>): void {
@@ -1471,7 +1465,7 @@ function testMutual(alloc: Alloc, ffi: Ffi): i32 {
 test("self-referential and mutually recursive Ptr<CStruct>", (t: Test) => {
   const ffi = t.ffi();
   t.eq(sumList(ffi), 42);
-  t.eq(testMutual(createHostAlloc(), ffi), 42);
+  t.eq(testMutual(t.alloc(), ffi), 42);
 });
 `,
         "utf8",
@@ -1541,7 +1535,7 @@ export function okManagedResource(alloc: Alloc): number {
       }
 
       // Runtime defense-in-depth in @triad/core makeManagedResource
-      const core = await import("@triad/core");
+      const core = { ...(await import("@triad/core")), ...(await import("@triad/core/internal")) };
       const fakeHandle = { [core.NATIVE_HANDLE_SYMBOL]: true, tag: 1 };
       let cleaned = 0;
       const rOwned = core.Resource.own(fakeHandle, () => { cleaned++; });
@@ -1610,7 +1604,7 @@ int32_t cb1_invoke_nested(int32_t (*cb)(int32_t), int32_t x) { return cb(x); }
       const entry = join(dir, "opt1_app.ts");
       writeFileSync(
         entry,
-        `import { Ptr, Resource, Vec, cCallRt, cfn, createHostAlloc, i32, panic, test, type Alloc, type Ffi, type Mut, type Test } from "@triad/core";
+        `import { Ptr, Resource, Vec, cCallRt, cfn, i32, panic, test, type Alloc, type Ffi, type Mut, type Test } from "@triad/core";
 import { cb1_invoke, cb1_invoke_nested } from "c:cbopt1:cbopt1.h";
 
 function mkVec(alloc: Alloc): Vec<i32> {
@@ -1660,7 +1654,7 @@ function callNested(ffi: Ffi, x: i32): i32 {
 }
 
 test("cCall immediately unwinds on synchronous cfn trap, leaves Mut untouched, and keeps bus clean", (t: Test) => {
-  const alloc = createHostAlloc();
+  const alloc = t.alloc();
   const ffi = t.ffi();
   using out = mkVec(alloc);
 
@@ -1711,7 +1705,7 @@ test("cCall immediately unwinds on synchronous cfn trap, leaves Mut untouched, a
       const file = join(dir, "rtbox_idem.ts");
       writeFileSync(
         file,
-        `import { Vec, createHostAlloc, f32, i32, rtAudioKernel, test, usize, type Alloc, type Mut, type Slice, type Test } from "@triad/core";
+        `import { Vec, f32, i32, rtAudioKernel, test, usize, type Alloc, type Mut, type Slice, type Test } from "@triad/core";
 
 function mkState(alloc: Alloc): Vec<f32> {
   "use owned";
@@ -1738,7 +1732,7 @@ const gainK = rtAudioKernel(renderGain);
 const trapK = rtAudioKernel(renderTrapOob);
 
 test("kernel.free idempotency matches across C and Wasm, render after free traps T008, and RT trap silences output", (t: Test) => {
-  const alloc = createHostAlloc();
+  const alloc = t.alloc();
   const out = new Float32Array(4);
 
   // kernel.free twice
@@ -1942,7 +1936,7 @@ int main(void) {
   }, 45_000);
 
   test("14. SuppressedError recursive unwrapping in asTrap()/isTrap() + await using & for (await using ...) trap hooks", async () => {
-    const core = await import("@triad/core");
+    const core = { ...(await import("@triad/core")), ...(await import("@triad/core/internal")) };
     const t1 = new core.Trap("T001", "first trap");
     const t2 = new core.Trap("T002", "second trap");
     const t3 = new core.Trap("T006", "third trap");
@@ -2166,7 +2160,7 @@ export function trySpawn(sp: Spawn, p: Port<i32, i32>): void {
   }, 20_000);
 
   test("16. load()/stop() nativeInstances cleanup, multi-instance FakeSpawn, mid-pack failure rollback (C & Wasm), Port.recv() queued trap cleanup, cycle detection, and pre-unpack worker reclaim", async () => {
-    const core = await import("@triad/core");
+    const core = { ...(await import("@triad/core")), ...(await import("@triad/core/internal")) };
     const getGlobalState = () =>
       (globalThis as unknown as Record<symbol, { nativeInstances: Set<unknown> } | undefined>)[
         Symbol.for("triad.globalTransferState")
@@ -2402,8 +2396,16 @@ export function pushOne(v: Mut<Vec<i32>>, x: i32): void {
       {
         const { Worker, MessageChannel } = await import("node:worker_threads");
         const corePath = join(process.cwd(), "packages/core/src/index.ts");
+        const coreInternalPath = join(process.cwd(), "packages/core/src/internal.ts");
         const wPath = join(dir, "fail_worker.mjs");
-        writeFileSync(wPath, renderNodeWorkerBootstrapModule(pathToFileURL(corePath).href), "utf8");
+        writeFileSync(
+          wPath,
+          renderNodeWorkerBootstrapModule(
+            pathToFileURL(corePath).href,
+            pathToFileURL(coreInternalPath).href,
+          ),
+          "utf8",
+        );
         const sab = new SharedArrayBuffer(256);
         const ctrl = new Int32Array(sab, 0, 40);
         Atomics.store(ctrl, 32, 2);
@@ -2591,7 +2593,7 @@ export function sizes(ffi: Ffi): usize {
   }, 20_000);
 
   test("18. Review hardening: Option 1 cleanup cCall/clobber/pthread-unwind, tight-stack cfn T006, Wasm txPort/rxPort rollback, C packHandle JS reentrancy, worker pre-unpack C Ring reclaim, -Wl comma injection, Resource({get}=r)/nested-handle, registry preferred routing, and --expose-gc RtAudioBox survival", async () => {
-    const core = await import("@triad/core");
+    const core = { ...(await import("@triad/core")), ...(await import("@triad/core/internal")) };
 
     // 1. P2 #14: sanitizeLdflags blocks -Wl comma injection and leading-dash args
     expect(
@@ -2957,8 +2959,16 @@ export const toneK = rtAudioKernel(renderTone);
       };
       const cPair = consumeC(capp.exports.makePair(capp.createHostCaps().alloc));
       const corePath = join(process.cwd(), "packages/core/src/index.ts");
+      const coreInternalPath = join(process.cwd(), "packages/core/src/internal.ts");
       const wPath = join(dir, "c_ring_fail_worker.mjs");
-      writeFileSync(wPath, renderNodeWorkerBootstrapModule(pathToFileURL(corePath).href), "utf8");
+      writeFileSync(
+        wPath,
+        renderNodeWorkerBootstrapModule(
+          pathToFileURL(corePath).href,
+          pathToFileURL(coreInternalPath).href,
+        ),
+        "utf8",
+      );
       const origReclaim = cinst[core.RECLAIM_RING_TOKEN_SYMBOL] as (tok: unknown) => void;
       const origOwns = cinst[core.OWNS_HANDLE_SYMBOL] as (h: unknown) => boolean;
       const origPack = cinst[core.PACK_HANDLE_SYMBOL] as (h: unknown, tl: unknown[]) => unknown;

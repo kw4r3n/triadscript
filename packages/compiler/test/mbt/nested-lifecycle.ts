@@ -1,5 +1,6 @@
 // Suite 2B: Nested OwnedStruct, readonly OwnedStruct sliceEpoch-only bump, Option/Result atomic moves & JS getter reentrancy
-import { createHostAlloc, trap, type OwnedStruct, type Slice, type Vec } from "@triad/core";
+import { trap, type OwnedStruct, type Slice, type Vec } from "@triad/core";
+import { createHostAlloc } from "@triad/core/internal";
 import type { NativeAddon } from "../../src/index.ts";
 import {
   captureOutcome,

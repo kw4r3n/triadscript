@@ -1357,12 +1357,25 @@ function createTypeAnalyzer(host: TsProjectHost) {
   };
 
   const hasNonDeterministicType = makeCachedTypePredicate((root, seen, cache) => {
-    const check = (t: Type): boolean => {
+    const check = (t: Type, depth = 0): boolean => {
+      if (depth > MAX_TYPE_WALK_DEPTH) return false;
       const hit = cache.get(t.id);
       if (hit !== undefined) return hit;
       if (seen.has(t.id)) return false;
       seen.add(t.id);
-      if ((t.flags & (TypeFlags.Object | TypeFlags.UnionOrIntersection)) === 0) return false;
+      const next = (c: Type): boolean => check(c, depth + 1);
+      if (t.isUnionType() || t.isIntersectionType()) {
+        return (t.getTypes() ?? []).some(next);
+      }
+      if (isWrapperType(t)) {
+        const base = checker.getBaseConstraintOfType(t);
+        if (base) return next(base);
+        if (t.isConditionalType()) {
+          return next(t.getTrueType()) || next(t.getFalseType());
+        }
+        return false;
+      }
+      if ((t.flags & TypeFlags.Object) === 0) return false;
       const ownerSym = getOwnerSymbol(t);
       if (
         ownerSym &&
@@ -1379,18 +1392,13 @@ function createTypeAnalyzer(host: TsProjectHost) {
       ) {
         return true;
       }
-      if ((t.flags & TypeFlags.Object) !== 0) {
-        for (const marker of NON_DETERMINISTIC_CORE_MARKERS) {
-          const prop = checker.getPropertyOfType(t, marker);
-          if (prop && prop.declarations.some((d) => isTriadCorePath(d.path))) {
-            return true;
-          }
+      for (const marker of NON_DETERMINISTIC_CORE_MARKERS) {
+        const prop = checker.getPropertyOfType(t, marker);
+        if (prop && prop.declarations.some((d) => isTriadCorePath(d.path))) {
+          return true;
         }
       }
-      if (t.isUnionType() || t.isIntersectionType()) {
-        return (t.getTypes() ?? []).some(check);
-      }
-      return someObjectChildType(t, { includeBaseTypes: true, includeSignatures: "full-with-predicate" }, check);
+      return someObjectChildType(t, { includeBaseTypes: true, includeSignatures: "full-with-predicate" }, next);
     };
     return check(root);
   });
@@ -1567,8 +1575,14 @@ function createTypeAnalyzer(host: TsProjectHost) {
         return false;
       }
 
-      // Plain record / interface: every property (no getters/setters) and index value must be Send.
-      for (const prop of checker.getPropertiesOfType(t)) {
+      // Plain record / interface: reject empty object types (`{}`, empty interfaces, `Record<never, never>`, etc.)
+      // because TS treats them as top-like supertypes accepting Capabilities, functions, and arbitrary non-Send objects.
+      const props = checker.getPropertiesOfType(t);
+      const idxs = checker.getIndexInfosOfType(t);
+      if (props.length === 0 && idxs.length === 0) {
+        return false;
+      }
+      for (const prop of props) {
         if (
           prop.declarations.some(
             (d) => d.kind === SyntaxKind.GetAccessor || d.kind === SyntaxKind.SetAccessor,
@@ -1579,7 +1593,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
         const pt = safeGetTypeOfSymbol(prop);
         if (pt && !check(pt)) return false;
       }
-      for (const idx of checker.getIndexInfosOfType(t)) {
+      for (const idx of idxs) {
         if (!check(idx.valueType)) return false;
       }
       return true;
@@ -1588,6 +1602,17 @@ function createTypeAnalyzer(host: TsProjectHost) {
   });
 
   const hasNonDeterministicSignature = (fnDecl: Node): boolean => {
+    if ("typeParameters" in fnDecl) {
+      const tps = (fnDecl as ast.SignatureDeclaration).typeParameters;
+      if (tps) {
+        for (const tp of tps) {
+          if (tp.constraint) {
+            const ct = safeGetTypeFromTypeNode(tp.constraint);
+            if (ct && hasNonDeterministicType(ct)) return true;
+          }
+        }
+      }
+    }
     for (const sig of getAllFunctionSignatures(fnDecl)) {
       if (someSignatureType(sig, "full-with-predicate", hasNonDeterministicType)) {
         return true;

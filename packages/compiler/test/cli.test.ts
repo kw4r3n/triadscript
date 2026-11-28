@@ -382,10 +382,20 @@ test("subprocess clean", (t: Test) => {
     // 1. Project-local node_modules/@triad/core with .ts entry in REAL Node subprocess (no ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING)
     const nmTsDir = makeTempDir("triad-cli-nm-ts-");
     const nmTsCore = join(nmTsDir, "node_modules", "@triad", "core");
+    const coreSrcDir = join(BUNDLED_CORE_ENTRY, "..");
     mkdirSync(join(nmTsCore, "src"), { recursive: true });
     writeFileSync(
       join(nmTsCore, "package.json"),
-      JSON.stringify({ name: "@triad/core", type: "module", exports: { ".": "./src/index.ts" } }),
+      JSON.stringify({
+        name: "@triad/core",
+        type: "module",
+        exports: { ".": "./src/index.ts", "./internal": "./src/internal.ts" },
+      }),
+    );
+    writeFileSync(join(nmTsCore, "src", "trap.ts"), readFileSync(join(coreSrcDir, "trap.ts"), "utf8"));
+    writeFileSync(
+      join(nmTsCore, "src", "internal.ts"),
+      readFileSync(join(coreSrcDir, "internal.ts"), "utf8"),
     );
     writeFileSync(
       join(nmTsCore, "src", "index.ts"),
@@ -413,15 +423,31 @@ test("subprocess clean", (t: Test) => {
       JSON.stringify({
         name: "@triad/core",
         type: "module",
-        exports: { ".": { types: "./dist/index.d.ts", import: "./dist/index.js" } },
+        exports: {
+          ".": { types: "./dist/index.d.ts", import: "./dist/index.js" },
+          "./internal": { import: "./dist/internal.js" },
+        },
       }),
     );
-    const coreJs = transformSync(readFileSync(BUNDLED_CORE_ENTRY, "utf8"), {
-      loader: "ts",
+    const { buildSync } = await import("esbuild");
+    const coreJs = buildSync({
+      entryPoints: [BUNDLED_CORE_ENTRY],
+      bundle: true,
       format: "esm",
+      platform: "node",
       target: "es2024",
-    }).code;
+      write: false,
+    }).outputFiles![0]!.text;
+    const coreInternalJs = buildSync({
+      entryPoints: [join(coreSrcDir, "internal.ts")],
+      bundle: true,
+      format: "esm",
+      platform: "node",
+      target: "es2024",
+      write: false,
+    }).outputFiles![0]!.text;
     writeFileSync(join(builtCore, "dist", "index.js"), `${coreJs}\nexport const CORE_KIND = "built-js";\n`);
+    writeFileSync(join(builtCore, "dist", "internal.js"), coreInternalJs);
     writeFileSync(
       join(builtCore, "dist", "index.d.ts"),
       `export interface Pos { readonly file: string; readonly line: number; readonly col: number; }

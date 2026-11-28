@@ -1,9 +1,12 @@
 // Shared private-cache, toolchain command parsing, and atomic compilation helpers for C (Node-API) and Wasm builders.
 // Intentionally has zero ts-host.ts / typescript/unstable dependency so standalone build/load workers stay lightweight.
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   lstatSync,
   mkdirSync,
+  readFileSync,
   readdirSync,
   realpathSync,
   renameSync,
@@ -284,4 +287,131 @@ export function runAtomicCachedCompile(params: {
     }
     if (!renamed) rmSync(tmpOut, { force: true });
   }
+}
+
+const MAX_TOOL_VER_CACHE = 64;
+const toolVersionCache = new Map<string, string>();
+
+/** Clears the process-local tool version fingerprint cache (for tests and cache resets). */
+export function clearToolVersionCache(): void {
+  toolVersionCache.clear();
+}
+
+/**
+ * Returns a stable version fingerprint for a compiler/linker binary (e.g. `cc --version`,
+ * `clang --version`, `wasm-ld --version`), cached per process so cache keys invalidate across
+ * toolchain upgrades without spawning on every call. Never throws on missing/custom tools.
+ */
+export function getToolVersionFingerprint(bin: string, args: readonly string[] = []): string {
+  const key = `${bin}\0${args.join("\0")}`;
+  const cached = toolVersionCache.get(key);
+  if (cached !== undefined) return cached;
+  let fp = "";
+  try {
+    const out = execFileSync(bin, [...args, "--version"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 10_000,
+    });
+    fp = out
+      .split(/\r?\n/)
+      .slice(0, 2)
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .join(" | ");
+  } catch {
+    try {
+      const st = statSync(bin);
+      if (st.isFile()) fp = `stat:${st.size}:${st.mtimeMs}`;
+    } catch {
+      fp = "";
+    }
+  }
+  if (!toolVersionCache.has(key) && toolVersionCache.size >= MAX_TOOL_VER_CACHE) {
+    const first = toolVersionCache.keys().next().value;
+    if (first !== undefined) toolVersionCache.delete(first);
+  }
+  toolVersionCache.set(key, fp);
+  return fp;
+}
+
+const INCLUDE_RE = /^\s*#\s*include\s*([<"])([^>"]+)[>"]/gm;
+const MAX_FINGERPRINTED_HEADERS = 128;
+
+function extractIncludeDirs(cflags: readonly string[]): string[] {
+  const dirs: string[] = [];
+  for (let i = 0; i < cflags.length; i++) {
+    const f = cflags[i]!;
+    if (f === "-I" || f === "-isystem" || f === "-iquote") {
+      const next = cflags[++i];
+      if (next) dirs.push(resolve(next));
+    } else if (f.startsWith("-I") && f.length > 2) {
+      dirs.push(resolve(f.slice(2)));
+    } else if (f.startsWith("-isystem") && f.length > 8) {
+      dirs.push(resolve(f.slice(8)));
+    } else if (f.startsWith("-iquote") && f.length > 7) {
+      dirs.push(resolve(f.slice(7)));
+    }
+  }
+  return dirs;
+}
+
+/**
+ * Fingerprints all C header files referenced by `#include` directives in `cSource` (and
+ * transitively inside headers located under `-I`/`-isystem`/`-iquote` dirs in `cflags`) by
+ * canonical path + SHA-256 content hash so header edits invalidate both `headercheck` and native caches.
+ */
+export function fingerprintCIncludes(cSource: string, cflags: readonly string[]): string {
+  const incDirs = extractIncludeDirs(cflags);
+  if (incDirs.length === 0) return "";
+  const hash = createHash("sha256");
+  const visitedFiles = new Set<string>();
+  const queue: { readonly header: string; readonly fromDir?: string }[] = [];
+
+  const enqueueIncludes = (text: string, fromDir?: string): void => {
+    INCLUDE_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = INCLUDE_RE.exec(text)) !== null) {
+      const hdr = m[2];
+      if (hdr) queue.push({ header: hdr, ...(fromDir && m[1] === '"' ? { fromDir } : {}) });
+    }
+  };
+
+  enqueueIncludes(cSource);
+  let count = 0;
+  while (queue.length > 0 && count < MAX_FINGERPRINTED_HEADERS) {
+    const item = queue.shift()!;
+    const searchDirs = item.fromDir ? [item.fromDir, ...incDirs] : incDirs;
+    for (const dir of searchDirs) {
+      const cand = resolve(dir, item.header);
+      if (!existsSync(cand)) continue;
+      let st;
+      try {
+        st = statSync(cand);
+      } catch {
+        continue;
+      }
+      if (!st.isFile()) continue;
+      const real = safeRealpath(cand);
+      if (visitedFiles.has(real)) break;
+      visitedFiles.add(real);
+      count++;
+      try {
+        const bytes = readFileSync(real);
+        hash.update(real);
+        hash.update("\0");
+        hash.update(String(st.size));
+        hash.update("\0");
+        hash.update(bytes);
+        hash.update("\0");
+        if (bytes.length <= 256 * 1024) {
+          enqueueIncludes(bytes.toString("utf8"), resolve(real, ".."));
+        }
+      } catch {
+        // Ignore unreadable header during fingerprinting; compiler will report if needed.
+      }
+      break;
+    }
+  }
+  return count > 0 ? hash.digest("hex") : "";
 }

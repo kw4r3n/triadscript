@@ -764,7 +764,8 @@ export function badManagedBoundary(alloc: Alloc, r: Ref<Vec<f32>>): void {
     writeFileSync(
       file,
       `
-import { Vec, createHostAlloc, test, type Alloc, type Mut, type Slice, type f32, type usize } from "@triad/core";
+import { Vec, test, type Alloc, type Mut, type Slice, type f32, type usize } from "@triad/core";
+declare function hostAlloc(): Alloc;
 
 function makeVec(alloc: Alloc): Vec<f32> {
   "use owned";
@@ -803,7 +804,7 @@ export function badMoveInBorrowSliceBound(alloc: Alloc): void {
   takeMutSlice(v.borrowSlice(0, consume(v)));
 }
 
-const leakedGlobal = makeVec(createHostAlloc());
+const leakedGlobal = makeVec(hostAlloc());
 export function useLeakedGlobal(): number {
   return leakedGlobal.length;
 }
@@ -1236,14 +1237,15 @@ export function badManagedUnionAndOptionalBypasses(
     writeFileSync(
       badOwnedFile,
       `
-import { Vec, createHostAlloc, type Alloc, type i32 } from "@triad/core";
+import { Vec, type Alloc, type i32 } from "@triad/core";
+declare function hostAlloc(): Alloc;
 
 function makeVec(alloc: Alloc): Vec<i32> {
   "use owned";
   return Vec.filled<i32>(alloc, 4, 1);
 }
 
-export default makeVec(createHostAlloc());
+export default makeVec(hostAlloc());
 `,
     );
     const badOwnedRes = checkFile(badOwnedFile);
@@ -1254,14 +1256,15 @@ export default makeVec(createHostAlloc());
     writeFileSync(
       badBorrowFile,
       `
-import { Vec, createHostAlloc, type Alloc, type i32 } from "@triad/core";
+import { Vec, type Alloc, type i32 } from "@triad/core";
+declare function hostAlloc(): Alloc;
 
 function makeVec(alloc: Alloc): Vec<i32> {
   "use owned";
   return Vec.filled<i32>(alloc, 4, 1);
 }
 
-export default makeVec(createHostAlloc()).borrowSlice(0, 2);
+export default makeVec(hostAlloc()).borrowSlice(0, 2);
 `,
     );
     const badBorrowRes = checkFile(badBorrowFile);
