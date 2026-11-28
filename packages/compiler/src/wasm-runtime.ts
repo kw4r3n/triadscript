@@ -6,6 +6,7 @@ import {
   cLayoutKey,
   canonicalStrictTypeKey,
   handleT,
+  isMaterializableHandleType,
   isOwnedStrictType,
   optionT,
   unwrapBorrow,
@@ -29,6 +30,8 @@ export const PACK_HANDLE_SYMBOL = Symbol.for("triad.packHandle");
 export const UNPACK_HANDLE_SYMBOL = Symbol.for("triad.unpackHandle");
 export const RECLAIM_RING_TOKEN_SYMBOL = Symbol.for("triad.reclaimRingToken");
 export const RT_KERNEL_SYMBOL = Symbol.for("triad.rtKernel");
+export const MATERIALIZE_NATIVE_SYMBOL = Symbol.for("triad.materializeNative");
+export const DISPOSE_IF_OWNED_SYMBOL = Symbol.for("triad.disposeIfOwned");
 
 export interface AllocLeakSite {
   readonly bytes: number;
@@ -70,6 +73,8 @@ export type NativeInstance = {
   readonly [UNPACK_HANDLE_SYMBOL]?: (token: unknown) => unknown;
   readonly [RECLAIM_RING_TOKEN_SYMBOL]?: (token: unknown) => void;
   readonly [RT_KERNEL_SYMBOL]?: (id: string) => unknown;
+  readonly [MATERIALIZE_NATIVE_SYMBOL]?: (nativeKey: string, payload: unknown) => unknown;
+  readonly [DISPOSE_IF_OWNED_SYMBOL]?: (handle: unknown) => void;
   readonly triad_live_allocs: () => number;
   readonly triad_live_managed_handles: () => number;
   readonly triad_check_slice_overlap: (
@@ -3383,6 +3388,101 @@ function buildWasmInstanceRuntime(
         };
       };
 
+      const disposeIfOwnedFn = (val: unknown): void => {
+        const h = unwrapHandle(val);
+        if (!h || h.ctx !== ctx || h.isView || !h.alive) return;
+        h.alive = false;
+        const prevPtr = h.payloadPtr;
+        h.payloadPtr = 0;
+        h.ctx.exports.triad_wasm_add_managed_handles(-BigInt(h.ownedAllocs));
+        h.ownedAllocs = 0;
+        h.ctx.finalizer.unregister(h);
+        if (prevPtr !== 0) {
+          h.ctx.exports.triad_wasm_drop_by_layout(h.layoutId, prevPtr);
+          h.ctx.exports.triad_wasm_free(prevPtr);
+        }
+      };
+
+      const materializeNativeFn = (nativeKey: unknown, payload: unknown): unknown => {
+        if (typeof nativeKey !== "string") {
+          return throwTrap("T003", "expected string nativeKey for materializeNative");
+        }
+        const cid = Object.hasOwn(schema.handleClassIdByKey, nativeKey)
+          ? schema.handleClassIdByKey[nativeKey]
+          : undefined;
+        if (cid === undefined) {
+          return throwTrap("T003", `unknown native handle classKey '${nativeKey}'`);
+        }
+        const hc = schema.handleClasses[cid]!;
+        if (!isMaterializableHandleType(hc.ty)) {
+          return throwTrap("T003", `handle class '${nativeKey}' cannot be materialized`);
+        }
+        if (hc.kind === "vec" && hc.ty.k === "vec") {
+          if (!Array.isArray(payload)) {
+            return throwTrap("T003", "expected array payload for Vec materialization");
+          }
+          const len = payload.length;
+          const elemTy = hc.ty.elem;
+          const validatedElems = new Array<unknown>(len);
+          for (let i = 0; i < len; i++) {
+            validatedElems[i] = validateJsValue(elemTy, payload[i], null);
+          }
+          const elemSize = meta[hc.elemSizeIdx!]!;
+          const payloadSize = meta[hc.payloadSizeIdx]!;
+          const srcBytes = len * elemSize;
+          if (srcBytes >= 4294967296) {
+            return throwTrap("T006", "allocation size overflow");
+          }
+          const restoreFn = exports[`triad_wv_${hc.layoutId}_restore`] as (
+            dst: number,
+            src: number,
+            l: number,
+            c: number,
+          ) => void;
+          return withScratch2(Math.max(1, srcBytes), payloadSize, (srcPtr, dstPtr) => {
+            if (srcBytes > 0) getU8().fill(0, srcPtr, srcPtr + srcBytes);
+            for (let i = 0; i < len; i++) {
+              writeValidatedValue(elemTy, (srcPtr + i * elemSize) >>> 0, validatedElems[i]);
+            }
+            getU8().fill(0, dstPtr, dstPtr + payloadSize);
+            restoreFn(dstPtr, srcPtr, len, len);
+            checkTrap();
+            return wrapRootHandle(hc, dstPtr);
+          });
+        }
+        if (hc.kind === "ownedStruct" && hc.ty.k === "record") {
+          if (typeof payload !== "object" || payload === null) {
+            return throwTrap("T003", "expected object payload for OwnedStruct materialization");
+          }
+          const recTy = hc.ty;
+          const obj = payload as Record<string, unknown>;
+          const pendingMoves: WasmHandleState[] = [];
+          const validatedFields: unknown[] = [];
+          for (const f of recTy.fields) {
+            validatedFields.push(validateJsValue(f.type, obj[f.name], pendingMoves));
+          }
+          for (const mh of pendingMoves) {
+            if (mh.isView || !mh.alive) {
+              return throwTrap("T008", "use of moved, disposed, or borrowed native handle");
+            }
+          }
+          const spec = layoutMetaOf(recTy).spec as Extract<WasmLayoutMetaSpec, { readonly k: "record" }>;
+          const payloadSize = meta[hc.payloadSizeIdx]!;
+          return withScratch(payloadSize, (tmpPtr) => {
+            getU8().fill(0, tmpPtr, tmpPtr + payloadSize);
+            for (let i = 0; i < recTy.fields.length; i++) {
+              writeValidatedValue(
+                recTy.fields[i]!.type,
+                (tmpPtr + meta[spec.fieldOffsetIdxs[i]!]!) >>> 0,
+                validatedFields[i],
+              );
+            }
+            return wrapRootHandle(hc, tmpPtr);
+          });
+        }
+        return throwTrap("T003", `handle class '${nativeKey}' cannot be materialized`);
+      };
+
       defineHookSym(LIVE_ALLOCS_SYMBOL, liveAllocsFn);
       defineHookSym(LIVE_MANAGED_HANDLES_SYMBOL, liveManagedHandlesFn);
       defineHookSym(CHECK_SLICE_OVERLAP_SYMBOL, triad_check_slice_overlap);
@@ -3399,6 +3499,8 @@ function buildWasmInstanceRuntime(
       defineHookSym(UNPACK_HANDLE_SYMBOL, unpackHandleFn);
       defineHookSym(RECLAIM_RING_TOKEN_SYMBOL, reclaimRingTokenFn);
       defineHookSym(RT_KERNEL_SYMBOL, rtKernelFn);
+      defineHookSym(MATERIALIZE_NATIVE_SYMBOL, materializeNativeFn);
+      defineHookSym(DISPOSE_IF_OWNED_SYMBOL, disposeIfOwnedFn);
 
       const userFnNames = new Set(schema.fns.map((fn) => fn.name));
       if (!userFnNames.has("triad_live_allocs")) {

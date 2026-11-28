@@ -31,9 +31,10 @@ export {
   type EmitCCoreOptions,
   type EmittedCCoreBundle,
 } from "./emit-c-core.ts";
-export { emitNodeAddonC } from "./emit-c-napi.ts";
+export { emitNodeAddonC, type EmitNodeAddonOptions } from "./emit-c-napi.ts";
 export {
   emitWasmBundle,
+  type EmitWasmBundleOptions,
   type EmittedWasmBundle,
   type WasmFnParamSchema,
   type WasmFnSchema,
@@ -43,6 +44,12 @@ export {
   type WasmModuleSchema,
   type WasmRtAudioKernelSchema,
 } from "./emit-c-wasm.ts";
+export {
+  emitGenDesc,
+  resolveGenDescFromTypeNode,
+  type GenDescResolveResult,
+} from "./gendesc.ts";
+export type { ForAllCallInfo } from "./contracts.ts";
 export {
   CTypeRegistry,
   cFieldName,
@@ -79,8 +86,10 @@ export {
   CONSUME_OWNED_STRUCT_SYMBOL,
   DEFAULT_PRUNE_MAX_AGE_MS,
   DEFAULT_PRUNE_MAX_ENTRIES,
+  DISPOSE_IF_OWNED_SYMBOL,
   LIVE_ALLOCS_SYMBOL,
   LIVE_MANAGED_HANDLES_SYMBOL,
+  MATERIALIZE_NATIVE_SYMBOL,
   NATIVE_CFLAGS,
   NativeBuildError,
   OWNS_HANDLE_SYMBOL,

@@ -3,6 +3,7 @@
 import {
   canonicalStrictTypeKey,
   handleT,
+  isMaterializableHandleType,
   isOwnedStrictType,
   isOwnedStructReadonlyCompat,
   optionT,
@@ -11,6 +12,8 @@ import {
   vecT,
   type StrictType,
 } from "./strict-types.ts";
+
+export { isMaterializableHandleType };
 import type { CTypeRegistry } from "./emit-c-types.ts";
 
 type HandleKind = "vec" | "slice" | "pool" | "arena" | "ownedStruct" | "chandle" | "ringTx" | "ringRx";

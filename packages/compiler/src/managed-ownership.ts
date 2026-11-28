@@ -374,17 +374,17 @@ function isSyncExemptCallback(ctx: StrictCheckContext, fnNode: Node): boolean {
   ) {
     return true;
   }
-  // 2. `t.traps(code, () => ...)` and `t.withAllocBudget(opts, () => ...)` on `@triad/core` `Test` (synchronous callbacks)
-  if (
-    call.arguments[1] === cur &&
-    callee.kind === SyntaxKind.PropertyAccessExpression &&
-    ((callee as ts.PropertyAccessExpression).name.text === "traps" ||
-      (callee as ts.PropertyAccessExpression).name.text === "withAllocBudget")
-  ) {
-    const recvTy = ctx.host.getTypeAtLocation(unwrapParens((callee as ts.PropertyAccessExpression).expression));
-    const recvSym = recvTy?.getSymbol();
-    if (recvSym?.name === "Test" && ctx.isTopLevelCoreExport(recvSym)) {
-      return true;
+  // 2. `t.traps(code, () => ...)`, `t.withAllocBudget(opts, () => ...)` (arg 1), and `t.forAll((...) => ...)` (arg 0) on `@triad/core` `Test` (synchronous callbacks)
+  if (callee.kind === SyntaxKind.PropertyAccessExpression) {
+    const mName = (callee as ts.PropertyAccessExpression).name.text;
+    const isTestSyncCb =
+      (call.arguments[1] === cur && (mName === "traps" || mName === "withAllocBudget")) ||
+      (call.arguments[0] === cur && mName === "forAll");
+    if (isTestSyncCb) {
+      const recvTy = ctx.host.getTypeAtLocation(unwrapParens((callee as ts.PropertyAccessExpression).expression));
+      if (recvTy !== undefined && ctx.ta.isTriadTestType(recvTy)) {
+        return true;
+      }
     }
   }
   return false;

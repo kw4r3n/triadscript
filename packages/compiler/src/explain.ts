@@ -400,6 +400,24 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
       "misplaced-test": "Move nested or conditional 'test(...)' calls to module top level.",
     },
   ),
+  e(
+    "E6004",
+    "P2",
+    "Invalid 't.forAll(...)' call",
+    "'t.forAll(fn, opts?)' requires a direct inline non-async, non-generic function literal with at least one explicitly annotated generatable parameter and 1 to 2 non-spread arguments.",
+    "Pass an inline synchronous arrow or function expression '(x: i32, ...) => ...' with explicit generatable parameter types (and optional '{ runs?, seed?, maxRejections? }').",
+    {
+      arity: "Pass 1 or 2 non-spread arguments (fn, opts?) to 't.forAll(...)'.",
+      "not-inline-fn": "Pass a direct inline arrow or function expression literal to 't.forAll(...)'.",
+      async: "'t.forAll(...)' only supports synchronous predicates; remove 'async'.",
+      generator: "'t.forAll(...)' does not support generator functions.",
+      generic: "'t.forAll(...)' predicate cannot have generic type parameters.",
+      "no-params": "'t.forAll(...)' predicate must declare at least one parameter.",
+      "unsupported-param": "'t.forAll(...)' does not support 'this', rest ('...'), optional ('?'), or default-value parameters.",
+      "unannotated-param": "Add an explicit type annotation to every 't.forAll(...)' parameter.",
+      "not-generatable": "Use a supported generatable type (i8..f64, i64/u64, boolean, string, null/undefined, string literal union, record, tuple, Array/ReadonlyArray/Set/Map, Result/tagged union, Vec, Ref/Mut<Slice|Vec|OwnedStruct>, OwnedStruct).",
+    },
+  ),
 
   // P1 Project Configuration & Ambient C Declarations
   e(

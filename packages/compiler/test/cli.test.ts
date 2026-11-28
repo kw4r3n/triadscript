@@ -394,6 +394,10 @@ test("subprocess clean", (t: Test) => {
     );
     writeFileSync(join(nmTsCore, "src", "trap.ts"), readFileSync(join(coreSrcDir, "trap.ts"), "utf8"));
     writeFileSync(
+      join(nmTsCore, "src", "arbitrary.ts"),
+      readFileSync(join(coreSrcDir, "arbitrary.ts"), "utf8"),
+    );
+    writeFileSync(
       join(nmTsCore, "src", "internal.ts"),
       readFileSync(join(coreSrcDir, "internal.ts"), "utf8"),
     );

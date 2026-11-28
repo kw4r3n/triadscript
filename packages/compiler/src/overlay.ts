@@ -42,6 +42,9 @@ import {
   type ContractCapCheck,
   type ContractMutCheck,
   type CoreMemberDestructCheck,
+  type ForAllCallCandidate,
+  type ForAllCallInfo,
+  type ForAllValueRefCandidate,
 } from "./contracts.ts";
 import { dedupeDiagnostics, type Diagnostic, type Fix } from "./diagnostics.ts";
 import { runHeaderCheck } from "./headercheck.ts";
@@ -103,7 +106,11 @@ export interface CheckOptions {
 export function checkLoadedSourceFileWithStrict(
   host: TsProjectHost,
   absFile: string,
-): { readonly result: OverlayResult; readonly strict: StrictCheckResult } {
+): {
+  readonly result: OverlayResult;
+  readonly strict: StrictCheckResult;
+  readonly forAllCalls: ReadonlyMap<ts.CallExpression, ForAllCallInfo>;
+} {
   const sf = host.getSourceFile(absFile);
   if (!sf) {
     throw new Error(`overlay: source file not found in project: ${absFile}`);
@@ -481,6 +488,8 @@ export function checkLoadedSourceFileWithStrict(
   const contractCallChecks: ts.CallExpression[] = [];
   const contractPromiseCallChecks: Node[] = [];
   const coreMemberDestructChecks: CoreMemberDestructCheck[] = [];
+  const forAllCallChecks: ForAllCallCandidate[] = [];
+  const forAllValueRefChecks: ForAllValueRefCandidate[] = [];
 
   const varianceExprTargetChecks: VarianceExprTargetCheck[] = [];
   const varianceNodeTargetChecks: VarianceNodeTargetCheck[] = [];
@@ -1046,6 +1055,10 @@ export function checkLoadedSourceFileWithStrict(
               targetNode: be,
             });
           }
+          if (staticKey === "forAll") {
+            queueType(pat);
+            forAllValueRefChecks.push({ node: be, recvExpr: pat });
+          }
           if (BANNED_MEMBER_NAMES.has(staticKey)) {
             memberDestructChecks.push({
               containerNode: pat,
@@ -1352,6 +1365,16 @@ export function checkLoadedSourceFileWithStrict(
         queueType(pa.expression);
         fnConstructorPropChecks.push({ baseExpr: pa.expression, targetNode: pa });
       }
+      if (pa.name.text === "forAll") {
+        const paOuter = unwrapParentParens(pa);
+        const isDirectCallCallee =
+          paOuter.parent?.kind === SyntaxKind.CallExpression &&
+          (paOuter.parent as ts.CallExpression).expression === paOuter;
+        if (!isDirectCallCallee) {
+          queueType(pa.expression);
+          forAllValueRefChecks.push({ node: pa, recvExpr: pa.expression });
+        }
+      }
       if (BANNED_MEMBER_NAMES.has(pa.name.text)) {
         queueType(pa.expression);
         const ambientBaseId = ambientMemberIdOf(pa.expression);
@@ -1379,6 +1402,9 @@ export function checkLoadedSourceFileWithStrict(
       if (staticKey === "constructor") {
         queueType(ea.expression);
         fnConstructorPropChecks.push({ baseExpr: ea.expression, targetNode: ea });
+      } else if (staticKey === "forAll") {
+        queueType(ea.expression);
+        forAllValueRefChecks.push({ node: ea, recvExpr: ea.expression });
       } else if (staticKey !== undefined && BANNED_MEMBER_NAMES.has(staticKey)) {
         queueType(ea.expression);
         const ambientBaseId = ambientMemberIdOf(ea.expression);
@@ -1413,6 +1439,20 @@ export function checkLoadedSourceFileWithStrict(
       }
       if (node.kind === SyntaxKind.CallExpression) {
         const call = node as ts.CallExpression;
+        const innerForAllCallee = unwrapParens(call.expression);
+        if (
+          innerForAllCallee.kind === SyntaxKind.PropertyAccessExpression &&
+          (innerForAllCallee as ts.PropertyAccessExpression).name.text === "forAll"
+        ) {
+          const recvExpr = (innerForAllCallee as ts.PropertyAccessExpression).expression;
+          queueType(recvExpr);
+          forAllCallChecks.push({
+            call,
+            recvExpr,
+            inContract: nextContractRootId !== undefined,
+            inTopLevelTest: inTestBlock,
+          });
+        }
         // Forbid dynamic `import("@triad/core/internal")` (literal or const string variable) (E5003).
         if (call.expression.kind === SyntaxKind.ImportKeyword && call.arguments[0]) {
           const dynSpec = getStaticStringLiteral(call.arguments[0]);
@@ -1925,12 +1965,13 @@ export function checkLoadedSourceFileWithStrict(
     }
   }
 
-  runContractChecks({
+  const forAllCalls = runContractChecks({
     host,
     sf,
     emit,
     emitNode,
     typeOf,
+    resolveCorePrimitiveNode,
     emitCoreMemberValueRef,
     ensuresTypeChecks,
     coreMemberDestructChecks,
@@ -1938,6 +1979,8 @@ export function checkLoadedSourceFileWithStrict(
     contractCallChecks,
     contractPromiseCallChecks,
     contractCapChecks,
+    forAllCallChecks,
+    forAllValueRefChecks,
   });
 
   // Batch 2: Symbol queries for ambient globals and ambient Math/JSON identifiers.
@@ -2319,6 +2362,15 @@ export function checkLoadedSourceFileWithStrict(
         emitAmbient(prop, "Function");
         continue;
       }
+      if (memberName === "forAll" && ta.isTriadTestType(rhsType)) {
+        emitNode(
+          "E6004",
+          prop,
+          "'t.forAll' must be invoked directly as 't.forAll(fn, opts?)'",
+          { kind: "not-inline-fn" },
+        );
+        continue;
+      }
       if (BANNED_MEMBER_NAMES.has(memberName)) {
         const owner = ta.getBannedAmbientMemberTypeOwner(rhsType, memberName);
         if (owner) emitAmbient(prop, `${owner}.${memberName}`);
@@ -2437,6 +2489,7 @@ export function checkLoadedSourceFileWithStrict(
       },
     },
     strict,
+    forAllCalls,
   };
 }
 
@@ -2448,9 +2501,16 @@ export function checkFilesWithStrict(
   readonly results: OverlayResult[];
   readonly strictByFile: ReadonlyMap<string, StrictCheckResult>;
   readonly hostsByFile: ReadonlyMap<string, TsProjectHost>;
+  readonly forAllCallsByFile: ReadonlyMap<string, ReadonlyMap<ts.CallExpression, ForAllCallInfo>>;
 } {
   if (filePaths.length === 0) {
-    return { diagnostics: [], results: [], strictByFile: new Map(), hostsByFile: new Map() };
+    return {
+      diagnostics: [],
+      results: [],
+      strictByFile: new Map(),
+      hostsByFile: new Map(),
+      forAllCallsByFile: new Map(),
+    };
   }
   const ownSession = opts?.session === undefined;
   const session = opts?.session ?? createTsSession();
@@ -2460,13 +2520,15 @@ export function checkFilesWithStrict(
     const results: OverlayResult[] = [];
     const strictByFile = new Map<string, StrictCheckResult>();
     const hostsByFile = new Map<string, TsProjectHost>();
+    const forAllCallsByFile = new Map<string, ReadonlyMap<ts.CallExpression, ForAllCallInfo>>();
     const allDiags: Diagnostic[] = [...opened.configDiagnostics];
     for (const absFile of absFiles) {
       const host = opened.hostsByFile.get(absFile)!;
-      const { result, strict } = checkLoadedSourceFileWithStrict(host, absFile);
+      const { result, strict, forAllCalls } = checkLoadedSourceFileWithStrict(host, absFile);
       results.push(result);
       strictByFile.set(absFile, strict);
       hostsByFile.set(absFile, host);
+      forAllCallsByFile.set(absFile, forAllCalls);
       allDiags.push(...result.diagnostics);
     }
     return {
@@ -2474,6 +2536,7 @@ export function checkFilesWithStrict(
       results,
       strictByFile,
       hostsByFile: ownSession ? new Map() : hostsByFile,
+      forAllCallsByFile,
     };
   } finally {
     if (ownSession) session.close();

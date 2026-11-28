@@ -56,6 +56,11 @@ export interface EmittedWasmBundle {
   readonly schema: WasmModuleSchema;
 }
 
+export interface EmitWasmBundleOptions {
+  /** Extra native handle types (`Vec<E>` / `OwnedStruct<T>`) to pre-register for `t.forAll` / witness materialization. */
+  readonly extraNativeTypes?: readonly StrictType[];
+}
+
 class WasmSchemaBuilder {
   readonly core: CTypeRegistry;
   private readonly handles: HandleClassRegistry;
@@ -852,7 +857,7 @@ function emitWasmRuntimeExports(coreReg: CTypeRegistry): string {
  * Emits a freestanding C11 Wasm module embedding the pure C11 core plus C-computed ABI metadata
  * and thin host-callable thunks, together with the JSON-serializable `WasmModuleSchema`.
  */
-export function emitWasmBundle(mod: IrModule): EmittedWasmBundle {
+export function emitWasmBundle(mod: IrModule, opts?: EmitWasmBundleOptions): EmittedWasmBundle {
   const coreReg = new CTypeRegistry();
   registerModuleTypes(mod, coreReg);
   const builder = new WasmSchemaBuilder(coreReg);
@@ -870,6 +875,17 @@ export function emitWasmBundle(mod: IrModule): EmittedWasmBundle {
     coreReg.register(sliceT(F32_T));
     coreReg.register(rk.stateTy);
     builder.registerBoundaryType(rk.stateTy);
+  }
+  for (const extraTy of opts?.extraNativeTypes ?? []) {
+    const inner = extraTy.k === "ref" || extraTy.k === "mut" ? extraTy.inner : extraTy;
+    if (inner.k === "slice") {
+      builder.registerHandleClass(inner);
+      builder.registerHandleClass(vecT(inner.elem));
+    } else if (inner.k === "vec" || (inner.k === "record" && inner.ownedStruct)) {
+      builder.registerHandleClass(inner);
+    } else {
+      builder.registerBoundaryType(inner);
+    }
   }
 
   const coreCode = emitCCoreBundle(mod, { registry: coreReg }).code;

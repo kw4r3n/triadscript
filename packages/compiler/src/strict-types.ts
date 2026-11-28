@@ -664,6 +664,25 @@ export function hasAnyPtrOrCHandleStrictType(t: StrictType): boolean {
   }
 }
 
+/** True iff `t` is a `Vec<E>` or `OwnedStruct<T>` that can be materialized from JS values via `Symbol.for("triad.materializeNative")`. */
+export function isMaterializableHandleType(t: StrictType): boolean {
+  if (t.k === "vec") {
+    return !hasAnyPtrOrCHandleStrictType(t.elem);
+  }
+  if (t.k === "record" && t.ownedStruct) {
+    return t.fields.every((f) => {
+      const ft = f.type;
+      if (hasAnyPtrOrCHandleStrictType(ft)) return false;
+      if (ft.k === "pool" || ft.k === "arena" || ft.k === "ringTx" || ft.k === "ringRx") return false;
+      if (ft.k === "vec" || (ft.k === "record" && ft.ownedStruct)) {
+        return isMaterializableHandleType(ft);
+      }
+      return true;
+    });
+  }
+  return false;
+}
+
 function sameFields(
   a: readonly StrictField[],
   b: readonly StrictField[],

@@ -37,7 +37,11 @@ import {
 } from "./native.ts";
 import { checkFilesWithStrict } from "./overlay.ts";
 import { createNodeSpawnHost, renderNodeWorkerBootstrapModule } from "./spawn-node.ts";
-import { hasAnyPtrOrCHandleStrictType } from "./strict-types.ts";
+import {
+  canonicalStrictTypeKey,
+  hasAnyPtrOrCHandleStrictType,
+  type StrictType,
+} from "./strict-types.ts";
 import {
   SyntaxKind,
   createTsSession,
@@ -232,6 +236,8 @@ const BRIDGE_EXPORTS_TAIL = [
   'export const unpackHandle = inst[Symbol.for("triad.unpackHandle")];',
   'export const reclaimRingToken = inst[Symbol.for("triad.reclaimRingToken")];',
   'export const rtKernel = inst[Symbol.for("triad.rtKernel")];',
+  'export const materializeNative = inst[Symbol.for("triad.materializeNative")];',
+  'export const disposeIfOwned = inst[Symbol.for("triad.disposeIfOwned")];',
   "export const run = (fn, ...args) => fn(...args);",
   "let __hostTrapChecker = null;",
   "export const setHostTrapChecker = (fn) => { __hostTrapChecker = fn; };",
@@ -813,6 +819,23 @@ async function runTestFileNow(
     const isolateEntryNamesByFile = collectIsolateEntryNamesByFile(graphFiles, checked.strictByFile);
     const hasIsolates = isolateEntryNamesByFile.size > 0;
 
+    const forAllNativeByKey = new Map<string, StrictType>();
+    for (const f of graphFiles) {
+      const absF = resolve(f);
+      const realF = safeRealpath(absF);
+      const includeFileTests = all ? !canonicalSkip.has(realF) : f === absEntry;
+      const calls = checked.forAllCallsByFile.get(absF);
+      if (!calls) continue;
+      for (const info of calls.values()) {
+        if (!includeFileTests && info.inTopLevelTest) continue;
+        for (const nt of info.nativeTypes) {
+          const k = canonicalStrictTypeKey(nt);
+          if (!forAllNativeByKey.has(k)) forAllNativeByKey.set(k, nt);
+        }
+      }
+    }
+    const forAllNativeTypes = [...forAllNativeByKey.values()];
+
     const runSingleBackend = async (mode: "js" | "c" | "wasm"): Promise<BackendTestRun> => {
       const tmpDir = mkdtempSync(join(tmpdir(), `triad-test-${mode}-`));
       let spawnHost: ReturnType<typeof createNodeSpawnHost> | undefined;
@@ -834,7 +857,10 @@ async function runTestFileNow(
         const hasNativeRuntime = mode === "c" || mode === "wasm";
         let nativeUrl: string | undefined;
         if (mode === "c") {
-          const cSource = emitNodeAddonC(ir);
+          const cSource = emitNodeAddonC(
+            ir,
+            forAllNativeTypes.length > 0 ? { extraNativeTypes: forAllNativeTypes } : undefined,
+          );
           const irPkgs = [...new Set((ir.cSpecs ?? []).map((s) => s.pkg))];
           const mergedPkgs = [...new Set([...(opts?.nativeOptions?.cPackages ?? []), ...irPkgs])];
           const built = buildNativeAddon(cSource, {
@@ -845,7 +871,10 @@ async function runTestFileNow(
           writeFileSync(nativePath, renderNativeBridgeModule(coreUrl, coreInternalUrl, built.path), "utf8");
           nativeUrl = pathToFileURL(nativePath).href;
         } else if (mode === "wasm") {
-          const wasmBundle = emitWasmBundle(ir);
+          const wasmBundle = emitWasmBundle(
+            ir,
+            forAllNativeTypes.length > 0 ? { extraNativeTypes: forAllNativeTypes } : undefined,
+          );
           const built = buildWasmBinary(wasmBundle.code, opts?.wasmOptions);
           const schemaPath = join(tmpDir, "__triad_wasm_schema.json");
           writeFileSync(schemaPath, JSON.stringify(wasmBundle.schema), "utf8");
@@ -900,6 +929,7 @@ async function runTestFileNow(
           const includeFileTests = all ? !canonicalSkip.has(realF) : f === absEntry;
           const displayFile = f === absEntry ? entryFile : f;
           const fileIsoNames = isolateEntryNamesByFile.get(realF);
+          const fileForAllCalls = checked.forAllCallsByFile.get(absF);
 
           const emitted = emitManagedJs(host, absF, {
             includeTests: includeFileTests,
@@ -910,6 +940,7 @@ async function runTestFileNow(
             ...(fileIsoNames && fileIsoNames.size > 0
               ? { isolateEntryNames: fileIsoNames, isolatePrefix: `m${fi}_` }
               : {}),
+            ...(fileForAllCalls && fileForAllCalls.size > 0 ? { forAllCalls: fileForAllCalls } : {}),
             ...(nativeUrl
               ? {
                   native: {
@@ -958,6 +989,8 @@ async function runTestFileNow(
           readonly trapBusPtr: bigint;
           readonly retainTrapBus: () => bigint;
           readonly releaseTrapBus: () => void;
+          readonly materializeNative?: (nativeKey: string, payload: unknown) => unknown;
+          readonly disposeIfOwned?: (handle: unknown) => void;
         }
         let nativeMod: BridgeMod | undefined;
         if (nativeUrl) {
@@ -1036,6 +1069,8 @@ async function runTestFileNow(
                 spawn: () => spawnHost!.spawn,
                 stopIsolates: () => spawnHost!.stop(),
                 checkTrapBus: () => spawnHost!.checkTrap(),
+                ...(nativeMod.materializeNative ? { materializeNative: nativeMod.materializeNative } : {}),
+                ...(nativeMod.disposeIfOwned ? { disposeIfOwned: nativeMod.disposeIfOwned } : {}),
               }
             : {
                 allocStats: () => ({
@@ -1125,8 +1160,8 @@ async function runTestFileNow(
       }
     };
 
-    // Pure-managed programs (`ir.fns.length === 0`) skip native/wasm compilation and run once as JS.
-    if (ir.fns.length === 0) {
+    // Pure-managed programs (`ir.fns.length === 0 && forAllNativeTypes.length === 0`) skip native/wasm compilation and run once as JS.
+    if (ir.fns.length === 0 && forAllNativeTypes.length === 0) {
       const jsRun = await runSingleBackend("js");
       return {
         diagnostics,

@@ -1,4 +1,5 @@
-// Stage 1B contract (requires/ensures/invariant) & test(...) prologue resolution and checks (E6001/E6002/E6003/E2006).
+// Stage 1B contract (requires/ensures/invariant), test(...), and Stage 4A t.forAll(...) checks (E6001-E6004/E2006).
+import type { GenDesc } from "@triad/core/internal";
 import {
   CORE_PRIMITIVE_NAMES,
   borrowModeFromTypeNode,
@@ -9,6 +10,8 @@ import {
   type EmitFn,
   type EmitNodeFn,
 } from "./ast-utils.ts";
+import { resolveGenDescFromTypeNode } from "./gendesc.ts";
+import { canonicalStrictTypeKey, type StrictType } from "./strict-types.ts";
 import {
   SignatureKind,
   SyntaxKind,
@@ -43,6 +46,71 @@ export interface CoreMemberDestructCheck {
   readonly containerNode: Node;
   readonly staticMember: string;
   readonly targetNode: Node;
+}
+
+export interface ForAllCallCandidate {
+  readonly call: ts.CallExpression;
+  readonly recvExpr: Node;
+  readonly inContract: boolean;
+  readonly inTopLevelTest: boolean;
+}
+
+export interface ForAllValueRefCandidate {
+  readonly node: Node;
+  readonly recvExpr: Node;
+}
+
+export interface ForAllCallInfo {
+  readonly call: ts.CallExpression;
+  readonly fnExpr: ts.ArrowFunction | ts.FunctionExpression;
+  readonly descs: readonly GenDesc[];
+  readonly nativeTypes: readonly StrictType[];
+  readonly leadingRequires: readonly ts.CallExpression[];
+  readonly inTopLevelTest: boolean;
+}
+
+/** Extracts consecutive leading `requires(cond)` calls from an inline `t.forAll` predicate block. */
+export function extractLeadingRequiresCalls(
+  fnExpr: ts.ArrowFunction | ts.FunctionExpression,
+  resolveCorePrimitiveNode: (node: Node) => TriadCorePrimitive | undefined,
+): ts.CallExpression[] {
+  if (fnExpr.body.kind !== SyntaxKind.Block) return [];
+  const stmts = (fnExpr.body as ts.Block).statements;
+  let i = 0;
+  while (
+    i < stmts.length &&
+    stmts[i]!.kind === SyntaxKind.ExpressionStatement &&
+    (stmts[i] as ts.ExpressionStatement).expression.kind === SyntaxKind.StringLiteral
+  ) {
+    i++;
+  }
+  const out: ts.CallExpression[] = [];
+  for (; i < stmts.length; i++) {
+    const stmt = stmts[i]!;
+    if (stmt.kind !== SyntaxKind.ExpressionStatement) break;
+    const expr = (stmt as ts.ExpressionStatement).expression;
+    if (expr.kind !== SyntaxKind.CallExpression) break;
+    const call = expr as ts.CallExpression;
+    if (call.questionDotToken) break;
+    const callee = call.expression;
+    if (
+      callee.kind === SyntaxKind.PropertyAccessExpression &&
+      (callee as ts.PropertyAccessExpression).questionDotToken
+    ) {
+      break;
+    }
+    if (callee.kind !== SyntaxKind.Identifier && callee.kind !== SyntaxKind.PropertyAccessExpression) {
+      break;
+    }
+    if (resolveCorePrimitiveNode(callee) !== "requires") break;
+    if (
+      call.arguments.length === 1 &&
+      !call.arguments.some((a) => a.kind === SyntaxKind.SpreadElement)
+    ) {
+      out.push(call);
+    }
+  }
+  return out;
 }
 
 /** Pre-scans value imports in `sf` and returns a cached resolver for `@triad/core` primitive nodes. */
@@ -292,6 +360,7 @@ interface RunContractChecksParams {
   readonly emit: EmitFn;
   readonly emitNode: EmitNodeFn;
   readonly typeOf: (n: Node) => Type | undefined;
+  readonly resolveCorePrimitiveNode: (node: Node) => TriadCorePrimitive | undefined;
   readonly emitCoreMemberValueRef: (
     kind: TriadCorePrimitive,
     targetNode: Node,
@@ -304,6 +373,8 @@ interface RunContractChecksParams {
   readonly contractCallChecks: readonly ts.CallExpression[];
   readonly contractPromiseCallChecks: readonly Node[];
   readonly contractCapChecks: readonly ContractCapCheck[];
+  readonly forAllCallChecks: readonly ForAllCallCandidate[];
+  readonly forAllValueRefChecks: readonly ForAllValueRefCandidate[];
 }
 
 function declHasMutParam(
@@ -340,13 +411,16 @@ function extractMemberKeys(
   return undefined;
 }
 
-export function runContractChecks(params: RunContractChecksParams): void {
+export function runContractChecks(
+  params: RunContractChecksParams,
+): Map<ts.CallExpression, ForAllCallInfo> {
   const {
     host,
     sf,
     emit,
     emitNode,
     typeOf,
+    resolveCorePrimitiveNode,
     emitCoreMemberValueRef,
     ensuresTypeChecks,
     coreMemberDestructChecks,
@@ -354,6 +428,8 @@ export function runContractChecks(params: RunContractChecksParams): void {
     contractCallChecks,
     contractPromiseCallChecks,
     contractCapChecks,
+    forAllCallChecks,
+    forAllValueRefChecks,
   } = params;
 
   const ta = getTypeAnalyzer(host);
@@ -494,4 +570,140 @@ export function runContractChecks(params: RunContractChecksParams): void {
       { kind: "capability", type: typeStr },
     );
   }
+
+  // E6004: t.forAll(...) value references outside direct `t.forAll(fn, opts?)` call position.
+  for (const ref of forAllValueRefChecks) {
+    const recvTy = typeOf(ref.recvExpr) ?? host.getTypeAtLocation(unwrapParens(ref.recvExpr));
+    if (!recvTy || !ta.isTriadTestType(recvTy)) continue;
+    emitNode(
+      "E6004",
+      ref.node,
+      "'t.forAll' must be invoked directly as 't.forAll(fn, opts?)'",
+      { kind: "not-inline-fn" },
+    );
+  }
+
+  // E6004: Validate `t.forAll(fn, opts?)` calls and collect GenDesc + required native handle types.
+  const forAllCalls = new Map<ts.CallExpression, ForAllCallInfo>();
+  for (const cand of forAllCallChecks) {
+    const recvTy = typeOf(cand.recvExpr) ?? host.getTypeAtLocation(unwrapParens(cand.recvExpr));
+    if (!recvTy || !ta.isTriadTestType(recvTy)) continue;
+    const { call } = cand;
+    if (cand.inContract) {
+      emitNode("E6002", call, "Contract expression cannot call 't.forAll'", { kind: "forAll-in-contract" });
+      continue;
+    }
+    const hasSpread = call.arguments.some((a) => a.kind === SyntaxKind.SpreadElement);
+    if (hasSpread || call.arguments.length < 1 || call.arguments.length > 2) {
+      emitNode(
+        "E6004",
+        call,
+        "'t.forAll' requires 1 or 2 non-spread arguments (fn, opts?)",
+        { kind: "arity" },
+      );
+      continue;
+    }
+    const arg0 = call.arguments[0]!;
+    const fnInner = unwrapParens(arg0);
+    if (
+      fnInner.kind !== SyntaxKind.ArrowFunction &&
+      fnInner.kind !== SyntaxKind.FunctionExpression
+    ) {
+      emitNode(
+        "E6004",
+        arg0,
+        "'t.forAll' requires a direct inline function literal '(x: T, ...) => ...'",
+        { kind: "not-inline-fn" },
+      );
+      continue;
+    }
+    const fnExpr = fnInner as ts.ArrowFunction | ts.FunctionExpression;
+    if (isAsyncFn(fnExpr)) {
+      emitNode("E6004", fnExpr, "'t.forAll' callback cannot be 'async'", { kind: "async" });
+      continue;
+    }
+    if (fnExpr.kind === SyntaxKind.FunctionExpression && fnExpr.asteriskToken !== undefined) {
+      emitNode("E6004", fnExpr, "'t.forAll' callback cannot be a generator function", {
+        kind: "generator",
+      });
+      continue;
+    }
+    if (fnExpr.typeParameters && fnExpr.typeParameters.length > 0) {
+      emitNode("E6004", fnExpr, "'t.forAll' callback cannot be generic", { kind: "generic" });
+      continue;
+    }
+    if (fnExpr.parameters.length === 0) {
+      emitNode("E6004", fnExpr, "'t.forAll' callback must declare at least one parameter", {
+        kind: "no-params",
+      });
+      continue;
+    }
+
+    const descs: GenDesc[] = [];
+    const nativeTypesByKey = new Map<string, StrictType>();
+    let ok = true;
+    for (const p of fnExpr.parameters) {
+      if (p.name.kind === SyntaxKind.Identifier && (p.name as ts.Identifier).text === "this") {
+        emitNode("E6004", p, "'t.forAll' callback cannot declare a 'this' parameter", {
+          kind: "unsupported-param",
+        });
+        ok = false;
+        continue;
+      }
+      if (p.dotDotDotToken) {
+        emitNode("E6004", p, "'t.forAll' callback does not support rest ('...') parameters", {
+          kind: "unsupported-param",
+        });
+        ok = false;
+        continue;
+      }
+      if (p.questionToken || p.initializer) {
+        emitNode(
+          "E6004",
+          p,
+          "'t.forAll' callback does not support optional ('?') or default-value parameters",
+          { kind: "unsupported-param" },
+        );
+        ok = false;
+        continue;
+      }
+      if (!p.type) {
+        emitNode("E6004", p, "'t.forAll' parameter requires an explicit type annotation", {
+          kind: "unannotated-param",
+        });
+        ok = false;
+        continue;
+      }
+      const res = resolveGenDescFromTypeNode(host, p.type, { allowBorrow: true });
+      if (!res.ok) {
+        const typeText = sf.text.slice(p.type.getStart(sf), p.type.getEnd());
+        emitNode(
+          "E6004",
+          p.type,
+          `Parameter type '${typeText}' cannot be generated by 't.forAll': ${res.reason}`,
+          { kind: "not-generatable", type: typeText, reason: res.reason },
+        );
+        ok = false;
+        continue;
+      }
+      descs.push(res.desc);
+      for (const nt of res.nativeTypes) {
+        const k = canonicalStrictTypeKey(nt);
+        if (!nativeTypesByKey.has(k)) nativeTypesByKey.set(k, nt);
+      }
+    }
+    if (!ok) continue;
+
+    const leadingRequires = extractLeadingRequiresCalls(fnExpr, resolveCorePrimitiveNode);
+    forAllCalls.set(call, {
+      call,
+      fnExpr,
+      descs,
+      nativeTypes: [...nativeTypesByKey.values()],
+      leadingRequires,
+      inTopLevelTest: cand.inTopLevelTest,
+    });
+  }
+
+  return forAllCalls;
 }

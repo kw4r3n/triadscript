@@ -810,6 +810,10 @@ test("standalone works", (t: Test) => {
       readFileSync(join(coreSrcDir, "trap.ts"), "utf8"),
     );
     writeFileSync(
+      join(installedCoreDir, "src", "arbitrary.ts"),
+      readFileSync(join(coreSrcDir, "arbitrary.ts"), "utf8"),
+    );
+    writeFileSync(
       join(installedCoreDir, "src", "internal.ts"),
       readFileSync(join(coreSrcDir, "internal.ts"), "utf8"),
     );

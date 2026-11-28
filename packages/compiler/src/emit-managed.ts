@@ -9,7 +9,12 @@ import {
   isAsyncFn,
   unwrapParens,
 } from "./ast-utils.ts";
-import { createCorePrimitiveResolver } from "./contracts.ts";
+import {
+  createCorePrimitiveResolver,
+  extractLeadingRequiresCalls,
+  type ForAllCallInfo,
+} from "./contracts.ts";
+import { emitGenDesc, resolveGenDescFromTypeNode } from "./gendesc.ts";
 import type { IrModule } from "./ir.ts";
 import {
   getFunctionDeclLayer,
@@ -63,6 +68,8 @@ export interface EmitManagedOptions {
   readonly isolateEntryNames?: ReadonlySet<string>;
   /** Optional deterministic ID prefix for `registerIsolateEntry` (avoids collisions across files in bundled builds). */
   readonly isolatePrefix?: string;
+  /** Optional pre-resolved `t.forAll(...)` call metadata from `overlay.ts` / `contracts.ts`. */
+  readonly forAllCalls?: ReadonlyMap<ts.CallExpression, ForAllCallInfo>;
 }
 
 export interface EmitManagedResult {
@@ -70,15 +77,16 @@ export interface EmitManagedResult {
   readonly map?: string;
 }
 
-const TEST_METHOD_ARITY = new Map<string, number>([
-  ["ok", 1],
-  ["eq", 2],
-  ["eqSlice", 2],
-  ["traps", 2],
-  ["trapsAsync", 2],
-  ["withAllocBudget", 2],
-  ["ffi", 0],
-  ["spawn", 0],
+const TEST_METHOD_ARITY = new Map<string, readonly [number, number]>([
+  ["ok", [1, 1]],
+  ["eq", [2, 2]],
+  ["eqSlice", [2, 2]],
+  ["traps", [2, 2]],
+  ["trapsAsync", [2, 2]],
+  ["withAllocBudget", [2, 2]],
+  ["ffi", [0, 0]],
+  ["spawn", [0, 0]],
+  ["forAll", [1, 2]],
 ]);
 
 const LOOP_KINDS = new Set<SyntaxKind>([
@@ -355,7 +363,7 @@ export function emitManagedJs(
   const loopInvStmtRewrites = new Map<ts.ExpressionStatement, InvariantEntry>();
   const loopBodyEndInvs = new Map<ts.Block, readonly InvariantEntry[]>();
   const continueRewrites = new Map<ts.ContinueStatement, readonly InvariantEntry[]>();
-  const testMethodCandidates: { call: ts.CallExpression; recvExpr: Node }[] = [];
+  const testMethodCandidates: { call: ts.CallExpression; recvExpr: Node; methodName: string }[] = [];
   const genericCallRewrites = new Map<ts.CallExpression, string>();
   const rtKernelRewrites = new Map<ts.CallExpression, string>();
   const sliceGroupCalls = new Map<ts.CallExpression, readonly SliceOverlapGroup[]>();
@@ -698,10 +706,11 @@ export function emitManagedJs(
               const arity = TEST_METHOD_ARITY.get(pa.name.text);
               if (
                 arity !== undefined &&
-                call.arguments.length === arity &&
+                call.arguments.length >= arity[0] &&
+                call.arguments.length <= arity[1] &&
                 !call.arguments.some((a) => a.kind === SyntaxKind.SpreadElement)
               ) {
-                testMethodCandidates.push({ call, recvExpr: pa.expression });
+                testMethodCandidates.push({ call, recvExpr: pa.expression, methodName: pa.name.text });
               }
             }
             if (nativeBridge?.strict) {
@@ -745,15 +754,72 @@ export function emitManagedJs(
 
   scanNode(sf);
 
-  // Batch-check Test receiver types for t.ok / t.eq / t.eqSlice / t.traps / t.trapsAsync.
+  // Batch-check Test receiver types for t.ok / t.eq / t.eqSlice / t.traps / t.trapsAsync / t.forAll.
   const testMethodCalls = new Set<ts.CallExpression>();
+  const forAllCallPlans = new Map<
+    ts.CallExpression,
+    {
+      readonly fnExpr: ts.ArrowFunction | ts.FunctionExpression;
+      readonly descs: readonly import("@triad/core/internal").GenDesc[];
+      readonly leadingRequires: readonly ts.CallExpression[];
+    }
+  >();
   if (testMethodCandidates.length > 0) {
     const recvNodes = testMethodCandidates.map((c) => c.recvExpr);
     const { types } = host.batchGetTypes(recvNodes);
     for (let i = 0; i < testMethodCandidates.length; i++) {
       const t: Type | undefined = types[i];
-      if (t && ta.isTriadTestType(t)) {
-        testMethodCalls.add(testMethodCandidates[i]!.call);
+      if (!t || !ta.isTriadTestType(t)) continue;
+      const cand = testMethodCandidates[i]!;
+      if (cand.methodName === "forAll") {
+        const preResolved = opts?.forAllCalls?.get(cand.call);
+        if (preResolved) {
+          forAllCallPlans.set(cand.call, preResolved);
+        } else {
+          const arg0 = cand.call.arguments[0];
+          const fnInner = arg0 ? unwrapParens(arg0) : undefined;
+          if (
+            fnInner &&
+            (fnInner.kind === SyntaxKind.ArrowFunction || fnInner.kind === SyntaxKind.FunctionExpression)
+          ) {
+            const fnExpr = fnInner as ts.ArrowFunction | ts.FunctionExpression;
+            const isInvalidFn =
+              isAsyncFn(fnExpr) ||
+              (fnExpr.kind === SyntaxKind.FunctionExpression && fnExpr.asteriskToken !== undefined) ||
+              (fnExpr.typeParameters !== undefined && fnExpr.typeParameters.length > 0) ||
+              fnExpr.parameters.length === 0;
+            const descs: import("@triad/core/internal").GenDesc[] = [];
+            let allOk = !isInvalidFn;
+            for (const p of fnExpr.parameters) {
+              if (
+                !allOk ||
+                (p.name.kind === SyntaxKind.Identifier && (p.name as ts.Identifier).text === "this") ||
+                p.dotDotDotToken !== undefined ||
+                p.questionToken !== undefined ||
+                p.initializer !== undefined ||
+                !p.type
+              ) {
+                allOk = false;
+                break;
+              }
+              const res = resolveGenDescFromTypeNode(host, p.type, { allowBorrow: true });
+              if (!res.ok) {
+                allOk = false;
+                break;
+              }
+              descs.push(res.desc);
+            }
+            if (allOk) {
+              forAllCallPlans.set(cand.call, {
+                fnExpr,
+                descs,
+                leadingRequires: extractLeadingRequiresCalls(fnExpr, coreKindOf),
+              });
+            }
+          }
+        }
+      } else {
+        testMethodCalls.add(cand.call);
       }
     }
   }
@@ -782,6 +848,7 @@ export function emitManagedJs(
   for (const n of loopBodyEndInvs.keys()) markDirty(n);
   for (const n of continueRewrites.keys()) markDirty(n);
   for (const n of testMethodCalls) markDirty(n);
+  for (const n of forAllCallPlans.keys()) markDirty(n);
   for (const n of strictFnReplacements.keys()) markDirty(n);
   for (const n of genericCallRewrites.keys()) markDirty(n);
   for (const n of rtKernelRewrites.keys()) markDirty(n);
@@ -1092,6 +1159,24 @@ export function emitManagedJs(
           origText,
           `${natId}.inst[${JSON.stringify(genericIrName)}](${argsStr})`,
         );
+      }
+      const forAllPlan = forAllCallPlans.get(call);
+      if (forAllPlan) {
+        const calleeStr = renderNode(call.expression);
+        const fnStr = renderNode(call.arguments[0]!);
+        const optsStr = call.arguments.length >= 2 ? renderNode(call.arguments[1]!) : "undefined";
+        const qdot = call.questionDotToken ? "?." : "";
+        const descsLit = `[${forAllPlan.descs.map(emitGenDesc).join(",")}]`;
+        let prePart = "";
+        if (forAllPlan.leadingRequires.length > 0) {
+          const paramList = forAllPlan.fnExpr.parameters.map((p) => renderNode(p.name)).join(", ");
+          const checks = forAllPlan.leadingRequires
+            .map((rc) => `if (!(${flattenExprToSingleLine(renderNode(rc.arguments[0]!))})) return false;`)
+            .join(" ");
+          prePart = `,pre:${flattenExprToSingleLine(`(${paramList})=>{${checks} return true;}`)}`;
+        }
+        const metaStr = `{descs:${descsLit},pos:${posLit(call)}${prePart}}`;
+        return preserveNewlines(origText, `${calleeStr}${qdot}(${fnStr}, ${optsStr}, ${metaStr})`);
       }
       if (testMethodCalls.has(call)) {
         const calleeStr = renderNode(call.expression);

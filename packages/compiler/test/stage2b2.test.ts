@@ -873,6 +873,10 @@ test("pure managed works without cc", (t: Test) => {
     );
     writeFileSync(join(nmCore, "src", "trap.ts"), readFileSync(join(coreSrcDir, "trap.ts"), "utf8"));
     writeFileSync(
+      join(nmCore, "src", "arbitrary.ts"),
+      readFileSync(join(coreSrcDir, "arbitrary.ts"), "utf8"),
+    );
+    writeFileSync(
       join(nmCore, "src", "internal.ts"),
       readFileSync(join(coreSrcDir, "internal.ts"), "utf8"),
     );

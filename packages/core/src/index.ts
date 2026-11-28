@@ -22,6 +22,8 @@ export {
   test,
   type AllocBudgetOptions,
   type AllocStats,
+  type ForAllOptions,
+  type GenDesc,
   type TestFn,
   type TestResult,
 } from "./internal.ts";

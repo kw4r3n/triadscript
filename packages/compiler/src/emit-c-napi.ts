@@ -32,9 +32,15 @@ import {
   emitDropByLayoutSwitch,
   hasMutableOwnedField,
   isHandleClassCompat,
+  isMaterializableHandleType,
   visitBoundaryType,
   type HandleClassRecord,
 } from "./emit-c-handles.ts";
+
+export interface EmitNodeAddonOptions {
+  /** Extra native handle types (`Vec<E>` / `OwnedStruct<T>`) to pre-register for `t.forAll` / witness materialization. */
+  readonly extraNativeTypes?: readonly StrictType[];
+}
 
 type HandleClassSpec = HandleClassRecord;
 
@@ -2877,6 +2883,163 @@ function emitTransferAndDestructHelpers(reg: NapiRegistry): string {
   return out.join("\n");
 }
 
+function emitMaterializeAndDisposeHelpers(reg: NapiRegistry): string {
+  const matClasses = reg.handleClasses.filter((hc) => isMaterializableHandleType(hc.ty));
+  const maxKeyBytes = Math.max(
+    511,
+    ...matClasses.map((hc) => Buffer.byteLength(hc.key, "utf8") + 1),
+  );
+  const out: string[] = [
+    "/* ---- Native Materializer & Non-View Safe Disposal (t.forAll / witness) ---- */",
+    "static napi_value triad_napi_dispose_if_owned(napi_env env, napi_callback_info info) {",
+    "  size_t argc = 1u; napi_value argv[1]; void *raw = NULL;",
+    "  napi_get_cb_info(env, info, &argc, argv, NULL, &raw);",
+    "  TriadNapiCtx *nctx = (TriadNapiCtx *)raw;",
+    "  napi_value undef; napi_get_undefined(env, &undef);",
+    "  if (argc < 1u) return undef;",
+    "  TriadHandle *h = NULL;",
+    "  if (!triad_napi_unwrap_handle(env, argv[0], &h)) return undef;",
+    "  if (h->nctx != nctx || h->is_view || !h->alive) return undef;",
+    "  h->alive = false;",
+    "  h->nctx->core.live_managed_handles -= h->owned_allocs;",
+    "  h->owned_allocs = 0;",
+    "  triad_napi_drop_by_layout_id(&h->nctx->core, h->layout_id, h->payload_ptr);",
+    "  return undef;",
+    "}",
+    "",
+    "static napi_value triad_napi_materialize_native(napi_env env, napi_callback_info info) {",
+    "  size_t argc = 2u; napi_value argv[2]; void *raw = NULL;",
+    "  napi_get_cb_info(env, info, &argc, argv, NULL, &raw);",
+    "  TriadNapiCtx *nctx = (TriadNapiCtx *)raw;",
+    "  if (argc < 2u) {",
+    '    triad_set_trap(&nctx->core, 3, 0, 0, "materializeNative requires (nativeKey, payload)", NULL);',
+    "    return triad_napi_throw_trap(env, nctx);",
+    "  }",
+    "  size_t key_need = 0u;",
+    "  if (napi_get_value_string_utf8(env, argv[0], NULL, 0u, &key_need) != napi_ok) {",
+    '    triad_set_trap(&nctx->core, 3, 0, 0, "expected string nativeKey for materializeNative", NULL);',
+    "    return triad_napi_throw_trap(env, nctx);",
+    "  }",
+    `  char key_buf[${maxKeyBytes + 1}]; size_t key_len = 0u;`,
+    "  if (key_need >= sizeof(key_buf)) {",
+    '    triad_set_trap(&nctx->core, 3, 0, 0, "unknown native handle classKey", NULL);',
+    "    return triad_napi_throw_trap(env, nctx);",
+    "  }",
+    "  if (napi_get_value_string_utf8(env, argv[0], key_buf, sizeof(key_buf), &key_len) != napi_ok) {",
+    '    triad_set_trap(&nctx->core, 3, 0, 0, "expected string nativeKey for materializeNative", NULL);',
+    "    return triad_napi_throw_trap(env, nctx);",
+    "  }",
+  ];
+
+  for (const hc of matClasses) {
+    const t = hc.ty;
+    const keyByteLen = Buffer.byteLength(hc.key, "utf8");
+    const keyMatchExpr = `key_len == ${keyByteLen}u && memcmp(key_buf, ${cStringLiteral(hc.key)}, ${keyByteLen}u) == 0`;
+    if (t.k === "vec") {
+      const V = hc.cTypeName;
+      const E = reg.core.cValType(t.elem);
+      const vpfx = reg.core.vecHelperPrefix(t);
+      const uElem = reg.unmarshalFn(t.elem);
+      const dropFn = reg.core.dropFnName(t)!;
+      out.push(
+        `  if (${keyMatchExpr}) {`,
+        "    bool is_arr = false;",
+        "    if (napi_is_array(env, argv[1], &is_arr) != napi_ok || !is_arr) {",
+        '      triad_set_trap(&nctx->core, 3, 0, 0, "expected array payload for Vec materialization", NULL);',
+        "      return triad_napi_throw_trap(env, nctx);",
+        "    }",
+        "    uint32_t len = 0u;",
+        "    if (napi_get_array_length(env, argv[1], &len) != napi_ok) return triad_napi_throw_trap(env, nctx);",
+        `    if ((uint64_t)len * (uint64_t)sizeof(${E}) >= 4294967296ULL) {`,
+        '      triad_set_trap(&nctx->core, 6, 0, 0, "allocation size overflow", NULL);',
+        "      return triad_napi_throw_trap(env, nctx);",
+        "    }",
+        `    ${E} *tmp = NULL;`,
+        "    if (len > 0u) {",
+        `      tmp = (${E} *)calloc((size_t)len, sizeof(${E}));`,
+        "      if (!tmp) {",
+        '        triad_set_trap(&nctx->core, 6, 0, 0, "out of memory", NULL);',
+        "        return triad_napi_throw_trap(env, nctx);",
+        "      }",
+        "      for (uint32_t i = 0u; i < len; i++) {",
+        "        napi_value el = NULL;",
+        `        if (napi_get_element(env, argv[1], i, &el) != napi_ok || triad_napi_check_pending(env) || !${uElem}(env, nctx, el, &tmp[i], NULL)) {`,
+        "          free(tmp);",
+        "          return triad_napi_throw_trap(env, nctx);",
+        "        }",
+        "      }",
+        "    }",
+        `    ${V} v = ${vpfx}_restore(&nctx->core, tmp, len, len, 0, 0, NULL);`,
+        "    free(tmp);",
+        "    if (nctx->core.trap_code) return triad_napi_throw_trap(env, nctx);",
+        `    TriadHandle *h = triad_napi_alloc_root_handle(nctx, ${hc.kindEnum}, ${hc.classId}u, ${hc.layoutId}u, (uint32_t)sizeof(${E}), sizeof(${V}), &v, ${cStringLiteral(hc.label)});`,
+        "    if (!h) {",
+        `      ${dropFn}(&nctx->core, &v);`,
+        '      triad_set_trap(&nctx->core, 6, 0, 0, "out of memory", NULL);',
+        "      return triad_napi_throw_trap(env, nctx);",
+        "    }",
+        `    return triad_napi_wrap_handle(env, nctx, ${hc.classId}u, h);`,
+        "  }",
+      );
+    } else if (t.k === "record" && t.ownedStruct) {
+      const S = hc.cTypeName;
+      const dropFn = reg.core.dropFnName(t)!;
+      const fieldMaxMoves = Math.max(
+        1,
+        t.fields.reduce((acc, f) => acc + maxMovesInType(f.type), 0),
+      );
+      out.push(
+        `  if (${keyMatchExpr}) {`,
+        "    if (!triad_napi_is_plain_object(env, argv[1])) {",
+        '      triad_set_trap(&nctx->core, 3, 0, 0, "expected object payload for OwnedStruct materialization", NULL);',
+        "      return triad_napi_throw_trap(env, nctx);",
+        "    }",
+        `    TriadPendingMove move_items[${fieldMaxMoves}];`,
+        `    TriadPendingMoves moves = { move_items, 0u, ${fieldMaxMoves}u };`,
+        "    (void)moves;",
+        `    ${S} val = {0};`,
+      );
+      for (const f of t.fields) {
+        const uf = reg.unmarshalFn(f.type);
+        const cf = cFieldName(f.name);
+        out.push(
+          "    {",
+          "      napi_value fv = NULL;",
+          `      if (napi_get_named_property(env, argv[1], ${cStringLiteral(f.name)}, &fv) != napi_ok || triad_napi_check_pending(env)) return triad_napi_throw_trap(env, nctx);`,
+          `      if (!${uf}(env, nctx, fv, &val.${cf}, &moves)) return triad_napi_throw_trap(env, nctx);`,
+          "    }",
+        );
+      }
+      out.push(
+        "    for (size_t mi = 0u; mi < moves.len; mi++) {",
+        "      TriadHandle *mh = moves.items[mi].h;",
+        "      if (mh->is_view || !mh->alive) {",
+        '        triad_set_trap(&nctx->core, 8, 0, 0, "use of moved, disposed, or borrowed native handle", NULL);',
+        "        return triad_napi_throw_trap(env, nctx);",
+        "      }",
+        "    }",
+        "    triad_napi_commit_moves(nctx, &moves);",
+        `    TriadHandle *h = triad_napi_alloc_root_handle(nctx, ${hc.kindEnum}, ${hc.classId}u, ${hc.layoutId}u, 0u, sizeof(${S}), &val, ${cStringLiteral(hc.label)});`,
+        "    if (!h) {",
+        `      ${dropFn}(&nctx->core, &val);`,
+        '      triad_set_trap(&nctx->core, 6, 0, 0, "out of memory", NULL);',
+        "      return triad_napi_throw_trap(env, nctx);",
+        "    }",
+        `    return triad_napi_wrap_handle(env, nctx, ${hc.classId}u, h);`,
+        "  }",
+      );
+    }
+  }
+
+  out.push(
+    '  triad_set_trap(&nctx->core, 3, 0, 0, "unknown or non-materializable native handle classKey", NULL);',
+    "  return triad_napi_throw_trap(env, nctx);",
+    "}",
+    "",
+  );
+  return out.join("\n");
+}
+
 function emitSliceRangeHelper(reg: NapiRegistry): string {
   const vecClasses = reg.handleClasses.filter((h) => h.kind === "vec");
   const sliceClasses = reg.handleClasses.filter((h) => h.kind === "slice");
@@ -3784,7 +3947,7 @@ function emitInstanceFactoryAndInit(mod: IrModule): string {
     "  }",
     "",
     "  /* Lookup global symbols via N-API v9 and well-known Symbol.dispose */",
-    "  napi_value global_obj, sym_ctor, handle_sym, dispose_sym, live_allocs_sym, live_handles_sym, overlap_sym, alloc_stats_sym, leak_sites_sym, set_budget_sym, check_trap_bus_sym, trap_bus_ptr_sym, retain_trap_bus_sym, release_trap_bus_sym, consume_os_sym, owns_handle_sym, pack_handle_sym, unpack_handle_sym, reclaim_ring_sym, rt_kernel_sym;",
+    "  napi_value global_obj, sym_ctor, handle_sym, dispose_sym, live_allocs_sym, live_handles_sym, overlap_sym, alloc_stats_sym, leak_sites_sym, set_budget_sym, check_trap_bus_sym, trap_bus_ptr_sym, retain_trap_bus_sym, release_trap_bus_sym, consume_os_sym, owns_handle_sym, pack_handle_sym, unpack_handle_sym, reclaim_ring_sym, rt_kernel_sym, materialize_native_sym, dispose_if_owned_sym;",
     '  if (node_api_symbol_for(env, "triad.nativeHandle", 18u, &handle_sym) != napi_ok ||',
     '      node_api_symbol_for(env, "triad.liveAllocs", 16u, &live_allocs_sym) != napi_ok ||',
     '      node_api_symbol_for(env, "triad.liveManagedHandles", 24u, &live_handles_sym) != napi_ok ||',
@@ -3802,6 +3965,8 @@ function emitInstanceFactoryAndInit(mod: IrModule): string {
     '      node_api_symbol_for(env, "triad.unpackHandle", 18u, &unpack_handle_sym) != napi_ok ||',
     '      node_api_symbol_for(env, "triad.reclaimRingToken", 22u, &reclaim_ring_sym) != napi_ok ||',
     '      node_api_symbol_for(env, "triad.rtKernel", 14u, &rt_kernel_sym) != napi_ok ||',
+    '      node_api_symbol_for(env, "triad.materializeNative", 23u, &materialize_native_sym) != napi_ok ||',
+    '      node_api_symbol_for(env, "triad.disposeIfOwned", 20u, &dispose_if_owned_sym) != napi_ok ||',
     "      napi_get_global(env, &global_obj) != napi_ok ||",
     '      napi_get_named_property(env, global_obj, "Symbol", &sym_ctor) != napi_ok ||',
     '      napi_get_named_property(env, sym_ctor, "dispose", &dispose_sym) != napi_ok) {',
@@ -3842,6 +4007,8 @@ function emitInstanceFactoryAndInit(mod: IrModule): string {
     '  if (!triad_napi_attach_sym_fn(env, inst, unpack_handle_sym, "triad_unpack_handle", triad_napi_unpack_handle, nctx)) return NULL;',
     '  if (!triad_napi_attach_sym_fn(env, inst, reclaim_ring_sym, "triad_reclaim_ring_token", triad_napi_reclaim_ring_token, nctx)) return NULL;',
     '  if (!triad_napi_attach_sym_fn(env, inst, rt_kernel_sym, "triad_rt_kernel", triad_napi_rt_kernel, nctx)) return NULL;',
+    '  if (!triad_napi_attach_sym_fn(env, inst, materialize_native_sym, "triad_materialize_native", triad_napi_materialize_native, nctx)) return NULL;',
+    '  if (!triad_napi_attach_sym_fn(env, inst, dispose_if_owned_sym, "triad_dispose_if_owned", triad_napi_dispose_if_owned, nctx)) return NULL;',
   ];
 
   const userFnNames = new Set(mod.fns.map((fn) => fn.name));
@@ -3881,7 +4048,7 @@ function emitInstanceFactoryAndInit(mod: IrModule): string {
  * Emits a complete Node-API C11 addon source embedding the pure C11 core plus the thin
  * Node-API wrapper (`createInstance({ trap })`, type-tagged opaque handles, and instrumentation).
  */
-export function emitNodeAddonC(mod: IrModule): string {
+export function emitNodeAddonC(mod: IrModule, opts?: EmitNodeAddonOptions): string {
   // First collect all core + Node-API boundary types so `CTypeRegistry` emits every required C struct
   // (including `Vec<E>` even when only `Slice<E>` appears in the IR module!).
   const coreReg = new CTypeRegistry();
@@ -3909,12 +4076,28 @@ export function emitNodeAddonC(mod: IrModule): string {
     coreReg.register(rk.stateTy);
     napiReg.registerUnmarshal(rk.stateTy);
   }
-  // Ensure every owned field of every OwnedStruct handle class has a marshaler for consuming destructuring.
+  for (const extraTy of opts?.extraNativeTypes ?? []) {
+    const inner = extraTy.k === "ref" || extraTy.k === "mut" ? extraTy.inner : extraTy;
+    if (inner.k === "slice") {
+      napiReg.registerHandleClass(inner);
+      napiReg.registerHandleClass(vecT(inner.elem));
+    } else if (inner.k === "vec" || (inner.k === "record" && inner.ownedStruct)) {
+      napiReg.registerHandleClass(inner);
+    } else {
+      napiReg.registerUnmarshal(inner);
+    }
+  }
+  // Ensure every field of every OwnedStruct handle class has a marshaler (for consuming destructuring)
+  // and every materializable OwnedStruct field has an unmarshaler (for native materialization).
   for (let i = 0; i < napiReg.handleClasses.length; i++) {
     const hc = napiReg.handleClasses[i]!;
     if (hc.kind === "ownedStruct" && hc.ty.k === "record") {
+      const mat = isMaterializableHandleType(hc.ty);
       for (const f of hc.ty.fields) {
         napiReg.registerMarshal(f.type);
+        if (mat) {
+          napiReg.registerUnmarshal(f.type);
+        }
       }
     }
   }
@@ -3970,6 +4153,7 @@ export function emitNodeAddonC(mod: IrModule): string {
     emitHandleClassMethods(napiReg),
     emitHandleClassRegistrationFn(napiReg),
     emitTransferAndDestructHelpers(napiReg),
+    emitMaterializeAndDisposeHelpers(napiReg),
     emitSliceRangeHelper(napiReg),
     "/* ---- Exported Function Wrappers ---- */",
     ...mod.fns.map((fn) => emitExportedFnWrapper(fn, napiReg)),

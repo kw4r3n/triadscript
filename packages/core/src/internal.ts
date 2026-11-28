@@ -1,7 +1,32 @@
 // Internal host/compiler/runtime APIs for TriadScript (`@triad/core/internal`).
 // User TriadScript code is statically forbidden from importing this module (E5003).
 import type { Alloc, Ffi, Port, Ref, Slice, Spawn } from "./index.ts";
+import {
+  DEFAULT_FORALL_SEED,
+  createRng,
+  formatArgs,
+  generateRaw,
+  materializeArgs,
+  shrinkRaw,
+  type GenDesc,
+  type GenNumType,
+  type GenRecField,
+  type NativeMaterializeHooks,
+} from "./arbitrary.ts";
 import { Trap, asTrap, hostGlobals, trap, type Pos, type TrapCode } from "./trap.ts";
+
+export {
+  DEFAULT_FORALL_SEED,
+  createRng,
+  formatArgs,
+  generateRaw,
+  materializeArgs,
+  shrinkRaw,
+  type GenDesc,
+  type GenNumType,
+  type GenRecField,
+  type NativeMaterializeHooks,
+};
 
 export function createHostAlloc(): Alloc {
   return { __triadCapability: true, __triadAlloc: true };
@@ -135,6 +160,8 @@ export const UNPACK_HANDLE_SYMBOL: symbol = Symbol.for("triad.unpackHandle");
 export const RECLAIM_RING_TOKEN_SYMBOL: symbol = Symbol.for("triad.reclaimRingToken");
 export const RT_KERNEL_SYMBOL: symbol = Symbol.for("triad.rtKernel");
 export const ISOLATE_ENTRY_SYMBOL: symbol = Symbol.for("triad.isolateEntry");
+export const MATERIALIZE_NATIVE_SYMBOL: symbol = Symbol.for("triad.materializeNative");
+export const DISPOSE_IF_OWNED_SYMBOL: symbol = Symbol.for("triad.disposeIfOwned");
 
 export interface IsolateEntryMeta {
   readonly id: string;
@@ -1125,7 +1152,12 @@ function safeDetailVal(v: unknown, seen = new Set<unknown>()): unknown {
     }
     const out: Record<string, unknown> = {};
     for (const [k, val] of Object.entries(v)) {
-      out[k] = safeDetailVal(val, seen);
+      Object.defineProperty(out, k, {
+        value: safeDetailVal(val, seen),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return out;
   } catch {
@@ -1149,6 +1181,18 @@ export interface AllocBudgetOptions {
   readonly maxTotalBytes?: number;
 }
 
+export interface ForAllOptions {
+  readonly runs?: number;
+  readonly seed?: number;
+  readonly maxRejections?: number;
+}
+
+export interface ForAllMeta {
+  readonly descs: readonly GenDesc[];
+  readonly pos?: Pos;
+  readonly pre?: (...args: unknown[]) => boolean;
+}
+
 export interface TestAllocHooks {
   readonly allocStats: () => AllocStats;
   readonly withAllocBudget: (
@@ -1159,6 +1203,8 @@ export interface TestAllocHooks {
   readonly spawn?: () => Spawn;
   readonly stopIsolates?: () => Promise<void>;
   readonly checkTrapBus?: () => void;
+  readonly materializeNative?: (nativeKey: string, payload: unknown) => unknown;
+  readonly disposeIfOwned?: (handle: unknown) => void;
 }
 
 const ZERO_ALLOC_STATS: AllocStats = {
@@ -1195,6 +1241,46 @@ function normalizeBudgetOptions(
   }
   return out;
 }
+
+interface NormalizedForAllOptions {
+  readonly runs: number;
+  readonly seed: number;
+  readonly maxRejections: number;
+}
+
+function normalizeForAllOptions(opts: ForAllOptions | undefined, pos?: Pos): NormalizedForAllOptions {
+  if (opts === undefined) {
+    return { runs: 100, seed: DEFAULT_FORALL_SEED, maxRejections: 1000 };
+  }
+  if (typeof opts !== "object" || opts === null) {
+    trap("T003", "t.forAll: options must be an object", pos);
+  }
+  const checkNonNegInt = (label: string, v: number): number => {
+    if (typeof v !== "number" || !Number.isInteger(v) || v < 0) {
+      trap("T003", `t.forAll: ${label} must be a non-negative integer`, pos);
+    }
+    return v === 0 ? 0 : v;
+  };
+  let runs = 100;
+  let seed = DEFAULT_FORALL_SEED;
+  let maxRejections = 1000;
+  if (opts.runs !== undefined) runs = checkNonNegInt("runs", opts.runs);
+  if (opts.seed !== undefined) {
+    if (typeof opts.seed !== "number" || !Number.isInteger(opts.seed)) {
+      trap("T003", "t.forAll: seed must be an integer", pos);
+    }
+    seed = opts.seed === 0 ? 0 : opts.seed;
+  }
+  if (opts.maxRejections !== undefined) {
+    maxRejections = checkNonNegInt("maxRejections", opts.maxRejections);
+  }
+  return { runs, seed, maxRejections };
+}
+
+type ForAllTrial =
+  | { readonly kind: "ok" }
+  | { readonly kind: "skip" }
+  | { readonly kind: "fail"; readonly reason: string; readonly trap?: Trap; readonly pos?: Pos };
 
 /** Test assertion handle passed to `test(name, (t) => ...)`. Trailing `pos` is injected by the compiler. */
 export class Test {
@@ -1329,6 +1415,113 @@ export class Test {
       return this.allocHooks.spawn();
     }
     trap("T006", "t.spawn() is not available in this test environment", pos);
+  }
+
+  /**
+   * Synchronous property-based testing with deterministic PRNG and minimal counterexample shrinking.
+   * Defaults: `runs = 100`, `maxRejections = 1000`, fixed seed. Compiler injects type descriptors & `pre`.
+   */
+  forAll<Args extends readonly unknown[]>(
+    fn: (...args: Args) => boolean | void,
+    opts?: ForAllOptions,
+  ): void;
+  forAll(
+    fn: (...args: never[]) => boolean | void,
+    opts?: ForAllOptions,
+    meta?: ForAllMeta,
+  ): void {
+    const pos = meta?.pos;
+    if (!meta || !Array.isArray(meta.descs)) {
+      trap("T006", "t.forAll() requires compiled TriadScript test runner metadata", pos);
+    }
+    const { runs, seed, maxRejections } = normalizeForAllOptions(opts, pos);
+    const { descs, pre } = meta;
+    const hooks: NativeMaterializeHooks | undefined =
+      this.allocHooks?.materializeNative && this.allocHooks?.disposeIfOwned
+        ? {
+            materializeNative: this.allocHooks.materializeNative,
+            disposeIfOwned: this.allocHooks.disposeIfOwned,
+          }
+        : undefined;
+    const callFn = fn as unknown as (...args: unknown[]) => boolean | void;
+
+    const runTrial = (raw: readonly unknown[]): ForAllTrial => {
+      const ownedHandles: unknown[] = [];
+      try {
+        const args = materializeArgs(descs, raw, hooks, ownedHandles);
+        try {
+          if (pre && !pre(...args)) return { kind: "skip" };
+          const res = callFn(...args);
+          this.allocHooks?.checkTrapBus?.();
+          if (res === false) return { kind: "fail", reason: "returned false" };
+          return { kind: "ok" };
+        } catch (x) {
+          if (x instanceof TestFailure) {
+            return { kind: "fail", reason: x.message, ...(x.pos ? { pos: x.pos } : {}) };
+          }
+          const tr = asTrap(x);
+          if (tr) {
+            return { kind: "fail", reason: tr.code, trap: tr, ...(tr.pos ? { pos: tr.pos } : {}) };
+          }
+          throw x;
+        }
+      } finally {
+        if (hooks) {
+          for (let i = ownedHandles.length - 1; i >= 0; i--) {
+            hooks.disposeIfOwned(ownedHandles[i]);
+          }
+        }
+      }
+    };
+
+    const rng = createRng(seed);
+    let passed = 0;
+    let rejected = 0;
+    while (passed < runs) {
+      const raw = generateRaw(descs, rng, Math.min(30, 1 + Math.floor((passed + rejected) / 3)));
+      const res = runTrial(raw);
+      if (res.kind === "skip") {
+        if (++rejected >= maxRejections) {
+          throw new TestFailure(
+            `t.forAll: gave up after ${rejected} precondition rejections (${passed} passed)`,
+            pos,
+            { kind: "forAll", passed, rejected },
+          );
+        }
+        continue;
+      }
+      if (res.kind === "fail") {
+        let lastFail = res;
+        const shrunk = shrinkRaw(descs, raw, (cand) => {
+          const r = runTrial(cand);
+          if (r.kind === "fail") {
+            lastFail = r;
+            return true;
+          }
+          return false;
+        });
+        const counterexample = formatArgs(descs, shrunk);
+        const reason = lastFail.trap ? lastFail.trap.code : lastFail.reason;
+        throw new TestFailure(
+          `t.forAll: counterexample ${JSON.stringify(counterexample)} (${reason})`,
+          pos,
+          {
+            kind: "forAll",
+            counterexample: safeDetailVal(counterexample),
+            reason,
+            ...(lastFail.trap
+              ? {
+                  trap: {
+                    code: lastFail.trap.code,
+                    ...(lastFail.trap.pos ? { pos: lastFail.trap.pos } : {}),
+                  },
+                }
+              : {}),
+          },
+        );
+      }
+      passed++;
+    }
   }
 }
 
