@@ -62,8 +62,15 @@ function getGlobalTestRuntimeState(): GlobalTestRuntimeState {
   return st;
 }
 
+export interface CaptureTimeout {
+  readonly ms: number;
+  readonly onTimeout?: () => void;
+  readonly createError: () => Error;
+}
+
 async function captureRun(
   f: () => unknown,
+  timeout?: CaptureTimeout,
 ): Promise<{ readonly thrown?: { readonly value: unknown }; readonly rejected: unknown[] }> {
   const rt = getGlobalTestRuntimeState();
   const { rejectionSinks, onNodeRejection, onBrowserRejection } = rt;
@@ -79,23 +86,43 @@ async function captureRun(
   }
   rejectionSinks.push(sink);
   let thrown: { readonly value: unknown } | undefined;
+  let timer: unknown;
+  let timedOut = false;
   try {
     try {
-      await f();
+      if (timeout !== undefined && typeof hostGlobals.setTimeout === "function") {
+        const workP = Promise.resolve().then(() => f());
+        workP.catch(() => {});
+        await Promise.race([
+          workP,
+          new Promise<never>((_res, rej) => {
+            timer = hostGlobals.setTimeout!(() => {
+              timedOut = true;
+              timeout.onTimeout?.();
+              rej(timeout.createError());
+            }, timeout.ms);
+          }),
+        ]);
+      } else {
+        await f();
+      }
     } catch (err) {
       thrown = { value: err };
     }
-    await new Promise<void>((r) => {
-      if (typeof hostGlobals.setImmediate === "function") {
-        hostGlobals.setImmediate(r);
-      } else if (typeof hostGlobals.setTimeout === "function") {
-        hostGlobals.setTimeout(r, 0);
-      } else {
-        r();
-      }
-    });
+    if (!timedOut) {
+      await new Promise<void>((r) => {
+        if (typeof hostGlobals.setImmediate === "function") {
+          hostGlobals.setImmediate(r);
+        } else if (typeof hostGlobals.setTimeout === "function") {
+          hostGlobals.setTimeout(r, 0);
+        } else {
+          r();
+        }
+      });
+    }
     return thrown !== undefined ? { thrown, rejected: sink } : { rejected: sink };
   } finally {
+    if (timer !== undefined) hostGlobals.clearTimeout?.(timer);
     const idx = rejectionSinks.lastIndexOf(sink);
     if (idx >= 0) rejectionSinks.splice(idx, 1);
     if (rejectionSinks.length === 0) {
@@ -109,8 +136,8 @@ async function captureRun(
 }
 
 /** Runs `f`, drains pending microtasks/macrotask once, and returns any unhandled rejections captured. */
-export async function capturing(f: () => unknown): Promise<unknown[]> {
-  const { thrown, rejected } = await captureRun(f);
+export async function capturing(f: () => unknown, timeout?: CaptureTimeout): Promise<unknown[]> {
+  const { thrown, rejected } = await captureRun(f, timeout);
   if (thrown !== undefined) {
     const errors = [thrown.value, ...rejected];
     const fatal = errors.find((r) => !(r instanceof TestFailure) && asTrap(r) === undefined);
@@ -1527,6 +1554,12 @@ export class Test {
 
 export type TestFn = (t: Test) => void | Promise<void>;
 
+export interface RegisteredTest {
+  readonly name: string;
+  readonly fn: TestFn;
+  readonly file?: string;
+}
+
 /** Registers a test case. Stripped in normal output; emitted with `file` by `triad test`. */
 export function test(name: string, fn: TestFn, file?: string): void {
   getGlobalTestRuntimeState().testRegistry.push(file !== undefined ? { name, fn, file } : { name, fn });
@@ -1536,8 +1569,72 @@ export function registeredTestCount(): number {
   return getGlobalTestRuntimeState().testRegistry.length;
 }
 
+export function getRegisteredTests(): readonly RegisteredTest[] {
+  return [...getGlobalTestRuntimeState().testRegistry];
+}
+
 export function clearTests(): void {
   getGlobalTestRuntimeState().testRegistry.length = 0;
+}
+
+/** Runs a single registered test entry (used by both `runTests` and `mutate`). */
+export async function runSingleTest(
+  entry: RegisteredTest,
+  allocHooks?: TestAllocHooks,
+  timeout?: CaptureTimeout,
+): Promise<TestResult> {
+  const { name, fn, file } = entry;
+  const withFile = (r: TestResult): TestResult => (file !== undefined ? { file, ...r } : r);
+  try {
+    const rejected = await capturing(() => fn(new Test(allocHooks)), timeout);
+    if (rejected.length > 0) {
+      const nonTrap = rejected.find((r) => !(r instanceof TestFailure) && asTrap(r) === undefined);
+      if (nonTrap !== undefined) throw nonTrap;
+      if (rejected.length === 1) throw rejected[0];
+      const extra = rejected.length - 1;
+      const suffix = ` (+${extra} more unhandled rejection${extra === 1 ? "" : "s"})`;
+      const first = rejected[0];
+      if (first instanceof TestFailure) {
+        throw new TestFailure(`${first.message}${suffix}`, first.pos, first.detail);
+      }
+      const firstTrap = asTrap(first)!;
+      throw new Trap(firstTrap.code, `${firstTrap.message}${suffix}`, firstTrap.pos);
+    }
+    await allocHooks?.stopIsolates?.();
+    allocHooks?.checkTrapBus?.();
+    return withFile({ name, ok: true });
+  } catch (x) {
+    try {
+      await allocHooks?.stopIsolates?.();
+    } catch {
+      // Test already failed; ensure isolates are cleaned up without masking the primary failure.
+    }
+    try {
+      allocHooks?.checkTrapBus?.();
+    } catch {
+      // Test already failed; drain any pending external trap so it does not leak into the next test.
+    }
+    const e = asTrap(x);
+    if (x instanceof TestFailure) {
+      return withFile({
+        name,
+        ok: false,
+        failure: x.message,
+        ...(x.pos !== undefined ? { pos: x.pos } : {}),
+        ...(x.detail !== undefined ? { detail: x.detail } : {}),
+      });
+    }
+    if (e) {
+      return withFile({
+        name,
+        ok: false,
+        failure: e.message,
+        trap: { code: e.code, ...(e.pos !== undefined ? { pos: e.pos } : {}) },
+        ...(e.pos !== undefined ? { pos: e.pos } : {}),
+      });
+    }
+    throw x;
+  }
 }
 
 /** Runs registered tests matching `filter` (case-insensitive substring) in registration order. */
@@ -1548,60 +1645,9 @@ export async function runTests(
 ): Promise<TestResult[]> {
   const needle = filter?.toLowerCase();
   const out: TestResult[] = [];
-  for (const { name, fn, file } of [...getGlobalTestRuntimeState().testRegistry]) {
-    if (needle !== undefined && !name.toLowerCase().includes(needle)) continue;
-    const withFile = (r: TestResult): TestResult => (file !== undefined ? { file, ...r } : r);
-    let res: TestResult;
-    try {
-      const rejected = await capturing(() => fn(new Test(allocHooks)));
-      if (rejected.length > 0) {
-        const nonTrap = rejected.find((r) => !(r instanceof TestFailure) && asTrap(r) === undefined);
-        if (nonTrap !== undefined) throw nonTrap;
-        if (rejected.length === 1) throw rejected[0];
-        const extra = rejected.length - 1;
-        const suffix = ` (+${extra} more unhandled rejection${extra === 1 ? "" : "s"})`;
-        const first = rejected[0];
-        if (first instanceof TestFailure) {
-          throw new TestFailure(`${first.message}${suffix}`, first.pos, first.detail);
-        }
-        const firstTrap = asTrap(first)!;
-        throw new Trap(firstTrap.code, `${firstTrap.message}${suffix}`, firstTrap.pos);
-      }
-      await allocHooks?.stopIsolates?.();
-      allocHooks?.checkTrapBus?.();
-      res = withFile({ name, ok: true });
-    } catch (x) {
-      try {
-        await allocHooks?.stopIsolates?.();
-      } catch {
-        // Test already failed; ensure isolates are cleaned up without masking the primary failure.
-      }
-      try {
-        allocHooks?.checkTrapBus?.();
-      } catch {
-        // Test already failed; drain any pending external trap so it does not leak into the next test.
-      }
-      const e = asTrap(x);
-      if (x instanceof TestFailure) {
-        res = withFile({
-          name,
-          ok: false,
-          failure: x.message,
-          ...(x.pos !== undefined ? { pos: x.pos } : {}),
-          ...(x.detail !== undefined ? { detail: x.detail } : {}),
-        });
-      } else if (e) {
-        res = withFile({
-          name,
-          ok: false,
-          failure: e.message,
-          trap: { code: e.code, ...(e.pos !== undefined ? { pos: e.pos } : {}) },
-          ...(e.pos !== undefined ? { pos: e.pos } : {}),
-        });
-      } else {
-        throw x;
-      }
-    }
+  for (const entry of [...getGlobalTestRuntimeState().testRegistry]) {
+    if (needle !== undefined && !entry.name.toLowerCase().includes(needle)) continue;
+    const res = await runSingleTest(entry, allocHooks);
     out.push(res);
     onAfterTest?.(res);
   }

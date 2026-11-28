@@ -32,6 +32,18 @@ export const RECLAIM_RING_TOKEN_SYMBOL = Symbol.for("triad.reclaimRingToken");
 export const RT_KERNEL_SYMBOL = Symbol.for("triad.rtKernel");
 export const MATERIALIZE_NATIVE_SYMBOL = Symbol.for("triad.materializeNative");
 export const DISPOSE_IF_OWNED_SYMBOL = Symbol.for("triad.disposeIfOwned");
+export const MUT_CONTROL_SYMBOL = Symbol.for("triad.mutControl");
+
+export interface MutReachedSnapshot {
+  readonly steps: number;
+  readonly fns: readonly number[];
+  readonly mutants: readonly number[];
+}
+
+export interface MutControl {
+  readonly arm: (mId: number, stepLimit: number, recording: boolean, watchFn?: number) => void;
+  readonly readReached: () => MutReachedSnapshot;
+}
 
 export interface AllocLeakSite {
   readonly bytes: number;
@@ -75,6 +87,7 @@ export type NativeInstance = {
   readonly [RT_KERNEL_SYMBOL]?: (id: string) => unknown;
   readonly [MATERIALIZE_NATIVE_SYMBOL]?: (nativeKey: string, payload: unknown) => unknown;
   readonly [DISPOSE_IF_OWNED_SYMBOL]?: (handle: unknown) => void;
+  readonly [MUT_CONTROL_SYMBOL]?: MutControl;
   readonly triad_live_allocs: () => number;
   readonly triad_live_managed_handles: () => number;
   readonly triad_check_slice_overlap: (
@@ -92,6 +105,8 @@ export interface NativeAddon {
     readonly trapBusPtr?: bigint;
     readonly forceMessagePortRing?: boolean;
     readonly containerIdBase?: number;
+    readonly onMutTimeout?: (msg: string, pos?: Pos) => never;
+    readonly onOwnRequires?: (msg: string, pos?: Pos) => never;
   }): NativeInstance;
 }
 

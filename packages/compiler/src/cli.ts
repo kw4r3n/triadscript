@@ -9,6 +9,7 @@ import { buildProject } from "./build-browser.ts";
 import type { BuildBackend, BuildMode, BuildTarget } from "./build-node.ts";
 import { dedupeDiagnostics, diagnosticKey, type Diagnostic } from "./diagnostics.ts";
 import { explainCode } from "./explain.ts";
+import { mutateFile, type MutateSkippedTarget } from "./mutate.ts";
 import { NativeBuildError } from "./native.ts";
 import { checkFiles } from "./overlay.ts";
 import { proveFile, type ProveSkippedFn } from "./prove.ts";
@@ -19,7 +20,7 @@ import { createTsSession, safeRealpath } from "./ts-host.ts";
 import { WasmBuildError } from "./wasm-build.ts";
 
 const CLI_NAME = "triad";
-const USAGE = `usage: ${CLI_NAME} <check|test|build|prove|query|explain> [--json] [--fix] [--all] [--filter=<pat>] [--backend=c|wasm|both] [--target=node|browser] [--mode=lib] [--release] [--strict] [--no-cache] [--timeout=<ms>] [-o <dir>] <file...|code...>`;
+const USAGE = `usage: ${CLI_NAME} <check|test|build|prove|mutate|query|explain> [--json] [--fix] [--all] [--filter=<pat>] [--backend=c|wasm|both] [--target=node|browser] [--mode=lib] [--release] [--strict] [--no-cache] [--fail-on-survived] [--timeout=<ms>] [-o <dir>] <file...|code...>`;
 
 class CliError extends Error {
   constructor(message: string) {
@@ -151,6 +152,7 @@ export async function main(
         release: { type: "boolean" },
         strict: { type: "boolean" },
         "no-cache": { type: "boolean" },
+        "fail-on-survived": { type: "boolean" },
         timeout: { type: "string" },
       },
     });
@@ -181,6 +183,7 @@ export async function main(
   const release = !!args.values.release;
   const strict = !!args.values.strict;
   const noCache = !!args.values["no-cache"];
+  const failOnSurvived = !!args.values["fail-on-survived"];
   const rawTimeout = args.values.timeout as string | undefined;
   const line = (o: unknown): string => `${JSON.stringify(o)}\n`;
   const formatDiags = (ds: readonly Diagnostic[]): string =>
@@ -199,6 +202,7 @@ export async function main(
       cmd !== "test" &&
       cmd !== "build" &&
       cmd !== "prove" &&
+      cmd !== "mutate" &&
       cmd !== "query" &&
       cmd !== "explain"
     ) {
@@ -216,8 +220,8 @@ export async function main(
     if (fix && cmd !== "check") {
       throw new CliError(`${cmd}: --fix is only supported for check\n${USAGE}`);
     }
-    if (all && cmd !== "test" && cmd !== "prove") {
-      throw new CliError(`${cmd}: --all is only supported for test and prove\n${USAGE}`);
+    if (all && cmd !== "test" && cmd !== "prove" && cmd !== "mutate") {
+      throw new CliError(`${cmd}: --all is only supported for test, prove, and mutate\n${USAGE}`);
     }
     if (filter !== undefined && cmd !== "test") {
       throw new CliError(`${cmd}: --filter is only supported for test\n${USAGE}`);
@@ -243,11 +247,14 @@ export async function main(
     if (strict && cmd !== "prove" && !(cmd === "build" && release)) {
       throw new CliError(`${cmd}: --strict is only supported for prove and build --release\n${USAGE}`);
     }
-    if (noCache && cmd !== "prove" && !(cmd === "build" && release)) {
-      throw new CliError(`${cmd}: --no-cache is only supported for prove and build --release\n${USAGE}`);
+    if (noCache && cmd !== "prove" && cmd !== "mutate" && !(cmd === "build" && release)) {
+      throw new CliError(`${cmd}: --no-cache is only supported for prove, mutate, and build --release\n${USAGE}`);
     }
-    if (rawTimeout !== undefined && cmd !== "prove" && !(cmd === "build" && release)) {
-      throw new CliError(`${cmd}: --timeout is only supported for prove and build --release\n${USAGE}`);
+    if (failOnSurvived && cmd !== "mutate") {
+      throw new CliError(`${cmd}: --fail-on-survived is only supported for mutate\n${USAGE}`);
+    }
+    if (rawTimeout !== undefined && cmd !== "prove" && cmd !== "mutate" && !(cmd === "build" && release)) {
+      throw new CliError(`${cmd}: --timeout is only supported for prove, mutate, and build --release\n${USAGE}`);
     }
     let backend: TestBackend = "c";
     if (cmd === "test" && rawBackend !== undefined) {
@@ -446,6 +453,99 @@ export async function main(
           : `proved=${proved} failed=${failed} unknown=${unknown} timeout=${timeout} (${cached} cached; ${fnCount} functions${skipped.length > 0 ? `, ${skipped.length} skipped` : ""}, solver=${solver})\n`,
       );
       return failed > 0 || (strict && (unknown > 0 || timeout > 0)) ? 1 : 0;
+    }
+
+    if (cmd === "mutate") {
+      let total = 0;
+      let killed = 0;
+      let survived = 0;
+      let timeout = 0;
+      let unreached = 0;
+      let cached = 0;
+      let bad = false;
+      let baselineFailed = false;
+      const skipped: MutateSkippedTarget[] = [];
+      const skippedTests: string[] = [];
+      const seenFiles = new Set<string>();
+
+      for (const f of targets) {
+        const res = await mutateFile(f, {
+          session,
+          all,
+          cache: !noCache,
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          ...(all ? { skipFiles: seenFiles } : {}),
+        });
+        if (res.diagnostics.length > 0) {
+          emitNovelDiags(res.diagnostics);
+          if (res.diagnostics.some((d) => d.severity === "error")) {
+            bad = true;
+            continue;
+          }
+        }
+        if (all && res.files) {
+          for (const pf of res.files) seenFiles.add(pf);
+        }
+        skipped.push(...res.summary.skipped);
+        skippedTests.push(...res.summary.skippedTests);
+
+        if (res.baselineFailure) {
+          baselineFailed = true;
+          const bf = res.baselineFailure;
+          out(
+            json
+              ? line({ kind: "baseline-failure", ...bf })
+              : `BASELINE FAIL ${bf.test}${bf.file ? ` (${bf.file})` : ""}: ${bf.message}${bf.trap ? ` [${bf.trap}]` : ""}\n`,
+          );
+          continue;
+        }
+
+        total += res.summary.total;
+        killed += res.summary.killed;
+        survived += res.summary.survived;
+        timeout += res.summary.timeout;
+        unreached += res.summary.unreached;
+        cached += res.summary.cached;
+
+        for (const m of res.mutants) {
+          if (json) {
+            out(line({ kind: "mutant", ...m }));
+          } else if (m.status !== "killed") {
+            const tags = [
+              m.deadCode ? "dead-code" : "",
+              m.cached ? "cached" : "",
+              m.witness
+                ? `witness=${JSON.stringify(m.witness.args)} base=${m.witness.base} mut=${m.witness.mutant}`
+                : "",
+            ]
+              .filter(Boolean)
+              .join(" ");
+            out(
+              `${m.status.toUpperCase()} ${m.file}:${m.range.start.line}:${m.range.start.col} ${m.fn} [${m.layer}] (${m.op})${tags ? ` ${tags}` : ""}\n`,
+            );
+          }
+        }
+      }
+
+      if (bad || baselineFailed) return 1;
+      const score = total === 0 ? 1 : (killed + timeout) / total;
+      out(
+        json
+          ? line({
+              kind: "mutate-summary",
+              total,
+              killed,
+              survived,
+              timeout,
+              unreached,
+              score,
+              cached,
+              ...(skipped.length > 0 ? { skipped } : {}),
+              ...(skippedTests.length > 0 ? { skippedTests } : {}),
+            })
+          : `killed=${killed} survived=${survived} timeout=${timeout} total=${total} score=${Math.round(score * 100)}% (${cached} cached${unreached > 0 ? `, ${unreached} unreached` : ""}${skipped.length > 0 ? `, ${skipped.length} skipped` : ""}${skippedTests.length > 0 ? `, ${skippedTests.length} skipped tests` : ""})\n`,
+      );
+      return failOnSurvived && survived > 0 ? 1 : 0;
     }
 
     if (cmd === "query") {

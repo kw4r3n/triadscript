@@ -15,6 +15,18 @@ export interface IrRange {
   readonly end: IrPos;
 }
 
+/** Shared descriptor for an emitted single-build mutation switch (both C IR and `managed` JS). */
+export interface IrMutantSpec {
+  readonly id: number;
+  readonly fnId: number;
+  readonly fn: string;
+  readonly sourceName: string;
+  readonly file: string;
+  readonly op: string;
+  readonly range: IrRange;
+  readonly isDeleteStmt: boolean;
+}
+
 export interface IrSlot {
   readonly id: IrSlotId;
   readonly name: string;
@@ -84,6 +96,7 @@ export type IrExpr =
       readonly k: "lit";
       readonly ty: StrictType;
       readonly value: number | bigint | boolean | string | null | undefined;
+      readonly range?: IrRange;
     }
   | { readonly k: "var"; readonly ty: StrictType; readonly slot: IrSlotId }
   | { readonly k: "move"; readonly ty: StrictType; readonly slot: IrSlotId }
@@ -130,6 +143,7 @@ export type IrExpr =
       readonly cond: IrExpr;
       readonly then: IrExpr;
       readonly else: IrExpr;
+      readonly range?: IrRange;
     }
   | {
       readonly k: "recordLit";
@@ -383,26 +397,28 @@ export interface IrLoopInvariant {
 
 export type IrStmt =
   | IrDropStmt
-  | { readonly k: "let"; readonly slot: IrSlotId; readonly ty: StrictType; readonly init?: IrExpr }
-  | { readonly k: "assign"; readonly slot: IrSlotId; readonly ty: StrictType; readonly value: IrExpr }
+  | { readonly k: "let"; readonly slot: IrSlotId; readonly ty: StrictType; readonly init?: IrExpr; readonly range?: IrRange; readonly fromContract?: true }
+  | { readonly k: "assign"; readonly slot: IrSlotId; readonly ty: StrictType; readonly value: IrExpr; readonly range?: IrRange; readonly fromContract?: true }
   | {
       readonly k: "fieldAssign";
       readonly target: IrExpr;
       readonly field: string;
       readonly ty: StrictType;
       readonly value: IrExpr;
+      readonly range?: IrRange;
     }
-  | { readonly k: "expr"; readonly expr: IrExpr }
-  | { readonly k: "vecPush"; readonly target: IrExpr; readonly value: IrExpr; readonly pos: IrPos }
-  | { readonly k: "vecReserve"; readonly target: IrExpr; readonly minCap: IrExpr; readonly pos: IrPos }
+  | { readonly k: "expr"; readonly expr: IrExpr; readonly range?: IrRange; readonly fromContract?: true }
+  | { readonly k: "vecPush"; readonly target: IrExpr; readonly value: IrExpr; readonly pos: IrPos; readonly range?: IrRange }
+  | { readonly k: "vecReserve"; readonly target: IrExpr; readonly minCap: IrExpr; readonly pos: IrPos; readonly range?: IrRange }
   | {
       readonly k: "vecExtendFromSlice";
       readonly target: IrExpr;
       readonly src: IrExpr;
       readonly srcIsVec: boolean;
       readonly pos: IrPos;
+      readonly range?: IrRange;
     }
-  | { readonly k: "vecClear"; readonly target: IrExpr }
+  | { readonly k: "vecClear"; readonly target: IrExpr; readonly range?: IrRange }
   | {
       readonly k: "sliceSet";
       readonly target: IrExpr;
@@ -418,6 +434,7 @@ export type IrStmt =
       readonly target: IrExpr;
       readonly value: IrExpr;
       readonly isVec: boolean;
+      readonly range?: IrRange;
     }
   | {
       readonly k: "sliceCopyFrom";
@@ -435,10 +452,11 @@ export type IrStmt =
       readonly handle: IrExpr;
       readonly value: IrExpr;
       readonly pos: IrPos;
+      readonly range?: IrRange;
     }
-  | { readonly k: "poolClear"; readonly target: IrExpr }
-  | { readonly k: "arenaReset"; readonly target: IrExpr }
-  | { readonly k: "arenaRewind"; readonly target: IrExpr; readonly mark: IrExpr; readonly pos: IrPos }
+  | { readonly k: "poolClear"; readonly target: IrExpr; readonly range?: IrRange }
+  | { readonly k: "arenaReset"; readonly target: IrExpr; readonly range?: IrRange }
+  | { readonly k: "arenaRewind"; readonly target: IrExpr; readonly mark: IrExpr; readonly pos: IrPos; readonly range?: IrRange }
   | {
       readonly k: "resourceInit";
       readonly slot: IrSlotId;
@@ -452,6 +470,7 @@ export type IrStmt =
       readonly target: IrExpr;
       readonly value: IrExpr;
       readonly pos: IrPos;
+      readonly range?: IrRange;
     }
   | { readonly k: "requires"; readonly cond: IrExpr; readonly checked?: boolean; readonly pos: IrPos; readonly range?: IrRange }
   | {
@@ -459,6 +478,8 @@ export type IrStmt =
       readonly cond: IrExpr;
       readonly then: readonly IrStmt[];
       readonly else?: readonly IrStmt[];
+      readonly range?: IrRange;
+      readonly fromContract?: true;
     }
   | {
       readonly k: "while";

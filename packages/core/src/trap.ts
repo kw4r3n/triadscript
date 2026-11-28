@@ -51,6 +51,7 @@ export interface HostGlobals {
   };
   readonly setImmediate?: (cb: () => void) => unknown;
   readonly setTimeout?: (cb: () => void, ms: number) => unknown;
+  readonly clearTimeout?: (handle: unknown) => void;
   readonly addEventListener?: (
     event: string,
     listener: (ev: { preventDefault?(): void; readonly reason?: unknown }) => void,

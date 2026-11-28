@@ -31,6 +31,7 @@ import {
   LIVE_ALLOCS_SYMBOL,
   LIVE_MANAGED_HANDLES_SYMBOL,
   MATERIALIZE_NATIVE_SYMBOL,
+  MUT_CONTROL_SYMBOL,
   OWNS_HANDLE_SYMBOL,
   PACK_HANDLE_SYMBOL,
   RECLAIM_RING_TOKEN_SYMBOL,
@@ -42,6 +43,8 @@ import {
   UNPACK_HANDLE_SYMBOL,
   type AllocBudgetPrev,
   type AllocLeakSite,
+  type MutControl,
+  type MutReachedSnapshot,
   type NativeAddon,
   type NativeInstance,
 } from "./wasm-runtime.ts";
@@ -60,6 +63,7 @@ export {
   LIVE_ALLOCS_SYMBOL,
   LIVE_MANAGED_HANDLES_SYMBOL,
   MATERIALIZE_NATIVE_SYMBOL,
+  MUT_CONTROL_SYMBOL,
   OWNS_HANDLE_SYMBOL,
   PACK_HANDLE_SYMBOL,
   RECLAIM_RING_TOKEN_SYMBOL,
@@ -73,6 +77,8 @@ export {
   pruneCacheDir,
   type AllocBudgetPrev,
   type AllocLeakSite,
+  type MutControl,
+  type MutReachedSnapshot,
   type NativeAddon,
   type NativeBuildErrorKind,
   type NativeInstance,
@@ -168,6 +174,8 @@ export interface BuildNativeOptions {
   readonly cPackages?: readonly string[];
   readonly extraCflags?: readonly string[];
   readonly extraLdflags?: readonly string[];
+  /** C compiler optimization level (`"O2"` default; `"O1"` for single-build mutation addons). */
+  readonly optimize?: "O1" | "O2";
 }
 
 export interface BuildNativeResult {
@@ -253,9 +261,17 @@ function resolvePkgFlags(opts?: BuildNativeOptions): {
   return { cflags, ldflags };
 }
 
+function resolveBaseCflags(optimize?: "O1" | "O2"): readonly string[] {
+  if (optimize === "O1") {
+    return NATIVE_CFLAGS.map((f) => (f === "-O2" ? "-O1" : f));
+  }
+  return NATIVE_CFLAGS;
+}
+
 function computeCacheHash(
   cSource: string,
   tc: ResolvedToolchain,
+  baseCflags: readonly string[],
   cflags: readonly string[],
   ldflags: readonly string[],
 ): string {
@@ -270,7 +286,7 @@ function computeCacheHash(
     .update("\0")
     .update(tc.inc)
     .update("\0")
-    .update(NATIVE_CFLAGS.join(" "))
+    .update(baseCflags.join(" "))
     .update("\0")
     .update(cflags.join("\0"))
     .update("\0")
@@ -295,6 +311,7 @@ function compileToPath(
   cSource: string,
   outPath: string,
   tc: ResolvedToolchain,
+  baseCflags: readonly string[],
   cflags: readonly string[],
   ldflags: readonly string[],
 ): void {
@@ -311,7 +328,7 @@ function compileToPath(
           tc.cc,
           [
             ...tc.ccArgs,
-            ...NATIVE_CFLAGS,
+            ...baseCflags,
             `-I${tc.inc}`,
             ...cflags,
             srcPath,
@@ -343,8 +360,9 @@ function compileToPath(
 /** Compiles (or fetches from private `0o700` cache) a Node-API `.node` shared library for `cSource`. */
 export function buildNativeAddon(cSource: string, opts?: BuildNativeOptions): BuildNativeResult {
   const tc = resolveToolchain(opts);
+  const baseCflags = resolveBaseCflags(opts?.optimize);
   const { cflags, ldflags } = resolvePkgFlags(opts);
-  const hash = computeCacheHash(cSource, tc, cflags, ldflags);
+  const hash = computeCacheHash(cSource, tc, baseCflags, cflags, ldflags);
   const dir = ensurePrivateCacheDir(opts?.cacheDir);
   const fileName = `${hash}.node`;
   const outPath = join(dir, fileName);
@@ -354,7 +372,7 @@ export function buildNativeAddon(cSource: string, opts?: BuildNativeOptions): Bu
     return { path: outPath, hash, cached: true };
   }
 
-  compileToPath(cSource, outPath, tc, cflags, ldflags);
+  compileToPath(cSource, outPath, tc, baseCflags, cflags, ldflags);
   pruneCacheDir(dir, basename(outPath), {
     ...(opts?.pruneMaxEntries !== undefined ? { maxEntries: opts.pruneMaxEntries } : {}),
     ...(opts?.pruneMaxAgeMs !== undefined ? { maxAgeMs: opts.pruneMaxAgeMs } : {}),

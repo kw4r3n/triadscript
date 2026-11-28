@@ -1335,6 +1335,7 @@ class FnLowerer {
           cond,
           then: thenRes.stmts,
           ...(elseRes ? { else: elseRes.stmts } : {}),
+          range: { start: this.pos(ifs), end: this.range(ifs.expression).end },
         });
         return { terminated: thenRes.terminated && (elseRes?.terminated ?? false) };
       }
@@ -1649,11 +1650,13 @@ class FnLowerer {
           this.liveOwned = new Set(preTestLive);
           const testBody: IrStmt[] = [];
           const cDeferred: IrDropStmt[] = [];
-          const val = this.flushDeferredPreserving(
+          const rawVal = this.flushDeferredPreserving(
             this.lowerExpr(cc.expression, false, caseWant, testBody, cDeferred),
             cDeferred,
             testBody,
           );
+          const val: IrExpr =
+            rawVal.k === "lit" ? { k: "lit", ty: rawVal.ty, value: rawVal.value } : rawVal;
           loweredCases.push({ ci, cc, testBody, val });
           for (const id of this.liveOwned) mergedTestLive.add(id);
         }
@@ -1867,7 +1870,7 @@ class FnLowerer {
         init = this.coerceExpr(raw, ty, out);
       }
       const slot = this.declareLocal(name, ty, false);
-      out.push({ k: "let", slot: slot.id, ty, ...(init ? { init } : {}) });
+      out.push({ k: "let", slot: slot.id, ty, ...(init ? { init } : {}), range: this.range(decl) });
       this.flushDeferredDrops(deferred, out);
     }
   }
@@ -1963,6 +1966,7 @@ class FnLowerer {
           ? this.resolveCoreName(callee)
           : undefined;
       if (coreName === "requires") {
+        const preStart = out.length;
         const deferred: IrDropStmt[] = [];
         const cond = call.arguments[0]
           ? this.flushDeferredPreserving(
@@ -1971,6 +1975,12 @@ class FnLowerer {
               out,
             )
           : ({ k: "lit", ty: BOOL_T, value: true } as const);
+        for (let k = preStart; k < out.length; k++) {
+          const st = out[k]!;
+          if (st.k === "let" || st.k === "assign" || st.k === "expr" || st.k === "if") {
+            out[k] = { ...st, fromContract: true };
+          }
+        }
         out.push({ k: "requires", cond, checked: true, pos: this.pos(call), range: this.range(call) });
         return { terminated: false };
       }
@@ -2002,7 +2012,7 @@ class FnLowerer {
       const op = bin.operatorToken.kind;
       if (op >= SyntaxKind.FirstAssignment && op <= SyntaxKind.LastAssignment) {
         const deferred: IrDropStmt[] = [];
-        this.lowerAssignment(bin, false, out, deferred);
+        this.lowerAssignment(bin, false, out, deferred, this.range(bin));
         this.flushDeferredDrops(deferred, out);
         return { terminated: false };
       }
@@ -2014,7 +2024,16 @@ class FnLowerer {
       const un = inner as ts.PrefixUnaryExpression | ts.PostfixUnaryExpression;
       if (un.operator === SyntaxKind.PlusPlusToken || un.operator === SyntaxKind.MinusMinusToken) {
         const deferred: IrDropStmt[] = [];
-        this.lowerIncDec(un.operand, un.operator === SyntaxKind.PlusPlusToken ? "+" : "-", false, false, un, out, deferred);
+        this.lowerIncDec(
+          un.operand,
+          un.operator === SyntaxKind.PlusPlusToken ? "+" : "-",
+          false,
+          false,
+          un,
+          out,
+          deferred,
+          this.range(un),
+        );
         this.flushDeferredDrops(deferred, out);
         return { terminated: false };
       }
@@ -2029,7 +2048,7 @@ class FnLowerer {
       out.push({ k: "drop", slot: tmp.id, ty: tmp.ty });
       this.liveOwned.delete(tmp.id);
     } else if (!isPlaceExpr(e) && e.k !== "lit") {
-      out.push({ k: "expr", expr: e });
+      out.push({ k: "expr", expr: e, range: this.range(expr) });
     }
     this.flushDeferredDrops(deferred, out);
     return { terminated: e.ty.k === "never" };
@@ -2043,6 +2062,7 @@ class FnLowerer {
     node: Node,
     out: IrStmt[],
     deferred: IrDropStmt[],
+    stmtRange?: IrRange,
   ): IrExpr {
     const target = unwrapParens(operand);
     const ty = this.exprTy(target);
@@ -2062,6 +2082,7 @@ class FnLowerer {
         slot: slot.id,
         ty: slot.ty,
         value: { k: "bin", ty: slot.ty, op, left: cur, right: one, checked, pos: this.pos(node), range: this.range(node) },
+        ...(stmtRange ? { range: stmtRange } : {}),
       });
       return oldSlot ? { k: "var", ty: oldSlot.ty, slot: oldSlot.id } : cur;
     }
@@ -2081,6 +2102,7 @@ class FnLowerer {
       field,
       ty,
       value: { k: "bin", ty, op, left: cur, right: one, checked, pos: this.pos(node), range: this.range(node) },
+      ...(stmtRange ? { range: stmtRange } : {}),
     });
     return oldSlot ? { k: "var", ty: oldSlot.ty, slot: oldSlot.id } : cur;
   }
@@ -2090,6 +2112,7 @@ class FnLowerer {
     moveResult: boolean,
     out: IrStmt[],
     deferred: IrDropStmt[],
+    stmtRange?: IrRange,
   ): IrExpr {
     const op = bin.operatorToken.kind;
     const lhs = unwrapParens(bin.left);
@@ -2099,8 +2122,8 @@ class FnLowerer {
         ? (() => {
             const slot = this.lookupSlot((lhs as ts.Identifier).text)!;
             const read = (): IrExpr => ({ k: "var", ty: slot.ty, slot: slot.id });
-            const write = (value: IrExpr, dst: IrStmt[]): void => {
-              dst.push({ k: "assign", slot: slot.id, ty: slot.ty, value });
+            const write = (value: IrExpr, dst: IrStmt[], range?: IrRange): void => {
+              dst.push({ k: "assign", slot: slot.id, ty: slot.ty, value, ...(range ? { range } : {}) });
             };
             const finishVal = (): IrExpr => {
               if (moveResult && isOwnedStrictType(slot.ty)) {
@@ -2117,8 +2140,8 @@ class FnLowerer {
             const field = pa.name.text;
             const fTy = this.exprTy(pa);
             const read = (): IrExpr => ({ k: "fieldGet", ty: fTy, target: base, field });
-            const write = (value: IrExpr, dst: IrStmt[]): void => {
-              dst.push({ k: "fieldAssign", target: base, field, ty: fTy, value });
+            const write = (value: IrExpr, dst: IrStmt[], range?: IrRange): void => {
+              dst.push({ k: "fieldAssign", target: base, field, ty: fTy, value, ...(range ? { range } : {}) });
             };
             return { kind: "field" as const, base, field, ty: fTy, read, write, finishVal: read };
           })();
@@ -2207,11 +2230,11 @@ class FnLowerer {
             ? { k: "drop", slot: target.slot.id, ty: target.ty }
             : { k: "dropField", target: target.base, field: target.field, ty: target.ty },
         );
-        target.write({ k: "move", ty: target.ty, slot: tmp.id }, out);
+        target.write({ k: "move", ty: target.ty, slot: tmp.id }, out, stmtRange);
         this.liveOwned.delete(tmp.id);
         if (target.kind === "slot") this.liveOwned.add(target.slot.id);
       } else {
-        target.write(rhs, out);
+        target.write(rhs, out, stmtRange);
         if (target.kind === "slot" && isOwnedStrictType(target.ty)) this.liveOwned.add(target.slot.id);
       }
       return target.finishVal();
@@ -2237,6 +2260,7 @@ class FnLowerer {
         range: this.range(bin),
       },
       out,
+      stmtRange,
     );
     return cur;
   }
@@ -2450,14 +2474,14 @@ class FnLowerer {
                   ? numT("u64")
                   : numT("i64")
                 : F64_T;
-      return { k: "lit", ty: litTy, value };
+      return { k: "lit", ty: litTy, value, range: this.range(inner) };
     }
 
     switch (inner.kind) {
       case SyntaxKind.TrueKeyword:
-        return { k: "lit", ty: BOOL_T, value: true };
+        return { k: "lit", ty: BOOL_T, value: true, range: this.range(inner) };
       case SyntaxKind.FalseKeyword:
-        return { k: "lit", ty: BOOL_T, value: false };
+        return { k: "lit", ty: BOOL_T, value: false, range: this.range(inner) };
       case SyntaxKind.NullKeyword:
         return { k: "lit", ty: NULL_T, value: null };
       case SyntaxKind.StringLiteral:
@@ -2566,7 +2590,7 @@ class FnLowerer {
         this.liveOwned = merged;
 
         if (tOut.length === 0 && fOut.length === 0 && tDef.length === 0 && fDef.length === 0 && !isOwnedStrictType(resTy)) {
-          return { k: "cond", ty: resTy, cond, then: tExpr, else: fExpr };
+          return { k: "cond", ty: resTy, cond, then: tExpr, else: fExpr, range: this.range(ce) };
         }
 
         const tmp = this.allocSlot("__cond", resTy, false, false);
@@ -2575,7 +2599,13 @@ class FnLowerer {
         this.flushDeferredDrops(tDef, thenBranch);
         const elseBranch: IrStmt[] = [...fOut, { k: "assign", slot: tmp.id, ty: resTy, value: fExpr }];
         this.flushDeferredDrops(fDef, elseBranch);
-        out.push({ k: "if", cond, then: thenBranch, else: elseBranch });
+        out.push({
+          k: "if",
+          cond,
+          then: thenBranch,
+          else: elseBranch,
+          range: { start: this.pos(ce), end: this.range(ce.condition).end },
+        });
         if (move && isOwnedStrictType(resTy)) {
           this.liveOwned.delete(tmp.id);
           return { k: "move", ty: resTy, slot: tmp.id };
@@ -2712,7 +2742,7 @@ class FnLowerer {
       for (const id of preLive) this.liveOwned.add(id);
 
       if (rOut.length === 0 && rDef.length === 0) {
-        return { k: "bin", ty: BOOL_T, op: irOp, left, right, checked: false, pos: this.pos(bin) };
+        return { k: "bin", ty: BOOL_T, op: irOp, left, right, checked: false, pos: this.pos(bin), range: this.range(bin) };
       }
       const tmp = this.allocSlot("__log", BOOL_T, false, false);
       out.push({ k: "let", slot: tmp.id, ty: BOOL_T, init: left });
@@ -2751,7 +2781,7 @@ class FnLowerer {
         left = this.snapshotCopy(left, out, "__lhs");
       }
       out.push(...rOut);
-      return this.lowerEqualityExpr(left, right, isEq, this.pos(bin), out);
+      return this.lowerEqualityExpr(left, right, isEq, this.pos(bin), out, this.range(bin));
     }
 
     const irOp = mapBinOp(op)!;
@@ -2775,7 +2805,7 @@ class FnLowerer {
     };
   }
 
-  private lowerScalarEq(l: IrExpr, r: IrExpr, isEq: boolean, pos: IrPos, out: IrStmt[]): IrExpr {
+  private lowerScalarEq(l: IrExpr, r: IrExpr, isEq: boolean, pos: IrPos, out: IrStmt[], range?: IrRange): IrExpr {
     let left = l;
     let right = r;
     const preserveSideEffects = (): void => {
@@ -2811,6 +2841,7 @@ class FnLowerer {
       right,
       checked: false,
       pos,
+      ...(range ? { range } : {}),
     };
   }
 
@@ -2820,6 +2851,7 @@ class FnLowerer {
     isEq: boolean,
     pos: IrPos,
     out: IrStmt[],
+    range?: IrRange,
   ): IrExpr {
     const isNullish = (t: StrictType): boolean => t.k === "null" || t.k === "undefined";
     if (isNullish(left.ty) && isNullish(right.ty)) {
@@ -2941,7 +2973,7 @@ class FnLowerer {
             pos,
           };
     }
-    return this.lowerScalarEq(left, right, isEq, pos, out);
+    return this.lowerScalarEq(left, right, isEq, pos, out, range);
   }
 
   private tryLowerOptionNullishCmp(
@@ -3555,7 +3587,7 @@ class FnLowerer {
           }
           out.push(...vOut);
           if (value.ty.k === "never") return value;
-          out.push({ k: "ptrWrite", target, value, pos });
+          out.push({ k: "ptrWrite", target, value, pos, range: this.range(call) });
           return { k: "lit", ty: VOID_T, value: undefined };
         }
         if (method === "offset") {
@@ -3750,12 +3782,12 @@ class FnLowerer {
         recvTy.elem,
         out,
       );
-      out.push({ k: "vecPush", target, value, pos });
+      out.push({ k: "vecPush", target, value, pos, range: this.range(call) });
       return { k: "lit", ty: VOID_T, value: undefined };
     }
     if (recvTy.k === "vec" && method === "reserve") {
       const minCap = this.lowerExpr(call.arguments[0]!, false, USIZE_T, out, deferred);
-      out.push({ k: "vecReserve", target, minCap, pos });
+      out.push({ k: "vecReserve", target, minCap, pos, range: this.range(call) });
       return { k: "lit", ty: VOID_T, value: undefined };
     }
     if (recvTy.k === "vec" && method === "extendFromSlice") {
@@ -3764,11 +3796,11 @@ class FnLowerer {
       out.push(...sOut);
       if (src.ty.k === "never") return src;
       const srcIsVec = unwrapBorrow(src.ty).k === "vec";
-      out.push({ k: "vecExtendFromSlice", target, src, srcIsVec, pos });
+      out.push({ k: "vecExtendFromSlice", target, src, srcIsVec, pos, range: this.range(call) });
       return { k: "lit", ty: VOID_T, value: undefined };
     }
     if (recvTy.k === "vec" && method === "clear") {
-      out.push({ k: "vecClear", target });
+      out.push({ k: "vecClear", target, range: this.range(call) });
       return { k: "lit", ty: VOID_T, value: undefined };
     }
     if ((recvTy.k === "vec" || recvTy.k === "slice") && method === "set") {
@@ -3812,7 +3844,7 @@ class FnLowerer {
         target = this.snapshotSlice(target, out);
       }
       out.push(...vOut);
-      out.push({ k: "sliceFill", target, value, isVec: recvTy.k === "vec" });
+      out.push({ k: "sliceFill", target, value, isVec: recvTy.k === "vec", range: this.range(call) });
       return { k: "lit", ty: VOID_T, value: undefined };
     }
     if ((recvTy.k === "vec" || recvTy.k === "slice") && method === "copyFrom") {
@@ -3848,20 +3880,20 @@ class FnLowerer {
         handle = this.snapshotCopy(handle, out, "__arg");
       }
       out.push(...vOut);
-      out.push({ k: "poolSet", target, handle, value, pos });
+      out.push({ k: "poolSet", target, handle, value, pos, range: this.range(call) });
       return { k: "lit", ty: VOID_T, value: undefined };
     }
     if (recvTy.k === "pool" && method === "clear") {
-      out.push({ k: "poolClear", target });
+      out.push({ k: "poolClear", target, range: this.range(call) });
       return { k: "lit", ty: VOID_T, value: undefined };
     }
     if (recvTy.k === "arena" && method === "reset") {
-      out.push({ k: "arenaReset", target });
+      out.push({ k: "arenaReset", target, range: this.range(call) });
       return { k: "lit", ty: VOID_T, value: undefined };
     }
     if (recvTy.k === "arena" && method === "rewind") {
       const mark = this.lowerExpr(call.arguments[0]!, false, undefined, out, deferred);
-      out.push({ k: "arenaRewind", target, mark, pos });
+      out.push({ k: "arenaRewind", target, mark, pos, range: this.range(call) });
       return { k: "lit", ty: VOID_T, value: undefined };
     }
     return undefined;

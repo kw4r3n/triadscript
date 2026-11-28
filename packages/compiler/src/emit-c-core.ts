@@ -10,6 +10,8 @@ import {
   type IrFn,
   type IrLoopInvariant,
   type IrModule,
+  type IrMutantSpec,
+  type IrRange,
   type IrResourceSlot,
   type IrSlot,
   type IrSlotId,
@@ -34,6 +36,17 @@ import {
   emitCheckedCastCall,
 } from "./emit-c-types.ts";
 
+export type { IrMutantSpec } from "./ir.ts";
+
+export interface EmitCCoreMutateOptions {
+  /** Eligible IrFn names (`IrFn.name`) -> assigned sequential function ID (0..N-1). */
+  readonly targetFnIds: ReadonlyMap<string, number>;
+  /** Optional `// triad-equivalent[op,...]: reason` suppression check. */
+  readonly isSuppressed?: (file: string, line: number, op: string) => boolean;
+  /** Mutable output array collecting every emitted IR mutant (1-based `id`). */
+  readonly mutants: IrMutantSpec[];
+}
+
 export interface EmitCCoreOptions {
   /** If false, omits `#include` / runtime preamble (only emits typedefs + functions). Defaults to true. */
   readonly includePreamble?: boolean;
@@ -41,6 +54,8 @@ export interface EmitCCoreOptions {
   readonly fnLinkage?: string;
   /** Optional pre-populated type registry (used by wrapper emitters such as Node-API to guarantee layout ID alignment). */
   readonly registry?: CTypeRegistry;
+  /** Optional Stage 4C single-build IR mutation instrumentation (`#if defined(TRIAD_MUTATE) && TRIAD_MUTATE`). */
+  readonly mutate?: EmitCCoreMutateOptions;
 }
 
 export interface EmittedCCoreBundle {
@@ -472,6 +487,305 @@ export function isAllBitsZeroIrExpr(e: IrExpr): boolean {
   }
 }
 
+// ---- Stage 4C IR mutation safety & static-equivalent analysis helpers
+
+const IR_ARITH_MUT: Readonly<Partial<Record<IrBinOp, IrBinOp>>> = {
+  "+": "-",
+  "-": "+",
+  "*": "+",
+  wrapAdd: "wrapSub",
+  wrapSub: "wrapAdd",
+  wrapMul: "wrapAdd",
+};
+
+const IR_CMP_MUT: Readonly<Partial<Record<IrBinOp, IrBinOp>>> = {
+  "<": "<=",
+  "<=": "<",
+  ">": ">=",
+  ">=": ">",
+  "===": "!==",
+  "!==": "===",
+};
+
+const IR_LOGIC_MUT: Readonly<Partial<Record<IrBinOp, IrBinOp>>> = {
+  "&&": "||",
+  "||": "&&",
+};
+
+function someIrExpr(e: IrExpr, pred: (node: IrExpr) => boolean): boolean {
+  if (pred(e)) return true;
+  switch (e.k) {
+    case "lit":
+    case "var":
+    case "move":
+    case "optionNone":
+    case "cConst":
+    case "cfn":
+    case "ptrNull":
+    case "ptrSizeOf":
+    case "resourceBorrow":
+    case "resourceGet":
+    case "resourceTake":
+    case "panic":
+      return false;
+    case "un":
+    case "cast":
+      return someIrExpr(e.expr, pred);
+    case "bin":
+      return someIrExpr(e.left, pred) || someIrExpr(e.right, pred);
+    case "math":
+    case "cCall":
+      return e.args.some((a) => someIrExpr(a, pred));
+    case "cond":
+      return someIrExpr(e.cond, pred) || someIrExpr(e.then, pred) || someIrExpr(e.else, pred);
+    case "recordLit":
+    case "ownedStructCreate":
+    case "cStructLit":
+      return e.fields.some((f) => someIrExpr(f.value, pred));
+    case "fieldGet":
+    case "optionIsSome":
+    case "optionUnwrap":
+    case "resultIsOk":
+    case "resultUnwrapOk":
+    case "resultUnwrapErr":
+    case "taggedKind":
+    case "taggedFieldGet":
+    case "vecPop":
+    case "poolFirstHandle":
+    case "arenaMark":
+    case "ringPop":
+    case "containerProp":
+    case "ptrIsNull":
+    case "ptrCast":
+    case "ptrRead":
+    case "ptrBorrow":
+    case "ptrUnbox":
+    case "cHandleGet":
+      return someIrExpr(e.target, pred);
+    case "optionSome":
+    case "resultOk":
+    case "ptrBox":
+      return someIrExpr(e.value, pred);
+    case "resultErr":
+      return someIrExpr(e.error, pred);
+    case "cHandleCreate":
+      return someIrExpr(e.ptr, pred);
+    case "vecCreate":
+    case "poolCreate":
+    case "ringCreate":
+      return someIrExpr(e.cap, pred);
+    case "vecFilled":
+      return someIrExpr(e.len, pred) || someIrExpr(e.value, pred);
+    case "vecTryPush":
+    case "poolInsert":
+    case "ringPush":
+      return someIrExpr(e.target, pred) || someIrExpr(e.value, pred);
+    case "vecSwapRemove":
+    case "sliceGet":
+      return someIrExpr(e.target, pred) || someIrExpr(e.index, pred);
+    case "borrowSlice":
+      return someIrExpr(e.target, pred) || someIrExpr(e.start, pred) || someIrExpr(e.end, pred);
+    case "poolGet":
+    case "poolRemove":
+    case "poolHas":
+    case "poolNextHandle":
+      return someIrExpr(e.target, pred) || someIrExpr(e.handle, pred);
+    case "arenaCreate":
+      return someIrExpr(e.bytes, pred);
+    case "arenaAlloc":
+      return someIrExpr(e.target, pred) || someIrExpr(e.len, pred) || someIrExpr(e.init, pred);
+    case "arenaView":
+      return someIrExpr(e.target, pred) || someIrExpr(e.buf, pred);
+    case "ptrOffset":
+      return someIrExpr(e.target, pred) || someIrExpr(e.count, pred);
+    case "ptrSlice":
+      return someIrExpr(e.target, pred) || someIrExpr(e.len, pred);
+    case "call":
+      return e.args.some((a) => someIrExpr(a.expr, pred));
+  }
+}
+
+function someIrStmtExpr(s: IrStmt, pred: (node: IrExpr) => boolean): boolean {
+  switch (s.k) {
+    case "drop":
+    case "resourceDrop":
+    case "break":
+    case "continue":
+      return false;
+    case "dropField":
+      return someIrExpr(s.target, pred);
+    case "let":
+      return s.init !== undefined && someIrExpr(s.init, pred);
+    case "assign":
+      return someIrExpr(s.value, pred);
+    case "fieldAssign":
+    case "vecPush":
+    case "sliceFill":
+    case "ptrWrite":
+      return someIrExpr(s.target, pred) || someIrExpr(s.value, pred);
+    case "expr":
+      return someIrExpr(s.expr, pred);
+    case "vecReserve":
+      return someIrExpr(s.target, pred) || someIrExpr(s.minCap, pred);
+    case "vecExtendFromSlice":
+    case "sliceCopyFrom":
+      return someIrExpr(s.target, pred) || someIrExpr(s.src, pred);
+    case "vecClear":
+    case "poolClear":
+    case "arenaReset":
+      return someIrExpr(s.target, pred);
+    case "sliceSet":
+      return someIrExpr(s.target, pred) || someIrExpr(s.index, pred) || someIrExpr(s.value, pred);
+    case "poolSet":
+      return someIrExpr(s.target, pred) || someIrExpr(s.handle, pred) || someIrExpr(s.value, pred);
+    case "arenaRewind":
+      return someIrExpr(s.target, pred) || someIrExpr(s.mark, pred);
+    case "resourceInit":
+      return someIrExpr(s.value, pred) || (s.ctx !== undefined && someIrExpr(s.ctx, pred));
+    case "requires":
+      return someIrExpr(s.cond, pred);
+    case "if":
+      return (
+        someIrExpr(s.cond, pred) ||
+        s.then.some((st) => someIrStmtExpr(st, pred)) ||
+        (s.else !== undefined && s.else.some((st) => someIrStmtExpr(st, pred)))
+      );
+    case "while":
+      return someIrExpr(s.cond, pred) || s.body.some((st) => someIrStmtExpr(st, pred));
+    case "doWhile":
+      return (
+        s.body.some((st) => someIrStmtExpr(st, pred)) ||
+        (s.condPre !== undefined && s.condPre.some((st) => someIrStmtExpr(st, pred))) ||
+        someIrExpr(s.cond, pred)
+      );
+    case "for":
+      return (
+        (s.init !== undefined && s.init.some((st) => someIrStmtExpr(st, pred))) ||
+        (s.cond !== undefined && someIrExpr(s.cond, pred)) ||
+        (s.step !== undefined && s.step.some((st) => someIrStmtExpr(st, pred))) ||
+        s.body.some((st) => someIrStmtExpr(st, pred))
+      );
+    case "switch":
+      return (
+        someIrExpr(s.disc, pred) ||
+        s.cases.some((c) => c.values.some((v) => someIrExpr(v, pred)) || c.body.some((st) => someIrStmtExpr(st, pred)))
+      );
+    case "return":
+      return s.value !== undefined && someIrExpr(s.value, pred);
+  }
+}
+
+const isTagGuardExpr = (e: IrExpr): boolean =>
+  e.k === "optionIsSome" || e.k === "resultIsOk" || e.k === "taggedKind";
+
+const isUnionReadExpr = (e: IrExpr): boolean =>
+  e.k === "optionUnwrap" || e.k === "resultUnwrapOk" || e.k === "resultUnwrapErr" || e.k === "taggedFieldGet";
+
+const isOwnershipTransferExpr = (e: IrExpr): boolean =>
+  e.k === "move" || e.k === "resourceTake" || e.k === "ptrUnbox";
+
+const exprHasTagGuard = (e: IrExpr): boolean => someIrExpr(e, isTagGuardExpr);
+const exprHasUnionRead = (e: IrExpr): boolean => someIrExpr(e, isUnionReadExpr);
+const stmtsHaveUnionRead = (stmts: readonly IrStmt[] | undefined): boolean =>
+  stmts !== undefined && stmts.some((s) => someIrStmtExpr(s, isUnionReadExpr));
+const stmtHasMoveOrTake = (s: IrStmt): boolean => someIrStmtExpr(s, isOwnershipTransferExpr);
+
+function typeContainsNarrowableOrOwned(t: StrictType): boolean {
+  if (isOwnedStrictType(t)) return true;
+  switch (t.k) {
+    case "option":
+    case "result":
+    case "taggedUnion":
+      return true;
+    case "record":
+      return t.fields.some((f) => typeContainsNarrowableOrOwned(f.type));
+    case "ref":
+    case "mut":
+      return typeContainsNarrowableOrOwned(t.inner);
+    default:
+      return false;
+  }
+}
+
+function stmtsMayExit(stmts: readonly IrStmt[] | undefined): boolean {
+  if (!stmts) return false;
+  for (const s of stmts) {
+    if (s.k === "return" || s.k === "break" || s.k === "continue") return true;
+    if (s.k === "expr" && s.expr.ty.k === "never") return true;
+    if (s.k === "if" && (stmtsMayExit(s.then) || stmtsMayExit(s.else))) return true;
+    if (s.k === "switch" && s.cases.some((c) => stmtsMayExit(c.body))) return true;
+    if ((s.k === "while" || s.k === "doWhile" || s.k === "for") && stmtsMayExit(s.body)) return true;
+  }
+  return false;
+}
+
+const exprReadsSlot = (e: IrExpr, slot: IrSlotId): boolean =>
+  someIrExpr(
+    e,
+    (n) =>
+      (n.k === "var" || n.k === "move" || n.k === "resourceBorrow" || n.k === "resourceGet" || n.k === "resourceTake") &&
+      n.slot === slot,
+  );
+
+type IrInitFlow = "read" | "assigned" | "exited" | "escape" | "none";
+
+function flowIrStmts(stmts: readonly IrStmt[], slot: IrSlotId): IrInitFlow {
+  for (const s of stmts) {
+    const r = flowIrStmt(s, slot);
+    if (r === "read" || r === "assigned" || r === "exited") return r;
+    if (r === "escape") return "none";
+  }
+  return "none";
+}
+
+function flowIrStmt(s: IrStmt, slot: IrSlotId): IrInitFlow {
+  switch (s.k) {
+    case "assign":
+      if (exprReadsSlot(s.value, slot)) return "read";
+      return s.slot === slot ? "assigned" : "none";
+    case "return":
+      return s.value && exprReadsSlot(s.value, slot) ? "read" : "exited";
+    case "break":
+    case "continue":
+      return "escape";
+    case "expr":
+      if (exprReadsSlot(s.expr, slot)) return "read";
+      return s.expr.ty.k === "never" ? "exited" : "none";
+    case "if": {
+      if (exprReadsSlot(s.cond, slot)) return "read";
+      const t = flowIrStmts(s.then, slot);
+      const e = s.else ? flowIrStmts(s.else, slot) : "none";
+      if (t === "read" || e === "read") return "read";
+      if (t === "escape" || e === "escape") return "escape";
+      if ((t === "assigned" && (e === "assigned" || e === "exited")) || (e === "assigned" && t === "exited")) {
+        return "assigned";
+      }
+      if (t === "exited" && e === "exited") return "exited";
+      return "none";
+    }
+    case "switch": {
+      if (exprReadsSlot(s.disc, slot)) return "read";
+      for (const c of s.cases) {
+        if (c.values.some((v) => exprReadsSlot(v, slot))) return "read";
+      }
+      const hasDefault = s.cases.some((c) => c.isDefault);
+      if (!hasDefault) return someIrStmtExpr(s, (e) => exprReadsSlot(e, slot)) ? "read" : "none";
+      let allDone = s.cases.length > 0;
+      let anyAssigned = false;
+      for (const c of s.cases) {
+        if (c.body.length === 0 && c.fallthrough) continue;
+        const r = flowIrStmts(c.body, slot);
+        if (r === "read") return "read";
+        if (r === "assigned") anyAssigned = true;
+        else if (r !== "exited") allDone = false;
+      }
+      return allDone ? (anyAssigned ? "assigned" : "exited") : "none";
+    }
+    default:
+      return someIrStmtExpr(s, (e) => exprReadsSlot(e, slot)) ? "read" : "none";
+  }
+}
+
 interface EnsuresReturnTarget {
   readonly okVar: string;
   readonly doneLabel: string;
@@ -484,18 +798,65 @@ class FnEmitter {
   private readonly reg: CTypeRegistry;
   private readonly slotMap: ReadonlyMap<IrSlotId, IrSlot>;
   private readonly resourceSlotById: ReadonlyMap<IrSlotId, IrResourceSlot>;
+  private readonly mutate: EmitCCoreMutateOptions | undefined;
+  private readonly fnId: number;
   private nextTmp = 0;
   private nextLabel = 0;
   private usedCleanup = false;
+  private inContractDepth = 0;
+  private inForStepDepth = 0;
+  private suppressDirectLit = false;
   private readonly activeTempCleanup: { readonly cVar: string; readonly ty: StrictType }[] = [];
   private ensuresTarget: EnsuresReturnTarget | undefined = undefined;
 
-  constructor(fn: IrFn, fnByName: ReadonlyMap<string, IrFn>, reg: CTypeRegistry) {
+  constructor(
+    fn: IrFn,
+    fnByName: ReadonlyMap<string, IrFn>,
+    reg: CTypeRegistry,
+    mutate?: EmitCCoreMutateOptions,
+  ) {
     this.fn = fn;
     this.fnByName = fnByName;
     this.reg = reg;
+    this.mutate = mutate;
+    this.fnId = mutate && !fn.unsafe ? (mutate.targetFnIds.get(fn.name) ?? -1) : -1;
     this.slotMap = new Map(fn.slots.map((s) => [s.id, s]));
     this.resourceSlotById = new Map((fn.resourceSlots ?? []).map((rs) => [rs.slot, rs]));
+  }
+
+  private get mutateEnabled(): boolean {
+    return this.mutate !== undefined;
+  }
+
+  private canMutate(): boolean {
+    return this.mutate !== undefined && this.fnId >= 0 && this.inContractDepth === 0;
+  }
+
+  private addMutant(op: string, range: IrRange, isDeleteStmt = false): number | undefined {
+    if (!this.canMutate()) return undefined;
+    if (this.mutate!.isSuppressed?.(this.fn.file, range.start.line, op)) return undefined;
+    const id = this.mutate!.mutants.length + 1;
+    this.mutate!.mutants.push({
+      id,
+      fnId: this.fnId,
+      fn: this.fn.name,
+      sourceName: this.fn.sourceName,
+      file: this.fn.file,
+      op,
+      range,
+      isDeleteStmt,
+    });
+    return id;
+  }
+
+  private emitExprSuppressingDirectLit(e: IrExpr, out: string[], indent: string): string {
+    const prev = this.suppressDirectLit;
+    this.suppressDirectLit = true;
+    try {
+      return this.emitExpr(e, out, indent);
+    } finally {
+      this.suppressDirectLit = prev;
+    }
   }
 
   private tmp(prefix = "t"): string {
@@ -526,6 +887,26 @@ class FnEmitter {
       if (dropFn) out.push(`${indent}${dropFn}(ctx, &${item.cVar});`);
     }
     out.push(`${indent}goto __triad_cleanup;`);
+  }
+
+  /** Defense-in-depth runtime tag guard emitted only under `TRIAD_MUTATE` to make C11 union-read UB impossible even under aliased-boolean mutations. */
+  private emitMutUnionGuard(
+    mismatchCond: string,
+    dropTemp: { readonly cVar: string; readonly ty: StrictType } | undefined,
+    out: string[],
+    indent: string,
+  ): void {
+    if (!this.mutateEnabled) return;
+    out.push("#if defined(TRIAD_MUTATE) && TRIAD_MUTATE");
+    out.push(`${indent}if (${mismatchCond}) {`);
+    if (dropTemp && isOwnedStrictType(dropTemp.ty)) {
+      const dropFn = this.reg.dropFnName(dropTemp.ty);
+      if (dropFn) out.push(`${indent}  ${dropFn}(ctx, &${dropTemp.cVar});`);
+    }
+    out.push(`${indent}  triad_set_trap(ctx, 8, 0, 0, "mutated union tag mismatch", __triad_file);`);
+    this.emitGotoCleanup(out, indent + "  ");
+    out.push(`${indent}}`);
+    out.push("#endif");
   }
 
   private emitLit(e: Extract<IrExpr, { readonly k: "lit" }>): string {
@@ -563,21 +944,26 @@ class FnEmitter {
       }
       case "optionUnwrap": {
         const base = this.emitLValueAddr(e.target, out, indent);
+        this.emitMutUnionGuard(`!(${base})->some`, undefined, out, indent);
         return `(&(${base}->val))`;
       }
       case "resultUnwrapOk": {
         const base = this.emitLValueAddr(e.target, out, indent);
+        this.emitMutUnionGuard(`(${base})->tag != 1u`, undefined, out, indent);
         return `(&(${base}->u.ok))`;
       }
       case "resultUnwrapErr": {
         const base = this.emitLValueAddr(e.target, out, indent);
+        this.emitMutUnionGuard(`(${base})->tag != 2u`, undefined, out, indent);
         return `(&(${base}->u.err))`;
       }
       case "taggedFieldGet": {
         const base = this.emitLValueAddr(e.target, out, indent);
         const u = unwrapBorrow(e.target.ty);
         const vIdx = u.k === "taggedUnion" ? u.variants.findIndex((v) => v.tag === e.tag) : 0;
-        return `(&(${base}->u.v_${vIdx >= 0 ? vIdx : 0}.${cFieldName(e.field)}))`;
+        const idx = vIdx >= 0 ? vIdx : 0;
+        this.emitMutUnionGuard(`(${base})->tag != ${idx + 1}u`, undefined, out, indent);
+        return `(&(${base}->u.v_${idx}.${cFieldName(e.field)}))`;
       }
       default: {
         if ((e.ty.k === "ref" || e.ty.k === "mut") && e.ty.inner.k !== "slice") {
@@ -602,9 +988,46 @@ class FnEmitter {
   }
 
   private emitExpr(e: IrExpr, out: string[], indent: string): string {
+    const skipDirect = this.suppressDirectLit;
+    this.suppressDirectLit = false;
     switch (e.k) {
-      case "lit":
-        return this.emitLit(e);
+      case "lit": {
+        const orig = this.emitLit(e);
+        if (!skipDirect && this.canMutate() && e.range) {
+          if (e.ty.k === "bool") {
+            const isTrue = Boolean(e.value);
+            const id = this.addMutant(isTrue ? "true -> false" : "false -> true", e.range);
+            if (id !== undefined) {
+              const t = this.tmp("ml");
+              out.push(`${indent}bool ${t} = ${orig};`);
+              out.push("#if defined(TRIAD_MUTATE) && TRIAD_MUTATE");
+              out.push(`${indent}if (triad_mut_hit(ctx, ${id})) ${t} = ${isTrue ? "false" : "true"};`);
+              out.push("#endif");
+              return t;
+            }
+          } else if (
+            e.ty.k === "num" &&
+            ((typeof e.value === "number" && Number.isFinite(e.value)) || typeof e.value === "bigint")
+          ) {
+            const isZero = e.value === 0 || e.value === 0n;
+            if (!isZero && this.inForStepDepth > 0) return orig;
+            const op = isZero ? "0 -> 1" : "num -> 0";
+            const id = this.addMutant(op, e.range);
+            if (id !== undefined) {
+              const altVal =
+                typeof e.value === "bigint" ? (isZero ? 1n : 0n) : isZero ? 1 : 0;
+              const alt = formatNumLit(altVal, e.ty.name);
+              const t = this.tmp("ml");
+              out.push(`${indent}${this.reg.cValType(e.ty)} ${t} = ${orig};`);
+              out.push("#if defined(TRIAD_MUTATE) && TRIAD_MUTATE");
+              out.push(`${indent}if (triad_mut_hit(ctx, ${id})) ${t} = ${alt};`);
+              out.push("#endif");
+              return t;
+            }
+          }
+        }
+        return orig;
+      }
 
       case "var":
         return `s_${e.slot}`;
@@ -617,7 +1040,10 @@ class FnEmitter {
       }
 
       case "un": {
-        const op = this.emitExpr(e.expr, out, indent);
+        const op =
+          skipDirect && (e.op === "+" || e.op === "-")
+            ? this.emitExprSuppressingDirectLit(e.expr, out, indent)
+            : this.emitExpr(e.expr, out, indent);
         if (e.expr.ty.k === "never") return this.reg.cZeroInit(e.ty);
         if (e.op === "+") return op;
         if (e.op === "!") return `(!(${op}))`;
@@ -647,7 +1073,25 @@ class FnEmitter {
           if (e.left.ty.k === "never") return this.reg.cZeroInit(e.ty);
           const t = this.tmp("log");
           out.push(`${indent}bool ${t} = ${l};`);
-          out.push(`${indent}if (${e.op === "&&" ? t : `!${t}`}) {`);
+          const altLogic = IR_LOGIC_MUT[e.op];
+          const mutId =
+            altLogic &&
+            e.range &&
+            !exprHasTagGuard(e.left) &&
+            !exprHasTagGuard(e.right) &&
+            !exprHasUnionRead(e.right)
+              ? this.addMutant(`${e.op} -> ${altLogic}`, e.range)
+              : undefined;
+          if (mutId !== undefined) {
+            const go = this.tmp("lgo");
+            out.push(`${indent}bool ${go} = ${e.op === "&&" ? t : `!${t}`};`);
+            out.push("#if defined(TRIAD_MUTATE) && TRIAD_MUTATE");
+            out.push(`${indent}if (triad_mut_hit(ctx, ${mutId})) ${go} = !${go};`);
+            out.push("#endif");
+            out.push(`${indent}if (${go}) {`);
+          } else {
+            out.push(`${indent}if (${e.op === "&&" ? t : `!${t}`}) {`);
+          }
           const r = this.emitExpr(e.right, out, indent + "  ");
           if (e.right.ty.k !== "never") out.push(`${indent}  ${t} = ${r};`);
           out.push(`${indent}}`);
@@ -660,6 +1104,40 @@ class FnEmitter {
         const r = this.emitExpr(e.right, out, indent);
         if (e.right.ty.k === "never") return this.reg.cZeroInit(e.ty);
         if (e.op === "===" || e.op === "!==" || e.op === "<" || e.op === "<=" || e.op === ">" || e.op === ">=") {
+          const altCmp = IR_CMP_MUT[e.op];
+          const mutId =
+            altCmp &&
+            e.range &&
+            !exprHasTagGuard(e.left) &&
+            !exprHasTagGuard(e.right)
+              ? this.addMutant(`${e.op} -> ${altCmp}`, e.range)
+              : undefined;
+          if (mutId !== undefined) {
+            if (e.op === "===" || e.op === "!==") {
+              let lhs = l;
+              if (lhs === r) {
+                const tl = this.tmp("cmp");
+                out.push(`${indent}${this.reg.cValType(unwrapBorrow(e.left.ty))} ${tl} = ${lhs};`);
+                lhs = tl;
+              }
+              const tc = this.tmp("mcmp");
+              out.push(`${indent}bool ${tc} = ${this.emitEquality(e.left.ty, lhs, r, e.op === "===")};`);
+              out.push("#if defined(TRIAD_MUTATE) && TRIAD_MUTATE");
+              out.push(`${indent}if (triad_mut_hit(ctx, ${mutId})) ${tc} = !${tc};`);
+              out.push("#endif");
+              return tc;
+            }
+            const tl = this.tmp("cmpl");
+            const tr = this.tmp("cmpr");
+            const tc = this.tmp("mcmp");
+            out.push(`${indent}${this.reg.cValType(unwrapBorrow(e.left.ty))} ${tl} = ${l};`);
+            out.push(`${indent}${this.reg.cValType(unwrapBorrow(e.right.ty))} ${tr} = ${r};`);
+            out.push(`${indent}bool ${tc} = (${tl} ${e.op} ${tr});`);
+            out.push("#if defined(TRIAD_MUTATE) && TRIAD_MUTATE");
+            out.push(`${indent}if (triad_mut_hit(ctx, ${mutId})) ${tc} = (${tl} ${altCmp} ${tr});`);
+            out.push("#endif");
+            return tc;
+          }
           let lhs = l;
           if (lhs === r) {
             const tl = this.tmp("cmp");
@@ -673,7 +1151,24 @@ class FnEmitter {
         }
 
         const opTy = e.left.ty;
+        const altArith = IR_ARITH_MUT[e.op];
         if (opTy.k === "num" && isFloatNum(opTy.name)) {
+          if (altArith && e.range) {
+            const mutId = this.addMutant(`${e.op} -> ${altArith}`, e.range);
+            if (mutId !== undefined) {
+              const tl = this.tmp("fal");
+              const tr = this.tmp("far");
+              const res = this.tmp("far_res");
+              const cTy = this.reg.cValType(opTy);
+              out.push(`${indent}${cTy} ${tl} = ${l};`);
+              out.push(`${indent}${cTy} ${tr} = ${r};`);
+              out.push(`${indent}${this.reg.cValType(e.ty)} ${res} = (${tl} ${e.op} ${tr});`);
+              out.push("#if defined(TRIAD_MUTATE) && TRIAD_MUTATE");
+              out.push(`${indent}if (triad_mut_hit(ctx, ${mutId})) ${res} = (${tl} ${altArith} ${tr});`);
+              out.push("#endif");
+              return res;
+            }
+          }
           if (e.op === "%") {
             return opTy.name === "f32" ? `fmodf(${l}, ${r})` : `fmod(${l}, ${r})`;
           }
@@ -682,6 +1177,55 @@ class FnEmitter {
 
         const numName = opTy.k === "num" ? canonicalIntHelperName(opTy.name) : "i32";
         const isSigned = opTy.k === "num" ? isSignedIntNum(opTy.name) : true;
+        if (altArith && e.range) {
+          const mutId = this.addMutant(`${e.op} -> ${altArith}`, e.range);
+          if (mutId !== undefined) {
+            const tl = this.tmp("ial");
+            const tr = this.tmp("iar");
+            const res = this.tmp("iar_res");
+            const cOpTy = this.reg.cValType(opTy);
+            out.push(`${indent}${cOpTy} ${tl} = ${l};`);
+            out.push(`${indent}${cOpTy} ${tr} = ${r};`);
+            out.push(`${indent}${this.reg.cValType(e.ty)} ${res} = ${this.reg.cZeroInit(e.ty)};`);
+            out.push("#if defined(TRIAD_MUTATE) && TRIAD_MUTATE");
+            out.push(`${indent}if (triad_mut_hit(ctx, ${mutId})) {`);
+            const altVal = this.emitIntBinOp(
+              altArith,
+              numName,
+              isSigned,
+              e.ty,
+              tl,
+              tr,
+              e.checked,
+              e.noMinDivOverflow === true,
+              e.pos.line,
+              e.pos.col,
+              out,
+              indent + "  ",
+            );
+            out.push(`${indent}  ${res} = ${altVal};`);
+            out.push(`${indent}} else`);
+            out.push("#endif");
+            out.push(`${indent}{`);
+            const origVal = this.emitIntBinOp(
+              e.op,
+              numName,
+              isSigned,
+              e.ty,
+              tl,
+              tr,
+              e.checked,
+              e.noMinDivOverflow === true,
+              e.pos.line,
+              e.pos.col,
+              out,
+              indent + "  ",
+            );
+            out.push(`${indent}  ${res} = ${origVal};`);
+            out.push(`${indent}}`);
+            return res;
+          }
+        }
         return this.emitIntBinOp(
           e.op,
           numName,
@@ -699,7 +1243,9 @@ class FnEmitter {
       }
 
       case "cast": {
-        const val = this.emitExpr(e.expr, out, indent);
+        const val = skipDirect
+          ? this.emitExprSuppressingDirectLit(e.expr, out, indent)
+          : this.emitExpr(e.expr, out, indent);
         if (e.expr.ty.k === "never") return this.reg.cZeroInit(e.ty);
         const fromNum: NumType = e.from.k === "num" ? e.from.name : e.to;
         if (!e.checked && (!isFloatNum(fromNum) || extractExactFloatLit(e.expr, e.from)?.kind === "int")) {
@@ -764,10 +1310,31 @@ class FnEmitter {
       }
 
       case "cond": {
-        const c = this.emitExpr(e.cond, out, indent);
+        const hasUnionRead = exprHasUnionRead(e.then) || exprHasUnionRead(e.else);
+        const suppressIndirectGuard = hasUnionRead && !exprHasTagGuard(e.cond);
+        if (suppressIndirectGuard) this.inContractDepth++;
+        let c: string;
+        try {
+          c = this.emitExpr(e.cond, out, indent);
+        } finally {
+          if (suppressIndirectGuard) this.inContractDepth--;
+        }
         if (e.cond.ty.k === "never") return this.reg.cZeroInit(e.ty);
+        const condId =
+          e.range && !hasUnionRead && !exprHasTagGuard(e.cond)
+            ? this.addMutant("cond -> !cond", e.range)
+            : undefined;
+        let condExpr = `(bool)(${c})`;
+        if (condId !== undefined) {
+          const tc = this.tmp("mc");
+          out.push(`${indent}bool ${tc} = (bool)(${c});`);
+          out.push("#if defined(TRIAD_MUTATE) && TRIAD_MUTATE");
+          out.push(`${indent}if (triad_mut_hit(ctx, ${condId})) ${tc} = !${tc};`);
+          out.push("#endif");
+          condExpr = tc;
+        }
         if (isVoidOrNever(e.ty)) {
-          out.push(`${indent}if ((bool)(${c})) {`);
+          out.push(`${indent}if (${condExpr}) {`);
           const tv = this.emitExpr(e.then, out, indent + "  ");
           if (!isVoidOrNever(e.then.ty)) out.push(`${indent}  (void)(${tv});`);
           out.push(`${indent}} else {`);
@@ -778,7 +1345,7 @@ class FnEmitter {
         }
         const t = this.tmp("cond");
         out.push(`${indent}${this.reg.cValType(e.ty)} ${t} = ${this.reg.cZeroInit(e.ty)};`);
-        out.push(`${indent}if ((bool)(${c})) {`);
+        out.push(`${indent}if (${condExpr}) {`);
         const tv = this.emitExpr(e.then, out, indent + "  ");
         if (e.then.ty.k !== "never") out.push(`${indent}  ${t} = ${tv};`);
         out.push(`${indent}} else {`);
@@ -892,7 +1459,17 @@ class FnEmitter {
           return this.reg.cZeroInit(e.ty);
         }
         if (isAddressablePlace(e.target)) {
-          return `(${this.emitLValueAddr(e.target, out, indent)}->val)`;
+          const base = this.emitLValueAddr(e.target, out, indent);
+          this.emitMutUnionGuard(`!(${base})->some`, undefined, out, indent);
+          return `(${base}->val)`;
+        }
+        if (this.mutateEnabled) {
+          const tTy = unwrapBorrow(e.target.ty);
+          const v = this.emitExpr(e.target, out, indent);
+          const tmp = this.tmp("uv");
+          out.push(`${indent}${this.reg.cValType(tTy)} ${tmp} = ${v};`);
+          this.emitMutUnionGuard(`!${tmp}.some`, { cVar: tmp, ty: tTy }, out, indent);
+          return `(${tmp}.val)`;
         }
         return `(${this.emitExpr(e.target, out, indent)}.val)`;
       }
@@ -934,7 +1511,17 @@ class FnEmitter {
           return this.reg.cZeroInit(e.ty);
         }
         if (isAddressablePlace(e.target)) {
-          return `(${this.emitLValueAddr(e.target, out, indent)}->u.ok)`;
+          const base = this.emitLValueAddr(e.target, out, indent);
+          this.emitMutUnionGuard(`(${base})->tag != 1u`, undefined, out, indent);
+          return `(${base}->u.ok)`;
+        }
+        if (this.mutateEnabled) {
+          const tTy = unwrapBorrow(e.target.ty);
+          const v = this.emitExpr(e.target, out, indent);
+          const tmp = this.tmp("uv");
+          out.push(`${indent}${this.reg.cValType(tTy)} ${tmp} = ${v};`);
+          this.emitMutUnionGuard(`${tmp}.tag != 1u`, { cVar: tmp, ty: tTy }, out, indent);
+          return `(${tmp}.u.ok)`;
         }
         return `(${this.emitExpr(e.target, out, indent)}.u.ok)`;
       }
@@ -945,7 +1532,17 @@ class FnEmitter {
           return this.reg.cZeroInit(e.ty);
         }
         if (isAddressablePlace(e.target)) {
-          return `(${this.emitLValueAddr(e.target, out, indent)}->u.err)`;
+          const base = this.emitLValueAddr(e.target, out, indent);
+          this.emitMutUnionGuard(`(${base})->tag != 2u`, undefined, out, indent);
+          return `(${base}->u.err)`;
+        }
+        if (this.mutateEnabled) {
+          const tTy = unwrapBorrow(e.target.ty);
+          const v = this.emitExpr(e.target, out, indent);
+          const tmp = this.tmp("uv");
+          out.push(`${indent}${this.reg.cValType(tTy)} ${tmp} = ${v};`);
+          this.emitMutUnionGuard(`${tmp}.tag != 2u`, { cVar: tmp, ty: tTy }, out, indent);
+          return `(${tmp}.u.err)`;
         }
         return `(${this.emitExpr(e.target, out, indent)}.u.err)`;
       }
@@ -1003,13 +1600,22 @@ class FnEmitter {
         const vIdx = u.k === "taggedUnion" ? u.variants.findIndex((v) => v.tag === e.tag) : 0;
         const idx = vIdx >= 0 ? vIdx : 0;
         if (isAddressablePlace(e.target)) {
-          return `(${this.emitLValueAddr(e.target, out, indent)}->u.v_${idx}.${cFieldName(e.field)})`;
+          const base = this.emitLValueAddr(e.target, out, indent);
+          this.emitMutUnionGuard(`(${base})->tag != ${idx + 1}u`, undefined, out, indent);
+          return `(${base}->u.v_${idx}.${cFieldName(e.field)})`;
+        }
+        if (this.mutateEnabled) {
+          const v = this.emitExpr(e.target, out, indent);
+          const tmp = this.tmp("uv");
+          out.push(`${indent}${this.reg.cValType(u)} ${tmp} = ${v};`);
+          this.emitMutUnionGuard(`${tmp}.tag != ${idx + 1}u`, { cVar: tmp, ty: u }, out, indent);
+          return `(${tmp}.u.v_${idx}.${cFieldName(e.field)})`;
         }
         return `(${this.emitExpr(e.target, out, indent)}.u.v_${idx}.${cFieldName(e.field)})`;
       }
 
       case "vecCreate": {
-        const cap = this.emitExpr(e.cap, out, indent);
+        const cap = this.emitExprSuppressingDirectLit(e.cap, out, indent);
         if (e.cap.ty.k === "never") return this.reg.cZeroInit(e.ty);
         const vecTy = e.ty as Extract<StrictType, { readonly k: "vec" }>;
         const t = this.tmp("vec");
@@ -1024,7 +1630,7 @@ class FnEmitter {
         const len = this.emitExpr(e.len, out, indent);
         if (e.len.ty.k === "never") return this.reg.cZeroInit(e.ty);
         const vecTy = e.ty as Extract<StrictType, { readonly k: "vec" }>;
-        if (isAllBitsZeroIrExpr(e.value)) {
+        if (!this.canMutate() && isAllBitsZeroIrExpr(e.value)) {
           const t = this.tmp("vec");
           out.push(
             `${indent}${this.reg.cValType(e.ty)} ${t} = ${this.reg.vecHelperPrefix(vecTy)}_filled_zero(ctx, ${len}, ${e.pos.line}, ${e.pos.col}, __triad_file);`,
@@ -1134,7 +1740,7 @@ class FnEmitter {
       }
 
       case "poolCreate": {
-        const cap = this.emitExpr(e.cap, out, indent);
+        const cap = this.emitExprSuppressingDirectLit(e.cap, out, indent);
         if (e.cap.ty.k === "never") return this.reg.cZeroInit(e.ty);
         const poolTy = e.ty as Extract<StrictType, { readonly k: "pool" }>;
         const t = this.tmp("pool");
@@ -1267,7 +1873,7 @@ class FnEmitter {
             : e.ty.k === "arenaBuf"
               ? e.ty.elem
               : e.init.ty;
-        if (isAllBitsZeroIrExpr(e.init)) {
+        if (!this.canMutate() && isAllBitsZeroIrExpr(e.init)) {
           const t = this.tmp("abuf");
           out.push(
             `${indent}${this.reg.cValType(e.ty)} ${t} = ${this.reg.arenaAllocFnName(elem)}_zero(${addr}, ${len});`,
@@ -1317,7 +1923,7 @@ class FnEmitter {
       }
 
       case "ringCreate": {
-        const cap = this.emitExpr(e.cap, out, indent);
+        const cap = this.emitExprSuppressingDirectLit(e.cap, out, indent);
         if (e.cap.ty.k === "never") return this.reg.cZeroInit(e.ty);
         const rec = e.ty as Extract<StrictType, { readonly k: "record" }>;
         const txTy = rec.fields.find((f) => f.name === "tx")!.type as Extract<StrictType, { readonly k: "ringTx" }>;
@@ -1861,6 +2467,13 @@ class FnEmitter {
       out.push(`${indent}    if (ctx->call_depth > TRIAD_MAX_CALL_DEPTH - 256u) ctx->call_depth = TRIAD_MAX_CALL_DEPTH - 256u;`);
       out.push(`${indent}    if (ctx->stack_limit > ctx->stack_base) ctx->stack_limit = ctx->stack_base + (ctx->stack_limit - ctx->stack_base) / 2u;`);
       out.push(`${indent}  }`);
+      let msl = "";
+      if (this.mutateEnabled) {
+        msl = this.tmp("msl");
+        out.push("#if defined(TRIAD_MUTATE) && TRIAD_MUTATE");
+        out.push(`${indent}  uint64_t ${msl} = triad_mut_grant_cleanup_headroom(ctx);`);
+        out.push("#endif");
+      }
       out.push(`${indent}  ctx->cleanup_depth++;`);
       if (d.ctxTy) {
         out.push(`${indent}  ${cFnName(d.cleanupFn)}(ctx, ${rc}, ${rv});`);
@@ -1868,6 +2481,11 @@ class FnEmitter {
         out.push(`${indent}  ${cFnName(d.cleanupFn)}(ctx, ${rv});`);
       }
       out.push(`${indent}  ctx->cleanup_depth--;`);
+      if (this.mutateEnabled) {
+        out.push("#if defined(TRIAD_MUTATE) && TRIAD_MUTATE");
+        out.push(`${indent}  ctx->mut_step_limit = ${msl};`);
+        out.push("#endif");
+      }
       out.push(`${indent}  ctx->call_depth = ${cd};`);
       out.push(`${indent}  ctx->stack_limit = ${sl};`);
       this.emitTrapCheck(out, indent + "  ");
@@ -1886,49 +2504,60 @@ class FnEmitter {
 
   private emitInvariants(invs: readonly IrLoopInvariant[] | undefined, out: string[], indent: string): void {
     if (!invs || invs.length === 0) return;
-    for (const inv of invs) {
-      if (inv.checked === false) continue;
-      if (inv.pre && inv.pre.length > 0) {
-        this.emitStmts(inv.pre, out, indent);
+    this.inContractDepth++;
+    try {
+      for (const inv of invs) {
+        if (inv.checked === false) continue;
+        if (inv.pre && inv.pre.length > 0) {
+          this.emitStmts(inv.pre, out, indent);
+        }
+        const c = this.emitExpr(inv.cond, out, indent);
+        if (inv.cond.ty.k === "never") continue;
+        out.push(`${indent}if (!(${c})) {`);
+        out.push(
+          `${indent}  triad_set_trap(ctx, 10, ${inv.pos.line}, ${inv.pos.col}, "invariant violated", __triad_file);`,
+        );
+        this.emitGotoCleanup(out, indent + "  ");
+        out.push(`${indent}}`);
       }
-      const c = this.emitExpr(inv.cond, out, indent);
-      if (inv.cond.ty.k === "never") continue;
-      out.push(`${indent}if (!(${c})) {`);
-      out.push(
-        `${indent}  triad_set_trap(ctx, 10, ${inv.pos.line}, ${inv.pos.col}, "invariant violated", __triad_file);`,
-      );
-      this.emitGotoCleanup(out, indent + "  ");
-      out.push(`${indent}}`);
+    } finally {
+      this.inContractDepth--;
     }
   }
 
   private emitEnsuresChecks(out: string[], indent: string): void {
     if (this.fn.ensures.length === 0) return;
+    this.inContractDepth++;
     const savedTarget = this.ensuresTarget;
-    for (const ens of this.fn.ensures) {
-      if (ens.checked === false) continue;
-      const okVar = this.tmp("ens_ok");
-      const doneLabel = `__triad_ens_done_${this.nextLabel++}`;
-      const target: EnsuresReturnTarget = { okVar, doneLabel, usedLabel: false };
-      out.push(`${indent}{`);
-      out.push(`${indent}  bool ${okVar} = false;`);
-      if (!isVoidOrNever(this.fn.ret)) {
-        out.push(`${indent}  s_${ens.resultSlot} = __triad_ret;`);
+    try {
+      for (const ens of this.fn.ensures) {
+        if (ens.checked === false) continue;
+        const okVar = this.tmp("ens_ok");
+        const doneLabel = `__triad_ens_done_${this.nextLabel++}`;
+        const target: EnsuresReturnTarget = { okVar, doneLabel, usedLabel: false };
+        out.push(`${indent}{`);
+        out.push(`${indent}  bool ${okVar} = false;`);
+        if (!isVoidOrNever(this.fn.ret)) {
+          out.push(`${indent}  s_${ens.resultSlot} = __triad_ret;`);
+        }
+        this.ensuresTarget = target;
+        this.emitStmts(ens.body, out, indent + "  ");
+        this.ensuresTarget = savedTarget;
+        if (target.usedLabel) {
+          out.push(`${indent}${doneLabel}: ;`);
+        }
+        this.emitTrapCheck(out, indent + "  ");
+        out.push(`${indent}  if (!${okVar}) {`);
+        out.push(
+          `${indent}    triad_set_trap(ctx, 5, ${ens.pos.line}, ${ens.pos.col}, "ensures violated", __triad_file);`,
+        );
+        this.emitGotoCleanup(out, indent + "    ");
+        out.push(`${indent}  }`);
+        out.push(`${indent}}`);
       }
-      this.ensuresTarget = target;
-      this.emitStmts(ens.body, out, indent + "  ");
+    } finally {
       this.ensuresTarget = savedTarget;
-      if (target.usedLabel) {
-        out.push(`${indent}${doneLabel}: ;`);
-      }
-      this.emitTrapCheck(out, indent + "  ");
-      out.push(`${indent}  if (!${okVar}) {`);
-      out.push(
-        `${indent}    triad_set_trap(ctx, 5, ${ens.pos.line}, ${ens.pos.col}, "ensures violated", __triad_file);`,
-      );
-      this.emitGotoCleanup(out, indent + "    ");
-      out.push(`${indent}  }`);
-      out.push(`${indent}}`);
+      this.inContractDepth--;
     }
   }
 
@@ -1952,456 +2581,669 @@ class FnEmitter {
     throw new Error(`emit-c: non-constant switch case expression '${v.k}'`);
   }
 
-  private emitStmts(stmts: readonly IrStmt[], out: string[], indent: string): void {
-    for (const s of stmts) {
-      switch (s.k) {
-        case "drop":
-        case "dropField":
-        case "resourceDrop":
-          this.emitDrop(s, out, indent);
-          break;
+  private stmtRangeOf(s: IrStmt): IrRange | undefined {
+    return "range" in s ? s.range : undefined;
+  }
 
-        case "resourceInit": {
-          const cleanupStart = this.activeTempCleanup.length;
-          const v = this.emitExpr(s.value, out, indent);
-          if (s.value.ty.k === "never") break;
-          const tVal = this.tmp("rinit");
-          out.push(`${indent}${this.reg.cValType(s.valTy)} ${tVal} = ${v};`);
-          if (isOwnedStrictType(s.valTy)) {
-            this.activeTempCleanup.push({ cVar: tVal, ty: s.valTy });
+  private isDeletableStmt(s: IrStmt): boolean {
+    if (this.stmtRangeOf(s) === undefined) return false;
+    if (stmtHasMoveOrTake(s)) return false;
+    if (someIrStmtExpr(s, (e) => e.ty.k === "never")) return false;
+    switch (s.k) {
+      case "expr":
+        return !isOwnedStrictType(s.expr.ty);
+      case "assign": {
+        const slotTy = this.slotMap.get(s.slot)?.ty;
+        return slotTy !== undefined && !typeContainsNarrowableOrOwned(slotTy);
+      }
+      case "fieldAssign":
+        return s.field !== "kind" && !typeContainsNarrowableOrOwned(s.ty);
+      case "vecPush":
+      case "vecReserve":
+      case "vecExtendFromSlice":
+      case "vecClear":
+      case "sliceSet":
+      case "sliceFill":
+      case "sliceCopyFrom":
+      case "poolSet":
+      case "poolClear":
+      case "arenaReset":
+      case "arenaRewind":
+      case "ptrWrite":
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  private emitStmts(
+    stmts: readonly IrStmt[],
+    out: string[],
+    indent: string,
+    stmtOpts?: {
+      readonly inLoopHeader?: boolean;
+      readonly leadingRequires?: boolean;
+      readonly subsequentUnionRead?: boolean;
+    },
+  ): void {
+    const isContractPreStmt = (st: IrStmt): boolean =>
+      "fromContract" in st && st.fromContract === true;
+    let leadingContractEnd = 0;
+    if (stmtOpts?.leadingRequires) {
+      let lastReq = -1;
+      for (let k = 0; k < stmts.length; k++) {
+        const st = stmts[k]!;
+        if (st.k === "requires") {
+          lastReq = k;
+        } else if (isContractPreStmt(st)) {
+          continue;
+        } else if (
+          this.stmtRangeOf(st) !== undefined ||
+          st.k === "return" ||
+          st.k === "break" ||
+          st.k === "continue" ||
+          st.k === "while" ||
+          st.k === "doWhile" ||
+          st.k === "for" ||
+          st.k === "switch"
+        ) {
+          break;
+        }
+      }
+      leadingContractEnd = lastReq + 1;
+    }
+
+    const hasUnionReadAfter = new Array<boolean>(stmts.length);
+    let tailHasUnion = stmtOpts?.subsequentUnionRead === true;
+    for (let i = stmts.length - 1; i >= 0; i--) {
+      hasUnionReadAfter[i] = tailHasUnion;
+      if (!tailHasUnion && someIrStmtExpr(stmts[i]!, isUnionReadExpr)) {
+        tailHasUnion = true;
+      }
+    }
+
+    for (let i = 0; i < stmts.length; i++) {
+      const s = stmts[i]!;
+      const inLeadingContract = i < leadingContractEnd;
+      const inContractStmt = inLeadingContract || isContractPreStmt(s);
+      if (inContractStmt) this.inContractDepth++;
+      try {
+        const stmtRange = this.stmtRangeOf(s);
+        const delId =
+          !stmtOpts?.inLoopHeader && stmtRange !== undefined && this.isDeletableStmt(s)
+            ? this.addMutant("delete-stmt", stmtRange, true)
+            : undefined;
+        let innerIndent = indent;
+        if (delId !== undefined) {
+          out.push("#if defined(TRIAD_MUTATE) && TRIAD_MUTATE");
+          out.push(`${indent}if (!triad_mut_hit(ctx, ${delId}))`);
+          out.push("#endif");
+          out.push(`${indent}{`);
+          innerIndent = indent + "  ";
+        }
+        switch (s.k) {
+          case "drop":
+          case "dropField":
+          case "resourceDrop":
+            this.emitDrop(s, out, innerIndent);
+            break;
+
+          case "resourceInit": {
+            const cleanupStart = this.activeTempCleanup.length;
+            const v = this.emitExpr(s.value, out, innerIndent);
+            if (s.value.ty.k === "never") break;
+            const tVal = this.tmp("rinit");
+            out.push(`${innerIndent}${this.reg.cValType(s.valTy)} ${tVal} = ${v};`);
+            if (isOwnedStrictType(s.valTy)) {
+              this.activeTempCleanup.push({ cVar: tVal, ty: s.valTy });
+            }
+            if (s.ctxTy && s.ctx) {
+              const c = this.emitExpr(s.ctx, out, innerIndent);
+              if (s.ctx.ty.k === "never") {
+                this.activeTempCleanup.length = cleanupStart;
+                break;
+              }
+              out.push(`${innerIndent}s_${s.slot}.ctx = ${c};`);
+            }
+            out.push(`${innerIndent}s_${s.slot}.val = ${tVal};`);
+            out.push(`${innerIndent}s_${s.slot}.active = true;`);
+            this.activeTempCleanup.length = cleanupStart;
+            break;
           }
-          if (s.ctxTy && s.ctx) {
-            const c = this.emitExpr(s.ctx, out, indent);
-            if (s.ctx.ty.k === "never") {
-              this.activeTempCleanup.length = cleanupStart;
+
+          case "ptrWrite": {
+            if (s.target.ty.k === "never") {
+              this.emitExpr(s.target, out, innerIndent);
               break;
             }
-            out.push(`${indent}s_${s.slot}.ctx = ${c};`);
-          }
-          out.push(`${indent}s_${s.slot}.val = ${tVal};`);
-          out.push(`${indent}s_${s.slot}.active = true;`);
-          this.activeTempCleanup.length = cleanupStart;
-          break;
-        }
-
-        case "ptrWrite": {
-          if (s.target.ty.k === "never") {
-            this.emitExpr(s.target, out, indent);
-            break;
-          }
-          const p = this.emitExpr(s.target, out, indent);
-          if (s.value.ty.k === "never") {
-            out.push(`${indent}(void)(${p});`);
-            this.emitExpr(s.value, out, indent);
-            break;
-          }
-          const v = this.emitExpr(s.value, out, indent);
-          const tP = this.tmp("pwp");
-          out.push(`${indent}${this.reg.cValType(s.target.ty)} ${tP} = ${p};`);
-          out.push(`${indent}if (!${tP}) {`);
-          out.push(
-            `${indent}  triad_set_trap(ctx, 15, ${s.pos.line}, ${s.pos.col}, "null pointer dereference in write", __triad_file);`,
-          );
-          this.emitGotoCleanup(out, indent + "  ");
-          out.push(`${indent}}`);
-          out.push(`${indent}*${tP} = ${v};`);
-          break;
-        }
-
-        case "let":
-          if (s.init) {
-            const v = this.emitExpr(s.init, out, indent);
-            if (s.init.ty.k !== "never") {
-              out.push(`${indent}s_${s.slot} = ${v};`);
+            const p = this.emitExpr(s.target, out, innerIndent);
+            if (s.value.ty.k === "never") {
+              out.push(`${innerIndent}(void)(${p});`);
+              this.emitExpr(s.value, out, innerIndent);
+              break;
             }
-          } else {
-            out.push(`${indent}s_${s.slot} = ${this.reg.cZeroInit(s.ty)};`);
-          }
-          break;
-
-        case "assign": {
-          const v = this.emitExpr(s.value, out, indent);
-          if (s.value.ty.k !== "never") {
-            out.push(`${indent}s_${s.slot} = ${v};`);
-          }
-          break;
-        }
-
-        case "fieldAssign": {
-          if (s.target.ty.k === "never") {
-            this.emitExpr(s.target, out, indent);
+            const v = this.emitExpr(s.value, out, innerIndent);
+            const tP = this.tmp("pwp");
+            out.push(`${innerIndent}${this.reg.cValType(s.target.ty)} ${tP} = ${p};`);
+            out.push(`${innerIndent}if (!${tP}) {`);
+            out.push(
+              `${innerIndent}  triad_set_trap(ctx, 15, ${s.pos.line}, ${s.pos.col}, "null pointer dereference in write", __triad_file);`,
+            );
+            this.emitGotoCleanup(out, innerIndent + "  ");
+            out.push(`${innerIndent}}`);
+            out.push(`${innerIndent}*${tP} = ${v};`);
             break;
           }
-          const addr = this.emitLValueAddr(s.target, out, indent);
-          if (s.value.ty.k === "never") out.push(`${indent}(void)(${addr});`);
-          const v = this.emitExpr(s.value, out, indent);
-          if (s.value.ty.k !== "never") {
-            const isCStruct = unwrapBorrow(s.target.ty).k === "cstruct";
-            const fname = isCStruct ? s.field : cFieldName(s.field);
-            const rhs = isCStruct && s.ty.k === "num" && s.ty.name === "usize" ? `((size_t)(${v}))` : v;
-            out.push(`${indent}${addr}->${fname} = ${rhs};`);
-          }
-          break;
-        }
 
-        case "expr": {
-          const v = this.emitExpr(s.expr, out, indent);
-          if (!isVoidOrNever(s.expr.ty)) {
-            out.push(`${indent}(void)(${v});`);
-          }
-          break;
-        }
-
-        case "vecPush": {
-          if (s.target.ty.k === "never") {
-            this.emitExpr(s.target, out, indent);
-            break;
-          }
-          const addr = this.emitLValueAddr(s.target, out, indent);
-          if (s.value.ty.k === "never") out.push(`${indent}(void)(${addr});`);
-          const val = this.emitExpr(s.value, out, indent);
-          if (s.value.ty.k === "never") break;
-          const vecTy = unwrapBorrow(s.target.ty) as Extract<StrictType, { readonly k: "vec" }>;
-          out.push(
-            `${indent}${this.reg.vecHelperPrefix(vecTy)}_push(ctx, ${addr}, ${val}, ${s.pos.line}, ${s.pos.col}, __triad_file);`,
-          );
-          this.emitTrapCheck(out, indent);
-          break;
-        }
-
-        case "vecReserve": {
-          if (s.target.ty.k === "never") {
-            this.emitExpr(s.target, out, indent);
-            break;
-          }
-          const addr = this.emitLValueAddr(s.target, out, indent);
-          if (s.minCap.ty.k === "never") out.push(`${indent}(void)(${addr});`);
-          const minCap = this.emitExpr(s.minCap, out, indent);
-          if (s.minCap.ty.k === "never") break;
-          const vecTy = unwrapBorrow(s.target.ty) as Extract<StrictType, { readonly k: "vec" }>;
-          out.push(
-            `${indent}${this.reg.vecHelperPrefix(vecTy)}_reserve(ctx, ${addr}, ${minCap}, ${s.pos.line}, ${s.pos.col}, __triad_file);`,
-          );
-          this.emitTrapCheck(out, indent);
-          break;
-        }
-
-        case "vecExtendFromSlice": {
-          if (s.target.ty.k === "never") {
-            this.emitExpr(s.target, out, indent);
-            break;
-          }
-          const addr = this.emitLValueAddr(s.target, out, indent);
-          if (s.src.ty.k === "never") {
-            out.push(`${indent}(void)(${addr});`);
-            this.emitExpr(s.src, out, indent);
-            break;
-          }
-          const srcSl = this.emitSliceArg(s.src, s.srcIsVec, out, indent);
-          const vecTy = unwrapBorrow(s.target.ty) as Extract<StrictType, { readonly k: "vec" }>;
-          out.push(
-            `${indent}${this.reg.vecHelperPrefix(vecTy)}_extend_from_slice(ctx, ${addr}, ${srcSl}, ${s.pos.line}, ${s.pos.col}, __triad_file);`,
-          );
-          this.emitTrapCheck(out, indent);
-          break;
-        }
-
-        case "vecClear": {
-          if (s.target.ty.k === "never") {
-            this.emitExpr(s.target, out, indent);
-            break;
-          }
-          const addr = this.emitLValueAddr(s.target, out, indent);
-          const vecTy = unwrapBorrow(s.target.ty) as Extract<StrictType, { readonly k: "vec" }>;
-          out.push(`${indent}${this.reg.vecHelperPrefix(vecTy)}_clear(${addr});`);
-          break;
-        }
-
-        case "sliceSet": {
-          if (s.target.ty.k === "never") {
-            this.emitExpr(s.target, out, indent);
-            break;
-          }
-          const sl = this.emitSliceArg(s.target, s.isVec, out, indent);
-          if (s.index.ty.k === "never") out.push(`${indent}(void)(${sl});`);
-          const idx = this.emitExpr(s.index, out, indent);
-          if (s.index.ty.k === "never") break;
-          if (s.value.ty.k === "never") {
-            out.push(`${indent}(void)(${sl});`);
-            out.push(`${indent}(void)(${idx});`);
-          }
-          const val = this.emitExpr(s.value, out, indent);
-          if (s.value.ty.k === "never") break;
-          const u = unwrapBorrow(s.target.ty);
-          const slTy = u.k === "vec" ? sliceT(u.elem) : u;
-          const pfx = this.reg.sliceHelperPrefix(slTy as Extract<StrictType, { readonly k: "slice" }>);
-          out.push(
-            `${indent}${pfx}_set(ctx, ${sl}, ${idx}, ${val}, ${s.checked ? "true" : "false"}, ${s.pos.line}, ${s.pos.col}, __triad_file);`,
-          );
-          if (s.checked) this.emitTrapCheck(out, indent);
-          break;
-        }
-
-        case "sliceFill": {
-          if (s.target.ty.k === "never") {
-            this.emitExpr(s.target, out, indent);
-            break;
-          }
-          const sl = this.emitSliceArg(s.target, s.isVec, out, indent);
-          const u = unwrapBorrow(s.target.ty);
-          const slTy = u.k === "vec" ? sliceT(u.elem) : u;
-          const pfx = this.reg.sliceHelperPrefix(slTy as Extract<StrictType, { readonly k: "slice" }>);
-          if (isAllBitsZeroIrExpr(s.value)) {
-            out.push(`${indent}${pfx}_fill_zero(${sl});`);
-            break;
-          }
-          if (s.value.ty.k === "never") out.push(`${indent}(void)(${sl});`);
-          const val = this.emitExpr(s.value, out, indent);
-          if (s.value.ty.k === "never") break;
-          out.push(`${indent}${pfx}_fill(${sl}, ${val});`);
-          break;
-        }
-
-        case "sliceCopyFrom": {
-          if (s.target.ty.k === "never") {
-            this.emitExpr(s.target, out, indent);
-            break;
-          }
-          const dstSl = this.emitSliceArg(s.target, s.targetIsVec, out, indent);
-          if (s.src.ty.k === "never") {
-            out.push(`${indent}(void)(${dstSl});`);
-            this.emitExpr(s.src, out, indent);
-            break;
-          }
-          const srcSl = this.emitSliceArg(s.src, s.srcIsVec, out, indent);
-          const u = unwrapBorrow(s.target.ty);
-          const slTy = u.k === "vec" ? sliceT(u.elem) : u;
-          const pfx = this.reg.sliceHelperPrefix(slTy as Extract<StrictType, { readonly k: "slice" }>);
-          const chk = s.checked !== false ? "true" : "false";
-          out.push(
-            `${indent}${pfx}_copy_from(ctx, ${dstSl}, ${srcSl}, ${chk}, ${s.pos.line}, ${s.pos.col}, __triad_file);`,
-          );
-          this.emitTrapCheck(out, indent);
-          break;
-        }
-
-        case "poolSet": {
-          if (s.target.ty.k === "never") {
-            this.emitExpr(s.target, out, indent);
-            break;
-          }
-          const addr = this.emitLValueAddr(s.target, out, indent);
-          if (s.handle.ty.k === "never") out.push(`${indent}(void)(${addr});`);
-          const h = this.emitExpr(s.handle, out, indent);
-          if (s.handle.ty.k === "never") break;
-          if (s.value.ty.k === "never") {
-            out.push(`${indent}(void)(${addr});`);
-            out.push(`${indent}(void)(${h});`);
-          }
-          const val = this.emitExpr(s.value, out, indent);
-          if (s.value.ty.k === "never") break;
-          const poolTy = unwrapBorrow(s.target.ty) as Extract<StrictType, { readonly k: "pool" }>;
-          out.push(
-            `${indent}${this.reg.poolHelperPrefix(poolTy)}_set(ctx, ${addr}, ${h}, ${val}, ${s.pos.line}, ${s.pos.col}, __triad_file);`,
-          );
-          this.emitTrapCheck(out, indent);
-          break;
-        }
-
-        case "poolClear": {
-          if (s.target.ty.k === "never") {
-            this.emitExpr(s.target, out, indent);
-            break;
-          }
-          const addr = this.emitLValueAddr(s.target, out, indent);
-          const poolTy = unwrapBorrow(s.target.ty) as Extract<StrictType, { readonly k: "pool" }>;
-          out.push(`${indent}${this.reg.poolHelperPrefix(poolTy)}_clear(${addr});`);
-          break;
-        }
-
-        case "arenaReset": {
-          if (s.target.ty.k === "never") {
-            this.emitExpr(s.target, out, indent);
-            break;
-          }
-          const addr = this.emitLValueAddr(s.target, out, indent);
-          out.push(`${indent}triad_arena_reset(${addr});`);
-          break;
-        }
-
-        case "arenaRewind": {
-          if (s.target.ty.k === "never") {
-            this.emitExpr(s.target, out, indent);
-            break;
-          }
-          const addr = this.emitLValueAddr(s.target, out, indent);
-          if (s.mark.ty.k === "never") out.push(`${indent}(void)(${addr});`);
-          const mark = this.emitExpr(s.mark, out, indent);
-          if (s.mark.ty.k === "never") break;
-          out.push(
-            `${indent}triad_arena_rewind(ctx, ${addr}, ${mark}, ${s.pos.line}, ${s.pos.col}, __triad_file);`,
-          );
-          this.emitTrapCheck(out, indent);
-          break;
-        }
-
-        case "requires": {
-          if (s.checked === false) break;
-          const c = this.emitExpr(s.cond, out, indent);
-          if (s.cond.ty.k === "never") break;
-          out.push(`${indent}if (!(${c})) {`);
-          out.push(
-            `${indent}  triad_set_trap(ctx, 4, ${s.pos.line}, ${s.pos.col}, "requires violated", __triad_file);`,
-          );
-          this.emitGotoCleanup(out, indent + "  ");
-          out.push(`${indent}}`);
-          break;
-        }
-
-        case "if": {
-          const c = this.emitExpr(s.cond, out, indent);
-          if (s.cond.ty.k === "never") break;
-          out.push(`${indent}if ((bool)(${c})) {`);
-          this.emitStmts(s.then, out, indent + "  ");
-          if (s.else) {
-            out.push(`${indent}} else {`);
-            this.emitStmts(s.else, out, indent + "  ");
-          }
-          out.push(`${indent}}`);
-          break;
-        }
-
-        case "while": {
-          out.push(`${indent}for (;;) {`);
-          this.emitInvariants(s.invariants, out, indent + "  ");
-          const c = this.emitExpr(s.cond, out, indent + "  ");
-          if (s.cond.ty.k !== "never") out.push(`${indent}  if (!(${c})) break;`);
-          this.emitStmts(s.body, out, indent + "  ");
-          out.push(`${indent}}`);
-          break;
-        }
-
-        case "doWhile": {
-          const firstVar = this.tmp("dw_first");
-          out.push(`${indent}{`);
-          out.push(`${indent}  bool ${firstVar} = true;`);
-          out.push(`${indent}  for (;;) {`);
-          out.push(`${indent}    if (!${firstVar}) {`);
-          this.emitInvariants(s.invariants, out, indent + "      ");
-          if (s.condPre && s.condPre.length > 0) {
-            this.emitStmts(s.condPre, out, indent + "      ");
-          }
-          const c = this.emitExpr(s.cond, out, indent + "      ");
-          if (s.cond.ty.k !== "never") out.push(`${indent}      if (!(${c})) break;`);
-          out.push(`${indent}    }`);
-          out.push(`${indent}    ${firstVar} = false;`);
-          this.emitInvariants(s.invariants, out, indent + "    ");
-          this.emitStmts(s.body, out, indent + "    ");
-          out.push(`${indent}  }`);
-          out.push(`${indent}}`);
-          break;
-        }
-
-        case "for": {
-          const firstVar = this.tmp("for_first");
-          out.push(`${indent}{`);
-          if (s.init && s.init.length > 0) {
-            this.emitStmts(s.init, out, indent + "  ");
-          }
-          out.push(`${indent}  bool ${firstVar} = true;`);
-          out.push(`${indent}  for (;;) {`);
-          if (s.step && s.step.length > 0) {
-            out.push(`${indent}    if (!${firstVar}) {`);
-            this.emitStmts(s.step, out, indent + "      ");
-            out.push(`${indent}    }`);
-          }
-          out.push(`${indent}    ${firstVar} = false;`);
-          this.emitInvariants(s.invariants, out, indent + "    ");
-          if (s.cond) {
-            const c = this.emitExpr(s.cond, out, indent + "    ");
-            if (s.cond.ty.k !== "never") out.push(`${indent}    if (!(${c})) break;`);
-          }
-          this.emitStmts(s.body, out, indent + "    ");
-          out.push(`${indent}  }`);
-          out.push(`${indent}}`);
-          break;
-        }
-
-        case "switch": {
-          const disc = this.emitExpr(s.disc, out, indent);
-          if (s.disc.ty.k === "never") break;
-          const isBool = s.disc.ty.k === "bool";
-          const seenLabels = new Set<string>();
-          out.push(`${indent}switch (${isBool ? `(int)(${disc})` : disc}) {`);
-          for (let ci = 0; ci < s.cases.length; ci++) {
-            const c = s.cases[ci]!;
-            const hasNextClause = ci < s.cases.length - 1;
-            if (c.isDefault) {
-              out.push(`${indent}  default:`);
+          case "let":
+            if (s.init) {
+              const deadInit =
+                this.canMutate() &&
+                !stmtOpts?.inLoopHeader &&
+                flowIrStmts(stmts.slice(i + 1), s.slot) === "assigned";
+              const v = deadInit
+                ? this.emitExprSuppressingDirectLit(s.init, out, innerIndent)
+                : this.emitExpr(s.init, out, innerIndent);
+              if (s.init.ty.k !== "never") {
+                out.push(`${innerIndent}s_${s.slot} = ${v};`);
+              }
             } else {
-              for (const v of c.values) {
-                const cv = this.emitSwitchConstValue(v, isBool);
-                if (!seenLabels.has(cv)) {
-                  seenLabels.add(cv);
-                  out.push(`${indent}  case ${cv}:`);
+              out.push(`${innerIndent}s_${s.slot} = ${this.reg.cZeroInit(s.ty)};`);
+            }
+            break;
+
+          case "assign": {
+            const v = this.emitExpr(s.value, out, innerIndent);
+            if (s.value.ty.k !== "never") {
+              out.push(`${innerIndent}s_${s.slot} = ${v};`);
+            }
+            break;
+          }
+
+          case "fieldAssign": {
+            if (s.target.ty.k === "never") {
+              this.emitExpr(s.target, out, innerIndent);
+              break;
+            }
+            const addr = this.emitLValueAddr(s.target, out, innerIndent);
+            if (s.value.ty.k === "never") out.push(`${innerIndent}(void)(${addr});`);
+            const v = this.emitExpr(s.value, out, innerIndent);
+            if (s.value.ty.k !== "never") {
+              const isCStruct = unwrapBorrow(s.target.ty).k === "cstruct";
+              const fname = isCStruct ? s.field : cFieldName(s.field);
+              const rhs = isCStruct && s.ty.k === "num" && s.ty.name === "usize" ? `((size_t)(${v}))` : v;
+              out.push(`${innerIndent}${addr}->${fname} = ${rhs};`);
+            }
+            break;
+          }
+
+          case "expr": {
+            const v = this.emitExpr(s.expr, out, innerIndent);
+            if (!isVoidOrNever(s.expr.ty)) {
+              out.push(`${innerIndent}(void)(${v});`);
+            }
+            break;
+          }
+
+          case "vecPush": {
+            if (s.target.ty.k === "never") {
+              this.emitExpr(s.target, out, innerIndent);
+              break;
+            }
+            const addr = this.emitLValueAddr(s.target, out, innerIndent);
+            if (s.value.ty.k === "never") out.push(`${innerIndent}(void)(${addr});`);
+            const val = this.emitExpr(s.value, out, innerIndent);
+            if (s.value.ty.k === "never") break;
+            const vecTy = unwrapBorrow(s.target.ty) as Extract<StrictType, { readonly k: "vec" }>;
+            out.push(
+              `${innerIndent}${this.reg.vecHelperPrefix(vecTy)}_push(ctx, ${addr}, ${val}, ${s.pos.line}, ${s.pos.col}, __triad_file);`,
+            );
+            this.emitTrapCheck(out, innerIndent);
+            break;
+          }
+
+          case "vecReserve": {
+            if (s.target.ty.k === "never") {
+              this.emitExpr(s.target, out, innerIndent);
+              break;
+            }
+            const addr = this.emitLValueAddr(s.target, out, innerIndent);
+            if (s.minCap.ty.k === "never") out.push(`${innerIndent}(void)(${addr});`);
+            const minCap = this.emitExpr(s.minCap, out, innerIndent);
+            if (s.minCap.ty.k === "never") break;
+            const vecTy = unwrapBorrow(s.target.ty) as Extract<StrictType, { readonly k: "vec" }>;
+            out.push(
+              `${innerIndent}${this.reg.vecHelperPrefix(vecTy)}_reserve(ctx, ${addr}, ${minCap}, ${s.pos.line}, ${s.pos.col}, __triad_file);`,
+            );
+            this.emitTrapCheck(out, innerIndent);
+            break;
+          }
+
+          case "vecExtendFromSlice": {
+            if (s.target.ty.k === "never") {
+              this.emitExpr(s.target, out, innerIndent);
+              break;
+            }
+            const addr = this.emitLValueAddr(s.target, out, innerIndent);
+            if (s.src.ty.k === "never") {
+              out.push(`${innerIndent}(void)(${addr});`);
+              this.emitExpr(s.src, out, innerIndent);
+              break;
+            }
+            const srcSl = this.emitSliceArg(s.src, s.srcIsVec, out, innerIndent);
+            const vecTy = unwrapBorrow(s.target.ty) as Extract<StrictType, { readonly k: "vec" }>;
+            out.push(
+              `${innerIndent}${this.reg.vecHelperPrefix(vecTy)}_extend_from_slice(ctx, ${addr}, ${srcSl}, ${s.pos.line}, ${s.pos.col}, __triad_file);`,
+            );
+            this.emitTrapCheck(out, innerIndent);
+            break;
+          }
+
+          case "vecClear": {
+            if (s.target.ty.k === "never") {
+              this.emitExpr(s.target, out, innerIndent);
+              break;
+            }
+            const addr = this.emitLValueAddr(s.target, out, innerIndent);
+            const vecTy = unwrapBorrow(s.target.ty) as Extract<StrictType, { readonly k: "vec" }>;
+            out.push(`${innerIndent}${this.reg.vecHelperPrefix(vecTy)}_clear(${addr});`);
+            break;
+          }
+
+          case "sliceSet": {
+            if (s.target.ty.k === "never") {
+              this.emitExpr(s.target, out, innerIndent);
+              break;
+            }
+            const sl = this.emitSliceArg(s.target, s.isVec, out, innerIndent);
+            if (s.index.ty.k === "never") out.push(`${innerIndent}(void)(${sl});`);
+            const idx = this.emitExpr(s.index, out, innerIndent);
+            if (s.index.ty.k === "never") break;
+            if (s.value.ty.k === "never") {
+              out.push(`${innerIndent}(void)(${sl});`);
+              out.push(`${innerIndent}(void)(${idx});`);
+            }
+            const val = this.emitExpr(s.value, out, innerIndent);
+            if (s.value.ty.k === "never") break;
+            const u = unwrapBorrow(s.target.ty);
+            const slTy = u.k === "vec" ? sliceT(u.elem) : u;
+            const pfx = this.reg.sliceHelperPrefix(slTy as Extract<StrictType, { readonly k: "slice" }>);
+            out.push(
+              `${innerIndent}${pfx}_set(ctx, ${sl}, ${idx}, ${val}, ${s.checked ? "true" : "false"}, ${s.pos.line}, ${s.pos.col}, __triad_file);`,
+            );
+            if (s.checked) this.emitTrapCheck(out, innerIndent);
+            break;
+          }
+
+          case "sliceFill": {
+            if (s.target.ty.k === "never") {
+              this.emitExpr(s.target, out, innerIndent);
+              break;
+            }
+            const sl = this.emitSliceArg(s.target, s.isVec, out, innerIndent);
+            const u = unwrapBorrow(s.target.ty);
+            const slTy = u.k === "vec" ? sliceT(u.elem) : u;
+            const pfx = this.reg.sliceHelperPrefix(slTy as Extract<StrictType, { readonly k: "slice" }>);
+            if (!this.canMutate() && isAllBitsZeroIrExpr(s.value)) {
+              out.push(`${innerIndent}${pfx}_fill_zero(${sl});`);
+              break;
+            }
+            if (s.value.ty.k === "never") out.push(`${innerIndent}(void)(${sl});`);
+            const val = this.emitExpr(s.value, out, innerIndent);
+            if (s.value.ty.k === "never") break;
+            out.push(`${innerIndent}${pfx}_fill(${sl}, ${val});`);
+            break;
+          }
+
+          case "sliceCopyFrom": {
+            if (s.target.ty.k === "never") {
+              this.emitExpr(s.target, out, innerIndent);
+              break;
+            }
+            const dstSl = this.emitSliceArg(s.target, s.targetIsVec, out, innerIndent);
+            if (s.src.ty.k === "never") {
+              out.push(`${innerIndent}(void)(${dstSl});`);
+              this.emitExpr(s.src, out, innerIndent);
+              break;
+            }
+            const srcSl = this.emitSliceArg(s.src, s.srcIsVec, out, innerIndent);
+            const u = unwrapBorrow(s.target.ty);
+            const slTy = u.k === "vec" ? sliceT(u.elem) : u;
+            const pfx = this.reg.sliceHelperPrefix(slTy as Extract<StrictType, { readonly k: "slice" }>);
+            const chk = s.checked !== false ? "true" : "false";
+            out.push(
+              `${innerIndent}${pfx}_copy_from(ctx, ${dstSl}, ${srcSl}, ${chk}, ${s.pos.line}, ${s.pos.col}, __triad_file);`,
+            );
+            this.emitTrapCheck(out, innerIndent);
+            break;
+          }
+
+          case "poolSet": {
+            if (s.target.ty.k === "never") {
+              this.emitExpr(s.target, out, innerIndent);
+              break;
+            }
+            const addr = this.emitLValueAddr(s.target, out, innerIndent);
+            if (s.handle.ty.k === "never") out.push(`${innerIndent}(void)(${addr});`);
+            const h = this.emitExpr(s.handle, out, innerIndent);
+            if (s.handle.ty.k === "never") break;
+            if (s.value.ty.k === "never") {
+              out.push(`${innerIndent}(void)(${addr});`);
+              out.push(`${innerIndent}(void)(${h});`);
+            }
+            const val = this.emitExpr(s.value, out, innerIndent);
+            if (s.value.ty.k === "never") break;
+            const poolTy = unwrapBorrow(s.target.ty) as Extract<StrictType, { readonly k: "pool" }>;
+            out.push(
+              `${innerIndent}${this.reg.poolHelperPrefix(poolTy)}_set(ctx, ${addr}, ${h}, ${val}, ${s.pos.line}, ${s.pos.col}, __triad_file);`,
+            );
+            this.emitTrapCheck(out, innerIndent);
+            break;
+          }
+
+          case "poolClear": {
+            if (s.target.ty.k === "never") {
+              this.emitExpr(s.target, out, innerIndent);
+              break;
+            }
+            const addr = this.emitLValueAddr(s.target, out, innerIndent);
+            const poolTy = unwrapBorrow(s.target.ty) as Extract<StrictType, { readonly k: "pool" }>;
+            out.push(`${innerIndent}${this.reg.poolHelperPrefix(poolTy)}_clear(${addr});`);
+            break;
+          }
+
+          case "arenaReset": {
+            if (s.target.ty.k === "never") {
+              this.emitExpr(s.target, out, innerIndent);
+              break;
+            }
+            const addr = this.emitLValueAddr(s.target, out, innerIndent);
+            out.push(`${innerIndent}triad_arena_reset(${addr});`);
+            break;
+          }
+
+          case "arenaRewind": {
+            if (s.target.ty.k === "never") {
+              this.emitExpr(s.target, out, innerIndent);
+              break;
+            }
+            const addr = this.emitLValueAddr(s.target, out, innerIndent);
+            if (s.mark.ty.k === "never") out.push(`${innerIndent}(void)(${addr});`);
+            const mark = this.emitExpr(s.mark, out, innerIndent);
+            if (s.mark.ty.k === "never") break;
+            out.push(
+              `${innerIndent}triad_arena_rewind(ctx, ${addr}, ${mark}, ${s.pos.line}, ${s.pos.col}, __triad_file);`,
+            );
+            this.emitTrapCheck(out, innerIndent);
+            break;
+          }
+
+          case "requires": {
+            if (s.checked === false) break;
+            this.inContractDepth++;
+            let c: string;
+            try {
+              c = this.emitExpr(s.cond, out, innerIndent);
+            } finally {
+              this.inContractDepth--;
+            }
+            if (s.cond.ty.k === "never") break;
+            out.push(`${innerIndent}if (!(${c})) {`);
+            if (inLeadingContract && this.mutateEnabled && this.fnId >= 0) {
+              out.push("#if defined(TRIAD_MUTATE) && TRIAD_MUTATE");
+              out.push(`${innerIndent}  if (__triad_watched && ctx->mut_watch_depth == 1u) {`);
+              out.push(
+                `${innerIndent}    triad_set_trap(ctx, TRIAD_TRAP_OWN_REQ, ${s.pos.line}, ${s.pos.col}, "own requires violated", __triad_file);`,
+              );
+              out.push(`${innerIndent}  } else`);
+              out.push("#endif");
+              out.push(`${innerIndent}  {`);
+              out.push(
+                `${innerIndent}    triad_set_trap(ctx, 4, ${s.pos.line}, ${s.pos.col}, "requires violated", __triad_file);`,
+              );
+              out.push(`${innerIndent}  }`);
+            } else {
+              out.push(
+                `${innerIndent}  triad_set_trap(ctx, 4, ${s.pos.line}, ${s.pos.col}, "requires violated", __triad_file);`,
+              );
+            }
+            this.emitGotoCleanup(out, innerIndent + "  ");
+            out.push(`${innerIndent}}`);
+            break;
+          }
+
+          case "if": {
+            const hasUnionRead =
+              stmtsHaveUnionRead(s.then) ||
+              stmtsHaveUnionRead(s.else) ||
+              ((stmtsMayExit(s.then) || stmtsMayExit(s.else)) && hasUnionReadAfter[i]!);
+            const suppressIndirectGuard = hasUnionRead && !exprHasTagGuard(s.cond);
+            if (suppressIndirectGuard) this.inContractDepth++;
+            let c: string;
+            try {
+              c = this.emitExpr(s.cond, out, innerIndent);
+            } finally {
+              if (suppressIndirectGuard) this.inContractDepth--;
+            }
+            if (s.cond.ty.k === "never") break;
+            const unsafeFlip = exprHasTagGuard(s.cond) || hasUnionRead;
+            const ifMutId =
+              !unsafeFlip && s.range ? this.addMutant("cond -> !cond", s.range) : undefined;
+            let condExpr = `(bool)(${c})`;
+            if (ifMutId !== undefined) {
+              const tc = this.tmp("mc");
+              out.push(`${innerIndent}bool ${tc} = (bool)(${c});`);
+              out.push("#if defined(TRIAD_MUTATE) && TRIAD_MUTATE");
+              out.push(`${innerIndent}if (triad_mut_hit(ctx, ${ifMutId})) ${tc} = !${tc};`);
+              out.push("#endif");
+              condExpr = tc;
+            }
+            out.push(`${innerIndent}if (${condExpr}) {`);
+            this.emitStmts(s.then, out, innerIndent + "  ", {
+              subsequentUnionRead: hasUnionReadAfter[i]!,
+            });
+            if (s.else) {
+              out.push(`${innerIndent}} else {`);
+              this.emitStmts(s.else, out, innerIndent + "  ", {
+                subsequentUnionRead: hasUnionReadAfter[i]!,
+              });
+            }
+            out.push(`${innerIndent}}`);
+            break;
+          }
+
+          case "while": {
+            out.push(`${innerIndent}for (;;) {`);
+            if (this.mutateEnabled) {
+              out.push("#if defined(TRIAD_MUTATE) && TRIAD_MUTATE");
+              out.push(`${innerIndent}  if (!triad_mut_step(ctx, __triad_file)) goto __triad_cleanup;`);
+              out.push("#endif");
+            }
+            this.emitInvariants(s.invariants, out, innerIndent + "  ");
+            const isWhileTrue =
+              s.cond.k === "lit" && s.cond.ty.k === "bool" && s.cond.value === true;
+            const suppressWhileGuard = stmtsHaveUnionRead(s.body) && !exprHasTagGuard(s.cond);
+            if (suppressWhileGuard) this.inContractDepth++;
+            let c: string;
+            try {
+              c = isWhileTrue
+                ? this.emitExprSuppressingDirectLit(s.cond, out, innerIndent + "  ")
+                : this.emitExpr(s.cond, out, innerIndent + "  ");
+            } finally {
+              if (suppressWhileGuard) this.inContractDepth--;
+            }
+            if (s.cond.ty.k !== "never") out.push(`${innerIndent}  if (!(${c})) break;`);
+            this.emitStmts(s.body, out, innerIndent + "  ", {
+              subsequentUnionRead: hasUnionReadAfter[i]!,
+            });
+            out.push(`${innerIndent}}`);
+            break;
+          }
+
+          case "doWhile": {
+            const firstVar = this.tmp("dw_first");
+            out.push(`${innerIndent}{`);
+            out.push(`${innerIndent}  bool ${firstVar} = true;`);
+            out.push(`${innerIndent}  for (;;) {`);
+            if (this.mutateEnabled) {
+              out.push("#if defined(TRIAD_MUTATE) && TRIAD_MUTATE");
+              out.push(`${innerIndent}    if (!triad_mut_step(ctx, __triad_file)) goto __triad_cleanup;`);
+              out.push("#endif");
+            }
+            out.push(`${innerIndent}    if (!${firstVar}) {`);
+            this.emitInvariants(s.invariants, out, innerIndent + "      ");
+            if (s.condPre && s.condPre.length > 0) {
+              this.emitStmts(s.condPre, out, innerIndent + "      ", { inLoopHeader: true });
+            }
+            const isDoWhileTrue =
+              s.cond.k === "lit" && s.cond.ty.k === "bool" && s.cond.value === true;
+            const c = isDoWhileTrue
+              ? this.emitExprSuppressingDirectLit(s.cond, out, innerIndent + "      ")
+              : this.emitExpr(s.cond, out, innerIndent + "      ");
+            if (s.cond.ty.k !== "never") out.push(`${innerIndent}      if (!(${c})) break;`);
+            out.push(`${innerIndent}    }`);
+            out.push(`${innerIndent}    ${firstVar} = false;`);
+            this.emitInvariants(s.invariants, out, innerIndent + "    ");
+            this.emitStmts(s.body, out, innerIndent + "    ", {
+              subsequentUnionRead: hasUnionReadAfter[i]!,
+            });
+            out.push(`${innerIndent}  }`);
+            out.push(`${innerIndent}}`);
+            break;
+          }
+
+          case "for": {
+            const firstVar = this.tmp("for_first");
+            out.push(`${innerIndent}{`);
+            if (s.init && s.init.length > 0) {
+              this.emitStmts(s.init, out, innerIndent + "  ", { inLoopHeader: true });
+            }
+            out.push(`${innerIndent}  bool ${firstVar} = true;`);
+            out.push(`${innerIndent}  for (;;) {`);
+            if (this.mutateEnabled) {
+              out.push("#if defined(TRIAD_MUTATE) && TRIAD_MUTATE");
+              out.push(`${innerIndent}    if (!triad_mut_step(ctx, __triad_file)) goto __triad_cleanup;`);
+              out.push("#endif");
+            }
+            if (s.step && s.step.length > 0) {
+              out.push(`${innerIndent}    if (!${firstVar}) {`);
+              this.inForStepDepth++;
+              try {
+                this.emitStmts(s.step, out, innerIndent + "      ", { inLoopHeader: true });
+              } finally {
+                this.inForStepDepth--;
+              }
+              out.push(`${innerIndent}    }`);
+            }
+            out.push(`${innerIndent}    ${firstVar} = false;`);
+            this.emitInvariants(s.invariants, out, innerIndent + "    ");
+            if (s.cond) {
+              const suppressForGuard = stmtsHaveUnionRead(s.body) && !exprHasTagGuard(s.cond);
+              if (suppressForGuard) this.inContractDepth++;
+              let c: string;
+              try {
+                c = this.emitExpr(s.cond, out, innerIndent + "    ");
+              } finally {
+                if (suppressForGuard) this.inContractDepth--;
+              }
+              if (s.cond.ty.k !== "never") out.push(`${innerIndent}    if (!(${c})) break;`);
+            }
+            this.emitStmts(s.body, out, innerIndent + "    ", {
+              subsequentUnionRead: hasUnionReadAfter[i]!,
+            });
+            out.push(`${innerIndent}  }`);
+            out.push(`${innerIndent}}`);
+            break;
+          }
+
+          case "switch": {
+            const disc = this.emitExpr(s.disc, out, innerIndent);
+            if (s.disc.ty.k === "never") break;
+            const isBool = s.disc.ty.k === "bool";
+            const seenLabels = new Set<string>();
+            out.push(`${innerIndent}switch (${isBool ? `(int)(${disc})` : disc}) {`);
+            for (let ci = 0; ci < s.cases.length; ci++) {
+              const c = s.cases[ci]!;
+              const hasNextClause = ci < s.cases.length - 1;
+              if (c.isDefault) {
+                out.push(`${innerIndent}  default:`);
+              } else {
+                for (const v of c.values) {
+                  const cv = this.emitSwitchConstValue(v, isBool);
+                  if (!seenLabels.has(cv)) {
+                    seenLabels.add(cv);
+                    out.push(`${innerIndent}  case ${cv}:`);
+                  }
                 }
               }
-            }
-            if (c.body.length > 0) {
-              out.push(`${indent}  {`);
-              this.emitStmts(c.body, out, indent + "    ");
-              out.push(`${indent}  }`);
-              if (c.fallthrough && hasNextClause) {
-                out.push(`${indent}    TRIAD_FALLTHROUGH;`);
-              } else {
-                out.push(`${indent}    break;`);
+              if (c.body.length > 0) {
+                out.push(`${innerIndent}  {`);
+                this.emitStmts(c.body, out, innerIndent + "    ", {
+                  subsequentUnionRead: hasUnionReadAfter[i]!,
+                });
+                out.push(`${innerIndent}  }`);
+                if (c.fallthrough && hasNextClause) {
+                  out.push(`${innerIndent}    TRIAD_FALLTHROUGH;`);
+                } else {
+                  out.push(`${innerIndent}    break;`);
+                }
+              } else if (!c.fallthrough) {
+                out.push(`${innerIndent}    break;`);
               }
-            } else if (!c.fallthrough) {
-              out.push(`${indent}    break;`);
             }
-          }
-          out.push(`${indent}}`);
-          break;
-        }
-
-        case "break":
-          for (const d of s.drops) this.emitDrop(d, out, indent);
-          out.push(`${indent}break;`);
-          break;
-
-        case "continue":
-          for (const d of s.drops) this.emitDrop(d, out, indent);
-          out.push(`${indent}continue;`);
-          break;
-
-        case "return": {
-          if (this.ensuresTarget) {
-            const v = s.value ? this.emitExpr(s.value, out, indent) : "false";
-            if (s.value?.ty.k === "never") break;
-            // Assign predicate result BEFORE dropping ensures-local owned slots/temporaries!
-            out.push(`${indent}${this.ensuresTarget.okVar} = ${v};`);
-            for (const d of s.drops) this.emitDrop(d, out, indent);
-            this.ensuresTarget.usedLabel = true;
-            out.push(`${indent}goto ${this.ensuresTarget.doneLabel};`);
+            out.push(`${innerIndent}}`);
             break;
           }
-          const hasRetVal = !isVoidOrNever(this.fn.ret);
-          if (s.value) {
-            const v = this.emitExpr(s.value, out, indent);
-            if (s.value.ty.k === "never") break;
-            if (hasRetVal) {
-              out.push(`${indent}__triad_ret = ${v};`);
-            } else if (!isVoidOrNever(s.value.ty)) {
-              out.push(`${indent}(void)(${v});`);
+
+          case "break":
+            for (const d of s.drops) this.emitDrop(d, out, innerIndent);
+            out.push(`${innerIndent}break;`);
+            break;
+
+          case "continue":
+            for (const d of s.drops) this.emitDrop(d, out, innerIndent);
+            out.push(`${innerIndent}continue;`);
+            break;
+
+          case "return": {
+            if (this.ensuresTarget) {
+              const v = s.value ? this.emitExpr(s.value, out, innerIndent) : "false";
+              if (s.value?.ty.k === "never") break;
+              // Assign predicate result BEFORE dropping ensures-local owned slots/temporaries!
+              out.push(`${innerIndent}${this.ensuresTarget.okVar} = ${v};`);
+              for (const d of s.drops) this.emitDrop(d, out, innerIndent);
+              this.ensuresTarget.usedLabel = true;
+              out.push(`${innerIndent}goto ${this.ensuresTarget.doneLabel};`);
+              break;
             }
+            const hasRetVal = !isVoidOrNever(this.fn.ret);
+            if (s.value) {
+              const v = this.emitExpr(s.value, out, innerIndent);
+              if (s.value.ty.k === "never") break;
+              if (hasRetVal) {
+                out.push(`${innerIndent}__triad_ret = ${v};`);
+              } else if (!isVoidOrNever(s.value.ty)) {
+                out.push(`${innerIndent}(void)(${v});`);
+              }
+            }
+            // Decision 9: evaluate `ensures` AFTER return value computation and BEFORE dropping owned slots!
+            this.emitEnsuresChecks(out, innerIndent);
+            for (const d of s.drops) this.emitDrop(d, out, innerIndent);
+            if (this.mutateEnabled && this.fnId >= 0) {
+              out.push("#if defined(TRIAD_MUTATE) && TRIAD_MUTATE");
+              out.push(`${innerIndent}if (__triad_watched) ctx->mut_watch_depth--;`);
+              out.push("#endif");
+            }
+            out.push(`${innerIndent}ctx->call_depth--;`);
+            out.push(hasRetVal ? `${innerIndent}return __triad_ret;` : `${innerIndent}return;`);
+            break;
           }
-          // Decision 9: evaluate `ensures` AFTER return value computation and BEFORE dropping owned slots!
-          this.emitEnsuresChecks(out, indent);
-          for (const d of s.drops) this.emitDrop(d, out, indent);
-          out.push(`${indent}ctx->call_depth--;`);
-          out.push(hasRetVal ? `${indent}return __triad_ret;` : `${indent}return;`);
-          break;
         }
+        if (delId !== undefined) {
+          out.push(`${indent}}`);
+        }
+      } finally {
+        if (inContractStmt) this.inContractDepth--;
       }
     }
   }
@@ -2416,7 +3258,7 @@ class FnEmitter {
     const hasRetVal = !isVoidOrNever(this.fn.ret);
     const bodyOut: string[] = [];
     this.usedCleanup = true;
-    this.emitStmts(this.fn.body, bodyOut, "  ");
+    this.emitStmts(this.fn.body, bodyOut, "  ", { leadingRequires: true });
 
     const out: string[] = [];
     out.push(`${linkage} ${this.reg.cRetType(this.fn.ret)} ${cFnName(this.fn.name)}(${params.join(", ")}) {`);
@@ -2441,6 +3283,12 @@ class FnEmitter {
       }
       out.push(`  (void)s_${s.id};`);
     }
+    if (this.mutateEnabled && this.fnId >= 0) {
+      out.push("#if defined(TRIAD_MUTATE) && TRIAD_MUTATE");
+      out.push("  bool __triad_watched = false;");
+      out.push("  (void)__triad_watched;");
+      out.push("#endif");
+    }
     // Call-depth and C stack lower-bound guard (T006); jumps to __triad_cleanup so owned params still drop!
     out.push("  uintptr_t __triad_sp = triad_current_sp();");
     out.push("  ctx->call_depth++;");
@@ -2450,8 +3298,22 @@ class FnEmitter {
     out.push('    triad_set_trap(ctx, 6, 0, 0, "call stack limit exceeded", __triad_file);');
     out.push("    goto __triad_cleanup;");
     out.push("  }");
+    if (this.mutateEnabled) {
+      out.push("#if defined(TRIAD_MUTATE) && TRIAD_MUTATE");
+      if (this.fnId >= 0) {
+        out.push(`  triad_mut_mark_fn(ctx, ${this.fnId});`);
+        out.push(`  if (ctx->mut_watch_fn == ${this.fnId}) { __triad_watched = true; ctx->mut_watch_depth++; }`);
+      }
+      out.push("  if (!triad_mut_step(ctx, __triad_file)) goto __triad_cleanup;");
+      out.push("#endif");
+    }
     out.push(...bodyOut);
     // Ensure normal fallthrough never runs __triad_cleanup and satisfies -Wreturn-type.
+    if (this.mutateEnabled && this.fnId >= 0) {
+      out.push("#if defined(TRIAD_MUTATE) && TRIAD_MUTATE");
+      out.push("  if (__triad_watched) ctx->mut_watch_depth--;");
+      out.push("#endif");
+    }
     out.push("  ctx->call_depth--;");
     out.push(hasRetVal ? `  return ${this.reg.cZeroInit(this.fn.ret)};` : "  return;");
 
@@ -2505,6 +3367,11 @@ class FnEmitter {
           out.push("      if (ctx->call_depth > TRIAD_MAX_CALL_DEPTH - 256u) ctx->call_depth = TRIAD_MAX_CALL_DEPTH - 256u;");
           out.push("      if (ctx->stack_limit > ctx->stack_base) ctx->stack_limit = ctx->stack_base + (ctx->stack_limit - ctx->stack_base) / 2u;");
           out.push("    }");
+          if (this.mutateEnabled) {
+            out.push("#if defined(TRIAD_MUTATE) && TRIAD_MUTATE");
+            out.push("    uint64_t __msl = triad_mut_grant_cleanup_headroom(ctx);");
+            out.push("#endif");
+          }
           out.push("    ctx->cleanup_depth++;");
           out.push("    ctx->unwinding++;");
           if (rs.ctxTy) {
@@ -2514,6 +3381,11 @@ class FnEmitter {
           }
           out.push("    ctx->unwinding--;");
           out.push("    ctx->cleanup_depth--;");
+          if (this.mutateEnabled) {
+            out.push("#if defined(TRIAD_MUTATE) && TRIAD_MUTATE");
+            out.push("    ctx->mut_step_limit = __msl;");
+            out.push("#endif");
+          }
           out.push("    ctx->call_depth = __cd;");
           out.push("    ctx->stack_limit = __sl;");
           out.push("    if (__tc) {");
@@ -2525,6 +3397,11 @@ class FnEmitter {
           out.push("    }");
           out.push("  }");
         }
+      }
+      if (this.mutateEnabled && this.fnId >= 0) {
+        out.push("#if defined(TRIAD_MUTATE) && TRIAD_MUTATE");
+        out.push("  if (__triad_watched) ctx->mut_watch_depth--;");
+        out.push("#endif");
       }
       out.push("  ctx->call_depth--;");
       out.push(hasRetVal ? `  return ${this.reg.cZeroInit(this.fn.ret)};` : "  return;");
@@ -2605,11 +3482,28 @@ export function emitCCoreBundle(mod: IrModule, opts?: EmitCCoreOptions): Emitted
   registerModuleTypes(mod, reg);
 
   const fnByName = new Map<string, IrFn>(mod.fns.map((f) => [f.name, f]));
-  const emitters = mod.fns.map((fn) => new FnEmitter(fn, fnByName, reg));
+  const emitters = mod.fns.map((fn) => new FnEmitter(fn, fnByName, reg, opts?.mutate));
   const cIncludes = mod.cSpecs ? [...new Set(mod.cSpecs.map((s) => s.header))] : undefined;
   const cfnWrappers = mod.cfnWrappers ?? [];
 
+  // Emit function definitions before assembling preamble so TRIAD_MUT_FN_COUNT / TRIAD_MUT_COUNT match emitted mutants.
+  const fnDefs = emitters.map((em) => em.emitDefinition(linkage));
+
   const sections: string[] = [];
+  if (opts?.mutate) {
+    let maxFnCount = 1;
+    for (const id of opts.mutate.targetFnIds.values()) {
+      if (id + 1 > maxFnCount) maxFnCount = id + 1;
+    }
+    const maxMutCount = Math.max(opts.mutate.mutants.length, 1);
+    sections.push(
+      "#if defined(TRIAD_MUTATE) && TRIAD_MUTATE",
+      `#define TRIAD_MUT_FN_COUNT ${maxFnCount}u`,
+      `#define TRIAD_MUT_COUNT ${maxMutCount}u`,
+      "#endif",
+      "",
+    );
+  }
   if (includePreamble) {
     sections.push(reg.emitPreamble(cIncludes));
   }
@@ -2625,8 +3519,8 @@ export function emitCCoreBundle(mod: IrModule, opts?: EmitCCoreOptions): Emitted
     }
     sections.push("");
     sections.push("/* ---- Function Definitions ---- */");
-    for (const em of emitters) {
-      sections.push(em.emitDefinition(linkage));
+    for (const def of fnDefs) {
+      sections.push(def);
       sections.push("");
     }
     if (cfnWrappers.length > 0) {

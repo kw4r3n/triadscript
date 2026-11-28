@@ -28,8 +28,10 @@ export {
   emitCCore,
   emitCCoreBundle,
   registerModuleTypes,
+  type EmitCCoreMutateOptions,
   type EmitCCoreOptions,
   type EmittedCCoreBundle,
+  type IrMutantSpec,
 } from "./emit-c-core.ts";
 export { emitNodeAddonC, type EmitNodeAddonOptions } from "./emit-c-napi.ts";
 export {
@@ -62,10 +64,23 @@ export {
 } from "./emit-c-types.ts";
 export {
   emitManagedJs,
+  type EmitManagedMutateOptions,
+  type EmitManagedMutateTarget,
   type EmitManagedNativeBridge,
   type EmitManagedOptions,
   type EmitManagedResult,
 } from "./emit-managed.ts";
+export {
+  mutateFile,
+  type MutantReport,
+  type MutantStatus,
+  type MutateBaselineFailure,
+  type MutateOptions,
+  type MutateResult,
+  type MutateSkippedTarget,
+  type MutateSummary,
+  type MutateWitness,
+} from "./mutate.ts";
 export {
   compareDifferentialBackendRuns,
   createAllocBudgetController,
@@ -90,6 +105,7 @@ export {
   LIVE_ALLOCS_SYMBOL,
   LIVE_MANAGED_HANDLES_SYMBOL,
   MATERIALIZE_NATIVE_SYMBOL,
+  MUT_CONTROL_SYMBOL,
   NATIVE_CFLAGS,
   NativeBuildError,
   OWNS_HANDLE_SYMBOL,
@@ -112,6 +128,8 @@ export {
   type AllocLeakSite,
   type BuildNativeOptions,
   type BuildNativeResult,
+  type MutControl,
+  type MutReachedSnapshot,
   type NativeAddon,
   type NativeBuildErrorKind,
   type NativeInstance,

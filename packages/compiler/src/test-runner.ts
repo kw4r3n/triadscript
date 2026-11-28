@@ -192,7 +192,7 @@ export function resolveLocalSpecifier(
   return undefined;
 }
 
-function resolveBareSpecifierFrom(spec: string, fromFile: string): string | undefined {
+export function resolveBareSpecifierFrom(spec: string, fromFile: string): string | undefined {
   if (spec.startsWith("node:") || spec.startsWith("./") || spec.startsWith("../") || spec.startsWith("/")) {
     return undefined;
   }
@@ -449,7 +449,7 @@ function findTestFfiCalls(host: TsProjectHost, sf: SourceFile): Node[] {
   return out;
 }
 
-function transpileIfNodeModulesTs(
+export function transpileIfNodeModulesTs(
   entryPath: string,
   outFileName: string,
   platform: "node" | "neutral",
@@ -534,7 +534,7 @@ export function collectLocalTsGraph(
 
 // Serialize in-process test runs so shared `@triad/core` test registry and unhandledRejection hooks never interleave.
 let testRunQueue: Promise<unknown> = Promise.resolve();
-function runExclusive<T>(fn: () => Promise<T>): Promise<T> {
+export function runExclusive<T>(fn: () => Promise<T>): Promise<T> {
   const next = testRunQueue.then(fn);
   testRunQueue = next.catch(() => undefined);
   return next;
