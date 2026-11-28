@@ -1,6 +1,6 @@
 // Stage 2A-3: Production Typed IR for strict ("use owned") and rt ("use rt") layers.
 // Pure, AST/tsgo-independent representation consumed by C/Node-API (2B), Wasm (2C), and SMT prove / C mutate (Stage 4).
-import { formatStrictType, type NumType, type StrictType } from "./strict-types.ts";
+import { formatStrictType, isFloatNum, type NumType, type StrictType } from "./strict-types.ts";
 
 export type IrLayer = "strict" | "rt";
 export type IrSlotId = number;
@@ -8,6 +8,11 @@ export type IrSlotId = number;
 export interface IrPos {
   readonly line: number;
   readonly col: number;
+}
+
+export interface IrRange {
+  readonly start: IrPos;
+  readonly end: IrPos;
 }
 
 export interface IrSlot {
@@ -89,6 +94,7 @@ export type IrExpr =
       readonly expr: IrExpr;
       readonly checked: boolean;
       readonly pos: IrPos;
+      readonly range?: IrRange;
     }
   | {
       readonly k: "bin";
@@ -97,7 +103,10 @@ export type IrExpr =
       readonly left: IrExpr;
       readonly right: IrExpr;
       readonly checked: boolean;
+      /** Signed `rem`/`%` only: true when `!(left == MIN && right == -1)` is proved in addition to `right != 0`. */
+      readonly noMinDivOverflow?: boolean;
       readonly pos: IrPos;
+      readonly range?: IrRange;
     }
   | {
       readonly k: "cast";
@@ -107,6 +116,7 @@ export type IrExpr =
       readonly expr: IrExpr;
       readonly checked: boolean;
       readonly pos: IrPos;
+      readonly range?: IrRange;
     }
   | {
       readonly k: "math";
@@ -173,6 +183,7 @@ export type IrExpr =
       readonly index: IrExpr;
       readonly checked: boolean;
       readonly pos: IrPos;
+      readonly range?: IrRange;
     }
   | {
       readonly k: "sliceGet";
@@ -182,6 +193,7 @@ export type IrExpr =
       readonly isVec: boolean;
       readonly checked: boolean;
       readonly pos: IrPos;
+      readonly range?: IrRange;
     }
   | {
       readonly k: "borrowSlice";
@@ -192,6 +204,7 @@ export type IrExpr =
       readonly isVec: boolean;
       readonly checked: boolean;
       readonly pos: IrPos;
+      readonly range?: IrRange;
     }
   | { readonly k: "poolCreate"; readonly ty: StrictType; readonly cap: IrExpr; readonly pos: IrPos }
   | {
@@ -257,6 +270,7 @@ export type IrExpr =
       readonly args: readonly IrCallArg[];
       readonly sliceOverlapGroups?: readonly IrSliceOverlapGroup[];
       readonly pos: IrPos;
+      readonly range?: IrRange;
     }
   | { readonly k: "cConst"; readonly ty: StrictType; readonly cName: string; readonly pos: IrPos }
   | {
@@ -362,7 +376,9 @@ export interface IrSwitchCase {
 export interface IrLoopInvariant {
   readonly pre?: readonly IrStmt[];
   readonly cond: IrExpr;
+  readonly checked?: boolean;
   readonly pos: IrPos;
+  readonly range?: IrRange;
 }
 
 export type IrStmt =
@@ -395,6 +411,7 @@ export type IrStmt =
       readonly isVec: boolean;
       readonly checked: boolean;
       readonly pos: IrPos;
+      readonly range?: IrRange;
     }
   | {
       readonly k: "sliceFill";
@@ -408,7 +425,9 @@ export type IrStmt =
       readonly src: IrExpr;
       readonly targetIsVec: boolean;
       readonly srcIsVec: boolean;
+      readonly checked?: boolean;
       readonly pos: IrPos;
+      readonly range?: IrRange;
     }
   | {
       readonly k: "poolSet";
@@ -434,7 +453,7 @@ export type IrStmt =
       readonly value: IrExpr;
       readonly pos: IrPos;
     }
-  | { readonly k: "requires"; readonly cond: IrExpr; readonly pos: IrPos }
+  | { readonly k: "requires"; readonly cond: IrExpr; readonly checked?: boolean; readonly pos: IrPos; readonly range?: IrRange }
   | {
       readonly k: "if";
       readonly cond: IrExpr;
@@ -474,7 +493,9 @@ export type IrStmt =
 export interface IrEnsures {
   readonly resultSlot: IrSlotId;
   readonly body: readonly IrStmt[];
+  readonly checked?: boolean;
   readonly pos: IrPos;
+  readonly range?: IrRange;
 }
 
 export interface IrFn {
@@ -483,6 +504,9 @@ export interface IrFn {
   readonly file: string;
   readonly layer: IrLayer;
   readonly unsafe?: boolean;
+  /** True when callable outside IR (exported, called/referenced from managed JS, `cfn`, `rtAudioKernel`, or `Resource` cleanup). */
+  readonly externallyCallable?: boolean;
+  readonly range?: IrRange;
   readonly params: readonly IrSlot[];
   readonly ret: StrictType;
   readonly slots: readonly IrSlot[];
@@ -863,4 +887,30 @@ export function formatIrFn(fn: IrFn): string {
 
 export function formatIrModule(mod: IrModule): string {
   return mod.fns.map(formatIrFn).join("\n\n");
+}
+
+/**
+ * Classifies a literal float expression inside a `float -> int` cast:
+ * - `{ kind: "int", value }` when exact in the source IEEE-754 float width (`f64` safe int or `f32` `|v| <= 2^24`),
+ * - `{ kind: "invalid" }` when finite-fractional or non-finite (guaranteed runtime T003),
+ * - `undefined` otherwise (non-literal expression or large integer beyond exact float precision).
+ */
+export function extractExactFloatLit(
+  e: IrExpr,
+  fromTy: StrictType,
+): { readonly kind: "int"; readonly value: bigint } | { readonly kind: "invalid" } | undefined {
+  if (fromTy.k !== "num" || !isFloatNum(fromTy.name)) return undefined;
+  let cur: IrExpr = e;
+  let neg = false;
+  while (cur.k === "un" && (cur.op === "+" || cur.op === "-")) {
+    if (cur.op === "-") neg = !neg;
+    cur = cur.expr;
+  }
+  if (cur.k !== "lit" || typeof cur.value !== "number") return undefined;
+  const v = neg ? -cur.value : cur.value;
+  if (!Number.isFinite(v) || !Number.isInteger(v)) return { kind: "invalid" };
+  if (fromTy.name === "f32" ? Math.abs(v) <= 16777216 : Number.isSafeInteger(v)) {
+    return { kind: "int", value: BigInt(v) };
+  }
+  return undefined;
 }

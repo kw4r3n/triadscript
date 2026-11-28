@@ -137,7 +137,9 @@ export interface StrictCheckResult {
   readonly validStrictFns: ReadonlySet<ts.FunctionDeclaration>;
   readonly monomorphizations: readonly MonoInstantiation[];
   readonly checkedBodies: readonly CheckedFnBody[];
+  readonly templateBodies: readonly CheckedFnBody[];
   readonly managedCallTargets: ReadonlyMap<ts.CallExpression, ResolvedUserCallTarget>;
+  readonly managedStrictFnRefs: ReadonlySet<ts.FunctionDeclaration>;
   readonly managedSliceGroups: ReadonlyMap<ts.CallExpression, readonly SliceOverlapGroup[]>;
   readonly consumingDestructs: ReadonlySet<ts.VariableDeclaration>;
   readonly isolateEntries: ReadonlySet<ts.FunctionDeclaration>;
@@ -266,6 +268,7 @@ export interface StrictCheckContext {
   readonly checkedBodiesByKey: Map<string, CheckedFnBody>;
   readonly templateBodies: CheckedFnBody[];
   readonly managedCallTargets: Map<ts.CallExpression, ResolvedUserCallTarget>;
+  readonly managedStrictFnRefs: Set<ts.FunctionDeclaration>;
   readonly managedSliceGroups: Map<ts.CallExpression, readonly SliceOverlapGroup[]>;
   readonly consumingDestructs: Set<ts.VariableDeclaration>;
   readonly isolateEntries: Set<ts.FunctionDeclaration>;
@@ -614,6 +617,7 @@ export function createStrictCheckContext(
     checkedBodiesByKey: new Map(),
     templateBodies: [],
     managedCallTargets: new Map(),
+    managedStrictFnRefs: new Set(),
     managedSliceGroups: new Map(),
     consumingDestructs: new Set(),
     isolateEntries: new Set(),

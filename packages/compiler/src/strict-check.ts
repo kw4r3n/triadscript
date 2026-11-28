@@ -599,6 +599,9 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
       );
       blocked = true;
     }
+    if (!blocked) {
+      ctx.managedStrictFnRefs.add(targetFn);
+    }
     return blocked;
   };
 
@@ -1245,7 +1248,9 @@ export function runStrictChecks(params: StrictCheckParams): StrictCheckResult {
     validStrictFns,
     monomorphizations: ctx.monomorphizations,
     checkedBodies: ctx.checkedBodies,
+    templateBodies: ctx.templateBodies,
     managedCallTargets: ctx.managedCallTargets,
+    managedStrictFnRefs: ctx.managedStrictFnRefs,
     managedSliceGroups: ctx.managedSliceGroups,
     consumingDestructs: ctx.consumingDestructs,
     isolateEntries: ctx.isolateEntries,

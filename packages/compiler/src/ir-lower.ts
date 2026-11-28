@@ -3,7 +3,7 @@
 // across all control-flow paths: normal scope exit, overwrite, early return,
 // loop break/continue, discarded owned temporaries, and trap-unwind cleanup lists.
 import { resolve } from "node:path";
-import { posOf, unwrapConstExpr, unwrapParens } from "./ast-utils.ts";
+import { posOf, rangeOfNode, unwrapConstExpr, unwrapParens } from "./ast-utils.ts";
 import { parseCSpec } from "./cdecl.ts";
 import { dedupeDiagnostics, type Diagnostic } from "./diagnostics.ts";
 import type {
@@ -19,6 +19,7 @@ import type {
   IrMathOp,
   IrModule,
   IrPos,
+  IrRange,
   IrResourceSlot,
   IrRtAudioKernel,
   IrSliceOverlapGroup,
@@ -240,6 +241,7 @@ class FnLowerer {
   private readonly finalIrNameByKey: ReadonlyMap<string, string>;
   private readonly cfnWrapperNameByIrName: ReadonlyMap<string, string>;
   private readonly moduleConstTypes: ReadonlyMap<ts.VariableDeclaration, StrictType>;
+  private readonly externallyCallable: boolean;
   private readonly sf: SourceFile;
   private nextSlotId = 0;
   private readonly allSlots: IrSlot[] = [];
@@ -260,6 +262,7 @@ class FnLowerer {
     finalIrNameByKey: ReadonlyMap<string, string>,
     cfnWrapperNameByIrName: ReadonlyMap<string, string>,
     moduleConstTypes: ReadonlyMap<ts.VariableDeclaration, StrictType>,
+    externallyCallable: boolean,
   ) {
     this.host = host;
     this.ta = getTypeAnalyzer(host);
@@ -267,12 +270,17 @@ class FnLowerer {
     this.finalIrNameByKey = finalIrNameByKey;
     this.cfnWrapperNameByIrName = cfnWrapperNameByIrName;
     this.moduleConstTypes = moduleConstTypes;
+    this.externallyCallable = externallyCallable;
     this.sf = getSourceFileOf(body.fnDecl)!;
     this.returnTy = body.ret;
   }
 
   private pos(n: Node): IrPos {
     return posOf(this.sf, n.getStart(this.sf));
+  }
+
+  private range(n: Node): IrRange {
+    return rangeOfNode(this.sf, n);
   }
 
   private exprTy(n: Node): StrictType {
@@ -1141,6 +1149,8 @@ class FnLowerer {
       file: safeRealpath(this.sf.fileName),
       layer: this.body.layer,
       ...(this.body.unsafe ? { unsafe: true } : {}),
+      externallyCallable: this.externallyCallable,
+      range: this.range(fn),
       params,
       ret: this.body.ret,
       slots: this.allSlots,
@@ -1182,7 +1192,9 @@ class FnLowerer {
       invariants.push({
         ...(invPre.length > 0 ? { pre: invPre } : {}),
         cond,
+        checked: true,
         pos: this.pos(call),
+        range: this.range(call),
       });
       i++;
     }
@@ -1920,7 +1932,9 @@ class FnLowerer {
     this.ensuresList.push({
       resultSlot: resultSlot.id,
       body: out,
+      checked: true,
       pos: this.pos(call),
+      range: this.range(call),
     });
   }
 
@@ -1957,7 +1971,7 @@ class FnLowerer {
               out,
             )
           : ({ k: "lit", ty: BOOL_T, value: true } as const);
-        out.push({ k: "requires", cond, pos: this.pos(call) });
+        out.push({ k: "requires", cond, checked: true, pos: this.pos(call), range: this.range(call) });
         return { terminated: false };
       }
       if (coreName === "invariant") {
@@ -2047,7 +2061,7 @@ class FnLowerer {
         k: "assign",
         slot: slot.id,
         ty: slot.ty,
-        value: { k: "bin", ty: slot.ty, op, left: cur, right: one, checked, pos: this.pos(node) },
+        value: { k: "bin", ty: slot.ty, op, left: cur, right: one, checked, pos: this.pos(node), range: this.range(node) },
       });
       return oldSlot ? { k: "var", ty: oldSlot.ty, slot: oldSlot.id } : cur;
     }
@@ -2066,7 +2080,7 @@ class FnLowerer {
       target: base,
       field,
       ty,
-      value: { k: "bin", ty, op, left: cur, right: one, checked, pos: this.pos(node) },
+      value: { k: "bin", ty, op, left: cur, right: one, checked, pos: this.pos(node), range: this.range(node) },
     });
     return oldSlot ? { k: "var", ty: oldSlot.ty, slot: oldSlot.id } : cur;
   }
@@ -2220,6 +2234,7 @@ class FnLowerer {
         right: rhs,
         checked: isCheckedBinOp(irOp, target.ty),
         pos: this.pos(bin),
+        range: this.range(bin),
       },
       out,
     );
@@ -2508,7 +2523,7 @@ class FnLowerer {
                 : "~";
         const operand = this.lowerExpr(un.operand, false, op === "!" ? BOOL_T : ty, out, deferred);
         const checked = op === "-" && ty.k === "num" && isSignedIntNum(ty.name);
-        return { k: "un", ty, op, expr: operand, checked, pos: this.pos(un) };
+        return { k: "un", ty, op, expr: operand, checked, pos: this.pos(un), range: this.range(un) };
       }
 
       case SyntaxKind.PostfixUnaryExpression: {
@@ -2756,6 +2771,7 @@ class FnLowerer {
       right,
       checked: isCheckedBinOp(irOp, left.ty),
       pos: this.pos(bin),
+      range: this.range(bin),
     };
   }
 
@@ -3308,7 +3324,7 @@ class FnLowerer {
         const innerArg = this.lowerExpr(arg, false, litWant, out, deferred);
         const checked = !(innerArg.ty.k === "num" && innerArg.ty.name === to);
         const castTy = innerArg.ty.k === "never" ? NEVER_T : numT(to);
-        return { k: "cast", ty: castTy, from: innerArg.ty, to, expr: innerArg, checked, pos };
+        return { k: "cast", ty: castTy, from: innerArg.ty, to, expr: innerArg, checked, pos, range: this.range(call) };
       }
       if (STRICT_ONLY_ARITH_FNS.has(coreName)) {
         const op = coreName as "divTrunc" | "rem" | "wrapAdd" | "wrapSub" | "wrapMul";
@@ -3328,7 +3344,7 @@ class FnLowerer {
         out.push(...rOut);
         const checked = op === "divTrunc" || op === "rem";
         const binTy = left.ty.k === "never" || right.ty.k === "never" ? NEVER_T : left.ty;
-        return { k: "bin", ty: binTy, op, left, right, checked, pos };
+        return { k: "bin", ty: binTy, op, left, right, checked, pos, range: this.range(call) };
       }
     }
 
@@ -3583,7 +3599,7 @@ class FnLowerer {
             target = this.snapshotSlice(target, out);
           }
           out.push(...iOut);
-          return { k: "sliceGet", ty: recvTy.elem, target, index, isVec, checked: true, pos };
+          return { k: "sliceGet", ty: recvTy.elem, target, index, isVec, checked: true, pos, range: this.range(call) };
         }
         if (method === "borrowSlice") {
           const sOut: IrStmt[] = [];
@@ -3599,7 +3615,7 @@ class FnLowerer {
             start = this.snapshotCopy(start, out, "__arg");
           }
           out.push(...eOut);
-          return { k: "borrowSlice", ty, target, start, end, isVec, checked: true, pos };
+          return { k: "borrowSlice", ty, target, start, end, isVec, checked: true, pos, range: this.range(call) };
         }
         if (isVec && method === "pop") {
           return { k: "vecPop", ty, target, pos };
@@ -3614,7 +3630,7 @@ class FnLowerer {
         }
         if (isVec && method === "swapRemove") {
           const index = this.lowerExpr(call.arguments[0]!, false, USIZE_T, out, deferred);
-          return { k: "vecSwapRemove", ty: recvTy.elem, target, index, checked: true, pos };
+          return { k: "vecSwapRemove", ty: recvTy.elem, target, index, checked: true, pos, range: this.range(call) };
         }
       }
       if (recvTy.k === "pool") {
@@ -3781,6 +3797,7 @@ class FnLowerer {
         isVec: recvTy.k === "vec",
         checked: true,
         pos,
+        range: this.range(call),
       });
       return { k: "lit", ty: VOID_T, value: undefined };
     }
@@ -3813,7 +3830,9 @@ class FnLowerer {
         src,
         targetIsVec: recvTy.k === "vec",
         srcIsVec,
+        checked: true,
         pos,
+        range: this.range(call),
       });
       return { k: "lit", ty: VOID_T, value: undefined };
     }
@@ -3928,8 +3947,48 @@ class FnLowerer {
       args,
       ...(sliceOverlapGroups && sliceOverlapGroups.length > 0 ? { sliceOverlapGroups } : {}),
       pos: this.pos(call),
+      range: this.range(call),
     };
   }
+}
+
+function collectExportedTopFnDecls(sf: SourceFile): Set<ts.FunctionDeclaration> {
+  const exportedNames = new Set<string>();
+  const exportedDecls = new Set<ts.FunctionDeclaration>();
+  for (const stmt of sf.statements) {
+    if (stmt.kind === SyntaxKind.FunctionDeclaration) {
+      const fn = stmt as ts.FunctionDeclaration;
+      const isExp = !!fn.modifiers?.some((m) => m.kind === SyntaxKind.ExportKeyword);
+      if (isExp) {
+        exportedDecls.add(fn);
+        if (fn.name) exportedNames.add(fn.name.text);
+      }
+    } else if (stmt.kind === SyntaxKind.ExportDeclaration) {
+      const ed = stmt as ts.ExportDeclaration;
+      if (!ed.isTypeOnly && !ed.moduleSpecifier && ed.exportClause?.kind === SyntaxKind.NamedExports) {
+        for (const el of (ed.exportClause as ts.NamedExports).elements) {
+          if (!el.isTypeOnly) {
+            exportedNames.add((el.propertyName ?? el.name).text);
+          }
+        }
+      }
+    } else if (stmt.kind === SyntaxKind.ExportAssignment) {
+      const ea = stmt as ts.ExportAssignment;
+      const expr = unwrapParens(ea.expression);
+      if (expr.kind === SyntaxKind.Identifier) {
+        exportedNames.add((expr as ts.Identifier).text);
+      }
+    }
+  }
+  for (const stmt of sf.statements) {
+    if (stmt.kind === SyntaxKind.FunctionDeclaration) {
+      const fn = stmt as ts.FunctionDeclaration;
+      if (fn.name && exportedNames.has(fn.name.text)) {
+        exportedDecls.add(fn);
+      }
+    }
+  }
+  return exportedDecls;
 }
 
 /** Lowers all valid concrete strict/rt functions across multiple checked files (and reachable cross-file callees) into a single 1-TU `IrModule`. */
@@ -4106,17 +4165,51 @@ function lowerCheckedProgramToIrInner(
     }
   }
 
+  // Collect external-callability metadata so Stage 4B `prove --release` only strips `requires` on completely private IR callees.
+  const managedCalledKeys = new Set<string>();
+  const managedRefDecls = new Set<ts.FunctionDeclaration>();
+  for (const entry of externalCache.values()) {
+    for (const target of entry.strict.managedCallTargets.values()) {
+      managedCalledKeys.add(target.monoKey);
+    }
+    for (const refDecl of entry.strict.managedStrictFnRefs) {
+      managedRefDecls.add(refDecl);
+    }
+  }
+  const resourceCleanupKeys = new Set<string>();
+  for (const body of queue) {
+    for (const resInit of body.resourceInitCalls.values()) {
+      resourceCleanupKeys.add(monoKeyOfFnDecl(resInit.cleanupFn));
+    }
+  }
+  const exportedDeclsBySf = new Map<SourceFile, Set<ts.FunctionDeclaration>>();
+
   // Phase 2: Lower every discovered body using the finalized global IR name table and build fileExports map.
   const fns: IrFn[] = [];
   const fileExports = new Map<string, Map<string, string>>();
   for (const body of queue) {
     const entry = sourceEntryByKey.get(body.key) ?? entries[0]!;
+    const irName = finalIrNameByKey.get(body.key) ?? body.irName;
+    const bodySf = getSourceFileOf(body.fnDecl);
+    let expDecls = bodySf ? exportedDeclsBySf.get(bodySf) : undefined;
+    if (bodySf && !expDecls) {
+      expDecls = collectExportedTopFnDecls(bodySf);
+      exportedDeclsBySf.set(bodySf, expDecls);
+    }
+    const externallyCallable =
+      (body.typeArgs.length === 0 &&
+        (expDecls?.has(body.fnDecl) === true || managedRefDecls.has(body.fnDecl))) ||
+      managedCalledKeys.has(body.key) ||
+      cfnWrapperNameByIrName.has(irName) ||
+      seenRtKernelIds.has(irName) ||
+      resourceCleanupKeys.has(body.key);
     const fn = new FnLowerer(
       entry.host,
       body,
       finalIrNameByKey,
       cfnWrapperNameByIrName,
       entry.strict.moduleConstTypes,
+      externallyCallable,
     ).lower();
     fns.push(fn);
     if (body.typeArgs.length === 0) {

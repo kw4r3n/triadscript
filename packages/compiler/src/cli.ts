@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// TriadScript CLI (check, test, build, query, explain). Exit codes: 0 ok, 1 compile/test errors, 2 usage / CLI error, 70 internal error.
+// TriadScript CLI (check, test, build, prove, query, explain). Exit codes: 0 ok, 1 compile/test/prove errors, 2 usage / CLI error, 70 internal error.
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -11,13 +11,15 @@ import { dedupeDiagnostics, diagnosticKey, type Diagnostic } from "./diagnostics
 import { explainCode } from "./explain.ts";
 import { NativeBuildError } from "./native.ts";
 import { checkFiles } from "./overlay.ts";
+import { proveFile, type ProveSkippedFn } from "./prove.ts";
 import { queryFiles } from "./query.ts";
+import { shutdownSmt } from "./smt.ts";
 import { runTestFile, type TestBackend } from "./test-runner.ts";
 import { createTsSession, safeRealpath } from "./ts-host.ts";
 import { WasmBuildError } from "./wasm-build.ts";
 
 const CLI_NAME = "triad";
-const USAGE = `usage: ${CLI_NAME} <check|test|build|query|explain> [--json] [--fix] [--all] [--filter=<pat>] [--backend=c|wasm|both] [--target=node|browser] [--mode=lib] [-o <dir>] <file...|code...>`;
+const USAGE = `usage: ${CLI_NAME} <check|test|build|prove|query|explain> [--json] [--fix] [--all] [--filter=<pat>] [--backend=c|wasm|both] [--target=node|browser] [--mode=lib] [--release] [--strict] [--no-cache] [--timeout=<ms>] [-o <dir>] <file...|code...>`;
 
 class CliError extends Error {
   constructor(message: string) {
@@ -146,6 +148,10 @@ export async function main(
         target: { type: "string" },
         mode: { type: "string" },
         out: { type: "string", short: "o" },
+        release: { type: "boolean" },
+        strict: { type: "boolean" },
+        "no-cache": { type: "boolean" },
+        timeout: { type: "string" },
       },
     });
   } catch (e) {
@@ -172,6 +178,10 @@ export async function main(
   const rawTarget = args.values.target as string | undefined;
   const rawMode = args.values.mode as string | undefined;
   const rawOut = args.values.out as string | undefined;
+  const release = !!args.values.release;
+  const strict = !!args.values.strict;
+  const noCache = !!args.values["no-cache"];
+  const rawTimeout = args.values.timeout as string | undefined;
   const line = (o: unknown): string => `${JSON.stringify(o)}\n`;
   const formatDiags = (ds: readonly Diagnostic[]): string =>
     ds
@@ -184,14 +194,30 @@ export async function main(
 
   const session = createTsSession();
   try {
-    if (cmd !== "check" && cmd !== "test" && cmd !== "build" && cmd !== "query" && cmd !== "explain") {
+    if (
+      cmd !== "check" &&
+      cmd !== "test" &&
+      cmd !== "build" &&
+      cmd !== "prove" &&
+      cmd !== "query" &&
+      cmd !== "explain"
+    ) {
       throw new CliError(cmd ? `unknown command '${cmd}'\n${USAGE}` : USAGE);
+    }
+    let timeoutMs: number | undefined;
+    if (rawTimeout !== undefined) {
+      if (!/^\d+$/.test(rawTimeout) || Number(rawTimeout) <= 0 || Number(rawTimeout) > 2_147_483_647) {
+        throw new CliError(
+          `--timeout must be a positive integer (ms, <= 2147483647), got '${rawTimeout}'\n${USAGE}`,
+        );
+      }
+      timeoutMs = Number(rawTimeout);
     }
     if (fix && cmd !== "check") {
       throw new CliError(`${cmd}: --fix is only supported for check\n${USAGE}`);
     }
-    if (all && cmd !== "test") {
-      throw new CliError(`${cmd}: --all is only supported for test\n${USAGE}`);
+    if (all && cmd !== "test" && cmd !== "prove") {
+      throw new CliError(`${cmd}: --all is only supported for test and prove\n${USAGE}`);
     }
     if (filter !== undefined && cmd !== "test") {
       throw new CliError(`${cmd}: --filter is only supported for test\n${USAGE}`);
@@ -210,6 +236,18 @@ export async function main(
     }
     if (rawBackend !== undefined && cmd !== "test" && cmd !== "build") {
       throw new CliError(`${cmd}: --backend is only supported for test and build\n${USAGE}`);
+    }
+    if (release && cmd !== "build") {
+      throw new CliError(`${cmd}: --release is only supported for build\n${USAGE}`);
+    }
+    if (strict && cmd !== "prove" && !(cmd === "build" && release)) {
+      throw new CliError(`${cmd}: --strict is only supported for prove and build --release\n${USAGE}`);
+    }
+    if (noCache && cmd !== "prove" && !(cmd === "build" && release)) {
+      throw new CliError(`${cmd}: --no-cache is only supported for prove and build --release\n${USAGE}`);
+    }
+    if (rawTimeout !== undefined && cmd !== "prove" && !(cmd === "build" && release)) {
+      throw new CliError(`${cmd}: --timeout is only supported for prove and build --release\n${USAGE}`);
     }
     let backend: TestBackend = "c";
     if (cmd === "test" && rawBackend !== undefined) {
@@ -305,6 +343,10 @@ export async function main(
         target: buildTarget,
         ...(buildBackend !== undefined ? { backend: buildBackend } : {}),
         mode: buildMode,
+        ...(release ? { release: true } : {}),
+        ...(strict ? { strict: true } : {}),
+        ...(noCache ? { proveCache: false } : {}),
+        ...(timeoutMs !== undefined ? { proveTimeoutMs: timeoutMs } : {}),
         session,
       });
       if (res.diagnostics.length > 0) {
@@ -319,12 +361,91 @@ export async function main(
               kind: "build",
               target: res.target,
               backend: res.backend,
+              ...(res.release ? { release: true, provedEliminated: res.provedEliminated ?? 0 } : {}),
               outDir: res.outDir,
               outputs: res.outputs,
             })
-          : `built (${res.target}/${res.backend}) -> ${res.outDir}\n${res.outputs.map((p) => `  ${p}\n`).join("")}`,
+          : `built (${res.target}/${res.backend}${res.release ? `, release: ${res.provedEliminated ?? 0} checks eliminated` : ""}) -> ${res.outDir}\n${res.outputs.map((p) => `  ${p}\n`).join("")}`,
       );
       return 0;
+    }
+
+    if (cmd === "prove") {
+      let solver = "";
+      let fnCount = 0;
+      let proved = 0;
+      let failed = 0;
+      let unknown = 0;
+      let timeout = 0;
+      let cached = 0;
+      let bad = false;
+      const skipped: ProveSkippedFn[] = [];
+      const seenFiles = new Set<string>();
+
+      for (const f of targets) {
+        const res = await proveFile(f, {
+          session,
+          all,
+          cache: !noCache,
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          ...(all ? { skipFiles: seenFiles } : {}),
+        });
+        if (res.diagnostics.length > 0) {
+          emitNovelDiags(res.diagnostics);
+          if (res.diagnostics.some((d) => d.severity === "error")) {
+            bad = true;
+            continue;
+          }
+        }
+        if (all && res.files) {
+          for (const pf of res.files) seenFiles.add(pf);
+        }
+        if (res.solver) solver = res.solver;
+        fnCount += res.summary.functions;
+        proved += res.summary.proved;
+        failed += res.summary.failed;
+        unknown += res.summary.unknown;
+        timeout += res.summary.timeout;
+        cached += res.summary.cached;
+        skipped.push(...res.summary.skipped);
+
+        for (const fn of res.functions) {
+          if (json) {
+            out(line({ kind: "prove-fn", ...fn }));
+          } else {
+            const s = fn.summary;
+            out(
+              `FN ${fn.file} ${fn.fn} [${fn.layer}] proved=${s.proved} failed=${s.failed} unknown=${s.unknown} timeout=${s.timeout}${fn.cached ? " cached" : ""}\n`,
+            );
+            for (const o of fn.obligations) {
+              if (o.status !== "proved") {
+                const cx = o.counterexample ? ` model=${JSON.stringify(o.counterexample)}` : "";
+                out(
+                  `  ${o.status.toUpperCase()} ${fn.file}:${o.range.start.line}:${o.range.start.col} ${o.kind} (${o.label})${cx}\n`,
+                );
+              }
+            }
+          }
+        }
+      }
+
+      if (bad) return 1;
+      out(
+        json
+          ? line({
+              kind: "prove-summary",
+              solver,
+              functions: fnCount,
+              proved,
+              failed,
+              unknown,
+              timeout,
+              cached,
+              ...(skipped.length > 0 ? { skipped } : {}),
+            })
+          : `proved=${proved} failed=${failed} unknown=${unknown} timeout=${timeout} (${cached} cached; ${fnCount} functions${skipped.length > 0 ? `, ${skipped.length} skipped` : ""}, solver=${solver})\n`,
+      );
+      return failed > 0 || (strict && (unknown > 0 || timeout > 0)) ? 1 : 0;
     }
 
     if (cmd === "query") {
@@ -482,6 +603,7 @@ export async function main(
     );
     return 70;
   } finally {
+    await shutdownSmt();
     session.close();
   }
 }

@@ -20,6 +20,12 @@ import { emitWasmBundle } from "./emit-c-wasm.ts";
 import { lowerCheckedProgramToIr } from "./ir-lower.ts";
 import { checkFilesWithStrict } from "./overlay.ts";
 import {
+  applyProvedChecksToIr,
+  collectReleaseProveDiagnostics,
+  proveIrModule,
+  type ProveResult,
+} from "./prove.ts";
+import {
   collectE4009Diagnostics,
   collectIsolateEntryNamesByFile,
   collectLocalTsGraph,
@@ -441,7 +447,33 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
     });
     const rawIr = lowerCheckedProgramToIr(irEntries);
     const rootDir = dirname(absEntry);
-    const ir = relativizeIrPaths(rawIr, rootDir);
+    let activeIr = rawIr;
+    let provedEliminated: number | undefined;
+    let proveResult: ProveResult | undefined;
+    if (opts.release) {
+      proveResult = await proveIrModule(rawIr, {
+        cache: opts.proveCache !== false,
+        ...(opts.proveCacheFile !== undefined ? { cacheFile: opts.proveCacheFile } : {}),
+        ...(opts.proveTimeoutMs !== undefined ? { timeoutMs: opts.proveTimeoutMs } : {}),
+      });
+      const releaseDiags = collectReleaseProveDiagnostics(proveResult, Boolean(opts.strict));
+      if (releaseDiags.length > 0) {
+        return {
+          diagnostics: dedupeDiagnostics([...diagnostics, ...releaseDiags]),
+          outDir,
+          target: "browser",
+          backend: "wasm",
+          outputs: [],
+          release: true,
+          provedEliminated: 0,
+          proveResult,
+        };
+      }
+      const applied = applyProvedChecksToIr(rawIr, proveResult.proved);
+      activeIr = applied.ir;
+      provedEliminated = applied.eliminated;
+    }
+    const ir = relativizeIrPaths(activeIr, rootDir);
     const hasNative = ir.fns.length > 0;
     const isolateEntryNamesByFile = collectIsolateEntryNamesByFile(graphFiles, checked.strictByFile);
     const coreEntry = resolveTriadCoreEntry(rootDir);
@@ -453,7 +485,7 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
 
     let wasmSchemaJson = "null";
     if (hasNative) {
-      const wasmBundle = emitWasmBundle(ir);
+      const wasmBundle = emitWasmBundle(ir, { trackAllocs: !opts.release });
       const built = buildWasmBinary(wasmBundle.code, opts.wasmOptions);
       const wasmDest = join(outDir, "module.wasm");
       copyFileSync(built.path, wasmDest);
@@ -835,7 +867,14 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
         throw new Error(leakErr);
       }
 
-      return { diagnostics, outDir, target: "browser", backend: "wasm", outputs };
+      return {
+        diagnostics,
+        outDir,
+        target: "browser",
+        backend: "wasm",
+        outputs,
+        ...(opts.release ? { release: true, provedEliminated: provedEliminated ?? 0, ...(proveResult ? { proveResult } : {}) } : {}),
+      };
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }

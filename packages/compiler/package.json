@@ -12,6 +12,7 @@
   "dependencies": {
     "@triad/core": "workspace:*",
     "esbuild": "^0.28.2",
-    "typescript": "7.0.2"
+    "typescript": "7.0.2",
+    "z3-solver": "5.4.1"
   }
 }

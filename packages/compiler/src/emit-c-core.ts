@@ -1,22 +1,24 @@
 // Stage 2B-1: Production pure C11 core emitter for TriadScript typed IR (`IrModule`).
 // Completely independent of Node-API and Wasm; uses cooperative `TriadCtx` trap unwinding,
 // zero `-fwrapv` reliance, and flat idempotent Drop on all normal, early-exit, and trap paths.
-import type {
-  IrBinOp,
-  IrCfnWrapper,
-  IrDropStmt,
-  IrExpr,
-  IrFn,
-  IrLoopInvariant,
-  IrModule,
-  IrResourceSlot,
-  IrSlot,
-  IrSlotId,
-  IrStmt,
+import {
+  extractExactFloatLit,
+  type IrBinOp,
+  type IrCfnWrapper,
+  type IrDropStmt,
+  type IrExpr,
+  type IrFn,
+  type IrLoopInvariant,
+  type IrModule,
+  type IrResourceSlot,
+  type IrSlot,
+  type IrSlotId,
+  type IrStmt,
 } from "./ir.ts";
 import {
   isFloatNum,
   isOwnedStrictType,
+  isSignedIntNum,
   sliceT,
   unwrapBorrow,
   type NumType,
@@ -628,6 +630,9 @@ class FnEmitter {
           return `(-(${op}))`;
         }
         const numName = e.ty.k === "num" ? canonicalIntHelperName(e.ty.name) : "i32";
+        if (!e.checked) {
+          return `triad_neg_unchecked_${numName}(${op})`;
+        }
         const t = this.tmp("neg");
         out.push(
           `${indent}${this.reg.cValType(e.ty)} ${t} = triad_neg_${numName}(ctx, ${op}, ${e.pos.line}, ${e.pos.col}, __triad_file);`,
@@ -676,13 +681,30 @@ class FnEmitter {
         }
 
         const numName = opTy.k === "num" ? canonicalIntHelperName(opTy.name) : "i32";
-        return this.emitIntBinOp(e.op, numName, e.ty, l, r, e.checked, e.pos.line, e.pos.col, out, indent);
+        const isSigned = opTy.k === "num" ? isSignedIntNum(opTy.name) : true;
+        return this.emitIntBinOp(
+          e.op,
+          numName,
+          isSigned,
+          e.ty,
+          l,
+          r,
+          e.checked,
+          e.noMinDivOverflow === true,
+          e.pos.line,
+          e.pos.col,
+          out,
+          indent,
+        );
       }
 
       case "cast": {
         const val = this.emitExpr(e.expr, out, indent);
         if (e.expr.ty.k === "never") return this.reg.cZeroInit(e.ty);
         const fromNum: NumType = e.from.k === "num" ? e.from.name : e.to;
+        if (!e.checked && (!isFloatNum(fromNum) || extractExactFloatLit(e.expr, e.from)?.kind === "int")) {
+          return `((${cNumType(e.to)})(${val}))`;
+        }
         const { expr, fallible } = emitCheckedCastCall(fromNum, e.to, val, e.pos.line, e.pos.col);
         if (!fallible) return expr;
         const t = this.tmp("cast");
@@ -1755,10 +1777,12 @@ class FnEmitter {
   private emitIntBinOp(
     op: IrBinOp,
     numName: string,
+    isSigned: boolean,
     resTy: StrictType,
     l: string,
     r: string,
     checked: boolean,
+    noMinDivOverflow: boolean,
     line: number,
     col: number,
     out: string[],
@@ -1787,16 +1811,22 @@ class FnEmitter {
         return `triad_wrap_mul_${numName}(${l}, ${r})`;
       case "divTrunc":
       case "/":
-        return emitFallible("div");
+        return checked ? emitFallible("div") : `triad_div_unchecked_${numName}(${l}, ${r})`;
       case "rem":
       case "%":
-        return emitFallible("rem");
+        if (checked) return emitFallible("rem");
+        if (isSigned) {
+          return noMinDivOverflow
+            ? `triad_rem_raw_unchecked_${numName}(${l}, ${r})`
+            : `triad_rem_safe_unchecked_${numName}(${l}, ${r})`;
+        }
+        return `triad_rem_unchecked_${numName}(${l}, ${r})`;
       case "<<":
-        return emitFallible("shl");
+        return checked ? emitFallible("shl") : `triad_shl_unchecked_${numName}(${l}, ${r})`;
       case ">>":
-        return emitFallible("shr");
+        return checked ? emitFallible("shr") : `triad_shr_unchecked_${numName}(${l}, ${r})`;
       case ">>>":
-        return emitFallible("ushr");
+        return checked ? emitFallible("ushr") : `triad_ushr_unchecked_${numName}(${l}, ${r})`;
       case "&":
         return `triad_bitand_${numName}(${l}, ${r})`;
       case "|":
@@ -1857,6 +1887,7 @@ class FnEmitter {
   private emitInvariants(invs: readonly IrLoopInvariant[] | undefined, out: string[], indent: string): void {
     if (!invs || invs.length === 0) return;
     for (const inv of invs) {
+      if (inv.checked === false) continue;
       if (inv.pre && inv.pre.length > 0) {
         this.emitStmts(inv.pre, out, indent);
       }
@@ -1875,6 +1906,7 @@ class FnEmitter {
     if (this.fn.ensures.length === 0) return;
     const savedTarget = this.ensuresTarget;
     for (const ens of this.fn.ensures) {
+      if (ens.checked === false) continue;
       const okVar = this.tmp("ens_ok");
       const doneLabel = `__triad_ens_done_${this.nextLabel++}`;
       const target: EnsuresReturnTarget = { okVar, doneLabel, usedLabel: false };
@@ -2145,8 +2177,9 @@ class FnEmitter {
           const u = unwrapBorrow(s.target.ty);
           const slTy = u.k === "vec" ? sliceT(u.elem) : u;
           const pfx = this.reg.sliceHelperPrefix(slTy as Extract<StrictType, { readonly k: "slice" }>);
+          const chk = s.checked !== false ? "true" : "false";
           out.push(
-            `${indent}${pfx}_copy_from(ctx, ${dstSl}, ${srcSl}, ${s.pos.line}, ${s.pos.col}, __triad_file);`,
+            `${indent}${pfx}_copy_from(ctx, ${dstSl}, ${srcSl}, ${chk}, ${s.pos.line}, ${s.pos.col}, __triad_file);`,
           );
           this.emitTrapCheck(out, indent);
           break;
@@ -2213,6 +2246,7 @@ class FnEmitter {
         }
 
         case "requires": {
+          if (s.checked === false) break;
           const c = this.emitExpr(s.cond, out, indent);
           if (s.cond.ty.k === "never") break;
           out.push(`${indent}if (!(${c})) {`);

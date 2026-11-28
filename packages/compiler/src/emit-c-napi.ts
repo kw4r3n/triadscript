@@ -40,6 +40,8 @@ import {
 export interface EmitNodeAddonOptions {
   /** Extra native handle types (`Vec<E>` / `OwnedStruct<T>`) to pre-register for `t.forAll` / witness materialization. */
   readonly extraNativeTypes?: readonly StrictType[];
+  /** Whether to enable `TRIAD_TRACK_ALLOCS` (defaults to `true`; `false` for `--release` builds). */
+  readonly trackAllocs?: boolean;
 }
 
 type HandleClassSpec = HandleClassRecord;
@@ -1692,7 +1694,7 @@ function emitHandleClassMethods(reg: NapiRegistry): string {
       emitSlicePrelude();
       emitUnwrapSrcSlice("src_sl");
       out.push(
-        `  ${spfx}_copy_from(&h->nctx->core, ${sliceExpr}, src_sl, 0, 0, NULL);`,
+        `  ${spfx}_copy_from(&h->nctx->core, ${sliceExpr}, src_sl, true, 0, 0, NULL);`,
         "  if (h->nctx->core.trap_code) return triad_napi_throw_trap(env, h->nctx);",
         "  return undef;",
         "}",
@@ -4120,7 +4122,7 @@ export function emitNodeAddonC(mod: IrModule, opts?: EmitNodeAddonOptions): stri
     "#define NAPI_VERSION 9",
     "#endif",
     "#ifndef TRIAD_TRACK_ALLOCS",
-    "#define TRIAD_TRACK_ALLOCS 1",
+    `#define TRIAD_TRACK_ALLOCS ${opts?.trackAllocs === false ? "0" : "1"}`,
     "#endif",
     "#include <node_api.h>",
     "#include <stdatomic.h>",

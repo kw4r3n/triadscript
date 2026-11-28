@@ -16,6 +16,12 @@ import { lowerCheckedProgramToIr } from "./ir-lower.ts";
 import { buildNativeAddon, type BuildNativeOptions } from "./native.ts";
 import { checkFilesWithStrict } from "./overlay.ts";
 import {
+  applyProvedChecksToIr,
+  collectReleaseProveDiagnostics,
+  proveIrModule,
+  type ProveResult,
+} from "./prove.ts";
+import {
   collectE4009Diagnostics,
   collectIsolateEntryNamesByFile,
   collectLocalTsGraph,
@@ -41,6 +47,11 @@ export interface BuildProjectOptions {
   readonly target: BuildTarget;
   readonly backend?: BuildBackend;
   readonly mode?: BuildMode;
+  readonly release?: boolean;
+  readonly strict?: boolean;
+  readonly proveCache?: boolean;
+  readonly proveCacheFile?: string;
+  readonly proveTimeoutMs?: number;
   readonly session?: TsHostSession;
   readonly tsconfigPath?: string;
   readonly nativeOptions?: BuildNativeOptions;
@@ -53,6 +64,9 @@ export interface BuildProjectResult {
   readonly target: BuildTarget;
   readonly backend: BuildBackend;
   readonly outputs: readonly string[];
+  readonly release?: boolean;
+  readonly provedEliminated?: number;
+  readonly proveResult?: ProveResult;
 }
 
 export function toPosixRelPath(rootDir: string, filePath: string): string {
@@ -351,7 +365,33 @@ export async function buildNodeLibrary(opts: BuildProjectOptions): Promise<Build
     });
     const rawIr = lowerCheckedProgramToIr(irEntries);
     const rootDir = dirname(absEntry);
-    const ir = relativizeIrPaths(rawIr, rootDir);
+    let activeIr = rawIr;
+    let provedEliminated: number | undefined;
+    let proveResult: ProveResult | undefined;
+    if (opts.release) {
+      proveResult = await proveIrModule(rawIr, {
+        cache: opts.proveCache !== false,
+        ...(opts.proveCacheFile !== undefined ? { cacheFile: opts.proveCacheFile } : {}),
+        ...(opts.proveTimeoutMs !== undefined ? { timeoutMs: opts.proveTimeoutMs } : {}),
+      });
+      const releaseDiags = collectReleaseProveDiagnostics(proveResult, Boolean(opts.strict));
+      if (releaseDiags.length > 0) {
+        return {
+          diagnostics: dedupeDiagnostics([...diagnostics, ...releaseDiags]),
+          outDir,
+          target: "node",
+          backend,
+          outputs: [],
+          release: true,
+          provedEliminated: 0,
+          proveResult,
+        };
+      }
+      const applied = applyProvedChecksToIr(rawIr, proveResult.proved);
+      activeIr = applied.ir;
+      provedEliminated = applied.eliminated;
+    }
+    const ir = relativizeIrPaths(activeIr, rootDir);
     const hasNative = ir.fns.length > 0;
     const isolateEntryNamesByFile = collectIsolateEntryNamesByFile(graphFiles, checked.strictByFile);
     const coreEntry = resolveTriadCoreEntry(rootDir);
@@ -364,7 +404,7 @@ export async function buildNodeLibrary(opts: BuildProjectOptions): Promise<Build
 
     let wasmSchemaJson = "null";
     if (hasNative && backend === "c") {
-      const cSource = emitNodeAddonC(ir);
+      const cSource = emitNodeAddonC(ir, { trackAllocs: !opts.release });
       const irPkgs = [...new Set((ir.cSpecs ?? []).map((s) => s.pkg))];
       const mergedPkgs = [...new Set([...(opts.nativeOptions?.cPackages ?? []), ...irPkgs])];
       const built = buildNativeAddon(cSource, {
@@ -375,7 +415,7 @@ export async function buildNodeLibrary(opts: BuildProjectOptions): Promise<Build
       copyFileSync(built.path, nativeDest);
       outputs.push(nativeDest);
     } else if (hasNative && backend === "wasm") {
-      const wasmBundle = emitWasmBundle(ir);
+      const wasmBundle = emitWasmBundle(ir, { trackAllocs: !opts.release });
       const built = buildWasmBinary(wasmBundle.code, opts.wasmOptions);
       const wasmDest = join(outDir, "module.wasm");
       copyFileSync(built.path, wasmDest);
@@ -590,7 +630,14 @@ export async function buildNodeLibrary(opts: BuildProjectOptions): Promise<Build
       writeFileSync(workerOutPath, workerSrc, "utf8");
       outputs.push(workerOutPath);
 
-      return { diagnostics, outDir, target: "node", backend, outputs };
+      return {
+        diagnostics,
+        outDir,
+        target: "node",
+        backend,
+        outputs,
+        ...(opts.release ? { release: true, provedEliminated: provedEliminated ?? 0, ...(proveResult ? { proveResult } : {}) } : {}),
+      };
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
