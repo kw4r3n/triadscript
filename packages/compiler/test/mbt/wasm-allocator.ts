@@ -65,6 +65,16 @@ interface AllocatorWitnesses {
 
 const WasmNs = (globalThis as unknown as { readonly WebAssembly: RawWasmNamespace }).WebAssembly;
 
+const RAW_WASM_ENV_IMPORTS = {
+  env: {
+    triad_fmod: (a: number, b: number): number => a % b,
+    triad_ring_create: (): number => 0,
+    triad_ring_push: (): number => 0,
+    triad_ring_pop: (): number => 0,
+    triad_ring_drop: (): void => {},
+  },
+};
+
 function patternByte(tag: number, idx: number): number {
   return (tag * 37 + idx * 13 + 7) & 0xff;
 }
@@ -406,9 +416,7 @@ function makeRawWasmAllocTarget(
   numSlots: number,
   w?: AllocatorWitnesses,
 ): MbtTarget<RawAllocState, RawAllocAction, "ok"> {
-  const inst = new WasmNs.Instance(wasmMod, {
-    env: { triad_fmod: (a: number, b: number) => a % b },
-  });
+  const inst = new WasmNs.Instance(wasmMod, RAW_WASM_ENV_IMPORTS);
   const exp = inst.exports;
   const live: ({ readonly ptr: number; readonly size: number; readonly tag: number } | undefined)[] =
     Array.from({ length: numSlots }, () => undefined);
@@ -650,9 +658,7 @@ export function registerWasmAllocatorSuite(
       //           in bin 8 -> alloc(240) stops at lim=16, MUST skip `deep240` and fall back to `blk256`; a second alloc(240)
       //           with bin 8 empty MUST also skip `deep240` and grow cleanly from heap without corrupting any pinned block!
       {
-        const inst = new WasmNs.Instance(wasmMod, {
-          env: { triad_fmod: (a: number, b: number) => a % b },
-        });
+        const inst = new WasmNs.Instance(wasmMod, RAW_WASM_ENV_IMPORTS);
         const exp = inst.exports;
         const basePtr = exp.triad_wasm_alloc(16) >>> 0;
         exp.triad_wasm_free(basePtr);
@@ -1010,9 +1016,7 @@ export function registerWasmAllocatorSuite(
       const makeWasmRawObserverTarget = (
         w: ReallocWitnesses,
       ): MbtTarget<ReallocState, ReallocAction, Outcome<number | undefined>> => {
-        const rawInst = new WasmApi.Instance(wasmModForRealloc, {
-          env: { triad_fmod: (a: number, b: number): number => a % b },
-        });
+        const rawInst = new WasmApi.Instance(wasmModForRealloc, RAW_WASM_ENV_IMPORTS);
         const exp = rawInst.exports as unknown as {
           readonly memory: { readonly buffer: ArrayBuffer };
           readonly triad_wasm_init: () => void;

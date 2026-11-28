@@ -7,6 +7,8 @@ import { createHostAlloc } from "@triad/core/internal";
 import {
   ALLOC_LEAK_SITES_SYMBOL,
   ALLOC_STATS_SYMBOL,
+  WASM_CFLAGS,
+  WASM_LDFLAGS,
   buildAndLoadNativeAddon,
   buildAndLoadWasmModule,
   buildWasmBinary,
@@ -14,6 +16,8 @@ import {
   emitCCoreBundle,
   emitNodeAddonC,
   emitWasmBundle,
+  loadNativeAddon,
+  loadWasmModule,
   lowerFileToIr,
   runTestFile,
 } from "../src/index.ts";
@@ -800,7 +804,7 @@ int main(void) {
   assert(ctx.live_allocs == 0 && ctx.live_bytes == 0);
   triad_clear_trap(&ctx);
 
-#ifdef TRIAD_TRACK_ALLOCS
+#if defined(TRIAD_TRACK_ALLOCS) && TRIAD_TRACK_ALLOCS
   assert(ctx.alloc_sites_len == 0u);
 #endif
   triad_ctx_destroy(&ctx);
@@ -808,7 +812,8 @@ int main(void) {
   return 0;
 }
 `;
-    // Compile & execute both without and with #define TRIAD_TRACK_ALLOCS 1 under ASan+UBSan+LSan!
+    // Compile & execute without define, with #define TRIAD_TRACK_ALLOCS 0, and with #define TRIAD_TRACK_ALLOCS 1 under ASan+UBSan+LSan!
+    const disabledCore = `#define TRIAD_TRACK_ALLOCS 0\n${coreBundle.code}`;
     const trackedCore = `#define TRIAD_TRACK_ALLOCS 1\n${coreBundle.code}`;
     const compilers = [process.env.CC || "cc", ...(hasClang() ? ["clang"] : [])];
     for (let i = 0; i < compilers.length; i++) {
@@ -816,8 +821,81 @@ int main(void) {
         compileAndRunAsanC(dir, `slice30_untracked_${i}`, coreBundle.code, harness, compilers[i]!).trim(),
       ).toBe("SLICE30_ASAN_OK");
       expect(
+        compileAndRunAsanC(dir, `slice30_disabled_${i}`, disabledCore, harness, compilers[i]!).trim(),
+      ).toBe("SLICE30_ASAN_OK");
+      expect(
         compileAndRunAsanC(dir, `slice30_tracked_${i}`, trackedCore, harness, compilers[i]!).trim(),
       ).toBe("SLICE30_ASAN_OK");
     }
-  }, 30_000);
+
+    // Verify REAL CLI flag `-DTRIAD_TRACK_ALLOCS=0` (with `-Wundef -Wall -Wextra -Werror`) compiles cleanly
+    // and actually disables leak-site recording in pure C, Node-API `.node`, and freestanding Wasm builds.
+    const nodeIncDir = join(process.execPath, "..", "..", "include", "node");
+    const napiCPath = join(dir, "slice30_napi_off.c");
+    const napiNodePath = join(dir, "slice30_napi_off.node");
+    writeFileSync(napiCPath, emitNodeAddonC(ir));
+    execFileSync(
+      process.env.CC || "cc",
+      [
+        "-std=gnu11",
+        "-shared",
+        "-fPIC",
+        `-I${nodeIncDir}`,
+        "-Wall",
+        "-Wextra",
+        "-Wundef",
+        "-Werror",
+        "-DTRIAD_TRACK_ALLOCS=0",
+        napiCPath,
+        "-o",
+        napiNodePath,
+        "-lm",
+        "-pthread",
+      ],
+      { stdio: "pipe" },
+    );
+    const cOff = loadNativeAddon(napiNodePath);
+
+    const wBundle = emitWasmBundle(ir);
+    const wasmCPath = join(dir, "slice30_wasm_off.c");
+    const wasmObjPath = join(dir, "slice30_wasm_off.o");
+    const wasmOutPath = join(dir, "slice30_wasm_off.wasm");
+    writeFileSync(wasmCPath, wBundle.code);
+    const wasmStrictFlags = WASM_CFLAGS.filter((f) => f !== "-w");
+    execFileSync(
+      process.env.TRIAD_WASM_CC || "clang",
+      [
+        ...wasmStrictFlags,
+        "-Wall",
+        "-Wextra",
+        "-Wundef",
+        "-Werror",
+        "-DTRIAD_TRACK_ALLOCS=0",
+        "-c",
+        wasmCPath,
+        "-o",
+        wasmObjPath,
+      ],
+      { stdio: "pipe" },
+    );
+    execFileSync(
+      process.env.TRIAD_WASM_LD || "wasm-ld",
+      [...WASM_LDFLAGS, wasmObjPath, "-o", wasmOutPath],
+      { stdio: "pipe" },
+    );
+    const wOff = loadWasmModule(wasmOutPath, wBundle.schema);
+
+    const alloc = createHostAlloc();
+    for (const addon of [cOff, wOff]) {
+      const inst = addon.createInstance({ trap });
+      const v = inst.runBudgetUnwindAsan!(alloc) as Vec<number>;
+      try {
+        expect(inst[ALLOC_STATS_SYMBOL]().liveAllocs).toBe(1);
+        expect(inst[ALLOC_LEAK_SITES_SYMBOL]()).toEqual([]);
+      } finally {
+        v.dispose();
+      }
+      expect(inst[ALLOC_STATS_SYMBOL]().liveAllocs).toBe(0);
+    }
+  }, 45_000);
 });

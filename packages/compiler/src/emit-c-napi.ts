@@ -3563,7 +3563,7 @@ function emitInstanceFactoryAndInit(mod: IrModule): string {
     "  void *raw = NULL;",
     "  napi_get_cb_info(env, info, NULL, NULL, NULL, &raw);",
     "  TriadNapiCtx *nctx = (TriadNapiCtx *)raw;",
-    "#ifdef TRIAD_TRACK_ALLOCS",
+    "#if defined(TRIAD_TRACK_ALLOCS) && TRIAD_TRACK_ALLOCS",
     "  napi_value arr;",
     "  napi_create_array_with_length(env, (size_t)nctx->core.alloc_sites_len, &arr);",
     "  for (uint32_t i = 0u; i < nctx->core.alloc_sites_len; i++) {",

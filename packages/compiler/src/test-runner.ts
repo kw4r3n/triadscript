@@ -55,6 +55,73 @@ import {
 import { getTypeAnalyzer } from "./type-analysis.ts";
 import { WasmBuildError, buildWasmBinary, type BuildWasmOptions } from "./wasm-build.ts";
 
+export interface AllocBudgetController {
+  readonly enter: (bOpts: { readonly maxLiveDelta?: number; readonly maxTotalBytes?: number }) => AllocBudgetPrev;
+  readonly exit: (prev: AllocBudgetPrev) => void;
+  readonly withAllocBudget: (
+    bOpts: { readonly maxLiveDelta?: number; readonly maxTotalBytes?: number },
+    fn: () => void,
+  ) => void;
+}
+
+/** Tightening-only scoped allocation budget controller shared by `triad test` and MBT harnesses. */
+export function createAllocBudgetController(
+  allocStats: () => AllocStats,
+  setAllocBudget: (liveLimit: number, totalLimit: number, forbidAny: boolean) => AllocBudgetPrev,
+): AllocBudgetController {
+  let curLiveLimit = -1;
+  let curTotalLimit = -1;
+  let curForbidAny = false;
+  const enter = (bOpts: { readonly maxLiveDelta?: number; readonly maxTotalBytes?: number }): AllocBudgetPrev => {
+    const base = allocStats();
+    const reqLive =
+      bOpts.maxLiveDelta !== undefined
+        ? Math.min(Number.MAX_SAFE_INTEGER, base.liveBytes + bOpts.maxLiveDelta)
+        : -1;
+    const reqTotal =
+      bOpts.maxTotalBytes !== undefined
+        ? Math.min(Number.MAX_SAFE_INTEGER, base.totalAllocBytes + bOpts.maxTotalBytes)
+        : -1;
+    const reqForbid = bOpts.maxTotalBytes === 0;
+    const nextLive =
+      curLiveLimit >= 0 && reqLive >= 0
+        ? Math.min(curLiveLimit, reqLive)
+        : curLiveLimit >= 0
+          ? curLiveLimit
+          : reqLive;
+    const nextTotal =
+      curTotalLimit >= 0 && reqTotal >= 0
+        ? Math.min(curTotalLimit, reqTotal)
+        : curTotalLimit >= 0
+          ? curTotalLimit
+          : reqTotal;
+    const nextForbid = curForbidAny || reqForbid;
+    const prev = setAllocBudget(nextLive, nextTotal, nextForbid);
+    curLiveLimit = nextLive;
+    curTotalLimit = nextTotal;
+    curForbidAny = nextForbid;
+    return prev;
+  };
+  const exit = (prev: AllocBudgetPrev): void => {
+    setAllocBudget(prev.prevLiveLimit, prev.prevTotalLimit, prev.prevForbidAny);
+    curLiveLimit = prev.prevLiveLimit;
+    curTotalLimit = prev.prevTotalLimit;
+    curForbidAny = prev.prevForbidAny;
+  };
+  return {
+    enter,
+    exit,
+    withAllocBudget(bOpts, fn) {
+      const prev = enter(bOpts);
+      try {
+        fn();
+      } finally {
+        exit(prev);
+      }
+    },
+  };
+}
+
 export type TestBackend = "c" | "wasm" | "both";
 
 export interface BackendTestSnapshot {
@@ -952,55 +1019,19 @@ async function runTestFileNow(
           };
         };
 
-        let curLiveLimit = -1;
-        let curTotalLimit = -1;
-        let curForbidAny = false;
+        const budgetCtrl =
+          hasNativeRuntime && nativeMod
+            ? createAllocBudgetController(
+                () => nativeMod!.allocStats!(),
+                (liveLim, totalLim, forbidAny) => nativeMod!.setAllocBudget!(liveLim, totalLim, forbidAny),
+              )
+            : undefined;
         const makeFfiCap = (): Ffi => ({ __triadCapability: true, __triadFfi: true }) as Ffi;
         const allocHooks: TestAllocHooks =
-          hasNativeRuntime && nativeMod
+          hasNativeRuntime && nativeMod && budgetCtrl
             ? {
                 allocStats: () => nativeMod!.allocStats!(),
-                withAllocBudget: (bOpts, fn) => {
-                  const base = nativeMod!.allocStats!();
-                  const reqLive =
-                    bOpts.maxLiveDelta !== undefined
-                      ? Math.min(Number.MAX_SAFE_INTEGER, base.liveBytes + bOpts.maxLiveDelta)
-                      : -1;
-                  const reqTotal =
-                    bOpts.maxTotalBytes !== undefined
-                      ? Math.min(Number.MAX_SAFE_INTEGER, base.totalAllocBytes + bOpts.maxTotalBytes)
-                      : -1;
-                  const reqForbid = bOpts.maxTotalBytes === 0;
-                  const nextLive =
-                    curLiveLimit >= 0 && reqLive >= 0
-                      ? Math.min(curLiveLimit, reqLive)
-                      : curLiveLimit >= 0
-                        ? curLiveLimit
-                        : reqLive;
-                  const nextTotal =
-                    curTotalLimit >= 0 && reqTotal >= 0
-                      ? Math.min(curTotalLimit, reqTotal)
-                      : curTotalLimit >= 0
-                        ? curTotalLimit
-                        : reqTotal;
-                  const nextForbid = curForbidAny || reqForbid;
-                  const prev = nativeMod!.setAllocBudget!(nextLive, nextTotal, nextForbid);
-                  curLiveLimit = nextLive;
-                  curTotalLimit = nextTotal;
-                  curForbidAny = nextForbid;
-                  try {
-                    fn();
-                  } finally {
-                    nativeMod!.setAllocBudget!(
-                      prev.prevLiveLimit,
-                      prev.prevTotalLimit,
-                      prev.prevForbidAny,
-                    );
-                    curLiveLimit = prev.prevLiveLimit;
-                    curTotalLimit = prev.prevTotalLimit;
-                    curForbidAny = prev.prevForbidAny;
-                  }
-                },
+                withAllocBudget: budgetCtrl.withAllocBudget,
                 ...(mode === "c" ? { ffi: makeFfiCap } : {}),
                 spawn: () => spawnHost!.spawn,
                 stopIsolates: () => spawnHost!.stop(),

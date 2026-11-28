@@ -123,7 +123,7 @@
 - **2A-2**: 所有権・二級借用（`E3001`–`E3008`）・`managed` 局所境界検査・`T013` スライス重複グループ解析。
 - **2A-3**: 本番型付き IR（`ir.ts`）と全経路平坦 `drop` ローワラ（`ir-lower.ts`）。
 
-### 進行中・予定: Task 2B / 2C の 5 スライス（2B-0 → 2B-1 → 2B-2 → 2C-1 → 2C-2）
+### 完了済み: Task 2B / 2C の 5 スライス（2B-0 → 2B-1 → 2B-2 → 2C-1 → 2C-2）
 
 1. **Slice 2B-0: 複数ファイル 1-TU 基盤 ＋ 2A-3 バグ修正 ＋ 2B/2C 確定ルール適用**
    - 複数ファイル 1-TU 基盤: `IrFn.file`、`IrModule` ファイルエクスポート／`monoKey` マップ、`checkFilesWithStrict`、`lowerProgramToIr(graphFiles)`、`StrictCheckResult.managedCallTargets`、推論不能な `managed` ジェネリック呼び出しの `E4002` およびジェネリック `strict`/`rt` 値参照の `E4003`。

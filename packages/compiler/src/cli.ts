@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// TriadScript CLI (check, test, query, explain). Exit codes: 0 ok, 1 compile/test errors, 2 usage / CLI error, 70 internal error.
+// TriadScript CLI (check, test, build, query, explain). Exit codes: 0 ok, 1 compile/test errors, 2 usage / CLI error, 70 internal error.
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";

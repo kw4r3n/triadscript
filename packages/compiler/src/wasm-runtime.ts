@@ -546,7 +546,11 @@ interface WasmRingHostTable {
     readonly triad_ring_drop: (ringId: number, isTx: number) => void;
   };
   packRing(ringId: number, isTx: boolean, classKey: string, transferList: unknown[]): unknown;
-  unpackRing(tok: Record<string, unknown>, isTx: boolean): { readonly ringId: number; readonly cap: number } | undefined;
+  unpackRing(
+    tok: Record<string, unknown>,
+    isTx: boolean,
+    expectedElemSize: number,
+  ): { readonly ringId: number; readonly cap: number } | undefined;
   reclaimRingToken(tok: Record<string, unknown>): void;
 }
 
@@ -930,16 +934,30 @@ function createWasmRingHostTable(forceMessagePortRing: boolean): WasmRingHostTab
       }
       return undefined;
     },
-    unpackRing(tok: Record<string, unknown>, isTx: boolean): { readonly ringId: number; readonly cap: number } | undefined {
+    unpackRing(
+      tok: Record<string, unknown>,
+      isTx: boolean,
+      expectedElemSize: number,
+    ): { readonly ringId: number; readonly cap: number } | undefined {
       if (tok.__triadRingConsumed === true) return undefined;
-      const cap = typeof tok.cap === "number" ? tok.cap >>> 0 : 0;
-      const elemSize = typeof tok.elemSize === "number" ? tok.elemSize >>> 0 : 0;
-      if (cap === 0) return undefined;
-      const id = allocId();
+      if (typeof tok.cap !== "number" || !Number.isInteger(tok.cap) || tok.cap < 1 || tok.cap > 0x80000000) {
+        return undefined;
+      }
+      const cap = tok.cap >>> 0;
+      if ((cap & (cap - 1)) !== 0) return undefined;
+      if (typeof tok.elemSize !== "number" || !Number.isInteger(tok.elemSize) || tok.elemSize !== expectedElemSize) {
+        return undefined;
+      }
+      const elemSize = expectedElemSize >>> 0;
+      const isValidCount = (v: unknown, max: number): v is number =>
+        typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= max;
       if (tok.mode === "sab" && typeof SharedArrayBuffer !== "undefined" && tok.sab instanceof SharedArrayBuffer) {
-        tok.__triadRingConsumed = true;
         const sab = tok.sab;
+        if (sab.byteLength < RING_HDR_BYTES + cap * elemSize) return undefined;
         const ctrl = new Int32Array(sab, 0, 40);
+        if ((ctrl[33]! >>> 0) !== cap || (ctrl[34]! >>> 0) !== elemSize) return undefined;
+        tok.__triadRingConsumed = true;
+        const id = allocId();
         entries.set(id, {
           mode: "sab",
           sab,
@@ -954,17 +972,26 @@ function createWasmRingHostTable(forceMessagePortRing: boolean): WasmRingHostTab
         return { ringId: id, cap };
       }
       if (tok.mode === "port" && tok.port && typeof tok.port === "object") {
-        tok.__triadRingConsumed = true;
         const port = tok.port as HostMessagePortLike;
         if (isTx) {
-          const inFlight = typeof tok.initialInFlight === "number" ? tok.initialInFlight >>> 0 : 0;
-          entries.set(id, makeTxPortEntry(port, cap, elemSize, inFlight));
-        } else {
-          const initBuf = tok.initialBuf instanceof ArrayBuffer ? tok.initialBuf : undefined;
-          const initCount = typeof tok.initialCount === "number" ? tok.initialCount >>> 0 : 0;
-          const initUnacked = typeof tok.initialUnacked === "number" ? tok.initialUnacked >>> 0 : 0;
-          entries.set(id, makeRxPortEntry(port, cap, elemSize, initBuf, initCount, initUnacked));
+          const rawInFlight = tok.initialInFlight === undefined ? 0 : tok.initialInFlight;
+          if (!isValidCount(rawInFlight, cap)) return undefined;
+          tok.__triadRingConsumed = true;
+          const id = allocId();
+          entries.set(id, makeTxPortEntry(port, cap, elemSize, rawInFlight));
+          return { ringId: id, cap };
         }
+        const rawCount = tok.initialCount === undefined ? 0 : tok.initialCount;
+        const rawUnacked = tok.initialUnacked === undefined ? 0 : tok.initialUnacked;
+        if (!isValidCount(rawCount, cap) || !isValidCount(rawUnacked, cap)) return undefined;
+        if (rawCount === 0 && rawUnacked > 0) return undefined;
+        const initBuf = tok.initialBuf instanceof ArrayBuffer ? tok.initialBuf : undefined;
+        if (rawCount > 0 && elemSize > 0 && (!initBuf || initBuf.byteLength < rawCount * elemSize)) {
+          return undefined;
+        }
+        tok.__triadRingConsumed = true;
+        const id = allocId();
+        entries.set(id, makeRxPortEntry(port, cap, elemSize, initBuf, rawCount, rawUnacked));
         return { ringId: id, cap };
       }
       return undefined;
@@ -3097,9 +3124,9 @@ function buildWasmInstanceRuntime(
         if (t.k === "ringTx" || t.k === "ringRx") {
           const spec = schema.layouts[hc.layoutId] as Extract<WasmLayoutMetaSpec, { readonly k: "ringTx" | "ringRx" }>;
           const isTx = t.k === "ringTx";
-          const unpacked = ringHost.unpackRing(tok, isTx);
-          if (!unpacked) throwTrap("T003", "invalid transferred Ring token");
           const elemSize = meta[spec.elemSizeIdx]!;
+          const unpacked = ringHost.unpackRing(tok, isTx, elemSize);
+          if (!unpacked) throwTrap("T003", "invalid transferred Ring token");
           exports.triad_wasm_ring_track?.(unpacked.ringId, isTx ? 1 : 0, unpacked.cap, elemSize);
           const dv = getDv();
           dv.setUint32(dstPtr + meta[spec.ringIdIdx]!, unpacked.ringId, true);

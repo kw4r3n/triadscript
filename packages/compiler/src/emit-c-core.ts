@@ -1811,18 +1811,35 @@ class FnEmitter {
   private emitDrop(d: IrDropStmt, out: string[], indent: string): void {
     if (d.k === "resourceDrop") {
       const rv = this.tmp("rv");
+      const cd = this.tmp("cd");
+      const sl = this.tmp("sl");
       out.push(`${indent}if (s_${d.slot}.active) {`);
       out.push(`${indent}  s_${d.slot}.active = false;`);
       out.push(`${indent}  ${this.reg.cValType(d.valTy)} ${rv} = s_${d.slot}.val;`);
       out.push(`${indent}  triad_memset(&s_${d.slot}.val, 0, sizeof(s_${d.slot}.val));`);
+      let rc = "";
       if (d.ctxTy) {
-        const rc = this.tmp("rc");
+        rc = this.tmp("rc");
         out.push(`${indent}  ${this.reg.cValType(d.ctxTy)} ${rc} = s_${d.slot}.ctx;`);
         out.push(`${indent}  triad_memset(&s_${d.slot}.ctx, 0, sizeof(s_${d.slot}.ctx));`);
+      }
+      // Grant bounded call-depth/stack headroom once at top-level cleanup entry so normal-exit
+      // Resource cleanup at call_depth == TRIAD_MAX_CALL_DEPTH still runs while recursive cleanups still trap T006.
+      out.push(`${indent}  uint32_t ${cd} = ctx->call_depth;`);
+      out.push(`${indent}  uintptr_t ${sl} = ctx->stack_limit;`);
+      out.push(`${indent}  if (ctx->cleanup_depth == 0u) {`);
+      out.push(`${indent}    if (ctx->call_depth > TRIAD_MAX_CALL_DEPTH - 256u) ctx->call_depth = TRIAD_MAX_CALL_DEPTH - 256u;`);
+      out.push(`${indent}    if (ctx->stack_limit > ctx->stack_base) ctx->stack_limit = ctx->stack_base + (ctx->stack_limit - ctx->stack_base) / 2u;`);
+      out.push(`${indent}  }`);
+      out.push(`${indent}  ctx->cleanup_depth++;`);
+      if (d.ctxTy) {
         out.push(`${indent}  ${cFnName(d.cleanupFn)}(ctx, ${rc}, ${rv});`);
       } else {
         out.push(`${indent}  ${cFnName(d.cleanupFn)}(ctx, ${rv});`);
       }
+      out.push(`${indent}  ctx->cleanup_depth--;`);
+      out.push(`${indent}  ctx->call_depth = ${cd};`);
+      out.push(`${indent}  ctx->stack_limit = ${sl};`);
       this.emitTrapCheck(out, indent + "  ");
       out.push(`${indent}}`);
       return;
@@ -2440,8 +2457,8 @@ class FnEmitter {
             out.push(`    ${this.reg.cValType(rs.ctxTy)} ${rcVar} = s_${rs.slot}.ctx;`);
             out.push(`    triad_memset(&s_${rs.slot}.ctx, 0, sizeof(s_${rs.slot}.ctx));`);
           }
-          // Decision 7 & Trap 1: save/clear trap and relax stack/depth guards so cleanup runs to completion,
-          // then restore the original first trap (discarding any secondary trap thrown by cleanup during unwind).
+          // Decision 7 & Trap 1: save/clear trap and grant bounded headroom once at top-level unwind
+          // so cleanup runs to completion without allowing recursive cleanups to bypass stack guards.
           out.push("    int32_t __tc = ctx->trap_code;");
           out.push("    int32_t __tl = ctx->trap_line;");
           out.push("    int32_t __tcol = ctx->trap_col;");
@@ -2450,8 +2467,11 @@ class FnEmitter {
           out.push("    uint32_t __cd = ctx->call_depth;");
           out.push("    uintptr_t __sl = ctx->stack_limit;");
           out.push("    triad_clear_trap(ctx);");
-          out.push("    ctx->call_depth = 0u;");
-          out.push("    ctx->stack_limit = 0u;");
+          out.push("    if (ctx->cleanup_depth == 0u) {");
+          out.push("      if (ctx->call_depth > TRIAD_MAX_CALL_DEPTH - 256u) ctx->call_depth = TRIAD_MAX_CALL_DEPTH - 256u;");
+          out.push("      if (ctx->stack_limit > ctx->stack_base) ctx->stack_limit = ctx->stack_base + (ctx->stack_limit - ctx->stack_base) / 2u;");
+          out.push("    }");
+          out.push("    ctx->cleanup_depth++;");
           out.push("    ctx->unwinding++;");
           if (rs.ctxTy) {
             out.push(`    ${cFnName(rs.cleanupFn)}(ctx, ${rcVar}, ${rv});`);
@@ -2459,6 +2479,7 @@ class FnEmitter {
             out.push(`    ${cFnName(rs.cleanupFn)}(ctx, ${rv});`);
           }
           out.push("    ctx->unwinding--;");
+          out.push("    ctx->cleanup_depth--;");
           out.push("    ctx->call_depth = __cd;");
           out.push("    ctx->stack_limit = __sl;");
           out.push("    if (__tc) {");

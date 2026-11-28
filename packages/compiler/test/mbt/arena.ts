@@ -1,7 +1,7 @@
-// Suite 3: Arena Multi-Alignment Bump Allocator + Generation Reset + Cross-Arena T012
-import { trap, type Arena, type ArenaBuf } from "@triad/core";
+// Suite 3: Arena Multi-Alignment Bump Allocator + 16-Level 64-bit Epoch Stack (mark/rewind) + Cross-Arena T012
+import { trap, type Arena, type ArenaBuf, type ArenaMark } from "@triad/core";
 import { createHostAlloc } from "@triad/core/internal";
-import type { NativeAddon } from "../../src/index.ts";
+import { PACK_HANDLE_SYMBOL, UNPACK_HANDLE_SYMBOL, type NativeAddon } from "../../src/index.ts";
 import {
   captureOutcome,
   defaultFormat,
@@ -14,6 +14,8 @@ import {
   type StateMachineModel,
 } from "../mbt.ts";
 import { checkAllocAccounting, type CompiledMbtFixtures, type VitestApi } from "./fixtures.ts";
+
+export const ARENA_MAX_DEPTH = 16;
 
 export type ElemKind = "u8" | "i32" | "i64";
 
@@ -28,17 +30,29 @@ export interface BufModel {
   readonly arenaIdx: 0 | 1;
   readonly arenaId: number;
   readonly kind: ElemKind;
+  readonly depth: number;
   readonly gen: bigint;
   readonly offset: number;
   readonly len: number;
   readonly values: readonly (number | bigint)[];
 }
 
+export interface MarkModel {
+  readonly id: number;
+  readonly arenaIdx: 0 | 1;
+  readonly arenaId: number;
+  readonly offset: number;
+  readonly depth: number;
+  readonly gen: bigint;
+}
+
 export interface ArenaOne {
   readonly alive: boolean;
   readonly arenaId: number;
   readonly offset: number;
-  readonly gen: bigint;
+  readonly depth: number;
+  readonly nextGen: bigint;
+  readonly epochAt: readonly bigint[];
 }
 
 export interface ArenaState {
@@ -47,6 +61,8 @@ export interface ArenaState {
   readonly nextArenaId: number;
   readonly nextBufId: number;
   readonly bufs: readonly BufModel[];
+  readonly nextMarkId: number;
+  readonly marks: readonly MarkModel[];
 }
 
 export type ArenaAction =
@@ -67,6 +83,8 @@ export type ArenaAction =
       readonly idx: number;
       readonly val: number | bigint;
     }
+  | { readonly op: "mark"; readonly arena: 0 | 1; readonly markId: number }
+  | { readonly op: "rewind"; readonly arena: 0 | 1; readonly markId: number }
   | { readonly op: "reset"; readonly arena: 0 | 1; readonly via: "managed" | "strict" }
   | { readonly op: "dispose"; readonly arena: 0 | 1 }
   | { readonly op: "recreate"; readonly arena: 0 | 1 };
@@ -79,10 +97,23 @@ export type ArenaBufStruct = {
   readonly gen: bigint;
 };
 
-export type ArenaOutcome = Outcome<number | bigint | undefined | ArenaBufStruct>;
+export type ArenaMarkStruct = {
+  readonly arenaId: number;
+  readonly offset: number;
+  readonly depth: number;
+  readonly gen: bigint;
+};
+
+export type ArenaOutcome = Outcome<number | bigint | undefined | ArenaBufStruct | ArenaMarkStruct>;
 
 const I64_MIN = -(1n << 63n);
 const I64_MAX = (1n << 63n) - 1n;
+
+function makeFreshArenaOne(arenaId: number): ArenaOne {
+  const epochAt = Array.from({ length: ARENA_MAX_DEPTH + 1 }, () => 0n);
+  epochAt[0] = 1n;
+  return { alive: true, arenaId, offset: 0, depth: 0, nextGen: 1n, epochAt };
+}
 
 function isValForKind(kind: ElemKind, val: number | bigint): boolean {
   if (kind === "u8") {
@@ -92,20 +123,198 @@ function isValForKind(kind: ElemKind, val: number | bigint): boolean {
   return typeof val === "bigint" && val >= I64_MIN && val <= I64_MAX;
 }
 
-function isBufLive(s: ArenaState, arenaIdx: 0 | 1, b: BufModel): boolean {
+export function isBufLive(s: ArenaState, arenaIdx: 0 | 1, b: BufModel): boolean {
   const a = s.arenas[arenaIdx];
-  return a.alive && b.arenaIdx === arenaIdx && b.arenaId === a.arenaId && b.gen === a.gen;
+  if (!a.alive || b.arenaIdx !== arenaIdx || b.arenaId !== a.arenaId) return false;
+  if (b.depth > a.depth || b.depth > ARENA_MAX_DEPTH) return false;
+  if (a.epochAt[b.depth] !== b.gen) return false;
+  const end = b.offset + b.len * ELEM_LAYOUT[b.kind].size;
+  return end <= a.offset;
 }
 
-function pickUniqueBufs(candidates: readonly (BufModel | undefined)[]): readonly BufModel[] {
+export function isMarkLive(s: ArenaState, arenaIdx: 0 | 1, m: MarkModel): boolean {
+  const a = s.arenas[arenaIdx];
+  if (!a.alive || m.arenaIdx !== arenaIdx || m.arenaId !== a.arenaId) return false;
+  if (m.depth === 0 || m.depth > a.depth || m.depth > ARENA_MAX_DEPTH || m.offset > a.offset) return false;
+  return a.epochAt[m.depth] === m.gen;
+}
+
+function pickUniqueById<T extends { readonly id: number }>(candidates: readonly (T | undefined)[]): readonly T[] {
   const seen = new Set<number>();
-  const out: BufModel[] = [];
-  for (const b of candidates) {
-    if (!b || seen.has(b.id)) continue;
-    seen.add(b.id);
-    out.push(b);
+  const out: T[] = [];
+  for (const x of candidates) {
+    if (!x || seen.has(x.id)) continue;
+    seen.add(x.id);
+    out.push(x);
   }
   return out;
+}
+
+function arenaInvariants(): StateMachineModel<ArenaState, ArenaAction, ArenaOutcome>["invariants"] {
+  return [
+    {
+      name: "offsetWithinCap",
+      check: (s) =>
+        s.arenas[0].offset >= 0 &&
+        s.arenas[0].offset <= s.cap &&
+        s.arenas[1].offset >= 0 &&
+        s.arenas[1].offset <= s.cap,
+    },
+    {
+      name: "depthWithinMaxAndMonotonicEpochs",
+      check: (s) => {
+        for (const aIdx of [0, 1] as const) {
+          const a = s.arenas[aIdx];
+          if (a.depth < 0 || a.depth > ARENA_MAX_DEPTH) return false;
+          if (a.epochAt[0]! < 1n || a.epochAt[0]! > a.nextGen) return false;
+          for (let d = 1; d <= a.depth; d++) {
+            if (a.epochAt[d]! <= a.epochAt[d - 1]! || a.epochAt[d]! > a.nextGen) return false;
+          }
+        }
+        return true;
+      },
+    },
+    {
+      name: "liveMarksStrictlyNested",
+      check: (s) => {
+        for (const aIdx of [0, 1] as const) {
+          const a = s.arenas[aIdx];
+          if (!a.alive) continue;
+          const liveMarks = s.marks.filter((m) => isMarkLive(s, aIdx, m)).sort((x, y) => x.depth - y.depth);
+          if (liveMarks.length !== a.depth) return false;
+          for (let i = 0; i < liveMarks.length; i++) {
+            const m = liveMarks[i]!;
+            if (m.depth !== i + 1) return false;
+            if (m.offset > a.offset) return false;
+            if (i > 0 && m.offset < liveMarks[i - 1]!.offset) return false;
+          }
+        }
+        return true;
+      },
+    },
+    {
+      name: "liveBufsAlignedAndDisjoint",
+      check: (s) => {
+        for (const aIdx of [0, 1] as const) {
+          const live = s.bufs.filter((b) => isBufLive(s, aIdx, b));
+          for (let i = 0; i < live.length; i++) {
+            const bi = live[i]!;
+            const li = ELEM_LAYOUT[bi.kind];
+            if (bi.offset % li.align !== 0) return false;
+            const endI = bi.offset + bi.len * li.size;
+            if (endI > s.arenas[aIdx].offset) return false;
+            for (let j = i + 1; j < live.length; j++) {
+              const bj = live[j]!;
+              const lj = ELEM_LAYOUT[bj.kind];
+              const endJ = bj.offset + bj.len * lj.size;
+              if (bi.len > 0 && bj.len > 0 && bi.offset < endJ && bj.offset < endI) {
+                return false;
+              }
+            }
+          }
+        }
+        return true;
+      },
+    },
+  ];
+}
+
+function stepArena(s: ArenaState, act: ArenaAction): { readonly next: ArenaState; readonly outcome: ArenaOutcome } {
+  const a = s.arenas[act.arena];
+  if (act.op === "dispose") {
+    if (!a.alive) return { next: s, outcome: ok(undefined) };
+    const nextArenas: [ArenaOne, ArenaOne] = [s.arenas[0], s.arenas[1]];
+    nextArenas[act.arena] = { ...a, alive: false };
+    return { next: { ...s, arenas: nextArenas }, outcome: ok(undefined) };
+  }
+  if (act.op === "recreate") {
+    const nextArenas: [ArenaOne, ArenaOne] = [s.arenas[0], s.arenas[1]];
+    nextArenas[act.arena] = makeFreshArenaOne(s.nextArenaId);
+    return {
+      next: { ...s, arenas: nextArenas, nextArenaId: s.nextArenaId + 1 },
+      outcome: ok(undefined),
+    };
+  }
+  if (!a.alive) return { next: s, outcome: trapped("T008") };
+
+  if (act.op === "reset") {
+    const nextGen = a.nextGen + 1n;
+    const nextEpochs = [...a.epochAt];
+    nextEpochs[0] = nextGen;
+    const nextArenas: [ArenaOne, ArenaOne] = [s.arenas[0], s.arenas[1]];
+    nextArenas[act.arena] = { ...a, offset: 0, depth: 0, nextGen, epochAt: nextEpochs };
+    return { next: { ...s, arenas: nextArenas }, outcome: ok(undefined) };
+  }
+  if (act.op === "mark") {
+    if (a.depth >= ARENA_MAX_DEPTH) return { next: s, outcome: ok(undefined) };
+    const newDepth = a.depth + 1;
+    const gen = a.nextGen + 1n;
+    const nextEpochs = [...a.epochAt];
+    nextEpochs[newDepth] = gen;
+    const nextArenas: [ArenaOne, ArenaOne] = [s.arenas[0], s.arenas[1]];
+    nextArenas[act.arena] = { ...a, depth: newDepth, nextGen: gen, epochAt: nextEpochs };
+    const mk: MarkModel = {
+      id: act.markId,
+      arenaIdx: act.arena,
+      arenaId: a.arenaId,
+      offset: a.offset,
+      depth: newDepth,
+      gen,
+    };
+    return {
+      next: {
+        ...s,
+        arenas: nextArenas,
+        nextMarkId: Math.max(s.nextMarkId, act.markId + 1),
+        marks: [...s.marks, mk],
+      },
+      outcome: ok({ arenaId: a.arenaId, offset: a.offset, depth: newDepth, gen }),
+    };
+  }
+  if (act.op === "rewind") {
+    const m = s.marks.find((x) => x.id === act.markId)!;
+    if (!isMarkLive(s, act.arena, m)) return { next: s, outcome: trapped("T012") };
+    const nextArenas: [ArenaOne, ArenaOne] = [s.arenas[0], s.arenas[1]];
+    nextArenas[act.arena] = { ...a, offset: m.offset, depth: m.depth - 1 };
+    return { next: { ...s, arenas: nextArenas }, outcome: ok(undefined) };
+  }
+  if (act.op === "alloc") {
+    const { size, align } = ELEM_LAYOUT[act.kind];
+    const aligned = Math.ceil(a.offset / align) * align;
+    const end = aligned + act.len * size;
+    if (end > s.cap) return { next: s, outcome: ok(undefined) };
+    const nextArenas: [ArenaOne, ArenaOne] = [s.arenas[0], s.arenas[1]];
+    nextArenas[act.arena] = { ...a, offset: end };
+    const gen = a.epochAt[a.depth]!;
+    const buf: BufModel = {
+      id: act.bufId,
+      arenaIdx: act.arena,
+      arenaId: a.arenaId,
+      kind: act.kind,
+      depth: a.depth,
+      gen,
+      offset: aligned,
+      len: act.len,
+      values: Array.from({ length: act.len }, () => act.init),
+    };
+    return {
+      next: {
+        ...s,
+        arenas: nextArenas,
+        nextBufId: Math.max(s.nextBufId, act.bufId + 1),
+        bufs: [...s.bufs, buf],
+      },
+      outcome: ok({ arenaId: a.arenaId, offset: aligned, length: act.len, depth: a.depth, gen }),
+    };
+  }
+  const b = s.bufs.find((x) => x.id === act.bufId)!;
+  if (!isBufLive(s, act.arena, b)) return { next: s, outcome: trapped("T012") };
+  if (act.idx >= b.len) return { next: s, outcome: trapped("T002") };
+  if (act.op === "read") return { next: s, outcome: ok(b.values[act.idx]) };
+  const nextValues = [...b.values];
+  nextValues[act.idx] = act.val;
+  const nextBufs = s.bufs.map((x) => (x.id === b.id ? { ...x, values: nextValues } : x));
+  return { next: { ...s, bufs: nextBufs }, outcome: ok(undefined) };
 }
 
 export function makeArenaModel(
@@ -116,34 +325,38 @@ export function makeArenaModel(
     name: `Arena(cap=${cap},${mode})`,
     init: () => ({
       cap,
-      arenas: [
-        { alive: true, arenaId: 1, offset: 0, gen: 1n },
-        { alive: true, arenaId: 2, offset: 0, gen: 1n },
-      ],
+      arenas: [makeFreshArenaOne(1), makeFreshArenaOne(2)],
       nextArenaId: 3,
       nextBufId: 0,
       bufs: [],
+      nextMarkId: 0,
+      marks: [],
     }),
     stateKey(s) {
       const part = (i: 0 | 1) => {
         const a = s.arenas[i];
         const liveKinds = s.bufs
-          .filter((b) => b.arenaIdx === i && b.arenaId === a.arenaId && b.gen === a.gen)
-          .map((b) => `${b.kind}:${b.len}`)
+          .filter((b) => isBufLive(s, i, b))
+          .map((b) => `${b.kind}:${b.len}@${b.depth}`)
           .join(",");
         const hasStaleGen = s.bufs.some(
-          (b) => b.arenaIdx === i && b.arenaId === a.arenaId && b.gen !== a.gen,
+          (b) => b.arenaIdx === i && b.arenaId === a.arenaId && !isBufLive(s, i, b),
         );
         const hasStaleOldArena = s.bufs.some((b) => b.arenaIdx === i && b.arenaId !== a.arenaId);
-        const staleTag = `${hasStaleGen ? "G" : ""}${hasStaleOldArena ? "P" : ""}` || "-";
+        const hasStaleMark = s.marks.some(
+          (m) => m.arenaIdx === i && m.arenaId === a.arenaId && !isMarkLive(s, i, m),
+        );
+        const staleTag = `${hasStaleGen ? "G" : ""}${hasStaleOldArena ? "P" : ""}${hasStaleMark ? "M" : ""}` || "-";
         const recreated = a.arenaId > 2 ? "R" : "O";
-        return `${a.alive ? "A" : "D"}${recreated}:${a.offset}[${liveKinds}]${staleTag}`;
+        return `${a.alive ? "A" : "D"}${recreated}:d${a.depth}:${a.offset}[${liveKinds}]${staleTag}`;
       };
       return `${part(0)}|${part(1)}`;
     },
     isActionEnabled(s, act) {
       if (act.op === "recreate") return !s.arenas[act.arena].alive;
       if (act.op === "alloc") return !s.bufs.some((b) => b.id === act.bufId) && isValForKind(act.kind, act.init);
+      if (act.op === "mark") return !s.marks.some((m) => m.id === act.markId);
+      if (act.op === "rewind") return s.marks.some((m) => m.id === act.markId);
       if (act.op === "read") return s.bufs.some((b) => b.id === act.bufId);
       if (act.op === "write") {
         const b = s.bufs.find((x) => x.id === act.bufId);
@@ -156,9 +369,9 @@ export function makeArenaModel(
       for (const aIdx of [0, 1] as const) {
         const a = s.arenas[aIdx];
         if (!a.alive && mode === "bfs") {
-          // Compact dead-arena probes in BFS so recreate is reached quickly and T008 is still checked.
           acts.push({ op: "recreate", arena: aIdx });
           acts.push({ op: "alloc", arena: aIdx, kind: "u8", len: 1, init: 1, bufId: s.nextBufId });
+          acts.push({ op: "mark", arena: aIdx, markId: s.nextMarkId });
           acts.push({ op: "reset", arena: aIdx, via: aIdx === 0 ? "managed" : "strict" });
           continue;
         }
@@ -176,29 +389,46 @@ export function makeArenaModel(
           acts.push({ op: "alloc", arena: aIdx, kind: "i64", len: 0, init: 0n, bufId: s.nextBufId });
         }
 
-        const liveMine = s.bufs.filter((b) => b.arenaIdx === aIdx && b.arenaId === a.arenaId && b.gen === a.gen);
-        const staleGen = s.bufs.filter((b) => b.arenaIdx === aIdx && b.arenaId === a.arenaId && b.gen !== a.gen);
+        // Stage 3 Arena.mark() / rewind(): bounded depth in general 2-arena BFS, full 16-level stack in random & Suite 3B!
+        if (mode === "random" || a.depth < 2) {
+          acts.push({ op: "mark", arena: aIdx, markId: s.nextMarkId });
+        }
+        const liveMarks = s.marks.filter((m) => isMarkLive(s, aIdx, m));
+        const staleMarksSameArena = s.marks.filter((m) => m.arenaIdx === aIdx && !isMarkLive(s, aIdx, m));
+        const foreignMarks = s.marks.filter((m) => m.arenaIdx !== aIdx);
+        const markProbes = pickUniqueById([
+          liveMarks[0], // outermost live mark (tests skipping nested marks!)
+          liveMarks[liveMarks.length - 1], // innermost live mark
+          staleMarksSameArena[staleMarksSameArena.length - 1],
+          foreignMarks[foreignMarks.length - 1],
+        ]);
+        for (const m of markProbes) {
+          acts.push({ op: "rewind", arena: aIdx, markId: m.id });
+        }
+
+        const liveMine = s.bufs.filter((b) => isBufLive(s, aIdx, b));
+        const staleSameArena = s.bufs.filter((b) => b.arenaIdx === aIdx && b.arenaId === a.arenaId && !isBufLive(s, aIdx, b));
         const staleOldArena = s.bufs.filter((b) => b.arenaIdx === aIdx && b.arenaId !== a.arenaId);
         const foreign = s.bufs.filter((b) => b.arenaIdx !== aIdx);
         const probes =
           mode === "bfs"
-            ? pickUniqueBufs([
+            ? pickUniqueById([
+                liveMine[0],
                 liveMine[liveMine.length - 1],
-                liveMine[liveMine.length - 2],
-                staleGen[staleGen.length - 1],
+                staleSameArena[staleSameArena.length - 1],
                 staleOldArena[staleOldArena.length - 1],
                 foreign[foreign.length - 1],
               ])
-            : pickUniqueBufs([
+            : pickUniqueById([
                 ...liveMine.slice(-2),
-                ...staleGen.slice(-1),
+                ...staleSameArena.slice(-2),
                 ...staleOldArena.slice(-1),
                 ...foreign.slice(-1),
               ]);
         for (const b of probes) {
           acts.push({ op: "read", arena: aIdx, bufId: b.id, idx: 0 });
           if (b.len > 1) acts.push({ op: "read", arena: aIdx, bufId: b.id, idx: b.len - 1 });
-          if (mode === "random") acts.push({ op: "read", arena: aIdx, bufId: b.id, idx: b.len }); // OOB T002
+          if (mode === "random") acts.push({ op: "read", arena: aIdx, bufId: b.id, idx: b.len });
           const wVal =
             b.kind === "u8"
               ? (b.id * 19 + 3) & 0xff
@@ -216,113 +446,127 @@ export function makeArenaModel(
             acts.push({ op: "write", arena: aIdx, bufId: b.id, kind: b.kind, idx: b.len - 1, val: wVal2 });
           }
           if (mode === "random") {
-            acts.push({ op: "write", arena: aIdx, bufId: b.id, kind: b.kind, idx: b.len, val: wVal }); // OOB write T002
+            acts.push({ op: "write", arena: aIdx, bufId: b.id, kind: b.kind, idx: b.len, val: wVal });
           }
         }
         if (mode === "random") {
           acts.push({ op: "reset", arena: aIdx, via: "managed" });
           acts.push({ op: "reset", arena: aIdx, via: "strict" });
         } else {
-          acts.push({ op: "reset", arena: aIdx, via: (aIdx + Number(a.gen)) % 2 === 0 ? "managed" : "strict" });
+          acts.push({ op: "reset", arena: aIdx, via: (aIdx + Number(a.nextGen)) % 2 === 0 ? "managed" : "strict" });
         }
         if (a.alive || mode === "random") acts.push({ op: "dispose", arena: aIdx });
         if (!a.alive) acts.push({ op: "recreate", arena: aIdx });
       }
       return acts;
     },
-    step(s, act) {
-      const a = s.arenas[act.arena];
-      if (act.op === "dispose") {
-        if (!a.alive) return { next: s, outcome: ok(undefined) };
-        const nextArenas: [ArenaOne, ArenaOne] = [s.arenas[0], s.arenas[1]];
-        nextArenas[act.arena] = { ...a, alive: false };
-        return { next: { ...s, arenas: nextArenas }, outcome: ok(undefined) };
-      }
-      if (act.op === "recreate") {
-        const nextArenas: [ArenaOne, ArenaOne] = [s.arenas[0], s.arenas[1]];
-        nextArenas[act.arena] = { alive: true, arenaId: s.nextArenaId, offset: 0, gen: 1n };
-        return {
-          next: { ...s, arenas: nextArenas, nextArenaId: s.nextArenaId + 1 },
-          outcome: ok(undefined),
-        };
-      }
-      if (!a.alive) return { next: s, outcome: trapped("T008") };
+    step: stepArena,
+    invariants: arenaInvariants(),
+  };
+}
 
-      if (act.op === "reset") {
-        const nextArenas: [ArenaOne, ArenaOne] = [s.arenas[0], s.arenas[1]];
-        nextArenas[act.arena] = { ...a, offset: 0, gen: a.gen + 1n };
-        return { next: { ...s, arenas: nextArenas }, outcome: ok(undefined) };
-      }
-      if (act.op === "alloc") {
-        const { size, align } = ELEM_LAYOUT[act.kind];
-        const aligned = Math.ceil(a.offset / align) * align;
-        const end = aligned + act.len * size;
-        if (end > s.cap) return { next: s, outcome: ok(undefined) };
-        const nextArenas: [ArenaOne, ArenaOne] = [s.arenas[0], s.arenas[1]];
-        nextArenas[act.arena] = { ...a, offset: end };
-        const buf: BufModel = {
-          id: act.bufId,
-          arenaIdx: act.arena,
-          arenaId: a.arenaId,
-          kind: act.kind,
-          gen: a.gen,
-          offset: aligned,
-          len: act.len,
-          values: Array.from({ length: act.len }, () => act.init),
-        };
-        return {
-          next: {
-            ...s,
-            arenas: nextArenas,
-            nextBufId: Math.max(s.nextBufId, act.bufId + 1),
-            bufs: [...s.bufs, buf],
-          },
-          outcome: ok({ arenaId: a.arenaId, offset: aligned, length: act.len, depth: 0, gen: a.gen }),
-        };
-      }
-      const b = s.bufs.find((x) => x.id === act.bufId)!;
-      if (!isBufLive(s, act.arena, b)) return { next: s, outcome: trapped("T012") };
-      if (act.idx >= b.len) return { next: s, outcome: trapped("T002") };
-      if (act.op === "read") return { next: s, outcome: ok(b.values[act.idx]) };
-      const nextValues = [...b.values];
-      nextValues[act.idx] = act.val;
-      const nextBufs = s.bufs.map((x) => (x.id === b.id ? { ...x, values: nextValues } : x));
-      return { next: { ...s, bufs: nextBufs }, outcome: ok(undefined) };
+/** Focused 16-level 64-bit epoch stack model exercising depth 0..16, depth=16 overflow -> undefined,
+ *  multi-level skip rewind, ABA same-depth buf & mark T012, double-rewind T012, and cross-arena mark T012. */
+export function makeArenaMarkStackModel(
+  cap: number,
+  mode: "bfs" | "random",
+): StateMachineModel<ArenaState, ArenaAction, ArenaOutcome> {
+  return {
+    name: `ArenaMarkStack16(cap=${cap},${mode})`,
+    init: () => ({
+      cap,
+      arenas: [makeFreshArenaOne(1), makeFreshArenaOne(2)],
+      nextArenaId: 3,
+      nextBufId: 0,
+      bufs: [],
+      nextMarkId: 0,
+      marks: [],
+    }),
+    stateKey(s) {
+      const a0 = s.arenas[0];
+      const hasStaleSameDepthBuf = s.bufs.some(
+        (b) => b.arenaIdx === 0 && b.arenaId === a0.arenaId && b.depth <= a0.depth && a0.epochAt[b.depth] !== b.gen,
+      );
+      const hasStaleSameDepthMark = s.marks.some(
+        (m) => m.arenaIdx === 0 && m.arenaId === a0.arenaId && m.depth <= a0.depth && a0.epochAt[m.depth] !== m.gen,
+      );
+      const hasLiveBuf = s.bufs.some((b) => isBufLive(s, 0, b));
+      return `d${a0.depth}:o${a0.offset > 0 ? 1 : 0}:l${hasLiveBuf ? 1 : 0}${hasStaleSameDepthBuf ? "B" : ""}${hasStaleSameDepthMark ? "M" : ""}`;
     },
-    invariants: [
-      {
-        name: "offsetWithinCap",
-        check: (s) =>
-          s.arenas[0].offset >= 0 &&
-          s.arenas[0].offset <= s.cap &&
-          s.arenas[1].offset >= 0 &&
-          s.arenas[1].offset <= s.cap,
-      },
-      {
-        name: "liveBufsAlignedAndDisjoint",
-        check: (s) => {
-          for (const aIdx of [0, 1] as const) {
-            const live = s.bufs.filter((b) => isBufLive(s, aIdx, b));
-            for (let i = 0; i < live.length; i++) {
-              const bi = live[i]!;
-              const li = ELEM_LAYOUT[bi.kind];
-              if (bi.offset % li.align !== 0) return false;
-              const endI = bi.offset + bi.len * li.size;
-              if (endI > s.arenas[aIdx].offset) return false;
-              for (let j = i + 1; j < live.length; j++) {
-                const bj = live[j]!;
-                const lj = ELEM_LAYOUT[bj.kind];
-                const endJ = bj.offset + bj.len * lj.size;
-                if (bi.len > 0 && bj.len > 0 && bi.offset < endJ && bj.offset < endI) {
-                  return false;
-                }
-              }
-            }
-          }
-          return true;
-        },
-      },
-    ],
+    isActionEnabled(s, act) {
+      if (act.op === "alloc") return !s.bufs.some((b) => b.id === act.bufId) && isValForKind(act.kind, act.init);
+      if (act.op === "mark") return !s.marks.some((m) => m.id === act.markId);
+      if (act.op === "rewind") return s.marks.some((m) => m.id === act.markId);
+      if (act.op === "read") return s.bufs.some((b) => b.id === act.bufId);
+      return true;
+    },
+    actions(s) {
+      const a0 = s.arenas[0];
+      const acts: ArenaAction[] = [];
+      // Always allow mark() on A0 (including at depth=16 to probe undefined!)
+      acts.push({ op: "mark", arena: 0, markId: s.nextMarkId });
+      if (mode === "random") {
+        // Strong upward bias so random walks regularly climb all the way to depth=16 and probe depth=16 overflow -> undefined!
+        if (a0.depth < ARENA_MAX_DEPTH) {
+          for (let k = 0; k < 5; k++) acts.push({ op: "mark", arena: 0, markId: s.nextMarkId });
+        } else {
+          // At depth=16, probe mark() -> undefined repeatedly!
+          for (let k = 0; k < 3; k++) acts.push({ op: "mark", arena: 0, markId: s.nextMarkId });
+        }
+        acts.push({ op: "alloc", arena: 0, kind: "u8", len: 1, init: (s.nextBufId + 1) & 0xff, bufId: s.nextBufId });
+        acts.push({ op: "alloc", arena: 0, kind: "i32", len: 1, init: 100 + s.nextBufId, bufId: s.nextBufId });
+        acts.push({ op: "alloc", arena: 0, kind: "i64", len: 0, init: 0n, bufId: s.nextBufId });
+      } else if (a0.depth === 0 || a0.depth === 1 || a0.depth === 16) {
+        acts.push({ op: "alloc", arena: 0, kind: "i32", len: 1, init: 100 + s.nextBufId, bufId: s.nextBufId });
+      }
+
+      const liveMarks = s.marks.filter((m) => isMarkLive(s, 0, m));
+      const staleMarks = s.marks.filter((m) => m.arenaIdx === 0 && !isMarkLive(s, 0, m));
+      const abaMarks = staleMarks.filter((m) => m.depth <= a0.depth && a0.epochAt[m.depth] !== m.gen);
+      const midMark = liveMarks.length >= 3 ? liveMarks[Math.floor(liveMarks.length / 2)] : undefined;
+      const rewindCandidates =
+        mode === "bfs"
+          ? a0.depth === ARENA_MAX_DEPTH
+            ? [liveMarks[0], midMark, liveMarks[liveMarks.length - 1], abaMarks[abaMarks.length - 1]]
+            : a0.depth === 2
+              ? [liveMarks[0], liveMarks[liveMarks.length - 1], abaMarks[abaMarks.length - 1]]
+              : [abaMarks[abaMarks.length - 1], staleMarks[staleMarks.length - 1]]
+          : [
+              a0.depth === ARENA_MAX_DEPTH ? liveMarks[0] : undefined,
+              a0.depth === ARENA_MAX_DEPTH || (a0.depth >= 6 && s.nextMarkId % 4 === 0) ? midMark : undefined,
+              a0.depth === ARENA_MAX_DEPTH || s.nextMarkId % 3 === 0 ? liveMarks[liveMarks.length - 1] : undefined,
+              abaMarks[abaMarks.length - 1],
+              staleMarks[staleMarks.length - 1],
+            ];
+      for (const m of pickUniqueById(rewindCandidates)) {
+        acts.push({ op: "rewind", arena: 0, markId: m.id });
+      }
+      // Cross-arena rewind probe: pass A0's mark to A1 -> must trap T012!
+      if (liveMarks.length > 0 && (mode === "random" || a0.depth === 1 || a0.depth === ARENA_MAX_DEPTH)) {
+        acts.push({ op: "rewind", arena: 1, markId: liveMarks[liveMarks.length - 1]!.id });
+      }
+
+      const liveBufs = s.bufs.filter((b) => isBufLive(s, 0, b));
+      const abaBufs = s.bufs.filter(
+        (b) => b.arenaIdx === 0 && !isBufLive(s, 0, b) && b.depth <= a0.depth && a0.epochAt[b.depth] !== b.gen,
+      );
+      const staleBufs = s.bufs.filter((b) => b.arenaIdx === 0 && !isBufLive(s, 0, b));
+      for (const b of pickUniqueById([
+        liveBufs[0],
+        liveBufs[liveBufs.length - 1],
+        abaBufs[abaBufs.length - 1],
+        staleBufs[staleBufs.length - 1],
+      ])) {
+        acts.push({ op: "read", arena: 0, bufId: b.id, idx: 0 });
+      }
+
+      if (a0.depth === ARENA_MAX_DEPTH || (mode === "random" && a0.depth >= 8 && s.nextMarkId % 3 === 0)) {
+        acts.push({ op: "reset", arena: 0, via: "strict" });
+      }
+      return acts;
+    },
+    step: stepArena,
+    invariants: arenaInvariants(),
   };
 }
 
@@ -340,6 +584,7 @@ function makeArenaTarget(
   ];
   const allArenas: Arena[] = [arenas[0], arenas[1]];
   const bufs = new Map<number, { readonly kind: ElemKind; readonly handle: ArenaBuf<unknown> }>();
+  const marks = new Map<number, ArenaMark & ArenaMarkStruct>();
 
   return {
     name,
@@ -363,6 +608,26 @@ function makeArenaTarget(
         return captureOutcome(() => {
           if (act.via === "managed") ar.reset();
           else inst.arenaResetStrict!(ar);
+          return undefined;
+        });
+      }
+      if (act.op === "mark") {
+        return captureOutcome(() => {
+          const raw = inst.arenaMarkStrict!(ar) as (ArenaMark & ArenaMarkStruct) | undefined;
+          if (raw === undefined) return undefined;
+          marks.set(act.markId, raw);
+          return {
+            arenaId: raw.arenaId,
+            offset: raw.offset,
+            depth: raw.depth,
+            gen: raw.gen,
+          };
+        });
+      }
+      if (act.op === "rewind") {
+        const m = marks.get(act.markId)!;
+        return captureOutcome(() => {
+          inst.arenaRewindStrict!(ar, m);
           return undefined;
         });
       }
@@ -435,6 +700,10 @@ function makeArenaTarget(
           if (rstStrict.kind !== "trap" || rstStrict.code !== "T008") {
             return `disposed arenaResetStrict(A${aIdx}) expected T008, got ${defaultFormat(rstStrict)}`;
           }
+          const markDead = captureOutcome(() => inst.arenaMarkStrict!(ar));
+          if (markDead.kind !== "trap" || markDead.code !== "T008") {
+            return `disposed arenaMarkStrict(A${aIdx}) expected T008, got ${defaultFormat(markDead)}`;
+          }
           continue;
         }
         if (ar.capacity !== s.cap) {
@@ -447,7 +716,6 @@ function makeArenaTarget(
         if (ar.remaining !== wantRem) {
           return `A${aIdx}.remaining=${ar.remaining}, expected ${wantRem}`;
         }
-        // Verify ALL live buffers (including len=0 via arenaViewLen*!) AND all stale/foreign buffers trap T012!
         for (const b of s.bufs) {
           const entry = bufs.get(b.id)!;
           const viewLenRes = captureOutcome(() =>
@@ -459,7 +727,7 @@ function makeArenaTarget(
           );
           if (!isBufLive(s, aIdx, b)) {
             if (viewLenRes.kind !== "trap" || viewLenRes.code !== "T012") {
-              return `A${aIdx} stale/foreign buf#${b.id} (len=${b.len}) view expected T012, got ${defaultFormat(viewLenRes)}`;
+              return `A${aIdx} stale/foreign buf#${b.id} (len=${b.len}, depth=${b.depth}) view expected T012, got ${defaultFormat(viewLenRes)}`;
             }
             continue;
           }
@@ -493,8 +761,8 @@ function makeArenaTarget(
 
 export function registerArenaSuite(getFixtures: () => CompiledMbtFixtures, vt: VitestApi): void {
   const { describe, expect, test } = vt;
-  describe("Suite 3: Arena multi-alignment & generation state machine (C vs Wasm vs Model)", () => {
-    test("exhaustive BFS + seeded random MBT: Arena alignment, zero-len aligned alloc, cap=0, reset generations, cross-arena T012, and zero leaks", () => {
+  describe("Suite 3: Arena multi-alignment, 16-level mark/rewind epoch stack & generation state machine (C vs Wasm vs Model)", () => {
+    test("exhaustive BFS + seeded random MBT: Arena alignment, zero-len aligned alloc, cap=0, mark/rewind, reset generations, cross-arena T012, and zero leaks", () => {
       const fixtures = getFixtures();
       interface ArenaWitnesses {
         outOfSpace: number;
@@ -513,6 +781,9 @@ export function registerArenaSuite(getFixtures: () => CompiledMbtFixtures, vt: V
         postRecreateOps: number;
         nonZeroWriteOk: number;
         oobWriteT002: number;
+        markOk: number;
+        rewindOk: number;
+        rewindT012: number;
       }
       const makeCounter = (): ArenaWitnesses => ({
         outOfSpace: 0,
@@ -531,6 +802,9 @@ export function registerArenaSuite(getFixtures: () => CompiledMbtFixtures, vt: V
         postRecreateOps: 0,
         nonZeroWriteOk: 0,
         oobWriteT002: 0,
+        markOk: 0,
+        rewindOk: 0,
+        rewindT012: 0,
       });
       const trackTarget = (
         name: string,
@@ -556,6 +830,11 @@ export function registerArenaSuite(getFixtures: () => CompiledMbtFixtures, vt: V
               if (a.via === "managed") w.managedReset++;
               else w.strictReset++;
             }
+            if (a.op === "mark" && out.kind === "ok" && out.value !== undefined) w.markOk++;
+            if (a.op === "rewind") {
+              if (out.kind === "ok") w.rewindOk++;
+              else if (out.code === "T012") w.rewindT012++;
+            }
             if (a.op === "alloc" && out.kind === "ok") {
               if (out.value === undefined) {
                 w.outOfSpace++;
@@ -577,7 +856,6 @@ export function registerArenaSuite(getFixtures: () => CompiledMbtFixtures, vt: V
         };
       };
 
-      // Edge case: cap=0 Arena (len=0 allocs succeed at offset=0, any len>0 returns undefined, reset/dispose/T012 hold).
       const cap0W = makeCounter();
       const cap0BfsStats = runExhaustiveMbt(
         makeArenaModel(0, "bfs"),
@@ -585,7 +863,7 @@ export function registerArenaSuite(getFixtures: () => CompiledMbtFixtures, vt: V
           trackTarget("C(Node-API)", fixtures.cAddon, 0, cap0W),
           trackTarget("Wasm", fixtures.wasmAddon, 0, cap0W),
         ],
-        { maxDepth: 3, maxStates: 32, coverEdges: true, maxReplayTraces: 140 },
+        { maxDepth: 3, maxStates: 40, coverEdges: true, maxReplayTraces: 180 },
       );
       expect(cap0BfsStats.leavesTruncated).toBe(false);
       expect(cap0BfsStats.transitionsDropped).toBe(0);
@@ -595,6 +873,8 @@ export function registerArenaSuite(getFixtures: () => CompiledMbtFixtures, vt: V
       expect(cap0W.t008).toBeGreaterThan(0);
       expect(cap0W.recreate).toBeGreaterThan(0);
       expect(cap0W.postRecreateOps).toBeGreaterThan(0);
+      expect(cap0W.markOk).toBeGreaterThan(0);
+      expect(cap0W.rewindOk).toBeGreaterThan(0);
 
       const bfsW = makeCounter();
       const bfsStats = runExhaustiveMbt(
@@ -603,7 +883,7 @@ export function registerArenaSuite(getFixtures: () => CompiledMbtFixtures, vt: V
           trackTarget("C(Node-API)", fixtures.cAddon, 24, bfsW),
           trackTarget("Wasm", fixtures.wasmAddon, 24, bfsW),
         ],
-        { maxDepth: 4, maxStates: 130, coverEdges: true, maxReplayTraces: 1200 },
+        { maxDepth: 4, maxStates: 130, coverEdges: true, maxReplayTraces: 1800 },
       );
       expect(bfsStats.leavesTruncated).toBe(false);
       expect(bfsStats.statesExplored).toBeGreaterThanOrEqual(50);
@@ -614,8 +894,9 @@ export function registerArenaSuite(getFixtures: () => CompiledMbtFixtures, vt: V
       expect(bfsW.managedReset).toBeGreaterThan(0);
       expect(bfsW.strictReset).toBeGreaterThan(0);
       expect(bfsW.zeroLenAlignedPadding).toBeGreaterThan(0);
+      expect(bfsW.markOk).toBeGreaterThan(0);
+      expect(bfsW.rewindOk).toBeGreaterThan(0);
 
-      // cap=27 (not a multiple of 8!) so len=0 i64 alignment padding past offset=24 genuinely overflows cap=27!
       const randW = makeCounter();
       const randStats = runRandomMbt(
         makeArenaModel(27, "random"),
@@ -625,10 +906,10 @@ export function registerArenaSuite(getFixtures: () => CompiledMbtFixtures, vt: V
         ],
         {
           seeds: Array.from({ length: 28 }, (_, i) => 3001 + i),
-          steps: 50,
+          steps: 55,
         },
       );
-      expect(randStats.totalSteps).toBe(28 * 50);
+      expect(randStats.totalSteps).toBe(28 * 55);
       expect(randStats.uniqueStatesVisited).toBeGreaterThan(100);
       expect(randW.allocU8).toBeGreaterThan(0);
       expect(randW.allocI32).toBeGreaterThan(0);
@@ -644,6 +925,144 @@ export function registerArenaSuite(getFixtures: () => CompiledMbtFixtures, vt: V
       expect(randW.strictReset).toBeGreaterThan(0);
       expect(randW.nonZeroWriteOk).toBeGreaterThan(0);
       expect(randW.oobWriteT002).toBeGreaterThan(0);
-    }, 20_000);
+      expect(randW.markOk).toBeGreaterThan(0);
+      expect(randW.rewindOk).toBeGreaterThan(0);
+      expect(randW.rewindT012).toBeGreaterThan(0);
+    }, 25_000);
+
+    test("Suite 3B: 16-level 64-bit Arena.mark/rewind epoch stack BFS + random MBT (depth=16 overflow -> undefined, multi-level skip rewind, ABA same-depth buf & mark T012, outer buf survival)", () => {
+      const fixtures = getFixtures();
+      const w = {
+        depth16Reached: 0,
+        depth16OverflowUndefined: 0,
+        multiLevelSkipRewind: 0,
+        abaSameDepthBufT012: 0,
+        abaSameDepthMarkT012: 0,
+        crossArenaMarkT012: 0,
+        outerBufSurvivesRewind: 0,
+        resetFromDeepMark: 0,
+      };
+
+      const makeTrackedStackTarget = (name: string, addon: NativeAddon) => {
+        let curState = makeArenaMarkStackModel(64, "random").init();
+        const inner = makeArenaTarget(name, addon, 64);
+        return {
+          ...inner,
+          exec(a: ArenaAction) {
+            const before = curState;
+            const { next } = stepArena(before, a);
+            const out = inner.exec(a);
+
+            if (a.op === "mark" && a.arena === 0) {
+              if (out.kind === "ok" && out.value === undefined && before.arenas[0].depth === ARENA_MAX_DEPTH) {
+                w.depth16OverflowUndefined++;
+              } else if (next.arenas[0].depth === ARENA_MAX_DEPTH) {
+                w.depth16Reached++;
+              }
+            }
+            if (a.op === "rewind") {
+              const m = before.marks.find((x) => x.id === a.markId);
+              if (out.kind === "ok" && m) {
+                if (before.arenas[a.arena].depth - next.arenas[a.arena].depth >= 2) {
+                  w.multiLevelSkipRewind++;
+                }
+                if (next.bufs.some((b) => isBufLive(next, a.arena, b) && b.depth <= next.arenas[a.arena].depth)) {
+                  w.outerBufSurvivesRewind++;
+                }
+              } else if (out.kind === "trap" && out.code === "T012" && m) {
+                if (m.arenaIdx !== a.arena) {
+                  w.crossArenaMarkT012++;
+                } else if (m.depth <= before.arenas[a.arena].depth && before.arenas[a.arena].epochAt[m.depth] !== m.gen) {
+                  w.abaSameDepthMarkT012++;
+                }
+              }
+            }
+            if (a.op === "read" && out.kind === "trap" && out.code === "T012") {
+              const b = before.bufs.find((x) => x.id === a.bufId);
+              if (b && b.arenaIdx === a.arena && b.depth <= before.arenas[a.arena].depth && before.arenas[a.arena].epochAt[b.depth] !== b.gen) {
+                w.abaSameDepthBufT012++;
+              }
+            }
+            if (a.op === "reset" && before.arenas[a.arena].depth >= 4 && out.kind === "ok") {
+              w.resetFromDeepMark++;
+            }
+
+            curState = next;
+            return out;
+          },
+        };
+      };
+
+      // BFS with depth=19 reaches depth 0..16, hits depth=16 mark() -> undefined, rewinds across 16 levels, and checks ABA!
+      const bfsStats = runExhaustiveMbt(
+        makeArenaMarkStackModel(64, "bfs"),
+        () => [
+          makeTrackedStackTarget("C(Node-API)", fixtures.cAddon),
+          makeTrackedStackTarget("Wasm", fixtures.wasmAddon),
+        ],
+        { maxDepth: 19, maxStates: 180, coverEdges: true, maxReplayTraces: 450 },
+      );
+      expect(bfsStats.leavesTruncated).toBe(false);
+      expect(bfsStats.maxDepthReached).toBeGreaterThanOrEqual(17);
+      expect(w.depth16Reached).toBeGreaterThan(0);
+      expect(w.depth16OverflowUndefined).toBeGreaterThan(0);
+      expect(w.multiLevelSkipRewind).toBeGreaterThan(0);
+      expect(w.crossArenaMarkT012).toBeGreaterThan(0);
+
+      const randStats = runRandomMbt(
+        makeArenaMarkStackModel(64, "random"),
+        () => [
+          makeTrackedStackTarget("C(Node-API)", fixtures.cAddon),
+          makeTrackedStackTarget("Wasm", fixtures.wasmAddon),
+        ],
+        {
+          seeds: Array.from({ length: 24 }, (_, i) => 3501 + i),
+          steps: 70,
+        },
+      );
+      expect(randStats.totalSteps).toBe(24 * 70);
+      expect(w.abaSameDepthBufT012).toBeGreaterThan(0);
+      expect(w.abaSameDepthMarkT012).toBeGreaterThan(0);
+      expect(w.outerBufSurvivesRewind).toBeGreaterThan(0);
+      expect(w.resetFromDeepMark).toBeGreaterThan(0);
+
+      // Forged ArenaMark / ArenaBuf boundary traps (T012) & corrupted transferred Arena meta validation (T003, 0 leaks) on C & Wasm!
+      for (const addon of [fixtures.cAddon, fixtures.wasmAddon]) {
+        const inst1 = addon.createInstance({ trap });
+        const inst2 = addon.createInstance({ trap });
+        const alloc = createHostAlloc();
+        const ar = inst1.makeArena!(alloc, 32) as Arena;
+        try {
+          const m = inst1.arenaMarkStrict!(ar) as ArenaMark & ArenaMarkStruct;
+          const b = inst1.arenaAllocI32!(ar, 2, 7) as ArenaBuf<number> & ArenaBufStruct;
+          // Forged marks: depth=0, depth=17 (>16), offset > used
+          expect(captureOutcome(() => inst1.arenaRewindStrict!(ar, { arenaId: m.arenaId, offset: 0, depth: 0, gen: 1n }))).toEqual(trapped("T012"));
+          expect(captureOutcome(() => inst1.arenaRewindStrict!(ar, { arenaId: m.arenaId, offset: 0, depth: 17, gen: m.gen }))).toEqual(trapped("T012"));
+          expect(captureOutcome(() => inst1.arenaRewindStrict!(ar, { arenaId: m.arenaId, offset: 99, depth: 1, gen: m.gen }))).toEqual(trapped("T012"));
+          // Forged bufs: depth=17, unaligned i32 offset=1, uint32 end wraparound
+          expect(captureOutcome(() => inst1.arenaViewLenI32!(ar, { arenaId: b.arenaId, offset: 0, length: 1, depth: 17, gen: b.gen }))).toEqual(trapped("T012"));
+          expect(captureOutcome(() => inst1.arenaViewLenI32!(ar, { arenaId: b.arenaId, offset: 1, length: 1, depth: b.depth, gen: b.gen }))).toEqual(trapped("T012"));
+          expect(captureOutcome(() => inst1.arenaViewLenI32!(ar, { arenaId: b.arenaId, offset: 0xfffffffc, length: 2, depth: b.depth, gen: b.gen }))).toEqual(trapped("T012"));
+        } finally {
+          ar.dispose();
+        }
+        // Corrupted Arena transfer tokens (zeroed meta, non-monotonic epoch_at, epoch_at > next_gen, id===0) must trap T003 with 0 leaks!
+        const metaMutators: readonly ((tok: Record<string, unknown>, dv: DataView) => void)[] = [
+          (_t, dv) => { for (let i = 0; i < 144; i++) dv.setUint8(i, 0); }, // zeroed meta (next_gen=0, epoch_at=0)
+          (_t, dv) => { dv.setBigUint64(16, dv.getBigUint64(8, true), true); }, // epoch_at[1] == epoch_at[0] (non-strictly increasing)
+          (_t, dv) => { dv.setBigUint64(16, dv.getBigUint64(0, true) + 5n, true); }, // epoch_at[1] > next_gen
+          (t) => { t.id = 0; }, // id === 0
+        ];
+        for (const mutate of metaMutators) {
+          const a = inst1.makeArena!(alloc, 32) as Arena;
+          inst1.arenaMarkStrict!(a);
+          const tok = inst1[PACK_HANDLE_SYMBOL]!(a, []) as Record<string, unknown>;
+          mutate(tok, new DataView(tok.buf as ArrayBuffer));
+          expect(captureOutcome(() => inst2[UNPACK_HANDLE_SYMBOL]!(tok))).toEqual(trapped("T003"));
+        }
+        expect(checkAllocAccounting(inst1, 0)).toBeUndefined();
+        expect(checkAllocAccounting(inst2, 0)).toBeUndefined();
+      }
+    }, 25_000);
   });
 }

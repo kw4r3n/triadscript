@@ -1106,6 +1106,22 @@ export function registerEngineSelfTests(vt: VitestApi): void {
               return ok(undefined);
             }
             if (!p.alive) return trapped("T008");
+            if (a.op === "clear") {
+              for (let i = 0; i < cap; i++) {
+                if (p.occ[i]) {
+                  p.occ[i] = false;
+                  p.gens[i] = p.gens[i]! + 1;
+                  p.freeStack.push(i);
+                }
+              }
+              return ok(undefined);
+            }
+            if (a.op === "firstHandle") {
+              for (let i = 0; i < cap; i++) {
+                if (p.occ[i]) return ok({ poolId: p.poolId, index: i, gen: p.gens[i]! });
+              }
+              return ok(undefined);
+            }
             if (a.op === "insert") {
               if (p.freeStack.length === 0) return ok(undefined);
               const index = p.freeStack.pop()!;
@@ -1117,6 +1133,13 @@ export function registerEngineSelfTests(vt: VitestApi): void {
               return ok(h);
             }
             const h = handles.get(a.tok)!;
+            if (a.op === "nextHandle") {
+              if (h.poolId !== p.poolId || h.index >= cap || h.gen === 0) return trapped("T011");
+              for (let i = h.index + 1; i < cap; i++) {
+                if (p.occ[i]) return ok({ poolId: p.poolId, index: i, gen: p.gens[i]! });
+              }
+              return ok(undefined);
+            }
             const valid = h.poolId === p.poolId && p.occ[h.index] && p.gens[h.index] === h.gen;
             if (a.op === "has") return ok(valid);
             if (a.op === "get" && bug === "aba-get") {
@@ -1178,25 +1201,36 @@ export function registerEngineSelfTests(vt: VitestApi): void {
         }),
       );
       expect(abaRandErr.failure.kind).toBe("outcome-mismatch");
-      expect(abaRandErr.failure.trace.map((t) => t.action.op)).toEqual(["insert", "remove", "insert", "get"]);
+      const abaRandOps = abaRandErr.failure.trace.map((t) => t.action.op);
+      expect(abaRandOps.length).toBe(4);
+      expect(abaRandOps[0]).toBe("insert");
+      expect(["remove", "clear"]).toContain(abaRandOps[1]);
+      expect(abaRandOps[2]).toBe("insert");
+      expect(abaRandOps[3]).toBe("get");
 
       // 7. Arena(cap=27, random) shrinks an injected non-zero write bug cleanly to 3 steps thanks to explicit bufId!
       const makeBuggyArenaTarget = (): MbtTarget<ArenaState, ArenaAction, ArenaOutcome> => {
-        const ars = [
-          { alive: true, id: 1, off: 0, gen: 1n },
-          { alive: true, id: 2, off: 0, gen: 1n },
-        ];
+        const mkAr = (id: number) => {
+          const epochAt = Array.from({ length: 17 }, () => 0n);
+          epochAt[0] = 1n;
+          return { alive: true, id, off: 0, depth: 0, nextGen: 1n, epochAt };
+        };
+        const ars = [mkAr(1), mkAr(2)];
         let nextId = 3;
         const bufs = new Map<
           number,
-          { arenaIdx: 0 | 1; arenaId: number; gen: bigint; len: number; vals: (number | bigint)[] }
+          { arenaIdx: 0 | 1; arenaId: number; depth: number; gen: bigint; offset: number; len: number; sz: number; vals: (number | bigint)[] }
+        >();
+        const marks = new Map<
+          number,
+          { arenaIdx: 0 | 1; arenaId: number; offset: number; depth: number; gen: bigint }
         >();
         const lay = { u8: [1, 1], i32: [4, 4], i64: [8, 8] } as const;
         return {
           name: "BuggyArenaWrite",
           exec(act) {
             if (act.op === "recreate") {
-              ars[act.arena] = { alive: true, id: nextId++, off: 0, gen: 1n };
+              ars[act.arena] = mkAr(nextId++);
               return ok(undefined);
             }
             const a = ars[act.arena]!;
@@ -1207,7 +1241,26 @@ export function registerEngineSelfTests(vt: VitestApi): void {
             if (!a.alive) return trapped("T008");
             if (act.op === "reset") {
               a.off = 0;
-              a.gen += 1n;
+              a.depth = 0;
+              a.nextGen += 1n;
+              a.epochAt[0] = a.nextGen;
+              return ok(undefined);
+            }
+            if (act.op === "mark") {
+              if (a.depth >= 16) return ok(undefined);
+              a.depth += 1;
+              a.nextGen += 1n;
+              a.epochAt[a.depth] = a.nextGen;
+              marks.set(act.markId, { arenaIdx: act.arena, arenaId: a.id, offset: a.off, depth: a.depth, gen: a.nextGen });
+              return ok({ arenaId: a.id, offset: a.off, depth: a.depth, gen: a.nextGen });
+            }
+            if (act.op === "rewind") {
+              const m = marks.get(act.markId)!;
+              if (m.arenaIdx !== act.arena || m.arenaId !== a.id || m.depth === 0 || m.depth > a.depth || m.offset > a.off || a.epochAt[m.depth] !== m.gen) {
+                return trapped("T012");
+              }
+              a.off = m.offset;
+              a.depth = m.depth - 1;
               return ok(undefined);
             }
             if (act.op === "alloc") {
@@ -1216,17 +1269,29 @@ export function registerEngineSelfTests(vt: VitestApi): void {
               const end = aligned + act.len * sz;
               if (end > 27) return ok(undefined);
               a.off = end;
+              const gen = a.epochAt[a.depth]!;
               bufs.set(act.bufId, {
                 arenaIdx: act.arena,
                 arenaId: a.id,
-                gen: a.gen,
+                depth: a.depth,
+                gen,
+                offset: aligned,
                 len: act.len,
+                sz,
                 vals: Array.from({ length: act.len }, () => act.init),
               });
-              return ok({ arenaId: a.id, offset: aligned, length: act.len, depth: 0, gen: a.gen });
+              return ok({ arenaId: a.id, offset: aligned, length: act.len, depth: a.depth, gen });
             }
             const b = bufs.get(act.bufId)!;
-            if (b.arenaIdx !== act.arena || b.arenaId !== a.id || b.gen !== a.gen) return trapped("T012");
+            if (
+              b.arenaIdx !== act.arena ||
+              b.arenaId !== a.id ||
+              b.depth > a.depth ||
+              a.epochAt[b.depth] !== b.gen ||
+              b.offset + b.len * b.sz > a.off
+            ) {
+              return trapped("T012");
+            }
             if (act.idx >= b.len) return trapped("T002");
             if (act.op === "write") {
               // INJECTED BUG: non-zero idx write corrupts index 0!

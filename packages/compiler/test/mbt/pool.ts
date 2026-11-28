@@ -46,6 +46,9 @@ export type PoolAction =
   | { readonly op: "get"; readonly pool: 0 | 1; readonly via: "managed" | "strict"; readonly tok: number }
   | { readonly op: "set"; readonly pool: 0 | 1; readonly via: "managed" | "strict"; readonly tok: number; readonly val: number }
   | { readonly op: "remove"; readonly pool: 0 | 1; readonly via: "managed" | "strict"; readonly tok: number }
+  | { readonly op: "clear"; readonly pool: 0 | 1; readonly via: "managed" | "strict" }
+  | { readonly op: "firstHandle"; readonly pool: 0 | 1; readonly via: "managed" | "strict" }
+  | { readonly op: "nextHandle"; readonly pool: 0 | 1; readonly via: "managed" | "strict"; readonly tok: number }
   | { readonly op: "dispose"; readonly pool: 0 | 1 }
   | { readonly op: "recreate"; readonly pool: 0 | 1 };
 
@@ -123,7 +126,7 @@ export function makePoolModel(
     },
     isActionEnabled(s, a) {
       if (a.op === "recreate") return !s.pools[a.pool].alive;
-      if (a.op === "dispose") return true;
+      if (a.op === "dispose" || a.op === "clear" || a.op === "firstHandle") return true;
       if (a.op === "insert") return !s.tokens.some((t) => t.id === a.tokId);
       return s.tokens.some((t) => t.id === a.tok);
     },
@@ -180,15 +183,25 @@ export function makePoolModel(
             }
             acts.push({ op: "set", pool: p, via: altVia, tok: tok.id, val: vals[(tok.id + 1) % vals.length]! });
             acts.push({ op: "remove", pool: p, via: altVia, tok: tok.id });
+            acts.push({ op: "nextHandle", pool: p, via: altVia, tok: tok.id });
             if (s.cap === 0 && p === 0 && altVia === "managed") {
               acts.push({ op: "has", pool: p, via: "strict", tok: tok.id });
               acts.push({ op: "set", pool: p, via: "strict", tok: tok.id, val: vals[(tok.id + 1) % vals.length]! });
               acts.push({ op: "remove", pool: p, via: "strict", tok: tok.id });
+              acts.push({ op: "nextHandle", pool: p, via: "strict", tok: tok.id });
             }
+          }
+          const iterVia = (s.nextTokenId + p) % 2 === 0 ? "managed" : "strict";
+          acts.push({ op: "firstHandle", pool: p, via: iterVia });
+          acts.push({ op: "clear", pool: p, via: iterVia });
+          if (mode === "random") {
+            acts.push({ op: "firstHandle", pool: p, via: iterVia === "managed" ? "strict" : "managed" });
+            acts.push({ op: "clear", pool: p, via: iterVia === "managed" ? "strict" : "managed" });
           }
         } else if (s.tokens.length > 0) {
           // Dead pool in BFS: still probe one handle op for T008 without redundant blowup.
           acts.push({ op: "get", pool: p, via: "managed", tok: s.tokens[s.tokens.length - 1]!.id });
+          acts.push({ op: "clear", pool: p, via: "strict" });
         }
         if (pm.alive || mode === "random") {
           acts.push({ op: "dispose", pool: p });
@@ -218,6 +231,45 @@ export function makePoolModel(
       }
       if (!pm.alive) {
         return { next: s, outcome: trapped("T008") };
+      }
+      if (a.op === "clear") {
+        const live = liveTokensFor(s, a.pool);
+        if (live.length === 0) return { next: s, outcome: ok(undefined) };
+        const liveIdxSet = new Set(live.map((t) => t.index));
+        const nextGens = [...pm.gens];
+        const nextFree = [...pm.freeStack];
+        for (let i = 0; i < s.cap; i++) {
+          if (liveIdxSet.has(i)) {
+            nextGens[i] = pm.gens[i]! + 1;
+            nextFree.push(i);
+          }
+        }
+        const nextPools: [PoolOneModel, PoolOneModel] = [s.pools[0], s.pools[1]];
+        nextPools[a.pool] = { ...pm, gens: nextGens, freeStack: nextFree };
+        const nextTokens = s.tokens.map((t) =>
+          t.poolIdx === a.pool && t.poolId === pm.poolId && t.alive ? { ...t, alive: false } : t,
+        );
+        return { next: { ...s, pools: nextPools, tokens: nextTokens }, outcome: ok(undefined) };
+      }
+      if (a.op === "firstHandle") {
+        const live = liveTokensFor(s, a.pool).slice().sort((x, y) => x.index - y.index);
+        if (live.length === 0) return { next: s, outcome: ok(undefined) };
+        const first = live[0]!;
+        return { next: s, outcome: ok({ poolId: first.poolId, index: first.index, gen: first.gen }) };
+      }
+      if (a.op === "nextHandle") {
+        const tok = s.tokens.find((t) => t.id === a.tok);
+        // nextHandle accepts a removed/stale-gen handle from the SAME pool (remove-during-iteration),
+        // trapping T011 only when poolId mismatches, index >= cap, or gen === 0.
+        if (!tok || tok.poolId !== pm.poolId || tok.index >= s.cap || tok.gen === 0) {
+          return { next: s, outcome: trapped("T011") };
+        }
+        const nextLive = liveTokensFor(s, a.pool)
+          .filter((t) => t.index > tok.index)
+          .sort((x, y) => x.index - y.index);
+        if (nextLive.length === 0) return { next: s, outcome: ok(undefined) };
+        const nxt = nextLive[0]!;
+        return { next: s, outcome: ok({ poolId: nxt.poolId, index: nxt.index, gen: nxt.gen }) };
       }
       if (a.op === "insert") {
         if (pm.freeStack.length === 0) {
@@ -315,6 +367,12 @@ export function makePoolModel(
           return `P${a.pool}.set[${a.via}](h${a.tok}, ${a.val})`;
         case "remove":
           return `P${a.pool}.remove[${a.via}](h${a.tok})`;
+        case "clear":
+          return `P${a.pool}.clear[${a.via}]()`;
+        case "firstHandle":
+          return `P${a.pool}.firstHandle[${a.via}]()`;
+        case "nextHandle":
+          return `P${a.pool}.nextHandle[${a.via}](h${a.tok})`;
         case "dispose":
           return `P${a.pool}.dispose()`;
         case "recreate":
@@ -362,6 +420,22 @@ function makePoolTarget(
           return undefined;
         });
       }
+      if (a.op === "clear") {
+        return captureOutcome(() => {
+          if (a.via === "managed") p.clear();
+          else inst.poolClearStrict!(p);
+          return undefined;
+        });
+      }
+      if (a.op === "firstHandle") {
+        return captureOutcome(() => {
+          const raw = (
+            a.via === "managed" ? p.firstHandle() : inst.poolFirstHandleStrict!(p)
+          ) as (Handle<number> & PoolHandleStruct) | undefined;
+          if (raw === undefined) return undefined;
+          return { poolId: raw.poolId, index: raw.index, gen: raw.gen };
+        });
+      }
       if (a.op === "insert") {
         return captureOutcome(() => {
           const h = (
@@ -397,6 +471,15 @@ function makePoolTarget(
           return undefined;
         });
       }
+      if (a.op === "nextHandle") {
+        return captureOutcome(() => {
+          const raw = (
+            a.via === "managed" ? p.nextHandle(h) : inst.poolNextHandleStrict!(p, h)
+          ) as (Handle<number> & PoolHandleStruct) | undefined;
+          if (raw === undefined) return undefined;
+          return { poolId: raw.poolId, index: raw.index, gen: raw.gen };
+        });
+      }
       return captureOutcome(() =>
         a.via === "managed" ? p.remove(h) : (inst.poolRemoveStrict!(p, h) as number),
       );
@@ -417,12 +500,39 @@ function makePoolTarget(
           if (capRes.kind !== "trap" || capRes.code !== "T008") {
             return `disposed P${pIdx}.capacity expected T008, got ${defaultFormat(capRes)}`;
           }
+          const clrRes = captureOutcome(() => p.clear());
+          if (clrRes.kind !== "trap" || clrRes.code !== "T008") {
+            return `disposed P${pIdx}.clear() expected T008, got ${defaultFormat(clrRes)}`;
+          }
+          const fhRes = captureOutcome(() => p.firstHandle());
+          if (fhRes.kind !== "trap" || fhRes.code !== "T008") {
+            return `disposed P${pIdx}.firstHandle() expected T008, got ${defaultFormat(fhRes)}`;
+          }
           continue;
         }
         const expectedLive = liveTokensFor(s, pIdx);
         if (p.capacity !== s.cap) return `P${pIdx}.capacity=${p.capacity}, expected ${s.cap}`;
         if (p.length !== expectedLive.length) {
           return `P${pIdx}.length=${p.length}, expected ${expectedLive.length}`;
+        }
+        // Full firstHandle -> nextHandle traversal must yield exact live handles in ascending slot index order!
+        const sortedExpected = expectedLive.slice().sort((x, y) => x.index - y.index);
+        const traversed: PoolHandleStruct[] = [];
+        let cur = p.firstHandle() as (Handle<number> & PoolHandleStruct) | undefined;
+        while (cur !== undefined) {
+          traversed.push({ poolId: cur.poolId, index: cur.index, gen: cur.gen });
+          if (traversed.length > s.cap) return `P${pIdx} firstHandle/nextHandle cycle detected`;
+          cur = p.nextHandle(cur) as (Handle<number> & PoolHandleStruct) | undefined;
+        }
+        if (traversed.length !== sortedExpected.length) {
+          return `P${pIdx} traversal len=${traversed.length}, expected ${sortedExpected.length}`;
+        }
+        for (let i = 0; i < sortedExpected.length; i++) {
+          const got = traversed[i]!;
+          const want = sortedExpected[i]!;
+          if (got.poolId !== want.poolId || got.index !== want.index || got.gen !== want.gen) {
+            return `P${pIdx} traversal[${i}]=${defaultFormat(got)}, expected {poolId:${want.poolId},index:${want.index},gen:${want.gen}}`;
+          }
         }
         // Every token ever issued must agree on has(), live get() values, and stale/foreign get() -> T011!
         for (const tok of s.tokens) {
@@ -471,6 +581,14 @@ export function registerPoolSuite(getFixtures: () => CompiledMbtFixtures, vt: Vi
         get: number;
         set: number;
         remove: number;
+        clearNonEmpty: number;
+        clearEmpty: number;
+        firstHandleSome: number;
+        firstHandleNone: number;
+        nextHandleSome: number;
+        nextHandleNone: number;
+        nextHandleAfterRemove: number;
+        nextHandleT011: number;
         strictHandleOps: number;
         managedHandleOps: number;
         recreate: number;
@@ -487,6 +605,14 @@ export function registerPoolSuite(getFixtures: () => CompiledMbtFixtures, vt: Vi
         get: 0,
         set: 0,
         remove: 0,
+        clearNonEmpty: 0,
+        clearEmpty: 0,
+        firstHandleSome: 0,
+        firstHandleNone: 0,
+        nextHandleSome: 0,
+        nextHandleNone: 0,
+        nextHandleAfterRemove: 0,
+        nextHandleT011: 0,
         strictHandleOps: 0,
         managedHandleOps: 0,
         recreate: 0,
@@ -531,7 +657,28 @@ export function registerPoolSuite(getFixtures: () => CompiledMbtFixtures, vt: Vi
               const m = tokMeta.get(a.tok);
               if (m) liveSlotGen[a.pool].delete(m.index);
             }
-            if (a.op === "has" || a.op === "get" || a.op === "set" || a.op === "remove") {
+            if (a.op === "clear" && out.kind === "ok") {
+              if (liveSlotGen[a.pool].size > 0) w.clearNonEmpty++;
+              else w.clearEmpty++;
+              liveSlotGen[a.pool].clear();
+            }
+            if (a.op === "firstHandle" && out.kind === "ok") {
+              if (out.value !== undefined) w.firstHandleSome++;
+              else w.firstHandleNone++;
+            }
+            if (a.op === "nextHandle") {
+              if (out.kind === "ok") {
+                if (out.value !== undefined) w.nextHandleSome++;
+                else w.nextHandleNone++;
+                const m = tokMeta.get(a.tok);
+                if (m && m.poolIdx === a.pool && m.poolId === curPoolId[a.pool] && liveSlotGen[a.pool].get(m.index) !== m.gen) {
+                  w.nextHandleAfterRemove++;
+                }
+              } else if (out.code === "T011") {
+                w.nextHandleT011++;
+              }
+            }
+            if (a.op === "has" || a.op === "get" || a.op === "set" || a.op === "remove" || a.op === "nextHandle") {
               if (a.via === "strict") w.strictHandleOps++;
               else w.managedHandleOps++;
             }
@@ -582,9 +729,12 @@ export function registerPoolSuite(getFixtures: () => CompiledMbtFixtures, vt: Vi
       expect(cap0W.t008).toBeGreaterThan(0);
       expect(cap0W.recreate).toBeGreaterThan(0);
       expect(cap0W.postRecreateOps).toBeGreaterThan(0);
+      expect(cap0W.clearEmpty).toBeGreaterThan(0);
+      expect(cap0W.firstHandleNone).toBeGreaterThan(0);
+      expect(cap0W.nextHandleT011).toBeGreaterThan(0);
 
-      // Cap=2 BFS (depth 5): reaches ABA re-occupancy (insert->remove->insert->stale T011) AND
-      // recreated-pool occupied-slot old-poolId T011 (insert->dispose->recreate->insert->old T011) with 100% replay!
+      // Cap=2 BFS (depth 5): reaches ABA re-occupancy (insert->remove->insert->stale T011),
+      // Pool.clear/firstHandle/nextHandle (incl. remove-during-iteration), AND recreated-pool old-poolId T011!
       const bfsW = makeCounter();
       const bfsStats = runExhaustiveMbt(
         makePoolModel(2, "bfs"),
@@ -592,7 +742,7 @@ export function registerPoolSuite(getFixtures: () => CompiledMbtFixtures, vt: Vi
           trackTarget("C(Node-API)", fixtures.cAddon, 2, bfsW),
           trackTarget("Wasm", fixtures.wasmAddon, 2, bfsW),
         ],
-        { maxDepth: 5, maxStates: 160, coverEdges: true, maxReplayTraces: 650 },
+        { maxDepth: 5, maxStates: 160, coverEdges: true, maxReplayTraces: 900 },
       );
       expect(bfsStats.leavesTruncated).toBe(false);
       expect(bfsStats.statesExplored).toBeGreaterThanOrEqual(120);
@@ -606,6 +756,14 @@ export function registerPoolSuite(getFixtures: () => CompiledMbtFixtures, vt: Vi
       expect(bfsW.full).toBeGreaterThan(0);
       expect(bfsW.t011).toBeGreaterThan(0);
       expect(bfsW.t008).toBeGreaterThan(0);
+      expect(bfsW.clearNonEmpty).toBeGreaterThan(0);
+      expect(bfsW.clearEmpty).toBeGreaterThan(0);
+      expect(bfsW.firstHandleSome).toBeGreaterThan(0);
+      expect(bfsW.firstHandleNone).toBeGreaterThan(0);
+      expect(bfsW.nextHandleSome).toBeGreaterThan(0);
+      expect(bfsW.nextHandleNone).toBeGreaterThan(0);
+      expect(bfsW.nextHandleAfterRemove).toBeGreaterThan(0);
+      expect(bfsW.nextHandleT011).toBeGreaterThan(0);
 
       const randW = makeCounter();
       const randStats = runRandomMbt(
@@ -615,11 +773,11 @@ export function registerPoolSuite(getFixtures: () => CompiledMbtFixtures, vt: Vi
           trackTarget("Wasm", fixtures.wasmAddon, 3, randW),
         ],
         {
-          seeds: Array.from({ length: 20 }, (_, i) => 1001 + i),
-          steps: 45,
+          seeds: Array.from({ length: 24 }, (_, i) => 1001 + i),
+          steps: 50,
         },
       );
-      expect(randStats.totalSteps).toBe(20 * 45);
+      expect(randStats.totalSteps).toBe(24 * 50);
       expect(randStats.uniqueStatesVisited).toBeGreaterThan(100);
       expect(randW.full).toBeGreaterThan(0);
       expect(randW.t011).toBeGreaterThan(0);
@@ -627,6 +785,33 @@ export function registerPoolSuite(getFixtures: () => CompiledMbtFixtures, vt: Vi
       expect(randW.t008).toBeGreaterThan(0);
       expect(randW.abaReuse).toBeGreaterThan(0);
       expect(randW.recreate).toBeGreaterThan(0);
-    }, 20_000);
+      expect(randW.clearNonEmpty).toBeGreaterThan(0);
+      expect(randW.firstHandleSome).toBeGreaterThan(0);
+      expect(randW.nextHandleSome).toBeGreaterThan(0);
+      expect(randW.nextHandleAfterRemove).toBeGreaterThan(0);
+      expect(randW.nextHandleT011).toBeGreaterThan(0);
+
+      // Forged Pool handles on a live non-empty Pool: gen===0, index===cap, and index===UINT32_MAX must trap T011 on both managed & strict!
+      for (const addon of [fixtures.cAddon, fixtures.wasmAddon]) {
+        const inst = addon.createInstance({ trap });
+        const alloc = createHostAlloc();
+        const p = inst.makePool!(alloc, 3) as Pool<number>;
+        try {
+          const h0 = p.insert(10) as Handle<number> & PoolHandleStruct;
+          const forged = [
+            { poolId: h0.poolId, index: h0.index, gen: 0 },
+            { poolId: h0.poolId, index: 3, gen: 1 },
+            { poolId: h0.poolId, index: 0xffffffff, gen: 1 },
+          ] as unknown as (Handle<number> & PoolHandleStruct)[];
+          for (const fh of forged) {
+            expect(captureOutcome(() => p.nextHandle(fh))).toEqual(trapped("T011"));
+            expect(captureOutcome(() => inst.poolNextHandleStrict!(p, fh))).toEqual(trapped("T011"));
+          }
+        } finally {
+          p.dispose();
+        }
+        expect(checkAllocAccounting(inst, 0)).toBeUndefined();
+      }
+    }, 25_000);
   });
 }

@@ -61,7 +61,9 @@ export {
 } from "./emit-managed.ts";
 export {
   compareDifferentialBackendRuns,
+  createAllocBudgetController,
   runTestFile,
+  type AllocBudgetController,
   type BackendTestRun,
   type BackendTestSnapshot,
   type RunTestFileOptions,
