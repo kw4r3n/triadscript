@@ -1084,7 +1084,7 @@ function checkVarDeclList(env: BodyCheckEnv, vdl: ts.VariableDeclarationList): v
       for (const el of obp.elements) {
         if (el.dotDotDotToken) {
           env.ctx.emitStrict(
-            uInit.ownedStruct ? "E3003" : "E4002",
+            "E3003",
             errSite(env, el),
             "Rest pattern ('...') is not allowed in strict/rt destructuring",
           );
@@ -1098,7 +1098,7 @@ function checkVarDeclList(env: BodyCheckEnv, vdl: ts.VariableDeclarationList): v
         }
         if (!el.name || el.name.kind !== SyntaxKind.Identifier) {
           env.ctx.emitStrict(
-            uInit.ownedStruct ? "E3003" : "E4002",
+            "E3003",
             errSite(env, el.name ?? el),
             "Nested destructuring is not allowed in strict/rt; use flat '{ a, b } = ...'",
           );
@@ -1171,7 +1171,7 @@ function checkVarDeclList(env: BodyCheckEnv, vdl: ts.VariableDeclarationList): v
         bindings.push({ fieldName, localName, type: field.type, element: el });
         declareVar(env, localName, field.type, isConst);
       }
-      if (!hasInvalid && uInit.ownedStruct && extractedOwned.size > 0) {
+      if (!hasInvalid && extractedOwned.size > 0) {
         const missing = uInit.fields.filter((f) => !boundFields.has(f.name));
         if (missing.length > 0) {
           env.ctx.emitStrict(
@@ -1509,12 +1509,24 @@ function checkStmt(env: BodyCheckEnv, stmt: ts.Statement, isLeadingPrologue: boo
         checkExpr(env, fs.condition, BOOL_T);
         condNarr = extractNarrowing(env, fs.condition);
       }
-      if (fs.incrementor) checkExpr(env, fs.incrementor, undefined);
       pushScope(env);
       if (condNarr && condNarr.thenNarrow.size > 0) applyNarrowings(env, condNarr.thenNarrow);
       checkStmt(env, fs.statement, false);
       const bodyMutated = popScope(env);
       for (const v of bodyMutated) clearNarrowing(env, v);
+      if (fs.incrementor) {
+        const incNarr = new Map<string, StrictType>();
+        if (condNarr) {
+          for (const [k, v] of condNarr.thenNarrow) {
+            if (!bodyMutated.has(k)) incNarr.set(k, v);
+          }
+        }
+        pushScope(env);
+        if (incNarr.size > 0) applyNarrowings(env, incNarr);
+        checkExpr(env, fs.incrementor, undefined);
+        const incMutated = popScope(env);
+        for (const v of incMutated) clearNarrowing(env, v);
+      }
       const outerMutated = popScope(env);
       for (const v of outerMutated) clearNarrowing(env, v);
       return;

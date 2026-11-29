@@ -291,8 +291,14 @@ function collectInterfaceHierarchy(
             expansionStack: baseStack,
           });
           if (aliasTy.k === "error") return false;
-          if (aliasTy.k !== "record") {
-            ctx.emitStrict("E4002", rNode, `Interface '${curSym.name}' extends non-record type '${baseSym.name}'`);
+          if (aliasTy.k !== "record" || aliasTy.ownedStruct) {
+            ctx.emitStrict(
+              "E4002",
+              rNode,
+              aliasTy.k === "record"
+                ? `Interface '${curSym.name}' cannot extend OwnedStruct '${baseSym.name}'`
+                : `Interface '${curSym.name}' extends non-record type '${baseSym.name}'`,
+            );
             return false;
           }
           for (const f of aliasTy.fields) fields.set(f.name, f);
@@ -307,6 +313,33 @@ function collectInterfaceHierarchy(
         fields,
       )
     ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function validateOwnedStructFields(
+  ctx: StrictCheckContext,
+  fields: readonly StrictField[],
+  reportNode: Node,
+  typeMsgPrefix = "OwnedStruct",
+): boolean {
+  for (const f of fields) {
+    if (RESERVED_OWNED_STRUCT_PROPS.has(f.name)) {
+      ctx.emitStrict(
+        "E4002",
+        reportNode,
+        `OwnedStruct field name '${f.name}' is reserved for native handle prototype methods`,
+      );
+      return false;
+    }
+    if (!isValidOwnedStructFieldType(f.type)) {
+      ctx.emitStrict(
+        "E4002",
+        reportNode,
+        `${typeMsgPrefix} field '${f.name}' has invalid type '${formatStrictType(f.type)}'`,
+      );
       return false;
     }
   }
@@ -466,16 +499,7 @@ function resolveCoreTypeRef(
       ctx.emitStrict("E4002", rNode, `'OwnedStruct<T>' requires a struct/record type (got '${formatStrictType(inner)}')`);
       return ERR_T;
     }
-    for (const f of inner.fields) {
-      if (RESERVED_OWNED_STRUCT_PROPS.has(f.name)) {
-        ctx.emitStrict(
-          "E4002",
-          rNode,
-          `OwnedStruct field name '${f.name}' is reserved for native handle prototype methods`,
-        );
-        return ERR_T;
-      }
-    }
+    if (!validateOwnedStructFields(ctx, inner.fields, rNode)) return ERR_T;
     return { ...inner, ownedStruct: true };
   }
   if (name === "Ref" || name === "Mut") {
@@ -524,16 +548,7 @@ function resolveTypeRef(
         return ERR_T;
       }
       if (tctx.allowOwnedStructBody && tp.k === "record") {
-        for (const f of tp.fields) {
-          if (RESERVED_OWNED_STRUCT_PROPS.has(f.name)) {
-            ctx.emitStrict(
-              "E4002",
-              tctx.reportNode,
-              `OwnedStruct field name '${f.name}' is reserved for native handle prototype methods`,
-            );
-            return ERR_T;
-          }
-        }
+        if (!validateOwnedStructFields(ctx, tp.fields, tctx.reportNode)) return ERR_T;
       }
       return tp;
     }
@@ -1014,6 +1029,13 @@ export function parseFnSig(
         const tpByName = new Map<string, StrictType>(tparams.map((tp) => [tp.name, tparamT(tp.name, tp.id)]));
         const inferredRet = ctx.hooks.checkFnBody(ctx, fn, sig, new Map(), tpByName, false);
         if (inThisFile) ctx.checkedBodyFns.add(fn);
+        if (inThisFile && (inferredRet.k === "alloc" || inferredRet.k === "ffi")) {
+          ctx.emitStrict(
+            "E4002",
+            fn,
+            `Strict/rt function cannot return capability '${inferredRet.k === "alloc" ? "Alloc" : "Ffi"}'`,
+          );
+        }
         if (inThisFile && strictLayer === "rt" && isOwnedStrictType(inferredRet)) {
           ctx.emitStrict(
             "E4004",
@@ -1367,25 +1389,11 @@ export function validateInstantiatedType(
       }
       return validateInstantiatedType(ctx, t.inner, reportNode);
     case "record":
+      if (t.ownedStruct) {
+        if (!validateOwnedStructFields(ctx, t.fields, reportNode, "Instantiated OwnedStruct")) return false;
+      }
       for (const f of t.fields) {
-        if (t.ownedStruct) {
-          if (RESERVED_OWNED_STRUCT_PROPS.has(f.name)) {
-            ctx.emitStrict(
-              "E4002",
-              reportNode,
-              `OwnedStruct field name '${f.name}' is reserved for native handle prototype methods`,
-            );
-            return false;
-          }
-          if (!isValidOwnedStructFieldType(f.type)) {
-            ctx.emitStrict(
-              "E4002",
-              reportNode,
-              `Instantiated OwnedStruct field '${f.name}' has invalid type '${formatStrictType(f.type)}'`,
-            );
-            return false;
-          }
-        } else if (!isCopyStrictType(f.type)) {
+        if (!t.ownedStruct && !isCopyStrictType(f.type)) {
           ctx.emitStrict(
             "E4002",
             reportNode,
@@ -1433,7 +1441,20 @@ export function validateInstantiatedType(
       }
       return validateInstantiatedType(ctx, t.ok, reportNode) && validateInstantiatedType(ctx, t.err, reportNode);
     case "taggedUnion":
-      return t.variants.every((v) => v.fields.every((f) => validateInstantiatedType(ctx, f.type, reportNode)));
+      for (const v of t.variants) {
+        for (const f of v.fields) {
+          if (!isCopyStrictType(f.type)) {
+            ctx.emitStrict(
+              "E4002",
+              reportNode,
+              `Instantiated tagged union variant '${v.tag}' field '${f.name}' must be Copy (got '${formatStrictType(f.type)}')`,
+            );
+            return false;
+          }
+          if (!validateInstantiatedType(ctx, f.type, reportNode)) return false;
+        }
+      }
+      return true;
     default:
       return true;
   }

@@ -341,10 +341,29 @@ export function getFunctionDeclUnsafe(fn: ts.FunctionDeclaration): boolean {
   return scanLeadingDirectives(fn.body.statements).unsafeStmt !== undefined;
 }
 
+export function formatMonoKey(fnDecl: ts.FunctionDeclaration, argsKey?: string): string {
+  const name = fnDecl.name?.text ?? "anon";
+  const loc = getFnLocationKey(fnDecl);
+  return argsKey ? `${name}<${argsKey}>@${loc}` : `${name}@${loc}`;
+}
+
 export function getFnLocationKey(fn: ts.FunctionDeclaration): string {
   const sf = getSourceFileOf(fn);
   const canon = sf?.fileName ? safeRealpath(sf.fileName) : sf?.path || "";
   return `${canon}:${fn.pos}`;
+}
+
+export function isAmbientDefaultLibIdInHost(
+  host: TsProjectHost,
+  node: Node,
+  expectedName: string,
+): boolean {
+  const inner = unwrapParens(node);
+  if (inner.kind !== SyntaxKind.Identifier || (inner as ts.Identifier).text !== expectedName) {
+    return false;
+  }
+  const sym = host.getSymbolAtLocation(inner);
+  return sym !== undefined && host.hasDefaultLibraryDeclaration(sym);
 }
 
 export function isSimpleLiteralExpr(
@@ -640,11 +659,10 @@ export function createStrictCheckContext(
     },
 
     getMonoKey(fnDecl, typeArgs) {
-      const name = fnDecl.name?.text ?? "anon";
-      const loc = getFnLocationKey(fnDecl);
-      if (typeArgs.length === 0) return `${name}@${loc}`;
-      const argsKey = typeArgs.map(canonicalStrictTypeKey).join(",");
-      return `${name}<${argsKey}>@${loc}`;
+      return formatMonoKey(
+        fnDecl,
+        typeArgs.length > 0 ? typeArgs.map(canonicalStrictTypeKey).join(",") : undefined,
+      );
     },
 
     getIrName(fnDecl, typeArgs) {
@@ -763,12 +781,7 @@ export function createStrictCheckContext(
     },
 
     isAmbientDefaultLibId(node, expectedName) {
-      const inner = unwrapParens(node);
-      if (inner.kind !== SyntaxKind.Identifier || (inner as ts.Identifier).text !== expectedName) {
-        return false;
-      }
-      const sym = host.getSymbolAtLocation(inner);
-      return sym !== undefined && host.hasDefaultLibraryDeclaration(sym);
+      return isAmbientDefaultLibIdInHost(host, node, expectedName);
     },
 
     hasRtCapabilityType(node, layer) {

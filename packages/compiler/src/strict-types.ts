@@ -14,7 +14,7 @@ export type NumType =
   | "f32"
   | "f64";
 
-export const NUM_TYPES: readonly NumType[] = [
+const NUM_TYPES: readonly NumType[] = [
   "i8",
   "i16",
   "i32",
@@ -552,60 +552,30 @@ export function isBoxableStrictType(t: StrictType): boolean {
   }
 }
 
-/** True iff `t` mentions raw `Ptr`, `ConstPtr`, `CType`, or `CStruct` outside a `CHandle` wrapper (used for `E4008` unsafe call enforcement). */
-export function hasRawPtrStrictType(t: StrictType): boolean {
+function someStrictType(
+  t: StrictType,
+  classify: (u: StrictType) => "match" | "stop" | "recurse",
+  seen?: Set<string>,
+): boolean {
+  const verdict = classify(t);
+  if (verdict === "match") return true;
+  if (verdict === "stop") return false;
   switch (t.k) {
-    case "ptr":
-    case "ctype":
-    case "cstruct":
-      return true;
-    case "chandle":
-      return false;
     case "record":
-      return t.fields.some((f) => hasRawPtrStrictType(f.type));
-    case "option":
-    case "ref":
-    case "mut":
-    case "resource":
-      return hasRawPtrStrictType(t.inner);
-    case "vec":
-    case "slice":
-    case "pool":
-    case "handle":
-    case "arenaBuf":
-    case "ringTx":
-    case "ringRx":
-      return hasRawPtrStrictType(t.elem);
-    case "result":
-      return hasRawPtrStrictType(t.ok) || hasRawPtrStrictType(t.err);
-    case "taggedUnion":
-      return t.variants.some((v) => v.fields.some((f) => hasRawPtrStrictType(f.type)));
-    case "fn":
-      return t.params.some(hasRawPtrStrictType) || hasRawPtrStrictType(t.ret);
-    default:
-      return false;
-  }
-}
-
-function hasPtrStrictTypeInner(t: StrictType, seen?: Set<string>): boolean {
-  switch (t.k) {
-    case "ptr":
-    case "chandle":
-      return true;
-    case "record":
-      return t.fields.some((f) => hasPtrStrictTypeInner(f.type, seen));
+      return t.fields.some((f) => someStrictType(f.type, classify, seen));
     case "cstruct": {
       const ck = `${t.spec}\0${t.name}`;
       if (seen?.has(ck)) return false;
       const nextSeen = seen ?? new Set<string>();
       nextSeen.add(ck);
-      return t.fields.some((f) => hasPtrStrictTypeInner(f.type, nextSeen));
+      return t.fields.some((f) => someStrictType(f.type, classify, nextSeen));
     }
     case "option":
     case "ref":
     case "mut":
     case "resource":
-      return hasPtrStrictTypeInner(t.inner, seen);
+    case "chandle":
+      return someStrictType(t.inner, classify, seen);
     case "vec":
     case "slice":
     case "pool":
@@ -613,55 +583,39 @@ function hasPtrStrictTypeInner(t: StrictType, seen?: Set<string>): boolean {
     case "arenaBuf":
     case "ringTx":
     case "ringRx":
-      return hasPtrStrictTypeInner(t.elem, seen);
+      return someStrictType(t.elem, classify, seen);
     case "result":
-      return hasPtrStrictTypeInner(t.ok, seen) || hasPtrStrictTypeInner(t.err, seen);
+      return someStrictType(t.ok, classify, seen) || someStrictType(t.err, classify, seen);
     case "taggedUnion":
-      return t.variants.some((v) => v.fields.some((f) => hasPtrStrictTypeInner(f.type, seen)));
+      return t.variants.some((v) => v.fields.some((f) => someStrictType(f.type, classify, seen)));
     case "fn":
-      return t.params.some((p) => hasPtrStrictTypeInner(p, seen)) || hasPtrStrictTypeInner(t.ret, seen);
+      return t.params.some((p) => someStrictType(p, classify, seen)) || someStrictType(t.ret, classify, seen);
     default:
       return false;
   }
+}
+
+/** True iff `t` mentions raw `Ptr`, `ConstPtr`, `CType`, or `CStruct` outside a `CHandle` wrapper (used for `E4008` unsafe call enforcement). */
+export function hasRawPtrStrictType(t: StrictType): boolean {
+  return someStrictType(t, (u) =>
+    u.k === "ptr" || u.k === "ctype" || u.k === "cstruct"
+      ? "match"
+      : u.k === "chandle"
+        ? "stop"
+        : "recurse",
+  );
 }
 
 /** True iff `t` mentions `Ptr`, `ConstPtr`, or `CHandle` anywhere (used to forbid nested pointers inside `CHandle<T>`). */
 export function hasPtrStrictType(t: StrictType): boolean {
-  return hasPtrStrictTypeInner(t, undefined);
+  return someStrictType(t, (u) => (u.k === "ptr" || u.k === "chandle" ? "match" : "recurse"));
 }
 
 /** True iff `t` mentions `Ptr`, `ConstPtr`, `CType`, `CStruct`, or `CHandle` anywhere (for determinism classification). */
 export function hasAnyPtrOrCHandleStrictType(t: StrictType): boolean {
-  switch (t.k) {
-    case "ptr":
-    case "ctype":
-    case "cstruct":
-    case "chandle":
-      return true;
-    case "record":
-      return t.fields.some((f) => hasAnyPtrOrCHandleStrictType(f.type));
-    case "option":
-    case "ref":
-    case "mut":
-    case "resource":
-      return hasAnyPtrOrCHandleStrictType(t.inner);
-    case "vec":
-    case "slice":
-    case "pool":
-    case "handle":
-    case "arenaBuf":
-    case "ringTx":
-    case "ringRx":
-      return hasAnyPtrOrCHandleStrictType(t.elem);
-    case "result":
-      return hasAnyPtrOrCHandleStrictType(t.ok) || hasAnyPtrOrCHandleStrictType(t.err);
-    case "taggedUnion":
-      return t.variants.some((v) => v.fields.some((f) => hasAnyPtrOrCHandleStrictType(f.type)));
-    case "fn":
-      return t.params.some(hasAnyPtrOrCHandleStrictType) || hasAnyPtrOrCHandleStrictType(t.ret);
-    default:
-      return false;
-  }
+  return someStrictType(t, (u) =>
+    u.k === "ptr" || u.k === "ctype" || u.k === "cstruct" || u.k === "chandle" ? "match" : "recurse",
+  );
 }
 
 /** True iff `t` is a `Vec<E>` or `OwnedStruct<T>` that can be materialized from JS values via `Symbol.for("triad.materializeNative")`. */

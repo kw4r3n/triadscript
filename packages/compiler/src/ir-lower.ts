@@ -41,9 +41,11 @@ import {
   ALLOWED_NUMBER_CONSTS,
   ALLOWED_NUMBER_PREDS,
   STRICT_ONLY_ARITH_FNS,
-  getFnLocationKey,
+  collectAssignedIdentNames,
+  formatMonoKey,
   getSourceFileOf,
   getStaticPropName,
+  isAmbientDefaultLibIdInHost,
   isSimpleLiteralExpr,
   resolveCoreNameInHost,
   type CheckedFnBody,
@@ -64,6 +66,7 @@ import {
   USIZE_T,
   VOID_T,
   checkNumericLiteralRange,
+  isAssignableStrictType,
   isBigIntNum,
   isFloatNum,
   isOwnedStrictType,
@@ -101,7 +104,9 @@ interface ControlTarget {
   readonly breakScopeStart: number;
   readonly continueScopeStart: number;
   readonly breakLives: Set<IrSlotId>[];
+  readonly continueLives: Set<IrSlotId>[];
   readonly deadOnLoopEntry: ReadonlySet<IrSlotId>;
+  readonly reassignedDead: ReadonlySet<IrSlotId>;
 }
 
 const I64_MAX = 9223372036854775807n;
@@ -125,10 +130,6 @@ function isPlaceExpr(e: IrExpr): boolean {
     default:
       return false;
   }
-}
-
-function monoKeyOfFnDecl(fnDecl: ts.FunctionDeclaration): string {
-  return `${fnDecl.name?.text ?? "anon"}@${getFnLocationKey(fnDecl)}`;
 }
 
 const MATH_CONST_VALUES: Readonly<Record<string, number>> = {
@@ -291,15 +292,6 @@ class FnLowerer {
     return resolveCoreNameInHost(this.host, this.ta, node);
   }
 
-  private isAmbientDefaultLibId(node: Node, expectedName: string): boolean {
-    const inner = unwrapParens(node);
-    if (inner.kind !== SyntaxKind.Identifier || (inner as ts.Identifier).text !== expectedName) {
-      return false;
-    }
-    const sym = this.host.getSymbolAtLocation(inner);
-    return sym !== undefined && this.host.hasDefaultLibraryDeclaration(sym);
-  }
-
   private pushScope(): ScopeEntry {
     const frame: ScopeEntry = { vars: new Map(), owned: [] };
     this.scopes.push(frame);
@@ -382,7 +374,7 @@ class FnLowerer {
       const owned = this.scopes[i]!.owned;
       for (let j = owned.length - 1; j >= 0; j--) {
         const s = owned[j]!;
-        if (this.liveOwned.has(s.id)) {
+        if (this.liveOwned.has(s.id) || this.isReassignedDeadInEnclosingLoop(s.id)) {
           drops.push(this.makeDropStmt(s));
         }
       }
@@ -408,15 +400,35 @@ class FnLowerer {
     return undefined;
   }
 
-  /** Owned slots declared in enclosing scopes that are dead on entry to a loop (could become live on iter 2+). */
-  private collectDeadOuterOwned(): Set<IrSlotId> {
-    const dead = new Set<IrSlotId>();
+  private makeLoopControlTarget(
+    bodyScopeStart: number,
+    loopAstNodes: readonly (Node | undefined)[],
+  ): ControlTarget {
+    const deadOnLoopEntry = new Set<IrSlotId>();
+    const reassignedDead = new Set<IrSlotId>();
+    const assignedNames = new Set<string>();
+    for (const n of loopAstNodes) {
+      if (n) collectAssignedIdentNames(n, assignedNames);
+    }
     for (const sc of this.scopes) {
       for (const s of sc.owned) {
-        if (!this.liveOwned.has(s.id)) dead.add(s.id);
+        if (!this.liveOwned.has(s.id)) {
+          deadOnLoopEntry.add(s.id);
+          if (s.ty.k !== "resource" && assignedNames.has(s.name)) {
+            reassignedDead.add(s.id);
+          }
+        }
       }
     }
-    return dead;
+    return {
+      loop: true,
+      breakScopeStart: bodyScopeStart,
+      continueScopeStart: bodyScopeStart,
+      breakLives: [],
+      continueLives: [],
+      deadOnLoopEntry,
+      reassignedDead,
+    };
   }
 
   private isDeadOnEnclosingLoopEntry(slotId: IrSlotId): boolean {
@@ -426,16 +438,60 @@ class FnLowerer {
     return false;
   }
 
+  private isReassignedDeadInEnclosingLoop(slotId: IrSlotId): boolean {
+    for (const c of this.controls) {
+      if (c.loop && c.reassignedDead.has(slotId)) return true;
+    }
+    return false;
+  }
+
+  private recordSurvivingSlots(drops: readonly IrDropStmt[], dest: Set<IrSlotId>[]): void {
+    const droppedIds = new Set(
+      drops
+        .filter(
+          (d): d is Extract<IrDropStmt, { k: "drop" | "resourceDrop" }> =>
+            d.k === "drop" || d.k === "resourceDrop",
+        )
+        .map((d) => d.slot),
+    );
+    const surviving = new Set<IrSlotId>();
+    for (const id of this.liveOwned) {
+      if (!droppedIds.has(id)) surviving.add(id);
+    }
+    for (const c of this.controls) {
+      if (c.loop) {
+        for (const id of c.reassignedDead) {
+          if (!droppedIds.has(id)) surviving.add(id);
+        }
+      }
+    }
+    dest.push(surviving);
+  }
+
+  /** Materializes any embedded `ptrBorrow.target` into a temp slot so multi-use field bases evaluate side-effecting pointers once. */
+  private materializePtrBorrows(expr: IrExpr, out: IrStmt[]): IrExpr {
+    switch (expr.k) {
+      case "ptrBorrow":
+        if (expr.target.ty.k === "never") return expr;
+        return { ...expr, target: this.snapshotCopy(expr.target, out, "__ptr") };
+      case "fieldGet":
+      case "optionUnwrap":
+      case "resultUnwrapOk":
+      case "resultUnwrapErr":
+      case "taggedFieldGet": {
+        const target = this.materializePtrBorrows(expr.target, out);
+        return target === expr.target ? expr : { ...expr, target };
+      }
+      default:
+        return expr;
+    }
+  }
+
   /** True for cheap side-effect-free projections that can be read multiple times when no mutation intervenes. */
   private isCheapPureExpr(expr: IrExpr): boolean {
     if (expr.k === "var" || expr.k === "lit") return true;
     if (expr.k === "optionUnwrap" || expr.k === "taggedKind") return this.isCheapPureExpr(expr.target);
     return false;
-  }
-
-  /** True for expressions with no observable runtime side effects (safe to drop when result is unused). */
-  private isSideEffectFreeExpr(expr: IrExpr): boolean {
-    return this.isCheapPureExpr(expr);
   }
 
   /** Returns true iff `pred` holds for any direct sub-expression of `expr`. */
@@ -700,7 +756,7 @@ class FnLowerer {
 
     if (targetTy.k === "null" || targetTy.k === "undefined") {
       if (expr.ty.k === "option" && expr.ty.nullish === targetTy.k) {
-        if (!this.isSideEffectFreeExpr(expr)) out.push({ k: "expr", expr });
+        if (!this.isCheapPureExpr(expr)) out.push({ k: "expr", expr });
         return { k: "lit", ty: targetTy, value: targetTy.k === "null" ? null : undefined };
       }
     }
@@ -1011,13 +1067,13 @@ class FnLowerer {
         return { ...expr, ty: targetTy };
       }
       if (expr.ty.k === "strLit") {
-        if (!this.isSideEffectFreeExpr(expr)) out.push({ k: "expr", expr });
+        if (!this.isCheapPureExpr(expr)) out.push({ k: "expr", expr });
         return { k: "lit", ty: targetTy, value: expr.ty.value };
       }
       if (expr.ty.k === "strLitUnion") {
         const shared = expr.ty.values.filter((v) => targetTy.values.includes(v));
         if (shared.length === 1) {
-          if (!this.isSideEffectFreeExpr(expr)) out.push({ k: "expr", expr });
+          if (!this.isCheapPureExpr(expr)) out.push({ k: "expr", expr });
           return { k: "lit", ty: targetTy, value: shared[0]! };
         }
         if (shared.length > 1) {
@@ -1078,7 +1134,7 @@ class FnLowerer {
     }
 
     if (targetTy.k === "strLit" && expr.ty.k === "strLitUnion") {
-      if (!this.isSideEffectFreeExpr(expr)) out.push({ k: "expr", expr });
+      if (!this.isCheapPureExpr(expr)) out.push({ k: "expr", expr });
       return { k: "lit", ty: targetTy, value: targetTy.value };
     }
 
@@ -1343,6 +1399,9 @@ class FnLowerer {
       case SyntaxKind.WhileStatement: {
         const ws = s as ts.WhileStatement;
         const { invariants, bodyStmts } = this.extractLoopInvariants(ws.statement);
+        const ctrl = this.makeLoopControlTarget(this.scopes.length, [ws.expression, ws.statement]);
+        this.controls.push(ctrl);
+
         const condPre: IrStmt[] = [];
         const condDeferred: IrDropStmt[] = [];
         const cond = this.flushDeferredPreserving(
@@ -1351,21 +1410,13 @@ class FnLowerer {
           condPre,
         );
 
-        const bodyScopeStart = this.scopes.length;
-        const ctrl: ControlTarget = {
-          loop: true,
-          breakScopeStart: bodyScopeStart,
-          continueScopeStart: bodyScopeStart,
-          breakLives: [],
-          deadOnLoopEntry: this.collectDeadOuterOwned(),
-        };
-        this.controls.push(ctrl);
         const preLive = new Set(this.liveOwned);
         const bodyRes = this.lowerBlock(bodyStmts);
         this.controls.pop();
-        // Loop might execute 0 times or exit via break: union preLive + breakLives + post-body live.
+        // Loop might execute 0 times, exit via break, or reach condition via continue: union preLive + breakLives + continueLives + post-body live.
         for (const id of preLive) this.liveOwned.add(id);
         for (const bl of ctrl.breakLives) for (const id of bl) this.liveOwned.add(id);
+        for (const cl of ctrl.continueLives) for (const id of cl) this.liveOwned.add(id);
 
         const invField = invariants.length > 0 ? { invariants } : {};
         if (condPre.length === 0) {
@@ -1389,18 +1440,10 @@ class FnLowerer {
       case SyntaxKind.DoStatement: {
         const ds = s as ts.DoStatement;
         const { invariants, bodyStmts } = this.extractLoopInvariants(ds.statement);
-        const bodyScopeStart = this.scopes.length;
-        const ctrl: ControlTarget = {
-          loop: true,
-          breakScopeStart: bodyScopeStart,
-          continueScopeStart: bodyScopeStart,
-          breakLives: [],
-          deadOnLoopEntry: this.collectDeadOuterOwned(),
-        };
+        const ctrl = this.makeLoopControlTarget(this.scopes.length, [ds.statement, ds.expression]);
         this.controls.push(ctrl);
         const bodyRes = this.lowerBlock(bodyStmts);
-        this.controls.pop();
-        for (const bl of ctrl.breakLives) for (const id of bl) this.liveOwned.add(id);
+        for (const cl of ctrl.continueLives) for (const id of cl) this.liveOwned.add(id);
         const condPre: IrStmt[] = [];
         const condDeferred: IrDropStmt[] = [];
         const cond = this.flushDeferredPreserving(
@@ -1408,6 +1451,8 @@ class FnLowerer {
           condDeferred,
           condPre,
         );
+        this.controls.pop();
+        for (const bl of ctrl.breakLives) for (const id of bl) this.liveOwned.add(id);
         out.push({
           k: "doWhile",
           body: bodyRes.stmts,
@@ -1431,6 +1476,10 @@ class FnLowerer {
         }
         const { invariants, bodyStmts } = this.extractLoopInvariants(fs.statement);
 
+        // Header scope drops run right after the `for` statement, so `break` only drops inner body scopes.
+        const ctrl = this.makeLoopControlTarget(this.scopes.length, [fs.condition, fs.statement, fs.incrementor]);
+        this.controls.push(ctrl);
+
         const condPre: IrStmt[] = [];
         const condDeferred: IrDropStmt[] = [];
         const cond = fs.condition
@@ -1441,24 +1490,15 @@ class FnLowerer {
             )
           : undefined;
 
-        const bodyScopeStart = this.scopes.length;
-        const ctrl: ControlTarget = {
-          loop: true,
-          // Header scope drops run right after the `for` statement, so `break` only drops inner body scopes.
-          breakScopeStart: bodyScopeStart,
-          continueScopeStart: bodyScopeStart,
-          breakLives: [],
-          deadOnLoopEntry: this.collectDeadOuterOwned(),
-        };
-        this.controls.push(ctrl);
         const preLive = new Set(this.liveOwned);
         const bodyRes = this.lowerBlock(bodyStmts);
-        this.controls.pop();
+        for (const cl of ctrl.continueLives) for (const id of cl) this.liveOwned.add(id);
 
         const stepStmts: IrStmt[] = [];
         if (fs.incrementor) {
           this.lowerExprStmt(fs.incrementor, stepStmts, false);
         }
+        this.controls.pop();
         for (const id of preLive) this.liveOwned.add(id);
         for (const bl of ctrl.breakLives) for (const id of bl) this.liveOwned.add(id);
 
@@ -1519,7 +1559,9 @@ class FnLowerer {
           breakScopeStart: switchScopeStart,
           continueScopeStart: switchScopeStart,
           breakLives: [],
+          continueLives: [],
           deadOnLoopEntry: new Set(),
+          reassignedDead: new Set(),
         };
         this.controls.push(ctrl);
 
@@ -1535,7 +1577,9 @@ class FnLowerer {
           if (pendingValues.length > 0) {
             cases.push({ values: pendingValues, body: [], fallthrough: false });
             lastClauseFellThrough = true;
-            fallLive = new Set(preLive);
+            const combined = new Set(preLive);
+            if (fallLive) for (const id of fallLive) combined.add(id);
+            fallLive = combined;
           }
           this.controls.pop();
           const mergedLive = new Set<IrSlotId>();
@@ -1625,8 +1669,7 @@ class FnLowerer {
           pos,
         });
 
-        const preTestLive = new Set(this.liveOwned);
-        const mergedTestLive = new Set<IrSlotId>(preTestLive);
+        const mergedTestLive = new Set<IrSlotId>(this.liveOwned);
         let defIdx = -1;
         const caseWant =
           disc.ty.k === "num"
@@ -1647,7 +1690,6 @@ class FnLowerer {
             continue;
           }
           const cc = clause as ts.CaseClause;
-          this.liveOwned = new Set(preTestLive);
           const testBody: IrStmt[] = [];
           const cDeferred: IrDropStmt[] = [];
           const rawVal = this.flushDeferredPreserving(
@@ -1720,22 +1762,7 @@ class FnLowerer {
       case SyntaxKind.BreakStatement: {
         const target = this.findControlTarget(false);
         const drops = target ? this.collectLiveDrops(target.breakScopeStart) : [];
-        if (target) {
-          // Record live slots that survive past the target construct (excluding dropped inner slots).
-          const droppedIds = new Set(
-            drops
-              .filter(
-                (d): d is Extract<IrDropStmt, { k: "drop" | "resourceDrop" }> =>
-                  d.k === "drop" || d.k === "resourceDrop",
-              )
-              .map((d) => d.slot),
-          );
-          const surviving = new Set<IrSlotId>();
-          for (const id of this.liveOwned) {
-            if (!droppedIds.has(id)) surviving.add(id);
-          }
-          target.breakLives.push(surviving);
-        }
+        if (target) this.recordSurvivingSlots(drops, target.breakLives);
         out.push({ k: "break", drops });
         return { terminated: true };
       }
@@ -1743,6 +1770,7 @@ class FnLowerer {
       case SyntaxKind.ContinueStatement: {
         const target = this.findControlTarget(true);
         const drops = target ? this.collectLiveDrops(target.continueScopeStart) : [];
+        if (target) this.recordSurvivingSlots(drops, target.continueLives);
         out.push({ k: "continue", drops });
         return { terminated: true };
       }
@@ -1800,6 +1828,9 @@ class FnLowerer {
             const raw = this.lowerExpr(decl.initializer, false, dd.initType, out, deferred);
             base = this.materializeCopy(this.coerceExpr(raw, dd.initType, out), out, "__destr");
           }
+          if (dd.bindings.length > 1) {
+            base = this.materializePtrBorrows(base, out);
+          }
           for (const b of dd.bindings) {
             const bSlot = this.declareLocal(b.localName, b.type, false);
             out.push({
@@ -1849,7 +1880,7 @@ class FnLowerer {
           }
           out.push(...cOut);
         }
-        const cleanupKey = monoKeyOfFnDecl(resInit.cleanupFn);
+        const cleanupKey = formatMonoKey(resInit.cleanupFn);
         const cleanupIrName =
           this.finalIrNameByKey.get(cleanupKey) ?? resInit.cleanupFn.name?.text ?? "anon";
         const slot = this.declareResourceLocal(name, resInit, cleanupIrName, this.pos(decl));
@@ -2088,7 +2119,7 @@ class FnLowerer {
     }
 
     const pa = target as ts.PropertyAccessExpression;
-    const base = this.lowerReceiver(pa.expression, out, deferred);
+    const base = this.materializePtrBorrows(this.lowerReceiver(pa.expression, out, deferred), out);
     const field = pa.name.text;
     const cur: IrExpr = { k: "fieldGet", ty, target: base, field };
     let oldSlot: IrSlot | undefined;
@@ -2136,7 +2167,7 @@ class FnLowerer {
           })()
         : (() => {
             const pa = lhs as ts.PropertyAccessExpression;
-            const base = this.lowerReceiver(pa.expression, out, deferred);
+            const base = this.materializePtrBorrows(this.lowerReceiver(pa.expression, out, deferred), out);
             const field = pa.name.text;
             const fTy = this.exprTy(pa);
             const read = (): IrExpr => ({ k: "fieldGet", ty: fTy, target: base, field });
@@ -2164,7 +2195,7 @@ class FnLowerer {
       const rhsBody: IrStmt[] = [];
       const rhsDeferred: IrDropStmt[] = [];
       const rhsVal = this.coerceExpr(
-        this.lowerExpr(bin.right, true, target.ty.inner, rhsBody, rhsDeferred),
+        this.lowerExpr(bin.right, true, target.ty, rhsBody, rhsDeferred),
         target.ty,
         rhsBody,
       );
@@ -2270,6 +2301,7 @@ class FnLowerer {
     ty: StrictType | undefined,
     out: IrStmt[],
     seen: Set<ts.VariableDeclaration>,
+    usePos: IrPos,
   ): IrExpr {
     const finish = (e: IrExpr): IrExpr => (ty ? this.coerceExpr(e, ty, out) : e);
     const init = unwrapConstExpr(expr);
@@ -2300,16 +2332,16 @@ class FnLowerer {
       if (id.text === "undefined") {
         return finish({ k: "lit", ty: UNDEF_T, value: undefined });
       }
-      return this.lowerModuleConst(id, ty, out, seen);
+      return this.lowerModuleConst(id, ty, out, seen, usePos);
     }
     if (init.kind === SyntaxKind.PropertyAccessExpression) {
       const pa = init as ts.PropertyAccessExpression;
       const base = unwrapParens(pa.expression);
       const prop = pa.name.text;
-      if (this.isAmbientDefaultLibId(base, "Math") && ALLOWED_MATH_CONSTS.has(prop)) {
+      if (isAmbientDefaultLibIdInHost(this.host, base, "Math") && ALLOWED_MATH_CONSTS.has(prop)) {
         return finish({ k: "lit", ty: F64_T, value: MATH_CONST_VALUES[prop]! });
       }
-      if (this.isAmbientDefaultLibId(base, "Number") && ALLOWED_NUMBER_CONSTS.has(prop)) {
+      if (isAmbientDefaultLibIdInHost(this.host, base, "Number") && ALLOWED_NUMBER_CONSTS.has(prop)) {
         return finish({ k: "lit", ty: F64_T, value: NUMBER_CONST_VALUES[prop]! });
       }
     }
@@ -2360,11 +2392,11 @@ class FnLowerer {
             to,
             expr: { k: "lit", ty: srcTy, value: rawVal },
             checked: true,
-            pos: this.pos(ce),
+            pos: usePos,
           };
           return finish(castExpr);
         }
-        const innerVal = this.lowerModuleConstExpr(arg, undefined, out, seen);
+        const innerVal = this.lowerModuleConstExpr(arg, undefined, out, seen, usePos);
         const checked = !(innerVal.ty.k === "num" && innerVal.ty.name === to);
         const castExpr: IrExpr = {
           k: "cast",
@@ -2373,7 +2405,7 @@ class FnLowerer {
           to,
           expr: innerVal,
           checked,
-          pos: this.pos(ce),
+          pos: usePos,
         };
         return finish(castExpr);
       }
@@ -2404,12 +2436,12 @@ class FnLowerer {
           const pa = prop as ts.PropertyAssignment;
           const name = getStaticPropName(pa.name)!;
           const fTy = targetRec?.fields.find((f) => f.name === name)?.type;
-          fields.push({ name, value: this.lowerModuleConstExpr(pa.initializer, fTy, out, seen) });
+          fields.push({ name, value: this.lowerModuleConstExpr(pa.initializer, fTy, out, seen, usePos) });
         } else if (prop.kind === SyntaxKind.ShorthandPropertyAssignment) {
           const sp = prop as ts.ShorthandPropertyAssignment;
           const name = (sp.name as ts.Identifier).text;
           const fTy = targetRec?.fields.find((f) => f.name === name)?.type;
-          fields.push({ name, value: this.lowerModuleConstExpr(sp.name, fTy, out, seen) });
+          fields.push({ name, value: this.lowerModuleConstExpr(sp.name, fTy, out, seen, usePos) });
         }
       }
       fields.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
@@ -2421,7 +2453,7 @@ class FnLowerer {
         };
       return finish({ k: "recordLit", ty: recTy, fields });
     }
-    throw new Error(`ir-lower: unsupported module constant initializer at ${this.sf.fileName}:${this.pos(expr).line}`);
+    throw new Error(`ir-lower: unsupported module constant initializer at ${this.sf.fileName}:${usePos.line}`);
   }
 
   private lowerModuleConst(
@@ -2429,6 +2461,7 @@ class FnLowerer {
     ty: StrictType | undefined,
     out: IrStmt[],
     seen = new Set<ts.VariableDeclaration>(),
+    usePos: IrPos = this.pos(id),
   ): IrExpr {
     const sym = this.host.getSymbolAtLocation(id);
     const resolved = sym ? this.host.resolveAliased(sym) : undefined;
@@ -2436,12 +2469,12 @@ class FnLowerer {
       .map((d) => d.resolve())
       .find((d): d is ts.VariableDeclaration => d?.kind === SyntaxKind.VariableDeclaration);
     if (!vd?.initializer || seen.has(vd)) {
-      throw new Error(`ir-lower: unlowerable module constant '${id.text}' at ${this.sf.fileName}:${this.pos(id).line}`);
+      throw new Error(`ir-lower: unlowerable module constant '${id.text}' at ${this.sf.fileName}:${usePos.line}`);
     }
     const ownTy = this.moduleConstTypes.get(vd) ?? ty;
     seen.add(vd);
     try {
-      const val = this.lowerModuleConstExpr(vd.initializer, ownTy, out, seen);
+      const val = this.lowerModuleConstExpr(vd.initializer, ownTy, out, seen, usePos);
       return ty ? this.coerceExpr(val, ty, out) : val;
     } finally {
       seen.delete(vd);
@@ -2569,7 +2602,8 @@ class FnLowerer {
       case SyntaxKind.ConditionalExpression: {
         const ce = inner as ts.ConditionalExpression;
         const cond = this.lowerExpr(ce.condition, false, BOOL_T, out, deferred);
-        const resTy = want && want.k !== "error" ? want : ty;
+        const resTy =
+          want && want.k !== "error" && (ty.k === "error" || isAssignableStrictType(ty, want)) ? want : ty;
 
         const preLive = new Set(this.liveOwned);
         const branchMove = move || isOwnedStrictType(resTy);
@@ -2636,7 +2670,7 @@ class FnLowerer {
           out.push({ k: "let", slot: tmp.id, ty: tmp.ty, init: lowered });
           out.push({ k: "drop", slot: tmp.id, ty: tmp.ty });
           this.liveOwned.delete(tmp.id);
-        } else if (!this.isSideEffectFreeExpr(lowered)) {
+        } else if (!this.isCheapPureExpr(lowered)) {
           out.push({ k: "expr", expr: lowered });
         }
         return { k: "lit", ty: VOID_T, value: undefined };
@@ -2661,12 +2695,14 @@ class FnLowerer {
 
     // Nullish coalescing `a ?? b`
     if (op === SyntaxKind.QuestionQuestionToken) {
-      const resTy = want && want.k !== "error" ? want : this.exprTy(bin);
+      const ty = this.exprTy(bin);
+      const resTy =
+        want && want.k !== "error" && (ty.k === "error" || isAssignableStrictType(ty, want)) ? want : ty;
       const coalMove = move || isOwnedStrictType(resTy) || isOwnedStrictType(this.exprTy(bin.left));
       const lhsExpr = this.lowerExpr(bin.left, coalMove, undefined, out, deferred);
       if (lhsExpr.ty.k === "never") return lhsExpr;
       if (lhsExpr.ty.k === "null" || lhsExpr.ty.k === "undefined") {
-        if (!this.isSideEffectFreeExpr(lhsExpr)) out.push({ k: "expr", expr: lhsExpr });
+        if (!this.isCheapPureExpr(lhsExpr)) out.push({ k: "expr", expr: lhsExpr });
         return this.coerceExpr(
           this.lowerExpr(bin.right, move || isOwnedStrictType(resTy), resTy, out, deferred),
           resTy,
@@ -2809,8 +2845,8 @@ class FnLowerer {
     let left = l;
     let right = r;
     const preserveSideEffects = (): void => {
-      if (!this.isSideEffectFreeExpr(left)) out.push({ k: "expr", expr: left });
-      if (!this.isSideEffectFreeExpr(right)) out.push({ k: "expr", expr: right });
+      if (!this.isCheapPureExpr(left)) out.push({ k: "expr", expr: left });
+      if (!this.isCheapPureExpr(right)) out.push({ k: "expr", expr: right });
     };
     if (left.ty.k === "strLit" && right.ty.k === "strLit") {
       preserveSideEffects();
@@ -2855,13 +2891,13 @@ class FnLowerer {
   ): IrExpr {
     const isNullish = (t: StrictType): boolean => t.k === "null" || t.k === "undefined";
     if (isNullish(left.ty) && isNullish(right.ty)) {
-      if (!this.isSideEffectFreeExpr(left)) out.push({ k: "expr", expr: left });
-      if (!this.isSideEffectFreeExpr(right)) out.push({ k: "expr", expr: right });
+      if (!this.isCheapPureExpr(left)) out.push({ k: "expr", expr: left });
+      if (!this.isCheapPureExpr(right)) out.push({ k: "expr", expr: right });
       return { k: "lit", ty: BOOL_T, value: (left.ty.k === right.ty.k) === isEq };
     }
     if (left.ty.k === "option" && isNullish(right.ty)) {
       if (left.ty.nullish !== right.ty.k) {
-        if (!this.isSideEffectFreeExpr(left)) out.push({ k: "expr", expr: left });
+        if (!this.isCheapPureExpr(left)) out.push({ k: "expr", expr: left });
         return { k: "lit", ty: BOOL_T, value: !isEq };
       }
       const isSome: IrExpr = { k: "optionIsSome", ty: BOOL_T, target: left };
@@ -2869,7 +2905,7 @@ class FnLowerer {
     }
     if (right.ty.k === "option" && isNullish(left.ty)) {
       if (right.ty.nullish !== left.ty.k) {
-        if (!this.isSideEffectFreeExpr(right)) out.push({ k: "expr", expr: right });
+        if (!this.isCheapPureExpr(right)) out.push({ k: "expr", expr: right });
         return { k: "lit", ty: BOOL_T, value: !isEq };
       }
       const isSome: IrExpr = { k: "optionIsSome", ty: BOOL_T, target: right };
@@ -3005,7 +3041,7 @@ class FnLowerer {
         ? { k: "var", ty: slot.ty, slot: slot.id }
         : this.lowerReceiver(optInner, out, deferred);
     if (optTy.nullish !== nullishKind) {
-      if (!this.isSideEffectFreeExpr(target)) out.push({ k: "expr", expr: target });
+      if (!this.isCheapPureExpr(target)) out.push({ k: "expr", expr: target });
       return { k: "lit", ty: BOOL_T, value: !isEq };
     }
     const isSome: IrExpr = { k: "optionIsSome", ty: BOOL_T, target };
@@ -3052,10 +3088,10 @@ class FnLowerer {
     const prop = pa.name.text;
     const ty = this.exprTy(pa);
 
-    if (this.isAmbientDefaultLibId(base, "Math") && ALLOWED_MATH_CONSTS.has(prop)) {
+    if (isAmbientDefaultLibIdInHost(this.host, base, "Math") && ALLOWED_MATH_CONSTS.has(prop)) {
       return { k: "lit", ty: F64_T, value: MATH_CONST_VALUES[prop]! };
     }
-    if (this.isAmbientDefaultLibId(base, "Number") && ALLOWED_NUMBER_CONSTS.has(prop)) {
+    if (isAmbientDefaultLibIdInHost(this.host, base, "Number") && ALLOWED_NUMBER_CONSTS.has(prop)) {
       return { k: "lit", ty: F64_T, value: NUMBER_CONST_VALUES[prop]! };
     }
 
@@ -3291,7 +3327,7 @@ class FnLowerer {
     if (cfnDecl) {
       const viaCCallRt = coreName === "cCallRt";
       if (!viaCCallRt) {
-        const ffiNever = this.lowerFfiArg(call.arguments[0], out, deferred);
+        const ffiNever = this.lowerCapArg(call.arguments[0], FFI_T, out, deferred);
         if (ffiNever) return ffiNever;
       }
       const cParams = cfnDecl.params.slice(1);
@@ -3327,7 +3363,7 @@ class FnLowerer {
       if (coreName === "cfn") {
         const targetFn = this.body.cfnTargets.get(call);
         if (!targetFn) return { k: "lit", ty: VOID_T, value: undefined };
-        const monoKey = monoKeyOfFnDecl(targetFn);
+        const monoKey = formatMonoKey(targetFn);
         const irName = this.finalIrNameByKey.get(monoKey) ?? targetFn.name?.text ?? "anon";
         const wrapperName = this.cfnWrapperNameByIrName.get(irName) ?? `triad_cfn_${irName}`;
         return { k: "cfn", ty, wrapperName };
@@ -3392,13 +3428,13 @@ class FnLowerer {
           ? this.resolveCoreName(recvNode)
           : undefined;
       if (coreRecv === "Vec" && method === "create") {
-        const allocNever = this.lowerAllocArg(call.arguments[0], out, deferred);
+        const allocNever = this.lowerCapArg(call.arguments[0], ALLOC_T, out, deferred);
         if (allocNever) return allocNever;
         const cap = this.lowerExpr(call.arguments[1]!, false, USIZE_T, out, deferred);
         return { k: "vecCreate", ty, cap, pos };
       }
       if (coreRecv === "Vec" && method === "filled") {
-        const allocNever = this.lowerAllocArg(call.arguments[0], out, deferred);
+        const allocNever = this.lowerCapArg(call.arguments[0], ALLOC_T, out, deferred);
         if (allocNever) return allocNever;
         let len = this.lowerExpr(call.arguments[1]!, false, USIZE_T, out, deferred);
         const elemTy = ty.k === "vec" ? ty.elem : undefined;
@@ -3415,19 +3451,19 @@ class FnLowerer {
         return { k: "vecFilled", ty, len, value, pos };
       }
       if (coreRecv === "Pool" && method === "create") {
-        const allocNever = this.lowerAllocArg(call.arguments[0], out, deferred);
+        const allocNever = this.lowerCapArg(call.arguments[0], ALLOC_T, out, deferred);
         if (allocNever) return allocNever;
         const cap = this.lowerExpr(call.arguments[1]!, false, USIZE_T, out, deferred);
         return { k: "poolCreate", ty, cap, pos };
       }
       if (coreRecv === "Arena" && method === "create") {
-        const allocNever = this.lowerAllocArg(call.arguments[0], out, deferred);
+        const allocNever = this.lowerCapArg(call.arguments[0], ALLOC_T, out, deferred);
         if (allocNever) return allocNever;
         const bytes = this.lowerExpr(call.arguments[1]!, false, USIZE_T, out, deferred);
         return { k: "arenaCreate", ty, bytes, pos };
       }
       if (coreRecv === "Ring" && method === "create") {
-        const allocNever = this.lowerAllocArg(call.arguments[0], out, deferred);
+        const allocNever = this.lowerCapArg(call.arguments[0], ALLOC_T, out, deferred);
         if (allocNever) return allocNever;
         const cap = this.lowerExpr(call.arguments[1]!, false, USIZE_T, out, deferred);
         return { k: "ringCreate", ty, cap, pos };
@@ -3480,7 +3516,7 @@ class FnLowerer {
       }
       if (coreRecv === "Ptr") {
         if (method === "box") {
-          const allocNever = this.lowerAllocArg(call.arguments[0], out, deferred);
+          const allocNever = this.lowerCapArg(call.arguments[0], ALLOC_T, out, deferred);
           if (allocNever) return allocNever;
           const valTy = ty.k === "ptr" ? ty.inner : undefined;
           const value = this.coerceExpr(
@@ -3511,7 +3547,7 @@ class FnLowerer {
       }
 
       // 2b. Math.* and Number.*
-      if (this.isAmbientDefaultLibId(recvNode, "Math")) {
+      if (isAmbientDefaultLibIdInHost(this.host, recvNode, "Math")) {
         if (ALLOWED_MATH_UNARY.has(method) || method === "fround" || ALLOWED_MATH_VARIADIC.has(method)) {
           const args: IrExpr[] = [];
           for (const a of call.arguments) {
@@ -3533,7 +3569,7 @@ class FnLowerer {
           };
         }
       }
-      if (this.isAmbientDefaultLibId(recvNode, "Number") && ALLOWED_NUMBER_PREDS.has(method)) {
+      if (isAmbientDefaultLibIdInHost(this.host, recvNode, "Number") && ALLOWED_NUMBER_PREDS.has(method)) {
         const args = call.arguments.map((a) => this.lowerExpr(a, false, F64_T, out, deferred));
         return { k: "math", ty: BOOL_T, op: method as IrMathOp, args };
       }
@@ -3739,29 +3775,16 @@ class FnLowerer {
     return { k: "lit", ty: VOID_T, value: undefined };
   }
 
-  private lowerAllocArg(
+  private lowerCapArg(
     arg: ts.Expression | undefined,
+    capTy: StrictType,
     out: IrStmt[],
     deferred: IrDropStmt[],
   ): IrExpr | undefined {
     if (!arg) return undefined;
-    const lowered = this.lowerExpr(arg, false, ALLOC_T, out, deferred);
+    const lowered = this.lowerExpr(arg, false, capTy, out, deferred);
     if (lowered.ty.k === "never") return lowered;
-    if (!this.isSideEffectFreeExpr(lowered)) {
-      out.push({ k: "expr", expr: lowered });
-    }
-    return undefined;
-  }
-
-  private lowerFfiArg(
-    arg: ts.Expression | undefined,
-    out: IrStmt[],
-    deferred: IrDropStmt[],
-  ): IrExpr | undefined {
-    if (!arg) return undefined;
-    const lowered = this.lowerExpr(arg, false, FFI_T, out, deferred);
-    if (lowered.ty.k === "never") return lowered;
-    if (!this.isSideEffectFreeExpr(lowered)) {
+    if (!this.isCheapPureExpr(lowered)) {
       out.push({ k: "expr", expr: lowered });
     }
     return undefined;
@@ -3943,10 +3966,7 @@ class FnLowerer {
             } else {
               args[prev] = { ...pa, expr: { k: "var", ty: pa.expr.ty, slot: tmp.id } };
             }
-          } else if (
-            (pa.mode === "ref" || pa.mode === "mut") &&
-            (pa.expr.k === "borrowSlice" || pa.expr.k === "arenaView")
-          ) {
+          } else if (pa.mode === "ref" || pa.mode === "mut") {
             args[prev] = { ...pa, expr: this.snapshotSlice(pa.expr, out) };
           }
         }
@@ -4060,42 +4080,17 @@ function lowerCheckedProgramToIrInner(
     queue.push(body);
   };
 
-  const discoverTarget = (
-    target: NonNullable<ReturnType<CheckedFnBody["callTargets"]["get"]>>,
-    callerEntry: { readonly host: TsProjectHost; readonly strict: StrictCheckResult },
-  ): void => {
-    if (bodiesByKey.has(target.monoKey)) return;
-    // Check caller's own StrictCheckResult first (cross-file generic monomorphizations live there!).
-    const localMatch = callerEntry.strict.checkedBodies.find((b) => b.key === target.monoKey);
-    if (localMatch) {
-      enqueue(localMatch, callerEntry, target.irName);
-      return;
-    }
-    const targetSf = getSourceFileOf(target.fnDecl);
-    if (!targetSf) return;
-    const realTarget = safeRealpath(targetSf.fileName);
-    let extEntry = externalCache.get(realTarget);
-    if (!extEntry) {
-      const extChecked = checkLoadedSourceFileWithStrict(callerEntry.host, targetSf.fileName);
-      if (extDiagnostics && extChecked.result.diagnostics.length > 0) {
-        extDiagnostics.push(...extChecked.result.diagnostics);
-      }
-      extEntry = { host: callerEntry.host, strict: extChecked.strict };
-      externalCache.set(realTarget, extEntry);
-    }
-    const match = extEntry.strict.checkedBodies.find((b) => b.key === target.monoKey);
-    if (match) enqueue(match, extEntry, target.irName);
-  };
-
-  const discoverMonomorphicFnDecl = (
+  const discoverBody = (
+    monoKey: string,
     fnDecl: ts.FunctionDeclaration,
     callerEntry: { readonly host: TsProjectHost; readonly strict: StrictCheckResult },
+    preferredIrName?: string,
   ): void => {
-    const monoKey = monoKeyOfFnDecl(fnDecl);
     if (bodiesByKey.has(monoKey)) return;
+    // Check caller's own StrictCheckResult first (cross-file generic monomorphizations live there!).
     const localMatch = callerEntry.strict.checkedBodies.find((b) => b.key === monoKey);
     if (localMatch) {
-      enqueue(localMatch, callerEntry, localMatch.irName);
+      enqueue(localMatch, callerEntry, preferredIrName ?? localMatch.irName);
       return;
     }
     const targetSf = getSourceFileOf(fnDecl);
@@ -4111,7 +4106,7 @@ function lowerCheckedProgramToIrInner(
       externalCache.set(realTarget, extEntry);
     }
     const match = extEntry.strict.checkedBodies.find((b) => b.key === monoKey);
-    if (match) enqueue(match, extEntry, match.irName);
+    if (match) enqueue(match, extEntry, preferredIrName ?? match.irName);
   };
 
   // Pre-seed externalCache with each checked file's own entry (avoids re-checking files in multi-file graph).
@@ -4124,10 +4119,13 @@ function lowerCheckedProgramToIrInner(
   }
   for (const entry of entries) {
     for (const target of entry.strict.managedCallTargets.values()) {
-      discoverTarget(target, entry);
+      discoverBody(target.monoKey, target.fnDecl, entry, target.irName);
     }
     for (const rk of entry.strict.rtAudioKernels.values()) {
-      discoverMonomorphicFnDecl(rk.fnDecl, entry);
+      discoverBody(formatMonoKey(rk.fnDecl), rk.fnDecl, entry);
+    }
+    for (const refDecl of entry.strict.managedStrictFnRefs) {
+      discoverBody(formatMonoKey(refDecl), refDecl, entry);
     }
   }
 
@@ -4138,13 +4136,13 @@ function lowerCheckedProgramToIrInner(
     const body = queue[cursor++]!;
     const callerEntry = sourceEntryByKey.get(body.key) ?? entries[0]!;
     for (const target of body.callTargets.values()) {
-      discoverTarget(target, callerEntry);
+      discoverBody(target.monoKey, target.fnDecl, callerEntry, target.irName);
     }
     for (const resInit of body.resourceInitCalls.values()) {
-      discoverMonomorphicFnDecl(resInit.cleanupFn, callerEntry);
+      discoverBody(formatMonoKey(resInit.cleanupFn), resInit.cleanupFn, callerEntry);
     }
     for (const cfnTarget of body.cfnTargets.values()) {
-      discoverMonomorphicFnDecl(cfnTarget, callerEntry);
+      discoverBody(formatMonoKey(cfnTarget), cfnTarget, callerEntry);
     }
   }
 
@@ -4159,7 +4157,7 @@ function lowerCheckedProgramToIrInner(
     for (const cf of body.cFnCallTargets.values()) cSpecSet.add(cf.spec);
     for (const cc of body.cConstReads.values()) cSpecSet.add(cc.spec);
     for (const targetFn of body.cfnTargets.values()) {
-      const monoKey = monoKeyOfFnDecl(targetFn);
+      const monoKey = formatMonoKey(targetFn);
       const irName = finalIrNameByKey.get(monoKey);
       const targetBody = bodiesByKey.get(monoKey);
       if (!irName || !targetBody || cfnWrapperNameByIrName.has(irName)) continue;
@@ -4211,7 +4209,7 @@ function lowerCheckedProgramToIrInner(
   const resourceCleanupKeys = new Set<string>();
   for (const body of queue) {
     for (const resInit of body.resourceInitCalls.values()) {
-      resourceCleanupKeys.add(monoKeyOfFnDecl(resInit.cleanupFn));
+      resourceCleanupKeys.add(formatMonoKey(resInit.cleanupFn));
     }
   }
   const exportedDeclsBySf = new Map<SourceFile, Set<ts.FunctionDeclaration>>();
