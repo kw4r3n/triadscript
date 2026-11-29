@@ -56,6 +56,7 @@ interface ResolveState {
   readonly allowBorrow: boolean;
   readonly allowVoid: boolean;
   readonly allowNever: boolean;
+  readonly allowEmptyRecord?: boolean;
   readonly tparams: ReadonlyMap<string, BoundTypeArg>;
   readonly expansionStack: readonly number[];
   readonly depth: number;
@@ -193,6 +194,39 @@ export function resolveGenDescFromTypeNode(
     return { ok: true };
   };
 
+  const bindTypeParams = (
+    sym: TsSymbol,
+    typeParams: readonly ts.TypeParameterDeclaration[],
+    typeArguments: readonly ts.TypeNode[] | undefined,
+    st: ResolveState,
+    allowEmptyRecord?: boolean,
+  ): { readonly ok: true; readonly nextSt: ResolveState } | { readonly ok: false; readonly reason: string } => {
+    const nextTParams = new Map<string, BoundTypeArg>();
+    for (let i = 0; i < typeParams.length; i++) {
+      const tp = typeParams[i]!;
+      const explicitArg = typeArguments?.[i];
+      const argNode = explicitArg ?? tp.defaultType;
+      if (!argNode) {
+        return { ok: false, reason: `missing type argument for '${sym.name}<${tp.name.text}>'` };
+      }
+      nextTParams.set(tp.name.text, {
+        node: argNode,
+        tparams: explicitArg ? st.tparams : new Map(nextTParams),
+        expansionStack: explicitArg ? st.expansionStack : [...st.expansionStack, sym.id],
+      });
+    }
+    return {
+      ok: true,
+      nextSt: {
+        ...st,
+        ...(allowEmptyRecord !== undefined ? { allowEmptyRecord } : {}),
+        tparams: nextTParams,
+        expansionStack: [...st.expansionStack, sym.id],
+        depth: st.depth + 1,
+      },
+    };
+  };
+
   const collectInterfaceFields = (
     curSym: TsSymbol,
     curDecls: readonly ts.InterfaceDeclaration[],
@@ -207,6 +241,25 @@ export function resolveGenDescFromTypeNode(
           const baseSym = resolveTypeSymbol(host, baseExpr.expression);
           if (!baseSym) {
             return { ok: false, reason: `unresolved base interface in '${curSym.name}'` };
+          }
+          if (baseSym.name === "Readonly" && host.isPureDefaultLibrarySymbol(baseSym)) {
+            if (st.mode !== "managed") {
+              return { ok: false, reason: "managed built-in type 'Readonly' is not allowed in native position" };
+            }
+            if (st.depth >= MAX_MONO_DEPTH) {
+              return { ok: false, reason: `type expansion depth exceeded for '${baseSym.name}'` };
+            }
+            const arg0 = baseExpr.typeArguments?.[0];
+            if (!arg0) {
+              return { ok: false, reason: "'Readonly' requires a type argument" };
+            }
+            const sub = resolveNode(arg0, { ...st, allowBorrow: false, depth: st.depth + 1 });
+            if (!sub.ok) return sub;
+            if (sub.desc.k !== "rec") {
+              return { ok: false, reason: `interface '${curSym.name}' extends non-record alias '${baseSym.name}'` };
+            }
+            for (const f of sub.desc.f) outGen.set(f.n, f);
+            continue;
           }
           if (
             baseSym.name === "Capability" &&
@@ -235,27 +288,16 @@ export function resolveGenDescFromTypeNode(
               reason: `interface '${curSym.name}' extends non-generatable base '${baseSym.name}'`,
             };
           }
-          const baseTParams = new Map<string, BoundTypeArg>();
           const typeParams = baseIfaces[0]?.typeParameters ?? baseAlias?.typeParameters ?? [];
-          for (let i = 0; i < typeParams.length; i++) {
-            const tp = typeParams[i]!;
-            const explicitArg = baseExpr.typeArguments?.[i];
-            const argNode = explicitArg ?? tp.defaultType;
-            if (!argNode) {
-              return { ok: false, reason: `missing type argument for '${baseSym.name}<${tp.name.text}>'` };
-            }
-            baseTParams.set(tp.name.text, {
-              node: argNode,
-              tparams: explicitArg ? st.tparams : new Map(baseTParams),
-              expansionStack: explicitArg ? st.expansionStack : [...st.expansionStack, baseSym.id],
-            });
-          }
-          const nextSt: ResolveState = {
-            ...st,
-            tparams: baseTParams,
-            expansionStack: [...st.expansionStack, baseSym.id],
-            depth: st.depth + 1,
-          };
+          const boundRes = bindTypeParams(
+            baseSym,
+            typeParams,
+            baseExpr.typeArguments,
+            st,
+            baseIfaces.length === 0 ? true : undefined,
+          );
+          if (!boundRes.ok) return boundRes;
+          const { nextSt } = boundRes;
           if (baseIfaces.length > 0) {
             const sub = collectInterfaceFields(baseSym, baseIfaces, nextSt, outGen, outStrict);
             if (!sub.ok) return sub;
@@ -291,6 +333,9 @@ export function resolveGenDescFromTypeNode(
   ): InternalResult => {
     if (st.mode === "ownedStructBody") {
       if (strictMap.size === 0) {
+        if (st.allowEmptyRecord) {
+          return { ok: true, desc: { k: "ownedStruct", f: [], nativeKey: "" }, strictTy: recordT([], true) };
+        }
         return fail("empty OwnedStruct '{}' is not allowed");
       }
       const osTy = recordT([...strictMap.values()], true);
@@ -304,6 +349,9 @@ export function resolveGenDescFromTypeNode(
     }
     if (st.mode === "native" || st.mode === "ownedStructField") {
       if (strictMap.size === 0) {
+        if (st.allowEmptyRecord) {
+          return { ok: true, desc: { k: "rec", f: [] }, strictTy: recordT([], false) };
+        }
         return fail("empty native record '{}' is not allowed");
       }
       const recTy = recordT([...strictMap.values()], false);
@@ -634,26 +682,9 @@ export function resolveGenDescFromTypeNode(
     }
 
     const typeParams = aliasDecl?.typeParameters ?? ifaceDecls[0]?.typeParameters ?? [];
-    const nextTParams = new Map<string, BoundTypeArg>();
-    for (let i = 0; i < typeParams.length; i++) {
-      const tp = typeParams[i]!;
-      const explicitArg = tr.typeArguments?.[i];
-      const argNode = explicitArg ?? tp.defaultType;
-      if (!argNode) {
-        return fail(`missing type argument for '${sym.name}<${tp.name.text}>'`);
-      }
-      nextTParams.set(tp.name.text, {
-        node: argNode,
-        tparams: explicitArg ? st.tparams : new Map(nextTParams),
-        expansionStack: explicitArg ? st.expansionStack : [...st.expansionStack, sym.id],
-      });
-    }
-    const nextSt: ResolveState = {
-      ...st,
-      tparams: nextTParams,
-      expansionStack: [...st.expansionStack, sym.id],
-      depth: st.depth + 1,
-    };
+    const boundRes = bindTypeParams(sym, typeParams, tr.typeArguments, st);
+    if (!boundRes.ok) return boundRes;
+    const { nextSt } = boundRes;
 
     if (aliasDecl) {
       return resolveNode(aliasDecl.type, nextSt);
@@ -756,11 +787,14 @@ export function resolveGenDescFromTypeNode(
 
       case SyntaxKind.TypeOperator: {
         const to = node as ts.TypeOperatorNode;
-        if (
-          to.operator === SyntaxKind.ReadonlyKeyword &&
-          (to.type.kind === SyntaxKind.ArrayType || to.type.kind === SyntaxKind.TupleType)
-        ) {
-          return resolveNode(to.type, { ...st, allowBorrow: false });
+        if (to.operator === SyntaxKind.ReadonlyKeyword) {
+          let inner = to.type;
+          while (inner.kind === SyntaxKind.ParenthesizedType) {
+            inner = (inner as ts.ParenthesizedTypeNode).type;
+          }
+          if (inner.kind === SyntaxKind.ArrayType || inner.kind === SyntaxKind.TupleType) {
+            return resolveNode(inner, { ...st, allowBorrow: false });
+          }
         }
         return fail("type operator is not supported by 't.forAll'");
       }

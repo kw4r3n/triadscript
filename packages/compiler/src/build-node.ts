@@ -69,8 +69,8 @@ export interface BuildProjectResult {
   readonly proveResult?: ProveResult;
 }
 
-export function toPosixRelPath(rootDir: string, filePath: string): string {
-  const rel = relative(rootDir, filePath).split(sep).join("/");
+function toPosixRelPath(rootDir: string, filePath: string): string {
+  const rel = relative(safeRealpath(rootDir), safeRealpath(filePath)).split(sep).join("/");
   if (!rel || rel.startsWith("../") || rel.startsWith("/")) {
     return basename(filePath);
   }
@@ -111,7 +111,7 @@ export function relativizeIrPaths(ir: IrModule, rootDir: string): IrModule {
 }
 
 /** Renders the lazy native/Wasm bridge module bundled into `app.js` (shared by Node and Browser builds). */
-export function renderBuildNativeBridge(opts?: { readonly useAsyncLocalStorage?: boolean }): string {
+function renderBuildNativeBridge(opts?: { readonly useAsyncLocalStorage?: boolean }): string {
   const useAls = Boolean(opts?.useAsyncLocalStorage);
   return [
     "const __activeCtxs = [];",
@@ -319,112 +319,197 @@ function resolveSpawnNodeEntry(): string {
   return fileURLToPath(new URL(`./spawn-node${selfExt}`, import.meta.url));
 }
 
-/** Builds a TriadScript project for Node.js (`--mode=lib`, `--backend=c|wasm`). */
-export async function buildNodeLibrary(opts: BuildProjectOptions): Promise<BuildProjectResult> {
+export type PreparedBuildResult =
+  | { readonly kind: "early"; readonly result: BuildProjectResult }
+  | {
+      readonly kind: "ready";
+      readonly absEntry: string;
+      readonly outDir: string;
+      readonly rootDir: string;
+      readonly graphFiles: readonly string[];
+      readonly checked: ReturnType<typeof checkFilesWithStrict>;
+      readonly diagnostics: Diagnostic[];
+      readonly ir: IrModule;
+      readonly hasNative: boolean;
+      readonly isolateEntryNamesByFile: ReadonlyMap<string, ReadonlySet<string>>;
+      readonly coreEntry: string;
+      readonly coreInternalEntry: string;
+      readonly wasmRtEntry: string;
+      readonly provedEliminated: number | undefined;
+      readonly proveResult: ProveResult | undefined;
+    };
+
+/** Shared check, E4009, IR lowering, optional release SMT prove, and path canonicalization for Node & Browser builds. */
+export async function prepareBuildContext(
+  opts: BuildProjectOptions,
+  session: TsHostSession,
+  target: BuildTarget,
+  backend: BuildBackend,
+): Promise<PreparedBuildResult> {
   const absEntry = resolve(opts.entryFile);
   const outDir = resolve(opts.outDir);
-  const backend: BuildBackend = opts.backend ?? "c";
-  const ownSession = opts.session === undefined;
-  const session = opts.session ?? createTsSession();
+  const graphFiles = collectLocalTsGraph(absEntry, session, opts.tsconfigPath);
+  const checked = checkFilesWithStrict(graphFiles, {
+    session,
+    ...(opts.tsconfigPath ? { tsconfigPath: opts.tsconfigPath } : {}),
+  });
+  const diagnostics = dedupeDiagnostics(checked.diagnostics);
+  if (diagnostics.some((d) => d.severity === "error")) {
+    return { kind: "early", result: { diagnostics, outDir, target, backend, outputs: [] } };
+  }
 
-  try {
-    const graphFiles = collectLocalTsGraph(absEntry, session, opts.tsconfigPath);
-    const checked = checkFilesWithStrict(graphFiles, {
-      session,
-      ...(opts.tsconfigPath ? { tsconfigPath: opts.tsconfigPath } : {}),
-    });
-    const diagnostics = dedupeDiagnostics(checked.diagnostics);
-    if (diagnostics.some((d) => d.severity === "error")) {
-      return { diagnostics, outDir, target: "node", backend, outputs: [] };
-    }
-
-    if (backend === "wasm") {
-      const e4009 = collectE4009Diagnostics(
-        graphFiles,
-        checked.hostsByFile,
-        checked.strictByFile,
-        "--backend=wasm",
-      );
-      if (e4009.length > 0) {
-        return {
+  if (backend === "wasm") {
+    const e4009 = collectE4009Diagnostics(
+      graphFiles,
+      checked.hostsByFile,
+      checked.strictByFile,
+      target === "browser" ? "--target=browser" : "--backend=wasm",
+    );
+    if (e4009.length > 0) {
+      return {
+        kind: "early",
+        result: {
           diagnostics: dedupeDiagnostics([...diagnostics, ...e4009]),
           outDir,
-          target: "node",
+          target,
           backend,
           outputs: [],
-        };
-      }
-    }
-
-    const irEntries = graphFiles.map((f) => {
-      const absF = resolve(f);
-      return {
-        host: checked.hostsByFile.get(absF)!,
-        strict: checked.strictByFile.get(absF)!,
+        },
       };
+    }
+  }
+
+  const irEntries = graphFiles.map((f) => {
+    const absF = resolve(f);
+    return {
+      host: checked.hostsByFile.get(absF)!,
+      strict: checked.strictByFile.get(absF)!,
+    };
+  });
+  const rawIr = lowerCheckedProgramToIr(irEntries);
+  const rootDir = dirname(safeRealpath(absEntry));
+  let activeIr = rawIr;
+  let provedEliminated: number | undefined;
+  let proveResult: ProveResult | undefined;
+  if (opts.release) {
+    proveResult = await proveIrModule(rawIr, {
+      cache: opts.proveCache !== false,
+      ...(opts.proveCacheFile !== undefined ? { cacheFile: opts.proveCacheFile } : {}),
+      ...(opts.proveTimeoutMs !== undefined ? { timeoutMs: opts.proveTimeoutMs } : {}),
     });
-    const rawIr = lowerCheckedProgramToIr(irEntries);
-    const rootDir = dirname(absEntry);
-    let activeIr = rawIr;
-    let provedEliminated: number | undefined;
-    let proveResult: ProveResult | undefined;
-    if (opts.release) {
-      proveResult = await proveIrModule(rawIr, {
-        cache: opts.proveCache !== false,
-        ...(opts.proveCacheFile !== undefined ? { cacheFile: opts.proveCacheFile } : {}),
-        ...(opts.proveTimeoutMs !== undefined ? { timeoutMs: opts.proveTimeoutMs } : {}),
-      });
-      const releaseDiags = collectReleaseProveDiagnostics(proveResult, Boolean(opts.strict));
-      if (releaseDiags.length > 0) {
-        return {
+    const releaseDiags = collectReleaseProveDiagnostics(proveResult, Boolean(opts.strict));
+    if (releaseDiags.length > 0) {
+      return {
+        kind: "early",
+        result: {
           diagnostics: dedupeDiagnostics([...diagnostics, ...releaseDiags]),
           outDir,
-          target: "node",
+          target,
           backend,
           outputs: [],
           release: true,
           provedEliminated: 0,
           proveResult,
-        };
-      }
-      const applied = applyProvedChecksToIr(rawIr, proveResult.proved);
-      activeIr = applied.ir;
-      provedEliminated = applied.eliminated;
+        },
+      };
     }
-    const ir = relativizeIrPaths(activeIr, rootDir);
-    const hasNative = ir.fns.length > 0;
-    const isolateEntryNamesByFile = collectIsolateEntryNamesByFile(graphFiles, checked.strictByFile);
-    const coreEntry = resolveTriadCoreEntry(rootDir);
-    const coreInternalEntry = resolveTriadCoreInternalEntry(rootDir);
+    const applied = applyProvedChecksToIr(rawIr, proveResult.proved);
+    activeIr = applied.ir;
+    provedEliminated = applied.eliminated;
+  }
+
+  const ir = relativizeIrPaths(activeIr, rootDir);
+  return {
+    kind: "ready",
+    absEntry,
+    outDir,
+    rootDir,
+    graphFiles,
+    checked,
+    diagnostics,
+    ir,
+    hasNative: ir.fns.length > 0,
+    isolateEntryNamesByFile: collectIsolateEntryNamesByFile(graphFiles, checked.strictByFile),
+    coreEntry: resolveTriadCoreEntry(rootDir),
+    coreInternalEntry: resolveTriadCoreInternalEntry(rootDir),
+    wasmRtEntry: resolveWasmRuntimeEntry(),
+    provedEliminated,
+    proveResult,
+  };
+}
+
+/** Copies staged build outputs into `outDir` only after all build & cleanliness checks pass; cleans up partial writes on copy failure. */
+export function installBuildOutputs(
+  outDir: string,
+  staged: readonly { readonly src: string; readonly name: string }[],
+): string[] {
+  mkdirSync(outDir, { recursive: true });
+  const outputs: string[] = [];
+  try {
+    for (const item of staged) {
+      const dest = join(outDir, item.name);
+      copyFileSync(item.src, dest);
+      outputs.push(dest);
+    }
+    return outputs;
+  } catch (err) {
+    for (const p of outputs) {
+      rmSync(p, { force: true });
+    }
+    throw err;
+  }
+}
+
+/** Builds a TriadScript project for Node.js (`--mode=lib`, `--backend=c|wasm`). */
+export async function buildNodeLibrary(opts: BuildProjectOptions): Promise<BuildProjectResult> {
+  const backend: BuildBackend = opts.backend ?? "c";
+  const ownSession = opts.session === undefined;
+  const session = opts.session ?? createTsSession();
+
+  try {
+    const prep = await prepareBuildContext(opts, session, "node", backend);
+    if (prep.kind === "early") return prep.result;
+    const {
+      absEntry,
+      outDir,
+      rootDir,
+      graphFiles,
+      checked,
+      diagnostics,
+      ir,
+      hasNative,
+      isolateEntryNamesByFile,
+      coreEntry,
+      coreInternalEntry,
+      wasmRtEntry,
+      provedEliminated,
+      proveResult,
+    } = prep;
     const spawnNodeEntry = resolveSpawnNodeEntry();
-    const wasmRtEntry = resolveWasmRuntimeEntry();
-
-    mkdirSync(outDir, { recursive: true });
-    const outputs: string[] = [];
-
-    let wasmSchemaJson = "null";
-    if (hasNative && backend === "c") {
-      const cSource = emitNodeAddonC(ir, { trackAllocs: !opts.release });
-      const irPkgs = [...new Set((ir.cSpecs ?? []).map((s) => s.pkg))];
-      const mergedPkgs = [...new Set([...(opts.nativeOptions?.cPackages ?? []), ...irPkgs])];
-      const built = buildNativeAddon(cSource, {
-        ...opts.nativeOptions,
-        ...(mergedPkgs.length > 0 ? { cPackages: mergedPkgs } : {}),
-      });
-      const nativeDest = join(outDir, "native.node");
-      copyFileSync(built.path, nativeDest);
-      outputs.push(nativeDest);
-    } else if (hasNative && backend === "wasm") {
-      const wasmBundle = emitWasmBundle(ir, { trackAllocs: !opts.release });
-      const built = buildWasmBinary(wasmBundle.code, opts.wasmOptions);
-      const wasmDest = join(outDir, "module.wasm");
-      copyFileSync(built.path, wasmDest);
-      outputs.push(wasmDest);
-      wasmSchemaJson = JSON.stringify(wasmBundle.schema);
-    }
 
     const tmpDir = mkdtempSync(join(tmpdir(), "triad-build-node-"));
     try {
+      const stageDir = join(tmpDir, "stage");
+      mkdirSync(stageDir, { recursive: true });
+      const staged: { readonly src: string; readonly name: string }[] = [];
+
+      let wasmSchemaJson = "null";
+      if (hasNative && backend === "c") {
+        const cSource = emitNodeAddonC(ir, { trackAllocs: !opts.release });
+        const irPkgs = [...new Set((ir.cSpecs ?? []).map((s) => s.pkg))];
+        const mergedPkgs = [...new Set([...(opts.nativeOptions?.cPackages ?? []), ...irPkgs])];
+        const built = buildNativeAddon(cSource, {
+          ...opts.nativeOptions,
+          ...(mergedPkgs.length > 0 ? { cPackages: mergedPkgs } : {}),
+        });
+        staged.push({ src: built.path, name: "native.node" });
+      } else if (hasNative && backend === "wasm") {
+        const wasmBundle = emitWasmBundle(ir, { trackAllocs: !opts.release });
+        const built = buildWasmBinary(wasmBundle.code, opts.wasmOptions);
+        staged.push({ src: built.path, name: "module.wasm" });
+        wasmSchemaJson = JSON.stringify(wasmBundle.schema);
+      }
+
       const entryRel = emitBuildManagedGraph({
         tmpDir,
         rootDir,
@@ -542,7 +627,7 @@ export async function buildNodeLibrary(opts: BuildProjectOptions): Promise<Build
         },
       };
 
-      const appOutPath = join(outDir, "app.js");
+      const appStagePath = join(stageDir, "app.js");
       await build({
         entryPoints: [appEntryPath],
         bundle: true,
@@ -551,12 +636,13 @@ export async function buildNodeLibrary(opts: BuildProjectOptions): Promise<Build
         target: "es2024",
         minifyWhitespace: true,
         legalComments: "none",
-        outfile: appOutPath,
+        logLevel: "silent",
+        outfile: appStagePath,
         plugins: [nodeExternalPlugin],
       });
-      outputs.push(appOutPath);
+      staged.push({ src: appStagePath, name: "app.js" });
 
-      const workerOutPath = join(outDir, "triad-worker.js");
+      const workerStagePath = join(stageDir, "triad-worker.js");
       const workerSrc = [
         'import { threadId, workerData, parentPort } from "node:worker_threads";',
         'import { load, __triadWorkerRuntime } from "./app.js";',
@@ -627,9 +713,10 @@ export async function buildNodeLibrary(opts: BuildProjectOptions): Promise<Build
         "void runIsolate();",
         "",
       ].join("\n");
-      writeFileSync(workerOutPath, workerSrc, "utf8");
-      outputs.push(workerOutPath);
+      writeFileSync(workerStagePath, workerSrc, "utf8");
+      staged.push({ src: workerStagePath, name: "triad-worker.js" });
 
+      const outputs = installBuildOutputs(outDir, staged);
       return {
         diagnostics,
         outDir,

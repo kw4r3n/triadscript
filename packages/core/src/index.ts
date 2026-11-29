@@ -669,6 +669,12 @@ export function createFakeSpawn(): FakeSpawn {
       if (typeof SharedArrayBuffer !== "undefined" && x instanceof SharedArrayBuffer) return x;
       if (ArrayBuffer.isView(x)) {
         const Ctor = (x as unknown as { constructor: new (buf: ArrayBufferLike, off?: number, len?: number) => unknown }).constructor;
+        if (typeof SharedArrayBuffer !== "undefined" && x.buffer instanceof SharedArrayBuffer) {
+          if (x instanceof DataView) {
+            return new DataView(x.buffer, x.byteOffset, x.byteLength);
+          }
+          return new Ctor(x.buffer, x.byteOffset, (x as unknown as { readonly length: number }).length);
+        }
         const copyBuf = x.buffer.slice(x.byteOffset, x.byteOffset + x.byteLength);
         return new Ctor(copyBuf);
       }

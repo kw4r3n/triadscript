@@ -174,9 +174,10 @@ export function resolveLocalSpecifier(
       return false;
     }
   };
-  if (!spec.startsWith("./") && !spec.startsWith("../")) return undefined;
+  const isBareDirRef = spec === "." || spec === "..";
+  if (!isBareDirRef && !spec.startsWith("./") && !spec.startsWith("../")) return undefined;
   const base = resolve(dirname(fromFile), spec);
-  if (hasFile(base)) {
+  if (!isBareDirRef && hasFile(base)) {
     const real = safeRealpath(base);
     if (isTriadTsFile(real)) return { kind: "local-ts", path: real };
     if (basename(real).toLowerCase().endsWith(".d.ts")) return undefined;
@@ -188,12 +189,16 @@ export function resolveLocalSpecifier(
       return { kind: "local-ts", path: safeRealpath(tsCand) };
     }
   }
-  for (const cand of [`${base}.ts`, join(base, "index.ts")]) {
+  const tsCands = isBareDirRef ? [join(base, "index.ts")] : [`${base}.ts`, join(base, "index.ts")];
+  for (const cand of tsCands) {
     if (hasFile(cand)) {
       return { kind: "local-ts", path: safeRealpath(cand) };
     }
   }
-  for (const cand of [`${base}.mjs`, `${base}.js`, join(base, "index.mjs"), join(base, "index.js")]) {
+  const otherCands = isBareDirRef
+    ? [join(base, "index.mjs"), join(base, "index.js")]
+    : [`${base}.mjs`, `${base}.js`, join(base, "index.mjs"), join(base, "index.js")];
+  for (const cand of otherCands) {
     if (hasFile(cand)) {
       return { kind: "local-other", path: safeRealpath(cand) };
     }
@@ -202,7 +207,14 @@ export function resolveLocalSpecifier(
 }
 
 export function resolveBareSpecifierFrom(spec: string, fromFile: string): string | undefined {
-  if (spec.startsWith("node:") || spec.startsWith("./") || spec.startsWith("../") || spec.startsWith("/")) {
+  if (
+    spec === "." ||
+    spec === ".." ||
+    spec.startsWith("node:") ||
+    spec.startsWith("./") ||
+    spec.startsWith("../") ||
+    spec.startsWith("/")
+  ) {
     return undefined;
   }
   // Try walking node_modules for ESM exports/module/main first, then Node's CJS resolver as fallback.
@@ -474,6 +486,7 @@ export function transpileIfNodeModulesTs(
     target: "es2024",
     platform,
     write: false,
+    logLevel: "silent",
   });
   const outPath = join(tmpDir, outFileName);
   writeFileSync(outPath, built.outputFiles[0]!.text, "utf8");

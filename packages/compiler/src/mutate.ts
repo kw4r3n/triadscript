@@ -2,13 +2,14 @@
 // mutation testing orchestrator with reached filtering, `.triad-cache/mutate.json` diff caching,
 // `// triad-equivalent[op,...]: reason` suppression, and both-layer witness search (D5-D7).
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import type { Ffi, Spawn } from "@triad/core";
+import { asTrap, type Ffi, type Spawn } from "@triad/core";
 import {
   DEFAULT_FORALL_SEED,
+  NATIVE_HANDLE_SYMBOL,
   createRng,
   deepEq,
   formatArgs,
@@ -24,6 +25,7 @@ import {
   type TestAllocHooks,
 } from "@triad/core/internal";
 import { isAsyncFn, unwrapParens } from "./ast-utils.ts";
+import { writeJsonCacheAtomic } from "./build-cache.ts";
 import { dedupeDiagnostics, type Diagnostic, type Range } from "./diagnostics.ts";
 import type { IrMutantSpec } from "./emit-c-core.ts";
 import { isMaterializableHandleType } from "./emit-c-handles.ts";
@@ -166,24 +168,211 @@ function parseSuppressions(text: string): Map<number, Set<string> | "*"> {
     for (const op of ops) set.add(op);
     map.set(line, set);
   };
-  const lines = text.split(/\r\n|\r|\n/);
-  for (let i = 0; i < lines.length; i++) {
-    const lineText = lines[i]!;
-    const m = EQUIV_COMMENT_RE.exec(lineText);
-    if (!m) continue;
-    const rawList = m[1];
-    const ops: readonly string[] | "*" =
-      rawList !== undefined && rawList.trim().length > 0
-        ? rawList
-            .split(",")
-            .map((s) => s.trim())
-            .filter(Boolean)
-        : "*";
-    const lineNum = i + 1;
-    add(lineNum, ops);
-    if (lineText.slice(0, m.index).trim() === "") {
-      add(lineNum + 1, ops);
+  const REGEX_PRE_WORDS = new Set([
+    "return",
+    "throw",
+    "case",
+    "delete",
+    "void",
+    "typeof",
+    "await",
+    "yield",
+    "in",
+    "instanceof",
+    "of",
+    "new",
+    "do",
+    "else",
+  ]);
+  const isNewlineAt = (idx: number): number => {
+    const ch = text.charCodeAt(idx);
+    if (ch === 13) return text.charCodeAt(idx + 1) === 10 ? 2 : 1;
+    if (ch === 10 || ch === 0x2028 || ch === 0x2029) return 1;
+    return 0;
+  };
+  let lineNum = 1;
+  let lineStart = 0;
+  let canStartRegex = true;
+  const tplBraceStack: number[] = [];
+  let inTemplateText = false;
+  let i = 0;
+  while (i < text.length) {
+    const nlLen = isNewlineAt(i);
+    if (nlLen > 0) {
+      i += nlLen;
+      lineNum++;
+      lineStart = i;
+      continue;
     }
+    const ch = text[i]!;
+    if (inTemplateText) {
+      if (ch === "\\") {
+        const escNl = isNewlineAt(i + 1);
+        if (escNl > 0) {
+          i += 1 + escNl;
+          lineNum++;
+          lineStart = i;
+        } else {
+          i += 2;
+        }
+        continue;
+      }
+      if (ch === "`") {
+        inTemplateText = false;
+        canStartRegex = false;
+        i++;
+        continue;
+      }
+      if (ch === "$" && text[i + 1] === "{") {
+        inTemplateText = false;
+        tplBraceStack.push(0);
+        canStartRegex = true;
+        i += 2;
+        continue;
+      }
+      i++;
+      continue;
+    }
+    if (ch === " " || ch === "\t" || ch === "\v" || ch === "\f") {
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      const q = ch;
+      i++;
+      while (i < text.length) {
+        const sc = text[i]!;
+        if (sc === "\\") {
+          const escNl = isNewlineAt(i + 1);
+          if (escNl > 0) {
+            i += 1 + escNl;
+            lineNum++;
+            lineStart = i;
+          } else {
+            i += 2;
+          }
+          continue;
+        }
+        if (isNewlineAt(i) > 0) break;
+        i++;
+        if (sc === q) break;
+      }
+      canStartRegex = false;
+      continue;
+    }
+    if (ch === "`") {
+      inTemplateText = true;
+      i++;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "/") {
+      const commentStart = i;
+      i += 2;
+      while (i < text.length && isNewlineAt(i) === 0) i++;
+      const commentText = text.slice(commentStart, i);
+      const m = EQUIV_COMMENT_RE.exec(commentText);
+      if (m) {
+        const rawList = m[1];
+        const ops: readonly string[] | "*" =
+          rawList !== undefined
+            ? rawList
+                .split(",")
+                .map((s) => s.trim())
+                .filter(Boolean)
+            : "*";
+        add(lineNum, ops);
+        if (text.slice(lineStart, commentStart).trim() === "") {
+          add(lineNum + 1, ops);
+        }
+      }
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      i += 2;
+      while (i < text.length) {
+        if (text[i] === "*" && text[i + 1] === "/") {
+          i += 2;
+          break;
+        }
+        const bNl = isNewlineAt(i);
+        if (bNl > 0) {
+          i += bNl;
+          lineNum++;
+          lineStart = i;
+        } else {
+          i++;
+        }
+      }
+      continue;
+    }
+    if (ch === "/" && canStartRegex) {
+      i++;
+      let inClass = false;
+      while (i < text.length) {
+        const rc = text[i]!;
+        if (rc === "\\") {
+          if (isNewlineAt(i + 1) > 0) break;
+          i += 2;
+          continue;
+        }
+        if (isNewlineAt(i) > 0) break;
+        if (rc === "[") inClass = true;
+        else if (rc === "]") inClass = false;
+        else if (rc === "/" && !inClass) {
+          i++;
+          while (i < text.length && /[a-zA-Z]/.test(text[i]!)) i++;
+          break;
+        }
+        i++;
+      }
+      canStartRegex = false;
+      continue;
+    }
+    if (ch === "{") {
+      if (tplBraceStack.length > 0) tplBraceStack[tplBraceStack.length - 1]!++;
+      canStartRegex = true;
+      i++;
+      continue;
+    }
+    if (ch === "}") {
+      if (tplBraceStack.length > 0) {
+        if (tplBraceStack[tplBraceStack.length - 1] === 0) {
+          tplBraceStack.pop();
+          inTemplateText = true;
+          i++;
+          continue;
+        }
+        tplBraceStack[tplBraceStack.length - 1]!--;
+      }
+      canStartRegex = true;
+      i++;
+      continue;
+    }
+    if (/[a-zA-Z_$]/.test(ch)) {
+      const start = i;
+      i++;
+      while (i < text.length && /[a-zA-Z0-9_$]/.test(text[i]!)) i++;
+      const word = text.slice(start, i);
+      canStartRegex = REGEX_PRE_WORDS.has(word);
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      while (i < text.length && /[0-9a-zA-Z_.]/.test(text[i]!)) i++;
+      canStartRegex = false;
+      continue;
+    }
+    if (ch === ")" || ch === "]") {
+      canStartRegex = false;
+      i++;
+      continue;
+    }
+    if ((ch === "+" && text[i + 1] === "+") || (ch === "-" && text[i + 1] === "-")) {
+      canStartRegex = false;
+      i += 2;
+      continue;
+    }
+    canStartRegex = true;
+    i++;
   }
   return map;
 }
@@ -217,8 +406,7 @@ function readMutateCache(cacheFile: string): MutateCacheStore {
 
 function writeMutateCache(cacheFile: string, store: MutateCacheStore): void {
   try {
-    mkdirSync(dirname(cacheFile), { recursive: true });
-    writeFileSync(cacheFile, JSON.stringify(store), "utf8");
+    writeJsonCacheAtomic(cacheFile, store);
   } catch {
     // Gracefully skip cache writes on read-only directories (D7).
   }
@@ -228,6 +416,7 @@ function writeMutateCache(cacheFile: string, store: MutateCacheStore): void {
 
 function renderMutControllerModule(coreUrl: string): string {
   return [
+    'import { AsyncLocalStorage } from "node:async_hooks";',
     `import { requires as __coreRequires } from ${JSON.stringify(coreUrl)};`,
     "",
     "export class StepLimitReached extends Error {",
@@ -243,6 +432,9 @@ function renderMutControllerModule(coreUrl: string): string {
     "  }",
     "}",
     "",
+    "const runAls = new AsyncLocalStorage();",
+    "let runSeq = 0;",
+    "let activeRunToken = 0;",
     "let activeId = 0;",
     "let steps = 0;",
     "let stepLimit = 0;",
@@ -263,9 +455,17 @@ function renderMutControllerModule(coreUrl: string): string {
     "  watchDepth = 0;",
     "  reachedFns.clear();",
     "  reachedMutants.clear();",
+    "  activeRunToken = ++runSeq;",
+    "  return activeRunToken;",
     "}",
-    "export function abort() {",
-    "  aborted = true;",
+    "export function runWith(token, f) {",
+    "  return runAls.run(token, f);",
+    "}",
+    "export function abort(token) {",
+    "  if (token === undefined || token === activeRunToken) {",
+    "    aborted = true;",
+    "    activeRunToken = ++runSeq;",
+    "  }",
     "}",
     "export function readReached() {",
     "  return { steps, fns: [...reachedFns], mutants: [...reachedMutants] };",
@@ -273,15 +473,22 @@ function renderMutControllerModule(coreUrl: string): string {
     "export function throwMutTimeout(msg) { throw new StepLimitReached(msg); }",
     "export function throwOwnRequires(msg) { throw new OwnRequiresError(msg); }",
     "",
+    "function checkRunning() {",
+    "  const tok = runAls.getStore();",
+    "  if (aborted || (tok !== undefined && tok !== activeRunToken)) throw new StepLimitReached();",
+    "}",
     "export function step() {",
+    "  checkRunning();",
     "  steps++;",
-    "  if (aborted || (stepLimit > 0 && steps > stepLimit)) throw new StepLimitReached();",
+    "  if (stepLimit > 0 && steps > stepLimit) throw new StepLimitReached();",
     "}",
     "export function fn(fnId) {",
+    "  checkRunning();",
     "  if (recording) reachedFns.add(fnId);",
     "  step();",
     "}",
     "export function hit(mId) {",
+    "  checkRunning();",
     "  if (recording) reachedMutants.add(mId);",
     "  return activeId === mId;",
     "}",
@@ -325,7 +532,6 @@ function renderMutateNativeBridgeModule(
     `import { throwMutTimeout, throwOwnRequires } from ${JSON.stringify(mutUrl)};`,
     `const __addon = createRequire(import.meta.url)(${JSON.stringify(addonPath)});`,
     "let __cur = null;",
-    "let __hostTrapChecker = null;",
     "export function resetInstance() {",
     "  if (__cur) unregisterActiveNativeInstance(__cur);",
     "  __cur = __addon.createInstance({",
@@ -342,7 +548,6 @@ function renderMutateNativeBridgeModule(
     "    __cur = null;",
     "  }",
     "}",
-    "export function currentInst() { return __cur; }",
     "resetInstance();",
     "export const inst = new Proxy({}, {",
     "  get(_t, prop) { return __cur[prop]; },",
@@ -351,22 +556,15 @@ function renderMutateNativeBridgeModule(
     'export const liveAllocs = () => __cur[Symbol.for("triad.liveAllocs")]();',
     'export const liveManagedHandles = () => __cur[Symbol.for("triad.liveManagedHandles")]();',
     'export const allocStats = () => __cur[Symbol.for("triad.allocStats")]();',
-    'export const allocLeakSites = () => __cur[Symbol.for("triad.allocLeakSites")]();',
     'export const setAllocBudget = (...a) => __cur[Symbol.for("triad.setAllocBudget")](...a);',
     'export const consumeOwnedStruct = (...a) => __cur[Symbol.for("triad.consumeOwnedStruct")](...a);',
-    'export const packHandle = (...a) => __cur[Symbol.for("triad.packHandle")](...a);',
-    'export const unpackHandle = (...a) => __cur[Symbol.for("triad.unpackHandle")](...a);',
-    'export const reclaimRingToken = (...a) => __cur[Symbol.for("triad.reclaimRingToken")](...a);',
     'export const rtKernel = (...a) => __cur[Symbol.for("triad.rtKernel")](...a);',
     'export const materializeNative = (...a) => __cur[Symbol.for("triad.materializeNative")](...a);',
     'export const disposeIfOwned = (...a) => __cur[Symbol.for("triad.disposeIfOwned")](...a);',
     "export const run = (fn, ...args) => fn(...args);",
-    "export const setHostTrapChecker = (fn) => { __hostTrapChecker = fn; };",
-    'export const checkNativeTrapBus = () => __cur[Symbol.for("triad.checkTrapBus")]?.();',
-    "export const checkTrapBus = () => { checkNativeTrapBus(); __hostTrapChecker?.(); };",
+    'const checkNativeTrapBus = () => __cur[Symbol.for("triad.checkTrapBus")]?.();',
+    "export const checkTrapBus = () => { checkNativeTrapBus(); };",
     "export const afterAwait = (v) => { checkTrapBus(); return v; };",
-    'export const retainTrapBus = () => __cur[Symbol.for("triad.retainTrapBus")]();',
-    'export const releaseTrapBus = () => __cur[Symbol.for("triad.releaseTrapBus")]();',
     'export const mutArm = (...a) => __cur[Symbol.for("triad.mutControl")].arm(...a);',
     'export const mutReadReached = () => __cur[Symbol.for("triad.mutControl")].readReached();',
     "",
@@ -481,131 +679,172 @@ function isManagedCallableIrFn(fn: IrFn): boolean {
 
 // ---- Structural Snapshot & Witness Formatting (handles Vec/Slice/OwnedStruct without T008) ----
 
-const NATIVE_HANDLE_SYM = Symbol.for("triad.nativeHandle");
-
 function isNativeHandleObj(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && NATIVE_HANDLE_SYM in v;
+  return typeof v === "object" && v !== null && NATIVE_HANDLE_SYMBOL in v;
 }
 
-function snapshotByGenDesc(val: unknown, desc: GenDesc): unknown {
-  if (val === null || val === undefined || typeof val !== "object") return val;
-  switch (desc.k) {
-    case "vec": {
-      const h = val as { readonly length: number; get(i: number): unknown };
-      const len = Math.min(h.length, MAX_SNAPSHOT_ELEMS);
-      const arr: unknown[] = [];
-      for (let i = 0; i < len; i++) arr.push(snapshotByGenDesc(h.get(i), desc.of));
-      return arr;
-    }
-    case "ownedStruct": {
-      const h = val as Record<string, unknown>;
-      const out: Record<string, unknown> = {};
-      for (const f of desc.f) {
-        out[f.n] = snapshotByGenDesc(h[f.n], f.d);
-      }
-      return out;
-    }
-    case "rec": {
-      const o = val as Record<string, unknown>;
-      const out: Record<string, unknown> = {};
-      for (const f of desc.f) {
-        if (f.opt && !Object.hasOwn(o, f.n)) continue;
-        out[f.n] = snapshotByGenDesc(o[f.n], f.d);
-      }
-      return out;
-    }
-    case "opt":
-      return snapshotByGenDesc(val, desc.of);
-    case "union": {
-      const o = val as Record<string, unknown>;
-      if (typeof o.kind === "string") {
-        const match = desc.m.find(
-          (m) =>
-            m.k === "rec" &&
-            m.f.some((f) => f.n === "kind" && f.d.k === "lit" && f.d.v.includes(o.kind as string)),
-        );
-        if (match) return snapshotByGenDesc(val, match);
-      }
-      return snapshotDynamic(val);
-    }
-    case "arr": {
-      const a = val as unknown[];
-      const len = Math.min(a.length, MAX_SNAPSHOT_ELEMS);
-      const out: unknown[] = [];
-      for (let i = 0; i < len; i++) out.push(snapshotByGenDesc(a[i], desc.of));
-      return out;
-    }
-    case "tup": {
-      const a = val as unknown[];
-      return desc.e.map((d, i) => snapshotByGenDesc(a[i], d));
-    }
-    case "set": {
-      const s = val as Set<unknown>;
-      const items: unknown[] = [];
-      for (const item of s) {
-        items.push(snapshotByGenDesc(item, desc.of));
-        if (items.length >= MAX_SNAPSHOT_ELEMS) break;
-      }
-      return { __triadSet: items };
-    }
-    case "map": {
-      const m = val as Map<unknown, unknown>;
-      const entries: [unknown, unknown][] = [];
-      for (const [k, v] of m) {
-        entries.push([snapshotByGenDesc(k, desc.key), snapshotByGenDesc(v, desc.val)]);
-        if (entries.length >= MAX_SNAPSHOT_ELEMS) break;
-      }
-      return { __triadMap: entries };
-    }
-    default:
-      return snapshotDynamic(val);
-  }
+function setOwnProp(obj: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(obj, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
 }
 
-function snapshotByStrictType(val: unknown, ty: StrictType): unknown {
+function isDisposedHandleError(err: unknown): boolean {
+  return asTrap(err)?.code === "T008";
+}
+
+function snapshotByGenDesc(val: unknown, desc: GenDesc, seen = new Set<unknown>()): unknown {
   if (val === null || val === undefined || typeof val !== "object") return val;
-  switch (ty.k) {
-    case "vec":
-    case "slice": {
-      const h = val as { readonly length: number; get(i: number): unknown };
-      const len = Math.min(h.length, MAX_SNAPSHOT_ELEMS);
-      const arr: unknown[] = [];
-      for (let i = 0; i < len; i++) arr.push(snapshotByStrictType(h.get(i), ty.elem));
-      return arr;
-    }
-    case "record": {
-      const o = val as Record<string, unknown>;
-      const out: Record<string, unknown> = {};
-      for (const f of ty.fields) {
-        out[f.name] = snapshotByStrictType(o[f.name], f.type);
+  if (seen.has(val)) return "[Circular]";
+  seen.add(val);
+  try {
+    switch (desc.k) {
+      case "vec": {
+        const h = val as { readonly length: number; get(i: number): unknown };
+        const origLen = h.length;
+        const len = Math.min(origLen, MAX_SNAPSHOT_ELEMS);
+        const arr: unknown[] = [];
+        for (let i = 0; i < len; i++) arr.push(snapshotByGenDesc(h.get(i), desc.of, seen));
+        if (origLen > MAX_SNAPSHOT_ELEMS) arr.push({ __triadTruncatedLen: origLen });
+        return arr;
       }
-      return out;
-    }
-    case "option":
-      return snapshotByStrictType(val, ty.inner);
-    case "result": {
-      const o = val as Record<string, unknown>;
-      if (o.kind === "ok") return { kind: "ok", value: snapshotByStrictType(o.value, ty.ok) };
-      if (o.kind === "err") return { kind: "err", error: snapshotByStrictType(o.error, ty.err) };
-      return snapshotDynamic(val);
-    }
-    case "taggedUnion": {
-      const o = val as Record<string, unknown>;
-      const v = ty.variants.find((vr) => vr.tag === o.kind);
-      if (v) {
+      case "ownedStruct": {
+        const h = val as Record<string, unknown>;
         const out: Record<string, unknown> = {};
-        for (const f of v.fields) {
-          out[f.name] = f.name === "kind" ? v.tag : snapshotByStrictType(o[f.name], f.type);
+        for (const f of desc.f) {
+          setOwnProp(out, f.n, snapshotByGenDesc(h[f.n], f.d, seen));
         }
         return out;
       }
-      return snapshotDynamic(val);
+      case "rec": {
+        const o = val as Record<string, unknown>;
+        const out: Record<string, unknown> = {};
+        for (const f of desc.f) {
+          if (f.opt && !Object.hasOwn(o, f.n)) continue;
+          setOwnProp(out, f.n, snapshotByGenDesc(o[f.n], f.d, seen));
+        }
+        return out;
+      }
+      case "opt":
+        return snapshotByGenDesc(val, desc.of, seen);
+      case "union": {
+        const o = val as Record<string, unknown>;
+        if (typeof o.kind === "string") {
+          const match = desc.m.find(
+            (m) =>
+              m.k === "rec" &&
+              m.f.some((f) => f.n === "kind" && f.d.k === "lit" && f.d.v.includes(o.kind as string)),
+          );
+          if (match) return snapshotByGenDesc(val, match, seen);
+        }
+        return snapshotDynamic(val, seen);
+      }
+      case "arr": {
+        const a = val as unknown[];
+        const origLen = a.length;
+        const len = Math.min(origLen, MAX_SNAPSHOT_ELEMS);
+        const out: unknown[] = [];
+        for (let i = 0; i < len; i++) out.push(snapshotByGenDesc(a[i], desc.of, seen));
+        if (origLen > MAX_SNAPSHOT_ELEMS) out.push({ __triadTruncatedLen: origLen });
+        return out;
+      }
+      case "tup": {
+        const a = val as unknown[];
+        return desc.e.map((d, i) => snapshotByGenDesc(a[i], d, seen));
+      }
+      case "set": {
+        const s = val as Set<unknown>;
+        const items: unknown[] = [];
+        for (const item of s) {
+          if (items.length >= MAX_SNAPSHOT_ELEMS) break;
+          items.push(snapshotByGenDesc(item, desc.of, seen));
+        }
+        return {
+          __triadSet: items,
+          ...(s.size > MAX_SNAPSHOT_ELEMS ? { __triadTruncatedLen: s.size } : {}),
+        };
+      }
+      case "map": {
+        const m = val as Map<unknown, unknown>;
+        const entries: [unknown, unknown][] = [];
+        for (const [k, v] of m) {
+          if (entries.length >= MAX_SNAPSHOT_ELEMS) break;
+          entries.push([snapshotByGenDesc(k, desc.key, seen), snapshotByGenDesc(v, desc.val, seen)]);
+        }
+        return {
+          __triadMap: entries,
+          ...(m.size > MAX_SNAPSHOT_ELEMS ? { __triadTruncatedLen: m.size } : {}),
+        };
+      }
+      default:
+        return snapshotDynamic(val, seen);
     }
-    case "ref":
-    case "mut":
-      return snapshotByStrictType(val, ty.inner);
-    default:
-      return snapshotDynamic(val);
+  } catch (err) {
+    if (isDisposedHandleError(err)) return "[DisposedHandle]";
+    throw err;
+  } finally {
+    seen.delete(val);
+  }
+}
+
+function snapshotByStrictType(val: unknown, ty: StrictType, seen = new Set<unknown>()): unknown {
+  if (val === null || val === undefined || typeof val !== "object") return val;
+  if (seen.has(val)) return "[Circular]";
+  seen.add(val);
+  try {
+    switch (ty.k) {
+      case "vec":
+      case "slice": {
+        const h = val as { readonly length: number; get(i: number): unknown };
+        const origLen = h.length;
+        const len = Math.min(origLen, MAX_SNAPSHOT_ELEMS);
+        const arr: unknown[] = [];
+        for (let i = 0; i < len; i++) arr.push(snapshotByStrictType(h.get(i), ty.elem, seen));
+        if (origLen > MAX_SNAPSHOT_ELEMS) arr.push({ __triadTruncatedLen: origLen });
+        return arr;
+      }
+      case "record": {
+        const o = val as Record<string, unknown>;
+        const out: Record<string, unknown> = {};
+        for (const f of ty.fields) {
+          setOwnProp(out, f.name, snapshotByStrictType(o[f.name], f.type, seen));
+        }
+        return out;
+      }
+      case "option":
+        return snapshotByStrictType(val, ty.inner, seen);
+      case "result": {
+        const o = val as Record<string, unknown>;
+        if (o.kind === "ok") return { kind: "ok", value: snapshotByStrictType(o.value, ty.ok, seen) };
+        if (o.kind === "err") return { kind: "err", error: snapshotByStrictType(o.error, ty.err, seen) };
+        return snapshotDynamic(val, seen);
+      }
+      case "taggedUnion": {
+        const o = val as Record<string, unknown>;
+        const v = ty.variants.find((vr) => vr.tag === o.kind);
+        if (v) {
+          const out: Record<string, unknown> = {};
+          for (const f of v.fields) {
+            setOwnProp(out, f.name, f.name === "kind" ? v.tag : snapshotByStrictType(o[f.name], f.type, seen));
+          }
+          return out;
+        }
+        return snapshotDynamic(val, seen);
+      }
+      case "ref":
+      case "mut":
+        return snapshotByStrictType(val, ty.inner, seen);
+      default:
+        return snapshotDynamic(val, seen);
+    }
+  } catch (err) {
+    if (isDisposedHandleError(err)) return "[DisposedHandle]";
+    throw err;
+  } finally {
+    seen.delete(val);
   }
 }
 
@@ -617,10 +856,12 @@ function snapshotDynamic(val: unknown, seen = new Set<unknown>()): unknown {
     if (isNativeHandleObj(val)) {
       const h = val as { readonly length?: unknown; get?: unknown; insert?: unknown };
       if (typeof h.length === "number" && typeof h.get === "function" && typeof h.insert !== "function") {
-        const len = Math.min(h.length, MAX_SNAPSHOT_ELEMS);
+        const origLen = h.length;
+        const len = Math.min(origLen, MAX_SNAPSHOT_ELEMS);
         const arr: unknown[] = [];
         const getFn = h.get as (this: unknown, idx: number) => unknown;
         for (let i = 0; i < len; i++) arr.push(snapshotDynamic(getFn.call(val, i), seen));
+        if (origLen > MAX_SNAPSHOT_ELEMS) arr.push({ __triadTruncatedLen: origLen });
         return arr;
       }
       // OwnedStruct fallback: read non-enumerable prototype getters defined directly on handle's prototype.
@@ -631,7 +872,7 @@ function snapshotDynamic(val: unknown, seen = new Set<unknown>()): unknown {
           if (name === "constructor" || name === "dispose") continue;
           const desc = Object.getOwnPropertyDescriptor(proto, name);
           if (desc?.get) {
-            out[name] = snapshotDynamic((val as Record<string, unknown>)[name], seen);
+            setOwnProp(out, name, snapshotDynamic((val as Record<string, unknown>)[name], seen));
           }
         }
         return out;
@@ -639,32 +880,43 @@ function snapshotDynamic(val: unknown, seen = new Set<unknown>()): unknown {
       return "[NativeHandle]";
     }
     if (Array.isArray(val)) {
-      const len = Math.min(val.length, MAX_SNAPSHOT_ELEMS);
+      const origLen = val.length;
+      const len = Math.min(origLen, MAX_SNAPSHOT_ELEMS);
       const out: unknown[] = [];
       for (let i = 0; i < len; i++) out.push(snapshotDynamic(val[i], seen));
+      if (origLen > MAX_SNAPSHOT_ELEMS) out.push({ __triadTruncatedLen: origLen });
       return out;
     }
     if (val instanceof Map) {
       const entries: [unknown, unknown][] = [];
       for (const [k, v] of val) {
-        entries.push([snapshotDynamic(k, seen), snapshotDynamic(v, seen)]);
         if (entries.length >= MAX_SNAPSHOT_ELEMS) break;
+        entries.push([snapshotDynamic(k, seen), snapshotDynamic(v, seen)]);
       }
-      return { __triadMap: entries };
+      return {
+        __triadMap: entries,
+        ...(val.size > MAX_SNAPSHOT_ELEMS ? { __triadTruncatedLen: val.size } : {}),
+      };
     }
     if (val instanceof Set) {
       const items: unknown[] = [];
       for (const v of val) {
-        items.push(snapshotDynamic(v, seen));
         if (items.length >= MAX_SNAPSHOT_ELEMS) break;
+        items.push(snapshotDynamic(v, seen));
       }
-      return { __triadSet: items };
+      return {
+        __triadSet: items,
+        ...(val.size > MAX_SNAPSHOT_ELEMS ? { __triadTruncatedLen: val.size } : {}),
+      };
     }
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(val)) {
-      out[k] = snapshotDynamic(v, seen);
+      setOwnProp(out, k, snapshotDynamic(v, seen));
     }
     return out;
+  } catch (err) {
+    if (isDisposedHandleError(err)) return "[DisposedHandle]";
+    throw err;
   } finally {
     seen.delete(val);
   }
@@ -708,20 +960,25 @@ function formatSnapVal(v: unknown): string {
   if (typeof v === "bigint") return `${v}n`;
   if (typeof v === "number") {
     if (Object.is(v, -0)) return "-0";
-    if (!Number.isFinite(v)) return String(v);
     return String(v);
   }
   if (typeof v === "boolean" || typeof v === "string") return JSON.stringify(v);
   if (Array.isArray(v)) return `[${v.map(formatSnapVal).join(",")}]`;
   if (typeof v === "object") {
     const o = v as Record<string, unknown>;
+    if (typeof o.__triadTruncatedLen === "number" && Object.keys(o).length === 1) {
+      return `...(${o.__triadTruncatedLen})`;
+    }
     if (Array.isArray(o.__triadSet)) {
-      return `Set(${(o.__triadSet as unknown[]).map(formatSnapVal).join(",")})`;
+      const items = (o.__triadSet as unknown[]).map(formatSnapVal);
+      if (typeof o.__triadTruncatedLen === "number") items.push(`...(${o.__triadTruncatedLen})`);
+      return `Set(${items.join(",")})`;
     }
     if (Array.isArray(o.__triadMap)) {
       const pairs = (o.__triadMap as [unknown, unknown][]).map(
         ([k, val]) => `${formatSnapVal(k)}=>${formatSnapVal(val)}`,
       );
+      if (typeof o.__triadTruncatedLen === "number") pairs.push(`...(${o.__triadTruncatedLen})`);
       return `Map(${pairs.join(",")})`;
     }
     const keys = Object.keys(o);
@@ -732,11 +989,56 @@ function formatSnapVal(v: unknown): string {
 
 // ---- Managed Parameter Mutability / Ownership Inspection ----
 
+function descContainsNativeHandle(d: GenDesc): boolean {
+  switch (d.k) {
+    case "vec":
+    case "ownedStruct":
+      return true;
+    case "opt":
+    case "arr":
+    case "set":
+      return descContainsNativeHandle(d.of);
+    case "tup":
+      return d.e.some(descContainsNativeHandle);
+    case "rec":
+      return d.f.some((f) => descContainsNativeHandle(f.d));
+    case "map":
+      return descContainsNativeHandle(d.key) || descContainsNativeHandle(d.val);
+    case "union":
+      return d.m.some(descContainsNativeHandle);
+    default:
+      return false;
+  }
+}
+
+function descHasMutableContainer(d: GenDesc): boolean {
+  switch (d.k) {
+    case "arr":
+    case "map":
+    case "set":
+    case "tup":
+    case "rec":
+      return true;
+    case "opt":
+      return descHasMutableContainer(d.of);
+    case "union":
+      return d.m.some(descHasMutableContainer);
+    default:
+      return false;
+  }
+}
+
+interface WritebackBoundTypeArg {
+  readonly node: ts.TypeNode;
+  readonly tparams: ReadonlyMap<string, WritebackBoundTypeArg>;
+}
+
 function inspectManagedParamWriteback(
   host: TsProjectHost,
   typeNode: ts.TypeNode,
   desc: GenDesc,
   seen = new Set<ts.TypeNode>(),
+  tparams: ReadonlyMap<string, WritebackBoundTypeArg> = new Map(),
 ): {
   readonly isMutWriteback: boolean;
   readonly isMovedByValue: boolean;
@@ -749,37 +1051,72 @@ function inspectManagedParamWriteback(
     return { isMutWriteback: false, isMovedByValue: false };
   }
   seen.add(cur);
+  const hasNative = descContainsNativeHandle(desc);
   if (cur.kind === SyntaxKind.TypeOperator) {
     const to = cur as ts.TypeOperatorNode;
     if (to.operator === SyntaxKind.ReadonlyKeyword) {
-      return { isMutWriteback: false, isMovedByValue: false };
+      return { isMutWriteback: false, isMovedByValue: hasNative };
     }
   }
   if (cur.kind === SyntaxKind.TypeReference) {
     const tr = cur as ts.TypeReferenceNode;
+    if (tr.typeName.kind === SyntaxKind.Identifier) {
+      const bound = tparams.get((tr.typeName as ts.Identifier).text);
+      if (bound) {
+        return inspectManagedParamWriteback(host, bound.node, desc, seen, bound.tparams);
+      }
+    }
+    const loc =
+      tr.typeName.kind === SyntaxKind.QualifiedName
+        ? (tr.typeName as ts.QualifiedName).right
+        : tr.typeName;
+    const rawSym = host.getSymbolAtLocation(loc);
+    const sym = rawSym ? host.resolveAliased(rawSym) : undefined;
     const name =
-      tr.typeName.kind === SyntaxKind.Identifier
+      sym?.name ??
+      (tr.typeName.kind === SyntaxKind.Identifier
         ? (tr.typeName as ts.Identifier).text
         : tr.typeName.kind === SyntaxKind.QualifiedName
           ? (tr.typeName as ts.QualifiedName).right.text
-          : "";
-    if (name === "Mut") return { isMutWriteback: true, isMovedByValue: false };
-    if (name === "Ref") return { isMutWriteback: false, isMovedByValue: false };
-    if (name === "ReadonlyArray" || name === "ReadonlyMap" || name === "ReadonlySet" || name === "Readonly") {
-      return { isMutWriteback: false, isMovedByValue: false };
+          : "");
+    const isCoreSym = sym?.declarations.some((d) => host.isTriadCorePath(d.path)) ?? false;
+    const isStdSym = sym ? host.isPureDefaultLibrarySymbol(sym) : false;
+    if (name === "Mut" && (isCoreSym || !sym)) return { isMutWriteback: true, isMovedByValue: false };
+    if (name === "Ref" && (isCoreSym || !sym)) return { isMutWriteback: false, isMovedByValue: false };
+    if (
+      (name === "ReadonlyArray" || name === "ReadonlyMap" || name === "ReadonlySet" || name === "Readonly") &&
+      (isStdSym || !sym)
+    ) {
+      return { isMutWriteback: false, isMovedByValue: hasNative };
     }
-    const sym = host.getSymbolAtLocation(tr.typeName);
     const aliasDecl = sym?.declarations
       .map((d) => d.resolve())
       .find((d): d is ts.TypeAliasDeclaration => d?.kind === SyntaxKind.TypeAliasDeclaration);
-    if (aliasDecl && !(aliasDecl.typeParameters?.length) && aliasDecl.type) {
-      return inspectManagedParamWriteback(host, aliasDecl.type, desc, seen);
+    if (aliasDecl?.type) {
+      const nextTParams = new Map<string, WritebackBoundTypeArg>();
+      const declParams = aliasDecl.typeParameters ?? [];
+      let allBound = true;
+      for (let i = 0; i < declParams.length; i++) {
+        const tp = declParams[i]!;
+        const argNode = tr.typeArguments?.[i] ?? tp.defaultType;
+        if (!argNode) {
+          allBound = false;
+          break;
+        }
+        nextTParams.set(tp.name.text, {
+          node: argNode,
+          tparams: tr.typeArguments?.[i] ? tparams : new Map(nextTParams),
+        });
+      }
+      if (allBound) {
+        return inspectManagedParamWriteback(host, aliasDecl.type, desc, seen, nextTParams);
+      }
     }
   }
-  if (desc.k === "vec" || desc.k === "ownedStruct") {
+  if (hasNative) {
     return { isMutWriteback: false, isMovedByValue: true };
   }
-  if (desc.k === "arr" || desc.k === "map" || desc.k === "set" || desc.k === "tup" || desc.k === "rec") {
+  if (descHasMutableContainer(desc)) {
     return { isMutWriteback: true, isMovedByValue: false };
   }
   return { isMutWriteback: false, isMovedByValue: false };
@@ -1075,8 +1412,9 @@ interface WitnessPlan {
 interface MutControllerMod {
   readonly StepLimitReached: new (msg?: string) => Error;
   readonly OwnRequiresError: new (msg?: string) => Error;
-  readonly arm: (mId: number, limit: number, rec: boolean, watch?: number) => void;
-  readonly abort: () => void;
+  readonly arm: (mId: number, limit: number, rec: boolean, watch?: number) => number;
+  readonly runWith: <T>(token: number, f: () => T) => T;
+  readonly abort: (token?: number) => void;
   readonly readReached: () => MutReachedSnapshot;
 }
 
@@ -1597,7 +1935,7 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
           resolveImport(spec, fromFile) {
             if (spec === "@triad/core") return coreUrl;
             if (spec === "@triad/core/internal") return coreInternalUrl;
-            const local = resolveLocalSpecifier(spec, fromFile);
+            const local = resolveLocalSpecifier(spec, fromFile, session);
             if (local) {
               if (local.kind === "local-ts") {
                 const targetGraphFile = canonicalToGraph.get(local.path) ?? resolve(local.path);
@@ -1700,16 +2038,18 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
         for (let ti = 0; ti < registeredTests.length; ti++) {
           const entry = registeredTests[ti]!;
           nativeMod?.resetInstance();
-          mutMod.arm(0, 0, true, -1);
+          const runTok = mutMod.arm(0, 0, true, -1);
           nativeMod?.mutArm(0, 0, true, -1);
           const t0 = performance.now();
           let res: Awaited<ReturnType<typeof coreInternalMod.runSingleTest>>;
           try {
-            res = await coreInternalMod.runSingleTest(entry, makeTestAllocHooks(), {
-              ms: baselineTimeoutMs,
-              onTimeout: () => mutMod.abort(),
-              createError: () => new mutMod.StepLimitReached("baseline test timed out"),
-            });
+            res = await mutMod.runWith(runTok, () =>
+              coreInternalMod.runSingleTest(entry, makeTestAllocHooks(), {
+                ms: baselineTimeoutMs,
+                onTimeout: () => mutMod.abort(runTok),
+                createError: () => new mutMod.StepLimitReached("baseline test timed out"),
+              }),
+            );
           } catch (x) {
             if (x instanceof MutateSkippedTest) {
               skippedTests.push(entry.name);
@@ -1788,7 +2128,10 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
         for (const f of ir.fns) irCallsByName.set(f.name, collectIrFnCalls(f));
 
         const nonFnContextHash = (() => {
-          const h = createHash("sha256").update(MUTATE_CACHE_VERSION);
+          const h = createHash("sha256")
+            .update(MUTATE_CACHE_VERSION)
+            .update("\0TIMEOUT\0")
+            .update(String(opts?.timeoutMs ?? ""));
           for (const f of [...graphFiles].sort()) {
             const canon = safeRealpath(f);
             const pair = sfByCanon.get(canon);
@@ -1814,25 +2157,39 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
           return h.digest("hex");
         })();
 
-        // Index top-level named declarations (functions, classes, const bindings, import aliases/namespaces)
+        // Index top-level named/default declarations (functions, classes, const bindings, import/re-export aliases/namespaces)
         // and `test(...)` statements for accurate transitive test/callee cache hashing.
+        const defaultKey = (canon: string): string => `\0default@${canon}`;
         const topDeclByName = new Map<string, { readonly text: string; readonly refs: Set<string> }[]>();
         const declNamesByFile = new Map<string, Set<string>>();
         const testAstByKey = new Map<string, { readonly text: string; readonly refs: Set<string> }>();
+        const addFileDeclName = (canonFile: string, name: string): void => {
+          let fset = declNamesByFile.get(canonFile);
+          if (!fset) {
+            fset = new Set();
+            declNamesByFile.set(canonFile, fset);
+          }
+          fset.add(name);
+        };
         const addTopDecl = (name: string, text: string, refs: Set<string>, canonFile?: string): void => {
           const list = topDeclByName.get(name) ?? [];
           list.push({ text, refs });
           topDeclByName.set(name, list);
-          if (canonFile) {
-            let fset = declNamesByFile.get(canonFile);
-            if (!fset) {
-              fset = new Set();
-              declNamesByFile.set(canonFile, fset);
-            }
-            fset.add(name);
-          }
+          if (canonFile) addFileDeclName(canonFile, name);
         };
-        const pendingNsImports: { readonly local: string; readonly targetCanon: string; readonly text: string }[] = [];
+        const pendingDefaultImports: {
+          readonly local: string;
+          readonly targetCanon: string;
+          readonly text: string;
+          readonly canonFile: string;
+        }[] = [];
+        const pendingNsImports: {
+          readonly local: string;
+          readonly targetCanon: string;
+          readonly text: string;
+          readonly canonFile: string;
+        }[] = [];
+        const starReexports: { readonly fromCanon: string; readonly targetCanon: string }[] = [];
         for (const f of graphFiles) {
           const canon = safeRealpath(f);
           const pair = sfByCanon.get(canon);
@@ -1841,10 +2198,18 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
           const df = dispFile(canon);
           for (const st of sf.statements) {
             if (st.kind === SyntaxKind.FunctionDeclaration || st.kind === SyntaxKind.ClassDeclaration) {
-              const name = (st as ts.FunctionDeclaration | ts.ClassDeclaration).name?.text;
+              const decl = st as ts.FunctionDeclaration | ts.ClassDeclaration;
+              const text = sf.text.slice(st.getStart(sf), st.getEnd());
+              const refs = collectReferencedIdents(st);
+              const name = decl.name?.text;
               if (name) {
-                addTopDecl(name, sf.text.slice(st.getStart(sf), st.getEnd()), collectReferencedIdents(st), canon);
+                addTopDecl(name, text, refs, canon);
               }
+              if (decl.modifiers?.some((m) => m.kind === SyntaxKind.DefaultKeyword)) {
+                addTopDecl(defaultKey(canon), text, refs);
+              }
+            } else if (st.kind === SyntaxKind.ExportAssignment) {
+              addTopDecl(defaultKey(canon), sf.text.slice(st.getStart(sf), st.getEnd()), collectReferencedIdents(st));
             } else if (st.kind === SyntaxKind.VariableStatement) {
               const vs = st as ts.VariableStatement;
               const text = sf.text.slice(st.getStart(sf), st.getEnd());
@@ -1857,25 +2222,72 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
             } else if (st.kind === SyntaxKind.ImportDeclaration) {
               const imp = st as ts.ImportDeclaration;
               const clause = imp.importClause;
-              if (clause?.namedBindings && imp.moduleSpecifier.kind === SyntaxKind.StringLiteral) {
+              if (clause && imp.moduleSpecifier.kind === SyntaxKind.StringLiteral) {
                 const text = sf.text.slice(st.getStart(sf), st.getEnd());
-                const nb = clause.namedBindings;
-                if (nb.kind === SyntaxKind.NamedImports) {
-                  for (const el of (nb as ts.NamedImports).elements) {
-                    if (el.propertyName) {
-                      addTopDecl(el.name.text, text, new Set([el.propertyName.text]));
-                    }
+                const spec = (imp.moduleSpecifier as ts.StringLiteral).text;
+                const local = resolveLocalSpecifier(spec, resolve(f), session);
+                const targetCanon = local?.kind === "local-ts" ? safeRealpath(local.path) : undefined;
+                if (clause.name) {
+                  if (targetCanon) {
+                    pendingDefaultImports.push({ local: clause.name.text, targetCanon, text, canonFile: canon });
+                  } else {
+                    addTopDecl(clause.name.text, text, new Set(), canon);
                   }
-                } else if (nb.kind === SyntaxKind.NamespaceImport) {
-                  const local = resolveLocalSpecifier((imp.moduleSpecifier as ts.StringLiteral).text, resolve(f));
-                  if (local?.kind === "local-ts") {
+                }
+                const nb = clause.namedBindings;
+                if (nb) {
+                  if (nb.kind === SyntaxKind.NamedImports) {
+                    for (const el of (nb as ts.NamedImports).elements) {
+                      const importedName = (el.propertyName ?? el.name).text;
+                      if (importedName === "default" && targetCanon) {
+                        pendingDefaultImports.push({ local: el.name.text, targetCanon, text, canonFile: canon });
+                      } else if (el.propertyName) {
+                        addTopDecl(el.name.text, text, new Set([el.propertyName.text]), canon);
+                      } else {
+                        addFileDeclName(canon, el.name.text);
+                      }
+                    }
+                  } else if (nb.kind === SyntaxKind.NamespaceImport && targetCanon) {
                     pendingNsImports.push({
                       local: (nb as ts.NamespaceImport).name.text,
-                      targetCanon: safeRealpath(local.path),
+                      targetCanon,
                       text,
+                      canonFile: canon,
                     });
                   }
                 }
+              }
+            } else if (st.kind === SyntaxKind.ExportDeclaration) {
+              const ed = st as ts.ExportDeclaration;
+              const text = sf.text.slice(st.getStart(sf), st.getEnd());
+              const spec =
+                ed.moduleSpecifier?.kind === SyntaxKind.StringLiteral
+                  ? (ed.moduleSpecifier as ts.StringLiteral).text
+                  : undefined;
+              const local = spec ? resolveLocalSpecifier(spec, resolve(f), session) : undefined;
+              const targetCanon = local?.kind === "local-ts" ? safeRealpath(local.path) : undefined;
+              if (ed.exportClause?.kind === SyntaxKind.NamedExports) {
+                for (const el of (ed.exportClause as ts.NamedExports).elements) {
+                  const exported = el.name.text;
+                  const orig = (el.propertyName ?? el.name).text;
+                  const refName = orig === "default" && targetCanon ? defaultKey(targetCanon) : orig;
+                  if (exported === "default") {
+                    addTopDecl(defaultKey(canon), text, new Set([refName]));
+                  } else if (el.propertyName || (targetCanon && orig === "default")) {
+                    addTopDecl(exported, text, new Set([refName]), canon);
+                  } else {
+                    addFileDeclName(canon, exported);
+                  }
+                }
+              } else if (ed.exportClause?.kind === SyntaxKind.NamespaceExport && targetCanon) {
+                pendingNsImports.push({
+                  local: (ed.exportClause as ts.NamespaceExport).name.text,
+                  targetCanon,
+                  text,
+                  canonFile: canon,
+                });
+              } else if (!ed.exportClause && targetCanon) {
+                starReexports.push({ fromCanon: canon, targetCanon });
               }
             } else if (
               st.kind === SyntaxKind.ExpressionStatement &&
@@ -1913,10 +2325,31 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
             }
           }
         }
+        let reexportChanged = true;
+        while (reexportChanged) {
+          reexportChanged = false;
+          for (const edge of starReexports) {
+            const srcNames = declNamesByFile.get(edge.targetCanon);
+            if (!srcNames) continue;
+            for (const n of srcNames) {
+              const prev = declNamesByFile.get(edge.fromCanon);
+              if (!prev?.has(n)) {
+                addFileDeclName(edge.fromCanon, n);
+                reexportChanged = true;
+              }
+            }
+          }
+        }
+        for (const di of pendingDefaultImports) {
+          addTopDecl(di.local, di.text, new Set([defaultKey(di.targetCanon)]), di.canonFile);
+        }
         for (const ns of pendingNsImports) {
           const names = declNamesByFile.get(ns.targetCanon);
-          if (names && names.size > 0) {
-            addTopDecl(ns.local, ns.text, new Set(names));
+          const refs = new Set<string>(names ?? []);
+          const defKey = defaultKey(ns.targetCanon);
+          if (topDeclByName.has(defKey)) refs.add(defKey);
+          if (refs.size > 0) {
+            addTopDecl(ns.local, ns.text, refs, ns.canonFile);
           }
         }
 
@@ -2049,6 +2482,17 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
                 retVal = callTarget(args);
                 hasRet = true;
                 nativeMod?.checkTrapBus();
+                const retSnap = plan.retStrictTy
+                  ? plan.retStrictTy.k === "void" || plan.retStrictTy.k === "never"
+                    ? undefined
+                    : snapshotByStrictType(retVal, plan.retStrictTy)
+                  : snapshotDynamic(retVal);
+                const writebacks: [number, unknown][] = [];
+                for (let i = 0; i < args.length; i++) {
+                  if (plan.isMovedByValue[i] || !plan.isMutWriteback[i]) continue;
+                  writebacks.push([i, snapshotByGenDesc(args[i], plan.descs[i]!)]);
+                }
+                return { kind: "ok", ret: retSnap, writebacks };
               } catch (x) {
                 if (x instanceof mutMod.OwnRequiresError) return { kind: "own-req" };
                 if (x instanceof mutMod.StepLimitReached) return { kind: "timeout" };
@@ -2056,17 +2500,6 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
                 if (tr) return { kind: "trap", code: tr.code };
                 return { kind: "throw", message: x instanceof Error ? `${x.name}: ${x.message}` : String(x) };
               }
-              const retSnap = plan.retStrictTy
-                ? plan.retStrictTy.k === "void" || plan.retStrictTy.k === "never"
-                  ? undefined
-                  : snapshotByStrictType(retVal, plan.retStrictTy)
-                : snapshotDynamic(retVal);
-              const writebacks: [number, unknown][] = [];
-              for (let i = 0; i < args.length; i++) {
-                if (plan.isMovedByValue[i] || !plan.isMutWriteback[i]) continue;
-                writebacks.push([i, snapshotByGenDesc(args[i], plan.descs[i]!)]);
-              }
-              return { kind: "ok", ret: retSnap, writebacks };
             } finally {
               if (hooks) {
                 if (hasRet) disposeHandlesInValue(retVal, hooks.disposeIfOwned);
@@ -2166,13 +2599,22 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
           );
           const cacheId = `${target.file}::${target.name}`;
           const cacheKey = useCache ? computeTargetCacheKey(target, fnMutants, reachingFnTests) : "";
-          const cachedEntry = useCache ? cacheStore[cacheId] : undefined;
+          const cachedEntry =
+            useCache && Object.hasOwn(cacheStore, cacheId) ? cacheStore[cacheId] : undefined;
 
           if (
             useCache &&
             cachedEntry &&
+            typeof cachedEntry === "object" &&
             cachedEntry.key === cacheKey &&
-            cachedEntry.mutants.length === fnMutants.length
+            Array.isArray(cachedEntry.mutants) &&
+            cachedEntry.mutants.length === fnMutants.length &&
+            cachedEntry.mutants.every(
+              (c) =>
+                c &&
+                typeof c === "object" &&
+                (c.status === "killed" || c.status === "survived" || c.status === "timeout"),
+            )
           ) {
             for (let i = 0; i < fnMutants.length; i++) {
               const m = fnMutants[i]!;
@@ -2221,14 +2663,16 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
                     ? opts.timeoutMs
                     : Math.max(2000, Math.ceil(bt.durationMs * 10 + 500));
                 nativeMod?.resetInstance();
-                mutMod.arm(m.id, stepLimit, false, -1);
+                const runTok = mutMod.arm(m.id, stepLimit, false, -1);
                 nativeMod?.mutArm(m.id, stepLimit, false, -1);
                 try {
-                  const res = await coreInternalMod.runSingleTest(bt.entry, makeTestAllocHooks(), {
-                    ms: wallTimeoutMs,
-                    onTimeout: () => mutMod.abort(),
-                    createError: () => new mutMod.StepLimitReached("mutation wall-clock timeout"),
-                  });
+                  const res = await mutMod.runWith(runTok, () =>
+                    coreInternalMod.runSingleTest(bt.entry, makeTestAllocHooks(), {
+                      ms: wallTimeoutMs,
+                      onTimeout: () => mutMod.abort(runTok),
+                      createError: () => new mutMod.StepLimitReached("mutation wall-clock timeout"),
+                    }),
+                  );
                   if (!res.ok) {
                     status = "killed";
                     killedBy = bt.entry.name;
@@ -2319,6 +2763,7 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
           files: graphFiles,
         };
       } finally {
+        mutMod.abort();
         coreInternalMod.clearTests();
       }
     } finally {

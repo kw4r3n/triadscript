@@ -73,7 +73,7 @@ export function safeRealpath(p: string): string {
 }
 
 /** Splits a shell-like compiler string (e.g. `CC="ccache gcc -m64"`) respecting quotes and backslash escapes. */
-function splitShellFlags(s: string): string[] {
+export function splitShellFlags(s: string): string[] {
   const out: string[] = [];
   let cur = "";
   let inArg = false;
@@ -199,9 +199,11 @@ export function pruneCacheDir(
   const maxEntries = opts?.maxEntries ?? DEFAULT_PRUNE_MAX_ENTRIES;
   const maxAgeMs = opts?.maxAgeMs ?? DEFAULT_PRUNE_MAX_AGE_MS;
   try {
+    const now = Date.now();
     const names = readdirSync(dir);
     if (names.length <= maxEntries) return;
-    const cutoff = Date.now() - maxAgeMs;
+    const cutoff = now - maxAgeMs;
+    const recentTmpCutoff = now - 60_000;
     const survivors: { readonly path: string; readonly mtimeMs: number }[] = [];
     let fixedCount = 0;
     for (const name of names) {
@@ -213,6 +215,10 @@ export function pruneCacheDir(
       try {
         const st = lstatSync(p);
         if (!st.isFile()) {
+          fixedCount++;
+          continue;
+        }
+        if ((name.includes(".tmp.") || name.endsWith(".tmp")) && st.mtimeMs >= recentTmpCutoff) {
           fixedCount++;
           continue;
         }
@@ -303,6 +309,27 @@ export function runAtomicCachedCompile(params: {
   }
 }
 
+/** Atomically writes JSON `data` into `cacheFile` via a sibling temporary file + rename. */
+export function writeJsonCacheAtomic(cacheFile: string, data: unknown): void {
+  mkdirSync(dirname(cacheFile), { recursive: true });
+  const tmpPath = `${cacheFile}.${process.pid}.${threadId}.${++tmpSeq}.tmp`;
+  try {
+    writeFileSync(tmpPath, JSON.stringify(data), "utf8");
+    renameSync(tmpPath, cacheFile);
+  } catch (err) {
+    rmSync(tmpPath, { force: true });
+    throw err;
+  }
+}
+
+export function cacheSet<V>(cache: Map<string, V>, max: number, key: string, val: V): void {
+  if (!cache.has(key) && cache.size >= max) {
+    const first = cache.keys().next().value;
+    if (first !== undefined) cache.delete(first);
+  }
+  cache.set(key, val);
+}
+
 const MAX_TOOL_VER_CACHE = 64;
 const toolVersionCache = new Map<string, string>();
 
@@ -341,11 +368,7 @@ export function getToolVersionFingerprint(bin: string, args: readonly string[] =
       fp = "";
     }
   }
-  if (!toolVersionCache.has(key) && toolVersionCache.size >= MAX_TOOL_VER_CACHE) {
-    const first = toolVersionCache.keys().next().value;
-    if (first !== undefined) toolVersionCache.delete(first);
-  }
-  toolVersionCache.set(key, fp);
+  cacheSet(toolVersionCache, MAX_TOOL_VER_CACHE, key, fp);
   return fp;
 }
 
@@ -356,7 +379,7 @@ function extractIncludeDirs(cflags: readonly string[]): string[] {
   const dirs: string[] = [];
   for (let i = 0; i < cflags.length; i++) {
     const f = cflags[i]!;
-    if (f === "-I" || f === "-isystem" || f === "-iquote") {
+    if (f === "-I" || f === "-isystem" || f === "-iquote" || f === "-idirafter") {
       const next = cflags[++i];
       if (next) dirs.push(resolve(next));
     } else if (f.startsWith("-I") && f.length > 2) {
@@ -365,6 +388,8 @@ function extractIncludeDirs(cflags: readonly string[]): string[] {
       dirs.push(resolve(f.slice(8)));
     } else if (f.startsWith("-iquote") && f.length > 7) {
       dirs.push(resolve(f.slice(7)));
+    } else if (f.startsWith("-idirafter") && f.length > 10) {
+      dirs.push(resolve(f.slice(10)));
     }
   }
   return dirs;

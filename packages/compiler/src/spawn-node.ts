@@ -67,35 +67,17 @@ interface WorkerControlMsg {
 }
 
 /**
- * Generates the static ESM Node worker bootstrap module (`__triad_worker.mjs` or `triad-worker.js`).
- * When `staticAppSpecifier` is provided (for `triad build --target=node`), statically imports the built app bundle;
- * otherwise dynamically imports the local `workerData.moduleUrl` emitted by `triad test`.
+ * Generates the static ESM Node worker bootstrap module (`__triad_worker.mjs`)
+ * that dynamically imports `workerData.moduleUrl` emitted by `triad test`.
  */
 export function renderNodeWorkerBootstrapModule(
   coreSpecifier: string,
   coreInternalSpecifier: string,
-  staticAppSpecifier?: string,
 ): string {
-  const staticImport = staticAppSpecifier
-    ? `import * as __triadStaticApp from ${JSON.stringify(staticAppSpecifier)};`
-    : "";
-  const loadFnBlock = staticAppSpecifier
-    ? [
-        '    if (typeof __triadStaticApp.load === "function") {',
-        "      await __triadStaticApp.load({ trapBusPtr: workerData.trapBusPtr ?? 0n, forceMessagePortRing: Boolean(workerData.forceMessagePortRing), containerIdBase: __containerIdBase });",
-        "    }",
-        "    fn = __triadStaticApp[workerData.exportName] ?? getIsolateEntryById(workerData.entryId);",
-      ].join("\n")
-    : [
-        "    const mod = await import(workerData.moduleUrl);",
-        "    fn = mod[workerData.exportName] ?? getIsolateEntryById(workerData.entryId);",
-      ].join("\n");
-
   return [
     'import { threadId, workerData, parentPort } from "node:worker_threads";',
     `import { asTrap } from ${JSON.stringify(coreSpecifier)};`,
     `import { createHostAlloc, createMessagePortTriadPort, getActiveNativeInstance, getIsolateEntryById, reclaimTransferTokens, unpackTransferMessage } from ${JSON.stringify(coreInternalSpecifier)};`,
-    ...(staticImport ? [staticImport] : []),
     "",
     "const __containerIdBase = (((((threadId > 0 ? threadId : 1) - 1) % 4095) + 1) << 20) >>> 0;",
     'globalThis[Symbol.for("triad.workerInit")] = {',
@@ -109,8 +91,8 @@ export function renderNodeWorkerBootstrapModule(
     "  let argsUnpacked = false;",
     "  let checkTrapBus = () => {};",
     "  try {",
-    "    let fn;",
-    loadFnBlock,
+    "    const mod = await import(workerData.moduleUrl);",
+    "    const fn = mod[workerData.exportName] ?? getIsolateEntryById(workerData.entryId);",
     '    if (typeof fn !== "function") {',
     '      throw new Error(`Triad isolate entry not found: ${workerData.entryId ?? workerData.exportName}`);',
     "    }",
@@ -210,8 +192,6 @@ export function createNodeSpawnHost(opts: NodeSpawnHostOptions): NodeSpawnHost {
 
     const wState: WorkerTrapState = { delivered: false };
     const trapId = nextTrapId++;
-    trapStates.push(wState);
-    trapStateById.set(trapId, wState);
 
     const parentPort = createMessagePortTriadPort<S, R>(port1 as unknown as MessagePortLike, {
       ...(opts.getInst ? { getInst: opts.getInst } : {}),
@@ -254,75 +234,82 @@ export function createNodeSpawnHost(opts: NodeSpawnHostOptions): NodeSpawnHost {
         },
         transferList: [port2, ...transferList] as TransferListItem[],
       });
-      } catch (err) {
-        releaseBusOnce();
-        reclaimTransferTokens(packedArgs, inst);
-        parentPort.close();
+    } catch (err) {
+      releaseBusOnce();
+      reclaimTransferTokens(packedArgs, inst);
+      parentPort.close();
+      try {
+        port2.close();
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+
+    trapStates.push(wState);
+    trapStateById.set(trapId, wState);
+
+    let resolveExit!: () => void;
+    const exitPromise = new Promise<void>((res) => {
+      resolveExit = res;
+    });
+    const tracked: TrackedWorker = {
+      worker,
+      port: parentPort as ManagedTriadPort<unknown, unknown>,
+      exitPromise,
+      exited: false,
+    };
+    workers.push(tracked);
+
+    let argsClaimedByChild = false;
+    let childReclaimedNonC = false;
+    let doneReceived = false;
+    worker.on("message", (msg: WorkerControlMsg) => {
+      if (!msg || typeof msg !== "object") return;
+      if (msg.__triadArgsClaimed) argsClaimedByChild = true;
+      if (msg.__triadChildReclaimedNonC) childReclaimedNonC = true;
+      if (msg.__triadDone) doneReceived = true;
+      if (msg.__triadTrap) {
+        const t = new Trap(msg.__triadTrap.code, msg.__triadTrap.message, msg.__triadTrap.pos);
+        if (!wState.trap) wState.trap = t;
+        parentPort.notifyPeerTrap(t);
+      } else if (msg.__triadError) {
+        const e = new Error(msg.__triadError.message);
+        e.name = msg.__triadError.name;
+        if (!wState.error) wState.error = e;
+        parentPort.notifyPeerError(e);
+      }
+    });
+
+    worker.on("error", (err: Error) => {
+      if (!wState.error && !wState.trap) wState.error = err;
+      parentPort.notifyPeerError(err);
+    });
+
+    worker.on("exit", (code: number) => {
+      tracked.exited = true;
+      if (!argsClaimedByChild) {
         try {
-          port2.close();
+          reclaimTransferTokens(
+            packedArgs,
+            inst,
+            childReclaimedNonC ? { cRingsOnly: true } : undefined,
+          );
         } catch {
           // ignore
         }
-        throw err;
       }
-
-      let resolveExit!: () => void;
-      const exitPromise = new Promise<void>((res) => {
-        resolveExit = res;
-      });
-      const tracked: TrackedWorker = {
-        worker,
-        port: parentPort as ManagedTriadPort<unknown, unknown>,
-        exitPromise,
-        exited: false,
-      };
-      workers.push(tracked);
-
-      let argsClaimedByChild = false;
-      let childReclaimedNonC = false;
-      worker.on("message", (msg: WorkerControlMsg) => {
-        if (!msg || typeof msg !== "object") return;
-        if (msg.__triadArgsClaimed) argsClaimedByChild = true;
-        if (msg.__triadChildReclaimedNonC) childReclaimedNonC = true;
-        if (msg.__triadTrap) {
-          const t = new Trap(msg.__triadTrap.code, msg.__triadTrap.message, msg.__triadTrap.pos);
-          if (!wState.trap) wState.trap = t;
-          parentPort.notifyPeerTrap(t);
-        } else if (msg.__triadError) {
-          const e = new Error(msg.__triadError.message);
-          e.name = msg.__triadError.name;
-          if (!wState.error) wState.error = e;
-          parentPort.notifyPeerError(e);
-        }
-      });
-
-      worker.on("error", (err: Error) => {
-        if (!wState.error && !wState.trap) wState.error = err;
-        parentPort.notifyPeerError(err);
-      });
-
-      worker.on("exit", (code: number) => {
-        tracked.exited = true;
-        if (!argsClaimedByChild) {
-          try {
-            reclaimTransferTokens(
-              packedArgs,
-              inst,
-              childReclaimedNonC ? { cRingsOnly: true } : undefined,
-            );
-          } catch {
-            // ignore
-          }
-        }
-        releaseBusOnce();
-        if (code !== 0 && !wState.trap && !wState.error) {
-          const t = new Trap("T006", `Isolate worker exited with code ${code}`);
-          wState.trap = t;
-          parentPort.notifyPeerTrap(t);
-        }
+      releaseBusOnce();
+      if (code !== 0 && !wState.trap && !wState.error) {
+        const t = new Trap("T006", `Isolate worker exited with code ${code}`);
+        wState.trap = t;
+        parentPort.notifyPeerTrap(t);
+      }
+      if (!doneReceived || code !== 0) {
         parentPort.notifyPeerExited();
-        resolveExit();
-      });
+      }
+      resolveExit();
+    });
 
       return parentPort;
   };
