@@ -2,7 +2,7 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { basename, dirname, join } from "node:path";
+import { basename } from "node:path";
 
 export type SmtStatus = "unsat" | "sat" | "unknown" | "timeout" | "error";
 export type SmtValue = string | number | boolean;
@@ -30,10 +30,11 @@ export interface SmtBatchOptions {
   readonly logic?: "QF_LIA" | "QF_NIA";
 }
 
-const binProbeCache = new Map<string, { readonly ok: boolean; readonly id: string }>();
+const binProbeCache = new Map<string, { readonly ok: true; readonly id: string }>();
 
 function probeBinary(cmd: string): { readonly ok: boolean; readonly id: string } {
-  const cached = binProbeCache.get(cmd);
+  const cacheKey = `${process.env.PATH ?? ""}\0${cmd}`;
+  const cached = binProbeCache.get(cacheKey);
   if (cached) return cached;
   try {
     const out = execFileSync(cmd, ["--version"], {
@@ -42,13 +43,11 @@ function probeBinary(cmd: string): { readonly ok: boolean; readonly id: string }
       stdio: ["ignore", "pipe", "ignore"],
     });
     const first = out.trim().split(/\r?\n/)[0]?.trim() || basename(cmd);
-    const res = { ok: true, id: first };
-    binProbeCache.set(cmd, res);
+    const res = { ok: true as const, id: first };
+    binProbeCache.set(cacheKey, res);
     return res;
   } catch {
-    const res = { ok: false, id: "" };
-    binProbeCache.set(cmd, res);
-    return res;
+    return { ok: false, id: "" };
   }
 }
 
@@ -65,25 +64,9 @@ function getZ3WasmId(): string {
   if (cachedZ3WasmId) return cachedZ3WasmId;
   let version = "5.4.1";
   try {
-    const req = createRequire(import.meta.url);
-    let dir = dirname(req.resolve("z3-solver"));
-    for (let i = 0; i < 6; i++) {
-      try {
-        const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as {
-          name?: string;
-          version?: string;
-        };
-        if (pkg.name === "z3-solver" && typeof pkg.version === "string" && pkg.version) {
-          version = pkg.version;
-          break;
-        }
-      } catch {
-        // continue walking up package tree
-      }
-      const parent = dirname(dir);
-      if (parent === dir) break;
-      dir = parent;
-    }
+    const pkgPath = createRequire(import.meta.url).resolve("z3-solver/package.json");
+    const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { version?: string };
+    if (typeof pkg.version === "string" && pkg.version) version = pkg.version;
   } catch {
     // fallback to bundled default
   }
@@ -343,20 +326,33 @@ function tokenizeSExpr(src: string): string[] {
   return tokens;
 }
 
-function parseSExprs(src: string): SExpr[] {
+function parseSExprsWithBalance(src: string): { readonly sexprs: SExpr[]; readonly balanced: boolean } {
   const tokens = tokenizeSExpr(src);
   let pos = 0;
+  let balanced = true;
   const parseOne = (): SExpr => {
     const tok = tokens[pos++]!;
     if (tok !== "(") return tok;
     const items: SExpr[] = [];
     while (pos < tokens.length && tokens[pos] !== ")") items.push(parseOne());
     if (tokens[pos] === ")") pos++;
+    else balanced = false;
     return items;
   };
   const out: SExpr[] = [];
-  while (pos < tokens.length) out.push(parseOne());
-  return out;
+  while (pos < tokens.length) {
+    if (tokens[pos] === ")") {
+      balanced = false;
+      pos++;
+      continue;
+    }
+    out.push(parseOne());
+  }
+  return { sexprs: out, balanced };
+}
+
+function parseSExprs(src: string): SExpr[] {
+  return parseSExprsWithBalance(src).sexprs;
 }
 
 function decodeSmtValue(v: SExpr): SmtValue | undefined {
@@ -377,19 +373,31 @@ function decodeSmtValue(v: SExpr): SmtValue | undefined {
   return undefined;
 }
 
+function sexprKey(e: SExpr): string {
+  if (typeof e === "string") {
+    return e.startsWith("|") && e.endsWith("|") ? e.slice(1, -1) : e;
+  }
+  return `(${e.map(sexprKey).join(" ")})`;
+}
+
 function decodeValueList(
   pairList: SExpr[],
-  symToName: ReadonlyMap<string, string>,
+  symToName: ReadonlyMap<string, string | readonly string[]>,
 ): Record<string, SmtValue> {
   const out: Record<string, SmtValue> = {};
   for (const pair of pairList) {
-    if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== "string") continue;
-    const rawSym =
-      pair[0].startsWith("|") && pair[0].endsWith("|") ? pair[0].slice(1, -1) : pair[0];
-    const name = symToName.get(rawSym) ?? symToName.get(pair[0]);
-    if (!name) continue;
+    if (!Array.isArray(pair) || pair.length !== 2) continue;
+    const key = sexprKey(pair[0]!);
+    const mapped =
+      symToName.get(key) ?? (typeof pair[0] === "string" ? symToName.get(pair[0]) : undefined);
+    if (!mapped) continue;
     const val = decodeSmtValue(pair[1]!);
-    if (val !== undefined) out[name] = val;
+    if (val === undefined) continue;
+    if (typeof mapped === "string") {
+      out[mapped] = val;
+    } else {
+      for (const name of mapped) out[name] = val;
+    }
   }
   return out;
 }
@@ -520,7 +528,7 @@ export async function runSmtBatch(
       (queries.length === 1 && r1.elapsedMs >= timeoutMs * 0.9));
   const results: SmtCheckResult[] = statuses.map((rawStatus, i) => {
     const status: SmtStatus = rawStatus === "unknown" && cvc5TimedOut ? "timeout" : rawStatus;
-    const errMsg = errors[i] ?? errors[0] ?? r1.stderr.trim();
+    const errMsg = errors[i] ?? (r1.stderr.trim() || undefined);
     return {
       status,
       ...(status === "error" && errMsg ? { error: errMsg } : {}),
@@ -536,7 +544,7 @@ export async function runSmtBatch(
     ...buildHeader(solver, logic, timeoutMs, true),
     preamble,
     ...satQueries.map(({ q }, j) => {
-      const syms = [...q.modelVars!.values()];
+      const syms = [...new Set(q.modelVars!.values())];
       return `(echo "__TRIAD_M_${j}__")\n(push 1)\n(assert ${q.assertion})\n(check-sat)\n(get-value (${syms.join(" ")}))\n(pop 1)`;
     }),
     "",
@@ -544,28 +552,69 @@ export async function runSmtBatch(
 
   const r2 = await run(modelScript, satQueries.length);
   const modelBuckets: string[] = Array.from({ length: satQueries.length }, () => "");
+  const mPreambleErrors: string[] = [];
   let mIdx = -1;
   for (const rawLine of r2.stdout.split(/\r?\n/)) {
-    const m = M_MARKER.exec(rawLine.trim());
+    const trimmed = rawLine.trim();
+    const m = M_MARKER.exec(trimmed);
     if (m) {
       const idx = Number(m[1]);
       mIdx = idx >= 0 && idx < satQueries.length ? idx : -1;
-    } else if (mIdx >= 0) {
+    } else if (mIdx < 0) {
+      if (trimmed.startsWith("(error")) mPreambleErrors.push(trimmed);
+    } else {
       modelBuckets[mIdx] += `${rawLine}\n`;
     }
   }
+  const isTimeoutErr = (msg: string): boolean => /timeout|canceled|resourceout/i.test(msg);
+  if (mPreambleErrors.length > 0) {
+    const err = mPreambleErrors[0]!;
+    const st: SmtStatus = isTimeoutErr(err) ? "timeout" : "error";
+    for (const { i } of satQueries) {
+      results[i] = st === "error" ? { status: st, error: err } : { status: st };
+    }
+    return results;
+  }
+  const r2Stderr = r2.stderr.trim();
   for (let j = 0; j < satQueries.length; j++) {
     const { q, i } = satQueries[j]!;
-    const sexprs = parseSExprs(modelBuckets[j]!);
-    if (sexprs.some((x) => Array.isArray(x) && x[0] === "error")) continue;
+    const { sexprs, balanced } = parseSExprsWithBalance(modelBuckets[j]!);
+    const errExpr = sexprs.find((x) => Array.isArray(x) && x[0] === "error");
+    if (errExpr) {
+      const errText =
+        modelBuckets[j]!.split(/\r?\n/).find((l) => l.trim().startsWith("(error"))?.trim() ?? r2Stderr;
+      const st: SmtStatus = isTimeoutErr(errText) ? "timeout" : "error";
+      results[i] = st === "error" && errText ? { status: st, error: errText } : { status: st };
+      continue;
+    }
     const satPos = sexprs.indexOf("sat");
-    if (satPos >= 0 && satPos + 1 < sexprs.length && Array.isArray(sexprs[satPos + 1])) {
-      const symToName = new Map<string, string>();
-      for (const [disp, sym] of q.modelVars!) symToName.set(sym, disp);
-      results[i] = {
-        status: "sat",
-        model: decodeValueList(sexprs[satPos + 1] as SExpr[], symToName),
-      };
+    const valList = satPos >= 0 && satPos + 1 < sexprs.length ? sexprs[satPos + 1] : undefined;
+    const uniqueSyms = new Set(q.modelVars!.values());
+    if (balanced && satPos >= 0 && Array.isArray(valList) && valList.length >= uniqueSyms.size) {
+      const symToNames = new Map<string, string[]>();
+      for (const [disp, sym] of q.modelVars!) {
+        const parsed = sym.startsWith("(") || sym.startsWith("|") ? parseSExprs(sym) : undefined;
+        const key = parsed && parsed.length === 1 ? sexprKey(parsed[0]!) : sym;
+        const list = symToNames.get(key);
+        if (list) list.push(disp);
+        else symToNames.set(key, [disp]);
+      }
+      const model = decodeValueList(valList, symToNames);
+      if (Object.keys(model).length === q.modelVars!.size) {
+        results[i] = { status: "sat", model };
+        continue;
+      }
+    }
+    const reasonTimeout =
+      r2.timedOut ||
+      isTimeoutErr(r2Stderr) ||
+      /\b(?:resourceout|timeout|canceled)\b/i.test(modelBuckets[j]!);
+    if (reasonTimeout) {
+      results[i] = { status: "timeout" };
+    } else if (sexprs.includes("unknown")) {
+      results[i] = { status: "unknown" };
+    } else {
+      results[i] = { status: "error", ...(r2Stderr ? { error: r2Stderr } : {}) };
     }
   }
   return results;

@@ -1,6 +1,5 @@
 // Stage 1C AST value-flow mutable variance checks (E2005).
 import {
-  flattenFreshArrayElements,
   getStaticObjectLitPropKey,
   isAsyncFn,
   isParameterProperty,
@@ -55,7 +54,6 @@ export interface VarianceReturnCheck {
 
 export interface VarianceYieldCheck {
   readonly expr: Node;
-  readonly isStar: boolean;
   readonly isAsync: boolean;
   readonly fn: ts.FunctionLikeDeclaration;
 }
@@ -198,10 +196,8 @@ export function runVarianceChecks(params: RunVarianceChecksParams): void {
     spreadNode: ts.SpreadElement,
     elemTargets: readonly Type[],
     spreadType: Type,
-    index: number,
-    isRest: boolean,
   ): void => {
-    for (const sElem of ta.getIterableElementTypes(spreadType, index, isRest)) {
+    for (const sElem of ta.getIterableElementTypes(spreadType, 0, true)) {
       for (const te of elemTargets) {
         const v = va.findMutableVarianceViolation(sElem, te);
         if (v) {
@@ -226,40 +222,39 @@ export function runVarianceChecks(params: RunVarianceChecksParams): void {
     sp: ts.SpreadAssignment,
     expr: Node,
     mt: Type,
-    excluded: ReadonlySet<string>,
     stripNullish = false,
   ): void => {
     const inner = unwrapParens(expr);
     if (inner.kind === SyntaxKind.SatisfiesExpression) {
-      checkObjSpreadExpr(sp, (inner as ts.SatisfiesExpression).expression, mt, excluded, stripNullish);
+      checkObjSpreadExpr(sp, (inner as ts.SatisfiesExpression).expression, mt, stripNullish);
       return;
     }
     if (inner.kind === SyntaxKind.ConditionalExpression) {
       const c = inner as ts.ConditionalExpression;
-      checkObjSpreadExpr(sp, c.whenTrue, mt, excluded, stripNullish);
-      checkObjSpreadExpr(sp, c.whenFalse, mt, excluded, stripNullish);
+      checkObjSpreadExpr(sp, c.whenTrue, mt, stripNullish);
+      checkObjSpreadExpr(sp, c.whenFalse, mt, stripNullish);
       return;
     }
     if (inner.kind === SyntaxKind.BinaryExpression) {
       const b = inner as ts.BinaryExpression;
       if (b.operatorToken.kind === SyntaxKind.CommaToken) {
-        checkObjSpreadExpr(sp, b.right, mt, excluded, stripNullish);
+        checkObjSpreadExpr(sp, b.right, mt, stripNullish);
         return;
       }
       if (b.operatorToken.kind === SyntaxKind.QuestionQuestionToken) {
-        checkObjSpreadExpr(sp, b.left, mt, excluded, true);
-        checkObjSpreadExpr(sp, b.right, mt, excluded, stripNullish);
+        checkObjSpreadExpr(sp, b.left, mt, true);
+        checkObjSpreadExpr(sp, b.right, mt, stripNullish);
         return;
       }
     }
     if (inner.kind === SyntaxKind.ObjectLiteralExpression) {
-      checkObjLitProperties((inner as ts.ObjectLiteralExpression).properties, mt, excluded);
+      checkObjLitProperties((inner as ts.ObjectLiteralExpression).properties, mt);
       return;
     }
     let spreadType = host.getTypeAtLocation(inner);
     if (!spreadType) return;
     if (stripNullish) spreadType = host.getNonNullableType(spreadType);
-    const v = va.findMutableVarianceViolation(spreadType, mt, excluded);
+    const v = va.findMutableVarianceViolation(spreadType, mt);
     if (v) emitVariance(sp, v);
   };
 
@@ -297,42 +292,11 @@ export function runVarianceChecks(params: RunVarianceChecksParams): void {
   const checkObjLitProperties = (
     props: readonly ts.ObjectLiteralElementLike[],
     mt: Type,
-    inheritedExcluded?: ReadonlySet<string>,
   ): void => {
-    // Track static property keys overwritten after each index so `{ ...src, xs: fresh }` ignores `src.xs`.
-    const overwrittenAfter: Set<string>[] = Array.from({ length: props.length }, () => new Set<string>());
-    const trailingKeys = new Set<string>(inheritedExcluded);
-    for (let i = props.length - 1; i >= 0; i--) {
-      overwrittenAfter[i] = new Set(trailingKeys);
-      const p = props[i]!;
-      if (p.kind === SyntaxKind.ShorthandPropertyAssignment) {
-        const sp = p as ts.ShorthandPropertyAssignment;
-        if (sp.name.kind === SyntaxKind.Identifier) trailingKeys.add((sp.name as ts.Identifier).text);
-      } else if (
-        p.kind === SyntaxKind.PropertyAssignment ||
-        p.kind === SyntaxKind.MethodDeclaration ||
-        p.kind === SyntaxKind.GetAccessor ||
-        p.kind === SyntaxKind.SetAccessor
-      ) {
-        const key = getStaticObjectLitPropKey(
-          (
-            p as
-              | ts.PropertyAssignment
-              | ts.MethodDeclaration
-              | ts.GetAccessorDeclaration
-              | ts.SetAccessorDeclaration
-          ).name,
-        );
-        if (key !== undefined) trailingKeys.add(key);
-      }
-    }
-    for (let i = 0; i < props.length; i++) {
-      const prop = props[i]!;
-      const excl = overwrittenAfter[i]!;
+    // shortcut: object spread variance does not exclude properties overwritten by later keys in the same literal.
+    for (const prop of props) {
       if (prop.kind === SyntaxKind.PropertyAssignment) {
         const pa = prop as ts.PropertyAssignment;
-        const staticKey = getStaticObjectLitPropKey(pa.name);
-        if (staticKey !== undefined && excl.has(staticKey)) continue;
         for (const pt of getObjPropTargets(mt, pa.name)) {
           checkValueFlow(pa.initializer, pt);
         }
@@ -340,7 +304,6 @@ export function runVarianceChecks(params: RunVarianceChecksParams): void {
         const sp = prop as ts.ShorthandPropertyAssignment;
         if (sp.name.kind === SyntaxKind.Identifier) {
           const nameText = (sp.name as ts.Identifier).text;
-          if (excl.has(nameText)) continue;
           const valType = typeOf(sp) ?? host.getTypeAtLocation(sp);
           if (valType) {
             for (const pt of va.getTargetPropertyTypes(mt, nameText)) {
@@ -354,16 +317,12 @@ export function runVarianceChecks(params: RunVarianceChecksParams): void {
         }
       } else if (prop.kind === SyntaxKind.MethodDeclaration) {
         const md = prop as ts.MethodDeclaration;
-        const staticKey = getStaticObjectLitPropKey(md.name);
-        if (staticKey !== undefined && excl.has(staticKey)) continue;
         const mdType = host.getTypeAtLocation(md);
         for (const pt of getObjPropTargets(mt, md.name)) {
           checkContextualFn(md, mdType, pt);
         }
       } else if (prop.kind === SyntaxKind.GetAccessor) {
         const ga = prop as ts.GetAccessorDeclaration;
-        const staticKey = getStaticObjectLitPropKey(ga.name);
-        if (staticKey !== undefined && excl.has(staticKey)) continue;
         for (const pt of getObjPropTargets(mt, ga.name)) {
           if (va.containsMutableArrayOrTuple(pt)) {
             addExtraReturnTarget(ga, pt);
@@ -371,7 +330,7 @@ export function runVarianceChecks(params: RunVarianceChecksParams): void {
         }
       } else if (prop.kind === SyntaxKind.SpreadAssignment) {
         const sp = prop as ts.SpreadAssignment;
-        checkObjSpreadExpr(sp, sp.expression, mt, excl);
+        checkObjSpreadExpr(sp, sp.expression, mt);
       }
     }
   };
@@ -416,13 +375,12 @@ export function runVarianceChecks(params: RunVarianceChecksParams): void {
     if (inner.kind === SyntaxKind.ArrayLiteralExpression) {
       const litType = typeOf(inner) ?? host.getTypeAtLocation(inner);
       const matchedTargets = litType ? va.getMatchingUnionTargets(litType, targetType) : [targetType];
-      const flatEls = flattenFreshArrayElements((inner as ts.ArrayLiteralExpression).elements);
+      // shortcut: nested fresh array spreads (`[...[...x]]`) and fixed/variadic tuple spread offsets are not decomposed element-by-element.
       for (const mt of matchedTargets) {
         if (!va.containsMutableArrayOrTuple(mt)) continue;
-        // shortcut: trailing fixed elements after a spread in variadic tuple literals are not individually aligned.
         let idx = 0;
         let sawSpread = false;
-        for (const el of flatEls) {
+        for (const el of (inner as ts.ArrayLiteralExpression).elements) {
           if (el.kind === SyntaxKind.OmittedExpression) {
             idx++;
             continue;
@@ -431,27 +389,7 @@ export function runVarianceChecks(params: RunVarianceChecksParams): void {
             const sp = el as ts.SpreadElement;
             const spreadType = host.getTypeAtLocation(sp.expression);
             if (spreadType) {
-              const fixedLen = !sawSpread ? va.getFixedTupleLength(spreadType) : undefined;
-              if (fixedLen !== undefined) {
-                for (let k = 0; k < fixedLen; k++) {
-                  checkSpreadElemVariance(
-                    sp,
-                    va.getTargetArrayElementTypes(mt, idx + k, false),
-                    spreadType,
-                    k,
-                    false,
-                  );
-                }
-                idx += fixedLen;
-                continue;
-              }
-              checkSpreadElemVariance(
-                sp,
-                va.getTargetArrayElementTypes(mt, idx, true),
-                spreadType,
-                0,
-                true,
-              );
+              checkSpreadElemVariance(sp, va.getTargetArrayElementTypes(mt, idx, true), spreadType);
             }
             sawSpread = true;
             continue;
@@ -631,18 +569,7 @@ export function runVarianceChecks(params: RunVarianceChecksParams): void {
         if (va.containsMutableArrayOrTuple(t.elemTarget)) {
           const sp = arg as ts.SpreadElement;
           const spreadType = host.getTypeAtLocation(sp.expression);
-          if (spreadType) checkSpreadElemVariance(sp, [t.elemTarget], spreadType, 0, true);
-        }
-      } else if (t.kind === "spread-fixed") {
-        const sp = arg as ts.SpreadElement;
-        const spreadType = host.getTypeAtLocation(sp.expression);
-        if (spreadType) {
-          for (let k = 0; k < t.elemTargets.length; k++) {
-            const te = t.elemTargets[k];
-            if (te && va.containsMutableArrayOrTuple(te)) {
-              checkSpreadElemVariance(sp, [te], spreadType, k, false);
-            }
-          }
+          if (spreadType) checkSpreadElemVariance(sp, [t.elemTarget], spreadType);
         }
       }
     }
@@ -652,29 +579,16 @@ export function runVarianceChecks(params: RunVarianceChecksParams): void {
     const heritage = va.getClassHeritageInfo(cls);
     const checkedMemberNames = new Set<string>();
     if (heritage.baseTypes.length > 0) {
+      // shortcut: asymmetric setter overrides (set xs(v: Sub[]) overriding Base.xs: Base[]) are omitted.
       const checkOverride = (
         reportNode: Node,
         memberName: string,
         derivedType: Type | undefined,
-        isSetter = false,
       ): void => {
         if (!derivedType) return;
         for (const bt of heritage.baseTypes) {
           const baseProp = host.getPropertyOfType(bt, memberName);
           if (!baseProp) continue;
-          if (isSetter) {
-            if (!va.containsMutableArrayOrTuple(derivedType)) continue;
-            // shortcut: concrete setter overrides only (generic base setter type parameters are not substituted).
-            const baseSetterType =
-              va.getSetterParamTypeOfSymbol(baseProp) ?? host.getDeclaredSymbolType(baseProp);
-            if (!baseSetterType) continue;
-            const v = va.findMutableVarianceViolation(baseSetterType, derivedType);
-            if (v) {
-              emitVariance(reportNode, v, "override");
-              return;
-            }
-            continue;
-          }
           const baseType = host.getDeclaredSymbolType(baseProp);
           if (!baseType || !va.containsMutableArrayOrTuple(baseType)) continue;
           const v = va.findMutableVarianceViolation(derivedType, baseType);
@@ -713,14 +627,6 @@ export function runVarianceChecks(params: RunVarianceChecksParams): void {
             checkedMemberNames.add(key);
             checkOverride(m, key, host.getTypeAtLocation(m));
           }
-        } else if (member.kind === SyntaxKind.SetAccessor) {
-          const sa = member as ts.SetAccessorDeclaration;
-          const key = getStaticObjectLitPropKey(sa.name);
-          const param = sa.parameters[0];
-          if (key !== undefined && param) {
-            checkedMemberNames.add(key);
-            checkOverride(sa, key, host.getTypeAtLocation(param), true);
-          }
         }
       }
     }
@@ -750,22 +656,7 @@ export function runVarianceChecks(params: RunVarianceChecksParams): void {
       yieldTargetCache.set(item.fn, target);
     }
     if (!target || !va.containsMutableArrayOrTuple(target)) continue;
-    if (item.isStar) {
-      const srcType = host.getTypeAtLocation(item.expr);
-      if (srcType) {
-        const elems = item.isAsync
-          ? ta.getAsyncIterableElementTypes(srcType)
-          : ta.getIterableElementTypes(srcType, 0, true);
-        for (const sElem of elems) {
-          const v = va.findMutableVarianceViolation(sElem, target);
-          if (v) {
-            emitVariance(item.expr, v);
-            break;
-          }
-        }
-      }
-    } else {
-      checkValueFlow(item.expr, target, false, item.isAsync);
-    }
+    // shortcut: yield* delegation covariance is omitted; only direct yield expressions are checked.
+    checkValueFlow(item.expr, target, false, item.isAsync);
   }
 }

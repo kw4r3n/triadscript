@@ -48,8 +48,7 @@ import {
 
 export function calc(a: I32, b: I32, flag: boolean): I32 {
   "use rt";
-  let acc: I32 = 0;
-  acc = a + b;
+  const acc: I32 = a + b;
   const prod: I32 = a * b;
   if (flag && a > 0) {
     return acc + prod;
@@ -80,7 +79,7 @@ export function withDeadSideEffect(alloc: Alloc, v: Mut<Vec<I32>>, x: I32): I32 
 export function staticSkips(alloc: Alloc, n: I32): I32 {
   "use owned";
   const v = Vec.create<I32>(alloc, usize(16));
-  let out: I32 = 0;
+  let out: I32 = 0; // triad-equivalent[0 -> 1]: overwritten in both branches
   if (n > 0) {
     out = 1;
   } else {
@@ -182,7 +181,7 @@ test("staticSkips", (t) => {
 
     // Static equivalent skips in `staticSkips`:
     // - `Vec.create(16)` capacity hint should NOT produce a `num -> 0` on that line
-    // - `let out = 0` immediately overwritten on both branches should NOT produce `0 -> 1`
+    // - `let out = 0` overwritten in both branches is suppressed via `// triad-equivalent[0 -> 1]` (post-Tier 1 policy)
     // - `while (true)` should NOT produce `true -> false`
     // - `switch` case `0`/`1` should NOT produce literal mutants
     const skipMutants = res.mutants.filter((m) => m.fn === "staticSkips");
@@ -1871,5 +1870,130 @@ test("weak Result coverage", (t: Test) => {
           return arg0?.kind === "err" && typeof arg0.error === "number";
         }),
     ).toBe(true);
+  }, 45_000);
+
+  test("Tier 1 regressions: per-file topDeclByKey cache isolation, pure-strict extraCflags key, worker top-level rejection capture, and StepLimitReached fallback kill", async () => {
+    const dir = makeTempDir("triad-4c-tier1-");
+
+    // 1. Per-file topDeclByKey avoids bare-name cache invalidation across unrelated files
+    const helperA = join(dir, "helper-a.ts");
+    const helperB = join(dir, "helper-b.ts");
+    const appIso = join(dir, "app-iso.ts");
+    const isoCache = join(dir, ".triad-cache", "iso-mutate.json");
+    writeFileSync(helperA, `export function dup(x: number): number { return x + 1; }\n`, "utf8");
+    const mkHelperB = (c: number): string => `export function dup(x: number): number { return x + ${c}; }\n`;
+    writeFileSync(helperB, mkHelperB(10), "utf8");
+    writeFileSync(
+      appIso,
+      `import { test } from "@triad/core";
+import { dup as dupA } from "./helper-a.ts";
+import { dup as dupB } from "./helper-b.ts";
+
+export function useIsoA(x: number): number {
+  return dupA(x) + 1;
+}
+
+export function useIsoB(x: number): number {
+  return dupB(x) + 1;
+}
+
+test("iso", (t) => {
+  t.eq(useIsoA(2), 4);
+  t.eq(useIsoB(2), 13);
+});
+`,
+      "utf8",
+    );
+    const iso1 = await mutateFile(appIso, { session: getSession(), cacheFile: isoCache });
+    expect(iso1.diagnostics).toEqual([]);
+    expect(iso1.summary.cached).toBe(0);
+    writeFileSync(helperB, mkHelperB(20), "utf8");
+    getSession().invalidateFiles([helperB]);
+    const iso2 = await mutateFile(appIso, { session: getSession(), cacheFile: isoCache });
+    expect(iso2.mutants.filter((m) => m.fn === "useIsoA").every((m) => m.cached === true)).toBe(true);
+    expect(iso2.mutants.filter((m) => m.fn === "useIsoB").every((m) => m.cached !== true)).toBe(true);
+
+    // 2. Pure strict/rt file with empty cSpecs still hashes `nativeOptions.extraCflags`
+    const pureStrict = join(dir, "pure-cflags.ts");
+    const cflagsCache = join(dir, ".triad-cache", "cflags-mutate.json");
+    writeFileSync(
+      pureStrict,
+      `import { test, i32, type i32 as I32 } from "@triad/core";
+export function incRt(x: I32): I32 {
+  "use rt";
+  return x + i32(1);
+}
+test("incRt", (t) => {
+  t.eq(incRt(i32(4)), i32(5));
+});
+`,
+      "utf8",
+    );
+    const cf1 = await mutateFile(pureStrict, {
+      session: getSession(),
+      cacheFile: cflagsCache,
+      nativeOptions: { extraCflags: ["-DTRIAD_TIER1_FLAG=1"] },
+    });
+    expect(cf1.summary.cached).toBe(0);
+    const cf2 = await mutateFile(pureStrict, {
+      session: getSession(),
+      cacheFile: cflagsCache,
+      nativeOptions: { extraCflags: ["-DTRIAD_TIER1_FLAG=2"] },
+    });
+    expect(cf2.summary.cached).toBe(0);
+
+    // 3. Unhandled top-level module rejection in mutate worker returns baselineFailure instead of worker crash
+    const rejMod = join(dir, "top-rej.ts");
+    writeFileSync(
+      rejMod,
+      `import { test } from "@triad/core";
+void Promise.reject(new Error("top-level-unhandled"));
+export function f(x: number): number { return x + 1; }
+test("ok", (t) => { t.eq(f(1), 2); });
+`,
+      "utf8",
+    );
+    const rejRes = await mutateFile(rejMod, { session: getSession(), cache: false });
+    expect(rejRes.diagnostics).toEqual([]);
+    expect(rejRes.baselineFailure).toBeDefined();
+    expect(rejRes.baselineFailure!.test).toBe("<module>");
+    expect(rejRes.baselineFailure!.message).toContain("top-level-unhandled");
+
+    // 4. StepLimitReached on faster reaching test still runs later reaching test and marks killed
+    const stepFile = join(dir, "step-continue.ts");
+    writeFileSync(
+      stepFile,
+      `import { test } from "@triad/core";
+export function stepKillTest(x: number): number {
+  let i = x;
+  while (i !== 0) {
+    if (i > 10) break;
+    i = i + 1;
+  }
+  return i;
+}
+
+test("fast-timeout", (t) => {
+  t.eq(stepKillTest(-1), 0);
+});
+
+test("slow-killer", (t) => {
+  let acc = 0;
+  for (let k = 0; k < 20_000_000; k++) {
+    acc = (acc + k) | 0;
+  }
+  t.ok(acc === acc);
+  t.eq(stepKillTest(1), 11);
+});
+`,
+      "utf8",
+    );
+    const stepRes = await mutateFile(stepFile, { session: getSession(), cache: false });
+    expect(stepRes.diagnostics).toEqual([]);
+    expect(stepRes.baselineFailure).toBeUndefined();
+    const plusMut = stepRes.mutants.find((m) => m.fn === "stepKillTest" && m.op === "+ -> -");
+    expect(plusMut).toBeDefined();
+    expect(plusMut!.status).toBe("killed");
+    expect(plusMut!.killedBy).toBe("slow-killer");
   }, 45_000);
 });

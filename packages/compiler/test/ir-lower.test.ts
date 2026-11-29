@@ -514,6 +514,8 @@ export function loopOverwriteAndControlFlow(alloc: Alloc, x: I32): u64 {
   switch (x) {
     default:
       swAcc += 1;
+      break;
+    case 1:
     case 2:
       swAcc += 10;
       break;
@@ -547,13 +549,13 @@ export function loopOverwriteAndControlFlow(alloc: Alloc, x: I32): u64 {
     expect(condText).toContain("if (%5:st.ok)");
 
     // 3. Loop overwrite drops pre-moved outer `v` on iter 2+, do-while lowers condPre natively,
-    //    non-trailing `default:` keeps order + `[fallthrough]`, and `u64(u64_max)` uses `:u64` literal
+    //    non-trailing `default:` keeps order, grouped empty labels combine cleanly, and `u64(u64_max)` uses `:u64` literal
     const ctrlFn = ir!.fns.find((f) => f.name === "loopOverwriteAndControlFlow")!;
     const ctrlText = formatIrFn(ctrlFn);
     expect(ctrlText).toContain("drop %2:v : Vec<f32>");
     expect(ctrlText).toContain("} condPre {\n    let %6:__recv : Vec<f32>");
     expect(ctrlText).toContain("} while (%7:__tmp)");
-    expect(ctrlText).toContain("default:\n      %8:swAcc = (%8:swAcc +! 1:i32)\n      [fallthrough]\n    case 2:i32:");
+    expect(ctrlText).toContain("default:\n      %8:swAcc = (%8:swAcc +! 1:i32)\n      break\n    case 1:i32, 2:i32:");
     expect(ctrlText).toContain("u64(18446744073709551615n:u64)");
     expect(ctrlText).toContain("i32!(18446744073709551615n:u64)");
 

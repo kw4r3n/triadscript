@@ -3,19 +3,43 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  rmSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import { pathToFileURL } from "node:url";
+import { MessageChannel } from "node:worker_threads";
 import { describe, expect, test } from "vitest";
-import { createFakeSpawn } from "@triad/core";
-import { capturing, formatArgs, shrinkRaw } from "@triad/core/internal";
-import { fingerprintCIncludes, pruneCacheDir } from "../src/build-cache.ts";
+import { Resource, Trap, createFakeSpawn, f32, i64, i8, u32, u8 } from "@triad/core";
+import {
+  NATIVE_HANDLE_SYMBOL,
+  OWNS_HANDLE_SYMBOL,
+  PACK_HANDLE_SYMBOL,
+  RECLAIM_RING_TOKEN_SYMBOL,
+  Test,
+  TestFailure,
+  capturing,
+  createMessagePortTriadPort,
+  formatArgs,
+  packTransferMessage,
+  reclaimTransferTokens,
+  registerActiveNativeInstance,
+  shrinkRaw,
+  unregisterActiveNativeInstance,
+  type MessagePortLike,
+} from "@triad/core/internal";
+import {
+  fingerprintCIncludes,
+  mergeWriteJsonCacheAtomic,
+  pruneCacheDir,
+  readJsonCache,
+} from "../src/build-cache.ts";
 import { buildProject } from "../src/build-browser.ts";
+import { buildNodeLibrary, emitBuildManagedGraph } from "../src/build-node.ts";
 import { main as cliMain } from "../src/cli.ts";
 import { emitManagedJs } from "../src/emit-managed.ts";
 import { resolveGenDescFromTypeNode } from "../src/gendesc.ts";
@@ -23,8 +47,9 @@ import { BUNDLED_CORE_ENTRY, clearHeaderCheckCache } from "../src/index.ts";
 import { serveMcp } from "../src/mcp.ts";
 import { mutateFile } from "../src/mutate.ts";
 import { checkFilesWithStrict } from "../src/overlay.ts";
+import { createNodeSpawnHost, renderNodeWorkerBootstrapModule } from "../src/spawn-node.ts";
 import { resolveLocalSpecifier, runTestFile } from "../src/test-runner.ts";
-import { SyntaxKind, type ts } from "../src/ts-host.ts";
+import { BUNDLED_CORE_INTERNAL_ENTRY, SyntaxKind, type ts } from "../src/ts-host.ts";
 import { parseNdjson, useSharedTsSession } from "./helpers.ts";
 
 const { getSession, makeTempDir } = useSharedTsSession("triad-rev-rb-");
@@ -578,13 +603,44 @@ test("cases", async (t: Test) => {
     });
     expect(emittedWithTrapBus.code).not.toMatch(/cb\(\)\s*\(/);
 
-    // 6.8: renderSliceCheckedCall preserves ?. optional chaining
+    // 6.8: same-root borrowed slices reject ?. with E3005 (optional-chain-slice-overlap),
+    //      and narrowed optional calls run renderSliceCheckedCall + T013 overlap checks.
+    const sliceOptBadFile = join(dir, "slice_opt_bad.ts");
+    writeFileSync(
+      sliceOptBadFile,
+      `import { i32, usize, Vec, type Mut, type Ref, type Slice } from "@triad/core";
+
+function bumpTwo(a: Mut<Slice<i32>>, b: Ref<Slice<i32>>): void {
+  "use rt";
+  if (a.length > usize(0) && b.length > usize(0)) {
+    a.set(usize(0), i32(a.get(usize(0)) + b.get(usize(0))));
+  }
+}
+
+export function callOptBad(
+  holder: { readonly fn?: typeof bumpTwo } | undefined,
+  v: Mut<Vec<i32>>,
+): void {
+  holder?.fn?.(v.borrowSlice(usize(0), usize(1)), v.borrowSlice(usize(1), usize(2)));
+}
+`,
+      "utf8",
+    );
+    const badOptChk = checkFilesWithStrict([sliceOptBadFile], { session: getSession() });
+    expect(
+      badOptChk.diagnostics.some(
+        (d) =>
+          d.code === "E3005" &&
+          (d.data as { readonly kind?: string } | undefined)?.kind === "optional-chain-slice-overlap",
+      ),
+    ).toBe(true);
+
     const sliceOptFile = join(dir, "slice_opt.ts");
     writeFileSync(
       sliceOptFile,
-      `import { i32, test, usize, Vec, type Alloc, type Mut, type Slice, type Test } from "@triad/core";
+      `import { i32, test, usize, Vec, type Alloc, type Mut, type Ref, type Slice, type Test } from "@triad/core";
 
-function bumpTwo(a: Mut<Slice<i32>>, b: Mut<Slice<i32>>): void {
+function bumpTwo(a: Mut<Slice<i32>>, b: Ref<Slice<i32>>): void {
   "use rt";
   if (a.length > usize(0) && b.length > usize(0)) {
     a.set(usize(0), i32(a.get(usize(0)) + b.get(usize(0))));
@@ -593,25 +649,36 @@ function bumpTwo(a: Mut<Slice<i32>>, b: Mut<Slice<i32>>): void {
 
 export function callOpt(
   holder: { readonly fn?: typeof bumpTwo } | undefined,
-  v1: Vec<i32>,
-  v2: Vec<i32>,
+  v: Mut<Vec<i32>>,
 ): void {
-  holder?.fn?.(v1, v2);
+  if (holder?.fn !== undefined) {
+    holder.fn(v.borrowSlice(usize(0), usize(1)), v.borrowSlice(usize(1), usize(2)));
+  }
+}
+
+export function callOptOverlap(
+  holder: { readonly fn?: typeof bumpTwo } | undefined,
+  v: Mut<Vec<i32>>,
+): void {
+  if (holder?.fn !== undefined) {
+    holder.fn(v.borrowSlice(usize(0), usize(2)), v.borrowSlice(usize(1), usize(2)));
+  }
 }
 
 function mk(alloc: Alloc): Vec<i32> {
   "use owned";
-  return Vec.filled<i32>(alloc, usize(1), i32(5));
+  return Vec.filled<i32>(alloc, usize(2), i32(5));
 }
 
 test("optional chain slice", (t: Test) => {
-  const v1 = mk(t.alloc());
-  const v2 = mk(t.alloc());
-  callOpt(undefined, v1, v2);
-  callOpt({ fn: bumpTwo }, v1, v2);
-  t.eq(v1.get(usize(0)), 10);
-  v1.dispose();
-  v2.dispose();
+  const v = mk(t.alloc());
+  callOpt(undefined, v);
+  callOpt({ fn: bumpTwo }, v);
+  t.eq(v.get(usize(0)), 10);
+  t.traps("T013", () => {
+    callOptOverlap({ fn: bumpTwo }, v);
+  });
+  v.dispose();
 });
 `,
       "utf8",
@@ -1156,5 +1223,949 @@ test("c app", (t: Test) => {
       else process.env.PKG_CONFIG_PATH = prevPkgConfig;
       clearHeaderCheckCache();
     }
+  }, 30_000);
+
+  test("Tier 1 (1, 2): reclaimTransferTokens prefers packedTokenOrigin & shields C rings from Wasm; failWaiters does not re-arm hasPendingError", async () => {
+    const trapBusSym = Symbol.for("triad.trapBusPtr");
+    const cReclaimed: unknown[] = [];
+    const wasmReclaimed: unknown[] = [];
+    const fakeCHandle = { [NATIVE_HANDLE_SYMBOL]: true, dispose() {} };
+    const cInst = {
+      [trapBusSym]: 0x1234n,
+      [OWNS_HANDLE_SYMBOL]: (h: unknown) => h === fakeCHandle,
+      [PACK_HANDLE_SYMBOL]: () => ({
+        __triadPackedHandle: true,
+        kind: "ringTx",
+        backend: "c",
+        ptr: 0x5678n,
+      }),
+      [RECLAIM_RING_TOKEN_SYMBOL]: (tok: unknown) => {
+        cReclaimed.push(tok);
+      },
+    };
+    const wasmInst = {
+      [trapBusSym]: 0n,
+      [OWNS_HANDLE_SYMBOL]: () => false,
+      [PACK_HANDLE_SYMBOL]: () => {
+        throw new Error("unexpected pack");
+      },
+      [RECLAIM_RING_TOKEN_SYMBOL]: (tok: unknown) => {
+        wasmReclaimed.push(tok);
+      },
+    };
+
+    registerActiveNativeInstance(cInst as never);
+    registerActiveNativeInstance(wasmInst as never);
+    try {
+      const cyclic: Record<string, unknown> = {};
+      cyclic.self = cyclic;
+      // Even when packTransferMessage receives `wasmInst` as preferred inst, rollback MUST reclaim C token on `cInst` (origin).
+      expect(() => packTransferMessage([fakeCHandle, cyclic], [], wasmInst as never)).toThrow(/cyclic/);
+      expect(cReclaimed).toHaveLength(1);
+      expect(wasmReclaimed).toHaveLength(0);
+
+      // Deserialized C token (no packedTokenOrigin entry) routed with `wasmInst` still finds `cInst` and never hits Wasm.
+      const wireCTok = { __triadPackedHandle: true, kind: "ringRx", backend: "c", ptr: 0x9999n };
+      reclaimTransferTokens(wireCTok, wasmInst as never);
+      expect(cReclaimed).toHaveLength(2);
+      expect(wasmReclaimed).toHaveLength(0);
+    } finally {
+      unregisterActiveNativeInstance(wasmInst as never);
+      unregisterActiveNativeInstance(cInst as never);
+    }
+
+    // With NO C instance registered, a C token MUST never be passed to Wasm's RECLAIM_RING_TOKEN_SYMBOL.
+    registerActiveNativeInstance(wasmInst as never);
+    try {
+      const isolatedCTok = { __triadPackedHandle: true, kind: "ringTx", backend: "c", ptr: 0xdeadn };
+      reclaimTransferTokens(isolatedCTok, wasmInst as never);
+      expect(wasmReclaimed).toHaveLength(0);
+    } finally {
+      unregisterActiveNativeInstance(wasmInst as never);
+    }
+
+    // 2a: Duplicate failWaiters (waiter present on 1st delivery) must NOT re-arm hasPendingError.
+    const mcA = new MessageChannel();
+    let deliveredA = 0;
+    const mpA = createMessagePortTriadPort<unknown, unknown>(mcA.port1 as unknown as MessagePortLike, {
+      onErrorDelivered() {
+        deliveredA++;
+      },
+    });
+    const peerA = createMessagePortTriadPort<unknown, unknown>(mcA.port2 as unknown as MessagePortLike);
+    const recvA = mpA.recv();
+    peerA.closeWithTrap(new Trap("T006", "trap-once-waiter"));
+    mpA.notifyPeerTrap(new Trap("T006", "trap-once-waiter"));
+    await expect(recvA).rejects.toThrow(/trap-once-waiter/);
+    await new Promise((r) => setTimeout(r, 20));
+    mpA.notifyPeerTrap(new Trap("T006", "trap-once-waiter"));
+    expect(await mpA.recv()).toBeUndefined();
+    expect(deliveredA).toBe(1);
+    mpA.close();
+    peerA.close();
+
+    // 2b: Duplicate failWaiters after recv() already consumed pendingError must NOT re-arm hasPendingError.
+    const mcB = new MessageChannel();
+    let deliveredB = 0;
+    const mpB = createMessagePortTriadPort<unknown, unknown>(mcB.port1 as unknown as MessagePortLike, {
+      onErrorDelivered() {
+        deliveredB++;
+      },
+    });
+    const peerB = createMessagePortTriadPort<unknown, unknown>(mcB.port2 as unknown as MessagePortLike);
+    peerB.closeWithTrap(new Trap("T006", "trap-once-queued"));
+    await new Promise((r) => setTimeout(r, 20));
+    await expect(mpB.recv()).rejects.toThrow(/trap-once-queued/);
+    mpB.notifyPeerTrap(new Trap("T006", "trap-once-queued"));
+    expect(await mpB.recv()).toBeUndefined();
+    expect(deliveredB).toBe(1);
+    mpB.close();
+    peerB.close();
+  });
+
+  test("Tier 1 (3, 4, 5, 6): worker await l.stop() order, resumeCtx active check, workletUrl cache key, isolatePrefix export *, and switch await using", async () => {
+    const dir = makeTempDir();
+
+    // 3 & 5: Node & Browser builds place `await l.stop()` before `port.close()`, and browser worklet cache keys by `(audioCtx, workletUrl)`.
+    const appDir = join(dir, "proj");
+    mkdirSync(appDir, { recursive: true });
+    writeFileSync(
+      join(appDir, "a.ts"),
+      `import { type Port } from "@triad/core";
+export async function workerA(port: Port<string, string>): Promise<void> {
+  port.send("fromA");
+}
+`,
+      "utf8",
+    );
+    writeFileSync(
+      join(appDir, "b.ts"),
+      `import { type Port } from "@triad/core";
+export async function workerB(port: Port<string, string>): Promise<void> {
+  port.send("fromB");
+}
+`,
+      "utf8",
+    );
+    const entry = join(appDir, "entry.ts");
+    writeFileSync(
+      entry,
+      `import { f32, rtAudioKernel, type Mut, type Slice, type Spawn, type usize } from "@triad/core";
+import { workerA } from "./a.ts";
+import { workerB } from "./b.ts";
+export * from "./a.ts";
+export * from "./b.ts";
+
+function renderSilence(_g: f32, out: Mut<Slice<f32>>, frames: usize): void {
+  "use rt";
+  for (let i: usize = 0; i < frames; i += 1) {
+    out.set(i, f32(0));
+  }
+}
+
+export const silenceKernel = rtAudioKernel(renderSilence);
+
+export async function runWorkers(spawn: Spawn): Promise<string> {
+  using pa = spawn.isolate(workerA);
+  using pb = spawn.isolate(workerB);
+  const a = (await pa.recv()) ?? "";
+  const b = (await pb.recv()) ?? "";
+  return \`\${a}+\${b}\`;
+}
+`,
+      "utf8",
+    );
+
+    const nodeOut = join(dir, "dist-node");
+    const nodeBuilt = await buildNodeLibrary({
+      entryFile: entry,
+      outDir: nodeOut,
+      target: "node",
+      backend: "wasm",
+      session: getSession(),
+    });
+    expect(nodeBuilt.diagnostics).toEqual([]);
+    const nodeWorkerSrc = readFileSync(join(nodeOut, "triad-worker.js"), "utf8");
+    const nodeAppSrc = readFileSync(join(nodeOut, "app.js"), "utf8");
+    expect(nodeWorkerSrc).toContain("runWorkerIsolate");
+    const nodeStopIdx = nodeAppSrc.indexOf("await l.stop()");
+    expect(nodeStopIdx).toBeGreaterThan(-1);
+    expect(nodeAppSrc.slice(nodeStopIdx, nodeStopIdx + 40)).toContain("port.close()");
+
+    // 6a: Barrel `export * from "./a.ts"; export * from "./b.ts";` with isolates across files runs without ESM export collision.
+    const nodeMod = (await import(pathToFileURL(join(nodeOut, "app.js")).href)) as {
+      load: () => Promise<{
+        exports: { runWorkers: (spawn: unknown) => Promise<string> };
+        createHostCaps: () => { spawn: unknown };
+        stop: () => Promise<void>;
+      }>;
+    };
+    const nodeLoaded = await nodeMod.load();
+    try {
+      const caps = nodeLoaded.createHostCaps();
+      expect(await nodeLoaded.exports.runWorkers(caps.spawn)).toBe("fromA+fromB");
+    } finally {
+      await nodeLoaded.stop();
+    }
+
+    const browserOut = join(dir, "dist-browser");
+    const browserBuilt = await buildProject({
+      entryFile: entry,
+      outDir: browserOut,
+      target: "browser",
+      backend: "wasm",
+      session: getSession(),
+    });
+    expect(browserBuilt.diagnostics).toEqual([]);
+    const browserWorkerSrc = readFileSync(join(browserOut, "triad-worker.js"), "utf8");
+    const browserAppSrc = readFileSync(join(browserOut, "app.js"), "utf8");
+    expect(browserWorkerSrc).toContain("runWorkerIsolate");
+    const browserStopIdx = browserAppSrc.indexOf("await l.stop()");
+    expect(browserStopIdx).toBeGreaterThan(-1);
+    expect(browserAppSrc.slice(browserStopIdx, browserStopIdx + 40)).toContain("port.close()");
+
+    // 5: __loadedWorkletContexts caches by (audioCtx, workletUrl) pair
+    const wasmBytes = readFileSync(join(browserOut, "module.wasm"));
+    const browserMod = (await import(pathToFileURL(join(browserOut, "app.js")).href)) as {
+      load: (opts: { readonly wasmBytes: Uint8Array; readonly workletUrl: string }) => Promise<{
+        exports: { silenceKernel: unknown };
+        createWorkletNode: (audioCtx: unknown, kernel: unknown, state: unknown) => Promise<unknown>;
+        stop: () => Promise<void>;
+      }>;
+    };
+    const prevAwn = (globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode;
+    const addedUrls: string[] = [];
+    const mockAudioCtx = {
+      audioWorklet: {
+        async addModule(url: unknown): Promise<void> {
+          const s = String(url);
+          addedUrls.push(s);
+          if (s.includes("fail")) throw new Error("worklet-load-fail");
+        },
+      },
+    };
+    (globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode = class MockAudioWorkletNode {
+      private onMsg: ((ev: { readonly data: unknown }) => void) | undefined;
+      readonly port = {
+        addEventListener: (type: string, fn: (ev: { readonly data: unknown }) => void) => {
+          if (type === "message") this.onMsg = fn;
+        },
+        removeEventListener: () => {},
+        start: () => {},
+        postMessage: () => {
+          queueMicrotask(() => this.onMsg?.({ data: { __triadWorkletReady: true } }));
+        },
+        close: () => {},
+      };
+      addEventListener() {}
+      removeEventListener() {}
+    };
+    const b1 = await browserMod.load({ wasmBytes, workletUrl: "https://example.test/w1.js" });
+    const b2 = await browserMod.load({ wasmBytes, workletUrl: "https://example.test/w2.js" });
+    const bFail = await browserMod.load({ wasmBytes, workletUrl: "https://example.test/fail.js" });
+    try {
+      await b1.createWorkletNode(mockAudioCtx, b1.exports.silenceKernel, 0);
+      await b1.createWorkletNode(mockAudioCtx, b1.exports.silenceKernel, 0);
+      await b2.createWorkletNode(mockAudioCtx, b2.exports.silenceKernel, 0);
+      await expect(bFail.createWorkletNode(mockAudioCtx, bFail.exports.silenceKernel, 0)).rejects.toThrow(
+        /worklet-load-fail/,
+      );
+      await expect(bFail.createWorkletNode(mockAudioCtx, bFail.exports.silenceKernel, 0)).rejects.toThrow(
+        /worklet-load-fail/,
+      );
+      // w1 cached on 2nd call, w2 loaded separately on SAME audioCtx, fail retried after rejection
+      expect(addedUrls).toEqual([
+        "https://example.test/w1.js",
+        "https://example.test/w2.js",
+        "https://example.test/fail.js",
+        "https://example.test/fail.js",
+      ]);
+    } finally {
+      await bFail.stop();
+      await b2.stop();
+      await b1.stop();
+      if (prevAwn === undefined) delete (globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode;
+      else (globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode = prevAwn;
+    }
+
+    // 4: resumeCtx ignores stopped/cleared context
+    const ctxTmp = join(dir, "ctx_probe");
+    mkdirSync(ctxTmp, { recursive: true });
+    const ctxTs = join(ctxTmp, "m.ts");
+    writeFileSync(ctxTs, "export function ping(): number { return 1; }\n", "utf8");
+    const ctxChk = checkFilesWithStrict([ctxTs], { session: getSession() });
+    emitBuildManagedGraph({
+      tmpDir: ctxTmp,
+      rootDir: ctxTmp,
+      absEntry: ctxTs,
+      graphFiles: [ctxTs],
+      hostsByFile: ctxChk.hostsByFile,
+      strictByFile: ctxChk.strictByFile,
+      ir: { fns: [], cSpecs: [], rtAudioKernels: [], irNameByKey: new Map(), fileExports: new Map() },
+      isolateEntryNamesByFile: new Map(),
+      useAsyncLocalStorage: false,
+      preserveAsyncCtx: true,
+    });
+    const natBridge = (await import(pathToFileURL(join(ctxTmp, "__triad_native.mjs")).href)) as {
+      __createTriadLoadCtx: (inst: unknown) => unknown;
+      __clearTriadLoadCtx: (ctx: unknown) => void;
+      __getTriadInstanceOrNull: () => unknown;
+      captureCtx: () => unknown;
+      resumeCtx: (ctx: unknown) => void;
+    };
+    const fakeInst = { tag: "stopped-inst" };
+    const loadCtx = natBridge.__createTriadLoadCtx(fakeInst);
+    const captured = natBridge.captureCtx();
+    expect(natBridge.__getTriadInstanceOrNull()).toBe(fakeInst);
+    natBridge.__clearTriadLoadCtx(loadCtx);
+    expect(natBridge.__getTriadInstanceOrNull()).toBeNull();
+    natBridge.resumeCtx(captured);
+    expect(natBridge.__getTriadInstanceOrNull()).toBeNull();
+
+    // 6b: blockless switch case `await using` wraps each clause safely with no scope collision or wrong disposal order
+    const swFile = join(dir, "sw_await_using.ts");
+    writeFileSync(
+      swFile,
+      `export async function runSwitch(k: number, log: string[]): Promise<void> {
+  switch (k) {
+    case 1:
+      await using _a = {
+        async [Symbol.asyncDispose](): Promise<void> {
+          log.push("dispose:a");
+        },
+      };
+    case 2:
+      await using _b = {
+        async [Symbol.asyncDispose](): Promise<void> {
+          log.push("dispose:b");
+        },
+      };
+      break;
+    default:
+      await using _c = {
+        async [Symbol.asyncDispose](): Promise<void> {
+          log.push("dispose:c");
+        },
+      };
+      break;
+  }
+}
+`,
+      "utf8",
+    );
+    const swOpened = getSession().openForFiles([swFile]);
+    const swEmitted = emitManagedJs(swOpened.hostsByFile.get(swFile)!, swFile, {
+      native: {
+        specifier: "./sw_nat.mjs",
+        ir: { fns: [], cSpecs: [], rtAudioKernels: [], irNameByKey: new Map(), fileExports: new Map() },
+        checkTrapBus: true,
+      },
+    });
+    const swDir = join(dir, "sw_run");
+    mkdirSync(swDir, { recursive: true });
+    writeFileSync(
+      join(swDir, "sw_nat.mjs"),
+      `export const trapChecks = [];
+export function afterAwait(v) { return v; }
+export function checkTrapBus() { trapChecks.push("checkTrapBus"); }
+`,
+      "utf8",
+    );
+    writeFileSync(join(swDir, "sw.mjs"), swEmitted.code, "utf8");
+    const swMod = (await import(pathToFileURL(join(swDir, "sw.mjs")).href)) as {
+      runSwitch: (k: number, log: string[]) => Promise<void>;
+    };
+    const swNat = (await import(pathToFileURL(join(swDir, "sw_nat.mjs")).href)) as {
+      trapChecks: string[];
+    };
+    const log1: string[] = [];
+    await swMod.runSwitch(1, log1);
+    expect(log1).toEqual(["dispose:a", "dispose:b"]);
+    expect(swNat.trapChecks).toEqual(["checkTrapBus", "checkTrapBus"]);
+    const log3: string[] = [];
+    await swMod.runSwitch(3, log3);
+    expect(log3).toEqual(["dispose:c"]);
+  }, 45_000);
+
+  test("Tier 1 (7): mergeWriteJsonCacheAtomic stale-lock safety & non-drop; fingerprintCIncludes invalidates on exceeded limits", () => {
+    const dir = makeTempDir();
+
+    // 7a: Dead PID stale lock is reclaimed safely without dropping entries
+    const cacheDead = join(dir, "dead.json");
+    let deadPid = 99_999_999;
+    for (;;) {
+      try {
+        process.kill(deadPid, 0);
+        deadPid++;
+      } catch {
+        break;
+      }
+    }
+    writeFileSync(`${cacheDead}.lock`, `${deadPid}:0:${Date.now()}:deadbeef`, "utf8");
+    mergeWriteJsonCacheAtomic(cacheDead, new Map([["a", { v: 1 }]]));
+    expect(readJsonCache<{ v: number }>(cacheDead)).toEqual({ a: { v: 1 } });
+    expect(existsSync(`${cacheDead}.lock`)).toBe(false);
+
+    // 7b: Old-mtime lock (>10s) even with live PID is reclaimed cleanly
+    const cacheOld = join(dir, "old.json");
+    const oldLock = `${cacheOld}.lock`;
+    writeFileSync(oldLock, `${process.pid}:0:1000:stale000`, "utf8");
+    const past = new Date(Date.now() - 20_000);
+    utimesSync(oldLock, past, past);
+    mergeWriteJsonCacheAtomic(cacheOld, new Map([["b", { v: 2 }]]));
+    expect(readJsonCache<{ v: number }>(cacheOld)).toEqual({ b: { v: 2 } });
+    expect(existsSync(oldLock)).toBe(false);
+
+    // 7c: Active lock exceeding 2s timeout must NOT unlink live holder's lock AND must NOT silently discard dirtyEntries
+    const cacheBusy = join(dir, "busy.json");
+    const busyLock = `${cacheBusy}.lock`;
+    const liveLockContent = `${process.pid}:0:${Date.now()}:livelock`;
+    writeFileSync(busyLock, liveLockContent, "utf8");
+    try {
+      mergeWriteJsonCacheAtomic(cacheBusy, new Map([["c", { v: 3 }]]));
+      expect(existsSync(busyLock)).toBe(true);
+      expect(readFileSync(busyLock, "utf8")).toBe(liveLockContent);
+      expect(readJsonCache<{ v: number }>(cacheBusy)).toEqual({ c: { v: 3 } });
+    } finally {
+      rmSync(busyLock, { force: true });
+    }
+
+    // 7d: fingerprintCIncludes >128 headers falls back to uncacheable distinct fingerprints
+    const manyIncDir = join(dir, "many_inc");
+    mkdirSync(manyIncDir, { recursive: true });
+    const manySrcLines: string[] = [];
+    for (let i = 0; i < 130; i++) {
+      writeFileSync(join(manyIncDir, `h${i}.h`), `#define H_${i} ${i}\n`, "utf8");
+      manySrcLines.push(`#include "h${i}.h"`);
+    }
+    const manySrc = `${manySrcLines.join("\n")}\n`;
+    const manyFp1 = fingerprintCIncludes(manySrc, [`-I${manyIncDir}`]);
+    const manyFp2 = fingerprintCIncludes(manySrc, [`-I${manyIncDir}`]);
+    expect(manyFp1).not.toBe("");
+    expect(manyFp2).not.toBe("");
+    expect(manyFp1).not.toBe(manyFp2);
+
+    // 7e: fingerprintCIncludes >256 KiB header falls back to uncacheable distinct fingerprints
+    const bigIncDir = join(dir, "big_inc");
+    mkdirSync(bigIncDir, { recursive: true });
+    writeFileSync(join(bigIncDir, "big.h"), `/* ${"x".repeat(260 * 1024)} */\n#include "sub.h"\n`, "utf8");
+    writeFileSync(join(bigIncDir, "sub.h"), "#define SUB 1\n", "utf8");
+    const bigFp1 = fingerprintCIncludes('#include "big.h"\n', [`-I${bigIncDir}`]);
+    const bigFp2 = fingerprintCIncludes('#include "big.h"\n', [`-I${bigIncDir}`]);
+    expect(bigFp1).not.toBe("");
+    expect(bigFp2).not.toBe("");
+    expect(bigFp1).not.toBe(bigFp2);
+  }, 15_000);
+
+  test("Tier 2 (1): lexical flattener, comment-safe for(;;) invariant, preserveAsyncCtx pruning, and pushDirectDiscObjs mutation skips", async () => {
+    const dir = makeTempDir();
+    writeFileSync(
+      join(dir, "tsconfig.json"),
+      JSON.stringify({
+        compilerOptions: {
+          target: "ES2024",
+          lib: ["ES2024", "ESNext.Disposable"],
+          module: "NodeNext",
+          moduleResolution: "NodeNext",
+          strict: true,
+          noUncheckedIndexedAccess: true,
+          exactOptionalPropertyTypes: true,
+          allowImportingTsExtensions: true,
+          noEmit: true,
+          types: [],
+          paths: { "@triad/core": [BUNDLED_CORE_ENTRY] },
+        },
+        include: ["./**/*.ts"],
+      }),
+    );
+
+    // 1a. Lexical flattener: URL strings, regex with slashes, multiline templates, /*! @license */, ASI arrow blocks, and for(/*;*/;;)
+    const flatFile = join(dir, "flat_cases.ts");
+    writeFileSync(
+      flatFile,
+      `import { invariant } from "@triad/core";
+
+class BaseChecker {
+  protected ok(v: number): boolean { return v >= 0; }
+}
+
+export class DerivedChecker extends BaseChecker {
+  #limit = 10;
+  run(x: number): number {
+    let step = 0;
+    while (step < 1) {
+      invariant(
+        // http://comment-not-code
+        /*! @license */
+        "http://example.com//keep".length > 0 &&
+        /\\/\\/a[\\/]b/i.test("//a/b") &&
+        super.ok(x) &&
+        x <= this.#limit &&
+        \`line1\r
+line2 \${x + /* inner */ { a: 1 }.a}
+line3 \\\`end\\\`
+\\\n\` .length > 0 &&
+        (() => {
+          const a = 1
+          const b = 2
+          if (a > 0) {
+            return a + b
+          } else {
+            return 0
+          }
+        })() === 3
+      );
+      step++;
+    }
+    let k = 0;
+    for (/* init; */ ; /* cond; */ ; /* step; */ ) {
+      invariant(k >= 0);
+      k++;
+      if (k >= 2) break;
+    }
+    return k;
+  }
+}
+`,
+      "utf8",
+    );
+    const flatOpened = getSession().openForFiles([flatFile]);
+    const flatEmitted = emitManagedJs(flatOpened.hostsByFile.get(flatFile)!, flatFile, {
+      coreSpecifier: pathToFileURL(BUNDLED_CORE_ENTRY).href,
+    });
+    expect(flatEmitted.code).not.toContain("@license");
+    expect(flatEmitted.code).toContain("http://example.com//keep");
+    const flatMjs = join(dir, "flat_cases.mjs");
+    writeFileSync(flatMjs, flatEmitted.code, "utf8");
+    const flatMod = (await import(pathToFileURL(flatMjs).href)) as {
+      DerivedChecker: new () => { run: (x: number) => number };
+    };
+    expect(new flatMod.DerivedChecker().run(5)).toBe(2);
+
+    // 1b. preserveAsyncCtx skips pure async functions and skips modules without native/spawn
+    const asyncFile = join(dir, "async_prune.ts");
+    writeFileSync(
+      asyncFile,
+      `export async function pureFast(x: number): Promise<number> {
+  const inner = async () => { await Promise.resolve(); return 1; };
+  void inner;
+  return x + 1;
+}
+export async function suspends(x: number): Promise<number> {
+  const v = await Promise.resolve(x);
+  return v + 1;
+}
+export const arrowPure = async (x: number): Promise<number> => x * 2;
+export const arrowAwait = async (x: number): Promise<number> => await Promise.resolve(x * 2);
+`,
+      "utf8",
+    );
+    const asyncOpened = getSession().openForFiles([asyncFile]);
+    const asyncHost = asyncOpened.hostsByFile.get(asyncFile)!;
+    const baseBridge = {
+      specifier: "./__nat.mjs",
+      checkTrapBus: true,
+      preserveAsyncCtx: true,
+      ir: {
+        fns: [{ name: "n" } as never],
+        cSpecs: [],
+        rtAudioKernels: [],
+        irNameByKey: new Map(),
+        fileExports: new Map(),
+      },
+    };
+    const withNat = emitManagedJs(asyncHost, asyncFile, { native: baseBridge });
+    const withoutNat = emitManagedJs(asyncHost, asyncFile, {
+      native: {
+        ...baseBridge,
+        ir: {
+          fns: [],
+          cSpecs: [],
+          rtAudioKernels: [],
+          irNameByKey: new Map(),
+          fileExports: new Map(),
+        },
+      },
+    });
+    expect(withoutNat.code).not.toContain("captureCtx(");
+    expect(withNat.code.match(/captureCtx\(/g)?.length ?? 0).toBe(3);
+
+    // Browser pure JS build without strict/rt/spawn omits async context hooks
+    const pureJs = join(dir, "pure_browser.ts");
+    writeFileSync(
+      pureJs,
+      `export async function run(x: number): Promise<number> {\n  await Promise.resolve();\n  return x + 1;\n}\n`,
+      "utf8",
+    );
+    const distBrowser = join(dir, "dist-browser");
+    const browserRes = await buildProject({
+      entryFile: pureJs,
+      target: "browser",
+      backend: "wasm",
+      outDir: distBrowser,
+      session: getSession(),
+    });
+    expect(browserRes.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+    expect(readFileSync(join(distBrowser, "app.js"), "utf8")).not.toContain("captureCtx(");
+
+    // 1c. pushDirectDiscObjs + direct typeof/nullish guard skips
+    const mutFile = join(dir, "disc_mut.ts");
+    writeFileSync(
+      mutFile,
+      `type Shape = { kind: "dot"; v: number } | { kind: "rect"; w: number; h: number };
+export function area1(s: Shape, n: number | undefined): number {
+  if (n === undefined) return 0;
+  if (typeof n !== "number") return 0;
+  if (s.kind === "dot") return s.v + n;
+  return s.w * s.h + n;
+}
+export function area2(s: Shape): number {
+  if (!(s.kind === "dot")) return s.w * s.h;
+  return s.v;
+}
+export function area3(s: Shape): number {
+  return s.kind === "dot" ? s.v : s.w * s.h;
+}
+`,
+      "utf8",
+    );
+    const mutOpened = getSession().openForFiles([mutFile]);
+    const mutHost = mutOpened.hostsByFile.get(mutFile)!;
+    const mutSf = mutHost.getSourceFile(mutFile)!;
+    const mutFns = mutSf.statements.filter((st) => st.kind === SyntaxKind.FunctionDeclaration);
+    const targets = new Map(mutFns.map((fn, i) => [fn, { id: i, name: `fn${i}`, sourceName: `fn${i}` }]));
+    const mutants: { range: { start: { line: number } }; op: string }[] = [];
+    emitManagedJs(mutHost, mutFile, {
+      mutate: { runtimeSpecifier: "./__mut.mjs", targets, mutants: mutants as never },
+    });
+    const guardLines = new Set([3, 4, 5, 9, 13]);
+    for (const m of mutants) {
+      if (guardLines.has(m.range.start.line)) {
+        expect(m.op).not.toBe("cond -> !cond");
+        expect(m.op).not.toBe("=== -> !==");
+        expect(m.op).not.toBe("!== -> ===");
+      }
+    }
+  }, 30_000);
+
+  test("Tier 2 (2): unified formatValue & deepEq preserve DataView, SharedArrayBuffer, Float64Array SameValueZero, sparse arrays, null-proto cycles, and NATIVE_HANDLE_SYMBOL", () => {
+    const t = new Test();
+    t.eq(
+      new DataView(new Uint8Array([9, 2, 3]).buffer, 1, 2),
+      new DataView(new Uint8Array([1, 2, 3]).buffer, 1, 2),
+    );
+    if (typeof SharedArrayBuffer !== "undefined") {
+      const s1 = new SharedArrayBuffer(2);
+      const s2 = new SharedArrayBuffer(2);
+      new Uint8Array(s1).set([4, 5]);
+      new Uint8Array(s2).set([4, 5]);
+      t.eq(s1, s2);
+    }
+    t.eq(new Float64Array([-0, Number.NaN]), new Float64Array([0, Number.NaN]));
+    expect(() => t.eq([1, undefined, 3].map((v, i) => (i === 1 ? undefined : v)), [1, undefined, 3])).not.toThrow();
+    const sparse = [1, , 3];
+    expect(() => t.eq(sparse, [1, undefined, 3])).toThrow(TestFailure);
+
+    const np = Object.assign(Object.create(null) as Record<string, unknown>, {
+      s: new Set([1, 2]),
+      m: new Map([["a", new Uint8Array([7])]]),
+    });
+    np.self = np;
+    let errDetail: unknown;
+    try {
+      t.eq(np, Object.create(null));
+    } catch (e) {
+      expect(e).toBeInstanceOf(TestFailure);
+      errDetail = (e as TestFailure).detail;
+    }
+    expect(errDetail).toBeDefined();
+    expect(() =>
+      t.eq({ [NATIVE_HANDLE_SYMBOL]: 1 }, { [NATIVE_HANDLE_SYMBOL]: 1 }),
+    ).toThrow(TestFailure);
+  });
+
+  test("Tier 2 (3): MCP schema-driven validation & DiskCacheTracker repeat/invalidation", async () => {
+    const dir = makeTempDir();
+    const diskFile = join(dir, "sample.ts");
+    writeFileSync(
+      diskFile,
+      `import type { i32 } from "@triad/core";\nexport function id(x: i32): i32 { return x; }\n`,
+      "utf8",
+    );
+
+    const inStream = new PassThrough();
+    const outStream = new PassThrough();
+    const responses: Record<string, unknown>[] = [];
+    const waiters: ((r: Record<string, unknown>) => void)[] = [];
+    const rl = createInterface({ input: outStream, crlfDelay: Infinity });
+    rl.on("line", (line) => {
+      if (!line.trim()) return;
+      const obj = JSON.parse(line) as Record<string, unknown>;
+      const w = waiters.shift();
+      if (w) w(obj);
+      else responses.push(obj);
+    });
+    const rpc = async (msg: unknown) => {
+      inStream.write(`${JSON.stringify(msg)}\n`);
+      if (responses.length > 0) return responses.shift()!;
+      return await new Promise<Record<string, unknown>>((r) => waiters.push(r));
+    };
+
+    const done = serveMcp({ input: inStream, output: outStream, session: getSession() });
+
+    const badCases: [string, Record<string, unknown>][] = [
+      ["triad_check", { file: "" }],
+      ["triad_explain", { code: "" }],
+      ["triad_test", { file: diskFile, filter: "" }],
+      ["triad_build", { file: diskFile, outDir: "" }],
+      ["triad_build", { file: diskFile, target: 123 }],
+      ["triad_test", { file: diskFile, timeoutMs: 99 }],
+      ["triad_prove", { file: diskFile, proveTimeoutMs: 0 }],
+      ["triad_test", { file: diskFile, content: "" }],
+      ["triad_mutate", { file: diskFile, overlays: {} }],
+      ["triad_check", { file: diskFile, extra: true }],
+    ];
+    for (let idx = 0; idx < badCases.length; idx++) {
+      const [name, args] = badCases[idx]!;
+      expect(
+        await rpc({
+          jsonrpc: "2.0",
+          id: 100 + idx,
+          method: "tools/call",
+          params: { name, arguments: args },
+        }),
+      ).toMatchObject({ jsonrpc: "2.0", id: 100 + idx, error: { code: -32602 } });
+    }
+
+    // Empty unsaved buffer `content: ""` remains valid on overlay tools
+    const emptyContentRes = await rpc({
+      jsonrpc: "2.0",
+      id: 200,
+      method: "tools/call",
+      params: { name: "triad_check", arguments: { file: diskFile, content: "" } },
+    });
+    expect((emptyContentRes as { result: { structuredContent: { ok: boolean } } }).result.structuredContent.ok).toBe(true);
+
+    // DiskCacheTracker unchanged repeat + subsequent edit invalidation
+    const chk1 = await rpc({
+      jsonrpc: "2.0",
+      id: 201,
+      method: "tools/call",
+      params: { name: "triad_check", arguments: { file: diskFile } },
+    });
+    const chk2 = await rpc({
+      jsonrpc: "2.0",
+      id: 202,
+      method: "tools/call",
+      params: { name: "triad_check", arguments: { file: diskFile } },
+    });
+    expect((chk1 as { result: { structuredContent: { ok: boolean } } }).result.structuredContent.ok).toBe(true);
+    expect((chk2 as { result: { structuredContent: { ok: boolean } } }).result.structuredContent.ok).toBe(true);
+
+    writeFileSync(diskFile, `export function bad(): number { var x = 1; return x; }\n`, "utf8");
+    const chk3 = await rpc({
+      jsonrpc: "2.0",
+      id: 203,
+      method: "tools/call",
+      params: { name: "triad_check", arguments: { file: diskFile } },
+    });
+    expect((chk3 as { result: { structuredContent: { ok: boolean } } }).result.structuredContent.ok).toBe(false);
+
+    inStream.end();
+    rl.close();
+    expect(await done).toBe(0);
+  });
+
+  test("Tier 3a (1): thinned core index wrappers, emit-managed-mutate/build-common one-way boundaries, and mutate split", async () => {
+    // Core numeric wrappers, Resource, and FakeSpawn delegated to internal.ts
+    expect(i8(-128)).toBe(-128);
+    expect(u32(4294967295)).toBe(4294967295);
+    expect(i64(42)).toBe(42n);
+    expect(f32((1n << 100n) + 1n)).toBeGreaterThan(0);
+    expect(() => u8(256)).toThrow(Trap);
+
+    let cleaned = 0;
+    {
+      using r = Resource.own({ x: 3 }, (v) => {
+        cleaned += v.x;
+      });
+      expect(r.borrow().x).toBe(3);
+    }
+    expect(cleaned).toBe(3);
+    {
+      using owned = Resource.own({ [NATIVE_HANDLE_SYMBOL]: true }, () => {});
+      expect(() => owned.get()).toThrow(Trap);
+    }
+
+    const fakeSpawn = createFakeSpawn();
+    const fp = fakeSpawn.isolate(async (p: { recv: () => Promise<number | undefined>; send: (v: number) => void }, n: number) => {
+      const m = await p.recv();
+      p.send((m ?? 0) + n);
+    }, 10);
+    fp.send(32);
+    expect(await fp.recv()).toBe(42);
+    fp.close();
+    await fakeSpawn.stop();
+
+    // Module isolation & one-way dependencies for new Tier 3a splits
+    const compilerSrcDir = join(dirname(BUNDLED_CORE_ENTRY), "../../compiler/src");
+    const importsOf = (fileName: string): string[] => {
+      const src = readFileSync(join(compilerSrcDir, fileName), "utf8");
+      return [...src.matchAll(/^\s*(?:import|export)\b[^"']*?\bfrom\s+["']([^"']+)["']/gm)].map((m) => m[1]!);
+    };
+    const mutateImports = importsOf("emit-managed-mutate.ts").join("\n");
+    expect(mutateImports).not.toMatch(
+      /test-runner|emit-c-|native|wasm|overlay|ir-lower|node:fs|node:module|node:os|emit-managed\.ts/,
+    );
+    expect(importsOf("build-common.ts").join("\n")).not.toMatch(/build-node|build-browser/);
+
+    // emitManagedJs delegates mutation planning cleanly to emit-managed-mutate.ts
+    const dir = makeTempDir();
+    writeFileSync(
+      join(dir, "tsconfig.json"),
+      JSON.stringify({
+        compilerOptions: {
+          target: "ES2024",
+          lib: ["ES2024", "ESNext.Disposable"],
+          module: "NodeNext",
+          moduleResolution: "NodeNext",
+          strict: true,
+          noUncheckedIndexedAccess: true,
+          exactOptionalPropertyTypes: true,
+          allowImportingTsExtensions: true,
+          noEmit: true,
+          types: [],
+          paths: { "@triad/core": [BUNDLED_CORE_ENTRY] },
+        },
+        include: ["./**/*.ts"],
+      }),
+    );
+    const mutTs = join(dir, "mut_split.ts");
+    writeFileSync(mutTs, `export function add(a: number, b: number): number { return a + b; }\n`, "utf8");
+    const host = getSession().openForFiles([mutTs]).hostsByFile.get(mutTs)!;
+    const fnNode = host.getSourceFile(mutTs)!.statements.find((s) => s.kind === SyntaxKind.FunctionDeclaration)!;
+    const mutants: { op: string }[] = [];
+    const emitted = emitManagedJs(host, mutTs, {
+      mutate: {
+        runtimeSpecifier: "./__mut.mjs",
+        targets: new Map([[fnNode, { id: 0, name: "add", sourceName: "add" }]]),
+        mutants: mutants as never,
+      },
+    });
+    expect(mutants.some((m) => m.op === "+ -> -")).toBe(true);
+    expect(emitted.code).toContain("__triad_mut.fn(0)");
+  });
+
+  test("Tier 3a (2): spawn-node & build-common shared Spawn/Worker runtime across Node & Browser builds", async () => {
+    const dir = makeTempDir();
+    const workerPath = join(dir, "w.mjs");
+    const modPath = join(dir, "iso_mod.mjs");
+    writeFileSync(
+      workerPath,
+      renderNodeWorkerBootstrapModule(
+        pathToFileURL(BUNDLED_CORE_ENTRY).href,
+        pathToFileURL(BUNDLED_CORE_INTERNAL_ENTRY).href,
+      ),
+      "utf8",
+    );
+    writeFileSync(
+      modPath,
+      `
+import { trap } from ${JSON.stringify(pathToFileURL(BUNDLED_CORE_ENTRY).href)};
+import { registerIsolateEntry } from ${JSON.stringify(pathToFileURL(BUNDLED_CORE_INTERNAL_ENTRY).href)};
+export async function echoWorker(p, delta) {
+  const v = await p.recv();
+  p.send(v + delta);
+}
+export async function trapWorker(_p) {
+  trap("T006", "boom-from-worker");
+}
+registerIsolateEntry("echo1", echoWorker, import.meta.url, "echoWorker");
+registerIsolateEntry("trap1", trapWorker, import.meta.url, "trapWorker");
+`,
+      "utf8",
+    );
+    const isoMod = (await import(pathToFileURL(modPath).href)) as {
+      echoWorker: (p: unknown, delta: number) => Promise<void>;
+      trapWorker: (p: unknown) => Promise<void>;
+    };
+    const host = createNodeSpawnHost({ workerUrl: pathToFileURL(workerPath).href });
+    const p1 = host.spawn.isolate(isoMod.echoWorker as never, 7);
+    p1.send(35);
+    expect(await p1.recv()).toBe(42);
+    p1.close();
+    const p2 = host.spawn.isolate(isoMod.trapWorker as never);
+    await expect(p2.recv()).rejects.toThrow("boom-from-worker");
+    await host.stop();
+    host.checkTrap();
+
+    writeFileSync(
+      join(dir, "tsconfig.json"),
+      JSON.stringify({
+        compilerOptions: {
+          target: "ES2024",
+          lib: ["ES2024", "ESNext.Disposable"],
+          module: "NodeNext",
+          moduleResolution: "NodeNext",
+          strict: true,
+          noUncheckedIndexedAccess: true,
+          exactOptionalPropertyTypes: true,
+          allowImportingTsExtensions: true,
+          noEmit: true,
+          types: [],
+          paths: { "@triad/core": [BUNDLED_CORE_ENTRY] },
+        },
+        include: ["./**/*.ts"],
+      }),
+    );
+    const appTs = join(dir, "spawn_app.ts");
+    writeFileSync(
+      appTs,
+      `import type { Port, Spawn } from "@triad/core";
+export function workerMain(port: Port<number, number>, mult: number): void {
+  port.send(mult * 3);
+}
+export async function runHost(spawn: Spawn): Promise<number> {
+  const p = spawn.isolate(workerMain, 14);
+  const v = await p.recv();
+  p.close();
+  return v ?? -1;
+}
+`,
+      "utf8",
+    );
+    const outNode = join(dir, "dist-node");
+    const nr = await buildNodeLibrary({
+      entryFile: appTs,
+      outDir: outNode,
+      target: "node",
+      backend: "wasm",
+      session: getSession(),
+    });
+    expect(nr.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+    const nodeApp = (await import(pathToFileURL(join(outNode, "app.js")).href)) as {
+      load: () => Promise<{
+        exports: { runHost: (s: unknown) => Promise<number> };
+        createHostCaps: () => { spawn: unknown };
+        stop: () => Promise<void>;
+      }>;
+    };
+    const loaded = await nodeApp.load();
+    try {
+      expect(await loaded.exports.runHost(loaded.createHostCaps().spawn)).toBe(42);
+    } finally {
+      await loaded.stop();
+    }
+
+    const outBrowser = join(dir, "dist-browser");
+    const br = await buildProject({
+      entryFile: appTs,
+      outDir: outBrowser,
+      target: "browser",
+      backend: "wasm",
+      session: getSession(),
+    });
+    expect(br.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+    expect(readFileSync(join(outBrowser, "triad-worker.js"), "utf8")).toContain("runWorkerIsolate");
   }, 30_000);
 });

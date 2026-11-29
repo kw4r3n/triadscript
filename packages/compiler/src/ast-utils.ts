@@ -71,6 +71,36 @@ export const BANNED_MEMBER_NAMES = new Set(["random", "parse"]);
 
 export const CORE_PRIMITIVE_NAMES = new Set(["requires", "ensures", "invariant", "test", "panic"]);
 
+export const HOST_CAPABILITY_MARKERS = new Set([
+  "__triadAlloc",
+  "__triadFfi",
+  "__triadJs",
+  "__triadSpawn",
+]);
+
+export const CORE_INTERNAL_MARKERS = new Set([
+  ...HOST_CAPABILITY_MARKERS,
+  "__triadOwnedStruct",
+  "__triadHandle",
+  "__triadArenaBuf",
+  "__triadArenaMark",
+  "__triadCType",
+  "__triadCStruct",
+  "__triadConstPtr",
+  "__triadPtr",
+  "__triadCHandle",
+  "__triadResource",
+  "__triadRingTx",
+  "__triadRingRx",
+  "__triadPort",
+  "__triadRtAudioBox",
+  "__triadRtAudioKernel",
+  "__triadPackedHandle",
+  "__triadPackedPort",
+]);
+
+export const CAP_MINTER_NAMES = new Set(["createHostAlloc", "createHostFfi", "createFakeSpawn"]);
+
 export const ALL_ASSIGNMENT_OPS = new Set<SyntaxKind>([
   SyntaxKind.EqualsToken,
   SyntaxKind.PlusEqualsToken,
@@ -270,6 +300,80 @@ export function unwrapConstExpr(node: Node): Node {
     cur = unwrapParens((cur as ts.AsExpression).expression);
   }
   return cur;
+}
+
+/** Unwraps expression wrappers that preserve runtime value identity (`(...)`, `satisfies`, `as`, `<T>`, `!`). */
+export function unwrapTransparentExpr(node: Node): Node {
+  let cur = node;
+  while (true) {
+    if (cur.kind === SyntaxKind.ParenthesizedExpression) {
+      cur = (cur as ts.ParenthesizedExpression).expression;
+    } else if (cur.kind === SyntaxKind.SatisfiesExpression) {
+      cur = (cur as ts.SatisfiesExpression).expression;
+    } else if (cur.kind === SyntaxKind.AsExpression) {
+      cur = (cur as ts.AsExpression).expression;
+    } else if (cur.kind === SyntaxKind.TypeAssertionExpression) {
+      cur = (cur as ts.TypeAssertion).expression;
+    } else if (cur.kind === SyntaxKind.NonNullExpression) {
+      cur = (cur as ts.NonNullExpression).expression;
+    } else {
+      return cur;
+    }
+  }
+}
+
+/** Returns a single static string key or resolved string-literal type key from `expr`, or `undefined`. */
+export function getSingleStringLiteralKey(host: TsProjectHost, expr: Node): string | undefined {
+  const lit = getStaticStringLiteral(expr);
+  if (lit !== undefined) return lit;
+  const ty = host.getTypeAtLocation(unwrapParens(expr));
+  return ty?.isStringLiteralType() ? ty.value : undefined;
+}
+
+/** Returns the property key of `propName` from syntax or a computed expression's resolved string-literal type. */
+export function getResolvedPropertyNameKey(
+  host: TsProjectHost,
+  propName: ts.PropertyName,
+): string | undefined {
+  const k = getStaticObjectLitPropKey(propName);
+  if (k !== undefined) return k;
+  if (propName.kind === SyntaxKind.ComputedPropertyName) {
+    return getSingleStringLiteralKey(host, (propName as ts.ComputedPropertyName).expression);
+  }
+  return undefined;
+}
+
+/** Extracts static/literal member keys (`a.b`, `a["b"]`, `a[k]`) on an expression after unwrapping transparent assertions. */
+export function extractMemberKeys(
+  host: TsProjectHost,
+  node: Node,
+  allowOptional = false,
+): { readonly base: Node; readonly keys: readonly string[]; readonly keyNode: Node } | undefined {
+  const inner = unwrapTransparentExpr(node);
+  if (inner.kind === SyntaxKind.PropertyAccessExpression) {
+    const pa = inner as ts.PropertyAccessExpression;
+    if (!allowOptional && pa.questionDotToken) return undefined;
+    return { base: pa.expression, keys: [pa.name.text], keyNode: pa.name };
+  }
+  if (inner.kind === SyntaxKind.ElementAccessExpression) {
+    const ea = inner as ts.ElementAccessExpression;
+    if (!allowOptional && ea.questionDotToken) return undefined;
+    const keys = extractStringLiteralKeys(host, ea.argumentExpression);
+    if (!keys) return undefined;
+    return { base: ea.expression, keys, keyNode: ea.argumentExpression };
+  }
+  return undefined;
+}
+
+/** Extracts a single unambiguous static/literal member key (`a.b` or `a["b"]`), returning `undefined` on unions. */
+export function extractSingleMemberKey(
+  host: TsProjectHost,
+  node: Node,
+  allowOptional = false,
+): { readonly base: Node; readonly key: string; readonly keyNode: Node } | undefined {
+  const mem = extractMemberKeys(host, node, allowOptional);
+  if (!mem || mem.keys.length !== 1) return undefined;
+  return { base: mem.base, key: mem.keys[0]!, keyNode: mem.keyNode };
 }
 
 export function extractStringLiteralKeys(

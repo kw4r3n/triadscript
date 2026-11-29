@@ -1084,8 +1084,9 @@ export function findOwnedStructReadonlyViolation(
 ): string | undefined {
   if (src.k === "error" || dst.k === "error" || src.k === "never") return undefined;
   const underMut = underMutOverride ?? (isArg && dst.k === "mut");
-  const s = isArg ? unwrapBorrow(src) : src;
-  const d = isArg ? unwrapBorrow(dst) : dst;
+  const unwrapBoth = isArg || ((src.k === "ref" || src.k === "mut") && (dst.k === "ref" || dst.k === "mut"));
+  const s = unwrapBoth ? unwrapBorrow(src) : src;
+  const d = unwrapBoth ? unwrapBorrow(dst) : dst;
   if (s.k === "record" && d.k === "record" && s.ownedStruct && d.ownedStruct) {
     if (s.fields.length !== d.fields.length) return undefined;
     for (let i = 0; i < s.fields.length; i++) {
@@ -1101,7 +1102,12 @@ export function findOwnedStructReadonlyViolation(
       ) {
         const nested = findOwnedStructReadonlyViolation(sf.type, df.type, false, underMut);
         if (nested) return `${sf.name}.${nested}`;
-        if (underMut && !df.readonly && !sameStrictType(sf.type, df.type)) {
+        if (
+          underMut &&
+          !df.readonly &&
+          !sameStrictType(sf.type, df.type) &&
+          isOwnedStructReadonlyCompat(sf.type, df.type, false)
+        ) {
           return sf.name;
         }
       }
@@ -1112,7 +1118,7 @@ export function findOwnedStructReadonlyViolation(
     if (s.k === "option" && s.nullish === d.nullish) {
       return findOwnedStructReadonlyViolation(s.inner, d.inner, false);
     }
-    if (s.k !== d.nullish) return findOwnedStructReadonlyViolation(s, d.inner, false);
+    if (s.k !== "option" && s.k !== d.nullish) return findOwnedStructReadonlyViolation(s, d.inner, false);
   }
   if (d.k === "result") {
     if (s.k === "result") {
@@ -1239,6 +1245,96 @@ export function isAssignableStrictType(src: StrictType, dst: StrictType, isArg =
   return false;
 }
 
+/**
+ * True iff `src` and `dst` are incompatible due to an `OwnedStruct` layout/ownership distinction
+ * (width subtyping or `OwnedStruct` vs plain record, directly or inside `Ref`/`Mut`/`Option`/`Result`/`taggedUnion`/records),
+ * excluding pure `readonly`-stripping caught by `findOwnedStructReadonlyViolation`.
+ */
+export function hasOwnedStructAssignMismatch(
+  src: StrictType,
+  dst: StrictType,
+  isArg = false,
+): boolean {
+  if (src.k === "error" || dst.k === "error" || src.k === "never") return false;
+  const s = unwrapBorrow(src);
+  const d = unwrapBorrow(dst);
+  if (s.k === "record" && d.k === "record") {
+    if (s.ownedStruct !== d.ownedStruct) return true;
+    if (s.ownedStruct && d.ownedStruct) {
+      return !isOwnedStructReadonlyCompat(s, d, isArg && dst.k === "mut");
+    }
+    return d.fields.some((df) => {
+      const sf = s.fields.find((f) => f.name === df.name);
+      return sf !== undefined && hasOwnedStructAssignMismatch(sf.type, df.type, false);
+    });
+  }
+  if (d.k === "option") {
+    if (s.k === "option") {
+      return s.nullish === d.nullish && hasOwnedStructAssignMismatch(s.inner, d.inner, false);
+    }
+    if (s.k !== d.nullish) return hasOwnedStructAssignMismatch(s, d.inner, false);
+    return false;
+  }
+  if (d.k === "result") {
+    if (s.k === "result") {
+      return (
+        hasOwnedStructAssignMismatch(s.ok, d.ok, false) ||
+        hasOwnedStructAssignMismatch(s.err, d.err, false)
+      );
+    }
+    if (s.k === "record") {
+      const br = isResultBranchRecord(s);
+      if (br === "ok") {
+        const vf = s.fields.find((f) => f.name === "value");
+        return vf !== undefined && hasOwnedStructAssignMismatch(vf.type, d.ok, false);
+      }
+      if (br === "err") {
+        const ef = s.fields.find((f) => f.name === "error");
+        return ef !== undefined && hasOwnedStructAssignMismatch(ef.type, d.err, false);
+      }
+    }
+    return false;
+  }
+  if (d.k === "taggedUnion") {
+    if (s.k === "record" && !s.ownedStruct) {
+      const kf = s.fields.find((f) => f.name === "kind");
+      if (kf?.type.k === "strLit") {
+        const tag = kf.type.value;
+        const dv = d.variants.find((v) => v.tag === tag);
+        if (dv) {
+          return dv.fields.some((df) => {
+            const sf = s.fields.find((f) => f.name === df.name);
+            return sf !== undefined && hasOwnedStructAssignMismatch(sf.type, df.type, false);
+          });
+        }
+      }
+    } else if (s.k === "taggedUnion") {
+      return s.variants.some((sv) => {
+        const dv = d.variants.find((v) => v.tag === sv.tag);
+        return (
+          dv !== undefined &&
+          dv.fields.some((df) => {
+            const sf = sv.fields.find((f) => f.name === df.name);
+            return sf !== undefined && hasOwnedStructAssignMismatch(sf.type, df.type, false);
+          })
+        );
+      });
+    }
+    return false;
+  }
+  if ((s.k === "handle" && d.k === "handle") || (s.k === "arenaBuf" && d.k === "arenaBuf")) {
+    return hasOwnedStructAssignMismatch(s.elem, d.elem, false);
+  }
+  if (
+    (s.k === "ptr" && d.k === "ptr") ||
+    (s.k === "chandle" && d.k === "chandle") ||
+    (s.k === "resource" && d.k === "resource")
+  ) {
+    return hasOwnedStructAssignMismatch(s.inner, d.inner, false);
+  }
+  return false;
+}
+
 /** True if a mismatch between `src` and `dst` is specifically a numeric width/signedness mismatch (E2003), including nested compound types. */
 export function isNumericMismatch(src: StrictType, dst: StrictType): boolean {
   const s = unwrapBorrow(src);
@@ -1312,11 +1408,13 @@ export function isNumericMismatch(src: StrictType, dst: StrictType): boolean {
   return false;
 }
 
+export const I64_MAX = 9223372036854775807n;
+
 export const INT_RANGES: Readonly<Record<string, readonly [bigint, bigint]>> = {
   i8: [-128n, 127n],
   i16: [-32768n, 32767n],
   i32: [-2147483648n, 2147483647n],
-  i64: [-9223372036854775808n, 9223372036854775807n],
+  i64: [-9223372036854775808n, I64_MAX],
   u8: [0n, 255n],
   u16: [0n, 65535n],
   u32: [0n, 4294967295n],

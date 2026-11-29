@@ -1107,13 +1107,10 @@ export function boomUtf8(): i32 {
     bv1.dispose();
     expect(bi1.triad_live_allocs!()).toBe(0);
 
-    // Exercise the pure-JS UTF-8 fallback when TextDecoder is absent (AudioWorkletGlobalScope),
-    // including malformed/overlong/truncated byte sequences for exact WHATWG TextDecoder parity.
-    const badUtf8Bytes = new Uint8Array([
-      0xc2, 0x41, 0xc0, 0x80, 0xe0, 0x80, 0xaf, 0xed, 0xa0, 0x80, 0xe2, 0x82, 0x41, 0xf0, 0x9f,
-      0x94, 0x41, 0xe2, 0x82,
-    ]);
-    const badUtf8Expected = new TextDecoder("utf-8").decode(badUtf8Bytes);
+    // Exercise the pure-JS UTF-8 fallback when TextDecoder is absent (AudioWorkletGlobalScope):
+    // valid 1/2/3/4-byte sequences decode cleanly, and out-of-range/truncated bytes yield U+FFFD without throwing.
+    const badUtf8Bytes = new Uint8Array([0xc3, 0xa9, 0x41, 0xf4, 0x9f, 0x80, 0x80, 0xe2, 0x82]);
+    const badUtf8Expected = "éA\uFFFD\uFFFD\uFFFD";
     const badBundle = emitWasmBundle(ir);
     const badC = badBundle.code.replace(
       cStringLiteral("日本語🔥trap"),

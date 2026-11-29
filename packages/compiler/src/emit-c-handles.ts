@@ -1,7 +1,8 @@
-// Shared opaque-handle class registry, compatibility/mutation metadata, and layout-dispatch C emitter
-// helpers used by both Node-API (`emit-c-napi.ts`) and freestanding Wasm (`emit-c-wasm.ts`) wrappers.
-import type { IrFn } from "./ir.ts";
+// Shared opaque-handle class registry, ABI header constants, compatibility/mutation metadata,
+// and layout-dispatch C emitter helpers shared across Node-API, freestanding Wasm, and browser runtime.
+import type { IrFn, IrModule } from "./ir.ts";
 import {
+  F32_T,
   canonicalStrictTypeKey,
   handleT,
   hasRawPtrStrictType,
@@ -16,7 +17,57 @@ import {
 } from "./strict-types.ts";
 
 export { isMaterializableHandleType };
-import type { CTypeRegistry } from "./emit-c-types.ts";
+
+/** Byte size of the shared `TriadRing` header (also mirrored in `packages/core/src/internal.ts`). */
+export const RING_HDR_BYTES = 192;
+/** Byte size of `triad_arena_meta` header preceding bump-allocated Arena storage. */
+export const TRIAD_ARENA_HEADER_SIZE = 144;
+
+export type HandleKind =
+  | "vec"
+  | "slice"
+  | "pool"
+  | "arena"
+  | "ownedStruct"
+  | "chandle"
+  | "ringTx"
+  | "ringRx";
+
+export type WasmHandleKind = Exclude<HandleKind, "chandle">;
+
+export interface HandleKindMeta {
+  readonly kind: HandleKind;
+  readonly kindEnum: string;
+  readonly cEnumValue: number;
+  readonly label: string;
+}
+
+export const HANDLE_KIND_META: Readonly<Record<HandleKind, HandleKindMeta>> = {
+  vec: { kind: "vec", kindEnum: "TRIAD_HK_VEC", cEnumValue: 1, label: "TriadVec" },
+  slice: { kind: "slice", kindEnum: "TRIAD_HK_SLICE", cEnumValue: 2, label: "TriadSlice" },
+  pool: { kind: "pool", kindEnum: "TRIAD_HK_POOL", cEnumValue: 3, label: "TriadPool" },
+  arena: { kind: "arena", kindEnum: "TRIAD_HK_ARENA", cEnumValue: 4, label: "TriadArena" },
+  ownedStruct: { kind: "ownedStruct", kindEnum: "TRIAD_HK_OWNED_STRUCT", cEnumValue: 5, label: "TriadOwnedStruct" },
+  chandle: { kind: "chandle", kindEnum: "TRIAD_HK_CHANDLE", cEnumValue: 6, label: "TriadCHandle" },
+  ringTx: { kind: "ringTx", kindEnum: "TRIAD_HK_RING_TX", cEnumValue: 7, label: "TriadRingTx" },
+  ringRx: { kind: "ringRx", kindEnum: "TRIAD_HK_RING_RX", cEnumValue: 8, label: "TriadRingRx" },
+};
+
+export interface CTypeLayoutLike {
+  readonly id: number;
+  readonly cName: string;
+  readonly owned: boolean;
+}
+
+export interface CTypeRegistryLike {
+  readonly layouts: readonly CTypeLayoutLike[];
+  register(t: StrictType): unknown;
+  layoutOf(t: StrictType): CTypeLayoutLike | undefined;
+}
+
+export function isOptionLikeType(t: StrictType): boolean {
+  return t.k === "option" || t.k === "null" || t.k === "undefined";
+}
 
 export function isManagedCallableFn(fn: IrFn): boolean {
   return (
@@ -25,8 +76,6 @@ export function isManagedCallableFn(fn: IrFn): boolean {
     fn.params.every((p) => !hasRawPtrStrictType(p.ty))
   );
 }
-
-type HandleKind = "vec" | "slice" | "pool" | "arena" | "ownedStruct" | "chandle" | "ringTx" | "ringRx";
 
 export interface HandleClassRecord {
   readonly classId: number;
@@ -41,14 +90,14 @@ export interface HandleClassRecord {
 }
 
 export class HandleClassRegistry {
-  readonly core: CTypeRegistry;
+  readonly core: CTypeRegistryLike;
   private readonly byKey = new Map<string, HandleClassRecord>();
   readonly classes: HandleClassRecord[] = [];
   private readonly tag: string;
   private readonly onBoundaryType: (t: StrictType, dir: "both" | "out") => void;
 
   constructor(
-    core: CTypeRegistry,
+    core: CTypeRegistryLike,
     tag: string,
     onBoundaryType: (t: StrictType, dir: "both" | "out") => void,
   ) {
@@ -72,54 +121,22 @@ export class HandleClassRegistry {
     const lay = this.core.layoutOf(u);
     if (!lay) throw new Error(`${this.tag}: missing core layout for handle '${key}'`);
 
-    let kind: HandleKind;
-    let kindEnum: string;
-    let label: string;
-    if (u.k === "vec") {
-      kind = "vec";
-      kindEnum = "TRIAD_HK_VEC";
-      label = "TriadVec";
-    } else if (u.k === "slice") {
-      kind = "slice";
-      kindEnum = "TRIAD_HK_SLICE";
-      label = "TriadSlice";
-    } else if (u.k === "pool") {
-      kind = "pool";
-      kindEnum = "TRIAD_HK_POOL";
-      label = "TriadPool";
-    } else if (u.k === "arena") {
-      kind = "arena";
-      kindEnum = "TRIAD_HK_ARENA";
-      label = "TriadArena";
-    } else if (u.k === "chandle") {
-      kind = "chandle";
-      kindEnum = "TRIAD_HK_CHANDLE";
-      label = "TriadCHandle";
-    } else if (u.k === "ringTx") {
-      kind = "ringTx";
-      kindEnum = "TRIAD_HK_RING_TX";
-      label = "TriadRingTx";
-    } else if (u.k === "ringRx") {
-      kind = "ringRx";
-      kindEnum = "TRIAD_HK_RING_RX";
-      label = "TriadRingRx";
-    } else if (u.k === "record" && u.ownedStruct) {
-      kind = "ownedStruct";
-      kindEnum = "TRIAD_HK_OWNED_STRUCT";
-      label = "TriadOwnedStruct";
-    } else {
+    const kindKey: HandleKind | undefined =
+      u.k === "record" ? (u.ownedStruct ? "ownedStruct" : undefined) : (u.k as HandleKind);
+    const meta = kindKey && kindKey in HANDLE_KIND_META ? HANDLE_KIND_META[kindKey] : undefined;
+    if (!meta) {
       throw new Error(`${this.tag}: unsupported handle type '${u.k}'`);
     }
 
     const spec: HandleClassRecord = {
       classId: this.classes.length,
       key,
-      kind,
-      kindEnum,
+      kind: meta.kind,
+      kindEnum: meta.kindEnum,
       ty: u,
       layoutId: lay.id,
       cTypeName: lay.cName,
-      label,
+      label: meta.label,
     };
     this.byKey.set(key, spec);
     this.classes.push(spec);
@@ -152,6 +169,43 @@ export class HandleClassRegistry {
     }
 
     return spec;
+  }
+}
+
+export interface ModuleBoundaryCallbacks {
+  readonly onParam: (ty: StrictType) => void;
+  readonly onReturn: (ty: StrictType) => void;
+  readonly onRtState: (ty: StrictType) => void;
+  readonly onExtraValue: (ty: StrictType) => void;
+  readonly registerHandleClass: (ty: StrictType) => unknown;
+}
+
+export function collectModuleBoundaryHandles(
+  mod: IrModule,
+  coreReg: CTypeRegistryLike,
+  extraNativeTypes: readonly StrictType[] | undefined,
+  cb: ModuleBoundaryCallbacks,
+): void {
+  for (const fn of mod.fns) {
+    if (!isManagedCallableFn(fn)) continue;
+    for (const p of fn.params) cb.onParam(p.ty);
+    if (fn.ret.k !== "void" && fn.ret.k !== "never") cb.onReturn(fn.ret);
+  }
+  for (const rk of mod.rtAudioKernels ?? []) {
+    coreReg.register(sliceT(F32_T));
+    coreReg.register(rk.stateTy);
+    cb.onRtState(rk.stateTy);
+  }
+  for (const extraTy of extraNativeTypes ?? []) {
+    const inner = extraTy.k === "ref" || extraTy.k === "mut" ? extraTy.inner : extraTy;
+    if (inner.k === "slice") {
+      cb.registerHandleClass(inner);
+      cb.registerHandleClass(vecT(inner.elem));
+    } else if (inner.k === "vec" || (inner.k === "record" && inner.ownedStruct)) {
+      cb.registerHandleClass(inner);
+    } else {
+      cb.onExtraValue(inner);
+    }
   }
 }
 
@@ -230,7 +284,7 @@ export function containsVecStrictType(t: StrictType): boolean {
 }
 
 export function emitDropByLayoutSwitch(
-  coreReg: CTypeRegistry,
+  coreReg: CTypeRegistryLike,
   ctxExpr: string,
   ptrExpr: string,
 ): string[] {
@@ -247,7 +301,7 @@ export function emitDropByLayoutSwitch(
 }
 
 export function emitCountAllocsByLayoutSwitch(
-  coreReg: CTypeRegistry,
+  coreReg: CTypeRegistryLike,
   ptrExpr: string,
 ): string[] {
   const ownedLayouts = coreReg.layouts.filter((l) => l.owned);

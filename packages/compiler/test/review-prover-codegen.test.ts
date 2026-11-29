@@ -8,8 +8,11 @@ import { RT_KERNEL_SYMBOL, createHostAlloc, reclaimTransferTokens } from "@triad
 import {
   BUNDLED_CORE_ENTRY,
   CONSUME_OWNED_STRUCT_SYMBOL,
+  CTypeRegistry,
   LIVE_ALLOCS_SYMBOL,
   LIVE_MANAGED_HANDLES_SYMBOL,
+  MATERIALIZE_NATIVE_SYMBOL,
+  NativeBuildError,
   PACK_HANDLE_SYMBOL,
   RECLAIM_RING_TOKEN_SYMBOL,
   SET_ALLOC_BUDGET_SYMBOL,
@@ -26,20 +29,40 @@ import {
   lowerFileToIr,
   proveFile,
   proveIrModule,
+  sanitizeCflags,
+  sanitizeLdflags,
   shutdownSmt,
 } from "../src/index.ts";
 import type { IrFn, IrModule } from "../src/ir.ts";
 import { runSmtBatch } from "../src/smt.ts";
-import { numT } from "../src/strict-types.ts";
-import { createTempDirFactory, expectTrapCode, hasClang } from "./helpers.ts";
+import {
+  arenaBufT,
+  canonicalStrictTypeKey,
+  cstructT,
+  numT,
+  optionT,
+  recordT,
+  sliceT,
+  vecT,
+} from "../src/strict-types.ts";
+import {
+  ASAN_CFLAGS,
+  createTempDirFactory,
+  expectBuildError,
+  expectTrapCode,
+  hasClang,
+} from "./helpers.ts";
 
 const makeTempDir = createTempDirFactory("triad-review-pc-");
 const req = createRequire(import.meta.url);
 const origPkgConfigPath = process.env.PKG_CONFIG_PATH;
+const origCc = process.env.CC;
 
 afterEach(() => {
   if (origPkgConfigPath === undefined) delete process.env.PKG_CONFIG_PATH;
   else process.env.PKG_CONFIG_PATH = origPkgConfigPath;
+  if (origCc === undefined) delete process.env.CC;
+  else process.env.CC = origCc;
   clearHeaderCheckCache();
 });
 
@@ -954,5 +977,443 @@ for (const m of input.matchAll(/\\(echo "(__TRIAD_Q_\\d+__)"\\)/g)) {
       if (prevSmt === undefined) delete process.env.TRIAD_SMT;
       else process.env.TRIAD_SMT = prevSmt;
     }
+  });
+
+  test("Tier 1 C/Wasm boundary fixes: Wasm materializeNative catch drop, N-API direct write + reclaim pending exception + trapBus drain, RtAudioBox receiver, txPort postMessage guard", async () => {
+    const dir = makeTempDir("triad-t1-boundary-");
+    writeTsconfig(dir);
+    const tsFile = join(dir, "t1_boundary.ts");
+    writeFileSync(
+      tsFile,
+      `import {
+  OwnedStruct,
+  Ring,
+  Vec,
+  f32,
+  i32,
+  rtAudioKernel,
+  usize,
+  type Alloc,
+  type Mut,
+  type OwnedStruct as OwnedStructT,
+  type RingPair,
+  type RingTx,
+  type Slice,
+} from "@triad/core";
+
+export function makeVec(alloc: Alloc): Vec<i32> {
+  "use owned";
+  return Vec.filled<i32>(alloc, usize(2), i32(9));
+}
+export function makeState(alloc: Alloc): OwnedStructT<{ v: Vec<i32>; x: i32 }> {
+  "use owned";
+  return OwnedStruct.create<{ v: Vec<i32>; x: i32 }>({ v: makeVec(alloc), x: i32(1) });
+}
+export function makePair(alloc: Alloc): RingPair<i32> {
+  "use owned";
+  return Ring.create<i32>(alloc, usize(4));
+}
+export function sendOne(tx: Mut<RingTx<i32>>, val: i32): boolean {
+  "use owned";
+  return tx.push(val);
+}
+export function mkF32Vec(alloc: Alloc): Vec<f32> {
+  "use owned";
+  return Vec.filled<f32>(alloc, usize(1), f32(0));
+}
+function renderVec(_st: Mut<Vec<f32>>, _out: Mut<Slice<f32>>, _frames: usize): void {
+  "use rt";
+}
+function renderScalar(_st: f32, _out: Mut<Slice<f32>>, _frames: usize): void {
+  "use rt";
+}
+export const kVec = rtAudioKernel(renderVec);
+export const kScalar = rtAudioKernel(renderScalar);
+`,
+    );
+
+    const alloc = createHostAlloc();
+    const stateKey = canonicalStrictTypeKey(
+      recordT(
+        [
+          { name: "v", type: vecT(numT("i32")), readonly: false },
+          { name: "x", type: numT("i32"), readonly: false },
+        ],
+        true,
+      ),
+    );
+
+    // 1. Wasm materializeNative ownedStruct catch drops moved fields & leaves zero leaks
+    const wAddon = compileWasmAddon(dir, "t1_wasm", tsFile);
+    const wInst = wAddon.createInstance({ trap }) as Record<PropertyKey, (...a: unknown[]) => unknown>;
+    const vFail = wInst.makeVec!(alloc);
+    expect(wInst[LIVE_ALLOCS_SYMBOL]!()).toBe(1);
+    expect(wInst[LIVE_MANAGED_HANDLES_SYMBOL]!()).toBe(1);
+    const origRegister = FinalizationRegistry.prototype.register;
+    let failOnce = true;
+    FinalizationRegistry.prototype.register = function (target, heldValue, unregisterToken) {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("inject wrap failure");
+      }
+      return origRegister.call(this, target, heldValue, unregisterToken);
+    };
+    try {
+      expect(() => wInst[MATERIALIZE_NATIVE_SYMBOL]!(stateKey, { v: vFail, x: 7 })).toThrow(/inject wrap failure/);
+    } finally {
+      FinalizationRegistry.prototype.register = origRegister;
+    }
+    expect(wInst[LIVE_ALLOCS_SYMBOL]!()).toBe(0);
+    expect(wInst[LIVE_MANAGED_HANDLES_SYMBOL]!()).toBe(0);
+
+    const vOk = wInst.makeVec!(alloc);
+    const wBox = wInst[MATERIALIZE_NATIVE_SYMBOL]!(stateKey, { v: vOk, x: 7 }) as { dispose(): void };
+    wBox.dispose();
+    expect(wInst[LIVE_ALLOCS_SYMBOL]!()).toBe(0);
+    expect(wInst[LIVE_MANAGED_HANDLES_SYMBOL]!()).toBe(0);
+
+    // 2. N-API materializeNative direct write (single memcpy, no subtract/readd) & drainTrapBus Option 1 & triad_rt_render_c without stack_limit
+    const lowered = lowerFileToIr(tsFile);
+    expect(lowered.diagnostics).toEqual([]);
+    const rawCSrc = emitNodeAddonC(lowered.ir!);
+    const matStart = rawCSrc.indexOf("static napi_value triad_napi_materialize_native(");
+    const matEnd = rawCSrc.indexOf("\nstatic ", matStart + 1);
+    expect(matStart).toBeGreaterThan(-1);
+    const matSrc = rawCSrc.slice(matStart, matEnd > matStart ? matEnd : undefined);
+    expect(matSrc).not.toContain("nctx->core.live_managed_handles -= h->owned_allocs;");
+    expect(matSrc).toContain(", NULL,");
+    const rtRenderStart = rawCSrc.indexOf("static void triad_rt_render_c_");
+    const rtRenderEnd = rawCSrc.indexOf("\n}", rtRenderStart);
+    expect(rtRenderStart).toBeGreaterThan(-1);
+    expect(rawCSrc.slice(rtRenderStart, rtRenderEnd)).not.toContain("triad_ctx_init_stack_limit");
+    const inc = resolve(process.execPath, "../../include/node");
+    const patchedCSrc = rawCSrc
+      .replace(
+        "static napi_value triad_napi_check_trap_bus(napi_env env, napi_callback_info info) {",
+        [
+          "static napi_value triad_test_probe_drain_bus(napi_env env, napi_callback_info info) {",
+          "  void *raw = NULL;",
+          "  napi_get_cb_info(env, info, NULL, NULL, NULL, &raw);",
+          "  TriadNapiCtx *nctx = (TriadNapiCtx *)raw;",
+          "  TriadCtx fake = {0};",
+          "  fake.trap_code = 7;",
+          '  fake.trap_msg = "ext";',
+          "  triad_trap_bus_publish(nctx->trap_bus, &fake);",
+          '  triad_set_trap(&nctx->core, 1, 0, 0, "local", NULL);',
+          "  bool r1 = triad_napi_drain_trap_bus(nctx);",
+          "  uint32_t s1 = atomic_load_explicit(&nctx->trap_bus->state, memory_order_acquire);",
+          "  int32_t c1 = nctx->core.trap_code;",
+          "  triad_clear_trap(&nctx->core);",
+          "  bool r2 = triad_napi_drain_trap_bus(nctx);",
+          "  uint32_t s2 = atomic_load_explicit(&nctx->trap_bus->state, memory_order_acquire);",
+          "  int32_t c2 = nctx->core.trap_code;",
+          "  triad_clear_trap(&nctx->core);",
+          "  napi_value out = NULL;",
+          "  napi_get_boolean(env, r1 && s1 == 0u && c1 == 1 && !r2 && s2 == 0u && c2 == 0, &out);",
+          "  return out;",
+          "}",
+          "static napi_value triad_napi_check_trap_bus(napi_env env, napi_callback_info info) {",
+        ].join("\n"),
+      )
+      .replace(
+        "  for (size_t i = 0u; i < sizeof(TRIAD_INST_SYM_HOOKS) / sizeof(TRIAD_INST_SYM_HOOKS[0]); i++) {",
+        [
+          '  if (!triad_napi_attach_fn(env, inst, "__probeDrainBus", triad_test_probe_drain_bus, nctx)) return NULL;',
+          "  for (size_t i = 0u; i < sizeof(TRIAD_INST_SYM_HOOKS) / sizeof(TRIAD_INST_SYM_HOOKS[0]); i++) {",
+        ].join("\n"),
+      );
+    const probeSrcPath = join(dir, "t1_napi_probe.c");
+    const probeOutPath = join(dir, "t1_napi_probe.node");
+    writeFileSync(probeSrcPath, patchedCSrc);
+    const compiler = hasClang() ? "clang" : process.env.CC || "cc";
+    execFileSync(
+      compiler,
+      ["-std=gnu11", "-O2", "-shared", "-fPIC", `-I${inc}`, probeSrcPath, "-o", probeOutPath, "-lm"],
+      { stdio: "pipe" },
+    );
+    const cAddon = req(probeOutPath) as {
+      createInstance(opts?: { trap?: typeof trap }): Record<PropertyKey, (...a: unknown[]) => unknown>;
+    };
+    const cInst = cAddon.createInstance({ trap });
+    const cv = cInst.makeVec!(alloc);
+    const cBox = cInst[MATERIALIZE_NATIVE_SYMBOL]!(stateKey, { v: cv, x: 11 }) as { dispose(): void };
+    expect(cInst[LIVE_ALLOCS_SYMBOL]!()).toBe(1);
+    expect(cInst[LIVE_MANAGED_HANDLES_SYMBOL]!()).toBe(1);
+    cBox.dispose();
+    expect(cInst[LIVE_ALLOCS_SYMBOL]!()).toBe(0);
+    expect(cInst[LIVE_MANAGED_HANDLES_SYMBOL]!()).toBe(0);
+
+    // 3. N-API drainTrapBus Option 1 first-trap-wins preserves local trap & clears bus->state == 0
+    expect(cInst.__probeDrainBus!()).toBe(true);
+
+    // 4. N-API reclaimRingToken propagates throwing getter exception cleanly without pending-exception crash
+    expect(() =>
+      cInst[RECLAIM_RING_TOKEN_SYMBOL]!({
+        get ptr() {
+          throw new Error("boom ptr");
+        },
+        kind: "ringTx",
+      }),
+    ).toThrow("boom ptr");
+    expect(() =>
+      cInst[RECLAIM_RING_TOKEN_SYMBOL]!({
+        ptr: 0n,
+        get kind() {
+          throw new Error("boom kind");
+        },
+      }),
+    ).toThrow("boom kind");
+    (cInst.makeVec!(alloc) as { dispose(): void }).dispose();
+
+    // 5. RtAudioBox receiver `this` parity (T003 on wrong `this` or mismatched kernel box)
+    for (const [isWasm, inst] of [
+      [true, wInst],
+      [false, cInst],
+    ] as const) {
+      const k1 = inst[RT_KERNEL_SYMBOL]!("renderVec") as {
+        init(s: unknown): {
+          render(out: Float32Array, frames: number): void;
+          free(): void;
+          dispose(): void;
+          [Symbol.dispose](): void;
+        };
+      };
+      const k2 = inst[RT_KERNEL_SYMBOL]!("renderScalar") as {
+        init(s: unknown): { free(): void };
+      };
+      const b1 = k1.init(inst.mkF32Vec!(alloc));
+      const b2 = k2.init(0);
+      expectTrapCode(() => b1.render.call({}, new Float32Array(2), 1), "T003");
+      expectTrapCode(() => b1.render.call(b2, new Float32Array(2), 1), "T003");
+      if (isWasm) {
+        expectTrapCode(() => b1.free.call({}), "T003");
+        expectTrapCode(() => b1.dispose.call({}), "T003");
+        expectTrapCode(() => b1[Symbol.dispose].call({}), "T003");
+      }
+      b1.free();
+      b2.free();
+      expect(inst[LIVE_ALLOCS_SYMBOL]!()).toBe(0);
+    }
+
+    // 6. Wasm txPort.postMessage failure propagates without leaking inFlight, and packRing txPort/rxPort rollback closes port
+    const wPort1 = wAddon.createInstance({ trap, forceMessagePortRing: true }) as Record<
+      PropertyKey,
+      (...a: unknown[]) => unknown
+    >;
+    const wPort2 = wAddon.createInstance({ trap, forceMessagePortRing: true }) as Record<
+      PropertyKey,
+      (...a: unknown[]) => unknown
+    >;
+    const pair = wPort1[CONSUME_OWNED_STRUCT_SYMBOL]!(wPort1.makePair!(alloc)) as {
+      tx: { dispose(): void };
+      rx: { dispose(): void };
+    };
+    const txTok = wPort1[PACK_HANDLE_SYMBOL]!(pair.tx, []) as {
+      port: { postMessage: (...a: unknown[]) => void; close: () => void };
+    };
+    const origPost = txTok.port.postMessage.bind(txTok.port);
+    let throwOnce = true;
+    txTok.port.postMessage = (...args: unknown[]) => {
+      if (throwOnce) {
+        throwOnce = false;
+        throw new Error("closed port");
+      }
+      origPost(...args);
+    };
+    const tx2 = wPort2[UNPACK_HANDLE_SYMBOL]!(txTok) as { push(v: number): boolean; dispose(): void };
+    expect(() => tx2.push(42)).toThrow("closed port");
+    expect(tx2.push(43)).toBe(true);
+    const rxTok = wPort1[PACK_HANDLE_SYMBOL]!(pair.rx, []) as { port: { close: () => void } };
+    const rx2 = wPort2[UNPACK_HANDLE_SYMBOL]!(rxTok) as { dispose(): void };
+    let txClosed = false;
+    const origTxClose = txTok.port.close.bind(txTok.port);
+    txTok.port.close = () => {
+      txClosed = true;
+      origTxClose();
+    };
+    expect(() => wPort2[PACK_HANDLE_SYMBOL]!(tx2, Object.freeze([]) as unknown as unknown[])).toThrow();
+    expect(txClosed).toBe(true);
+    let rxClosed = false;
+    const origRxClose = rxTok.port.close.bind(rxTok.port);
+    rxTok.port.close = () => {
+      rxClosed = true;
+      origRxClose();
+    };
+    expect(() => wPort2[PACK_HANDLE_SYMBOL]!(rx2, Object.freeze([]) as unknown as unknown[])).toThrow();
+    expect(rxClosed).toBe(true);
+    expect(wPort1[LIVE_ALLOCS_SYMBOL]!()).toBe(0);
+    expect(wPort2[LIVE_ALLOCS_SYMBOL]!()).toBe(0);
+  });
+
+  test("Tier 1 Arena _Alignof>16 CStruct (ASan/UBSan), cfn keeps stack_limit, headercheck ENOENT + f32 constants, and non-Linux flag pruning", () => {
+    const dir = makeTempDir("triad-t1-hc-arena-");
+    const pkg = makeFakeCPkg(
+      dir,
+      "triad_t1_hc",
+      "t1_hc.h",
+      `#ifndef T1_HC_H
+#define T1_HC_H
+#include <stdint.h>
+typedef struct __attribute__((aligned(32))) Align32Box {
+  int32_t tag;
+  int32_t val;
+} Align32Box;
+typedef int32_t (*T1Cb)(int32_t);
+int32_t t1_call_cb(T1Cb cb, int32_t x);
+#define OK_F32 1.5f
+#define HUGE_F32 1e300
+extern const double EXT_DBL;
+extern const long double EXT_LDBL;
+#endif
+`,
+    );
+    process.env.PKG_CONFIG_PATH = pkg.pcDir;
+
+    // 1. Arena with _Alignof(E) == 32 under ASan + UBSan + -Werror, plus cfn keeps triad_ctx_init_stack_limit
+    const okDir = join(dir, "ok");
+    mkdirSync(okDir);
+    writeTsconfig(okDir);
+    writeFileSync(
+      join(okDir, "t1.c.d.ts"),
+      `declare module "c:triad_t1_hc:t1_hc.h" {
+  import type { CStruct, Ffi, Ptr, f32, i32 } from "@triad/core";
+  export type Align32Box = CStruct<{ tag: i32; val: i32 }>;
+  export const OK_F32: f32;
+  export function t1_call_cb(ffi: Ffi, cb: Ptr<(x: i32) => i32>, x: i32): i32;
+}
+`,
+    );
+    const okApp = join(okDir, "app.ts");
+    writeFileSync(
+      okApp,
+      `import { cfn, f32, i32, type Ffi, type f32 as F32, type i32 as I32 } from "@triad/core";
+import { OK_F32, t1_call_cb, type Align32Box } from "c:triad_t1_hc:t1_hc.h";
+
+function addOne(x: I32): I32 {
+  "use rt";
+  return x + i32(1);
+}
+
+export function getOkF32(ffi: Ffi): F32 {
+  "use owned";
+  "use unsafe";
+  const _res = t1_call_cb(ffi, cfn(addOne), i32(5));
+  void _res;
+  return OK_F32 === f32(1.5) ? OK_F32 : f32(0);
+}
+
+export function touchBox(b: Align32Box): I32 {
+  "use owned";
+  "use unsafe";
+  return b.val;
+}
+`,
+    );
+    expect(checkFile(okApp).diagnostics.filter((d) => d.code === "E2009")).toEqual([]);
+    const lowered = lowerFileToIr(okApp);
+    expect(lowered.diagnostics).toEqual([]);
+    const coreC = emitCCore(lowered.ir!);
+    const cfnStart = coreC.indexOf("/* ---- Zero-Alloc C Callback Trampolines (cfn) ---- */");
+    expect(cfnStart).toBeGreaterThan(-1);
+    expect(coreC.slice(cfnStart)).toContain("triad_ctx_init_stack_limit(&local_ctx);");
+
+    const reg = new CTypeRegistry();
+    const align32Ty = cstructT("Align32Box", "c:triad_t1_hc:t1_hc.h", [
+      { name: "tag", type: numT("i32"), readonly: false },
+      { name: "val", type: numT("i32"), readonly: false },
+    ]);
+    reg.register({ k: "arena" });
+    reg.registerArenaElem(align32Ty);
+    const allocFn = reg.arenaAllocFnName(align32Ty);
+    const viewFn = reg.arenaViewFnName(align32Ty);
+    const dropArenaFn = reg.dropFnName({ k: "arena" })!;
+    const sliceTyName = reg.cValType(sliceT(align32Ty));
+    const optBufTyName = reg.cValType(optionT(arenaBufT(align32Ty), "undefined"));
+    const coreAlignC = emitCCore(
+      {
+        fns: [],
+        fileExports: new Map(),
+        irNameByKey: new Map(),
+        cSpecs: [{ spec: "c:triad_t1_hc:t1_hc.h", pkg: "triad_t1_hc", header: "t1_hc.h" }],
+      },
+      { registry: reg },
+    );
+
+    const asanSrc = join(dir, "align32_asan.c");
+    const asanBin = join(dir, "align32_asan.bin");
+    writeFileSync(
+      asanSrc,
+      `${coreAlignC}
+#include <assert.h>
+int main(void) {
+  TriadCtx ctx;
+  triad_ctx_init(&ctx);
+  triad_arena a = triad_arena_create(&ctx, 256u, 1, 1, "t");
+  assert(ctx.trap_code == 0);
+  ${optBufTyName} ob = ${allocFn}(&a, 2u, (Align32Box){ .tag = 7, .val = 42 });
+  assert(ob.some);
+  ${sliceTyName} sl = ${viewFn}(&ctx, &a, ob.val, 1, 1, "t");
+  assert(ctx.trap_code == 0);
+  assert(sl.len == 2u);
+  assert((((uintptr_t)sl.data) % _Alignof(Align32Box)) == 0u);
+  assert(sl.data[1].tag == 7 && sl.data[1].val == 42);
+  ${dropArenaFn}(&ctx, &a);
+  assert(ctx.live_allocs == 0);
+  triad_ctx_destroy(&ctx);
+  return 0;
+}
+`,
+    );
+    const compiler = process.env.CC || "cc";
+    execFileSync(compiler, [...ASAN_CFLAGS, `-I${join(dir, "include")}`, asanSrc, "-o", asanBin, "-lm"], {
+      stdio: "pipe",
+    });
+    execFileSync(asanBin, [], {
+      env: { ...process.env, ASAN_OPTIONS: "detect_leaks=1:abort_on_error=1" },
+      stdio: "pipe",
+    });
+
+    // 2. headercheck rejects out-of-range f32 (1e300), extern double as f32, and extern long double as f64
+    const badDir = join(dir, "bad");
+    mkdirSync(badDir);
+    writeTsconfig(badDir);
+    writeFileSync(
+      join(badDir, "bad_hc.c.d.ts"),
+      `declare module "c:triad_t1_hc:t1_hc.h" {
+  import type { f32, f64 } from "@triad/core";
+  export const HUGE_F32: f32;
+  export const EXT_DBL: f32;
+  export const EXT_LDBL: f64;
+}
+`,
+    );
+    const badApp = join(badDir, "bad.ts");
+    writeFileSync(
+      badApp,
+      `import { HUGE_F32, EXT_DBL, EXT_LDBL } from "c:triad_t1_hc:t1_hc.h";
+export function checkBad(): void {
+  "use owned";
+  "use unsafe";
+  void HUGE_F32;
+  void EXT_DBL;
+  void EXT_LDBL;
+}
+`,
+    );
+    const badE2009 = checkFile(badApp).diagnostics.filter((d) => d.code === "E2009");
+    expect(badE2009.some((d) => d.message.includes("HUGE_F32"))).toBe(true);
+    expect(badE2009.some((d) => d.message.includes("EXT_DBL"))).toBe(true);
+    expect(badE2009.some((d) => d.message.includes("EXT_LDBL"))).toBe(true);
+
+    // 3. headercheck probeC missing CC (ENOENT) throws NativeBuildError("toolchain") instead of E2009
+    process.env.CC = join(dir, "missing-cc-binary");
+    clearHeaderCheckCache();
+    expectBuildError(() => checkFile(okApp), NativeBuildError, "toolchain");
+
+    // 4. Non-Linux flag pruning in sanitizeCflags / sanitizeLdflags
+    expect(
+      sanitizeCflags(["-fobjc-arc", "-fms-extensions", "-fblocks", "-fshort-wchar", "-fPIC", "-Wall"]),
+    ).toEqual(["-fPIC", "-Wall"]);
+    expect(sanitizeLdflags(["-framework", "CoreAudio", "-lz", "-pthread"])).toEqual(["-lz", "-pthread"]);
   });
 });

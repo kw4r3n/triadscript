@@ -479,19 +479,7 @@ export function optCmp(
   const r3 = a === b;
   const r4 = a === c;
   const r5 = big === 0n;
-  let r6 = false;
-  switch (a) {
-    case 0:
-      r6 = true;
-      break;
-    case undefined:
-      r6 = false;
-      break;
-    default:
-      r6 = true;
-      break;
-  }
-  return r1 || r2 || r3 || r4 || r5 || r6;
+  return r1 || r2 || r3 || r4 || r5;
 }
 `,
     );
@@ -513,20 +501,25 @@ export function badOptCmp(a: i32 | undefined, b: f32, small: i8 | undefined): bo
   "use rt";
   const m1 = a === b;
   const m2 = small === 200;
-  return m1 || m2;
+  switch (a) {
+    case 0:
+      return m1;
+    default:
+      return m2;
+  }
 }
 `,
     );
     const badRes = checkFile(badFile);
     expect(badRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
-    expect(badRes.diagnostics.map((d) => d.code)).toEqual(expect.arrayContaining(["E2003", "E2008"]));
+    expect(badRes.diagnostics.map((d) => d.code)).toEqual(expect.arrayContaining(["E2003", "E2008", "E4002"]));
   });
 
-  test("Bug 5: switch with non-const cases evaluates case expressions sequentially without pre-switch hoisting and preserves fallthrough & non-trailing default", () => {
+  test("Bug 5: switch rejects non-const cases, float/option discriminants, and non-terminating fallthrough (E4002) while lowering grouped empty constant cases directly without __sw_idx", () => {
     const dir = makeTempDir("triad-bug5-switch-");
-    const file = join(dir, "switch-nonconst.ts");
+    const badFile = join(dir, "switch-bad.ts");
     writeFileSync(
-      file,
+      badFile,
       `
 import { Vec, type Alloc, type f32, type f64, type i32 } from "@triad/core";
 
@@ -535,7 +528,7 @@ function calc(n: i32): i32 {
   return n + 1;
 }
 
-export function nonConstSwitch(alloc: Alloc, x: i32, y: i32, f: f64): i32 {
+export function badSwitch(alloc: Alloc, x: i32, y: i32, f: f64): i32 {
   "use owned";
   let acc: i32 = 0;
   switch (x) {
@@ -562,27 +555,39 @@ export function nonConstSwitch(alloc: Alloc, x: i32, y: i32, f: f64): i32 {
 }
 `,
     );
+    const badRes = checkFile(badFile);
+    expect(badRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    // default fallthrough + calc(y) + Vec.filled(...) + float discriminant f = 4 E4002
+    expect(badRes.diagnostics.filter((d) => d.code === "E4002").length).toBe(4);
 
-    const { diagnostics, ir } = lowerFileToIr(file);
+    const okFile = join(dir, "switch-ok.ts");
+    writeFileSync(
+      okFile,
+      `
+import type { i32 } from "@triad/core";
+
+export function constSwitch(x: i32): i32 {
+  "use rt";
+  let acc: i32 = 0;
+  switch (x) {
+    default:
+      acc += 1;
+      break;
+    case 0:
+    case 1:
+      acc += 10;
+      break;
+  }
+  return acc;
+}
+`,
+    );
+    const { diagnostics, ir } = lowerFileToIr(okFile);
     expect(diagnostics).toEqual([]);
-    const fn = ir!.fns.find((f) => f.name === "nonConstSwitch")!;
-    const text = formatIrFn(fn);
-    // Uses sequential `__sw_idx === -1` guards so `calc(y)` and `Vec.filled` only run if earlier cases did not match!
-    expect(text).toContain("let %5:__sw_idx : i32 = -1:i32");
-    expect(text).toContain("if ((%5:__sw_idx === -1:i32))");
-    const case0Pos = text.indexOf("(%1:x === 0:i32)");
-    const calcPos = text.indexOf("call calc(%2:y)");
-    const vecCasePos = text.indexOf("Vec.filled<Vec<f32>>");
-    const defPos = text.indexOf("%5:__sw_idx = 0:i32");
-    const swPos = text.indexOf("switch (%5:__sw_idx)");
-    expect(case0Pos).toBeGreaterThan(0);
-    expect(calcPos).toBeGreaterThan(case0Pos);
-    expect(vecCasePos).toBeGreaterThan(calcPos);
-    expect(defPos).toBeGreaterThan(vecCasePos);
-    expect(swPos).toBeGreaterThan(defPos);
-    expect(text).toContain("[fallthrough]");
-    // Float switch also lowers through guarded `__sw_idx` + `1.5:f64` equality (not direct integer switch).
-    expect(text).toContain("(%3:f === 1.5:f64)");
+    const text = formatIrFn(ir!.fns.find((f) => f.name === "constSwitch")!);
+    expect(text).not.toContain("__sw_idx");
+    expect(text).toContain("switch (%0:x)");
+    expect(text).toContain("case 0:i32, 1:i32:");
   });
 
   test("Bug 6: OwnedStruct.create(copyVar) and OwnedStruct.create(expr) expand real fields without __copy sentinel", () => {
@@ -1127,10 +1132,12 @@ export function strLitEq(u: "a" | "b", optA: "a" | undefined, optB: "b" | undefi
   return (u === s) || (optA === optB);
 }
 
-export function switchOptConst(x: i32): i32 {
+const CONST_ONE: i32 = 1;
+
+export function switchConstScalar(x: i32): i32 {
   "use rt";
   switch (x) {
-    case OPT_ONE:
+    case CONST_ONE:
       return 1;
     default:
       return 0;
@@ -1192,24 +1199,30 @@ export function ownedStructReadonlyPassThrough(alloc: Alloc): OwnedStruct<{ read
     expect(strText).toContain('(%0:u === "b")');
     expect(strText).toContain("((!isSome(%1:optA)) || false)");
 
-    // 8. switch with option-typed const uses guarded __sw_idx (never `case some<...>`)!
-    const swText = formatIrFn(byName.get("switchOptConst")!);
-    expect(swText).not.toContain("case some<");
-    expect(swText).toContain("__sw_idx");
+    // 8. switch with discrete module const lowers directly without __sw_idx!
+    const swText = formatIrFn(byName.get("switchConstScalar")!);
+    expect(swText).not.toContain("__sw_idx");
+    expect(swText).toContain("case 1:i32:");
 
     // 9. OwnedStruct.create pass-through with different readonly flags moves directly (no leaked __os slot).
     const osText = formatIrFn(byName.get("ownedStructReadonlyPassThrough")!);
     expect(osText).not.toContain("__os");
     expect(osText).toContain("return move(%1:s)");
 
-    // 10. switch on Handle<i32> vs Handle<f32> emits E2003.
+    // 10. Handle<i32> === Handle<f32> emits E2003; option-const case & switch(Handle) emit E4002.
     const badSw = join(dir, "bad-sw.ts");
     writeFileSync(
       badSw,
       `
 import type { Handle, f32, i32 } from "@triad/core";
-export function badSwitch(h1: Handle<i32>, h2: Handle<f32>): i32 {
+const OPT_ONE: i32 | undefined = 1;
+export function badSwitch(h1: Handle<i32>, h2: Handle<f32>, x: i32): i32 {
   "use rt";
+  if (h1 === h2) return 2;
+  switch (x) {
+    case OPT_ONE: return 1;
+    default: break;
+  }
   switch (h1) {
     case h2: return 1;
     default: return 0;
@@ -1217,7 +1230,9 @@ export function badSwitch(h1: Handle<i32>, h2: Handle<f32>): i32 {
 }
 `,
     );
-    expect(checkFile(badSw).diagnostics.map((d) => d.code)).toEqual(["E2003"]);
+    const badSwCodes = checkFile(badSw).diagnostics.map((d) => d.code);
+    expect(badSwCodes).toEqual(expect.arrayContaining(["E2003", "E4002"]));
+    expect(badSwCodes.filter((c) => c === "E4002").length).toBe(2);
   });
 
   test("hardening: managed bracket/param/nested/destruct-assign bypasses (E3003/E4001/E4002), Ref<MyRef> alias (E4002), type-alias CopyFn T013, literal-deferred managed generic inference, showVal getter safety, barrel re-exports, colliding generics, and symlinked paths", () => {

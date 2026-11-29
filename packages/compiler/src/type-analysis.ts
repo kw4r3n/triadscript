@@ -1,6 +1,6 @@
 // Type analysis predicates, capability inspection, external-any, strict/rt determinism, and contract/ambient helpers.
 // Imports tsgo types/enums exclusively via ts-host.ts.
-import { CORE_PRIMITIVE_NAMES, unwrapParens } from "./ast-utils.ts";
+import { CORE_PRIMITIVE_NAMES, isTopLevelCoreExport, unwrapParens } from "./ast-utils.ts";
 import {
   ElementFlags,
   NodeBuilderFlags,
@@ -125,6 +125,38 @@ const CORE_CONTAINER_MUTATORS = new Map<string, ReadonlySet<string>>([
   ["Port", new Set(["send", "close", "dispose"])],
 ]);
 
+export const DIRECT_OWNED_CORE_NAMES = new Set([
+  "Vec",
+  "Pool",
+  "Arena",
+  "RingTx",
+  "RingRx",
+  "CHandle",
+  "RtAudioBox",
+]);
+
+export const REF_MUTATING_METHODS = new Set([
+  "set",
+  "fill",
+  "copyFrom",
+  "push",
+  "tryPush",
+  "reserve",
+  "pop",
+  "swapRemove",
+  "extendFromSlice",
+  "clear",
+  "insert",
+  "remove",
+  "alloc",
+  "mark",
+  "rewind",
+  "reset",
+  "dispose",
+  "free",
+  "render",
+]);
+
 const NON_DETERMINISTIC_CORE_TYPE_NAMES = new Set([
   "CHandle",
   "Ptr",
@@ -238,6 +270,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
     return false;
   };
 
+
   const someObjectChildType = (
     type: Type,
     opts: ObjectChildTraversalOptions,
@@ -265,10 +298,8 @@ function createTypeAnalyzer(host: TsProjectHost) {
       }
       if (typeArgs.some((a) => a !== undefined && visit(a))) return true;
     } else if (type.isClassOrInterface() && isPureDefaultLibrarySymbol(type.getSymbol())) {
-      const symName = type.getSymbol()?.name;
-      if (symName !== "PropertyDescriptor" && symName !== "PropertyDescriptorMap") {
-        return false;
-      }
+      // shortcut: built-in default-lib interfaces (including PropertyDescriptor) are not traversed member-by-member for external any.
+      return false;
     }
     if (includeBase && getBaseTypesOf(type).some(visit)) return true;
     const props = checker.getPropertiesOfType(type);
@@ -326,6 +357,164 @@ function createTypeAnalyzer(host: TsProjectHost) {
     }
     return false;
   };
+
+
+  const containsDataReachableType = (
+    root: Type,
+    matchLeaf: (t: Type) => boolean,
+    opts: {
+      readonly walkTypeParamBase: boolean;
+      readonly walkResultAliasArgs: boolean;
+      readonly walkDefaultLibNonRef: boolean;
+      readonly walkOwnIndexInfos: boolean;
+    },
+  ): boolean => {
+    const seen = new Set<number>();
+    const visit = (type: Type): boolean => {
+      if (seen.has(type.id)) return false;
+      seen.add(type.id);
+      if (matchLeaf(type)) return true;
+      if (type.isUnionType() || type.isIntersectionType()) {
+        return (type.getTypes() ?? []).some(visit);
+      }
+      if (opts.walkTypeParamBase && (type.flags & TypeFlags.TypeParameter) !== 0) {
+        const base = checker.getBaseConstraintOfType(type);
+        return base !== undefined && visit(base);
+      }
+      if ((type.flags & TypeFlags.Object) === 0) return false;
+      const ownerSym = getOwnerSymbol(type);
+      if (ownerSym && isTopLevelCoreExport(host, ownerSym)) {
+        // Vec extends Slice but is Owned, not a bare Slice borrow; @triad/core wrappers are opaque unless Result.
+        return false;
+      }
+      if (opts.walkResultAliasArgs) {
+        const aliasSym = type.getAliasSymbol();
+        if (aliasSym && aliasSym.name === "Result" && isTopLevelCoreExport(host, aliasSym)) {
+          return type.getAliasTypeArguments().some(visit);
+        }
+      }
+      if (checker.isTupleType(type) || checker.isArrayType(type)) {
+        return type.isTypeReference()
+          ? safeGetTypeArguments(type).some((a) => a !== undefined && visit(a))
+          : false;
+      }
+      if (ownerSym && isPureDefaultLibrarySymbol(ownerSym)) {
+        if (type.isTypeReference()) {
+          return safeGetTypeArguments(type).some((a) => a !== undefined && visit(a));
+        }
+        if (opts.walkDefaultLibNonRef) {
+          const aliasArgs = type.getAliasTypeArguments();
+          if (aliasArgs.length > 0 && aliasArgs.some(visit)) return true;
+          return checker.getIndexInfosOfType(type).some((idx) => visit(idx.valueType));
+        }
+        return false;
+      }
+      if (
+        checker.getSignaturesOfType(type, SignatureKind.Call).length > 0 ||
+        checker.getSignaturesOfType(type, SignatureKind.Construct).length > 0
+      ) {
+        return false;
+      }
+      for (const prop of checker.getPropertiesOfType(type)) {
+        const pt = safeGetTypeOfSymbol(prop);
+        if (pt && visit(pt)) return true;
+      }
+      if (opts.walkOwnIndexInfos) {
+        for (const idx of checker.getIndexInfosOfType(type)) {
+          if (visit(idx.valueType)) return true;
+        }
+      }
+      return false;
+    };
+    return visit(root);
+  };
+
+  const isOwnedStructOrUnionType = (type: Type): boolean => {
+    if (type.isUnionType()) {
+      return (type.getTypes() ?? []).some(isOwnedStructOrUnionType);
+    }
+    return isOwnedStructType(type);
+  };
+
+  const isDirectOwnedType = (type: Type): boolean => {
+    const ownerSym = getOwnerSymbol(type);
+    if (ownerSym && DIRECT_OWNED_CORE_NAMES.has(ownerSym.name) && isTopLevelCoreExport(host, ownerSym)) {
+      return true;
+    }
+    return isOwnedStructType(type);
+  };
+
+  const isResourceType = (type: Type): boolean => {
+    if (type.isUnionType()) {
+      return (type.getTypes() ?? []).some(isResourceType);
+    }
+    const ownerSym = getOwnerSymbol(type);
+    return ownerSym !== undefined && ownerSym.name === "Resource" && isTopLevelCoreExport(host, ownerSym);
+  };
+
+  const isDirectSliceType = (type: Type): boolean => {
+    const ownerSym = getOwnerSymbol(type);
+    return ownerSym !== undefined && ownerSym.name === "Slice" && isTopLevelCoreExport(host, ownerSym);
+  };
+
+  /** True iff `type` is valid inside `Ref<T>`/`Mut<T>`: Slice, Vec, Pool, Arena, RingTx, RingRx, CHandle, RtAudioBox, or OwnedStruct. */
+  const isBorrowableManagedType = (type: Type): boolean => {
+    if (isErrorType(type)) return true;
+    if (type.isUnionType()) return false;
+    return isDirectOwnedType(type) || isDirectSliceType(type);
+  };
+
+  /** Cached per-host predicate: true iff `type` is an owned strict/rt native type or `Result` containing one. */
+  const isManagedOwnedType = makeCachedTypePredicate((root, seen, cache) => {
+    const check = (t: Type): boolean => {
+      const hit = cache.get(t.id);
+      if (hit !== undefined) return hit;
+      if (seen.has(t.id)) return false;
+      seen.add(t.id);
+      if ((t.flags & (TypeFlags.Object | TypeFlags.UnionOrIntersection)) === 0) return false;
+      if (isDirectOwnedType(t)) return true;
+      if (t.isUnionType() || t.isIntersectionType()) {
+        return (t.getTypes() ?? []).some(check);
+      }
+      // Check Result<Owned, E> alias or narrowed `{ kind: "ok"; value: Owned }` / `{ kind: "err"; error: Owned }`.
+      const aliasSym = t.getAliasSymbol();
+      if (aliasSym && aliasSym.name === "Result" && isTopLevelCoreExport(host, aliasSym)) {
+        return t.getAliasTypeArguments().some(check);
+      }
+      if ((t.flags & TypeFlags.Object) !== 0) {
+        const kindProp = checker.getPropertyOfType(t, "kind");
+        if (kindProp) {
+          const kindTy = safeGetTypeOfSymbol(kindProp);
+          if (kindTy?.isStringLiteralType() && (kindTy.value === "ok" || kindTy.value === "err")) {
+            const payloadName = kindTy.value === "ok" ? "value" : "error";
+            const payloadProp = checker.getPropertyOfType(t, payloadName);
+            if (payloadProp) {
+              const payloadTy = safeGetTypeOfSymbol(payloadProp);
+              if (payloadTy && check(payloadTy)) return true;
+            }
+          }
+        }
+      }
+      return false;
+    };
+    return check(root);
+  });
+
+  const containsBareSliceType = (type: Type): boolean =>
+    containsDataReachableType(type, isDirectSliceType, {
+      walkTypeParamBase: true,
+      walkResultAliasArgs: true,
+      walkDefaultLibNonRef: true,
+      walkOwnIndexInfos: true,
+    });
+
+  const containsManagedOwnedPayload = (type: Type): boolean =>
+    containsDataReachableType(type, isManagedOwnedType, {
+      walkTypeParamBase: false,
+      walkResultAliasArgs: false,
+      walkDefaultLibNonRef: false,
+      walkOwnIndexInfos: false,
+    });
 
   const isClassMethodOrSetterSymbol = (sym: TsSymbol): boolean =>
     sym.declarations.length > 0 &&
@@ -626,45 +815,6 @@ function createTypeAnalyzer(host: TsProjectHost) {
     }
   };
 
-  const collectSymbolIteratorValues = (nn: Type, isAsync: boolean, out: Type[]): boolean => {
-    const symName = isAsync ? "[Symbol.asyncIterator]" : "[Symbol.iterator]";
-    const escPrefix = isAsync ? "__@asyncIterator" : "__@iterator";
-    let found = false;
-    for (const prop of checker.getPropertiesOfType(nn)) {
-      if (prop.name !== symName && !String(prop.escapedName).startsWith(escPrefix)) continue;
-      const iterFnType = safeGetTypeOfSymbol(prop);
-      if (!iterFnType) continue;
-      for (const sig of checker.getSignaturesOfType(iterFnType, SignatureKind.Call)) {
-        const iterType = checker.getReturnTypeOfSignature(sig);
-        if (!iterType) continue;
-        const nextSym = checker.getPropertyOfType(iterType, "next");
-        const nextType = nextSym ? safeGetTypeOfSymbol(nextSym) : undefined;
-        if (!nextType) continue;
-        for (const nextSig of checker.getSignaturesOfType(nextType, SignatureKind.Call)) {
-          const resType = checker.getReturnTypeOfSignature(nextSig);
-          if (!resType) continue;
-          const unwrapped = isAsync ? unwrapAwaitedTypes(resType) : [resType];
-          for (const item of unwrapped) {
-            const members = item.isUnionType() ? (item.getTypes() ?? []) : [item];
-            for (const member of members) {
-              const doneSym = checker.getPropertyOfType(member, "done");
-              const doneType = doneSym ? safeGetTypeOfSymbol(doneSym) : undefined;
-              if (doneType && doneType.isBooleanLiteralType() && doneType.value === true) continue;
-              const valSym = checker.getPropertyOfType(member, "value");
-              const valType = valSym ? safeGetTypeOfSymbol(valSym) : undefined;
-              if (valType) {
-                if (isAsync) collectAwaitedTypes(valType, out);
-                else out.push(valType);
-                found = true;
-              }
-            }
-          }
-        }
-      }
-    }
-    return found;
-  };
-
   const collectIterableElementTypes = (
     type: Type,
     index: number,
@@ -712,15 +862,25 @@ function createTypeAnalyzer(host: TsProjectHost) {
       if (arg) out.push(arg);
       return;
     }
-    let foundNumberIdx = false;
+    // shortcut: iterable element extraction inspects Array/Tuple/COVARIANT_ITERABLE_LIB_NAMES type arguments; custom [Symbol.iterator] protocols are omitted.
+    if (nn.isTypeReference()) {
+      const sym = getOwnerSymbol(nn);
+      if (
+        sym &&
+        isPureDefaultLibrarySymbol(sym) &&
+        COVARIANT_ITERABLE_LIB_NAMES.has(sym.name) &&
+        !ASYNC_ITERABLE_LIB_NAMES.has(sym.name)
+      ) {
+        const arg = safeGetTypeArguments(nn)[0];
+        if (arg) out.push(arg);
+        return;
+      }
+    }
     for (const idx of checker.getIndexInfosOfType(nn)) {
       if ((idx.keyType.flags & TypeFlags.Number) !== 0) {
         out.push(idx.valueType);
-        foundNumberIdx = true;
       }
     }
-    if (foundNumberIdx) return;
-    collectSymbolIteratorValues(nn, false, out);
   };
 
   const getIterableElementTypes = (type: Type, index: number, isRest = false): readonly Type[] => {
@@ -1000,6 +1160,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
     return false;
   };
 
+
   // shortcut: checks direct Test class and single-chain base types (no deep union/intersection/generic DAG traversal).
   const isTriadTestType = makeCachedTypePredicate((root, seen, cache) => {
     const visit = (type: Type): boolean => {
@@ -1116,10 +1277,9 @@ function createTypeAnalyzer(host: TsProjectHost) {
         }
       }
     }
-    if (!collectSymbolIteratorValues(nn, true, out)) {
-      for (const syncElem of getIterableElementTypes(nn, 0, true)) {
-        collectAwaitedTypes(syncElem, out);
-      }
+    // shortcut: async iterable element extraction inspects AsyncIterable*/AsyncGenerator type arguments and sync fallback; custom [Symbol.asyncIterator] protocols are omitted.
+    for (const syncElem of getIterableElementTypes(nn, 0, true)) {
+      collectAwaitedTypes(syncElem, out);
     }
   };
 
@@ -1468,6 +1628,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
     return false;
   };
 
+
   const isOwnedStructType = (ty: Type): boolean => {
     if (ty.isUnionType()) return false;
     const aSym = ty.getAliasSymbol();
@@ -1480,6 +1641,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
     }
     return false;
   };
+
 
   const isOwnedStructMetaProp = (prop: TsSymbol): boolean =>
     prop.name === "__triadOwnedStruct" ||
@@ -1643,6 +1805,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
     return false;
   };
 
+
   const collectFunctionCapabilities = (fnDecl: Node): readonly string[] => {
     const out = new Set<string>();
     const seen = new Set<number>();
@@ -1770,7 +1933,15 @@ function createTypeAnalyzer(host: TsProjectHost) {
     collectFunctionCapabilities,
     hasNonDeterministicSignature,
     isOwnedStructType,
+    isOwnedStructOrUnionType,
     isOwnedStructMetaProp,
+    isDirectOwnedType,
+    isResourceType,
+    isDirectSliceType,
+    isBorrowableManagedType,
+    isManagedOwnedType,
+    containsBareSliceType,
+    containsManagedOwnedPayload,
     isSendType,
     typeIncludesUndefined,
     getTypeAliasString,

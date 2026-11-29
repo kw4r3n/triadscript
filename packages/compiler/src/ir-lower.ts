@@ -3,7 +3,7 @@
 // across all control-flow paths: normal scope exit, overwrite, early return,
 // loop break/continue, discarded owned temporaries, and trap-unwind cleanup lists.
 import { resolve } from "node:path";
-import { posOf, rangeOfNode, unwrapConstExpr, unwrapParens } from "./ast-utils.ts";
+import { posOf, rangeOfNode, unwrapParens } from "./ast-utils.ts";
 import { parseCSpec } from "./cdecl.ts";
 import { dedupeDiagnostics, type Diagnostic } from "./diagnostics.ts";
 import type {
@@ -40,6 +40,8 @@ import {
   ALLOWED_MATH_VARIADIC,
   ALLOWED_NUMBER_CONSTS,
   ALLOWED_NUMBER_PREDS,
+  MATH_CONST_VALUES,
+  NUMBER_CONST_VALUES,
   STRICT_ONLY_ARITH_FNS,
   collectAssignedIdentNames,
   formatMonoKey,
@@ -47,11 +49,14 @@ import {
   getStaticPropName,
   isAmbientDefaultLibIdInHost,
   isSimpleLiteralExpr,
+  parseLitValue,
   resolveCoreNameInHost,
   type CheckedFnBody,
+  type ModuleConstValue,
   type ResolvedResourceInit,
   type StrictCheckResult,
 } from "./strict-context.ts";
+import { evaluateConstExprAst, type ConstExprEvalEnv } from "./strict-resolve.ts";
 import {
   ALLOC_T,
   BOOL_T,
@@ -59,6 +64,7 @@ import {
   F32_T,
   F64_T,
   FFI_T,
+  I64_MAX,
   NEVER_T,
   NULL_T,
   NUM_TYPE_SET,
@@ -81,8 +87,10 @@ import {
   strLitUnionT,
   unwrapBorrow,
   type NumType,
+  type StrictField,
   type StrictType,
 } from "./strict-types.ts";
+import { someIrExpr } from "./ir-walk.ts";
 import {
   SyntaxKind,
   createTsSession,
@@ -109,8 +117,6 @@ interface ControlTarget {
   readonly reassignedDead: ReadonlySet<IrSlotId>;
 }
 
-const I64_MAX = 9223372036854775807n;
-
 /** True iff `e` denotes an in-place projection of an existing slot/borrow (not a fresh owned rvalue temporary). */
 function isPlaceExpr(e: IrExpr): boolean {
   switch (e.k) {
@@ -130,37 +136,6 @@ function isPlaceExpr(e: IrExpr): boolean {
     default:
       return false;
   }
-}
-
-const MATH_CONST_VALUES: Readonly<Record<string, number>> = {
-  PI: Math.PI,
-  E: Math.E,
-};
-
-const NUMBER_CONST_VALUES: Readonly<Record<string, number>> = {
-  MAX_SAFE_INTEGER: Number.MAX_SAFE_INTEGER,
-  MIN_SAFE_INTEGER: Number.MIN_SAFE_INTEGER,
-  EPSILON: Number.EPSILON,
-  POSITIVE_INFINITY: Number.POSITIVE_INFINITY,
-  NEGATIVE_INFINITY: Number.NEGATIVE_INFINITY,
-  NaN: Number.NaN,
-  MAX_VALUE: Number.MAX_VALUE,
-  MIN_VALUE: Number.MIN_VALUE,
-};
-
-function parseLitValue(
-  raw: string,
-  negated: boolean,
-  isBigInt: boolean,
-): number | bigint {
-  const cleaned = raw.replaceAll("_", "");
-  if (isBigInt) {
-    const body = cleaned.endsWith("n") ? cleaned.slice(0, -1) : cleaned;
-    const v = BigInt(body);
-    return negated ? -v : v;
-  }
-  const n = Number(cleaned);
-  return negated ? -n : n;
 }
 
 function mapBinOp(kind: SyntaxKind): IrBinOp | undefined {
@@ -242,6 +217,7 @@ class FnLowerer {
   private readonly finalIrNameByKey: ReadonlyMap<string, string>;
   private readonly cfnWrapperNameByIrName: ReadonlyMap<string, string>;
   private readonly moduleConstTypes: ReadonlyMap<ts.VariableDeclaration, StrictType>;
+  private readonly moduleConstValues: ReadonlyMap<ts.VariableDeclaration, ModuleConstValue>;
   private readonly externallyCallable: boolean;
   private readonly sf: SourceFile;
   private nextSlotId = 0;
@@ -256,6 +232,8 @@ class FnLowerer {
   private returnTy: StrictType;
   private returnScopeStart = 0;
   private inEnsures = false;
+  private inLeadingContract = true;
+  private leadingContractEnd = 0;
 
   constructor(
     host: TsProjectHost,
@@ -263,6 +241,7 @@ class FnLowerer {
     finalIrNameByKey: ReadonlyMap<string, string>,
     cfnWrapperNameByIrName: ReadonlyMap<string, string>,
     moduleConstTypes: ReadonlyMap<ts.VariableDeclaration, StrictType>,
+    moduleConstValues: ReadonlyMap<ts.VariableDeclaration, ModuleConstValue>,
     externallyCallable: boolean,
   ) {
     this.host = host;
@@ -271,6 +250,7 @@ class FnLowerer {
     this.finalIrNameByKey = finalIrNameByKey;
     this.cfnWrapperNameByIrName = cfnWrapperNameByIrName;
     this.moduleConstTypes = moduleConstTypes;
+    this.moduleConstValues = moduleConstValues;
     this.externallyCallable = externallyCallable;
     this.sf = getSourceFileOf(body.fnDecl)!;
     this.returnTy = body.ret;
@@ -494,228 +474,83 @@ class FnLowerer {
     return false;
   }
 
-  /** Returns true iff `pred` holds for any direct sub-expression of `expr`. */
-  private anyIrExprChild(expr: IrExpr, pred: (child: IrExpr) => boolean): boolean {
-    switch (expr.k) {
-      case "lit":
-      case "var":
-      case "move":
-      case "optionNone":
-      case "cConst":
-      case "cfn":
-      case "ptrNull":
-      case "ptrSizeOf":
-      case "resourceBorrow":
-      case "resourceGet":
-      case "resourceTake":
-      case "panic":
-        return false;
-      case "un":
-      case "cast":
-        return pred(expr.expr);
-      case "bin":
-        return pred(expr.left) || pred(expr.right);
-      case "math":
-      case "cCall":
-        return expr.args.some(pred);
-      case "call":
-        return expr.args.some((a) => pred(a.expr));
-      case "cond":
-        return pred(expr.cond) || pred(expr.then) || pred(expr.else);
-      case "recordLit":
-      case "ownedStructCreate":
-      case "cStructLit":
-        return expr.fields.some((f) => pred(f.value));
-      case "fieldGet":
-      case "optionIsSome":
-      case "optionUnwrap":
-      case "resultIsOk":
-      case "resultUnwrapOk":
-      case "resultUnwrapErr":
-      case "taggedKind":
-      case "taggedFieldGet":
-      case "containerProp":
-      case "vecPop":
-      case "poolFirstHandle":
-      case "arenaMark":
-      case "ringPop":
-      case "ptrIsNull":
-      case "ptrCast":
-      case "ptrRead":
-      case "ptrBorrow":
-      case "ptrUnbox":
-      case "cHandleGet":
-        return pred(expr.target);
-      case "ptrBox":
-        return pred(expr.value);
-      case "cHandleCreate":
-        return pred(expr.ptr);
-      case "ptrOffset":
-        return pred(expr.target) || pred(expr.count);
-      case "ptrSlice":
-        return pred(expr.target) || pred(expr.len);
-      case "vecTryPush":
-      case "ringPush":
-        return pred(expr.target) || pred(expr.value);
-      case "vecSwapRemove":
-        return pred(expr.target) || pred(expr.index);
-      case "optionSome":
-      case "resultOk":
-        return pred(expr.value);
-      case "resultErr":
-        return pred(expr.error);
-      case "vecCreate":
-      case "poolCreate":
-      case "ringCreate":
-        return pred(expr.cap);
-      case "vecFilled":
-        return pred(expr.len) || pred(expr.value);
-      case "sliceGet":
-        return pred(expr.target) || pred(expr.index);
-      case "borrowSlice":
-        return pred(expr.target) || pred(expr.start) || pred(expr.end);
-      case "poolInsert":
-        return pred(expr.target) || pred(expr.value);
-      case "poolGet":
-      case "poolRemove":
-      case "poolHas":
-      case "poolNextHandle":
-        return pred(expr.target) || pred(expr.handle);
-      case "arenaCreate":
-        return pred(expr.bytes);
-      case "arenaAlloc":
-        return pred(expr.target) || pred(expr.len) || pred(expr.init);
-      case "arenaView":
-        return pred(expr.target) || pred(expr.buf);
-    }
-  }
-
   /** True if evaluating `expr` may mutate local/container state (requires snapshotting prior reads). */
   private mayMutateState(expr: IrExpr): boolean {
-    if (
-      expr.k === "vecPop" ||
-      expr.k === "vecTryPush" ||
-      expr.k === "vecSwapRemove" ||
-      expr.k === "poolInsert" ||
-      expr.k === "poolRemove" ||
-      expr.k === "arenaAlloc" ||
-      expr.k === "arenaMark" ||
-      expr.k === "ringPush" ||
-      expr.k === "ringPop" ||
-      expr.k === "cCall" ||
-      expr.k === "ptrBox" ||
-      expr.k === "ptrUnbox" ||
-      expr.k === "resourceTake"
-    ) {
-      return true;
-    }
-    if (expr.k === "call" && expr.args.some((a) => a.mode === "mut")) return true;
-    return this.anyIrExprChild(expr, (c) => this.mayMutateState(c));
+    return someIrExpr(
+      expr,
+      (e) =>
+        e.k === "vecPop" ||
+        e.k === "vecTryPush" ||
+        e.k === "vecSwapRemove" ||
+        e.k === "poolInsert" ||
+        e.k === "poolRemove" ||
+        e.k === "arenaAlloc" ||
+        e.k === "arenaMark" ||
+        e.k === "ringPush" ||
+        e.k === "ringPop" ||
+        e.k === "cCall" ||
+        e.k === "ptrBox" ||
+        e.k === "ptrUnbox" ||
+        e.k === "resourceTake" ||
+        (e.k === "call" && e.args.some((a) => a.mode === "mut")),
+    );
   }
 
   /** True if evaluating `expr` may trap, allocate, mutate state, or call user code (order-sensitive). */
   private mayTrapOrMutate(expr: IrExpr): boolean {
-    switch (expr.k) {
-      case "panic":
-      case "vecCreate":
-      case "vecFilled":
-      case "vecPop":
-      case "vecTryPush":
-      case "vecSwapRemove":
-      case "poolCreate":
-      case "poolInsert":
-      case "poolGet":
-      case "poolRemove":
-      case "poolNextHandle":
-      case "arenaCreate":
-      case "arenaAlloc":
-      case "arenaView":
-      case "arenaMark":
-      case "ringCreate":
-      case "ringPush":
-      case "ringPop":
-      case "call":
-      case "cCall":
-      case "ptrBox":
-      case "ptrSizeOf":
-      case "ptrRead":
-      case "ptrOffset":
-      case "ptrSlice":
-      case "ptrBorrow":
-      case "ptrUnbox":
-      case "resourceTake":
-        return true;
-      case "cConst":
-        if (expr.ty.k === "num" && expr.ty.name === "usize") return true;
-        break;
-      case "fieldGet":
-        if (unwrapBorrow(expr.target.ty).k === "cstruct" && expr.ty.k === "num" && expr.ty.name === "usize") {
+    return someIrExpr(expr, (e) => {
+      switch (e.k) {
+        case "panic":
+        case "vecCreate":
+        case "vecFilled":
+        case "vecPop":
+        case "vecTryPush":
+        case "vecSwapRemove":
+        case "poolCreate":
+        case "poolInsert":
+        case "poolGet":
+        case "poolRemove":
+        case "poolNextHandle":
+        case "arenaCreate":
+        case "arenaAlloc":
+        case "arenaView":
+        case "arenaMark":
+        case "ringCreate":
+        case "ringPush":
+        case "ringPop":
+        case "call":
+        case "cCall":
+        case "ptrBox":
+        case "ptrSizeOf":
+        case "ptrRead":
+        case "ptrOffset":
+        case "ptrSlice":
+        case "ptrBorrow":
+        case "ptrUnbox":
+        case "resourceTake":
           return true;
-        }
-        break;
-      case "un":
-      case "cast":
-      case "sliceGet":
-      case "borrowSlice":
-        if (expr.checked) return true;
-        break;
-      case "bin":
-        if (
-          expr.checked ||
-          expr.op === "divTrunc" ||
-          expr.op === "rem" ||
-          expr.op === "<<" ||
-          expr.op === ">>" ||
-          expr.op === ">>>"
-        ) {
-          return true;
-        }
-        break;
-    }
-    return this.anyIrExprChild(expr, (c) => this.mayTrapOrMutate(c));
-  }
-
-  /** True if any statement in `stmts` mutates a local variable or container. */
-  private stmtsMayMutate(stmts: readonly IrStmt[]): boolean {
-    for (const s of stmts) {
-      switch (s.k) {
-        case "assign":
-        case "fieldAssign":
-        case "vecPush":
-        case "vecReserve":
-        case "vecExtendFromSlice":
-        case "vecClear":
-        case "sliceSet":
-        case "sliceFill":
-        case "sliceCopyFrom":
-        case "poolSet":
-        case "poolClear":
-        case "arenaReset":
-        case "arenaRewind":
-        case "ptrWrite":
-        case "resourceInit":
-        case "resourceDrop":
-          return true;
-        case "let":
-          if (s.init && this.mayMutateState(s.init)) return true;
-          break;
-        case "expr":
-          if (this.mayMutateState(s.expr)) return true;
-          break;
-        case "if":
-          if (
-            this.mayMutateState(s.cond) ||
-            this.stmtsMayMutate(s.then) ||
-            (s.else !== undefined && this.stmtsMayMutate(s.else))
-          ) {
-            return true;
-          }
-          break;
+        case "cConst":
+          return e.ty.k === "num" && e.ty.name === "usize";
+        case "fieldGet":
+          return unwrapBorrow(e.target.ty).k === "cstruct" && e.ty.k === "num" && e.ty.name === "usize";
+        case "un":
+        case "cast":
+        case "sliceGet":
+        case "borrowSlice":
+          return e.checked;
+        case "bin":
+          return (
+            e.checked ||
+            e.op === "divTrunc" ||
+            e.op === "rem" ||
+            e.op === "<<" ||
+            e.op === ">>" ||
+            e.op === ">>>"
+          );
         default:
-          break;
+          return false;
       }
-    }
-    return false;
+    });
   }
 
   /** Materializes a non-cheap Copy expression into a temp slot so multi-read lowering evaluates it once. */
@@ -743,11 +578,37 @@ class FnLowerer {
     return { k: "var", ty, slot: tmp.id };
   }
 
-  /** Returns the underlying local slot id for a var or unwrapped option/tagged-kind projection. */
-  private rootVarSlotOf(expr: IrExpr): IrSlotId | undefined {
-    if (expr.k === "var") return expr.slot;
-    if (expr.k === "optionUnwrap" || expr.k === "taggedKind") return this.rootVarSlotOf(expr.target);
-    return undefined;
+  /** Coerces `recordLit` fields against narrower `targetFields`, dropping excess fields while preserving side effects. */
+  private coerceRecordLitFields(
+    fields: readonly { readonly name: string; readonly value: IrExpr }[],
+    targetFields: readonly StrictField[],
+    out: IrStmt[],
+  ): { readonly name: string; readonly value: IrExpr }[] {
+    const kept: { name: string; value: IrExpr }[] = [];
+    const snapshotEarlier = (): void => {
+      for (let i = 0; i < kept.length; i++) {
+        const kv = kept[i]!.value;
+        if (!isOwnedStrictType(kv.ty)) {
+          kept[i] = { name: kept[i]!.name, value: this.snapshotCopy(kv, out, "__fld") };
+        }
+      }
+    };
+    for (const ef of fields) {
+      const tf = targetFields.find((f) => f.name === ef.name);
+      if (tf) {
+        const fOut: IrStmt[] = [];
+        const coerced = this.coerceExpr(ef.value, tf.type, fOut);
+        if (fOut.length > 0) {
+          snapshotEarlier();
+          out.push(...fOut);
+        }
+        kept.push({ name: ef.name, value: coerced });
+      } else if (!this.isCheapPureExpr(ef.value)) {
+        if (this.mayTrapOrMutate(ef.value)) snapshotEarlier();
+        out.push({ k: "expr", expr: ef.value });
+      }
+    }
+    return kept;
   }
 
   private coerceExpr(expr: IrExpr, targetTy: StrictType | undefined, out: IrStmt[]): IrExpr {
@@ -940,10 +801,7 @@ class FnLowerer {
           return {
             k: "recordLit",
             ty: targetTy,
-            fields: expr.fields.map((ef) => {
-              const tf = targetTy.fields.find((f) => f.name === ef.name);
-              return { name: ef.name, value: this.coerceExpr(ef.value, tf?.type, out) };
-            }),
+            fields: this.coerceRecordLitFields(expr.fields, targetTy.fields, out),
           };
         }
         const base = this.materializeCopy(expr, out, "__rec");
@@ -968,95 +826,96 @@ class FnLowerer {
     if (targetTy.k === "taggedUnion") {
       if (expr.k === "recordLit") {
         const kindEntry = expr.fields.find((f) => f.name === "kind");
-        const tag = kindEntry?.value.k === "lit" && typeof kindEntry.value.value === "string" ? kindEntry.value.value : undefined;
+        const tag =
+          kindEntry?.value.k === "lit" && typeof kindEntry.value.value === "string"
+            ? kindEntry.value.value
+            : kindEntry?.value.ty.k === "strLit"
+              ? kindEntry.value.ty.value
+              : undefined;
         const variant = tag !== undefined ? targetTy.variants.find((v) => v.tag === tag) : undefined;
         if (!variant) return { ...expr, ty: targetTy };
         return {
           k: "recordLit",
           ty: targetTy,
-          fields: expr.fields.map((ef) => {
-            const vf = variant.fields.find((f) => f.name === ef.name);
-            return { name: ef.name, value: this.coerceExpr(ef.value, vf?.type, out) };
-          }),
+          fields: this.coerceRecordLitFields(expr.fields, variant.fields, out),
         };
       }
+      const buildVariant = (
+        tv: (typeof targetTy.variants)[number],
+        srcFields: readonly StrictField[],
+        readField: (name: string, fTy: StrictType) => IrExpr,
+        branchOut: IrStmt[],
+      ): IrExpr => ({
+        k: "recordLit",
+        ty: targetTy,
+        fields: tv.fields.map((vf) =>
+          vf.name === "kind"
+            ? { name: "kind", value: { k: "lit", ty: vf.type, value: tv.tag } }
+            : {
+                name: vf.name,
+                value: this.coerceExpr(
+                  readField(vf.name, srcFields.find((sf) => sf.name === vf.name)?.type ?? vf.type),
+                  vf.type,
+                  branchOut,
+                ),
+              },
+        ),
+      });
       if (expr.ty.k === "record" && !expr.ty.ownedStruct) {
         const kf = expr.ty.fields.find((f) => f.name === "kind");
-        if (kf?.type.k === "strLit") {
-          const tag = kf.type.value;
-          const variant = targetTy.variants.find((v) => v.tag === tag);
-          if (variant) {
-            const base = this.materializeCopy(expr, out, "__tu");
-            return {
-              k: "recordLit",
-              ty: targetTy,
-              fields: variant.fields.map((vf) => {
-                if (vf.name === "kind") return { name: "kind", value: { k: "lit", ty: vf.type, value: tag } };
-                const sf = expr.ty.k === "record" ? expr.ty.fields.find((f) => f.name === vf.name) : undefined;
-                return {
-                  name: vf.name,
-                  value: this.coerceExpr(
-                    { k: "fieldGet", ty: sf?.type ?? vf.type, target: base, field: vf.name },
-                    vf.type,
-                    out,
-                  ),
-                };
-              }),
-            };
-          }
+        const tag = kf?.type.k === "strLit" ? kf.type.value : undefined;
+        const variant = tag !== undefined ? targetTy.variants.find((v) => v.tag === tag) : undefined;
+        if (variant) {
+          const base = this.materializeCopy(expr, out, "__tu");
+          return buildVariant(
+            variant,
+            expr.ty.fields,
+            (name, fTy) => ({ k: "fieldGet", ty: fTy, target: base, field: name }),
+            out,
+          );
         }
       }
       if (expr.ty.k === "taggedUnion") {
         const shared = expr.ty.variants.filter((sv) => targetTy.variants.some((tv) => tv.tag === sv.tag));
         if (shared.length > 0) {
           const base = this.materializeCopy(expr, out, "__tu");
-          const kindTy = strLitUnionT(expr.ty.variants.map((v) => v.tag));
-          const buildVariant = (sv: (typeof shared)[number], branchOut: IrStmt[]): IrExpr => {
-            const tv = targetTy.variants.find((v) => v.tag === sv.tag)!;
-            return {
-              k: "recordLit",
-              ty: targetTy,
-              fields: tv.fields.map((f) => {
-                if (f.name === "kind") return { name: "kind", value: { k: "lit", ty: f.type, value: sv.tag } };
-                const sf = sv.fields.find((x) => x.name === f.name);
-                return {
-                  name: f.name,
-                  value: this.coerceExpr(
-                    { k: "taggedFieldGet", ty: sf?.type ?? f.type, target: base, tag: sv.tag, field: f.name },
-                    f.type,
-                    branchOut,
-                  ),
-                };
-              }),
-            };
-          };
-          if (shared.length === 1) return buildVariant(shared[0]!, out);
+          const mkVariant = (sv: (typeof shared)[number], branchOut: IrStmt[]): IrExpr =>
+            buildVariant(
+              targetTy.variants.find((v) => v.tag === sv.tag)!,
+              sv.fields,
+              (name, fTy) => ({ k: "taggedFieldGet", ty: fTy, target: base, tag: sv.tag, field: name }),
+              branchOut,
+            );
+          if (shared.length === 1) return mkVariant(shared[0]!, out);
           const dstSlot = this.allocSlot("__tu_r", targetTy, false, false);
           out.push({ k: "let", slot: dstSlot.id, ty: targetTy });
-          const buildBranch = (idx: number): IrStmt[] => {
+          const kindTy = strLitUnionT(expr.ty.variants.map((v) => v.tag));
+          let branch: IrStmt[] = [];
+          for (let idx = shared.length - 1; idx >= 0; idx--) {
             const sv = shared[idx]!;
             const stmts: IrStmt[] = [];
-            const val = buildVariant(sv, stmts);
-            stmts.push({ k: "assign", slot: dstSlot.id, ty: targetTy, value: val });
-            if (idx === shared.length - 1) return stmts;
-            return [
-              {
-                k: "if",
-                cond: {
-                  k: "bin",
-                  ty: BOOL_T,
-                  op: "===",
-                  left: { k: "taggedKind", ty: kindTy, target: base },
-                  right: { k: "lit", ty: kindTy, value: sv.tag },
-                  checked: false,
-                  pos: { line: 0, col: 0 },
-                },
-                then: stmts,
-                else: buildBranch(idx + 1),
-              },
-            ];
-          };
-          out.push(...buildBranch(0));
+            stmts.push({ k: "assign", slot: dstSlot.id, ty: targetTy, value: mkVariant(sv, stmts) });
+            branch =
+              idx === shared.length - 1
+                ? stmts
+                : [
+                    {
+                      k: "if",
+                      cond: {
+                        k: "bin",
+                        ty: BOOL_T,
+                        op: "===",
+                        left: { k: "taggedKind", ty: kindTy, target: base },
+                        right: { k: "lit", ty: kindTy, value: sv.tag },
+                        checked: false,
+                        pos: { line: 0, col: 0 },
+                      },
+                      then: stmts,
+                      else: branch,
+                    },
+                  ];
+          }
+          out.push(...branch);
           return { k: "var", ty: targetTy, slot: dstSlot.id };
         }
       }
@@ -1213,6 +1072,7 @@ class FnLowerer {
       ownedSlots: this.ownedSlots,
       ...(this.resourceSlots.length > 0 ? { resourceSlots: this.resourceSlots } : {}),
       ensures: this.ensuresList,
+      leadingContractEnd: this.leadingContractEnd,
       body: bodyStmts,
     };
   }
@@ -1257,49 +1117,6 @@ class FnLowerer {
     return { invariants, bodyStmts: stmts.slice(i) };
   }
 
-  private isPureConstSwitchCaseNode(node: Node): boolean {
-    const ty = this.exprTy(node);
-    if (ty.k !== "error" && !this.isDirectSwitchDiscType(ty)) return false;
-    const inner = unwrapConstExpr(node);
-    if (isSimpleLiteralExpr(inner)) return true;
-    if (
-      inner.kind === SyntaxKind.TrueKeyword ||
-      inner.kind === SyntaxKind.FalseKeyword ||
-      inner.kind === SyntaxKind.StringLiteral ||
-      inner.kind === SyntaxKind.NoSubstitutionTemplateLiteral
-    ) {
-      return true;
-    }
-    if (inner.kind === SyntaxKind.Identifier) {
-      const id = inner as ts.Identifier;
-      if (id.text === "undefined" || this.lookupSlot(id.text)) return false;
-      const sym = this.host.getSymbolAtLocation(id);
-      const resolved = sym ? this.host.resolveAliased(sym) : undefined;
-      const vd = resolved?.declarations
-        .map((d) => d.resolve())
-        .find((d): d is ts.VariableDeclaration => d?.kind === SyntaxKind.VariableDeclaration);
-      if (!vd?.initializer) return false;
-      const init = unwrapConstExpr(vd.initializer);
-      return (
-        isSimpleLiteralExpr(init) !== undefined ||
-        init.kind === SyntaxKind.TrueKeyword ||
-        init.kind === SyntaxKind.FalseKeyword ||
-        init.kind === SyntaxKind.StringLiteral ||
-        init.kind === SyntaxKind.NoSubstitutionTemplateLiteral
-      );
-    }
-    return false;
-  }
-
-  private isDirectSwitchDiscType(ty: StrictType): boolean {
-    return (
-      ty.k === "bool" ||
-      ty.k === "strLit" ||
-      ty.k === "strLitUnion" ||
-      (ty.k === "num" && !isFloatNum(ty.name))
-    );
-  }
-
   private lowerStmtList(
     stmts: readonly ts.Statement[],
     out: IrStmt[],
@@ -1337,6 +1154,9 @@ class FnLowerer {
     out: IrStmt[],
     isFnTop: boolean,
   ): { readonly terminated: boolean } {
+    if (isFnTop && s.kind !== SyntaxKind.EmptyStatement && s.kind !== SyntaxKind.ExpressionStatement) {
+      this.inLeadingContract = false;
+    }
     switch (s.kind) {
       case SyntaxKind.EmptyStatement:
         return { terminated: false };
@@ -1545,14 +1365,6 @@ class FnLowerer {
         );
 
         const clauses = sw.caseBlock.clauses;
-        const allPureConstCases =
-          this.isDirectSwitchDiscType(disc.ty) &&
-          clauses.every(
-            (c) =>
-              c.kind !== SyntaxKind.CaseClause ||
-              this.isPureConstSwitchCaseNode((c as ts.CaseClause).expression),
-          );
-
         const switchScopeStart = this.scopes.length;
         const ctrl: ControlTarget = {
           loop: false,
@@ -1565,198 +1377,76 @@ class FnLowerer {
         };
         this.controls.push(ctrl);
 
-        const finalizeSwitch = (
-          swDisc: IrExpr,
-          cases: IrSwitchCase[],
-          pendingValues: IrExpr[],
-          preLive: ReadonlySet<IrSlotId>,
-          fallLive: Set<IrSlotId> | null,
-          hasDefault: boolean,
-          lastClauseFellThrough: boolean,
-        ): { readonly terminated: boolean } => {
-          if (pendingValues.length > 0) {
-            cases.push({ values: pendingValues, body: [], fallthrough: false });
-            lastClauseFellThrough = true;
-            const combined = new Set(preLive);
-            if (fallLive) for (const id of fallLive) combined.add(id);
-            fallLive = combined;
-          }
-          this.controls.pop();
-          const mergedLive = new Set<IrSlotId>();
-          if (fallLive) for (const id of fallLive) mergedLive.add(id);
-          for (const bl of ctrl.breakLives) for (const id of bl) mergedLive.add(id);
-          if (!hasDefault) {
-            for (const id of preLive) mergedLive.add(id);
-          }
-          this.liveOwned = mergedLive;
-          out.push({ k: "switch", disc: swDisc, cases });
-          return { terminated: hasDefault && !lastClauseFellThrough && ctrl.breakLives.length === 0 };
-        };
+        const preLive = new Set(this.liveOwned);
+        const cases: IrSwitchCase[] = [];
+        let pendingValues: IrExpr[] = [];
+        let fallLive: Set<IrSlotId> | null = null;
+        let lastClauseFellThrough = false;
+        let hasDefault = false;
 
-        if (allPureConstCases) {
-          const preLive = new Set(this.liveOwned);
-          let fallLive: Set<IrSlotId> | null = null;
-          const cases: IrSwitchCase[] = [];
-          let pendingValues: IrExpr[] = [];
-          let lastClauseFellThrough = false;
-          let hasDefault = false;
-
-          for (let ci = 0; ci < clauses.length; ci++) {
-            const clause = clauses[ci]!;
-            if (clause.kind === SyntaxKind.CaseClause) {
-              const cc = clause as ts.CaseClause;
+        for (let ci = 0; ci < clauses.length; ci++) {
+          const clause = clauses[ci]!;
+          if (clause.kind === SyntaxKind.CaseClause) {
+            const cc = clause as ts.CaseClause;
+            const valConst = evaluateConstExprAst(this.constEvalEnv(), cc.expression, disc.ty);
+            let rawVal: IrExpr;
+            if (valConst) {
+              rawVal = this.constValToIrExpr(valConst, out, this.pos(cc.expression));
+            } else {
               const cDeferred: IrDropStmt[] = [];
-              const rawVal = this.flushDeferredPreserving(
+              rawVal = this.flushDeferredPreserving(
                 this.lowerExpr(cc.expression, false, disc.ty, out, cDeferred),
                 cDeferred,
                 out,
               );
-              const val = this.coerceExpr(rawVal, disc.ty, out);
-              pendingValues.push(val);
-              if (cc.statements.length === 0) continue; // grouped case labels
-              this.liveOwned = new Set(preLive);
-              if (fallLive) for (const id of fallLive) this.liveOwned.add(id);
-              const blk = this.lowerBlock(cc.statements);
-              fallLive = blk.terminated ? null : new Set(this.liveOwned);
-              lastClauseFellThrough = !blk.terminated;
-              cases.push({
-                values: pendingValues,
-                body: blk.stmts,
-                fallthrough: !blk.terminated && ci < clauses.length - 1,
-              });
-              pendingValues = [];
-            } else {
-              hasDefault = true;
-              this.liveOwned = new Set(preLive);
-              if (fallLive) for (const id of fallLive) this.liveOwned.add(id);
-              const blk = this.lowerBlock(clause.statements);
-              fallLive = blk.terminated ? null : new Set(this.liveOwned);
-              lastClauseFellThrough = !blk.terminated;
-              if (pendingValues.length > 0) {
-                cases.push({
-                  values: pendingValues,
-                  body: [],
-                  fallthrough: true,
-                });
-                pendingValues = [];
-              }
-              cases.push({
-                values: [],
-                body: blk.stmts,
-                fallthrough: !blk.terminated && ci < clauses.length - 1,
-                isDefault: true,
-              });
             }
-          }
-          return finalizeSwitch(disc, cases, pendingValues, preLive, fallLive, hasDefault, lastClauseFellThrough);
-        }
-
-        // Non-const case expressions or non-integer/bool/strLit discriminant:
-        // Evaluate `case` expressions sequentially with short-circuiting into `__sw_idx`,
-        // then dispatch via a pure integer `switch (__sw_idx)` preserving exact fallthrough & `break`.
-        const i32T = numT("i32");
-        let discRef = this.materializeCopy(disc, out, "__sw_disc");
-        const idxSlot = this.allocSlot("__sw_idx", i32T, false, false);
-        out.push({ k: "let", slot: idxSlot.id, ty: i32T, init: { k: "lit", ty: i32T, value: -1 } });
-        const idxVar: IrExpr = { k: "var", ty: i32T, slot: idxSlot.id };
-        const notMatchedCond = (pos: IrPos): IrExpr => ({
-          k: "bin",
-          ty: BOOL_T,
-          op: "===",
-          left: idxVar,
-          right: { k: "lit", ty: i32T, value: -1 },
-          checked: false,
-          pos,
-        });
-
-        const mergedTestLive = new Set<IrSlotId>(this.liveOwned);
-        let defIdx = -1;
-        const caseWant =
-          disc.ty.k === "num"
-            ? disc.ty
-            : disc.ty.k === "option" && disc.ty.inner.k === "num"
-              ? disc.ty.inner
-              : undefined;
-        const loweredCases: {
-          readonly ci: number;
-          readonly cc: ts.CaseClause;
-          readonly testBody: IrStmt[];
-          readonly val: IrExpr;
-        }[] = [];
-        for (let ci = 0; ci < clauses.length; ci++) {
-          const clause = clauses[ci]!;
-          if (clause.kind === SyntaxKind.DefaultClause) {
-            defIdx = ci;
-            continue;
-          }
-          const cc = clause as ts.CaseClause;
-          const testBody: IrStmt[] = [];
-          const cDeferred: IrDropStmt[] = [];
-          const rawVal = this.flushDeferredPreserving(
-            this.lowerExpr(cc.expression, false, caseWant, testBody, cDeferred),
-            cDeferred,
-            testBody,
-          );
-          const val: IrExpr =
-            rawVal.k === "lit" ? { k: "lit", ty: rawVal.ty, value: rawVal.value } : rawVal;
-          loweredCases.push({ ci, cc, testBody, val });
-          for (const id of this.liveOwned) mergedTestLive.add(id);
-        }
-        // Snapshot mutable discriminant `var` (including narrowed option/taggedKind projections) before case checks if any case mutates state or compares against the same slot.
-        const discSlotId = this.rootVarSlotOf(discRef);
-        if (discSlotId !== undefined) {
-          if (
-            loweredCases.some(
-              (c) =>
-                this.stmtsMayMutate(c.testBody) ||
-                this.mayMutateState(c.val) ||
-                this.rootVarSlotOf(c.val) === discSlotId,
-            )
-          ) {
-            discRef = this.snapshotCopy(discRef, out, "__sw_disc");
+            pendingValues.push(this.coerceExpr(rawVal, disc.ty, out));
+            if (cc.statements.length === 0) continue; // grouped case labels
+            this.liveOwned = new Set(preLive);
+            if (fallLive) for (const id of fallLive) this.liveOwned.add(id);
+            const blk = this.lowerBlock(cc.statements);
+            fallLive = blk.terminated ? null : new Set(this.liveOwned);
+            lastClauseFellThrough = !blk.terminated;
+            cases.push({
+              values: pendingValues,
+              body: blk.stmts,
+              fallthrough: !blk.terminated && ci < clauses.length - 1,
+            });
+            pendingValues = [];
+          } else {
+            hasDefault = true;
+            this.liveOwned = new Set(preLive);
+            if (fallLive) for (const id of fallLive) this.liveOwned.add(id);
+            const blk = this.lowerBlock(clause.statements);
+            fallLive = blk.terminated ? null : new Set(this.liveOwned);
+            lastClauseFellThrough = !blk.terminated;
+            if (pendingValues.length > 0) {
+              cases.push({ values: pendingValues, body: [], fallthrough: true });
+              pendingValues = [];
+            }
+            cases.push({
+              values: [],
+              body: blk.stmts,
+              fallthrough: !blk.terminated && ci < clauses.length - 1,
+              isDefault: true,
+            });
           }
         }
-        for (const c of loweredCases) {
-          const cmp = this.lowerEqualityExpr(discRef, c.val, true, this.pos(c.cc.expression), c.testBody);
-          c.testBody.push({
-            k: "if",
-            cond: cmp,
-            then: [{ k: "assign", slot: idxSlot.id, ty: i32T, value: { k: "lit", ty: i32T, value: c.ci } }],
-          });
-          out.push({ k: "if", cond: notMatchedCond(this.pos(c.cc)), then: c.testBody });
+        if (pendingValues.length > 0) {
+          cases.push({ values: pendingValues, body: [], fallthrough: false });
+          lastClauseFellThrough = true;
+          const combined = new Set(preLive);
+          if (fallLive) for (const id of fallLive) combined.add(id);
+          fallLive = combined;
         }
-        if (defIdx >= 0) {
-          out.push({
-            k: "if",
-            cond: notMatchedCond(this.pos(clauses[defIdx]!)),
-            then: [{ k: "assign", slot: idxSlot.id, ty: i32T, value: { k: "lit", ty: i32T, value: defIdx } }],
-          });
-        }
-
-        const preLive = new Set(mergedTestLive);
-        let fallLive: Set<IrSlotId> | null = null;
-        const cases: IrSwitchCase[] = [];
-        let pendingValues: IrExpr[] = [];
-        let lastClauseFellThrough = false;
-        const hasDefault = defIdx >= 0;
-
-        for (let ci = 0; ci < clauses.length; ci++) {
-          const clause = clauses[ci]!;
-          pendingValues.push({ k: "lit", ty: i32T, value: ci });
-          if (clause.statements.length === 0 && ci < clauses.length - 1) continue;
-          this.liveOwned = new Set(preLive);
-          if (fallLive) for (const id of fallLive) this.liveOwned.add(id);
-          const blk = this.lowerBlock(clause.statements);
-          fallLive = blk.terminated ? null : new Set(this.liveOwned);
-          lastClauseFellThrough = !blk.terminated;
-          cases.push({
-            values: pendingValues,
-            body: blk.stmts,
-            fallthrough: !blk.terminated && ci < clauses.length - 1,
-          });
-          pendingValues = [];
-        }
-        return finalizeSwitch(idxVar, cases, pendingValues, preLive, fallLive, hasDefault, lastClauseFellThrough);
+        this.controls.pop();
+        const mergedLive = new Set<IrSlotId>();
+        if (fallLive) for (const id of fallLive) mergedLive.add(id);
+        for (const bl of ctrl.breakLives) for (const id of bl) mergedLive.add(id);
+        if (!hasDefault) for (const id of preLive) mergedLive.add(id);
+        this.liveOwned = mergedLive;
+        out.push({ k: "switch", disc, cases });
+        return { terminated: hasDefault && !lastClauseFellThrough && ctrl.breakLives.length === 0 };
       }
 
       case SyntaxKind.BreakStatement: {
@@ -1981,6 +1671,7 @@ class FnLowerer {
 
     // `void x;` -> evaluate if side-effecting, drop if owned temporary; plain local variable read is a no-op!
     if (inner.kind === SyntaxKind.VoidExpression) {
+      if (isFnTop) this.inLeadingContract = false;
       const op = unwrapParens((inner as ts.VoidExpression).expression);
       if (op.kind === SyntaxKind.Identifier && this.lookupSlot((op as ts.Identifier).text)) {
         return { terminated: false };
@@ -2013,10 +1704,12 @@ class FnLowerer {
           }
         }
         out.push({ k: "requires", cond, checked: true, pos: this.pos(call), range: this.range(call) });
+        if (isFnTop && this.inLeadingContract) this.leadingContractEnd = out.length;
         return { terminated: false };
       }
       if (coreName === "invariant") {
         // Loop invariants are elevated onto IR loop nodes by `extractLoopInvariants`.
+        if (isFnTop) this.inLeadingContract = false;
         return { terminated: false };
       }
       if (coreName === "ensures" && isFnTop) {
@@ -2024,6 +1717,7 @@ class FnLowerer {
         return { terminated: false };
       }
       if (coreName === "panic") {
+        if (isFnTop) this.inLeadingContract = false;
         const msgArg = call.arguments[0];
         const msgInner = msgArg ? unwrapParens(msgArg) : undefined;
         const message =
@@ -2036,6 +1730,8 @@ class FnLowerer {
         return { terminated: true };
       }
     }
+
+    if (isFnTop) this.inLeadingContract = false;
 
     // Statement-level assignments & ++/--
     if (inner.kind === SyntaxKind.BinaryExpression) {
@@ -2300,164 +1996,57 @@ class FnLowerer {
     return cur;
   }
 
-  private lowerModuleConstExpr(
-    expr: Node,
-    ty: StrictType | undefined,
-    out: IrStmt[],
-    seen: Set<ts.VariableDeclaration>,
-    usePos: IrPos,
-  ): IrExpr {
-    const finish = (e: IrExpr): IrExpr => (ty ? this.coerceExpr(e, ty, out) : e);
-    const init = unwrapConstExpr(expr);
-    const lit = isSimpleLiteralExpr(init);
-    if (lit) {
-      const value = parseLitValue(lit.raw, lit.negated, lit.isBigInt);
-      const litTy =
-        ty?.k === "num"
-          ? ty
-          : ty?.k === "option" && ty.inner.k === "num"
-            ? ty.inner
-            : lit.isBigInt
-              ? typeof value === "bigint" && value > I64_MAX
-                ? numT("u64")
-                : numT("i64")
-              : F64_T;
-      return finish({ k: "lit", ty: litTy, value });
-    }
-    if (init.kind === SyntaxKind.TrueKeyword) return finish({ k: "lit", ty: BOOL_T, value: true });
-    if (init.kind === SyntaxKind.FalseKeyword) return finish({ k: "lit", ty: BOOL_T, value: false });
-    if (init.kind === SyntaxKind.NullKeyword) return finish({ k: "lit", ty: NULL_T, value: null });
-    if (init.kind === SyntaxKind.StringLiteral || init.kind === SyntaxKind.NoSubstitutionTemplateLiteral) {
-      const text = (init as ts.StringLiteral).text;
-      return finish({ k: "lit", ty: strLitT(text), value: text });
-    }
-    if (init.kind === SyntaxKind.Identifier) {
-      const id = init as ts.Identifier;
-      if (id.text === "undefined") {
-        return finish({ k: "lit", ty: UNDEF_T, value: undefined });
-      }
-      return this.lowerModuleConst(id, ty, out, seen, usePos);
-    }
-    if (init.kind === SyntaxKind.PropertyAccessExpression) {
-      const pa = init as ts.PropertyAccessExpression;
-      const base = unwrapParens(pa.expression);
-      const prop = pa.name.text;
-      if (isAmbientDefaultLibIdInHost(this.host, base, "Math") && ALLOWED_MATH_CONSTS.has(prop)) {
-        return finish({ k: "lit", ty: F64_T, value: MATH_CONST_VALUES[prop]! });
-      }
-      if (isAmbientDefaultLibIdInHost(this.host, base, "Number") && ALLOWED_NUMBER_CONSTS.has(prop)) {
-        return finish({ k: "lit", ty: F64_T, value: NUMBER_CONST_VALUES[prop]! });
-      }
-    }
-    if (init.kind === SyntaxKind.CallExpression) {
-      const ce = init as ts.CallExpression;
-      const callee = unwrapParens(ce.expression);
-      const coreName =
-        callee.kind === SyntaxKind.Identifier || callee.kind === SyntaxKind.PropertyAccessExpression
-          ? this.resolveCoreName(callee)
-          : undefined;
-      if (coreName && NUM_TYPE_SET.has(coreName) && ce.arguments.length === 1) {
-        const to = coreName as NumType;
-        const arg = unwrapConstExpr(ce.arguments[0]!);
-        const argLit = isSimpleLiteralExpr(arg);
-        if (argLit) {
-          const rawVal = parseLitValue(argLit.raw, argLit.negated, argLit.isBigInt);
-          const inRangeExact =
-            checkNumericLiteralRange(to, argLit.raw, argLit.negated, argLit.isBigInt) === undefined ||
-            (!argLit.isBigInt &&
-              isBigIntNum(to) &&
-              typeof rawVal === "number" &&
-              Number.isInteger(rawVal) &&
-              checkNumericLiteralRange(to, `${BigInt(rawVal)}n`, false, true) === undefined) ||
-            (argLit.isBigInt &&
-              !isBigIntNum(to) &&
-              !isFloatNum(to) &&
-              typeof rawVal === "bigint" &&
-              checkNumericLiteralRange(to, rawVal < 0n ? `${-rawVal}` : `${rawVal}`, rawVal < 0n, false) === undefined);
-          if (inRangeExact) {
-            const coerced = isBigIntNum(to)
-              ? typeof rawVal === "bigint"
-                ? rawVal
-                : BigInt(rawVal)
-              : to === "f32"
-                ? Math.fround(Number(rawVal))
-                : Number(rawVal);
-            return finish({ k: "lit", ty: numT(to), value: coerced });
+  private lookupModuleConstDecl(id: ts.Identifier): ts.VariableDeclaration | undefined {
+    const sym = this.host.getSymbolAtLocation(id);
+    const resolved = sym ? this.host.resolveAliased(sym) : undefined;
+    return resolved?.declarations
+      .map((d) => d.resolve())
+      .find((d): d is ts.VariableDeclaration => d?.kind === SyntaxKind.VariableDeclaration);
+  }
+
+  private constEvalEnv(seen = new Set<ts.VariableDeclaration>()): ConstExprEvalEnv {
+    return {
+      resolveCoreName: (n) => resolveCoreNameInHost(this.host, this.ta, n),
+      isAmbientDefaultLibId: (n, expected) => isAmbientDefaultLibIdInHost(this.host, n, expected),
+      resolveModuleConst: (id, targetTy) => {
+        const vd = this.lookupModuleConstDecl(id);
+        if (!vd || seen.has(vd)) return undefined;
+        const ownTy = this.moduleConstTypes.get(vd) ?? targetTy;
+        let val = this.moduleConstValues.get(vd);
+        if (!val && vd.initializer) {
+          seen.add(vd);
+          try {
+            val = evaluateConstExprAst(this.constEvalEnv(seen), vd.initializer, ownTy);
+          } finally {
+            seen.delete(vd);
           }
-          const srcTy: StrictType = argLit.isBigInt
-            ? typeof rawVal === "bigint" && rawVal > I64_MAX
-              ? numT("u64")
-              : numT("i64")
-            : F64_T;
-          const castExpr: IrExpr = {
-            k: "cast",
-            ty: numT(to),
-            from: srcTy,
-            to,
-            expr: { k: "lit", ty: srcTy, value: rawVal },
-            checked: true,
-            pos: usePos,
-          };
-          return finish(castExpr);
         }
-        const innerVal = this.lowerModuleConstExpr(arg, undefined, out, seen, usePos);
-        const checked = !(innerVal.ty.k === "num" && innerVal.ty.name === to);
-        const castExpr: IrExpr = {
-          k: "cast",
-          ty: numT(to),
-          from: innerVal.ty,
-          to,
-          expr: innerVal,
-          checked,
-          pos: usePos,
-        };
-        return finish(castExpr);
+        return ownTy ? { ty: ownTy, val } : undefined;
+      },
+      allowUntypedBigInt: true,
+    };
+  }
+
+  private constValToIrExpr(v: ModuleConstValue, out: IrStmt[], usePos: IrPos): IrExpr {
+    switch (v.k) {
+      case "lit":
+        return { k: "lit", ty: v.ty, value: v.value };
+      case "cast": {
+        const inner = this.constValToIrExpr(v.expr, out, usePos);
+        const checked = !(inner.ty.k === "num" && inner.ty.name === v.to);
+        return { k: "cast", ty: v.ty, from: inner.ty, to: v.to, expr: inner, checked, pos: usePos };
       }
-    }
-    if (init.kind === SyntaxKind.ObjectLiteralExpression) {
-      const ol = init as ts.ObjectLiteralExpression;
-      const innerTy = ty?.k === "option" ? ty.inner : ty;
-      const targetRec =
-        innerTy?.k === "record"
-          ? innerTy
-          : innerTy?.k === "taggedUnion"
-            ? (() => {
-                for (const p of ol.properties) {
-                  if (p.kind === SyntaxKind.PropertyAssignment && getStaticPropName(p.name) === "kind") {
-                    const vInner = unwrapConstExpr((p as ts.PropertyAssignment).initializer);
-                    if (vInner.kind === SyntaxKind.StringLiteral) {
-                      const vr = innerTy.variants.find((v) => v.tag === (vInner as ts.StringLiteral).text);
-                      if (vr) return { k: "record" as const, fields: vr.fields, ownedStruct: false };
-                    }
-                  }
-                }
-                return undefined;
-              })()
-            : undefined;
-      const fields: { readonly name: string; readonly value: IrExpr }[] = [];
-      for (const prop of ol.properties) {
-        if (prop.kind === SyntaxKind.PropertyAssignment) {
-          const pa = prop as ts.PropertyAssignment;
-          const name = getStaticPropName(pa.name)!;
-          const fTy = targetRec?.fields.find((f) => f.name === name)?.type;
-          fields.push({ name, value: this.lowerModuleConstExpr(pa.initializer, fTy, out, seen, usePos) });
-        } else if (prop.kind === SyntaxKind.ShorthandPropertyAssignment) {
-          const sp = prop as ts.ShorthandPropertyAssignment;
-          const name = (sp.name as ts.Identifier).text;
-          const fTy = targetRec?.fields.find((f) => f.name === name)?.type;
-          fields.push({ name, value: this.lowerModuleConstExpr(sp.name, fTy, out, seen, usePos) });
-        }
-      }
-      fields.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-      const recTy: StrictType =
-        targetRec ?? {
-          k: "record",
-          fields: fields.map((f) => ({ name: f.name, type: f.value.ty, readonly: true })),
-          ownedStruct: false,
+      case "rec":
+        return {
+          k: "recordLit",
+          ty: v.ty,
+          fields: v.fields.map((f) => {
+            const rawField = this.constValToIrExpr(f.value, out, usePos);
+            const fTy = v.ty.k === "record" ? v.ty.fields.find((tf) => tf.name === f.name)?.type : undefined;
+            return { name: f.name, value: fTy ? this.coerceExpr(rawField, fTy, out) : rawField };
+          }),
         };
-      return finish({ k: "recordLit", ty: recTy, fields });
     }
-    throw new Error(`ir-lower: unsupported module constant initializer at ${this.sf.fileName}:${usePos.line}`);
   }
 
   private lowerModuleConst(
@@ -2467,22 +2056,26 @@ class FnLowerer {
     seen = new Set<ts.VariableDeclaration>(),
     usePos: IrPos = this.pos(id),
   ): IrExpr {
-    const sym = this.host.getSymbolAtLocation(id);
-    const resolved = sym ? this.host.resolveAliased(sym) : undefined;
-    const vd = resolved?.declarations
-      .map((d) => d.resolve())
-      .find((d): d is ts.VariableDeclaration => d?.kind === SyntaxKind.VariableDeclaration);
+    const vd = this.lookupModuleConstDecl(id);
     if (!vd?.initializer || seen.has(vd)) {
       throw new Error(`ir-lower: unlowerable module constant '${id.text}' at ${this.sf.fileName}:${usePos.line}`);
     }
     const ownTy = this.moduleConstTypes.get(vd) ?? ty;
-    seen.add(vd);
-    try {
-      const val = this.lowerModuleConstExpr(vd.initializer, ownTy, out, seen, usePos);
-      return ty ? this.coerceExpr(val, ty, out) : val;
-    } finally {
-      seen.delete(vd);
+    let val = this.moduleConstValues.get(vd);
+    if (!val) {
+      seen.add(vd);
+      try {
+        val = evaluateConstExprAst(this.constEvalEnv(seen), vd.initializer, ownTy);
+      } finally {
+        seen.delete(vd);
+      }
     }
+    if (!val) {
+      throw new Error(`ir-lower: unsupported module constant initializer at ${this.sf.fileName}:${usePos.line}`);
+    }
+    const raw = this.constValToIrExpr(val, out, usePos);
+    const ownCoerced = ownTy ? this.coerceExpr(raw, ownTy, out) : raw;
+    return ty ? this.coerceExpr(ownCoerced, ty, out) : ownCoerced;
   }
 
   private lowerExpr(
@@ -2885,6 +2478,22 @@ class FnLowerer {
     };
   }
 
+  private lowerOptVsNullish(
+    target: IrExpr,
+    optNullish: "null" | "undefined",
+    nullishKind: "null" | "undefined",
+    isEq: boolean,
+    pos: IrPos,
+    out: IrStmt[],
+  ): IrExpr {
+    if (optNullish !== nullishKind) {
+      if (!this.isCheapPureExpr(target)) out.push({ k: "expr", expr: target });
+      return { k: "lit", ty: BOOL_T, value: !isEq };
+    }
+    const isSome: IrExpr = { k: "optionIsSome", ty: BOOL_T, target };
+    return isEq ? { k: "un", ty: BOOL_T, op: "!", expr: isSome, checked: false, pos } : isSome;
+  }
+
   private lowerEqualityExpr(
     left: IrExpr,
     right: IrExpr,
@@ -2894,26 +2503,33 @@ class FnLowerer {
     range?: IrRange,
   ): IrExpr {
     const isNullish = (t: StrictType): boolean => t.k === "null" || t.k === "undefined";
+    const mkBin = (op: "===" | "!==" | "&&" | "||", l: IrExpr, r: IrExpr): IrExpr => ({
+      k: "bin",
+      ty: BOOL_T,
+      op,
+      left: l,
+      right: r,
+      checked: false,
+      pos,
+    });
+    const mkNot = (e: IrExpr): IrExpr => ({ k: "un", ty: BOOL_T, op: "!", expr: e, checked: false, pos });
+
     if (isNullish(left.ty) && isNullish(right.ty)) {
       if (!this.isCheapPureExpr(left)) out.push({ k: "expr", expr: left });
       if (!this.isCheapPureExpr(right)) out.push({ k: "expr", expr: right });
       return { k: "lit", ty: BOOL_T, value: (left.ty.k === right.ty.k) === isEq };
     }
-    if (left.ty.k === "option" && isNullish(right.ty)) {
-      if (left.ty.nullish !== right.ty.k) {
-        if (!this.isCheapPureExpr(left)) out.push({ k: "expr", expr: left });
-        return { k: "lit", ty: BOOL_T, value: !isEq };
-      }
-      const isSome: IrExpr = { k: "optionIsSome", ty: BOOL_T, target: left };
-      return isEq ? { k: "un", ty: BOOL_T, op: "!", expr: isSome, checked: false, pos } : isSome;
-    }
-    if (right.ty.k === "option" && isNullish(left.ty)) {
-      if (right.ty.nullish !== left.ty.k) {
-        if (!this.isCheapPureExpr(right)) out.push({ k: "expr", expr: right });
-        return { k: "lit", ty: BOOL_T, value: !isEq };
-      }
-      const isSome: IrExpr = { k: "optionIsSome", ty: BOOL_T, target: right };
-      return isEq ? { k: "un", ty: BOOL_T, op: "!", expr: isSome, checked: false, pos } : isSome;
+    if ((left.ty.k === "option" && isNullish(right.ty)) || (right.ty.k === "option" && isNullish(left.ty))) {
+      const opt = left.ty.k === "option" ? left : right;
+      const nul = left.ty.k === "option" ? right : left;
+      return this.lowerOptVsNullish(
+        opt,
+        (opt.ty as Extract<StrictType, { readonly k: "option" }>).nullish,
+        nul.ty.k as "null" | "undefined",
+        isEq,
+        pos,
+        out,
+      );
     }
     if (left.ty.k === "option" && right.ty.k === "option") {
       const lRef = this.materializeCopy(left, out, "__eq_l");
@@ -2928,64 +2544,13 @@ class FnLowerer {
         pos,
         out,
       );
-      if (isEq) {
-        if (sameNullish) {
-          return {
-            k: "bin",
-            ty: BOOL_T,
-            op: "&&",
-            left: { k: "bin", ty: BOOL_T, op: "===", left: lSome, right: rSome, checked: false, pos },
-            right: {
-              k: "bin",
-              ty: BOOL_T,
-              op: "||",
-              left: { k: "un", ty: BOOL_T, op: "!", expr: lSome, checked: false, pos },
-              right: valCmp,
-              checked: false,
-              pos,
-            },
-            checked: false,
-            pos,
-          };
-        }
-        return {
-          k: "bin",
-          ty: BOOL_T,
-          op: "&&",
-          left: { k: "bin", ty: BOOL_T, op: "&&", left: lSome, right: rSome, checked: false, pos },
-          right: valCmp,
-          checked: false,
-          pos,
-        };
-      }
-      if (sameNullish) {
-        return {
-          k: "bin",
-          ty: BOOL_T,
-          op: "||",
-          left: { k: "bin", ty: BOOL_T, op: "!==", left: lSome, right: rSome, checked: false, pos },
-          right: { k: "bin", ty: BOOL_T, op: "&&", left: lSome, right: valCmp, checked: false, pos },
-          checked: false,
-          pos,
-        };
-      }
-      return {
-        k: "bin",
-        ty: BOOL_T,
-        op: "||",
-        left: {
-          k: "bin",
-          ty: BOOL_T,
-          op: "||",
-          left: { k: "un", ty: BOOL_T, op: "!", expr: lSome, checked: false, pos },
-          right: { k: "un", ty: BOOL_T, op: "!", expr: rSome, checked: false, pos },
-          checked: false,
-          pos,
-        },
-        right: valCmp,
-        checked: false,
-        pos,
-      };
+      const tagCond = sameNullish
+        ? mkBin(isEq ? "===" : "!==", lSome, rSome)
+        : isEq
+          ? mkBin("&&", lSome, rSome)
+          : mkBin("||", mkNot(lSome), mkNot(rSome));
+      const bodyCond = !sameNullish ? valCmp : isEq ? mkBin("||", mkNot(lSome), valCmp) : mkBin("&&", lSome, valCmp);
+      return mkBin(isEq ? "&&" : "||", tagCond, bodyCond);
     }
     if (left.ty.k === "option" || right.ty.k === "option") {
       const lRef = this.materializeCopy(left, out, "__eq_l");
@@ -3001,17 +2566,7 @@ class FnLowerer {
         pos,
         out,
       );
-      return isEq
-        ? { k: "bin", ty: BOOL_T, op: "&&", left: isSome, right: valCmp, checked: false, pos }
-        : {
-            k: "bin",
-            ty: BOOL_T,
-            op: "||",
-            left: { k: "un", ty: BOOL_T, op: "!", expr: isSome, checked: false, pos },
-            right: valCmp,
-            checked: false,
-            pos,
-          };
+      return isEq ? mkBin("&&", isSome, valCmp) : mkBin("||", mkNot(isSome), valCmp);
     }
     return this.lowerScalarEq(left, right, isEq, pos, out, range);
   }
@@ -3044,12 +2599,7 @@ class FnLowerer {
       slot && slotTy?.k === "option"
         ? { k: "var", ty: slot.ty, slot: slot.id }
         : this.lowerReceiver(optInner, out, deferred);
-    if (optTy.nullish !== nullishKind) {
-      if (!this.isCheapPureExpr(target)) out.push({ k: "expr", expr: target });
-      return { k: "lit", ty: BOOL_T, value: !isEq };
-    }
-    const isSome: IrExpr = { k: "optionIsSome", ty: BOOL_T, target };
-    return isEq ? { k: "un", ty: BOOL_T, op: "!", expr: isSome, checked: false, pos: this.pos(bin) } : isSome;
+    return this.lowerOptVsNullish(target, optTy.nullish, nullishKind, isEq, this.pos(bin), out);
   }
 
   private tryLowerResultKindCmp(
@@ -4243,6 +3793,7 @@ function lowerCheckedProgramToIrInner(
       finalIrNameByKey,
       cfnWrapperNameByIrName,
       entry.strict.moduleConstTypes,
+      entry.strict.moduleConstValues,
       externallyCallable,
     ).lower();
     fns.push(fn);

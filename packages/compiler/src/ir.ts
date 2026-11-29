@@ -536,6 +536,8 @@ export interface IrFn {
   /** Every `using` Resource slot in this function; backends unwind in static LIFO order interleaved with `ownedSlots`. */
   readonly resourceSlots?: readonly IrResourceSlot[];
   readonly ensures: readonly IrEnsures[];
+  /** Exclusive end index in `body` of contiguous leading `requires` and their `fromContract` pre-statements. */
+  readonly leadingContractEnd?: number;
   readonly body: readonly IrStmt[];
 }
 

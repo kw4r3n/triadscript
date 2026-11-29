@@ -37,7 +37,7 @@ import {
   type ParsedFnSig,
   type StrictCheckContext,
 } from "./strict-context.ts";
-import { isValidOptionInner, resolveModuleConstType } from "./strict-resolve.ts";
+import { evalSwitchCaseConst, isDirectSwitchType, isValidOptionInner, resolveModuleConstType } from "./strict-resolve.ts";
 import {
   BOOL_T,
   ERR_T,
@@ -1009,9 +1009,13 @@ function checkExprInner(env: BodyCheckEnv, node: Node, want: StrictType | undefi
     }
     case SyntaxKind.ArrowFunction:
     case SyntaxKind.FunctionExpression:
-      if (env.ctx.hasRtCapabilityType(node, env.layer)) return ERR_T;
-      env.ctx.emitStrict("E4003", errSite(env, node), "Closures and function expressions are not supported in strict/rt");
-      return ERR_T;
+      return env.ctx.emitStrictUnlessRtCap(
+        node,
+        env.layer,
+        "E4003",
+        errSite(env, node),
+        "Closures and function expressions are not supported in strict/rt",
+      );
     case SyntaxKind.ArrayLiteralExpression:
       env.ctx.emitStrict("E4002", errSite(env, node), "Array literals are managed-only and not allowed in strict/rt; use Vec");
       return ERR_T;
@@ -1026,9 +1030,13 @@ function checkExprInner(env: BodyCheckEnv, node: Node, want: StrictType | undefi
     case SyntaxKind.DeleteExpression:
     case SyntaxKind.ThisKeyword:
     case SyntaxKind.SuperKeyword:
-      if (env.ctx.hasRtCapabilityType(node, env.layer)) return ERR_T;
-      env.ctx.emitStrict("E4002", errSite(env, node), "Managed-only expression is not allowed in strict/rt");
-      return ERR_T;
+      return env.ctx.emitStrictUnlessRtCap(
+        node,
+        env.layer,
+        "E4002",
+        errSite(env, node),
+        "Managed-only expression is not allowed in strict/rt",
+      );
     default:
       env.ctx.emitStrict("E4002", errSite(env, node), "Unsupported expression syntax in strict/rt");
       return ERR_T;
@@ -1303,15 +1311,13 @@ function checkSwitchStmt(env: BodyCheckEnv, sw: ts.SwitchStatement): void {
     discTy.k !== "error" &&
     discTy.k !== "never" &&
     !(env.isTemplate && containsTParam(discTy)) &&
-    discBase.k !== "null" &&
-    discBase.k !== "undefined" &&
-    !isEquatableScalarStrictType(discBase)
+    !isDirectSwitchType(discTy)
   ) {
     discValid = false;
     env.ctx.emitStrict(
       "E4002",
       errSite(env, discExpr),
-      `Switch discriminant of type '${formatStrictType(discTy)}' is not supported in strict/rt; only scalars, Handle<T>, ArenaBuf<T>, and their Option types are allowed`,
+      `Switch discriminant of type '${formatStrictType(discTy)}' is not supported in strict/rt; only integer, boolean, and string literal types are allowed`,
     );
   }
   const caseWant = discBase.k === "num" ? discBase : undefined;
@@ -1333,37 +1339,40 @@ function checkSwitchStmt(env: BodyCheckEnv, sw: ts.SwitchStatement): void {
       }
     }
   }
-  const allCaseExprMutatesKind =
-    kindVarName !== undefined &&
-    sw.caseBlock.clauses.some((cl) => {
-      if (cl.kind !== SyntaxKind.CaseClause) return false;
-      const m = new Set<string>();
-      collectAssignedIdentNames((cl as ts.CaseClause).expression, m);
-      return m.has(kindVarName);
-    });
   const matchedTags = new Set<string>();
   let pendingTags: string[] = [];
   let pendingGroupValid = true;
   let prevCanFallthrough = false;
   let fallthroughMutated = new Set<string>();
-  let kindMutatedByCaseExpr = false;
   const switchMutated = new Set<string>();
   const breakTarget: JumpTarget = { minScopeIdx: env.scopes.length, mutated: new Set() };
   env.breakTargets.push(breakTarget);
+  const clauses = sw.caseBlock.clauses;
   try {
-    for (const clause of sw.caseBlock.clauses) {
+    for (let ci = 0; ci < clauses.length; ci++) {
+      const clause = clauses[ci]!;
+      const isLastClause = ci === clauses.length - 1;
       if (clause.kind === SyntaxKind.CaseClause) {
         const cc = clause as ts.CaseClause;
         const ct = checkExpr(env, cc.expression, caseWant);
         if (discValid) {
           checkStrictEqualityTypes(env, cc.expression, SyntaxKind.EqualsEqualsEqualsToken, discTy, ct);
+          if (
+            ct.k !== "error" &&
+            !(env.isTemplate && containsTParam(ct)) &&
+            evalSwitchCaseConst(env.ctx, cc.expression, caseWant, env.layer) === undefined
+          ) {
+            env.ctx.emitStrict(
+              "E4002",
+              errSite(env, cc.expression),
+              "Non-constant 'switch' case expressions are not allowed in strict/rt; use 'if' / 'else if' chains",
+            );
+            pendingGroupValid = false;
+          }
         }
         const caseExprMutated = new Set<string>();
         collectAssignedIdentNames(cc.expression, caseExprMutated);
         for (const v of caseExprMutated) switchMutated.add(v);
-        if (kindVarName && caseExprMutated.has(kindVarName)) {
-          kindMutatedByCaseExpr = true;
-        }
         if (kindVarName) {
           if (ct.k === "strLit") {
             if (!pendingTags.includes(ct.value)) pendingTags.push(ct.value);
@@ -1371,14 +1380,10 @@ function checkSwitchStmt(env: BodyCheckEnv, sw: ts.SwitchStatement): void {
             pendingGroupValid = false;
           }
         }
-        if (cc.statements.length === 0) continue; // fallthrough label group
+        if (cc.statements.length === 0) continue; // grouped empty case labels
         pushScope(env);
         for (const v of fallthroughMutated) clearNarrowing(env, v);
-        const canNarrowClause =
-          !prevCanFallthrough &&
-          !kindMutatedByCaseExpr &&
-          pendingGroupValid &&
-          pendingTags.length > 0;
+        const canNarrowClause = !prevCanFallthrough && pendingGroupValid && pendingTags.length > 0;
         if (kindVarName && kindBaseType && canNarrowClause) {
           if (pendingTags.length === 1) {
             const split = narrowTaggedByKind(kindBaseType, pendingTags[0]!);
@@ -1398,8 +1403,14 @@ function checkSwitchStmt(env: BodyCheckEnv, sw: ts.SwitchStatement): void {
         checkBlockStmts(env, cc.statements, false);
         const clauseMutated = popScope(env);
         for (const v of clauseMutated) switchMutated.add(v);
-        // Only exclude tags from `default:` when the clause cannot fall through and had a clean label group.
         const terminates = cc.statements.some((s) => stmtAlwaysTerminates(env, s));
+        if (!terminates && !isLastClause) {
+          env.ctx.emitStrict(
+            "E4002",
+            errSite(env, cc),
+            "Implicit fallthrough from a non-empty 'switch' case is not allowed in strict/rt; end the clause with 'break', 'return', or 'continue'",
+          );
+        }
         if (terminates) {
           prevCanFallthrough = false;
           fallthroughMutated = new Set<string>();
@@ -1416,13 +1427,7 @@ function checkSwitchStmt(env: BodyCheckEnv, sw: ts.SwitchStatement): void {
         pendingGroupValid = true;
         pushScope(env);
         for (const v of fallthroughMutated) clearNarrowing(env, v);
-        if (
-          kindVarName &&
-          kindBaseType &&
-          !prevCanFallthrough &&
-          !allCaseExprMutatesKind &&
-          matchedTags.size > 0
-        ) {
+        if (kindVarName && kindBaseType && !prevCanFallthrough && matchedTags.size > 0) {
           let rem = kindBaseType;
           for (const t of matchedTags) {
             const split = narrowTaggedByKind(rem, t);
@@ -1434,6 +1439,13 @@ function checkSwitchStmt(env: BodyCheckEnv, sw: ts.SwitchStatement): void {
         const clauseMutated = popScope(env);
         for (const v of clauseMutated) switchMutated.add(v);
         const defTerminates = dc.statements.some((s) => stmtAlwaysTerminates(env, s));
+        if (!defTerminates && !isLastClause) {
+          env.ctx.emitStrict(
+            "E4002",
+            errSite(env, dc),
+            "Implicit fallthrough from 'default' into a subsequent 'case' is not allowed in strict/rt; end 'default' with 'break', 'return', or 'continue' or place it last",
+          );
+        }
         if (defTerminates) {
           prevCanFallthrough = false;
           fallthroughMutated = new Set<string>();
@@ -1629,8 +1641,12 @@ function checkStmt(env: BodyCheckEnv, stmt: ts.Statement, isLeadingPrologue: boo
       const rs = stmt as ts.ReturnStatement;
       const retInfo = currentRet(env);
       if (!rs.expression) {
-        if (retInfo.explicit && retInfo.type.k !== "void" && retInfo.type.k !== "error") {
-          env.ctx.emitStrict("E2003", errSite(env, rs), `Missing return value for '${formatStrictType(retInfo.type)}'`);
+        if (retInfo.explicit) {
+          if (retInfo.type.k !== "void" && retInfo.type.k !== "error") {
+            env.ctx.emitStrict("E2003", errSite(env, rs), `Missing return value for '${formatStrictType(retInfo.type)}'`);
+          }
+        } else if (env.retStack.length === 1) {
+          recordInferredReturn(env, VOID_T, rs);
         }
         return;
       }
@@ -1657,12 +1673,22 @@ function checkStmt(env: BodyCheckEnv, stmt: ts.Statement, isLeadingPrologue: boo
       env.ctx.emitStrict("E4002", errSite(env, stmt), "Labeled statements are not supported in strict/rt");
       return;
     case SyntaxKind.FunctionDeclaration:
-      if (env.ctx.hasRtCapabilityType(stmt, env.layer)) return;
-      env.ctx.emitStrict("E4003", errSite(env, stmt), "Nested function declarations are not supported in strict/rt");
+      env.ctx.emitStrictUnlessRtCap(
+        stmt,
+        env.layer,
+        "E4003",
+        errSite(env, stmt),
+        "Nested function declarations are not supported in strict/rt",
+      );
       return;
     case SyntaxKind.ClassDeclaration:
-      if (env.ctx.hasRtCapabilityType(stmt, env.layer)) return;
-      env.ctx.emitStrict("E4002", errSite(env, stmt), "Class declarations are not allowed inside strict/rt functions");
+      env.ctx.emitStrictUnlessRtCap(
+        stmt,
+        env.layer,
+        "E4002",
+        errSite(env, stmt),
+        "Class declarations are not allowed inside strict/rt functions",
+      );
       return;
     default:
       env.ctx.emitStrict("E4002", errSite(env, stmt), "Unsupported statement syntax in strict/rt");

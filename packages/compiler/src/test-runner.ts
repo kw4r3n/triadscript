@@ -5,14 +5,11 @@ import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:f
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { Worker } from "node:worker_threads";
-import { build, buildSync } from "esbuild";
+import { pathToFileURL } from "node:url";
 import { deepEq, type Pos, type TestResult } from "@triad/core";
 export { createAllocBudgetController, type AllocBudgetController } from "@triad/core/internal";
 import {
   TYPE_ONLY_NODE_KINDS,
-  extractStringLiteralKeys,
   getStaticStringLiteral,
   isTriadTsFile,
   rangeOfNode,
@@ -22,12 +19,18 @@ import { dedupeDiagnostics, type Diagnostic } from "./diagnostics.ts";
 import { emitNodeAddonC } from "./emit-c-napi.ts";
 import { emitWasmBundle } from "./emit-c-wasm.ts";
 import { collectModuleSpecifiers, emitManagedJs } from "./emit-managed.ts";
+import {
+  bundleTempCoreSibling,
+  openWorkerChannel,
+  prepareTempCoreModules,
+  renderTempNativeBridgeModule,
+  resolveCompilerSiblingEntry,
+  transpileIfNodeModulesTs,
+} from "./exec-bridge.ts";
 import { lowerCheckedProgramToIr } from "./ir-lower.ts";
-import type { NativeBuildErrorKind } from "./build-cache.ts";
 import {
   NativeBuildError,
   buildNativeAddon,
-  type AllocLeakSite,
   type BuildNativeOptions,
 } from "./native.ts";
 import { checkFilesWithStrict } from "./overlay.ts";
@@ -37,13 +40,18 @@ import {
   hasAnyPtrOrCHandleStrictType,
   type StrictType,
 } from "./strict-types.ts";
+import type {
+  BackendTestRun,
+  BackendTestSnapshot,
+  SerializedWorkerError,
+  TestBackend,
+  TestExecWorkerInput,
+  TestExecWorkerReply,
+} from "./test-exec-worker.ts";
 import {
   SyntaxKind,
   createTsSession,
-  isInsideNodeModules,
   resolvePackageEntryFile,
-  resolveTriadCoreEntry,
-  resolveTriadCoreInternalEntry,
   safeRealpath,
   type Node,
   type SourceFile,
@@ -54,20 +62,13 @@ import {
 import { getTypeAnalyzer } from "./type-analysis.ts";
 import { WasmBuildError, buildWasmBinary, type BuildWasmOptions } from "./wasm-build.ts";
 
-export type TestBackend = "c" | "wasm" | "both";
-
-export interface BackendTestSnapshot {
-  readonly result: TestResult;
-  readonly liveAllocs: number;
-  readonly liveManagedHandles: number;
-  readonly strictInternalLive: number;
-  readonly leakSites?: readonly AllocLeakSite[];
-}
-
-export interface BackendTestRun {
-  readonly snapshots: readonly BackendTestSnapshot[];
-  readonly skipped: number;
-}
+export {
+  bundleTempCoreSibling,
+  prepareTempCoreModules,
+  resolveCompilerSiblingEntry,
+  transpileIfNodeModulesTs,
+};
+export type { BackendTestRun, BackendTestSnapshot, TestBackend };
 
 export interface RunTestFileOptions {
   readonly all?: boolean;
@@ -173,330 +174,9 @@ export function resolveBareSpecifierFrom(spec: string, fromFile: string): string
   return undefined;
 }
 
-const BRIDGE_EXPORTS_TAIL = [
-  'export const checkSliceOverlap = inst[Symbol.for("triad.checkSliceOverlap")];',
-  'export const liveAllocs = inst[Symbol.for("triad.liveAllocs")];',
-  'export const liveManagedHandles = inst[Symbol.for("triad.liveManagedHandles")];',
-  'export const allocStats = inst[Symbol.for("triad.allocStats")];',
-  'export const allocLeakSites = inst[Symbol.for("triad.allocLeakSites")];',
-  'export const setAllocBudget = inst[Symbol.for("triad.setAllocBudget")];',
-  'export const consumeOwnedStruct = inst[Symbol.for("triad.consumeOwnedStruct")];',
-  'export const packHandle = inst[Symbol.for("triad.packHandle")];',
-  'export const unpackHandle = inst[Symbol.for("triad.unpackHandle")];',
-  'export const reclaimRingToken = inst[Symbol.for("triad.reclaimRingToken")];',
-  'export const rtKernel = inst[Symbol.for("triad.rtKernel")];',
-  'export const materializeNative = inst[Symbol.for("triad.materializeNative")];',
-  'export const disposeIfOwned = inst[Symbol.for("triad.disposeIfOwned")];',
-  "export const run = (fn, ...args) => fn(...args);",
-  "let __hostTrapChecker = null;",
-  "export const setHostTrapChecker = (fn) => { __hostTrapChecker = fn; };",
-  "",
-];
-
-function renderNativeBridgeModule(
-  coreUrl: string,
-  coreInternalUrl: string,
-  addonPath: string,
-): string {
-  return [
-    'import { createRequire } from "node:module";',
-    `import { trap } from ${JSON.stringify(coreUrl)};`,
-    `import { registerActiveNativeInstance } from ${JSON.stringify(coreInternalUrl)};`,
-    'const __wInit = globalThis[Symbol.for("triad.workerInit")];',
-    `const __addon = createRequire(import.meta.url)(${JSON.stringify(addonPath)});`,
-    "export const inst = __addon.createInstance({ trap, ...(__wInit && __wInit.trapBusPtr ? { trapBusPtr: __wInit.trapBusPtr } : {}), ...(__wInit && __wInit.containerIdBase ? { containerIdBase: __wInit.containerIdBase } : {}) });",
-    "registerActiveNativeInstance(inst);",
-    ...BRIDGE_EXPORTS_TAIL,
-    'const __nativeCheckTrapBus = inst[Symbol.for("triad.checkTrapBus")];',
-    "export const checkNativeTrapBus = () => __nativeCheckTrapBus();",
-    "export const checkTrapBus = () => { if (__hostTrapChecker) __hostTrapChecker(); else __nativeCheckTrapBus(); };",
-    'export const trapBusPtr = inst[Symbol.for("triad.trapBusPtr")];',
-    'export const retainTrapBus = inst[Symbol.for("triad.retainTrapBus")];',
-    'export const releaseTrapBus = inst[Symbol.for("triad.releaseTrapBus")];',
-    "export const afterAwait = (v) => { checkTrapBus(); return v; };",
-    "",
-  ].join("\n");
-}
-
-function renderWasmBridgeModule(
-  coreUrl: string,
-  coreInternalUrl: string,
-  wasmRuntimeUrl: string,
-  wasmPath: string,
-  schemaPath: string,
-  forceMessagePortRing: boolean,
-): string {
-  return [
-    'import { readFileSync } from "node:fs";',
-    `import { trap } from ${JSON.stringify(coreUrl)};`,
-    `import { registerActiveNativeInstance } from ${JSON.stringify(coreInternalUrl)};`,
-    `import { instantiateWasmModule } from ${JSON.stringify(wasmRuntimeUrl)};`,
-    'const __wInit = globalThis[Symbol.for("triad.workerInit")];',
-    `const __schema = JSON.parse(readFileSync(${JSON.stringify(schemaPath)}, "utf8"));`,
-    `const __bytes = readFileSync(${JSON.stringify(wasmPath)});`,
-    `const __forceMp = ${forceMessagePortRing ? "true" : "Boolean(__wInit && __wInit.forceMessagePortRing)"};`,
-    "export const inst = instantiateWasmModule(__bytes, __schema, { trap, forceMessagePortRing: __forceMp, ...(__wInit && __wInit.containerIdBase ? { containerIdBase: __wInit.containerIdBase } : {}) });",
-    "registerActiveNativeInstance(inst);",
-    ...BRIDGE_EXPORTS_TAIL,
-    "export const checkNativeTrapBus = () => {};",
-    "export const checkTrapBus = () => { if (__hostTrapChecker) __hostTrapChecker(); };",
-    "export const trapBusPtr = 0n;",
-    "export const retainTrapBus = () => 0n;",
-    "export const releaseTrapBus = () => {};",
-    "export const afterAwait = (v) => { checkTrapBus(); return v; };",
-    "",
-  ].join("\n");
-}
-
-function renderJsHostBridgeModule(): string {
-  return [
-    "export const inst = undefined;",
-    "let __hostTrapChecker = null;",
-    "export const setHostTrapChecker = (fn) => { __hostTrapChecker = fn; };",
-    "export const checkNativeTrapBus = () => {};",
-    "export const checkTrapBus = () => { if (__hostTrapChecker) __hostTrapChecker(); };",
-    "export const trapBusPtr = 0n;",
-    "export const retainTrapBus = () => 0n;",
-    "export const releaseTrapBus = () => {};",
-    "export const afterAwait = (v) => { checkTrapBus(); return v; };",
-    "",
-  ].join("\n");
-}
-
-function findTestFfiCalls(host: TsProjectHost, sf: SourceFile): Node[] {
-  const cands: { readonly node: Node; readonly container: Node }[] = [];
-  const deferredElemCands: { readonly node: Node; readonly keyExpr: Node; readonly container: Node }[] = [];
-  const deferredDestructCands: { readonly lhs: Node; readonly rhs: Node }[] = [];
-  const propNameKeys = (name: ts.PropertyName): readonly string[] | undefined => {
-    if (name.kind === SyntaxKind.Identifier) return [(name as ts.Identifier).text];
-    if (name.kind === SyntaxKind.StringLiteral || name.kind === SyntaxKind.NoSubstitutionTemplateLiteral) {
-      return [(name as ts.StringLiteral).text];
-    }
-    if (name.kind === SyntaxKind.ComputedPropertyName) {
-      return extractStringLiteralKeys(host, (name as ts.ComputedPropertyName).expression);
-    }
-    return undefined;
-  };
-  const walk = (n: Node): void => {
-    if (TYPE_ONLY_NODE_KINDS.has(n.kind)) return;
-    if (n.kind === SyntaxKind.PropertyAccessExpression) {
-      const pa = n as ts.PropertyAccessExpression;
-      if (pa.name.text === "ffi") {
-        const reportNode =
-          pa.parent?.kind === SyntaxKind.CallExpression &&
-          (pa.parent as ts.CallExpression).expression === pa
-            ? pa.parent
-            : pa;
-        cands.push({ node: reportNode, container: unwrapParens(pa.expression) });
-      }
-    } else if (n.kind === SyntaxKind.ElementAccessExpression) {
-      const ea = n as ts.ElementAccessExpression;
-      const reportNode =
-        ea.parent?.kind === SyntaxKind.CallExpression &&
-        (ea.parent as ts.CallExpression).expression === ea
-          ? ea.parent
-          : ea;
-      const staticKey = getStaticStringLiteral(ea.argumentExpression);
-      if (staticKey === "ffi") {
-        cands.push({ node: reportNode, container: unwrapParens(ea.expression) });
-      } else if (staticKey === undefined) {
-        deferredElemCands.push({
-          node: reportNode,
-          keyExpr: ea.argumentExpression,
-          container: unwrapParens(ea.expression),
-        });
-      }
-    } else if (n.kind === SyntaxKind.ObjectBindingPattern) {
-      const obp = n as ts.ObjectBindingPattern;
-      const container =
-        obp.parent?.kind === SyntaxKind.VariableDeclaration &&
-        (obp.parent as ts.VariableDeclaration).initializer
-          ? unwrapParens((obp.parent as ts.VariableDeclaration).initializer!)
-          : obp;
-      for (const el of obp.elements) {
-        if (el.propertyName) {
-          const keys = propNameKeys(el.propertyName);
-          if (keys?.includes("ffi")) {
-            cands.push({ node: el, container });
-          }
-        } else if (el.name?.kind === SyntaxKind.Identifier && (el.name as ts.Identifier).text === "ffi") {
-          cands.push({ node: el, container });
-        }
-      }
-    } else if (n.kind === SyntaxKind.BinaryExpression) {
-      const bin = n as ts.BinaryExpression;
-      if (bin.operatorToken.kind === SyntaxKind.EqualsToken) {
-        const lhs = unwrapParens(bin.left);
-        if (lhs.kind === SyntaxKind.ObjectLiteralExpression || lhs.kind === SyntaxKind.ArrayLiteralExpression) {
-          deferredDestructCands.push({ lhs, rhs: unwrapParens(bin.right) });
-        }
-      }
-    }
-    n.forEachChild(walk);
-  };
-  walk(sf);
-  for (const item of deferredElemCands) {
-    if (extractStringLiteralKeys(host, item.keyExpr)?.includes("ffi")) {
-      cands.push({ node: item.node, container: item.container });
-    }
-  }
-  const ta = getTypeAnalyzer(host);
-  const out: Node[] = [];
-  const walkDestructAssignFfi = (lhs: Node, rhsTy: import("./ts-host.ts").Type | undefined): void => {
-    if (!rhsTy) return;
-    const inner = unwrapParens(lhs);
-    if (
-      inner.kind === SyntaxKind.BinaryExpression &&
-      (inner as ts.BinaryExpression).operatorToken.kind === SyntaxKind.EqualsToken
-    ) {
-      walkDestructAssignFfi((inner as ts.BinaryExpression).left, rhsTy);
-      return;
-    }
-    if (inner.kind === SyntaxKind.ObjectLiteralExpression) {
-      const isTest = ta.isTriadTestType(rhsTy);
-      for (const prop of (inner as ts.ObjectLiteralExpression).properties) {
-        if (prop.kind === SyntaxKind.ShorthandPropertyAssignment) {
-          const sp = prop as ts.ShorthandPropertyAssignment;
-          if (isTest && sp.name.kind === SyntaxKind.Identifier && (sp.name as ts.Identifier).text === "ffi") {
-            out.push(sp);
-          }
-        } else if (prop.kind === SyntaxKind.PropertyAssignment) {
-          const pa = prop as ts.PropertyAssignment;
-          const keys = propNameKeys(pa.name);
-          if (!keys) continue;
-          if (isTest && keys.includes("ffi")) {
-            out.push(pa);
-          } else {
-            for (const k of keys) {
-              const sym = host.getPropertyOfType(rhsTy, k);
-              const propTy = sym ? host.getDeclaredSymbolType(sym) : undefined;
-              if (propTy) walkDestructAssignFfi(pa.initializer, propTy);
-            }
-          }
-        }
-      }
-    } else if (inner.kind === SyntaxKind.ArrayLiteralExpression) {
-      const elems = ta.getIterableElementTypes(rhsTy, 0, true);
-      for (let i = 0; i < (inner as ts.ArrayLiteralExpression).elements.length; i++) {
-        const el = (inner as ts.ArrayLiteralExpression).elements[i]!;
-        if (el.kind === SyntaxKind.OmittedExpression) continue;
-        const elemTy = elems[i] ?? elems[0];
-        walkDestructAssignFfi(el.kind === SyntaxKind.SpreadElement ? (el as ts.SpreadElement).expression : el, elemTy);
-      }
-    }
-  };
-  for (const item of deferredDestructCands) {
-    walkDestructAssignFfi(item.lhs, host.getTypeAtLocation(item.rhs));
-  }
-  if (cands.length > 0) {
-    const { types } = host.batchGetTypes(cands.map((c) => c.container));
-    for (let i = 0; i < cands.length; i++) {
-      const t = types[i];
-      if (t && ta.isTriadTestType(t)) out.push(cands[i]!.node);
-    }
-  }
-  return out;
-}
-
-export function transpileIfNodeModulesTs(
-  entryPath: string,
-  outFileName: string,
-  platform: "node" | "neutral",
-  tmpDir: string,
-): string {
-  if (!isTriadTsFile(entryPath) || !isInsideNodeModules(entryPath)) {
-    return pathToFileURL(entryPath).href;
-  }
-  const built = buildSync({
-    entryPoints: [entryPath],
-    bundle: true,
-    format: "esm",
-    target: "es2024",
-    platform,
-    write: false,
-    logLevel: "silent",
-  });
-  const outPath = join(tmpDir, outFileName);
-  writeFileSync(outPath, built.outputFiles[0]!.text, "utf8");
-  return pathToFileURL(outPath).href;
-}
-
-export function resolveCompilerSiblingEntry(baseName: string): string {
-  const selfExt = extname(fileURLToPath(import.meta.url));
-  const cands =
-    selfExt === ".ts"
-      ? [`./${baseName}.ts`, `./${baseName}.js`, `./${baseName}.mjs`]
-      : [`./${baseName}${selfExt}`, `./${baseName}.js`, `./${baseName}.mjs`, `./${baseName}.ts`];
-  return (
-    cands.map((rel) => fileURLToPath(new URL(rel, import.meta.url))).find((p) => existsSync(p)) ??
-    fileURLToPath(new URL(`./${baseName}.ts`, import.meta.url))
-  );
-}
-
-export async function bundleTempCoreSibling(
-  siblingBaseName: string,
-  outFileName: string,
-  coreUrl: string,
-  coreInternalUrl: string,
-  tmpDir: string,
-): Promise<string> {
-  const entryPath = resolveCompilerSiblingEntry(siblingBaseName);
-  const built = await build({
-    entryPoints: [entryPath],
-    bundle: true,
-    format: "esm",
-    target: "es2024",
-    platform: "node",
-    write: false,
-    logLevel: "silent",
-    plugins: [
-      {
-        name: "triad-temp-core-external",
-        setup(pluginBuild) {
-          pluginBuild.onResolve({ filter: /^@triad\/core$/ }, () => ({ path: coreUrl, external: true }));
-          pluginBuild.onResolve({ filter: /^@triad\/core\/internal$/ }, () => ({
-            path: coreInternalUrl,
-            external: true,
-          }));
-        },
-      },
-    ],
-  });
-  const outPath = join(tmpDir, outFileName);
-  writeFileSync(outPath, built.outputFiles[0]!.text, "utf8");
-  return outPath;
-}
-
 export function resolveWasmRuntimeEntry(): string {
   return resolveCompilerSiblingEntry("wasm-runtime");
 }
-
-type SerializedWorkerError =
-  | { readonly errorKind: "native-build" | "wasm-build"; readonly kind: NativeBuildErrorKind; readonly message: string }
-  | { readonly errorKind: "error"; readonly name: string; readonly message: string; readonly stack?: string }
-  | { readonly errorKind: "raw"; readonly value: unknown };
-
-interface TestExecWorkerInput {
-  readonly mode: "js" | "c" | "wasm";
-  readonly backend: TestBackend;
-  readonly all: boolean;
-  readonly entryFile: string;
-  readonly absEntry: string;
-  readonly graphFiles: readonly string[];
-  readonly outUrlByFileEntries: readonly (readonly [string, string])[];
-  readonly coreUrl: string;
-  readonly coreInternalUrl: string;
-  readonly workerUrl: string;
-  readonly spawnHostUrl?: string;
-  readonly nativeUrl?: string;
-  readonly hasNativeRuntime: boolean;
-  readonly forceMessagePortRing: boolean;
-  readonly filter?: string;
-}
-
-type TestExecWorkerReply =
-  | { readonly ok: true; readonly run: BackendTestRun }
-  | { readonly ok: false; readonly err: SerializedWorkerError };
 
 function rehydrateWorkerError(err: SerializedWorkerError): unknown {
   if (err.errorKind === "raw") return err.value;
@@ -511,193 +191,69 @@ function rehydrateWorkerError(err: SerializedWorkerError): unknown {
     : new NativeBuildError(err.kind, err.message);
 }
 
-function renderTestExecWorkerModule(): string {
-  return [
-    'import { parentPort, workerData } from "node:worker_threads";',
-    "",
-    "class TaggedWorkerError extends Error {",
-    "  constructor(payload) {",
-    '    super(payload.errorKind === "raw" ? String(payload.value) : payload.message);',
-    "    this.payload = payload;",
-    "  }",
-    "}",
-    "",
-    "function serializeWorkerError(err) {",
-    "  if (err instanceof TaggedWorkerError) return err.payload;",
-    "  if (err instanceof Error) {",
-    '    return { errorKind: "error", name: err.name, message: err.message, ...(err.stack !== undefined ? { stack: err.stack } : {}) };',
-    "  }",
-    '  return { errorKind: "raw", value: err };',
-    "}",
-    "",
-    "async function executeTestWorker(input) {",
-    "  const { mode, backend, all, entryFile, absEntry, graphFiles, outUrlByFileEntries, coreUrl, coreInternalUrl, workerUrl, spawnHostUrl, nativeUrl, hasNativeRuntime, forceMessagePortRing, filter } = input;",
-    "  const outUrlByFile = new Map(outUrlByFileEntries);",
-    "  const coreMod = await import(coreUrl);",
-    "  const coreInternalMod = await import(coreInternalUrl);",
-    "  let spawnHost;",
-    "  let registeredNativeInst;",
-    "  let nativeMod;",
-    "  try {",
-    "    if (nativeUrl) {",
-    "      try {",
-    "        nativeMod = await import(nativeUrl);",
-    "        registeredNativeInst = nativeMod.inst;",
-    "      } catch (e) {",
-    '        const errName = e && typeof e === "object" ? e.name : undefined;',
-    '        const errKind = e && typeof e === "object" && e.kind === "toolchain" ? "toolchain" : "compile";',
-    "        const msg = e instanceof Error ? e.message : String(e);",
-    '        if (errName === "WasmBuildError") throw new TaggedWorkerError({ errorKind: "wasm-build", kind: errKind, message: msg });',
-    '        if (errName === "NativeBuildError") throw new TaggedWorkerError({ errorKind: "native-build", kind: errKind, message: msg });',
-    '        if (mode === "wasm") throw new TaggedWorkerError({ errorKind: "wasm-build", kind: "compile", message: `Wasm backend: failed to load or instantiate Wasm module: ${msg}` });',
-    '        if (mode === "c") throw new TaggedWorkerError({ errorKind: "native-build", kind: "compile", message: `C backend: failed to load or instantiate Node-API addon: ${msg}` });',
-    "        throw e;",
-    "      }",
-    "    }",
-    "",
-    "    let makeSpawnHost;",
-    "    if (spawnHostUrl) {",
-    "      const { createNodeSpawnHost } = await import(spawnHostUrl);",
-    "      makeSpawnHost = () => createNodeSpawnHost({",
-    "        workerUrl,",
-    "        getInst: () => nativeMod?.inst,",
-    "        getTrapBusPtr: () => nativeMod?.trapBusPtr ?? 0n,",
-    "        retainTrapBus: () => nativeMod?.retainTrapBus() ?? 0n,",
-    "        releaseTrapBus: () => nativeMod?.releaseTrapBus(),",
-    "        checkNativeTrapBus: () => nativeMod?.checkNativeTrapBus(),",
-    "        forceMessagePortRing,",
-    "      });",
-    "    } else {",
-    "      makeSpawnHost = () => {",
-    "        let stopped = false;",
-    "        const failIso = () => coreMod.trap(",
-    '          stopped ? "T008" : "T006",',
-    '          stopped ? "cannot spawn isolate on stopped Spawn host" : "Spawn.isolate requires a statically registered top-level managed function",',
-    "        );",
-    "        return { spawn: { isolate: failIso, isolateWithAlloc: failIso }, checkTrap() { nativeMod?.checkNativeTrapBus?.(); }, async stop() { stopped = true; } };",
-    "      };",
-    "    }",
-    "    spawnHost = makeSpawnHost();",
-    "    let needFreshSpawnHost = false;",
-    "    const getSpawnHost = () => {",
-    "      if (needFreshSpawnHost) {",
-    "        needFreshSpawnHost = false;",
-    "        spawnHost = makeSpawnHost();",
-    "      }",
-    "      return spawnHost;",
-    "    };",
-    "    const stopIsolatesHook = async () => {",
-    "      await spawnHost.stop();",
-    "      needFreshSpawnHost = true;",
-    "    };",
-    "    nativeMod?.setHostTrapChecker(() => spawnHost.checkTrap());",
-    "",
-    "    const normalizeResult = (r) => {",
-    "      if (all) return r;",
-    "      const { file: _f, ...rest } = r;",
-    "      return rest;",
-    "    };",
-    "    const captureSnap = (r) => {",
-    "      const liveAllocs = hasNativeRuntime && nativeMod?.liveAllocs ? nativeMod.liveAllocs() : 0;",
-    "      const liveManagedHandles = hasNativeRuntime && nativeMod?.liveManagedHandles ? nativeMod.liveManagedHandles() : 0;",
-    "      const strictInternalLive = liveAllocs - liveManagedHandles;",
-    "      const leakSites = hasNativeRuntime && nativeMod?.allocLeakSites && (strictInternalLive !== 0 || (liveManagedHandles === 0 && liveAllocs !== 0))",
-    "        ? nativeMod.allocLeakSites()",
-    "        : undefined;",
-    "      return { result: r, liveAllocs, liveManagedHandles, strictInternalLive, ...(leakSites && leakSites.length > 0 ? { leakSites } : {}) };",
-    "    };",
-    "    const budgetCtrl = hasNativeRuntime && nativeMod",
-    "      ? coreInternalMod.createAllocBudgetController(() => nativeMod.allocStats(), (liveLim, totalLim, forbidAny) => nativeMod.setAllocBudget(liveLim, totalLim, forbidAny))",
-    "      : undefined;",
-    "    const makeFfiCap = () => coreInternalMod.createHostFfi();",
-    "    const allocHooks = hasNativeRuntime && nativeMod && budgetCtrl",
-    "      ? {",
-    "          allocStats: () => nativeMod.allocStats(),",
-    "          withAllocBudget: budgetCtrl.withAllocBudget,",
-    '          ...(mode === "c" ? { ffi: makeFfiCap } : {}),',
-    "          spawn: () => getSpawnHost().spawn,",
-    "          stopIsolates: stopIsolatesHook,",
-    "          checkTrapBus: () => spawnHost.checkTrap(),",
-    "          ...(nativeMod.materializeNative ? { materializeNative: nativeMod.materializeNative } : {}),",
-    "          ...(nativeMod.disposeIfOwned ? { disposeIfOwned: nativeMod.disposeIfOwned } : {}),",
-    "        }",
-    "      : {",
-    "          allocStats: () => ({ liveAllocs: 0, liveBytes: 0, peakBytes: 0, totalAllocs: 0, totalAllocBytes: 0, totalReallocs: 0 }),",
-    "          withAllocBudget: (_opts, fn) => fn(),",
-    '          ...(backend === "c" ? { ffi: makeFfiCap } : {}),',
-    "          spawn: () => getSpawnHost().spawn,",
-    "          stopIsolates: stopIsolatesHook,",
-    "          checkTrapBus: () => spawnHost.checkTrap(),",
-    "        };",
-    "    const buildModuleTrapSnap = (trapped, suffix = \"\") => {",
-    "      const modFailure = {",
-    "        ...(all ? { file: trapped.pos?.file ?? entryFile } : {}),",
-    '        name: "<module>",',
-    "        ok: false,",
-    "        failure: `${trapped.message}${suffix}`,",
-    "        trap: { code: trapped.code, ...(trapped.pos ? { pos: trapped.pos } : {}) },",
-    "        ...(trapped.pos ? { pos: trapped.pos } : {}),",
-    "      };",
-    "      return { snapshots: [captureSnap(modFailure)], skipped: 0 };",
-    "    };",
-    "",
-    "    coreInternalMod.clearTests();",
-    "    try {",
-    "      try {",
-    "        const rejected = await coreInternalMod.capturing(async () => {",
-    "          await import(outUrlByFile.get(absEntry));",
-    "          if (all) {",
-    "            for (const f of graphFiles) {",
-    "              if (f !== absEntry) await import(outUrlByFile.get(f));",
-    "            }",
-    "          }",
-    "        });",
-    "        if (rejected.length > 0) {",
-    "          const nonTrap = rejected.find((r) => coreMod.asTrap(r) === undefined);",
-    "          if (nonTrap !== undefined) throw nonTrap;",
-    "          if (rejected.length === 1) throw rejected[0];",
-    "          const extra = rejected.length - 1;",
-    '          return buildModuleTrapSnap(coreMod.asTrap(rejected[0]), ` (+${extra} more unhandled rejection${extra === 1 ? "" : "s"})`);',
-    "        }",
-    "      } catch (x) {",
-    "        const trapped = coreMod.asTrap(x);",
-    "        if (!trapped) throw x;",
-    "        return buildModuleTrapSnap(trapped);",
-    "      }",
-    "      const total = coreInternalMod.registeredTestCount();",
-    "      const snapshots = [];",
-    "      await coreInternalMod.runTests(filter, (r) => { snapshots.push(captureSnap(normalizeResult(r))); }, allocHooks);",
-    "      return { snapshots, skipped: total - snapshots.length };",
-    "    } finally {",
-    "      coreInternalMod.clearTests();",
-    "    }",
-    "  } finally {",
-    "    try { nativeMod?.setHostTrapChecker?.(null); } catch {}",
-    "    if (spawnHost) { try { await spawnHost.stop(); } catch {} }",
-    "    if (registeredNativeInst) { try { coreInternalMod.unregisterActiveNativeInstance(registeredNativeInst); } catch {} }",
-    "  }",
-    "}",
-    "",
-    "if (parentPort) {",
-    "  void (async () => {",
-    "    let reply;",
-    "    try {",
-    "      reply = { ok: true, run: await executeTestWorker(workerData) };",
-    "    } catch (e) {",
-    "      reply = { ok: false, err: serializeWorkerError(e) };",
-    "    }",
-    "    try {",
-    "      parentPort.postMessage(reply);",
-    "    } catch (cloneErr) {",
-    "      parentPort.postMessage({",
-    "        ok: false,",
-    '        err: { errorKind: "error", name: "Error", message: !reply.ok && reply.err.errorKind === "raw" ? String(reply.err.value) : cloneErr instanceof Error ? cloneErr.message : String(cloneErr) },',
-    "      });",
-    "    }",
-    "  })();",
-    "}",
-    "",
-  ].join("\n");
+// shortcut: only track direct `t.ffi` / `t["ffi"]` / flat `{ ffi }` binding or assignment on `Test` (no computed keys or nested/array destructuring per non-sandbox boundary)
+function findTestFfiCalls(host: TsProjectHost, sf: SourceFile): Node[] {
+  const cands: { readonly node: Node; readonly container: Node }[] = [];
+  const staticKey = (n: ts.PropertyName): string | undefined =>
+    n.kind === SyntaxKind.Identifier
+      ? (n as ts.Identifier).text
+      : n.kind === SyntaxKind.StringLiteral || n.kind === SyntaxKind.NoSubstitutionTemplateLiteral
+        ? (n as ts.StringLiteral).text
+        : undefined;
+  const callOrSelf = (n: Node): Node =>
+    n.parent?.kind === SyntaxKind.CallExpression &&
+    (n.parent as ts.CallExpression).expression === n
+      ? n.parent
+      : n;
+  const walk = (n: Node): void => {
+    if (TYPE_ONLY_NODE_KINDS.has(n.kind)) return;
+    if (n.kind === SyntaxKind.PropertyAccessExpression) {
+      const pa = n as ts.PropertyAccessExpression;
+      if (pa.name.text === "ffi") cands.push({ node: callOrSelf(pa), container: unwrapParens(pa.expression) });
+    } else if (n.kind === SyntaxKind.ElementAccessExpression) {
+      const ea = n as ts.ElementAccessExpression;
+      if (getStaticStringLiteral(ea.argumentExpression) === "ffi") {
+        cands.push({ node: callOrSelf(ea), container: unwrapParens(ea.expression) });
+      }
+    } else if (n.kind === SyntaxKind.ObjectBindingPattern) {
+      const obp = n as ts.ObjectBindingPattern;
+      const container =
+        obp.parent?.kind === SyntaxKind.VariableDeclaration &&
+        (obp.parent as ts.VariableDeclaration).initializer
+          ? unwrapParens((obp.parent as ts.VariableDeclaration).initializer!)
+          : obp;
+      for (const el of obp.elements) {
+        const key = el.propertyName
+          ? staticKey(el.propertyName)
+          : el.name?.kind === SyntaxKind.Identifier
+            ? (el.name as ts.Identifier).text
+            : undefined;
+        if (key === "ffi") cands.push({ node: el, container });
+      }
+    } else if (n.kind === SyntaxKind.BinaryExpression) {
+      const bin = n as ts.BinaryExpression;
+      const lhs = bin.operatorToken.kind === SyntaxKind.EqualsToken ? unwrapParens(bin.left) : undefined;
+      if (lhs?.kind === SyntaxKind.ObjectLiteralExpression) {
+        const rhs = unwrapParens(bin.right);
+        for (const prop of (lhs as ts.ObjectLiteralExpression).properties) {
+          if (
+            (prop.kind === SyntaxKind.ShorthandPropertyAssignment ||
+              prop.kind === SyntaxKind.PropertyAssignment) &&
+            staticKey((prop as ts.ShorthandPropertyAssignment | ts.PropertyAssignment).name) ===
+              "ffi"
+          ) {
+            cands.push({ node: prop, container: rhs });
+          }
+        }
+      }
+    }
+    n.forEachChild(walk);
+  };
+  walk(sf);
+  if (cands.length === 0) return [];
+  const ta = getTypeAnalyzer(host);
+  const { types } = host.batchGetTypes(cands.map((c) => c.container));
+  return cands.filter((_, i) => types[i] !== undefined && ta.isTriadTestType(types[i]!)).map((c) => c.node);
 }
 
 export function collectLocalTsGraph(
@@ -986,24 +542,6 @@ export function collectIsolateEntryNamesByFile(
   return out;
 }
 
-export function prepareTempCoreModules(
-  baseDir: string,
-  tmpDir: string,
-): { readonly coreUrl: string; readonly coreInternalUrl: string } {
-  const coreEntry = resolveTriadCoreEntry(baseDir);
-  const coreInternalEntry = resolveTriadCoreInternalEntry(baseDir);
-  // Node forbids native TS type stripping under node_modules; transpile .ts entries into tmpDir.
-  return {
-    coreUrl: transpileIfNodeModulesTs(coreEntry, "__triad_core.mjs", "node", tmpDir),
-    coreInternalUrl: transpileIfNodeModulesTs(
-      coreInternalEntry,
-      "__triad_core_internal.mjs",
-      "node",
-      tmpDir,
-    ),
-  };
-}
-
 export interface TempManagedGraphEmitOptions {
   readonly tmpDir: string;
   readonly graphFiles: readonly string[];
@@ -1188,7 +726,11 @@ async function runTestFileNow(
             ...(mergedPkgs.length > 0 ? { cPackages: mergedPkgs } : {}),
           });
           const nativePath = join(tmpDir, "__triad_native.mjs");
-          writeFileSync(nativePath, renderNativeBridgeModule(coreUrl, coreInternalUrl, built.path), "utf8");
+          writeFileSync(
+            nativePath,
+            renderTempNativeBridgeModule({ kind: "c", coreUrl, coreInternalUrl, addonPath: built.path }),
+            "utf8",
+          );
           nativeUrl = pathToFileURL(nativePath).href;
         } else if (mode === "wasm") {
           const wasmBundle = emitWasmBundle(
@@ -1210,20 +752,21 @@ async function runTestFileNow(
           const nativePath = join(tmpDir, "__triad_native.mjs");
           writeFileSync(
             nativePath,
-            renderWasmBridgeModule(
+            renderTempNativeBridgeModule({
+              kind: "wasm",
               coreUrl,
               coreInternalUrl,
               wasmRuntimeUrl,
-              built.path,
+              wasmPath: built.path,
               schemaPath,
-              Boolean(opts?.forceMessagePortRing),
-            ),
+              forceMessagePortRing: Boolean(opts?.forceMessagePortRing),
+            }),
             "utf8",
           );
           nativeUrl = pathToFileURL(nativePath).href;
         } else if (hasIsolates) {
           const nativePath = join(tmpDir, "__triad_native.mjs");
-          writeFileSync(nativePath, renderJsHostBridgeModule(), "utf8");
+          writeFileSync(nativePath, renderTempNativeBridgeModule({ kind: "js-host" }), "utf8");
           nativeUrl = pathToFileURL(nativePath).href;
         }
 
@@ -1262,8 +805,12 @@ async function runTestFileNow(
               ),
             ).href
           : undefined;
-        const execWorkerPath = join(tmpDir, "__triad_test_exec.mjs");
-        writeFileSync(execWorkerPath, renderTestExecWorkerModule(), "utf8");
+        const execWorkerUrl = transpileIfNodeModulesTs(
+          resolveCompilerSiblingEntry("test-exec-worker"),
+          "__triad_test_exec.mjs",
+          "node",
+          tmpDir,
+        );
         const input: TestExecWorkerInput = {
           mode,
           backend,
@@ -1281,43 +828,19 @@ async function runTestFileNow(
           forceMessagePortRing: Boolean(opts?.forceMessagePortRing),
           ...(opts?.filter !== undefined ? { filter: opts.filter } : {}),
         };
-        const worker = new Worker(execWorkerPath, { workerData: input, execArgv: [] });
+        const ch = openWorkerChannel<TestExecWorkerInput, TestExecWorkerReply>(
+          new URL(execWorkerUrl),
+          input,
+          "test worker",
+        );
         try {
-          const reply = await new Promise<TestExecWorkerReply>((resolveRun, rejectRun) => {
-            let settled = false;
-            const cleanup = (): void => {
-              worker.off("message", onMessage);
-              worker.off("error", onError);
-              worker.off("exit", onExit);
-            };
-            const onMessage = (msg: TestExecWorkerReply): void => {
-              if (settled) return;
-              settled = true;
-              cleanup();
-              resolveRun(msg);
-            };
-            const onError = (err: Error): void => {
-              if (settled) return;
-              settled = true;
-              cleanup();
-              rejectRun(err);
-            };
-            const onExit = (code: number): void => {
-              if (settled) return;
-              settled = true;
-              cleanup();
-              rejectRun(new Error(`test worker exited unexpectedly (code ${code})`));
-            };
-            worker.on("message", onMessage);
-            worker.on("error", onError);
-            worker.on("exit", onExit);
-          });
+          const reply = await ch.recv();
           if (!reply.ok) {
             throw rehydrateWorkerError(reply.err);
           }
           return reply.run;
         } finally {
-          await worker.terminate();
+          await ch.close();
         }
       } finally {
         rmSync(tmpDir, { recursive: true, force: true });

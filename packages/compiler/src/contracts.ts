@@ -15,7 +15,6 @@ import {
 import { resolveGenDescFromTypeNode } from "./gendesc.ts";
 import { canonicalStrictTypeKey, type StrictType } from "./strict-types.ts";
 import {
-  SignatureKind,
   SyntaxKind,
   type Node,
   type SourceFile,
@@ -47,7 +46,6 @@ export interface ContractMutCheck {
 export interface CoreMemberDestructCheck {
   readonly containerNode: Node;
   readonly staticMember?: string;
-  readonly keyExpr?: Node;
   readonly targetNode: Node;
 }
 
@@ -369,24 +367,6 @@ function declHasMutParam(
   return false;
 }
 
-function extractMemberKeys(
-  host: TsProjectHost,
-  node: Node,
-): { readonly base: Node; readonly keys: readonly string[]; readonly isElement: boolean } | undefined {
-  const inner = unwrapParens(node);
-  if (inner.kind === SyntaxKind.PropertyAccessExpression) {
-    const pa = inner as ts.PropertyAccessExpression;
-    return { base: pa.expression, keys: [pa.name.text], isElement: false };
-  }
-  if (inner.kind === SyntaxKind.ElementAccessExpression) {
-    const ea = inner as ts.ElementAccessExpression;
-    const keys = extractStringLiteralKeys(host, ea.argumentExpression);
-    if (!keys) return undefined;
-    return { base: ea.expression, keys, isElement: true };
-  }
-  return undefined;
-}
-
 export function runContractChecks(
   params: RunContractChecksParams,
 ): Map<ts.CallExpression, ForAllCallInfo> {
@@ -428,135 +408,77 @@ export function runContractChecks(
     }
   }
 
-  // E6001 / E6003: Destructuring `@triad/core` or re-export barrel namespaces (`const { requires } = core`).
+  // E6001 / E6003: Direct destructuring from `@triad/core` namespace (`const { requires } = core`).
+  // shortcut: dynamic/computed destructuring keys (`const { [k]: r } = core`) are omitted.
   for (const item of coreMemberDestructChecks) {
+    if (item.staticMember === undefined) continue;
     const containerType = typeOf(item.containerNode);
     if (!containerType) continue;
-    if (item.keyExpr && ta.getCoreNamespacePrimitive(containerType)) continue;
-    const keys =
-      item.staticMember !== undefined
-        ? [item.staticMember]
-        : item.keyExpr
-          ? extractStringLiteralKeys(host, item.keyExpr)
-          : undefined;
-    if (!keys) continue;
-    for (const k of keys) {
-      const kind = ta.getTriadCoreMemberKind(containerType, k);
-      if (kind) {
-        emitCoreMemberValueRef(
-          kind,
-          item.targetNode,
-          "cannot be destructured from '@triad/core' as a first-class value",
-        );
-        break;
-      }
+    const kind = ta.getTriadCoreMemberKind(containerType, item.staticMember);
+    if (kind) {
+      emitCoreMemberValueRef(
+        kind,
+        item.targetNode,
+        "cannot be destructured from '@triad/core' as a first-class value",
+      );
     }
   }
 
   // E6002: Mutating method calls inside contracts (Array/Map/Set/TypedArray/Object/Reflect/Slice/Vec).
   const emittedMutCalls = new Set<Node>();
-  const tryEmitMutatingCall = (targetNode: Node, recvExpr: Node, keys: readonly string[]): void => {
-    if (emittedMutCalls.has(targetNode)) return;
-    const recvTy = typeOf(recvExpr) ?? host.getTypeAtLocation(unwrapParens(recvExpr));
-    const mutMethod = recvTy ? keys.find((k) => ta.isMutatingContractCall(recvTy, k)) : undefined;
-    if (mutMethod !== undefined) {
-      emittedMutCalls.add(targetNode);
+  for (const item of contractMutChecks) {
+    if (emittedMutCalls.has(item.targetNode)) continue;
+    const recvTy = typeOf(item.recvExpr) ?? host.getTypeAtLocation(unwrapParens(item.recvExpr));
+    if (recvTy && ta.isMutatingContractCall(recvTy, item.methodName)) {
+      emittedMutCalls.add(item.targetNode);
       emitNode(
         "E6002",
-        targetNode,
-        `Contract expression cannot call mutating method '${mutMethod}'`,
-        { kind: "mutating-call", method: mutMethod },
+        item.targetNode,
+        `Contract expression cannot call mutating method '${item.methodName}'`,
+        { kind: "mutating-call", method: item.methodName },
       );
     }
-  };
-
-  for (const item of contractMutChecks) {
-    tryEmitMutatingCall(item.targetNode, item.recvExpr, [item.methodName]);
   }
 
-  const unwrapBindTarget = (
-    expr: Node,
-  ): { readonly target: Node; readonly boundArgCount: number; readonly hasBoundSpread: boolean } => {
-    let target = unwrapParens(expr);
-    let boundArgCount = 0;
-    let hasBoundSpread = false;
-    while (target.kind === SyntaxKind.CallExpression) {
-      const innerCall = target as ts.CallExpression;
-      const bindMem = extractMemberKeys(host, innerCall.expression);
-      if (!bindMem || !bindMem.keys.includes("bind")) break;
-      boundArgCount += Math.max(0, innerCall.arguments.length - 1);
-      if (innerCall.arguments.some((a) => a.kind === SyntaxKind.SpreadElement)) {
-        hasBoundSpread = true;
+  // E6002: Reject .bind/.call/.apply, Reflect.*, computed-key calls, and functions taking Mut<T> inside contracts.
+  // shortcut: dynamic/bound/reflective call forms inside contracts are directly rejected (E6002) rather than simulating their targets.
+  const sortedContractCalls = [...contractCallChecks].sort(
+    (a, b) => a.getEnd() - a.getStart(sf) - (b.getEnd() - b.getStart(sf)),
+  );
+  for (const call of sortedContractCalls) {
+    const innerCallee = unwrapParens(call.expression);
+    if (emittedMutCalls.has(innerCallee)) {
+      emittedMutCalls.add(call);
+      continue;
+    }
+    if (
+      innerCallee.kind === SyntaxKind.ElementAccessExpression ||
+      (innerCallee.kind === SyntaxKind.PropertyAccessExpression &&
+        ((innerCallee as ts.PropertyAccessExpression).name.text === "call" ||
+          (innerCallee as ts.PropertyAccessExpression).name.text === "apply" ||
+          (innerCallee as ts.PropertyAccessExpression).name.text === "bind")) ||
+      ta.isReflectApplyOrConstruct(call)
+    ) {
+      if (!emittedMutCalls.has(call)) {
+        emittedMutCalls.add(call);
+        emitNode(
+          "E6002",
+          call,
+          "Contract expression cannot use dynamic keys, '.call'/'.apply'/'.bind', or 'Reflect.*'",
+          { kind: "mutating-call" },
+        );
       }
-      target = unwrapParens(bindMem.base);
+      continue;
     }
-    return { target, boundArgCount, hasBoundSpread };
-  };
-
-  const checkFnTypeMut = (
-    fnExpr: Node,
-    effArgs: number,
-    spread: boolean,
-    sigKind: SignatureKind = SignatureKind.Call,
-  ): boolean => {
-    const fnTy = host.getTypeAtLocation(unwrapParens(fnExpr));
-    if (!fnTy) return false;
-    for (const fs of host.checker.getSignaturesOfType(fnTy, sigKind)) {
-      if (declHasMutParam(host, fs.declaration?.resolve(), effArgs, spread)) {
-        return true;
-      }
-    }
-    return false;
-  };
-
-  // E6002: Const/union bracket mutating method calls, bracketed `.call`/`.apply`, `.bind()()`, `Reflect.apply`, and functions taking `Mut<T>`.
-  for (const call of contractCallChecks) {
-    const { target: boundTarget, boundArgCount, hasBoundSpread } = unwrapBindTarget(call.expression);
-    const isBoundCall = boundTarget !== unwrapParens(call.expression);
-    const calleeMem = extractMemberKeys(host, boundTarget);
-    const usesCallOrApply = calleeMem?.keys.some((k) => k === "call" || k === "apply") ?? false;
-    const isReflectApply = ta.isReflectApplyOrConstruct(call);
-    const reflectTarget =
-      isReflectApply && call.arguments[0]
-        ? unwrapBindTarget(call.arguments[0]).target
-        : undefined;
-
-    if (!emittedMutCalls.has(call)) {
-      if (calleeMem && (calleeMem.isElement || isBoundCall)) {
-        tryEmitMutatingCall(call, calleeMem.base, calleeMem.keys);
-      }
-      if (!emittedMutCalls.has(call) && calleeMem && usesCallOrApply) {
-        const fnMem = extractMemberKeys(host, unwrapBindTarget(calleeMem.base).target);
-        if (fnMem) tryEmitMutatingCall(call, fnMem.base, fnMem.keys);
-      }
-      if (!emittedMutCalls.has(call) && reflectTarget) {
-        const fnMem = extractMemberKeys(host, reflectTarget);
-        if (fnMem) tryEmitMutatingCall(call, fnMem.base, fnMem.keys);
-      }
-    }
-
-    const hasSpread = hasBoundSpread || call.arguments.some((a) => a.kind === SyntaxKind.SpreadElement);
-    const sig = !isBoundCall ? host.checker.getResolvedSignature(call) : undefined;
-    let takesMut = declHasMutParam(
-      host,
-      sig?.declaration?.resolve(),
-      call.arguments.length + boundArgCount,
-      hasSpread,
-    );
-    if (!takesMut && isBoundCall) {
-      takesMut = checkFnTypeMut(boundTarget, call.arguments.length + boundArgCount, hasSpread);
-    }
-    if (!takesMut && calleeMem && usesCallOrApply) {
-      const usesApply = calleeMem.keys.includes("apply");
-      const effArgs = usesApply ? 0 : Math.max(0, call.arguments.length + boundArgCount - 1);
-      takesMut = checkFnTypeMut(unwrapBindTarget(calleeMem.base).target, effArgs, usesApply || hasSpread);
-    }
-    if (!takesMut && reflectTarget) {
-      takesMut =
-        checkFnTypeMut(reflectTarget, 0, true, SignatureKind.Call) ||
-        checkFnTypeMut(reflectTarget, 0, true, SignatureKind.Construct);
-    }
-    if (takesMut) {
+    const sig = host.checker.getResolvedSignature(call);
+    if (
+      declHasMutParam(
+        host,
+        sig?.declaration?.resolve(),
+        call.arguments.length,
+        call.arguments.some((a) => a.kind === SyntaxKind.SpreadElement),
+      )
+    ) {
       emitNode("E6002", call, "Contract expression cannot call function with 'Mut<T>' parameter", {
         kind: "mut-borrow",
       });

@@ -19,6 +19,7 @@ import {
   containsTParam,
   findOwnedStructReadonlyViolation,
   formatStrictType,
+  hasOwnedStructAssignMismatch,
   isAssignableStrictType,
   isNumericMismatch,
   joinStrictTypes,
@@ -315,7 +316,7 @@ export function checkAssignCompat(
   // Don't emit redundant type error if tsgo already handles standard TS incompatibilities unless it's a strict-only distinction.
   if (
     (src.k === "option" && dst.k === "option" && src.nullish !== dst.nullish) ||
-    (src.k === "record" && dst.k === "record" && src.ownedStruct !== dst.ownedStruct)
+    hasOwnedStructAssignMismatch(src, dst, isArg)
   ) {
     env.ctx.emitStrict(
       "E4002",

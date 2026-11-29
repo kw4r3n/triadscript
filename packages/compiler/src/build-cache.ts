@@ -1,10 +1,12 @@
 // Shared private-cache, toolchain command parsing, and atomic compilation helpers for C (Node-API) and Wasm builders.
 // Intentionally has zero ts-host.ts / typescript/unstable dependency so standalone build/load workers stay lightweight.
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   closeSync,
   existsSync,
+  fstatSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -17,6 +19,7 @@ import {
   unlinkSync,
   utimesSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -337,6 +340,146 @@ export function readJsonCache<T extends object>(cacheFile: string): Record<strin
   }
 }
 
+interface LockIdentity {
+  readonly ino: number;
+  readonly token: string;
+}
+
+function makeLockToken(): string {
+  return `${process.pid}:${threadId}:${Date.now()}:${randomBytes(8).toString("hex")}`;
+}
+
+function parseLockRecord(raw: string): { readonly pid: number; readonly createdMs: number } | undefined {
+  const parts = raw.split(":");
+  if (parts.length < 4) return undefined;
+  const pid = Number(parts[0]);
+  const createdMs = Number(parts[2]);
+  if (!Number.isInteger(pid) || pid <= 0 || !Number.isFinite(createdMs)) return undefined;
+  return { pid, createdMs };
+}
+
+function isPidAlive(pid: number): boolean {
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+function isLockStale(raw: string, mtimeMs: number): boolean {
+  const rec = parseLockRecord(raw);
+  if (rec && !isPidAlive(rec.pid)) return true;
+  const refMs = rec ? Math.max(mtimeMs, rec.createdMs) : mtimeMs;
+  return Date.now() - refMs > 10_000;
+}
+
+function tryAcquireFileLock(lockPath: string, tmpBase: string): LockIdentity | undefined {
+  const token = makeLockToken();
+  const tmpPath = `${tmpBase}.${++tmpSeq}.locktmp`;
+  let fd: number | undefined;
+  let tmpCreated = false;
+  try {
+    fd = openSync(tmpPath, "wx", 0o600);
+    tmpCreated = true;
+    writeSync(fd, token, undefined, "utf8");
+    const ino = fstatSync(fd).ino;
+    closeSync(fd);
+    fd = undefined;
+    try {
+      linkSync(tmpPath, lockPath);
+      return { ino, token };
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code === "EEXIST") return undefined;
+      if (code !== "EPERM" && code !== "ENOTSUP" && code !== "ENOSYS") throw e;
+      try {
+        fd = openSync(lockPath, "wx", 0o600);
+        writeSync(fd, token, undefined, "utf8");
+        const directIno = fstatSync(fd).ino;
+        closeSync(fd);
+        fd = undefined;
+        return { ino: directIno, token };
+      } catch (e2) {
+        if ((e2 as NodeJS.ErrnoException).code === "EEXIST") return undefined;
+        throw e2;
+      }
+    }
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+    if (tmpCreated) {
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function releaseFileLockIfOwned(lockPath: string, id: LockIdentity): void {
+  try {
+    const st = lstatSync(lockPath);
+    if (st.ino !== id.ino) return;
+    if (readFileSync(lockPath, "utf8") !== id.token) return;
+    unlinkSync(lockPath);
+  } catch {
+    // ignore if already gone
+  }
+}
+
+function tryReclaimStaleLock(lockPath: string, tmpBase: string): void {
+  let staleIno: number;
+  let staleRaw: string;
+  let staleMtimeMs: number;
+  try {
+    const st = lstatSync(lockPath);
+    staleIno = st.ino;
+    staleMtimeMs = st.mtimeMs;
+    staleRaw = readFileSync(lockPath, "utf8");
+  } catch {
+    return;
+  }
+  if (!isLockStale(staleRaw, staleMtimeMs)) return;
+
+  const reclaimPath = `${lockPath}.reclaim`;
+  let guard = tryAcquireFileLock(reclaimPath, tmpBase);
+  if (!guard) {
+    try {
+      const rst = lstatSync(reclaimPath);
+      const rraw = readFileSync(reclaimPath, "utf8");
+      if (
+        isLockStale(rraw, rst.mtimeMs) &&
+        lstatSync(reclaimPath).ino === rst.ino &&
+        readFileSync(reclaimPath, "utf8") === rraw
+      ) {
+        unlinkSync(reclaimPath);
+        guard = tryAcquireFileLock(reclaimPath, tmpBase);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  if (!guard) return;
+  try {
+    const curSt = lstatSync(lockPath);
+    if (curSt.ino !== staleIno) return;
+    if (readFileSync(lockPath, "utf8") !== staleRaw) return;
+    unlinkSync(lockPath);
+  } catch {
+    // ignore if lock disappeared or changed
+  } finally {
+    releaseFileLockIfOwned(reclaimPath, guard);
+  }
+}
+
 /**
  * Re-reads the latest on-disk JSON cache under a best-effort sibling lock, merges `dirtyEntries`,
  * and writes atomically so parallel processes do not drop each other's newly cached entries.
@@ -347,53 +490,43 @@ export function mergeWriteJsonCacheAtomic<T extends object>(
 ): void {
   if (dirtyEntries.size === 0) return;
   const lockPath = `${cacheFile}.lock`;
-  let lockFd: number | undefined;
+  const tmpBase = `${cacheFile}.${process.pid}.${threadId}`;
+  let lockId: LockIdentity | undefined;
   try {
     mkdirSync(dirname(cacheFile), { recursive: true });
-    const waitBuf = new Int32Array(new SharedArrayBuffer(4));
+    const waitBuf =
+      typeof SharedArrayBuffer !== "undefined" ? new Int32Array(new SharedArrayBuffer(4)) : undefined;
     const deadline = Date.now() + 2000;
+    let canWait = waitBuf !== undefined;
+    let backoffMs = 1;
     let nonWaitSpins = 0;
     for (;;) {
-      try {
-        lockFd = openSync(lockPath, "wx");
-        break;
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== "EEXIST") return;
+      lockId = tryAcquireFileLock(lockPath, tmpBase);
+      if (lockId) break;
+      tryReclaimStaleLock(lockPath, tmpBase);
+      lockId = tryAcquireFileLock(lockPath, tmpBase);
+      if (lockId) break;
+      const rem = deadline - Date.now();
+      if (rem <= 0) break;
+      if (canWait && waitBuf) {
         try {
-          if (Date.now() - statSync(lockPath).mtimeMs > 10_000) unlinkSync(lockPath);
+          Atomics.wait(waitBuf, 0, 0, Math.min(backoffMs, rem));
+          backoffMs = Math.min(8, backoffMs * 2);
         } catch {
-          // ignore race deleting stale lock
+          // Host embedder may disallow Atomics.wait on the main thread.
+          canWait = false;
         }
-        const rem = deadline - Date.now();
-        if (rem <= 0) break;
-        let waited = false;
-        try {
-          Atomics.wait(waitBuf, 0, 0, Math.min(5, rem));
-          waited = true;
-        } catch {
-          // ignore if main-thread wait is disallowed in host embedder
-        }
-        if (!waited && ++nonWaitSpins >= 200) break;
       }
+      if (!canWait && ++nonWaitSpins >= 64) break;
     }
-    if (lockFd === undefined) return;
     const merged: Record<string, T> = { ...readJsonCache<T>(cacheFile) };
     for (const [k, v] of dirtyEntries) merged[k] = v;
     writeJsonCacheAtomic(cacheFile, merged);
   } catch {
     // Gracefully skip cache writes on read-only directories (D7).
   } finally {
-    if (lockFd !== undefined) {
-      try {
-        closeSync(lockFd);
-      } catch {
-        // ignore
-      }
-      try {
-        unlinkSync(lockPath);
-      } catch {
-        // ignore
-      }
+    if (lockId) {
+      releaseFileLockIfOwned(lockPath, lockId);
     }
   }
 }
@@ -450,6 +583,11 @@ export function getToolVersionFingerprint(bin: string, args: readonly string[] =
 
 const INCLUDE_RE = /^\s*#\s*include\s*([<"])([^>"]+)[>"]/gm;
 const MAX_FINGERPRINTED_HEADERS = 128;
+const MAX_FINGERPRINTED_HEADER_BYTES = 256 * 1024;
+
+function makeUncacheableHeaderFingerprint(): string {
+  return `uncached:${process.pid}:${++tmpSeq}:${randomBytes(8).toString("hex")}`;
+}
 
 function extractIncludeDirs(cflags: readonly string[]): string[] {
   const dirs: string[] = [];
@@ -475,6 +613,8 @@ function extractIncludeDirs(cflags: readonly string[]): string[] {
  * Fingerprints all C header files referenced by `#include` directives in `cSource` (and
  * transitively inside headers located under `-I`/`-isystem`/`-iquote` dirs in `cflags`) by
  * canonical path + SHA-256 content hash so header edits invalidate both `headercheck` and native caches.
+ * When header count or header size exceeds safe bounds, returns a unique uncacheable fingerprint
+ * so stale caches are never falsely hit.
  */
 export function fingerprintCIncludes(cSource: string, cflags: readonly string[]): string {
   const incDirs = extractIncludeDirs(cflags);
@@ -494,7 +634,7 @@ export function fingerprintCIncludes(cSource: string, cflags: readonly string[])
 
   enqueueIncludes(cSource);
   let count = 0;
-  while (queue.length > 0 && count < MAX_FINGERPRINTED_HEADERS) {
+  while (queue.length > 0) {
     const item = queue.shift()!;
     const searchDirs = item.fromDir ? [item.fromDir, ...incDirs] : incDirs;
     for (const dir of searchDirs) {
@@ -509,22 +649,27 @@ export function fingerprintCIncludes(cSource: string, cflags: readonly string[])
       if (!st.isFile()) continue;
       const real = safeRealpath(cand);
       if (visitedFiles.has(real)) break;
+      if (count >= MAX_FINGERPRINTED_HEADERS) {
+        return makeUncacheableHeaderFingerprint();
+      }
       visitedFiles.add(real);
       count++;
+      let bytes: Buffer;
       try {
-        const bytes = readFileSync(real);
-        hash.update(real);
-        hash.update("\0");
-        hash.update(String(st.size));
-        hash.update("\0");
-        hash.update(bytes);
-        hash.update("\0");
-        if (bytes.length <= 256 * 1024) {
-          enqueueIncludes(bytes.toString("utf8"), resolve(real, ".."));
-        }
+        bytes = readFileSync(real);
       } catch {
-        // Ignore unreadable header during fingerprinting; compiler will report if needed.
+        return makeUncacheableHeaderFingerprint();
       }
+      if (bytes.length > MAX_FINGERPRINTED_HEADER_BYTES) {
+        return makeUncacheableHeaderFingerprint();
+      }
+      hash.update(real);
+      hash.update("\0");
+      hash.update(String(st.size));
+      hash.update("\0");
+      hash.update(bytes);
+      hash.update("\0");
+      enqueueIncludes(bytes.toString("utf8"), resolve(real, ".."));
       break;
     }
   }

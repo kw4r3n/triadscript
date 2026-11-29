@@ -271,10 +271,12 @@ export {
 export {
   BUNDLED_CORE_ENTRY,
   BUNDLED_CORE_INTERNAL_ENTRY,
-  SyntaxKind,
-  createTsSession,
   resolveTriadCoreEntry,
   resolveTriadCoreInternalEntry,
+} from "./pkg-resolve.ts";
+export {
+  SyntaxKind,
+  createTsSession,
   type HostTimings,
   type Node,
   type OpenedProjectFiles,

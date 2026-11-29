@@ -19,6 +19,7 @@ import {
 } from "./cdecl.ts";
 import type { PtrSizeOfSite } from "./headercheck.ts";
 import {
+  ERR_T,
   NEVER_T,
   canonicalStrictTypeKey,
   recordT,
@@ -27,6 +28,7 @@ import {
   strLitUnionT,
   taggedUnionT,
   unwrapBorrow,
+  type NumType,
   type StrictField,
   type StrictType,
 } from "./strict-types.ts";
@@ -145,6 +147,7 @@ export interface StrictCheckResult {
   readonly isolateEntries: ReadonlySet<ts.FunctionDeclaration>;
   readonly rtAudioKernels: ReadonlyMap<ts.CallExpression, CheckedRtAudioKernel>;
   readonly moduleConstTypes: ReadonlyMap<ts.VariableDeclaration, StrictType>;
+  readonly moduleConstValues: ReadonlyMap<ts.VariableDeclaration, ModuleConstValue>;
   readonly errorFns: ReadonlySet<ts.FunctionDeclaration>;
   readonly unsafeOps: readonly { readonly node: Node }[];
   readonly ptrSizeOfs: readonly PtrSizeOfSite[];
@@ -164,20 +167,56 @@ export const STRICT_ONLY_CTORS = new Map<string, ReadonlySet<string>>([
   ["CHandle", new Set(["create"])],
 ]);
 
+export type ModuleConstValue =
+  | {
+      readonly k: "lit";
+      readonly ty: StrictType;
+      readonly value: number | bigint | boolean | string | null | undefined;
+    }
+  | {
+      readonly k: "cast";
+      readonly ty: StrictType;
+      readonly to: NumType;
+      readonly expr: ModuleConstValue;
+    }
+  | {
+      readonly k: "rec";
+      readonly ty: StrictType;
+      readonly fields: readonly { readonly name: string; readonly value: ModuleConstValue }[];
+    };
+
+export const MATH_CONST_VALUES: Readonly<Record<string, number>> = {
+  PI: Math.PI,
+  E: Math.E,
+};
+
+export const NUMBER_CONST_VALUES: Readonly<Record<string, number>> = {
+  MAX_SAFE_INTEGER: Number.MAX_SAFE_INTEGER,
+  MIN_SAFE_INTEGER: Number.MIN_SAFE_INTEGER,
+  EPSILON: Number.EPSILON,
+  POSITIVE_INFINITY: Number.POSITIVE_INFINITY,
+  NEGATIVE_INFINITY: Number.NEGATIVE_INFINITY,
+  NaN: Number.NaN,
+  MAX_VALUE: Number.MAX_VALUE,
+  MIN_VALUE: Number.MIN_VALUE,
+};
+
+export function parseLitValue(raw: string, negated: boolean, isBigInt: boolean): number | bigint {
+  const cleaned = raw.replaceAll("_", "");
+  if (isBigInt) {
+    const body = cleaned.endsWith("n") ? cleaned.slice(0, -1) : cleaned;
+    const v = BigInt(body);
+    return negated ? -v : v;
+  }
+  const n = Number(cleaned);
+  return negated ? -n : n;
+}
+
 export const ALLOWED_MATH_UNARY = new Set(["abs", "sqrt", "floor", "ceil", "trunc", "round", "sign"]);
 export const ALLOWED_MATH_VARIADIC = new Set(["min", "max"]);
-export const ALLOWED_MATH_CONSTS = new Set(["PI", "E"]);
+export const ALLOWED_MATH_CONSTS = new Set(Object.keys(MATH_CONST_VALUES));
 export const ALLOWED_NUMBER_PREDS = new Set(["isFinite", "isNaN", "isInteger"]);
-export const ALLOWED_NUMBER_CONSTS = new Set([
-  "MAX_SAFE_INTEGER",
-  "MIN_SAFE_INTEGER",
-  "EPSILON",
-  "POSITIVE_INFINITY",
-  "NEGATIVE_INFINITY",
-  "NaN",
-  "MAX_VALUE",
-  "MIN_VALUE",
-]);
+export const ALLOWED_NUMBER_CONSTS = new Set(Object.keys(NUMBER_CONST_VALUES));
 
 export const MAX_MONO_PER_FN = 64;
 export const MAX_MONO_DEPTH = 32;
@@ -274,6 +313,7 @@ export interface StrictCheckContext {
   readonly isolateEntries: Set<ts.FunctionDeclaration>;
   readonly rtAudioKernels: Map<ts.CallExpression, CheckedRtAudioKernel>;
   readonly moduleConstCache: Map<ts.VariableDeclaration, StrictType>;
+  readonly moduleConstValues: Map<ts.VariableDeclaration, ModuleConstValue>;
   readonly unsafeOps: { readonly node: Node }[];
   readonly ptrSizeOfs: PtrSizeOfSite[];
 
@@ -295,6 +335,14 @@ export interface StrictCheckContext {
   getIrName(fnDecl: ts.FunctionDeclaration, typeArgs: readonly StrictType[]): string;
   registerCheckedBody(body: CheckedFnBody): void;
   emitStrict(code: string, node: Node, message: string, data?: Record<string, unknown>): void;
+  emitStrictUnlessRtCap(
+    capNode: Node,
+    layer: "strict" | "rt",
+    code: string,
+    reportNode: Node,
+    message: string,
+    data?: Record<string, unknown>,
+  ): typeof ERR_T;
   noteUnsafeOp(node: Node): void;
   resolveCDecl(node: Node): CFnDecl | CConstDecl | CStructDecl | undefined;
   resolveSymbol(node: Node): TsSymbol | undefined;
@@ -642,6 +690,7 @@ export function createStrictCheckContext(
     isolateEntries: new Set(),
     rtAudioKernels: new Map(),
     moduleConstCache: new Map(),
+    moduleConstValues: new Map(),
     unsafeOps: [],
     ptrSizeOfs: [],
 
@@ -710,6 +759,13 @@ export function createStrictCheckContext(
       if (emittedDedup.has(dedupKey)) return;
       emittedDedup.add(dedupKey);
       emitNode(code, target, message, data);
+    },
+
+    emitStrictUnlessRtCap(capNode, layer, code, reportNode, message, data) {
+      if (!this.hasRtCapabilityType(capNode, layer)) {
+        this.emitStrict(code, reportNode, message, data);
+      }
+      return ERR_T;
     },
 
     noteUnsafeOp(node) {

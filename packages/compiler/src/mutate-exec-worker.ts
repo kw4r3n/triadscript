@@ -310,127 +310,6 @@ async function executeMutateWorker(
     }
   };
 
-  const snapshotByGenDesc = (val: unknown, desc: GenDesc, seen = new Set<unknown>()): unknown => {
-    if (val === null || val === undefined || typeof val !== "object") return val;
-    if (seen.has(val)) return "[Circular]";
-    seen.add(val);
-    try {
-      switch (desc.k) {
-        case "vec": {
-          const h = val as { readonly length: number; get(i: number): unknown };
-          return snapshotBoundedSeq(h.length, (i) => snapshotByGenDesc(h.get(i), desc.of, seen));
-        }
-        case "ownedStruct": {
-          const h = val as Record<string, unknown>;
-          const out: Record<string, unknown> = {};
-          for (const f of desc.f) {
-            setOwnProp(out, f.n, snapshotByGenDesc(h[f.n], f.d, seen));
-          }
-          return out;
-        }
-        case "rec": {
-          const o = val as Record<string, unknown>;
-          const out: Record<string, unknown> = {};
-          for (const f of desc.f) {
-            if (f.opt && !Object.hasOwn(o, f.n)) continue;
-            setOwnProp(out, f.n, snapshotByGenDesc(o[f.n], f.d, seen));
-          }
-          return out;
-        }
-        case "opt":
-          return snapshotByGenDesc(val, desc.of, seen);
-        case "union": {
-          const o = val as Record<string, unknown>;
-          if (typeof o.kind === "string") {
-            const match = desc.m.find(
-              (m) =>
-                m.k === "rec" &&
-                m.f.some((f) => f.n === "kind" && f.d.k === "lit" && f.d.v.includes(o.kind as string)),
-            );
-            if (match) return snapshotByGenDesc(val, match, seen);
-          }
-          return snapshotDynamic(val, seen);
-        }
-        case "arr": {
-          const a = val as unknown[];
-          return snapshotBoundedSeq(a.length, (i) => snapshotByGenDesc(a[i], desc.of, seen));
-        }
-        case "tup": {
-          const a = val as unknown[];
-          return desc.e.map((d, i) => snapshotByGenDesc(a[i], d, seen));
-        }
-        case "set":
-          return snapshotSetItems(val as Set<unknown>, (item) => snapshotByGenDesc(item, desc.of, seen));
-        case "map":
-          return snapshotMapEntries(
-            val as Map<unknown, unknown>,
-            (k) => snapshotByGenDesc(k, desc.key, seen),
-            (v) => snapshotByGenDesc(v, desc.val, seen),
-          );
-        default:
-          return snapshotDynamic(val, seen);
-      }
-    } catch (err) {
-      if (isDisposedHandleError(err)) return "[DisposedHandle]";
-      throw err;
-    } finally {
-      seen.delete(val);
-    }
-  };
-
-  const snapshotByStrictType = (val: unknown, ty: StrictType, seen = new Set<unknown>()): unknown => {
-    if (val === null || val === undefined || typeof val !== "object") return val;
-    if (seen.has(val)) return "[Circular]";
-    seen.add(val);
-    try {
-      switch (ty.k) {
-        case "vec":
-        case "slice": {
-          const h = val as { readonly length: number; get(i: number): unknown };
-          return snapshotBoundedSeq(h.length, (i) => snapshotByStrictType(h.get(i), ty.elem, seen));
-        }
-        case "record": {
-          const o = val as Record<string, unknown>;
-          const out: Record<string, unknown> = {};
-          for (const f of ty.fields) {
-            setOwnProp(out, f.name, snapshotByStrictType(o[f.name], f.type, seen));
-          }
-          return out;
-        }
-        case "option":
-          return snapshotByStrictType(val, ty.inner, seen);
-        case "result": {
-          const o = val as Record<string, unknown>;
-          if (o.kind === "ok") return { kind: "ok", value: snapshotByStrictType(o.value, ty.ok, seen) };
-          if (o.kind === "err") return { kind: "err", error: snapshotByStrictType(o.error, ty.err, seen) };
-          return snapshotDynamic(val, seen);
-        }
-        case "taggedUnion": {
-          const o = val as Record<string, unknown>;
-          const v = ty.variants.find((vr) => vr.tag === o.kind);
-          if (v) {
-            const out: Record<string, unknown> = {};
-            for (const f of v.fields) {
-              setOwnProp(out, f.name, f.name === "kind" ? v.tag : snapshotByStrictType(o[f.name], f.type, seen));
-            }
-            return out;
-          }
-          return snapshotDynamic(val, seen);
-        }
-        case "ref":
-        case "mut":
-          return snapshotByStrictType(val, ty.inner, seen);
-        default:
-          return snapshotDynamic(val, seen);
-      }
-    } catch (err) {
-      if (isDisposedHandleError(err)) return "[DisposedHandle]";
-      throw err;
-    } finally {
-      seen.delete(val);
-    }
-  };
-
   const disposeHandlesInValue = (
     val: unknown,
     disposeIfOwned: (h: unknown) => void,
@@ -507,13 +386,32 @@ async function executeMutateWorker(
     mutMod.arm(0, 0, false, -1);
     nativeMod?.mutArm(0, 0, false, -1);
     try {
-      const entryMod = (await import(init.entryUrl)) as Record<string, unknown>;
-      importedModByCanon.set(init.entryReal, entryMod);
-      for (const gm of init.graphModules) {
-        if (importedModByCanon.has(gm.canon)) continue;
-        if (init.all || witnessExportFiles.has(gm.canon)) {
-          importedModByCanon.set(gm.canon, (await import(gm.url)) as Record<string, unknown>);
+      const rejected = await coreInternalMod.capturing(async () => {
+        const entryMod = (await import(init.entryUrl)) as Record<string, unknown>;
+        importedModByCanon.set(init.entryReal, entryMod);
+        for (const gm of init.graphModules) {
+          if (importedModByCanon.has(gm.canon)) continue;
+          if (init.all || witnessExportFiles.has(gm.canon)) {
+            importedModByCanon.set(gm.canon, (await import(gm.url)) as Record<string, unknown>);
+          }
         }
+      });
+      if (rejected.length > 0) {
+        const nonTrap = rejected.find((r) => coreMod.asTrap(r) === undefined);
+        if (nonTrap !== undefined) throw nonTrap;
+        if (rejected.length === 1) throw rejected[0];
+        const firstTrap = coreMod.asTrap(rejected[0])!;
+        const extra = rejected.length - 1;
+        return {
+          kind: "baseline-failure",
+          baselineFailure: {
+            test: "<module>",
+            file: init.entryFile,
+            message: `${firstTrap.message} (+${extra} more unhandled rejection${extra === 1 ? "" : "s"})`,
+            trap: firstTrap.code,
+          },
+          skippedTests: [],
+        };
       }
     } catch (x) {
       const tr = coreMod.asTrap(x);
@@ -695,15 +593,14 @@ async function executeMutateWorker(
             retVal = callTarget(args);
             hasRet = true;
             nativeMod?.checkTrapBus();
-            const retSnap = plan.retStrictTy
-              ? plan.retStrictTy.k === "void" || plan.retStrictTy.k === "never"
+            const retSnap =
+              plan.retStrictTy && (plan.retStrictTy.k === "void" || plan.retStrictTy.k === "never")
                 ? undefined
-                : snapshotByStrictType(retVal, plan.retStrictTy)
-              : snapshotDynamic(retVal);
+                : snapshotDynamic(retVal);
             const writebacks: [number, unknown][] = [];
             for (let i = 0; i < args.length; i++) {
               if (plan.isMovedByValue[i] || !plan.isMutWriteback[i]) continue;
-              writebacks.push([i, snapshotByGenDesc(args[i], plan.descs[i]!)]);
+              writebacks.push([i, snapshotDynamic(args[i])]);
             }
             return { kind: "ok", ret: retSnap, writebacks };
           } catch (x) {
@@ -842,7 +739,7 @@ async function executeMutateWorker(
               if (x instanceof mutMod.StepLimitReached) {
                 status = "timeout";
                 killedBy = undefined;
-                break;
+                continue;
               }
               status = "killed";
               killedBy = entry.name;

@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, test } from "vitest";
 import * as triadCore from "@triad/core";
+import { shrinkRaw } from "@triad/core/internal";
 import {
   DISPOSE_IF_OWNED_SYMBOL,
   LIVE_ALLOCS_SYMBOL,
@@ -545,21 +546,21 @@ test("shrink optional ? record omits unused optional field", (t: Test) => {
 
 test("shrink optional ? record preserves needed optional field", (t: Test) => {
   t.forAll((r: OptRec): boolean => {
-    if (r.b !== undefined && r.b.length >= 2) return false;
+    if (r.b !== undefined && Array.from(r.b).length >= 2) return false;
     return true;
   });
 });
 
 test("shrink Result err branch", (t: Test) => {
   t.forAll((r: Result<i32, string>): boolean => {
-    if (r.kind === "err" && r.error.length >= 2) return false;
+    if (r.kind === "err" && Array.from(r.error).length >= 2) return false;
     return true;
   });
 });
 
 test("shrink tagged union", (t: Test) => {
   t.forAll((s: Shape): boolean => {
-    if (s.kind === "label" && s.text.length >= 2) return false;
+    if (s.kind === "label" && Array.from(s.text).length >= 2) return false;
     return true;
   });
 });
@@ -581,7 +582,7 @@ test("shrink Map size", (t: Test) => {
 });
 
 test("shrink Tuple", (t: Test) => {
-  t.forAll((tup: readonly [i32, string]): boolean => tup[0] < 4 || tup[1].length < 2);
+  t.forAll((tup: readonly [i32, string]): boolean => tup[0] < 4 || Array.from(tup[1]).length < 2);
 });
 `,
       "utf8",
@@ -1502,4 +1503,54 @@ test("cli forAll native parity", (t: Test) => {
     expect(records[0]?.ok).toBe(true);
     expect(records.at(-1)).toEqual({ kind: "summary", passed: 1, failed: 0 });
   }, 60_000);
+
+  test("11. Tier 1 regressions: shrinkStr emoji non-expansion and test-runner non-cloneable TestFailure detail preservation", async () => {
+    // 1. shrinkStr on astral emoji `"😀"` must not expand to UTF-16 length `"aa"`
+    const seen: string[] = [];
+    const shrunk = shrinkRaw(
+      [{ k: "str" }],
+      ["😀"],
+      (cand) => {
+        const s = cand[0] as string;
+        seen.push(s);
+        return s === "😀";
+      },
+      20,
+    );
+    expect(shrunk[0]).toBe("😀");
+    expect(seen).not.toContain("aa");
+
+    // 2. Non-cloneable properties in TestFailure.detail must not overwrite `{ ok: true, run }` with worker clone failure
+    const dir = makeTempDir("triad-4a-tier1-clone-");
+    const file = join(dir, "nonclone.ts");
+    writeFileSync(
+      file,
+      `import { TestFailure, test, type Test } from "@triad/core";
+
+test("passes cleanly", (t: Test) => {
+  t.eq(1 + 1, 2);
+});
+
+test("fails with non-cloneable detail", () => {
+  void Promise.reject(
+    new TestFailure("bad detail", { file: "nonclone.ts", line: 8, col: 3 }, {
+      fn: () => 42,
+      sym: Symbol("tag"),
+    }),
+  );
+});
+`,
+      "utf8",
+    );
+    const cfg = writeTsConfig(dir, ["nonclone.ts"]);
+    const res = await runTestFile(file, { backend: "c", tsconfigPath: cfg });
+    expect(res.diagnostics).toEqual([]);
+    expect(res.results).toHaveLength(2);
+    expect(res.results[0]).toMatchObject({ name: "passes cleanly", ok: true });
+    expect(res.results[1]).toMatchObject({
+      name: "fails with non-cloneable detail",
+      ok: false,
+      failure: "bad detail",
+    });
+  });
 });

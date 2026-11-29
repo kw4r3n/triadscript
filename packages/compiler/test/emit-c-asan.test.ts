@@ -555,7 +555,7 @@ export function testResultAndOptionShapes(alloc: Alloc, flag: boolean): i32 {
   return i32(extracted.length) + (optV !== undefined ? i32(optV.length) : 0) + extraLen + vrBonus;
 }
 
-// TaggedUnion shared-field dispatch, widening, narrowing, and non-const short-circuit switch!
+// TaggedUnion shared-field dispatch, widening, narrowing, and short-circuit else-if dispatch!
 type EvA = { readonly kind: "a"; readonly id: i32; readonly x: i32 };
 type EvB = { readonly kind: "b"; readonly id: i32; readonly x: i32 };
 type EvC = { readonly kind: "c"; readonly id: i32; readonly y: f32 };
@@ -579,20 +579,15 @@ export function testTaggedAndSwitch(alloc: Alloc, which: i32, swVal: i32): i32 {
       break;
   }
 
-  // Non-const switch: if swVal === 0, later case \`divTrunc(1, 0)\` MUST NOT run!
-  // Also non-trailing \`default:\` falls through to \`case 0:\`!
-  switch (swVal) {
-    default:
-      acc += 100;
-    case 0:
-      acc += 1000;
-      break;
-    case divTrunc(1, swVal):
-      acc += 10000;
-      break;
-    case Vec.filled<f32>(alloc, 1, 1).length === 1 ? 5 : 6:
-      acc += 50000;
-      break;
+  // Short-circuit branch order: if swVal === 0, later \`divTrunc(1, 0)\` MUST NOT run!
+  if (swVal === 0) {
+    acc += 1000;
+  } else if (swVal === divTrunc(1, swVal)) {
+    acc += 10000;
+  } else if (swVal === (Vec.filled<f32>(alloc, 1, 1).length === 1 ? 5 : 6)) {
+    acc += 50000;
+  } else {
+    acc += 100 + 1000;
   }
   return acc;
 }
@@ -643,7 +638,7 @@ int main(void) {
   assert(${cFnName("testResultAndOptionShapes")}(&ctx, 0u, true) == 3 + 2 + 5 + 1 && ctx.trap_code == 0 && ctx.live_allocs == 0);
   assert(${cFnName("testResultAndOptionShapes")}(&ctx, 0u, false) == 3 + 2 + 99 + 7 && ctx.trap_code == 0 && ctx.live_allocs == 0);
 
-  // TaggedUnion & non-const short-circuit switch
+  // TaggedUnion & short-circuit else-if dispatch
   assert(${cFnName("testTaggedAndSwitch")}(&ctx, 0u, 0, 0) == 1 + 10 + 1000 && ctx.trap_code == 0 && ctx.live_allocs == 0);
   assert(${cFnName("testTaggedAndSwitch")}(&ctx, 0u, 1, 1) == 2 + 20 + 10000 && ctx.trap_code == 0 && ctx.live_allocs == 0);
   assert(${cFnName("testTaggedAndSwitch")}(&ctx, 0u, 2, 5) == 3 + 30 + 50000 && ctx.trap_code == 0 && ctx.live_allocs == 0);
@@ -749,8 +744,8 @@ export function opsControlAndSwitches(flag: boolean, big: i64, tag: "x" | "y" | 
   }
   switch (tag) {
     case "x": sw += 1; break;
-    case "y": sw += 2; // fallthrough!
-    case "z": sw += 3;
+    case "y": sw += 5; break;
+    case "z": sw += 3; break;
   }
   return (st.opt ?? 0) + sum + sw;
 }
@@ -961,7 +956,7 @@ int main(void) {
     expectAsanCompilers(dir, "reg", ir!, harness, "REGRESSIONS_OK");
   }, 30_000);
 
-  test("regressions: non-option ??/??=, narrowed nullish Option return/assign, left-to-right eval order, non-const switch, object literal order, and panic trap order with zero warnings", () => {
+  test("regressions: non-option ??/??=, narrowed nullish Option return/assign, left-to-right eval order, narrowed Option compare/assign, object literal order, and panic trap order with zero warnings", () => {
     const dir = makeTempDir("triad-asan-boost-reg-");
     const harnessFile = join(dir, "boost_reg_wrap.ts");
     writeFileSync(
@@ -1067,15 +1062,17 @@ export function evalOrderOps(): I32 {
   const obj2: { readonly a: I32; readonly b: I32 } = { a: x9, b: x9++ }; // a=3, b=3
   let sw1: I32 = 0;
   let sx1: I32 = 1;
-  switch (sx1) {
-    case ++sx1: sw1 = 1; break;
-    default: sw1 = 2; break;
+  if (sx1 === ++sx1) {
+    sw1 = 1;
+  } else {
+    sw1 = 2;
   }
   let sw2: I32 = 0;
   const sx2: I32 = 1;
-  switch (sx2) {
-    case sx2: sw2 = 1; break;
-    default: sw2 = 2; break;
+  if (sx2 === sx2) {
+    sw2 = 1;
+  } else {
+    sw2 = 2;
   }
   return (
     r1 + r2 + (eq1 ? 100 : 0) + (eq2 ? 0 : 1000) + x5 + st.x + c1 + c2 +
@@ -1129,24 +1126,18 @@ export function selfComparesAndNarrowedSwitch(
   let swMut: I32 = 0;
   let opt1: I32 | undefined = optIn;
   if (opt1 !== undefined) {
-    switch (opt1) {
-      case (opt1 = 99):
-        swMut = 1;
-        break;
-      default:
-        swMut = 2;
-        break;
+    if (opt1 === (opt1 = 99)) {
+      swMut = 1;
+    } else {
+      swMut = 2;
     }
   }
   let swSame: I32 = 0;
   if (optIn !== undefined) {
-    switch (optIn) {
-      case optIn:
-        swSame = 1;
-        break;
-      default:
-        swSame = 2;
-        break;
+    if (optIn === optIn) {
+      swSame = 1;
+    } else {
+      swSame = 2;
     }
   }
   return (
@@ -1221,7 +1212,7 @@ int main(void) {
   ${cFnName("trapOrderOwnedObjDiv")}(&ctx, 0u); assert(ctx.trap_code == 7 && ctx.live_allocs == 0); triad_clear_trap(&ctx);
   ${cFnName("trapOrderOwnedObjPanic")}(&ctx, 0u); assert(ctx.trap_code == 6 && ctx.live_allocs == 0); triad_clear_trap(&ctx);
 
-  /* Self-compares (including NaN) + narrowed option non-const switch */
+  /* Self-compares (including NaN) + narrowed option compare/assign */
   assert(${cFnName("selfComparesAndNarrowedSwitch")}(&ctx, 0u, 7, 1.5f, true, 5) == 1 + 8 + 16 + 32 + 200 + 1000 && ctx.trap_code == 0 && ctx.live_allocs == 0);
   assert(${cFnName("selfComparesAndNarrowedSwitch")}(&ctx, 0u, 7, NAN, false, 0) == 1 + 16 + 32 && ctx.trap_code == 0 && ctx.live_allocs == 0);
 

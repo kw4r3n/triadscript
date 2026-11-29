@@ -7,16 +7,20 @@ import {
   FUNCTION_LIKE_SCOPE_KINDS,
   forEachBoundIdentifier,
   isAsyncFn,
-  rangeOfNode,
   unwrapParens,
 } from "./ast-utils.ts";
+import { createCorePrimitiveResolver, type ForAllCallInfo } from "./contracts.ts";
 import {
-  createCorePrimitiveResolver,
-  extractLeadingRequiresCalls,
-  type ForAllCallInfo,
-} from "./contracts.ts";
-import { emitGenDesc, resolveGenDescFromTypeNode } from "./gendesc.ts";
-import type { IrModule, IrMutantSpec, IrRange } from "./ir.ts";
+  JS_TYPE_ONLY_KINDS,
+  LOOP_KINDS,
+  collectManagedMutationPlan,
+  hasSpreadArg,
+  type EmitManagedMutateOptions,
+  type EmitManagedMutateTarget,
+  type MutBinRewrite,
+} from "./emit-managed-mutate.ts";
+import { emitGenDesc } from "./gendesc.ts";
+import type { IrModule } from "./ir.ts";
 import {
   getFunctionDeclLayer,
   type SliceOverlapGroup,
@@ -26,7 +30,6 @@ import { hasRawPtrStrictType } from "./strict-types.ts";
 import {
   NodeFlags,
   SyntaxKind,
-  TypeFlags,
   resolveTriadCoreEntry,
   resolveTriadCoreInternalEntry,
   safeRealpath,
@@ -38,25 +41,7 @@ import {
 } from "./ts-host.ts";
 import { getTypeAnalyzer, type TriadCorePrimitive } from "./type-analysis.ts";
 
-export interface EmitManagedMutateTarget {
-  readonly id: number;
-  readonly name: string;
-  readonly sourceName: string;
-  readonly watchRequires?: boolean;
-}
-
-export interface EmitManagedMutateOptions {
-  /** Module specifier/URL for the synthesized `__triad_mut.mjs` shared JS mutation controller. */
-  readonly runtimeSpecifier: string;
-  /** Target managed AST nodes (`FunctionDeclaration` / `MethodDeclaration`) -> target metadata. */
-  readonly targets: ReadonlyMap<Node, EmitManagedMutateTarget>;
-  /** Optional `// triad-equivalent[op,...]: reason` suppression check. */
-  readonly isSuppressed?: (file: string, line: number, op: string) => boolean;
-  /** Shared mutable mutant list (new JS mutants are appended with sequential 1-based IDs). */
-  readonly mutants: IrMutantSpec[];
-  /** Non-exported/top-level managed function names -> internal witness export aliases (`__triad_mut_fn_N`). */
-  readonly witnessExports?: ReadonlyMap<string, string>;
-}
+export type { EmitManagedMutateOptions, EmitManagedMutateTarget };
 
 export interface EmitManagedNativeBridge {
   /** Module specifier/URL for the synthesized `__triad_native.mjs` ESM bridge module. */
@@ -69,6 +54,8 @@ export interface EmitManagedNativeBridge {
   readonly checkTrapBus?: boolean;
   /** When true (browser non-ALS builds), captures & restores the active load context across `await`/`catch`/`finally`. */
   readonly preserveAsyncCtx?: boolean;
+  /** True when the compiled program includes Spawn isolate entries. */
+  readonly hasSpawn?: boolean;
 }
 
 export interface EmitManagedOptions {
@@ -113,14 +100,6 @@ const TEST_METHOD_ARITY = new Map<string, readonly [number, number]>([
   ["forAll", [1, 2]],
 ]);
 
-const LOOP_KINDS = new Set<SyntaxKind>([
-  SyntaxKind.WhileStatement,
-  SyntaxKind.DoStatement,
-  SyntaxKind.ForStatement,
-  SyntaxKind.ForOfStatement,
-  SyntaxKind.ForInStatement,
-]);
-
 function pickUniquePrefix(text: string, base = "__triad_rt"): string {
   if (!text.includes(base)) return base;
   let i = 1;
@@ -151,34 +130,379 @@ function exprReferencesIdent(node: Node, target: ReadonlySet<string> | string): 
   return found;
 }
 
-function escapeTemplateLineTerminators(s: string): string {
-  return s.replace(/(\\*)(?:\r\n|\r|\n|\u2028|\u2029)/g, (match, slashes: string) => {
-    if (slashes.length % 2 === 1) return slashes.slice(0, -1);
-    const nl = match.slice(slashes.length);
-    if (nl === "\u2028") return `${slashes}\\u2028`;
-    if (nl === "\u2029") return `${slashes}\\u2029`;
-    return `${slashes}\\n`;
-  });
+const isLineTermCode = (c: number): boolean =>
+  c === 10 || c === 13 || c === 0x2028 || c === 0x2029;
+
+const isHorizontalWs = (s: string, i: number): boolean => {
+  const c = s.charCodeAt(i);
+  if (isLineTermCode(c)) return false;
+  return c === 32 || c === 9 || c === 11 || c === 12 || (c >= 0xa0 && /\s/.test(s[i]!));
+};
+
+function skipWsAndComments(text: string, pos: number, end = text.length): number {
+  let i = pos;
+  while (i < end) {
+    if (isLineTermCode(text.charCodeAt(i)) || isHorizontalWs(text, i)) {
+      i++;
+      continue;
+    }
+    if (text.charCodeAt(i) === 47 && i + 1 < end) {
+      const n = text.charCodeAt(i + 1);
+      if (n === 47) {
+        i += 2;
+        while (i < end && !isLineTermCode(text.charCodeAt(i))) i++;
+        continue;
+      }
+      if (n === 42) {
+        const close = text.indexOf("*/", i + 2);
+        i = close >= 0 && close + 2 <= end ? close + 2 : end;
+        continue;
+      }
+    }
+    break;
+  }
+  return i;
 }
 
-// shortcut: fallback flattener for expressions esbuild cannot parse standalone (e.g. `super` / `this.#priv`) does not handle simultaneous multiline template literals or `//` inside strings.
-function flattenExprToSingleLine(rendered: string): string {
-  if (!/[\r\n\u2028\u2029]/.test(rendered)) return rendered;
-  try {
-    const min = transformSync(`(${rendered});`, {
-      loader: "ts",
-      minifyWhitespace: true,
-      legalComments: "none",
-      target: "es2024",
-    }).code.trim();
-    const stripped = min.endsWith(";") ? min.slice(0, -1) : min;
-    return /[\r\n\u2028\u2029]/.test(stripped) ? escapeTemplateLineTerminators(stripped) : stripped;
-  } catch {
-    return rendered
-      .replace(/\/\*[\s\S]*?\*\//g, " ")
-      .replace(/\/\/[^\r\n\u2028\u2029]*/g, " ")
-      .replace(/[\r\n\u2028\u2029]+/g, " ");
+function findForHeaderFirstSemi(text: string, f: ts.ForStatement, sf: SourceFile): number {
+  const start = f.getStart(sf);
+  const end = f.getEnd();
+  let pos = f.initializer ? f.initializer.getEnd() : skipWsAndComments(text, start + 3, end);
+  if (!f.initializer) {
+    if (pos >= end || text.charCodeAt(pos) !== 40) return -1;
+    pos++;
   }
+  pos = skipWsAndComments(text, pos, end);
+  return pos < end && text.charCodeAt(pos) === 59 ? pos : -1;
+}
+
+function escapedNewlineAdvance(s: string, slashIdx: number, end: number): number {
+  if (slashIdx + 1 >= end) return 0;
+  const next = s.charCodeAt(slashIdx + 1);
+  if (next === 13) return slashIdx + 2 < end && s.charCodeAt(slashIdx + 2) === 10 ? 3 : 2;
+  return next === 10 || next === 0x2028 || next === 0x2029 ? 2 : 0;
+}
+
+function scanQuotedString(s: string, start: number): [string, number] {
+  const quote = s.charCodeAt(start);
+  let out = s[start]!;
+  let i = start + 1;
+  while (i < s.length) {
+    const ch = s.charCodeAt(i);
+    if (ch === 92 && i + 1 < s.length) {
+      const skip = escapedNewlineAdvance(s, i, s.length);
+      if (skip > 0) {
+        i += skip;
+        continue;
+      }
+      out += s.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+    if (ch === 0x2028 || ch === 0x2029) {
+      out += ch === 0x2028 ? "\\u2028" : "\\u2029";
+      i++;
+      continue;
+    }
+    out += s[i]!;
+    i++;
+    if (ch === quote) break;
+  }
+  return [out, i];
+}
+
+function scanRegexLiteral(s: string, start: number): [string, number] {
+  let i = start + 1;
+  let inClass = false;
+  while (i < s.length) {
+    const ch = s.charCodeAt(i);
+    if (isLineTermCode(ch)) break;
+    if (ch === 92 && i + 1 < s.length) {
+      i += 2;
+      continue;
+    }
+    if (ch === 91) inClass = true;
+    else if (ch === 93) inClass = false;
+    else if (ch === 47 && !inClass) {
+      i++;
+      break;
+    }
+    i++;
+  }
+  while (i < s.length && /[a-zA-Z]/.test(s[i]!)) i++;
+  return [s.slice(start, i), i];
+}
+
+const FLAT_ASI_KWS = new Set(["return", "throw", "break", "continue", "yield", "debugger"]);
+const FLAT_CTRL_KWS = new Set(["if", "while", "for", "with", "catch"]);
+const FLAT_INFIX_KWS = new Set(["in", "instanceof", "as", "satisfies"]);
+const FLAT_OPEN_KWS = new Set([
+  ...FLAT_CTRL_KWS,
+  ...FLAT_INFIX_KWS,
+  "else", "do", "try", "finally", "case", "default", "switch", "const", "let", "var",
+  "function", "class", "import", "export", "extends", "implements", "typeof", "void",
+  "delete", "await", "new", "of",
+]);
+const FLAT_NO_SEMI = new Set([";", ",", ")", "]", "}", ":"]);
+const FLAT_RBRACE_CONT = new Set([
+  "else", "catch", "finally", "while", ".", "?.", "(", "[", "`", "?", "extends", "implements", "=>",
+]);
+const FLAT_NUM_RE =
+  /(?:0[xX][0-9a-fA-F_]+n?|0[bB][01_]+n?|0[oO][0-7_]+n?|(?:\d[\d_]*(?:\.(?!\.)[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?\d[\d_]*)?n?)/y;
+const FLAT_IDENT_RE = /#?[\p{ID_Start}_$][\p{ID_Continue}$\u200c\u200d]*/yu;
+const FLAT_OP_RE =
+  />>>=|===|!==|>>>|\*\*=|<<=|>>=|&&=|\|\|=|\?\?=|\.\.\.|=>|==|!=|<=|>=|&&|\|\||\?\?|\*\*|<<|>>|[+\-*/%&|^]=/y;
+
+/** Single-pass lexical JS/TS flattener: strips comments, escapes template newlines, preserves ASI. */
+function flattenExprToSingleLine(rendered: string): string {
+  if (!/[\r\n\u2028\u2029]|\/\/|\/\*/.test(rendered)) return rendered;
+  type TokKind = "none" | "open" | "asiKw" | "value" | "close" | "rbrace";
+  const len = rendered.length;
+  let out = "";
+  let i = 0;
+  let prevKind = "none" as TokKind;
+  let regexAllowed = true;
+  let prevWasDot = false;
+  let lastControlKw = false;
+  let sawWs = false;
+  let sawNl = false;
+  let braceDepth = 0;
+  const delimStack: ("(" | "[" | "{" | "${")[] = [];
+  const parenCtrlStack: boolean[] = [];
+  const tplBraceDepths: number[] = [];
+  const curPrev = (): TokKind => prevKind;
+
+  const emit = (tok: string, nextKind: TokKind, nextRegex: boolean, opts?: {
+    isStmtStart?: boolean;
+    isBinary?: boolean;
+    isDot?: boolean;
+    isControl?: boolean;
+  }): void => {
+    const isStmtStart = opts?.isStmtStart ?? false;
+    const isBinary = opts?.isBinary ?? false;
+    if (out.length > 0 && sawWs) {
+      const top = delimStack[delimStack.length - 1];
+      const asiZone = top === undefined || top === "{" || top === "${";
+      let semi = false;
+      if (sawNl && asiZone && !FLAT_NO_SEMI.has(tok)) {
+        if (prevKind === "asiKw") semi = true;
+        else if (prevKind === "rbrace") semi = !isBinary && !FLAT_RBRACE_CONT.has(tok) && isStmtStart;
+        else if (prevKind === "value" || prevKind === "close") {
+          semi = tok === "{" ? prevKind !== "close" : isStmtStart;
+        }
+      }
+      out += semi ? "; " : " ";
+    }
+    out += tok;
+    sawWs = false;
+    sawNl = false;
+    prevKind = nextKind;
+    regexAllowed = nextRegex;
+    prevWasDot = opts?.isDot ?? false;
+    lastControlKw = opts?.isControl ?? false;
+  };
+
+  const scanTemplateChunk = (): void => {
+    while (i < len) {
+      const ch = rendered.charCodeAt(i);
+      if (ch === 96) {
+        out += "`";
+        i++;
+        prevKind = "value";
+        regexAllowed = false;
+        prevWasDot = false;
+        lastControlKw = false;
+        return;
+      }
+      if (ch === 36 && i + 1 < len && rendered.charCodeAt(i + 1) === 123) {
+        out += "${";
+        i += 2;
+        braceDepth++;
+        tplBraceDepths.push(braceDepth);
+        delimStack.push("${");
+        prevKind = "open";
+        regexAllowed = true;
+        prevWasDot = false;
+        lastControlKw = false;
+        sawWs = false;
+        sawNl = false;
+        return;
+      }
+      if (ch === 92 && i + 1 < len) {
+        const skip = escapedNewlineAdvance(rendered, i, len);
+        if (skip > 0) {
+          i += skip;
+          continue;
+        }
+        out += rendered.slice(i, i + 2);
+        i += 2;
+        continue;
+      }
+      if (ch === 13) {
+        out += "\\n";
+        i += i + 1 < len && rendered.charCodeAt(i + 1) === 10 ? 2 : 1;
+      } else if (ch === 10 || ch === 0x2028 || ch === 0x2029) {
+        out += ch === 10 ? "\\n" : ch === 0x2028 ? "\\u2028" : "\\u2029";
+        i++;
+      } else {
+        out += rendered[i++]!;
+      }
+    }
+  };
+
+  while (i < len) {
+    const ch = rendered.charCodeAt(i);
+    if (isLineTermCode(ch)) {
+      sawWs = true;
+      sawNl = true;
+      i++;
+      continue;
+    }
+    if (isHorizontalWs(rendered, i)) {
+      sawWs = true;
+      i++;
+      continue;
+    }
+    if (ch === 47 && i + 1 < len) {
+      const n = rendered.charCodeAt(i + 1);
+      if (n === 47) {
+        sawWs = true;
+        i += 2;
+        while (i < len && !isLineTermCode(rendered.charCodeAt(i))) i++;
+        continue;
+      }
+      if (n === 42) {
+        sawWs = true;
+        const close = rendered.indexOf("*/", i + 2);
+        const endPos = close >= 0 ? close + 2 : len;
+        if (/[\r\n\u2028\u2029]/.test(rendered.slice(i + 2, endPos))) sawNl = true;
+        i = endPos;
+        continue;
+      }
+      if (regexAllowed) {
+        const [reTok, nextIdx] = scanRegexLiteral(rendered, i);
+        i = nextIdx;
+        emit(reTok, "value", false, { isStmtStart: true });
+        continue;
+      }
+    }
+    if (ch === 34 || ch === 39) {
+      const [strTok, nextIdx] = scanQuotedString(rendered, i);
+      i = nextIdx;
+      emit(strTok, "value", false, { isStmtStart: true });
+      continue;
+    }
+    if (ch === 96) {
+      emit("`", "open", false);
+      i++;
+      scanTemplateChunk();
+      continue;
+    }
+    if (
+      (ch >= 48 && ch <= 57) ||
+      (ch === 46 && i + 1 < len && rendered.charCodeAt(i + 1) >= 48 && rendered.charCodeAt(i + 1) <= 57)
+    ) {
+      FLAT_NUM_RE.lastIndex = i;
+      const m = FLAT_NUM_RE.exec(rendered);
+      if (m) {
+        i += m[0].length;
+        emit(m[0], "value", false, { isStmtStart: true });
+        continue;
+      }
+    }
+    FLAT_IDENT_RE.lastIndex = i;
+    const idM = FLAT_IDENT_RE.exec(rendered);
+    if (idM) {
+      const word = idM[0];
+      i += word.length;
+      const isKw = !prevWasDot && word.charCodeAt(0) !== 35;
+      const isInfix = isKw && FLAT_INFIX_KWS.has(word);
+      const nextKind: TokKind =
+        isKw && FLAT_ASI_KWS.has(word)
+          ? "asiKw"
+          : isKw && FLAT_OPEN_KWS.has(word)
+            ? "open"
+            : "value";
+      emit(word, nextKind, nextKind !== "value", {
+        isStmtStart: !isInfix,
+        isBinary: isInfix,
+        isControl: isKw && FLAT_CTRL_KWS.has(word),
+      });
+      continue;
+    }
+    if (
+      ch === 63 &&
+      rendered.charCodeAt(i + 1) === 46 &&
+      !(i + 2 < len && rendered.charCodeAt(i + 2) >= 48 && rendered.charCodeAt(i + 2) <= 57)
+    ) {
+      i += 2;
+      emit("?.", "open", true, { isDot: true });
+      continue;
+    }
+    if (
+      i + 1 < len &&
+      ((ch === 43 && rendered.charCodeAt(i + 1) === 43) ||
+        (ch === 45 && rendered.charCodeAt(i + 1) === 45))
+    ) {
+      const tok = rendered.slice(i, i + 2);
+      const isPostfix = !sawNl && (curPrev() === "value" || curPrev() === "close");
+      i += 2;
+      emit(tok, isPostfix ? "close" : "open", !isPostfix, { isStmtStart: true });
+      continue;
+    }
+    FLAT_OP_RE.lastIndex = i;
+    const opM = FLAT_OP_RE.exec(rendered);
+    if (opM) {
+      i += opM[0].length;
+      emit(opM[0], "open", true, { isBinary: opM[0] !== "..." });
+      continue;
+    }
+
+    const chStr = rendered[i++]!;
+    if (ch === 40) {
+      delimStack.push("(");
+      parenCtrlStack.push(lastControlKw);
+      emit("(", "open", true);
+    } else if (ch === 91) {
+      delimStack.push("[");
+      emit("[", "open", true);
+    } else if (ch === 123) {
+      braceDepth++;
+      delimStack.push("{");
+      emit("{", "open", true, { isStmtStart: true });
+    } else if (ch === 41) {
+      if (delimStack[delimStack.length - 1] === "(") delimStack.pop();
+      const isCtrl = parenCtrlStack.pop() ?? false;
+      emit(")", isCtrl ? "open" : "close", isCtrl);
+    } else if (ch === 93) {
+      if (delimStack[delimStack.length - 1] === "[") delimStack.pop();
+      emit("]", "close", false);
+    } else if (ch === 125) {
+      const topTpl = tplBraceDepths[tplBraceDepths.length - 1];
+      if (topTpl !== undefined && braceDepth === topTpl) {
+        emit("}", "close", false);
+        tplBraceDepths.pop();
+        braceDepth--;
+        if (delimStack[delimStack.length - 1] === "${") delimStack.pop();
+        scanTemplateChunk();
+      } else {
+        if (delimStack[delimStack.length - 1] === "{") delimStack.pop();
+        braceDepth = Math.max(0, braceDepth - 1);
+        emit("}", "rbrace", true);
+      }
+    } else if (ch === 33) {
+      const isPostfixNonNull = !sawNl && (curPrev() === "value" || curPrev() === "close");
+      emit("!", isPostfixNonNull ? "value" : "open", !isPostfixNonNull, { isStmtStart: true });
+    } else {
+      const isUnaryPrefix = ch === 126;
+      emit(chStr, "open", ch !== 46, {
+        isStmtStart: isUnaryPrefix,
+        isBinary: !isUnaryPrefix && !FLAT_NO_SEMI.has(chStr) && ch !== 46,
+        isDot: ch === 46,
+      });
+    }
+  }
+  return out;
 }
 
 function countNewlines(s: string): number {
@@ -243,263 +567,6 @@ interface InvariantEntry {
   readonly stmt: ts.ExpressionStatement;
   readonly call: ts.CallExpression;
   readonly condExpr: ts.Expression;
-}
-
-// ---- Stage 4C-2 Managed JS Mutation Helpers ----
-
-const JS_TYPE_ONLY_KINDS = new Set<SyntaxKind>([
-  SyntaxKind.TypeReference,
-  SyntaxKind.FunctionType,
-  SyntaxKind.ConstructorType,
-  SyntaxKind.TypeQuery,
-  SyntaxKind.TypeLiteral,
-  SyntaxKind.ArrayType,
-  SyntaxKind.TupleType,
-  SyntaxKind.OptionalType,
-  SyntaxKind.RestType,
-  SyntaxKind.UnionType,
-  SyntaxKind.IntersectionType,
-  SyntaxKind.ConditionalType,
-  SyntaxKind.InferType,
-  SyntaxKind.ParenthesizedType,
-  SyntaxKind.ThisType,
-  SyntaxKind.TypeOperator,
-  SyntaxKind.IndexedAccessType,
-  SyntaxKind.MappedType,
-  SyntaxKind.LiteralType,
-  SyntaxKind.NamedTupleMember,
-  SyntaxKind.TemplateLiteralType,
-  SyntaxKind.ImportType,
-  SyntaxKind.TypePredicate,
-  SyntaxKind.ExpressionWithTypeArguments,
-  SyntaxKind.TypeParameter,
-  SyntaxKind.PropertySignature,
-  SyntaxKind.MethodSignature,
-  SyntaxKind.CallSignature,
-  SyntaxKind.ConstructSignature,
-  SyntaxKind.IndexSignature,
-  SyntaxKind.TypeAliasDeclaration,
-  SyntaxKind.InterfaceDeclaration,
-  SyntaxKind.Decorator,
-]);
-
-const JS_ARITH_BIN_OPS = new Map<SyntaxKind, { readonly op: string; readonly helper: string }>([
-  [SyntaxKind.PlusToken, { op: "+ -> -", helper: "add" }],
-  [SyntaxKind.MinusToken, { op: "- -> +", helper: "sub" }],
-  [SyntaxKind.AsteriskToken, { op: "* -> +", helper: "mul" }],
-]);
-
-const JS_CMP_BIN_OPS = new Map<SyntaxKind, { readonly op: string; readonly helper: string }>([
-  [SyntaxKind.LessThanToken, { op: "< -> <=", helper: "lt" }],
-  [SyntaxKind.LessThanEqualsToken, { op: "<= -> <", helper: "le" }],
-  [SyntaxKind.GreaterThanToken, { op: "> -> >=", helper: "gt" }],
-  [SyntaxKind.GreaterThanEqualsToken, { op: ">= -> >", helper: "ge" }],
-  [SyntaxKind.EqualsEqualsEqualsToken, { op: "=== -> !==", helper: "eq" }],
-  [SyntaxKind.ExclamationEqualsEqualsToken, { op: "!== -> ===", helper: "ne" }],
-]);
-
-function isPureNumericJsType(t: Type | undefined): boolean {
-  if (!t) return false;
-  if ((t.flags & TypeFlags.NumberLike) !== 0) return true;
-  if (t.isUnionType()) {
-    const parts = t.getTypes() ?? [];
-    return parts.length > 0 && parts.every((p) => isPureNumericJsType(p));
-  }
-  return false;
-}
-
-function isPureBigIntJsType(t: Type | undefined): boolean {
-  if (!t) return false;
-  if ((t.flags & TypeFlags.BigIntLike) !== 0) return true;
-  if (t.isUnionType()) {
-    const parts = t.getTypes() ?? [];
-    return parts.length > 0 && parts.every((p) => isPureBigIntJsType(p));
-  }
-  return false;
-}
-
-function isUnionOrNullishJsType(t: Type | undefined): boolean {
-  if (!t) return false;
-  if ((t.flags & (TypeFlags.Null | TypeFlags.Undefined)) !== 0) return true;
-  if (t.isUnionType()) {
-    const parts = t.getTypes() ?? [];
-    // Exclude plain `boolean` (`true | false`) from narrowing-union classification.
-    if ((t.flags & TypeFlags.Boolean) !== 0) return false;
-    return parts.length > 1;
-  }
-  return false;
-}
-
-function isNullOrUndefinedExpr(node: Node): boolean {
-  const inner = unwrapParens(node);
-  if (inner.kind === SyntaxKind.NullKeyword || inner.kind === SyntaxKind.VoidExpression) return true;
-  return inner.kind === SyntaxKind.Identifier && (inner as ts.Identifier).text === "undefined";
-}
-
-function isTypeOfExpr(node: Node): boolean {
-  return unwrapParens(node).kind === SyntaxKind.TypeOfExpression;
-}
-
-function isStaticNarrowingCheck(node: Node): boolean {
-  const inner = unwrapParens(node);
-  if (inner.kind === SyntaxKind.PrefixUnaryExpression) {
-    const pu = inner as ts.PrefixUnaryExpression;
-    if (pu.operator === SyntaxKind.ExclamationToken) return isStaticNarrowingCheck(pu.operand);
-  }
-  if (inner.kind === SyntaxKind.BinaryExpression) {
-    const bin = inner as ts.BinaryExpression;
-    const op = bin.operatorToken.kind;
-    if (op === SyntaxKind.InstanceOfKeyword || op === SyntaxKind.InKeyword) return true;
-    if (
-      op === SyntaxKind.EqualsEqualsEqualsToken ||
-      op === SyntaxKind.ExclamationEqualsEqualsToken ||
-      op === SyntaxKind.EqualsEqualsToken ||
-      op === SyntaxKind.ExclamationEqualsToken
-    ) {
-      if (
-        isNullOrUndefinedExpr(bin.left) ||
-        isNullOrUndefinedExpr(bin.right) ||
-        isTypeOfExpr(bin.left) ||
-        isTypeOfExpr(bin.right)
-      ) {
-        return true;
-      }
-    }
-    if (op === SyntaxKind.AmpersandAmpersandToken || op === SyntaxKind.BarBarToken) {
-      return isStaticNarrowingCheck(bin.left) || isStaticNarrowingCheck(bin.right);
-    }
-  }
-  if (inner.kind === SyntaxKind.CallExpression) {
-    const ce = unwrapParens((inner as ts.CallExpression).expression);
-    if (ce.kind === SyntaxKind.PropertyAccessExpression) {
-      const pa = ce as ts.PropertyAccessExpression;
-      const recv = unwrapParens(pa.expression);
-      if (
-        pa.name.text === "isArray" &&
-        recv.kind === SyntaxKind.Identifier &&
-        (recv as ts.Identifier).text === "Array"
-      ) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-function exprHasJsOwnershipOp(node: Node): boolean {
-  let found = false;
-  const walk = (n: Node): void => {
-    if (found || JS_TYPE_ONLY_KINDS.has(n.kind)) return;
-    if (n.kind === SyntaxKind.CallExpression) {
-      const ce = unwrapParens((n as ts.CallExpression).expression);
-      if (ce.kind === SyntaxKind.Identifier && (ce as ts.Identifier).text === "move") {
-        found = true;
-        return;
-      }
-      if (ce.kind === SyntaxKind.PropertyAccessExpression) {
-        const name = (ce as ts.PropertyAccessExpression).name.text;
-        if (name === "dispose" || name === "move") {
-          found = true;
-          return;
-        }
-      }
-      if (ce.kind === SyntaxKind.ElementAccessExpression) {
-        const arg = unwrapParens((ce as ts.ElementAccessExpression).argumentExpression);
-        if (arg.kind === SyntaxKind.PropertyAccessExpression) {
-          const pa = arg as ts.PropertyAccessExpression;
-          if (pa.name.text === "dispose" || pa.name.text === "asyncDispose") {
-            found = true;
-            return;
-          }
-        }
-      }
-    }
-    n.forEachChild(walk);
-  };
-  walk(node);
-  return found;
-}
-
-function containsAwaitYieldSuperOrArgs(node: Node): boolean {
-  let found = false;
-  const walk = (n: Node): void => {
-    if (found || JS_TYPE_ONLY_KINDS.has(n.kind)) return;
-    if (n !== node && FUNCTION_LIKE_SCOPE_KINDS.has(n.kind)) return;
-    if (
-      n.kind === SyntaxKind.AwaitExpression ||
-      n.kind === SyntaxKind.YieldExpression ||
-      n.kind === SyntaxKind.SuperKeyword ||
-      (n.kind === SyntaxKind.Identifier && (n as ts.Identifier).text === "arguments")
-    ) {
-      found = true;
-      return;
-    }
-    n.forEachChild(walk);
-  };
-  walk(node);
-  return found;
-}
-
-type JsInitFlow = "read" | "assigned" | "exited" | "escape" | "none";
-
-function jsFlowStmts(stmts: readonly ts.Statement[], name: string): JsInitFlow {
-  for (const s of stmts) {
-    const r = jsFlowStmt(s, name);
-    if (r === "read" || r === "assigned" || r === "exited") return r;
-    if (r === "escape") return "none";
-  }
-  return "none";
-}
-
-function jsFlowStmt(s: ts.Statement, name: string): JsInitFlow {
-  if (s.kind === SyntaxKind.Block) return jsFlowStmts((s as ts.Block).statements, name);
-  if (s.kind === SyntaxKind.ExpressionStatement) {
-    const expr = unwrapParens((s as ts.ExpressionStatement).expression);
-    if (expr.kind === SyntaxKind.BinaryExpression) {
-      const bin = expr as ts.BinaryExpression;
-      if (bin.operatorToken.kind === SyntaxKind.EqualsToken) {
-        const lhs = unwrapParens(bin.left);
-        if (lhs.kind === SyntaxKind.Identifier && (lhs as ts.Identifier).text === name) {
-          return exprReferencesIdent(bin.right, name) ? "read" : "assigned";
-        }
-      }
-    }
-    return exprReferencesIdent(expr, name) ? "read" : "none";
-  }
-  if (s.kind === SyntaxKind.ReturnStatement || s.kind === SyntaxKind.ThrowStatement) {
-    const e = (s as ts.ReturnStatement | ts.ThrowStatement).expression;
-    return e && exprReferencesIdent(e, name) ? "read" : "exited";
-  }
-  if (s.kind === SyntaxKind.BreakStatement || s.kind === SyntaxKind.ContinueStatement) {
-    return "escape";
-  }
-  if (s.kind === SyntaxKind.IfStatement) {
-    const ifs = s as ts.IfStatement;
-    if (exprReferencesIdent(ifs.expression, name)) return "read";
-    const t = jsFlowStmt(ifs.thenStatement, name);
-    const e = ifs.elseStatement ? jsFlowStmt(ifs.elseStatement, name) : "none";
-    if (t === "read" || e === "read") return "read";
-    if (t === "escape" || e === "escape") return "escape";
-    if ((t === "assigned" && (e === "assigned" || e === "exited")) || (e === "assigned" && t === "exited")) {
-      return "assigned";
-    }
-    if (t === "exited" && e === "exited") return "exited";
-    return "none";
-  }
-  return exprReferencesIdent(s, name) ? "read" : "none";
-}
-
-function unwrapDirectLitTarget(node: Node): Node {
-  let cur = unwrapParens(node);
-  while (
-    cur.kind === SyntaxKind.AsExpression ||
-    cur.kind === SyntaxKind.SatisfiesExpression ||
-    cur.kind === SyntaxKind.TypeAssertionExpression ||
-    cur.kind === SyntaxKind.NonNullExpression
-  ) {
-    cur = unwrapParens((cur as ts.AsExpression).expression);
-  }
-  return cur;
 }
 
 /** Transforms contracts (`requires`/`ensures`/`invariant`), `panic`, `test`, `Test` positions, and module specifiers, then emits ESM JS via `esbuild.transformSync`. */
@@ -655,9 +722,16 @@ export function emitManagedJs(
   const forAwaitWrappedTargets = new Set<Node>();
   const forAwaitUsingWrappedTargets = new Set<Node>();
   const firstAwaitUsingStmts = new Set<ts.VariableStatement>();
+  const wrapUsingClauses = new Set<ts.CaseClause | ts.DefaultClause>();
   const consumingVarDecls = new Set<ts.VariableDeclaration>();
+  const hasModuleNativeOrSpawn =
+    nativeBridge !== undefined &&
+    (nativeBridge.ir.fns.length > 0 ||
+      (nativeBridge.ir.rtAudioKernels?.length ?? 0) > 0 ||
+      Boolean(nativeBridge.hasSpawn) ||
+      (opts?.isolateEntryNames?.size ?? 0) > 0);
   const enableTrapBusHooks = Boolean(nativeBridge?.checkTrapBus);
-  const enableAsyncCtx = Boolean(nativeBridge?.preserveAsyncCtx);
+  const enableAsyncCtx = Boolean(nativeBridge?.preserveAsyncCtx) && hasModuleNativeOrSpawn;
   const asyncCtxInitBodies = new Map<ts.Block, string>();
   const asyncCtxInitExprBodies = new Map<Node, string>();
   const awaitCtxVar = new Map<ts.AwaitExpression, string>();
@@ -673,9 +747,6 @@ export function emitManagedJs(
   let usingGuardSeq = 0;
   let asyncCtxSeq = 0;
   let currentAsyncCtxVar: string | undefined;
-
-  const hasSpreadArg = (call: ts.CallExpression): boolean =>
-    call.arguments.some((a) => a.kind === SyntaxKind.SpreadElement);
 
   // Strip `import ... from "c:..."` declarations (compile-time C FFI bindings have no JS runtime module).
   for (const stmt of sf.statements) {
@@ -743,13 +814,62 @@ export function emitManagedJs(
     walkCont(body, 0);
   };
 
+  const fnHasAwaitBoundary = (body: Node): boolean => {
+    let found = false;
+    const walk = (node: Node): void => {
+      if (found || JS_TYPE_ONLY_KINDS.has(node.kind)) return;
+      if (node !== body && FUNCTION_LIKE_SCOPE_KINDS.has(node.kind)) return;
+      if (node.kind === SyntaxKind.AwaitExpression || node.kind === SyntaxKind.YieldExpression) {
+        found = true;
+        return;
+      }
+      if (node.kind === SyntaxKind.ForOfStatement) {
+        const fo = node as ts.ForOfStatement;
+        if (
+          fo.awaitModifier !== undefined ||
+          (fo.initializer.kind === SyntaxKind.VariableDeclarationList &&
+            ((fo.initializer as ts.VariableDeclarationList).flags & NodeFlags.AwaitUsing) ===
+              NodeFlags.AwaitUsing)
+        ) {
+          found = true;
+          return;
+        }
+      } else if (node.kind === SyntaxKind.ForStatement) {
+        const init = (node as ts.ForStatement).initializer;
+        if (
+          init?.kind === SyntaxKind.VariableDeclarationList &&
+          ((init as ts.VariableDeclarationList).flags & NodeFlags.AwaitUsing) ===
+            NodeFlags.AwaitUsing
+        ) {
+          found = true;
+          return;
+        }
+      } else if (
+        node.kind === SyntaxKind.VariableStatement &&
+        ((node as ts.VariableStatement).declarationList.flags & NodeFlags.AwaitUsing) ===
+          NodeFlags.AwaitUsing
+      ) {
+        found = true;
+        return;
+      }
+      node.forEachChild(walk);
+    };
+    walk(body);
+    return found;
+  };
+
   const scanNode = (n: Node): void => {
     if (droppedTestStmts.has(n) || strictTopFns.has(n as ts.FunctionDeclaration)) return;
     const isFnScope = FUNCTION_LIKE_SCOPE_KINDS.has(n.kind);
     const prevAsyncCtx = currentAsyncCtxVar;
     if (isFnScope) {
       const fnLike = n as ts.FunctionLikeDeclaration;
-      if (enableAsyncCtx && isAsyncFn(fnLike) && fnLike.body) {
+      if (
+        enableAsyncCtx &&
+        isAsyncFn(fnLike) &&
+        fnLike.body &&
+        (fnLike.asteriskToken !== undefined || fnHasAwaitBoundary(fnLike.body))
+      ) {
         const ctxVar = `${natId}_c${asyncCtxSeq++}`;
         currentAsyncCtxVar = ctxVar;
         if (fnLike.body.kind === SyntaxKind.Block) {
@@ -825,6 +945,8 @@ export function emitManagedJs(
           n.kind === SyntaxKind.DefaultClause ||
           n.kind === SyntaxKind.SourceFile
         ) {
+          const isSwitchClause =
+            n.kind === SyntaxKind.CaseClause || n.kind === SyntaxKind.DefaultClause;
           const stmts = (n as ts.Block | ts.CaseClause | ts.DefaultClause | SourceFile).statements;
           for (const st of stmts) {
             if (
@@ -835,6 +957,9 @@ export function emitManagedJs(
               firstAwaitUsingStmts.add(st as ts.VariableStatement);
               if (currentAsyncCtxVar) {
                 firstAwaitUsingCtxVar.set(st as ts.VariableStatement, currentAsyncCtxVar);
+              }
+              if (isSwitchClause) {
+                wrapUsingClauses.add(n as ts.CaseClause | ts.DefaultClause);
               }
               needsNative = true;
               break;
@@ -848,6 +973,12 @@ export function emitManagedJs(
         ((n as ts.VariableStatement).declarationList.flags & NodeFlags.Using) !== 0
       ) {
         usingResumeCtxStmts.set(n as ts.VariableStatement, currentAsyncCtxVar);
+        if (
+          n.parent?.kind === SyntaxKind.CaseClause ||
+          n.parent?.kind === SyntaxKind.DefaultClause
+        ) {
+          wrapUsingClauses.add(n.parent as ts.CaseClause | ts.DefaultClause);
+        }
         needsNative = true;
       }
       if (
@@ -1063,48 +1194,6 @@ export function emitManagedJs(
         const preResolved = opts?.forAllCalls?.get(cand.call);
         if (preResolved) {
           forAllCallPlans.set(cand.call, preResolved);
-        } else {
-          const arg0 = cand.call.arguments[0];
-          const fnInner = arg0 ? unwrapParens(arg0) : undefined;
-          if (
-            fnInner &&
-            (fnInner.kind === SyntaxKind.ArrowFunction || fnInner.kind === SyntaxKind.FunctionExpression)
-          ) {
-            const fnExpr = fnInner as ts.ArrowFunction | ts.FunctionExpression;
-            const isInvalidFn =
-              isAsyncFn(fnExpr) ||
-              (fnExpr.kind === SyntaxKind.FunctionExpression && fnExpr.asteriskToken !== undefined) ||
-              (fnExpr.typeParameters !== undefined && fnExpr.typeParameters.length > 0) ||
-              fnExpr.parameters.length === 0;
-            const descs: import("@triad/core/internal").GenDesc[] = [];
-            let allOk = !isInvalidFn;
-            for (const p of fnExpr.parameters) {
-              if (
-                !allOk ||
-                (p.name.kind === SyntaxKind.Identifier && (p.name as ts.Identifier).text === "this") ||
-                p.dotDotDotToken !== undefined ||
-                p.questionToken !== undefined ||
-                p.initializer !== undefined ||
-                !p.type
-              ) {
-                allOk = false;
-                break;
-              }
-              const res = resolveGenDescFromTypeNode(host, p.type, { allowBorrow: true });
-              if (!res.ok) {
-                allOk = false;
-                break;
-              }
-              descs.push(res.desc);
-            }
-            if (allOk) {
-              forAllCallPlans.set(cand.call, {
-                fnExpr,
-                descs,
-                leadingRequires: extractLeadingRequiresCalls(fnExpr, coreKindOf),
-              });
-            }
-          }
         }
       } else {
         testMethodCalls.add(cand.call);
@@ -1115,90 +1204,29 @@ export function emitManagedJs(
   // Stage 4C-2: Managed 1-build JS mutation instrumentation & loop/entry step fuel.
   const mutateOpt = opts?.mutate;
   let needsMut = false;
-  const mutTargetBlocks = new Map<ts.Block, { readonly id: number; readonly watchRequires: boolean }>();
-  const mutStepBlocks = new Set<ts.Block>();
-  const mutStepNonBlockBodies = new Set<ts.Statement>();
-  const mutStepExprBodies = new Set<Node>();
-  const watchedRequiresCalls = new Map<ts.CallExpression, number>();
-  type MutBinRewrite =
-    | { readonly id: number; readonly kind: "helper"; readonly helper: string }
-    | { readonly id: number; readonly kind: "assignHelper"; readonly helper: string; readonly ident: string }
-    | {
-        readonly id: number;
-        readonly kind: "logic";
-        readonly origOp: "&&" | "||";
-        readonly altOp: "&&" | "||";
-        readonly directBranch: boolean;
-      };
-  const mutBinRewrites = new Map<ts.BinaryExpression, MutBinRewrite>();
-  const mutLitRewrites = new Map<Node, { readonly id: number; readonly alt: string }>();
-  const mutCondWraps = new Map<Node, number>();
-  const mutStmtDeletes = new Map<ts.ExpressionStatement, number>();
+  let mutTargetBlocks = new Map<ts.Block, { readonly id: number; readonly watchRequires: boolean }>() as ReadonlyMap<
+    ts.Block,
+    { readonly id: number; readonly watchRequires: boolean }
+  >;
+  let mutStepBlocks = new Set<ts.Block>() as ReadonlySet<ts.Block>;
+  let mutStepNonBlockBodies = new Set<ts.Statement>() as ReadonlySet<ts.Statement>;
+  let mutStepExprBodies = new Set<Node>() as ReadonlySet<Node>;
+  let watchedRequiresCalls = new Map<ts.CallExpression, number>() as ReadonlyMap<ts.CallExpression, number>;
+  let mutBinRewrites = new Map<ts.BinaryExpression, MutBinRewrite>() as ReadonlyMap<
+    ts.BinaryExpression,
+    MutBinRewrite
+  >;
+  let mutLitRewrites = new Map<Node, { readonly id: number; readonly alt: string }>() as ReadonlyMap<
+    Node,
+    { readonly id: number; readonly alt: string }
+  >;
+  let mutCondWraps = new Map<Node, number>() as ReadonlyMap<Node, number>;
+  let mutStmtDeletes = new Map<ts.ExpressionStatement, number>() as ReadonlyMap<
+    ts.ExpressionStatement,
+    number
+  >;
 
   if (mutateOpt) {
-    const NATIVE_OWNED_NAMES = new Set([
-      "Vec",
-      "Pool",
-      "Arena",
-      "OwnedStruct",
-      "RingTx",
-      "RingRx",
-      "CHandle",
-      "Resource",
-      "Port",
-      "Ptr",
-      "RtAudioBox",
-    ]);
-    const isNativeOwnedType = (t: Type | undefined, seen = new Set<number>()): boolean => {
-      if (!t || seen.has(t.id)) return false;
-      seen.add(t.id);
-      if (t.isUnionType() || t.isIntersectionType()) {
-        return (t.getTypes() ?? []).some((m) => isNativeOwnedType(m, seen));
-      }
-      const sym = ta.getOwnerSymbol(t);
-      if (sym !== undefined && NATIVE_OWNED_NAMES.has(sym.name)) return true;
-      const aliasSym = t.getAliasSymbol();
-      if (aliasSym?.name === "Result") {
-        return t.getAliasTypeArguments().some((a) => isNativeOwnedType(a, seen));
-      }
-      if ((t.flags & TypeFlags.Object) !== 0) {
-        const kindProp = host.getPropertyOfType(t, "kind");
-        if (kindProp) {
-          const kindTy = host.getDeclaredSymbolType(kindProp);
-          if (kindTy?.isStringLiteralType() && (kindTy.value === "ok" || kindTy.value === "err")) {
-            const payloadProp = host.getPropertyOfType(t, kindTy.value === "ok" ? "value" : "error");
-            const payloadTy = payloadProp ? host.getDeclaredSymbolType(payloadProp) : undefined;
-            if (isNativeOwnedType(payloadTy, seen)) return true;
-          }
-        }
-      }
-      return false;
-    };
-
-    // Map strict/rt function names to per-parameter borrow flags (conservatively false if any overload/same-name fn moves).
-    const strictParamIsBorrow = new Map<string, boolean[]>();
-    if (nativeBridge) {
-      for (const fn of nativeBridge.ir.fns) {
-        const flags = fn.params.map((p) => p.ty.k === "ref" || p.ty.k === "mut");
-        for (const key of [fn.sourceName, fn.name]) {
-          const prev = strictParamIsBorrow.get(key);
-          if (!prev) {
-            strictParamIsBorrow.set(key, [...flags]);
-          } else {
-            const len = Math.max(prev.length, flags.length);
-            for (let i = 0; i < len; i++) {
-              prev[i] = Boolean(prev[i]) && Boolean(flags[i]);
-            }
-          }
-        }
-      }
-    }
-
-    // 1. Collect step-fuel locations across the whole managed file (skipping strict/rt & dropped tests).
-    const testCallbackNodes = new Set<Node>();
-    for (const tc of keptTestCalls) {
-      if (tc.arguments[1]) testCallbackNodes.add(unwrapParens(tc.arguments[1]));
-    }
     const contractRootNodes = new Set<Node>([
       ...requiresCalls,
       ...ensuresStmtRewrites.keys(),
@@ -1213,747 +1241,32 @@ export function emitManagedJs(
     for (const entries of loopWrappedTargets.values()) {
       for (const e of entries) contractRootNodes.add(e.call);
     }
-
-    const scanFuel = (n: Node): void => {
-      if (
-        droppedTestStmts.has(n) ||
-        strictTopFns.has(n as ts.FunctionDeclaration) ||
-        JS_TYPE_ONLY_KINDS.has(n.kind) ||
-        contractRootNodes.has(n)
-      ) {
-        return;
-      }
-      const target = mutateOpt.targets.get(n);
-      if (target) {
-        const fnLike = n as ts.FunctionLikeDeclaration;
-        if (fnLike.body?.kind === SyntaxKind.Block) {
-          const body = fnLike.body as ts.Block;
-          let hasLeadReq = false;
-          if (target.watchRequires) {
-            const stmts = body.statements;
-            let k = 0;
-            while (
-              k < stmts.length &&
-              stmts[k]!.kind === SyntaxKind.ExpressionStatement &&
-              (stmts[k] as ts.ExpressionStatement).expression.kind === SyntaxKind.StringLiteral
-            ) {
-              k++;
-            }
-            for (; k < stmts.length; k++) {
-              const hit = directCoreStmt(stmts[k]!);
-              if (hit?.kind === "requires" && hit.call.arguments.length === 1 && !hasSpreadArg(hit.call)) {
-                watchedRequiresCalls.set(hit.call, target.id);
-                hasLeadReq = true;
-              } else if (hit?.kind === "ensures") {
-                continue;
-              } else {
-                break;
-              }
-            }
-          }
-          mutTargetBlocks.set(body, { id: target.id, watchRequires: hasLeadReq });
-          needsMut = true;
-        }
-      } else if (FUNCTION_LIKE_SCOPE_KINDS.has(n.kind) && !testCallbackNodes.has(n)) {
-        const fnLike = n as ts.FunctionLikeDeclaration;
-        if (fnLike.kind !== SyntaxKind.Constructor && fnLike.body) {
-          if (fnLike.body.kind === SyntaxKind.Block) {
-            mutStepBlocks.add(fnLike.body as ts.Block);
-            needsMut = true;
-          } else {
-            mutStepExprBodies.add(fnLike.body);
-            needsMut = true;
-          }
-        }
-      } else if (LOOP_KINDS.has(n.kind)) {
-        const lp = n as
-          | ts.WhileStatement
-          | ts.DoStatement
-          | ts.ForStatement
-          | ts.ForOfStatement
-          | ts.ForInStatement;
-        if (lp.statement.kind === SyntaxKind.Block) {
-          mutStepBlocks.add(lp.statement as ts.Block);
-        } else {
-          mutStepNonBlockBodies.add(lp.statement);
-        }
-        needsMut = true;
-      }
-      n.forEachChild(scanFuel);
-    };
-    scanFuel(sf);
-
-    // 2. Collect mutation candidates inside each target managed function / class method body.
-    type RawCand =
-      | {
-          readonly kind: "arith";
-          readonly target: EmitManagedMutateTarget;
-          readonly bin: ts.BinaryExpression;
-          readonly op: string;
-          readonly helper: string;
-          readonly assignIdent?: string;
-          readonly checkNumPair?: readonly [Node, Node];
-        }
-      | {
-          readonly kind: "cmp";
-          readonly target: EmitManagedMutateTarget;
-          readonly bin: ts.BinaryExpression;
-          readonly op: string;
-          readonly helper: string;
-          readonly discObjs: readonly Node[];
-        }
-      | {
-          readonly kind: "logic";
-          readonly target: EmitManagedMutateTarget;
-          readonly bin: ts.BinaryExpression;
-          readonly origOp: "&&" | "||";
-          readonly altOp: "&&" | "||";
-          readonly directBranch: boolean;
-          readonly leftNode: Node;
-        }
-      | {
-          readonly kind: "cond";
-          readonly target: EmitManagedMutateTarget;
-          readonly condExpr: Node;
-          readonly range: IrRange;
-          readonly checkNodes: readonly Node[];
-        }
-      | {
-          readonly kind: "lit";
-          readonly target: EmitManagedMutateTarget;
-          readonly node: Node;
-          readonly op: string;
-          readonly alt: string;
-        }
-      | {
-          readonly kind: "del";
-          readonly target: EmitManagedMutateTarget;
-          readonly stmt: ts.ExpressionStatement;
-          readonly exprNode: Node;
-          readonly lhsNode?: Node;
-          readonly ownedCheckNodes: readonly Node[];
-        };
-
-    const rawCands: RawCand[] = [];
-    const typeQuerySet = new Set<Node>();
-    const qType = (node: Node): void => {
-      typeQuerySet.add(node);
-    };
-
-    const collectDiscObjs = (expr: Node, out: Node[]): void => {
-      const inner = unwrapParens(expr);
-      if (inner.kind === SyntaxKind.PrefixUnaryExpression) {
-        collectDiscObjs((inner as ts.PrefixUnaryExpression).operand, out);
-        return;
-      }
-      if (inner.kind === SyntaxKind.BinaryExpression) {
-        const b = inner as ts.BinaryExpression;
-        const op = b.operatorToken.kind;
-        if (
-          op === SyntaxKind.EqualsEqualsEqualsToken ||
-          op === SyntaxKind.ExclamationEqualsEqualsToken ||
-          op === SyntaxKind.EqualsEqualsToken ||
-          op === SyntaxKind.ExclamationEqualsToken
-        ) {
-          const l = unwrapParens(b.left);
-          const r = unwrapParens(b.right);
-          if (l.kind === SyntaxKind.PropertyAccessExpression) {
-            out.push((l as ts.PropertyAccessExpression).expression);
-          }
-          if (r.kind === SyntaxKind.PropertyAccessExpression) {
-            out.push((r as ts.PropertyAccessExpression).expression);
-          }
-        } else if (op === SyntaxKind.AmpersandAmpersandToken || op === SyntaxKind.BarBarToken) {
-          collectDiscObjs(b.left, out);
-          collectDiscObjs(b.right, out);
-        }
-      }
-    };
-
-    const walkTarget = (target: EmitManagedMutateTarget, rootBody: ts.Block): void => {
-      const skippedLitNodes = new Set<Node>();
-      const handledNegOperands = new Set<Node>();
-      const constGuardAliases = new Set<string>();
-      let inForStepDepth = 0;
-
-      const markStmtListSkips = (stmts: readonly ts.Statement[]): void => {
-        for (let i = 0; i < stmts.length; i++) {
-          const st = stmts[i]!;
-          if (st.kind !== SyntaxKind.VariableStatement) continue;
-          const dl = (st as ts.VariableStatement).declarationList;
-          const isLet = (dl.flags & (NodeFlags.Const | NodeFlags.Using | NodeFlags.AwaitUsing)) === 0;
-          const isConst = (dl.flags & NodeFlags.Const) !== 0;
-          for (const vd of dl.declarations) {
-            if (!vd.initializer || vd.name.kind !== SyntaxKind.Identifier) continue;
-            const name = (vd.name as ts.Identifier).text;
-            if (isConst) {
-              if (isStaticNarrowingCheck(vd.initializer)) {
-                constGuardAliases.add(name);
-              } else {
-                const objs: Node[] = [];
-                collectDiscObjs(vd.initializer, objs);
-                if (objs.length > 0) constGuardAliases.add(name);
-              }
-            }
-            if (isLet && jsFlowStmts(stmts.slice(i + 1), name) === "assigned") {
-              skippedLitNodes.add(unwrapDirectLitTarget(vd.initializer));
-            }
-          }
-        }
-      };
-
-      const visit = (n: Node): void => {
-        if (
-          JS_TYPE_ONLY_KINDS.has(n.kind) ||
-          contractRootNodes.has(n) ||
-          droppedStmts.has(n) ||
-          droppedTestStmts.has(n) ||
-          strictTopFns.has(n as ts.FunctionDeclaration) ||
-          n.kind === SyntaxKind.ImportDeclaration ||
-          n.kind === SyntaxKind.ExportDeclaration ||
-          n.kind === SyntaxKind.EnumDeclaration
-        ) {
-          return;
-        }
-        // Skip nested target functions (they are visited under their own target ID).
-        if (n !== rootBody && mutateOpt.targets.has(n)) return;
-
-        if (
-          n.kind === SyntaxKind.Block ||
-          n.kind === SyntaxKind.CaseClause ||
-          n.kind === SyntaxKind.DefaultClause
-        ) {
-          markStmtListSkips((n as ts.Block | ts.CaseClause | ts.DefaultClause).statements);
-        }
-
-        if (n.kind === SyntaxKind.CaseClause) {
-          const cc = n as ts.CaseClause;
-          skippedLitNodes.add(unwrapDirectLitTarget(cc.expression));
-          for (const st of cc.statements) visit(st);
-          return;
-        }
-
-        if (
-          n.kind === SyntaxKind.AsExpression ||
-          n.kind === SyntaxKind.SatisfiesExpression ||
-          n.kind === SyntaxKind.TypeAssertionExpression
-        ) {
-          visit((n as ts.AsExpression).expression);
-          return;
-        }
-
-        if (n.kind === SyntaxKind.VariableDeclaration) {
-          const vd = n as ts.VariableDeclaration;
-          if (vd.initializer) visit(vd.initializer);
-          return;
-        }
-
-        if (n.kind === SyntaxKind.Parameter) {
-          const p = n as ts.ParameterDeclaration;
-          if (p.initializer) visit(p.initializer);
-          return;
-        }
-
-        if (n.kind === SyntaxKind.PropertyAssignment || n.kind === SyntaxKind.PropertyDeclaration) {
-          const prop = n as ts.PropertyAssignment | ts.PropertyDeclaration;
-          if (prop.name.kind === SyntaxKind.ComputedPropertyName) {
-            visit((prop.name as ts.ComputedPropertyName).expression);
-          }
-          if (prop.initializer) visit(prop.initializer);
-          return;
-        }
-
-        if (n.kind === SyntaxKind.PropertyAccessExpression) {
-          visit((n as ts.PropertyAccessExpression).expression);
-          return;
-        }
-
-        if (n.kind === SyntaxKind.CallExpression || n.kind === SyntaxKind.NewExpression) {
-          const call = n as ts.CallExpression;
-          if (n.kind === SyntaxKind.CallExpression) {
-            if (keptTestCalls.has(call) || requiresCalls.has(call) || panicCalls.has(call)) return;
-            const callee = unwrapParens(call.expression);
-            if (callee.kind === SyntaxKind.PropertyAccessExpression && call.arguments.length >= 1) {
-              const pa = callee as ts.PropertyAccessExpression;
-              if (pa.name.text === "create") {
-                const recv = unwrapParens(pa.expression);
-                const recvName =
-                  recv.kind === SyntaxKind.Identifier
-                    ? (recv as ts.Identifier).text
-                    : recv.kind === SyntaxKind.PropertyAccessExpression
-                      ? (recv as ts.PropertyAccessExpression).name.text
-                      : "";
-                if (recvName === "Vec" || recvName === "Pool" || recvName === "Ring") {
-                  skippedLitNodes.add(unwrapDirectLitTarget(call.arguments[0]!));
-                }
-              }
-            }
-          }
-          visit(call.expression);
-          for (const arg of call.arguments ?? []) visit(arg);
-          return;
-        }
-
-        if (n.kind === SyntaxKind.WhileStatement || n.kind === SyntaxKind.DoStatement) {
-          const lp = n as ts.WhileStatement | ts.DoStatement;
-          const unwrapped = unwrapDirectLitTarget(lp.expression);
-          if (unwrapped.kind === SyntaxKind.TrueKeyword) {
-            skippedLitNodes.add(unwrapped);
-          }
-          visit(lp.expression);
-          visit(lp.statement);
-          return;
-        }
-
-        if (n.kind === SyntaxKind.ForStatement) {
-          const fs = n as ts.ForStatement;
-          if (fs.initializer) visit(fs.initializer);
-          if (fs.condition) visit(fs.condition);
-          if (fs.incrementor) {
-            inForStepDepth++;
-            try {
-              visit(fs.incrementor);
-            } finally {
-              inForStepDepth--;
-            }
-          }
-          visit(fs.statement);
-          return;
-        }
-
-        if (n.kind === SyntaxKind.ExpressionStatement) {
-          const es = n as ts.ExpressionStatement;
-          const expr = unwrapParens(es.expression);
-          const isSpecial =
-            expr.kind === SyntaxKind.StringLiteral ||
-            (expr.kind === SyntaxKind.CallExpression &&
-              (keptTestCalls.has(expr as ts.CallExpression) ||
-                requiresCalls.has(expr as ts.CallExpression) ||
-                panicCalls.has(expr as ts.CallExpression)));
-          if (!isSpecial && !exprHasJsOwnershipOp(expr)) {
-            let lhsNode: Node | undefined;
-            let skipDel = false;
-            if (expr.kind === SyntaxKind.BinaryExpression) {
-              const b = expr as ts.BinaryExpression;
-              const op = b.operatorToken.kind;
-              if (op >= SyntaxKind.FirstAssignment && op <= SyntaxKind.LastAssignment) {
-                const lhs = unwrapParens(b.left);
-                if (
-                  lhs.kind === SyntaxKind.PropertyAccessExpression &&
-                  (lhs as ts.PropertyAccessExpression).name.text === "kind"
-                ) {
-                  skipDel = true;
-                } else {
-                  lhsNode = lhs;
-                  qType(lhs);
-                }
-              }
-            }
-            if (!skipDel) {
-              const ownedCheckNodes: Node[] = [];
-              const collectOwnedChecks = (node: Node): void => {
-                if (JS_TYPE_ONLY_KINDS.has(node.kind) || FUNCTION_LIKE_SCOPE_KINDS.has(node.kind)) return;
-                if (node.kind === SyntaxKind.CallExpression || node.kind === SyntaxKind.NewExpression) {
-                  const ce = node as ts.CallExpression | ts.NewExpression;
-                  const callee = unwrapParens(ce.expression);
-                  let borrowFlags: readonly boolean[] | undefined;
-                  if (node.kind === SyntaxKind.CallExpression) {
-                    if (callee.kind === SyntaxKind.Identifier) {
-                      borrowFlags = strictParamIsBorrow.get((callee as ts.Identifier).text);
-                    } else if (callee.kind === SyntaxKind.PropertyAccessExpression) {
-                      const pa = callee as ts.PropertyAccessExpression;
-                      if (pa.name.text === "close" || pa.name.text === "free") {
-                        ownedCheckNodes.push(pa.expression);
-                        qType(pa.expression);
-                      }
-                    }
-                  }
-                  const args = ce.arguments ?? [];
-                  for (let ai = 0; ai < args.length; ai++) {
-                    if (borrowFlags?.[ai] === true) continue;
-                    const arg = args[ai]!;
-                    ownedCheckNodes.push(arg);
-                    qType(arg);
-                  }
-                }
-                node.forEachChild(collectOwnedChecks);
-              };
-              collectOwnedChecks(expr);
-              qType(expr);
-              rawCands.push({
-                kind: "del",
-                target,
-                stmt: es,
-                exprNode: expr,
-                ...(lhsNode ? { lhsNode } : {}),
-                ownedCheckNodes,
-              });
-            }
-          }
-          visit(es.expression);
-          return;
-        }
-
-        if (n.kind === SyntaxKind.IfStatement) {
-          const ifs = n as ts.IfStatement;
-          const cond = ifs.expression;
-          const innerCond = unwrapParens(cond);
-          const isGuardAlias =
-            (innerCond.kind === SyntaxKind.Identifier &&
-              constGuardAliases.has((innerCond as ts.Identifier).text)) ||
-            (innerCond.kind === SyntaxKind.PrefixUnaryExpression &&
-              (innerCond as ts.PrefixUnaryExpression).operator === SyntaxKind.ExclamationToken &&
-              unwrapParens((innerCond as ts.PrefixUnaryExpression).operand).kind === SyntaxKind.Identifier &&
-              constGuardAliases.has(
-                (unwrapParens((innerCond as ts.PrefixUnaryExpression).operand) as ts.Identifier).text,
-              ));
-          if (!isStaticNarrowingCheck(cond) && !isGuardAlias) {
-            const checkNodes: Node[] = [cond];
-            collectDiscObjs(cond, checkNodes);
-            for (const cn of checkNodes) qType(cn);
-            const sPos = sf.getLineAndCharacterOfPosition(ifs.getStart(sf));
-            const ePos = sf.getLineAndCharacterOfPosition(cond.getEnd());
-            rawCands.push({
-              kind: "cond",
-              target,
-              condExpr: cond,
-              range: {
-                start: { line: sPos.line + 1, col: sPos.character + 1 },
-                end: { line: ePos.line + 1, col: ePos.character + 1 },
-              },
-              checkNodes,
-            });
-          }
-          visit(ifs.expression);
-          visit(ifs.thenStatement);
-          if (ifs.elseStatement) visit(ifs.elseStatement);
-          return;
-        }
-
-        if (n.kind === SyntaxKind.ConditionalExpression) {
-          const ce = n as ts.ConditionalExpression;
-          const cond = ce.condition;
-          const innerCond = unwrapParens(cond);
-          const isGuardAlias =
-            innerCond.kind === SyntaxKind.Identifier &&
-            constGuardAliases.has((innerCond as ts.Identifier).text);
-          if (!isStaticNarrowingCheck(cond) && !isGuardAlias) {
-            const checkNodes: Node[] = [cond];
-            collectDiscObjs(cond, checkNodes);
-            for (const cn of checkNodes) qType(cn);
-            rawCands.push({
-              kind: "cond",
-              target,
-              condExpr: cond,
-              range: rangeOfNode(sf, ce),
-              checkNodes,
-            });
-          }
-          visit(ce.condition);
-          visit(ce.whenTrue);
-          visit(ce.whenFalse);
-          return;
-        }
-
-        if (n.kind === SyntaxKind.BinaryExpression) {
-          const bin = n as ts.BinaryExpression;
-          const op = bin.operatorToken.kind;
-          const arith = JS_ARITH_BIN_OPS.get(op);
-          if (arith) {
-            if (op === SyntaxKind.PlusToken) {
-              qType(bin.left);
-              qType(bin.right);
-              rawCands.push({
-                kind: "arith",
-                target,
-                bin,
-                op: arith.op,
-                helper: arith.helper,
-                checkNumPair: [bin.left, bin.right],
-              });
-            } else {
-              rawCands.push({ kind: "arith", target, bin, op: arith.op, helper: arith.helper });
-            }
-          } else if (
-            (op === SyntaxKind.PlusEqualsToken ||
-              op === SyntaxKind.MinusEqualsToken ||
-              op === SyntaxKind.AsteriskEqualsToken) &&
-            unwrapParens(bin.left).kind === SyntaxKind.Identifier
-          ) {
-            const ident = (unwrapParens(bin.left) as ts.Identifier).text;
-            const info =
-              op === SyntaxKind.PlusEqualsToken
-                ? { op: "+ -> -", helper: "add" }
-                : op === SyntaxKind.MinusEqualsToken
-                  ? { op: "- -> +", helper: "sub" }
-                  : { op: "* -> +", helper: "mul" };
-            if (op === SyntaxKind.PlusEqualsToken) {
-              qType(bin.left);
-              qType(bin.right);
-              rawCands.push({
-                kind: "arith",
-                target,
-                bin,
-                op: info.op,
-                helper: info.helper,
-                assignIdent: ident,
-                checkNumPair: [bin.left, bin.right],
-              });
-            } else {
-              rawCands.push({
-                kind: "arith",
-                target,
-                bin,
-                op: info.op,
-                helper: info.helper,
-                assignIdent: ident,
-              });
-            }
-          } else {
-            const cmp = JS_CMP_BIN_OPS.get(op);
-            if (cmp) {
-              const isEq =
-                op === SyntaxKind.EqualsEqualsEqualsToken ||
-                op === SyntaxKind.ExclamationEqualsEqualsToken;
-              if (
-                !isEq ||
-                (!isNullOrUndefinedExpr(bin.left) &&
-                  !isNullOrUndefinedExpr(bin.right) &&
-                  !isTypeOfExpr(bin.left) &&
-                  !isTypeOfExpr(bin.right))
-              ) {
-                const discObjs: Node[] = [];
-                if (isEq) {
-                  collectDiscObjs(bin, discObjs);
-                  for (const o of discObjs) qType(o);
-                }
-                rawCands.push({ kind: "cmp", target, bin, op: cmp.op, helper: cmp.helper, discObjs });
-              }
-            } else if (
-              op === SyntaxKind.AmpersandAmpersandToken ||
-              op === SyntaxKind.BarBarToken
-            ) {
-              const innerL = unwrapParens(bin.left);
-              const isAlias =
-                innerL.kind === SyntaxKind.Identifier &&
-                constGuardAliases.has((innerL as ts.Identifier).text);
-              if (!isStaticNarrowingCheck(bin.left) && !isAlias) {
-                qType(bin.left);
-                const origOp = op === SyntaxKind.AmpersandAmpersandToken ? "&&" : "||";
-                const altOp = origOp === "&&" ? "||" : "&&";
-                rawCands.push({
-                  kind: "logic",
-                  target,
-                  bin,
-                  origOp,
-                  altOp,
-                  directBranch: containsAwaitYieldSuperOrArgs(bin.right),
-                  leftNode: bin.left,
-                });
-              }
-            }
-          }
-          visit(bin.left);
-          visit(bin.right);
-          return;
-        }
-
-        if (n.kind === SyntaxKind.PrefixUnaryExpression) {
-          const pu = n as ts.PrefixUnaryExpression;
-          if (
-            pu.operator === SyntaxKind.MinusToken &&
-            (pu.operand.kind === SyntaxKind.NumericLiteral || pu.operand.kind === SyntaxKind.BigIntLiteral)
-          ) {
-            if (!skippedLitNodes.has(pu) && !skippedLitNodes.has(pu.operand)) {
-              const isBig = pu.operand.kind === SyntaxKind.BigIntLiteral;
-              const rawStr = (pu.operand as ts.NumericLiteral | ts.BigIntLiteral).text.replace(/_/g, "");
-              const isZero = isBig ? BigInt(rawStr.slice(0, -1)) === 0n : Number(rawStr) === 0;
-              if (isZero || inForStepDepth === 0) {
-                handledNegOperands.add(pu.operand);
-                rawCands.push({
-                  kind: "lit",
-                  target,
-                  node: pu,
-                  op: isZero ? "0 -> 1" : "num -> 0",
-                  alt: isBig ? (isZero ? "1n" : "0n") : isZero ? "1" : "0",
-                });
-                return;
-              }
-            }
-            handledNegOperands.add(pu.operand);
-            return;
-          }
-        }
-
-        if (
-          (n.kind === SyntaxKind.NumericLiteral || n.kind === SyntaxKind.BigIntLiteral) &&
-          !handledNegOperands.has(n) &&
-          !skippedLitNodes.has(n)
-        ) {
-          const isBig = n.kind === SyntaxKind.BigIntLiteral;
-          const rawStr = (n as ts.NumericLiteral | ts.BigIntLiteral).text.replace(/_/g, "");
-          const isFiniteVal = isBig ? true : Number.isFinite(Number(rawStr));
-          if (isFiniteVal) {
-            const isZero = isBig ? BigInt(rawStr.slice(0, -1)) === 0n : Number(rawStr) === 0;
-            if (isZero || inForStepDepth === 0) {
-              rawCands.push({
-                kind: "lit",
-                target,
-                node: n,
-                op: isZero ? "0 -> 1" : "num -> 0",
-                alt: isBig ? (isZero ? "1n" : "0n") : isZero ? "1" : "0",
-              });
-            }
-          }
-          return;
-        }
-
-        if (
-          (n.kind === SyntaxKind.TrueKeyword || n.kind === SyntaxKind.FalseKeyword) &&
-          !skippedLitNodes.has(n)
-        ) {
-          const isTrue = n.kind === SyntaxKind.TrueKeyword;
-          rawCands.push({
-            kind: "lit",
-            target,
-            node: n,
-            op: isTrue ? "true -> false" : "false -> true",
-            alt: isTrue ? "false" : "true",
-          });
-          return;
-        }
-
-        if (FUNCTION_LIKE_SCOPE_KINDS.has(n.kind)) {
-          const fnLike = n as ts.FunctionLikeDeclaration;
-          for (const p of fnLike.parameters) {
-            if (p.initializer) visit(p.initializer);
-          }
-          if (fnLike.body) visit(fnLike.body);
-          return;
-        }
-
-        n.forEachChild(visit);
-      };
-
-      visit(rootBody);
-    };
-
-    for (const [node, target] of mutateOpt.targets) {
-      const fnLike = node as ts.FunctionLikeDeclaration;
-      if (fnLike.body?.kind === SyntaxKind.Block) {
-        walkTarget(target, fnLike.body as ts.Block);
-      }
-    }
-
-    // 3. Single batch type query for all managed mutation guards.
-    const typeByNode = new Map<Node, Type | undefined>();
-    if (typeQuerySet.size > 0) {
-      const qNodes = [...typeQuerySet];
-      const { types } = host.batchGetTypes(qNodes);
-      for (let i = 0; i < qNodes.length; i++) {
-        typeByNode.set(qNodes[i]!, types[i]);
-      }
-    }
-
-    const addManagedMutant = (
-      target: EmitManagedMutateTarget,
-      op: string,
-      range: IrRange,
-      isDeleteStmt = false,
-    ): number | undefined => {
-      if (mutateOpt.isSuppressed?.(canonFile, range.start.line, op)) return undefined;
-      const id = mutateOpt.mutants.length + 1;
-      mutateOpt.mutants.push({
-        id,
-        fnId: target.id,
-        fn: target.name,
-        sourceName: target.sourceName,
-        file: canonFile,
-        op,
-        range,
-        isDeleteStmt,
-      });
-      needsMut = true;
-      return id;
-    };
-
-    for (const c of rawCands) {
-      switch (c.kind) {
-        case "arith": {
-          if (c.checkNumPair) {
-            const lt = typeByNode.get(c.checkNumPair[0]);
-            const rt = typeByNode.get(c.checkNumPair[1]);
-            const ok =
-              (isPureNumericJsType(lt) && isPureNumericJsType(rt)) ||
-              (isPureBigIntJsType(lt) && isPureBigIntJsType(rt));
-            if (!ok) break;
-          }
-          const id = addManagedMutant(c.target, c.op, rangeOfNode(sf, c.bin));
-          if (id !== undefined) {
-            mutBinRewrites.set(
-              c.bin,
-              c.assignIdent !== undefined
-                ? { id, kind: "assignHelper", helper: c.helper, ident: c.assignIdent }
-                : { id, kind: "helper", helper: c.helper },
-            );
-          }
-          break;
-        }
-        case "cmp": {
-          if (c.discObjs.some((o) => isUnionOrNullishJsType(typeByNode.get(o)))) break;
-          const id = addManagedMutant(c.target, c.op, rangeOfNode(sf, c.bin));
-          if (id !== undefined) {
-            mutBinRewrites.set(c.bin, { id, kind: "helper", helper: c.helper });
-          }
-          break;
-        }
-        case "logic": {
-          if (isUnionOrNullishJsType(typeByNode.get(c.leftNode))) break;
-          const id = addManagedMutant(c.target, `${c.origOp} -> ${c.altOp}`, rangeOfNode(sf, c.bin));
-          if (id !== undefined) {
-            mutBinRewrites.set(c.bin, {
-              id,
-              kind: "logic",
-              origOp: c.origOp,
-              altOp: c.altOp,
-              directBranch: c.directBranch,
-            });
-          }
-          break;
-        }
-        case "cond": {
-          if (c.checkNodes.some((n) => isUnionOrNullishJsType(typeByNode.get(n)))) break;
-          const id = addManagedMutant(c.target, "cond -> !cond", c.range);
-          if (id !== undefined) {
-            mutCondWraps.set(c.condExpr, id);
-          }
-          break;
-        }
-        case "lit": {
-          const id = addManagedMutant(c.target, c.op, rangeOfNode(sf, c.node));
-          if (id !== undefined) {
-            mutLitRewrites.set(c.node, { id, alt: c.alt });
-          }
-          break;
-        }
-        case "del": {
-          const et = typeByNode.get(c.exprNode);
-          if (et && ((et.flags & TypeFlags.Never) !== 0 || isNativeOwnedType(et))) break;
-          if (c.lhsNode) {
-            const lt = typeByNode.get(c.lhsNode);
-            if (isUnionOrNullishJsType(lt) || isNativeOwnedType(lt) || (lt && ta.hasCapabilityMarker(lt))) {
-              break;
-            }
-          }
-          if (c.ownedCheckNodes.some((node) => isNativeOwnedType(typeByNode.get(node)))) break;
-          const id = addManagedMutant(c.target, "delete-stmt", rangeOfNode(sf, c.stmt), true);
-          if (id !== undefined) {
-            mutStmtDeletes.set(c.stmt, id);
-          }
-          break;
-        }
-      }
-    }
+    const plan = collectManagedMutationPlan({
+      sf,
+      canonFile,
+      host,
+      ta,
+      mutateOpt,
+      ...(nativeBridge ? { nativeFns: nativeBridge.ir.fns } : {}),
+      strictTopFns,
+      droppedStmts,
+      droppedTestStmts,
+      keptTestCalls,
+      requiresCalls,
+      panicCalls,
+      contractRootNodes,
+      getDirectCoreStmt: directCoreStmt,
+    });
+    needsMut = plan.needsMut;
+    mutTargetBlocks = plan.mutTargetBlocks;
+    mutStepBlocks = plan.mutStepBlocks;
+    mutStepNonBlockBodies = plan.mutStepNonBlockBodies;
+    mutStepExprBodies = plan.mutStepExprBodies;
+    watchedRequiresCalls = plan.watchedRequiresCalls;
+    mutBinRewrites = plan.mutBinRewrites;
+    mutLitRewrites = plan.mutLitRewrites;
+    mutCondWraps = plan.mutCondWraps;
+    mutStmtDeletes = plan.mutStmtDeletes;
   }
 
   // Mark every ancestor of any modified node so Pass 2 only descends into dirty subtrees.
@@ -2000,6 +1313,7 @@ export function emitManagedJs(
   for (const n of forAwaitWrappedTargets) markDirty(n);
   for (const n of forAwaitUsingWrappedTargets) markDirty(n);
   for (const n of firstAwaitUsingStmts) markDirty(n);
+  for (const n of wrapUsingClauses) markDirty(n);
   for (const n of usingResumeCtxStmts.keys()) markDirty(n);
   for (const n of consumingVarDecls) markDirty(n);
   for (const n of asyncCtxInitBodies.keys()) markDirty(n);
@@ -2398,9 +1712,7 @@ export function emitManagedJs(
       if (entries) {
         const start = f.getStart(sf);
         const end = f.getEnd();
-        // shortcut: assumes no `;` inside comments before the first `;` of a conditionless `for (;;)` header.
-        const searchFrom = f.initializer ? f.initializer.getEnd() : sf.text.indexOf("(", start) + 1;
-        const semi = searchFrom > 0 ? sf.text.indexOf(";", searchFrom) : -1;
+        const semi = findForHeaderFirstSemi(sf.text, f, sf);
         if (semi >= start && semi < end) {
           const condExpr = ` (${entries.map(renderInvCallSingleLine).join(", ")}, true)`;
           return spliceChildren(f, start, end, { s: semi + 1, e: semi + 1, text: condExpr });
@@ -2456,6 +1768,19 @@ export function emitManagedJs(
       }
     }
 
+    if (
+      (n.kind === SyntaxKind.CaseClause || n.kind === SyntaxKind.DefaultClause) &&
+      wrapUsingClauses.has(n as ts.CaseClause | ts.DefaultClause)
+    ) {
+      const cc = n as ts.CaseClause | ts.DefaultClause;
+      if (cc.statements.length > 0) {
+        const stmtsStart = cc.statements[0]!.getStart(sf);
+        const prefix = spliceChildren(cc, cc.getStart(sf), stmtsStart);
+        const body = spliceChildren(cc, stmtsStart, cc.getEnd());
+        return `${prefix}{ ${body} }`;
+      }
+    }
+
     return spliceChildren(n, n.getStart(sf), n.getEnd());
   };
 
@@ -2505,6 +1830,7 @@ export function emitManagedJs(
   if (opts?.isolateEntryNames && opts.isolateEntryNames.size > 0) {
     let isoIdx = 0;
     const prefix = opts.isolatePrefix ?? "";
+    const safePrefix = prefix.replace(/[^a-zA-Z0-9_$]/g, "_");
     const seenIso = new Set<string>();
     for (const stmt of sf.statements) {
       if (stmt.kind !== SyntaxKind.FunctionDeclaration) continue;
@@ -2513,7 +1839,7 @@ export function emitManagedJs(
       const name = fn.name.text;
       if (!opts.isolateEntryNames.has(name) || seenIso.has(name)) continue;
       seenIso.add(name);
-      const exportName = `__triad_iso_${isoIdx++}`;
+      const exportName = `__triad_iso_${safePrefix}${isoIdx++}`;
       const entryId = `${prefix}${exportName}_${name}`;
       needsInternalRuntime = true;
       isolateExportSuffixes.push(

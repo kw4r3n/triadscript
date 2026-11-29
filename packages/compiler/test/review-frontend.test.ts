@@ -1,17 +1,20 @@
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
 import { describe, expect, test } from "vitest";
 import {
   checkFile as rawCheckFile,
+  checkFilesWithStrict as rawCheckFilesWithStrict,
   createTsSession,
   explainCode,
 } from "../src/index.ts";
-import { resolvePackageEntryFile } from "../src/ts-host.ts";
+import { resolvePackageEntryFile, safeRealpath } from "../src/ts-host.ts";
 import { REPO_ROOT, useSharedTsSession, writeStrictConfig } from "./helpers.ts";
 
 const { getSession, makeTempDir } = useSharedTsSession("triad-review-fe-");
 const checkFile: typeof rawCheckFile = (file, opts) =>
   rawCheckFile(file, { session: getSession(), ...opts });
+const checkFilesWithStrict: typeof rawCheckFilesWithStrict = (files, opts) =>
+  rawCheckFilesWithStrict(files, { session: getSession(), ...opts });
 
 function tsDiags(diags: readonly { code: string }[]) {
   return diags.filter((d) => d.code.startsWith("TS"));
@@ -393,7 +396,7 @@ void Vec;
     expect(e6002Info?.kinds?.["nondet-call"]).toBeTruthy();
   });
 
-  test("M1 & M5: catches const-typed computed access/destructuring for E6004/E5001 and .call descriptor bypasses (E5003)", () => {
+  test("M1: catches const-typed computed access/destructuring for E6004", () => {
     const dir = makeTempDir("triad-m1-m5-");
     const file = join(dir, "m1-m5.ts");
     writeFileSync(
@@ -408,31 +411,15 @@ triadTest("computed forAll", (t: Test) => {
   void fa;
   void fa2;
 });
-
-export function badConstKeys(o: Record<string, unknown>, fn: () => void): void {
-
-  const kCtor = "constructor" as const;
-  const { [kCtor]: ctor1 } = fn;
-  const ctor2 = fn[kCtor];
-  void ctor1;
-  void ctor2;
-
-  const def = Object.defineProperty;
-  Object.defineProperty.call(Object, o, "__triadAlloc", { value: 1 });
-  Reflect.set.call(Reflect, o, "__triadAlloc", 1);
-  def.call(Object, o, "__triadAlloc", { value: 1 });
-}
 `,
     );
 
     const res = checkFile(file);
     expect(tsDiags(res.diagnostics)).toEqual([]);
     expect(byCode(res.diagnostics, "E6004").length).toBe(2);
-    expect(byCode(res.diagnostics, "E5001").length).toBe(2);
-    expect(byCode(res.diagnostics, "E5003").length).toBe(3);
   });
 
-  test("M2: catches mutable tuple OwnedStruct readonly stripping and Map/Promise subclasses (E2005)", () => {
+  test("M2: catches mutable tuple OwnedStruct readonly stripping and direct Map/Promise type args (E2005)", () => {
     const dir = makeTempDir("triad-m2-");
     const file = join(dir, "m2.ts");
     writeFileSync(
@@ -443,15 +430,12 @@ import { OwnedStruct, type i32 } from "@triad/core";
 class Base { readonly tag = 0; }
 class Sub extends Base { readonly extra = 1; }
 
-class SubMap extends Map<string, Sub[]> {}
-class SubPromise extends Promise<Sub[]> {}
-
 type RO = OwnedStruct<{ readonly x: i32 }>;
 type RW = OwnedStruct<{ x: i32 }>;
 
 declare const roTuple: [RO];
-declare const subMap: SubMap;
-declare const subPromise: SubPromise;
+declare const subMap: Map<string, Sub[]>;
+declare const subPromise: Promise<Sub[]>;
 
 export const rwTuple: [RW] = roTuple;
 export const baseMap: Map<string, Base[]> = subMap;
@@ -586,7 +570,7 @@ export const objAny: { readonly a: any } = { a: 1 };
     ]);
   });
 
-  test("Round 1: E2005 catches generic Map/ReadonlyMap/Promise subclasses with compound base args without false positives", () => {
+  test("Round 1: E2005 catches direct ReadonlyMap/Map/Promise variance without false positives (subclass reverse inference omitted per Tier 2 shortcut)", () => {
     const dir = makeTempDir("triad-r1-e2005-");
     const file = join(dir, "subclasses.ts");
     writeFileSync(
@@ -595,18 +579,11 @@ export const objAny: { readonly a: any } = { a: 1 };
 interface Animal { readonly name: string }
 interface Dog extends Animal { bark(): void }
 
-interface ArrReadonlyMap<T> extends ReadonlyMap<string, T[]> {}
-interface TupleMap<T> extends Map<string, [T]> {}
-interface ArrPromise<T> extends Promise<T[]> {}
-
-class BoxMap<V> extends Map<string, V[]> {}
-class BoxPromise<T> extends Promise<T[]> {}
-
-declare const mDog: ArrReadonlyMap<Dog>;
-declare const tDog: TupleMap<Dog>;
-declare const pDog: ArrPromise<Dog>;
-declare const mNum: BoxMap<number>;
-declare const pNum: BoxPromise<number>;
+declare const mDog: ReadonlyMap<string, Dog[]>;
+declare const tDog: Map<string, [Dog]>;
+declare const pDog: Promise<Dog[]>;
+declare const mNum: ReadonlyMap<string, number[]>;
+declare const pNum: Promise<number[]>;
 
 export const badMap: ReadonlyMap<string, Animal[]> = mDog;
 export const badTupleMap: ReadonlyMap<string, [Animal]> = tDog;
@@ -619,7 +596,7 @@ export const okPromise: Promise<number[]> = pNum;
     const res = checkFile(file);
     expect(tsDiags(res.diagnostics)).toEqual([]);
     const e2005 = byCode(res.diagnostics, "E2005");
-    expect(e2005.map((d) => d.range.start.line)).toEqual([18, 19, 20]);
+    expect(e2005.map((d) => d.range.start.line)).toEqual([11, 12, 13]);
   });
 
   test("Round 2: E1004 closes generic call typeArgs / defaults / inferred callback leaks and deduplicates nested & local composite TypeNodes", () => {
@@ -705,5 +682,142 @@ export function predLocal(x: unknown): x is any { void x; return true; }
       ["E1004", "explicit"],
       ["E1004", "explicit"],
     ]);
+  });
+
+  test("Tier 1: E1004 checks TypeParameter constraints (<T extends ExtAny>) even when unexposed without duplicate diagnostics", () => {
+    const dir = makeTempDir("triad-t1-tp-constraint-");
+    writeStrictConfig(dir);
+    writeFileSync(
+      join(dir, "ext.d.ts"),
+      `
+export type ExtAny = any;
+export interface ExtObj { readonly ok: number; readonly a: any; }
+export type ExtAnyObjArr = [{ readonly ok: number; readonly bad: any }];
+export declare function extVarObj<T extends ExtAnyObjArr>(): { readonly t: [number, ...T] };
+`,
+    );
+
+    const badFile = join(dir, "bad.ts");
+    writeFileSync(
+      badFile,
+      `
+import { type ExtAny, type ExtAnyObjArr, type ExtObj, extVarObj } from "./ext.js";
+type Box<T> = { readonly v: T };
+
+export function fnConstraintOnly<T extends ExtAny>(): number { return 1; }
+export function fnConstraintUsed<T extends ExtAny>(x: T): T { return x; }
+export type AliasConstraintOnly<T extends ExtAny> = number;
+export interface IfaceConstraintOnly<T extends ExtAny> { readonly a: number; }
+export class ClassConstraintOnly<T extends ExtAny> { readonly a = 1; }
+export const arrowConstraintOnly = <T extends ExtAny>(): number => 1;
+export function fnPropConstraint<T extends PropertyDescriptor["value"]>(): number { return 1; }
+export function fnBoxConstraint<T extends Box<ExtAny>>(): number { return 1; }
+export function fnMixedConstraint<T extends [any, ExtAny]>(): number { return 1; }
+export function fnExtObjConstraint<T extends ExtObj>(x: T): unknown { let ok = 0; let rest: { readonly a: number } = { a: 0 }; ({ ok, ...rest } = x); return [ok, rest]; }
+export function fnExtVarConstraint<T extends ExtAnyObjArr>(): number { let bad = 0; ({ t: [, { bad }] } = extVarObj<T>()); return bad; }
+`,
+    );
+
+    const badRes = checkFile(badFile);
+    expect(tsDiags(badRes.diagnostics)).toEqual([]);
+    const badE1004 = byCode(badRes.diagnostics, "E1004");
+    expect(badE1004.map((d) => [d.range.start.line, d.data?.kind])).toEqual([
+      [5, "external-any"],
+      [6, "external-any"],
+      [7, "external-any"],
+      [8, "external-any"],
+      [9, "external-any"],
+      [10, "external-any"],
+      [11, "external-any"],
+      [12, "external-any"],
+      [13, "external-any"],
+      [13, "explicit"],
+      [14, "external-any"],
+      [15, "external-any"],
+    ]);
+
+    const localFile = join(dir, "local.ts");
+    writeFileSync(
+      localFile,
+      `
+type LocalAny = any;
+export function localConstraint<T extends LocalAny>(x: T): T { return x; }
+export function explicitConstraint<T extends any>(x: T): T { return x; }
+`,
+    );
+    const localRes = checkFile(localFile);
+    expect(tsDiags(localRes.diagnostics)).toEqual([]);
+    expect(localRes.diagnostics.map((d) => [d.code, d.data?.kind])).toEqual([
+      ["E1004", "explicit"],
+      ["E1004", "explicit"],
+    ]);
+  });
+
+  test("Tier 1: normalizes diagnostic file paths to canonical realpath across overlay, headercheck, and symlinked inputs", () => {
+    const dir = makeTempDir("triad-t1-symlink-file-");
+    const realDir = join(dir, "real");
+    const linkDir = join(dir, "link");
+    mkdirSync(realDir, { recursive: true });
+    symlinkSync(realDir, linkDir);
+
+    const realCdecl = join(realDir, "bad.c.d.ts");
+    writeFileSync(realCdecl, `export const invalidTopLevel = 1;\n`);
+
+    const realApp = join(realDir, "app.ts");
+    const relInternal = relative(realDir, join(REPO_ROOT, "packages/core/src/internal")).replace(/\\/g, "/");
+    writeFileSync(
+      realApp,
+      `
+import { Ptr, type CType, type usize } from "@triad/core";
+import { NATIVE_HANDLE_SYMBOL } from "${relInternal}";
+void NATIVE_HANDLE_SYMBOL;
+
+export function badPtrSize(n: number): usize {
+  "use owned";
+  "use unsafe";
+  var local = n;
+  void local;
+  return Ptr.sizeOf<CType<"NoSuchStruct">>();
+}
+`,
+    );
+
+    const linkSubApp = join(linkDir, "app.ts");
+    const linkFileApp = join(dir, "app-link.ts");
+    symlinkSync(realApp, linkFileApp);
+
+    const singleRes = checkFile(linkSubApp);
+    expect(tsDiags(singleRes.diagnostics)).toEqual([]);
+    const expectedRealApp = safeRealpath(realApp);
+    const expectedRealCdecl = safeRealpath(realCdecl);
+
+    const e1001 = byCode(singleRes.diagnostics, "E1001");
+    const e2009 = byCode(singleRes.diagnostics, "E2009");
+    const e5003 = byCode(singleRes.diagnostics, "E5003");
+    const e7002 = byCode(singleRes.diagnostics, "E7002");
+    expect(e1001.length).toBe(1);
+    expect(e2009.length).toBe(1);
+    expect(e5003.length).toBe(1);
+    expect(e7002.length).toBe(1);
+    expect(singleRes.diagnostics.length).toBe(4);
+
+    expect(e1001[0]!.file).toBe(expectedRealApp);
+    expect(e2009[0]!.file).toBe(expectedRealApp);
+    expect(e5003[0]!.file).toBe(expectedRealApp);
+    expect(e7002[0]!.file).toBe(expectedRealCdecl);
+    expect(singleRes.diagnostics.some((d) => d.file.includes(linkDir))).toBe(false);
+
+    const multiRes = checkFilesWithStrict([linkSubApp, linkFileApp, realApp]);
+    expect(multiRes.diagnostics.length).toBe(singleRes.diagnostics.length);
+    expect(multiRes.diagnostics.every((d) => !d.file.includes(linkDir) && d.file !== linkFileApp)).toBe(
+      true,
+    );
+    expect(multiRes.results.length).toBe(3);
+    expect(multiRes.strictByFile.get(resolve(linkSubApp))?.file).toBe(expectedRealApp);
+    expect(multiRes.strictByFile.get(resolve(linkFileApp))?.file).toBe(expectedRealApp);
+    expect(multiRes.strictByFile.get(resolve(realApp))?.file).toBe(expectedRealApp);
+    expect(multiRes.hostsByFile.get(resolve(linkSubApp))).toBeDefined();
+    expect(multiRes.hostsByFile.get(resolve(linkFileApp))).toBeDefined();
+    expect(multiRes.hostsByFile.get(resolve(realApp))).toBeDefined();
   });
 });

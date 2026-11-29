@@ -1,24 +1,19 @@
 // Stage 2B-2: Cached Linux Node-API `.node` addon builder for TriadScript C backend.
 // Maintains a private (`0o700`, uid-verified) cache with atomic temp+rename and age-based pruning,
 // distinguishing toolchain/environment failures (CLI exit 2) from generated C compilation failures (CLI exit 70).
-import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import {
   DEFAULT_PRUNE_MAX_AGE_MS,
   DEFAULT_PRUNE_MAX_ENTRIES,
   NativeBuildError,
-  TOOLCHAIN_SPAWN_ERRNOS,
   ensurePrivateCacheDirWith,
-  errorDetail,
   fingerprintCIncludes,
   getToolVersionFingerprint,
   pruneCacheDir,
   resolveToolCommand,
   runAtomicCachedCompile,
   safeRealpath,
-  touchCacheEntry,
   type NativeBuildErrorKind,
 } from "./build-cache.ts";
 import {
@@ -48,8 +43,20 @@ import {
   type NativeAddon,
   type NativeInstance,
 } from "./wasm-runtime.ts";
-import { isValidPkgName, pkgConfigEnvKey, sanitizeCflags, splitFlags } from "./cdecl.ts";
-import { pkgConfigCflags, registerHeaderCheckCacheClearer } from "./headercheck.ts";
+import {
+  buildCachedArtifact,
+  execBuildTool,
+  hashCacheKey,
+  loadCachedByPath,
+  sanitizeCflags,
+  sanitizeFlagTokens,
+  splitFlags,
+} from "./cdecl.ts";
+import {
+  cachedPkgConfigQuery,
+  pkgConfigCflags,
+  registerHeaderCheckCacheClearer,
+} from "./headercheck.ts";
 
 export {
   ALLOC_LEAK_SITES_SYMBOL,
@@ -84,72 +91,45 @@ export {
   type NativeInstance,
 };
 
-const TWO_TOKEN_LDFLAGS = new Set(["-L", "-l", "-framework"]);
+const TWO_TOKEN_LDFLAGS = new Set(["-L", "-l"]);
 const SAFE_LDFLAG = /^(?:-[Ll][^\s@-][^\s@]*|-pthread|-Wl,-rpath(?:,|=)[^\s@,-][^\s@,]*|-Wl,-rpath-link(?:,|=)[^\s@,-][^\s@,]*|-Wl,--(?:as-needed|no-as-needed|enable-new-dtags|disable-new-dtags|Bdynamic|Bstatic|whole-archive|no-whole-archive)|\/[^\s@]+(?:\.so(?:\.[0-9]+)*|\.a))$/;
 const SAFE_XLINKER_ARG = /^(?:--(?:as-needed|no-as-needed|enable-new-dtags|disable-new-dtags|Bdynamic|Bstatic|whole-archive|no-whole-archive|export-dynamic)|-export-dynamic|-rpath=[^\s@-][^\s@]*|-rpath-link=[^\s@-][^\s@]*)$/;
 const SAFE_XLINKER_PATH = /^[^\s@-][^\s@]*$/;
 
 /** Keeps only benign linker flags from `pkg-config --libs` (blocks compiler/linker plugins, scripts, output overrides, and `@file` response files). */
 export function sanitizeLdflags(flags: readonly string[]): string[] {
-  const out: string[] = [];
-  for (let i = 0; i < flags.length; i++) {
-    const f = flags[i]!;
-    if (f === "-Xlinker") {
-      const next = flags[i + 1];
-      if (next === undefined) continue;
-      if ((next === "-rpath" || next === "-rpath-link") && flags[i + 2] === "-Xlinker") {
-        const pathArg = flags[i + 3];
+  return sanitizeFlagTokens(flags, {
+    twoTokenFlags: TWO_TOKEN_LDFLAGS,
+    allowTwoTokenArg: (next) => !next.startsWith("@") && !next.startsWith("-"),
+    allowSingle: (f) => SAFE_LDFLAG.test(f),
+    handleSpecial(tokens, idx, out) {
+      const f = tokens[idx]!;
+      if (f !== "-Xlinker") return undefined;
+      const next = tokens[idx + 1];
+      if (next === undefined) return idx;
+      if ((next === "-rpath" || next === "-rpath-link") && tokens[idx + 2] === "-Xlinker") {
+        const pathArg = tokens[idx + 3];
         if (pathArg !== undefined && SAFE_XLINKER_PATH.test(pathArg)) {
           out.push(f, next, "-Xlinker", pathArg);
         }
-        i += pathArg !== undefined ? 3 : 2;
-        continue;
+        return idx + (pathArg !== undefined ? 3 : 2);
       }
       if (SAFE_XLINKER_ARG.test(next)) {
         out.push(f, next);
       }
-      i++;
-      continue;
-    }
-    if (TWO_TOKEN_LDFLAGS.has(f)) {
-      const next = flags[i + 1];
-      if (next !== undefined) {
-        if (!next.startsWith("@") && !next.startsWith("-")) out.push(f, next);
-        i++;
-      }
-      continue;
-    }
-    if (SAFE_LDFLAG.test(f)) {
-      out.push(f);
-    }
-  }
-  return out;
+      return idx + 1;
+    },
+  });
 }
 
-const MAX_PKG_LIBS_CACHE = 256;
 const pkgLibsCache = new Map<string, readonly string[]>();
 registerHeaderCheckCacheClearer(() => pkgLibsCache.clear());
 
 /** Fetches sanitized `--libs` linker flags for `pkg-config` package `pkg` (cached with `PKG_CONFIG_*` env vars). */
 export function pkgConfigLibs(pkg: string): readonly string[] {
-  if (!isValidPkgName(pkg)) return [];
-  const k = pkgConfigEnvKey(pkg);
-  let flags = pkgLibsCache.get(k);
-  if (flags === undefined) {
-    try {
-      flags = sanitizeLdflags(
-        splitFlags(execFileSync("pkg-config", ["--libs", "--", pkg], { encoding: "utf8" })),
-      );
-    } catch {
-      flags = [];
-    }
-    if (!pkgLibsCache.has(k) && pkgLibsCache.size >= MAX_PKG_LIBS_CACHE) {
-      const first = pkgLibsCache.keys().next().value;
-      if (first !== undefined) pkgLibsCache.delete(first);
-    }
-    pkgLibsCache.set(k, flags);
-  }
-  return flags;
+  return cachedPkgConfigQuery(pkgLibsCache, pkg, [], ["--libs"], (out) =>
+    sanitizeLdflags(splitFlags(out)),
+  );
 }
 
 // shortcut: Linux-only `-shared -fPIC` Node-API flags in Stage 2; extend for macOS (`-dynamiclib -undefined dynamic_lookup`) and Windows when cross-platform native builds are added.
@@ -277,34 +257,21 @@ function computeCacheHash(
 ): string {
   const ccVer = getToolVersionFingerprint(tc.cc, tc.ccArgs);
   const hdrFp = fingerprintCIncludes(cSource, [...cflags, `-I${tc.inc}`]);
-  return createHash("sha256")
-    .update(tc.cc)
-    .update("\0")
-    .update(tc.ccArgs.join("\0"))
-    .update("\0")
-    .update(ccVer)
-    .update("\0")
-    .update(tc.inc)
-    .update("\0")
-    .update(baseCflags.join(" "))
-    .update("\0")
-    .update(cflags.join("\0"))
-    .update("\0")
-    .update(ldflags.join("\0"))
-    .update("\0")
-    .update(hdrFp)
-    .update("\0")
-    .update(process.platform)
-    .update("\0")
-    .update(process.arch)
-    .update("\0")
-    .update(process.version)
-    .update("\0")
-    .update(process.versions.modules ?? "")
-    .update("\0")
-    .update(cSource)
-    .digest("hex")
-    .slice(0, 32);
+  return hashCacheKey([
+    tc.cc,
+    tc.ccArgs.join("\0"),
+    ccVer,
+    tc.inc,
+    baseCflags.join(" "),
+    cflags.join("\0"),
+    ldflags.join("\0"),
+    hdrFp,
+    process.platform,
+    process.arch,
+    process.version,
+    process.versions.modules ?? "",
+    cSource,
+  ]);
 }
 
 function compileToPath(
@@ -323,36 +290,25 @@ function compileToPath(
     artifactLabel: "cached addon",
     makeError: makeNativeError,
     compile({ srcPath, tmpOut }) {
-      try {
-        execFileSync(
-          tc.cc,
-          [
-            ...tc.ccArgs,
-            ...baseCflags,
-            `-I${tc.inc}`,
-            ...cflags,
-            srcPath,
-            "-o",
-            tmpOut,
-            ...ldflags,
-            "-lm",
-            "-pthread",
-          ],
-          { stdio: ["ignore", "pipe", "pipe"] },
-        );
-      } catch (e) {
-        const err = e as { code?: string };
-        if (err.code && TOOLCHAIN_SPAWN_ERRNOS.has(err.code)) {
-          throw new NativeBuildError(
-            "toolchain",
-            `C backend: C compiler '${tc.cc}' is unavailable (${err.code})`,
-          );
-        }
-        throw new NativeBuildError(
-          "compile",
-          `C backend: failed to compile generated Node-API addon with '${tc.cc}':\n${errorDetail(e).trim()}`,
-        );
-      }
+      execBuildTool({
+        bin: tc.cc,
+        args: [
+          ...tc.ccArgs,
+          ...baseCflags,
+          `-I${tc.inc}`,
+          ...cflags,
+          srcPath,
+          "-o",
+          tmpOut,
+          ...ldflags,
+          "-lm",
+          "-pthread",
+        ],
+        backendLabel: "C backend",
+        toolRole: "C compiler",
+        failAction: "failed to compile generated Node-API addon",
+        makeError: makeNativeError,
+      });
     },
   });
 }
@@ -363,45 +319,40 @@ export function buildNativeAddon(cSource: string, opts?: BuildNativeOptions): Bu
   const baseCflags = resolveBaseCflags(opts?.optimize);
   const { cflags, ldflags } = resolvePkgFlags(opts);
   const hash = computeCacheHash(cSource, tc, baseCflags, cflags, ldflags);
-  const dir = ensurePrivateCacheDir(opts?.cacheDir);
-  const fileName = `${hash}.node`;
-  const outPath = join(dir, fileName);
-
-  if (existsSync(outPath)) {
-    touchCacheEntry(outPath);
-    return { path: outPath, hash, cached: true };
-  }
-
-  compileToPath(cSource, outPath, tc, baseCflags, cflags, ldflags);
-  pruneCacheDir(dir, basename(outPath), {
-    ...(opts?.pruneMaxEntries !== undefined ? { maxEntries: opts.pruneMaxEntries } : {}),
-    ...(opts?.pruneMaxAgeMs !== undefined ? { maxAgeMs: opts.pruneMaxAgeMs } : {}),
+  return buildCachedArtifact({
+    hash,
+    ext: ".node",
+    cacheDir: opts?.cacheDir,
+    defaultSubdir: "triad-native",
+    backendLabel: "C backend",
+    makeError: makeNativeError,
+    pruneMaxEntries: opts?.pruneMaxEntries,
+    pruneMaxAgeMs: opts?.pruneMaxAgeMs,
+    compile: (outPath) => compileToPath(cSource, outPath, tc, baseCflags, cflags, ldflags),
   });
-  return { path: outPath, hash, cached: false };
 }
 
 /** Loads a compiled `.node` addon via `process.dlopen`, caching the module handle per canonical path. */
 export function loadNativeAddon(addonPath: string): NativeAddon {
-  const canon = safeRealpath(resolve(addonPath));
-  const cached = loadedAddons.get(canon);
-  if (cached) return cached;
-  const mod = { exports: {} as NativeAddon };
-  try {
-    process.dlopen(mod, canon);
-  } catch (e) {
-    throw new NativeBuildError(
-      "compile",
-      `C backend: failed to load Node-API addon '${canon}': ${(e as Error).message}`,
-    );
-  }
-  if (typeof mod.exports?.createInstance !== "function") {
-    throw new NativeBuildError(
-      "compile",
-      `C backend: loaded addon '${canon}' does not export createInstance()`,
-    );
-  }
-  loadedAddons.set(canon, mod.exports);
-  return mod.exports;
+  return loadCachedByPath({
+    filePath: addonPath,
+    cache: loadedAddons,
+    backendLabel: "C backend",
+    artifactLabel: "Node-API addon",
+    makeError: makeNativeError,
+    load(canon, prev) {
+      if (prev) return prev;
+      const mod = { exports: {} as NativeAddon };
+      process.dlopen(mod, canon);
+      if (typeof mod.exports?.createInstance !== "function") {
+        throw new NativeBuildError(
+          "compile",
+          `C backend: loaded addon '${canon}' does not export createInstance()`,
+        );
+      }
+      return mod.exports;
+    },
+  });
 }
 
 /** Convenience helper that builds (cached) and loads a Node-API addon. */

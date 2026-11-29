@@ -1,7 +1,21 @@
 // C FFI ambient `*.c.d.ts` declaration parser, validator, spec merger, and C ABI type mapper.
-// Shared by `headercheck.ts`, `overlay.ts`, `strict-*`, `ir-lower.ts`, and `emit-c-*`.
+// Shared by `headercheck.ts`, `overlay.ts`, `strict-*`, `ir-lower.ts`, `emit-c-*`, `native.ts`, and `wasm-build.ts`.
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
 import { rangeOfNode } from "./ast-utils.ts";
-import { NativeBuildError, resolveToolCommand } from "./build-cache.ts";
+import {
+  NativeBuildError,
+  TOOLCHAIN_SPAWN_ERRNOS,
+  ensurePrivateCacheDirWith,
+  errorDetail,
+  pruneCacheDir,
+  resolveToolCommand,
+  splitShellFlags,
+  touchCacheEntry,
+  type NativeBuildErrorKind,
+} from "./build-cache.ts";
 import type { Diagnostic } from "./diagnostics.ts";
 import {
   BOOL_T,
@@ -59,26 +73,50 @@ const SAFE_CFLAG_PREFIX =
   /^(?:-(?:[IDU]|isystem|idirafter|iquote).+|-std=[A-Za-z0-9+._-]+|-m[A-Za-z0-9._=-]+|-W[A-Za-z0-9_-]+(?:=[A-Za-z0-9_-]+)?|-O(?:[0-3sfgz]|fast)?|-g(?:[0-3]|gdb[0-3]?|dwarf-[2-5])?)$/;
 // Minimal allowlist of benign codegen `-f*` flags (blocks plugins, `-fpass-plugin=`, file-writing `-fdump-*`/`-fopt-info*`/`-fsave-optimization-record*`/`-fstack-usage`/`-fcallgraph-info*`/`-fprofile-*`, sanitizers, etc.).
 const SAFE_FFLAG =
-  /^-f(?:PIC|pic|PIE|pie|(?:no-)?(?:exceptions|rtti|strict-aliasing|omit-frame-pointer|wrapv|common|math-errno|fast-math|short-enums|stack-protector)|stack-protector-(?:strong|all)|function-sections|data-sections|unsigned-char|signed-char|blocks|objc-arc|short-wchar|ms-extensions|gnu89-inline|visibility=(?:default|hidden|internal|protected)|fp-contract=(?:off|on|fast)|excess-precision=(?:standard|fast))$/;
+  /^-f(?:PIC|pic|PIE|pie|(?:no-)?(?:exceptions|rtti|strict-aliasing|omit-frame-pointer|wrapv|common|math-errno|fast-math|short-enums|stack-protector)|stack-protector-(?:strong|all)|function-sections|data-sections|unsigned-char|signed-char|gnu89-inline|visibility=(?:default|hidden|internal|protected)|fp-contract=(?:off|on|fast)|excess-precision=(?:standard|fast))$/;
 
-/** Keeps only benign preprocessor/compiler flags from `pkg-config --cflags` (blocks plugins, specs, wrappers, response files). */
-export function sanitizeCflags(flags: readonly string[]): string[] {
+export interface FlagSanitizerSpec {
+  readonly twoTokenFlags: ReadonlySet<string>;
+  readonly allowTwoTokenArg: (next: string) => boolean;
+  readonly allowSingle: (flag: string) => boolean;
+  readonly handleSpecial?: (flags: readonly string[], idx: number, out: string[]) => number | undefined;
+}
+
+/** Shared token-scanning flag sanitizer for `sanitizeCflags` and `sanitizeLdflags`. */
+export function sanitizeFlagTokens(flags: readonly string[], spec: FlagSanitizerSpec): string[] {
   const out: string[] = [];
   for (let i = 0; i < flags.length; i++) {
     const f = flags[i]!;
-    if (TWO_TOKEN_CFLAGS.has(f)) {
+    if (spec.handleSpecial) {
+      const nextIdx = spec.handleSpecial(flags, i, out);
+      if (nextIdx !== undefined) {
+        i = nextIdx;
+        continue;
+      }
+    }
+    if (spec.twoTokenFlags.has(f)) {
       const next = flags[i + 1];
       if (next !== undefined) {
-        if (!next.startsWith("@")) out.push(f, next);
+        if (spec.allowTwoTokenArg(next)) out.push(f, next);
         i++;
       }
       continue;
     }
-    if (f === "-pthread" || f === "-w" || SAFE_CFLAG_PREFIX.test(f) || SAFE_FFLAG.test(f)) {
+    if (spec.allowSingle(f)) {
       out.push(f);
     }
   }
   return out;
+}
+
+/** Keeps only benign preprocessor/compiler flags from `pkg-config --cflags` (blocks plugins, specs, wrappers, response files). */
+export function sanitizeCflags(flags: readonly string[]): string[] {
+  return sanitizeFlagTokens(flags, {
+    twoTokenFlags: TWO_TOKEN_CFLAGS,
+    allowTwoTokenArg: (next) => !next.startsWith("@"),
+    allowSingle: (f) =>
+      f === "-pthread" || f === "-w" || SAFE_CFLAG_PREFIX.test(f) || SAFE_FFLAG.test(f),
+  });
 }
 
 /** `c:<package>:<header>`: the package is a pkg-config name, the header an angle-bracket path. */
@@ -89,38 +127,104 @@ export function parseCSpec(spec: string): { readonly pkg: string; readonly heade
 
 /** Splits `pkg-config --cflags` / `--libs` output respecting shell quotes and backslash escapes. */
 export function splitFlags(s: string): string[] {
-  const out: string[] = [];
-  let cur = "";
-  let inArg = false;
-  let q: "'" | '"' | "" = "";
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i]!;
-    if (q === "'") {
-      if (ch === "'") q = "";
-      else cur += ch;
-      continue;
-    }
-    if (q === '"') {
-      if (ch === '"') q = "";
-      else if (ch === "\\" && i + 1 < s.length && /["\\$`\n]/.test(s[i + 1]!)) cur += s[++i]!;
-      else cur += ch;
-      continue;
-    }
-    if (/\s/.test(ch)) {
-      if (inArg) {
-        out.push(cur);
-        cur = "";
-        inArg = false;
-      }
-      continue;
-    }
-    inArg = true;
-    if (ch === "'" || ch === '"') q = ch;
-    else if (ch === "\\" && i + 1 < s.length) cur += s[++i]!;
-    else cur += ch;
+  return splitShellFlags(s);
+}
+
+export type BuildErrorFactory = (kind: NativeBuildErrorKind, message: string) => NativeBuildError;
+
+/** Computes a truncated 32-hex SHA-256 cache key over null-delimited segments. */
+export function hashCacheKey(parts: readonly string[]): string {
+  const h = createHash("sha256");
+  for (let i = 0; i < parts.length; i++) {
+    if (i > 0) h.update("\0");
+    h.update(parts[i]!);
   }
-  if (inArg) out.push(cur);
-  return out;
+  return h.digest("hex").slice(0, 32);
+}
+
+/** Executes a compiler/linker step and maps spawn errnos vs compile/link failures into `NativeBuildError`. */
+export function execBuildTool(params: {
+  readonly bin: string;
+  readonly args: readonly string[];
+  readonly backendLabel: string;
+  readonly toolRole: string;
+  readonly failAction: string;
+  readonly makeError: BuildErrorFactory;
+  readonly classifyCompileError?: (detail: string) => NativeBuildError | undefined;
+}): void {
+  try {
+    execFileSync(params.bin, params.args, { stdio: ["ignore", "pipe", "pipe"] });
+  } catch (e) {
+    const err = e as { code?: string };
+    if (err.code && TOOLCHAIN_SPAWN_ERRNOS.has(err.code)) {
+      throw params.makeError(
+        "toolchain",
+        `${params.backendLabel}: ${params.toolRole} '${params.bin}' is unavailable (${err.code})`,
+      );
+    }
+    const detail = errorDetail(e).trim();
+    const custom = params.classifyCompileError?.(detail);
+    if (custom) throw custom;
+    throw params.makeError(
+      "compile",
+      `${params.backendLabel}: ${params.failAction} with '${params.bin}':\n${detail}`,
+    );
+  }
+}
+
+/** Checks private cache for `${hash}${ext}`, touching on hit or compiling + pruning on miss. */
+export function buildCachedArtifact(params: {
+  readonly hash: string;
+  readonly ext: string;
+  readonly cacheDir?: string;
+  readonly defaultSubdir: string;
+  readonly backendLabel: string;
+  readonly makeError: BuildErrorFactory;
+  readonly pruneMaxEntries?: number;
+  readonly pruneMaxAgeMs?: number;
+  readonly compile: (outPath: string) => void;
+}): { readonly path: string; readonly hash: string; readonly cached: boolean } {
+  const dir = ensurePrivateCacheDirWith(
+    params.cacheDir,
+    params.defaultSubdir,
+    params.backendLabel,
+    params.makeError,
+  );
+  const outPath = join(dir, `${params.hash}${params.ext}`);
+  if (existsSync(outPath)) {
+    touchCacheEntry(outPath);
+    return { path: outPath, hash: params.hash, cached: true };
+  }
+  params.compile(outPath);
+  pruneCacheDir(dir, basename(outPath), {
+    ...(params.pruneMaxEntries !== undefined ? { maxEntries: params.pruneMaxEntries } : {}),
+    ...(params.pruneMaxAgeMs !== undefined ? { maxAgeMs: params.pruneMaxAgeMs } : {}),
+  });
+  return { path: outPath, hash: params.hash, cached: false };
+}
+
+/** Resolves canonical path and loads/caches an artifact in `cache`, mapping non-`NativeBuildError` exceptions to `"compile"`. */
+export function loadCachedByPath<T>(params: {
+  readonly filePath: string;
+  readonly cache: Map<string, T>;
+  readonly backendLabel: string;
+  readonly artifactLabel: string;
+  readonly makeError: BuildErrorFactory;
+  readonly load: (canon: string, prev: T | undefined) => T;
+}): T {
+  const canon = safeRealpath(resolve(params.filePath));
+  const prev = params.cache.get(canon);
+  try {
+    const next = params.load(canon, prev);
+    if (next !== prev) params.cache.set(canon, next);
+    return next;
+  } catch (e) {
+    if (e instanceof NativeBuildError) throw e;
+    throw params.makeError(
+      "compile",
+      `${params.backendLabel}: failed to load ${params.artifactLabel} '${canon}': ${(e as Error).message}`,
+    );
+  }
 }
 
 /** `$CC` (default `cc`) as a command and its leading arguments, so `CC="ccache cc"`, `CC="cc -m64"`, and paths with spaces work. */

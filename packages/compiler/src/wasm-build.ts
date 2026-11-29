@@ -1,25 +1,24 @@
 // Stage 2C-1: Cached freestanding Wasm (`clang --target=wasm32` + `wasm-ld`) compiler and disk-backed loader.
 // Maintains a private (`0o700`, uid-verified) cache with atomic temp+rename and age-based pruning,
 // distinguishing toolchain/linker failures (CLI exit 2) from generated Wasm compile/link/load failures (CLI exit 70).
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { readFileSync } from "node:fs";
 import type { IrModule } from "./ir.ts";
 import { emitWasmBundle } from "./emit-c-wasm.ts";
 import {
   NativeBuildError,
-  TOOLCHAIN_SPAWN_ERRNOS,
   ensurePrivateCacheDirWith,
-  errorDetail,
   getToolVersionFingerprint,
-  pruneCacheDir,
   resolveToolCommand,
   runAtomicCachedCompile,
-  safeRealpath,
-  touchCacheEntry,
   type NativeBuildErrorKind,
 } from "./build-cache.ts";
+import {
+  buildCachedArtifact,
+  execBuildTool,
+  hashCacheKey,
+  loadCachedByPath,
+} from "./cdecl.ts";
 import {
   createWasmAddon,
   type NativeAddon,
@@ -61,6 +60,9 @@ export class WasmBuildError extends NativeBuildError {
 
 const makeWasmError = (kind: NativeBuildErrorKind, message: string): WasmBuildError =>
   new WasmBuildError(kind, message);
+
+const UNSUPPORTED_WASM32_RE =
+  /No available targets are compatible with triple|unknown target triple|unrecognized command-line option.*--target=wasm32|unsupported option.*--target=wasm32/i;
 
 export interface BuildWasmOptions {
   readonly clang?: string;
@@ -123,26 +125,17 @@ export function ensureWasmCacheDir(overrideDir?: string): string {
 function computeWasmCacheHash(cSource: string, tc: ResolvedWasmToolchain): string {
   const clangVer = getToolVersionFingerprint(tc.clang, tc.clangArgs);
   const ldVer = getToolVersionFingerprint(tc.wasmLd, tc.wasmLdArgs);
-  return createHash("sha256")
-    .update(tc.clang)
-    .update("\0")
-    .update(tc.clangArgs.join("\0"))
-    .update("\0")
-    .update(clangVer)
-    .update("\0")
-    .update(tc.wasmLd)
-    .update("\0")
-    .update(tc.wasmLdArgs.join("\0"))
-    .update("\0")
-    .update(ldVer)
-    .update("\0")
-    .update(WASM_CFLAGS.join(" "))
-    .update("\0")
-    .update(WASM_LDFLAGS.join(" "))
-    .update("\0")
-    .update(cSource)
-    .digest("hex")
-    .slice(0, 32);
+  return hashCacheKey([
+    tc.clang,
+    tc.clangArgs.join("\0"),
+    clangVer,
+    tc.wasmLd,
+    tc.wasmLdArgs.join("\0"),
+    ldVer,
+    WASM_CFLAGS.join(" "),
+    WASM_LDFLAGS.join(" "),
+    cSource,
+  ]);
 }
 
 function compileWasmToPath(cSource: string, outPath: string, tc: ResolvedWasmToolchain): void {
@@ -156,57 +149,29 @@ function compileWasmToPath(cSource: string, outPath: string, tc: ResolvedWasmToo
     makeError: makeWasmError,
     compile({ srcPath, tmpOut, tmpBase }) {
       const objPath = `${tmpBase}.o`;
-      try {
-        execFileSync(
-          tc.clang,
-          [...tc.clangArgs, ...WASM_CFLAGS, "-c", srcPath, "-o", objPath],
-          { stdio: ["ignore", "pipe", "pipe"] },
-        );
-      } catch (e) {
-        const err = e as { code?: string };
-        if (err.code && TOOLCHAIN_SPAWN_ERRNOS.has(err.code)) {
-          throw new WasmBuildError(
-            "toolchain",
-            `Wasm backend: clang compiler '${tc.clang}' is unavailable (${err.code})`,
-          );
-        }
-        const detail = errorDetail(e).trim();
-        if (
-          /No available targets are compatible with triple|unknown target triple|unrecognized command-line option.*--target=wasm32|unsupported option.*--target=wasm32/i.test(
-            detail,
-          )
-        ) {
-          throw new WasmBuildError(
-            "toolchain",
-            `Wasm backend: clang '${tc.clang}' does not support --target=wasm32:\n${detail}`,
-          );
-        }
-        throw new WasmBuildError(
-          "compile",
-          `Wasm backend: failed to compile generated C to wasm32 object with '${tc.clang}':\n${detail}`,
-        );
-      }
-
-      try {
-        execFileSync(
-          tc.wasmLd,
-          [...tc.wasmLdArgs, ...WASM_LDFLAGS, objPath, "-o", tmpOut],
-          { stdio: ["ignore", "pipe", "pipe"] },
-        );
-      } catch (e) {
-        const err = e as { code?: string };
-        if (err.code && TOOLCHAIN_SPAWN_ERRNOS.has(err.code)) {
-          throw new WasmBuildError(
-            "toolchain",
-            `Wasm backend: wasm-ld linker '${tc.wasmLd}' is unavailable (${err.code})`,
-          );
-        }
-        const detail = errorDetail(e).trim();
-        throw new WasmBuildError(
-          "compile",
-          `Wasm backend: failed to link wasm32 module with '${tc.wasmLd}':\n${detail}`,
-        );
-      }
+      execBuildTool({
+        bin: tc.clang,
+        args: [...tc.clangArgs, ...WASM_CFLAGS, "-c", srcPath, "-o", objPath],
+        backendLabel: "Wasm backend",
+        toolRole: "clang compiler",
+        failAction: "failed to compile generated C to wasm32 object",
+        makeError: makeWasmError,
+        classifyCompileError: (detail) =>
+          UNSUPPORTED_WASM32_RE.test(detail)
+            ? new WasmBuildError(
+                "toolchain",
+                `Wasm backend: clang '${tc.clang}' does not support --target=wasm32:\n${detail}`,
+              )
+            : undefined,
+      });
+      execBuildTool({
+        bin: tc.wasmLd,
+        args: [...tc.wasmLdArgs, ...WASM_LDFLAGS, objPath, "-o", tmpOut],
+        backendLabel: "Wasm backend",
+        toolRole: "wasm-ld linker",
+        failAction: "failed to link wasm32 module",
+        makeError: makeWasmError,
+      });
     },
   });
 }
@@ -215,51 +180,35 @@ function compileWasmToPath(cSource: string, outPath: string, tc: ResolvedWasmToo
 export function buildWasmBinary(cSource: string, opts?: BuildWasmOptions): BuildWasmResult {
   const tc = resolveWasmToolchain(opts);
   const hash = computeWasmCacheHash(cSource, tc);
-  const dir = ensureWasmCacheDir(opts?.cacheDir);
-  const outPath = join(dir, `${hash}.wasm`);
-
-  if (existsSync(outPath)) {
-    touchCacheEntry(outPath);
-    return { path: outPath, hash, cached: true };
-  }
-
-  compileWasmToPath(cSource, outPath, tc);
-  pruneCacheDir(dir, basename(outPath), {
-    ...(opts?.pruneMaxEntries !== undefined ? { maxEntries: opts.pruneMaxEntries } : {}),
-    ...(opts?.pruneMaxAgeMs !== undefined ? { maxAgeMs: opts.pruneMaxAgeMs } : {}),
+  return buildCachedArtifact({
+    hash,
+    ext: ".wasm",
+    cacheDir: opts?.cacheDir,
+    defaultSubdir: "triad-wasm",
+    backendLabel: "Wasm backend",
+    makeError: makeWasmError,
+    pruneMaxEntries: opts?.pruneMaxEntries,
+    pruneMaxAgeMs: opts?.pruneMaxAgeMs,
+    compile: (outPath) => compileWasmToPath(cSource, outPath, tc),
   });
-  return { path: outPath, hash, cached: false };
 }
 
 /** Loads a compiled `.wasm` binary with its ABI schema, caching the compiled `WebAssembly.Module` per canonical path when bytes match. */
 export function loadWasmModule(wasmPath: string, schema: WasmModuleSchema): NativeAddon {
-  const canon = safeRealpath(resolve(wasmPath));
-  let bytes: Buffer;
-  try {
-    bytes = readFileSync(canon);
-  } catch (e) {
-    throw new WasmBuildError(
-      "compile",
-      `Wasm backend: failed to load Wasm module '${canon}': ${(e as Error).message}`,
-    );
-  }
-  const digest = createHash("sha256").update(bytes).digest();
-  const cached = loadedWasmModules.get(canon);
-  let mod: WasmModule;
-  if (cached && cached.digest.equals(digest)) {
-    mod = cached.mod;
-  } else {
-    try {
-      mod = new WasmCompile.Module(bytes);
-    } catch (e) {
-      throw new WasmBuildError(
-        "compile",
-        `Wasm backend: failed to load Wasm module '${canon}': ${(e as Error).message}`,
-      );
-    }
-    loadedWasmModules.set(canon, { digest, mod });
-  }
-  return createWasmAddon(mod, schema, {
+  const entry = loadCachedByPath({
+    filePath: wasmPath,
+    cache: loadedWasmModules,
+    backendLabel: "Wasm backend",
+    artifactLabel: "Wasm module",
+    makeError: makeWasmError,
+    load(canon, prev) {
+      const bytes = readFileSync(canon);
+      const digest = createHash("sha256").update(bytes).digest();
+      if (prev && prev.digest.equals(digest)) return prev;
+      return { digest, mod: new WasmCompile.Module(bytes) };
+    },
+  });
+  return createWasmAddon(entry.mod, schema, {
     wrapInstantiateError: (e) =>
       new WasmBuildError(
         "compile",

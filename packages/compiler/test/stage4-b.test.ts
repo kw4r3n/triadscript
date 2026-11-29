@@ -1481,11 +1481,13 @@ export function switchFallthroughBad(x: I32): I32 {
   switch (x) {
     case 0:
       y = 1;
+      break;
     case 1:
       return divTrunc(i32(10), y);
     default:
       return 0;
   }
+  return y;
 }
 
 type Msg = { readonly kind: "a"; readonly v: I32 } | { readonly kind: "b"; readonly w: I32 };
@@ -1541,7 +1543,7 @@ export const arrowManagedContract = (x: number): number => {
       });
     }
 
-    // Fallthrough switch with real bug on direct case 1 entry STILL reports failed with x=1
+    // Terminating switch with bug on direct case 1 entry STILL reports failed with x=1
     const ft = byFn.get("switchFallthroughBad")!.obligations.find((o) => o.kind === "T007");
     expect(ft?.status).toBe("failed");
     expect(ft?.counterexample?.x).toBe(1);
@@ -1794,5 +1796,256 @@ export function f5(a: I32, b: I32): I32 { "use rt"; return divTrunc(a, b); }
       if (origEnv === undefined) delete process.env.TRIAD_SMT;
       else process.env.TRIAD_SMT = origEnv;
     }
+  });
+
+  test("Tier 1 regressions: checkLoop float break demotion, auto-inv timeoutMs propagation, callee line-shift cache stability, and smt.ts error/Phase2/probe fixes", async () => {
+    const dir = makeTempDir("tier1-4b-");
+    const origEnv = process.env.TRIAD_SMT;
+
+    // 1. checkLoop: float-condition `break` and float loop conditions demote post-loop obligations to `unknown` (never false `failed`)
+    const loopFile = join(dir, "loop-break.ts");
+    writeFileSync(
+      loopFile,
+      `
+import { divTrunc, f64, i32, requires, type f64 as F64, type i32 as I32 } from "@triad/core";
+
+export function floatBreakAfterLoop(y: I32, flt: F64): I32 {
+  "use rt";
+  requires(y > 0);
+  while (y > 0) {
+    if (flt > f64(1.0) && flt < f64(0.0)) break;
+  }
+  return divTrunc(i32(10), i32(0));
+}
+
+export function floatWhileCondBreak(b: boolean, flt: F64): I32 {
+  "use rt";
+  while (flt > f64(0.0)) {
+    if (b) break;
+  }
+  return divTrunc(i32(10), i32(0));
+}
+
+export function floatDoWhileCondBreak(b: boolean, flt: F64): I32 {
+  "use rt";
+  do {
+    if (b) break;
+  } while (flt > f64(0.0));
+  return divTrunc(i32(10), i32(0));
+}
+`,
+    );
+    const loopRes = await proveFile(loopFile, { cache: false });
+    expect(loopRes.diagnostics).toEqual([]);
+    for (const fnName of ["floatBreakAfterLoop", "floatWhileCondBreak", "floatDoWhileCondBreak"]) {
+      const fnR = loopRes.functions.find((f) => f.fn === fnName)!;
+      expect(fnR.summary.failed).toBe(0);
+      expect(fnR.obligations.find((o) => o.kind === "T007")?.status).toBe("unknown");
+    }
+
+    // 2. computeIrFnCacheKey: shifting line numbers in callee's contract does not invalidate caller's cache
+    const cCallee = join(dir, "callee.ts");
+    const cCaller = join(dir, "caller.ts");
+    const cCache = join(dir, ".triad-cache", "line-shift.json");
+    const calleeBody = `import { ensures, type i32 as I32 } from "@triad/core";
+export function getPos(): I32 {
+  "use rt";
+  ensures((r: I32) => r > 0);
+  return 7;
+}
+`;
+    writeFileSync(cCallee, calleeBody);
+    writeFileSync(
+      cCaller,
+      `import { divTrunc, i32, type i32 as I32 } from "@triad/core";
+import { getPos } from "./callee.ts";
+export function divByPos(): I32 {
+  "use rt";
+  return divTrunc(i32(14), getPos());
+}
+`,
+    );
+    const c1 = await proveFile(cCaller, { cacheFile: cCache });
+    expect(c1.functions[0]!.cached).toBe(false);
+    writeFileSync(cCallee, `\n\n\n\n${calleeBody}`);
+    const c2 = await proveFile(cCaller, { cacheFile: cCache });
+    expect(c2.functions[0]!.cached).toBe(true);
+
+    // 3. synthesizeCountingAutoInvariants timeout propagation + smt.ts error isolation / Phase 2 / binProbeCache
+    const timeoutLog = join(dir, "timeouts.log");
+    const z3TimeoutShim = join(dir, "z3-timeout-shim");
+    writeFileSync(
+      z3TimeoutShim,
+      `#!${process.execPath}
+import { appendFileSync, readFileSync } from "node:fs";
+if (process.argv.includes("--version")) {
+  console.log("TimeoutShimZ3 1.0");
+  process.exit(0);
+}
+const input = readFileSync(0, "utf8");
+for (const m of input.matchAll(/\\(set-option :timeout (\\d+)\\)/g)) {
+  appendFileSync(${JSON.stringify(timeoutLog)}, m[1] + "\\n");
+}
+for (const m of input.matchAll(/\\(echo "(__TRIAD_[QM]_\\d+__)"\\)/g)) {
+  console.log('"' + m[1] + '"');
+  console.log("unsat");
+}
+`,
+      { mode: 0o755 },
+    );
+
+    const z3EdgeShim = join(dir, "z3-edge-shim");
+    writeFileSync(
+      z3EdgeShim,
+      `#!${process.execPath}
+import { readFileSync } from "node:fs";
+if (process.argv.includes("--version")) {
+  console.log("EdgeShimZ3 1.0");
+  process.exit(0);
+}
+const input = readFileSync(0, "utf8");
+const mode = process.env.FAKE_EDGE_MODE || "err-isolation";
+if (mode === "err-isolation") {
+  console.log('"__TRIAD_Q_0__"');
+  console.log('(error "q0 bad query")');
+  console.log('"__TRIAD_Q_1__"');
+} else if (mode === "phase2-truncated") {
+  for (const m of input.matchAll(/\\(echo "(__TRIAD_[QM]_\\d+__)"\\)/g)) {
+    console.log('"' + m[1] + '"');
+    if (m[1].startsWith("__TRIAD_M_")) {
+      console.log("sat");
+      console.log("((x ");
+    } else {
+      console.log("sat");
+    }
+  }
+} else if (mode === "phase2-timeout") {
+  for (const m of input.matchAll(/\\(echo "(__TRIAD_[QM]_\\d+__)"\\)/g)) {
+    if (m[1].startsWith("__TRIAD_M_")) {
+      setTimeout(() => {}, 10_000);
+    } else {
+      console.log('"' + m[1] + '"');
+      console.log("sat");
+    }
+  }
+} else if (mode === "dup-model-vars") {
+  for (const m of input.matchAll(/\\(echo "(__TRIAD_[QM]_\\d+__)"\\)/g)) {
+    console.log('"' + m[1] + '"');
+    if (m[1].startsWith("__TRIAD_M_")) {
+      console.log("sat");
+      console.log("((0 0) ((+ x 1) 6))");
+    } else {
+      console.log("sat");
+    }
+  }
+}
+`,
+      { mode: 0o755 },
+    );
+
+    const forLoopFile = join(dir, "auto-inv-timeout.ts");
+    writeFileSync(
+      forLoopFile,
+      `import { type Ref, type Slice, type i32 as I32, type usize as Usize } from "@triad/core";
+export function sumLoop(s: Ref<Slice<I32>>): I32 {
+  "use rt";
+  let acc: I32 = 0;
+  for (let i: Usize = 0; i < s.length; i++) {
+    acc = acc + s.get(i);
+  }
+  return acc;
+}
+`,
+    );
+
+    try {
+      // 3a. sync algebraic counting auto-invariants run in 1 SMT batch and pass caller `timeoutMs`
+      process.env.TRIAD_SMT = z3TimeoutShim;
+      await proveFile(forLoopFile, { cache: false, timeoutMs: 321 });
+      const loggedTimeouts = readFileSync(timeoutLog, "utf8").trim().split("\n");
+      expect(loggedTimeouts).toEqual(["321"]);
+
+      // 3b. smt.ts batch error isolation & Phase 2 incomplete/timeout detection
+      process.env.TRIAD_SMT = z3EdgeShim;
+      process.env.FAKE_EDGE_MODE = "err-isolation";
+      const errIso = await runSmtBatch("", [{ assertion: "true" }, { assertion: "true" }]);
+      expect(errIso[0]).toMatchObject({ status: "error", error: '(error "q0 bad query")' });
+      expect(errIso[1]!.status).toBe("error");
+      expect(errIso[1]!.error).toBeUndefined();
+
+      const mv = new Map([["x", "x"]]);
+      process.env.FAKE_EDGE_MODE = "phase2-truncated";
+      const p2Trunc = await runSmtBatch("(declare-const x Int)", [{ assertion: "(> x 0)", modelVars: mv }]);
+      expect(p2Trunc[0]!.status).not.toBe("sat");
+
+      process.env.FAKE_EDGE_MODE = "phase2-timeout";
+      const p2Tout = await runSmtBatch(
+        "(declare-const x Int)",
+        [{ assertion: "(> x 0)", modelVars: mv }],
+        { timeoutMs: 50 },
+      );
+      expect(p2Tout[0]!.status).toBe("timeout");
+
+      process.env.FAKE_EDGE_MODE = "dup-model-vars";
+      const dupRes = await runSmtBatch("(declare-const x Int)", [
+        {
+          assertion: "(> x 0)",
+          modelVars: new Map([
+            ["i", "0"],
+            ["last", "0"],
+            ["next", "(+ x 1)"],
+          ]),
+        },
+      ]);
+      expect(dupRes[0]).toEqual({ status: "sat", model: { i: 0, last: 0, next: 6 } });
+
+      // 3c. binProbeCache does NOT cache missing `{ ok: false }` permanently
+      const lateZ3 = join(dir, "late-z3");
+      process.env.TRIAD_SMT = lateZ3;
+      expect(detectSolver()).toMatchObject({ kind: "z3", cmd: lateZ3, id: "late-z3" });
+      writeFileSync(
+        lateZ3,
+        `#!${process.execPath}
+console.log("LateZ3 1.0");
+`,
+        { mode: 0o755 },
+      );
+      expect(detectSolver()).toMatchObject({ kind: "z3", cmd: lateZ3, id: "LateZ3 1.0" });
+    } finally {
+      delete process.env.FAKE_EDGE_MODE;
+      if (origEnv === undefined) delete process.env.TRIAD_SMT;
+      else process.env.TRIAD_SMT = origEnv;
+    }
+
+    // 4. Sync algebraic auto-invariants via proveIrModule + applyProvedChecksToIr preserves unproved fn identity
+    const syncAutoFile = join(dir, "sync-auto-inv.ts");
+    writeFileSync(
+      syncAutoFile,
+      `import { i32, type Ref, type Slice, type i32 as I32, type usize as Usize } from "@triad/core";
+export function sumMaskLoop(s: Ref<Slice<I32>>): I32 {
+  "use rt";
+  let last: I32 = i32(0);
+  for (let i: Usize = 0; i < s.length; i++) {
+    last = s.get(i);
+  }
+  return last;
+}
+export function unprovedId(x: I32): I32 {
+  "use rt";
+  return i32(x + 1);
+}
+`,
+    );
+    const lowered = lowerFileToIr(syncAutoFile);
+    expect(lowered.diagnostics).toEqual([]);
+    const irProve = await proveIrModule(lowered.ir!, { cache: false });
+    const sumFnRes = irProve.functions.find((f) => f.fn === "sumMaskLoop")!;
+    expect(sumFnRes.summary.failed).toBe(0);
+    expect(sumFnRes.summary.proved).toBeGreaterThanOrEqual(2);
+    const { ir: appliedIr, eliminated } = applyProvedChecksToIr(lowered.ir!, irProve.proved);
+    expect(eliminated).toBeGreaterThanOrEqual(2);
+    expect(appliedIr.fns.find((f) => f.name === "unprovedId")).toBe(
+      lowered.ir!.fns.find((f) => f.name === "unprovedId"),
+    );
   });
 });

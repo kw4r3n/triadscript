@@ -1771,15 +1771,20 @@ test("kernel.free idempotency matches across C and Wasm, render after free traps
       const napiC = emitNodeAddonC(lowered.ir!);
       expect(napiC).not.toContain("triad_last_trap_bus");
       const tagIdx = napiC.indexOf("napi_type_tag_object(env, obj, &TRIAD_RT_BOX_TAG)");
-      const wrapIdx = napiC.indexOf("napi_wrap(env, obj, box, triad_rt_box_finalize_");
+      const wrapIdx = napiC.indexOf("napi_wrap(env, obj, box, triad_rt_box_finalize");
       expect(tagIdx).toBeGreaterThan(-1);
       expect(wrapIdx).toBeGreaterThan(tagIdx);
       const rtRenderStart = napiC.indexOf("static void triad_rt_render_c_");
-      const rtRenderEnd = napiC.indexOf("static bool triad_rt_unwrap_box_", rtRenderStart);
+      const rtRenderEnd = napiC.indexOf("static napi_value triad_rt_box_get_ptr_", rtRenderStart);
       expect(rtRenderStart).toBeGreaterThan(-1);
       expect(rtRenderEnd).toBeGreaterThan(rtRenderStart);
       expect(napiC.slice(rtRenderStart, rtRenderEnd)).not.toContain("triad_ctx_init_stack_limit(&local_ctx);");
-      expect(napiC).toContain('triad_napi_attach_cb(env, obj, "init", NULL, "init"');
+      const rtEnterStart = napiC.indexOf("static TRIAD_UNUSED bool triad_rt_render_enter(");
+      const rtEnterEnd = napiC.indexOf("static TRIAD_UNUSED void triad_rt_render_exit(", rtEnterStart);
+      expect(rtEnterStart).toBeGreaterThan(-1);
+      expect(rtEnterEnd).toBeGreaterThan(rtEnterStart);
+      expect(napiC.slice(rtEnterStart, rtEnterEnd)).not.toContain("triad_ctx_init_stack_limit(");
+      expect(napiC).toContain('triad_napi_attach_fn(env, obj, "init", kd->init_cb, nctx)');
       expect(napiC).toContain('triad_napi_attach_cb(env, obj, "render", NULL, "render"');
 
       // Standalone ThreadSanitizer test: concurrent TriadTrapBus create/release/publish (TLS == NULL)

@@ -1,0 +1,270 @@
+// IR loop modification-path analysis, early-exit detection, and synchronous
+// algebraic counting-loop auto-invariant synthesis.
+import type { IrExpr, IrFn, IrSlotId, IrStmt } from "./ir.ts";
+import { forEachIrStmtChild, someIrExpr, walkIrExpr, walkIrStmts } from "./ir-walk.ts";
+import { smtInt, type IntBound } from "./ir-rt-traps.ts";
+import { unwrapBorrow } from "./strict-types.ts";
+
+export function placePathOf(e: IrExpr): string | undefined {
+  switch (e.k) {
+    case "var":
+    case "move":
+      return `s${e.slot}`;
+    case "fieldGet": {
+      const base = placePathOf(e.target);
+      return base ? `${base}.${e.field}` : undefined;
+    }
+    case "optionUnwrap": {
+      const base = placePathOf(e.target);
+      return base ? `optv(${base})` : undefined;
+    }
+    case "resultUnwrapOk": {
+      const base = placePathOf(e.target);
+      return base ? `ok(${base})` : undefined;
+    }
+    case "resultUnwrapErr": {
+      const base = placePathOf(e.target);
+      return base ? `err(${base})` : undefined;
+    }
+    case "taggedFieldGet": {
+      const base = placePathOf(e.target);
+      return base ? `${base}@${e.tag}.${e.field}` : undefined;
+    }
+    default:
+      return undefined;
+  }
+}
+
+export function isMutatingSliceArg(arg: {
+  readonly mode: string;
+  readonly asSlice: boolean;
+  readonly expr: IrExpr;
+}): boolean {
+  if (arg.mode !== "mut") return false;
+  if (arg.asSlice) return false;
+  return unwrapBorrow(arg.expr.ty).k !== "slice";
+}
+
+export function pathIsInside(p: string, m: string): boolean {
+  return p === m || p.startsWith(`${m}.`) || p.startsWith(`${m}@`);
+}
+
+export function envKeyMatchesPath(k: string, path: string): boolean {
+  return (
+    k === `val:${path}` ||
+    k === `len:${path}` ||
+    k === `opt:${path}` ||
+    k === `res:${path}` ||
+    k === `tag:${path}` ||
+    k.includes(`:${path}.`) ||
+    k.includes(`:${path}@`) ||
+    k.includes(`(${path})`) ||
+    k.includes(`(${path}.`) ||
+    k.includes(`(${path}@`)
+  );
+}
+
+const fnModPathsCache = new WeakMap<IrFn, ReadonlySet<string>>();
+
+export function collectModPathsFrom(
+  stmts: readonly IrStmt[],
+  extraExprs?: readonly IrExpr[],
+): Set<string> {
+  const out = new Set<string>();
+  const onExpr = (e: IrExpr): void => {
+    switch (e.k) {
+      case "vecPop":
+      case "vecTryPush":
+      case "vecSwapRemove":
+      case "poolInsert":
+      case "poolRemove": {
+        const pp = placePathOf(e.target);
+        if (pp) out.add(pp);
+        return;
+      }
+      case "call":
+        for (const a of e.args) {
+          if (isMutatingSliceArg(a)) {
+            const pp = placePathOf(a.expr);
+            if (pp) out.add(pp);
+          }
+        }
+        return;
+    }
+  };
+  const onStmt = (s: IrStmt): void => {
+    switch (s.k) {
+      case "let":
+      case "assign":
+      case "resourceInit":
+        out.add(`s${s.slot}`);
+        return;
+      case "fieldAssign": {
+        const base = placePathOf(s.target);
+        if (base) out.add(`${base}.${s.field}`);
+        return;
+      }
+      case "vecPush":
+      case "vecReserve":
+      case "vecExtendFromSlice":
+      case "vecClear":
+      case "poolClear": {
+        const pp = placePathOf(s.target);
+        if (pp) out.add(pp);
+        return;
+      }
+    }
+  };
+  walkIrStmts(stmts, onExpr, onStmt);
+  if (extraExprs) {
+    for (const ex of extraExprs) walkIrExpr(ex, onExpr);
+  }
+  return out;
+}
+
+export function getFnModPaths(fn: IrFn): ReadonlySet<string> {
+  let cached = fnModPathsCache.get(fn);
+  if (!cached) {
+    cached = collectModPathsFrom(fn.body);
+    fnModPathsCache.set(fn, cached);
+  }
+  return cached;
+}
+
+export function stmtsContainEarlyExit(
+  stmts: readonly IrStmt[],
+  inNestedBreakTarget = false,
+): boolean {
+  const isPanic = (e: IrExpr): boolean => e.k === "panic";
+  for (const s of stmts) {
+    if (s.k === "return") return true;
+    if (s.k === "break") {
+      if (!inNestedBreakTarget) return true;
+      continue;
+    }
+    const childInNested =
+      inNestedBreakTarget ||
+      s.k === "switch" ||
+      s.k === "while" ||
+      s.k === "doWhile" ||
+      s.k === "for";
+    let found = false;
+    forEachIrStmtChild(
+      s,
+      (e) => {
+        if (!found && someIrExpr(e, isPanic)) found = true;
+      },
+      (sub) => {
+        if (!found && stmtsContainEarlyExit(sub, childInNested)) found = true;
+      },
+      false,
+    );
+    if (found) return true;
+  }
+  return false;
+}
+
+export function exprMentionsAnyModPath(e: IrExpr, modPaths: ReadonlySet<string>): boolean {
+  const isPathMod = (p: string): boolean => {
+    if (modPaths.has(p)) return true;
+    for (const m of modPaths) {
+      if (pathIsInside(p, m) || pathIsInside(m, p)) return true;
+    }
+    return false;
+  };
+  return someIrExpr(e, (x) => {
+    const pp = placePathOf(x);
+    if (pp && isPathMod(pp)) return true;
+    return (x.k === "var" || x.k === "move") && isPathMod(`s${x.slot}`);
+  });
+}
+
+function intLiteralBigInt(e: IrExpr): bigint | undefined {
+  if (e.k !== "lit") return undefined;
+  if (typeof e.value === "bigint") return e.value;
+  if (typeof e.value === "number" && Number.isInteger(e.value)) return BigInt(e.value);
+  return undefined;
+}
+
+/**
+ * Synchronously synthesizes provably-sound algebraic range invariants for canonical counting
+ * `for` loops (`i = i +/- k` with checked step, unmodified index `i`, invariant `exact` bound).
+ */
+export function synthesizeCountingAutoInvariants(
+  s: Extract<IrStmt, { readonly k: "for" }>,
+  initSlot: IrSlotId,
+  _initBound: IntBound,
+  initTerm: string,
+  modPaths: ReadonlySet<string>,
+  evalBoundExpr: (expr: IrExpr) => { readonly smt: string; readonly exact: boolean },
+): { readonly templates: string[]; readonly unitStep: boolean } {
+  if (!s.cond || !s.step || s.step.length !== 1) return { templates: [], unitStep: false };
+
+  // Loop index must not be modified inside loop body.
+  const bodyMods = collectModPathsFrom(s.body);
+  if (bodyMods.has(`s${initSlot}`)) return { templates: [], unitStep: false };
+
+  // Match canonical checked step: `i = i + k` or `i = i - k` with integer literal k > 0.
+  const st0 = s.step[0]!;
+  if (st0.k !== "assign" || st0.slot !== initSlot || st0.value.k !== "bin") {
+    return { templates: [], unitStep: false };
+  }
+  const sb = st0.value;
+  if (!sb.checked || (sb.op !== "+" && sb.op !== "-")) {
+    return { templates: [], unitStep: false };
+  }
+  if (sb.left.k !== "var" || sb.left.slot !== initSlot) {
+    return { templates: [], unitStep: false };
+  }
+  const rawStep = intLiteralBigInt(sb.right);
+  if (rawStep === undefined || rawStep <= 0n) return { templates: [], unitStep: false };
+  const step = sb.op === "+" ? rawStep : -rawStep;
+
+  // Match condition: `(i [+|- c]) (<|<=|>|>=) bound` where `bound` mentions no loop-modified path.
+  if (s.cond.k !== "bin") return { templates: [], unitStep: false };
+  const cmp = s.cond.op;
+  if (cmp !== "<" && cmp !== "<=" && cmp !== ">" && cmp !== ">=") {
+    return { templates: [], unitStep: false };
+  }
+
+  let offset = 0n;
+  const lhs = s.cond.left;
+  if (lhs.k === "var" && lhs.slot === initSlot) {
+    offset = 0n;
+  } else if (
+    lhs.k === "bin" &&
+    (lhs.op === "+" || lhs.op === "-") &&
+    lhs.left.k === "var" &&
+    lhs.left.slot === initSlot
+  ) {
+    const cVal = intLiteralBigInt(lhs.right);
+    if (cVal === undefined) return { templates: [], unitStep: false };
+    offset = lhs.op === "+" ? cVal : -cVal;
+  } else {
+    return { templates: [], unitStep: false };
+  }
+
+  if (exprMentionsAnyModPath(s.cond.right, modPaths)) return { templates: [], unitStep: false };
+  const bound = evalBoundExpr(s.cond.right);
+  if (!bound.exact) return { templates: [], unitStep: false };
+
+  const ph = `__I_s${initSlot}__`;
+  const shift = offset - step;
+  const shifted =
+    shift === 0n ? ph : shift > 0n ? `(+ ${ph} ${smtInt(shift)})` : `(- ${ph} ${smtInt(-shift)})`;
+
+  // Both templates hold identically at loop entry (`i = initTerm`) and across any checked step (`i' = i + step`).
+  if (step > 0n && (cmp === "<" || cmp === "<=")) {
+    return {
+      templates: [`(>= ${ph} ${initTerm})`, `(or (= ${ph} ${initTerm}) (${cmp} ${shifted} ${bound.smt}))`],
+      unitStep: step === 1n,
+    };
+  }
+  if (step < 0n && (cmp === ">" || cmp === ">=")) {
+    return {
+      templates: [`(<= ${ph} ${initTerm})`, `(or (= ${ph} ${initTerm}) (${cmp} ${shifted} ${bound.smt}))`],
+      unitStep: step === -1n,
+    };
+  }
+  return { templates: [], unitStep: false };
+}

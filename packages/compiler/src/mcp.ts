@@ -32,6 +32,7 @@ export interface McpOptions {
 const OVERLAYS_SCHEMA = {
   type: "object",
   additionalProperties: { type: "string" },
+  propertyNames: { minLength: 1 },
   description: "Optional map of file paths to unsaved buffer contents for multi-file analysis.",
 } as const;
 
@@ -76,7 +77,7 @@ export const MCP_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        file: { type: "string", description: "Path to the entry .ts file." },
+        file: { type: "string", minLength: 1, description: "Path to the entry .ts file." },
         content: {
           type: "string",
           description: "Optional unsaved buffer content to check instead of reading `file` from disk.",
@@ -94,7 +95,7 @@ export const MCP_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        file: { type: "string", description: "Path to the entry .ts file." },
+        file: { type: "string", minLength: 1, description: "Path to the entry .ts file." },
         content: {
           type: "string",
           description: "Optional unsaved buffer content to query instead of reading `file` from disk.",
@@ -112,7 +113,7 @@ export const MCP_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        code: { type: "string", description: "Diagnostic or trap code." },
+        code: { type: "string", minLength: 1, description: "Diagnostic or trap code." },
       },
       required: ["code"],
       additionalProperties: false,
@@ -125,13 +126,14 @@ export const MCP_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        file: { type: "string", description: "Path to the .ts test file on disk." },
+        file: { type: "string", minLength: 1, description: "Path to the .ts test file on disk." },
         all: {
           type: "boolean",
           description: "Include colocated `test(...)` blocks from locally imported modules (default: false).",
         },
         filter: {
           type: "string",
+          minLength: 1,
           description: "Only run tests whose names contain this case-insensitive substring.",
         },
         backend: {
@@ -153,7 +155,7 @@ export const MCP_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        file: { type: "string", description: "Path to the .ts file on disk." },
+        file: { type: "string", minLength: 1, description: "Path to the .ts file on disk." },
         noCache: {
           type: "boolean",
           description: "Disable reading/writing .triad-cache/mutate.json (default: false).",
@@ -179,7 +181,7 @@ export const MCP_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        file: { type: "string", description: "Path to the entry .ts file." },
+        file: { type: "string", minLength: 1, description: "Path to the entry .ts file." },
         content: {
           type: "string",
           description: "Optional unsaved buffer content (disables disk prove cache for this call).",
@@ -208,8 +210,8 @@ export const MCP_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        file: { type: "string", description: "Path to the entry .ts file on disk." },
-        outDir: { type: "string", description: "Output directory path (default: 'dist')." },
+        file: { type: "string", minLength: 1, description: "Path to the entry .ts file on disk." },
+        outDir: { type: "string", minLength: 1, description: "Output directory path (default: 'dist')." },
         target: {
           type: "string",
           enum: ["node", "browser"],
@@ -242,32 +244,9 @@ export const MCP_TOOLS = [
   },
 ] as const;
 
-const TOOL_KEYS_CHECK = new Set(["file", "content", "overlays"]);
-const TOOL_KEYS_QUERY = new Set(["file", "content", "overlays"]);
-const TOOL_KEYS_EXPLAIN = new Set(["code"]);
-const TOOL_KEYS_TEST = new Set(["file", "all", "filter", "backend", "timeoutMs"]);
-const TOOL_KEYS_MUTATE = new Set(["file", "noCache", "all", "failOnSurvived", "timeoutMs"]);
-const TOOL_KEYS_PROVE = new Set([
-  "file",
-  "content",
-  "overlays",
-  "all",
-  "noCache",
-  "strict",
-  "proveTimeoutMs",
-  "timeoutMs",
-]);
-const TOOL_KEYS_BUILD = new Set([
-  "file",
-  "outDir",
-  "target",
-  "backend",
-  "release",
-  "strict",
-  "noCache",
-  "proveTimeoutMs",
-  "timeoutMs",
-]);
+const MCP_TOOL_BY_NAME = new Map<string, (typeof MCP_TOOLS)[number]>(
+  MCP_TOOLS.map((t) => [t.name, t]),
+);
 
 function okTool(payload: unknown, isError = false) {
   return {
@@ -331,7 +310,8 @@ const BUNDLED_CORE_DIR = dirname(BUNDLED_CORE_ENTRY);
 class DiskCacheTracker {
   private readonly mtimes = new Map<string, string | null>();
   private readonly trackedDirs = new Set<string>();
-  private readonly missingByImporter = new Map<string, readonly string[]>();
+  private readonly parsedImportStamp = new Map<string, string>();
+  private readonly missingByImporter = new Map<string, readonly (readonly string[])[]>();
 
   private static statMtime(canonPath: string): string | null {
     try {
@@ -340,6 +320,16 @@ class DiskCacheTracker {
     } catch {
       return null;
     }
+  }
+
+  private static createStatReader(): (canonPath: string) => string | null {
+    const seen = new Map<string, string | null>();
+    return (canonPath: string): string | null => {
+      if (seen.has(canonPath)) return seen.get(canonPath)!;
+      const stamp = DiskCacheTracker.statMtime(canonPath);
+      seen.set(canonPath, stamp);
+      return stamp;
+    };
   }
 
   private static scanDirTrackableFiles(dir: string): string[] {
@@ -356,32 +346,52 @@ class DiskCacheTracker {
     return out;
   }
 
-  private recordMissingImportTargets(canonFile: string): void {
+  private recordMissingImportTargets(
+    canonFile: string,
+    curStamp: string | null,
+    getStat: (canonPath: string) => string | null,
+  ): void {
     if (!isTriadTsFile(canonFile)) return;
+    if (curStamp === null) {
+      this.parsedImportStamp.delete(canonFile);
+      this.missingByImporter.delete(canonFile);
+      return;
+    }
+    if (this.parsedImportStamp.get(canonFile) === curStamp) {
+      const prevGroups = this.missingByImporter.get(canonFile);
+      if (!prevGroups) return;
+      const stillMissing = prevGroups.filter((group) => group.every((c) => getStat(c) === null));
+      if (stillMissing.length > 0) this.missingByImporter.set(canonFile, stillMissing);
+      else this.missingByImporter.delete(canonFile);
+      return;
+    }
     let src: string;
     try {
       src = readFileSync(canonFile, "utf8");
     } catch {
+      this.parsedImportStamp.delete(canonFile);
       this.missingByImporter.delete(canonFile);
       return;
     }
     const curDir = dirname(canonFile);
-    const missing: string[] = [];
+    const missing: (readonly string[])[] = [];
     REL_IMPORT_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = REL_IMPORT_RE.exec(src)) !== null) {
       const spec = m[1] ?? m[2];
       if (!spec) continue;
       const cands = relativeImportCandidates(curDir, spec).map((c) => safeRealpath(c));
-      if (cands.every((c) => DiskCacheTracker.statMtime(c) === null)) {
-        missing.push(...cands);
+      if (cands.every((c) => getStat(c) === null)) {
+        missing.push(cands);
       }
     }
+    this.parsedImportStamp.set(canonFile, curStamp);
     if (missing.length > 0) this.missingByImporter.set(canonFile, missing);
     else this.missingByImporter.delete(canonFile);
   }
 
   syncBeforeCall(session: TsHostSession, entryFile: string): void {
+    const getStat = DiskCacheTracker.createStatReader();
     const candidates = new Set<string>(this.mtimes.keys());
     const entryCanon = safeRealpath(entryFile);
     const entryDir = dirname(entryCanon);
@@ -392,7 +402,7 @@ class DiskCacheTracker {
       let cur = entryDir;
       while (true) {
         const cfg = safeRealpath(join(cur, "tsconfig.json"));
-        if (this.mtimes.has(cfg) || existsSync(cfg)) {
+        if (this.mtimes.has(cfg) || getStat(cfg) !== null) {
           candidates.add(cfg);
           ancestorConfigs.add(cfg);
         }
@@ -409,17 +419,19 @@ class DiskCacheTracker {
     }
 
     const watchedMissing = new Set<string>();
-    for (const list of this.missingByImporter.values()) {
-      for (const c of list) {
-        candidates.add(c);
-        watchedMissing.add(c);
+    for (const groups of this.missingByImporter.values()) {
+      for (const group of groups) {
+        for (const c of group) {
+          candidates.add(c);
+          watchedMissing.add(c);
+        }
       }
     }
 
     const toInvalidate: string[] = [];
     for (const canon of candidates) {
       if (session.hasOverlay(canon)) continue;
-      const curMtime = DiskCacheTracker.statMtime(canon);
+      const curMtime = getStat(canon);
       const prevMtime = this.mtimes.get(canon);
       if (prevMtime === undefined) {
         if (
@@ -435,6 +447,7 @@ class DiskCacheTracker {
         toInvalidate.push(canon);
         if (curMtime === null) {
           this.mtimes.delete(canon);
+          this.parsedImportStamp.delete(canon);
           this.missingByImporter.delete(canon);
         } else {
           this.mtimes.set(canon, curMtime);
@@ -447,23 +460,23 @@ class DiskCacheTracker {
   }
 
   record(session: TsHostSession, files: readonly string[]): void {
+    const getStat = DiskCacheTracker.createStatReader();
     const newlyTrackedDirs = new Set<string>();
+    const checkedDirs = new Set<string>();
+    const recordedFiles = new Set<string>();
     const trackDir = (d: string): void => {
       if (!this.trackedDirs.has(d)) {
         this.trackedDirs.add(d);
         newlyTrackedDirs.add(d);
       }
     };
-    const recordFileAndAncestors = (canon: string): void => {
-      if (!session.hasOverlay(canon)) {
-        const m = DiskCacheTracker.statMtime(canon);
-        if (m !== null) this.mtimes.set(canon, m);
-      }
-      let cur = dirname(canon);
-      while (true) {
+    const recordAncestors = (startDir: string): void => {
+      let cur = startDir;
+      while (!checkedDirs.has(cur)) {
+        checkedDirs.add(cur);
         const cfg = safeRealpath(join(cur, "tsconfig.json"));
         if (!session.hasOverlay(cfg)) {
-          const cm = DiskCacheTracker.statMtime(cfg);
+          const cm = getStat(cfg);
           if (cm !== null) this.mtimes.set(cfg, cm);
         }
         const parent = dirname(cur);
@@ -471,13 +484,23 @@ class DiskCacheTracker {
         cur = parent;
       }
     };
+    const recordFileAndAncestors = (canon: string): void => {
+      if (!recordedFiles.has(canon)) {
+        recordedFiles.add(canon);
+        if (!session.hasOverlay(canon)) {
+          const m = getStat(canon);
+          if (m !== null) this.mtimes.set(canon, m);
+        }
+      }
+      recordAncestors(dirname(canon));
+    };
 
     for (const f of files) {
       const canon = safeRealpath(f);
       trackDir(dirname(canon));
       recordFileAndAncestors(canon);
       if (!session.hasOverlay(canon)) {
-        this.recordMissingImportTargets(canon);
+        this.recordMissingImportTargets(canon, getStat(canon), getStat);
       }
     }
     for (const loaded of session.getLoadedFiles()) {
@@ -489,7 +512,7 @@ class DiskCacheTracker {
     for (const d of newlyTrackedDirs) {
       for (const canon of DiskCacheTracker.scanDirTrackableFiles(d)) {
         if (!session.hasOverlay(canon) && !this.mtimes.has(canon)) {
-          const m = DiskCacheTracker.statMtime(canon);
+          const m = getStat(canon);
           if (m !== null) this.mtimes.set(canon, m);
         }
       }
@@ -902,55 +925,87 @@ class McpWorker {
   }
 }
 
-function assertAllowedKeys(
-  tool: string,
-  args: Record<string, unknown>,
-  allowed: ReadonlySet<string>,
-): void {
+type ToolPropSchema = {
+  readonly type: "string" | "boolean" | "integer" | "object";
+  readonly minLength?: number;
+  readonly enum?: readonly string[];
+  readonly minimum?: number;
+  readonly maximum?: number;
+  readonly propertyNames?: { readonly minLength?: number };
+};
+
+function validateToolArgs(tool: string, args: Record<string, unknown>): void {
+  const spec = MCP_TOOL_BY_NAME.get(tool);
+  if (!spec) throw new RpcError(-32602, `unknown tool '${tool}'`);
+  const schema = spec.inputSchema as {
+    readonly properties: Record<string, ToolPropSchema>;
+    readonly required?: readonly string[];
+  };
+  const props = schema.properties;
   for (const key of Object.keys(args)) {
-    if (allowed.has(key)) continue;
-    if (key === "content" || key === "overlays") {
+    if (Object.hasOwn(props, key)) continue;
+    if ((key === "content" || key === "overlays") && !Object.hasOwn(props, "content")) {
       throw new RpcError(-32602, `'${tool}' only supports real disk files ('${key}' is not allowed)`);
     }
     throw new RpcError(-32602, `'${tool}' does not accept unknown argument '${key}'`);
   }
-}
-
-function parseBoolOpt(raw: unknown, tool: string, field: string): boolean | undefined {
-  if (raw === undefined) return undefined;
-  if (typeof raw !== "boolean") {
-    throw new RpcError(-32602, `'${tool}' '${field}' must be a boolean`);
-  }
-  return raw;
-}
-
-function parseTimeoutMs(raw: unknown, tool: string): number {
-  if (raw === undefined) return 30_000;
-  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 100 || raw > 300_000) {
-    throw new RpcError(-32602, `'${tool}' 'timeoutMs' must be a finite integer in [100, 300000]`);
-  }
-  return raw;
-}
-
-function parseProveTimeoutMs(raw: unknown, tool: string): number | undefined {
-  if (raw === undefined) return undefined;
-  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 1 || raw > 60_000) {
-    throw new RpcError(-32602, `'${tool}' 'proveTimeoutMs' must be a finite integer in [1, 60000]`);
-  }
-  return raw;
-}
-
-function parseOverlays(raw: unknown): Record<string, string> | undefined {
-  if (raw === undefined) return undefined;
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new RpcError(-32602, "'overlays' must be a plain object mapping paths to strings");
-  }
-  for (const [k, v] of Object.entries(raw)) {
-    if (!k || typeof v !== "string") {
-      throw new RpcError(-32602, "'overlays' must map non-empty paths to strings");
+  if (schema.required) {
+    for (const req of schema.required) {
+      if (args[req] === undefined) {
+        const p = props[req];
+        throw new RpcError(
+          -32602,
+          p?.type === "string" && p.minLength === 1
+            ? `'${tool}' requires non-empty string '${req}'`
+            : `'${tool}' requires '${req}'`,
+        );
+      }
     }
   }
-  return raw as Record<string, string>;
+  for (const [key, prop] of Object.entries(props)) {
+    const raw = args[key];
+    if (raw === undefined) continue;
+    if (prop.type === "string") {
+      if (typeof raw !== "string") {
+        throw new RpcError(-32602, `'${tool}' '${key}' must be a string`);
+      }
+      if (prop.minLength !== undefined && raw.length < prop.minLength) {
+        throw new RpcError(-32602, `'${tool}' '${key}' must be a non-empty string`);
+      }
+      if (prop.enum && !prop.enum.includes(raw)) {
+        throw new RpcError(
+          -32602,
+          `'${tool}' invalid ${key} '${raw}' (expected ${prop.enum.map((v) => `'${v}'`).join(", ")})`,
+        );
+      }
+    } else if (prop.type === "boolean") {
+      if (typeof raw !== "boolean") {
+        throw new RpcError(-32602, `'${tool}' '${key}' must be a boolean`);
+      }
+    } else if (prop.type === "integer") {
+      if (
+        typeof raw !== "number" ||
+        !Number.isInteger(raw) ||
+        (prop.minimum !== undefined && raw < prop.minimum) ||
+        (prop.maximum !== undefined && raw > prop.maximum)
+      ) {
+        throw new RpcError(
+          -32602,
+          `'${tool}' '${key}' must be a finite integer in [${prop.minimum}, ${prop.maximum}]`,
+        );
+      }
+    } else if (prop.type === "object") {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        throw new RpcError(-32602, `'${key}' must be a plain object mapping paths to strings`);
+      }
+      const minKey = prop.propertyNames?.minLength ?? 0;
+      for (const [ek, ev] of Object.entries(raw)) {
+        if (ek.length < minKey || typeof ev !== "string") {
+          throw new RpcError(-32602, `'${key}' must map non-empty paths to strings`);
+        }
+      }
+    }
+  }
 }
 
 function validateEntryFile(file: string, inOverlays: boolean): string | undefined {
@@ -996,35 +1051,29 @@ export async function serveMcp(opts: McpOptions = {}): Promise<number> {
     output.write(`${JSON.stringify(msg)}\n`);
   };
 
-  const parseTargetWithOverlays = (tool: string, args: Record<string, unknown>) => {
-    const file = args.file;
-    const content = args.content;
-    const overlays = parseOverlays(args.overlays);
-    if (typeof file !== "string" || !file) {
-      throw new RpcError(-32602, `'${tool}' requires non-empty string 'file'`);
-    }
-    if (content !== undefined && typeof content !== "string") {
-      throw new RpcError(-32602, `'${tool}' 'content' must be a string`);
-    }
+  const resolveOverlayTarget = (args: Record<string, unknown>) => {
+    const file = args.file as string;
+    const content = args.content as string | undefined;
+    const overlays = args.overlays as Record<string, string> | undefined;
     const canonFile = safeRealpath(file);
     const inOverlays =
       content !== undefined ||
       (overlays !== undefined && Object.keys(overlays).some((k) => safeRealpath(k) === canonFile));
-    return { file, content: content as string | undefined, overlays, inOverlays };
-  };
-
-  const parseDiskFile = (tool: string, args: Record<string, unknown>): string => {
-    const file = args.file;
-    if (typeof file !== "string" || !file) {
-      throw new RpcError(-32602, `'${tool}' requires non-empty string 'file'`);
-    }
-    return file;
+    return { file, content, overlays, inOverlays };
   };
 
   const callTool = async (name: string, args: Record<string, unknown>) => {
+    validateToolArgs(name, args);
+
+    if (name === "triad_explain") {
+      const code = args.code as string;
+      const entry = explainCode(code);
+      if (!entry) return okTool({ error: `unknown diagnostic or trap code '${code}'` }, true);
+      return okTool(entry);
+    }
+
     if (name === "triad_check" || name === "triad_query") {
-      assertAllowedKeys(name, args, name === "triad_check" ? TOOL_KEYS_CHECK : TOOL_KEYS_QUERY);
-      const { file, content, overlays, inOverlays } = parseTargetWithOverlays(name, args);
+      const { file, content, overlays, inOverlays } = resolveOverlayTarget(args);
       const fileErr = validateEntryFile(file, inOverlays);
       if (fileErr) return okTool({ ok: false, error: fileErr }, true);
 
@@ -1059,83 +1108,22 @@ export async function serveMcp(opts: McpOptions = {}): Promise<number> {
       }
     }
 
-    if (name === "triad_explain") {
-      assertAllowedKeys(name, args, TOOL_KEYS_EXPLAIN);
-      const code = args.code;
-      if (typeof code !== "string" || !code) {
-        throw new RpcError(-32602, "'triad_explain' requires non-empty string 'code'");
-      }
-      const entry = explainCode(code);
-      if (!entry) return okTool({ error: `unknown diagnostic or trap code '${code}'` }, true);
-      return okTool(entry);
-    }
-
-    if (name === "triad_test") {
-      assertAllowedKeys(name, args, TOOL_KEYS_TEST);
-      const file = parseDiskFile(name, args);
-      const all = parseBoolOpt(args.all, name, "all");
-      const filter = args.filter;
-      if (filter !== undefined && (typeof filter !== "string" || !filter)) {
-        throw new RpcError(-32602, "'triad_test' 'filter' must be a non-empty string");
-      }
-      const rawBackend = args.backend ?? "c";
-      if (rawBackend !== "c" && rawBackend !== "wasm" && rawBackend !== "both") {
-        throw new RpcError(-32602, `'triad_test' unknown backend '${String(rawBackend)}' (expected 'c', 'wasm', or 'both')`);
-      }
-      const timeoutMs = parseTimeoutMs(args.timeoutMs, name);
-      const fileErr = validateEntryFile(file, false);
-      if (fileErr) return okTool({ ok: false, error: fileErr }, true);
-      return await worker.run(
-        {
-          op: "test",
-          file,
-          backend: rawBackend,
-          ...(all ? { all: true } : {}),
-          ...(filter !== undefined ? { filter } : {}),
-        },
-        timeoutMs,
-      );
-    }
-
-    if (name === "triad_mutate") {
-      assertAllowedKeys(name, args, TOOL_KEYS_MUTATE);
-      const file = parseDiskFile(name, args);
-      const noCache = parseBoolOpt(args.noCache, name, "noCache");
-      const all = parseBoolOpt(args.all, name, "all");
-      const failOnSurvived = parseBoolOpt(args.failOnSurvived, name, "failOnSurvived");
-      const timeoutMs = parseTimeoutMs(args.timeoutMs, name);
-      const fileErr = validateEntryFile(file, false);
-      if (fileErr) return okTool({ ok: false, error: fileErr }, true);
-      return await worker.run(
-        {
-          op: "mutate",
-          file,
-          noCache: !!noCache,
-          ...(all ? { all: true } : {}),
-          ...(failOnSurvived ? { failOnSurvived: true } : {}),
-        },
-        timeoutMs,
-      );
-    }
+    const timeoutMs = (args.timeoutMs as number | undefined) ?? 30_000;
 
     if (name === "triad_prove") {
-      assertAllowedKeys(name, args, TOOL_KEYS_PROVE);
-      const { file, content, overlays, inOverlays } = parseTargetWithOverlays(name, args);
-      const noCache = parseBoolOpt(args.noCache, name, "noCache");
-      const all = parseBoolOpt(args.all, name, "all");
-      const strict = parseBoolOpt(args.strict, name, "strict");
-      const proveTimeoutMs = parseProveTimeoutMs(args.proveTimeoutMs, name);
-      const timeoutMs = parseTimeoutMs(args.timeoutMs, name);
+      const { file, content, overlays, inOverlays } = resolveOverlayTarget(args);
       const fileErr = validateEntryFile(file, inOverlays);
       if (fileErr) return okTool({ ok: false, error: fileErr }, true);
       return await worker.run(
         {
           op: "prove",
           file,
-          noCache: !!noCache,
-          ...(all ? { all: true } : {}),
-          ...(strict ? { strict: true } : {}),
-          ...(proveTimeoutMs !== undefined ? { proveTimeoutMs } : {}),
+          noCache: Boolean(args.noCache),
+          ...(args.all ? { all: true } : {}),
+          ...(args.strict ? { strict: true } : {}),
+          ...(args.proveTimeoutMs !== undefined
+            ? { proveTimeoutMs: args.proveTimeoutMs as number }
+            : {}),
           ...(content !== undefined ? { content } : {}),
           ...(overlays !== undefined ? { overlays } : {}),
         },
@@ -1143,45 +1131,52 @@ export async function serveMcp(opts: McpOptions = {}): Promise<number> {
       );
     }
 
-    if (name === "triad_build") {
-      assertAllowedKeys(name, args, TOOL_KEYS_BUILD);
-      const file = parseDiskFile(name, args);
-      const outDir = args.outDir;
-      if (outDir !== undefined && (typeof outDir !== "string" || !outDir)) {
-        throw new RpcError(-32602, "'triad_build' 'outDir' must be a non-empty string");
-      }
-      const rawTarget = args.target ?? "node";
-      if (rawTarget !== "node" && rawTarget !== "browser") {
-        throw new RpcError(-32602, `'triad_build' invalid target '${String(rawTarget)}' (expected 'node' or 'browser')`);
-      }
-      const rawBackend = args.backend;
-      if (rawBackend !== undefined && rawBackend !== "c" && rawBackend !== "wasm") {
-        throw new RpcError(-32602, `'triad_build' invalid backend '${String(rawBackend)}' (expected 'c' or 'wasm')`);
-      }
-      const release = parseBoolOpt(args.release, name, "release");
-      const strict = parseBoolOpt(args.strict, name, "strict");
-      const noCache = parseBoolOpt(args.noCache, name, "noCache");
-      const proveTimeoutMs = parseProveTimeoutMs(args.proveTimeoutMs, name);
-      const timeoutMs = parseTimeoutMs(args.timeoutMs, name);
-      const fileErr = validateEntryFile(file, false);
-      if (fileErr) return okTool({ ok: false, error: fileErr }, true);
+    const file = args.file as string;
+    const fileErr = validateEntryFile(file, false);
+    if (fileErr) return okTool({ ok: false, error: fileErr }, true);
+
+    if (name === "triad_test") {
       return await worker.run(
         {
-          op: "build",
+          op: "test",
           file,
-          ...(outDir !== undefined ? { outDir } : {}),
-          target: rawTarget,
-          ...(rawBackend !== undefined ? { backend: rawBackend } : {}),
-          ...(release ? { release: true } : {}),
-          ...(strict ? { strict: true } : {}),
-          ...(noCache ? { noCache: true } : {}),
-          ...(proveTimeoutMs !== undefined ? { proveTimeoutMs } : {}),
+          backend: (args.backend as TestBackend | undefined) ?? "c",
+          ...(args.all ? { all: true } : {}),
+          ...(args.filter !== undefined ? { filter: args.filter as string } : {}),
         },
         timeoutMs,
       );
     }
 
-    throw new RpcError(-32602, `unknown tool '${name}'`);
+    if (name === "triad_mutate") {
+      return await worker.run(
+        {
+          op: "mutate",
+          file,
+          noCache: Boolean(args.noCache),
+          ...(args.all ? { all: true } : {}),
+          ...(args.failOnSurvived ? { failOnSurvived: true } : {}),
+        },
+        timeoutMs,
+      );
+    }
+
+    return await worker.run(
+      {
+        op: "build",
+        file,
+        ...(args.outDir !== undefined ? { outDir: args.outDir as string } : {}),
+        target: (args.target as BuildTarget | undefined) ?? "node",
+        ...(args.backend !== undefined ? { backend: args.backend as BuildBackend } : {}),
+        ...(args.release ? { release: true } : {}),
+        ...(args.strict ? { strict: true } : {}),
+        ...(args.noCache ? { noCache: true } : {}),
+        ...(args.proveTimeoutMs !== undefined
+          ? { proveTimeoutMs: args.proveTimeoutMs as number }
+          : {}),
+      },
+      timeoutMs,
+    );
   };
 
   const ac = new AbortController();

@@ -1,6 +1,6 @@
 // Internal host/compiler/runtime APIs for TriadScript (`@triad/core/internal`).
 // User TriadScript code is statically forbidden from importing this module (E5003).
-import type { Alloc, Ffi, Port, Ref, Slice, Spawn } from "./index.ts";
+import type { Alloc, FakeSpawn, Ffi, Port, Ref, Resource, Slice, Spawn } from "./index.ts";
 import {
   DEFAULT_FORALL_SEED,
   createRng,
@@ -196,6 +196,20 @@ export const RT_KERNEL_SYMBOL: symbol = Symbol.for("triad.rtKernel");
 const ISOLATE_ENTRY_SYMBOL: symbol = Symbol.for("triad.isolateEntry");
 export const MATERIALIZE_NATIVE_SYMBOL: symbol = Symbol.for("triad.materializeNative");
 export const DISPOSE_IF_OWNED_SYMBOL: symbol = Symbol.for("triad.disposeIfOwned");
+const TRAP_BUS_PTR_SYMBOL: symbol = Symbol.for("triad.trapBusPtr");
+
+function isWasmNativeInstance(candidate: TransferNativeInstance | undefined): boolean {
+  return candidate !== undefined && candidate[TRAP_BUS_PTR_SYMBOL] === 0n;
+}
+
+function isCNativeInstance(candidate: TransferNativeInstance | undefined): boolean {
+  return (
+    candidate !== undefined &&
+    typeof candidate[RECLAIM_RING_TOKEN_SYMBOL] === "function" &&
+    typeof candidate[TRAP_BUS_PTR_SYMBOL] === "bigint" &&
+    candidate[TRAP_BUS_PTR_SYMBOL] !== 0n
+  );
+}
 
 export interface IsolateEntryMeta {
   readonly id: string;
@@ -571,7 +585,8 @@ export function reclaimTransferTokens(
     seen.add(v);
     if (isPackedHandleToken(v)) {
       if (consumedTransferTokens.has(v)) return;
-      const target = inheritedInst ?? inst ?? packedTokenOrigin.get(v) ?? fallbackTarget;
+      const origin = packedTokenOrigin.get(v);
+      const target = origin ?? inheritedInst ?? inst ?? fallbackTarget;
       if (v.kind === "ringTx" || v.kind === "ringRx") {
         const tokRec = v as {
           readonly backend?: unknown;
@@ -581,12 +596,35 @@ export function reclaimTransferTokens(
           __triadRingConsumed?: boolean;
         };
         if (tokRec.__triadRingConsumed === true) return;
-        if (tokRec.backend === "c" || (tokRec.backend !== "wasm" && target && typeof target[RECLAIM_RING_TOKEN_SYMBOL] === "function")) {
-          if (target && typeof target[RECLAIM_RING_TOKEN_SYMBOL] === "function") {
+        if (tokRec.backend === "c") {
+          let cTarget =
+            target && !isWasmNativeInstance(target) && typeof target[RECLAIM_RING_TOKEN_SYMBOL] === "function"
+              ? target
+              : undefined;
+          if (!cTarget) {
+            const st = getGlobalTransferState();
+            if (isCNativeInstance(st.activeNative)) {
+              cTarget = st.activeNative;
+            } else {
+              for (const cand of st.nativeInstances) {
+                if (isCNativeInstance(cand)) {
+                  cTarget = cand;
+                  break;
+                }
+              }
+            }
+          }
+          if (cTarget && typeof cTarget[RECLAIM_RING_TOKEN_SYMBOL] === "function") {
             consumedTransferTokens.add(v);
-            target[RECLAIM_RING_TOKEN_SYMBOL]!(v);
+            cTarget[RECLAIM_RING_TOKEN_SYMBOL]!(v);
             tokRec.__triadRingConsumed = true;
           }
+          return;
+        }
+        if (tokRec.backend !== "wasm" && target && typeof target[RECLAIM_RING_TOKEN_SYMBOL] === "function") {
+          consumedTransferTokens.add(v);
+          target[RECLAIM_RING_TOKEN_SYMBOL]!(v);
+          tokRec.__triadRingConsumed = true;
           return;
         }
         if (cRingsOnly) return;
@@ -687,17 +725,19 @@ export interface ManagedTriadPort<S, R> extends Port<S, R> {
   notifyPeerExited(): void;
 }
 
+export interface MessagePortTriadPortOptions {
+  readonly getInst?: () => TransferNativeInstance | undefined;
+  readonly checkTrapBus?: () => void;
+  readonly onExternalTrap?: (t: Trap) => void;
+  readonly onErrorDelivered?: (err: unknown) => void;
+  readonly trapId?: number;
+  readonly onTrapIdDelivered?: (trapId: number) => void;
+}
+
 /** Wraps a Node `worker_threads.MessagePort` or Web `MessagePort` as a TriadScript `Port<S, R>` with handle transfer & trap propagation. */
 export function createMessagePortTriadPort<S, R>(
   rawPort: MessagePortLike,
-  opts?: {
-    readonly getInst?: () => TransferNativeInstance | undefined;
-    readonly checkTrapBus?: () => void;
-    readonly onExternalTrap?: (t: Trap) => void;
-    readonly onErrorDelivered?: (err: unknown) => void;
-    readonly trapId?: number;
-    readonly onTrapIdDelivered?: (trapId: number) => void;
-  },
+  opts?: MessagePortTriadPortOptions,
 ): ManagedTriadPort<S, R> {
   const queue: unknown[] = [];
   const waiters: { resolve: (v: R | undefined) => void; reject: (e: unknown) => void }[] = [];
@@ -705,17 +745,20 @@ export function createMessagePortTriadPort<S, R>(
   let peerClosed = false;
   let pendingError: unknown = undefined;
   let hasPendingError = false;
+  let errorDelivered = false;
   let movedOut = false;
 
   const getInst = (): TransferNativeInstance | undefined =>
     opts?.getInst ? opts.getInst() : getActiveNativeInstance();
 
   const notifyErrorDelivered = (err: unknown): void => {
+    errorDelivered = true;
     opts?.onErrorDelivered?.(err);
     if (opts?.trapId !== undefined) opts?.onTrapIdDelivered?.(opts.trapId);
   };
 
   const failWaiters = (err: unknown): void => {
+    if (localClosed || movedOut || errorDelivered || hasPendingError) return;
     if (waiters.length > 0) {
       notifyErrorDelivered(err);
       while (waiters.length > 0) {
@@ -723,10 +766,8 @@ export function createMessagePortTriadPort<S, R>(
       }
       return;
     }
-    if (!hasPendingError) {
-      hasPendingError = true;
-      pendingError = err;
-    }
+    hasPendingError = true;
+    pendingError = err;
   };
 
   const finishWaiters = (): void => {
@@ -945,10 +986,24 @@ export function createMessagePortTriadPort<S, R>(
   return portObj;
 }
 
+function readByteSlice(v: unknown): { readonly label: string; readonly bytes: Uint8Array } | undefined {
+  if (v instanceof ArrayBuffer) return { label: "ArrayBuffer", bytes: new Uint8Array(v) };
+  if (typeof SharedArrayBuffer !== "undefined" && v instanceof SharedArrayBuffer) {
+    return { label: "SharedArrayBuffer", bytes: new Uint8Array(v) };
+  }
+  if (v instanceof DataView) {
+    return { label: "DataView", bytes: new Uint8Array(v.buffer, v.byteOffset, v.byteLength) };
+  }
+  return undefined;
+}
+
+function sameValueZero(a: unknown, b: unknown): boolean {
+  return a === b || (typeof a === "number" && typeof b === "number" && a !== a && b !== b);
+}
+
 // shortcut: Map/Set compare keys/values via SameValueZero (Map.has/Set.has) without structural object-key backtracking.
 function deepEqInner(a: unknown, b: unknown, seen: Map<object, Set<object>>): boolean {
-  if (a === b) return true;
-  if (typeof a === "number" && typeof b === "number") return a !== a && b !== b;
+  if (sameValueZero(a, b)) return true;
   if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
   if (NATIVE_HANDLE_SYMBOL in a || NATIVE_HANDLE_SYMBOL in b) return false;
   if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
@@ -966,42 +1021,21 @@ function deepEqInner(a: unknown, b: unknown, seen: Map<object, Set<object>>): bo
     }
     return true;
   }
-  if (a instanceof Date && b instanceof Date) {
-    const ta = a.getTime();
-    const tb = b.getTime();
-    return ta === tb || (ta !== ta && tb !== tb);
-  }
-  if (a instanceof RegExp && b instanceof RegExp) {
-    return a.source === b.source && a.flags === b.flags;
-  }
-  if (a instanceof Number && b instanceof Number) {
-    const va = a.valueOf();
-    const vb = b.valueOf();
-    return va === vb || (va !== va && vb !== vb);
-  }
-  if ((a instanceof Boolean && b instanceof Boolean) || (a instanceof String && b instanceof String)) {
-    return a.valueOf() === b.valueOf();
-  }
+  if (a instanceof Date && b instanceof Date) return sameValueZero(a.getTime(), b.getTime());
+  if (a instanceof RegExp && b instanceof RegExp) return a.source === b.source && a.flags === b.flags;
   if (
-    (a instanceof ArrayBuffer && b instanceof ArrayBuffer) ||
-    (typeof SharedArrayBuffer !== "undefined" &&
-      a instanceof SharedArrayBuffer &&
-      b instanceof SharedArrayBuffer)
+    (a instanceof Number && b instanceof Number) ||
+    (a instanceof Boolean && b instanceof Boolean) ||
+    (a instanceof String && b instanceof String)
   ) {
-    const ta = new Uint8Array(a);
-    const tb = new Uint8Array(b);
-    if (ta.length !== tb.length) return false;
-    for (let i = 0; i < ta.length; i++) {
-      if (ta[i] !== tb[i]) return false;
-    }
-    return true;
+    return sameValueZero(a.valueOf(), b.valueOf());
   }
-  if (a instanceof DataView && b instanceof DataView) {
-    if (a.byteLength !== b.byteLength) return false;
-    const ta = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
-    const tb = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
-    for (let i = 0; i < ta.length; i++) {
-      if (ta[i] !== tb[i]) return false;
+  const ba = readByteSlice(a);
+  const bb = readByteSlice(b);
+  if (ba && bb) {
+    if (ba.bytes.length !== bb.bytes.length) return false;
+    for (let i = 0; i < ba.bytes.length; i++) {
+      if (ba.bytes[i] !== bb.bytes[i]) return false;
     }
     return true;
   }
@@ -1010,9 +1044,7 @@ function deepEqInner(a: unknown, b: unknown, seen: Map<object, Set<object>>): bo
     const tb = b as unknown as ArrayLike<number | bigint>;
     if (ta.length !== tb.length) return false;
     for (let i = 0; i < ta.length; i++) {
-      const x = ta[i];
-      const y = tb[i];
-      if (x !== y && !(x !== x && y !== y)) return false;
+      if (!sameValueZero(ta[i], tb[i])) return false;
     }
     return true;
   }
@@ -1073,141 +1105,93 @@ function safeToString(v: unknown): string {
 function formatBoundedPreview(
   label: string,
   total: number,
-  readAt: (i: number) => string,
-): string {
+  asText: boolean,
+  readAt: (i: number) => unknown,
+): unknown {
   const limit = Math.min(total, MAX_BUF_PREVIEW);
-  const items: string[] = [];
+  const items: unknown[] = [];
   for (let i = 0; i < limit; i++) items.push(readAt(i));
-  if (total > MAX_BUF_PREVIEW) {
-    items.push(`... (${total - MAX_BUF_PREVIEW} more)`);
-  }
-  return `${label}(${total}) [${items.join(", ")}]`;
+  if (total > MAX_BUF_PREVIEW) items.push(`... (${total - MAX_BUF_PREVIEW} more)`);
+  return asText ? `${label}(${total}) [${items.join(", ")}]` : items;
 }
 
-function showVal(v: unknown, seen = new Set<unknown>()): string {
-  if (v === null) return "null";
-  if (v === undefined) return "undefined";
-  if (typeof v === "string") return JSON.stringify(v);
-  if (typeof v === "number") return Object.is(v, -0) ? "-0" : String(v);
-  if (typeof v === "boolean") return String(v);
-  if (typeof v === "bigint") return `${v}n`;
+function formatValue(v: unknown, asText: boolean, seen = new Set<unknown>()): unknown {
+  if (v === null) return asText ? "null" : null;
+  if (v === undefined) return asText ? "undefined" : undefined;
+  if (typeof v === "string") return asText ? JSON.stringify(v) : v;
+  if (typeof v === "number") {
+    return asText ? (Object.is(v, -0) ? "-0" : String(v)) : Number.isFinite(v) ? v : String(v);
+  }
+  if (typeof v === "boolean") return asText ? String(v) : v;
+  if (typeof v === "bigint") return asText ? `${v}n` : safeToString(v);
   if (typeof v !== "object") return safeToString(v);
   if (NATIVE_HANDLE_SYMBOL in v) return safeToString(v);
   if (seen.has(v)) return "[Circular]";
   seen.add(v);
+  const rec = (x: unknown): unknown => formatValue(x, asText, seen);
   try {
     if (Array.isArray(v)) {
-      const items: string[] = [];
-      for (let i = 0; i < v.length; i++) items.push(i in v ? showVal(v[i], seen) : "<empty>");
-      return `[${items.join(", ")}]`;
+      const items: unknown[] = [];
+      for (let i = 0; i < v.length; i++) {
+        items.push(i in v ? rec(v[i]) : asText ? "<empty>" : undefined);
+      }
+      return asText ? `[${items.join(", ")}]` : items;
     }
     if (v instanceof Date) {
-      return Number.isNaN(v.getTime()) ? "Invalid Date" : `Date(${v.toISOString()})`;
+      if (Number.isNaN(v.getTime())) return "Invalid Date";
+      return asText ? `Date(${v.toISOString()})` : v.toISOString();
     }
     if (v instanceof RegExp) return v.toString();
     if (v instanceof Number || v instanceof Boolean || v instanceof String) {
-      return `[${v.constructor.name}: ${showVal(v.valueOf(), seen)}]`;
+      const inner = rec(v.valueOf());
+      return asText ? `[${v.constructor.name}: ${inner}]` : inner;
     }
-    if (v instanceof WeakMap) return "WeakMap { <items unknown> }";
-    if (v instanceof WeakSet) return "WeakSet { <items unknown> }";
+    if (v instanceof WeakMap) return asText ? "WeakMap { <items unknown> }" : "[WeakMap]";
+    if (v instanceof WeakSet) return asText ? "WeakSet { <items unknown> }" : "[WeakSet]";
     if (v instanceof Error) {
-      const base = `${v.name}(${JSON.stringify(v.message)})`;
-      if (typeof AggregateError !== "undefined" && v instanceof AggregateError) {
-        return `${base} [${v.errors.map((e) => showVal(e, seen)).join(", ")}]`;
+      if (asText) {
+        const base = `${v.name}(${JSON.stringify(v.message)})`;
+        if (typeof AggregateError !== "undefined" && v instanceof AggregateError) {
+          return `${base} [${v.errors.map((e) => rec(e)).join(", ")}]`;
+        }
+        return base;
       }
-      return base;
+      const errObj: Record<string, unknown> = { name: v.name, message: v.message };
+      if ("cause" in v) errObj.cause = rec(v.cause);
+      if (typeof AggregateError !== "undefined" && v instanceof AggregateError) {
+        errObj.errors = v.errors.map((x) => rec(x));
+      }
+      for (const [k, val] of Object.entries(v)) errObj[k] = rec(val);
+      return errObj;
     }
     if (v instanceof Map) {
-      const entries = [...v.entries()].map(([k, val]) => `${showVal(k, seen)} => ${showVal(val, seen)}`);
-      return `Map(${v.size}) { ${entries.join(", ")} }`;
+      if (asText) {
+        const entries = [...v.entries()].map(([k, val]) => `${rec(k)} => ${rec(val)}`);
+        return `Map(${v.size}) { ${entries.join(", ")} }`;
+      }
+      return [...v.entries()].map(([k, val]) => [rec(k), rec(val)]);
     }
     if (v instanceof Set) {
-      const vals = [...v.values()].map((val) => showVal(val, seen));
-      return `Set(${v.size}) { ${vals.join(", ")} }`;
+      const vals = [...v.values()].map((val) => rec(val));
+      return asText ? `Set(${v.size}) { ${vals.join(", ")} }` : vals;
     }
-    if (
-      v instanceof ArrayBuffer ||
-      (typeof SharedArrayBuffer !== "undefined" && v instanceof SharedArrayBuffer)
-    ) {
-      const label = v instanceof ArrayBuffer ? "ArrayBuffer" : "SharedArrayBuffer";
-      const bytes = new Uint8Array(v, 0, Math.min(v.byteLength, MAX_BUF_PREVIEW));
-      return formatBoundedPreview(label, v.byteLength, (i) => String(bytes[i]));
-    }
-    if (v instanceof DataView) {
-      const bytes = new Uint8Array(v.buffer, v.byteOffset, Math.min(v.byteLength, MAX_BUF_PREVIEW));
-      return formatBoundedPreview("DataView", v.byteLength, (i) => String(bytes[i]));
+    const bv = readByteSlice(v);
+    if (bv) {
+      return formatBoundedPreview(bv.label, bv.bytes.length, asText, (i) => bv.bytes[i]!);
     }
     if (ArrayBuffer.isView(v)) {
       const ta = v as unknown as ArrayLike<number | bigint>;
       const ctorName = (v as { constructor?: { name?: string } }).constructor?.name ?? "TypedArray";
-      return formatBoundedPreview(ctorName, ta.length, (i) => showVal(ta[i], seen));
+      return formatBoundedPreview(ctorName, ta.length, asText, (i) => rec(ta[i]));
     }
-    const entries = Object.entries(v).map(([k, val]) => `${JSON.stringify(k)}: ${showVal(val, seen)}`);
-    return `{ ${entries.join(", ")} }`;
-  } catch {
-    return safeToString(v);
-  } finally {
-    seen.delete(v);
-  }
-}
-
-function safeDetailVal(v: unknown, seen = new Set<unknown>()): unknown {
-  if (v === null || typeof v === "boolean" || typeof v === "string") return v;
-  if (typeof v === "number") return Number.isFinite(v) ? v : String(v);
-  if (typeof v === "bigint" || typeof v === "symbol" || typeof v === "function") return safeToString(v);
-  if (typeof v !== "object") return undefined;
-  if (NATIVE_HANDLE_SYMBOL in v) return safeToString(v);
-  if (seen.has(v)) return "[Circular]";
-  seen.add(v);
-  try {
-    if (Array.isArray(v)) return v.map((x) => safeDetailVal(x, seen));
-    if (v instanceof Date) return Number.isNaN(v.getTime()) ? "Invalid Date" : v.toISOString();
-    if (v instanceof RegExp) return v.toString();
-    if (v instanceof Number || v instanceof Boolean || v instanceof String) {
-      return safeDetailVal(v.valueOf(), seen);
-    }
-    if (v instanceof WeakMap) return "[WeakMap]";
-    if (v instanceof WeakSet) return "[WeakSet]";
-    if (v instanceof Error) {
-      const errObj: Record<string, unknown> = { name: v.name, message: v.message };
-      if ("cause" in v) errObj.cause = safeDetailVal(v.cause, seen);
-      if (typeof AggregateError !== "undefined" && v instanceof AggregateError) {
-        errObj.errors = v.errors.map((x) => safeDetailVal(x, seen));
-      }
-      for (const [k, val] of Object.entries(v)) errObj[k] = safeDetailVal(val, seen);
-      return errObj;
-    }
-    if (v instanceof Map) {
-      return [...v.entries()].map(([k, val]) => [safeDetailVal(k, seen), safeDetailVal(val, seen)]);
-    }
-    if (v instanceof Set) return [...v.values()].map((x) => safeDetailVal(x, seen));
-    if (
-      v instanceof ArrayBuffer ||
-      (typeof SharedArrayBuffer !== "undefined" && v instanceof SharedArrayBuffer)
-    ) {
-      const limit = Math.min(v.byteLength, MAX_BUF_PREVIEW);
-      const out: unknown[] = [...new Uint8Array(v, 0, limit)];
-      if (v.byteLength > MAX_BUF_PREVIEW) out.push(`... (${v.byteLength - MAX_BUF_PREVIEW} more)`);
-      return out;
-    }
-    if (v instanceof DataView) {
-      const limit = Math.min(v.byteLength, MAX_BUF_PREVIEW);
-      const out: unknown[] = [...new Uint8Array(v.buffer, v.byteOffset, limit)];
-      if (v.byteLength > MAX_BUF_PREVIEW) out.push(`... (${v.byteLength - MAX_BUF_PREVIEW} more)`);
-      return out;
-    }
-    if (ArrayBuffer.isView(v)) {
-      const ta = v as unknown as ArrayLike<number | bigint>;
-      const limit = Math.min(ta.length, MAX_BUF_PREVIEW);
-      const elems: unknown[] = [];
-      for (let i = 0; i < limit; i++) elems.push(safeDetailVal(ta[i], seen));
-      if (ta.length > MAX_BUF_PREVIEW) elems.push(`... (${ta.length - MAX_BUF_PREVIEW} more)`);
-      return elems;
+    if (asText) {
+      const entries = Object.entries(v).map(([k, val]) => `${JSON.stringify(k)}: ${rec(val)}`);
+      return `{ ${entries.join(", ")} }`;
     }
     const out: Record<string, unknown> = {};
     for (const [k, val] of Object.entries(v)) {
       Object.defineProperty(out, k, {
-        value: safeDetailVal(val, seen),
+        value: rec(val),
         enumerable: true,
         writable: true,
         configurable: true,
@@ -1219,6 +1203,14 @@ function safeDetailVal(v: unknown, seen = new Set<unknown>()): unknown {
   } finally {
     seen.delete(v);
   }
+}
+
+function showVal(v: unknown): string {
+  return formatValue(v, true) as string;
+}
+
+function safeDetailVal(v: unknown): unknown {
+  return formatValue(v, false);
 }
 
 export interface AllocStats {
@@ -1749,4 +1741,853 @@ export async function runTests(
     onAfterTest?.(res);
   }
   return out;
+}
+
+export function checkedInt(name: string, x: number | bigint, min: number, max: number): number {
+  if (typeof x === "bigint") {
+    if (x < BigInt(min) || x > BigInt(max)) {
+      trap("T003", `${name}: value ${x}n out of range [${min}, ${max}]`);
+    }
+    return Number(x);
+  }
+  if (!Number.isInteger(x)) {
+    trap("T003", `${name}: non-integer or non-finite value ${x}`);
+  }
+  if (x < min || x > max) {
+    trap("T003", `${name}: value ${x} out of range [${min}, ${max}]`);
+  }
+  return x === 0 ? 0 : x;
+}
+
+export function checkedBigInt(name: string, x: number | bigint, min: bigint, max: bigint): bigint {
+  if (typeof x === "bigint") {
+    if (x < min || x > max) {
+      trap("T003", `${name}: value ${x}n out of range [${min}n, ${max}n]`);
+    }
+    return x;
+  }
+  if (!Number.isInteger(x)) {
+    trap("T003", `${name}: non-integer or non-finite value ${x}`);
+  }
+  const b = BigInt(x);
+  if (b < min || b > max) {
+    trap("T003", `${name}: value ${x} out of range [${min}n, ${max}n]`);
+  }
+  return b;
+}
+
+function bigintToF32(x: bigint): number {
+  if (x === 0n) return 0;
+  const neg = x < 0n;
+  const abs = neg ? -x : x;
+  if (abs <= 9007199254740991n) return Math.fround(Number(x));
+  const bitLen = abs.toString(2).length;
+  if (bitLen > 130) return neg ? -Infinity : Infinity;
+  // Exact sticky-bit reduction into a 27-bit exact f64 prevents double rounding.
+  const shift = BigInt(bitLen - 26);
+  const hi = abs >> shift;
+  const sticky = (abs & ((1n << shift) - 1n)) !== 0n ? 1n : 0n;
+  const reduced = (hi << 1n) | sticky;
+  const val = Number(reduced) * 2 ** Number(shift - 1n);
+  return Math.fround(neg ? -val : val);
+}
+
+export function convF32(x: number | bigint): number {
+  return typeof x === "bigint" ? bigintToF32(x) : Math.fround(x);
+}
+
+function containsNativeHandleValue(v: unknown, seen = new Set<object>()): boolean {
+  if (typeof v !== "object" || v === null) return false;
+  if (NATIVE_HANDLE_SYMBOL in v) return true;
+  if (seen.has(v)) return false;
+  seen.add(v);
+  if (Array.isArray(v)) {
+    for (let i = 0; i < v.length; i++) {
+      if (containsNativeHandleValue(v[i], seen)) return true;
+    }
+    return false;
+  }
+  const proto = Object.getPrototypeOf(v);
+  if (proto === Object.prototype || proto === null) {
+    for (const k of Object.keys(v)) {
+      if (containsNativeHandleValue((v as Record<string, unknown>)[k], seen)) return true;
+    }
+  }
+  return false;
+}
+
+export function makeManagedResource<T>(val: T, runCleanup: (v: T) => void): Resource<T> {
+  let active = true;
+  const ensureActive = (): T => {
+    if (!active) trap("T008", "use of taken or disposed Resource");
+    return val;
+  };
+  return {
+    borrow(): T {
+      return ensureActive();
+    },
+    get(): T {
+      const v = ensureActive();
+      if (containsNativeHandleValue(v)) {
+        trap("T008", "Resource.get() cannot be called on an Owned native value; use .borrow() or .take()");
+      }
+      return v;
+    },
+    take(): T {
+      const v = ensureActive();
+      active = false;
+      return v;
+    },
+    [Symbol.dispose](): void {
+      if (!active) return;
+      active = false;
+      runCleanup(val);
+    },
+  };
+}
+
+export function createFakeSpawnImpl(): FakeSpawn {
+  interface FakePortState {
+    readonly queue: unknown[];
+    readonly waiters: {
+      readonly resolve: (v: unknown) => void;
+      readonly reject: (e: unknown) => void;
+      readonly trackIsolateSuspend: boolean;
+    }[];
+    closed: boolean;
+    peer: FakePortState;
+    pendingError: { readonly value: unknown } | undefined;
+    close(): void;
+  }
+
+  const closeFakePortState = (st: FakePortState): void => {
+    if (st.closed) return;
+    st.closed = true;
+    while (st.queue.length > 0) {
+      reclaimTransferTokens(st.queue.shift());
+    }
+    while (st.waiters.length > 0) {
+      st.waiters.shift()!.resolve(undefined);
+    }
+    const peer = st.peer;
+    if (peer.queue.length === 0) {
+      while (peer.waiters.length > 0) {
+        const w = peer.waiters.shift()!;
+        if (peer.pendingError) {
+          const err = peer.pendingError.value;
+          peer.pendingError = undefined;
+          errorPorts.delete(peer);
+          w.reject(err);
+        } else {
+          w.resolve(undefined);
+        }
+      }
+    }
+  };
+
+  const allPorts = new Set<FakePortState>();
+  const runningTasks = new Set<Promise<void>>();
+  const errorPorts = new Set<FakePortState>();
+  let runnableIsolates = 0;
+  let pendingScheduledStarts = 0;
+  let deadlockCheckScheduled = false;
+
+  const scheduleTurn = (cb: () => void): void => {
+    if (typeof hostGlobals.setImmediate === "function") {
+      hostGlobals.setImmediate(cb);
+    } else if (typeof hostGlobals.setTimeout === "function") {
+      hostGlobals.setTimeout(cb, 0);
+    } else {
+      void Promise.resolve().then(cb);
+    }
+  };
+
+  const checkDeadlock = (): void => {
+    deadlockCheckScheduled = false;
+    if (pendingScheduledStarts > 0 || runnableIsolates > 0) return;
+    let hasParentWaiter = false;
+    for (const p of allPorts) {
+      if (p.queue.length > 0 && p.waiters.length > 0) return;
+      for (const w of p.waiters) {
+        if (!w.trackIsolateSuspend) hasParentWaiter = true;
+      }
+    }
+    // Only declare deadlock when the parent itself is blocked on Port.recv() (avoid false T006 while parent awaits timers/I/O).
+    if (!hasParentWaiter) return;
+    const dlTrap = new Trap("T006", "FakeSpawn deadlock: all isolates are blocked waiting on Port.recv()");
+    for (const p of allPorts) {
+      p.closed = true;
+      while (p.queue.length > 0) {
+        reclaimTransferTokens(p.queue.shift());
+      }
+      while (p.waiters.length > 0) {
+        p.waiters.shift()!.reject(dlTrap);
+      }
+    }
+  };
+
+  const scheduleDeadlockCheck = (): void => {
+    if (deadlockCheckScheduled) return;
+    deadlockCheckScheduled = true;
+    scheduleTurn(checkDeadlock);
+  };
+
+  const clonePlainOrPack = (v: unknown): unknown => {
+    const tl: unknown[] = [];
+    const packed = packTransferMessage(v, tl);
+    // Deep-copy plain JS data so sender mutations cannot observe receiver objects.
+    const visiting = new Set<object>();
+    const clone = (x: unknown): unknown => {
+      if (x === null || x === undefined || typeof x !== "object") return x;
+      if (isPackedHandleToken(x) || isPackedPortToken(x)) return x;
+      if (x instanceof ArrayBuffer) return x.slice(0);
+      if (typeof SharedArrayBuffer !== "undefined" && x instanceof SharedArrayBuffer) return x;
+      if (ArrayBuffer.isView(x)) {
+        const Ctor = (x as unknown as { constructor: new (buf: ArrayBufferLike, off?: number, len?: number) => unknown }).constructor;
+        if (typeof SharedArrayBuffer !== "undefined" && x.buffer instanceof SharedArrayBuffer) {
+          if (x instanceof DataView) {
+            return new DataView(x.buffer, x.byteOffset, x.byteLength);
+          }
+          return new Ctor(x.buffer, x.byteOffset, (x as unknown as { readonly length: number }).length);
+        }
+        const copyBuf = x.buffer.slice(x.byteOffset, x.byteOffset + x.byteLength);
+        return new Ctor(copyBuf);
+      }
+      if (Array.isArray(x)) {
+        if (visiting.has(x)) trap("T003", "Cannot transfer cyclic object graph");
+        visiting.add(x);
+        try {
+          return x.map(clone);
+        } finally {
+          visiting.delete(x);
+        }
+      }
+      if (isPlainRecord(x)) {
+        if (visiting.has(x)) trap("T003", "Cannot transfer cyclic object graph");
+        visiting.add(x);
+        try {
+          const out: Record<string, unknown> = Object.getPrototypeOf(x) === null ? Object.create(null) : {};
+          for (const k of Object.keys(x)) {
+            Object.defineProperty(out, k, {
+              value: clone((x as Record<string, unknown>)[k]),
+              enumerable: true,
+              writable: true,
+              configurable: true,
+            });
+          }
+          return out;
+        } finally {
+          visiting.delete(x);
+        }
+      }
+      return x;
+    };
+    try {
+      return clone(packed);
+    } catch (err) {
+      reclaimTransferTokens(packed);
+      throw err;
+    }
+  };
+
+  const makePortHandle = <S, R>(st: FakePortState, trackIsolateSuspend = false): Port<S, R> => {
+    let movedOut = false;
+    const handle: Port<S, R> = {
+      send(msg: S): void {
+        if (movedOut) trap("T008", "use of moved Port");
+        if (st.closed) trap("T008", "send on closed Port");
+        const packed = clonePlainOrPack(msg);
+        const peer = st.peer;
+        if (peer.closed) {
+          reclaimTransferTokens(packed);
+          return;
+        }
+        if (peer.waiters.length > 0) {
+          const w = peer.waiters.shift()!;
+          try {
+            w.resolve(
+              unpackTransferMessage(packed, undefined, (tok) =>
+                makePortHandle(tok.port as FakePortState, w.trackIsolateSuspend),
+              ),
+            );
+          } catch (err) {
+            reclaimTransferTokens(packed);
+            w.reject(err);
+          }
+        } else {
+          peer.queue.push(packed);
+        }
+      },
+      async recv(): Promise<R | undefined> {
+        if (movedOut) trap("T008", "use of moved Port");
+        if (st.queue.length > 0) {
+          const raw = st.queue.shift();
+          if (st.closed) {
+            reclaimTransferTokens(raw);
+            return undefined;
+          }
+          return unpackTransferMessage(raw, undefined, (tok) =>
+            makePortHandle(tok.port as FakePortState, trackIsolateSuspend),
+          ) as R;
+        }
+        if (st.pendingError) {
+          const err = st.pendingError.value;
+          st.pendingError = undefined;
+          errorPorts.delete(st);
+          throw err;
+        }
+        if (st.peer.closed || st.closed) return undefined;
+        if (trackIsolateSuspend) runnableIsolates--;
+        try {
+          return await new Promise<R | undefined>((resolve, reject) => {
+            st.waiters.push({
+              resolve: resolve as (v: unknown) => void,
+              reject,
+              trackIsolateSuspend,
+            });
+            scheduleDeadlockCheck();
+          });
+        } finally {
+          if (trackIsolateSuspend) runnableIsolates++;
+        }
+      },
+      close(): void {
+        if (movedOut) return;
+        closeFakePortState(st);
+      },
+      dispose(): void {
+        this.close();
+      },
+      [Symbol.dispose](): void {
+        this.close();
+      },
+    };
+    Object.defineProperty(handle, PACK_PORT_SYMBOL, {
+      value: (_transferList: unknown[]): PackedPortToken => {
+        if (movedOut) trap("T008", "use of moved Port");
+        if (st.closed) trap("T008", "cannot transfer closed Port");
+        movedOut = true;
+        return { __triadPackedPort: true, port: st };
+      },
+      enumerable: false,
+    });
+    return handle;
+  };
+
+  const makePair = <S, R>(): { readonly parent: Port<S, R>; readonly child: Port<R, S>; readonly parentSt: FakePortState; readonly childSt: FakePortState } => {
+    const parentSt = {
+      queue: [],
+      waiters: [],
+      closed: false,
+      pendingError: undefined,
+      close() { closeFakePortState(parentSt); },
+    } as unknown as FakePortState;
+    const childSt = {
+      queue: [],
+      waiters: [],
+      closed: false,
+      pendingError: undefined,
+      close() { closeFakePortState(childSt); },
+    } as unknown as FakePortState;
+    parentSt.peer = childSt;
+    childSt.peer = parentSt;
+    allPorts.add(parentSt);
+    allPorts.add(childSt);
+    return {
+      parent: makePortHandle<S, R>(parentSt, false),
+      child: makePortHandle<R, S>(childSt, true),
+      parentSt,
+      childSt,
+    };
+  };
+
+  const spawnEntry = <S, R, Args extends readonly unknown[]>(
+    runEntry: (child: Port<R, S>, unpackedArgs: Args) => Promise<void> | void,
+    args: Args,
+  ): Port<S, R> => {
+    // Pack all args in a single call so partial failure on arg[i] reclaims earlier packed rings/ports.
+    const packedArgs = clonePlainOrPack(args) as unknown[];
+    const { parent, child, parentSt, childSt } = makePair<S, R>();
+    pendingScheduledStarts++;
+    const task = new Promise<void>((resolveTask) => {
+      void Promise.resolve().then(async () => {
+        pendingScheduledStarts--;
+        runnableIsolates++;
+        try {
+          // Unpack all args in a single call so partial failure disposes earlier unpacked handles and reclaims remaining tokens.
+          const unpackedArgs = unpackTransferMessage(packedArgs, undefined, (tok) =>
+            makePortHandle(tok.port as FakePortState, true),
+          ) as Args;
+          await runEntry(child, unpackedArgs);
+        } catch (err) {
+          const t = asTrap(err);
+          const storedErr = t ?? err;
+          if (parentSt.waiters.length > 0) {
+            while (parentSt.waiters.length > 0) {
+              parentSt.waiters.shift()!.reject(storedErr);
+            }
+          } else {
+            parentSt.pendingError = { value: storedErr };
+            errorPorts.add(parentSt);
+          }
+        } finally {
+          runnableIsolates--;
+          childSt.closed = true;
+          while (childSt.queue.length > 0) {
+            reclaimTransferTokens(childSt.queue.shift());
+          }
+          if (parentSt.queue.length === 0) {
+            while (parentSt.waiters.length > 0) {
+              const w = parentSt.waiters.shift()!;
+              if (parentSt.pendingError) {
+                const e = parentSt.pendingError.value;
+                parentSt.pendingError = undefined;
+                errorPorts.delete(parentSt);
+                w.reject(e);
+              } else {
+                w.resolve(undefined);
+              }
+            }
+          }
+          scheduleDeadlockCheck();
+          resolveTask();
+        }
+      });
+    });
+    runningTasks.add(task);
+    void task.finally(() => {
+      runningTasks.delete(task);
+    });
+    return parent;
+  };
+
+  return {
+    __triadCapability: true,
+    __triadSpawn: true,
+    isolate<S, R, Args extends readonly unknown[]>(
+      entry: (port: Port<R, S>, ...args: Args) => Promise<void> | void,
+      ...args: Args
+    ): Port<S, R> {
+      return spawnEntry((child, unpackedArgs) => entry(child, ...unpackedArgs), args);
+    },
+    isolateWithAlloc<S, R, Args extends readonly unknown[]>(
+      _alloc: Alloc,
+      entry: (port: Port<R, S>, alloc: Alloc, ...args: Args) => Promise<void> | void,
+      ...args: Args
+    ): Port<S, R> {
+      return spawnEntry(
+        (child, unpackedArgs) => entry(child, createHostAlloc(), ...unpackedArgs),
+        args,
+      );
+    },
+    async stop(): Promise<void> {
+      for (const p of allPorts) {
+        p.closed = true;
+        while (p.queue.length > 0) {
+          reclaimTransferTokens(p.queue.shift());
+        }
+        while (p.waiters.length > 0) {
+          p.waiters.shift()!.resolve(undefined);
+        }
+      }
+      await Promise.all([...runningTasks]);
+      allPorts.clear();
+      if (errorPorts.size > 0) {
+        let firstErr: { value: unknown } | undefined;
+        for (const p of errorPorts) {
+          if (p.pendingError) {
+            if (!firstErr) firstErr = p.pendingError;
+            p.pendingError = undefined;
+          }
+        }
+        errorPorts.clear();
+        if (firstErr) throw firstErr.value;
+      }
+    },
+  };
+}
+
+export interface HostWorkerControlMsg {
+  readonly __triadDone?: true;
+  readonly __triadArgsClaimed?: true;
+  readonly __triadChildReclaimedNonC?: true;
+  readonly __triadTrap?: { readonly code: TrapCode; readonly message: string; readonly pos?: Pos };
+  readonly __triadError?: { readonly name: string; readonly message: string };
+}
+
+export interface HostSpawnLaunchRequest {
+  readonly meta: IsolateEntryMeta;
+  readonly withAlloc: boolean;
+  readonly packedArgs: unknown[];
+  readonly transferList: unknown[];
+  readonly bindPort: (rawPort: MessagePortLike) => ManagedTriadPort<unknown, unknown>;
+  readonly onControlMsg: (msg: HostWorkerControlMsg) => void;
+  readonly onWorkerError: (err: Error) => void;
+  readonly onWorkerExit: (code: number) => void;
+}
+
+export interface HostSpawnWorkerHandle {
+  readonly donePromise: Promise<void>;
+  readonly isDone: () => boolean;
+  readonly terminate: () => Promise<void>;
+}
+
+export interface HostSpawnDriver {
+  readonly getInst?: () => TransferNativeInstance | undefined;
+  readonly checkNativeTrapBus?: () => void;
+  readonly stopTimeoutMs?: number;
+  readonly launch: (req: HostSpawnLaunchRequest) => HostSpawnWorkerHandle;
+}
+
+export interface HostSpawnController {
+  readonly spawn: Spawn;
+  readonly checkTrap: () => void;
+  readonly stop: () => Promise<void>;
+}
+
+interface WorkerTrapState {
+  readonly id: number;
+  trap?: Trap;
+  error?: Error;
+  delivered: boolean;
+}
+
+/** Shared parent-side Spawn coordinator for Node `worker_threads` and Browser Web Workers. */
+export function createHostSpawnController(driver: HostSpawnDriver): HostSpawnController {
+  interface TrackedHandle {
+    readonly port: ManagedTriadPort<unknown, unknown>;
+    readonly handle: HostSpawnWorkerHandle;
+  }
+  const workers: TrackedHandle[] = [];
+  const trapStates: WorkerTrapState[] = [];
+  const trapStateById = new Map<number, WorkerTrapState>();
+  let nextTrapId = 1;
+  let stopped = false;
+  const stopTimeoutMs = driver.stopTimeoutMs ?? 3000;
+
+  const removeTrapState = (st: WorkerTrapState): void => {
+    trapStateById.delete(st.id);
+    const idx = trapStates.indexOf(st);
+    if (idx !== -1) trapStates.splice(idx, 1);
+  };
+  const onTrapIdDelivered = (id: number): void => {
+    const st = trapStateById.get(id);
+    if (st) {
+      st.delivered = true;
+      removeTrapState(st);
+    }
+  };
+
+  const checkTrap = (): void => {
+    driver.checkNativeTrapBus?.();
+    for (let i = 0; i < trapStates.length; i++) {
+      const st = trapStates[i]!;
+      if (st.delivered) {
+        trapStates.splice(i, 1);
+        i--;
+        trapStateById.delete(st.id);
+        continue;
+      }
+      if (st.trap) {
+        st.delivered = true;
+        removeTrapState(st);
+        throw st.trap;
+      }
+      if (st.error) {
+        st.delivered = true;
+        removeTrapState(st);
+        throw st.error;
+      }
+    }
+  };
+
+  const spawnIsolate = <S, R, Args extends readonly unknown[]>(
+    withAlloc: boolean,
+    entry: unknown,
+    args: Args,
+  ): Port<S, R> => {
+    if (stopped) {
+      trap("T008", "cannot spawn isolate on stopped Spawn host");
+    }
+    const meta = getIsolateEntryMeta(entry);
+    if (!meta) {
+      trap(
+        "T006",
+        "Spawn.isolate requires a statically registered top-level managed function",
+      );
+    }
+    checkTrap();
+    const inst = driver.getInst?.();
+    const transferList: unknown[] = [];
+    const packedArgs = packTransferMessage(args, transferList, inst) as unknown[];
+    const trapId = nextTrapId++;
+    const wState: WorkerTrapState = { id: trapId, delivered: false };
+    let boundPort: ManagedTriadPort<unknown, unknown> | undefined;
+    let tracked: TrackedHandle | undefined;
+    let argsClaimed = false;
+    let childReclaimedNonC = false;
+    let argsReclaimed = false;
+    let doneReceived = false;
+
+    const reclaimArgsOnce = (): void => {
+      if (argsClaimed || argsReclaimed) return;
+      argsReclaimed = true;
+      try {
+        reclaimTransferTokens(
+          packedArgs,
+          inst,
+          childReclaimedNonC ? { cRingsOnly: true } : undefined,
+        );
+      } catch {
+        // ignore reclaim failures during teardown
+      }
+    };
+
+    const bindPort = (rawPort: MessagePortLike): ManagedTriadPort<unknown, unknown> => {
+      boundPort = createMessagePortTriadPort<unknown, unknown>(rawPort, {
+        ...(driver.getInst ? { getInst: driver.getInst } : {}),
+        checkTrapBus: checkTrap,
+        trapId,
+        onTrapIdDelivered,
+        onExternalTrap(t) {
+          if (!wState.trap) wState.trap = t;
+        },
+        onErrorDelivered() {
+          wState.delivered = true;
+          removeTrapState(wState);
+        },
+      });
+      return boundPort;
+    };
+
+    let handle: HostSpawnWorkerHandle;
+    try {
+      handle = driver.launch({
+        meta,
+        withAlloc,
+        packedArgs,
+        transferList,
+        bindPort,
+        onControlMsg(msg) {
+          if (msg.__triadArgsClaimed) argsClaimed = true;
+          if (msg.__triadChildReclaimedNonC) childReclaimedNonC = true;
+          if (msg.__triadDone) doneReceived = true;
+          if (msg.__triadTrap) {
+            const t = new Trap(msg.__triadTrap.code, msg.__triadTrap.message, msg.__triadTrap.pos);
+            if (!wState.trap) wState.trap = t;
+            boundPort?.notifyPeerTrap(t);
+          } else if (msg.__triadError) {
+            const e = new Error(msg.__triadError.message);
+            e.name = msg.__triadError.name;
+            if (!wState.error) wState.error = e;
+            boundPort?.notifyPeerError(e);
+          }
+        },
+        onWorkerError(err) {
+          if (!wState.error && !wState.trap) wState.error = err;
+          boundPort?.notifyPeerError(err);
+        },
+        onWorkerExit(code) {
+          if (tracked) {
+            const wi = workers.indexOf(tracked);
+            if (wi !== -1) workers.splice(wi, 1);
+          }
+          reclaimArgsOnce();
+          if (code !== 0 && !wState.trap && !wState.error) {
+            const t = new Trap("T006", `Isolate worker exited with code ${code}`);
+            wState.trap = t;
+            boundPort?.notifyPeerTrap(t);
+          }
+          if (code === 0 && !wState.trap && !wState.error) {
+            removeTrapState(wState);
+          }
+          if (!doneReceived || code !== 0) {
+            boundPort?.notifyPeerExited();
+          }
+        },
+      });
+    } catch (err) {
+      reclaimTransferTokens(packedArgs, inst);
+      if (boundPort) {
+        try {
+          boundPort.close();
+        } catch {
+          // ignore
+        }
+      }
+      throw err;
+    }
+
+    if (!boundPort) {
+      throw new Error("HostSpawnDriver.launch() must call req.bindPort(rawPort)");
+    }
+    trapStates.push(wState);
+    trapStateById.set(trapId, wState);
+    tracked = { port: boundPort, handle };
+    workers.push(tracked);
+    return boundPort as Port<S, R>;
+  };
+
+  const spawn: Spawn = {
+    __triadCapability: true,
+    __triadSpawn: true,
+    isolate<S, R, Args extends readonly unknown[]>(
+      entry: (port: Port<R, S>, ...args: Args) => void | Promise<void>,
+      ...args: Args
+    ): Port<S, R> {
+      return spawnIsolate(false, entry, args);
+    },
+    isolateWithAlloc<S, R, Args extends readonly unknown[]>(
+      _alloc: Alloc,
+      entry: (port: Port<R, S>, alloc: Alloc, ...args: Args) => void | Promise<void>,
+      ...args: Args
+    ): Port<S, R> {
+      return spawnIsolate(true, entry, args);
+    },
+  };
+
+  const stop = async (): Promise<void> => {
+    stopped = true;
+    const active = workers.splice(0, workers.length);
+    for (const w of active) {
+      w.port.close();
+    }
+    const pending = active.filter((w) => !w.handle.isDone());
+    if (pending.length > 0) {
+      if (typeof hostGlobals.setTimeout === "function") {
+        let timer: unknown;
+        await Promise.race([
+          Promise.all(pending.map((w) => w.handle.donePromise)),
+          new Promise<void>((res) => {
+            timer = hostGlobals.setTimeout!(res, stopTimeoutMs);
+          }),
+        ]);
+        if (timer !== undefined) hostGlobals.clearTimeout?.(timer);
+      }
+      await Promise.all(
+        pending
+          .filter((w) => !w.handle.isDone())
+          .map((w) => w.handle.terminate().catch(() => undefined)),
+      );
+    }
+    // Prune already-delivered trap states while preserving undelivered traps for the caller's checkTrap().
+    for (let i = trapStates.length - 1; i >= 0; i--) {
+      if (trapStates[i]!.delivered || (!trapStates[i]!.trap && !trapStates[i]!.error)) {
+        trapStates.splice(i, 1);
+      }
+    }
+    for (const [id, st] of trapStateById) {
+      if (st.delivered || (!st.trap && !st.error)) trapStateById.delete(id);
+    }
+  };
+
+  return { spawn, checkTrap, stop };
+}
+
+const CHECK_TRAP_BUS_SYMBOL = Symbol.for("triad.checkTrapBus");
+
+export interface WorkerIsolateRunOptions {
+  readonly childPort: MessagePortLike | undefined;
+  readonly args: unknown[];
+  readonly withAlloc?: boolean;
+  readonly entryId?: string;
+  readonly loadRuntime?: () => Promise<{ readonly stop: () => Promise<void> } | undefined>;
+  readonly loadEntry: () =>
+    | Promise<((...args: unknown[]) => unknown) | undefined>
+    | ((...args: unknown[]) => unknown)
+    | undefined;
+  readonly enableCheckTrapBus?: boolean;
+  readonly isNonCBorrowReclaim?: boolean;
+  readonly postControlMsg: (msg: HostWorkerControlMsg) => void;
+}
+
+/** Shared worker-side isolate execution & teardown loop for Node and Browser workers. */
+export async function runWorkerIsolate(opts: WorkerIsolateRunOptions): Promise<void> {
+  let loaded: { readonly stop: () => Promise<void> } | undefined;
+  let port: ManagedTriadPort<unknown, unknown> | undefined;
+  let argsUnpacked = false;
+  let checkTrapBus: (() => void) | undefined = opts.enableCheckTrapBus ? () => {} : undefined;
+  try {
+    if (opts.loadRuntime) {
+      loaded = await opts.loadRuntime();
+    }
+    const fn = await opts.loadEntry();
+    if (typeof fn !== "function") {
+      throw new Error(`Triad isolate entry not found: ${opts.entryId ?? "unknown"}`);
+    }
+    const getInst = (): TransferNativeInstance | undefined => getActiveNativeInstance();
+    const inst = getInst();
+    if (opts.enableCheckTrapBus) {
+      const rawCheck = inst?.[CHECK_TRAP_BUS_SYMBOL];
+      if (typeof rawCheck === "function") checkTrapBus = () => (rawCheck as () => void)();
+    }
+    const makePortOpts = (trapId?: number): MessagePortTriadPortOptions => ({
+      getInst,
+      ...(checkTrapBus ? { checkTrapBus } : {}),
+      ...(trapId !== undefined ? { trapId } : {}),
+    });
+    if (!opts.childPort) {
+      throw new Error("Triad isolate worker missing childPort");
+    }
+    port = createMessagePortTriadPort(opts.childPort, makePortOpts());
+    opts.postControlMsg({ __triadArgsClaimed: true });
+    const unpackedArgs = unpackTransferMessage(opts.args, inst, (tok) =>
+      createMessagePortTriadPort(tok.port as MessagePortLike, makePortOpts(tok.trapId)),
+    ) as unknown[];
+    argsUnpacked = true;
+    if (opts.withAlloc) {
+      await fn(port, createHostAlloc(), ...unpackedArgs);
+    } else {
+      await fn(port, ...unpackedArgs);
+    }
+    checkTrapBus?.();
+    if (loaded) {
+      const l = loaded;
+      loaded = undefined;
+      await l.stop();
+    }
+    port.close();
+    opts.postControlMsg({ __triadDone: true });
+  } catch (err) {
+    let reclaimMeta: HostWorkerControlMsg = {};
+    if (!argsUnpacked) {
+      const reclaimInst = getActiveNativeInstance();
+      try {
+        reclaimTransferTokens(opts.args, reclaimInst);
+      } catch {
+        // ignore reclaim failures during error teardown
+      }
+      reclaimMeta =
+        opts.isNonCBorrowReclaim && !reclaimInst
+          ? { __triadChildReclaimedNonC: true }
+          : { __triadArgsClaimed: true };
+    }
+    if (loaded) {
+      const l = loaded;
+      loaded = undefined;
+      try {
+        await l.stop();
+      } catch {
+        // preserve original isolate failure
+      }
+    }
+    if (!port && opts.childPort) {
+      port = createMessagePortTriadPort(opts.childPort);
+    }
+    const t = asTrap(err);
+    if (t) {
+      port?.closeWithTrap(t);
+      opts.postControlMsg({
+        ...reclaimMeta,
+        __triadTrap: { code: t.code, message: t.message, ...(t.pos ? { pos: t.pos } : {}) },
+      });
+    } else {
+      const e = err instanceof Error ? err : new Error(String(err));
+      port?.closeWithError(e);
+      opts.postControlMsg({
+        ...reclaimMeta,
+        __triadError: { name: e.name, message: e.message },
+      });
+    }
+  }
 }

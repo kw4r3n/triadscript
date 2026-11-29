@@ -3,6 +3,11 @@
 // cleanup, 2-phase getter-reentrancy-safe wrappers, T003/T008/T013 checks, and live_allocs instrumentation.
 import type { AllocStats, Pos, TrapCode, trap } from "@triad/core";
 import {
+  RING_HDR_BYTES,
+  TRIAD_ARENA_HEADER_SIZE,
+  type WasmHandleKind,
+} from "./emit-c-handles.ts";
+import {
   cLayoutKey,
   canonicalStrictTypeKey,
   handleT,
@@ -11,8 +16,12 @@ import {
   optionT,
   unwrapBorrow,
   vecT,
+  type NumType,
+  type StrictField,
   type StrictType,
 } from "./strict-types.ts";
+
+export type { WasmHandleKind };
 
 export const LIVE_ALLOCS_SYMBOL = Symbol.for("triad.liveAllocs");
 export const LIVE_MANAGED_HANDLES_SYMBOL = Symbol.for("triad.liveManagedHandles");
@@ -113,8 +122,6 @@ export interface NativeAddon {
 export interface AsyncNativeAddon {
   createInstance(opts?: InstantiateWasmOptions): Promise<NativeInstance>;
 }
-
-export type WasmHandleKind = "vec" | "slice" | "pool" | "arena" | "ownedStruct" | "ringTx" | "ringRx";
 
 export type WasmLayoutMetaSpec =
   | {
@@ -393,58 +400,26 @@ const WasmApi = (globalThis as unknown as { readonly WebAssembly: WasmGlobal }).
 const NATIVE_HANDLE_SYMBOL: symbol = Symbol.for("triad.nativeHandle");
 
 function decodeUtf8Fallback(bytes: Uint8Array): string {
-  // Exact WHATWG Encoding Standard UTF-8 decoder state machine (matches TextDecoder("utf-8")).
+  // shortcut: AudioWorkletGlobalScope lacks TextDecoder; assume valid UTF-8 from cStringLiteral (expand to WHATWG state machine if decoding untrusted external C strings without TextDecoder).
   let out = "";
-  let cp = 0;
-  let seen = 0;
-  let needed = 0;
-  let lower = 0x80;
-  let upper = 0xbf;
-  for (let i = 0; i < bytes.length; i++) {
-    const b = bytes[i]!;
-    if (needed === 0) {
-      if (b < 0x80) {
-        out += String.fromCharCode(b);
-      } else if (b >= 0xc2 && b <= 0xdf) {
-        needed = 1;
-        cp = b & 0x1f;
-      } else if (b >= 0xe0 && b <= 0xef) {
-        if (b === 0xe0) lower = 0xa0;
-        else if (b === 0xed) upper = 0x9f;
-        needed = 2;
-        cp = b & 0x0f;
-      } else if (b >= 0xf0 && b <= 0xf4) {
-        if (b === 0xf0) lower = 0x90;
-        else if (b === 0xf4) upper = 0x8f;
-        needed = 3;
-        cp = b & 0x07;
-      } else {
-        out += "\uFFFD";
-      }
-      continue;
-    }
-    if (b < lower || b > upper) {
-      cp = 0;
-      needed = 0;
-      seen = 0;
-      lower = 0x80;
-      upper = 0xbf;
+  for (let i = 0; i < bytes.length; ) {
+    const b0 = bytes[i++]!;
+    if (b0 < 0x80) {
+      out += String.fromCharCode(b0);
+    } else if (b0 >= 0xc2 && b0 <= 0xdf && i < bytes.length) {
+      out += String.fromCharCode(((b0 & 0x1f) << 6) | (bytes[i++]! & 0x3f));
+    } else if (b0 >= 0xe0 && b0 <= 0xef && i + 1 < bytes.length) {
+      out += String.fromCharCode(
+        ((b0 & 0x0f) << 12) | ((bytes[i++]! & 0x3f) << 6) | (bytes[i++]! & 0x3f),
+      );
+    } else if (b0 >= 0xf0 && b0 <= 0xf4 && i + 2 < bytes.length) {
+      const cp =
+        ((b0 & 0x07) << 18) | ((bytes[i++]! & 0x3f) << 12) | ((bytes[i++]! & 0x3f) << 6) | (bytes[i++]! & 0x3f);
+      out += cp <= 0x10ffff ? String.fromCodePoint(cp) : "\uFFFD";
+    } else {
       out += "\uFFFD";
-      i--;
-      continue;
-    }
-    lower = 0x80;
-    upper = 0xbf;
-    cp = (cp << 6) | (b & 0x3f);
-    seen++;
-    if (seen === needed) {
-      out += cp <= 0xffff ? String.fromCharCode(cp) : String.fromCodePoint(cp);
-      cp = 0;
-      needed = 0;
-      seen = 0;
     }
   }
-  if (needed !== 0) out += "\uFFFD";
   return out;
 }
 
@@ -587,7 +562,6 @@ function createWasmRingHostTable(forceMessagePortRing: boolean): WasmRingHostTab
     !forceMessagePortRing &&
     typeof gSab.SharedArrayBuffer !== "undefined" &&
     (gSab.crossOriginIsolated === undefined || gSab.crossOriginIsolated === true);
-  const RING_HDR_BYTES = 192;
 
   const allocId = (): number => {
     const id = nextId++;
@@ -858,31 +832,44 @@ function createWasmRingHostTable(forceMessagePortRing: boolean): WasmRingHostTab
           elemSize: entry.elemSize,
         };
       }
+      const pushTransfer = (items: readonly unknown[], onFail: () => void): void => {
+        try {
+          transferList.push(...items);
+        } catch (err) {
+          onFail();
+          throw err;
+        }
+      };
+      const snapshotQueueBytes = (qe: {
+        readonly buf: Uint8Array;
+        readonly mask: number;
+        readonly elemSize: number;
+        readonly head: number;
+        readonly tail: number;
+      }): { readonly count: number; readonly buffer: ArrayBuffer } => {
+        const count = (qe.tail - qe.head) >>> 0;
+        const bytes = new Uint8Array(count * qe.elemSize);
+        for (let i = 0; i < count; i++) {
+          const idx = (qe.head + i) & qe.mask;
+          if (qe.elemSize > 0) {
+            bytes.set(qe.buf.subarray(idx * qe.elemSize, (idx + 1) * qe.elemSize), i * qe.elemSize);
+          }
+        }
+        return { count, buffer: bytes.buffer };
+      };
       if (entry.mode === "local") {
         const McCtor = (globalThis as unknown as { MessageChannel?: HostMessageChannelCtor }).MessageChannel;
         if (!McCtor) return undefined;
         const ch = new McCtor();
-        const count = (entry.tail - entry.head) >>> 0;
-        const initBytes = new Uint8Array(count * entry.elemSize);
-        for (let i = 0; i < count; i++) {
-          const idx = (entry.head + i) & entry.mask;
-          if (entry.elemSize > 0) {
-            initBytes.set(
-              entry.buf.subarray(idx * entry.elemSize, (idx + 1) * entry.elemSize),
-              i * entry.elemSize,
-            );
-          }
-        }
+        const closeChannel = (): void => {
+          try { ch.port1.close(); } catch {}
+          try { ch.port2.close(); } catch {}
+        };
+        const { count, buffer: initBuf } = snapshotQueueBytes(entry);
         if (isTx) {
-          try {
-            transferList.push(ch.port1);
-          } catch (err) {
-            try { ch.port1.close(); } catch {}
-            try { ch.port2.close(); } catch {}
-            throw err;
-          }
+          pushTransfer([ch.port1], closeChannel);
           if (entry.rxAlive) {
-            entries.set(id, makeRxPortEntry(ch.port2, entry.cap, entry.elemSize, initBytes.buffer, count, 0));
+            entries.set(id, makeRxPortEntry(ch.port2, entry.cap, entry.elemSize, initBuf, count, 0));
           } else {
             entries.delete(id);
             ch.port2.close();
@@ -899,13 +886,7 @@ function createWasmRingHostTable(forceMessagePortRing: boolean): WasmRingHostTab
             initialInFlight: count,
           };
         }
-        try {
-          transferList.push(ch.port2, initBytes.buffer);
-        } catch (err) {
-          try { ch.port1.close(); } catch {}
-          try { ch.port2.close(); } catch {}
-          throw err;
-        }
+        pushTransfer([ch.port2, initBuf], closeChannel);
         if (entry.txAlive) {
           entries.set(id, makeTxPortEntry(ch.port1, entry.cap, entry.elemSize, count));
         } else {
@@ -921,13 +902,18 @@ function createWasmRingHostTable(forceMessagePortRing: boolean): WasmRingHostTab
           port: ch.port2,
           cap: entry.cap,
           elemSize: entry.elemSize,
-          initialBuf: initBytes.buffer,
+          initialBuf: initBuf,
           initialCount: count,
           initialUnacked: 0,
         };
       }
+      const closePortEntry = (pe: Extract<WasmRingHostEntry, { readonly mode: "txPort" | "rxPort" }>): void => {
+        pe.detach();
+        try { pe.port.close(); } catch {}
+        entries.delete(id);
+      };
       if (entry.mode === "txPort" && isTx) {
-        transferList.push(entry.port);
+        pushTransfer([entry.port], () => closePortEntry(entry));
         entry.detach();
         entries.delete(id);
         return {
@@ -943,18 +929,8 @@ function createWasmRingHostTable(forceMessagePortRing: boolean): WasmRingHostTab
         };
       }
       if (entry.mode === "rxPort" && !isTx) {
-        const count = (entry.tail - entry.head) >>> 0;
-        const initBytes = new Uint8Array(count * entry.elemSize);
-        for (let i = 0; i < count; i++) {
-          const idx = (entry.head + i) & entry.mask;
-          if (entry.elemSize > 0) {
-            initBytes.set(
-              entry.buf.subarray(idx * entry.elemSize, (idx + 1) * entry.elemSize),
-              i * entry.elemSize,
-            );
-          }
-        }
-        transferList.push(entry.port, initBytes.buffer);
+        const { count, buffer: initBuf } = snapshotQueueBytes(entry);
+        pushTransfer([entry.port, initBuf], () => closePortEntry(entry));
         entry.detach();
         entries.delete(id);
         return {
@@ -966,7 +942,7 @@ function createWasmRingHostTable(forceMessagePortRing: boolean): WasmRingHostTab
           port: entry.port,
           cap: entry.cap,
           elemSize: entry.elemSize,
-          initialBuf: initBytes.buffer,
+          initialBuf: initBuf,
           initialCount: count,
           initialUnacked: entry.unacked,
         };
@@ -1308,7 +1284,6 @@ function buildWasmInstanceRuntime(
           u8.fill(0, srcPtr, srcPtr + payloadSize);
         }
         const ownedAllocs = Number(exports.triad_wasm_count_allocs_by_layout(hc.layoutId, boxPtr));
-        exports.triad_wasm_add_managed_handles(BigInt(ownedAllocs));
 
         const Ctor = handleCtors[hc.classId]!;
         const obj = new Ctor(ctorToken);
@@ -1334,6 +1309,7 @@ function buildWasmInstanceRuntime(
         (state as { root: WasmHandleState }).root = state;
         moduleHandleMap.set(obj, state);
         finalizer.register(obj, state, state);
+        exports.triad_wasm_add_managed_handles(BigInt(ownedAllocs));
         return obj;
       };
 
@@ -1600,6 +1576,33 @@ function buildWasmInstanceRuntime(
 
       /* ---- Phase 2 Wasm Memory Write (zero JS getters; atomic move commit) ---- */
 
+      const NUM_WRITERS: Readonly<Record<NumType, (dv: DataView, ptr: number, v: unknown) => void>> = {
+        i8: (dv, p, v) => dv.setInt8(p, v as number),
+        i16: (dv, p, v) => dv.setInt16(p, v as number, true),
+        i32: (dv, p, v) => dv.setInt32(p, v as number, true),
+        u8: (dv, p, v) => dv.setUint8(p, v as number),
+        u16: (dv, p, v) => dv.setUint16(p, v as number, true),
+        u32: (dv, p, v) => dv.setUint32(p, v as number, true),
+        usize: (dv, p, v) => dv.setUint32(p, v as number, true),
+        i64: (dv, p, v) => dv.setBigInt64(p, v as bigint, true),
+        u64: (dv, p, v) => dv.setBigUint64(p, v as bigint, true),
+        f32: (dv, p, v) => dv.setFloat32(p, v as number, true),
+        f64: (dv, p, v) => dv.setFloat64(p, v as number, true),
+      };
+      const NUM_READERS: Readonly<Record<NumType, (dv: DataView, ptr: number) => unknown>> = {
+        i8: (dv, p) => dv.getInt8(p),
+        i16: (dv, p) => dv.getInt16(p, true),
+        i32: (dv, p) => dv.getInt32(p, true),
+        u8: (dv, p) => dv.getUint8(p),
+        u16: (dv, p) => dv.getUint16(p, true),
+        u32: (dv, p) => dv.getUint32(p, true),
+        usize: (dv, p) => dv.getUint32(p, true),
+        i64: (dv, p) => dv.getBigInt64(p, true),
+        u64: (dv, p) => dv.getBigUint64(p, true),
+        f32: (dv, p) => dv.getFloat32(p, true),
+        f64: (dv, p) => dv.getFloat64(p, true),
+      };
+
       const writeValidatedValue = (t: StrictType, ptr: number, validated: unknown): void => {
         const dv = getDv();
         switch (t.k) {
@@ -1615,39 +1618,8 @@ function buildWasmInstanceRuntime(
             dv.setUint8(ptr, validated ? 1 : 0);
             return;
           case "num":
-            switch (t.name) {
-              case "i8":
-                dv.setInt8(ptr, validated as number);
-                return;
-              case "i16":
-                dv.setInt16(ptr, validated as number, true);
-                return;
-              case "i32":
-                dv.setInt32(ptr, validated as number, true);
-                return;
-              case "u8":
-                dv.setUint8(ptr, validated as number);
-                return;
-              case "u16":
-                dv.setUint16(ptr, validated as number, true);
-                return;
-              case "u32":
-              case "usize":
-                dv.setUint32(ptr, validated as number, true);
-                return;
-              case "i64":
-                dv.setBigInt64(ptr, validated as bigint, true);
-                return;
-              case "u64":
-                dv.setBigUint64(ptr, validated as bigint, true);
-                return;
-              case "f32":
-                dv.setFloat32(ptr, validated as number, true);
-                return;
-              case "f64":
-                dv.setFloat64(ptr, validated as number, true);
-                return;
-            }
+            NUM_WRITERS[t.name](dv, ptr, validated);
+            return;
           case "strLitUnion":
             dv.setUint32(ptr, validated as number, true);
             return;
@@ -1659,27 +1631,22 @@ function buildWasmInstanceRuntime(
             dv.setUint32(ptr + meta[spec.genIdx]!, h.gen, true);
             return;
           }
-          case "arenaBuf": {
-            const spec = layoutMetaOf(t).spec as Extract<WasmLayoutMetaSpec, { readonly k: "arenaBuf" }>;
-            const b = validated as {
+          case "arenaBuf":
+          case "arenaMark": {
+            const spec = layoutMetaOf(t).spec as Extract<
+              WasmLayoutMetaSpec,
+              { readonly k: "arenaBuf" | "arenaMark" }
+            >;
+            const m = validated as {
               arenaId: number;
               offset: number;
-              length: number;
+              length?: number;
               depth: number;
               gen: bigint;
             };
-            dv.setUint32(ptr + meta[spec.arenaIdIdx]!, b.arenaId, true);
-            dv.setUint32(ptr + meta[spec.offsetIdx]!, b.offset, true);
-            dv.setUint32(ptr + meta[spec.lenIdx]!, b.length, true);
-            dv.setUint32(ptr + meta[spec.depthIdx]!, b.depth, true);
-            dv.setBigUint64(ptr + meta[spec.genIdx]!, b.gen, true);
-            return;
-          }
-          case "arenaMark": {
-            const spec = layoutMetaOf(t).spec as Extract<WasmLayoutMetaSpec, { readonly k: "arenaMark" }>;
-            const m = validated as { arenaId: number; offset: number; depth: number; gen: bigint };
             dv.setUint32(ptr + meta[spec.arenaIdIdx]!, m.arenaId, true);
             dv.setUint32(ptr + meta[spec.offsetIdx]!, m.offset, true);
+            if (spec.k === "arenaBuf") dv.setUint32(ptr + meta[spec.lenIdx]!, m.length!, true);
             dv.setUint32(ptr + meta[spec.depthIdx]!, m.depth, true);
             dv.setBigUint64(ptr + meta[spec.genIdx]!, m.gen, true);
             return;
@@ -1692,8 +1659,7 @@ function buildWasmInstanceRuntime(
           case "record": {
             if (t.k === "record" && !t.ownedStruct) {
               const spec = layoutMetaOf(t).spec as Extract<WasmLayoutMetaSpec, { readonly k: "record" }>;
-              const size = meta[spec.sizeIdx]!;
-              getU8().fill(0, ptr, ptr + size);
+              getU8().fill(0, ptr, ptr + meta[spec.sizeIdx]!);
               const fields = validated as unknown[];
               for (let i = 0; i < t.fields.length; i++) {
                 writeValidatedValue(t.fields[i]!.type, ptr + meta[spec.fieldOffsetIdxs[i]!]!, fields[i]);
@@ -1715,8 +1681,7 @@ function buildWasmInstanceRuntime(
           }
           case "option": {
             const spec = layoutMetaOf(t).spec as Extract<WasmLayoutMetaSpec, { readonly k: "option" }>;
-            const size = meta[spec.sizeIdx]!;
-            getU8().fill(0, ptr, ptr + size);
+            getU8().fill(0, ptr, ptr + meta[spec.sizeIdx]!);
             const opt = validated as { some: boolean; val?: unknown };
             if (opt.some) {
               getDv().setUint8(ptr + meta[spec.someIdx]!, 1);
@@ -1726,15 +1691,14 @@ function buildWasmInstanceRuntime(
           }
           case "result": {
             const spec = layoutMetaOf(t).spec as Extract<WasmLayoutMetaSpec, { readonly k: "result" }>;
-            const size = meta[spec.sizeIdx]!;
-            getU8().fill(0, ptr, ptr + size);
+            getU8().fill(0, ptr, ptr + meta[spec.sizeIdx]!);
             const res = validated as { tag: 1 | 2; val: unknown };
             getDv().setUint8(ptr + meta[spec.tagIdx]!, res.tag);
-            if (res.tag === 1) {
-              writeValidatedValue(t.ok, ptr + meta[spec.okIdx]!, res.val);
-            } else {
-              writeValidatedValue(t.err, ptr + meta[spec.errIdx]!, res.val);
-            }
+            writeValidatedValue(
+              res.tag === 1 ? t.ok : t.err,
+              ptr + meta[res.tag === 1 ? spec.okIdx : spec.errIdx]!,
+              res.val,
+            );
             return;
           }
           case "taggedUnion": {
@@ -1742,8 +1706,7 @@ function buildWasmInstanceRuntime(
               WasmLayoutMetaSpec,
               { readonly k: "taggedUnion" }
             >;
-            const size = meta[spec.sizeIdx]!;
-            getU8().fill(0, ptr, ptr + size);
+            getU8().fill(0, ptr, ptr + meta[spec.sizeIdx]!);
             const tu = validated as { vIdx: number; fields: unknown[] };
             getDv().setUint32(ptr + meta[spec.tagIdx]!, tu.vIdx + 1, true);
             const variant = t.variants[tu.vIdx]!;
@@ -1760,6 +1723,34 @@ function buildWasmInstanceRuntime(
 
       /* ---- Wasm -> JS Marshaler (drops remaining un-transferred owned fields on OOM) ---- */
 
+      const withOwnedDrop = <R>(t: StrictType, id: number, ptr: number, fn: () => R): R => {
+        const owned = isOwnedStrictType(t);
+        try {
+          return fn();
+        } catch (e) {
+          if (owned) exports.triad_wasm_drop_by_layout(id, ptr);
+          throw e;
+        }
+      };
+
+      const readFieldsObj = (
+        fields: readonly StrictField[],
+        offsetIdxs: readonly number[],
+        ptr: number,
+      ): Record<string, unknown> => {
+        const obj: Record<string, unknown> = {};
+        for (let i = 0; i < fields.length; i++) {
+          const f = fields[i]!;
+          Object.defineProperty(obj, f.name, {
+            value: readWasmValue(f.type, ptr + meta[offsetIdxs[i]!]!),
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        }
+        return obj;
+      };
+
       const readWasmValue = (t: StrictType, ptr: number): unknown => {
         const dv = getDv();
         switch (t.k) {
@@ -1773,29 +1764,7 @@ function buildWasmInstanceRuntime(
           case "bool":
             return dv.getUint8(ptr) !== 0;
           case "num":
-            switch (t.name) {
-              case "i8":
-                return dv.getInt8(ptr);
-              case "i16":
-                return dv.getInt16(ptr, true);
-              case "i32":
-                return dv.getInt32(ptr, true);
-              case "u8":
-                return dv.getUint8(ptr);
-              case "u16":
-                return dv.getUint16(ptr, true);
-              case "u32":
-              case "usize":
-                return dv.getUint32(ptr, true);
-              case "i64":
-                return dv.getBigInt64(ptr, true);
-              case "u64":
-                return dv.getBigUint64(ptr, true);
-              case "f32":
-                return dv.getFloat32(ptr, true);
-              case "f64":
-                return dv.getFloat64(ptr, true);
-            }
+            return NUM_READERS[t.name](dv, ptr);
           case "strLit":
             return t.value;
           case "strLitUnion": {
@@ -1811,26 +1780,21 @@ function buildWasmInstanceRuntime(
               gen: dv.getUint32(ptr + meta[spec.genIdx]!, true),
             };
           }
-          case "arenaBuf": {
-            const spec = layoutMetaOf(t).spec as Extract<WasmLayoutMetaSpec, { readonly k: "arenaBuf" }>;
-            return {
-              __triadArenaBuf: true,
-              arenaId: dv.getUint32(ptr + meta[spec.arenaIdIdx]!, true),
-              offset: dv.getUint32(ptr + meta[spec.offsetIdx]!, true),
-              length: dv.getUint32(ptr + meta[spec.lenIdx]!, true),
-              depth: dv.getUint32(ptr + meta[spec.depthIdx]!, true),
-              gen: dv.getBigUint64(ptr + meta[spec.genIdx]!, true),
-            };
-          }
+          case "arenaBuf":
           case "arenaMark": {
-            const spec = layoutMetaOf(t).spec as Extract<WasmLayoutMetaSpec, { readonly k: "arenaMark" }>;
-            return {
-              __triadArenaMark: true,
+            const spec = layoutMetaOf(t).spec as Extract<
+              WasmLayoutMetaSpec,
+              { readonly k: "arenaBuf" | "arenaMark" }
+            >;
+            const base = {
               arenaId: dv.getUint32(ptr + meta[spec.arenaIdIdx]!, true),
               offset: dv.getUint32(ptr + meta[spec.offsetIdx]!, true),
               depth: dv.getUint32(ptr + meta[spec.depthIdx]!, true),
               gen: dv.getBigUint64(ptr + meta[spec.genIdx]!, true),
             };
+            return spec.k === "arenaBuf"
+              ? { __triadArenaBuf: true, ...base, length: dv.getUint32(ptr + meta[spec.lenIdx]!, true) }
+              : { __triadArenaMark: true, ...base };
           }
           case "vec":
           case "pool":
@@ -1841,45 +1805,23 @@ function buildWasmInstanceRuntime(
             if (t.k === "record" && !t.ownedStruct) {
               const { id, spec } = layoutMetaOf(t);
               const rSpec = spec as Extract<WasmLayoutMetaSpec, { readonly k: "record" }>;
-              const owned = isOwnedStrictType(t);
-              const obj: Record<string, unknown> = {};
-              try {
-                for (let i = 0; i < t.fields.length; i++) {
-                  const f = t.fields[i]!;
-                  Object.defineProperty(obj, f.name, {
-                    value: readWasmValue(f.type, ptr + meta[rSpec.fieldOffsetIdxs[i]!]!),
-                    writable: true,
-                    enumerable: true,
-                    configurable: true,
-                  });
-                }
-                return obj;
-              } catch (e) {
-                if (owned) exports.triad_wasm_drop_by_layout(id, ptr);
-                throw e;
-              }
+              return withOwnedDrop(t, id, ptr, () => readFieldsObj(t.fields, rSpec.fieldOffsetIdxs, ptr));
             }
             return wrapRootHandle(handleClassOf(t), ptr);
           }
           case "option": {
             const { id, spec } = layoutMetaOf(t);
             const oSpec = spec as Extract<WasmLayoutMetaSpec, { readonly k: "option" }>;
-            const some = dv.getUint8(ptr + meta[oSpec.someIdx]!) !== 0;
-            if (!some) return t.nullish === "null" ? null : undefined;
-            const owned = isOwnedStrictType(t);
-            try {
-              return readWasmValue(t.inner, ptr + meta[oSpec.valIdx]!);
-            } catch (e) {
-              if (owned) exports.triad_wasm_drop_by_layout(id, ptr);
-              throw e;
+            if (dv.getUint8(ptr + meta[oSpec.someIdx]!) === 0) {
+              return t.nullish === "null" ? null : undefined;
             }
+            return withOwnedDrop(t, id, ptr, () => readWasmValue(t.inner, ptr + meta[oSpec.valIdx]!));
           }
           case "result": {
             const { id, spec } = layoutMetaOf(t);
             const rSpec = spec as Extract<WasmLayoutMetaSpec, { readonly k: "result" }>;
             const tag = dv.getUint8(ptr + meta[rSpec.tagIdx]!);
-            const owned = isOwnedStrictType(t);
-            try {
+            return withOwnedDrop(t, id, ptr, () => {
               if (tag === 1 && t.ok.k !== "never") {
                 return { kind: "ok", value: readWasmValue(t.ok, ptr + meta[rSpec.okIdx]!) };
               }
@@ -1887,10 +1829,7 @@ function buildWasmInstanceRuntime(
                 return { kind: "err", error: readWasmValue(t.err, ptr + meta[rSpec.errIdx]!) };
               }
               return throwTrap("T006", "uninitialized Result value");
-            } catch (e) {
-              if (owned) exports.triad_wasm_drop_by_layout(id, ptr);
-              throw e;
-            }
+            });
           }
           case "taggedUnion": {
             const { id, spec } = layoutMetaOf(t);
@@ -1900,25 +1839,9 @@ function buildWasmInstanceRuntime(
               return throwTrap("T006", "uninitialized tagged union value");
             }
             const vIdx = tag - 1;
-            const variant = t.variants[vIdx]!;
-            const offs = tuSpec.variantFieldOffsetIdxs[vIdx]!;
-            const owned = isOwnedStrictType(t);
-            const obj: Record<string, unknown> = {};
-            try {
-              for (let i = 0; i < variant.fields.length; i++) {
-                const f = variant.fields[i]!;
-                Object.defineProperty(obj, f.name, {
-                  value: readWasmValue(f.type, ptr + meta[offs[i]!]!),
-                  writable: true,
-                  enumerable: true,
-                  configurable: true,
-                });
-              }
-              return obj;
-            } catch (e) {
-              if (owned) exports.triad_wasm_drop_by_layout(id, ptr);
-              throw e;
-            }
+            return withOwnedDrop(t, id, ptr, () =>
+              readFieldsObj(t.variants[vIdx]!.fields, tuSpec.variantFieldOffsetIdxs[vIdx]!, ptr),
+            );
           }
           default:
             return undefined;
@@ -1941,6 +1864,53 @@ function buildWasmInstanceRuntime(
         if (!h) return "[TriadHandle]";
         return `[${h.label}${h.ctx.isHandleValid(h) ? "" : "(disposed)"}]`;
       }
+
+      /* ---- Shared Vec / Slice Helpers ---- */
+
+      const readVecBacking = (
+        payloadPtr: number,
+        vecLayoutId: number,
+      ): { readonly dataPtr: number; readonly len: number } => {
+        const vSpec = schema.layouts[vecLayoutId] as Extract<WasmLayoutMetaSpec, { readonly k: "vec" }>;
+        const dv = getDv();
+        return {
+          dataPtr: dv.getUint32(payloadPtr + meta[vSpec.dataIdx]!, true) >>> 0,
+          len: dv.getUint32(payloadPtr + meta[vSpec.lenIdx]!, true) >>> 0,
+        };
+      };
+
+      const unwrapSrcSlice = (
+        rawSrc: unknown,
+        slHc: WasmHandleClassSchema,
+        vecHc: WasmHandleClassSchema,
+        elemSz: number,
+      ): { readonly dataPtr: number; readonly len: number } => {
+        const sh = unwrapHandle(rawSrc);
+        if (!sh) return throwTrap("T003", "expected Slice or Vec handle");
+        if (sh.ctx !== ctx) {
+          return throwTrap("T008", "native handle belongs to a different instance");
+        }
+        if (
+          sh.kind === "slice" &&
+          sh.layoutId === slHc.layoutId &&
+          classCompat(sh.classId, slHc.classId)
+        ) {
+          const sl = resolveSlice(sh, vecHc.layoutId, elemSz);
+          if (!sl) return throwTrap("T008", "use of invalidated Slice handle");
+          return sl;
+        }
+        if (
+          sh.kind === "vec" &&
+          sh.layoutId === vecHc.layoutId &&
+          classCompat(sh.classId, vecHc.classId)
+        ) {
+          if (!isHandleValid(sh) || !hasLiveBacking(sh)) {
+            return throwTrap("T008", "use of moved or disposed Vec handle");
+          }
+          return readVecBacking(sh.payloadPtr, vecHc.layoutId);
+        }
+        return throwTrap("T003", "Slice/Vec element type mismatch");
+      };
 
       /* ---- Define Per-Class Handle Constructors & Prototype Methods ---- */
 
@@ -2052,255 +2022,74 @@ function buildWasmInstanceRuntime(
         };
 
         const t = hc.ty;
-        const unwrapSrcSlice = (
-          rawSrc: unknown,
-          slHc: WasmHandleClassSchema,
-          vecHc: WasmHandleClassSchema,
-          elemSz: number,
-        ): { readonly dataPtr: number; readonly len: number } => {
-          const sh = unwrapHandle(rawSrc);
-          if (!sh) return throwTrap("T003", "expected Slice or Vec handle");
-          if (sh.ctx !== ctx) {
-            return throwTrap("T008", "native handle belongs to a different instance");
-          }
-          if (
-            sh.kind === "slice" &&
-            sh.layoutId === slHc.layoutId &&
-            classCompat(sh.classId, slHc.classId)
-          ) {
-            const sl = resolveSlice(sh, vecHc.layoutId, elemSz);
-            if (!sl) return throwTrap("T008", "use of invalidated Slice handle");
-            return sl;
-          }
-          if (
-            sh.kind === "vec" &&
-            sh.layoutId === vecHc.layoutId &&
-            classCompat(sh.classId, vecHc.classId)
-          ) {
-            if (!isHandleValid(sh) || !hasLiveBacking(sh)) {
-              return throwTrap("T008", "use of moved or disposed Vec handle");
-            }
-            const vSpec = schema.layouts[vecHc.layoutId] as Extract<
-              WasmLayoutMetaSpec,
-              { readonly k: "vec" }
-            >;
-            const dv = getDv();
-            return {
-              dataPtr: dv.getUint32(sh.payloadPtr + meta[vSpec.dataIdx]!, true) >>> 0,
-              len: dv.getUint32(sh.payloadPtr + meta[vSpec.lenIdx]!, true) >>> 0,
-            };
-          }
-          return throwTrap("T003", "Slice/Vec element type mismatch");
-        };
 
-        if (t.k === "vec") {
-          const vecSpec = schema.layouts[hc.layoutId] as Extract<WasmLayoutMetaSpec, { readonly k: "vec" }>;
-          const dataOff = meta[vecSpec.dataIdx]!;
-          const lenOff = meta[vecSpec.lenIdx]!;
+        if (t.k === "vec" || t.k === "slice") {
+          const isVec = t.k === "vec";
+          const vecHc = isVec ? hc : handleClassOf(vecT(t.elem));
+          const slHc = isVec ? schema.handleClasses[hc.sliceClassId!]! : hc;
+          const vecSpec = schema.layouts[vecHc.layoutId] as Extract<WasmLayoutMetaSpec, { readonly k: "vec" }>;
           const capOff = meta[vecSpec.capIdx]!;
           const elemSize = meta[hc.elemSizeIdx!]!;
-          const optElemSize = meta[hc.optElemSizeIdx!]!;
-          const optElemTy = optionT(t.elem, "undefined");
-          const optSpec = layoutMetaOf(optElemTy).spec as Extract<WasmLayoutMetaSpec, { readonly k: "option" }>;
-          const optSomeOff = meta[optSpec.someIdx]!;
-          const slHc = schema.handleClasses[hc.sliceClassId!]!;
-          const pfx = `triad_wv_${hc.layoutId}`;
+          const vpfx = `triad_wv_${vecHc.layoutId}`;
           const spfx = `triad_ws_${slHc.layoutId}`;
-          const wGet = exports[`${pfx}_get`] as (vp: number, idx: number, rp: number) => void;
-          const wSet = exports[`${pfx}_set`] as (vp: number, idx: number, ep: number) => void;
-          const wFill = exports[`${pfx}_fill`] as (vp: number, ep: number) => void;
+          const opPfx = isVec ? vpfx : spfx;
+          const wGet = exports[`${opPfx}_get`] as (...args: number[]) => void;
+          const wSet = exports[`${opPfx}_set`] as (...args: number[]) => void;
+          const wFill = exports[`${opPfx}_fill`] as (...args: number[]) => void;
           const wCopyFrom = exports[`${spfx}_copy_from`] as (
             dp: number,
             dl: number,
             sp: number,
             sl: number,
           ) => void;
-          const wPush = exports[`${pfx}_push`] as (vp: number, ep: number) => void;
-          const wTryPush = exports[`${pfx}_try_push`] as (vp: number, ep: number) => number;
-          const wReserve = exports[`${pfx}_reserve`] as (vp: number, minCap: number) => void;
-          const wPop = exports[`${pfx}_pop`] as (vp: number, rp: number) => void;
-          const wSwapRemove = exports[`${pfx}_swap_remove`] as (
-            vp: number,
-            idx: number,
-            rp: number,
-          ) => void;
-          const wExtendFromSlice = exports[`${pfx}_extend_from_slice`] as (
-            vp: number,
-            sp: number,
-            sl: number,
-          ) => void;
-          const wClear = exports[`${pfx}_clear`] as (vp: number) => void;
           const validateElem = (rawVal: unknown): unknown => validateJsValue(t.elem, rawVal, null);
+          const checkRecv = isVec
+            ? (h: WasmHandleState): { readonly dataPtr: number; readonly len: number } => {
+                checkAlive(h);
+                return readVecBacking(h.payloadPtr, vecHc.layoutId);
+              }
+            : (h: WasmHandleState): { readonly dataPtr: number; readonly len: number } => {
+                const sl = resolveSlice(h, vecHc.layoutId, elemSize);
+                if (!sl) return throwTrap("T008", "use of invalidated Slice handle");
+                return sl;
+              };
 
-          defineGetter("length", checkAlive, (h) => getDv().getUint32(h.payloadPtr + lenOff, true));
-          defineGetter("capacity", checkAlive, (h) => getDv().getUint32(h.payloadPtr + capOff, true));
-          defineHandleMethod("get", checkAlive, validateU32, (h, idx) =>
+          defineGetter("length", checkRecv, (_h, sl) => sl.len);
+          if (isVec) {
+            defineGetter("capacity", checkAlive, (h) => getDv().getUint32(h.payloadPtr + capOff, true));
+          }
+          defineHandleMethod("get", checkRecv, validateU32, (h, idx) =>
             withScratch(elemSize, (retPtr) => {
-              wGet(h.payloadPtr, idx, retPtr);
+              if (isVec) wGet(h.payloadPtr, idx, retPtr);
+              else wGet(h.payloadPtr, h.sliceOffset, h.sliceLen, idx, retPtr);
               checkTrap();
               return readWasmValue(t.elem, retPtr);
             }),
           );
           defineHandleMethod(
             "set",
-            checkAlive,
+            checkRecv,
             (rawIdx: unknown, rawVal: unknown) => [validateU32(rawIdx), validateElem(rawVal)] as const,
             (h, [idx, val]) =>
               withScratch(elemSize, (valPtr) => {
                 writeValidatedValue(t.elem, valPtr, val);
-                wSet(h.payloadPtr, idx, valPtr);
+                if (isVec) wSet(h.payloadPtr, idx, valPtr);
+                else wSet(h.payloadPtr, h.sliceOffset, h.sliceLen, idx, valPtr);
                 checkTrap();
               }),
           );
-          defineHandleMethod("fill", checkAlive, validateElem, (h, val) =>
+          defineHandleMethod("fill", checkRecv, validateElem, (h, val) =>
             withScratch(elemSize, (valPtr) => {
               writeValidatedValue(t.elem, valPtr, val);
-              wFill(h.payloadPtr, valPtr);
-            }),
-          );
-          defineHandleMethod(
-            "copyFrom",
-            checkAlive,
-            (rawSrc: unknown) => unwrapSrcSlice(rawSrc, slHc, hc, elemSize),
-            (h, src) => {
-              const dv = getDv();
-              const dstPtr = dv.getUint32(h.payloadPtr + dataOff, true) >>> 0;
-              const dstLen = dv.getUint32(h.payloadPtr + lenOff, true) >>> 0;
-              wCopyFrom(dstPtr, dstLen, src.dataPtr, src.len);
-              checkTrap();
-            },
-          );
-          defineHandleMethod(
-            "borrowSlice",
-            checkAlive,
-            (rawStart: unknown, rawEnd: unknown) => [validateU32(rawStart), validateU32(rawEnd)] as const,
-            (h, [start, end], _, self) => {
-              const vLen = getDv().getUint32(h.payloadPtr + lenOff, true);
-              if (start > end || end > vLen) {
-                throwTrap("T002", "slice range out of bounds");
-              }
-              return wrapViewHandle(h, self, slHc, h.payloadPtr, start, end - start);
-            },
-          );
-          defineHandleMethod("push", checkAlive, validateElem, (h, val) =>
-            withScratch(elemSize, (valPtr) => {
-              writeValidatedValue(t.elem, valPtr, val);
-              wPush(h.payloadPtr, valPtr);
-              checkTrap();
-            }),
-          );
-          defineHandleMethod("tryPush", checkAlive, validateElem, (h, val) =>
-            withScratch(elemSize, (valPtr) => {
-              writeValidatedValue(t.elem, valPtr, val);
-              return wTryPush(h.payloadPtr, valPtr) !== 0;
-            }),
-          );
-          defineHandleMethod("reserve", checkAlive, validateU32, (h, minCap) => {
-            wReserve(h.payloadPtr, minCap);
-            checkTrap();
-          });
-          defineZeroArgMethod("pop", checkAlive, (h) => {
-            if (hc.isOptionElem) {
-              throwTrap("T003", "Vec<Option>.pop() is forbidden");
-            }
-            return withScratch(optElemSize, (retPtr) => {
-              wPop(h.payloadPtr, retPtr);
-              if (getDv().getUint8(retPtr + optSomeOff) !== 0) {
-                h.root.sliceEpoch = bumpEpoch(h.root.sliceEpoch);
-              }
-              return readWasmValue(optElemTy, retPtr);
-            });
-          });
-          defineHandleMethod("swapRemove", checkAlive, validateU32, (h, idx) =>
-            withScratch(elemSize, (retPtr) => {
-              wSwapRemove(h.payloadPtr, idx, retPtr);
-              checkTrap();
-              h.root.sliceEpoch = bumpEpoch(h.root.sliceEpoch);
-              return readWasmValue(t.elem, retPtr);
-            }),
-          );
-          defineHandleMethod(
-            "extendFromSlice",
-            checkAlive,
-            (rawSrc: unknown) => unwrapSrcSlice(rawSrc, slHc, hc, elemSize),
-            (h, src) => {
-              wExtendFromSlice(h.payloadPtr, src.dataPtr, src.len);
-              checkTrap();
-            },
-          );
-          defineZeroArgMethod("clear", checkAlive, (h) => {
-            wClear(h.payloadPtr);
-            h.root.sliceEpoch = bumpEpoch(h.root.sliceEpoch);
-          });
-        } else if (t.k === "slice") {
-          const elemSize = meta[hc.elemSizeIdx!]!;
-          const vecLayoutId = hc.vecLayoutId!;
-          const vecHc = handleClassOf(vecT(t.elem));
-          const pfx = `triad_ws_${hc.layoutId}`;
-          const wGet = exports[`${pfx}_get`] as (
-            vp: number,
-            off: number,
-            len: number,
-            idx: number,
-            rp: number,
-          ) => void;
-          const wSet = exports[`${pfx}_set`] as (
-            vp: number,
-            off: number,
-            len: number,
-            idx: number,
-            ep: number,
-          ) => void;
-          const wFill = exports[`${pfx}_fill`] as (
-            vp: number,
-            off: number,
-            len: number,
-            ep: number,
-          ) => void;
-          const wCopyFrom = exports[`${pfx}_copy_from`] as (
-            dp: number,
-            dl: number,
-            sp: number,
-            sl: number,
-          ) => void;
-          const validateElem = (rawVal: unknown): unknown => validateJsValue(t.elem, rawVal, null);
-
-          const checkSlice = (h: WasmHandleState): { readonly dataPtr: number; readonly len: number } => {
-            const sl = resolveSlice(h, vecLayoutId, elemSize);
-            if (!sl) return throwTrap("T008", "use of invalidated Slice handle");
-            return sl;
-          };
-
-          defineGetter("length", checkSlice, (_h, sl) => sl.len);
-          defineHandleMethod("get", checkSlice, validateU32, (h, idx) =>
-            withScratch(elemSize, (retPtr) => {
-              wGet(h.payloadPtr, h.sliceOffset, h.sliceLen, idx, retPtr);
-              checkTrap();
-              return readWasmValue(t.elem, retPtr);
-            }),
-          );
-          defineHandleMethod(
-            "set",
-            checkSlice,
-            (rawIdx: unknown, rawVal: unknown) => [validateU32(rawIdx), validateElem(rawVal)] as const,
-            (h, [idx, val]) =>
-              withScratch(elemSize, (valPtr) => {
-                writeValidatedValue(t.elem, valPtr, val);
-                wSet(h.payloadPtr, h.sliceOffset, h.sliceLen, idx, valPtr);
-                checkTrap();
-              }),
-          );
-          defineHandleMethod("fill", checkSlice, validateElem, (h, val) =>
-            withScratch(elemSize, (valPtr) => {
-              writeValidatedValue(t.elem, valPtr, val);
-              wFill(h.payloadPtr, h.sliceOffset, h.sliceLen, valPtr);
+              if (isVec) wFill(h.payloadPtr, valPtr);
+              else wFill(h.payloadPtr, h.sliceOffset, h.sliceLen, valPtr);
               checkTrap();
             }),
           );
           defineHandleMethod(
             "copyFrom",
-            checkSlice,
-            (rawSrc: unknown) => unwrapSrcSlice(rawSrc, hc, vecHc, elemSize),
+            checkRecv,
+            (rawSrc: unknown) => unwrapSrcSlice(rawSrc, slHc, vecHc, elemSize),
             (_h, src, dst) => {
               wCopyFrom(dst.dataPtr, dst.len, src.dataPtr, src.len);
               checkTrap();
@@ -2308,15 +2097,94 @@ function buildWasmInstanceRuntime(
           );
           defineHandleMethod(
             "borrowSlice",
-            checkSlice,
+            checkRecv,
             (rawStart: unknown, rawEnd: unknown) => [validateU32(rawStart), validateU32(rawEnd)] as const,
             (h, [start, end], sl, self) => {
               if (start > end || end > sl.len) {
                 throwTrap("T002", "slice range out of bounds");
               }
-              return wrapViewHandle(h, self, hc, h.payloadPtr, h.sliceOffset + start, end - start);
+              return wrapViewHandle(
+                h,
+                self,
+                slHc,
+                h.payloadPtr,
+                (isVec ? 0 : h.sliceOffset) + start,
+                end - start,
+              );
             },
           );
+          if (isVec) {
+            const optElemSize = meta[hc.optElemSizeIdx!]!;
+            const optElemTy = optionT(t.elem, "undefined");
+            const optSpec = layoutMetaOf(optElemTy).spec as Extract<WasmLayoutMetaSpec, { readonly k: "option" }>;
+            const optSomeOff = meta[optSpec.someIdx]!;
+            const wPush = exports[`${vpfx}_push`] as (vp: number, ep: number) => void;
+            const wTryPush = exports[`${vpfx}_try_push`] as (vp: number, ep: number) => number;
+            const wReserve = exports[`${vpfx}_reserve`] as (vp: number, minCap: number) => void;
+            const wPop = exports[`${vpfx}_pop`] as (vp: number, rp: number) => void;
+            const wSwapRemove = exports[`${vpfx}_swap_remove`] as (
+              vp: number,
+              idx: number,
+              rp: number,
+            ) => void;
+            const wExtendFromSlice = exports[`${vpfx}_extend_from_slice`] as (
+              vp: number,
+              sp: number,
+              sl: number,
+            ) => void;
+            const wClear = exports[`${vpfx}_clear`] as (vp: number) => void;
+
+            defineHandleMethod("push", checkAlive, validateElem, (h, val) =>
+              withScratch(elemSize, (valPtr) => {
+                writeValidatedValue(t.elem, valPtr, val);
+                wPush(h.payloadPtr, valPtr);
+                checkTrap();
+              }),
+            );
+            defineHandleMethod("tryPush", checkAlive, validateElem, (h, val) =>
+              withScratch(elemSize, (valPtr) => {
+                writeValidatedValue(t.elem, valPtr, val);
+                return wTryPush(h.payloadPtr, valPtr) !== 0;
+              }),
+            );
+            defineHandleMethod("reserve", checkAlive, validateU32, (h, minCap) => {
+              wReserve(h.payloadPtr, minCap);
+              checkTrap();
+            });
+            defineZeroArgMethod("pop", checkAlive, (h) => {
+              if (hc.isOptionElem) {
+                throwTrap("T003", "Vec<Option>.pop() is forbidden");
+              }
+              return withScratch(optElemSize, (retPtr) => {
+                wPop(h.payloadPtr, retPtr);
+                if (getDv().getUint8(retPtr + optSomeOff) !== 0) {
+                  h.root.sliceEpoch = bumpEpoch(h.root.sliceEpoch);
+                }
+                return readWasmValue(optElemTy, retPtr);
+              });
+            });
+            defineHandleMethod("swapRemove", checkAlive, validateU32, (h, idx) =>
+              withScratch(elemSize, (retPtr) => {
+                wSwapRemove(h.payloadPtr, idx, retPtr);
+                checkTrap();
+                h.root.sliceEpoch = bumpEpoch(h.root.sliceEpoch);
+                return readWasmValue(t.elem, retPtr);
+              }),
+            );
+            defineHandleMethod(
+              "extendFromSlice",
+              checkAlive,
+              (rawSrc: unknown) => unwrapSrcSlice(rawSrc, slHc, hc, elemSize),
+              (h, src) => {
+                wExtendFromSlice(h.payloadPtr, src.dataPtr, src.len);
+                checkTrap();
+              },
+            );
+            defineZeroArgMethod("clear", checkAlive, (h) => {
+              wClear(h.payloadPtr);
+              h.root.sliceEpoch = bumpEpoch(h.root.sliceEpoch);
+            });
+          }
         } else if (t.k === "pool") {
           const poolSpec = schema.layouts[hc.layoutId] as Extract<WasmLayoutMetaSpec, { readonly k: "pool" }>;
           const lenOff = meta[poolSpec.lenIdx]!;
@@ -2540,12 +2408,9 @@ function buildWasmInstanceRuntime(
           return throwTrap("T008", "use of moved or disposed Vec/Slice handle");
         }
         if (h.kind === "vec") {
-          const spec = schema.layouts[h.layoutId] as Extract<WasmLayoutMetaSpec, { readonly k: "vec" }>;
-          const dv = getDv();
-          const data = dv.getUint32(h.payloadPtr + meta[spec.dataIdx]!, true) >>> 0;
-          const len = dv.getUint32(h.payloadPtr + meta[spec.lenIdx]!, true) >>> 0;
-          if (data === 0) return throwTrap("T008", "use of moved or disposed Vec");
-          return { ptr: data, bytes: len * h.elemSize };
+          const v = readVecBacking(h.payloadPtr, h.layoutId);
+          if (v.dataPtr === 0) return throwTrap("T008", "use of moved or disposed Vec");
+          return { ptr: v.dataPtr, bytes: v.len * h.elemSize };
         }
         if (h.kind === "slice") {
           const hc = schema.handleClasses[h.classId]!;
@@ -2884,8 +2749,6 @@ function buildWasmInstanceRuntime(
       };
       /* ---- Consuming OwnedStruct Destructuring & Native Handle Transfer (Stage 3C) ---- */
 
-      const ARENA_HEADER_SIZE = 144;
-
       const consumeOwnedStructFn = (rawHandle: unknown): Record<string, unknown> => {
         const h = unwrapHandle(rawHandle);
         if (!h || h.kind !== "ownedStruct") {
@@ -2991,7 +2854,7 @@ function buildWasmInstanceRuntime(
           const offset = dv.getUint32(payloadPtr + meta[spec.offsetIdx]!, true) >>> 0;
           const depth = dv.getUint32(payloadPtr + meta[spec.depthIdx]!, true) >>> 0;
           const id = dv.getUint32(payloadPtr + meta[spec.idIdx]!, true) >>> 0;
-          const nbytes = ARENA_HEADER_SIZE + cap;
+          const nbytes = TRIAD_ARENA_HEADER_SIZE + cap;
           const ab = new ArrayBuffer(nbytes);
           if (bufPtr !== 0) {
             new Uint8Array(ab).set(u8.subarray(bufPtr, bufPtr + nbytes));
@@ -3161,7 +3024,7 @@ function buildWasmInstanceRuntime(
           const offset = validateU32(tok.offset);
           const depth = validateU32(tok.depth);
           const id = validateU32(tok.id);
-          const nbytes = ARENA_HEADER_SIZE + cap;
+          const nbytes = TRIAD_ARENA_HEADER_SIZE + cap;
           if (nbytes >= 4294967296) throwTrap("T006", "allocation size overflow");
           const ab = tok.buf;
           if (!(ab instanceof ArrayBuffer) || ab.byteLength < nbytes) {
@@ -3405,6 +3268,13 @@ function buildWasmInstanceRuntime(
               ownedAllocs,
               alive: true,
             };
+            const unwrapBoxThis = (self: unknown): WasmRtBoxState => {
+              const rState = typeof self === "object" && self !== null ? rtBoxMap.get(self) : undefined;
+              if (!rState || rState.kernelId !== ks.id) {
+                return throwTrap("T003", "expected RtAudioBox");
+              }
+              return rState;
+            };
             const boxObj: Record<string | symbol, unknown> = {
               get boxPtr(): bigint {
                 return 0n;
@@ -3412,17 +3282,17 @@ function buildWasmInstanceRuntime(
               get renderCAddr(): bigint {
                 return 0n;
               },
-              render(out: unknown, frames: unknown): void {
-                renderBoxState(bState, out, frames);
+              render(this: unknown, out: unknown, frames: unknown): void {
+                renderBoxState(unwrapBoxThis(this), out, frames);
               },
-              free(): void {
-                freeRtBox(bState);
+              free(this: unknown): void {
+                freeRtBox(unwrapBoxThis(this));
               },
-              dispose(): void {
-                freeRtBox(bState);
+              dispose(this: unknown): void {
+                freeRtBox(unwrapBoxThis(this));
               },
-              [Symbol.dispose](): void {
-                freeRtBox(bState);
+              [Symbol.dispose](this: unknown): void {
+                freeRtBox(unwrapBoxThis(this));
               },
             };
             Object.defineProperty(boxObj, NATIVE_HANDLE_SYMBOL, { value: true, enumerable: false });
@@ -3522,8 +3392,8 @@ function buildWasmInstanceRuntime(
           if (boxPtr === 0) {
             return throwTrap("T006", "out of memory");
           }
+          getU8().fill(0, boxPtr, boxPtr + payloadSize);
           try {
-            getU8().fill(0, boxPtr, boxPtr + payloadSize);
             for (let i = 0; i < recTy.fields.length; i++) {
               writeValidatedValue(
                 recTy.fields[i]!.type,
@@ -3533,6 +3403,7 @@ function buildWasmInstanceRuntime(
             }
             return wrapRootHandle(hc, boxPtr, boxPtr);
           } catch (err) {
+            exports.triad_wasm_drop_by_layout(hc.layoutId, boxPtr);
             exports.triad_wasm_free(boxPtr);
             throw err;
           }

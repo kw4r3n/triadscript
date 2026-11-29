@@ -297,6 +297,25 @@ function isCoreTypeNamed(ctx: StrictCheckContext, type: Type, names: ReadonlySet
 const CORE_PTR_NAMES = new Set(["Ptr", "ConstPtr"]);
 const CORE_CHANDLE_NAMES = new Set(["CHandle"]);
 const CORE_ARENA_NAMES = new Set(["Arena"]);
+const CORE_NATIVE_CONTAINER_NAMES = new Set([
+  "Vec",
+  "Slice",
+  "Pool",
+  "Arena",
+  "RingTx",
+  "RingRx",
+  "Ptr",
+  "ConstPtr",
+  "CHandle",
+  "Resource",
+]);
+
+function isCoreNamespaceType(ctx: StrictCheckContext, type: Type): boolean {
+  if (!ctx.ta.isModuleNamespaceType(type)) return false;
+  const sym = type.getSymbol();
+  const resolved = sym ? ctx.host.resolveAliased(sym) : undefined;
+  return resolved !== undefined && resolved.declarations.some((d) => ctx.host.isTriadCorePath(d.path));
+}
 
 function isDirectUsingInitializer(node: Node): boolean {
   const cur = unwrapParentParens(node);
@@ -349,6 +368,36 @@ function resolveStrictFnFromSymbol(sym: TsSymbol | undefined): ts.FunctionDeclar
   if (!fn) return undefined;
   const layer = getFunctionDeclLayer(fn);
   return layer === "strict" || layer === "rt" ? fn : undefined;
+}
+
+function resolveCalleeTargetSymbol(
+  ctx: StrictCheckContext,
+  callee: Node,
+  getRecvTy?: (recv: Node) => Type | undefined,
+): TsSymbol | undefined {
+  if (callee.kind === SyntaxKind.Identifier) {
+    return ctx.resolveSymbol(callee);
+  }
+  if (callee.kind === SyntaxKind.PropertyAccessExpression) {
+    const pa = callee as ts.PropertyAccessExpression;
+    const recv = unwrapParens(pa.expression);
+    const recvTsType = getRecvTy ? getRecvTy(recv) : ctx.host.getTypeAtLocation(recv);
+    if (recvTsType && ctx.ta.isModuleNamespaceType(recvTsType)) {
+      return ctx.resolveSymbol(pa);
+    }
+  } else if (callee.kind === SyntaxKind.ElementAccessExpression) {
+    const ea = callee as ts.ElementAccessExpression;
+    const memberName = getStaticStringLiteral(ea.argumentExpression);
+    if (memberName !== undefined) {
+      const recv = unwrapParens(ea.expression);
+      const recvTsType = getRecvTy ? getRecvTy(recv) : ctx.host.getTypeAtLocation(recv);
+      if (recvTsType && ctx.ta.isModuleNamespaceType(recvTsType)) {
+        const propSym = ctx.host.getPropertyOfType(recvTsType, memberName);
+        return propSym ? ctx.host.resolveAliased(propSym) : undefined;
+      }
+    }
+  }
+  return undefined;
 }
 
 function resolveManagedGenericCallArgs(
@@ -518,10 +567,7 @@ function inferManagedArgStrictType(
         if (recvTy.k === "vec" || recvTy.k === "slice") return sliceT(recvTy.elem);
       }
     }
-    const sym =
-      cCallee.kind === SyntaxKind.Identifier || cCallee.kind === SyntaxKind.PropertyAccessExpression
-        ? ctx.resolveSymbol(cCallee)
-        : undefined;
+    const sym = resolveCalleeTargetSymbol(ctx, cCallee);
     const fnD = resolveStrictFnFromSymbol(sym);
     if (fnD) {
       const fSig = parseFnSig(ctx, fnD, reportAt);
@@ -592,7 +638,7 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
       );
       blocked = true;
     }
-    if (!blocked) {
+    if (!blocked && verb !== "called") {
       ctx.managedStrictFnRefs.add(targetFn);
     }
     return blocked;
@@ -681,6 +727,38 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
     return false;
   };
 
+  const checkBlanketContainerOrCoreNs = (
+    containerTy: Type | undefined,
+    memberName: string | undefined,
+    reportNode: Node,
+    verb: "referenced" | "destructured",
+  ): boolean => {
+    if (!containerTy) return false;
+    if (memberName !== undefined && checkMemberOnType(containerTy, memberName, reportNode, verb)) {
+      return true;
+    }
+    // shortcut: blanket-reject non-call bracket accesses and destructuring on @triad/core namespace & native containers instead of tracking dynamic/alias keys; keep OwnedStruct/RingPair destructuring intact.
+    if (isCoreNamespaceType(ctx, containerTy)) {
+      ctx.emitStrict(
+        "E4001",
+        reportNode,
+        `'@triad/core' namespace cannot be ${verb === "destructured" ? "destructured" : "bracket-accessed without a direct call"} in managed code`,
+        { callerLayer: "managed" },
+      );
+      return true;
+    }
+    if (isCoreTypeNamed(ctx, containerTy, CORE_NATIVE_CONTAINER_NAMES)) {
+      ctx.emitStrict(
+        "E4001",
+        reportNode,
+        `Native container cannot be ${verb === "destructured" ? "destructured" : "bracket-accessed without a direct call"} in managed code`,
+        { callerLayer: "managed" },
+      );
+      return true;
+    }
+    return false;
+  };
+
   const walkDestructAssignPattern = (lhs: Node, containerTy: Type | undefined): void => {
     const inner = unwrapParens(lhs);
     if (
@@ -691,19 +769,26 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
       return;
     }
     if (inner.kind !== SyntaxKind.ObjectLiteralExpression || !containerTy) return;
-    for (const prop of (inner as ts.ObjectLiteralExpression).properties) {
+    const props = (inner as ts.ObjectLiteralExpression).properties;
+    if (props.length === 0) {
+      checkBlanketContainerOrCoreNs(containerTy, undefined, inner, "destructured");
+      return;
+    }
+    for (const prop of props) {
       if (prop.kind === SyntaxKind.ShorthandPropertyAssignment) {
         const sp = prop as ts.ShorthandPropertyAssignment;
         if (sp.name.kind !== SyntaxKind.Identifier) continue;
-        checkMemberOnType(containerTy, (sp.name as ts.Identifier).text, sp, "destructured");
+        checkBlanketContainerOrCoreNs(containerTy, (sp.name as ts.Identifier).text, sp, "destructured");
       } else if (prop.kind === SyntaxKind.PropertyAssignment) {
         const pa = prop as ts.PropertyAssignment;
         const propName = getStaticObjectLitPropKey(pa.name);
+        checkBlanketContainerOrCoreNs(containerTy, propName, pa, "destructured");
         if (!propName) continue;
-        checkMemberOnType(containerTy, propName, pa, "destructured");
         const propSym = ctx.host.getPropertyOfType(containerTy, propName);
         const propTy = propSym ? ctx.host.getDeclaredSymbolType(propSym) : undefined;
         walkDestructAssignPattern(pa.initializer, propTy);
+      } else {
+        checkBlanketContainerOrCoreNs(containerTy, undefined, prop, "destructured");
       }
     }
   };
@@ -825,67 +910,16 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
               }
             }
           }
-          const recvTyForPtr = getRecvTy(recv);
-          if (recvTyForPtr && isCoreTypeNamed(ctx, recvTyForPtr, CORE_PTR_NAMES)) {
-            ctx.noteUnsafeOp(call);
-            ctx.emitStrict(
-              "E4008",
-              call,
-              `'Ptr.${memberName}' requires '"use unsafe"' in a strict/rt function`,
-            );
+          if (checkMemberOnType(getRecvTy(recv), memberName, call, "called")) {
             walkManaged(recv);
             for (const arg of call.arguments) walkManaged(arg);
             return;
-          }
-          if (memberName === "get" && recvTyForPtr && isCoreTypeNamed(ctx, recvTyForPtr, CORE_CHANDLE_NAMES)) {
-            ctx.noteUnsafeOp(call);
-            ctx.emitStrict(
-              "E4008",
-              call,
-              "'CHandle.get()' requires '\"use unsafe\"' in a strict/rt function",
-            );
-            walkManaged(recv);
-            for (const arg of call.arguments) walkManaged(arg);
-            return;
-          }
-          if (
-            memberName === "alloc" ||
-            memberName === "view" ||
-            memberName === "mark" ||
-            memberName === "rewind" ||
-            memberName === "pop" ||
-            !isProp
-          ) {
-            const recvTy = getRecvTy(recv);
-            if (
-              memberName === "alloc" ||
-              memberName === "view" ||
-              memberName === "mark" ||
-              memberName === "rewind" ||
-              memberName === "pop" ||
-              (!isProp && recvTy && ctx.ta.isModuleNamespaceType(recvTy))
-            ) {
-              if (checkMemberOnType(recvTy, memberName, call, isProp ? "called" : "referenced")) {
-                walkManaged(recv);
-                for (const arg of call.arguments) walkManaged(arg);
-                return;
-              }
-            }
           }
         }
       }
 
       // Record managedCallTargets and trigger monomorphization on managed calls to strict/rt functions (direct or module-namespace).
-      let targetSym: TsSymbol | undefined;
-      if (callee.kind === SyntaxKind.Identifier) {
-        targetSym = ctx.resolveSymbol(callee);
-      } else if (isProp) {
-        const pa = callee as ts.PropertyAccessExpression;
-        const recvTsType = getRecvTy(unwrapParens(pa.expression));
-        if (recvTsType && ctx.ta.isModuleNamespaceType(recvTsType)) {
-          targetSym = ctx.resolveSymbol(pa);
-        }
-      }
+      const targetSym = resolveCalleeTargetSymbol(ctx, callee, getRecvTy);
       const targetFn = resolveStrictFnFromSymbol(targetSym);
       if (targetFn) {
         const targetLayer = getFunctionDeclLayer(targetFn) as "strict" | "rt";
@@ -988,8 +1022,8 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
     if (node.kind === SyntaxKind.ElementAccessExpression) {
       const ea = node as ts.ElementAccessExpression;
       const memberName = getStaticStringLiteral(ea.argumentExpression);
+      const recv = unwrapParens(ea.expression);
       if (memberName !== undefined) {
-        const recv = unwrapParens(ea.expression);
         const coreRecv =
           recv.kind === SyntaxKind.Identifier || recv.kind === SyntaxKind.PropertyAccessExpression
             ? ctx.resolveCoreName(recv)
@@ -1004,9 +1038,12 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
           );
           return;
         }
+      }
+      if (!isDirectCallCallee(ea)) {
         const recvTy = ctx.host.getTypeAtLocation(recv);
-        if (checkMemberOnType(recvTy, memberName, ea, "referenced")) {
+        if (checkBlanketContainerOrCoreNs(recvTy, memberName, ea, "referenced")) {
           walkManaged(recv);
+          walkManaged(ea.argumentExpression);
           return;
         }
       }
@@ -1141,14 +1178,17 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
         if (vd.initializer) containerTy = ctx.host.getTypeAtLocation(unwrapParens(vd.initializer));
       }
       if (containerTy) {
-        for (const el of obp.elements) {
-          const propName = el.propertyName
-            ? getStaticPropName(el.propertyName)
-            : el.name?.kind === SyntaxKind.Identifier
-              ? (el.name as ts.Identifier).text
-              : undefined;
-          if (!propName) continue;
-          checkMemberOnType(containerTy, propName, el, "destructured");
+        if (obp.elements.length === 0) {
+          checkBlanketContainerOrCoreNs(containerTy, undefined, obp, "destructured");
+        } else {
+          for (const el of obp.elements) {
+            const propName = el.propertyName
+              ? getStaticPropName(el.propertyName)
+              : !el.dotDotDotToken && el.name?.kind === SyntaxKind.Identifier
+                ? (el.name as ts.Identifier).text
+                : undefined;
+            checkBlanketContainerOrCoreNs(containerTy, propName, el, "destructured");
+          }
         }
       }
     }
@@ -1243,6 +1283,7 @@ export function runStrictChecks(params: StrictCheckParams): StrictCheckResult {
     isolateEntries: ctx.isolateEntries,
     rtAudioKernels: ctx.rtAudioKernels,
     moduleConstTypes: ctx.moduleConstCache,
+    moduleConstValues: ctx.moduleConstValues,
     errorFns: ctx.errorFns,
     unsafeOps: ctx.unsafeOps,
     ptrSizeOfs: ctx.ptrSizeOfs,

@@ -4,11 +4,14 @@ import { describe, expect, test } from "vitest";
 import {
   cFnName,
   checkFile as rawCheckFile,
+  checkFilesWithStrict,
   emitCCore,
+  emitManagedJs,
   lowerFileToIr as rawLowerFileToIr,
   lowerProgramToIr,
   type IrModule,
 } from "../src/index.ts";
+import { mapIrExpr, mapIrStmts } from "../src/ir-walk.ts";
 import { compileAndRunAsanC, useSharedTsSession } from "./helpers.ts";
 
 const { getSession, makeTempDir } = useSharedTsSession("triad-review-strict-ir-");
@@ -31,7 +34,7 @@ ${mainBodyC}
 }
 
 describe("Review regressions: strict-ir (H1-H5, M1-M7, L1-L4)", () => {
-  test("H1: switch case expressions track moves in strict-ownership and emit overwrite drops across non-const case tests in IR", () => {
+  test("H1: switch case expressions track moves in strict-ownership while rejecting non-const/fallthrough switch (E4002) and lowering constant i32()/grouped switch cleanly", () => {
     const dir = makeTempDir("triad-rev-h1-");
     const badFile = join(dir, "h1_bad.ts");
     writeFileSync(
@@ -49,7 +52,7 @@ export function moveInCaseExpr(alloc: Alloc, x: i32): i32 {
   const v = Vec.filled<i32>(alloc, 2, 1);
   switch (x) {
     case take(v):
-      return i32(v.length); // E3001: v was moved in this case's test expr
+      return i32(v.length); // E3001 + E4002
     case 99:
       return 0;
     default:
@@ -64,61 +67,63 @@ export function moveInEarlierCaseExprUsedLater(alloc: Alloc, x: i32): i32 {
     case take(v):
       return 1;
     case 5:
-      return i32(v.length); // E3001: sequential case test ran before case 5
+      return i32(v.length); // E3001
     default:
-      return i32(v.length); // E3001: all case tests ran before default
+      return i32(v.length); // E3001
   }
 }
 `,
     );
     const badRes = checkFile(badFile);
-    const e3001 = badRes.diagnostics.filter((d) => d.code === "E3001");
-    expect(e3001.length).toBe(3);
+    expect(badRes.diagnostics.filter((d) => d.code === "E3001").length).toBe(3);
+    expect(badRes.diagnostics.filter((d) => d.code === "E4002").length).toBe(2);
 
-    // End-to-end ASan/LSan verification: initially-dead `v` reassigned in multiple sequential non-const case tests must overwrite-drop.
+    // End-to-end ASan/LSan verification: valid constant switch with i32()/grouped empty case/terminating non-trailing default.
     const goodFile = join(dir, "h1_good.ts");
     writeFileSync(
       goodFile,
       `
-import { Vec, i32, type Alloc, type i32 as I32, type usize } from "@triad/core";
+import { Vec, i32, type Alloc, type i32 as I32 } from "@triad/core";
 
 function consume(v: Vec<I32>): I32 {
   "use owned";
   return i32(v.length);
 }
 
-function makeAndTag(len: usize, tag: I32): I32 {
-  "use owned";
-  return i32(len) + tag;
-}
+const CASE_TEN: I32 = 10;
 
-export function nonConstCaseOverwrite(alloc: Alloc, x: I32): I32 {
+export function constSwitchOwned(alloc: Alloc, x: I32): I32 {
   "use owned";
   let v = Vec.create<I32>(alloc, 1);
   consume(v);
-  let y: I32 = 10;
   switch (x) {
-    case makeAndTag((v = Vec.filled<I32>(alloc, 3, 1)).length, y):
+    case i32(1):
+      v = Vec.filled<I32>(alloc, 3, 1);
       return i32(v.length);
-    case makeAndTag((v = Vec.filled<I32>(alloc, 7, 2)).length, y + 1):
-      return i32(v.length);
+    case 2:
+    case CASE_TEN:
+      v = Vec.filled<I32>(alloc, 5, 1);
+      break;
     default:
+      v = Vec.filled<I32>(alloc, 7, 2);
       return i32(v.length);
   }
+  return i32(v.length);
 }
 `,
     );
     const { diagnostics, ir } = lowerFileToIr(goodFile);
     expect(diagnostics).toEqual([]);
     expect(ir).toBeDefined();
-    const fnName = cFnName(ir!.fns.find((f) => f.sourceName === "nonConstCaseOverwrite")!.name);
+    const fnName = cFnName(ir!.fns.find((f) => f.sourceName === "constSwitchOwned")!.name);
     const out = runAsanHarness(
       dir,
       "h1_asan",
       ir!,
       `
-  assert(${fnName}(&ctx, 0u, 13) == 3 && ctx.trap_code == 0 && ctx.live_allocs == 0);
-  assert(${fnName}(&ctx, 0u, 18) == 7 && ctx.trap_code == 0 && ctx.live_allocs == 0);
+  assert(${fnName}(&ctx, 0u, 1) == 3 && ctx.trap_code == 0 && ctx.live_allocs == 0);
+  assert(${fnName}(&ctx, 0u, 2) == 5 && ctx.trap_code == 0 && ctx.live_allocs == 0);
+  assert(${fnName}(&ctx, 0u, 10) == 5 && ctx.trap_code == 0 && ctx.live_allocs == 0);
   assert(${fnName}(&ctx, 0u, 99) == 7 && ctx.trap_code == 0 && ctx.live_allocs == 0);
 `,
     );
@@ -414,6 +419,7 @@ export function m7SwitchTrailingEmpty(alloc: Alloc, x: I32): I32 {
   switch (x) {
     default:
       v = Vec.filled<I32>(alloc, 6, 3);
+      break;
     case 1:
   }
   return 1;
@@ -734,4 +740,506 @@ export function returnBranchKeepsIncNarrow(flag: boolean): I32 {
     );
     expect(out).toBe("OK");
   }, 30_000);
+
+  test("Tier 1 #1: OwnedStruct structural width subtyping emits E4002 (incl. Ref/Mut/Result/Option/nested Mut) without breaking single-variant taggedUnion promotion", () => {
+    const dir = makeTempDir("triad-t1-os-width-");
+    const badFile = join(dir, "owned_width_bad.ts");
+    writeFileSync(
+      badFile,
+      `
+import { OwnedStruct, Result, Vec, i32, type Alloc, type Mut, type OwnedStruct as OS, type Ref, type i32 as I32 } from "@triad/core";
+
+type Wide = OS<{ x: I32; v: Vec<I32> }>;
+type Narrow = OS<{ x: I32 }>;
+type NestedWide = OS<{ inner: Wide }>;
+type NestedNarrow = OS<{ inner: Narrow }>;
+
+function takeVal(s: Narrow): I32 { "use owned"; return s.x; }
+function takeRef(s: Ref<Narrow>): I32 { "use owned"; return s.x; }
+function takeMut(s: Mut<Narrow>): I32 { "use owned"; return s.x; }
+function takeOpt(s: Narrow | undefined): I32 { "use owned"; return s !== undefined ? s.x : 0; }
+function takeMutNested(s: Mut<NestedNarrow>): I32 { "use owned"; return s.inner.x; }
+
+export function badDirectAssign(alloc: Alloc): I32 {
+  "use owned";
+  const w: Wide = OwnedStruct.create({ x: 1, v: Vec.create<I32>(alloc, 1) });
+  const n: Narrow = w;
+  return n.x;
+}
+
+export function badDirectCall(alloc: Alloc): I32 {
+  "use owned";
+  const w: Wide = OwnedStruct.create({ x: 2, v: Vec.create<I32>(alloc, 1) });
+  return takeVal(w);
+}
+
+export function badRefCall(alloc: Alloc): I32 {
+  "use owned";
+  const w: Wide = OwnedStruct.create({ x: 3, v: Vec.create<I32>(alloc, 1) });
+  return takeRef(w);
+}
+
+export function badMutCall(alloc: Alloc): I32 {
+  "use owned";
+  const w: Wide = OwnedStruct.create({ x: 4, v: Vec.create<I32>(alloc, 1) });
+  return takeMut(w);
+}
+
+export function badOptDirect(alloc: Alloc): I32 {
+  "use owned";
+  const w: Wide = OwnedStruct.create({ x: 5, v: Vec.create<I32>(alloc, 1) });
+  return takeOpt(w);
+}
+
+export function badOptWrap(opt: Wide | undefined): I32 {
+  "use owned";
+  const n: Narrow | undefined = opt;
+  return n !== undefined ? n.x : 0;
+}
+
+export function badResultOk(alloc: Alloc): Result<Narrow, I32> {
+  "use owned";
+  const w: Wide = OwnedStruct.create({ x: 6, v: Vec.create<I32>(alloc, 1) });
+  const r = Result.ok<Wide>(w);
+  return r;
+}
+
+export function badResultBranch(r: Result<Wide, I32>): Result<Narrow, I32> {
+  "use owned";
+  if (r.kind === "ok") return r;
+  return Result.err(i32(1));
+}
+
+export function badMutNested(alloc: Alloc): I32 {
+  "use owned";
+  const nw: NestedWide = OwnedStruct.create({ inner: OwnedStruct.create({ x: 7, v: Vec.create<I32>(alloc, 1) }) });
+  return takeMutNested(nw);
+}
+`,
+    );
+    const badRes = checkFile(badFile);
+    expect(badRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    expect(badRes.diagnostics.filter((d) => d.code === "E2005")).toEqual([]);
+    expect(badRes.diagnostics.filter((d) => d.code === "E4002")).toHaveLength(9);
+
+    const okFile = join(dir, "plain_promote_ok.ts");
+    writeFileSync(
+      okFile,
+      `
+import { type i32 as I32 } from "@triad/core";
+
+type Ev =
+  | { readonly kind: "a"; readonly x: I32 }
+  | { readonly kind: "b"; readonly y: I32 };
+
+function takeEv(ev: Ev): I32 {
+  "use rt";
+  return ev.kind === "a" ? ev.x : ev.y;
+}
+
+export function okPromote(): I32 {
+  "use rt";
+  const single: { readonly kind: "a"; readonly x: I32 } = { kind: "a", x: 10 };
+  return takeEv(single);
+}
+`,
+    );
+    expect(checkFile(okFile).diagnostics).toEqual([]);
+  });
+
+  test("Tier 1 #2: coerceExpr strips excess fields when narrowing record or taggedUnion while preserving side effects under ASan", () => {
+    const dir = makeTempDir("triad-t1-coerce-rec-");
+    const file = join(dir, "coerce_rec.ts");
+    writeFileSync(
+      file,
+      `
+import { i32, type i32 as I32 } from "@triad/core";
+
+type SmallRec = { readonly a: I32 };
+type WideRec = { readonly a: I32; readonly extra: I32 };
+type Ev =
+  | { readonly kind: "a"; readonly x: I32 }
+  | { readonly kind: "b"; readonly y: I32 };
+type WideEvA = { readonly kind: "a"; readonly x: I32; readonly extra: I32 };
+type WideEvB = { readonly kind: "b"; readonly y: I32; readonly extra: I32 };
+
+function takeSmall(r: SmallRec): I32 {
+  "use rt";
+  return r.a;
+}
+
+function takeEv(ev: Ev): I32 {
+  "use rt";
+  switch (ev.kind) {
+    case "a":
+      return ev.x;
+    case "b":
+      return ev.y;
+  }
+}
+
+function bump(v: I32): I32 {
+  "use rt";
+  return v + i32(1);
+}
+
+export function testCoerceWideRecord(): I32 {
+  "use rt";
+  const rWide: WideRec = { a: 20, extra: 99 };
+  const r: SmallRec = rWide;
+  const evWide: WideEvA = { kind: "a", x: 30, extra: bump(4) };
+  const ev: Ev = evWide;
+  let side: I32 = 1;
+  const ordWide: WideRec = { a: side, extra: (side = 50) };
+  const ord: SmallRec = ordWide;
+  const k: "a" = "a";
+  const evVarKindWide: WideEvA = { kind: k, x: 40, extra: 7 };
+  const evVarKind: Ev = evVarKindWide;
+  const wideVar: WideEvB = { kind: "b", y: i32(5), extra: i32(9) };
+  const directLit: Ev = { kind: k, x: i32(10) };
+  return takeSmall(r) + takeEv(ev) + ord.a + side + takeEv(evVarKind) + takeEv(wideVar) + takeEv(directLit);
+}
+`,
+    );
+    const { diagnostics, ir } = lowerFileToIr(file);
+    expect(diagnostics).toEqual([]);
+    expect(ir).toBeDefined();
+    const fnName = cFnName(ir!.fns.find((f) => f.sourceName === "testCoerceWideRecord")!.name);
+    // 20 + 30 + 1 + 50 + 40 + 5 + 10 = 156
+    const out = runAsanHarness(dir, "t1_coerce_asan", ir!, `  assert(${fnName}(&ctx) == 156 && ctx.trap_code == 0);`);
+    expect(out).toBe("OK");
+  }, 30_000);
+
+  test("Tier 1 #3: unannotated strict/rt functions record VOID_T on empty 'return;' and reject inconsistent value returns with E4002", () => {
+    const dir = makeTempDir("triad-t1-empty-ret-");
+    const badFile = join(dir, "empty_ret_bad.ts");
+    writeFileSync(
+      badFile,
+      `
+import { i32 } from "@triad/core";
+
+export function emptyThenVal(flag: boolean) {
+  "use rt";
+  if (flag) return;
+  return i32(1);
+}
+
+export function valThenEmpty(flag: boolean) {
+  "use rt";
+  if (flag) return i32(2);
+  return;
+}
+
+export function emptyThenUndefined(flag: boolean) {
+  "use rt";
+  if (flag) return;
+  return undefined;
+}
+`,
+    );
+    const badRes = checkFile(badFile);
+    expect(badRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    expect(badRes.diagnostics.filter((d) => d.code === "E4002")).toHaveLength(3);
+
+    const okFile = join(dir, "empty_ret_ok.ts");
+    writeFileSync(
+      okFile,
+      `
+import { Vec, i32, type Alloc, type i32 as I32 } from "@triad/core";
+
+export function onlyEmpty(flag: boolean) {
+  "use rt";
+  if (flag) return;
+  return;
+}
+
+export function voidExprAndEmpty(alloc: Alloc, flag: boolean) {
+  "use owned";
+  const v = Vec.create<I32>(alloc, 2);
+  if (flag) return v.push(i32(7));
+  return;
+}
+`,
+    );
+    const { diagnostics, ir } = lowerFileToIr(okFile);
+    expect(diagnostics).toEqual([]);
+    expect(ir).toBeDefined();
+    const f1 = cFnName(ir!.fns.find((f) => f.sourceName === "onlyEmpty")!.name);
+    const f2 = cFnName(ir!.fns.find((f) => f.sourceName === "voidExprAndEmpty")!.name);
+    const out = runAsanHarness(
+      dir,
+      "t1_empty_ret_asan",
+      ir!,
+      `  ${f1}(&ctx, true); ${f1}(&ctx, false);
+  ${f2}(&ctx, 0u, true); ${f2}(&ctx, 0u, false);
+  assert(ctx.trap_code == 0 && ctx.live_allocs == 0);`,
+    );
+    expect(out).toBe("OK");
+  }, 30_000);
+
+  test("Tier 1 #4: managed namespace bracket calls ns['strictFn'](...) register managedCallTargets (mono & generic) without false E4003", () => {
+    const dir = makeTempDir("triad-t1-ns-bracket-");
+    const libFile = join(dir, "lib.ts");
+    writeFileSync(
+      libFile,
+      `
+import { type i32 } from "@triad/core";
+
+export function addOne(x: i32): i32 {
+  "use rt";
+  return x + 1;
+}
+
+export function idStrict<T>(x: T): T {
+  "use rt";
+  return x;
+}
+
+export function unsafeRt(): void {
+  "use rt";
+  "use unsafe";
+}
+`,
+    );
+    const mainOk = join(dir, "main_ok.ts");
+    writeFileSync(
+      mainOk,
+      `
+import { i32 } from "@triad/core";
+import * as lib from "./lib.ts";
+
+export function run(): number {
+  return lib["addOne"](i32(4)) + lib["idStrict"](i32(10)) + lib["idStrict"]<i32>(i32(20));
+}
+`,
+    );
+    const session = getSession();
+    const checked = checkFilesWithStrict([mainOk], { session });
+    expect(checked.diagnostics).toEqual([]);
+    const strict = checked.strictByFile.get(mainOk)!;
+    expect(strict.managedCallTargets.size).toBe(3);
+    expect([...strict.managedCallTargets.values()].map((t) => t.irName)).toEqual([
+      "addOne",
+      "idStrict$i32",
+      "idStrict$i32",
+    ]);
+    expect(strict.managedStrictFnRefs.size).toBe(0);
+
+    const lowered = lowerProgramToIr([mainOk], { session });
+    expect(lowered.diagnostics).toEqual([]);
+    expect(lowered.ir).toBeDefined();
+    const emitted = emitManagedJs(checked.hostsByFile.get(mainOk)!, mainOk, {
+      native: {
+        specifier: "./__triad_native.mjs",
+        ir: lowered.ir!,
+        strict,
+      },
+    });
+    expect(emitted.code).toContain("idStrict$i32");
+
+    const mainBad = join(dir, "main_bad.ts");
+    writeFileSync(
+      mainBad,
+      `
+import * as lib from "./lib.ts";
+
+export function badBracketRef(): unknown {
+  lib["unsafeRt"]();
+  return lib["idStrict"];
+}
+`,
+    );
+    const badRes = checkFile(mainBad);
+    expect(badRes.diagnostics.some((d) => d.code === "E4001")).toBe(true);
+    expect(badRes.diagnostics.some((d) => d.code === "E4003")).toBe(true);
+  });
+
+  test("Tier 2: collectBranchPlaces removal, blanket core/container bracket & destructuring rejection, RingPair/OwnedStruct preservation, unified module consts, and switch subset rules", () => {
+    const dir = makeTempDir("triad-tier2-");
+    const libFile = join(dir, "lib.ts");
+    writeFileSync(
+      libFile,
+      `
+import { i32, type Alloc } from "@triad/core";
+export const CROSS_CAST: i32 = i32(7);
+export function addOne(x: i32): i32 {
+  "use rt";
+  return x + 1;
+}
+`,
+    );
+    const badFile = join(dir, "tier2_bad.ts");
+    writeFileSync(
+      badFile,
+      `
+import * as core from "@triad/core";
+import { OwnedStruct, Ring, Vec, i32, type Alloc, type Capability, type Mut, type Ref, type RingPair, type Slice, type i32 as I32 } from "@triad/core";
+import * as lib from "./lib.ts";
+
+interface CustomCap extends Capability { ping(): void; }
+declare function getCap(): CustomCap;
+function makeRing(alloc: Alloc): RingPair<I32> {
+  "use owned";
+  return Ring.create<I32>(alloc, 4);
+}
+
+export function badManagedBracketAndDestruct(alloc: Alloc, v: Ref<Vec<I32>>, s: Ref<Slice<I32>>, k: "f32" | "i32", kv: "push" | "pop"): unknown {
+  const c1 = core["f32"];
+  const c2 = core[k];
+  const { f32: fAlias } = core;
+  const { [k]: cDyn } = core;
+  const v1 = v["push"];
+  const v2 = v[kv];
+  const s1 = s["length"];
+  const { push } = v;
+  let len = 0;
+  ({ length: len } = s);
+  const okCoreCall = core["f32"](1);
+  const okNsCall = lib["addOne"](i32(2));
+  void alloc;
+  return [c1, c2, fAlias, cDyn, v1, v2, s1, push, len, okCoreCall, okNsCall];
+}
+
+export function okRingAndOwnedStructDestruct(alloc: Alloc, st: Ref<OwnedStruct<{ readonly x: I32; readonly y: I32 }>>): I32 {
+  using pair = makeRing(alloc);
+  const { tx, rx } = pair;
+  tx.dispose();
+  rx.dispose();
+  const { x, y } = st;
+  return i32(x + y);
+}
+
+export function badRtCapNoDoubleDiag(c: CustomCap, xs: readonly CustomCap[], fn: () => CustomCap): void {
+  "use rt";
+  void getCap();
+  void c;
+  void xs;
+  void fn;
+}
+
+export function badCollectBranchPlacesNoSecondary(flag: boolean, m1: Mut<Vec<I32>>, m2: Mut<Vec<I32>>): void {
+  "use owned";
+  (flag ? m1 : m2).copyFrom(m1);
+}
+`,
+    );
+    const badRes = checkFile(badFile);
+    expect(badRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    // 9 blanket E4001s (c1, c2, fAlias, cDyn, v1, v2, s1, { push }, { length: len }); okCoreCall + okNsCall + RingPair/OwnedStruct destructuring cleanly pass!
+    expect(badRes.diagnostics.filter((d) => d.code === "E4001").length).toBe(9);
+    // badRtCapNoDoubleDiag gets E4006 without spurious E4001/E4002/E4003 from strict checker.
+    expect(badRes.diagnostics.filter((d) => d.code === "E4006").length).toBeGreaterThanOrEqual(2);
+    expect(badRes.diagnostics.filter((d) => d.code === "E4002" || d.code === "E4003")).toEqual([]);
+    expect(badRes.diagnostics.filter((d) => d.code === "E3002" || d.code === "E3003")).toEqual([]);
+    // collectBranchPlaces removal: only E3008 emitted, zero secondary E3005/E3006.
+    expect(badRes.diagnostics.filter((d) => d.code === "E3008").length).toBe(1);
+    expect(badRes.diagnostics.filter((d) => d.code === "E3005" || d.code === "E3006")).toEqual([]);
+
+    const goodFile = join(dir, "tier2_good.ts");
+    writeFileSync(
+      goodFile,
+      `
+import { i32, type i32 as I32 } from "@triad/core";
+import { CROSS_CAST } from "./lib.ts";
+
+type EvA = { readonly kind: "a"; readonly v: I32 };
+type EvB = { readonly kind: "b"; readonly v: I32 };
+type EvC = { readonly kind: "c"; readonly w: I32 };
+type EvAB = EvA | EvB;
+type Ev = EvAB | EvC;
+
+const OPT_REC: { readonly opt: I32 | undefined } = { opt: 9 };
+
+export function tier2LowerOk(x: I32, a: I32 | undefined, c: I32 | null, sub: EvAB): I32 {
+  "use rt";
+  const widened: Ev = sub;
+  const optMatch: I32 = a === c ? 1 : 0;
+  let sw: I32 = 0;
+  switch (x) {
+    case i32(-1):
+    case CROSS_CAST:
+      sw = 10;
+      break;
+    default:
+      sw = 20;
+      break;
+  }
+  return widened.kind === "a" ? sw + optMatch + (OPT_REC.opt ?? 0) : sw + optMatch;
+}
+`,
+    );
+    const { diagnostics, ir } = lowerProgramToIr([goodFile]);
+    expect(diagnostics).toEqual([]);
+    expect(ir).toBeDefined();
+  });
+
+  test("Tier 3a: IrFn.leadingContractEnd metadata and mapIrExpr/mapIrStmts path traversal & reference identity", () => {
+    const dir = makeTempDir("triad-tier3a-");
+    const file = join(dir, "contract_walk.ts");
+    writeFileSync(
+      file,
+      `
+import { divTrunc, ensures, invariant, requires, type i32 } from "@triad/core";
+
+function guardPositive(x: i32): boolean {
+  "use rt";
+  return x > 0;
+}
+
+export function withLeading(x: i32, y: i32): i32 {
+  "use rt";
+  requires(x > 0 && guardPositive(x));
+  requires(y !== 0);
+  ensures((r: i32) => r >= 0);
+  let acc: i32 = divTrunc(x, y);
+  while (acc > 0) {
+    invariant(acc >= 0);
+    acc -= 1;
+  }
+  return acc;
+}
+
+export function withoutLeading(x: i32, y: i32): i32 {
+  "use rt";
+  const z: i32 = x + 1;
+  return divTrunc(z, y);
+}
+`,
+    );
+    const { diagnostics, ir } = lowerFileToIr(file);
+    expect(diagnostics).toEqual([]);
+    const fWith = ir!.fns.find((f) => f.sourceName === "withLeading")!;
+    const fWithout = ir!.fns.find((f) => f.sourceName === "withoutLeading")!;
+
+    expect(fWithout.leadingContractEnd).toBe(0);
+    expect(fWith.leadingContractEnd).toBeGreaterThanOrEqual(2);
+    const slice = fWith.body.slice(0, fWith.leadingContractEnd!);
+    expect(slice.some((s) => s.k === "requires")).toBe(true);
+    expect(slice.every((s) => s.k === "requires" || ("fromContract" in s && s.fromContract === true))).toBe(true);
+    expect(fWith.body[fWith.leadingContractEnd!]?.k).not.toBe("requires");
+
+    const seenPaths: string[] = [];
+    const sameBody = mapIrStmts(fWith.body, "s", {
+      onExpr: (e, path) => {
+        seenPaths.push(path);
+        return e;
+      },
+      onStmt: (s) => s,
+    });
+    expect(sameBody).toBe(fWith.body);
+    expect(seenPaths.some((p) => p.includes(".inv.0.c"))).toBe(true);
+
+    const rewritten = mapIrStmts(fWithout.body, "s", {
+      onExpr: (e, path) => (e.k === "bin" && path === "s.1.v" ? { ...e, checked: false } : e),
+    });
+    expect(rewritten).not.toBe(fWithout.body);
+    expect(rewritten[0]).toBe(fWithout.body[0]);
+    expect(rewritten[1]?.k === "return" && rewritten[1].value?.k === "bin" && rewritten[1].value.checked).toBe(false);
+    const exprOnly = mapIrExpr(
+      (fWithout.body[1] as { readonly k: "return"; readonly value: Parameters<typeof mapIrExpr>[0] }).value,
+      "s.1.v",
+      (e, path) => (e.k === "bin" && path === "s.1.v" ? { ...e, checked: false } : e),
+    );
+    expect(exprOnly.k === "bin" && exprOnly.checked).toBe(false);
+  });
 });

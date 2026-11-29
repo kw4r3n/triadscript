@@ -1,10 +1,22 @@
 // TypeNode, interface/alias hierarchy, module constant, signature resolution, and instantiated type validation for strict/rt.
 import { isAsyncFn, unwrapConstExpr, unwrapParens } from "./ast-utils.ts";
+import {
+  bindEagerTypeParams,
+  checkTypeExpansionCycle,
+  extractTypeAliasOrInterfaces,
+  isValidStrictOptionInner,
+  parsePropertySignatureHeader,
+  resolveBasicScalarOrLiteralTypeNode,
+  resolveCoreNumTypeName,
+  walkInterfaceHierarchyAst,
+  type TypeExpansionEntry,
+} from "./ast-type-resolve.ts";
 import { C_IDENT, isCAbiParamType, isCAbiReturnType } from "./cdecl.ts";
 import {
   ALLOWED_MATH_CONSTS,
   ALLOWED_NUMBER_CONSTS,
-  MAX_MONO_DEPTH,
+  MATH_CONST_VALUES,
+  NUMBER_CONST_VALUES,
   RESERVED_OWNED_STRUCT_PROPS,
   getFunctionDeclLayer,
   getFunctionDeclUnsafe,
@@ -12,10 +24,14 @@ import {
   getStaticPropName,
   isResultLikeRecord,
   isSimpleLiteralExpr,
+  parseLitValue,
+  type ModuleConstValue,
   type ParsedFnSig,
   type StrictCheckContext,
   type TypeResolveCtx,
 } from "./strict-context.ts";
+
+export { isValidStrictOptionInner as isValidOptionInner };
 import {
   ALLOC_T,
   ARENA_MARK_T,
@@ -24,6 +40,7 @@ import {
   ERR_T,
   F64_T,
   FFI_T,
+  I64_MAX,
   NEVER_T,
   NULL_T,
   NUM_TYPE_SET,
@@ -42,10 +59,12 @@ import {
   hasPtrStrictType,
   hasRawPtrStrictType,
   isAssignableStrictType,
+  isBigIntNum,
   isBorrowStrictType,
   isBorrowableStrictType,
   isCopyStrictType,
   isDisallowedResultPayloadStrictType,
+  isFloatNum,
   isNumericMismatch,
   isOwnedStrictType,
   isPtrTargetStrictType,
@@ -83,46 +102,48 @@ function resolveMembers(
   outFields: Map<string, StrictField>,
 ): boolean {
   for (const m of members) {
-    if (m.kind !== SyntaxKind.PropertySignature) {
-      ctx.emitStrict("E4002", tctx.reportNode, "Strict/rt records and structs cannot contain methods or index signatures");
+    const parsed = parsePropertySignatureHeader(m);
+    if (!parsed.ok) {
+      ctx.emitStrict(
+        "E4002",
+        tctx.reportNode,
+        parsed.reason === "not-property"
+          ? "Strict/rt records and structs cannot contain methods or index signatures"
+          : "Computed property names are not allowed in strict/rt records",
+      );
       return false;
     }
-    const ps = m as ts.PropertySignatureDeclaration;
-    const name = getStaticPropName(ps.name);
-    if (!name) {
-      ctx.emitStrict("E4002", tctx.reportNode, "Computed property names are not allowed in strict/rt records");
-      return false;
-    }
+    const { name, optional, readonly: isReadonly, type: propType, site: ps } = parsed.prop;
+    const propSite = getSourceFileOf(ps) === ctx.sf ? ps : tctx.reportNode;
     if (tctx.allowOwnedStructBody && RESERVED_OWNED_STRUCT_PROPS.has(name)) {
       ctx.emitStrict(
         "E4002",
-        getSourceFileOf(ps) === ctx.sf ? ps : tctx.reportNode,
+        propSite,
         `OwnedStruct field name '${name}' is reserved for native handle prototype methods`,
       );
       return false;
     }
-    if (ps.postfixToken?.kind === SyntaxKind.QuestionToken) {
+    if (optional) {
       ctx.emitStrict(
         "E4002",
-        getSourceFileOf(ps) === ctx.sf ? ps : tctx.reportNode,
+        propSite,
         `Optional property '${name}?' is not allowed in strict/rt; use '${name}: T | undefined'`,
       );
       return false;
     }
-    const isReadonly = !!ps.modifiers?.some((mod) => mod.kind === SyntaxKind.ReadonlyKeyword);
     if (!tctx.allowOwnedStructBody && !isReadonly) {
       ctx.emitStrict(
         "E4002",
-        getSourceFileOf(ps) === ctx.sf ? ps : tctx.reportNode,
+        propSite,
         `Plain strict/rt record property '${name}' must be 'readonly'; use OwnedStruct<T> for mutable structs`,
       );
       return false;
     }
-    if (!ps.type) {
+    if (!propType) {
       ctx.emitStrict("E4002", tctx.reportNode, `Property '${name}' in strict/rt requires an explicit type`);
       return false;
     }
-    const ft = resolveTypeNode(ctx, ps.type, {
+    const ft = resolveTypeNode(ctx, propType, {
       ...tctx,
       allowOwnedStructBody: false,
       allowVoid: false,
@@ -131,14 +152,15 @@ function resolveMembers(
       allowPtrFn: false,
       allowCType: false,
       allowResource: false,
-      reportNode: getSourceFileOf(ps.type) === ctx.sf ? ps.type : tctx.reportNode,
+      reportNode: getSourceFileOf(propType) === ctx.sf ? propType : tctx.reportNode,
     });
     if (ft.k === "error") return false;
+    const typeSite = getSourceFileOf(propType) === ctx.sf ? propType : tctx.reportNode;
     if (tctx.allowOwnedStructBody) {
       if (!isValidOwnedStructFieldType(ft)) {
         ctx.emitStrict(
           "E4002",
-          getSourceFileOf(ps.type) === ctx.sf ? ps.type : tctx.reportNode,
+          typeSite,
           `OwnedStruct field '${name}' has invalid type '${formatStrictType(ft)}'; only Copy or direct Owned types (Vec/Pool/Arena/OwnedStruct) are allowed`,
         );
         return false;
@@ -146,7 +168,7 @@ function resolveMembers(
     } else if (!isCopyStrictType(ft)) {
       ctx.emitStrict(
         "E4002",
-        getSourceFileOf(ps.type) === ctx.sf ? ps.type : tctx.reportNode,
+        typeSite,
         `Plain strict/rt record field '${name}' must be Copy (got '${formatStrictType(ft)}'); use OwnedStruct<T> for owned fields`,
       );
       return false;
@@ -196,130 +218,114 @@ function combineNonNullishUnion(
   return ERR_T;
 }
 
+function bindStrictTypeParams(
+  ctx: StrictCheckContext,
+  symName: string,
+  typeParams: readonly ts.TypeParameterDeclaration[],
+  typeArguments: readonly ts.TypeNode[] | undefined,
+  parentTParams: ReadonlyMap<string, StrictType>,
+  tctx: TypeResolveCtx,
+  rNode: Node,
+  expansionStack: readonly TypeExpansionEntry[],
+  missingLabel: string,
+): { readonly ok: true; readonly bound: Map<string, StrictType>; readonly argsKey: string } | { readonly ok: false } {
+  const res = bindEagerTypeParams(typeParams, typeArguments, parentTParams, (argNode, scope) => {
+    const ty = resolveTypeNode(ctx, argNode, {
+      ...tctx,
+      tparams: scope,
+      allowOwnedStructBody: false,
+      allowVoid: false,
+      allowAlloc: false,
+      allowFfi: false,
+      allowPtrFn: false,
+      allowCType: false,
+      allowResource: false,
+      reportNode: getSourceFileOf(argNode) === ctx.sf ? argNode : rNode,
+      expansionStack,
+    });
+    return ty.k === "error" ? undefined : ty;
+  });
+  if (!res.ok) {
+    if (res.missingParam) {
+      ctx.emitStrict("E4002", rNode, `Missing type argument for ${missingLabel} '${symName}<${res.missingParam}>'`);
+    }
+    return { ok: false };
+  }
+  return { ok: true, bound: res.bound, argsKey: res.args.map(canonicalStrictTypeKey).join(",") };
+}
+
 function collectInterfaceHierarchy(
   ctx: StrictCheckContext,
   rootSym: TsSymbol,
   curSym: TsSymbol,
   curDecls: readonly ts.InterfaceDeclaration[],
   curTParams: ReadonlyMap<string, StrictType>,
-  curStack: readonly { readonly symId: number; readonly argsKey: string }[],
+  curStack: readonly TypeExpansionEntry[],
   tctx: TypeResolveCtx,
   rNode: Node,
   fields: Map<string, StrictField>,
 ): boolean {
-  for (const iface of curDecls) {
-    for (const hc of iface.heritageClauses ?? []) {
-      if (hc.token !== SyntaxKind.ExtendsKeyword) continue;
-      for (const baseExpr of hc.types) {
-        const baseSym = ctx.resolveSymbol(baseExpr.expression);
-        if (!baseSym) return false;
-        if (
-          baseSym.name === "Capability" &&
-          baseSym.declarations.some((d) => ctx.host.isTriadCorePath(d.path))
-        ) {
-          if (tctx.layer !== "rt") {
-            ctx.emitStrict("E4002", rNode, `Capability interface '${rootSym.name}' is not allowed in strict/rt`);
-          }
-          return false;
-        }
-        const baseResolved = baseSym.declarations
-          .map((d) => d.resolve())
-          .filter((d): d is Node => d !== undefined);
-        const baseIfaces = baseResolved.filter(
-          (d): d is ts.InterfaceDeclaration => d.kind === SyntaxKind.InterfaceDeclaration,
-        );
-        const baseAlias = baseResolved.find(
-          (d): d is ts.TypeAliasDeclaration => d.kind === SyntaxKind.TypeAliasDeclaration,
-        );
-        if (baseIfaces.length === 0 && !baseAlias) {
-          ctx.emitStrict("E4002", rNode, `Interface '${curSym.name}' extends non-Native type '${baseSym.name}'`);
-          return false;
-        }
-        const baseTypeParams = baseIfaces[0]?.typeParameters ?? baseAlias?.typeParameters ?? [];
-        const baseBoundArgs: StrictType[] = [];
-        const baseTParams = new Map<string, StrictType>();
-        for (let i = 0; i < baseTypeParams.length; i++) {
-          const btp = baseTypeParams[i]!;
-          const argNode = baseExpr.typeArguments?.[i] ?? btp.defaultType;
-          if (!argNode) {
-            ctx.emitStrict("E4002", rNode, `Missing type argument for base '${baseSym.name}<${btp.name.text}>'`);
-            return false;
-          }
-          const argTy = resolveTypeNode(ctx, argNode, {
-            ...tctx,
-            tparams: curTParams,
-            allowOwnedStructBody: false,
-            allowVoid: false,
-            allowAlloc: false,
-            allowFfi: false,
-            allowPtrFn: false,
-            allowCType: false,
-            allowResource: false,
-            reportNode: getSourceFileOf(argNode) === ctx.sf ? argNode : rNode,
-            expansionStack: curStack,
-          });
-          if (argTy.k === "error") return false;
-          baseBoundArgs.push(argTy);
-          baseTParams.set(btp.name.text, argTy);
-        }
-        const baseArgsKey = baseBoundArgs.map(canonicalStrictTypeKey).join(",");
-        const prevBase = curStack.find((e) => e.symId === baseSym.id);
-        if (prevBase) {
-          if (prevBase.argsKey !== baseArgsKey) {
-            ctx.emitStrict("E4010", rNode, `Polymorphic recursive interface '${baseSym.name}' is not allowed in strict/rt`);
-          } else {
-            ctx.emitStrict(
-              "E4002",
-              rNode,
-              `Recursive interface '${baseSym.name}' cannot be represented in strict/rt flat native layout`,
-            );
-          }
-          return false;
-        }
-        if (curStack.length >= MAX_MONO_DEPTH) {
-          ctx.emitStrict("E4010", rNode, `Interface inheritance depth exceeded for '${baseSym.name}'`);
-          return false;
-        }
-        const baseStack = [...curStack, { symId: baseSym.id, argsKey: baseArgsKey }];
-        if (baseIfaces.length > 0) {
-          if (!collectInterfaceHierarchy(ctx, rootSym, baseSym, baseIfaces, baseTParams, baseStack, tctx, rNode, fields)) {
-            return false;
-          }
-        } else if (baseAlias) {
-          const aliasTy = resolveTypeNode(ctx, baseAlias.type, {
-            ...tctx,
-            allowOwnedStructBody: false,
-            tparams: baseTParams,
-            reportNode: rNode,
-            expansionStack: baseStack,
-          });
-          if (aliasTy.k === "error") return false;
-          if (aliasTy.k !== "record" || aliasTy.ownedStruct) {
-            ctx.emitStrict(
-              "E4002",
-              rNode,
-              aliasTy.k === "record"
-                ? `Interface '${curSym.name}' cannot extend OwnedStruct '${baseSym.name}'`
-                : `Interface '${curSym.name}' extends non-record type '${baseSym.name}'`,
-            );
-            return false;
-          }
-          for (const f of aliasTy.fields) fields.set(f.name, f);
-        }
+  return walkInterfaceHierarchyAst(curSym, curDecls, curTParams, curStack, {
+    host: ctx.host,
+    onUnresolvedBase: () => {},
+    onCapabilityBase: () => {
+      if (tctx.layer !== "rt") {
+        ctx.emitStrict("E4002", rNode, `Capability interface '${rootSym.name}' is not allowed in strict/rt`);
       }
-    }
-    if (
-      !resolveMembers(
+    },
+    onNonNativeBase: (cSym, baseSym) => {
+      ctx.emitStrict("E4002", rNode, `Interface '${cSym.name}' extends non-Native type '${baseSym.name}'`);
+    },
+    bindBaseArgs: (_cSym, baseSym, typeParams, typeArgs, parentState, parentStack) => {
+      const res = bindStrictTypeParams(
         ctx,
-        iface.members,
-        { ...tctx, tparams: curTParams, reportNode: rNode, expansionStack: curStack },
-        fields,
-      )
-    ) {
-      return false;
-    }
-  }
-  return true;
+        baseSym.name,
+        typeParams,
+        typeArgs,
+        parentState,
+        tctx,
+        rNode,
+        parentStack,
+        "base",
+      );
+      return res.ok ? { ok: true, nextState: res.bound, argsKey: res.argsKey } : { ok: false };
+    },
+    onCycle: (baseSym, kind) => {
+      ctx.emitStrict(
+        kind === "recursive" ? "E4002" : "E4010",
+        rNode,
+        kind === "polymorphic"
+          ? `Polymorphic recursive interface '${baseSym.name}' is not allowed in strict/rt`
+          : kind === "depth"
+            ? `Interface inheritance depth exceeded for '${baseSym.name}'`
+            : `Recursive interface '${baseSym.name}' cannot be represented in strict/rt flat native layout`,
+      );
+    },
+    onBaseAlias: (cSym, baseSym, baseAlias, baseState, baseStack) => {
+      const aliasTy = resolveTypeNode(ctx, baseAlias.type, {
+        ...tctx,
+        allowOwnedStructBody: false,
+        tparams: baseState,
+        reportNode: rNode,
+        expansionStack: baseStack,
+      });
+      if (aliasTy.k === "error") return false;
+      if (aliasTy.k !== "record" || aliasTy.ownedStruct) {
+        ctx.emitStrict(
+          "E4002",
+          rNode,
+          aliasTy.k === "record"
+            ? `Interface '${cSym.name}' cannot extend OwnedStruct '${baseSym.name}'`
+            : `Interface '${cSym.name}' extends non-record type '${baseSym.name}'`,
+        );
+        return false;
+      }
+      for (const f of aliasTy.fields) fields.set(f.name, f);
+      return true;
+    },
+    onMembers: (members, _cSym, state, stack) =>
+      resolveMembers(ctx, members, { ...tctx, tparams: state, reportNode: rNode, expansionStack: stack }, fields),
+  });
 }
 
 export function validateOwnedStructFields(
@@ -361,7 +367,8 @@ function resolveCoreTypeRef(
   ) => StrictType,
 ): StrictType {
   const name = sym.name;
-  if (NUM_TYPE_SET.has(name)) return numT(name as NumType);
+  const numPrim = resolveCoreNumTypeName(name);
+  if (numPrim) return numPrim;
   if (name === "Alloc") {
     if (tctx.layer === "rt") return ERR_T; // Overlay already emits E4006.
     if (tctx.allowAlloc) return ALLOC_T;
@@ -532,9 +539,7 @@ function resolveCoreTypeRef(
     }
     return resultT(ok, err);
   }
-  if (ctx.hasRtCapabilityType(tr, tctx.layer)) return ERR_T;
-  ctx.emitStrict("E4002", rNode, `'${name}' is not a Native type allowed in strict/rt`);
-  return ERR_T;
+  return ctx.emitStrictUnlessRtCap(tr, tctx.layer, "E4002", rNode, `'${name}' is not a Native type allowed in strict/rt`);
 }
 
 function resolveTypeRef(
@@ -599,75 +604,50 @@ function resolveTypeRef(
 
   // 2. Default-lib / utility types (Array, Map, Set, Promise, Pick, Omit, Readonly, Record, Object, Math, Date, ...)
   if (ctx.host.isPureDefaultLibrarySymbol(sym)) {
-    if (ctx.hasRtCapabilityType(tr, tctx.layer)) return ERR_T;
-    ctx.emitStrict("E4002", rNode, `'${sym.name}' is not supported in strict/rt`);
-    return ERR_T;
+    return ctx.emitStrictUnlessRtCap(tr, tctx.layer, "E4002", rNode, `'${sym.name}' is not supported in strict/rt`);
   }
 
   // 3. User-defined TypeAliasDeclaration / InterfaceDeclaration
-  const resolvedDecls = sym.declarations
-    .map((d) => d.resolve())
-    .filter((d): d is Node => d !== undefined);
-  const aliasDecl = resolvedDecls.find((d) => d.kind === SyntaxKind.TypeAliasDeclaration) as
-    | ts.TypeAliasDeclaration
-    | undefined;
-  const ifaceDecls = resolvedDecls.filter(
-    (d) => d.kind === SyntaxKind.InterfaceDeclaration,
-  ) as ts.InterfaceDeclaration[];
+  const { aliasDecl, ifaceDecls } = extractTypeAliasOrInterfaces(sym);
 
   if (!aliasDecl && ifaceDecls.length === 0) {
-    if (ctx.hasRtCapabilityType(tr, tctx.layer)) return ERR_T;
-    ctx.emitStrict("E4002", rNode, `'${sym.name}' is not a Native type allowed in strict/rt`);
-    return ERR_T;
+    return ctx.emitStrictUnlessRtCap(tr, tctx.layer, "E4002", rNode, `'${sym.name}' is not a Native type allowed in strict/rt`);
   }
 
   const typeParams = aliasDecl?.typeParameters ?? ifaceDecls[0]?.typeParameters ?? [];
-  const boundArgs: StrictType[] = [];
-  const nextTParams = new Map<string, StrictType>();
-  for (let i = 0; i < typeParams.length; i++) {
-    const tp = typeParams[i]!;
-    const argNode = tr.typeArguments?.[i] ?? tp.defaultType;
-    if (!argNode) {
-      ctx.emitStrict("E4002", rNode, `Missing type argument for '${sym.name}<${tp.name.text}>'`);
-      return ERR_T;
-    }
-    const argTy = resolveTypeNode(ctx, argNode, {
-      ...tctx,
-      allowOwnedStructBody: false,
-      allowVoid: false,
-      allowAlloc: false,
-      allowFfi: false,
-      allowPtrFn: false,
-      allowCType: false,
-      allowResource: false,
-      reportNode: getSourceFileOf(argNode) === ctx.sf ? argNode : rNode,
-    });
-    if (argTy.k === "error") return ERR_T;
-    boundArgs.push(argTy);
-    nextTParams.set(tp.name.text, argTy);
-  }
+  const boundRes = bindStrictTypeParams(
+    ctx,
+    sym.name,
+    typeParams,
+    tr.typeArguments,
+    tctx.tparams,
+    tctx,
+    rNode,
+    tctx.expansionStack,
+    "type",
+  );
+  if (!boundRes.ok) return ERR_T;
 
-  const argsKey = boundArgs.map(canonicalStrictTypeKey).join(",");
-  const prevExp = tctx.expansionStack.find((e) => e.symId === sym.id);
-  if (prevExp) {
-    if (prevExp.argsKey !== argsKey) {
-      ctx.emitStrict("E4010", rNode, `Polymorphic recursive type '${sym.name}' is not allowed in strict/rt`);
-    } else {
-      ctx.emitStrict("E4002", rNode, `Recursive type '${sym.name}' cannot be represented in strict/rt flat native layout`);
-    }
-    return ERR_T;
-  }
-  if (tctx.expansionStack.length >= MAX_MONO_DEPTH) {
-    ctx.emitStrict("E4010", rNode, `Type alias expansion depth exceeded for '${sym.name}'`);
+  const cycle = checkTypeExpansionCycle(tctx.expansionStack, sym.id, boundRes.argsKey);
+  if (cycle !== "ok") {
+    ctx.emitStrict(
+      cycle === "recursive" ? "E4002" : "E4010",
+      rNode,
+      cycle === "polymorphic"
+        ? `Polymorphic recursive type '${sym.name}' is not allowed in strict/rt`
+        : cycle === "depth"
+          ? `Type alias expansion depth exceeded for '${sym.name}'`
+          : `Recursive type '${sym.name}' cannot be represented in strict/rt flat native layout`,
+    );
     return ERR_T;
   }
 
-  const nextStack = [...tctx.expansionStack, { symId: sym.id, argsKey }];
+  const nextStack = [...tctx.expansionStack, { symId: sym.id, argsKey: boundRes.argsKey }];
 
   if (aliasDecl) {
     return resolveTypeNode(ctx, aliasDecl.type, {
       ...tctx,
-      tparams: nextTParams,
+      tparams: boundRes.bound,
       reportNode: rNode,
       expansionStack: nextStack,
     });
@@ -676,7 +656,7 @@ function resolveTypeRef(
   // InterfaceDeclaration(s): recursively collect fields (including generic & transitive extends) and reject Capability chains
   if (ctx.hasRtCapabilityType(tr, tctx.layer)) return ERR_T;
   const fields = new Map<string, StrictField>();
-  if (!collectInterfaceHierarchy(ctx, sym, sym, ifaceDecls, nextTParams, nextStack, tctx, rNode, fields)) {
+  if (!collectInterfaceHierarchy(ctx, sym, sym, ifaceDecls, boundRes.bound, nextStack, tctx, rNode, fields)) {
     return ERR_T;
   }
   if (fields.size === 0) {
@@ -692,23 +672,21 @@ export function resolveTypeNode(
   tctx: TypeResolveCtx,
 ): StrictType {
   const rNode = getSourceFileOf(node) === ctx.sf ? node : tctx.reportNode;
+  const basic = resolveBasicScalarOrLiteralTypeNode(node);
+  if (basic.ok) return basic.ty;
+  if (basic.reason === "unsupported-literal") {
+    ctx.emitStrict("E4002", rNode, "Unsupported literal type in strict/rt");
+    return ERR_T;
+  }
   switch (node.kind) {
     case SyntaxKind.ParenthesizedType:
       return resolveTypeNode(ctx, (node as ts.ParenthesizedTypeNode).type, tctx);
-    case SyntaxKind.NumberKeyword:
-      return F64_T;
-    case SyntaxKind.BooleanKeyword:
-      return BOOL_T;
     case SyntaxKind.VoidKeyword:
       if (tctx.allowVoid) return VOID_T;
       ctx.emitStrict("E4002", rNode, "'void' is only allowed as a return type or Result payload in strict/rt");
       return ERR_T;
     case SyntaxKind.NeverKeyword:
       return NEVER_T;
-    case SyntaxKind.NullKeyword:
-      return NULL_T;
-    case SyntaxKind.UndefinedKeyword:
-      return UNDEF_T;
     case SyntaxKind.AnyKeyword:
       return ERR_T; // Overlay already emits E1004.
     case SyntaxKind.BigIntKeyword:
@@ -726,15 +704,6 @@ export function resolveTypeNode(
     case SyntaxKind.SymbolKeyword:
       ctx.emitStrict("E4002", rNode, "Non-Native type is not allowed in strict/rt");
       return ERR_T;
-    case SyntaxKind.LiteralType: {
-      const lit = (node as ts.LiteralTypeNode).literal;
-      if (lit.kind === SyntaxKind.NullKeyword) return NULL_T;
-      if (lit.kind === SyntaxKind.StringLiteral || lit.kind === SyntaxKind.NoSubstitutionTemplateLiteral) {
-        return strLitT((lit as ts.StringLiteral).text);
-      }
-      ctx.emitStrict("E4002", rNode, "Unsupported literal type in strict/rt");
-      return ERR_T;
-    }
     case SyntaxKind.FunctionType: {
       if (tctx.allowPtrFn) {
         const ft = node as ts.FunctionTypeNode;
@@ -801,14 +770,16 @@ export function resolveTypeNode(
         }
         return fnT(paramTypes, rt);
       }
-      if (ctx.hasRtCapabilityType(node, tctx.layer)) return ERR_T;
-      ctx.emitStrict("E4003", rNode, "Function values and callbacks are not supported in strict/rt; use Ptr<(...) => R> with cfn(...) for C callbacks");
-      return ERR_T;
+      return ctx.emitStrictUnlessRtCap(
+        node,
+        tctx.layer,
+        "E4003",
+        rNode,
+        "Function values and callbacks are not supported in strict/rt; use Ptr<(...) => R> with cfn(...) for C callbacks",
+      );
     }
     case SyntaxKind.ConstructorType:
-      if (ctx.hasRtCapabilityType(node, tctx.layer)) return ERR_T;
-      ctx.emitStrict("E4003", rNode, "Function values and callbacks are not supported in strict/rt");
-      return ERR_T;
+      return ctx.emitStrictUnlessRtCap(node, tctx.layer, "E4003", rNode, "Function values and callbacks are not supported in strict/rt");
     case SyntaxKind.ArrayType:
     case SyntaxKind.TupleType:
     case SyntaxKind.IntersectionType:
@@ -820,9 +791,7 @@ export function resolveTypeNode(
     case SyntaxKind.TemplateLiteralType:
     case SyntaxKind.ImportType:
     case SyntaxKind.TypePredicate:
-      if (ctx.hasRtCapabilityType(node, tctx.layer)) return ERR_T;
-      ctx.emitStrict("E4002", rNode, "Non-Native TypeScript type syntax is not allowed in strict/rt");
-      return ERR_T;
+      return ctx.emitStrictUnlessRtCap(node, tctx.layer, "E4002", rNode, "Non-Native TypeScript type syntax is not allowed in strict/rt");
     case SyntaxKind.TypeLiteral: {
       const tl = node as ts.TypeLiteralNode;
       if (tl.members.length === 0) {
@@ -872,7 +841,7 @@ export function resolveTypeNode(
         if (nonNullish.length === 0) return hasNull ? NULL_T : UNDEF_T;
         const inner = combineNonNullishUnion(ctx, nonNullish, rNode);
         if (inner.k === "error") return ERR_T;
-        if (!isValidOptionInner(inner)) {
+        if (!isValidStrictOptionInner(inner)) {
           ctx.emitStrict(
             "E4002",
             rNode,
@@ -887,9 +856,7 @@ export function resolveTypeNode(
     case SyntaxKind.TypeReference:
       return resolveTypeRef(ctx, node as ts.TypeReferenceNode, tctx, rNode);
     default:
-      if (ctx.hasRtCapabilityType(node, tctx.layer)) return ERR_T;
-      ctx.emitStrict("E4002", rNode, "Unsupported type in strict/rt");
-      return ERR_T;
+      return ctx.emitStrictUnlessRtCap(node, tctx.layer, "E4002", rNode, "Unsupported type in strict/rt");
   }
 }
 
@@ -1070,71 +1037,76 @@ export function parseFnSig(
   }
 }
 
-function validateModuleConstInit(
-  ctx: StrictCheckContext,
+/** Hooks for evaluating compile-time constant AST expressions across type checking and IR lowering. */
+export interface ConstExprEvalEnv {
+  resolveCoreName(node: Node): string | undefined;
+  isAmbientDefaultLibId(node: Node, expectedName: string): boolean;
+  resolveModuleConst(
+    id: ts.Identifier,
+    targetTy: StrictType | undefined,
+  ): { readonly ty: StrictType; readonly val?: ModuleConstValue } | undefined;
+  onRangeError?(node: Node, msg: string, targetNum?: NumType): void;
+  readonly allowObjectLit?: boolean;
+  readonly allowUntypedBigInt?: boolean;
+}
+
+/** Single unified AST evaluator for compile-time constants (module consts and switch case labels). */
+export function evaluateConstExprAst(
+  env: ConstExprEvalEnv,
   expr: Node,
   targetTy: StrictType | undefined,
-  layer: "strict" | "rt",
-  reportNode: Node,
-  seen: Set<ts.VariableDeclaration>,
-): StrictType | undefined {
+): ModuleConstValue | undefined {
   const inner = unwrapConstExpr(expr);
-  const rSite = getSourceFileOf(inner) === ctx.sf ? inner : reportNode;
 
   const lit = isSimpleLiteralExpr(inner);
   if (lit) {
-    if (targetTy) {
-      const targetNum: NumType | undefined =
-        targetTy.k === "num"
-          ? targetTy.name
-          : targetTy.k === "option" && targetTy.inner.k === "num"
-            ? targetTy.inner.name
-            : undefined;
-      if (targetNum) {
-        const err = checkNumericLiteralRange(targetNum, lit.raw, lit.negated, lit.isBigInt);
-        if (err) ctx.emitStrict("E2008", rSite, err, { target: targetNum });
-        return numT(targetNum);
-      }
+    const value = parseLitValue(lit.raw, lit.negated, lit.isBigInt);
+    const targetNum: NumType | undefined =
+      targetTy?.k === "num"
+        ? targetTy.name
+        : targetTy?.k === "option" && targetTy.inner.k === "num"
+          ? targetTy.inner.name
+          : undefined;
+    if (targetNum) {
+      const err = checkNumericLiteralRange(targetNum, lit.raw, lit.negated, lit.isBigInt);
+      if (err) env.onRangeError?.(inner, err, targetNum);
+      return { k: "lit", ty: numT(targetNum), value };
     }
-    if (lit.isBigInt) return undefined;
-    return F64_T;
+    if (lit.isBigInt) {
+      if (!env.allowUntypedBigInt) return undefined;
+      const bigTy = typeof value === "bigint" && value > I64_MAX ? numT("u64") : numT("i64");
+      return { k: "lit", ty: bigTy, value };
+    }
+    return { k: "lit", ty: F64_T, value };
   }
 
   if (inner.kind === SyntaxKind.TrueKeyword || inner.kind === SyntaxKind.FalseKeyword) {
-    return BOOL_T;
+    return { k: "lit", ty: BOOL_T, value: inner.kind === SyntaxKind.TrueKeyword };
   }
   if (inner.kind === SyntaxKind.NullKeyword) {
-    return NULL_T;
+    return { k: "lit", ty: NULL_T, value: null };
   }
   if (inner.kind === SyntaxKind.StringLiteral || inner.kind === SyntaxKind.NoSubstitutionTemplateLiteral) {
-    return strLitT((inner as ts.StringLiteral).text);
+    const text = (inner as ts.StringLiteral).text;
+    return { k: "lit", ty: strLitT(text), value: text };
   }
   if (inner.kind === SyntaxKind.Identifier) {
     const id = inner as ts.Identifier;
-    if (id.text === "undefined") return UNDEF_T;
-    const sym = ctx.resolveSymbol(id);
-    const vd = sym?.declarations
-      .map((d) => d.resolve())
-      .find((d): d is ts.VariableDeclaration => d?.kind === SyntaxKind.VariableDeclaration);
-    if (
-      vd &&
-      vd.parent?.kind === SyntaxKind.VariableDeclarationList &&
-      (vd.parent.flags & NodeFlags.Const) !== 0 &&
-      vd.parent.parent?.parent?.kind === SyntaxKind.SourceFile &&
-      !seen.has(vd)
-    ) {
-      return resolveModuleConstTypeInner(ctx, vd, layer, reportNode, seen);
-    }
-    return undefined;
+    if (id.text === "undefined") return { k: "lit", ty: UNDEF_T, value: undefined };
+    const mc = env.resolveModuleConst(id, targetTy);
+    if (!mc) return undefined;
+    if (mc.ty.k === "error") return { k: "lit", ty: ERR_T, value: 0 };
+    return mc.val;
   }
   if (inner.kind === SyntaxKind.PropertyAccessExpression) {
     const pa = inner as ts.PropertyAccessExpression;
     const base = unwrapParens(pa.expression);
-    if (ctx.isAmbientDefaultLibId(base, "Math") && ALLOWED_MATH_CONSTS.has(pa.name.text)) {
-      return F64_T;
+    const prop = pa.name.text;
+    if (env.isAmbientDefaultLibId(base, "Math") && ALLOWED_MATH_CONSTS.has(prop)) {
+      return { k: "lit", ty: F64_T, value: MATH_CONST_VALUES[prop]! };
     }
-    if (ctx.isAmbientDefaultLibId(base, "Number") && ALLOWED_NUMBER_CONSTS.has(pa.name.text)) {
-      return F64_T;
+    if (env.isAmbientDefaultLibId(base, "Number") && ALLOWED_NUMBER_CONSTS.has(prop)) {
+      return { k: "lit", ty: F64_T, value: NUMBER_CONST_VALUES[prop]! };
     }
     return undefined;
   }
@@ -1143,30 +1115,60 @@ function validateModuleConstInit(
     const callee = unwrapParens(ce.expression);
     const coreName =
       callee.kind === SyntaxKind.Identifier || callee.kind === SyntaxKind.PropertyAccessExpression
-        ? ctx.resolveCoreName(callee)
+        ? env.resolveCoreName(callee)
         : undefined;
     if (coreName && NUM_TYPE_SET.has(coreName) && ce.arguments.length === 1) {
+      const to = coreName as NumType;
       const arg = unwrapConstExpr(ce.arguments[0]!);
       const argLit = isSimpleLiteralExpr(arg);
       if (argLit) {
         if (argLit.isBigInt) {
           const asI64 = checkNumericLiteralRange("i64", argLit.raw, argLit.negated, true);
           const asU64 = checkNumericLiteralRange("u64", argLit.raw, argLit.negated, true);
-          if (asI64 && asU64) ctx.emitStrict("E2008", rSite, asI64);
+          if (asI64 && asU64) env.onRangeError?.(inner, asI64);
         } else {
           const v = Number(argLit.raw.replaceAll("_", ""));
-          if (!Number.isFinite(v)) ctx.emitStrict("E2008", rSite, `Numeric literal '${argLit.raw}' is not finite`);
+          if (!Number.isFinite(v)) env.onRangeError?.(inner, `Numeric literal '${argLit.raw}' is not finite`);
         }
-        return numT(coreName as NumType);
+        const rawVal = parseLitValue(argLit.raw, argLit.negated, argLit.isBigInt);
+        const inRangeExact =
+          checkNumericLiteralRange(to, argLit.raw, argLit.negated, argLit.isBigInt) === undefined ||
+          (!argLit.isBigInt &&
+            isBigIntNum(to) &&
+            typeof rawVal === "number" &&
+            Number.isInteger(rawVal) &&
+            checkNumericLiteralRange(to, `${BigInt(rawVal)}n`, false, true) === undefined) ||
+          (argLit.isBigInt &&
+            !isBigIntNum(to) &&
+            !isFloatNum(to) &&
+            typeof rawVal === "bigint" &&
+            checkNumericLiteralRange(to, rawVal < 0n ? `${-rawVal}` : `${rawVal}`, rawVal < 0n, false) === undefined);
+        if (inRangeExact) {
+          const coerced = isBigIntNum(to)
+            ? typeof rawVal === "bigint"
+              ? rawVal
+              : BigInt(rawVal)
+            : to === "f32"
+              ? Math.fround(Number(rawVal))
+              : Number(rawVal);
+          return { k: "lit", ty: numT(to), value: coerced };
+        }
+        const srcTy: StrictType = argLit.isBigInt
+          ? typeof rawVal === "bigint" && rawVal > I64_MAX
+            ? numT("u64")
+            : numT("i64")
+          : F64_T;
+        return { k: "cast", ty: numT(to), to, expr: { k: "lit", ty: srcTy, value: rawVal } };
       }
-      const innerTy = validateModuleConstInit(ctx, arg, undefined, layer, reportNode, seen);
-      if (innerTy && innerTy.k === "num") {
-        return numT(coreName as NumType);
+      const innerVal = evaluateConstExprAst(env, arg, undefined);
+      if (innerVal && (innerVal.ty.k === "num" || innerVal.ty.k === "error")) {
+        if (innerVal.ty.k === "error") return { k: "lit", ty: ERR_T, value: 0 };
+        return { k: "cast", ty: numT(to), to, expr: innerVal };
       }
     }
     return undefined;
   }
-  if (inner.kind === SyntaxKind.ObjectLiteralExpression) {
+  if (env.allowObjectLit !== false && inner.kind === SyntaxKind.ObjectLiteralExpression) {
     const ol = inner as ts.ObjectLiteralExpression;
     if (ol.properties.length === 0) return undefined;
     let targetRec: Extract<StrictType, { readonly k: "record" }> | undefined;
@@ -1183,31 +1185,91 @@ function validateModuleConstInit(
         }
       }
     }
-    const fields: StrictField[] = [];
+    const tyFields: StrictField[] = [];
+    const valFields: { name: string; value: ModuleConstValue }[] = [];
     for (const p of ol.properties) {
+      let name: string | undefined;
+      let valNode: Node;
       if (p.kind === SyntaxKind.PropertyAssignment) {
         const pa = p as ts.PropertyAssignment;
-        const name = getStaticPropName(pa.name);
-        if (!name) return undefined;
-        const fTarget = targetRec?.fields.find((f) => f.name === name)?.type;
-        const valTy = validateModuleConstInit(ctx, pa.initializer, fTarget, layer, reportNode, seen);
-        if (!valTy || valTy.k === "error") return undefined;
-        fields.push({ name, type: fTarget && isAssignableStrictType(valTy, fTarget) ? fTarget : valTy, readonly: true });
+        name = getStaticPropName(pa.name);
+        valNode = pa.initializer;
       } else if (p.kind === SyntaxKind.ShorthandPropertyAssignment) {
         const sp = p as ts.ShorthandPropertyAssignment;
         if (sp.name.kind !== SyntaxKind.Identifier) return undefined;
-        const name = (sp.name as ts.Identifier).text;
-        const fTarget = targetRec?.fields.find((f) => f.name === name)?.type;
-        const valTy = validateModuleConstInit(ctx, sp.name, fTarget, layer, reportNode, seen);
-        if (!valTy || valTy.k === "error") return undefined;
-        fields.push({ name, type: fTarget && isAssignableStrictType(valTy, fTarget) ? fTarget : valTy, readonly: true });
+        name = (sp.name as ts.Identifier).text;
+        valNode = sp.name;
       } else {
         return undefined;
       }
+      if (!name) return undefined;
+      const fTarget = targetRec?.fields.find((f) => f.name === name)?.type;
+      const val = evaluateConstExprAst(env, valNode, fTarget);
+      if (!val || val.ty.k === "error") return undefined;
+      valFields.push({ name, value: val });
+      tyFields.push({ name, type: fTarget && isAssignableStrictType(val.ty, fTarget) ? fTarget : val.ty, readonly: true });
     }
-    return recordT(fields, false);
+    valFields.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    const evalRecTy = recordT(tyFields, false);
+    const recTy = targetRec && isAssignableStrictType(evalRecTy, targetRec) ? targetRec : evalRecTy;
+    return { k: "rec", ty: recTy, fields: valFields };
   }
   return undefined;
+}
+
+function findTopLevelConstDecl(ctx: StrictCheckContext, id: ts.Identifier): ts.VariableDeclaration | undefined {
+  const sym = ctx.resolveSymbol(id);
+  const vd = sym?.declarations
+    .map((d) => d.resolve())
+    .find((d): d is ts.VariableDeclaration => d?.kind === SyntaxKind.VariableDeclaration);
+  if (
+    vd &&
+    vd.parent?.kind === SyntaxKind.VariableDeclarationList &&
+    (vd.parent.flags & NodeFlags.Const) !== 0 &&
+    vd.parent.parent?.parent?.kind === SyntaxKind.SourceFile
+  ) {
+    return vd;
+  }
+  return undefined;
+}
+
+/** True iff `t` is valid directly in a strict/rt `switch` discriminant or constant `case` value (no floats/options/handles). */
+export function isDirectSwitchType(t: StrictType): boolean {
+  return (
+    t.k === "bool" ||
+    t.k === "strLit" ||
+    t.k === "strLitUnion" ||
+    (t.k === "num" && !isFloatNum(t.name))
+  );
+}
+
+/** Evaluate a `switch` `case` expression in strict/rt checking; returns a literal `ModuleConstValue` iff valid constant. */
+export function evalSwitchCaseConst(
+  ctx: StrictCheckContext,
+  expr: Node,
+  targetTy: StrictType | undefined,
+  layer: "strict" | "rt",
+): ModuleConstValue | undefined {
+  const val = evaluateConstExprAst(
+    {
+      resolveCoreName: (n) => ctx.resolveCoreName(n),
+      isAmbientDefaultLibId: (n, expected) => ctx.isAmbientDefaultLibId(n, expected),
+      resolveModuleConst: (id) => {
+        const vd = findTopLevelConstDecl(ctx, id);
+        if (!vd) return undefined;
+        const ty = resolveModuleConstTypeInner(ctx, vd, layer, id, new Set());
+        if (ty.k !== "error" && !isDirectSwitchType(ty)) return undefined;
+        return { ty, val: ctx.moduleConstValues.get(vd) };
+      },
+      allowObjectLit: false,
+      allowUntypedBigInt: true,
+    },
+    expr,
+    targetTy,
+  );
+  if (!val || val.k !== "lit") return undefined;
+  if (val.ty.k !== "error" && !isDirectSwitchType(val.ty)) return undefined;
+  return val;
 }
 
 function resolveModuleConstTypeInner(
@@ -1222,7 +1284,22 @@ function resolveModuleConstTypeInner(
   seen.add(vd);
   try {
     let ty: StrictType = ERR_T;
+    let resolvedVal: ModuleConstValue | undefined;
     let alreadyReported = false;
+    const makeEnv = (): ConstExprEvalEnv => ({
+      resolveCoreName: (n) => ctx.resolveCoreName(n),
+      isAmbientDefaultLibId: (n, expected) => ctx.isAmbientDefaultLibId(n, expected),
+      resolveModuleConst: (id) => {
+        const refVd = findTopLevelConstDecl(ctx, id);
+        if (!refVd || seen.has(refVd)) return undefined;
+        const refTy = resolveModuleConstTypeInner(ctx, refVd, layer, reportNode, seen);
+        return { ty: refTy, val: ctx.moduleConstValues.get(refVd) };
+      },
+      onRangeError: (node, msg, targetNum) => {
+        const rSite = getSourceFileOf(node) === ctx.sf ? node : reportNode;
+        ctx.emitStrict("E2008", rSite, msg, targetNum ? { target: targetNum } : undefined);
+      },
+    });
     if (vd.type) {
       ty = resolveTypeNode(ctx, vd.type, {
         layer,
@@ -1252,8 +1329,8 @@ function resolveModuleConstTypeInner(
         ty = ERR_T;
         alreadyReported = true;
       } else {
-        const initTy = validateModuleConstInit(ctx, vd.initializer, ty, layer, reportNode, seen);
-        if (!initTy) {
+        resolvedVal = evaluateConstExprAst(makeEnv(), vd.initializer, ty);
+        if (!resolvedVal) {
           ctx.emitStrict(
             "E4002",
             reportNode,
@@ -1261,19 +1338,24 @@ function resolveModuleConstTypeInner(
           );
           ty = ERR_T;
           alreadyReported = true;
-        } else if (initTy.k !== "error" && !isAssignableStrictType(initTy, ty) && isNumericMismatch(initTy, ty)) {
+        } else if (
+          resolvedVal.ty.k !== "error" &&
+          !isAssignableStrictType(resolvedVal.ty, ty) &&
+          isNumericMismatch(resolvedVal.ty, ty)
+        ) {
           ctx.emitStrict(
             "E2003",
             getSourceFileOf(vd.initializer) === ctx.sf ? vd.initializer : reportNode,
-            `Numeric type mismatch in module constant: cannot use '${formatStrictType(initTy)}' as '${formatStrictType(ty)}'`,
+            `Numeric type mismatch in module constant: cannot use '${formatStrictType(resolvedVal.ty)}' as '${formatStrictType(ty)}'`,
           );
           ty = ERR_T;
+          resolvedVal = undefined;
           alreadyReported = true;
         }
       }
     } else if (vd.initializer) {
-      const initTy = validateModuleConstInit(ctx, vd.initializer, undefined, layer, reportNode, seen);
-      if (initTy) ty = initTy;
+      resolvedVal = evaluateConstExprAst(makeEnv(), vd.initializer, undefined);
+      if (resolvedVal) ty = resolvedVal.ty;
     }
     if (ty.k === "error") {
       if (!alreadyReported) {
@@ -1290,8 +1372,12 @@ function resolveModuleConstTypeInner(
         `Module constant of non-Copy type '${formatStrictType(ty)}' cannot be read in strict/rt`,
       );
       ty = ERR_T;
+      resolvedVal = undefined;
     }
     ctx.moduleConstCache.set(vd, ty);
+    if (resolvedVal && ty.k !== "error") {
+      ctx.moduleConstValues.set(vd, resolvedVal);
+    }
     return ty;
   } finally {
     seen.delete(vd);
@@ -1306,22 +1392,6 @@ export function resolveModuleConstType(
   reportNode: Node,
 ): StrictType {
   return resolveModuleConstTypeInner(ctx, vd, layer, reportNode, new Set());
-}
-
-/** True iff `t` is a valid inner type for `T | null` or `T | undefined` in strict/rt. */
-export function isValidOptionInner(t: StrictType): boolean {
-  return (
-    !isBorrowStrictType(t) &&
-    t.k !== "option" &&
-    t.k !== "alloc" &&
-    t.k !== "ffi" &&
-    t.k !== "resource" &&
-    t.k !== "ctype" &&
-    t.k !== "fn" &&
-    t.k !== "void" &&
-    t.k !== "null" &&
-    t.k !== "undefined"
-  );
 }
 
 /** Validate a monomorphized concrete type (catches e.g. Vec<Owned> or invalid Ref/Mut inner types when instantiated). */
@@ -1420,7 +1490,7 @@ export function validateInstantiatedType(
       }
       return validateInstantiatedType(ctx, t.inner, reportNode);
     case "option":
-      if (!isValidOptionInner(t.inner)) {
+      if (!isValidStrictOptionInner(t.inner)) {
         ctx.emitStrict("E4002", reportNode, `Invalid option type '${formatStrictType(t)}'`);
         return false;
       }

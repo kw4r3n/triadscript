@@ -419,9 +419,6 @@ function shrinkStr(s: string): string[] {
     out.push([...chars.slice(0, i), ...chars.slice(i + 1)].join(""));
   }
   if (s !== "a".repeat(chars.length) && out.length < 16) out.push("a".repeat(chars.length));
-  if (s.length !== chars.length && s !== "a".repeat(s.length) && out.length < 16) {
-    out.push("a".repeat(s.length));
-  }
   return [...new Set(out)].filter((x) => x !== s);
 }
 
@@ -546,30 +543,20 @@ export function shrinkRaw(
   return cur;
 }
 
-function rawPrimitiveValue(
-  d: GenDesc,
-  raw: unknown,
-): { readonly ok: true; readonly val: unknown } | { readonly ok: false } {
-  switch (d.k) {
-    case "num":
-    case "bool":
-    case "str":
-    case "null":
-    case "undef":
-    case "lit":
-      return { ok: true, val: Object.is(raw, -0) ? 0 : raw };
-    case "opt": {
+function rawDedupKey(d: GenDesc, raw: unknown): unknown {
+  while (d.k === "opt" || d.k === "union") {
+    if (d.k === "opt") {
       const o = raw as RawOpt;
-      if (!o.some) return { ok: true, val: d.nullish === "null" ? null : undefined };
-      return rawPrimitiveValue(d.of, o.val);
-    }
-    case "union": {
+      if (!o.some) return d.nullish === "null" ? null : undefined;
+      d = d.of;
+      raw = o.val;
+    } else {
       const u = raw as RawUnion;
-      return rawPrimitiveValue(d.m[u.idx]!, u.val);
+      d = d.m[u.idx]!;
+      raw = u.val;
     }
-    default:
-      return { ok: false };
   }
+  return raw;
 }
 
 function formatOne(d: GenDesc, raw: unknown): unknown {
@@ -613,40 +600,21 @@ function formatOne(d: GenDesc, raw: unknown): unknown {
     case "vec":
       return (raw as unknown[]).map((x) => formatOne(d.of, x));
     case "set": {
-      const seen = new Set<unknown>();
-      const out: unknown[] = [];
+      const seen = new Map<unknown, unknown>();
       for (const x of raw as unknown[]) {
-        const p = rawPrimitiveValue(d.of, x);
-        if (p.ok) {
-          if (seen.has(p.val)) continue;
-          seen.add(p.val);
-          out.push(typeof p.val === "number" && p.val === 0 ? 0 : formatOne(d.of, x));
-        } else {
-          out.push(formatOne(d.of, x));
-        }
+        const k = rawDedupKey(d.of, x);
+        if (!seen.has(k)) seen.set(k, typeof k === "number" && k === 0 ? 0 : formatOne(d.of, x));
       }
-      return out;
+      return [...seen.values()];
     }
     case "map": {
-      const seenIdx = new Map<unknown, number>();
-      const out: [unknown, unknown][] = [];
+      const seen = new Map<unknown, [unknown, unknown]>();
       for (const [k, v] of raw as [unknown, unknown][]) {
-        const p = rawPrimitiveValue(d.key, k);
-        const fVal = formatOne(d.val, v);
-        if (p.ok) {
-          const idx = seenIdx.get(p.val);
-          if (idx !== undefined) {
-            out[idx] = [out[idx]![0], fVal];
-          } else {
-            seenIdx.set(p.val, out.length);
-            const fKey = typeof p.val === "number" && p.val === 0 ? 0 : formatOne(d.key, k);
-            out.push([fKey, fVal]);
-          }
-        } else {
-          out.push([formatOne(d.key, k), fVal]);
-        }
+        const dk = rawDedupKey(d.key, k);
+        const fKey = seen.get(dk)?.[0] ?? (typeof dk === "number" && dk === 0 ? 0 : formatOne(d.key, k));
+        seen.set(dk, [fKey, formatOne(d.val, v)]);
       }
-      return out;
+      return [...seen.values()];
     }
     case "tup": {
       const xs = raw as unknown[];
