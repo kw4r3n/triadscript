@@ -35,4 +35,6 @@ pnpm run triad -- mcp
 ## 設計ドキュメント
 
 - [docs/DESIGN-v0.md](docs/DESIGN-v0.md) — `szigyr` v1 の棚卸し総括、TriadScript v0 の設計方針・アーキテクチャ・資産移植台帳・ロードマップ
+- [docs/REFACTOR-PLAN.md](docs/REFACTOR-PLAN.md) — Stage 4.5 剪定・バグ修正・構造統合計画（完了済み）
+- [docs/STAGE5-DESIGN.md](docs/STAGE5-DESIGN.md) — Stage 5（`@triad/std`・`triad run` / `--mode=app`・`szigyr` 遺産棚卸し）詳細設計
 - [AGENTS.md](AGENTS.md) — 開発時の不変ガードレールと設計原則

@@ -138,7 +138,7 @@ TS の意味論（`?`、`undefined`、`indexOf === -1`、構造的部分型、`c
 | | `packages/runtime-js/src/arbitrary.ts`, `isolate*.ts`, `port.ts` | `forAll` 生成・縮小器と Isolate 通信を移植 |
 | | `bench/workloads/`, `examples/*` | 回帰ベンチ・移植検証ターゲットとして活用 |
 | **型付き IR 上で再設計** | `ownership.ts`, `emit-c.ts`, `prove.ts`, `mutate.ts` | 生 AST + `WeakMap` を廃し、型付き IR ベースで小さく書き直す |
-| | `packages/std/src/*` (`Fs`/`Net`/`Proc`/`Fake*`) | コンパイラ内蔵 table を外し、`Capability` ベースの `@triad/std` へ整理 |
+| | `packages/std/src/*` (`Fs`/`Net`/`Proc`/`Fake*`) | コンパイラ内蔵 table を外し、`Capability` ベースの `@triad/std` へ整理（`szigyr` 非互換・TS 標準イディオムで新規設計） |
 | **廃止・委譲** | `checker.ts` / `expr.ts` の `managed` 部、`syntax.ts` の過剰禁止 | `tsgo` `Checker` + 薄いオーバーレイへ置換 |
 | | `emit.ts` / `collections.ts` / `num.ts` の `strict`/`rt` JS エミュレーション | バックエンド一本化に伴い廃止 |
 | | `lsp.ts`, `editors/vscode/`, `bundle-npm.ts` | `tsserver`/`tsgo` および `esbuild` 等へ委譲し廃止 |
@@ -159,5 +159,7 @@ TS の意味論（`?`、`undefined`、`indexOf === -1`、構造的部分型、`c
   - 証明済み検査の `--release` 除去、witness 探索、MCP サーバ統合。
 - **Stage 4.5（剪定・リファクタリング）: 脅威モデル再定義・バグ修正・重複統合**（詳細計画: [REFACTOR-PLAN.md](REFACTOR-PLAN.md)）
   - Tier 1（検証済み実バグ修正・無リスク重複削除）→ Tier 2（非サンドボックス方針に基づく脱出対策削減・`strict`/`managed` 規則単純化）→ Tier 3（共通 AST 型解決・`ir-walk` 統一・`prove.ts` 同期化/分割・C ランタイム `.h` 外出し/テーブル駆動化・Spawn/Worker/`@triad/core` 整理）。
-- **Stage 5: `@triad/std`・拡張パッケージ・実アプリ移植**
-  - `Fs`/`Net`/`Proc`/`Clock`/`Random`/`Log`/`Fake*` と `Display`/`Audio` の分離実装、および実アプリの移植検証。
+- **Stage 5: `@triad/std`・実行基盤・拡張パッケージ・実アプリ構築**（詳細設計: [STAGE5-DESIGN.md](STAGE5-DESIGN.md)）
+  - **5A**: `@triad/std` 最小コア（`Fs`/`Proc`/`Clock`/`Random`/`Log`/`Json` + `Fake*`）・`Js` 例外境界・`u8` 一括転送・Node `--mode=app`/`triad run`・`examples/gzlog` 実証。
+  - **5B**: `Net`/`Url`/`detmath`・`@triad/std/browser`・`@triad/display`/`@triad/audio` 分離・Browser `--mode=app`・GUI/Audio アプリ。
+  - **5C**: 回帰ベンチ・先送り言語機能の再評価・言語仕様の `szigyr` 遺産整理（`strict` `Option` 一本化・`taggedUnion` 任意判別子化）。

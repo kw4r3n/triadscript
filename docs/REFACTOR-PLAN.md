@@ -1,7 +1,7 @@
 # TriadScript リファクタリング＆コード削減計画（Stage 4.5）
 
 作成日: 2026-11-30  
-ステータス: **確定（2026-11-30 グリル完了）**  
+ステータス: **完了（2026-11-30 コミット `413db7a` にて Tier 1–3 実施済み）**  
 親ドキュメント: [DESIGN-v0.md](DESIGN-v0.md) / [STAGE2-DESIGN.md](STAGE2-DESIGN.md) / [STAGE3-DESIGN.md](STAGE3-DESIGN.md) / [STAGE4-DESIGN.md](STAGE4-DESIGN.md) / [AGENTS.md](../AGENTS.md)
 
 本書は、Stage 4 完了後の全体コードレビュー（Swarm 多角監査＋横断チャレンジ検証）および `/grill-me` での設計合意（D1–D7）に基づき、TriadScript の健全性・保守性・コード規模を回復するための剪定・バグ修正・リファクタリング計画をまとめたものです。
