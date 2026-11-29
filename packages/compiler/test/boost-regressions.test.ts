@@ -365,6 +365,8 @@ test("do-while invariant C+Wasm parity", (t: Test) => {
       fill: () => {},
       copyFrom: () => {},
       borrowSlice: () => mkSlice([], () => {}),
+      toBytes: () => Uint8Array.from(vals),
+      copyFromBytes: () => {},
     });
     t.eqSlice(
       mkSlice([1, 2, 3], () => {

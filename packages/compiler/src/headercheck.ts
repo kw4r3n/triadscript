@@ -498,7 +498,7 @@ export function runHeaderCheck(
     if (anyFailed || headers.length === 0) continue;
     const hdrLines = [...new Set(headers)].map((h) => `#include <${h}>`).join("\n");
     const combPrelude = `#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n${hdrLines}\n`;
-    const solo = site.cname.startsWith("__triad_sz_");
+    const solo = site.cname.startsWith("__triad_hc_");
     const baseKey = `${combPrelude}\0${combinedFlags.join("\0")}`;
     const groupKey = solo ? `solo\0${baseKey}\0${site.cname}` : baseKey;
     let grp = sizeOfGroups.get(groupKey);
@@ -519,9 +519,9 @@ export function runHeaderCheck(
       const sfx = grp.solo ? "" : `_${cname}`;
       return {
         code:
-          `typedef ${cname} __triad_sz_t${sfx};\n` +
-          `struct __triad_sz_chk${sfx} { __triad_sz_t${sfx} _f; };\n` +
-          `_Static_assert(sizeof(__triad_sz_t${sfx}) > 0 && sizeof(__triad_sz_t${sfx}) <= 4294967295ULL, "${cname}");\n`,
+          `typedef ${cname} __triad_hc_t${sfx};\n` +
+          `struct __triad_hc_chk${sfx} { __triad_hc_t${sfx} _f; };\n` +
+          `_Static_assert(sizeof(__triad_hc_t${sfx}) > 0 && sizeof(__triad_hc_t${sfx}) <= 4294967295ULL, "${cname}");\n`,
         onFail: (res) => {
           failedSizeOfs.set(`${groupKey}\0${cname}`, res);
         },

@@ -1174,6 +1174,14 @@ function checkContainerMethodCall(
       }
       return sliceT(elem);
     }
+    if (methodName === "toBytes" || methodName === "copyFromBytes") {
+      env.ctx.emitStrict(
+        "E4001",
+        errSite(env, call),
+        `'.${methodName}()' is managed-only and cannot be called in strict/rt`,
+      );
+      return ERR_T;
+    }
     if (unwrapped.k === "vec") {
       if (methodName === "push") {
         if (env.layer === "rt") {
@@ -1234,6 +1242,14 @@ function checkContainerMethodCall(
           checkAssignCompat(env, st, wantSrc, call.arguments[0], "'Vec.extendFromSlice' source", true);
         }
         return VOID_T;
+      }
+      if (methodName === "extendFromBytes") {
+        env.ctx.emitStrict(
+          "E4001",
+          errSite(env, call),
+          "'Vec.extendFromBytes()' is managed-only and cannot be called in strict/rt",
+        );
+        return ERR_T;
       }
       if (methodName === "clear") return VOID_T;
     }
