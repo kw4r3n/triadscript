@@ -5,7 +5,6 @@ import type { IrFn, IrModule } from "./ir.ts";
 import {
   F32_T,
   handleT,
-  hasRawPtrStrictType,
   isOwnedStrictType,
   isSendStrictType,
   optionT,
@@ -28,6 +27,7 @@ import {
   emitDropByLayoutSwitch,
   hasMutableOwnedField,
   isHandleClassCompat,
+  isManagedCallableFn,
   visitBoundaryType,
   type HandleClassRecord,
 } from "./emit-c-handles.ts";
@@ -635,21 +635,13 @@ function emitWasmContainerThunks(builder: WasmSchemaBuilder): string {
   return out.join("\n");
 }
 
-function isManagedCallableWasmFn(fn: IrFn): boolean {
-  return (
-    !(fn.layer === "rt" && fn.unsafe) &&
-    !hasRawPtrStrictType(fn.ret) &&
-    fn.params.every((p) => !hasRawPtrStrictType(p.ty))
-  );
-}
-
 function emitWasmFnThunk(
   fn: IrFn,
   index: number,
   builder: WasmSchemaBuilder,
 ): { readonly code: string; readonly schema: WasmFnSchema } {
   const exportName = `triad_wfn_${index}`;
-  if (!isManagedCallableWasmFn(fn)) {
+  if (!isManagedCallableFn(fn)) {
     return {
       code: [
         `TRIAD_EXP(${exportName}) void ${exportName}(void *args_raw, void *ret_raw) {`,
@@ -865,7 +857,7 @@ export function emitWasmBundle(mod: IrModule, opts?: EmitWasmBundleOptions): Emi
   const builder = new WasmSchemaBuilder(coreReg);
 
   for (const fn of mod.fns) {
-    if (!isManagedCallableWasmFn(fn)) continue;
+    if (!isManagedCallableFn(fn)) continue;
     for (const p of fn.params) {
       builder.registerBoundaryType(p.ty);
     }

@@ -9,7 +9,6 @@ import {
   F32_T,
   canonicalStrictTypeKey,
   handleT,
-  hasRawPtrStrictType,
   isOwnedStrictType,
   isSendStrictType,
   optionT,
@@ -36,6 +35,7 @@ import {
   emitDropByLayoutSwitch,
   hasMutableOwnedField,
   isHandleClassCompat,
+  isManagedCallableFn,
   isMaterializableHandleType,
   visitBoundaryType,
   type HandleClassRecord,
@@ -148,14 +148,6 @@ function maxMovesInType(t: StrictType): number {
     default:
       return 0;
   }
-}
-
-function isManagedCallableFn(fn: IrFn): boolean {
-  return (
-    !(fn.layer === "rt" && fn.unsafe) &&
-    !hasRawPtrStrictType(fn.ret) &&
-    fn.params.every((p) => !hasRawPtrStrictType(p.ty))
-  );
 }
 
 function emitNapiRuntimePreamble(
@@ -493,6 +485,15 @@ function emitNapiRuntimePreamble(
     ...emitCountAllocsByLayoutSwitch(reg.core, "ptr"),
     "}",
     "",
+    "static inline TRIAD_UNUSED void triad_napi_dispose_root_handle(TriadHandle *h) {",
+    "  if (h->alive && !h->is_view) {",
+    "    h->alive = false;",
+    "    h->nctx->core.live_managed_handles -= h->owned_allocs;",
+    "    h->owned_allocs = 0;",
+    "    triad_napi_drop_by_layout_id(&h->nctx->core, h->layout_id, h->payload_ptr);",
+    "  }",
+    "}",
+    "",
     "static TRIAD_UNUSED void triad_handle_release(napi_env env, TriadHandle *h) {",
     "  if (!h) return;",
     "  if (--h->refcount == 0u) {",
@@ -502,12 +503,7 @@ function emitNapiRuntimePreamble(
     "      triad_handle_release(env, root);",
     "    } else {",
     "      TriadNapiCtx *nctx = h->nctx;",
-    "      if (h->alive) {",
-    "        h->alive = false;",
-    "        nctx->core.live_managed_handles -= h->owned_allocs;",
-    "        h->owned_allocs = 0;",
-    "        triad_napi_drop_by_layout_id(&nctx->core, h->layout_id, h->payload_ptr);",
-    "      }",
+    "      triad_napi_dispose_root_handle(h);",
     "      free(h);",
     "      triad_nctx_release(env, nctx);",
     "    }",
@@ -780,12 +776,7 @@ function emitNapiRuntimePreamble(
     '    triad_set_trap(&h->nctx->core, 8, 0, 0, "cannot dispose parent-bound view", NULL);',
     "    return triad_napi_throw_trap(env, h->nctx);",
     "  }",
-    "  if (h->alive) {",
-    "    h->alive = false;",
-    "    h->nctx->core.live_managed_handles -= h->owned_allocs;",
-    "    h->owned_allocs = 0;",
-    "    triad_napi_drop_by_layout_id(&h->nctx->core, h->layout_id, h->payload_ptr);",
-    "  }",
+    "  triad_napi_dispose_root_handle(h);",
     "  napi_value undef; napi_get_undefined(env, &undef); return undef;",
     "}",
     "",
@@ -2781,7 +2772,10 @@ function emitTransferAndDestructHelpers(reg: NapiRegistry): string {
         "      {",
         "        napi_value zero_bi = NULL;",
         "        if (napi_create_bigint_uint64(env, 0ULL, &zero_bi) == napi_ok) {",
-        '          napi_set_named_property(env, tok, "ptr", zero_bi);',
+        '          if (napi_set_named_property(env, tok, "ptr", zero_bi) != napi_ok) {',
+        "            napi_value ignored_ex = NULL;",
+        "            napi_get_and_clear_last_exception(env, &ignored_ex);",
+        "          }",
         "        }",
         "      }",
         `      ((${R} *)dst_ptr)->ring = ring;`,
@@ -2872,8 +2866,9 @@ function emitTransferAndDestructHelpers(reg: NapiRegistry): string {
     if (hc.kind === "slice" || hc.kind === "chandle" || !isSendStrictType(hc.ty)) continue;
     const elemSz = hc.ty.k === "vec" ? `(uint32_t)sizeof(${reg.core.cValType(hc.ty.elem)})` : "0u";
     const dropFn = reg.core.dropFnName(hc.ty)!;
+    const keyByteLen = Buffer.byteLength(hc.key, "utf8");
     out.push(
-      `  if (strcmp(ck_buf, ${cStringLiteral(hc.key)}) == 0) {`,
+      `  if (ck_len == ${keyByteLen}u && memcmp(ck_buf, ${cStringLiteral(hc.key)}, ${keyByteLen}u) == 0) {`,
       `    ${hc.cTypeName} val = {0};`,
       `    if (!triad_napi_unpack_payload(env, nctx, ${hc.classId}u, argv[0], &val)) return triad_napi_throw_trap(env, nctx);`,
       `    TriadHandle *h = triad_napi_alloc_root_handle(nctx, ${hc.kindEnum}, ${hc.classId}u, ${hc.layoutId}u, ${elemSz}, sizeof(${hc.cTypeName}), &val, ${cStringLiteral(hc.label)});`,
@@ -2915,7 +2910,10 @@ function emitTransferAndDestructHelpers(reg: NapiRegistry): string {
           "          if ((is_tx || is_rx) && triad_ring_reclaim_packed_raw(ptr_u64, is_tx)) {",
           "            napi_value zero_bi = NULL;",
           "            if (napi_create_bigint_uint64(env, 0ULL, &zero_bi) == napi_ok) {",
-          '              napi_set_named_property(env, argv[0], "ptr", zero_bi);',
+          '              if (napi_set_named_property(env, argv[0], "ptr", zero_bi) != napi_ok) {',
+          "                napi_value ignored_ex = NULL;",
+          "                napi_get_and_clear_last_exception(env, &ignored_ex);",
+          "              }",
           "            }",
           "          }",
           "        }",
@@ -2948,10 +2946,7 @@ function emitMaterializeAndDisposeHelpers(reg: NapiRegistry): string {
     "  TriadHandle *h = NULL;",
     "  if (!triad_napi_unwrap_handle(env, argv[0], &h)) return undef;",
     "  if (h->nctx != nctx || h->is_view || !h->alive) return undef;",
-    "  h->alive = false;",
-    "  h->nctx->core.live_managed_handles -= h->owned_allocs;",
-    "  h->owned_allocs = 0;",
-    "  triad_napi_drop_by_layout_id(&h->nctx->core, h->layout_id, h->payload_ptr);",
+    "  triad_napi_dispose_root_handle(h);",
     "  return undef;",
     "}",
     "",
@@ -3680,6 +3675,7 @@ function emitRtAudioKernels(mod: IrModule, reg: NapiRegistry): string {
     );
   }
 
+  const maxKernelIdLen = Math.max(0, ...kernels.map((k) => Buffer.byteLength(k.id, "utf8")));
   out.push(
     "static napi_value triad_napi_rt_kernel(napi_env env, napi_callback_info info) {",
     "  size_t argc = 1u; napi_value argv[1]; void *raw = NULL;",
@@ -3689,7 +3685,16 @@ function emitRtAudioKernels(mod: IrModule, reg: NapiRegistry): string {
     '    triad_set_trap(&nctx->core, 3, 0, 0, "expected kernel id string", NULL);',
     "    return triad_napi_throw_trap(env, nctx);",
     "  }",
-    "  char id_buf[256]; size_t id_len = 0u;",
+    "  size_t id_need = 0u;",
+    "  if (napi_get_value_string_utf8(env, argv[0], NULL, 0u, &id_need) != napi_ok) {",
+    '    triad_set_trap(&nctx->core, 3, 0, 0, "expected kernel id string", NULL);',
+    "    return triad_napi_throw_trap(env, nctx);",
+    "  }",
+    `  if (id_need > ${maxKernelIdLen}u) {`,
+    '    triad_set_trap(&nctx->core, 6, 0, 0, "unknown RT audio kernel id", NULL);',
+    "    return triad_napi_throw_trap(env, nctx);",
+    "  }",
+    `  char id_buf[${maxKernelIdLen + 1}]; size_t id_len = 0u;`,
     "  if (napi_get_value_string_utf8(env, argv[0], id_buf, sizeof(id_buf), &id_len) != napi_ok) {",
     '    triad_set_trap(&nctx->core, 3, 0, 0, "expected kernel id string", NULL);',
     "    return triad_napi_throw_trap(env, nctx);",
@@ -3697,8 +3702,9 @@ function emitRtAudioKernels(mod: IrModule, reg: NapiRegistry): string {
   );
   for (const k of kernels) {
     const cId = escapeCIdent(k.id);
+    const idByteLen = Buffer.byteLength(k.id, "utf8");
     out.push(
-      `  if (strcmp(id_buf, ${cStringLiteral(k.id)}) == 0) {`,
+      `  if (id_len == ${idByteLen}u && memcmp(id_buf, ${cStringLiteral(k.id)}, ${idByteLen}u) == 0) {`,
       "    napi_value obj = NULL, id_val = NULL, addr_val = NULL;",
       "    if (napi_create_object(env, &obj) != napi_ok ||",
       `        napi_create_string_utf8(env, ${cStringLiteral(k.id)}, NAPI_AUTO_LENGTH, &id_val) != napi_ok ||`,
@@ -3803,6 +3809,13 @@ function emitInstanceFactoryAndInit(mod: IrModule): string {
     "#endif",
     "}",
     "",
+    "static inline int64_t triad_napi_clamp_budget(double d, int64_t fallback) {",
+    "  if (!isfinite(d)) return d > 0.0 ? INT64_MAX : fallback;",
+    "  if (d >= 9223372036854775808.0) return INT64_MAX;",
+    "  if (d < -9223372036854775808.0) return -1;",
+    "  return (int64_t)d;",
+    "}",
+    "",
     "static napi_value triad_napi_set_alloc_budget(napi_env env, napi_callback_info info) {",
     "  size_t argc = 3u; napi_value argv[3]; void *raw = NULL;",
     "  napi_get_cb_info(env, info, &argc, argv, NULL, &raw);",
@@ -3812,11 +3825,11 @@ function emitInstanceFactoryAndInit(mod: IrModule): string {
     "  bool prev_forbid = nctx->core.budget_forbid_alloc;",
     "  if (argc >= 1u) {",
     "    double d = -1.0;",
-    "    if (napi_get_value_double(env, argv[0], &d) == napi_ok) nctx->core.budget_live_limit = (int64_t)d;",
+    "    if (napi_get_value_double(env, argv[0], &d) == napi_ok) nctx->core.budget_live_limit = triad_napi_clamp_budget(d, prev_live);",
     "  }",
     "  if (argc >= 2u) {",
     "    double d = -1.0;",
-    "    if (napi_get_value_double(env, argv[1], &d) == napi_ok) nctx->core.budget_total_limit = (int64_t)d;",
+    "    if (napi_get_value_double(env, argv[1], &d) == napi_ok) nctx->core.budget_total_limit = triad_napi_clamp_budget(d, prev_total);",
     "  }",
     "  if (argc >= 3u) {",
     "    bool b = false;",
@@ -4031,14 +4044,22 @@ function emitInstanceFactoryAndInit(mod: IrModule): string {
     "    }",
     "#if defined(TRIAD_MUTATE) && TRIAD_MUTATE",
     "    napi_value mut_to_val = NULL;",
-    '    if (napi_get_named_property(env, argv[0], "onMutTimeout", &mut_to_val) == napi_ok && !triad_napi_check_pending(env)) {',
+    '    if (napi_get_named_property(env, argv[0], "onMutTimeout", &mut_to_val) != napi_ok || triad_napi_check_pending(env)) {',
+    "      triad_nctx_release(env, nctx);",
+    "      return NULL;",
+    "    }",
+    "    {",
     "      napi_valuetype mtvt;",
     "      if (napi_typeof(env, mut_to_val, &mtvt) == napi_ok && mtvt == napi_function) {",
     "        napi_create_reference(env, mut_to_val, 1u, &nctx->mut_timeout_fn_ref);",
     "      }",
     "    }",
     "    napi_value own_req_val = NULL;",
-    '    if (napi_get_named_property(env, argv[0], "onOwnRequires", &own_req_val) == napi_ok && !triad_napi_check_pending(env)) {',
+    '    if (napi_get_named_property(env, argv[0], "onOwnRequires", &own_req_val) != napi_ok || triad_napi_check_pending(env)) {',
+    "      triad_nctx_release(env, nctx);",
+    "      return NULL;",
+    "    }",
+    "    {",
     "      napi_valuetype orvt;",
     "      if (napi_typeof(env, own_req_val, &orvt) == napi_ok && orvt == napi_function) {",
     "        napi_create_reference(env, own_req_val, 1u, &nctx->own_req_fn_ref);",
@@ -4046,7 +4067,11 @@ function emitInstanceFactoryAndInit(mod: IrModule): string {
     "    }",
     "#endif",
     "    napi_value bus_val = NULL;",
-    '    if (napi_get_named_property(env, argv[0], "trapBusPtr", &bus_val) == napi_ok && !triad_napi_check_pending(env)) {',
+    '    if (napi_get_named_property(env, argv[0], "trapBusPtr", &bus_val) != napi_ok || triad_napi_check_pending(env)) {',
+    "      triad_nctx_release(env, nctx);",
+    "      return NULL;",
+    "    }",
+    "    {",
     "      napi_valuetype bvt;",
     "      if (napi_typeof(env, bus_val, &bvt) == napi_ok && bvt != napi_undefined) {",
     "        has_ext_bus = true;",
@@ -4060,7 +4085,11 @@ function emitInstanceFactoryAndInit(mod: IrModule): string {
     "      }",
     "    }",
     "    napi_value cid_val = NULL;",
-    '    if (napi_get_named_property(env, argv[0], "containerIdBase", &cid_val) == napi_ok && !triad_napi_check_pending(env)) {',
+    '    if (napi_get_named_property(env, argv[0], "containerIdBase", &cid_val) != napi_ok || triad_napi_check_pending(env)) {',
+    "      triad_nctx_release(env, nctx);",
+    "      return NULL;",
+    "    }",
+    "    {",
     "      napi_valuetype cvt;",
     "      uint32_t cid_base = 0u;",
     "      if (napi_typeof(env, cid_val, &cvt) == napi_ok && cvt == napi_number && napi_get_value_uint32(env, cid_val, &cid_base) == napi_ok) {",

@@ -1,6 +1,7 @@
 // C FFI ambient `*.c.d.ts` declaration parser, validator, spec merger, and C ABI type mapper.
 // Shared by `headercheck.ts`, `overlay.ts`, `strict-*`, `ir-lower.ts`, and `emit-c-*`.
 import { rangeOfNode } from "./ast-utils.ts";
+import { NativeBuildError, resolveToolCommand } from "./build-cache.ts";
 import type { Diagnostic } from "./diagnostics.ts";
 import {
   BOOL_T,
@@ -122,10 +123,16 @@ export function splitFlags(s: string): string[] {
   return out;
 }
 
-/** `$CC` (default `cc`) as a command and its leading arguments, so `CC="ccache cc"` and `CC="cc -m64"` work. */
+/** `$CC` (default `cc`) as a command and its leading arguments, so `CC="ccache cc"`, `CC="cc -m64"`, and paths with spaces work. */
 export function ccCommand(): readonly [string, readonly string[]] {
-  const [cmd = "cc", ...args] = splitFlags(process.env.CC || "cc");
-  return [cmd, args];
+  const res = resolveToolCommand(
+    process.env.CC || "cc",
+    false,
+    "cc",
+    "",
+    (kind, msg) => new NativeBuildError(kind, msg),
+  );
+  return [res.bin, res.args];
 }
 
 /** Env-keyed cache discriminator for `pkg-config` queries (tracks `PKG_CONFIG_PATH`/`LIBDIR`/`SYSROOT_DIR`). */
@@ -175,7 +182,7 @@ export function cDecl(t: StrictType, d: string): string {
 }
 
 /** The C pointee type behind `Ptr<T>` / `ConstPtr<T>`. */
-export function cPointeeOf(t: StrictType): string {
+function cPointeeOf(t: StrictType): string {
   switch (t.k) {
     case "num":
       return C_ABI_NUM[t.name];
@@ -205,7 +212,7 @@ export function isCAbiReturnType(t: StrictType): boolean {
 }
 
 /** True iff `t` is valid behind `Ptr<T>` / `ConstPtr<T>` in a `c:` declaration or `cfn` boundary. */
-export function isCAbiPointeeType(t: StrictType, allowFn: boolean): boolean {
+function isCAbiPointeeType(t: StrictType, allowFn: boolean): boolean {
   if (t.k === "error") return false;
   // `usize` is 32-bit in TriadScript IR vs 64-bit `size_t` in C LP64; forbid `Ptr<usize>` to prevent layout mismatch.
   if (t.k === "num") return t.name !== "usize";
@@ -271,7 +278,7 @@ export interface CStructDecl {
   readonly validLayout: boolean;
 }
 
-export interface CSpecAnchor {
+interface CSpecAnchor {
   readonly sf: SourceFile;
   readonly file: string;
   readonly node: ts.StringLiteral;

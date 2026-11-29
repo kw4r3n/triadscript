@@ -594,6 +594,18 @@ function createWasmRingHostTable(forceMessagePortRing: boolean): WasmRingHostTab
     return id;
   };
 
+  const claimSabPackedBit = (ctrl: Int32Array, isTx: boolean): boolean => {
+    if (Atomics.load(ctrl, 32) <= 0) return false;
+    const bit = isTx ? 1 : 2;
+    let mask = Atomics.load(ctrl, 35);
+    while ((mask & bit) !== 0) {
+      const prev = Atomics.compareExchange(ctrl, 35, mask, mask & ~bit);
+      if (prev === mask) return true;
+      mask = prev;
+    }
+    return false;
+  };
+
   const makeRxPortEntry = (
     port: HostMessagePortLike,
     cap: number,
@@ -626,7 +638,10 @@ function createWasmRingHostTable(forceMessagePortRing: boolean): WasmRingHostTab
         if (((entry.tail - entry.head) >>> 0) >= entry.cap) return;
         const idx = entry.tail & entry.mask;
         if (entry.elemSize > 0) {
-          entry.buf.set(new Uint8Array(msg, 0, entry.elemSize), idx * entry.elemSize);
+          entry.buf.set(
+            new Uint8Array(msg, 0, Math.min(msg.byteLength, entry.elemSize)),
+            idx * entry.elemSize,
+          );
         }
         entry.tail = (entry.tail + 1) >>> 0;
       } else if (ArrayBuffer.isView(msg)) {
@@ -825,6 +840,8 @@ function createWasmRingHostTable(forceMessagePortRing: boolean): WasmRingHostTab
       if (!entry) return undefined;
       const kind = isTx ? "ringTx" : "ringRx";
       if (entry.mode === "sab") {
+        if (isTx ? !entry.txAlive : !entry.rxAlive) return undefined;
+        Atomics.or(entry.ctrl, 35, isTx ? 1 : 2);
         if (isTx) entry.txAlive = false;
         else entry.rxAlive = false;
         if (!entry.txAlive && !entry.rxAlive) entries.delete(id);
@@ -976,6 +993,7 @@ function createWasmRingHostTable(forceMessagePortRing: boolean): WasmRingHostTab
         if (sab.byteLength < RING_HDR_BYTES + cap * elemSize) return undefined;
         const ctrl = new Int32Array(sab, 0, 40);
         if ((ctrl[33]! >>> 0) !== cap || (ctrl[34]! >>> 0) !== elemSize) return undefined;
+        if (!claimSabPackedBit(ctrl, isTx)) return undefined;
         tok.__triadRingConsumed = true;
         const id = allocId();
         entries.set(id, {
@@ -1020,7 +1038,12 @@ function createWasmRingHostTable(forceMessagePortRing: boolean): WasmRingHostTab
       if (tok.__triadRingConsumed === true) return;
       tok.__triadRingConsumed = true;
       if (tok.mode === "sab" && typeof SharedArrayBuffer !== "undefined" && tok.sab instanceof SharedArrayBuffer) {
-        Atomics.sub(new Int32Array(tok.sab, 0, 40), 32, 1);
+        if (tok.sab.byteLength < RING_HDR_BYTES) return;
+        if (tok.kind !== "ringTx" && tok.kind !== "ringRx") return;
+        const ctrl = new Int32Array(tok.sab, 0, 40);
+        if (claimSabPackedBit(ctrl, tok.kind === "ringTx")) {
+          Atomics.sub(ctrl, 32, 1);
+        }
       } else if (tok.mode === "port" && tok.port && typeof tok.port === "object") {
         try {
           (tok.port as HostMessagePortLike).close();
@@ -1150,15 +1173,22 @@ function buildWasmInstanceRuntime(
         return true;
       };
 
-      const finalizer = new FinalizationRegistry<WasmHandleState>((h) => {
-        if (h.alive && !h.isView && h.payloadPtr !== 0) {
-          h.alive = false;
-          exports.triad_wasm_add_managed_handles(-BigInt(h.ownedAllocs));
-          h.ownedAllocs = 0;
-          exports.triad_wasm_drop_by_layout(h.layoutId, h.payloadPtr);
-          exports.triad_wasm_free(h.payloadPtr);
-          h.payloadPtr = 0;
+      const disposeRootHandle = (h: WasmHandleState, unregister: boolean): void => {
+        if (!h.alive || h.isView) return;
+        h.alive = false;
+        const prevPtr = h.payloadPtr;
+        h.payloadPtr = 0;
+        h.ctx.exports.triad_wasm_add_managed_handles(-BigInt(h.ownedAllocs));
+        h.ownedAllocs = 0;
+        if (unregister) h.ctx.finalizer.unregister(h);
+        if (prevPtr !== 0) {
+          h.ctx.exports.triad_wasm_drop_by_layout(h.layoutId, prevPtr);
+          h.ctx.exports.triad_wasm_free(prevPtr);
         }
+      };
+
+      const finalizer = new FinalizationRegistry<WasmHandleState>((h) => {
+        disposeRootHandle(h, false);
       });
 
       const ctx: WasmInstanceRuntime = {
@@ -1894,18 +1924,7 @@ function buildWasmInstanceRuntime(
         if (h.isView) {
           h.ctx.throwTrap("T008", "cannot dispose parent-bound view");
         }
-        if (h.alive) {
-          h.alive = false;
-          const prevPtr = h.payloadPtr;
-          h.payloadPtr = 0;
-          h.ctx.exports.triad_wasm_add_managed_handles(-BigInt(h.ownedAllocs));
-          h.ownedAllocs = 0;
-          h.ctx.finalizer.unregister(h);
-          if (prevPtr !== 0) {
-            h.ctx.exports.triad_wasm_drop_by_layout(h.layoutId, prevPtr);
-            h.ctx.exports.triad_wasm_free(prevPtr);
-          }
-        }
+        disposeRootHandle(h, true);
       }
 
       function handleToString(this: unknown): string {
@@ -2810,19 +2829,30 @@ function buildWasmInstanceRuntime(
         }
         return sites;
       };
+      const clampBudget = (v: number, fallback: bigint): bigint => {
+        if (typeof v !== "number" || !Number.isFinite(v)) {
+          return v === Infinity ? 0x7fffffffffffffffn : fallback;
+        }
+        const t = Math.trunc(v);
+        if (t >= 9223372036854775808) return 0x7fffffffffffffffn;
+        if (t < -9223372036854775808) return -1n;
+        return BigInt(t);
+      };
       const setAllocBudgetFn = (
         liveLimit: number,
         totalLimit: number,
         forbidAny: boolean,
       ): AllocBudgetPrev => {
+        const prevLiveBi = exports.triad_wasm_budget_live_limit();
+        const prevTotalBi = exports.triad_wasm_budget_total_limit();
         const prev: AllocBudgetPrev = {
-          prevLiveLimit: Number(exports.triad_wasm_budget_live_limit()),
-          prevTotalLimit: Number(exports.triad_wasm_budget_total_limit()),
+          prevLiveLimit: Number(prevLiveBi),
+          prevTotalLimit: Number(prevTotalBi),
           prevForbidAny: exports.triad_wasm_budget_forbid_alloc() !== 0,
         };
         exports.triad_wasm_set_alloc_budget(
-          BigInt(Math.trunc(liveLimit)),
-          BigInt(Math.trunc(totalLimit)),
+          clampBudget(liveLimit, prevLiveBi),
+          clampBudget(totalLimit, prevTotalBi),
           forbidAny ? 1 : 0,
         );
         return prev;
@@ -3070,12 +3100,13 @@ function buildWasmInstanceRuntime(
         const t = hc.ty;
         if (t.k === "vec") {
           const spec = schema.layouts[hc.layoutId] as Extract<WasmLayoutMetaSpec, { readonly k: "vec" }>;
-          const len = (tok.len as number) >>> 0;
-          const cap = (tok.cap as number) >>> 0;
-          const ab = tok.buf;
-          if (!(ab instanceof ArrayBuffer)) throwTrap("T003", "expected ArrayBuffer in transferred Vec");
+          const len = validateU32(tok.len);
+          const cap = validateU32(tok.cap);
           const elemSize = meta[spec.elemSizeIdx]!;
           const nbytes = len * elemSize;
+          if (nbytes >= 4294967296) throwTrap("T006", "allocation size overflow");
+          const ab = tok.buf;
+          if (!(ab instanceof ArrayBuffer)) throwTrap("T003", "expected ArrayBuffer in transferred Vec");
           if (ab.byteLength < nbytes) throwTrap("T003", "truncated transferred Vec buffer");
           const wRestore = exports[`triad_wv_${hc.layoutId}_restore`] as (
             dst: number,
@@ -3091,11 +3122,11 @@ function buildWasmInstanceRuntime(
           return;
         }
         if (t.k === "pool") {
-          const allocBytes = (tok.allocBytes as number) >>> 0;
-          const cap = (tok.cap as number) >>> 0;
-          const len = (tok.len as number) >>> 0;
-          const freeTop = (tok.freeTop as number) >>> 0;
-          const id = (tok.id as number) >>> 0;
+          const allocBytes = validateU32(tok.allocBytes);
+          const cap = validateU32(tok.cap);
+          const len = validateU32(tok.len);
+          const freeTop = validateU32(tok.freeTop);
+          const id = validateU32(tok.id);
           const ab = tok.buf;
           if (!(ab instanceof ArrayBuffer) || ab.byteLength < allocBytes) {
             throwTrap("T003", "invalid transferred Pool buffer");
@@ -3117,12 +3148,13 @@ function buildWasmInstanceRuntime(
           return;
         }
         if (t.k === "arena") {
-          const cap = (tok.cap as number) >>> 0;
-          const offset = (tok.offset as number) >>> 0;
-          const depth = (tok.depth as number) >>> 0;
-          const id = (tok.id as number) >>> 0;
-          const ab = tok.buf;
+          const cap = validateU32(tok.cap);
+          const offset = validateU32(tok.offset);
+          const depth = validateU32(tok.depth);
+          const id = validateU32(tok.id);
           const nbytes = ARENA_HEADER_SIZE + cap;
+          if (nbytes >= 4294967296) throwTrap("T006", "allocation size overflow");
+          const ab = tok.buf;
           if (!(ab instanceof ArrayBuffer) || ab.byteLength < nbytes) {
             throwTrap("T003", "invalid transferred Arena buffer");
           }
@@ -3208,7 +3240,9 @@ function buildWasmInstanceRuntime(
         if (typeof ck !== "string") {
           return throwTrap("T003", "missing classKey in packed handle token");
         }
-        const cid = schema.handleClassIdByKey[ck];
+        const cid = Object.hasOwn(schema.handleClassIdByKey, ck)
+          ? schema.handleClassIdByKey[ck]
+          : undefined;
         if (cid === undefined) {
           return throwTrap("T003", "incompatible handle classKey on unpack");
         }
@@ -3237,33 +3271,10 @@ function buildWasmInstanceRuntime(
         alive: boolean;
       }
       const rtBoxMap = new WeakMap<object, WasmRtBoxState>();
-      const rtBoxFinalizer = new FinalizationRegistry<WasmRtBoxState>((b) => {
+      const freeRtBox = (b: WasmRtBoxState, unregister = true): void => {
         if (!b.alive) return;
         b.alive = false;
-        if (b.scratchPtr !== 0) {
-          exports.triad_wasm_free(b.scratchPtr);
-          b.scratchPtr = 0;
-          b.scratchSamples = 0;
-        }
-        if (b.ownedAllocs !== 0) {
-          exports.triad_wasm_add_managed_handles(-BigInt(b.ownedAllocs));
-          b.ownedAllocs = 0;
-        }
-        if (b.boxPtr !== 0) {
-          (exports[b.freeFn] as (p: number) => void)(b.boxPtr);
-          b.boxPtr = 0;
-        }
-      });
-
-      const rtKernelMap = new Map<string, WasmRtAudioKernelSchema>();
-      for (const ks of schema.rtAudioKernels ?? []) {
-        rtKernelMap.set(ks.id, ks);
-      }
-
-      const freeRtBox = (b: WasmRtBoxState): void => {
-        if (!b.alive) return;
-        b.alive = false;
-        rtBoxFinalizer.unregister(b);
+        if (unregister) rtBoxFinalizer.unregister(b);
         if (b.scratchPtr !== 0) {
           exports.triad_wasm_free(b.scratchPtr);
           b.scratchPtr = 0;
@@ -3278,6 +3289,12 @@ function buildWasmInstanceRuntime(
           b.boxPtr = 0;
         }
       };
+      const rtBoxFinalizer = new FinalizationRegistry<WasmRtBoxState>((b) => freeRtBox(b, false));
+
+      const rtKernelMap = new Map<string, WasmRtAudioKernelSchema>();
+      for (const ks of schema.rtAudioKernels ?? []) {
+        rtKernelMap.set(ks.id, ks);
+      }
 
       const rtKernelFn = (id: unknown): unknown => {
         if (typeof id !== "string") {
@@ -3300,6 +3317,9 @@ function buildWasmInstanceRuntime(
           }
           const frames = validateU32(framesRaw);
           const samples = out.length;
+          if (samples > 0x3fffffff) {
+            throwTrap("T006", "allocation size overflow");
+          }
           if (samples > b.scratchSamples) {
             const nextPtr = exports.triad_wasm_alloc(samples * 4) >>> 0;
             if (nextPtr === 0) throwTrap("T006", "out of memory");
@@ -3406,16 +3426,7 @@ function buildWasmInstanceRuntime(
       const disposeIfOwnedFn = (val: unknown): void => {
         const h = unwrapHandle(val);
         if (!h || h.ctx !== ctx || h.isView || !h.alive) return;
-        h.alive = false;
-        const prevPtr = h.payloadPtr;
-        h.payloadPtr = 0;
-        h.ctx.exports.triad_wasm_add_managed_handles(-BigInt(h.ownedAllocs));
-        h.ownedAllocs = 0;
-        h.ctx.finalizer.unregister(h);
-        if (prevPtr !== 0) {
-          h.ctx.exports.triad_wasm_drop_by_layout(h.layoutId, prevPtr);
-          h.ctx.exports.triad_wasm_free(prevPtr);
-        }
+        disposeRootHandle(h, true);
       };
 
       const materializeNativeFn = (nativeKey: unknown, payload: unknown): unknown => {
@@ -3534,6 +3545,33 @@ function buildWasmInstanceRuntime(
       return inst as NativeInstance;
 }
 
+function prepareInstanceEnv(opts: InstantiateWasmOptions | undefined) {
+  const trapFn =
+    opts !== undefined && opts !== null && typeof opts === "object" && typeof opts.trap === "function"
+      ? opts.trap
+      : undefined;
+  const forceMsgPort = !!(opts && typeof opts === "object" && opts.forceMessagePortRing);
+  const containerIdBase =
+    opts && typeof opts === "object" && typeof opts.containerIdBase === "number"
+      ? opts.containerIdBase >>> 0
+      : 0;
+  const ringHost = createWasmRingHostTable(forceMsgPort);
+  const imports = {
+    env: {
+      triad_fmod: (a: number, b: number): number => a % b,
+      ...ringHost.envImports,
+    },
+  };
+  return { trapFn, containerIdBase, ringHost, imports };
+}
+
+function wrapWasmInstantiateError(e: unknown, addonOpts?: CreateWasmAddonOptions): never {
+  if (addonOpts?.wrapInstantiateError) {
+    throw addonOpts.wrapInstantiateError(e);
+  }
+  throw new Error(`Wasm backend: failed to instantiate Wasm module: ${(e as Error).message}`);
+}
+
 /**
  * Wraps a compiled `WebAssembly.Module` (or raw Wasm bytes) and its `WasmModuleSchema` into a
  * multi-instance `NativeAddon` matching Node-API's per-addon handle identity isolation.
@@ -3551,32 +3589,12 @@ export function createWasmAddon(
 
   return {
     createInstance(opts?: InstantiateWasmOptions): NativeInstance {
-      const trapFn =
-        opts !== undefined && opts !== null && typeof opts === "object"
-          ? typeof opts.trap === "function"
-            ? opts.trap
-            : undefined
-          : undefined;
-      const forceMsgPort = !!(opts && typeof opts === "object" && opts.forceMessagePortRing);
-      const containerIdBase =
-        opts && typeof opts === "object" && typeof opts.containerIdBase === "number"
-          ? opts.containerIdBase >>> 0
-          : 0;
-      const ringHost = createWasmRingHostTable(forceMsgPort);
-
+      const { trapFn, containerIdBase, ringHost, imports } = prepareInstanceEnv(opts);
       let wasmInst: WasmInstance;
       try {
-        wasmInst = new WasmApi.Instance(wasmModule, {
-          env: {
-            triad_fmod: (a: number, b: number): number => a % b,
-            ...ringHost.envImports,
-          },
-        });
+        wasmInst = new WasmApi.Instance(wasmModule, imports);
       } catch (e) {
-        if (addonOpts?.wrapInstantiateError) {
-          throw addonOpts.wrapInstantiateError(e);
-        }
-        throw new Error(`Wasm backend: failed to instantiate Wasm module: ${(e as Error).message}`);
+        wrapWasmInstantiateError(e, addonOpts);
       }
       return buildWasmInstanceRuntime(
         wasmInst,
@@ -3610,32 +3628,12 @@ export async function createWasmAddonAsync(
 
   return {
     async createInstance(opts?: InstantiateWasmOptions): Promise<NativeInstance> {
-      const trapFn =
-        opts !== undefined && opts !== null && typeof opts === "object"
-          ? typeof opts.trap === "function"
-            ? opts.trap
-            : undefined
-          : undefined;
-      const forceMsgPort = !!(opts && typeof opts === "object" && opts.forceMessagePortRing);
-      const containerIdBase =
-        opts && typeof opts === "object" && typeof opts.containerIdBase === "number"
-          ? opts.containerIdBase >>> 0
-          : 0;
-      const ringHost = createWasmRingHostTable(forceMsgPort);
-
+      const { trapFn, containerIdBase, ringHost, imports } = prepareInstanceEnv(opts);
       let wasmInst: WasmInstance;
       try {
-        wasmInst = await WasmApi.instantiate(wasmModule, {
-          env: {
-            triad_fmod: (a: number, b: number): number => a % b,
-            ...ringHost.envImports,
-          },
-        });
+        wasmInst = await WasmApi.instantiate(wasmModule, imports);
       } catch (e) {
-        if (addonOpts?.wrapInstantiateError) {
-          throw addonOpts.wrapInstantiateError(e);
-        }
-        throw new Error(`Wasm backend: failed to instantiate Wasm module: ${(e as Error).message}`);
+        wrapWasmInstantiateError(e, addonOpts);
       }
       return buildWasmInstanceRuntime(
         wasmInst,

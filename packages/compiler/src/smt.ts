@@ -1,6 +1,8 @@
 // Stage 4B SMT-LIB2 solver adapter: external `z3` / `cvc5` (`TRIAD_SMT` override) with `z3-solver` Wasm fallback.
-import { execFileSync, spawn } from "node:child_process";
-import { basename } from "node:path";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { basename, dirname, join } from "node:path";
 
 export type SmtStatus = "unsat" | "sat" | "unknown" | "timeout" | "error";
 export type SmtValue = string | number | boolean;
@@ -57,11 +59,43 @@ function inferKind(cmd: string): SmtSolverInfo["kind"] {
   return "custom";
 }
 
+let cachedZ3WasmId: string | undefined;
+
+function getZ3WasmId(): string {
+  if (cachedZ3WasmId) return cachedZ3WasmId;
+  let version = "5.4.1";
+  try {
+    const req = createRequire(import.meta.url);
+    let dir = dirname(req.resolve("z3-solver"));
+    for (let i = 0; i < 6; i++) {
+      try {
+        const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as {
+          name?: string;
+          version?: string;
+        };
+        if (pkg.name === "z3-solver" && typeof pkg.version === "string" && pkg.version) {
+          version = pkg.version;
+          break;
+        }
+      } catch {
+        // continue walking up package tree
+      }
+      const parent = dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  } catch {
+    // fallback to bundled default
+  }
+  cachedZ3WasmId = `z3-wasm@${version}`;
+  return cachedZ3WasmId;
+}
+
 /** Detects which SMT solver backend is active (respecting `TRIAD_SMT`). */
 export function detectSolver(): SmtSolverInfo {
   const env = process.env.TRIAD_SMT?.trim();
   if (env) {
-    if (env.toLowerCase() === "wasm") return { kind: "z3-wasm", id: "z3-wasm@5.4.1" };
+    if (env.toLowerCase() === "wasm") return { kind: "z3-wasm", id: getZ3WasmId() };
     const kind = inferKind(env);
     const probed = probeBinary(env);
     return { kind, cmd: env, id: probed.ok ? probed.id : basename(env) };
@@ -70,13 +104,14 @@ export function detectSolver(): SmtSolverInfo {
   if (z3.ok) return { kind: "z3", cmd: "z3", id: z3.id };
   const cvc5 = probeBinary("cvc5");
   if (cvc5.ok) return { kind: "cvc5", cmd: "cvc5", id: cvc5.id };
-  return { kind: "z3-wasm", id: "z3-wasm@5.4.1" };
+  return { kind: "z3-wasm", id: getZ3WasmId() };
 }
 
 type Z3WasmModule = Awaited<ReturnType<(typeof import("z3-solver"))["init"]>>;
 let wasmPromise: Promise<Z3WasmModule> | undefined;
 let wasmApi: Z3WasmModule | undefined;
 let wasmQueue: Promise<unknown> = Promise.resolve();
+const activeChildren = new Set<ChildProcess>();
 
 async function getWasm(): Promise<Z3WasmModule> {
   if (wasmApi) return wasmApi;
@@ -86,18 +121,36 @@ async function getWasm(): Promise<Z3WasmModule> {
       .then((api) => {
         wasmApi = api;
         return api;
+      })
+      .catch((err) => {
+        wasmPromise = undefined;
+        throw err;
       });
   }
   return wasmPromise;
 }
 
-/** Terminates `z3-solver` background Emscripten pthreads so Node/CLI processes can exit cleanly. */
+/** Terminates active SMT child processes and `z3-solver` background Emscripten pthreads so Node/CLI processes exit cleanly. */
 export async function shutdownSmt(): Promise<void> {
+  for (const child of activeChildren) {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // Ignore already-exited child.
+    }
+  }
+  activeChildren.clear();
   const p = wasmPromise;
   const api = wasmApi;
+  const pending = wasmQueue;
   wasmPromise = undefined;
   wasmApi = undefined;
   wasmQueue = Promise.resolve();
+  try {
+    await pending;
+  } catch {
+    // Ignore queued task errors on shutdown.
+  }
   try {
     const resolved = api ?? (p ? await p : undefined);
     if (resolved) {
@@ -113,12 +166,19 @@ const MAX_TIMER_MS = 2_147_483_647;
 const Q_MARKER = /^"?__TRIAD_Q_(\d+)__"?$/;
 const M_MARKER = /^"?__TRIAD_M_(\d+)__"?$/;
 
+interface SmtRunResult {
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly timedOut: boolean;
+  readonly elapsedMs: number;
+}
+
 function runExternal(
   solver: SmtSolverInfo,
   script: string,
   timeoutMs: number,
   queryCount = 1,
-): Promise<{ readonly stdout: string; readonly stderr: string; readonly timedOut: boolean }> {
+): Promise<SmtRunResult> {
   const cmd = solver.cmd!;
   const perMs = Math.max(1, Math.floor(timeoutMs));
   const args =
@@ -126,8 +186,10 @@ function runExternal(
       ? ["--lang=smt2", `--tlimit-per=${perMs}`, "--produce-models", "-"]
       : ["-smt2", "-in"];
   const killMs = Math.min(MAX_TIMER_MS, perMs * Math.max(1, queryCount) + 2000);
+  const startMs = Date.now();
   return new Promise((resolve) => {
     const child = spawn(cmd, args, { stdio: ["pipe", "pipe", "pipe"] });
+    activeChildren.add(child);
     let stdout = "";
     let stderr = "";
     let timedOut = false;
@@ -150,13 +212,15 @@ function runExternal(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve({ stdout, stderr: `${stderr}\n${e.message}`, timedOut });
+      activeChildren.delete(child);
+      resolve({ stdout, stderr: `${stderr}\n${e.message}`, timedOut, elapsedMs: Date.now() - startMs });
     });
     child.on("close", () => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve({ stdout, stderr, timedOut });
+      activeChildren.delete(child);
+      resolve({ stdout, stderr, timedOut, elapsedMs: Date.now() - startMs });
     });
     child.stdin.end(script);
   });
@@ -192,20 +256,32 @@ async function evalWasmSmtLib2(wasm: Z3WasmModule, ctx: unknown, script: string)
   );
 }
 
-function runWasm(
-  script: string,
-): Promise<{ readonly stdout: string; readonly stderr: string; readonly timedOut: boolean }> {
-  const task = wasmQueue.then(async () => {
-    const wasm = await getWasm();
-    const { Z3 } = wasm;
-    const cfg = Z3.mk_config();
-    const ctx = Z3.mk_context(cfg);
-    Z3.del_config(cfg);
+function runWasm(script: string): Promise<SmtRunResult> {
+  const task = wasmQueue.then(async (): Promise<SmtRunResult> => {
+    const startMs = Date.now();
     try {
-      const stdout = await evalWasmSmtLib2(wasm, ctx, script);
-      return { stdout, stderr: "", timedOut: false };
-    } finally {
-      Z3.del_context(ctx);
+      const wasm = await getWasm();
+      const { Z3 } = wasm;
+      const cfg = Z3.mk_config();
+      let ctx: ReturnType<typeof Z3.mk_context>;
+      try {
+        ctx = Z3.mk_context(cfg);
+      } finally {
+        Z3.del_config(cfg);
+      }
+      try {
+        const stdout = await evalWasmSmtLib2(wasm, ctx, script);
+        return { stdout, stderr: "", timedOut: false, elapsedMs: Date.now() - startMs };
+      } finally {
+        Z3.del_context(ctx);
+      }
+    } catch (e) {
+      return {
+        stdout: "",
+        stderr: e instanceof Error ? e.message : String(e),
+        timedOut: false,
+        elapsedMs: Date.now() - startMs,
+      };
     }
   });
   wasmQueue = task.catch(() => undefined);
@@ -368,7 +444,7 @@ export function parseBatchStatuses(
   }
   if (preambleErrors.length > 0) {
     const err = preambleErrors[0]!;
-    const st: SmtStatus = /timeout|canceled/i.test(err) ? "timeout" : "error";
+    const st: SmtStatus = /timeout|canceled|resourceout/i.test(err) ? "timeout" : "error";
     return {
       statuses: Array.from({ length: count }, () => st),
       errors: Array.from({ length: count }, () => err),
@@ -380,7 +456,7 @@ export function parseBatchStatuses(
     const lines = buckets[i]!;
     const errLine = lines.find((l) => l.startsWith("(error"));
     if (errLine) {
-      const st: SmtStatus = /timeout|canceled/i.test(errLine) ? "timeout" : "error";
+      const st: SmtStatus = /timeout|canceled|resourceout/i.test(errLine) ? "timeout" : "error";
       statuses.push(st);
       errors.push(st === "error" ? errLine : undefined);
       continue;
@@ -394,7 +470,11 @@ export function parseBatchStatuses(
     let st: SmtStatus = statusLine as SmtStatus;
     if (
       st === "unknown" &&
-      lines.some((l) => l.startsWith("(:reason-unknown") && /timeout|canceled/i.test(l))
+      lines.some((l) =>
+        l.startsWith("(:reason-unknown")
+          ? /timeout|canceled|resourceout/i.test(l)
+          : /\b(?:resourceout|timeout)\b/i.test(l),
+      )
     ) {
       st = "timeout";
     }
@@ -430,7 +510,11 @@ export async function runSmtBatch(
 
   const r1 = await run(phase1, queries.length);
   const { statuses, errors } = parseBatchStatuses(r1.stdout, queries.length, r1.timedOut);
-  const results: SmtCheckResult[] = statuses.map((status, i) => {
+  const cvc5TimedOut =
+    solver.kind === "cvc5" &&
+    (r1.timedOut || /resourceout|timeout/i.test(r1.stderr) || r1.elapsedMs >= timeoutMs * 0.9);
+  const results: SmtCheckResult[] = statuses.map((rawStatus, i) => {
+    const status: SmtStatus = rawStatus === "unknown" && cvc5TimedOut ? "timeout" : rawStatus;
     const errMsg = errors[i] ?? errors[0] ?? r1.stderr.trim();
     return {
       status,
