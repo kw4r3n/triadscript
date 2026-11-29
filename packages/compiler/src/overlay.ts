@@ -7,6 +7,7 @@ import {
   IMPLICIT_ANY_TS_CODES,
   SUPPRESSED_AMBIENT_TS_CODES,
   TYPE_ONLY_NODE_KINDS,
+  collectValueImports,
   directiveKind,
   extractStringLiteralKeys,
   forEachBoundIdentifier,
@@ -21,6 +22,7 @@ import {
   isCDeclFile,
   isDeclarationOrMemberName,
   isDestructuringTargetNode,
+  isParameterProperty,
   isPlainObjectBindingSource,
   isPropertyAccessBase,
   isSafeVarToLetFix,
@@ -53,6 +55,7 @@ import {
   type DestructAssignCheck,
   type ExternalAnyCheck,
   type ForOfDestructCheck,
+  type TypeAnnotationAnyCheck,
 } from "./overlay-any.ts";
 import {
   runVarianceChecks,
@@ -69,8 +72,10 @@ import { getSourceFileOf, resolveCoreNameInHost } from "./strict-context.ts";
 import {
   BUNDLED_CORE_INTERNAL_ENTRY,
   NodeFlags,
+  SignatureKind,
   SyntaxKind,
   createTsSession,
+  relativeImportCandidates,
   resolveTriadCoreInternalEntry,
   safeRealpath,
   type Node,
@@ -183,8 +188,11 @@ export function checkLoadedSourceFileWithStrict(
   const isCoreInternalSpec = (spec: string): boolean => {
     if (spec === "@triad/core/internal" || spec.startsWith("@triad/core/internal/")) return true;
     if (spec.startsWith("./") || spec.startsWith("../") || spec.startsWith("/")) {
-      const target = safeRealpath(resolve(sfDir, spec));
-      return target === BUNDLED_CORE_INTERNAL_ENTRY || target === installedCoreInternal;
+      const base = resolve(sfDir, spec);
+      for (const cand of [...relativeImportCandidates(sfDir, spec), `${base}.js`, `${base}.mjs`]) {
+        const target = safeRealpath(cand);
+        if (target === BUNDLED_CORE_INTERNAL_ENTRY || target === installedCoreInternal) return true;
+      }
     }
     return false;
   };
@@ -361,54 +369,80 @@ export function checkLoadedSourceFileWithStrict(
   const topLevelExportDefaultCapChecks: ts.ExportAssignment[] = [];
   const topLevelStaticFieldCapChecks: ts.PropertyDeclaration[] = [];
 
-  for (const stmt of sf.statements) {
-    if (stmt.kind === SyntaxKind.VariableStatement) {
-      const vs = stmt as ts.VariableStatement;
-      const isAmbient =
-        (vs.flags & NodeFlags.Ambient) !== 0 ||
-        !!vs.modifiers?.some((m) => m.kind === SyntaxKind.DeclareKeyword);
-      const declList = vs.declarationList;
-      const flags = declList.flags;
-      const isConstOnly = (flags & NodeFlags.Const) !== 0 && (flags & NodeFlags.Using) === 0;
-      if (!isConstOnly) {
-        emitNode(
-          "E5002",
-          declList,
-          "Mutable or resource top-level binding is forbidden; use const or pass state explicitly",
-        );
-      } else if (!isAmbient) {
-        for (const vd of declList.declarations) {
-          if (!vd.initializer) continue;
-          queueTopCapBindingNodes(vd.name);
-          queueType(vd.initializer);
-          topLevelConstCapChecks.push(vd);
+  const scanTopLevelStatements = (stmts: readonly ts.Statement[]): void => {
+    for (const stmt of stmts) {
+      if (stmt.kind === SyntaxKind.VariableStatement) {
+        const vs = stmt as ts.VariableStatement;
+        const isAmbient =
+          (vs.flags & NodeFlags.Ambient) !== 0 ||
+          !!vs.modifiers?.some((m) => m.kind === SyntaxKind.DeclareKeyword);
+        const declList = vs.declarationList;
+        const flags = declList.flags;
+        const isConstOnly = (flags & NodeFlags.Const) !== 0 && (flags & NodeFlags.Using) === 0;
+        if (!isConstOnly) {
+          emitNode(
+            "E5002",
+            declList,
+            "Mutable or resource top-level binding is forbidden; use const or pass state explicitly",
+            { kind: (flags & NodeFlags.Using) !== 0 ? "resource" : "var" },
+          );
+        } else if (!isAmbient) {
+          for (const vd of declList.declarations) {
+            if (!vd.initializer) continue;
+            queueTopCapBindingNodes(vd.name);
+            queueType(vd.initializer);
+            topLevelConstCapChecks.push(vd);
+          }
         }
-      }
-    } else if (stmt.kind === SyntaxKind.ExportAssignment) {
-      const ea = stmt as ts.ExportAssignment;
-      if ((ea.flags & NodeFlags.Ambient) === 0 && !ea.isExportEquals) {
-        queueType(ea.expression);
-        topLevelExportDefaultCapChecks.push(ea);
-      }
-    } else if (stmt.kind === SyntaxKind.ClassDeclaration) {
-      const cls = stmt as ts.ClassDeclaration;
-      const isAmbient =
-        (cls.flags & NodeFlags.Ambient) !== 0 ||
-        !!cls.modifiers?.some((m) => m.kind === SyntaxKind.DeclareKeyword);
-      if (!isAmbient) {
-        for (const member of cls.members) {
-          if (member.kind !== SyntaxKind.PropertyDeclaration) continue;
-          const pd = member as ts.PropertyDeclaration;
-          const isStatic = !!pd.modifiers?.some((m) => m.kind === SyntaxKind.StaticKeyword);
-          const isDecl = !!pd.modifiers?.some((m) => m.kind === SyntaxKind.DeclareKeyword);
-          if (!isStatic || isDecl) continue;
-          queueType(pd);
-          if (pd.initializer) queueType(pd.initializer);
-          topLevelStaticFieldCapChecks.push(pd);
+      } else if (stmt.kind === SyntaxKind.ExportAssignment) {
+        const ea = stmt as ts.ExportAssignment;
+        if ((ea.flags & NodeFlags.Ambient) === 0 && !ea.isExportEquals) {
+          queueType(ea.expression);
+          topLevelExportDefaultCapChecks.push(ea);
+        }
+      } else if (stmt.kind === SyntaxKind.ClassDeclaration) {
+        const cls = stmt as ts.ClassDeclaration;
+        const isAmbient =
+          (cls.flags & NodeFlags.Ambient) !== 0 ||
+          !!cls.modifiers?.some((m) => m.kind === SyntaxKind.DeclareKeyword);
+        if (!isAmbient) {
+          for (const member of cls.members) {
+            if (member.kind !== SyntaxKind.PropertyDeclaration) continue;
+            const pd = member as ts.PropertyDeclaration;
+            const isStatic = !!pd.modifiers?.some((m) => m.kind === SyntaxKind.StaticKeyword);
+            const isDecl = !!pd.modifiers?.some((m) => m.kind === SyntaxKind.DeclareKeyword);
+            if (!isStatic || isDecl) continue;
+            queueType(pd);
+            if (pd.initializer) queueType(pd.initializer);
+            topLevelStaticFieldCapChecks.push(pd);
+          }
+        }
+      } else if (stmt.kind === SyntaxKind.ModuleDeclaration) {
+        const md = stmt as ts.ModuleDeclaration;
+        const isAmbient =
+          (md.flags & NodeFlags.Ambient) !== 0 ||
+          !!md.modifiers?.some((m) => m.kind === SyntaxKind.DeclareKeyword);
+        if (!isAmbient) {
+          let body: ts.ModuleBody | undefined = md.body;
+          while (body?.kind === SyntaxKind.ModuleDeclaration) {
+            const innerMd = body as ts.ModuleDeclaration;
+            if (
+              (innerMd.flags & NodeFlags.Ambient) !== 0 ||
+              innerMd.modifiers?.some((m) => m.kind === SyntaxKind.DeclareKeyword)
+            ) {
+              body = undefined;
+              break;
+            }
+            body = innerMd.body;
+          }
+          if (body?.kind === SyntaxKind.ModuleBlock) {
+            scanTopLevelStatements((body as ts.ModuleBlock).statements);
+          }
         }
       }
     }
-  }
+  };
+  scanTopLevelStatements(sf.statements);
 
   const boolChecks: Node[] = [];
   const promiseChecks: Node[] = [];
@@ -457,14 +491,16 @@ export function checkLoadedSourceFileWithStrict(
 
   const memberPropChecks: {
     baseExpr: Node;
-    memberName: string;
+    memberName?: string;
+    keyExpr?: Node;
     targetNode: Node;
     ambientBaseId?: ts.Identifier;
   }[] = [];
 
   const memberDestructChecks: {
     containerNode: Node;
-    staticMember: string;
+    staticMember?: string;
+    keyExpr?: Node;
     targetNode: Node;
     ambientBaseId?: ts.Identifier;
   }[] = [];
@@ -474,14 +510,17 @@ export function checkLoadedSourceFileWithStrict(
 
   const fnConstructorPropChecks: {
     baseExpr: Node;
+    keyExpr?: Node;
     targetNode: Node;
   }[] = [];
 
   const fnConstructorDestructChecks: {
     containerNode: Node;
+    keyExpr?: Node;
     targetNode: Node;
   }[] = [];
 
+  const typeAnnotationChecks: TypeAnnotationAnyCheck[] = [];
   const externalAnyChecks: ExternalAnyCheck[] = [];
   const contractCapChecks: ContractCapCheck[] = [];
   const contractMutChecks: ContractMutCheck[] = [];
@@ -647,22 +686,7 @@ export function checkLoadedSourceFileWithStrict(
   const CAP_MINTER_NAMES = new Set(["createHostAlloc", "createHostFfi", "createFakeSpawn"]);
 
   // Pre-scan imported value bindings so renamed/aliased capability minters (e.g. `import { createFakeSpawn as cfs }`) are checked in Batch 2.
-  const importedValueIds = new Set<string>();
-  const importedNsIds = new Set<string>();
-  for (const stmt of sf.statements) {
-    if (stmt.kind !== SyntaxKind.ImportDeclaration) continue;
-    const ic = (stmt as ts.ImportDeclaration).importClause;
-    if (!ic || ic.phaseModifier === SyntaxKind.TypeKeyword) continue;
-    if (ic.name) importedValueIds.add(ic.name.text);
-    const nb = ic.namedBindings;
-    if (nb?.kind === SyntaxKind.NamespaceImport) {
-      importedNsIds.add((nb as ts.NamespaceImport).name.text);
-    } else if (nb?.kind === SyntaxKind.NamedImports) {
-      for (const el of (nb as ts.NamedImports).elements) {
-        if (!el.isTypeOnly) importedValueIds.add(el.name.text);
-      }
-    }
-  }
+  const { bindingNames: importedValueIds, namespaceNames: importedNsIds } = collectValueImports(sf);
 
   const emitForgedMarker = (key: string, reportNode: Node, inTestBlock: boolean): boolean => {
     if (CORE_INTERNAL_MARKERS.has(key)) {
@@ -696,7 +720,7 @@ export function checkLoadedSourceFileWithStrict(
     readonly call: ts.CallExpression;
     readonly keyExpr: Node;
     readonly inTestBlock: boolean;
-    readonly directObjOrReflect: boolean;
+    readonly targetExpr?: Node;
   }[] = [];
   const inTestCapObjChecks: Node[] = [];
   const capMintSymbolChecks: {
@@ -852,6 +876,9 @@ export function checkLoadedSourceFileWithStrict(
         }
         if (currentLayer === "rt" && fd.name) nestedOwner = fd.name;
       }
+      if (fn.type && fn.type.kind !== SyntaxKind.AnyKeyword) {
+        typeAnnotationChecks.push({ node: fn.type, directOnly: nextInType });
+      }
       if (!nextInType) {
         if (nextContractRootId === undefined) markFunctionPrologueContracts(fn);
         if (nextContractRootId !== undefined && isAsyncFn(fn)) {
@@ -921,14 +948,7 @@ export function checkLoadedSourceFileWithStrict(
           } else if (member.kind === SyntaxKind.Constructor) {
             const ctor = member as ts.ConstructorDeclaration;
             for (const p of ctor.parameters) {
-              const isParamProp = !!p.modifiers?.some(
-                (mod) =>
-                  mod.kind === SyntaxKind.PublicKeyword ||
-                  mod.kind === SyntaxKind.PrivateKeyword ||
-                  mod.kind === SyntaxKind.ProtectedKeyword ||
-                  mod.kind === SyntaxKind.ReadonlyKeyword,
-              );
-              if (isParamProp && p.name.kind === SyntaxKind.Identifier) {
+              if (isParameterProperty(p) && p.name.kind === SyntaxKind.Identifier) {
                 emitForgedMarker((p.name as ts.Identifier).text, p, inTestBlock);
               }
             }
@@ -956,6 +976,9 @@ export function checkLoadedSourceFileWithStrict(
       }
     } else if (node.kind === SyntaxKind.PropertyDeclaration) {
       const pd = node as ts.PropertyDeclaration;
+      if (pd.type && pd.type.kind !== SyntaxKind.AnyKeyword) {
+        typeAnnotationChecks.push({ node: pd.type, directOnly: nextInType });
+      }
       if (pd.postfixToken?.kind === SyntaxKind.ExclamationToken) {
         emitNode(
           "E1006",
@@ -996,8 +1019,29 @@ export function checkLoadedSourceFileWithStrict(
             : undefined,
         );
       }
+    } else if (node.kind === SyntaxKind.Parameter) {
+      const p = node as ts.ParameterDeclaration;
+      if (p.type && p.type.kind !== SyntaxKind.AnyKeyword) {
+        typeAnnotationChecks.push({ node: p.type, directOnly: nextInType });
+      }
+    } else if (
+      node.kind === SyntaxKind.PropertySignature ||
+      node.kind === SyntaxKind.MethodSignature ||
+      node.kind === SyntaxKind.CallSignature ||
+      node.kind === SyntaxKind.ConstructSignature ||
+      node.kind === SyntaxKind.FunctionType ||
+      node.kind === SyntaxKind.ConstructorType ||
+      node.kind === SyntaxKind.IndexSignature
+    ) {
+      const tn = (node as { readonly type?: ts.TypeNode }).type;
+      if (tn && tn.kind !== SyntaxKind.AnyKeyword) {
+        typeAnnotationChecks.push({ node: tn, directOnly: true });
+      }
     } else if (node.kind === SyntaxKind.VariableDeclaration) {
       const vd = node as ts.VariableDeclaration;
+      if (vd.type && vd.type.kind !== SyntaxKind.AnyKeyword) {
+        typeAnnotationChecks.push({ node: vd.type, directOnly: nextInType });
+      }
       if (vd.exclamationToken) {
         emitNode(
           "E1006",
@@ -1030,7 +1074,6 @@ export function checkLoadedSourceFileWithStrict(
             ? (pat.parent as ts.VariableDeclaration).initializer
             : undefined;
         const ambientBaseId = initExpr ? ambientMemberIdOf(initExpr) : undefined;
-        // shortcut: dynamic computed property keys in binding patterns (`const { [k]: x } = ...`) are not checked for ambient/core/constructor members.
         const staticKey = be.propertyName
           ? getStaticObjectLitPropKey(be.propertyName)
           : be.name?.kind === SyntaxKind.Identifier
@@ -1056,7 +1099,6 @@ export function checkLoadedSourceFileWithStrict(
             });
           }
           if (staticKey === "forAll") {
-            queueType(pat);
             forAllValueRefChecks.push({ node: be, recvExpr: pat });
           }
           if (BANNED_MEMBER_NAMES.has(staticKey)) {
@@ -1068,12 +1110,22 @@ export function checkLoadedSourceFileWithStrict(
             });
           }
         } else if (be.propertyName?.kind === SyntaxKind.ComputedPropertyName) {
+          const keyExpr = (be.propertyName as ts.ComputedPropertyName).expression;
           queueType(pat);
+          coreMemberDestructChecks.push({ containerNode: pat, keyExpr, targetNode: be });
           capMintDestructChecks.push({
             containerNode: pat,
-            keyExpr: (be.propertyName as ts.ComputedPropertyName).expression,
+            keyExpr,
             targetNode: be,
             inTestBlock,
+          });
+          fnConstructorDestructChecks.push({ containerNode: pat, keyExpr, targetNode: be });
+          forAllValueRefChecks.push({ node: be, recvExpr: pat, keyExpr });
+          memberDestructChecks.push({
+            containerNode: pat,
+            keyExpr,
+            targetNode: be,
+            ...(ambientBaseId ? { ambientBaseId } : {}),
           });
         }
       }
@@ -1390,7 +1442,6 @@ export function checkLoadedSourceFileWithStrict(
       queueScopedExprChecks(pa, { skipIfNamespace: isAccessBase(pa) });
     } else if (!nextInType && node.kind === SyntaxKind.ElementAccessExpression) {
       const ea = node as ts.ElementAccessExpression;
-      // shortcut: element-access member checks match static string/template literals (`Math["random"]`, `JSON["parse"]`, `f["constructor"]`); dynamic `Math[k]` / `core[k]` are blocked by the bare namespace ban.
       const staticKey = getStaticStringLiteral(ea.argumentExpression);
       queueType(ea.expression);
       capMintMemberChecks.push({
@@ -1400,17 +1451,25 @@ export function checkLoadedSourceFileWithStrict(
         inTestBlock,
       });
       if (staticKey === "constructor") {
-        queueType(ea.expression);
         fnConstructorPropChecks.push({ baseExpr: ea.expression, targetNode: ea });
       } else if (staticKey === "forAll") {
-        queueType(ea.expression);
         forAllValueRefChecks.push({ node: ea, recvExpr: ea.expression });
       } else if (staticKey !== undefined && BANNED_MEMBER_NAMES.has(staticKey)) {
-        queueType(ea.expression);
         const ambientBaseId = ambientMemberIdOf(ea.expression);
         memberPropChecks.push({
           baseExpr: ea.expression,
           memberName: staticKey,
+          targetNode: ea,
+          ...(ambientBaseId ? { ambientBaseId } : {}),
+        });
+      } else if (staticKey === undefined) {
+        const keyExpr = ea.argumentExpression;
+        fnConstructorPropChecks.push({ baseExpr: ea.expression, keyExpr, targetNode: ea });
+        forAllValueRefChecks.push({ node: ea, recvExpr: ea.expression, keyExpr });
+        const ambientBaseId = ambientMemberIdOf(ea.expression);
+        memberPropChecks.push({
+          baseExpr: ea.expression,
+          keyExpr,
           targetNode: ea,
           ...(ambientBaseId ? { ambientBaseId } : {}),
         });
@@ -1469,52 +1528,75 @@ export function checkLoadedSourceFileWithStrict(
             dynamicInternalImportChecks.push({ call, arg: call.arguments[0] });
           }
         }
-        // Forbid `Object.defineProperty(x, "__triad...", ...)` / `Reflect.defineProperty` / `Reflect.set` (including bracket access & aliases).
-        if (call.arguments.length >= 2 && call.arguments.length <= 4 && call.arguments[1]) {
+        // Forbid `Object.defineProperty(x, "__triad...", ...)` / `Reflect.defineProperty` / `Reflect.set` (including bracket access, `.call`, & aliases).
+        {
           const innerCallee = unwrapParens(call.expression);
-          let directObjOrReflect = false;
+          let isDotCall = false;
+          let targetCallee: Node = innerCallee;
           if (
-            innerCallee.kind === SyntaxKind.PropertyAccessExpression ||
-            innerCallee.kind === SyntaxKind.ElementAccessExpression
+            (innerCallee.kind === SyntaxKind.PropertyAccessExpression &&
+              (innerCallee as ts.PropertyAccessExpression).name.text === "call") ||
+            (innerCallee.kind === SyntaxKind.ElementAccessExpression &&
+              getStaticStringLiteral((innerCallee as ts.ElementAccessExpression).argumentExpression) ===
+                "call")
           ) {
-            const baseInner = unwrapParens(
-              innerCallee.kind === SyntaxKind.PropertyAccessExpression
-                ? (innerCallee as ts.PropertyAccessExpression).expression
-                : (innerCallee as ts.ElementAccessExpression).expression,
+            isDotCall = true;
+            targetCallee = unwrapParens(
+              (innerCallee as ts.PropertyAccessExpression | ts.ElementAccessExpression).expression,
             );
-            const mName =
-              innerCallee.kind === SyntaxKind.PropertyAccessExpression
-                ? (innerCallee as ts.PropertyAccessExpression).name.text
-                : getStaticStringLiteral((innerCallee as ts.ElementAccessExpression).argumentExpression);
-            const baseName =
-              baseInner.kind === SyntaxKind.Identifier ? (baseInner as ts.Identifier).text : undefined;
-            if (
-              (baseName === "Object" && mName === "defineProperty") ||
-              (baseName === "Reflect" && (mName === "defineProperty" || mName === "set"))
-            ) {
-              directObjOrReflect = true;
-            }
           }
-          const keyArg = call.arguments[1];
-          const staticKey = getStaticStringLiteral(keyArg);
-          if (directObjOrReflect) {
-            if (staticKey !== undefined) {
-              emitForgedMarker(staticKey, call, inTestBlock);
-            } else {
-              forgedComputedKeyChecks.push({ expr: keyArg, reportNode: call, inTestBlock });
-            }
-          } else {
-            const keyInner = unwrapParens(keyArg);
+          const keyArg = isDotCall ? call.arguments[2] : call.arguments[1];
+          const minArgs = isDotCall ? 3 : 2;
+          const maxArgs = isDotCall ? 5 : 4;
+          if (call.arguments.length >= minArgs && call.arguments.length <= maxArgs && keyArg) {
+            let directObjOrReflect = false;
             if (
-              (staticKey !== undefined &&
-                (CORE_INTERNAL_MARKERS.has(staticKey) ||
-                  (staticKey === "__triadCapability" && !inTestBlock))) ||
-              keyInner.kind === SyntaxKind.Identifier ||
-              keyInner.kind === SyntaxKind.PropertyAccessExpression ||
-              keyInner.kind === SyntaxKind.ElementAccessExpression ||
-              keyInner.kind === SyntaxKind.ConditionalExpression
+              targetCallee.kind === SyntaxKind.PropertyAccessExpression ||
+              targetCallee.kind === SyntaxKind.ElementAccessExpression
             ) {
-              definePropCallChecks.push({ call, keyExpr: keyArg, inTestBlock, directObjOrReflect: false });
+              const baseInner = unwrapParens(
+                targetCallee.kind === SyntaxKind.PropertyAccessExpression
+                  ? (targetCallee as ts.PropertyAccessExpression).expression
+                  : (targetCallee as ts.ElementAccessExpression).expression,
+              );
+              const mName =
+                targetCallee.kind === SyntaxKind.PropertyAccessExpression
+                  ? (targetCallee as ts.PropertyAccessExpression).name.text
+                  : getStaticStringLiteral((targetCallee as ts.ElementAccessExpression).argumentExpression);
+              const baseName =
+                baseInner.kind === SyntaxKind.Identifier ? (baseInner as ts.Identifier).text : undefined;
+              if (
+                (baseName === "Object" && mName === "defineProperty") ||
+                (baseName === "Reflect" && (mName === "defineProperty" || mName === "set"))
+              ) {
+                directObjOrReflect = true;
+              }
+            }
+            const staticKey = getStaticStringLiteral(keyArg);
+            if (directObjOrReflect) {
+              if (staticKey !== undefined) {
+                emitForgedMarker(staticKey, call, inTestBlock);
+              } else {
+                forgedComputedKeyChecks.push({ expr: keyArg, reportNode: call, inTestBlock });
+              }
+            } else {
+              const keyInner = unwrapParens(keyArg);
+              if (
+                (staticKey !== undefined &&
+                  (CORE_INTERNAL_MARKERS.has(staticKey) ||
+                    (staticKey === "__triadCapability" && !inTestBlock))) ||
+                keyInner.kind === SyntaxKind.Identifier ||
+                keyInner.kind === SyntaxKind.PropertyAccessExpression ||
+                keyInner.kind === SyntaxKind.ElementAccessExpression ||
+                keyInner.kind === SyntaxKind.ConditionalExpression
+              ) {
+                definePropCallChecks.push({
+                  call,
+                  keyExpr: keyArg,
+                  inTestBlock,
+                  ...(isDotCall ? { targetExpr: targetCallee } : {}),
+                });
+              }
             }
           }
         }
@@ -2031,9 +2113,7 @@ export function checkLoadedSourceFileWithStrict(
       }
     }
   }
-  const isBuiltinDefinePropOrReflectSet = (call: ts.CallExpression): boolean => {
-    const sig = host.checker.getResolvedSignature(call);
-    const decl = sig?.declaration?.resolve();
+  const isDeclDefinePropOrReflectSet = (decl: Node | undefined): boolean => {
     if (!decl) return false;
     const declSf = getSourceFileOf(decl);
     if (!declSf || !declSf.fileName.endsWith(".d.ts")) return false;
@@ -2065,6 +2145,19 @@ export function checkLoadedSourceFileWithStrict(
     }
     return false;
   };
+  const isBuiltinDefinePropOrReflectSet = (item: (typeof definePropCallChecks)[number]): boolean => {
+    if (item.targetExpr) {
+      const fnTy = host.getTypeAtLocation(item.targetExpr);
+      return (
+        fnTy !== undefined &&
+        host.checker
+          .getSignaturesOfType(fnTy, SignatureKind.Call)
+          .some((s) => isDeclDefinePropOrReflectSet(s.declaration?.resolve()))
+      );
+    }
+    const sig = host.checker.getResolvedSignature(item.call);
+    return isDeclDefinePropOrReflectSet(sig?.declaration?.resolve());
+  };
   for (const item of definePropCallChecks) {
     const keys = extractStringLiteralKeys(host, item.keyExpr);
     if (!keys) continue;
@@ -2072,7 +2165,7 @@ export function checkLoadedSourceFileWithStrict(
       (k) => CORE_INTERNAL_MARKERS.has(k) || (k === "__triadCapability" && !item.inTestBlock),
     );
     if (!forgedKey) continue;
-    if (item.directObjOrReflect || isBuiltinDefinePropOrReflectSet(item.call)) {
+    if (isBuiltinDefinePropOrReflectSet(item)) {
       emitForgedMarker(forgedKey, item.call, item.inTestBlock);
     }
   }
@@ -2285,46 +2378,66 @@ export function checkLoadedSourceFileWithStrict(
     if (kind) emitCoreMemberValueRef(kind, pa);
   }
 
-  // E5001: Direct member access (Math.random, (Math).random, Math["random"], JSON.parse, JSON["parse"]).
+  // E5001: Direct member access (Math.random, (Math).random, Math["random"], JSON.parse, JSON["parse"], or const-keyed bracket access).
   for (const item of memberPropChecks) {
-    const owner = resolveBannedAmbientOwner(
-      typeOf(item.baseExpr),
-      item.memberName,
-      item.ambientBaseId,
-    );
-    if (owner) {
-      emitAmbient(
-        item.targetNode,
-        `${owner}.${item.memberName}`,
-        item.ambientBaseId?.getStart(sf),
-      );
+    if (e5001TargetNodes.has(unwrapParens(item.baseExpr))) continue;
+    const keys =
+      item.memberName !== undefined
+        ? [item.memberName]
+        : item.keyExpr
+          ? extractStringLiteralKeys(host, item.keyExpr)
+          : undefined;
+    if (!keys) continue;
+    const baseTy = typeOf(item.baseExpr);
+    for (const k of keys) {
+      if (!BANNED_MEMBER_NAMES.has(k)) continue;
+      const owner = resolveBannedAmbientOwner(baseTy, k, item.ambientBaseId);
+      if (owner) {
+        emitAmbient(item.targetNode, `${owner}.${k}`, item.ambientBaseId?.getStart(sf));
+        break;
+      }
     }
   }
 
-  // E5001: Binding-pattern destructuring (const { random } = Math, const { ["random"]: r } = Math).
+  // E5001: Binding-pattern destructuring (const { random } = Math, const { ["random"]: r } = Math, const { [k]: r } = ...).
   for (const item of memberDestructChecks) {
-    const owner = resolveBannedAmbientOwner(
-      typeOf(item.containerNode),
-      item.staticMember,
-      item.ambientBaseId,
-    );
-    if (owner) {
-      emitAmbient(
-        item.targetNode,
-        `${owner}.${item.staticMember}`,
-        item.ambientBaseId?.getStart(sf),
-      );
+    const vdInit =
+      item.containerNode.parent?.kind === SyntaxKind.VariableDeclaration
+        ? (item.containerNode.parent as ts.VariableDeclaration).initializer
+        : undefined;
+    if (vdInit && e5001TargetNodes.has(unwrapParens(vdInit))) continue;
+    const keys =
+      item.staticMember !== undefined
+        ? [item.staticMember]
+        : item.keyExpr
+          ? extractStringLiteralKeys(host, item.keyExpr)
+          : undefined;
+    if (!keys) continue;
+    const containerTy = typeOf(item.containerNode);
+    for (const k of keys) {
+      if (!BANNED_MEMBER_NAMES.has(k)) continue;
+      const owner = resolveBannedAmbientOwner(containerTy, k, item.ambientBaseId);
+      if (owner) {
+        emitAmbient(item.targetNode, `${owner}.${k}`, item.ambientBaseId?.getStart(sf));
+        break;
+      }
     }
   }
 
   // E5001: Accessing `.constructor` on a callable/constructor value exposes ambient `Function` (`(() => {}).constructor`).
   for (const item of fnConstructorPropChecks) {
+    if (item.keyExpr && !extractStringLiteralKeys(host, item.keyExpr)?.includes("constructor")) {
+      continue;
+    }
     const baseType = typeOf(item.baseExpr);
     if (baseType && ta.hasCallableOrConstructSignature(baseType)) {
       emitAmbient(item.targetNode, "Function");
     }
   }
   for (const item of fnConstructorDestructChecks) {
+    if (item.keyExpr && !extractStringLiteralKeys(host, item.keyExpr)?.includes("constructor")) {
+      continue;
+    }
     const containerType = typeOf(item.containerNode);
     if (containerType && ta.hasCallableOrConstructSignature(containerType)) {
       emitAmbient(item.targetNode, "Function");
@@ -2420,6 +2533,7 @@ export function checkLoadedSourceFileWithStrict(
     typeOf,
     e1004Spans,
     e5001TargetNodes,
+    typeAnnotationChecks,
     externalAnyChecks,
     destructAssignChecks,
     forOfDestructChecks,

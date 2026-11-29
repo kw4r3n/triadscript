@@ -386,6 +386,8 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
       capability: "Do not reference or pass Capability values inside contract predicates.",
       panic: "Do not call 'panic(...)' inside contract predicates; return a boolean condition instead.",
       resource: "Do not use 'using' or 'await using' resource declarations inside contract predicates.",
+      "forAll-in-contract": "Do not call 't.forAll(...)' inside contract predicates.",
+      "nondet-call": "Do not call non-deterministic or C FFI functions inside contract predicates.",
     },
   ),
   e(

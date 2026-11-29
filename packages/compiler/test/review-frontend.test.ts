@@ -1,0 +1,512 @@
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join, relative } from "node:path";
+import { describe, expect, test } from "vitest";
+import {
+  checkFile as rawCheckFile,
+  createTsSession,
+  explainCode,
+} from "../src/index.ts";
+import { resolvePackageEntryFile } from "../src/ts-host.ts";
+import { REPO_ROOT, useSharedTsSession, writeStrictConfig } from "./helpers.ts";
+
+const { getSession, makeTempDir } = useSharedTsSession("triad-review-fe-");
+const checkFile: typeof rawCheckFile = (file, opts) =>
+  rawCheckFile(file, { session: getSession(), ...opts });
+
+function tsDiags(diags: readonly { code: string }[]) {
+  return diags.filter((d) => d.code.startsWith("TS"));
+}
+
+function byCode<T extends { code: string }>(diags: readonly T[], code: string): T[] {
+  return diags.filter((d) => d.code === code);
+}
+
+describe("Frontend review regressions (H1-H7, M1-M5)", () => {
+  test("H1: detects E1004 on non-keyword any type annotations and local .d.ts/alias calls", () => {
+    const dir = makeTempDir("triad-h1-");
+    writeStrictConfig(dir);
+    writeFileSync(
+      join(dir, "ext.d.ts"),
+      `export type AnyVal = any;\nexport declare const pd: PropertyDescriptor;\n`,
+    );
+    const file = join(dir, "h1.ts");
+    writeFileSync(
+      file,
+      `
+import { type AnyVal } from "./ext.js";
+
+export function paramIndexedAny(p: PropertyDescriptor["value"]): unknown {
+  return p;
+}
+
+export const varAliasAny: AnyVal = 1;
+
+export function returnAliasAny(): AnyVal {
+  return 1;
+}
+
+export class PropAliasAny {
+  readonly prop: AnyVal = 1;
+}
+
+declare function localAny(): AnyVal;
+export const callResult: unknown = localAny();
+`,
+    );
+
+    const res = checkFile(file);
+    expect(tsDiags(res.diagnostics)).toEqual([]);
+    const e1004 = byCode(res.diagnostics, "E1004");
+    expect(e1004.length).toBeGreaterThanOrEqual(5);
+    expect(e1004.every((d) => d.data?.kind === "external-any")).toBe(true);
+    // Ensure declaration return annotation line, param line, var line, prop line all report E1004
+    const lines = e1004.map((d) => d.range.start.line);
+    expect(lines).toContain(4);
+    expect(lines).toContain(8);
+    expect(lines).toContain(10);
+    expect(lines).toContain(15);
+    expect(lines).toContain(18);
+  });
+
+  test("H2: checks BindingElement/param defaults, ComputedPropertyName expressions, and non-declaring for..of/for..in targets", () => {
+    const dir = makeTempDir("triad-h2-");
+    const file = join(dir, "h2.ts");
+    writeFileSync(
+      file,
+      `
+import { OwnedStruct, Vec, type Alloc, type Ref, type Slice, type i32 } from "@triad/core";
+
+declare function makeTopVec(): Vec<i32>;
+
+function makeVec(alloc: Alloc): Vec<i32> {
+  "use owned";
+  return Vec.filled<i32>(alloc, 2, 1);
+}
+
+// Top-level destructuring owned default -> E3007
+const emptyObj: { v?: Vec<i32> } = {};
+export const { v: topV = makeTopVec() } = emptyObj;
+void topV;
+
+export function badDefaults(
+  alloc: Alloc,
+  rVec: Ref<Vec<i32>>,
+  // Parameter default borrow escape -> E3004
+  _pDefault: Slice<i32> = rVec.borrowSlice(0, 1),
+  // Destructured parameter default borrow escape -> E3004
+  [_bDefault = rVec.borrowSlice(0, 1)]: [Slice<i32>?] = [],
+): void {
+  // Local destructuring default borrow escape -> E3004
+  const [dDefault = rVec.borrowSlice(0, 1)]: [Slice<i32>?] = [];
+  // Local destructuring computed key borrow escape -> E3004
+  let leaked: Slice<i32> | undefined;
+  const { [(leaked = rVec.borrowSlice(0, 1), "x")]: picked } = { x: 1 };
+  void _pDefault;
+  void _bDefault;
+  void dDefault;
+  void picked;
+  void leaked;
+  void alloc;
+}
+
+export function badComputedKeys(
+  alloc: Alloc,
+  rVec: Ref<Vec<i32>>,
+): void {
+  let escapeSlice: Slice<i32> | undefined;
+  // ObjectLiteral computed key -> E3004
+  const obj = { [(escapeSlice = rVec.borrowSlice(0, 1), "k")]: 1 };
+
+  // Method & getter computed keys in enclosing scope -> E3004
+  class Box1 {
+    [(escapeSlice = rVec.borrowSlice(0, 1), "m")](): number {
+      return 1;
+    }
+    get [(escapeSlice = rVec.borrowSlice(0, 1), "g")](): number {
+      return 2;
+    }
+  }
+
+  // Class field computed key capturing owned struct in closure -> E3007
+  const makeTagged = (a: Alloc): OwnedStruct<{ readonly tag: "f"; v: Vec<i32> }> =>
+    OwnedStruct.create({ tag: "f", v: makeVec(a) });
+  using st = makeTagged(alloc);
+  const mkBox2 = () => {
+    class Box2 {
+      readonly [st.tag] = 1;
+    }
+    return Box2;
+  };
+  void obj;
+  void Box1;
+  void mkBox2;
+  void escapeSlice;
+}
+
+export function badForTargets(
+  rSt: Ref<OwnedStruct<{ count: i32; label: string }>>,
+): void {
+  // Non-declaring for..of identifier write target on Ref field -> E3006
+  for (rSt.count of [1 as i32]) {
+  }
+  // Non-declaring for..of destructuring target on Ref field -> E3006
+  for ({ count: rSt.count } of [{ count: 2 as i32 }]) {
+  }
+  // Non-declaring for..in write target on Ref field -> E3006
+  for (rSt.label in { a: 1 }) {
+  }
+}
+`,
+    );
+
+    const res = checkFile(file);
+    expect(tsDiags(res.diagnostics)).toEqual([]);
+    expect(byCode(res.diagnostics, "E3007").length).toBeGreaterThanOrEqual(2);
+    expect(byCode(res.diagnostics, "E3004").length).toBeGreaterThanOrEqual(7);
+    expect(byCode(res.diagnostics, "E3006").length).toBe(3);
+  });
+
+  test("H3: handles explicit this parameters cleanly (no false E3004) and resolves overloads/contracts", () => {
+    const dir = makeTempDir("triad-h3-");
+    const okFile = join(dir, "ok.ts");
+    writeFileSync(
+      okFile,
+      `
+import { requires, Vec, type Alloc, type Ref, type usize, type i32 } from "@triad/core";
+
+class Helper {
+  readLen(this: Helper, r: Ref<Vec<i32>>): usize {
+    return r.length;
+  }
+}
+
+function readTop(this: void, r: Ref<Vec<i32>>): usize {
+  return r.length;
+}
+
+function pureWithThis(this: void, x: Ref<Vec<i32>>): boolean {
+  return x.length > 0;
+}
+
+export function validCalls(alloc: Alloc, r: Ref<Vec<i32>>): usize {
+  requires(pureWithThis(r));
+  using v = Vec.filled<i32>(alloc, 2, 1);
+  const h = new Helper();
+  return ((h.readLen(r) as number) + (readTop(v) as number)) as usize;
+}
+`,
+    );
+
+    const okRes = checkFile(okFile);
+    expect(tsDiags(okRes.diagnostics)).toEqual([]);
+    expect(byCode(okRes.diagnostics, "E3004")).toEqual([]);
+    expect(byCode(okRes.diagnostics, "E6002")).toEqual([]);
+
+    const badFile = join(dir, "bad.ts");
+    writeFileSync(
+      badFile,
+      `
+import { requires, Vec, type Alloc, type Mut, type Ref, type i32 } from "@triad/core";
+
+class Helper {
+  alias(this: Helper, a: Mut<Vec<i32>>, b: Ref<Vec<i32>>): void {
+    void a;
+    void b;
+  }
+}
+
+function mutWithThis(this: void, a: Mut<Vec<i32>>, b: Ref<Vec<i32>>): boolean {
+  void a;
+  void b;
+  return true;
+}
+
+function overloaded(a: i32): i32;
+function overloaded(a: Mut<Vec<i32>>, b: Ref<Vec<i32>>): i32;
+function overloaded(_a: i32 | Mut<Vec<i32>>, _b?: Ref<Vec<i32>>): i32 {
+  return 0 as i32;
+}
+
+export function badCalls(alloc: Alloc, r: Ref<Vec<i32>>): i32 {
+  requires(mutWithThis(r as unknown as Mut<Vec<i32>>, r));
+  using v = Vec.filled<i32>(alloc, 2, 1);
+  const h = new Helper();
+  h.alias(v, v);
+  return overloaded(v, v);
+}
+`,
+    );
+
+    const badRes = checkFile(badFile);
+    expect(tsDiags(badRes.diagnostics)).toEqual([]);
+    // requires(mutWithThis(...)) -> E6002 (explicit this skipped in declHasMutParam)
+    expect(byCode(badRes.diagnostics, "E6002").length).toBeGreaterThanOrEqual(1);
+    // h.alias(v, v) + overloaded(v, v) + requires arg aliasing -> E3005
+    expect(byCode(badRes.diagnostics, "E3005").length).toBeGreaterThanOrEqual(2);
+  });
+
+  test("H4: invalidating a base tsconfig reloads updated extends options", () => {
+    const dir = makeTempDir("triad-h4-");
+    const baseCfg = join(dir, "tsconfig.base.json");
+    const cfg = join(dir, "tsconfig.json");
+    const file = join(dir, "app.ts");
+
+    const baseOpts = {
+      target: "ES2024",
+      lib: ["ES2024", "ESNext.Disposable"],
+      strict: true,
+      noUncheckedIndexedAccess: true,
+      exactOptionalPropertyTypes: true,
+      types: [],
+    };
+    writeFileSync(
+      baseCfg,
+      JSON.stringify({ compilerOptions: { ...baseOpts, strictNullChecks: false } }),
+    );
+    writeFileSync(
+      cfg,
+      JSON.stringify({ extends: "./tsconfig.base.json", include: ["./**/*.ts"] }),
+    );
+    writeFileSync(file, `export const s: string = null;\n`);
+
+    const session = createTsSession();
+    try {
+      const first = rawCheckFile(file, { session });
+      expect(byCode(first.diagnostics, "E7003").length).toBeGreaterThanOrEqual(1);
+      expect(tsDiags(first.diagnostics)).toEqual([]);
+
+      writeFileSync(
+        baseCfg,
+        JSON.stringify({ compilerOptions: { ...baseOpts, strictNullChecks: true } }),
+      );
+      session.invalidateFiles([baseCfg]);
+
+      const second = rawCheckFile(file, { session });
+      expect(byCode(second.diagnostics, "E7003")).toEqual([]);
+      expect(tsDiags(second.diagnostics).length).toBeGreaterThanOrEqual(1);
+    } finally {
+      session.close();
+    }
+  });
+
+  test("H5: blocks relative extensionless/.js @triad/core/internal imports and scopes fallback probing", () => {
+    const dir = makeTempDir("triad-h5-");
+    const file = join(dir, "bypass.ts");
+    const relNoExt = relative(dir, join(REPO_ROOT, "packages/core/src/internal")).replace(/\\/g, "/");
+    const relJs = `${relNoExt}.js`;
+    writeFileSync(
+      file,
+      `
+import * as i1 from "${relNoExt}";
+import * as i2 from "${relJs}";
+void i1;
+void i2;
+`,
+    );
+
+    const res = checkFile(file);
+    expect(byCode(res.diagnostics, "E5003").length).toBe(2);
+
+    // resolvePackageEntryFile fallback scoping on subPath !== "." without exports
+    const pkgDir = join(dir, "fake-pkg");
+    mkdirSync(join(pkgDir, "dist"), { recursive: true });
+    writeFileSync(join(pkgDir, "index.js"), "export const root = 1;\n");
+    writeFileSync(join(pkgDir, "dist", "internal.js"), "export const internal = 1;\n");
+
+    expect(resolvePackageEntryFile(pkgDir, "./internal")).toBeUndefined();
+    expect(
+      resolvePackageEntryFile(pkgDir, "./internal", ["dist/internal.js", "src/internal.ts"]),
+    ).toBe(join(pkgDir, "dist", "internal.js"));
+  });
+
+  test("H6: rejects Reflect.apply and .bind()() mutation calls inside contracts (E6002)", () => {
+    const dir = makeTempDir("triad-h6-");
+    const file = join(dir, "h6.ts");
+    writeFileSync(
+      file,
+      `
+import { requires, Vec, type Alloc, type Mut, type i32 } from "@triad/core";
+
+function bump(v: Mut<Vec<i32>>): boolean {
+  v.push(1 as i32);
+  return true;
+}
+
+export function badReflectAndBind(alloc: Alloc, xs: number[]): boolean {
+  using v = Vec.filled<i32>(alloc, 1, 0);
+  requires(Reflect.apply(xs.push, xs, [1]) > 0);
+  requires(Reflect.apply(bump, undefined, [v]));
+  requires(xs.push.bind(xs)(1) > 0);
+  requires(bump.bind(null)(v));
+  return true;
+}
+`,
+    );
+
+    const res = checkFile(file);
+    expect(tsDiags(res.diagnostics)).toEqual([]);
+    expect(byCode(res.diagnostics, "E6002").length).toBe(4);
+  });
+
+  test("H7 & M4: flags module-level state inside non-ambient namespaces (E5002) and sets resource/var & explain kinds", () => {
+    const dir = makeTempDir("triad-h7-m4-");
+    const file = join(dir, "h7.ts");
+    writeFileSync(
+      file,
+      `
+import { OwnedStruct, Vec, type Alloc, type i32 } from "@triad/core";
+
+declare function mkRes(): OwnedStruct<{ x: i32 }> & Disposable;
+declare const _unusedAlloc: Alloc;
+
+export let topLet = 1;
+using topRes = mkRes();
+void topRes;
+void _unusedAlloc;
+
+namespace Outer {
+  export let nsLet = 2;
+  export var nsVar = 3;
+  namespace Inner {
+    export let nestedLet = 4;
+  }
+  void Inner;
+}
+
+declare namespace AmbientOk {
+  let okInAmbient: number;
+}
+void Outer;
+void Vec;
+`,
+    );
+
+    const res = checkFile(file);
+    expect(tsDiags(res.diagnostics)).toEqual([]);
+    const e5002 = byCode(res.diagnostics, "E5002");
+    expect(e5002.length).toBe(5);
+    expect(e5002.some((d) => d.data?.kind === "var")).toBe(true);
+    expect(e5002.some((d) => d.data?.kind === "resource")).toBe(true);
+
+    const e6002Info = explainCode("E6002");
+    expect(e6002Info?.kinds?.["forAll-in-contract"]).toBeTruthy();
+    expect(e6002Info?.kinds?.["nondet-call"]).toBeTruthy();
+  });
+
+  test("M1 & M5: catches const-typed computed access/destructuring for E6004/E5001 and .call descriptor bypasses (E5003)", () => {
+    const dir = makeTempDir("triad-m1-m5-");
+    const file = join(dir, "m1-m5.ts");
+    writeFileSync(
+      file,
+      `
+import { test as triadTest, type Test } from "@triad/core";
+
+triadTest("computed forAll", (t: Test) => {
+  const kForAll = "forAll" as const;
+  const { [kForAll]: fa } = t;
+  const fa2 = t[kForAll];
+  void fa;
+  void fa2;
+});
+
+export function badConstKeys(o: Record<string, unknown>, fn: () => void): void {
+
+  const kCtor = "constructor" as const;
+  const { [kCtor]: ctor1 } = fn;
+  const ctor2 = fn[kCtor];
+  void ctor1;
+  void ctor2;
+
+  const def = Object.defineProperty;
+  Object.defineProperty.call(Object, o, "__triadAlloc", { value: 1 });
+  Reflect.set.call(Reflect, o, "__triadAlloc", 1);
+  def.call(Object, o, "__triadAlloc", { value: 1 });
+}
+`,
+    );
+
+    const res = checkFile(file);
+    expect(tsDiags(res.diagnostics)).toEqual([]);
+    expect(byCode(res.diagnostics, "E6004").length).toBe(2);
+    expect(byCode(res.diagnostics, "E5001").length).toBe(2);
+    expect(byCode(res.diagnostics, "E5003").length).toBe(3);
+  });
+
+  test("M2: catches mutable tuple OwnedStruct readonly stripping and Map/Promise subclasses (E2005)", () => {
+    const dir = makeTempDir("triad-m2-");
+    const file = join(dir, "m2.ts");
+    writeFileSync(
+      file,
+      `
+import { OwnedStruct, type i32 } from "@triad/core";
+
+class Base { readonly tag = 0; }
+class Sub extends Base { readonly extra = 1; }
+
+class SubMap extends Map<string, Sub[]> {}
+class SubPromise extends Promise<Sub[]> {}
+
+type RO = OwnedStruct<{ readonly x: i32 }>;
+type RW = OwnedStruct<{ x: i32 }>;
+
+declare const roTuple: [RO];
+declare const subMap: SubMap;
+declare const subPromise: SubPromise;
+
+export const rwTuple: [RW] = roTuple;
+export const baseMap: Map<string, Base[]> = subMap;
+export const basePromise: Promise<Base[]> = subPromise;
+`,
+    );
+
+    const res = checkFile(file);
+    expect(tsDiags(res.diagnostics)).toEqual([]);
+    expect(byCode(res.diagnostics, "E2005").length).toBe(3);
+  });
+
+  test("M3: catches WeakMap/WeakSet and concat/with/toSpliced/Array.of owned escapes (E3007)", () => {
+    const dir = makeTempDir("triad-m3-");
+    const file = join(dir, "m3.ts");
+    writeFileSync(
+      file,
+      `
+import { Vec, type Alloc, type i32 } from "@triad/core";
+
+function makeVec(alloc: Alloc): Vec<i32> {
+  "use owned";
+  return Vec.filled<i32>(alloc, 1, 0);
+}
+
+export function badContainers(alloc: Alloc): void {
+  const wm = new WeakMap<Vec<i32>, number>();
+  const ws = new WeakSet<Vec<i32>>();
+  const arr: Vec<i32>[] = [];
+
+  using v1 = makeVec(alloc);
+  using v2 = makeVec(alloc);
+  using v3 = makeVec(alloc);
+  using v4 = makeVec(alloc);
+  using v5 = makeVec(alloc);
+
+  const a1 = arr.concat(v1);
+  const a2 = arr.with(0, v2);
+  const a3 = arr.toSpliced(0, 0, v3);
+  const a4 = Array.of(v4);
+  wm.set(v5, 1);
+
+  void wm;
+  void ws;
+  void a1;
+  void a2;
+  void a3;
+  void a4;
+}
+`,
+    );
+
+    const res = checkFile(file);
+    expect(tsDiags(res.diagnostics)).toEqual([]);
+    // WeakMap + WeakSet type positions (2) + concat + with + toSpliced + Array.of + wm.set (>= 6)
+    expect(byCode(res.diagnostics, "E3007").length).toBeGreaterThanOrEqual(6);
+  });
+});

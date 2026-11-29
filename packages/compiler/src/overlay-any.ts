@@ -11,6 +11,7 @@ import {
 } from "./ast-utils.ts";
 import {
   SyntaxKind,
+  TypeFlags,
   type Node,
   type SourceFile,
   type TsProjectHost,
@@ -47,6 +48,11 @@ export interface ForOfDestructCheck {
   readonly isAwait: boolean;
 }
 
+export interface TypeAnnotationAnyCheck {
+  readonly node: ts.TypeNode;
+  readonly directOnly: boolean;
+}
+
 interface RunExternalAnyChecksParams {
   readonly host: TsProjectHost;
   readonly sf: SourceFile;
@@ -54,6 +60,7 @@ interface RunExternalAnyChecksParams {
   readonly typeOf: (n: Node) => Type | undefined;
   readonly e1004Spans: readonly { start: number; end: number }[];
   readonly e5001TargetNodes: ReadonlySet<Node>;
+  readonly typeAnnotationChecks: readonly TypeAnnotationAnyCheck[];
   readonly externalAnyChecks: readonly ExternalAnyCheck[];
   readonly destructAssignChecks: readonly DestructAssignCheck[];
   readonly forOfDestructChecks: readonly ForOfDestructCheck[];
@@ -67,6 +74,7 @@ export function runExternalAnyChecks(params: RunExternalAnyChecksParams): void {
     typeOf,
     e1004Spans,
     e5001TargetNodes,
+    typeAnnotationChecks,
     externalAnyChecks,
     destructAssignChecks,
     forOfDestructChecks,
@@ -86,21 +94,34 @@ export function runExternalAnyChecks(params: RunExternalAnyChecksParams): void {
       );
     });
   };
-  const isLocalAnyDeclaredExpr = (expr: Node): boolean => {
-    const inner = unwrapParens(expr);
-    if (inner.kind !== SyntaxKind.Identifier) return false;
-    const sym = host.getSymbolAtLocation(inner);
-    if (!sym || !ta.isSymbolDeclaredOnlyInFile(sym, sf)) return false;
-    if (isSymbolLocallyReportedE1004(sym)) return true;
-    const declType = host.getDeclaredSymbolType(sym);
-    if (!declType || !ta.containsAnyValue(declType)) return false;
+  const unwrapTypeNode = (tn: ts.TypeNode): ts.TypeNode => {
+    let cur = tn;
+    while (true) {
+      if (cur.kind === SyntaxKind.ParenthesizedType) {
+        cur = (cur as ts.ParenthesizedTypeNode).type;
+      } else if (cur.kind === SyntaxKind.TypeOperator) {
+        cur = (cur as ts.TypeOperatorNode).type;
+      } else if (cur.kind === SyntaxKind.NamedTupleMember) {
+        cur = (cur as ts.NamedTupleMember).type;
+      } else if (cur.kind === SyntaxKind.OptionalType || cur.kind === SyntaxKind.RestType) {
+        cur = (cur as ts.OptionalTypeNode | ts.RestTypeNode).type;
+      } else {
+        return cur;
+      }
+    }
+  };
+  const isLocalAnyResolvedType = (declType: Type, seenSyms = new Set<number>()): boolean => {
     if (
       isSymbolLocallyReportedE1004(declType.getAliasSymbol()) ||
       isSymbolLocallyReportedE1004(declType.getSymbol())
     ) {
       return true;
     }
-    if (declType.isClassOrInterface() && ta.isSymbolDeclaredOnlyInFile(declType.getSymbol(), sf)) {
+    const typeSym = declType.getSymbol() ?? declType.getAliasSymbol();
+    if (
+      (declType.isClassOrInterface() || (declType.flags & TypeFlags.Object) !== 0) &&
+      ta.isSymbolDeclaredOnlyInFile(typeSym, sf)
+    ) {
       const props = host.checker.getPropertiesOfType(declType);
       return (
         props.length > 0 &&
@@ -113,17 +134,82 @@ export function runExternalAnyChecks(params: RunExternalAnyChecksParams): void {
             if (!r) return false;
             if (spanOverlapsAny(r.getStart(sf), r.getEnd(), e1004Spans)) return true;
             const tn = (r as { readonly type?: ts.TypeNode }).type;
-            if (tn?.kind === SyntaxKind.TypeReference) {
-              return isSymbolLocallyReportedE1004(
-                host.getSymbolAtLocation((tn as ts.TypeReferenceNode).typeName),
-              );
-            }
-            return false;
+            return tn !== undefined && isLocalAnyTypeNode(tn, seenSyms);
           });
         })
       );
     }
     return false;
+  };
+  const isLocalAnyTypeNode = (tn: ts.TypeNode, seenSyms = new Set<number>()): boolean => {
+    if (spanOverlapsAny(tn.getStart(sf), tn.getEnd(), e1004Spans)) return true;
+    const inner = unwrapTypeNode(tn);
+    if (inner !== tn && isLocalAnyTypeNode(inner, seenSyms)) return true;
+    if (inner.kind === SyntaxKind.ArrayType) {
+      return isLocalAnyTypeNode((inner as ts.ArrayTypeNode).elementType, seenSyms);
+    }
+    if (inner.kind === SyntaxKind.TupleType) {
+      return (inner as ts.TupleTypeNode).elements.every((el) => {
+        const t = host.getTypeFromTypeNode(el);
+        return !t || !ta.containsAnyValue(t) || isLocalAnyTypeNode(el, seenSyms);
+      });
+    }
+    if (inner.kind === SyntaxKind.UnionType || inner.kind === SyntaxKind.IntersectionType) {
+      return (inner as ts.UnionTypeNode | ts.IntersectionTypeNode).types.every((m) => {
+        const t = host.getTypeFromTypeNode(m);
+        return !t || !ta.containsAnyValue(t) || isLocalAnyTypeNode(m, seenSyms);
+      });
+    }
+    if (inner.kind === SyntaxKind.TypeLiteral) {
+      return (inner as ts.TypeLiteralNode).members.every((m) => {
+        const mTn = (m as { readonly type?: ts.TypeNode }).type;
+        if (!mTn) return true;
+        const t = host.getTypeFromTypeNode(mTn);
+        return !t || !ta.containsAnyValue(t) || isLocalAnyTypeNode(mTn, seenSyms);
+      });
+    }
+    if (inner.kind === SyntaxKind.TypeReference) {
+      const tr = inner as ts.TypeReferenceNode;
+      const loc = tr.typeName.kind === SyntaxKind.QualifiedName ? tr.typeName.right : tr.typeName;
+      const rawSym = host.getSymbolAtLocation(loc);
+      const sym = rawSym ? host.resolveAliased(rawSym) : undefined;
+      if (!sym || !ta.isSymbolDeclaredOnlyInFile(sym, sf)) return false;
+      if (
+        tr.typeArguments?.some((arg) => {
+          const at = host.getTypeFromTypeNode(arg);
+          return at !== undefined && ta.containsAnyValue(at) && !isLocalAnyTypeNode(arg, seenSyms);
+        })
+      ) {
+        return false;
+      }
+      if (isSymbolLocallyReportedE1004(sym)) return true;
+      if (seenSyms.has(sym.id)) return true;
+      seenSyms.add(sym.id);
+      return sym.declarations.every((dh) => {
+        const d = dh.resolve();
+        if (!d) return false;
+        if (spanOverlapsAny(d.getStart(sf), d.getEnd(), e1004Spans)) return true;
+        if (d.kind === SyntaxKind.TypeAliasDeclaration) {
+          return isLocalAnyTypeNode((d as ts.TypeAliasDeclaration).type, seenSyms);
+        }
+        if (d.kind === SyntaxKind.InterfaceDeclaration || d.kind === SyntaxKind.ClassDeclaration) {
+          const dt = host.getTypeFromTypeNode(inner);
+          return dt !== undefined && isLocalAnyResolvedType(dt, seenSyms);
+        }
+        return false;
+      });
+    }
+    return false;
+  };
+  const isLocalAnyDeclaredExpr = (expr: Node): boolean => {
+    const inner = unwrapParens(expr);
+    if (inner.kind !== SyntaxKind.Identifier) return false;
+    const sym = host.getSymbolAtLocation(inner);
+    if (!sym || !ta.isSymbolDeclaredOnlyInFile(sym, sf)) return false;
+    if (isSymbolLocallyReportedE1004(sym)) return true;
+    const declType = host.getDeclaredSymbolType(sym);
+    if (!declType || !ta.containsAnyValue(declType)) return false;
+    return isLocalAnyResolvedType(declType);
   };
 
   // shortcut: only direct `.call`/`.apply`/`.bind` and `Reflect.apply`/`Reflect.construct`, not dynamic `u[k]`.
@@ -152,6 +238,25 @@ export function runExternalAnyChecks(params: RunExternalAnyChecksParams): void {
     }
     return false;
   };
+
+  const sortedTypeAnnotations = [...typeAnnotationChecks].sort(
+    (a, b) => a.node.getEnd() - a.node.getStart(sf) - (b.node.getEnd() - b.node.getStart(sf)),
+  );
+  for (const item of sortedTypeAnnotations) {
+    const start = item.node.getStart(sf);
+    const end = item.node.getEnd();
+    if (spanOverlapsAny(start, end, e1004Spans)) continue;
+    const t = host.getTypeFromTypeNode(item.node);
+    if (!t || host.isErrorType(t)) continue;
+    if (item.directOnly ? !ta.containsDirectAny(t) : !ta.containsAnyValue(t)) continue;
+    if (isLocalAnyTypeNode(item.node)) continue;
+    emitNode(
+      "E1004",
+      item.node,
+      "External 'any' inflow is forbidden; narrow via an explicit ': unknown' boundary",
+      { kind: "external-any" },
+    );
+  }
 
   const checkOrder = (kind: ExternalAnyCheck["kind"]): number =>
     kind === "binding" || kind === "for-of" ? 1 : 0;
@@ -213,7 +318,13 @@ export function runExternalAnyChecks(params: RunExternalAnyChecksParams): void {
       }
     } else if (item.kind === "call") {
       if (!ta.containsAnyValue(t)) continue;
-      if (host.getResolvedCallSourcePath(item.node) === sf.path) continue;
+      const sigDecl = host.checker.getResolvedSignature(item.node)?.declaration;
+      if (sigDecl?.path === sf.path) {
+        const resolved = sigDecl.resolve();
+        if (resolved && spanOverlapsAny(resolved.getStart(sf), resolved.getEnd(), e1004Spans)) {
+          continue;
+        }
+      }
       if (item.parentExpr && isLocalAnyDeclaredExpr(item.parentExpr)) continue;
     } else if (item.kind === "prop") {
       if (!ta.containsAnyValue(t)) continue;

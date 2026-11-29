@@ -12,6 +12,8 @@ import {
   getStaticStringLiteral,
   isAsyncFn,
   isDeclarationOrMemberName,
+  isParameterProperty,
+  nonThisParams,
   rangeOfOffsets,
   unwrapParentParens,
   unwrapParens,
@@ -63,6 +65,9 @@ const MANAGED_CONTAINER_MUTATORS = new Set([
   "fill",
   "set",
   "add",
+  "concat",
+  "with",
+  "toSpliced",
 ]);
 
 const REF_MUTATING_METHODS = new Set([
@@ -118,20 +123,10 @@ interface ManagedCallUse {
 }
 
 function isOwnedStructTsType(ctx: StrictCheckContext, type: Type): boolean {
-  const aliasSym = type.getAliasSymbol();
-  if (aliasSym && aliasSym.name === "OwnedStruct" && ctx.isTopLevelCoreExport(aliasSym)) {
-    return true;
-  }
-  if ((type.flags & (TypeFlags.Object | TypeFlags.Intersection)) !== 0) {
-    const marker = ctx.host.getPropertyOfType(type, "__triadOwnedStruct");
-    if (marker && marker.declarations.some((d) => ctx.host.isTriadCorePath(d.path))) {
-      return true;
-    }
-  }
   if (type.isUnionType()) {
     return (type.getTypes() ?? []).some((m) => isOwnedStructTsType(ctx, m));
   }
-  return false;
+  return ctx.ta.isOwnedStructType(type);
 }
 
 function isDirectOwnedTsType(ctx: StrictCheckContext, type: Type): boolean {
@@ -139,10 +134,7 @@ function isDirectOwnedTsType(ctx: StrictCheckContext, type: Type): boolean {
   if (ownerSym && DIRECT_OWNED_CORE_NAMES.has(ownerSym.name) && ctx.isTopLevelCoreExport(ownerSym)) {
     return true;
   }
-  if (isOwnedStructTsType(ctx, type) && !type.isUnionType()) {
-    return true;
-  }
-  return false;
+  return ctx.ta.isOwnedStructType(type);
 }
 
 function isResourceTsType(ctx: StrictCheckContext, type: Type): boolean {
@@ -185,12 +177,12 @@ function containsBareSliceTsType(
   }
   if (ctx.host.checker.isTupleType(type) || ctx.host.checker.isArrayType(type)) {
     return type.isTypeReference()
-      ? ctx.host.checker.getTypeArguments(type).some((a) => containsBareSliceTsType(ctx, a, seen))
+      ? ctx.host.getTypeArguments(type).some((a) => a !== undefined && containsBareSliceTsType(ctx, a, seen))
       : false;
   }
   if (ownerSym && ctx.host.isPureDefaultLibrarySymbol(ownerSym)) {
     if (type.isTypeReference()) {
-      return ctx.host.checker.getTypeArguments(type).some((a) => containsBareSliceTsType(ctx, a, seen));
+      return ctx.host.getTypeArguments(type).some((a) => a !== undefined && containsBareSliceTsType(ctx, a, seen));
     }
     const aliasArgs = type.getAliasTypeArguments();
     if (aliasArgs.length > 0 && aliasArgs.some((a) => containsBareSliceTsType(ctx, a, seen))) {
@@ -345,19 +337,16 @@ function isManagedCollectionTsType(ctx: StrictCheckContext, type: Type): boolean
   const sym = getOwnerSymbol(type);
   if (!sym) return false;
   if (ctx.host.isPureDefaultLibrarySymbol(sym)) {
-    return sym.name === "Array" || sym.name === "ReadonlyArray" || sym.name === "Map" || sym.name === "Set";
+    return (
+      sym.name === "Array" ||
+      sym.name === "ReadonlyArray" ||
+      sym.name === "Map" ||
+      sym.name === "Set" ||
+      sym.name === "WeakMap" ||
+      sym.name === "WeakSet"
+    );
   }
   return false;
-}
-
-function isParamProp(p: ts.ParameterDeclaration): boolean {
-  return !!p.modifiers?.some(
-    (m) =>
-      m.kind === SyntaxKind.PublicKeyword ||
-      m.kind === SyntaxKind.PrivateKeyword ||
-      m.kind === SyntaxKind.ProtectedKeyword ||
-      m.kind === SyntaxKind.ReadonlyKeyword,
-  );
 }
 
 function isSyncExemptCallback(ctx: StrictCheckContext, fnNode: Node): boolean {
@@ -431,13 +420,13 @@ class ManagedOwnershipChecker {
     if (ownerSym && this.ctx.isTopLevelCoreExport(ownerSym)) return false;
     if (ownerSym && this.ctx.host.isPureDefaultLibrarySymbol(ownerSym)) {
       if (type.isTypeReference()) {
-        return this.ctx.host.checker.getTypeArguments(type).some((a) => this.containsOwnedPayload(a, seen));
+        return this.ctx.host.getTypeArguments(type).some((a) => a !== undefined && this.containsOwnedPayload(a, seen));
       }
       return false;
     }
     if (this.ctx.host.checker.isTupleType(type) || this.ctx.host.checker.isArrayType(type)) {
       return type.isTypeReference()
-        ? this.ctx.host.checker.getTypeArguments(type).some((a) => this.containsOwnedPayload(a, seen))
+        ? this.ctx.host.getTypeArguments(type).some((a) => a !== undefined && this.containsOwnedPayload(a, seen))
         : false;
     }
     if (
@@ -459,7 +448,7 @@ class ManagedOwnershipChecker {
     }
     if (!isResourceTsType(this.ctx, type)) return false;
     if (type.isTypeReference()) {
-      const arg0 = this.ctx.host.checker.getTypeArguments(type)[0];
+      const arg0 = this.ctx.host.getTypeArguments(type)[0];
       if (arg0 && this.containsOwnedPayload(arg0)) return true;
     }
     const getProp = this.ctx.host.getPropertyOfType(type, "get");
@@ -489,20 +478,9 @@ class ManagedOwnershipChecker {
     node: Node,
     allowOptional = false,
   ): { readonly base: Node; readonly key: string; readonly keyNode: Node } | undefined {
-    const inner = unwrapTransparentExpr(node);
-    if (inner.kind === SyntaxKind.PropertyAccessExpression) {
-      const pa = inner as ts.PropertyAccessExpression;
-      if (!allowOptional && pa.questionDotToken) return undefined;
-      return { base: pa.expression, key: pa.name.text, keyNode: pa.name };
-    }
-    if (inner.kind === SyntaxKind.ElementAccessExpression) {
-      const ea = inner as ts.ElementAccessExpression;
-      if (!allowOptional && ea.questionDotToken) return undefined;
-      const key = this.staticOrLiteralKeyOf(ea.argumentExpression);
-      if (key === undefined) return undefined;
-      return { base: ea.expression, key, keyNode: ea.argumentExpression };
-    }
-    return undefined;
+    const mem = this.memberKeysOf(node, allowOptional);
+    if (!mem || mem.keys.length !== 1) return undefined;
+    return { base: mem.base, key: mem.keys[0]!, keyNode: mem.keyNode };
   }
 
   private memberKeysOf(
@@ -767,6 +745,24 @@ class ManagedOwnershipChecker {
     }
   }
 
+  private collectBindingNameLocals(name: ts.BindingName | undefined, fnDepth: number): void {
+    if (!name) return;
+    if (
+      name.kind === SyntaxKind.ObjectBindingPattern ||
+      name.kind === SyntaxKind.ArrayBindingPattern
+    ) {
+      for (const el of (name as ts.ObjectBindingPattern | ts.ArrayBindingPattern).elements) {
+        if ((el as Node).kind !== SyntaxKind.BindingElement) continue;
+        const be = el as ts.BindingElement;
+        if (be.propertyName?.kind === SyntaxKind.ComputedPropertyName) {
+          this.collectLocals((be.propertyName as ts.ComputedPropertyName).expression, fnDepth);
+        }
+        if (be.initializer) this.collectLocals(be.initializer, fnDepth);
+        if (be.name) this.collectBindingNameLocals(be.name, fnDepth);
+      }
+    }
+  }
+
   /** Pre-registers all managed parameters and variable bindings so hoisted closures see outer owned/borrowed locals. */
   private collectLocals(node: Node, fnDepth: number): void {
     if (
@@ -788,13 +784,19 @@ class ManagedOwnershipChecker {
       node.kind === SyntaxKind.SetAccessor
     ) {
       const fn = node as ts.FunctionLikeDeclaration;
+      if ("name" in fn && fn.name?.kind === SyntaxKind.ComputedPropertyName) {
+        this.collectLocals((fn.name as ts.ComputedPropertyName).expression, fnDepth);
+      }
       const nextDepth = fnDepth + 1;
       const ctxBorrows = this.contextualParamBorrowsOf(fn);
+      const valStart = fn.parameters.length - nonThisParams(fn.parameters).length;
       for (let pi = 0; pi < fn.parameters.length; pi++) {
         const p = fn.parameters[pi]!;
         const bMode =
-          borrowModeFromTypeNode(this.ctx.host, p.type) ?? (!p.type ? ctxBorrows?.[pi] : undefined);
+          borrowModeFromTypeNode(this.ctx.host, p.type) ??
+          (!p.type && pi >= valStart ? ctxBorrows?.[pi - valStart] : undefined);
         this.registerBinding(p.name, nextDepth, bMode);
+        this.collectBindingNameLocals(p.name, nextDepth);
         if (p.initializer) this.collectLocals(p.initializer, nextDepth);
       }
       if (fn.body) this.collectLocals(fn.body, nextDepth);
@@ -803,10 +805,30 @@ class ManagedOwnershipChecker {
     if (node.kind === SyntaxKind.VariableDeclaration) {
       const vd = node as ts.VariableDeclaration;
       this.registerBinding(vd.name, fnDepth);
+      this.collectBindingNameLocals(vd.name, fnDepth);
       if (vd.initializer) this.collectLocals(vd.initializer, fnDepth);
       return;
     }
     node.forEachChild((c) => this.collectLocals(c, fnDepth));
+  }
+
+  private checkPortChannelType(ty: Type | undefined, reportNode: Node, label: string): void {
+    if (!ty) return;
+    if (this.ctx.ta.typeIncludesUndefined(ty)) {
+      this.emit(
+        "E2010",
+        reportNode,
+        `${label} '${this.ctx.host.typeToString(ty)}' cannot include 'undefined'`,
+        { kind: "port-undefined" },
+      );
+    } else if (!this.ctx.ta.isSendType(ty)) {
+      this.emit(
+        "E2010",
+        reportNode,
+        `${label} '${this.ctx.host.typeToString(ty)}' is not Send`,
+        { kind: "non-send" },
+      );
+    }
   }
 
   /** E3004 (`Ref`/`Mut` only on non-async params) & E3007 (managed container type annotations holding owned values). */
@@ -837,7 +859,7 @@ class ManagedOwnershipChecker {
         const isParamType =
           parent?.kind === SyntaxKind.Parameter &&
           (parent as ts.ParameterDeclaration).type === tr &&
-          !isParamProp(parent as ts.ParameterDeclaration);
+          !isParameterProperty(parent as ts.ParameterDeclaration);
         if (!isParamType) {
           this.emit(
             "E3004",
@@ -875,44 +897,18 @@ class ManagedOwnershipChecker {
         const sNode = tr.typeArguments?.[0];
         const rNode = tr.typeArguments?.[1];
         if (sNode) {
-          const sTy = this.ctx.host.getTypeFromTypeNode(sNode);
-          if (sTy) {
-            if (this.ctx.ta.typeIncludesUndefined(sTy)) {
-              this.emit(
-                "E2010",
-                sNode,
-                `'Port<S, R>' send type '${this.ctx.host.typeToString(sTy)}' cannot include 'undefined'`,
-                { kind: "port-undefined" },
-              );
-            } else if (!this.ctx.ta.isSendType(sTy)) {
-              this.emit(
-                "E2010",
-                sNode,
-                `'Port<S, R>' send type '${this.ctx.host.typeToString(sTy)}' is not Send`,
-                { kind: "non-send" },
-              );
-            }
-          }
+          this.checkPortChannelType(
+            this.ctx.host.getTypeFromTypeNode(sNode),
+            sNode,
+            "'Port<S, R>' send type",
+          );
         }
         if (rNode) {
-          const rTy = this.ctx.host.getTypeFromTypeNode(rNode);
-          if (rTy) {
-            if (this.ctx.ta.typeIncludesUndefined(rTy)) {
-              this.emit(
-                "E2010",
-                rNode,
-                `'Port<S, R>' receive type '${this.ctx.host.typeToString(rTy)}' cannot include 'undefined'`,
-                { kind: "port-undefined" },
-              );
-            } else if (!this.ctx.ta.isSendType(rTy)) {
-              this.emit(
-                "E2010",
-                rNode,
-                `'Port<S, R>' receive type '${this.ctx.host.typeToString(rTy)}' is not Send`,
-                { kind: "non-send" },
-              );
-            }
-          }
+          this.checkPortChannelType(
+            this.ctx.host.getTypeFromTypeNode(rNode),
+            rNode,
+            "'Port<S, R>' receive type",
+          );
         }
       } else if (
         sym &&
@@ -953,6 +949,8 @@ class ManagedOwnershipChecker {
           sym.name === "ReadonlyArray" ||
           sym.name === "Map" ||
           sym.name === "Set" ||
+          sym.name === "WeakMap" ||
+          sym.name === "WeakSet" ||
           sym.name === "Record")
       ) {
         for (const ta of tr.typeArguments ?? []) {
@@ -992,6 +990,42 @@ class ManagedOwnershipChecker {
     node.forEachChild((c) => this.walkTypePositions(c));
   }
 
+  private walkBindingName(
+    name: ts.BindingName | undefined,
+    fnDepth: number,
+    minCaptureDepth: number,
+    checkTopLevelOwnedDefault: boolean,
+  ): void {
+    if (!name) return;
+    if (
+      name.kind === SyntaxKind.ObjectBindingPattern ||
+      name.kind === SyntaxKind.ArrayBindingPattern
+    ) {
+      for (const el of (name as ts.ObjectBindingPattern | ts.ArrayBindingPattern).elements) {
+        if ((el as Node).kind !== SyntaxKind.BindingElement) continue;
+        const be = el as ts.BindingElement;
+        if (be.propertyName?.kind === SyntaxKind.ComputedPropertyName) {
+          this.walkNode((be.propertyName as ts.ComputedPropertyName).expression, fnDepth, minCaptureDepth);
+        }
+        if (be.initializer) {
+          this.checkNoBorrowEscapeValue(be.initializer);
+          if (checkTopLevelOwnedDefault && fnDepth === 0 && this.exprIsOwned(be.initializer)) {
+            this.emit(
+              "E3007",
+              be,
+              "Owned native value cannot be stored in a module top-level binding",
+              { kind: "managed-container" },
+            );
+          }
+          this.walkNode(be.initializer, fnDepth, minCaptureDepth);
+        }
+        if (be.name) {
+          this.walkBindingName(be.name, fnDepth, minCaptureDepth, checkTopLevelOwnedDefault);
+        }
+      }
+    }
+  }
+
   private walkNode(node: Node, fnDepth: number, minCaptureDepth: number): void {
     if (
       TYPE_ONLY_NODE_KINDS.has(node.kind) ||
@@ -1014,16 +1048,21 @@ class ManagedOwnershipChecker {
       node.kind === SyntaxKind.SetAccessor
     ) {
       const fn = node as ts.FunctionLikeDeclaration;
+      if ("name" in fn && fn.name?.kind === SyntaxKind.ComputedPropertyName) {
+        this.walkNode((fn.name as ts.ComputedPropertyName).expression, fnDepth, minCaptureDepth);
+      }
       const nextDepth = fnDepth + 1;
       const isGen = "asteriskToken" in fn && fn.asteriskToken !== undefined;
       const exempt = isSyncExemptCallback(this.ctx, fn) && !isAsyncFn(fn) && !isGen;
       const nextMinDepth = exempt ? minCaptureDepth : nextDepth;
 
       const ctxBorrows = this.contextualParamBorrowsOf(fn);
+      const valStart = fn.parameters.length - nonThisParams(fn.parameters).length;
       for (let pi = 0; pi < fn.parameters.length; pi++) {
         const p = fn.parameters[pi]!;
         const bMode =
-          borrowModeFromTypeNode(this.ctx.host, p.type) ?? (!p.type ? ctxBorrows?.[pi] : undefined);
+          borrowModeFromTypeNode(this.ctx.host, p.type) ??
+          (!p.type && pi >= valStart ? ctxBorrows?.[pi - valStart] : undefined);
         if (bMode !== undefined && !p.type) {
           const bLabel = bMode === "ref" ? "Ref" : "Mut";
           if (p.initializer) {
@@ -1069,7 +1108,8 @@ class ManagedOwnershipChecker {
         } else if (p.name.kind === SyntaxKind.ArrayBindingPattern) {
           this.checkNestedBindingPatterns(p.name);
         }
-        if (fn.kind === SyntaxKind.Constructor && isParamProp(p)) {
+        this.walkBindingName(p.name, nextDepth, nextMinDepth, false);
+        if (fn.kind === SyntaxKind.Constructor && isParameterProperty(p)) {
           const pt = this.ctx.host.getTypeAtLocation(p);
           if (pt && this.isOwnedType(pt)) {
             this.emit(
@@ -1080,7 +1120,10 @@ class ManagedOwnershipChecker {
             );
           }
         }
-        if (p.initializer) this.walkNode(p.initializer, nextDepth, nextMinDepth);
+        if (p.initializer) {
+          this.checkNoBorrowEscapeValue(p.initializer);
+          this.walkNode(p.initializer, nextDepth, nextMinDepth);
+        }
       }
       if (fn.body) {
         if (fn.kind === SyntaxKind.ArrowFunction && fn.body.kind !== SyntaxKind.Block) {
@@ -1094,6 +1137,9 @@ class ManagedOwnershipChecker {
     // Class property declaration holding owned value -> E3007; instance field initializers run lazily at `new` so they act as a closure capture boundary.
     if (node.kind === SyntaxKind.PropertyDeclaration) {
       const pd = node as ts.PropertyDeclaration;
+      if (pd.name.kind === SyntaxKind.ComputedPropertyName) {
+        this.walkNode((pd.name as ts.ComputedPropertyName).expression, fnDepth, minCaptureDepth);
+      }
       const pt = this.ctx.host.getTypeAtLocation(pd);
       if (pt && this.isOwnedType(pt)) {
         this.emit(
@@ -1170,6 +1216,7 @@ class ManagedOwnershipChecker {
           }
           this.checkNoBorrowEscapeValue(vd.initializer, isUsingDecl);
         }
+        this.walkBindingName(vd.name, fnDepth, minCaptureDepth, true);
         if (fnDepth === 0 && this.exprIsOwned(vd.initializer)) {
           this.emit(
             "E3007",
@@ -1179,15 +1226,18 @@ class ManagedOwnershipChecker {
           );
         }
         this.walkNode(vd.initializer, fnDepth, minCaptureDepth);
-      } else if (vd.name.kind === SyntaxKind.ObjectBindingPattern) {
-        this.checkObjectBindingPattern(
-          vd.name as ts.ObjectBindingPattern,
-          this.ctx.host.getTypeAtLocation(vd.name),
-          undefined,
-          undefined,
-        );
-      } else if (vd.name.kind === SyntaxKind.ArrayBindingPattern) {
-        this.checkNestedBindingPatterns(vd.name);
+      } else {
+        if (vd.name.kind === SyntaxKind.ObjectBindingPattern) {
+          this.checkObjectBindingPattern(
+            vd.name as ts.ObjectBindingPattern,
+            this.ctx.host.getTypeAtLocation(vd.name),
+            undefined,
+            undefined,
+          );
+        } else if (vd.name.kind === SyntaxKind.ArrayBindingPattern) {
+          this.checkNestedBindingPatterns(vd.name);
+        }
+        this.walkBindingName(vd.name, fnDepth, minCaptureDepth, true);
       }
       return;
     }
@@ -1267,6 +1317,9 @@ class ManagedOwnershipChecker {
       for (const prop of ol.properties) {
         if (prop.kind === SyntaxKind.PropertyAssignment) {
           const pa = prop as ts.PropertyAssignment;
+          if (pa.name.kind === SyntaxKind.ComputedPropertyName) {
+            this.walkNode((pa.name as ts.ComputedPropertyName).expression, fnDepth, minCaptureDepth);
+          }
           this.checkNoBorrowEscapeValue(pa.initializer);
           if (this.exprIsOwned(pa.initializer)) {
             this.emit(
@@ -1392,6 +1445,28 @@ class ManagedOwnershipChecker {
       }
     }
 
+    // Non-declaring `for..of` / `for..in` targets
+    if (node.kind === SyntaxKind.ForOfStatement || node.kind === SyntaxKind.ForInStatement) {
+      const fi = node as ts.ForOfStatement | ts.ForInStatement;
+      if (fi.initializer.kind !== SyntaxKind.VariableDeclarationList) {
+        const initInner = unwrapParens(fi.initializer);
+        if (
+          initInner.kind === SyntaxKind.ObjectLiteralExpression ||
+          initInner.kind === SyntaxKind.ArrayLiteralExpression
+        ) {
+          this.walkDestructAssignTargets(fi.initializer, fnDepth, minCaptureDepth);
+        } else {
+          this.checkWriteTarget(initInner);
+          this.walkNode(fi.initializer, fnDepth, minCaptureDepth);
+        }
+      } else {
+        this.walkNode(fi.initializer, fnDepth, minCaptureDepth);
+      }
+      this.walkNode(fi.expression, fnDepth, minCaptureDepth);
+      this.walkNode(fi.statement, fnDepth, minCaptureDepth);
+      return;
+    }
+
     // Call / New expressions
     if (node.kind === SyntaxKind.CallExpression || node.kind === SyntaxKind.NewExpression) {
       this.walkCallOrNew(node as ts.CallExpression | ts.NewExpression, fnDepth, minCaptureDepth);
@@ -1512,13 +1587,7 @@ class ManagedOwnershipChecker {
       const allFields: string[] = [];
       const allOwnedFields: string[] = [];
       for (const prop of this.ctx.host.checker.getPropertiesOfType(containerTy)) {
-        if (
-          prop.name === "__triadOwnedStruct" ||
-          prop.name === "dispose" ||
-          prop.name.startsWith("__@")
-        ) {
-          continue;
-        }
+        if (this.ctx.ta.isOwnedStructMetaProp(prop)) continue;
         allFields.push(prop.name);
         const pt = this.ctx.host.getDeclaredSymbolType(prop);
         if (pt && this.isOwnedType(pt)) allOwnedFields.push(prop.name);
@@ -1990,7 +2059,7 @@ class ManagedOwnershipChecker {
       }
     }
 
-    // 4. `new Map(...)` / `new Set(...)` / `new Array(...)` with owned values or type args -> E3007
+    // 4. `new Map(...)` / `new Set(...)` / `new Array(...)` / `Array.of(...)` with owned values or type args -> E3007
     if (node.kind === SyntaxKind.NewExpression) {
       const resTy = this.ctx.host.getTypeAtLocation(node);
       if (resTy && isManagedCollectionTsType(this.ctx, resTy)) {
@@ -2004,6 +2073,37 @@ class ManagedOwnershipChecker {
             );
           }
         }
+        for (const a of args) {
+          if (this.exprIsOwned(a)) {
+            this.emit(
+              "E3007",
+              a,
+              "Owned native value cannot be stored in a managed container",
+              { kind: "managed-container" },
+            );
+          }
+        }
+      }
+    } else if (node.kind === SyntaxKind.CallExpression) {
+      const sigDeclHandle = this.ctx.host.checker.getResolvedSignature(node)?.declaration;
+      const sigDecl = sigDeclHandle?.resolve();
+      const isArrayOfDecl =
+        sigDecl?.kind === SyntaxKind.MethodSignature &&
+        (sigDecl as ts.MethodSignatureDeclaration).name.kind === SyntaxKind.Identifier &&
+        ((sigDecl as ts.MethodSignatureDeclaration).name as ts.Identifier).text === "of" &&
+        sigDecl.parent?.kind === SyntaxKind.InterfaceDeclaration &&
+        (sigDecl.parent as ts.InterfaceDeclaration).name.text === "ArrayConstructor" &&
+        this.ctx.host.isFromDefaultLibrary(sigDeclHandle);
+      let isDirectArrayOf = false;
+      if (!isArrayOfDecl && calleeMem?.keys.includes("of")) {
+        const recvTy = this.ctx.host.getTypeAtLocation(unwrapTransparentExpr(calleeMem.base));
+        const rSym = recvTy ? getOwnerSymbol(recvTy) : undefined;
+        isDirectArrayOf =
+          rSym !== undefined &&
+          this.ctx.host.isPureDefaultLibrarySymbol(rSym) &&
+          rSym.name === "ArrayConstructor";
+      }
+      if (isArrayOfDecl || isDirectArrayOf) {
         for (const a of args) {
           if (this.exprIsOwned(a)) {
             this.emit(
@@ -2069,7 +2169,21 @@ class ManagedOwnershipChecker {
         pushRecvMutUses(recv, -1, initialUses);
       }
     }
-    let managedCalleeParamBorrows = this.getManagedCalleeParamBorrows(callee);
+    const resolvedCallDecl = this.ctx.host.checker.getResolvedSignature(node)?.declaration?.resolve();
+    let managedCalleeParamBorrows: readonly ("ref" | "mut" | undefined)[];
+    if (
+      resolvedCallDecl &&
+      (resolvedCallDecl.kind === SyntaxKind.FunctionDeclaration ||
+        resolvedCallDecl.kind === SyntaxKind.MethodDeclaration ||
+        resolvedCallDecl.kind === SyntaxKind.MethodSignature ||
+        resolvedCallDecl.kind === SyntaxKind.CallSignature)
+    ) {
+      managedCalleeParamBorrows = nonThisParams(
+        (resolvedCallDecl as ts.SignatureDeclaration).parameters,
+      ).map((p) => borrowModeFromTypeNode(this.ctx.host, p.type));
+    } else {
+      managedCalleeParamBorrows = this.getManagedCalleeParamBorrows(callee);
+    }
     if (
       calleeMem &&
       node.kind === SyntaxKind.CallExpression &&
@@ -2273,7 +2387,9 @@ class ManagedOwnershipChecker {
       cur = (cur as ts.ParenthesizedTypeNode).type;
     }
     if (cur.kind === SyntaxKind.FunctionType) {
-      return (cur as ts.FunctionTypeNode).parameters.map((p) => borrowModeFromTypeNode(this.ctx.host, p.type));
+      return nonThisParams((cur as ts.FunctionTypeNode).parameters).map((p) =>
+        borrowModeFromTypeNode(this.ctx.host, p.type),
+      );
     }
     if (cur.kind === SyntaxKind.UnionType) {
       const members = (cur as ts.UnionTypeNode).types.filter(
@@ -2352,7 +2468,7 @@ class ManagedOwnershipChecker {
           const sig = this.ctx.host.checker.getResolvedSignature(call);
           const decl = sig?.declaration?.resolve();
           if (decl && "parameters" in decl) {
-            const paramDecl = (decl as ts.SignatureDeclaration).parameters[idx];
+            const paramDecl = nonThisParams((decl as ts.SignatureDeclaration).parameters)[idx];
             if (paramDecl?.type) {
               return this.extractParamBorrowsFromTypeNode(paramDecl.type);
             }
@@ -2387,7 +2503,7 @@ class ManagedOwnershipChecker {
   ): readonly ("ref" | "mut" | undefined)[] {
     const inner = unwrapTransparentExpr(callee);
     if (inner.kind === SyntaxKind.ArrowFunction || inner.kind === SyntaxKind.FunctionExpression) {
-      return (inner as ts.ArrowFunction | ts.FunctionExpression).parameters.map((p) =>
+      return nonThisParams((inner as ts.ArrowFunction | ts.FunctionExpression).parameters).map((p) =>
         borrowModeFromTypeNode(this.ctx.host, p.type),
       );
     }
@@ -2425,10 +2541,11 @@ class ManagedOwnershipChecker {
       if (
         d.kind === SyntaxKind.FunctionDeclaration ||
         d.kind === SyntaxKind.MethodDeclaration ||
-        d.kind === SyntaxKind.MethodSignature
+        d.kind === SyntaxKind.MethodSignature ||
+        d.kind === SyntaxKind.CallSignature
       ) {
-        return (d as ts.SignatureDeclaration).parameters.map((p: ts.ParameterDeclaration) =>
-          borrowModeFromTypeNode(this.ctx.host, p.type),
+        return nonThisParams((d as ts.SignatureDeclaration).parameters).map(
+          (p: ts.ParameterDeclaration) => borrowModeFromTypeNode(this.ctx.host, p.type),
         );
       }
       if (d.kind === SyntaxKind.VariableDeclaration || d.kind === SyntaxKind.PropertyDeclaration) {
@@ -2494,6 +2611,28 @@ class ManagedOwnershipChecker {
     return undefined;
   }
 
+  private resolveTopLevelFnDecl(expr: Node): ts.FunctionDeclaration | undefined {
+    const inner = unwrapParens(expr);
+    let sym: TsSymbol | undefined;
+    if (inner.kind === SyntaxKind.Identifier) {
+      sym = this.ctx.resolveSymbol(inner);
+    } else if (inner.kind === SyntaxKind.PropertyAccessExpression) {
+      const pa = inner as ts.PropertyAccessExpression;
+      const baseTy = this.ctx.host.getTypeAtLocation(unwrapParens(pa.expression));
+      if (baseTy && this.ctx.ta.isModuleNamespaceType(baseTy)) {
+        sym = this.ctx.resolveSymbol(pa);
+      }
+    }
+    return sym?.declarations
+      .map((d) => d.resolve())
+      .find(
+        (d): d is ts.FunctionDeclaration =>
+          d?.kind === SyntaxKind.FunctionDeclaration &&
+          (d as ts.FunctionDeclaration).body !== undefined &&
+          d.parent?.kind === SyntaxKind.SourceFile,
+      );
+  }
+
   private checkSpawnIsolateCall(
     call: ts.CallExpression,
     args: readonly Node[],
@@ -2523,25 +2662,7 @@ class ManagedOwnershipChecker {
       );
       return;
     }
-    const inner = unwrapParens(entryArg);
-    let sym: TsSymbol | undefined;
-    if (inner.kind === SyntaxKind.Identifier) {
-      sym = this.ctx.resolveSymbol(inner);
-    } else if (inner.kind === SyntaxKind.PropertyAccessExpression) {
-      const pa = inner as ts.PropertyAccessExpression;
-      const baseTy = this.ctx.host.getTypeAtLocation(unwrapParens(pa.expression));
-      if (baseTy && this.ctx.ta.isModuleNamespaceType(baseTy)) {
-        sym = this.ctx.resolveSymbol(pa);
-      }
-    }
-    const fnDecl = sym?.declarations
-      .map((d) => d.resolve())
-      .find(
-        (d): d is ts.FunctionDeclaration =>
-          d?.kind === SyntaxKind.FunctionDeclaration &&
-          (d as ts.FunctionDeclaration).body !== undefined &&
-          d.parent?.kind === SyntaxKind.SourceFile,
-      );
+    const fnDecl = this.resolveTopLevelFnDecl(entryArg);
     if (!fnDecl) {
       this.emit(
         "E2011",
@@ -2597,38 +2718,8 @@ class ManagedOwnershipChecker {
       const owner = getOwnerSymbol(retTy);
       if (owner?.name === "Port" && this.ctx.isTopLevelCoreExport(owner)) {
         const targs = this.ctx.host.getTypeArguments(retTy);
-        const sTy = targs[0];
-        const rTy = targs[1];
-        if (sTy && this.ctx.ta.typeIncludesUndefined(sTy)) {
-          this.emit(
-            "E2010",
-            entryArg,
-            `'${label}' Port send type '${this.ctx.host.typeToString(sTy)}' cannot include 'undefined'`,
-            { kind: "port-undefined" },
-          );
-        } else if (sTy && !this.ctx.ta.isSendType(sTy)) {
-          this.emit(
-            "E2010",
-            entryArg,
-            `'${label}' Port send type '${this.ctx.host.typeToString(sTy)}' is not Send`,
-            { kind: "non-send" },
-          );
-        }
-        if (rTy && this.ctx.ta.typeIncludesUndefined(rTy)) {
-          this.emit(
-            "E2010",
-            entryArg,
-            `'${label}' Port receive type '${this.ctx.host.typeToString(rTy)}' cannot include 'undefined'`,
-            { kind: "port-undefined" },
-          );
-        } else if (rTy && !this.ctx.ta.isSendType(rTy)) {
-          this.emit(
-            "E2010",
-            entryArg,
-            `'${label}' Port receive type '${this.ctx.host.typeToString(rTy)}' is not Send`,
-            { kind: "non-send" },
-          );
-        }
+        this.checkPortChannelType(targs[0], entryArg, `'${label}' Port send type`);
+        this.checkPortChannelType(targs[1], entryArg, `'${label}' Port receive type`);
       }
     }
 
@@ -2679,25 +2770,7 @@ class ManagedOwnershipChecker {
       );
       return;
     }
-    const inner = unwrapParens(renderArg);
-    let sym: TsSymbol | undefined;
-    if (inner.kind === SyntaxKind.Identifier) {
-      sym = this.ctx.resolveSymbol(inner);
-    } else if (inner.kind === SyntaxKind.PropertyAccessExpression) {
-      const pa = inner as ts.PropertyAccessExpression;
-      const baseTy = this.ctx.host.getTypeAtLocation(unwrapParens(pa.expression));
-      if (baseTy && this.ctx.ta.isModuleNamespaceType(baseTy)) {
-        sym = this.ctx.resolveSymbol(pa);
-      }
-    }
-    const fnDecl = sym?.declarations
-      .map((d) => d.resolve())
-      .find(
-        (d): d is ts.FunctionDeclaration =>
-          d?.kind === SyntaxKind.FunctionDeclaration &&
-          (d as ts.FunctionDeclaration).body !== undefined &&
-          d.parent?.kind === SyntaxKind.SourceFile,
-      );
+    const fnDecl = this.resolveTopLevelFnDecl(renderArg);
     if (!fnDecl) {
       this.emit(
         "E2013",

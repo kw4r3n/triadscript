@@ -773,3 +773,45 @@ export function flattenFreshArrayElements(els: readonly Node[], out: Node[] = []
   }
   return out;
 }
+
+export function nonThisParams(
+  params: readonly ts.ParameterDeclaration[],
+): readonly ts.ParameterDeclaration[] {
+  return params[0]?.name.kind === SyntaxKind.Identifier &&
+    (params[0].name as ts.Identifier).text === "this"
+    ? params.slice(1)
+    : params;
+}
+
+export function isParameterProperty(p: ts.ParameterDeclaration): boolean {
+  return !!p.modifiers?.some(
+    (m) =>
+      m.kind === SyntaxKind.PublicKeyword ||
+      m.kind === SyntaxKind.PrivateKeyword ||
+      m.kind === SyntaxKind.ProtectedKeyword ||
+      m.kind === SyntaxKind.ReadonlyKeyword,
+  );
+}
+
+export function collectValueImports(sf: SourceFile): {
+  readonly bindingNames: Set<string>;
+  readonly namespaceNames: Set<string>;
+} {
+  const bindingNames = new Set<string>();
+  const namespaceNames = new Set<string>();
+  for (const stmt of sf.statements) {
+    if (stmt.kind !== SyntaxKind.ImportDeclaration) continue;
+    const ic = (stmt as ts.ImportDeclaration).importClause;
+    if (!ic || ic.phaseModifier === SyntaxKind.TypeKeyword) continue;
+    if (ic.name) bindingNames.add(ic.name.text);
+    const nb = ic.namedBindings;
+    if (nb?.kind === SyntaxKind.NamespaceImport) {
+      namespaceNames.add((nb as ts.NamespaceImport).name.text);
+    } else if (nb?.kind === SyntaxKind.NamedImports) {
+      for (const el of (nb as ts.NamedImports).elements) {
+        if (!el.isTypeOnly) bindingNames.add(el.name.text);
+      }
+    }
+  }
+  return { bindingNames, namespaceNames };
+}

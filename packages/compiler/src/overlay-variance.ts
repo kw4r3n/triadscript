@@ -3,6 +3,7 @@ import {
   flattenFreshArrayElements,
   getStaticObjectLitPropKey,
   isAsyncFn,
+  isParameterProperty,
   isPrimitiveLiteralExpr,
   scanLeadingLayerDirective,
   unwrapParens,
@@ -687,14 +688,7 @@ export function runVarianceChecks(params: RunVarianceChecksParams): void {
         if (member.kind === SyntaxKind.Constructor) {
           const ctor = member as ts.ConstructorDeclaration;
           for (const p of ctor.parameters) {
-            const isParamProp = !!p.modifiers?.some(
-              (m) =>
-                m.kind === SyntaxKind.PublicKeyword ||
-                m.kind === SyntaxKind.ProtectedKeyword ||
-                m.kind === SyntaxKind.PrivateKeyword ||
-                m.kind === SyntaxKind.ReadonlyKeyword,
-            );
-            if (!isParamProp || p.name.kind !== SyntaxKind.Identifier) continue;
+            if (!isParameterProperty(p) || p.name.kind !== SyntaxKind.Identifier) continue;
             const pName = (p.name as ts.Identifier).text;
             checkedMemberNames.add(pName);
             checkOverride(p, pName, host.getTypeAtLocation(p));
