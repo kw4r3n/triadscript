@@ -841,7 +841,8 @@ function createWasmRingHostTable(forceMessagePortRing: boolean): WasmRingHostTab
       const kind = isTx ? "ringTx" : "ringRx";
       if (entry.mode === "sab") {
         if (isTx ? !entry.txAlive : !entry.rxAlive) return undefined;
-        Atomics.or(entry.ctrl, 35, isTx ? 1 : 2);
+        // Bit 1/2 = active packed transfer; bit 4/8 = sticky marker so cross-realm reclaim uses CAS without breaking synthetic test tokens.
+        Atomics.or(entry.ctrl, 35, isTx ? 5 : 10);
         if (isTx) entry.txAlive = false;
         else entry.rxAlive = false;
         if (!entry.txAlive && !entry.rxAlive) entries.delete(id);

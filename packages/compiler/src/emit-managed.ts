@@ -2391,6 +2391,18 @@ export function emitManagedJs(
         const body = spliceChildren(n, n.getStart(sf), n.getEnd());
         return preserveNewlines(origText, `{ if (!${mutId}.hit(${delId})) { ${body} } }`);
       }
+      if (
+        !origText.startsWith("(") &&
+        (n.parent?.kind === SyntaxKind.Block ||
+          n.parent?.kind === SyntaxKind.SourceFile ||
+          n.parent?.kind === SyntaxKind.CaseClause ||
+          n.parent?.kind === SyntaxKind.DefaultClause)
+      ) {
+        const body = spliceChildren(n, n.getStart(sf), n.getEnd());
+        if (body.trimStart().startsWith("(")) {
+          return preserveNewlines(origText, `;${body}`);
+        }
+      }
     }
     if (n.kind === SyntaxKind.ForStatement) {
       const f = n as ts.ForStatement;

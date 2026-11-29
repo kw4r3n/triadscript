@@ -12,6 +12,7 @@ import {
 import {
   SyntaxKind,
   TypeFlags,
+  isTypeNode,
   type Node,
   type SourceFile,
   type TsProjectHost,
@@ -19,7 +20,7 @@ import {
   type Type,
   type ts,
 } from "./ts-host.ts";
-import { getTypeAnalyzer } from "./type-analysis.ts";
+import { ITERATOR_DEFAULT_ANY_LIB_NAMES, getTypeAnalyzer } from "./type-analysis.ts";
 
 export interface ExternalAnyCheck {
   readonly node: Node;
@@ -94,21 +95,32 @@ export function runExternalAnyChecks(params: RunExternalAnyChecksParams): void {
       );
     });
   };
-  const unwrapTypeNode = (tn: ts.TypeNode): ts.TypeNode => {
-    let cur = tn;
-    while (true) {
-      if (cur.kind === SyntaxKind.ParenthesizedType) {
-        cur = (cur as ts.ParenthesizedTypeNode).type;
-      } else if (cur.kind === SyntaxKind.TypeOperator) {
-        cur = (cur as ts.TypeOperatorNode).type;
-      } else if (cur.kind === SyntaxKind.NamedTupleMember) {
-        cur = (cur as ts.NamedTupleMember).type;
-      } else if (cur.kind === SyntaxKind.OptionalType || cur.kind === SyntaxKind.RestType) {
-        cur = (cur as ts.OptionalTypeNode | ts.RestTypeNode).type;
-      } else {
-        return cur;
+  const isWithinAnySpan = (start: number, end: number): boolean =>
+    e1004Spans.some((s) => s.start <= start && end <= s.end);
+  type CallAnyCtx = {
+    readonly call: ts.CallExpression | ts.NewExpression | ts.TaggedTemplateExpression;
+    readonly sigDecl: ts.SignatureDeclaration;
+    readonly tpIndexBySymId: ReadonlyMap<number, number>;
+  };
+  const nodeReferencesTypeParamIds = (node: Node, tpIndexBySymId: ReadonlyMap<number, number>): boolean => {
+    if (tpIndexBySymId.size === 0) return false;
+    let hit = false;
+    const walk = (n: Node): void => {
+      if (hit) return;
+      if (n.kind === SyntaxKind.TypeReference) {
+        const tr = n as ts.TypeReferenceNode;
+        const loc = tr.typeName.kind === SyntaxKind.QualifiedName ? tr.typeName.right : tr.typeName;
+        const sym = host.getSymbolAtLocation(loc);
+        const resolved = sym ? host.resolveAliased(sym) : undefined;
+        if (resolved && tpIndexBySymId.has(resolved.id)) {
+          hit = true;
+          return;
+        }
       }
-    }
+      n.forEachChild(walk);
+    };
+    walk(node);
+    return hit;
   };
   const isLocalAnyResolvedType = (declType: Type, seenSyms = new Set<number>()): boolean => {
     if (
@@ -132,7 +144,7 @@ export function runExternalAnyChecks(params: RunExternalAnyChecksParams): void {
           return p.declarations.some((d) => {
             const r = d.resolve();
             if (!r) return false;
-            if (spanOverlapsAny(r.getStart(sf), r.getEnd(), e1004Spans)) return true;
+            if (isWithinAnySpan(r.getStart(sf), r.getEnd())) return true;
             const tn = (r as { readonly type?: ts.TypeNode }).type;
             return tn !== undefined && isLocalAnyTypeNode(tn, seenSyms);
           });
@@ -141,44 +153,72 @@ export function runExternalAnyChecks(params: RunExternalAnyChecksParams): void {
     }
     return false;
   };
-  const isLocalAnyTypeNode = (tn: ts.TypeNode, seenSyms = new Set<number>()): boolean => {
-    if (spanOverlapsAny(tn.getStart(sf), tn.getEnd(), e1004Spans)) return true;
-    const inner = unwrapTypeNode(tn);
-    if (inner !== tn && isLocalAnyTypeNode(inner, seenSyms)) return true;
-    if (inner.kind === SyntaxKind.ArrayType) {
-      return isLocalAnyTypeNode((inner as ts.ArrayTypeNode).elementType, seenSyms);
+  const isLocalAnyTypeNode = (
+    tn: ts.TypeNode,
+    seenSyms = new Set<number>(),
+    callCtx?: CallAnyCtx,
+  ): boolean => {
+    if (isWithinAnySpan(tn.getStart(sf), tn.getEnd())) return true;
+    const isRelevantTypeNode = (child: ts.TypeNode): boolean => {
+      const t = host.getTypeFromTypeNode(child);
+      return (
+        t === undefined ||
+        ta.containsAnyValue(t) ||
+        ta.containsDirectAny(t) ||
+        (callCtx !== undefined && nodeReferencesTypeParamIds(child, callCtx.tpIndexBySymId))
+      );
+    };
+    if (tn.kind === SyntaxKind.FunctionType || tn.kind === SyntaxKind.ConstructorType) {
+      const retTn = (tn as ts.FunctionTypeNode | ts.ConstructorTypeNode).type;
+      return !retTn || !isRelevantTypeNode(retTn) || isLocalAnyTypeNode(retTn, seenSyms, callCtx);
     }
-    if (inner.kind === SyntaxKind.TupleType) {
-      return (inner as ts.TupleTypeNode).elements.every((el) => {
-        const t = host.getTypeFromTypeNode(el);
-        return !t || !ta.containsAnyValue(t) || isLocalAnyTypeNode(el, seenSyms);
-      });
-    }
-    if (inner.kind === SyntaxKind.UnionType || inner.kind === SyntaxKind.IntersectionType) {
-      return (inner as ts.UnionTypeNode | ts.IntersectionTypeNode).types.every((m) => {
-        const t = host.getTypeFromTypeNode(m);
-        return !t || !ta.containsAnyValue(t) || isLocalAnyTypeNode(m, seenSyms);
-      });
-    }
-    if (inner.kind === SyntaxKind.TypeLiteral) {
-      return (inner as ts.TypeLiteralNode).members.every((m) => {
+    if (tn.kind === SyntaxKind.TypeLiteral) {
+      return (tn as ts.TypeLiteralNode).members.every((m) => {
         const mTn = (m as { readonly type?: ts.TypeNode }).type;
-        if (!mTn) return true;
-        const t = host.getTypeFromTypeNode(mTn);
-        return !t || !ta.containsAnyValue(t) || isLocalAnyTypeNode(mTn, seenSyms);
+        return !mTn || !isRelevantTypeNode(mTn) || isLocalAnyTypeNode(mTn, seenSyms, callCtx);
       });
     }
-    if (inner.kind === SyntaxKind.TypeReference) {
-      const tr = inner as ts.TypeReferenceNode;
-      const loc = tr.typeName.kind === SyntaxKind.QualifiedName ? tr.typeName.right : tr.typeName;
+    if (tn.kind === SyntaxKind.TypeQuery) {
+      const tq = tn as ts.TypeQueryNode;
+      const loc = tq.exprName.kind === SyntaxKind.QualifiedName ? tq.exprName.right : tq.exprName;
       const rawSym = host.getSymbolAtLocation(loc);
       const sym = rawSym ? host.resolveAliased(rawSym) : undefined;
       if (!sym || !ta.isSymbolDeclaredOnlyInFile(sym, sf)) return false;
+      if (isSymbolLocallyReportedE1004(sym)) return true;
+      const dt = host.getDeclaredSymbolType(sym);
+      return dt !== undefined && ta.containsAnyValue(dt) && isLocalAnyResolvedType(dt, seenSyms);
+    }
+    if (tn.kind === SyntaxKind.ImportType) return false;
+    if (tn.kind === SyntaxKind.IndexedAccessType) {
+      const iat = tn as ts.IndexedAccessTypeNode;
+      return (
+        isLocalAnyTypeNode(iat.objectType, seenSyms, callCtx) &&
+        (!isRelevantTypeNode(iat.indexType) || isLocalAnyTypeNode(iat.indexType, seenSyms, callCtx))
+      );
+    }
+    if (tn.kind === SyntaxKind.TypeReference) {
+      const tr = tn as ts.TypeReferenceNode;
+      const loc = tr.typeName.kind === SyntaxKind.QualifiedName ? tr.typeName.right : tr.typeName;
+      const rawSym = host.getSymbolAtLocation(loc);
+      const sym = rawSym ? host.resolveAliased(rawSym) : undefined;
+      if (!sym) return false;
+      if (host.isPureDefaultLibrarySymbol(sym)) {
+        const rawArgs = tr.typeArguments ?? [];
+        const args = ITERATOR_DEFAULT_ANY_LIB_NAMES.has(sym.name) ? rawArgs.slice(0, 1) : rawArgs;
+        let sawAnyArg = false;
+        for (const arg of args) {
+          if (isRelevantTypeNode(arg)) {
+            sawAnyArg = true;
+            if (!isLocalAnyTypeNode(arg, seenSyms, callCtx)) return false;
+          }
+        }
+        return sawAnyArg;
+      }
+      if (!ta.isSymbolDeclaredOnlyInFile(sym, sf)) return false;
       if (
-        tr.typeArguments?.some((arg) => {
-          const at = host.getTypeFromTypeNode(arg);
-          return at !== undefined && ta.containsAnyValue(at) && !isLocalAnyTypeNode(arg, seenSyms);
-        })
+        tr.typeArguments?.some(
+          (arg) => isRelevantTypeNode(arg) && !isLocalAnyTypeNode(arg, seenSyms, callCtx),
+        )
       ) {
         return false;
       }
@@ -188,18 +228,87 @@ export function runExternalAnyChecks(params: RunExternalAnyChecksParams): void {
       return sym.declarations.every((dh) => {
         const d = dh.resolve();
         if (!d) return false;
-        if (spanOverlapsAny(d.getStart(sf), d.getEnd(), e1004Spans)) return true;
+        if (isWithinAnySpan(d.getStart(sf), d.getEnd())) return true;
+        if (d.kind === SyntaxKind.TypeParameter) {
+          const tp = d as ts.TypeParameterDeclaration;
+          if (tp.constraint) {
+            const ct = host.getTypeFromTypeNode(tp.constraint);
+            if (
+              ct !== undefined &&
+              (ta.containsAnyValue(ct) || ta.containsDirectAny(ct)) &&
+              !isLocalAnyTypeNode(tp.constraint, seenSyms, callCtx)
+            ) {
+              return false;
+            }
+            if (!callCtx) return true;
+          }
+          if (callCtx) {
+            const tpIdx = callCtx.tpIndexBySymId.get(sym.id) ?? -1;
+            if (tpIdx >= 0) {
+              const explicitArg = callCtx.call.typeArguments?.[tpIdx];
+              if (explicitArg) {
+                return (
+                  !isRelevantTypeNode(explicitArg) || isLocalAnyTypeNode(explicitArg, seenSyms)
+                );
+              }
+              if (tp.defaultType) {
+                return (
+                  !isRelevantTypeNode(tp.defaultType) || isLocalAnyTypeNode(tp.defaultType, seenSyms)
+                );
+              }
+              if (
+                callCtx.call.kind === SyntaxKind.CallExpression ||
+                callCtx.call.kind === SyntaxKind.NewExpression
+              ) {
+                let sawAnyArg = false;
+                for (const arg of callCtx.call.arguments ?? []) {
+                  const argType = typeOf(arg) ?? host.getTypeAtLocation(arg);
+                  if (argType && (ta.containsAnyValue(argType) || ta.containsDirectAny(argType))) {
+                    sawAnyArg = true;
+                    if (
+                      !isLocalAnyDeclaredExpr(arg) &&
+                      !spanOverlapsAny(arg.getStart(sf), arg.getEnd(), e1004Spans)
+                    ) {
+                      return false;
+                    }
+                  }
+                }
+                return sawAnyArg;
+              }
+              return false;
+            }
+          }
+          return true;
+        }
         if (d.kind === SyntaxKind.TypeAliasDeclaration) {
-          return isLocalAnyTypeNode((d as ts.TypeAliasDeclaration).type, seenSyms);
+          return isLocalAnyTypeNode((d as ts.TypeAliasDeclaration).type, seenSyms, callCtx);
         }
         if (d.kind === SyntaxKind.InterfaceDeclaration || d.kind === SyntaxKind.ClassDeclaration) {
-          const dt = host.getTypeFromTypeNode(inner);
+          const dt = host.getTypeFromTypeNode(tn);
           return dt !== undefined && isLocalAnyResolvedType(dt, seenSyms);
         }
         return false;
       });
     }
-    return false;
+    let hasChildTypeNode = false;
+    let allChildrenLocal = true;
+    const walkChildTypeNodes = (cur: Node): void => {
+      if (!allChildrenLocal) return;
+      cur.forEachChild((child) => {
+        if (!allChildrenLocal) return;
+        if (isTypeNode(child)) {
+          hasChildTypeNode = true;
+          const childTn = child as ts.TypeNode;
+          if (isRelevantTypeNode(childTn) && !isLocalAnyTypeNode(childTn, seenSyms, callCtx)) {
+            allChildrenLocal = false;
+          }
+          return;
+        }
+        walkChildTypeNodes(child);
+      });
+    };
+    walkChildTypeNodes(tn);
+    return hasChildTypeNode && allChildrenLocal;
   };
   const isLocalAnyDeclaredExpr = (expr: Node): boolean => {
     const inner = unwrapParens(expr);
@@ -209,6 +318,16 @@ export function runExternalAnyChecks(params: RunExternalAnyChecksParams): void {
     if (isSymbolLocallyReportedE1004(sym)) return true;
     const declType = host.getDeclaredSymbolType(sym);
     if (!declType || !ta.containsAnyValue(declType)) return false;
+    if (
+      sym.declarations.length > 0 &&
+      sym.declarations.every((dh) => {
+        const r = dh.resolve();
+        const tn = (r as { readonly type?: ts.TypeNode } | undefined)?.type;
+        return tn !== undefined && isLocalAnyTypeNode(tn);
+      })
+    ) {
+      return true;
+    }
     return isLocalAnyResolvedType(declType);
   };
 
@@ -242,14 +361,21 @@ export function runExternalAnyChecks(params: RunExternalAnyChecksParams): void {
   const sortedTypeAnnotations = [...typeAnnotationChecks].sort(
     (a, b) => a.node.getEnd() - a.node.getStart(sf) - (b.node.getEnd() - b.node.getStart(sf)),
   );
+  const emittedAnnotationSpans: { readonly start: number; readonly end: number }[] = [];
   for (const item of sortedTypeAnnotations) {
     const start = item.node.getStart(sf);
     const end = item.node.getEnd();
-    if (spanOverlapsAny(start, end, e1004Spans)) continue;
+    if (
+      isWithinAnySpan(start, end) ||
+      emittedAnnotationSpans.some((s) => start <= s.start && s.end <= end)
+    ) {
+      continue;
+    }
     const t = host.getTypeFromTypeNode(item.node);
     if (!t || host.isErrorType(t)) continue;
     if (item.directOnly ? !ta.containsDirectAny(t) : !ta.containsAnyValue(t)) continue;
     if (isLocalAnyTypeNode(item.node)) continue;
+    emittedAnnotationSpans.push({ start, end });
     emitNode(
       "E1004",
       item.node,
@@ -321,8 +447,24 @@ export function runExternalAnyChecks(params: RunExternalAnyChecksParams): void {
       const sigDecl = host.checker.getResolvedSignature(item.node)?.declaration;
       if (sigDecl?.path === sf.path) {
         const resolved = sigDecl.resolve();
-        if (resolved && spanOverlapsAny(resolved.getStart(sf), resolved.getEnd(), e1004Spans)) {
-          continue;
+        if (resolved) {
+          const retTn = (resolved as { readonly type?: ts.TypeNode }).type;
+          if (retTn) {
+            const sig = resolved as ts.SignatureDeclaration;
+            const tpIndexBySymId = new Map<number, number>();
+            (sig.typeParameters ?? []).forEach((tp, idx) => {
+              const s = host.getSymbolAtLocation(tp.name);
+              if (s) tpIndexBySymId.set(s.id, idx);
+            });
+            const callCtx: CallAnyCtx = {
+              call: item.node as ts.CallExpression | ts.NewExpression | ts.TaggedTemplateExpression,
+              sigDecl: sig,
+              tpIndexBySymId,
+            };
+            if (isLocalAnyTypeNode(retTn, new Set(), callCtx)) continue;
+          } else if (spanOverlapsAny(resolved.getStart(sf), resolved.getEnd(), e1004Spans)) {
+            continue;
+          }
         }
       }
       if (item.parentExpr && isLocalAnyDeclaredExpr(item.parentExpr)) continue;

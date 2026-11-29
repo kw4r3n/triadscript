@@ -23,7 +23,7 @@ import {
   type IrStmt,
   type IrSwitchCase,
 } from "./ir.ts";
-import { forEachIrStmtChild, someIrExpr, walkIrExpr, walkIrStmts } from "./ir-walk.ts";
+import { forEachIrStmtChild, someIrExpr, someIrExprInStmts, walkIrExpr, walkIrStmts } from "./ir-walk.ts";
 import { lowerCheckedProgramToIr } from "./ir-lower.ts";
 import { checkFilesWithStrict } from "./overlay.ts";
 import { detectSolver, runSmtBatch, type SmtQuery, type SmtValue } from "./smt.ts";
@@ -236,8 +236,17 @@ function getDirectCalledFnNames(fn: IrFn): Set<string> {
   const onExpr = (e: IrExpr): void => {
     if (e.k === "call") out.add(e.fn);
   };
-  walkIrStmts(fn.body, onExpr);
-  for (const ens of fn.ensures) walkIrStmts(ens.body, onExpr);
+  const onStmt = (s: IrStmt): void => {
+    if (s.k === "resourceDrop") out.add(s.cleanupFn);
+    else if (s.k === "break" || s.k === "continue" || s.k === "return") {
+      for (const d of s.drops) {
+        if (d.k === "resourceDrop") out.add(d.cleanupFn);
+      }
+    }
+  };
+  walkIrStmts(fn.body, onExpr, onStmt);
+  for (const ens of fn.ensures) walkIrStmts(ens.body, onExpr, onStmt);
+  for (const rs of fn.resourceSlots ?? []) out.add(rs.cleanupFn);
   return out;
 }
 
@@ -4707,7 +4716,11 @@ export async function proveIrModule(
       for (const fn of targets) {
         if (trapFreeFns.has(fn.name)) continue;
         const cleared = clearedTrapKeysByFn.get(fn.name) ?? emptySet;
-        if (extractRtTrapSites(fn, cleared, provedPrivateRequires.has(fn.name)).length > 0) {
+        if (
+          extractRtTrapSites(fn, cleared, provedPrivateRequires.has(fn.name)).length > 0 ||
+          someIrExprInStmts(fn.body, (e) => e.k === "cCall") ||
+          fn.ensures.some((ens) => someIrExprInStmts(ens.body, (e) => e.k === "cCall"))
+        ) {
           continue;
         }
         let allCalleesSafe = true;

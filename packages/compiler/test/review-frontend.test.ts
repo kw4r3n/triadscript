@@ -509,4 +509,201 @@ export function badContainers(alloc: Alloc): void {
     // WeakMap + WeakSet type positions (2) + concat + with + toSpliced + Array.of + wm.set (>= 6)
     expect(byCode(res.diagnostics, "E3007").length).toBeGreaterThanOrEqual(6);
   });
+
+  test("Round 1: E1004 catches mapped/user/function external-any wrappers in callbacks & interfaces and mixed compounds without duplicates", () => {
+    const dir = makeTempDir("triad-r1-e1004-");
+    writeStrictConfig(dir);
+    writeFileSync(join(dir, "ext.d.ts"), `export type ExtAny = any;\n`);
+
+    const badFile = join(dir, "bad.ts");
+    writeFileSync(
+      badFile,
+      `
+import { type ExtAny } from "./ext.js";
+
+type Box<T> = { readonly v: T };
+type Box2<A, B> = { readonly a: A; readonly b: B };
+
+export function cbRecord(cb: (x: Record<string, ExtAny>) => void): void {
+  void cb;
+}
+
+export function cbBox(cb: (x: Box<ExtAny>) => void): void {
+  void cb;
+}
+
+export function cbFn(cb: (x: () => ExtAny) => void): void {
+  void cb;
+}
+
+export interface IfaceExt {
+  m(x: Box<ExtAny>): Box<ExtAny>;
+  readonly p: Box<ExtAny>;
+  readonly f: () => ExtAny;
+}
+
+export const mixedTup: [any, ExtAny] = [1, 2];
+export const mixedBox: Box2<any, ExtAny> = { a: 1, b: 2 };
+export const mixedUnion: any | ExtAny = 1;
+declare function mixedFn(x: any): [any, ExtAny];
+export const calledMixed: unknown = mixedFn(1);
+`,
+    );
+    const badRes = checkFile(badFile);
+    expect(tsDiags(badRes.diagnostics)).toEqual([]);
+    const badExt = byCode(badRes.diagnostics, "E1004").filter(
+      (d) => d.data?.kind === "external-any",
+    );
+    const badLines = badExt.map((d) => d.range.start.line);
+    expect(badLines).toContain(7); // cbRecord param x
+    expect(badLines).toContain(11); // cbBox param x
+    expect(badLines).toContain(15); // cbFn param x
+    expect(badLines).toContain(20); // IfaceExt.m param/ret
+    expect(badLines).toContain(21); // IfaceExt.p
+    expect(badLines).toContain(22); // IfaceExt.f
+    expect(badLines).toContain(25); // mixedTup
+    expect(badLines).toContain(26); // mixedBox
+    expect(badLines).toContain(27); // mixedUnion
+    expect(badLines).toContain(28); // mixedFn return
+
+    const noDupFile = join(dir, "no-dup.ts");
+    writeFileSync(
+      noDupFile,
+      `
+export const arrAny: Array<any> = [];
+export const recAny: Record<string, any> = {};
+export const fnAny: () => any = () => 1;
+export const objAny: { readonly a: any } = { a: 1 };
+`,
+    );
+    const noDupRes = checkFile(noDupFile);
+    expect(tsDiags(noDupRes.diagnostics)).toEqual([]);
+    expect(noDupRes.diagnostics.map((d) => [d.code, d.data?.kind])).toEqual([
+      ["E1004", "explicit"],
+      ["E1004", "explicit"],
+      ["E1004", "explicit"],
+      ["E1004", "explicit"],
+    ]);
+  });
+
+  test("Round 1: E2005 catches generic Map/ReadonlyMap/Promise subclasses with compound base args without false positives", () => {
+    const dir = makeTempDir("triad-r1-e2005-");
+    const file = join(dir, "subclasses.ts");
+    writeFileSync(
+      file,
+      `
+interface Animal { readonly name: string }
+interface Dog extends Animal { bark(): void }
+
+interface ArrReadonlyMap<T> extends ReadonlyMap<string, T[]> {}
+interface TupleMap<T> extends Map<string, [T]> {}
+interface ArrPromise<T> extends Promise<T[]> {}
+
+class BoxMap<V> extends Map<string, V[]> {}
+class BoxPromise<T> extends Promise<T[]> {}
+
+declare const mDog: ArrReadonlyMap<Dog>;
+declare const tDog: TupleMap<Dog>;
+declare const pDog: ArrPromise<Dog>;
+declare const mNum: BoxMap<number>;
+declare const pNum: BoxPromise<number>;
+
+export const badMap: ReadonlyMap<string, Animal[]> = mDog;
+export const badTupleMap: ReadonlyMap<string, [Animal]> = tDog;
+export const badPromise: Promise<Animal[]> = pDog;
+
+export const okMap: ReadonlyMap<string, number[]> = mNum;
+export const okPromise: Promise<number[]> = pNum;
+`,
+    );
+    const res = checkFile(file);
+    expect(tsDiags(res.diagnostics)).toEqual([]);
+    const e2005 = byCode(res.diagnostics, "E2005");
+    expect(e2005.map((d) => d.range.start.line)).toEqual([18, 19, 20]);
+  });
+
+  test("Round 2: E1004 closes generic call typeArgs / defaults / inferred callback leaks and deduplicates nested & local composite TypeNodes", () => {
+    const dir = makeTempDir("triad-r2-e1004-");
+    writeStrictConfig(dir);
+    writeFileSync(
+      join(dir, "ext.d.ts"),
+      `export type ExtAny = any;\nexport declare function extTakeAny(x: any): void;\n`,
+    );
+
+    const badFile = join(dir, "bad.ts");
+    writeFileSync(
+      badFile,
+      `
+import { extTakeAny, type ExtAny } from "./ext.js";
+
+function id<T>(x: T): T { return x; }
+class Box<T> { constructor(readonly v: T) {} }
+function tag<T>(_s: TemplateStringsArray): T { return undefined as unknown as T; }
+function inferFromCb<T>(cb: (x: T) => void): T { void cb; return undefined as unknown as T; }
+function inferBounded<T extends unknown>(cb: (x: T) => void): T { void cb; return undefined as unknown as T; }
+
+export const c1 = id<PropertyDescriptor["value"]>(1);
+export const c2 = id<ExtAny>(1);
+export const c3 = new Box<ExtAny>(1);
+export const c4 = tag<ExtAny>\`hi\`;
+export const c5 = id<ExtAny>;
+export function withDefault<T = ExtAny>(x?: T): T | undefined { return x; }
+export function withPropDefault<T = PropertyDescriptor["value"]>(x?: T): T | undefined { return x; }
+export const c7 = inferFromCb(extTakeAny);
+export const c8 = inferBounded(extTakeAny);
+export function predExt(x: unknown): x is ExtAny { void x; return true; }
+export const noOuterDupFn: () => ExtAny = () => 1;
+export const noOuterDupObj: { readonly a: ExtAny } = { a: 1 };
+export const mixedTuple: [any, ExtAny] = [1, 2];
+`,
+    );
+
+    const badRes = checkFile(badFile);
+    expect(tsDiags(badRes.diagnostics).filter((d) => d.code !== "TS1005")).toEqual([]);
+    const badE1004 = byCode(badRes.diagnostics, "E1004");
+    const badLines = badE1004.map((d) => d.range.start.line);
+    expect(badLines).toContain(10); // c1 id<PropertyDescriptor["value"]>
+    expect(badLines).toContain(11); // c2 id<ExtAny>
+    expect(badLines).toContain(12); // c3 new Box<ExtAny>
+    expect(badLines).toContain(13); // c4 tag<ExtAny>
+    expect(badLines).toContain(14); // c5 id<ExtAny> instantiation
+    expect(badLines).toContain(15); // withDefault<T = ExtAny>
+    expect(badLines).toContain(16); // withPropDefault<T = PropertyDescriptor["value"]>
+    expect(badLines).toContain(17); // inferFromCb(extTakeAny)
+    expect(badLines).toContain(18); // inferBounded(extTakeAny)
+    expect(badLines).toContain(19); // predExt: x is ExtAny
+    expect(badLines.filter((l) => l === 20)).toEqual([20]); // no duplicate on () => ExtAny
+    expect(badLines.filter((l) => l === 21)).toEqual([21]); // no duplicate on { readonly a: ExtAny }
+    expect(badE1004.filter((d) => d.range.start.line === 22).map((d) => d.data?.kind)).toEqual([
+      "external-any",
+      "explicit",
+    ]);
+
+    const localNoDupFile = join(dir, "local-nodup.ts");
+    writeFileSync(
+      localNoDupFile,
+      `
+type LocalAny = any;
+function id<T>(x: T): T { return x; }
+export const gLocal: unknown = id<any>(1);
+export const gAlias: unknown = id<LocalAny>(1);
+const arr: LocalAny[] = [];
+export const elem0: unknown = arr[0];
+export const mappedLocal: { readonly [K in "a"]: any } = { a: 1 };
+export const condLocal: number extends string ? any : number = 1;
+export const idxLocal: ({ readonly a: any })["a"] = 1;
+export function predLocal(x: unknown): x is any { void x; return true; }
+`,
+    );
+    const localRes = checkFile(localNoDupFile);
+    expect(tsDiags(localRes.diagnostics)).toEqual([]);
+    expect(localRes.diagnostics.map((d) => [d.code, d.data?.kind])).toEqual([
+      ["E1004", "explicit"],
+      ["E1004", "explicit"],
+      ["E1004", "explicit"],
+      ["E1004", "explicit"],
+      ["E1004", "explicit"],
+      ["E1004", "explicit"],
+    ]);
+  });
 });

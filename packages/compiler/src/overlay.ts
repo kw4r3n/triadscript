@@ -1019,6 +1019,11 @@ export function checkLoadedSourceFileWithStrict(
             : undefined,
         );
       }
+    } else if (node.kind === SyntaxKind.TypeParameter) {
+      const tp = node as ts.TypeParameterDeclaration;
+      if (tp.defaultType && tp.defaultType.kind !== SyntaxKind.AnyKeyword) {
+        typeAnnotationChecks.push({ node: tp.defaultType, directOnly: false });
+      }
     } else if (node.kind === SyntaxKind.Parameter) {
       const p = node as ts.ParameterDeclaration;
       if (p.type && p.type.kind !== SyntaxKind.AnyKeyword) {
@@ -1031,11 +1036,21 @@ export function checkLoadedSourceFileWithStrict(
       node.kind === SyntaxKind.ConstructSignature ||
       node.kind === SyntaxKind.FunctionType ||
       node.kind === SyntaxKind.ConstructorType ||
-      node.kind === SyntaxKind.IndexSignature
+      node.kind === SyntaxKind.IndexSignature ||
+      node.kind === SyntaxKind.TypePredicate
     ) {
       const tn = (node as { readonly type?: ts.TypeNode }).type;
       if (tn && tn.kind !== SyntaxKind.AnyKeyword) {
         typeAnnotationChecks.push({ node: tn, directOnly: true });
+      }
+    } else if (node.kind === SyntaxKind.ExpressionWithTypeArguments) {
+      for (const typeArg of (node as ts.ExpressionWithTypeArguments).typeArguments ?? []) {
+        if (typeArg.kind !== SyntaxKind.AnyKeyword) {
+          typeAnnotationChecks.push({ node: typeArg, directOnly: false });
+        }
+      }
+      if (!nextInType) {
+        queueScopedExprChecks(node);
       }
     } else if (node.kind === SyntaxKind.VariableDeclaration) {
       const vd = node as ts.VariableDeclaration;
@@ -1492,6 +1507,13 @@ export function checkLoadedSourceFileWithStrict(
       if (node.kind === SyntaxKind.CallExpression || node.kind === SyntaxKind.NewExpression) {
         varianceCallChecks.push(node as ts.CallExpression | ts.NewExpression);
       }
+      for (const typeArg of (
+        node as ts.CallExpression | ts.NewExpression | ts.TaggedTemplateExpression
+      ).typeArguments ?? []) {
+        if (typeArg.kind !== SyntaxKind.AnyKeyword) {
+          typeAnnotationChecks.push({ node: typeArg, directOnly: false });
+        }
+      }
       if (nextLayer === "rt" && nextRtRootId !== undefined && nextRtFnName) {
         queueType(node);
         rtExprChecks.push({ node, fnName: nextRtFnName, rtRootId: nextRtRootId });
@@ -1715,9 +1737,7 @@ export function checkLoadedSourceFileWithStrict(
       }
     } else if (
       !nextInType &&
-      (node.kind === SyntaxKind.ThisKeyword ||
-        node.kind === SyntaxKind.ObjectLiteralExpression ||
-        node.kind === SyntaxKind.ExpressionWithTypeArguments)
+      (node.kind === SyntaxKind.ThisKeyword || node.kind === SyntaxKind.ObjectLiteralExpression)
     ) {
       if (node.kind === SyntaxKind.ObjectLiteralExpression && !isDestructuringTargetNode(node)) {
         const objLit = node as ts.ObjectLiteralExpression;

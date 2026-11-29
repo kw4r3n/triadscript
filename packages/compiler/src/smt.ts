@@ -140,17 +140,20 @@ export async function shutdownSmt(): Promise<void> {
     }
   }
   activeChildren.clear();
+  let pending: unknown;
+  while (pending !== wasmQueue) {
+    pending = wasmQueue;
+    try {
+      await pending;
+    } catch {
+      // Ignore queued task errors on shutdown.
+    }
+  }
   const p = wasmPromise;
   const api = wasmApi;
-  const pending = wasmQueue;
   wasmPromise = undefined;
   wasmApi = undefined;
   wasmQueue = Promise.resolve();
-  try {
-    await pending;
-  } catch {
-    // Ignore queued task errors on shutdown.
-  }
   try {
     const resolved = api ?? (p ? await p : undefined);
     if (resolved) {
@@ -512,7 +515,9 @@ export async function runSmtBatch(
   const { statuses, errors } = parseBatchStatuses(r1.stdout, queries.length, r1.timedOut);
   const cvc5TimedOut =
     solver.kind === "cvc5" &&
-    (r1.timedOut || /resourceout|timeout/i.test(r1.stderr) || r1.elapsedMs >= timeoutMs * 0.9);
+    (r1.timedOut ||
+      /resourceout|timeout/i.test(r1.stderr) ||
+      (queries.length === 1 && r1.elapsedMs >= timeoutMs * 0.9));
   const results: SmtCheckResult[] = statuses.map((rawStatus, i) => {
     const status: SmtStatus = rawStatus === "unknown" && cvc5TimedOut ? "timeout" : rawStatus;
     const errMsg = errors[i] ?? errors[0] ?? r1.stderr.trim();

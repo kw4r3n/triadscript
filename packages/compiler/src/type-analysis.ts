@@ -40,7 +40,7 @@ export const PRIMITIVE_OR_BOTTOM_FLAGS =
 export const GENERATOR_TYPE_NAMES = new Set(["Generator", "AsyncGenerator"]);
 
 // Default-lib iterator/iterable/generator interfaces whose trailing TReturn/TNext type arguments default to `any`.
-const ITERATOR_DEFAULT_ANY_LIB_NAMES = new Set([
+export const ITERATOR_DEFAULT_ANY_LIB_NAMES = new Set([
   "Generator", "AsyncGenerator", "Iterable", "Iterator", "IterableIterator",
   "AsyncIterable", "AsyncIterator", "AsyncIterableIterator",
 ]);
@@ -378,12 +378,36 @@ function createTypeAnalyzer(host: TsProjectHost) {
       }
       if (type.isTypeReference()) {
         const targetSym = getOwnerSymbol(type);
+        const args = safeGetTypeArguments(type);
         if (targetSym && isPureDefaultLibrarySymbol(targetSym)) {
-          const args = safeGetTypeArguments(type);
           if (ITERATOR_DEFAULT_ANY_LIB_NAMES.has(targetSym.name)) {
             return args[0] !== undefined && next(args[0]);
           }
           return args.some((a) => a !== undefined && next(a));
+        }
+        if (args.some((a) => a !== undefined && next(a))) return true;
+      }
+      if (type.isObjectType()) {
+        if (type.getAliasTypeArguments().some(next)) return true;
+        if ((type.objectFlags & ObjectFlags.Mapped) !== 0) {
+          const aliasSym = type.getAliasSymbol();
+          if (!aliasSym || !isPureDefaultLibrarySymbol(aliasSym)) {
+            for (const prop of checker.getPropertiesOfType(type)) {
+              const pt = safeGetTypeOfSymbol(prop);
+              if (pt && next(pt)) return true;
+            }
+            for (const idx of checker.getIndexInfosOfType(type)) {
+              if (next(idx.valueType)) return true;
+            }
+          }
+        }
+        const sym = getOwnerSymbol(type);
+        if (!sym || !isPureDefaultLibrarySymbol(sym)) {
+          for (const kind of [SignatureKind.Call, SignatureKind.Construct]) {
+            for (const sig of checker.getSignaturesOfType(type, kind)) {
+              if (someSignatureType(sig, "full", next)) return true;
+            }
+          }
         }
       }
       return false;

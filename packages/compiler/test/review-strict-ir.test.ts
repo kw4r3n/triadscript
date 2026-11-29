@@ -651,4 +651,87 @@ export function passFnRef(): unknown {
     );
     expect(out).toBe("OK");
   }, 30_000);
+
+  test("Round 2: break/continue branches clear outer narrowing at switch exit and for incrementor without losing intra-block narrowing", () => {
+    const dir = makeTempDir("triad-r2-narrow-");
+    const file = join(dir, "narrow_jump.ts");
+    writeFileSync(
+      file,
+      `
+import { i32, type i32 as I32 } from "@triad/core";
+
+function useI32(v: I32): I32 {
+  "use rt";
+  return v;
+}
+
+export function forContinueMut(flag: boolean): I32 {
+  "use rt";
+  let x: I32 | null = i32(5);
+  let bodyVal: I32 = i32(0);
+  let incVal: I32 = i32(0);
+  for (; x !== null; x = (incVal = x ?? i32(99)) >= i32(-1) ? null : null) {
+    if (flag) {
+      x = null;
+      continue;
+    }
+    bodyVal = useI32(x); // intra-body still narrowed to i32
+  }
+  return bodyVal + incVal;
+}
+
+export function switchBreakMut(k: I32, flag: boolean): I32 {
+  "use rt";
+  let x: I32 | null = i32(10);
+  if (x === null) return i32(-1);
+  let bodySum: I32 = i32(0);
+  switch (k) {
+    case i32(1):
+      if (flag) {
+        x = null;
+        break;
+      }
+      bodySum = useI32(x); // intra-case still narrowed to i32
+      break;
+    default:
+      break;
+  }
+  return (x ?? i32(77)) + bodySum;
+}
+
+export function returnBranchKeepsIncNarrow(flag: boolean): I32 {
+  "use rt";
+  let x: I32 | null = i32(3);
+  let out: I32 = i32(0);
+  for (; x !== null; x = (out = x + i32(1)) >= i32(0) ? null : null) {
+    if (flag) {
+      x = null;
+      return i32(42);
+    }
+  }
+  return out;
+}
+`,
+    );
+
+    const { diagnostics, ir } = lowerProgramToIr([file]);
+    expect(diagnostics).toEqual([]);
+    expect(ir).toBeDefined();
+
+    const fCont = cFnName(ir!.fns.find((f) => f.sourceName === "forContinueMut")!.name);
+    const fSw = cFnName(ir!.fns.find((f) => f.sourceName === "switchBreakMut")!.name);
+    const fRet = cFnName(ir!.fns.find((f) => f.sourceName === "returnBranchKeepsIncNarrow")!.name);
+    const out = runAsanHarness(
+      dir,
+      "r2_narrow_asan",
+      ir!,
+      `  assert(${fCont}(&ctx, true) == 99 && ctx.trap_code == 0);
+  assert(${fCont}(&ctx, false) == 10 && ctx.trap_code == 0);
+  assert(${fSw}(&ctx, 1, true) == 77 && ctx.trap_code == 0);
+  assert(${fSw}(&ctx, 1, false) == 10 + 10 && ctx.trap_code == 0);
+  assert(${fRet}(&ctx, true) == 42 && ctx.trap_code == 0);
+  assert(${fRet}(&ctx, false) == 4 && ctx.trap_code == 0);`,
+    );
+    expect(out).toBe("OK");
+  }, 30_000);
 });

@@ -196,48 +196,40 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
     });
   };
 
-  const findBaseArgs = (
+  const hasBaseSymbol = (
     root: Type,
     matchesSym: (sym: TsSymbol | undefined) => boolean,
-  ): readonly (Type | undefined)[] | undefined => {
+  ): boolean => {
     const seen = new Set<number>();
-    const visit = (
-      t: Type,
-      subst: ReadonlyMap<number, Type>,
-    ): readonly (Type | undefined)[] | undefined => {
-      if (seen.has(t.id)) return undefined;
+    const visit = (t: Type): boolean => {
+      if (seen.has(t.id)) return false;
       seen.add(t.id);
-      const substArg = (a: Type | undefined): Type | undefined =>
-        a && a.isTypeParameter() ? (subst.get(a.id) ?? a) : a;
-      if (t.isTypeReference()) {
-        const target = t.getTarget();
-        const sym = getOwnerSymbol(t);
-        const tArgs = safeGetTypeArguments(t).map(substArg);
-        if (matchesSym(sym)) return tArgs;
-        if (target.isClassOrInterface()) {
-          const nextSubst = new Map(subst);
-          const tps = target.getTypeParameters();
-          for (let i = 0; i < tps.length && i < tArgs.length; i++) {
-            const arg = tArgs[i];
-            if (tps[i] && arg) nextSubst.set(tps[i]!.id, arg);
-          }
-          for (const b of checker.getBaseTypes(target)) {
-            const hit = visit(b, nextSubst);
-            if (hit) return hit;
-          }
-        }
-        return undefined;
-      }
-      if (t.isClassOrInterface()) {
-        if (matchesSym(t.getSymbol())) return [];
-        for (const b of checker.getBaseTypes(t)) {
-          const hit = visit(b, subst);
-          if (hit) return hit;
-        }
-      }
-      return undefined;
+      if (matchesSym(getOwnerSymbol(t))) return true;
+      return getBaseTypesOf(t).some(visit);
     };
-    return visit(root, new Map());
+    return visit(root);
+  };
+
+  const getFirstArgCallbackParamTypes = (
+    type: Type,
+    methodName: string,
+    maxParams: number,
+  ): readonly (Type | undefined)[] | undefined => {
+    const prop = getPropertyOfType(type, methodName);
+    const propTy = prop ? safeGetTypeOfSymbol(prop) : undefined;
+    if (!propTy) return undefined;
+    for (const sig of checker.getSignaturesOfType(getNonNullableType(propTy), SignatureKind.Call)) {
+      const cbTy = checker.getParameterType(sig, 0);
+      if (!cbTy) continue;
+      for (const cbSig of checker.getSignaturesOfType(getNonNullableType(cbTy), SignatureKind.Call)) {
+        const out: (Type | undefined)[] = [];
+        for (let i = 0; i < maxParams; i++) {
+          out.push(checker.getParameterType(cbSig, i));
+        }
+        if (out.some((t) => t !== undefined)) return out;
+      }
+    }
+    return undefined;
   };
 
   const containsMutableArrayOrTuple = makeCachedTypePredicate((root, seen, cache) => {
@@ -287,10 +279,19 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
     const seen = new Set<number>();
     while (!seen.has(cur.id)) {
       seen.add(cur.id);
-      const args = findBaseArgs(cur, isBuiltinPromiseSymbol);
-      if (args?.[0]) {
-        cur = args[0];
-        continue;
+      if (cur.isTypeReference() && isBuiltinPromiseSymbol(getOwnerSymbol(cur))) {
+        const inner = safeGetTypeArguments(cur)[0];
+        if (inner) {
+          cur = inner;
+          continue;
+        }
+      }
+      if (hasBaseSymbol(cur, isBuiltinPromiseSymbol)) {
+        const inner = getFirstArgCallbackParamTypes(cur, "then", 1)?.[0];
+        if (inner) {
+          cur = inner;
+          continue;
+        }
       }
       break;
     }
@@ -617,13 +618,17 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
           return undefined;
         }
         if (tSym.name === "ReadonlyMap" || tSym.name === "Map") {
-          const sArgs = findBaseArgs(
-            source,
-            (sSym) =>
-              sSym !== undefined &&
-              isPureDefaultLibrarySymbol(sSym) &&
-              (sSym.name === "Map" || sSym.name === "ReadonlyMap"),
-          );
+          const isMapOrReadonlyMapSym = (sSym: TsSymbol | undefined): boolean =>
+            sSym !== undefined &&
+            isPureDefaultLibrarySymbol(sSym) &&
+            (sSym.name === "Map" || sSym.name === "ReadonlyMap");
+          let sArgs: readonly (Type | undefined)[] | undefined;
+          if (source.isTypeReference() && isMapOrReadonlyMapSym(getOwnerSymbol(source))) {
+            sArgs = safeGetTypeArguments(source);
+          } else {
+            const cbParams = getFirstArgCallbackParamTypes(source, "forEach", 2);
+            if (cbParams) sArgs = [cbParams[1], cbParams[0]];
+          }
           if (sArgs) {
             for (let i = 0; i < 2; i++) {
               if (sArgs[i] && tArgs[i]) {

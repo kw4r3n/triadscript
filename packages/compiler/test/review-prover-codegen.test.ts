@@ -1,10 +1,10 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, describe, expect, test } from "vitest";
 import { trap, type Arena, type Pool, type Vec } from "@triad/core";
-import { RT_KERNEL_SYMBOL, createHostAlloc } from "@triad/core/internal";
+import { RT_KERNEL_SYMBOL, createHostAlloc, reclaimTransferTokens } from "@triad/core/internal";
 import {
   BUNDLED_CORE_ENTRY,
   CONSUME_OWNED_STRUCT_SYMBOL,
@@ -29,6 +29,7 @@ import {
   shutdownSmt,
 } from "../src/index.ts";
 import type { IrFn, IrModule } from "../src/ir.ts";
+import { runSmtBatch } from "../src/smt.ts";
 import { numT } from "../src/strict-types.ts";
 import { createTempDirFactory, expectTrapCode, hasClang } from "./helpers.ts";
 
@@ -584,6 +585,29 @@ export const k = rtAudioKernel(renderFn);
     tx2.dispose();
     expect(Atomics.load(ctrl2, 32)).toBe(0);
 
+    // Round 1 (Finding 4): cross-realm reclaimTransferTokens enforces ctrl[35] CAS even with inst === undefined
+    const pair3 = inst.makePair!(alloc);
+    const { tx: tx3, rx: rx3 } = inst[CONSUME_OWNED_STRUCT_SYMBOL]!(pair3) as {
+      tx: { dispose(): void };
+      rx: unknown;
+    };
+    const rx3Tok = inst[PACK_HANDLE_SYMBOL]!(rx3, []) as { sab: SharedArrayBuffer } & Record<string, unknown>;
+    const ctrl3 = new Int32Array(rx3Tok.sab, 0, 40);
+    const realmCloneA = { ...rx3Tok };
+    const realmCloneB = { ...rx3Tok };
+    reclaimTransferTokens(realmCloneA, undefined);
+    expect(Atomics.load(ctrl3, 32)).toBe(1);
+    reclaimTransferTokens(realmCloneB, inst as never);
+    expect(Atomics.load(ctrl3, 32)).toBe(1);
+    expectTrapCode(() => instB[UNPACK_HANDLE_SYMBOL]!(rx3Tok), "T003");
+    tx3.dispose();
+    expect(Atomics.load(ctrl3, 32)).toBe(0);
+    // Undersized SAB token must not throw RangeError
+    reclaimTransferTokens(
+      { __triadPackedHandle: true, kind: "ringRx", backend: "wasm", mode: "sab", sab: new SharedArrayBuffer(16) },
+      undefined,
+    );
+
     expect(inst[LIVE_ALLOCS_SYMBOL]!()).toBe(0);
     expect(instB[LIVE_ALLOCS_SYMBOL]!()).toBe(0);
     expect(inst[LIVE_MANAGED_HANDLES_SYMBOL]!()).toBe(0);
@@ -683,5 +707,252 @@ export const k = rtAudioKernel(napiKern);
     okBox.dispose();
     expect(inst[LIVE_ALLOCS_SYMBOL]!()).toBe(0);
     expect(instB[LIVE_ALLOCS_SYMBOL]!()).toBe(0);
+  });
+
+  test("Round 1: trapFreeFns tracks Resource cleanupFn and cCall so trapping contract helpers are NOT stripped", async () => {
+    const dir = makeTempDir("triad-r1-trapfree-");
+    writeTsconfig(dir);
+    const file = join(dir, "res_trap.ts");
+    writeFileSync(
+      file,
+      `import { OwnedStruct, Resource, ensures, i32, panic, type i32 as I32 } from "@triad/core";
+
+function trapCleanup(s: OwnedStruct<{ v: I32 }>): void {
+  "use owned";
+  if (s.v < i32(0)) panic("cleanup trap");
+}
+
+function helperWithResource(x: I32): I32 {
+  "use owned";
+  using _r = Resource.own(OwnedStruct.create<{ v: I32 }>({ v: x }), trapCleanup);
+  return x;
+}
+
+export function callerOfResourceHelper(x: I32): I32 {
+  "use owned";
+  ensures((r: I32) => (helperWithResource(r) === i32(0) && false) || r === x);
+  return x;
+}
+`,
+    );
+
+    const lowered = lowerFileToIr(file);
+    expect(lowered.diagnostics).toEqual([]);
+    const ir = lowered.ir!;
+    const pr = await proveIrModule(ir, { cache: false });
+
+    const applied = applyProvedChecksToIr(ir, pr.proved);
+    const irCaller = applied.ir.fns.find((f) => f.sourceName === "callerOfResourceHelper")!;
+    expect(irCaller.ensures[0]!.checked).not.toBe(false);
+    const cCode = emitCCore(applied.ir);
+    expect(cCode).toContain("trapCleanup");
+
+    // Synthetic IR: non-unsafe helper containing resourceDrop or cCall must NOT be in trapFreeFns
+    const i32Ty = numT("i32");
+    const pos = { line: 1, col: 1 };
+    const xSlot = { id: 1, name: "x", ty: i32Ty, isParam: true };
+    const trapCleanupFn: IrFn = {
+      name: "rt_cleanup",
+      sourceName: "rt_cleanup",
+      file,
+      layer: "rt",
+      unsafe: false,
+      externallyCallable: false,
+      params: [xSlot],
+      ret: { k: "void" },
+      slots: [xSlot],
+      ownedSlots: [],
+      ensures: [],
+      body: [{ k: "expr", expr: { k: "panic", ty: { k: "never" }, message: "boom", pos }, range: { start: pos, end: pos } }],
+    };
+    const resHelperFn: IrFn = {
+      name: "rt_res_helper",
+      sourceName: "rt_res_helper",
+      file,
+      layer: "rt",
+      unsafe: false,
+      externallyCallable: false,
+      params: [xSlot],
+      ret: i32Ty,
+      slots: [xSlot],
+      ownedSlots: [],
+      ensures: [],
+      body: [
+        { k: "resourceDrop", slot: 1, valTy: i32Ty, cleanupFn: "rt_cleanup", pos },
+        { k: "return", value: { k: "var", ty: i32Ty, slot: 1 }, drops: [] },
+      ],
+    };
+    const cHelperFn: IrFn = {
+      name: "c_helper",
+      sourceName: "c_helper",
+      file,
+      layer: "rt",
+      unsafe: false,
+      externallyCallable: false,
+      params: [xSlot],
+      ret: i32Ty,
+      slots: [xSlot],
+      ownedSlots: [],
+      ensures: [],
+      body: [
+        {
+          k: "return",
+          value: { k: "cCall", ty: i32Ty, cName: "c_ext", paramTypes: [], args: [], pos },
+          drops: [],
+        },
+      ],
+    };
+    const mkCaller = (name: string, callee: string): IrFn => ({
+      name,
+      sourceName: name,
+      file,
+      layer: "rt",
+      unsafe: false,
+      externallyCallable: true,
+      params: [xSlot],
+      ret: i32Ty,
+      slots: [xSlot],
+      ownedSlots: [],
+      ensures: [
+        {
+          pos,
+          resultSlot: 1,
+          checked: true,
+          body: [
+            {
+              k: "return",
+              value: {
+                k: "bin",
+                ty: { k: "bool" },
+                op: "||",
+                checked: false,
+                pos,
+                left: {
+                  k: "bin",
+                  ty: { k: "bool" },
+                  op: "&&",
+                  checked: false,
+                  pos,
+                  left: {
+                    k: "bin",
+                    ty: { k: "bool" },
+                    op: "===",
+                    checked: false,
+                    pos,
+                    left: {
+                      k: "call",
+                      ty: i32Ty,
+                      fn: callee,
+                      args: [{ expr: { k: "var", ty: i32Ty, slot: 1 }, mode: "copy", asSlice: false }],
+                      pos,
+                    },
+                    right: { k: "lit", ty: i32Ty, value: 0 },
+                  },
+                  right: { k: "lit", ty: { k: "bool" }, value: false },
+                },
+                right: {
+                  k: "bin",
+                  ty: { k: "bool" },
+                  op: "===",
+                  checked: false,
+                  pos,
+                  left: { k: "var", ty: i32Ty, slot: 1 },
+                  right: { k: "var", ty: i32Ty, slot: 1 },
+                },
+              },
+              drops: [],
+            },
+          ],
+        },
+      ],
+      body: [{ k: "return", value: { k: "var", ty: i32Ty, slot: 1 }, drops: [] }],
+    });
+    const mod: IrModule = {
+      fns: [trapCleanupFn, resHelperFn, cHelperFn, mkCaller("caller_res", "rt_res_helper"), mkCaller("caller_c", "c_helper")],
+      fileExports: new Map(),
+      irNameByKey: new Map(),
+    };
+    const synthPr = await proveIrModule(mod, { cache: false });
+    expect(
+      synthPr.functions.find((f) => f.fn === "caller_res")!.remainingRtTrapSites?.some((s) => s.code === "T005"),
+    ).toBe(true);
+    expect(
+      synthPr.functions.find((f) => f.fn === "caller_c")!.remainingRtTrapSites?.some((s) => s.code === "T005"),
+    ).toBe(true);
+    const synthApplied = applyProvedChecksToIr(mod, synthPr.proved);
+    expect(synthApplied.ir.fns[3]!.ensures[0]!.checked).not.toBe(false);
+    expect(synthApplied.ir.fns[4]!.ensures[0]!.checked).not.toBe(false);
+  });
+
+  test("Round 1: shutdownSmt drains queued runWasm before tearing down Wasm threads", async () => {
+    const prevSmt = process.env.TRIAD_SMT;
+    process.env.TRIAD_SMT = "wasm";
+    try {
+      await shutdownSmt();
+      const pending = runSmtBatch(
+        "(declare-const x Int)",
+        [{ assertion: "(and (> x 0) (< x 0))" }],
+        { logic: "QF_LIA" },
+      );
+      await shutdownSmt();
+      const res = await pending;
+      expect(res.map((r) => r.status)).toEqual(["unsat"]);
+      await shutdownSmt();
+    } finally {
+      if (prevSmt === undefined) delete process.env.TRIAD_SMT;
+      else process.env.TRIAD_SMT = prevSmt;
+    }
+  });
+
+  test("Round 2: cvc5 multi-query batch elapsed > 0.9*timeoutMs preserves genuine unknown without false timeout rewrite", async () => {
+    const dir = makeTempDir("triad-r2-cvc5-");
+    const cvc5Shim = join(dir, "fake-cvc5-slow");
+    const argsLog = join(dir, "cvc5-args.log");
+    writeFileSync(
+      cvc5Shim,
+      `#!${process.execPath}
+import { appendFileSync, readFileSync } from "node:fs";
+if (process.argv.includes("--version")) {
+  console.log("FakeCvc5 2.0");
+  process.exit(0);
+}
+appendFileSync(${JSON.stringify(argsLog)}, JSON.stringify(process.argv.slice(2)) + "\\n");
+const input = readFileSync(0, "utf8");
+const end = Date.now() + 70;
+while (Date.now() < end) {}
+for (const m of input.matchAll(/\\(echo "(__TRIAD_Q_\\d+__)"\\)/g)) {
+  console.log('"' + m[1] + '"');
+  console.log("unknown");
+}
+`,
+      { mode: 0o755 },
+    );
+
+    const prevSmt = process.env.TRIAD_SMT;
+    process.env.TRIAD_SMT = cvc5Shim;
+    try {
+      const multi = await runSmtBatch(
+        "(declare-const x Int)",
+        [
+          { assertion: "(= (* x x) 2)" },
+          { assertion: "(= (* x x) 3)" },
+        ],
+        { logic: "QF_NIA", timeoutMs: 40 },
+      );
+      expect(multi.map((r) => r.status)).toEqual(["unknown", "unknown"]);
+
+      const single = await runSmtBatch(
+        "(declare-const x Int)",
+        [{ assertion: "(= (* x x) 2)" }],
+        { logic: "QF_NIA", timeoutMs: 40 },
+      );
+      expect(single.map((r) => r.status)).toEqual(["timeout"]);
+
+      const logged = readFileSync(argsLog, "utf8");
+      expect(logged).toContain('"--produce-models"');
+    } finally {
+      if (prevSmt === undefined) delete process.env.TRIAD_SMT;
+      else process.env.TRIAD_SMT = prevSmt;
+    }
   });
 });

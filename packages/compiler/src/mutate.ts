@@ -25,7 +25,8 @@ import {
   type TestAllocHooks,
 } from "@triad/core/internal";
 import { isAsyncFn, unwrapParens } from "./ast-utils.ts";
-import { writeJsonCacheAtomic } from "./build-cache.ts";
+import { fingerprintCIncludes, writeJsonCacheAtomic } from "./build-cache.ts";
+import { sanitizeCflags } from "./cdecl.ts";
 import { dedupeDiagnostics, type Diagnostic, type Range } from "./diagnostics.ts";
 import type { IrMutantSpec } from "./emit-c-core.ts";
 import { isMaterializableHandleType } from "./emit-c-handles.ts";
@@ -35,6 +36,7 @@ import {
   type EmitManagedMutateTarget,
 } from "./emit-managed.ts";
 import { resolveGenDescFromTypeNode } from "./gendesc.ts";
+import { pkgConfigCflags } from "./headercheck.ts";
 import type { IrExpr, IrFn, IrModule, IrRange, IrStmt } from "./ir.ts";
 import { lowerCheckedProgramToIr } from "./ir-lower.ts";
 import {
@@ -156,7 +158,17 @@ export interface MutateResult {
 
 const EQUIV_COMMENT_RE = /\/\/\s*triad-equivalent(?:\s*\[([^\]]*)\])?(?:\s*:.*)?$/;
 
-function parseSuppressions(text: string): Map<number, Set<string> | "*"> {
+const SUPPRESSION_LITERAL_KINDS = new Set<SyntaxKind>([
+  SyntaxKind.StringLiteral,
+  SyntaxKind.NoSubstitutionTemplateLiteral,
+  SyntaxKind.TemplateHead,
+  SyntaxKind.TemplateMiddle,
+  SyntaxKind.TemplateTail,
+  SyntaxKind.RegularExpressionLiteral,
+]);
+
+function parseSuppressions(sf: SourceFile): Map<number, Set<string> | "*"> {
+  const text = sf.text;
   const map = new Map<number, Set<string> | "*">();
   const add = (line: number, ops: readonly string[] | "*"): void => {
     const prev = map.get(line);
@@ -168,210 +180,61 @@ function parseSuppressions(text: string): Map<number, Set<string> | "*"> {
     for (const op of ops) set.add(op);
     map.set(line, set);
   };
-  const REGEX_PRE_WORDS = new Set([
-    "return",
-    "throw",
-    "case",
-    "delete",
-    "void",
-    "typeof",
-    "await",
-    "yield",
-    "in",
-    "instanceof",
-    "of",
-    "new",
-    "do",
-    "else",
-  ]);
-  const isNewlineAt = (idx: number): number => {
-    const ch = text.charCodeAt(idx);
-    if (ch === 13) return text.charCodeAt(idx + 1) === 10 ? 2 : 1;
-    if (ch === 10 || ch === 0x2028 || ch === 0x2029) return 1;
-    return 0;
+  const litSpans: { readonly s: number; readonly e: number }[] = [];
+  const collectLiterals = (n: Node): void => {
+    if (SUPPRESSION_LITERAL_KINDS.has(n.kind)) {
+      litSpans.push({ s: n.getStart(sf), e: n.getEnd() });
+      return;
+    }
+    n.forEachChild(collectLiterals);
   };
-  let lineNum = 1;
-  let lineStart = 0;
-  let canStartRegex = true;
-  const tplBraceStack: number[] = [];
-  let inTemplateText = false;
+  collectLiterals(sf);
+  litSpans.sort((a, b) => a.s - b.s);
+
+  let spanIdx = 0;
   let i = 0;
   while (i < text.length) {
-    const nlLen = isNewlineAt(i);
-    if (nlLen > 0) {
-      i += nlLen;
-      lineNum++;
-      lineStart = i;
+    while (spanIdx < litSpans.length && litSpans[spanIdx]!.e <= i) spanIdx++;
+    if (spanIdx < litSpans.length && i >= litSpans[spanIdx]!.s) {
+      i = litSpans[spanIdx]!.e;
       continue;
     }
-    const ch = text[i]!;
-    if (inTemplateText) {
-      if (ch === "\\") {
-        const escNl = isNewlineAt(i + 1);
-        if (escNl > 0) {
-          i += 1 + escNl;
-          lineNum++;
-          lineStart = i;
-        } else {
-          i += 2;
-        }
-        continue;
-      }
-      if (ch === "`") {
-        inTemplateText = false;
-        canStartRegex = false;
-        i++;
-        continue;
-      }
-      if (ch === "$" && text[i + 1] === "{") {
-        inTemplateText = false;
-        tplBraceStack.push(0);
-        canStartRegex = true;
-        i += 2;
-        continue;
-      }
-      i++;
+    if (text[i] === "/" && text[i + 1] === "*") {
+      const close = text.indexOf("*/", i + 2);
+      i = close >= 0 ? close + 2 : text.length;
       continue;
     }
-    if (ch === " " || ch === "\t" || ch === "\v" || ch === "\f") {
-      i++;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      const q = ch;
-      i++;
-      while (i < text.length) {
-        const sc = text[i]!;
-        if (sc === "\\") {
-          const escNl = isNewlineAt(i + 1);
-          if (escNl > 0) {
-            i += 1 + escNl;
-            lineNum++;
-            lineStart = i;
-          } else {
-            i += 2;
-          }
-          continue;
-        }
-        if (isNewlineAt(i) > 0) break;
-        i++;
-        if (sc === q) break;
-      }
-      canStartRegex = false;
-      continue;
-    }
-    if (ch === "`") {
-      inTemplateText = true;
-      i++;
-      continue;
-    }
-    if (ch === "/" && text[i + 1] === "/") {
+    if (text[i] === "/" && text[i + 1] === "/") {
       const commentStart = i;
       i += 2;
-      while (i < text.length && isNewlineAt(i) === 0) i++;
-      const commentText = text.slice(commentStart, i);
-      const m = EQUIV_COMMENT_RE.exec(commentText);
+      while (
+        i < text.length &&
+        text[i] !== "\n" &&
+        text[i] !== "\r" &&
+        text[i] !== "\u2028" &&
+        text[i] !== "\u2029"
+      ) {
+        i++;
+      }
+      const m = EQUIV_COMMENT_RE.exec(text.slice(commentStart, i));
       if (m) {
-        const rawList = m[1];
         const ops: readonly string[] | "*" =
-          rawList !== undefined
-            ? rawList
+          m[1] !== undefined
+            ? m[1]
                 .split(",")
                 .map((s) => s.trim())
                 .filter(Boolean)
             : "*";
+        const lc = sf.getLineAndCharacterOfPosition(commentStart);
+        const lineNum = lc.line + 1;
         add(lineNum, ops);
+        const lineStart = commentStart - lc.character;
         if (text.slice(lineStart, commentStart).trim() === "") {
           add(lineNum + 1, ops);
         }
       }
       continue;
     }
-    if (ch === "/" && text[i + 1] === "*") {
-      i += 2;
-      while (i < text.length) {
-        if (text[i] === "*" && text[i + 1] === "/") {
-          i += 2;
-          break;
-        }
-        const bNl = isNewlineAt(i);
-        if (bNl > 0) {
-          i += bNl;
-          lineNum++;
-          lineStart = i;
-        } else {
-          i++;
-        }
-      }
-      continue;
-    }
-    if (ch === "/" && canStartRegex) {
-      i++;
-      let inClass = false;
-      while (i < text.length) {
-        const rc = text[i]!;
-        if (rc === "\\") {
-          if (isNewlineAt(i + 1) > 0) break;
-          i += 2;
-          continue;
-        }
-        if (isNewlineAt(i) > 0) break;
-        if (rc === "[") inClass = true;
-        else if (rc === "]") inClass = false;
-        else if (rc === "/" && !inClass) {
-          i++;
-          while (i < text.length && /[a-zA-Z]/.test(text[i]!)) i++;
-          break;
-        }
-        i++;
-      }
-      canStartRegex = false;
-      continue;
-    }
-    if (ch === "{") {
-      if (tplBraceStack.length > 0) tplBraceStack[tplBraceStack.length - 1]!++;
-      canStartRegex = true;
-      i++;
-      continue;
-    }
-    if (ch === "}") {
-      if (tplBraceStack.length > 0) {
-        if (tplBraceStack[tplBraceStack.length - 1] === 0) {
-          tplBraceStack.pop();
-          inTemplateText = true;
-          i++;
-          continue;
-        }
-        tplBraceStack[tplBraceStack.length - 1]!--;
-      }
-      canStartRegex = true;
-      i++;
-      continue;
-    }
-    if (/[a-zA-Z_$]/.test(ch)) {
-      const start = i;
-      i++;
-      while (i < text.length && /[a-zA-Z0-9_$]/.test(text[i]!)) i++;
-      const word = text.slice(start, i);
-      canStartRegex = REGEX_PRE_WORDS.has(word);
-      continue;
-    }
-    if (/[0-9]/.test(ch)) {
-      while (i < text.length && /[0-9a-zA-Z_.]/.test(text[i]!)) i++;
-      canStartRegex = false;
-      continue;
-    }
-    if (ch === ")" || ch === "]") {
-      canStartRegex = false;
-      i++;
-      continue;
-    }
-    if ((ch === "+" && text[i + 1] === "+") || (ch === "-" && text[i + 1] === "-")) {
-      canStartRegex = false;
-      i += 2;
-      continue;
-    }
-    canStartRegex = true;
     i++;
   }
   return map;
@@ -1556,7 +1419,7 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
       const sf = host.getSourceFile(absF)!;
       const canon = safeRealpath(sf.fileName);
       sfByCanon.set(canon, { host, sf });
-      suppressionsByFile.set(canon, parseSuppressions(sf.text));
+      suppressionsByFile.set(canon, parseSuppressions(sf));
     }
 
     const isSuppressed = (canonFile: string, line: number, op: string): boolean => {
@@ -1623,18 +1486,23 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
           const layer = getFunctionDeclLayer(fn);
           const fnName = fn.name?.text;
           if (layer === "strict" || layer === "rt") {
-            if (fnName) {
+            const strictName =
+              fnName ??
+              (fn.modifiers?.some((m) => m.kind === SyntaxKind.DefaultKeyword)
+                ? "default"
+                : undefined);
+            if (strictName) {
               const det =
                 strict.validStrictFns.has(fn) &&
                 ta.collectFunctionCapabilities(fn).length === 0 &&
                 !ta.hasNonDeterministicSignature(fn);
-              strictDeclByKey.set(`${canon}::${fnName}`, { decl: fn, host, deterministic: det });
+              strictDeclByKey.set(`${canon}::${strictName}`, { decl: fn, host, deterministic: det });
               if (
                 isTargetFile &&
                 (fn.typeParameters?.length ?? 0) > 0 &&
-                !instantiatedIrNames.has(`${canon}::${fnName}`)
+                !instantiatedIrNames.has(`${canon}::${strictName}`)
               ) {
-                addSkipped(dispFile(canon), fnName, "uninstantiated-generic");
+                addSkipped(dispFile(canon), strictName, "uninstantiated-generic");
               }
             }
           } else if (isTargetFile && !fn.asteriskToken) {
@@ -1853,6 +1721,8 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
       const extraNativeTypes = [...extraNativeByKey.values()];
       const needsNative = ir.fns.length > 0 || extraNativeTypes.length > 0;
       let nativeUrl: string | undefined;
+      let cHeaderFingerprint = "";
+      let mergedPkgs: string[] = [];
 
       if (needsNative) {
         const cSource = emitNodeAddonC(ir, {
@@ -1864,7 +1734,11 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
           },
         });
         const irPkgs = [...new Set((ir.cSpecs ?? []).map((s) => s.pkg))];
-        const mergedPkgs = [...new Set([...(opts?.nativeOptions?.cPackages ?? []), ...irPkgs])];
+        mergedPkgs = [...new Set([...(opts?.nativeOptions?.cPackages ?? []), ...irPkgs])].sort();
+        const cflags: string[] = [];
+        for (const pkg of mergedPkgs) cflags.push(...pkgConfigCflags(pkg));
+        if (opts?.nativeOptions?.extraCflags) cflags.push(...sanitizeCflags(opts.nativeOptions.extraCflags));
+        cHeaderFingerprint = fingerprintCIncludes(cSource, cflags);
         const mergedExtraCflags = [
           ...(opts?.nativeOptions?.extraCflags ?? []),
           "-DTRIAD_MUTATE=1",
@@ -2154,6 +2028,28 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
               h.update("\0").update(sf.text.slice(st.getStart(sf), st.getEnd()));
             }
           }
+          const seenCDecls = new Map<string, string>();
+          for (const host of checked.hostsByFile.values()) {
+            for (const csf of host.getAmbientCDeclFiles()) {
+              const cCanon = safeRealpath(csf.fileName);
+              if (!seenCDecls.has(cCanon)) seenCDecls.set(cCanon, csf.text);
+            }
+          }
+          for (const cCanon of [...seenCDecls.keys()].sort()) {
+            h.update("\0CDECL\0").update(cCanon).update("\0").update(seenCDecls.get(cCanon)!);
+          }
+          if ((ir.cSpecs?.length ?? 0) > 0 || cHeaderFingerprint.length > 0 || mergedPkgs.length > 0) {
+            h.update("\0CSPECS\0")
+              .update(JSON.stringify(ir.cSpecs ?? []))
+              .update("\0CPKGS\0")
+              .update(mergedPkgs.join("\0"))
+              .update("\0CHDR\0")
+              .update(cHeaderFingerprint)
+              .update("\0CFLAGS\0")
+              .update((opts?.nativeOptions?.extraCflags ?? []).join("\0"))
+              .update("\0LDFLAGS\0")
+              .update((opts?.nativeOptions?.extraLdflags ?? []).join("\0"));
+          }
           return h.digest("hex");
         })();
 
@@ -2371,6 +2267,17 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
           }
         };
 
+        const irJsonReplacer = (key: string, v: unknown): unknown => {
+          if (key === "pos" || key === "range") return undefined;
+          if (typeof v === "bigint") return `${v}n`;
+          if (typeof v === "number") {
+            if (Object.is(v, -0)) return "-0";
+            if (Number.isNaN(v)) return "NaN";
+            if (!Number.isFinite(v)) return v > 0 ? "Infinity" : "-Infinity";
+          }
+          return v;
+        };
+
         const computeTargetCacheKey = (
           target: TargetInfo,
           fnMutants: readonly IrMutantSpec[],
@@ -2400,7 +2307,15 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
               visitedIr.add(nm);
               const f = irFnByName.get(nm);
               if (!f) continue;
-              h.update("\0IR\0").update(nm);
+              h.update("\0IR\0")
+                .update(nm)
+                .update("\0")
+                .update(
+                  JSON.stringify(
+                    { params: f.params, ret: f.ret, ensures: f.ensures, body: f.body },
+                    irJsonReplacer,
+                  ),
+                );
               const fp = sfByCanon.get(f.file);
               const decl = strictDeclByKey.get(`${f.file}::${f.sourceName}`)?.decl;
               if (fp && decl) {

@@ -19,6 +19,7 @@ import { buildProject } from "../src/build-browser.ts";
 import { main as cliMain } from "../src/cli.ts";
 import { emitManagedJs } from "../src/emit-managed.ts";
 import { resolveGenDescFromTypeNode } from "../src/gendesc.ts";
+import { BUNDLED_CORE_ENTRY, clearHeaderCheckCache } from "../src/index.ts";
 import { serveMcp } from "../src/mcp.ts";
 import { mutateFile } from "../src/mutate.ts";
 import { checkFilesWithStrict } from "../src/overlay.ts";
@@ -919,5 +920,242 @@ test("second test stays clean", async (t: Test) => {
       staleAbortCount: number;
     };
     expect(asyncMod.staleAbortCount).toBeGreaterThan(0);
+  }, 30_000);
+
+  test("Round 1 (6.1 & 9): ASI guards wrapped ExpressionStatements and AST suppression scan ignores regex/strings while allowing interpolation comments", async () => {
+    const dir = makeTempDir();
+    const asiEntry = join(dir, "asi_wrap.ts");
+    writeFileSync(
+      asiEntry,
+      `import { test, type Test } from "@triad/core";
+
+export function asiWrapped(cb: () => boolean, b: boolean, x: number | null): number {
+  let n = 1
+  cb()
+  b && cb() satisfies boolean
+  cb()
+  n += 2, cb()
+  cb()
+  b && x !== null ? cb() : cb()
+  return n
+}
+
+export function suppressEdges(a: number, b: number): number {
+  const re = /\\/\\/ triad-equivalent/;
+  const tpl = \`head // triad-equivalent
+\${
+  // triad-equivalent[+ -> -]
+  a + 1
+} tail\`;
+  void re;
+  void tpl;
+  return b + 10;
+}
+
+test("asi & suppression", (t: Test) => {
+  let hits = 0;
+  const cb = (): boolean => {
+    hits++;
+    return true;
+  };
+  t.eq(asiWrapped(cb, true, 1), 3);
+  t.eq(hits, 6);
+  t.eq(suppressEdges(2, 3), 13);
+});
+`,
+      "utf8",
+    );
+
+    const mutRes = await mutateFile(asiEntry, { session: getSession(), cache: false });
+    expect(mutRes.diagnostics).toEqual([]);
+    expect(mutRes.baselineFailure).toBeUndefined();
+    expect(
+      mutRes.mutants.some((m) => m.fn === "suppressEdges" && m.op === "+ -> -" && m.range.start.line === 19),
+    ).toBe(false);
+    expect(
+      mutRes.mutants.some((m) => m.fn === "suppressEdges" && m.op === "+ -> -" && m.range.start.line === 23),
+    ).toBe(true);
+  }, 30_000);
+
+  test("Round 2 (3 & 4): mutate cache handles anonymous default strict fn and invalidates on *.c.d.ts / C header edits", async () => {
+    const dir = makeTempDir();
+    const cacheFile = join(dir, ".triad-cache", "mutate.json");
+
+    // 3: anonymous export default function in "use rt"
+    const defFile = join(dir, "anon_default.ts");
+    const mkDef = (c: number): string => `"use rt";
+import { i32, type i32 as I32 } from "@triad/core";
+
+export default function (x: I32): I32 {
+  return x + i32(${c});
+}
+`;
+    const defTestFile = join(dir, "anon_default_test.ts");
+    writeFileSync(
+      defTestFile,
+      `import { i32, test, type Test } from "@triad/core";
+import defFn from "./anon_default.ts";
+
+test("default", (t: Test) => {
+  t.ok(defFn(i32(4)) > i32(0));
+});
+`,
+      "utf8",
+    );
+    writeFileSync(defFile, mkDef(1), "utf8");
+    const d1 = await mutateFile(defTestFile, { session: getSession(), cacheFile, all: true });
+    expect(d1.diagnostics).toEqual([]);
+    expect(d1.summary.cached).toBe(0);
+    expect(d1.mutants.some((m) => m.fn === "default" && m.witness !== undefined)).toBe(true);
+
+    const d2 = await mutateFile(defTestFile, { session: getSession(), cacheFile, all: true });
+    expect(d2.summary.cached).toBe(d2.mutants.length);
+
+    // Edit constant inside anonymous default body without changing line/col/op/reachedCount
+    writeFileSync(defFile, mkDef(2), "utf8");
+    getSession().invalidateFiles([defFile]);
+    const d3 = await mutateFile(defTestFile, { session: getSession(), cacheFile, all: true });
+    expect(d3.summary.cached).toBe(0);
+
+    // Generic anonymous default in strict/rt reports uninstantiated-generic
+    const genDefFile = join(dir, "anon_gen_default.ts");
+    writeFileSync(
+      genDefFile,
+      `"use rt";
+export default function <T>(x: T): T {
+  return x;
+}
+`,
+      "utf8",
+    );
+    const gRes = await mutateFile(genDefFile, { session: getSession(), cache: false });
+    expect(gRes.summary.skipped.some((s) => s.fn === "default" && s.reason === "uninstantiated-generic")).toBe(true);
+
+    // 4: C header / *.c.d.ts edit invalidates mutate cache
+    const cDir = join(dir, "c_cache");
+    const incDir = join(cDir, "inc");
+    const pcDir = join(cDir, "pkgconfig");
+    mkdirSync(incDir, { recursive: true });
+    mkdirSync(pcDir, { recursive: true });
+    const hdrFile = join(incDir, "r2_c.h");
+    writeFileSync(hdrFile, "#pragma once\n#define R2_VAL 10\nstatic inline int r2_add(int x) { return x + R2_VAL; }\n", "utf8");
+    writeFileSync(
+      join(pcDir, "r2pkg.pc"),
+      `Name: r2pkg\nDescription: r2 test pkg\nVersion: 1.0.0\nCflags: -I${incDir}\nLibs:\n`,
+      "utf8",
+    );
+    writeFileSync(
+      join(cDir, "tsconfig.json"),
+      JSON.stringify(
+        {
+          compilerOptions: {
+            target: "ES2024",
+            lib: ["ES2024", "ESNext.Disposable"],
+            module: "NodeNext",
+            moduleResolution: "NodeNext",
+            strict: true,
+            noEmit: true,
+            noUncheckedIndexedAccess: true,
+            exactOptionalPropertyTypes: true,
+            allowImportingTsExtensions: true,
+            types: [],
+            paths: { "@triad/core": [BUNDLED_CORE_ENTRY] },
+          },
+          include: ["*.ts", "*.c.d.ts"],
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    const cDeclFile = join(cDir, "r2_c.c.d.ts");
+    writeFileSync(
+      cDeclFile,
+      `declare module "c:r2pkg:r2_c.h" {
+  import type { Ffi, i32 } from "@triad/core";
+  export function r2_add(ffi: Ffi, x: i32): i32;
+}
+`,
+      "utf8",
+    );
+
+    const cAppFile = join(cDir, "c_app.ts");
+    writeFileSync(
+      cAppFile,
+      `import { cCallRt, i32, test, type i32 as I32, type Test } from "@triad/core";
+import { r2_add } from "c:r2pkg:r2_c.h";
+
+export function addViaC(x: I32): I32 {
+  "use rt";
+  "use unsafe";
+  return cCallRt(r2_add, x) + i32(1);
+}
+
+export function pureCalc(x: I32): I32 {
+  "use rt";
+  return x + i32(1);
+}
+
+test("c app", (t: Test) => {
+  t.eq(pureCalc(i32(2)), i32(3));
+});
+`,
+      "utf8",
+    );
+    const prevPkgConfig = process.env.PKG_CONFIG_PATH;
+    process.env.PKG_CONFIG_PATH = pcDir;
+    clearHeaderCheckCache();
+    try {
+      const c1 = await mutateFile(cAppFile, {
+        session: getSession(),
+        cacheFile,
+      });
+      expect(c1.diagnostics).toEqual([]);
+      expect(c1.summary.cached).toBe(0);
+
+      const c2 = await mutateFile(cAppFile, {
+        session: getSession(),
+        cacheFile,
+      });
+      expect(c2.summary.cached).toBe(c2.mutants.length);
+
+      // Edit C header only
+      writeFileSync(hdrFile, "#pragma once\n#define R2_VAL 20\nstatic inline int r2_add(int x) { return x + R2_VAL; }\n", "utf8");
+      const c3 = await mutateFile(cAppFile, {
+        session: getSession(),
+        cacheFile,
+      });
+      expect(c3.summary.cached).toBe(0);
+
+      // Re-populate cache, then edit *.c.d.ts only
+      const c4 = await mutateFile(cAppFile, {
+        session: getSession(),
+        cacheFile,
+      });
+      expect(c4.summary.cached).toBe(c4.mutants.length);
+
+      writeFileSync(
+        cDeclFile,
+        `declare module "c:r2pkg:r2_c.h" {
+  import type { Ffi, i32 } from "@triad/core";
+  export function r2_add(ffi: Ffi, x: i32): i32;
+  export const R2_VAL: i32;
+}
+`,
+        "utf8",
+      );
+      getSession().invalidateFiles([cDeclFile]);
+      const c5 = await mutateFile(cAppFile, {
+        session: getSession(),
+        cacheFile,
+      });
+      expect(c5.diagnostics).toEqual([]);
+      expect(c5.summary.cached).toBe(0);
+    } finally {
+      if (prevPkgConfig === undefined) delete process.env.PKG_CONFIG_PATH;
+      else process.env.PKG_CONFIG_PATH = prevPkgConfig;
+      clearHeaderCheckCache();
+    }
   }, 30_000);
 });

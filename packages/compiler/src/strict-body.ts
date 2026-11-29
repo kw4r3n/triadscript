@@ -13,10 +13,12 @@ import {
   popScope,
   pushScope,
   recordInferredReturn,
+  recordJumpMutations,
   resolveLocalType,
   setNarrowing,
   stmtAlwaysTerminates,
   type BodyCheckEnv,
+  type JumpTarget,
   type NarrowingSet,
 } from "./strict-body-state.ts";
 import { checkCall, type BodyExprOps } from "./strict-calls.ts";
@@ -1343,98 +1345,105 @@ function checkSwitchStmt(env: BodyCheckEnv, sw: ts.SwitchStatement): void {
   let fallthroughMutated = new Set<string>();
   let kindMutatedByCaseExpr = false;
   const switchMutated = new Set<string>();
-  for (const clause of sw.caseBlock.clauses) {
-    if (clause.kind === SyntaxKind.CaseClause) {
-      const cc = clause as ts.CaseClause;
-      const ct = checkExpr(env, cc.expression, caseWant);
-      if (discValid) {
-        checkStrictEqualityTypes(env, cc.expression, SyntaxKind.EqualsEqualsEqualsToken, discTy, ct);
-      }
-      const caseExprMutated = new Set<string>();
-      collectAssignedIdentNames(cc.expression, caseExprMutated);
-      for (const v of caseExprMutated) switchMutated.add(v);
-      if (kindVarName && caseExprMutated.has(kindVarName)) {
-        kindMutatedByCaseExpr = true;
-      }
-      if (kindVarName) {
-        if (ct.k === "strLit") {
-          if (!pendingTags.includes(ct.value)) pendingTags.push(ct.value);
-        } else {
-          pendingGroupValid = false;
+  const breakTarget: JumpTarget = { minScopeIdx: env.scopes.length, mutated: new Set() };
+  env.breakTargets.push(breakTarget);
+  try {
+    for (const clause of sw.caseBlock.clauses) {
+      if (clause.kind === SyntaxKind.CaseClause) {
+        const cc = clause as ts.CaseClause;
+        const ct = checkExpr(env, cc.expression, caseWant);
+        if (discValid) {
+          checkStrictEqualityTypes(env, cc.expression, SyntaxKind.EqualsEqualsEqualsToken, discTy, ct);
         }
-      }
-      if (cc.statements.length === 0) continue; // fallthrough label group
-      pushScope(env);
-      for (const v of fallthroughMutated) clearNarrowing(env, v);
-      const canNarrowClause =
-        !prevCanFallthrough &&
-        !kindMutatedByCaseExpr &&
-        pendingGroupValid &&
-        pendingTags.length > 0;
-      if (kindVarName && kindBaseType && canNarrowClause) {
-        if (pendingTags.length === 1) {
-          const split = narrowTaggedByKind(kindBaseType, pendingTags[0]!);
-          if (split) setNarrowing(env, kindVarName, split.matched);
-        } else {
-          const u = unwrapBorrow(kindBaseType);
-          if (u.k === "taggedUnion") {
-            const matched = u.variants.filter((v) => pendingTags.includes(v.tag));
-            if (matched.length === 1) setNarrowing(env, kindVarName, recordT(matched[0]!.fields, false));
-            else if (matched.length > 1) setNarrowing(env, kindVarName, taggedUnionT(matched));
+        const caseExprMutated = new Set<string>();
+        collectAssignedIdentNames(cc.expression, caseExprMutated);
+        for (const v of caseExprMutated) switchMutated.add(v);
+        if (kindVarName && caseExprMutated.has(kindVarName)) {
+          kindMutatedByCaseExpr = true;
+        }
+        if (kindVarName) {
+          if (ct.k === "strLit") {
+            if (!pendingTags.includes(ct.value)) pendingTags.push(ct.value);
+          } else {
+            pendingGroupValid = false;
           }
         }
-      }
-      const clauseTags = pendingTags;
-      pendingTags = [];
-      pendingGroupValid = true;
-      checkBlockStmts(env, cc.statements, false);
-      const clauseMutated = popScope(env);
-      for (const v of clauseMutated) switchMutated.add(v);
-      // Only exclude tags from `default:` when the clause cannot fall through and had a clean label group.
-      const terminates = cc.statements.some((s) => stmtAlwaysTerminates(env, s));
-      if (terminates) {
-        prevCanFallthrough = false;
-        fallthroughMutated = new Set<string>();
-        if (canNarrowClause) {
-          for (const tag of clauseTags) matchedTags.add(tag);
+        if (cc.statements.length === 0) continue; // fallthrough label group
+        pushScope(env);
+        for (const v of fallthroughMutated) clearNarrowing(env, v);
+        const canNarrowClause =
+          !prevCanFallthrough &&
+          !kindMutatedByCaseExpr &&
+          pendingGroupValid &&
+          pendingTags.length > 0;
+        if (kindVarName && kindBaseType && canNarrowClause) {
+          if (pendingTags.length === 1) {
+            const split = narrowTaggedByKind(kindBaseType, pendingTags[0]!);
+            if (split) setNarrowing(env, kindVarName, split.matched);
+          } else {
+            const u = unwrapBorrow(kindBaseType);
+            if (u.k === "taggedUnion") {
+              const matched = u.variants.filter((v) => pendingTags.includes(v.tag));
+              if (matched.length === 1) setNarrowing(env, kindVarName, recordT(matched[0]!.fields, false));
+              else if (matched.length > 1) setNarrowing(env, kindVarName, taggedUnionT(matched));
+            }
+          }
+        }
+        const clauseTags = pendingTags;
+        pendingTags = [];
+        pendingGroupValid = true;
+        checkBlockStmts(env, cc.statements, false);
+        const clauseMutated = popScope(env);
+        for (const v of clauseMutated) switchMutated.add(v);
+        // Only exclude tags from `default:` when the clause cannot fall through and had a clean label group.
+        const terminates = cc.statements.some((s) => stmtAlwaysTerminates(env, s));
+        if (terminates) {
+          prevCanFallthrough = false;
+          fallthroughMutated = new Set<string>();
+          if (canNarrowClause) {
+            for (const tag of clauseTags) matchedTags.add(tag);
+          }
+        } else {
+          prevCanFallthrough = true;
+          for (const v of clauseMutated) fallthroughMutated.add(v);
         }
       } else {
-        prevCanFallthrough = true;
-        for (const v of clauseMutated) fallthroughMutated.add(v);
-      }
-    } else {
-      const dc = clause as ts.DefaultClause;
-      pendingTags = [];
-      pendingGroupValid = true;
-      pushScope(env);
-      for (const v of fallthroughMutated) clearNarrowing(env, v);
-      if (
-        kindVarName &&
-        kindBaseType &&
-        !prevCanFallthrough &&
-        !allCaseExprMutatesKind &&
-        matchedTags.size > 0
-      ) {
-        let rem = kindBaseType;
-        for (const t of matchedTags) {
-          const split = narrowTaggedByKind(rem, t);
-          if (split) rem = split.rest;
+        const dc = clause as ts.DefaultClause;
+        pendingTags = [];
+        pendingGroupValid = true;
+        pushScope(env);
+        for (const v of fallthroughMutated) clearNarrowing(env, v);
+        if (
+          kindVarName &&
+          kindBaseType &&
+          !prevCanFallthrough &&
+          !allCaseExprMutatesKind &&
+          matchedTags.size > 0
+        ) {
+          let rem = kindBaseType;
+          for (const t of matchedTags) {
+            const split = narrowTaggedByKind(rem, t);
+            if (split) rem = split.rest;
+          }
+          setNarrowing(env, kindVarName, rem);
         }
-        setNarrowing(env, kindVarName, rem);
-      }
-      checkBlockStmts(env, dc.statements, false);
-      const clauseMutated = popScope(env);
-      for (const v of clauseMutated) switchMutated.add(v);
-      const defTerminates = dc.statements.some((s) => stmtAlwaysTerminates(env, s));
-      if (defTerminates) {
-        prevCanFallthrough = false;
-        fallthroughMutated = new Set<string>();
-      } else {
-        prevCanFallthrough = true;
-        for (const v of clauseMutated) fallthroughMutated.add(v);
+        checkBlockStmts(env, dc.statements, false);
+        const clauseMutated = popScope(env);
+        for (const v of clauseMutated) switchMutated.add(v);
+        const defTerminates = dc.statements.some((s) => stmtAlwaysTerminates(env, s));
+        if (defTerminates) {
+          prevCanFallthrough = false;
+          fallthroughMutated = new Set<string>();
+        } else {
+          prevCanFallthrough = true;
+          for (const v of clauseMutated) fallthroughMutated.add(v);
+        }
       }
     }
+  } finally {
+    env.breakTargets.pop();
   }
+  for (const v of breakTarget.mutated) switchMutated.add(v);
   for (const v of switchMutated) clearNarrowing(env, v);
 }
 
@@ -1471,7 +1480,14 @@ function checkStmt(env: BodyCheckEnv, stmt: ts.Statement, isLeadingPrologue: boo
       const narr = extractNarrowing(env, ws.expression);
       pushScope(env);
       if (narr && narr.thenNarrow.size > 0) applyNarrowings(env, narr.thenNarrow);
-      checkStmt(env, ws.statement, false);
+      env.breakTargets.push(undefined);
+      env.continueTargets.push(undefined);
+      try {
+        checkStmt(env, ws.statement, false);
+      } finally {
+        env.breakTargets.pop();
+        env.continueTargets.pop();
+      }
       const mutated = popScope(env);
       for (const v of mutated) clearNarrowing(env, v);
       return;
@@ -1483,7 +1499,14 @@ function checkStmt(env: BodyCheckEnv, stmt: ts.Statement, isLeadingPrologue: boo
       collectAssignedIdentNames(ds.expression, loopMutated);
       for (const v of loopMutated) clearNarrowing(env, v);
       pushScope(env);
-      checkStmt(env, ds.statement, false);
+      env.breakTargets.push(undefined);
+      env.continueTargets.push(undefined);
+      try {
+        checkStmt(env, ds.statement, false);
+      } finally {
+        env.breakTargets.pop();
+        env.continueTargets.pop();
+      }
       const mutated = popScope(env);
       for (const v of mutated) clearNarrowing(env, v);
       checkExpr(env, ds.expression, BOOL_T);
@@ -1511,8 +1534,17 @@ function checkStmt(env: BodyCheckEnv, stmt: ts.Statement, isLeadingPrologue: boo
       }
       pushScope(env);
       if (condNarr && condNarr.thenNarrow.size > 0) applyNarrowings(env, condNarr.thenNarrow);
-      checkStmt(env, fs.statement, false);
+      const continueTarget: JumpTarget = { minScopeIdx: env.scopes.length - 1, mutated: new Set() };
+      env.breakTargets.push(undefined);
+      env.continueTargets.push(continueTarget);
+      try {
+        checkStmt(env, fs.statement, false);
+      } finally {
+        env.breakTargets.pop();
+        env.continueTargets.pop();
+      }
       const bodyMutated = popScope(env);
+      for (const v of continueTarget.mutated) bodyMutated.add(v);
       for (const v of bodyMutated) clearNarrowing(env, v);
       if (fs.incrementor) {
         const incNarr = new Map<string, StrictType>();
@@ -1539,6 +1571,10 @@ function checkStmt(env: BodyCheckEnv, stmt: ts.Statement, isLeadingPrologue: boo
       const bc = stmt as ts.BreakStatement | ts.ContinueStatement;
       if (bc.label) {
         env.ctx.emitStrict("E4002", errSite(env, bc), "Labeled break/continue is not supported in strict/rt");
+      } else if (stmt.kind === SyntaxKind.BreakStatement) {
+        recordJumpMutations(env, env.breakTargets[env.breakTargets.length - 1]);
+      } else {
+        recordJumpMutations(env, env.continueTargets[env.continueTargets.length - 1]);
       }
       return;
     }

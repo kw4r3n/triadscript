@@ -596,7 +596,27 @@ export function reclaimTransferTokens(
           typeof SharedArrayBuffer !== "undefined" &&
           tokRec.sab instanceof SharedArrayBuffer
         ) {
-          Atomics.sub(new Int32Array(tokRec.sab, 0, 40), 32, 1);
+          if (tokRec.sab.byteLength >= 192) {
+            const ctrl = new Int32Array(tokRec.sab, 0, 40);
+            const isTx = v.kind === "ringTx";
+            const bit = isTx ? 1 : 2;
+            const stickyMask = isTx ? 5 : 10;
+            if ((Atomics.load(ctrl, 35) & stickyMask) !== 0) {
+              if (Atomics.load(ctrl, 32) > 0) {
+                let mask = Atomics.load(ctrl, 35);
+                while ((mask & bit) !== 0) {
+                  const prev = Atomics.compareExchange(ctrl, 35, mask, mask & ~bit);
+                  if (prev === mask) {
+                    if (Atomics.load(ctrl, 32) > 0) Atomics.sub(ctrl, 32, 1);
+                    break;
+                  }
+                  mask = prev;
+                }
+              }
+            } else if (Atomics.load(ctrl, 32) > 0) {
+              Atomics.sub(ctrl, 32, 1);
+            }
+          }
         } else if (tokRec.port && typeof tokRec.port.close === "function") {
           try {
             tokRec.port.close();

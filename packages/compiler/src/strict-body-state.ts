@@ -34,6 +34,11 @@ export interface NarrowingSet {
   readonly elseNarrow: ReadonlyMap<string, StrictType>;
 }
 
+export interface JumpTarget {
+  readonly minScopeIdx: number;
+  readonly mutated: Set<string>;
+}
+
 interface ScopeFrame {
   readonly vars: Map<string, { type: StrictType; isConst: boolean }>;
   // `null` explicitly invalidates an outer scope's narrowing for this variable.
@@ -55,6 +60,8 @@ export interface BodyCheckEnv {
   readonly monoCallSite: Node | undefined;
   readonly retStack: { readonly type: StrictType; readonly explicit: boolean }[];
   readonly scopes: ScopeFrame[];
+  readonly breakTargets: (JumpTarget | undefined)[];
+  readonly continueTargets: (JumpTarget | undefined)[];
   readonly exprTypes: Map<Node, StrictType>;
   readonly varTypes: Map<ts.VariableDeclaration, StrictType>;
   readonly destructDecls: Map<ts.VariableDeclaration, CheckedDestructDecl>;
@@ -96,6 +103,8 @@ export function createBodyCheckEnv(
     monoCallSite,
     retStack: [{ type: expectedRet, explicit: sig.explicitRet }],
     scopes: [{ vars: new Map(), narrowings: new Map(), mutatedOuter: new Set() }],
+    breakTargets: [],
+    continueTargets: [],
     exprTypes: new Map(),
     varTypes: new Map(),
     destructDecls: new Map(),
@@ -170,6 +179,18 @@ export function clearNarrowing(env: BodyCheckEnv, name: string): void {
   // Record invalidation in the current frame without mutating outer frames (preserves sibling `else` branches).
   top.narrowings.set(name, null);
   top.mutatedOuter.add(name);
+}
+
+/** Records outer variables mutated along an active `break`/`continue` jump path onto `target`. */
+export function recordJumpMutations(env: BodyCheckEnv, target: JumpTarget | undefined): void {
+  if (!target) return;
+  const collected = new Set<string>();
+  for (let i = env.scopes.length - 1; i >= target.minScopeIdx; i--) {
+    const frame = env.scopes[i]!;
+    for (const v of frame.vars.keys()) collected.delete(v);
+    for (const v of frame.mutatedOuter) collected.add(v);
+  }
+  for (const v of collected) target.mutated.add(v);
 }
 
 export function recordInferredReturn(env: BodyCheckEnv, rt: StrictType, node: Node): void {
