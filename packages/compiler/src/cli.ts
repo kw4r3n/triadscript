@@ -9,6 +9,7 @@ import { buildProject } from "./build-browser.ts";
 import type { BuildBackend, BuildMode, BuildTarget } from "./build-node.ts";
 import { dedupeDiagnostics, diagnosticKey, type Diagnostic } from "./diagnostics.ts";
 import { explainCode } from "./explain.ts";
+import { serveMcp } from "./mcp.ts";
 import { mutateFile, type MutateSkippedTarget } from "./mutate.ts";
 import { NativeBuildError } from "./native.ts";
 import { checkFiles } from "./overlay.ts";
@@ -20,7 +21,7 @@ import { createTsSession, safeRealpath } from "./ts-host.ts";
 import { WasmBuildError } from "./wasm-build.ts";
 
 const CLI_NAME = "triad";
-const USAGE = `usage: ${CLI_NAME} <check|test|build|prove|mutate|query|explain> [--json] [--fix] [--all] [--filter=<pat>] [--backend=c|wasm|both] [--target=node|browser] [--mode=lib] [--release] [--strict] [--no-cache] [--fail-on-survived] [--timeout=<ms>] [-o <dir>] <file...|code...>`;
+const USAGE = `usage: ${CLI_NAME} <check|test|build|prove|mutate|query|explain|mcp> [--json] [--fix] [--all] [--filter=<pat>] [--backend=c|wasm|both] [--target=node|browser] [--mode=lib] [--release] [--strict] [--no-cache] [--fail-on-survived] [--timeout=<ms>] [-o <dir>] <file...|code...>`;
 
 class CliError extends Error {
   constructor(message: string) {
@@ -204,9 +205,21 @@ export async function main(
       cmd !== "prove" &&
       cmd !== "mutate" &&
       cmd !== "query" &&
-      cmd !== "explain"
+      cmd !== "explain" &&
+      cmd !== "mcp"
     ) {
       throw new CliError(cmd ? `unknown command '${cmd}'\n${USAGE}` : USAGE);
+    }
+    if (cmd === "mcp") {
+      if (targets.length > 0) {
+        throw new CliError(`mcp: unexpected positional arguments (${targets.join(" ")})\n${USAGE}`);
+      }
+      for (const [k, v] of Object.entries(args.values)) {
+        if (k !== "help" && v !== undefined && v !== false) {
+          throw new CliError(`mcp: unexpected flag '--${k}'\n${USAGE}`);
+        }
+      }
+      return await serveMcp({ session });
     }
     let timeoutMs: number | undefined;
     if (rawTimeout !== undefined) {

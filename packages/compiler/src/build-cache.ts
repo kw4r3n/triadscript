@@ -16,7 +16,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { threadId } from "node:worker_threads";
 
 export const DEFAULT_PRUNE_MAX_ENTRIES = 500;
@@ -50,11 +50,25 @@ export class NativeBuildError extends Error {
 
 type BuildErrorFactory = (kind: NativeBuildErrorKind, message: string) => NativeBuildError;
 
+/** Symlink-resolving canonical path that still resolves ancestor symlinks even when the leaf or parent dirs do not exist on disk. */
 export function safeRealpath(p: string): string {
+  const abs = resolve(p);
   try {
-    return realpathSync(p);
+    return realpathSync(abs);
   } catch {
-    return resolve(p);
+    const tail: string[] = [];
+    let cur = abs;
+    while (true) {
+      const parent = dirname(cur);
+      if (parent === cur) return abs;
+      tail.push(basename(cur));
+      cur = parent;
+      try {
+        return join(realpathSync(cur), ...tail.reverse());
+      } catch {
+        // continue walking up until an existing ancestor is found
+      }
+    }
   }
 }
 

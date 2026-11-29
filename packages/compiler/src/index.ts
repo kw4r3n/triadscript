@@ -92,7 +92,8 @@ export {
   type RunTestFileResult,
   type TestBackend,
 } from "./test-runner.ts";
-export { explainCode, type ExplainEntry } from "./explain.ts";
+export { DIAGNOSTIC_CATALOG, explainCode, type ExplainEntry } from "./explain.ts";
+export { MCP_RESOURCES, MCP_TOOLS, serveMcp, type McpOptions } from "./mcp.ts";
 export {
   ALLOC_LEAK_SITES_SYMBOL,
   ALLOC_STATS_SYMBOL,

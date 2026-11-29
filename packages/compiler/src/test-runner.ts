@@ -164,10 +164,19 @@ export interface RunTestFileResult {
 export function resolveLocalSpecifier(
   spec: string,
   fromFile: string,
+  session?: TsHostSession,
 ): { readonly kind: "local-ts" | "local-other"; readonly path: string } | undefined {
+  const hasFile = (p: string): boolean => {
+    if (session?.hasOverlay(p)) return true;
+    try {
+      return existsSync(p) && statSync(p).isFile();
+    } catch {
+      return false;
+    }
+  };
   if (!spec.startsWith("./") && !spec.startsWith("../")) return undefined;
   const base = resolve(dirname(fromFile), spec);
-  if (existsSync(base) && statSync(base).isFile()) {
+  if (hasFile(base)) {
     const real = safeRealpath(base);
     if (isTriadTsFile(real)) return { kind: "local-ts", path: real };
     if (basename(real).toLowerCase().endsWith(".d.ts")) return undefined;
@@ -175,17 +184,17 @@ export function resolveLocalSpecifier(
   }
   if (spec.endsWith(".js") || spec.endsWith(".mjs")) {
     const tsCand = base.slice(0, -extname(base).length) + ".ts";
-    if (existsSync(tsCand) && statSync(tsCand).isFile()) {
+    if (hasFile(tsCand)) {
       return { kind: "local-ts", path: safeRealpath(tsCand) };
     }
   }
   for (const cand of [`${base}.ts`, join(base, "index.ts")]) {
-    if (existsSync(cand) && statSync(cand).isFile()) {
+    if (hasFile(cand)) {
       return { kind: "local-ts", path: safeRealpath(cand) };
     }
   }
   for (const cand of [`${base}.mjs`, `${base}.js`, join(base, "index.mjs"), join(base, "index.js")]) {
-    if (existsSync(cand) && statSync(cand).isFile()) {
+    if (hasFile(cand)) {
       return { kind: "local-other", path: safeRealpath(cand) };
     }
   }
@@ -494,7 +503,7 @@ export function collectLocalTsGraph(
   let frontier: string[] = [absEntry];
 
   const addLocalDep = (spec: string, fromFile: string, nextFrontier: string[]): void => {
-    const local = resolveLocalSpecifier(spec, fromFile);
+    const local = resolveLocalSpecifier(spec, fromFile, session);
     if (local?.kind !== "local-ts") return;
     if (visitedReal.has(local.path)) return;
     visitedReal.add(local.path);
@@ -954,7 +963,7 @@ async function runTestFileNow(
             resolveImport(spec, fromFile) {
               if (spec === "@triad/core") return coreUrl;
               if (spec === "@triad/core/internal") return coreInternalUrl;
-              const local = resolveLocalSpecifier(spec, fromFile);
+              const local = resolveLocalSpecifier(spec, fromFile, session);
               if (local) {
                 if (local.kind === "local-ts") {
                   const targetGraphFile = canonicalToGraph.get(local.path) ?? resolve(local.path);

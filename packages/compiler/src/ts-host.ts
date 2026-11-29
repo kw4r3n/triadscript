@@ -1,6 +1,6 @@
 // The ONLY module importing typescript/unstable/*. Thin, cached tsgo adapter with zero domain dependencies.
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { safeRealpath } from "./build-cache.ts";
 import {
@@ -80,28 +80,6 @@ export function getPropertyReadonlyFlag(prop: TsSymbol): boolean | undefined {
   if ((prop.checkFlags & CHECK_FLAGS_READONLY) !== 0) return true;
   if ((prop.checkFlags & (CHECK_FLAGS_MAPPED | CHECK_FLAGS_SYNTHETIC)) !== 0) return false;
   return undefined;
-}
-
-/** Symlink-resolving canonical path that still resolves ancestor symlinks even if the leaf or parent dirs were deleted. */
-function canonicalPath(p: string): string {
-  const abs = resolve(p);
-  try {
-    return realpathSync(abs);
-  } catch {
-    const tail: string[] = [];
-    let cur = abs;
-    while (true) {
-      const parent = dirname(cur);
-      if (parent === cur) return abs;
-      tail.push(basename(cur));
-      cur = parent;
-      try {
-        return join(realpathSync(cur), ...tail.reverse());
-      } catch {
-        // continue walking up until an existing ancestor is found
-      }
-    }
-  }
 }
 
 export function isInsideNodeModules(p: string): boolean {
@@ -395,15 +373,23 @@ export interface OpenedProjectFiles {
 export interface TsHostSession {
   openForFiles(filePaths: readonly string[], explicitTsconfig?: string): OpenedProjectFiles;
   invalidateFiles(filePaths: readonly string[]): void;
+  setOverlays(overlays: ReadonlyMap<string, string>): void;
+  clearOverlays(paths?: Iterable<string>): void;
+  hasOverlay(filePath: string): boolean;
+  readOverlay(filePath: string): string | undefined;
+  getLoadedFiles(): readonly string[];
   close(): void;
 }
 
-function findNearestTsconfig(startDir: string): string | undefined {
-  let cur = canonicalPath(startDir);
+function findNearestTsconfig(
+  startDir: string,
+  fileExistsFn: (p: string) => boolean,
+): string | undefined {
+  let cur = safeRealpath(startDir);
   while (true) {
     if (isInsideNodeModules(cur)) return undefined;
     const candidate = join(cur, "tsconfig.json");
-    if (existsSync(candidate)) return canonicalPath(candidate);
+    if (fileExistsFn(candidate)) return safeRealpath(candidate);
     const parent = dirname(cur);
     if (parent === cur) return undefined;
     cur = parent;
@@ -449,13 +435,19 @@ function hasDisposableLib(opts: CompilerOptions): boolean {
   return opts.target === 99; // ScriptTarget.ESNext / Latest
 }
 
-function validateTsConfig(tsconfigPath: string, opts: CompilerOptions): Diagnostic[] {
+function validateTsConfig(
+  tsconfigPath: string,
+  opts: CompilerOptions,
+  configText?: string,
+): Diagnostic[] {
   const diags: Diagnostic[] = [];
-  let text: string | undefined;
-  try {
-    text = readFileSync(tsconfigPath, "utf8");
-  } catch {
-    text = undefined;
+  let text = configText;
+  if (text === undefined) {
+    try {
+      text = readFileSync(tsconfigPath, "utf8");
+    } catch {
+      text = undefined;
+    }
   }
   const pushOpt = (option: string, message: string): void => {
     diags.push({
@@ -892,8 +884,19 @@ function makeVirtualConfigJson(dir: string, files: ReadonlySet<string>): string 
   );
 }
 
-const REL_IMPORT_RE =
+export const REL_IMPORT_RE =
   /(?:import|export)\s+(?:type\s+)?(?:[^"'`]*?\s+from\s+)?["'](\.\.?\/[^"'`]+)["']|\bimport\s*\(\s*["'](\.\.?\/[^"'`]+)["']\s*\)/g;
+
+export function relativeImportCandidates(fromDir: string, spec: string): string[] {
+  const base = resolve(fromDir, spec);
+  return [
+    base,
+    ...(spec.endsWith(".js") || spec.endsWith(".mjs") ? [base.replace(/\.(?:m?js)$/, ".ts")] : []),
+    `${base}.ts`,
+    join(base, "index.ts"),
+    `${base}.d.ts`,
+  ];
+}
 
 function sameStringSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
   if (a.size !== b.size) return false;
@@ -901,13 +904,22 @@ function sameStringSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean 
   return true;
 }
 
+interface VirtualDiscoveryFs {
+  readonly readText: (p: string) => string | undefined;
+  readonly fileExists: (p: string) => boolean;
+  readonly listDirFiles: (dir: string) => readonly string[];
+}
+
 /** Discovers all `*.c.d.ts` ambient C declaration files across `rootFiles`' local relative-import graph directories. */
-function discoverVirtualCDeclFiles(rootFiles: Iterable<string>): Set<string> {
+function discoverVirtualCDeclFiles(
+  rootFiles: Iterable<string>,
+  fsOps: VirtualDiscoveryFs,
+): Set<string> {
   const dirs = new Set<string>();
   const visitedTs = new Set<string>();
   const queue: string[] = [];
   for (const f of rootFiles) {
-    const canon = canonicalPath(f);
+    const canon = safeRealpath(f);
     dirs.add(dirname(canon));
     if (!visitedTs.has(canon) && !canon.toLowerCase().endsWith(".d.ts")) {
       visitedTs.add(canon);
@@ -916,33 +928,17 @@ function discoverVirtualCDeclFiles(rootFiles: Iterable<string>): Set<string> {
   }
   while (queue.length > 0) {
     const cur = queue.pop()!;
-    let src: string;
-    try {
-      src = readFileSync(cur, "utf8");
-    } catch {
-      continue;
-    }
+    const src = fsOps.readText(cur);
+    if (src === undefined) continue;
     const curDir = dirname(cur);
     REL_IMPORT_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = REL_IMPORT_RE.exec(src)) !== null) {
       const spec = m[1] ?? m[2];
       if (!spec) continue;
-      const base = resolve(curDir, spec);
-      const cands = [
-        base,
-        ...(spec.endsWith(".js") || spec.endsWith(".mjs") ? [base.replace(/\.(?:m?js)$/, ".ts")] : []),
-        `${base}.ts`,
-        join(base, "index.ts"),
-      ];
-      for (const c of cands) {
-        if (!existsSync(c)) continue;
-        try {
-          if (!statSync(c).isFile()) continue;
-        } catch {
-          continue;
-        }
-        const real = canonicalPath(c);
+      for (const c of relativeImportCandidates(curDir, spec)) {
+        if (!fsOps.fileExists(c)) continue;
+        const real = safeRealpath(c);
         dirs.add(dirname(real));
         if (!visitedTs.has(real) && !real.toLowerCase().endsWith(".d.ts")) {
           visitedTs.add(real);
@@ -954,20 +950,9 @@ function discoverVirtualCDeclFiles(rootFiles: Iterable<string>): Set<string> {
   }
   const cdecls = new Set<string>();
   for (const d of dirs) {
-    let entries: string[];
-    try {
-      entries = readdirSync(d);
-    } catch {
-      continue;
-    }
-    for (const ent of entries) {
-      if (ent.toLowerCase().endsWith(".c.d.ts")) {
-        const full = join(d, ent);
-        try {
-          if (statSync(full).isFile()) cdecls.add(canonicalPath(full));
-        } catch {
-          // ignore transient fs errors
-        }
+    for (const full of fsOps.listDirFiles(d)) {
+      if (full.toLowerCase().endsWith(".c.d.ts")) {
+        cdecls.add(safeRealpath(full));
       }
     }
   }
@@ -975,17 +960,136 @@ function discoverVirtualCDeclFiles(rootFiles: Iterable<string>): Set<string> {
 }
 
 export function createTsSession(cwd?: string): TsHostSession {
+  // Keep user overlays strictly separate from `virtualFiles` (`.triad.virtual.tsconfig.json`)
+  // so overlaid `tsconfig.json` files still undergo `validateTsConfig` (`E7003`).
   const virtualFiles = new Map<string, string>();
+  const userOverlays = new Map<string, string>();
+
+  const prefixOfDir = (canonDir: string): string =>
+    canonDir.endsWith(sep) ? canonDir : `${canonDir}${sep}`;
+
+  const readOverlayFile = (p: string): string | undefined => {
+    const canon = safeRealpath(p);
+    const overlaid = userOverlays.get(canon);
+    if (overlaid !== undefined) return overlaid;
+    try {
+      return readFileSync(canon, "utf8");
+    } catch {
+      return undefined;
+    }
+  };
+
+  const overlayFileExists = (p: string): boolean => {
+    const canon = safeRealpath(p);
+    if (userOverlays.has(canon)) return true;
+    try {
+      return existsSync(canon) && statSync(canon).isFile();
+    } catch {
+      return false;
+    }
+  };
+
+  const listOverlayDirFiles = (dir: string): string[] => {
+    const canonDir = safeRealpath(dir);
+    const out = new Set<string>();
+    try {
+      for (const ent of readdirSync(canonDir)) {
+        const full = join(canonDir, ent);
+        try {
+          if (statSync(full).isFile()) out.add(safeRealpath(full));
+        } catch {
+          // ignore transient fs errors
+        }
+      }
+    } catch {
+      // ignore non-existent dir on disk (may have overlay-only files)
+    }
+    if (userOverlays.size > 0) {
+      const prefix = prefixOfDir(canonDir);
+      for (const key of userOverlays.keys()) {
+        if (key.startsWith(prefix) && key.indexOf(sep, prefix.length) < 0) {
+          out.add(key);
+        }
+      }
+    }
+    return [...out];
+  };
+
+  const virtualFsOps: VirtualDiscoveryFs = {
+    readText: readOverlayFile,
+    fileExists: overlayFileExists,
+    listDirFiles: listOverlayDirFiles,
+  };
+
   const fs: FileSystem = {
     readFile(fileName) {
-      if (virtualFiles.size === 0) return undefined;
-      return virtualFiles.get(canonicalPath(fileName)) ?? virtualFiles.get(resolve(fileName));
+      if (userOverlays.size > 0) {
+        const hit = userOverlays.get(safeRealpath(fileName)) ?? userOverlays.get(resolve(fileName));
+        if (hit !== undefined) return hit;
+      }
+      if (virtualFiles.size > 0) {
+        return virtualFiles.get(safeRealpath(fileName)) ?? virtualFiles.get(resolve(fileName));
+      }
+      return undefined;
     },
     fileExists(fileName) {
-      if (virtualFiles.size === 0) return undefined;
-      return virtualFiles.has(canonicalPath(fileName)) || virtualFiles.has(resolve(fileName))
-        ? true
-        : undefined;
+      if (userOverlays.size > 0) {
+        if (userOverlays.has(safeRealpath(fileName)) || userOverlays.has(resolve(fileName))) {
+          return true;
+        }
+      }
+      if (virtualFiles.size > 0) {
+        if (virtualFiles.has(safeRealpath(fileName)) || virtualFiles.has(resolve(fileName))) {
+          return true;
+        }
+      }
+      return undefined;
+    },
+    directoryExists(directoryName) {
+      if (userOverlays.size === 0) return undefined;
+      const prefix = prefixOfDir(safeRealpath(directoryName));
+      for (const key of userOverlays.keys()) {
+        if (key.startsWith(prefix)) return true;
+      }
+      return undefined;
+    },
+    getAccessibleEntries(directoryName) {
+      if (userOverlays.size === 0) return undefined;
+      const canonDir = safeRealpath(directoryName);
+      const prefix = prefixOfDir(canonDir);
+      const overlayFiles = new Set<string>();
+      const overlayDirs = new Set<string>();
+      for (const key of userOverlays.keys()) {
+        if (!key.startsWith(prefix)) continue;
+        const rel = key.slice(prefix.length);
+        const slash = rel.indexOf(sep);
+        if (slash < 0) {
+          if (rel.length > 0) overlayFiles.add(rel);
+        } else if (slash > 0) {
+          overlayDirs.add(rel.slice(0, slash));
+        }
+      }
+      if (overlayFiles.size === 0 && overlayDirs.size === 0) return undefined;
+      try {
+        for (const ent of readdirSync(canonDir, { withFileTypes: true })) {
+          if (ent.isFile()) {
+            overlayFiles.add(ent.name);
+          } else if (ent.isDirectory()) {
+            overlayDirs.add(ent.name);
+          } else if (ent.isSymbolicLink()) {
+            try {
+              const st = statSync(join(canonDir, ent.name));
+              if (st.isFile()) overlayFiles.add(ent.name);
+              else if (st.isDirectory()) overlayDirs.add(ent.name);
+            } catch {
+              // ignore broken symlinks
+            }
+          }
+        }
+      } catch {
+        // ignore ENOENT / ENOTDIR for virtual-only directories
+      }
+      return { files: [...overlayFiles], directories: [...overlayDirs] };
     },
   };
 
@@ -1022,7 +1126,7 @@ export function createTsSession(cwd?: string): TsHostSession {
   const ensureApi = (): API => {
     if (!api) {
       const t0 = performance.now();
-      api = new API({ cwd: cwd ? canonicalPath(cwd) : process.cwd(), fs });
+      api = new API({ cwd: cwd ? safeRealpath(cwd) : process.cwd(), fs });
       pendingStartupMs = performance.now() - t0;
     }
     return api;
@@ -1063,16 +1167,128 @@ export function createTsSession(cwd?: string): TsHostSession {
     }
   };
 
+  const invalidateFilesImpl = (filePaths: readonly string[]): void => {
+    if (!api || filePaths.length === 0) return;
+    const realPaths = [...new Set(filePaths.map((p) => safeRealpath(p)))];
+    const closeProjects: string[] = [];
+    const closedRealConfigs: string[] = [];
+    const createdFiles: string[] = [];
+    const deletedFiles: string[] = [];
+    const changedFiles: string[] = [];
+    const virtualRemovalsByDir = new Map<string, Set<string>>();
+
+    for (const realPath of realPaths) {
+      if (!overlayFileExists(realPath)) {
+        deletedFiles.push(realPath);
+        if (openedRealProjects.has(realPath)) {
+          closeProjects.push(realPath);
+          closedRealConfigs.push(realPath);
+        } else {
+          const vDir = dirname(realPath);
+          if (virtualByDir.get(vDir)?.files.has(realPath)) {
+            let set = virtualRemovalsByDir.get(vDir);
+            if (!set) {
+              set = new Set<string>();
+              virtualRemovalsByDir.set(vDir, set);
+            }
+            set.add(realPath);
+          }
+        }
+      } else {
+        const isLoaded = [...(snap?.getProjects() ?? [])].some(
+          (p) => p.program.getSourceFile(realPath) !== undefined,
+        );
+        if (!openedRealProjects.has(realPath) && !virtualFiles.has(realPath) && !isLoaded) {
+          createdFiles.push(realPath);
+        } else {
+          changedFiles.push(realPath);
+        }
+      }
+    }
+
+    const virtualFsUpdates = new Map<string, string | undefined>();
+    const nextVirtualEntries = new Map<
+      string,
+      { configPath: string; files: Set<string>; cdecls: Set<string> } | undefined
+    >();
+    // Re-scan virtual projects whose root files changed/removed or whose directory tree may have added/removed *.c.d.ts.
+    for (const [dir, existing] of virtualByDir) {
+      const removed = virtualRemovalsByDir.get(dir);
+      const nextFiles = new Set<string>(existing.files);
+      let modified = false;
+      if (removed) {
+        for (const f of removed) {
+          if (nextFiles.delete(f)) modified = true;
+        }
+      }
+      const nextCDecls =
+        nextFiles.size > 0 ? discoverVirtualCDeclFiles(nextFiles, virtualFsOps) : new Set<string>();
+      if (!sameStringSet(existing.cdecls, nextCDecls)) {
+        modified = true;
+        for (const c of nextCDecls) {
+          if (!existing.cdecls.has(c) && !createdFiles.includes(c)) {
+            const isLoaded = [...(snap?.getProjects() ?? [])].some(
+              (p) => p.program.getSourceFile(c) !== undefined,
+            );
+            if (!isLoaded) createdFiles.push(c);
+          }
+        }
+      }
+      if (!modified) continue;
+      if (nextFiles.size === 0) {
+        closeProjects.push(existing.configPath);
+        deletedFiles.push(existing.configPath);
+        virtualFsUpdates.set(existing.configPath, undefined);
+        nextVirtualEntries.set(dir, undefined);
+      } else {
+        changedFiles.push(existing.configPath);
+        const allFiles = new Set<string>([...nextFiles, ...nextCDecls]);
+        virtualFsUpdates.set(existing.configPath, makeVirtualConfigJson(dir, allFiles));
+        nextVirtualEntries.set(dir, { configPath: existing.configPath, files: nextFiles, cdecls: nextCDecls });
+      }
+    }
+
+    api.clearSourceFileCache();
+    const fileChanges: { created?: string[]; changed?: string[]; deleted?: string[] } = {};
+    if (createdFiles.length > 0) fileChanges.created = createdFiles;
+    if (changedFiles.length > 0) fileChanges.changed = changedFiles;
+    if (deletedFiles.length > 0) fileChanges.deleted = deletedFiles;
+    applyVirtualFsUpdate(virtualFsUpdates, {
+      ...(closeProjects.length > 0 ? { closeProjects } : {}),
+      ...(createdFiles.length > 0 || changedFiles.length > 0 || deletedFiles.length > 0
+        ? { fileChanges }
+        : {}),
+    });
+
+    for (const cfg of closedRealConfigs) {
+      openedRealProjects.delete(cfg);
+      excludedFromRealProject.delete(cfg);
+    }
+    for (const realPath of realPaths) {
+      if (excludedFromRealProject.has(realPath)) {
+        excludedFromRealProject.delete(realPath);
+      } else {
+        for (const set of excludedFromRealProject.values()) {
+          set.delete(realPath);
+        }
+      }
+    }
+    for (const [dir, nextEntry] of nextVirtualEntries) {
+      if (nextEntry === undefined) virtualByDir.delete(dir);
+      else virtualByDir.set(dir, nextEntry);
+    }
+  };
+
   return {
     openForFiles(filePaths, explicitTsconfig) {
-      const normalized = filePaths.map((f) => ({ absFile: resolve(f), realFile: canonicalPath(f) }));
-      const absExplicit = explicitTsconfig ? canonicalPath(explicitTsconfig) : undefined;
+      const normalized = filePaths.map((f) => ({ absFile: resolve(f), realFile: safeRealpath(f) }));
+      const absExplicit = explicitTsconfig ? safeRealpath(explicitTsconfig) : undefined;
       let snapshotMs = 0;
 
       const candidateConfigByReal = new Map<string, string | undefined>();
       const neededRealConfigs = new Set<string>();
       for (const { realFile } of normalized) {
-        const cfg = absExplicit ?? findNearestTsconfig(dirname(realFile));
+        const cfg = absExplicit ?? findNearestTsconfig(dirname(realFile), overlayFileExists);
         candidateConfigByReal.set(realFile, cfg);
         if (cfg && !openedRealProjects.has(cfg)) {
           neededRealConfigs.add(cfg);
@@ -1088,7 +1304,7 @@ export function createTsSession(cwd?: string): TsHostSession {
         }
       }
 
-      // If an already-opened real project does not yet contain a newly created file on disk,
+      // If an already-opened real project does not yet contain a newly created file on disk or in overlays,
       // refresh once with `fileChanges.created` unless this file was already recorded as excluded.
       const newlyCreatedForRealProjects = new Set<string>();
       for (const { realFile } of normalized) {
@@ -1096,7 +1312,7 @@ export function createTsSession(cwd?: string): TsHostSession {
         if (!realCfg || neededRealConfigs.has(realCfg)) continue;
         if (excludedFromRealProject.get(realCfg)?.has(realFile)) continue;
         const project = snap?.getProject(realCfg);
-        if (!project?.program.getSourceFile(realFile) && existsSync(realFile)) {
+        if (!project?.program.getSourceFile(realFile) && overlayFileExists(realFile)) {
           newlyCreatedForRealProjects.add(realFile);
         }
       }
@@ -1184,7 +1400,8 @@ export function createTsSession(cwd?: string): TsHostSession {
             assignedConfigByReal.set(f, configPath);
           }
         }
-        const nextCDecls = nextFiles.size > 0 ? discoverVirtualCDeclFiles(nextFiles) : new Set<string>();
+        const nextCDecls =
+          nextFiles.size > 0 ? discoverVirtualCDeclFiles(nextFiles, virtualFsOps) : new Set<string>();
         if (!sameStringSet(existing?.cdecls ?? new Set(), nextCDecls)) {
           modified = true;
           for (const c of nextCDecls) {
@@ -1244,7 +1461,7 @@ export function createTsSession(cwd?: string): TsHostSession {
         if (cfgDiags === undefined) {
           cfgDiags = virtualFiles.has(cfgPath)
             ? []
-            : validateTsConfig(cfgPath, project.compilerOptions);
+            : validateTsConfig(cfgPath, project.compilerOptions, readOverlayFile(cfgPath));
           configDiagsByCfg.set(cfgPath, cfgDiags);
           configDiagnostics.push(...cfgDiags);
         }
@@ -1264,105 +1481,82 @@ export function createTsSession(cwd?: string): TsHostSession {
       return { hostsByFile, configDiagnostics, configDiagnosticsByFile };
     },
 
-    invalidateFiles(filePaths) {
-      if (!api || filePaths.length === 0) return;
-      const realPaths = [...new Set(filePaths.map((p) => canonicalPath(p)))];
-      const closeProjects: string[] = [];
-      const closedRealConfigs: string[] = [];
-      const createdFiles: string[] = [];
-      const deletedFiles: string[] = [];
-      const changedFiles: string[] = [];
-      const virtualRemovalsByDir = new Map<string, Set<string>>();
+    invalidateFiles: invalidateFilesImpl,
 
-      for (const realPath of realPaths) {
-        if (!existsSync(realPath)) {
-          deletedFiles.push(realPath);
-          if (openedRealProjects.has(realPath)) {
-            closeProjects.push(realPath);
-            closedRealConfigs.push(realPath);
-          } else {
-            const vDir = dirname(realPath);
-            if (virtualByDir.get(vDir)?.files.has(realPath)) {
-              let set = virtualRemovalsByDir.get(vDir);
-              if (!set) {
-                set = new Set<string>();
-                virtualRemovalsByDir.set(vDir, set);
-              }
-              set.add(realPath);
-            }
-          }
-        } else {
-          // If a newly created *.c.d.ts is not yet present in any loaded project, signal `created`.
-          const isNewCDecl =
-            realPath.toLowerCase().endsWith(".c.d.ts") &&
-            ![...(snap?.getProjects() ?? [])].some((p) => p.program.getSourceFile(realPath) !== undefined);
-          if (isNewCDecl) createdFiles.push(realPath);
-          else changedFiles.push(realPath);
-        }
+    setOverlays(overlays) {
+      const prevByCanon = new Map<string, string | undefined>();
+      for (const [rawPath, text] of overlays) {
+        const canon = safeRealpath(rawPath);
+        if (!prevByCanon.has(canon)) prevByCanon.set(canon, userOverlays.get(canon));
+        userOverlays.set(canon, text);
       }
-
-      const virtualFsUpdates = new Map<string, string | undefined>();
-      const nextVirtualEntries = new Map<
-        string,
-        { configPath: string; files: Set<string>; cdecls: Set<string> } | undefined
-      >();
-      // Re-scan virtual projects whose root files changed/removed or whose directory tree may have added/removed *.c.d.ts.
-      for (const [dir, existing] of virtualByDir) {
-        const removed = virtualRemovalsByDir.get(dir);
-        const nextFiles = new Set<string>(existing.files);
-        let modified = false;
-        if (removed) {
-          for (const f of removed) {
-            if (nextFiles.delete(f)) modified = true;
-          }
-        }
-        const nextCDecls = nextFiles.size > 0 ? discoverVirtualCDeclFiles(nextFiles) : new Set<string>();
-        if (!sameStringSet(existing.cdecls, nextCDecls)) {
-          modified = true;
-        }
-        if (!modified) continue;
-        if (nextFiles.size === 0) {
-          closeProjects.push(existing.configPath);
-          deletedFiles.push(existing.configPath);
-          virtualFsUpdates.set(existing.configPath, undefined);
-          nextVirtualEntries.set(dir, undefined);
-        } else {
-          changedFiles.push(existing.configPath);
-          const allFiles = new Set<string>([...nextFiles, ...nextCDecls]);
-          virtualFsUpdates.set(existing.configPath, makeVirtualConfigJson(dir, allFiles));
-          nextVirtualEntries.set(dir, { configPath: existing.configPath, files: nextFiles, cdecls: nextCDecls });
-        }
+      const changedPaths: string[] = [];
+      for (const [canon, prev] of prevByCanon) {
+        if (userOverlays.get(canon) !== prev) changedPaths.push(canon);
       }
-
-      api.clearSourceFileCache();
-      const fileChanges: { created?: string[]; changed?: string[]; deleted?: string[] } = {};
-      if (createdFiles.length > 0) fileChanges.created = createdFiles;
-      if (changedFiles.length > 0) fileChanges.changed = changedFiles;
-      if (deletedFiles.length > 0) fileChanges.deleted = deletedFiles;
-      applyVirtualFsUpdate(virtualFsUpdates, {
-        ...(closeProjects.length > 0 ? { closeProjects } : {}),
-        ...(createdFiles.length > 0 || changedFiles.length > 0 || deletedFiles.length > 0
-          ? { fileChanges }
-          : {}),
-      });
-
-      for (const cfg of closedRealConfigs) {
-        openedRealProjects.delete(cfg);
-        excludedFromRealProject.delete(cfg);
+      if (changedPaths.length === 0 || !api) return;
+      try {
+        invalidateFilesImpl(changedPaths);
+      } catch (err) {
+        for (const [canon, prev] of prevByCanon) {
+          if (prev === undefined) userOverlays.delete(canon);
+          else userOverlays.set(canon, prev);
+        }
+        throw err;
       }
-      for (const realPath of realPaths) {
-        if (excludedFromRealProject.has(realPath)) {
-          excludedFromRealProject.delete(realPath);
-        } else {
-          for (const set of excludedFromRealProject.values()) {
-            set.delete(realPath);
+    },
+
+    clearOverlays(paths) {
+      if (userOverlays.size === 0) return;
+      const removed: [string, string][] = [];
+      if (paths === undefined) {
+        for (const entry of userOverlays.entries()) removed.push(entry);
+        userOverlays.clear();
+      } else {
+        for (const rawPath of paths) {
+          const canon = safeRealpath(rawPath);
+          const prev = userOverlays.get(canon);
+          if (prev !== undefined) {
+            removed.push([canon, prev]);
+            userOverlays.delete(canon);
           }
         }
       }
-      for (const [dir, nextEntry] of nextVirtualEntries) {
-        if (nextEntry === undefined) virtualByDir.delete(dir);
-        else virtualByDir.set(dir, nextEntry);
+      if (removed.length === 0 || !api) return;
+      try {
+        invalidateFilesImpl(removed.map(([k]) => k));
+      } catch (err) {
+        for (const [canon, prev] of removed) {
+          userOverlays.set(canon, prev);
+        }
+        throw err;
       }
+    },
+
+    hasOverlay(filePath) {
+      return userOverlays.has(safeRealpath(filePath));
+    },
+
+    readOverlay(filePath) {
+      return userOverlays.get(safeRealpath(filePath));
+    },
+
+    getLoadedFiles() {
+      if (!snap) return [];
+      const out = new Set<string>();
+      for (const project of snap.getProjects()) {
+        if (!virtualFiles.has(project.configFileName)) {
+          out.add(safeRealpath(project.configFileName));
+        }
+        for (const name of project.program.getSourceFileNames()) {
+          if (!isAbsolute(name) || isInsideNodeModules(name) || virtualFiles.has(name)) continue;
+          const real = safeRealpath(name);
+          if (!isInsideNodeModules(real) && !virtualFiles.has(real)) {
+            out.add(real);
+          }
+        }
+      }
+      return [...out];
     },
 
     close() {
@@ -1376,6 +1570,7 @@ export function createTsSession(cwd?: string): TsHostSession {
       excludedFromRealProject.clear();
       virtualByDir.clear();
       virtualFiles.clear();
+      userOverlays.clear();
     },
   };
 }

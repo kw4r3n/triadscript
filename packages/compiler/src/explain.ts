@@ -468,6 +468,8 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
   e("T015", "runtime", "Null pointer dereference", "Called 'read', 'write', 'offset', 'slice', 'borrow', or 'unbox' on a null Ptr<T> or ConstPtr<T>.", "Check 'ptr.isNull()' before dereferencing or offsetting raw pointers."),
 ]);
 
+export const DIAGNOSTIC_CATALOG: Readonly<Record<string, ExplainEntry>> = ENTRIES;
+
 export function explainCode(code: string): ExplainEntry | undefined {
   return ENTRIES[code.trim().toUpperCase()];
 }
