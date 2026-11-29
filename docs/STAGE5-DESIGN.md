@@ -1,7 +1,7 @@
 # TriadScript Stage 5 詳細設計
 
 作成日: 2026-11-30  
-ステータス: **確定（2026-11-30 グリル完了）**  
+ステータス: **Stage 5A 完了（コミット `5351563`）／ Stage 5B-1 確定（2026-11-30 グリル完了）**  
 親ドキュメント: [DESIGN-v0.md](DESIGN-v0.md) / [STAGE3-DESIGN.md](STAGE3-DESIGN.md) / [STAGE4-DESIGN.md](STAGE4-DESIGN.md) / [REFACTOR-PLAN.md](REFACTOR-PLAN.md) / [ODIN-EVALUATION.md](ODIN-EVALUATION.md) / [AGENTS.md](../AGENTS.md)
 
 本書は、[DESIGN-v0.md §8](DESIGN-v0.md#8-%E6%AE%B5%E9%9A%8E%E7%9A%84%E3%83%AD%E3%83%BC%E3%83%89%E3%83%9E%E3%83%83%E3%83%97) に定める **Stage 5（`@triad/std`・アプリ実行基盤・拡張パッケージ・実アプリ構築）** について、Stage 4.5 剪定完了時点の実コード検査・設計グリル（D1–D8）・前身 `szigyr` v1 遺産の棚卸しを経て確定した設計判断、Stage 5A の実装仕様、既知の罠と対策をまとめたものです。
@@ -162,10 +162,16 @@ TriadScript の模範構成として `examples/gzlog/` を新規構築する（`
 
 ## 3. Stage 5B / 5C の位置づけと意図的な見送り
 
-- **Stage 5B（ネットワーク・メディア拡張・Browser App）**:
-  - `@triad/std` へ `Net`（`fetch` + `AsyncDisposable` な `serve` + `FakeNet`）・`Url` を追加し、DSP 用数学ライブラリ `@triad/std/detmath`（旧 `szigyr/packages/std/detmath.szigyr` を標準 TS 互換調整して移植）とブラウザ実装 `@triad/std/browser` を整備する。
-  - ドメイン拡張パッケージ `@triad/audio` / `@triad/display` を独立パッケージとして構築し、Browser `--mode=app` と GUI/Audio 実アプリ移植を検証する。
-  - 併せて `@triad/audio` 整備と同時に、所有ハンドルの解放 API（`RtAudioBox.free()` / `RtAudioKernel.free()` の `Disposable` 統一と `Resource.dispose()` 整合）をクリーンアップする（§5.1 #5）。
+Stage 5B は依存境界とリスク分離（純計算・ネットワーク・Browser Audio 先行 vs SDL3 ネイティブ GUI/Audio 後行）のため **5B-1** と **5B-2** の 2 段階に分割する（5B-D1、詳細設計は §7）。
+
+- **Stage 5B-1（ネットワーク・計算コア・Browser `--mode=app`・`@triad/audio` 基盤 — 先行確定）**:
+  - 所有ハンドルの解放 API を整理し、`RtAudioBox.free()` / `RtAudioKernel.free(box)` / `RtAudioKernel.render(box, ...)` を廃止して `Disposable`（`box.dispose()` / `using`）＋ `box.render()` へ一本化する（`Resource<T>` は `using` 専用を維持、§5.1 #5 / §7.2）。
+  - `@triad/std` へ `HttpClient` / `Net`（`fetch` + `AsyncDisposable` な `serve` + `FakeNet`）・純粋モジュール `Url`（`parse` / `format`）・`@triad/std/browser`・fdlibm 移植の `"use rt"` モジュール `@triad/std/detmath` を追加し、外部 `.ts` パッケージ内 `"use owned"` / `"use rt"` モジュールの汎用 1-TU 取り込みに対応する（§7.3）。
+  - Browser `--mode=app`（副作用なし `app.js` `load`/`start` ＋ `boot.js` ＋最小 `index.html` ＋ `HostCaps.audioWorklet`）を実装する（§7.4）。
+  - 新規ワークスペースパッケージ `packages/audio/` として `@triad/audio`（`Audio` / `AudioStream` / `FakeAudio`）と `@triad/audio/web`（`AudioContext` / `OfflineAudioContext`＋`AudioWorklet`）を構築し、Node サーバー＋Browser RT シンセの統合アプリ `examples/web-synth` で一気通貫検証する（§7.5–§7.6）。
+- **Stage 5B-2（共有 SDL3 ネイティブ基盤・Display・GUI アプリ — 先送り）**:
+  - 共有 SDL3 ネイティブバインディング基盤を構築し、`Ffi` + `cfn` callback 経由の `@triad/audio/sdl` を実装する。
+  - `@triad/display`（`Display` / `Surface` / `Event` / `FakeDisplay`、ブラウザ Canvas/Web 実装と SDL3 ネイティブ実装）を切り出し、Display＋Audio の実アプリ（旧 `szigyr/examples/display`・`szigyr/examples/audio` 相当）で検証する。
 - **Stage 5C（回帰ベンチ・先送り言語機能の再評価・Szigyr 言語遺産整理）**:
   - 回帰ベンチ（`t1`–`t5`, `m` 相当）で C / Wasm / `--release` 証明除去の実性能ベースラインを計測する。
   - [STAGE3-DESIGN.md §4](STAGE3-DESIGN.md#L101-L106) および [ODIN-EVALUATION.md §3.3, §4](ODIN-EVALUATION.md#L109-L176) で先送り中の言語機能（`FixedArray<T, N>` / `SmallVec<T, N>`・`OwnedCell<T>`・`managed` 直接コンテナ生成・`Result` 未使用診断・`SoaVec`・`BitSet`・`GrowArena`）を、5A/5B の実需データに基づいて採否判断する。
@@ -205,19 +211,19 @@ TriadScript の模範構成として `examples/gzlog/` を新規構築する（`
 
 ### 5.1 解消計画（Szigyr 遺産の段階的クリーンアップ）
 
-| # | 対象と現行箇所 | 現行の課題 | 解消時期・到達設計 |
+| # | 対象と現行箇所 | 現行の課題・対応前の状態 | 解消時期・到達設計 |
 | --- | --- | --- | --- |
-| 1 | `@triad/core` の `Json` 仮置き（[packages/core/src/index.ts:391-408](../packages/core/src/index.ts#L391-L408)） | `// shortcut:` の通り `@triad/std` 未整備期の仮置き | **Stage 5A**: `@triad/std` へ移設（`Json.stringify` も追加し循環参照例外を `Result` 化） |
-| 2 | 4 基盤権限のテストヘルパ非対称（[packages/core/src/internal.ts:1515-1534](../packages/core/src/internal.ts#L1515-L1534)） | `t.alloc()` / `t.ffi()` / `t.spawn()` はあるが `t.js()` が無い | **Stage 5A**: `Test.js(): Js` を追加し 4 基盤権限すべてをテスト内で取得可能にする |
-| 3 | `t.traps` / `t.trapsAsync` 失敗 detail の `actualCode: null`（[packages/core/src/internal.ts:1469,1489](../packages/core/src/internal.ts#L1469-L1489)） | トラップ未発生時の診断 detail に `null` を出力（テスト参照は [contracts-and-emit.test.ts:766](../packages/compiler/test/contracts-and-emit.test.ts#L766) の 1 箇所のみ） | **Stage 5A**: 未発生時は `actualCode` キー自体を省略し、公開 JSON 契約から `null` を一掃する |
-| 4 | C ヘッダ検査の `sz_` 識別子名残（[headercheck.ts:501,522-524](../packages/compiler/src/headercheck.ts#L501-L524)） | 内部 C 識別子に `__triad_sz_*` が残存 | **Stage 5A**: `__triad_hc_*` へ改名してプレフィックスを統一する |
-| 5 | 所有ハンドルの解放メソッド不統一・三重並存（[packages/core/src/index.ts:98-361](../packages/core/src/index.ts#L98-L361)） | `Vec`/`Pool`/`Arena`/`OwnedStruct`/`Ring*`/`CHandle`/`Port` は `Disposable` + `dispose()`、`Resource<T>`（[L301-L307](../packages/core/src/index.ts#L301-L307)）は `[Symbol.dispose]()` のみ、`RtAudioBox<S>`（[L334-L360](../packages/core/src/index.ts#L334-L360)）は `free()` + `dispose()` + `[Symbol.dispose]()` + `RtAudioKernel.free()` の 4 経路が並存 | **Stage 5B（`@triad/audio` 整備と同時）**: `RtAudioBox.free()` と `RtAudioKernel.free(box)` を廃止して `Disposable`（`dispose()` + `[Symbol.dispose]()`）へ統一し、`Resource<T>` 側の `dispose()` 整合も確定する |
+| 1 | `@triad/core` の `Json` 仮置き（旧 [packages/core/src/index.ts](../packages/core/src/index.ts) → [packages/std/src/json.ts](../packages/std/src/json.ts)） | `// shortcut:` の通り `@triad/std` 未整備期の仮置きだった | **完了（Stage 5A `5351563`）**: `@triad/std` へ移設し `Json.stringify`（循環参照等 `Result` 化）を追加済み |
+| 2 | 4 基盤権限のテストヘルパ非対称（[packages/core/src/internal.ts:1544-1568](../packages/core/src/internal.ts#L1544-L1568)） | `t.alloc()` / `t.ffi()` / `t.spawn()` に対して `t.js()` が無かった | **完了（Stage 5A `5351563`）**: `Test.js(): Js` を追加し 4 基盤権限すべてをテスト内で取得可能にした |
+| 3 | `t.traps` / `t.trapsAsync` 失敗 detail の `actualCode: null`（[packages/core/src/internal.ts:1483-1527](../packages/core/src/internal.ts#L1483-L1527)・[contracts-and-emit.test.ts:759](../packages/compiler/test/contracts-and-emit.test.ts#L759)） | トラップ未発生時の診断 detail に `null` を出力していた | **完了（Stage 5A `5351563`）**: 未発生時は `actualCode` キー自体を省略し公開 JSON 契約から `null` を一掃済み |
+| 4 | C ヘッダ検査の `sz_` 識別子名残（[headercheck.ts:501,522-524](../packages/compiler/src/headercheck.ts#L501-L524)） | 内部 C 識別子に `__triad_sz_*` が残存していた | **完了（Stage 5A `5351563`）**: `__triad_hc_*` へ改名してプレフィックスを統一済み |
+| 5 | 所有ハンドルの解放・実行メソッド不統一と重複（[packages/core/src/index.ts:106-381](../packages/core/src/index.ts#L106-L381)） | `Vec`/`Pool`/`Arena`/`OwnedStruct`/`Ring*`/`CHandle`/`Port` は `Disposable` + `dispose()`、`Resource<T>`（[L321-L327](../packages/core/src/index.ts#L321-L327)）は `[Symbol.dispose]()` のみ、`RtAudioBox<S>`（[L354-L366](../packages/core/src/index.ts#L354-L366)）は `free()` + `dispose()` + `[Symbol.dispose]()`、`RtAudioKernel<S>`（[L369-L381](../packages/core/src/index.ts#L369-L381)）は重複 `render(box, ...)` + `free(box)` が並存 | **Stage 5B-1（`@triad/audio` 整備と同時・§7.2）**: `RtAudioBox.free()`・`RtAudioKernel.free(box)`・`RtAudioKernel.render(box, ...)` を廃止して `box.dispose()` / `using`（`[Symbol.dispose]()`）/ `box.render()` へ一本化。`Resource<T>` は `using` 専用（`[Symbol.dispose]()` のみ）を確定維持する |
 | 6 | `strict`/`rt` `Option` の `T \| null` と `T \| undefined` 二重保持（[strict-types.ts:52,79,174](../packages/compiler/src/strict-types.ts#L52-L178) 他 12 ファイル） | `strict-resolve` / `strict-body` / `ir-lower` / `gendesc` / C・Wasm マーシャラ等が `null` と `undefined` の両系統を分岐保持 | **Stage 5C**: `strict`/`rt` の Option を **`T \| undefined` 一本へ統一**（`NULL_T` / `nullish` 二重分岐を撤去しコンパイラを簡素化；`managed` 層は TS 標準どおり `null` 許容を維持） |
 | 7 | `strict`/`rt` タグ付きユニオンの判別子 `readonly kind` 固定（[strict-resolve.ts:194-211](../packages/compiler/src/strict-resolve.ts#L194-L211) 他 14 ファイル） | `taggedUnion` の判別子名が `kind` にハードコードされており、TS 標準で一般的な `type` / `tag` / `status` 等を使えない | **Stage 5C**: 全バリアントで一意に定まる `readonly` 文字列リテラルプロパティを自動検出して `StrictType.taggedUnion` に `discriminant: string` を保持するよう一般化（`Result<T, E>` は `kind` のまま維持） |
 
 - **各フェーズ配置の根拠**:
-  - **1–4（Stage 5A）**: 影響箇所が 1〜2 ファイルに限られ、`@triad/std` 導入や公開 API 確定と合わせて破壊的波及を抑えながら最初に片付けられる。
-  - **5（Stage 5B）**: `RtAudioBox` / `RtAudioKernel` 周りは `@triad/audio` 導入時にテスト・呼び出し側を一括見直しするため 5B に集約する。
+  - **1–4（Stage 5A — 完了）**: 影響箇所が 1〜2 ファイルに限られ、`@triad/std` 導入や公開 API 確定と合わせて破壊的波及を抑えながら最初に片付けた。
+  - **5（Stage 5B-1）**: `RtAudioBox` / `RtAudioKernel` 周りは `@triad/audio` 導入時にテスト・C/Wasm/Browser ランタイム・呼び出し側を一括見直しするため 5B-1 冒頭スライスに集約する。
   - **6–7（Stage 5C）**: `NULL_T`/`nullish` は `compiler/src` の 12 ファイル、`taggedUnion` は 14 ファイル（`strict-*`・`ir-lower`・`prove-smt`・`gendesc`・`mutate`・`emit-c-*`・`wasm-runtime`）および多数の既存テストへ横断するため、Stage 5A/5B の機能追加と混ぜず 5C の言語仕様クリーンアップとして専用スライスで一括実施する。
 
 ### 5.2 Szigyr 由来だが TriadScript でも正当に維持すべき設計
@@ -248,3 +254,181 @@ TriadScript の模範構成として `examples/gzlog/` を新規構築する（`
 - `pnpm exec tsc -p examples/gzlog/tsconfig.json --noEmit`
 - `pnpm test`（既存全テスト + Stage 5A 新規テスト全件パス）
 - `examples/gzlog` に対する `triad check` / `triad test` / `triad prove --strict` / `triad build --target=node --mode=app --release` / `triad run`
+
+---
+
+## 7. Stage 5B-1 詳細設計（確定: 5B-D1–D6）
+
+Stage 5A（`5351563`）で確定したワークスペース運用・能力境界・Node App 実行モデルの上に、Browser App・非 SDL ネットワーク/数学標準ライブラリ・Web Audio 拡張パッケージを最小かつ一貫した形で構築する。
+
+### 7.1 グリル確定判断（5B-D1–D6）
+
+1. **5B-D1（5B-1 / 5B-2 の 2 段階分割）**:
+   - **Stage 5B-1（先行）**: 解放 API 統一（`RtAudioBox`/`RtAudioKernel`）・`@triad/std` 拡充（`HttpClient` / `Net` / `FakeNet` / `Url` / `@triad/std/browser` / `@triad/std/detmath`）・汎用 1-TU 外部 `.ts` パッケージ取り込み・Browser `--mode=app`・`@triad/audio`（`packages/audio/` ＋ `@triad/audio/web`）・統合リファレンス `examples/web-synth`。
+   - **Stage 5B-2（後続）**: 共有 SDL3 ネイティブバインディング基盤・`@triad/audio/sdl`・`@triad/display`（`Display` / `Surface` / `Event` / `FakeDisplay`、ブラウザ Canvas/Web 実装＋SDL3 ネイティブ実装）・GUI/Audio 実アプリ。
+2. **5B-D2（所有ハンドル解放 API の統一）**:
+   - `RtAudioBox.free()`・`RtAudioKernel.free(box)`・`RtAudioKernel.render(box, out, frames)` を廃止し、`box.dispose()` / `using`（`[Symbol.dispose]()`）/ `box.render(out, frames)` へ一本化する。
+   - `Resource<T>` は意図されたスコープ固定設計のまま `using` 専用（`[Symbol.dispose]()` のみ、`.dispose()` は追加しない）を維持する。
+3. **5B-D3（`@triad/std` 5B-1 拡充と汎用 1-TU 外部パッケージ取込）**:
+   - ネットワーク権限を最小権限の継承階層 **`HttpClient extends Capability`**（`fetch`）と **`Net extends HttpClient`**（`serve`）に分離し、ブラウザや発信専用コードに待受権限（`Net`）を求めない設計とする。
+   - HTTP 本文は **`HttpBody = string | Uint8Array`** へ統一し、`szigyr` 由来の重複 API `serveRaw` は作らない。`HttpServer` は `AsyncDisposable` とする。
+   - `@triad/std/browser`（`createBrowserStd(host)`）・純粋関数モジュール `Url`・`"use rt"` fdlibm 移植モジュール `@triad/std/detmath` を追加する。`detmath` 用に `@triad/std` 固有の特別扱いをコンパイラへ書かず、`"use owned"` / `"use rt"` を含む外部 `.ts` パッケージの **汎用 1-TU 取り込み** として実装する。
+4. **5B-D4（Browser `--mode=app` と `HostCaps.audioWorklet`）**:
+   - `app.js` はトップレベル副作用なしで `load()` と `start()` を export し、`triad-worker.js` や Worklet ローダによる自己/チャンク再インポート時の二重起動を防ぐ。エントリ自動起動は `boot.js` と最小 `index.html` に分離する。
+   - `HostCaps` へ DOM 型非依存の任意フィールド `readonly audioWorklet?: RtAudioWorkletHost` を追加し、Browser `load()` から `@triad/audio/web` へ Worklet 生成能力を渡せるようにする（Node/Test 環境では `undefined`）。
+5. **5B-D5（`@triad/audio` 独立ワークスペースパッケージ）**:
+   - [AGENTS.md §2](../AGENTS.md)（メディア権限をコンパイラ本体へ内蔵しない）に従い `packages/audio/` を新設する。コア契約 `@triad/audio`（`Audio`, `AudioStream extends AsyncDisposable`, `AudioConfig`, `FakeAudio`）とブラウザ実装 `@triad/audio/web`（`createWebAudio(host)`、`AudioContext`・`OfflineAudioContext`・`AudioWorklet` 両対応）を 5B-1 で実装し、SDL3 実装 `@triad/audio/sdl` は 5B-2 へ送る。
+6. **5B-D6（統合リファレンス `examples/web-synth`）**:
+   - 単独アプリを量産せず、`examples/web-synth/` 1 箇所に Node サーバー（`Net.serve` 静的配信＋`/api/preset` JSON API）と Browser `--mode=app` クライアント（`detmath`・`Ring`・`@triad/audio/web`・`HttpClient.fetch`）を統合し、Node 試験＋Playwright `chromium_headless_shell` E2E で全層結合を検証する。
+
+---
+
+### 7.2 解放 API 統一（§5.1 #5）と `HostCaps.audioWorklet`
+
+#### 7.2.1 `RtAudioBox` / `RtAudioKernel` 一本化対象
+- **`@triad/core` 型定義（[packages/core/src/index.ts:320-381](../packages/core/src/index.ts#L320-L381)）**:
+  - `RtAudioBox<S>` から `free(): void` を削除し、`render(out: Float32Array, frames: usize): void`、`dispose(): void`、`[Symbol.dispose](): void` に一本化する。
+  - `RtAudioKernel<S>` から `render(box: RtAudioBox<S>, out: Float32Array, frames: usize): void` と `free(box: RtAudioBox<S>): void` を削除し、`id`・`renderCAddr`・`init(state: S): RtAudioBox<S>` に整理する。
+  - `Resource<T>`（[L320-L327](../packages/core/src/index.ts#L320-L327)）は `using` 専用（`[Symbol.dispose]()` のみ）として据え置く。
+- **コンパイラ・ランタイム整合**:
+  - [packages/compiler/src/type-analysis.ts:158-159](../packages/compiler/src/type-analysis.ts#L158-L159): `REF_MUTATING_METHODS` 等の `free` エントリを棚卸しし、`RtAudioBox.render` 等必要なミューテーティングメソッドだけを残す。
+  - [packages/compiler/src/emit-c-napi.ts:2461-2462](../packages/compiler/src/emit-c-napi.ts#L2461-L2462): N-API カーネル生成オブジェクトから `render` / `free` プロパティを除去する（ボックス側の `dispose` / `render` を使用）。
+  - [packages/compiler/src/build-common.ts:207-208,241-242](../packages/compiler/src/build-common.ts#L207-L208): `buildNode` / `buildBrowser` 共通カーネルラッパの `kernel.render(box, ...)` / `kernel.free(box)` 委譲を削除する。
+  - [packages/compiler/src/wasm-runtime.ts](../packages/compiler/src/wasm-runtime.ts): L3267 付近の Wasm `RtAudioKernel` オブジェクトから `free(box)` / `render(box, ...)` を除去し、`box.dispose()` / `[Symbol.dispose]()` / `box.render()` に揃える。
+  - [packages/compiler/src/build-browser.ts:117](../packages/compiler/src/build-browser.ts#L117): AudioWorklet クリーンアップ呼び出し `this._box.free()` を `this._box.dispose()` へ更新する。
+  - 既存の `rtAudioKernel` 関連テストで `.free()` / `kernel.render(box, ...)` / `kernel.free(box)` を呼んでいる箇所をすべて `box.dispose()` / `using` / `box.render()` へ一括移行する。
+
+#### 7.2.2 `HostCaps.audioWorklet?: RtAudioWorkletHost`
+- [packages/core/src/index.ts:133](../packages/core/src/index.ts#L133) の `HostCaps` へ任意プロパティ `readonly audioWorklet?: RtAudioWorkletHost` を追加する。
+- `"types": []` 不変条件（無改造 `tsc --noEmit` 互換）を保つため、`RtAudioWorkletHost` やその生成メソッド型には DOM 型（`BaseAudioContext`, `AudioWorkletNode` 等）を一切含めず、`ctx: unknown` と `RtAudioKernel<S>`・`S`・オプションを受ける最小の構造インターフェースとして定義する。
+- Browser `load()`（[packages/compiler/src/build-browser.ts:516-540](../packages/compiler/src/build-browser.ts#L516-L540)）は既存の `browserCorePlugin` / Worklet ランタイム接続（[L573-592](../packages/compiler/src/build-browser.ts#L573-L592)）を `host.audioWorklet` としても注入し、`@triad/audio/web` が `host.audioWorklet` 経由で Compiled Wasm RT カーネルを AudioWorklet 上へマウントできるようにする。Node / テスト環境では `host.audioWorklet` は `undefined` とする。
+
+---
+
+### 7.3 `@triad/std` 5B-1 拡充と汎用 1-TU 外部パッケージ取込
+
+#### 7.3.1 `HttpClient` / `Net` / `FakeNet` / `Url`（`packages/std/`）
+- [packages/std/src/types.ts](../packages/std/src/types.ts) および新規モジュールへ以下を追加する（すべて標準 `Capability` 継承・`"types": []` 準拠、`node:*` 型非露出）：
+  - **`HttpClient extends Capability`**:
+    - `fetch(req: string | HttpRequest): Promise<Result<HttpResponse, IoError>>`
+    - `HttpRequest`: `{ readonly url: string; readonly method?: "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD"; readonly headers?: Readonly<Record<string, string>>; readonly body?: HttpBody }`
+    - `HttpResponse`: `{ readonly status: number; readonly headers: Readonly<Record<string, string>>; readonly body: Uint8Array; text(): string; json<T = unknown>(): Result<T, ParseError> }`（または同等の欠損なし・例外非送出契約）
+    - `HttpBody = string | Uint8Array`
+  - **`Net extends HttpClient`**:
+    - `serve(opts: ServeOptions, handler: (req: IncomingHttpRequest) => HttpResponseInit | Promise<HttpResponseInit>): Result<HttpServer, IoError>`
+    - `HttpServer extends AsyncDisposable`: `readonly port: number`, `readonly url: string`, `close(): Promise<void>`, `[Symbol.asyncDispose](): Promise<void>`
+    - `@triad/std/node`（[packages/std/src/types.ts](../packages/std/src/types.ts) 対比で `node.ts` / `node.d.ts` を拡張）は `node:http` と Web 標準 `fetch` で実装する。
+  - **`FakeNet`**:
+    - `@triad/std` 本体に純 TS 実装として提供（`Net` と `HttpClient` を両方満たすテスト用インメモリ実装。事前登録ルート/ハンドラ応答、リクエスト記録、ローカル `dispatch(req)` 検証、ホストソケット不使用・決定論実行）。
+  - **`Url`**:
+    - 純粋関数モジュール（能力不要・Browser/Node 共用）：`parse(raw: string): Result<UrlParts, ParseError>`、`format(parts: UrlParts): string` 等（相対 URL・クエリパラメータの解決と文字列化）。
+
+#### 7.3.2 `@triad/std/browser`（`packages/std/src/browser.ts` + `browser.d.ts`）
+- [packages/std/package.json](../packages/std/package.json) に `"./browser"` と `"./detmath"` の `exports` を追加する（`"./browser"` の `"types"` は `./src/browser.d.ts` を指し、DOM 型参照を完全に遮断）。
+- `createBrowserStd(host: HostCaps): BrowserStd` を提供し、`{ clock: Clock; random: Random; log: Log; http: HttpClient }` を返す。
+  - `Fs`・`Proc`・`Net.serve` はブラウザ実行環境に存在しないため `BrowserStd` の型自体に含めない。
+  - 実装 `browser.ts` は `performance.now` / `Date.now` / `crypto.getRandomValues` / `console` / `globalThis.fetch` を最小のローカル構造型経由で呼び出し、`host.js` と合わせて権限発行源（`CAP_MINTER_NAMES` / `E5003`）と整合させる。
+
+#### 7.3.3 `@triad/std/detmath`（fdlibm `"use rt"` 決定論算術モジュール）
+- 前身 [detmath.szigyr](file:///home/kw4/Work/Projects/Tools/szigyr/packages/std/detmath.szigyr) の fdlibm（IEEE-754 倍精度決定論実装）を、`packages/std/src/detmath.ts` として標準 TS 互換構文へ移植する（モジュール先頭に `"use rt"` を配置）。
+- 初期公開関数群：`sin`, `cos`, `tan`, `atan`, `atan2`, `exp`, `log`, `log10`, `pow`, `tanh`（引数・戻り値は `f64`、純粋・非アロケーション）。
+- `detmath` では TriadScript の「ビジネス境界エラーは `Result`・整数 `/` 禁止」という設計と競合させず、DSP 実数関数の IEEE-754 `NaN` / `±Infinity` 規約を保持することで C バックエンドと Wasm バックエンドのビットレベル再現性とゼロ分岐性能を両立する。
+
+#### 7.3.4 汎用 1-TU 外部 `.ts` パッケージ取り込み（ハードコード排除）
+- 現状の整理対象：
+  - [pkg-resolve.ts:1-265](../packages/compiler/src/pkg-resolve.ts#L1-L265): `@triad/std` / `@triad/std/node` 個別関数に依存する解決ロジックをサブパス汎用解決ヘルパ（`package.json` `exports` の `.ts` / `.d.ts` 解決）へ拡充する。
+  - [ts-host.ts:690-715](../packages/compiler/src/ts-host.ts#L690-L715): `makeVirtualConfigJson` の `fallbackPaths` で `@triad/std/*` や `@triad/audio` / `@triad/audio/*` 等を過剰ハードコードせず汎用的に解決できるよう整理する。
+  - [test-runner.ts:95-160,261-308](../packages/compiler/src/test-runner.ts#L95-L160): 現在 `collectLocalTsGraph` は相対 import（`resolveLocalSpecifier`）のみを 1-TU グラフへ展開し、`resolveBareSpecifierFrom` で見つけた bare package specifier を 1-TU に取り込んでいない。
+- **採用方針**:
+  - `@triad/std/detmath` というパッケージ名をコンパイラへ一切ハードコードしない。
+  - 解決された外部パッケージの `.ts` エントリファイル（相対 import だけでなくワークスペース/`node_modules` 解決された `.ts`）を先読みし、**`"use owned"` または `"use rt"` ディレクティブ（あるいはそれに依存する `strict`/`rt` 宣言）を含む場合のみ**、`collectLocalTsGraph`・ビルドグラフ（`build-common.ts`）・仮想 tsconfig（`ts-host.ts`）が汎用的に 1-TU コンパイル対象へ編入する。
+  - 純粋 `managed` のみの外部 JS/TS パッケージ（`.d.ts` ＋ JS、あるいは `"use owned"` / `"use rt"` を含まないパッケージ）は従来通り外部 JS 境界として扱い、コンパイル不要部分の展開コストを抑える。
+
+---
+
+### 7.4 Browser `--mode=app`
+
+1. **`validateAppMain` の共通化（`E2014`）**:
+   - 現在 [build-node.ts:195-254](../packages/compiler/src/build-node.ts#L195-L254) にある `validateNodeAppMain` を [build-common.ts](../packages/compiler/src/build-common.ts) へ抽出し、`validateAppMain` として Node / Browser `--mode=app` の双方から共通利用する（`export function main(host?: HostCaps): void | number | Promise<void | number>` 契約および `E2014` 診断統一）。
+2. **生成ファイル構成（[build-browser.ts](../packages/compiler/src/build-browser.ts)）**:
+   - `triad build --target=browser --mode=app -o <dir> <entry.ts>` は以下を出力する：
+     - **`app.js`（副作用なし ES モジュール）**: `export async function load(opts)`（既存の Browser Wasm・Worker・AudioWorklet ランタイムのロードと `createHostCaps` 配線＋`host.audioWorklet` 接続）と、`export async function start(opts)`（`load(opts)` 実行後に `mod.main(host)` を起動し、Promise 解決および数値終了コード・`Trap` 異常系をハンドルする）を export する。`app.js` トップレベルでの自動 `start()` 呼び出しは禁止し、`triad-worker.js` や `AudioWorklet` がモジュールを再ロードしても `main()` が二重起動しないことを保証する。
+     - **`boot.js`**: `import { start } from "./app.js";` を呼び出す極小起動スクリプト（未捕捉エラー / `Trap` / 非ゼロ終了コードをわかりやすくコンソールと DOM へ出力）。
+     - **`index.html`**: `<script type="module" src="./boot.js"></script>` と最小マウント先のみを含む静的 HTML（COI ヘッダなし環境の credit `MessagePort` と COI 有効環境の `SharedArrayBuffer` のどちらでも無変更で起動可能）。
+     - **随伴バイナリ / Worklet / Worker**: 既存 [build-browser.ts:658-690](../packages/compiler/src/build-browser.ts#L658-L690) および [verifyBrowserBundleCleanliness](../packages/compiler/src/build-browser.ts#L224-L240)（Node 組み込み・コンパイラ依存混入ゼロ・`--release` 対応）をそのまま継承する。
+3. **CLI 解除・既存テスト更新**:
+   - [cli.ts:578](../packages/compiler/src/cli.ts#L578) の Browser `--mode=app` 暫定エラーを解除し、`buildBrowser` へ `--mode=app` を渡す。
+   - [stage3-e.test.ts:344](../packages/compiler/test/stage3-e.test.ts#L344) の「`--target=browser --mode=app` が exit 2 を返す」旧アサーションを更新し、Browser `--mode=app` 正常生成（副作用なし `app.js` / `boot.js` / `index.html`）および `main` 欠落時の `E2014` 検証テストを追加する（`--mode=invalid` の exit 2 テストは維持）。
+
+---
+
+### 7.5 `@triad/audio`（`packages/audio/`）
+
+- **パッケージ構成**:
+  - `packages/audio/package.json`（パッケージ名 `@triad/audio`、exports: `.` → `./src/index.ts`, `./web` → `{ types: "./src/web.d.ts", import: "./src/web.ts", default: "./src/web.ts" }`）
+  - `packages/audio/tsconfig.json`（`"types": []` 準拠）
+- **コア契約 `@triad/audio`（`packages/audio/src/index.ts`）**:
+  - `Audio extends Capability`: メディア専用 Capability 型。
+  - `AudioConfig`: `{ readonly sampleRate: number; readonly channels: number; readonly bufferFrames?: number }`
+  - `AudioStream extends AsyncDisposable`: `readonly sampleRate: number`, `readonly channels: number`, `start(): Promise<Result<void, IoError>>`, `stop(): Promise<Result<void, IoError>>`, `close(): Promise<void>`, `[Symbol.asyncDispose](): Promise<void>`（およびストリーム寿命に紐づく `RingTx<M>` / `RtAudioBox<S>` の安全解放統合）。
+  - `FakeAudio`: 実音声デバイスを持たない環境向けの決定的テストダブル（`Audio` 互換＋`renderFrames(frames: number): Float32Array` 等により `triad test --backend=both` や単体テスト上で RT シンセ出力波形・メッセージ反映・`live_allocs === 0` を決定的検証可能）。
+- **Web Audio バックエンド `@triad/audio/web`（`packages/audio/src/web.ts` + `web.d.ts`）**:
+  - `createWebAudio(host: HostCaps, opts?: WebAudioOptions): Audio`（`host.audioWorklet` と `host.js` を利用して `Audio` を構築）。
+  - **`AudioContext`（リアルタイム再生）＋ `OfflineAudioContext`（ヘッドレス自動検証）両対応**: 外部コンテキスト注入（`opts?.context`）を受け付け、Browser の `AudioWorkletNode` と TriadScript Wasm RT カーネル（`RtAudioKernel<S>` + `RingTx<M>`）を接続する。`web.d.ts` は DOM 型を含まず `"types": []` 下の `tsc --noEmit` で赤波線ゼロを維持する。
+
+---
+
+### 7.6 統合リファレンス `examples/web-synth`
+
+単一ディレクトリ `examples/web-synth/` に、Node バックエンド・Browser フロントエンド・共有 `"use rt"` DSP モジュールをすべて配置し、実運用フローを一気通貫で実証する。
+
+- `examples/web-synth/tsconfig.json`: `"types": []` 準拠、`@triad/core`・`@triad/std`・`@triad/audio` 参照。
+- **共有 / `"use rt"` モジュール**:
+  - `shared.ts`: `SynthPreset` 型や `Url`・`Json` ベースの共通シリアライズヘルパ（Node/Browser 共用）。
+  - `dsp.ts`（`"use rt"`）: `@triad/std/detmath`（`sin` / `tanh` 等）＋ `@triad/core`（`RingRx` / `RtAudioKernel` / 固定配列等）によるポリ/モノラル波形シンセサイザーとソフトクリッパ。
+- **Node サーバー（`server.ts`, `--target=node --mode=app`）**:
+  - `export function main(host: HostCaps): Promise<number>` で `@triad/std/node` の `createNodeStd` を初期化し、`Net.serve` でビルド済み Browser App 静的アセット（`index.html`, `boot.js`, `app.js`, `.wasm`, worklet JS）を配信するとともに、`/api/preset` JSON エンドポイントを提供する（`Url.parse`・`Json`・`Fs` 使用）。
+- **Browser クライアント（`web-main.ts`, `--target=browser --mode=app`）**:
+  - `export async function main(host: HostCaps): Promise<void>` で `createBrowserStd(host)` と `createWebAudio(host)` を初期化。
+  - `http.fetch("/api/preset")` → `Json.parse` で初期プリセットを読み込み、`Audio.open` + `RingTx` で `"use rt"` シンセカーネルを駆動する。
+- **検証テスト**:
+  - `FakeAudio` + `FakeNet` + `detmath` による決定論単体・結合テスト（`triad test --backend=both`）
+  - Node サーバー起動 ＋ Playwright `chromium_headless_shell` による実ブラウザ E2E（プリセット取得 → Offline/Live Web Audio Worklet 波形非ゼロ確認 → `Trap` ゼロ → クリーンシャットダウン）。
+
+---
+
+### 7.7 Stage 5B-1 固有の既知の罠と対策
+
+1. **外部 `.ts` パッケージの 1-TU 取り込みとキャッシュ・診断の整合**:
+   - `pkg-resolve.ts`・`ts-host.ts`・`test-runner.ts`・`build-common.ts` で外部 `.ts`（`"use owned"` / `"use rt"` を含むワークスペース/`node_modules` パッケージ）の解決規則とキャッシュ入力ファイル収集を一致させる。未収集モジュールがあると、`triad check` は通るのに `build`/`test` の C/Wasm コード生成でシンボル欠落が起きる。
+2. **`"types": []` 下への DOM 型 / `node:*` 型の混入防止**:
+   - `packages/std/src/browser.d.ts`、`packages/audio/src/web.d.ts`、`HostCaps.audioWorklet` のいずれも DOM lib（`AudioContext`, `AudioWorkletNode`, `Window`, `Request`, `Response`）や `node:http` 型へ依存させない。標準 JS 型（`Uint8Array`, `Promise`, `Record`, `unknown`）と純 TS 構造インターフェースのみを公開し、`pnpm run typecheck` と `tsc --noEmit`（`"types": []`）の両方で検証する。
+3. **Browser Worklet 再インポート時の二重 `main()` 起動**:
+   - Wasm Worker や `AudioWorkletGlobalScope` 周辺で同一チャンクが再インポートされても副作用が走らないよう、`app.js` は `load`/`start` の export のみに限定し、自動起動を `boot.js` 側へ隔離する。
+4. **`OfflineAudioContext` と実 `AudioContext` におけるヘッドレス AudioWorklet 動作差**:
+   - ヘッドレス Chromium では実 `AudioContext` が自動再生制限により `suspended` のまま時間進行しない場合がある。`@triad/audio/web` は明示的 `OfflineAudioContext` 注入と `context.resume()` ハンドリングの両方を備え、E2E で決定論的なサンプル生成検証を可能にする。
+5. **`Net.serve` 終了ハング（HTTP/1.1 Keep-Alive ソケット）**:
+   - Node の `http.Server.close()` だけでは Keep-Alive 接続の終了待ちで `await using server` やテスト終了がハングしうる。Node 実装の `close()` / `[Symbol.asyncDispose]()` では `server.closeAllConnections?.()` を併用して確実に即時終了させる。
+6. **`detmath` と strict / rt ルール（`E2004` / `E2007` / C・Wasm 数値一致）**:
+   - `fdlibm` 移植では 0 比較の明示化（`E2004`）・整数除算（`E2007`）・`NaN`/`-0`/`±Infinity` の境界挙動を C / Wasm 差動テスト（`triad test --backend=both`）で必ず突合する。
+7. **解放 API 統一（5B-D2）の不完全移行**:
+   - `RtAudioBox.free`・`RtAudioKernel.free`・`RtAudioKernel.render` の削除は `packages/core`・`type-analysis.ts`・`emit-c-napi.ts`・`build-common.ts`・`wasm-runtime.ts`・`build-browser.ts`・テスト群に跨がる。最初のスライス（5B-1a）で型定義・両バックエンド・Browser Worklet・既存テストを同時に更新し旧 API 残存を根絶する。
+
+---
+
+### 7.8 Stage 5B-1 実装スライスと検証基準
+
+| スライス | スコープ | 主な変更・新規ファイル | 完了条件・検証 |
+| --- | --- | --- | --- |
+| **Slice 5B-1a** | 解放 API 統一（5B-D2 / §5.1 #5）＋ `HostCaps.audioWorklet` | `packages/core/src/index.ts`, `type-analysis.ts`, `emit-c-napi.ts`, `build-common.ts`, `wasm-runtime.ts`, `build-browser.ts`, 関連既存テスト | `RtAudioBox.free`/`RtAudioKernel.free`/`RtAudioKernel.render` 撤去完了、`using` / `box.dispose()` / `box.render()` が C・Wasm 両系統で動作、`Resource<T>` の `using` 専用維持、`HostCaps.audioWorklet` 型追加 |
+| **Slice 5B-1b** | `@triad/std` 5B-1 拡充 ＋ 汎用 1-TU 外部 `.ts` パッケージ取込 | `packages/std/{package.json,src/*}` (`HttpClient`, `Net`, `FakeNet`, `Url`, `@triad/std/node` HTTP 実装, `@triad/std/browser` + `browser.d.ts`, `@triad/std/detmath`), `pkg-resolve.ts`, `ts-host.ts`, `test-runner.ts`, `build-common.ts` | `"use rt"` `detmath` の C/Wasm 差動精度・IEEE-754 境界テストパス、外部 `"use rt"`/`"use owned"` パッケージの汎用 1-TU 取り込みテストパス、`Net.serve`/`HttpClient`/`FakeNet`/`Url` 単体テスト、無改造 `"types": []` `tsc` ゼロエラー |
+| **Slice 5B-1c** | Browser `--mode=app` ＋ `packages/audio/`（`@triad/audio`, `@triad/audio/web`, `FakeAudio`） | `build-common.ts`（`validateAppMain`）, `build-node.ts`, `build-browser.ts`, `cli.ts`, `packages/compiler/test/stage3-e.test.ts`, *(新規)* `packages/audio/{package.json,tsconfig.json,src/*}` | `triad build --target=browser --mode=app`（副作用なし `app.js` / `boot.js` / `index.html` / `E2014`）、`FakeAudio` 決定論テスト、Playwright `chromium_headless_shell` での `@triad/audio/web`（`OfflineAudioContext`/`AudioContext`＋COI/非 COI 両環境）検証 |
+| **Slice 5B-1d** | 統合リファレンス `examples/web-synth` ＋ 回帰検証 | *(新規)* `examples/web-synth/{tsconfig.json,shared.ts,dsp.ts,server.ts,web-main.ts,test.ts}` | `tsc -p examples/web-synth/tsconfig.json --noEmit`、`triad check`、`triad test --backend=both`、`triad build --target=node --mode=app --release`、`triad build --target=browser --mode=app --release`、実 Node サーバー ＋ Playwright Chromium E2E 全通過 |
+
+### 完了時検証コマンド（Stage 5B-1 完了時）
+- `pnpm run typecheck`
+- `pnpm run typecheck:sample`
+- `pnpm exec tsc -p examples/gzlog/tsconfig.json --noEmit`
+- `pnpm exec tsc -p examples/web-synth/tsconfig.json --noEmit`
+- `pnpm test`（既存全テスト + Stage 5B-1 新規テスト全件パス）
+- `examples/web-synth` に対する `triad check` / `triad test --backend=both` / `--target=node --mode=app --release` ＋ `--target=browser --mode=app --release` Playwright E2E 検証
