@@ -1,6 +1,6 @@
 // Shared build preparation, IR path relativization, native/Wasm bridge synthesis,
 // managed graph emission, and staged output installation for Node & Browser targets.
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { dedupeDiagnostics, type Diagnostic } from "./diagnostics.ts";
@@ -27,6 +27,8 @@ import {
   createTsSession,
   resolveTriadCoreEntry,
   resolveTriadCoreInternalEntry,
+  resolveTriadStdEntry,
+  resolveTriadStdNodeEntry,
   safeRealpath,
   type TsHostSession,
 } from "./ts-host.ts";
@@ -34,7 +36,7 @@ import { buildWasmBinary, type BuildWasmOptions } from "./wasm-build.ts";
 
 export type BuildTarget = "node" | "browser";
 export type BuildBackend = "c" | "wasm";
-export type BuildMode = "lib";
+export type BuildMode = "lib" | "app";
 
 export interface BuildProjectOptions {
   readonly entryFile: string;
@@ -77,6 +79,8 @@ export type PreparedBuildReady = {
   readonly isolateEntryNamesByFile: ReadonlyMap<string, ReadonlySet<string>>;
   readonly coreEntry: string;
   readonly coreInternalEntry: string;
+  readonly stdEntry: string;
+  readonly stdNodeEntry: string;
   readonly wasmRtEntry: string;
   readonly provedEliminated: number | undefined;
   readonly proveResult: ProveResult | undefined;
@@ -316,6 +320,8 @@ export function emitBuildManagedGraph(params: {
       resolveImport(spec, fromFile) {
         if (spec === "@triad/core") return "@triad/core";
         if (spec === "@triad/core/internal") return "@triad/core/internal";
+        if (spec === "@triad/std") return "@triad/std";
+        if (spec === "@triad/std/node") return "@triad/std/node";
         const local = resolveLocalSpecifier(spec, fromFile);
         if (local) {
           if (local.kind === "local-ts") {
@@ -426,6 +432,8 @@ export async function prepareBuildContext(
     isolateEntryNamesByFile: collectIsolateEntryNamesByFile(graphFiles, checked.strictByFile),
     coreEntry: resolveTriadCoreEntry(rootDir),
     coreInternalEntry: resolveTriadCoreInternalEntry(rootDir),
+    stdEntry: resolveTriadStdEntry(rootDir),
+    stdNodeEntry: resolveTriadStdNodeEntry(rootDir),
     wasmRtEntry: resolveWasmRuntimeEntry(),
     provedEliminated,
     proveResult,
@@ -435,7 +443,7 @@ export async function prepareBuildContext(
 /** Copies staged build outputs into `outDir` only after all build & cleanliness checks pass; cleans up partial writes on copy failure. */
 export function installBuildOutputs(
   outDir: string,
-  staged: readonly { readonly src: string; readonly name: string }[],
+  staged: readonly { readonly src: string; readonly name: string; readonly mode?: number }[],
 ): string[] {
   mkdirSync(outDir, { recursive: true });
   const outputs: string[] = [];
@@ -443,6 +451,9 @@ export function installBuildOutputs(
     for (const item of staged) {
       const dest = join(outDir, item.name);
       copyFileSync(item.src, dest);
+      if (item.mode !== undefined) {
+        chmodSync(dest, item.mode);
+      }
       outputs.push(dest);
     }
     return outputs;
@@ -540,7 +551,7 @@ export async function runWithBuildTempDir(
     readonly prep: PreparedBuildReady;
     readonly tmpDir: string;
     readonly stageDir: string;
-    readonly staged: { readonly src: string; readonly name: string }[];
+    readonly staged: { readonly src: string; readonly name: string; readonly mode?: number }[];
   }) => Promise<BuildProjectResult>,
 ): Promise<BuildProjectResult> {
   const ownSession = opts.session === undefined;

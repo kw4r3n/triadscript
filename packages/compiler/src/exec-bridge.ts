@@ -6,7 +6,13 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 import { build, buildSync } from "esbuild";
 import { isTriadTsFile } from "./ast-utils.ts";
-import { isInsideNodeModules, resolveTriadCoreEntry, resolveTriadCoreInternalEntry } from "./ts-host.ts";
+import {
+  isInsideNodeModules,
+  resolveTriadCoreEntry,
+  resolveTriadCoreInternalEntry,
+  resolveTriadStdEntry,
+  resolveTriadStdNodeEntry,
+} from "./ts-host.ts";
 
 const TEST_BRIDGE_EXPORTS: readonly [string, string][] = [
   ["checkSliceOverlap", "triad.checkSliceOverlap"],
@@ -287,21 +293,34 @@ export function transpileIfNodeModulesTs(
   outFileName: string,
   platform: "node" | "neutral",
   tmpDir: string,
+  externalPaths?: Readonly<Record<string, string>>,
 ): string {
   if (!isTriadTsFile(entryPath) || !isInsideNodeModules(entryPath)) {
     return pathToFileURL(entryPath).href;
   }
+  const extKeys = externalPaths ? Object.keys(externalPaths) : [];
   const built = buildSync({
     entryPoints: [entryPath],
     bundle: true,
     format: "esm",
     target: "es2024",
     platform,
+    ...(extKeys.length > 0 ? { external: ["node:*", ...extKeys] } : {}),
     write: false,
     logLevel: "silent",
   });
+  let code = built.outputFiles[0]!.text;
+  if (externalPaths && extKeys.length > 0) {
+    code = code.replace(
+      /^((?:import|export)\b[^;"']*?\bfrom\s*|import\s*)(["'])([^"']+)\2/gm,
+      (full, prefix: string, quote: string, spec: string) => {
+        const mapped = externalPaths[spec];
+        return mapped !== undefined ? `${prefix}${quote}${mapped}${quote}` : full;
+      },
+    );
+  }
   const outPath = join(tmpDir, outFileName);
-  writeFileSync(outPath, built.outputFiles[0]!.text, "utf8");
+  writeFileSync(outPath, code, "utf8");
   return pathToFileURL(outPath).href;
 }
 
@@ -361,23 +380,40 @@ export async function bundleTempCoreSibling(
   return outPath;
 }
 
-/** Stages `@triad/core` and `@triad/core/internal` entry URLs for temporary worker execution. */
+/** Stages `@triad/core`, `@triad/core/internal`, `@triad/std`, and `@triad/std/node` entry URLs for temporary worker execution. */
 export function prepareTempCoreModules(
   baseDir: string,
   tmpDir: string,
-): { readonly coreUrl: string; readonly coreInternalUrl: string } {
+): {
+  readonly coreUrl: string;
+  readonly coreInternalUrl: string;
+  readonly stdUrl: string;
+  readonly stdNodeUrl: string;
+} {
   const coreEntry = resolveTriadCoreEntry(baseDir);
   const coreInternalEntry = resolveTriadCoreInternalEntry(baseDir);
+  const stdEntry = resolveTriadStdEntry(baseDir);
+  const stdNodeEntry = resolveTriadStdNodeEntry(baseDir);
   // Node forbids native TS type stripping under node_modules; transpile .ts entries into tmpDir.
-  return {
-    coreUrl: transpileIfNodeModulesTs(coreEntry, "__triad_core.mjs", "node", tmpDir),
-    coreInternalUrl: transpileIfNodeModulesTs(
-      coreInternalEntry,
-      "__triad_core_internal.mjs",
-      "node",
-      tmpDir,
-    ),
-  };
+  const coreUrl = transpileIfNodeModulesTs(coreEntry, "__triad_core.mjs", "node", tmpDir);
+  const coreInternalUrl = transpileIfNodeModulesTs(
+    coreInternalEntry,
+    "__triad_core_internal.mjs",
+    "node",
+    tmpDir,
+  );
+  const stdUrl = existsSync(stdEntry)
+    ? transpileIfNodeModulesTs(stdEntry, "__triad_std.mjs", "node", tmpDir, {
+        "@triad/core": coreUrl,
+      })
+    : pathToFileURL(stdEntry).href;
+  const stdNodeUrl = existsSync(stdNodeEntry)
+    ? transpileIfNodeModulesTs(stdNodeEntry, "__triad_std_node.mjs", "node", tmpDir, {
+        "@triad/core": coreUrl,
+        "@triad/std": stdUrl,
+      })
+    : pathToFileURL(stdNodeEntry).href;
+  return { coreUrl, coreInternalUrl, stdUrl, stdNodeUrl };
 }
 
 export interface WorkerChannel<TReply, TCmd = never> {

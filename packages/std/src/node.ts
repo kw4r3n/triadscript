@@ -42,10 +42,17 @@ const MAX_TIMEOUT_MS = 2_147_483_647;
 let atomicTempSeq = 0;
 
 function assertValidJs(js: Js, caller: string): void {
+  const rec = js as {
+    readonly __triadJs?: unknown;
+    readonly try?: unknown;
+    readonly tryAsync?: unknown;
+  };
   if (
     !js ||
     typeof js !== "object" ||
-    (js as { readonly __triadJs?: unknown }).__triadJs !== true
+    rec.__triadJs !== true ||
+    typeof rec.try !== "function" ||
+    typeof rec.tryAsync !== "function"
   ) {
     trap("T003", `${caller}: expected valid Js capability`);
   }

@@ -50,7 +50,7 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     "P1",
     "Type assertion ('as' / '<T>') is not allowed",
     "Unchecked TypeScript type assertions ('as T' and '<T>expr') bypass static type soundness ('as const' is allowed).",
-    "Use type narrowing, validated parsers (e.g. Json.parse), numeric helpers (i32/f32/i64), or 'as const' for literal readonly inference.",
+    "Use type narrowing, validated parsers (e.g. Json.parse from @triad/std), numeric helpers (i32/f32/i64), or 'as const' for literal readonly inference.",
     {
       as: "Remove 'as T' and narrow via control flow, type predicates, or validated constructors ('as const' is allowed).",
       "angle-bracket": "Remove '<T>expr' and use type narrowing or explicit type annotations.",
@@ -164,6 +164,13 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     "Invalid RT audio kernel signature",
     "'rtAudioKernel<S>(render)' requires a non-generic top-level safe '\"use rt\"' function '(state: Mut<S> | S, out: Mut<Slice<f32>>, frames: usize) => void' where 'S' is Native & Send without raw pointers, CHandle, ArenaBuf, or owned Result.",
     "Use a top-level safe '\"use rt\"' render function with a Native & Send state type 'S'.",
+  ),
+  e(
+    "E2014",
+    "P2",
+    "Invalid '--mode=app' entrypoint 'main'",
+    "'triad build --target=node --mode=app' and 'triad run' require the entry file to export a callable 'main' function accepting 0..1 parameters compatible with 'HostCaps' and returning 'void | number | Promise<void | number>'.",
+    "Export 'export function main(host: HostCaps): number | void' (or 'async function main(...)') from the entry file.",
   ),
 
   // P3 Ownership & Borrowing
@@ -333,7 +340,7 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     "P2",
     "Ambient or non-deterministic global used",
     "Direct value-position access to ambient/non-deterministic globals (e.g. console, Date, Math.random, JSON.parse, fetch, process) bypasses explicit capability passing.",
-    "Pass explicit Capability parameters (or use validated APIs such as Json.parse).",
+    "Pass explicit Capability parameters (or use validated APIs such as Json.parse from @triad/std).",
   ),
   e(
     "E5002",

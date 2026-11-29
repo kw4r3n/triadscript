@@ -408,25 +408,6 @@ export const Result = {
   },
 };
 
-// shortcut: Json lives in @triad/core until @triad/std is split out in Stage 5.
-export interface JsonError {
-  readonly code: string;
-  readonly message: string;
-}
-
-export const Json = {
-  parse(s: string): Result<unknown, JsonError> {
-    try {
-      return Result.ok(JSON.parse(s));
-    } catch (e) {
-      return Result.err({
-        code: e instanceof Error ? e.name : "SyntaxError",
-        message: e instanceof Error ? e.message : String(e),
-      });
-    }
-  },
-};
-
 export function requires(cond: boolean, pos?: Pos): void {
   if (!cond) {
     trap("T004", "requires violated", pos);

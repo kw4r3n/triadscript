@@ -32,6 +32,8 @@ import {
   SyntaxKind,
   resolveTriadCoreEntry,
   resolveTriadCoreInternalEntry,
+  resolveTriadStdEntry,
+  resolveTriadStdNodeEntry,
   safeRealpath,
   type Node,
   type SourceFile,
@@ -67,6 +69,10 @@ export interface EmitManagedOptions {
   readonly coreSpecifier?: string;
   /** Module specifier/URL for `@triad/core/internal` (defaults to project `node_modules/@triad/core/internal` or bundled fallback). */
   readonly coreInternalSpecifier?: string;
+  /** Module specifier/URL for `@triad/std` (defaults to project `node_modules/@triad/std` or bundled fallback). */
+  readonly stdSpecifier?: string;
+  /** Module specifier/URL for `@triad/std/node` (defaults to project `node_modules/@triad/std/node` or bundled fallback). */
+  readonly stdNodeSpecifier?: string;
   /** Optional hook to rewrite import/export module specifiers. */
   readonly resolveImport?: (specifier: string, fromFile: string) => string | undefined;
   /** Sourcemap generation mode passed to esbuild (defaults to `true`, producing `.map`). */
@@ -588,6 +594,10 @@ export function emitManagedJs(
   const coreInternalSpecifier =
     opts?.coreInternalSpecifier ??
     pathToFileURL(resolveTriadCoreInternalEntry(dirname(absFile))).href;
+  const stdSpecifier =
+    opts?.stdSpecifier ?? pathToFileURL(resolveTriadStdEntry(dirname(absFile))).href;
+  const stdNodeSpecifier =
+    opts?.stdNodeSpecifier ?? pathToFileURL(resolveTriadStdNodeEntry(dirname(absFile))).href;
 
   const rtId = pickUniquePrefix(sf.text, "__triad_rt");
   const rtInternalId = pickUniquePrefix(sf.text, "__triad_rti");
@@ -684,6 +694,10 @@ export function emitManagedJs(
     }
     if (raw === "@triad/core") {
       specifierRewrites.set(lit, coreSpecifier);
+    } else if (raw === "@triad/std") {
+      specifierRewrites.set(lit, stdSpecifier);
+    } else if (raw === "@triad/std/node") {
+      specifierRewrites.set(lit, stdNodeSpecifier);
     }
   };
 

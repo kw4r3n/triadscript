@@ -52,6 +52,8 @@ import {
   SyntaxKind,
   createTsSession,
   resolvePackageEntryFile,
+  resolveTriadStdEntry,
+  resolveTriadStdNodeEntry,
   safeRealpath,
   type Node,
   type SourceFile,
@@ -550,6 +552,8 @@ export interface TempManagedGraphEmitOptions {
   readonly ir: ReturnType<typeof lowerCheckedProgramToIr>;
   readonly coreUrl: string;
   readonly coreInternalUrl: string;
+  readonly stdUrl?: string;
+  readonly stdNodeUrl?: string;
   readonly nativeUrl: string | undefined;
   readonly sourcemap: "inline" | false;
   readonly shouldIncludeTests: (absF: string, realF: string) => boolean;
@@ -573,12 +577,32 @@ export function emitTempManagedGraph(opts: TempManagedGraphEmitOptions): {
     ir,
     coreUrl,
     coreInternalUrl,
+    stdUrl,
+    stdNodeUrl,
     nativeUrl,
     sourcemap,
     shouldIncludeTests,
     getDisplayFile,
     getExtraEmitOptions,
   } = opts;
+  const fallbackBaseDir = graphFiles.length > 0 ? dirname(resolve(graphFiles[0]!)) : tmpDir;
+  const fallbackStdEntry = resolveTriadStdEntry(fallbackBaseDir);
+  const fallbackStdNodeEntry = resolveTriadStdNodeEntry(fallbackBaseDir);
+  const resolvedStdUrl =
+    stdUrl ??
+    (existsSync(fallbackStdEntry)
+      ? transpileIfNodeModulesTs(fallbackStdEntry, "__triad_std.mjs", "node", tmpDir, {
+          "@triad/core": coreUrl,
+        })
+      : pathToFileURL(fallbackStdEntry).href);
+  const resolvedStdNodeUrl =
+    stdNodeUrl ??
+    (existsSync(fallbackStdNodeEntry)
+      ? transpileIfNodeModulesTs(fallbackStdNodeEntry, "__triad_std_node.mjs", "node", tmpDir, {
+          "@triad/core": coreUrl,
+          "@triad/std": resolvedStdUrl,
+        })
+      : pathToFileURL(fallbackStdNodeEntry).href);
   const outUrlByFile = new Map<string, string>();
   const outPathByFile = new Map<string, string>();
   const canonicalToGraph = new Map<string, string>();
@@ -602,6 +626,8 @@ export function emitTempManagedGraph(opts: TempManagedGraphEmitOptions): {
       displayFile: getDisplayFile(f, realF),
       coreSpecifier: coreUrl,
       coreInternalSpecifier: coreInternalUrl,
+      stdSpecifier: resolvedStdUrl,
+      stdNodeSpecifier: resolvedStdNodeUrl,
       sourcemap,
       ...(nativeUrl
         ? {
@@ -616,6 +642,8 @@ export function emitTempManagedGraph(opts: TempManagedGraphEmitOptions): {
       resolveImport(spec, fromFile) {
         if (spec === "@triad/core") return coreUrl;
         if (spec === "@triad/core/internal") return coreInternalUrl;
+        if (spec === "@triad/std") return resolvedStdUrl;
+        if (spec === "@triad/std/node") return resolvedStdNodeUrl;
         const local = resolveLocalSpecifier(spec, fromFile, session);
         if (local) {
           if (local.kind === "local-ts") {
@@ -707,7 +735,10 @@ async function runTestFileNow(
     const runSingleBackend = async (mode: "js" | "c" | "wasm"): Promise<BackendTestRun> => {
       const tmpDir = mkdtempSync(join(tmpdir(), `triad-test-${mode}-`));
       try {
-        const { coreUrl, coreInternalUrl } = prepareTempCoreModules(dirname(absEntry), tmpDir);
+        const { coreUrl, coreInternalUrl, stdUrl, stdNodeUrl } = prepareTempCoreModules(
+          dirname(absEntry),
+          tmpDir,
+        );
         const workerPath = join(tmpDir, "__triad_worker.mjs");
         writeFileSync(workerPath, renderNodeWorkerBootstrapModule(coreUrl, coreInternalUrl), "utf8");
         const workerUrl = pathToFileURL(workerPath).href;
@@ -778,6 +809,8 @@ async function runTestFileNow(
           ir,
           coreUrl,
           coreInternalUrl,
+          stdUrl,
+          stdNodeUrl,
           nativeUrl,
           sourcemap: "inline",
           shouldIncludeTests: (f, realF) => (all ? !canonicalSkip.has(realF) : f === absEntry),

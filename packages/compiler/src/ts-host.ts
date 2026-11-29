@@ -5,11 +5,17 @@ import { safeRealpath } from "./build-cache.ts";
 import {
   BUNDLED_CORE_ENTRY,
   BUNDLED_CORE_INTERNAL_ENTRY,
+  BUNDLED_STD_ENTRY,
+  BUNDLED_STD_NODE_ENTRY,
+  BUNDLED_STD_NODE_TYPES,
   checkIsTriadCorePath,
   hasInstalledTriadCore,
+  hasInstalledTriadStd,
   resolvePackageEntryFile,
   resolveTriadCoreEntry,
   resolveTriadCoreInternalEntry,
+  resolveTriadStdEntry,
+  resolveTriadStdNodeEntry,
 } from "./pkg-resolve.ts";
 import {
   API,
@@ -98,9 +104,14 @@ export function isInsideNodeModules(p: string): boolean {
 export {
   BUNDLED_CORE_ENTRY,
   BUNDLED_CORE_INTERNAL_ENTRY,
+  BUNDLED_STD_ENTRY,
+  BUNDLED_STD_NODE_ENTRY,
+  BUNDLED_STD_NODE_TYPES,
   resolvePackageEntryFile,
   resolveTriadCoreEntry,
   resolveTriadCoreInternalEntry,
+  resolveTriadStdEntry,
+  resolveTriadStdNodeEntry,
 };
 
 export interface TsDiag {
@@ -141,6 +152,7 @@ export interface TsProjectHost {
   isPureDefaultLibrarySymbol(sym: TsSymbol | undefined): boolean;
   hasDefaultLibraryDeclaration(sym: TsSymbol | undefined): boolean;
   isTriadCorePath(filePath: string): boolean;
+  getHostCapsType(): Type | undefined;
   isErrorType(t: Type): boolean;
   isAnyType(t: Type): boolean;
   isUnknownType(t: Type): boolean;
@@ -195,10 +207,6 @@ function findNearestTsconfig(
     if (parent === cur) return undefined;
     cur = parent;
   }
-}
-
-function hasInstalledCore(startDir: string): boolean {
-  return hasInstalledTriadCore(startDir);
 }
 
 function findOptionRange(configText: string | undefined, optionKey: string): Range {
@@ -623,6 +631,24 @@ function buildProjectHost(
     isPureDefaultLibrarySymbol,
     hasDefaultLibraryDeclaration,
     isTriadCorePath: (p) => checkIsTriadCorePath(p, corePathCache),
+    getHostCapsType() {
+      assertActive();
+      for (const name of program.getSourceFileNames()) {
+        if (!checkIsTriadCorePath(name, corePathCache)) continue;
+        const real = safeRealpath(name);
+        if (real.endsWith("internal.ts") || real.endsWith("internal.js") || real.endsWith("internal.d.ts")) {
+          continue;
+        }
+        const coreSf = program.getSourceFile(name);
+        const modSym = coreSf ? getSymbolAtLocation(coreSf) : undefined;
+        const hcSym = modSym ? checker.getMemberInModuleExports(modSym, "HostCaps") : undefined;
+        if (hcSym) {
+          const t = checker.getDeclaredTypeOfSymbol(hcSym);
+          if (t && !isErrorType(t)) return t;
+        }
+      }
+      return undefined;
+    },
     isErrorType: (t) => isErrorType(t),
     isAnyType,
     isUnknownType: (t) => (t.flags & TypeFlags.Unknown) !== 0,
@@ -662,7 +688,14 @@ function buildProjectHost(
 }
 
 function makeVirtualConfigJson(dir: string, files: ReadonlySet<string>): string {
-  const needsFallback = !hasInstalledCore(dir);
+  const fallbackPaths: Record<string, string[]> = {};
+  if (!hasInstalledTriadCore(dir)) {
+    fallbackPaths["@triad/core"] = [BUNDLED_CORE_ENTRY];
+  }
+  if (!hasInstalledTriadStd(dir)) {
+    fallbackPaths["@triad/std"] = [BUNDLED_STD_ENTRY];
+    fallbackPaths["@triad/std/node"] = [BUNDLED_STD_NODE_TYPES];
+  }
   const compilerOptions: Record<string, unknown> = {
     target: "ES2024",
     lib: ["ES2024", "ESNext.Disposable"],
@@ -674,7 +707,7 @@ function makeVirtualConfigJson(dir: string, files: ReadonlySet<string>): string 
     allowImportingTsExtensions: true,
     noEmit: true,
     types: [],
-    ...(needsFallback ? { paths: { "@triad/core": [BUNDLED_CORE_ENTRY] } } : {}),
+    ...(Object.keys(fallbackPaths).length > 0 ? { paths: fallbackPaths } : {}),
   };
   return JSON.stringify(
     {
