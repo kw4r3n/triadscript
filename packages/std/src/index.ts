@@ -1,0 +1,30 @@
+export type {
+  Clock,
+  DirEntry,
+  FileStat,
+  Fs,
+  FsEntryKind,
+  IoError,
+  JsonError,
+  Log,
+  Proc,
+  ProcOptions,
+  ProcOutput,
+  Random,
+} from "./types.ts";
+export { Json } from "./json.ts";
+export {
+  FakeClock,
+  FakeFs,
+  FakeProc,
+  MemoryLog,
+  SeededRandom,
+  createFakeStd,
+  type FakeFsOptions,
+  type FakeProcCall,
+  type FakeProcHandler,
+  type FakeProcOptions,
+  type FakeStdCaps,
+  type FakeStdOptions,
+  type LogEntry,
+} from "./fake.ts";

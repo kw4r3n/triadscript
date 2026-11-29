@@ -1,0 +1,16 @@
+{
+  "name": "@triad/std",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@triad/core": "workspace:*"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./node": {
+      "types": "./src/node.d.ts",
+      "default": "./src/node.ts"
+    }
+  }
+}
