@@ -7,6 +7,7 @@ import {
   FUNCTION_LIKE_SCOPE_KINDS,
   forEachBoundIdentifier,
   isAsyncFn,
+  rangeOfNode,
   unwrapParens,
 } from "./ast-utils.ts";
 import {
@@ -127,11 +128,11 @@ function pickUniquePrefix(text: string, base = "__triad_rt"): string {
   return `${base}_${i}`;
 }
 
-function exprReferencesAnyName(node: Node, names: ReadonlySet<string>): boolean {
-  if (names.size === 0) return false;
+function exprReferencesIdent(node: Node, target: ReadonlySet<string> | string): boolean {
+  if (typeof target !== "string" && target.size === 0) return false;
   let found = false;
   const walk = (n: Node): void => {
-    if (found) return;
+    if (found || JS_TYPE_ONLY_KINDS.has(n.kind)) return;
     if (n.kind === SyntaxKind.Identifier) {
       const id = n as ts.Identifier;
       const p = id.parent;
@@ -139,7 +140,7 @@ function exprReferencesAnyName(node: Node, names: ReadonlySet<string>): boolean 
         (p?.kind === SyntaxKind.PropertyAccessExpression &&
           (p as ts.PropertyAccessExpression).name === id) ||
         (p?.kind === SyntaxKind.PropertyAssignment && (p as ts.PropertyAssignment).name === id);
-      if (!isMemberName && names.has(id.text)) {
+      if (!isMemberName && (typeof target === "string" ? id.text === target : target.has(id.text))) {
         found = true;
         return;
       }
@@ -439,28 +440,6 @@ function containsAwaitYieldSuperOrArgs(node: Node): boolean {
   return found;
 }
 
-function jsExprReadsIdent(node: Node, name: string): boolean {
-  let found = false;
-  const walk = (n: Node): void => {
-    if (found || JS_TYPE_ONLY_KINDS.has(n.kind)) return;
-    if (n.kind === SyntaxKind.Identifier) {
-      const id = n as ts.Identifier;
-      const p = id.parent;
-      const isMemberName =
-        (p?.kind === SyntaxKind.PropertyAccessExpression &&
-          (p as ts.PropertyAccessExpression).name === id) ||
-        (p?.kind === SyntaxKind.PropertyAssignment && (p as ts.PropertyAssignment).name === id);
-      if (!isMemberName && id.text === name) {
-        found = true;
-        return;
-      }
-    }
-    n.forEachChild(walk);
-  };
-  walk(node);
-  return found;
-}
-
 type JsInitFlow = "read" | "assigned" | "exited" | "escape" | "none";
 
 function jsFlowStmts(stmts: readonly ts.Statement[], name: string): JsInitFlow {
@@ -481,22 +460,22 @@ function jsFlowStmt(s: ts.Statement, name: string): JsInitFlow {
       if (bin.operatorToken.kind === SyntaxKind.EqualsToken) {
         const lhs = unwrapParens(bin.left);
         if (lhs.kind === SyntaxKind.Identifier && (lhs as ts.Identifier).text === name) {
-          return jsExprReadsIdent(bin.right, name) ? "read" : "assigned";
+          return exprReferencesIdent(bin.right, name) ? "read" : "assigned";
         }
       }
     }
-    return jsExprReadsIdent(expr, name) ? "read" : "none";
+    return exprReferencesIdent(expr, name) ? "read" : "none";
   }
   if (s.kind === SyntaxKind.ReturnStatement || s.kind === SyntaxKind.ThrowStatement) {
     const e = (s as ts.ReturnStatement | ts.ThrowStatement).expression;
-    return e && jsExprReadsIdent(e, name) ? "read" : "exited";
+    return e && exprReferencesIdent(e, name) ? "read" : "exited";
   }
   if (s.kind === SyntaxKind.BreakStatement || s.kind === SyntaxKind.ContinueStatement) {
     return "escape";
   }
   if (s.kind === SyntaxKind.IfStatement) {
     const ifs = s as ts.IfStatement;
-    if (jsExprReadsIdent(ifs.expression, name)) return "read";
+    if (exprReferencesIdent(ifs.expression, name)) return "read";
     const t = jsFlowStmt(ifs.thenStatement, name);
     const e = ifs.elseStatement ? jsFlowStmt(ifs.elseStatement, name) : "none";
     if (t === "read" || e === "read") return "read";
@@ -507,7 +486,7 @@ function jsFlowStmt(s: ts.Statement, name: string): JsInitFlow {
     if (t === "exited" && e === "exited") return "exited";
     return "none";
   }
-  return jsExprReadsIdent(s, name) ? "read" : "none";
+  return exprReferencesIdent(s, name) ? "read" : "none";
 }
 
 function unwrapDirectLitTarget(node: Node): Node {
@@ -521,15 +500,6 @@ function unwrapDirectLitTarget(node: Node): Node {
     cur = unwrapParens((cur as ts.AsExpression).expression);
   }
   return cur;
-}
-
-function nodeIrRange(sf: SourceFile, n: Node): IrRange {
-  const s = sf.getLineAndCharacterOfPosition(n.getStart(sf));
-  const e = sf.getLineAndCharacterOfPosition(n.getEnd());
-  return {
-    start: { line: s.line + 1, col: s.character + 1 },
-    end: { line: e.line + 1, col: e.character + 1 },
-  };
 }
 
 /** Transforms contracts (`requires`/`ensures`/`invariant`), `panic`, `test`, `Test` positions, and module specifiers, then emits ESM JS via `esbuild.transformSync`. */
@@ -747,16 +717,22 @@ export function emitManagedJs(
     walkRet(body);
   };
 
-  // shortcut: labelled `continue label;` targeting an outer `for-of`/`for-in` with invariants is not rewritten.
   const registerContinuesInIterLoop = (
+    loopNode: ts.ForOfStatement | ts.ForInStatement,
     body: ts.Block,
     entries: readonly InvariantEntry[],
   ): void => {
+    const ownLabels = new Set<string>();
+    let cur: Node | undefined = loopNode.parent;
+    while (cur?.kind === SyntaxKind.LabeledStatement) {
+      ownLabels.add((cur as ts.LabeledStatement).label.text);
+      cur = cur.parent;
+    }
     const walkCont = (n: Node, loopDepth: number): void => {
       if (n !== body && FUNCTION_LIKE_SCOPE_KINDS.has(n.kind)) return;
       if (n.kind === SyntaxKind.ContinueStatement) {
         const cont = n as ts.ContinueStatement;
-        if (cont.label === undefined && loopDepth === 0) {
+        if (cont.label === undefined ? loopDepth === 0 : ownLabels.has(cont.label.text)) {
           continueRewrites.set(cont, entries);
         }
         return;
@@ -982,10 +958,10 @@ export function emitManagedJs(
                   boundNames.add((initInner as ts.Identifier).text);
                 }
               }
-              const preEntries = entries.filter((e) => !exprReferencesAnyName(e.condExpr, boundNames));
+              const preEntries = entries.filter((e) => !exprReferencesIdent(e.condExpr, boundNames));
               for (const e of entries) loopInvStmtRewrites.set(e.stmt, e);
               loopBodyEndInvs.set(body, entries);
-              registerContinuesInIterLoop(body, entries);
+              registerContinuesInIterLoop(fi, body, entries);
               if (preEntries.length > 0) {
                 let wrapTarget: Node = fi;
                 while (wrapTarget.parent?.kind === SyntaxKind.LabeledStatement) {
@@ -1171,6 +1147,7 @@ export function emitManagedJs(
       "Resource",
       "Port",
       "Ptr",
+      "RtAudioBox",
     ]);
     const isNativeOwnedType = (t: Type | undefined, seen = new Set<number>()): boolean => {
       if (!t || seen.has(t.id)) return false;
@@ -1477,12 +1454,12 @@ export function emitManagedJs(
           return;
         }
 
-        if (n.kind === SyntaxKind.PropertyAssignment) {
-          const pa = n as ts.PropertyAssignment;
-          if (pa.name.kind === SyntaxKind.ComputedPropertyName) {
-            visit((pa.name as ts.ComputedPropertyName).expression);
+        if (n.kind === SyntaxKind.PropertyAssignment || n.kind === SyntaxKind.PropertyDeclaration) {
+          const prop = n as ts.PropertyAssignment | ts.PropertyDeclaration;
+          if (prop.name.kind === SyntaxKind.ComputedPropertyName) {
+            visit((prop.name as ts.ComputedPropertyName).expression);
           }
-          visit(pa.initializer);
+          if (prop.initializer) visit(prop.initializer);
           return;
         }
 
@@ -1585,7 +1562,7 @@ export function emitManagedJs(
                       borrowFlags = strictParamIsBorrow.get((callee as ts.Identifier).text);
                     } else if (callee.kind === SyntaxKind.PropertyAccessExpression) {
                       const pa = callee as ts.PropertyAccessExpression;
-                      if (pa.name.text === "close") {
+                      if (pa.name.text === "close" || pa.name.text === "free") {
                         ownedCheckNodes.push(pa.expression);
                         qType(pa.expression);
                       }
@@ -1668,7 +1645,7 @@ export function emitManagedJs(
               kind: "cond",
               target,
               condExpr: cond,
-              range: nodeIrRange(sf, ce),
+              range: rangeOfNode(sf, ce),
               checkNodes,
             });
           }
@@ -1911,7 +1888,7 @@ export function emitManagedJs(
               (isPureBigIntJsType(lt) && isPureBigIntJsType(rt));
             if (!ok) break;
           }
-          const id = addManagedMutant(c.target, c.op, nodeIrRange(sf, c.bin));
+          const id = addManagedMutant(c.target, c.op, rangeOfNode(sf, c.bin));
           if (id !== undefined) {
             mutBinRewrites.set(
               c.bin,
@@ -1924,7 +1901,7 @@ export function emitManagedJs(
         }
         case "cmp": {
           if (c.discObjs.some((o) => isUnionOrNullishJsType(typeByNode.get(o)))) break;
-          const id = addManagedMutant(c.target, c.op, nodeIrRange(sf, c.bin));
+          const id = addManagedMutant(c.target, c.op, rangeOfNode(sf, c.bin));
           if (id !== undefined) {
             mutBinRewrites.set(c.bin, { id, kind: "helper", helper: c.helper });
           }
@@ -1932,7 +1909,7 @@ export function emitManagedJs(
         }
         case "logic": {
           if (isUnionOrNullishJsType(typeByNode.get(c.leftNode))) break;
-          const id = addManagedMutant(c.target, `${c.origOp} -> ${c.altOp}`, nodeIrRange(sf, c.bin));
+          const id = addManagedMutant(c.target, `${c.origOp} -> ${c.altOp}`, rangeOfNode(sf, c.bin));
           if (id !== undefined) {
             mutBinRewrites.set(c.bin, {
               id,
@@ -1953,7 +1930,7 @@ export function emitManagedJs(
           break;
         }
         case "lit": {
-          const id = addManagedMutant(c.target, c.op, nodeIrRange(sf, c.node));
+          const id = addManagedMutant(c.target, c.op, rangeOfNode(sf, c.node));
           if (id !== undefined) {
             mutLitRewrites.set(c.node, { id, alt: c.alt });
           }
@@ -1969,7 +1946,7 @@ export function emitManagedJs(
             }
           }
           if (c.ownedCheckNodes.some((node) => isNativeOwnedType(typeByNode.get(node)))) break;
-          const id = addManagedMutant(c.target, "delete-stmt", nodeIrRange(sf, c.stmt), true);
+          const id = addManagedMutant(c.target, "delete-stmt", rangeOfNode(sf, c.stmt), true);
           if (id !== undefined) {
             mutStmtDeletes.set(c.stmt, id);
           }
@@ -2098,18 +2075,24 @@ export function emitManagedJs(
     }
 
     const callee = unwrapParens(call.expression);
+    const callQdot = call.questionDotToken ? "?." : "";
     if (callee.kind === SyntaxKind.PropertyAccessExpression) {
       const pa = callee as ts.PropertyAccessExpression;
       const recv = unwrapParens(pa.expression);
       const propText = sf.text.slice(pa.name.getStart(sf), pa.name.getEnd());
       if (recv.kind === SyntaxKind.SuperKeyword) {
         const valTail = argValues.length > 0 ? `, ${argValues.join(", ")}` : "";
-        return `${natId}.run((${paramNames.join(", ")}) => (${checksPrefix}super.${propText}(${argsJoined}))${valTail})`;
+        return `${natId}.run((${paramNames.join(", ")}) => (${checksPrefix}super.${propText}${callQdot}(${argsJoined}))${valTail})`;
       }
       const recvParam = `${natId}_c${id}_r`;
       const allParams = [recvParam, ...paramNames].join(", ");
       const allValues = [renderNode(pa.expression), ...argValues].join(", ");
-      return `${natId}.run((${allParams}) => (${checksPrefix}${recvParam}.${propText}(${argsJoined})), ${allValues})`;
+      const paQdot = pa.questionDotToken ? "?." : ".";
+      const callExpr =
+        pa.questionDotToken
+          ? `(${recvParam} == null ? undefined : (${checksPrefix}${recvParam}.${propText}${callQdot}(${argsJoined})))`
+          : `(${checksPrefix}${recvParam}${paQdot}${propText}${callQdot}(${argsJoined}))`;
+      return `${natId}.run((${allParams}) => ${callExpr}, ${allValues})`;
     }
 
     if (callee.kind === SyntaxKind.ElementAccessExpression) {
@@ -2119,7 +2102,7 @@ export function emitManagedJs(
       if (recv.kind === SyntaxKind.SuperKeyword) {
         const allParams = [keyParam, ...paramNames].join(", ");
         const allValues = [renderNode(ea.argumentExpression), ...argValues].join(", ");
-        return `${natId}.run((${allParams}) => (${checksPrefix}super[${keyParam}](${argsJoined})), ${allValues})`;
+        return `${natId}.run((${allParams}) => (${checksPrefix}super[${keyParam}]${callQdot}(${argsJoined})), ${allValues})`;
       }
       const recvParam = `${natId}_c${id}_r`;
       const allParams = [recvParam, keyParam, ...paramNames].join(", ");
@@ -2128,13 +2111,19 @@ export function emitManagedJs(
         renderNode(ea.argumentExpression),
         ...argValues,
       ].join(", ");
-      return `${natId}.run((${allParams}) => (${checksPrefix}${recvParam}[${keyParam}](${argsJoined})), ${allValues})`;
+      const callExpr = ea.questionDotToken
+        ? `(${recvParam} == null ? undefined : (${checksPrefix}${recvParam}[${keyParam}]${callQdot}(${argsJoined})))`
+        : `(${checksPrefix}${recvParam}[${keyParam}]${callQdot}(${argsJoined}))`;
+      return `${natId}.run((${allParams}) => ${callExpr}, ${allValues})`;
     }
 
     const fnParam = `${natId}_c${id}_f`;
     const allParams = [fnParam, ...paramNames].join(", ");
     const allValues = [renderNode(call.expression), ...argValues].join(", ");
-    return `${natId}.run((${allParams}) => (${checksPrefix}${fnParam}(${argsJoined})), ${allValues})`;
+    const callExpr = call.questionDotToken
+      ? `(${fnParam} == null ? undefined : (${checksPrefix}${fnParam}(${argsJoined})))`
+      : `(${checksPrefix}${fnParam}(${argsJoined}))`;
+    return `${natId}.run((${allParams}) => ${callExpr}, ${allValues})`;
   };
 
   const spliceChildren = (
@@ -2226,8 +2215,8 @@ export function emitManagedJs(
       return preserveNewlines(
         origText,
         cVar
-          ? `(${natId}.afterAwait(await (${renderNode(ae.expression)}), ${cVar}))`
-          : `(${natId}.afterAwait(await (${renderNode(ae.expression)})))`,
+          ? `${natId}.afterAwait(await (${renderNode(ae.expression)}), ${cVar})`
+          : `${natId}.afterAwait(await (${renderNode(ae.expression)}))`,
       );
     }
     if (
@@ -2279,10 +2268,12 @@ export function emitManagedJs(
       }
     }
     if (n.kind === SyntaxKind.ContinueStatement) {
-      const contInvs = continueRewrites.get(n as ts.ContinueStatement);
+      const cont = n as ts.ContinueStatement;
+      const contInvs = continueRewrites.get(cont);
       if (contInvs) {
         const checks = contInvs.map((e) => `${renderInvCallSingleLine(e)};`).join(" ");
-        return preserveNewlines(origText, `{ ${checks} continue; }`);
+        const stmt = cont.label ? `continue ${cont.label.text};` : "continue;";
+        return preserveNewlines(origText, `{ ${checks} ${stmt} }`);
       }
     }
     if (n.kind === SyntaxKind.CallExpression) {
@@ -2361,32 +2352,37 @@ export function emitManagedJs(
     }
     const mutLit = mutLitRewrites.get(n);
     if (mutLit) {
-      return preserveNewlines(origText, `(${mutId}.lit(${mutLit.id}, ${origText}, ${mutLit.alt}))`);
+      return preserveNewlines(origText, `${mutId}.lit(${mutLit.id}, ${origText}, ${mutLit.alt})`);
     }
     if (n.kind === SyntaxKind.BinaryExpression) {
       const mutBin = mutBinRewrites.get(n as ts.BinaryExpression);
       if (mutBin) {
         const bin = n as ts.BinaryExpression;
         const rStr = renderNode(bin.right);
+        const bareStmtExpr =
+          n.parent?.kind === SyntaxKind.ExpressionStatement && !origText.startsWith("(");
         if (mutBin.kind === "assignHelper") {
-          return preserveNewlines(
-            origText,
-            `(${mutBin.ident} = ${mutId}.${mutBin.helper}(${mutBin.id}, ${mutBin.ident}, (${rStr})))`,
-          );
+          const expr = `${mutBin.ident} = ${mutId}.${mutBin.helper}(${mutBin.id}, ${mutBin.ident}, (${rStr}))`;
+          return preserveNewlines(origText, bareStmtExpr ? expr : `(${expr})`);
         }
         const lStr = renderNode(bin.left);
         if (mutBin.kind === "helper") {
-          return preserveNewlines(origText, `(${mutId}.${mutBin.helper}(${mutBin.id}, (${lStr}), (${rStr})))`);
-        }
-        if (mutBin.directBranch) {
           return preserveNewlines(
             origText,
-            `(${mutId}.hit(${mutBin.id}) ? ((${lStr}) ${mutBin.altOp} (${rStr})) : ((${lStr}) ${mutBin.origOp} (${rStr})))`,
+            `${mutId}.${mutBin.helper}(${mutBin.id}, (${lStr}), (${rStr}))`,
           );
         }
+        if (mutBin.directBranch) {
+          const expr = `${mutId}.hit(${mutBin.id}) ? ((${lStr}) ${mutBin.altOp} (${rStr})) : ((${lStr}) ${mutBin.origOp} (${rStr}))`;
+          return preserveNewlines(origText, bareStmtExpr ? expr : `(${expr})`);
+        }
         const mv = `${mutId}_v`;
-        const cond = mutBin.origOp === "&&" ? `(${mutId}.hit(${mutBin.id}) ? !${mv} : ${mv})` : `(${mutId}.hit(${mutBin.id}) ? ${mv} : !${mv})`;
-        return preserveNewlines(origText, `(((${mv}) => (${cond} ? (${rStr}) : ${mv}))(${lStr}))`);
+        const cond =
+          mutBin.origOp === "&&"
+            ? `(${mutId}.hit(${mutBin.id}) ? !${mv} : ${mv})`
+            : `(${mutId}.hit(${mutBin.id}) ? ${mv} : !${mv})`;
+        const iife = `((${mv}) => (${cond} ? (${rStr}) : ${mv}))(${lStr})`;
+        return preserveNewlines(origText, bareStmtExpr ? `void ${iife}` : `(${iife})`);
       }
     }
     if (n.kind === SyntaxKind.ExpressionStatement) {
@@ -2468,7 +2464,7 @@ export function emitManagedJs(
     const renderedRaw = renderNodeInner(n);
     const mutCondId = mutCondWraps.get(n);
     const rendered =
-      mutCondId !== undefined ? `(${mutId}.cond(${mutCondId}, (${renderedRaw})))` : renderedRaw;
+      mutCondId !== undefined ? `${mutId}.cond(${mutCondId}, (${renderedRaw}))` : renderedRaw;
     const faBodyCtx = forAwaitCtxVar.get(n);
     const faBodyResume = faBodyCtx ? `${natId}.resumeCtx(${faBodyCtx}); ` : "";
     const isFaNonBlock = forAwaitNonBlockBodies.has(n as ts.Statement);

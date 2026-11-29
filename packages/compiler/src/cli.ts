@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// TriadScript CLI (check, test, build, prove, query, explain). Exit codes: 0 ok, 1 compile/test/prove errors, 2 usage / CLI error, 70 internal error.
+// TriadScript CLI (check, test, build, prove, mutate, query, explain, mcp). Exit codes: 0 ok, 1 compile/test/prove/mutate errors, 2 usage / CLI error, 70 internal error.
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -302,7 +302,7 @@ export async function main(
         if (rawMode === "lib") {
           buildMode = "lib";
         } else {
-          throw new CliError(`build: unsupported --mode '${rawMode}' (Stage 3 supports '--mode=lib' only)\n${USAGE}`);
+          throw new CliError(`build: unsupported --mode '${rawMode}' (only '--mode=lib' is supported)\n${USAGE}`);
         }
       }
       if (targets.length !== 1) {

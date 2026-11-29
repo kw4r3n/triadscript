@@ -390,7 +390,8 @@ function shrinkNum(t: GenNumType, v: number | bigint): (number | bigint)[] {
     if (vn < 0) raw.push(-vn);
     if (t === "f64" || t === "f32") {
       if (!Number.isInteger(vn)) raw.push(Math.trunc(vn));
-      raw.push(vn > 0 ? 1 : -1, vn / 2);
+      if (Math.abs(vn) > 1) raw.push(vn > 0 ? 1 : -1);
+      raw.push(vn / 2);
       if (Math.abs(vn) > 1) raw.push(vn > 0 ? vn - 1 : vn + 1);
     } else {
       for (let step = Math.trunc(vn / 2); step !== 0; step = Math.trunc(step / 2)) raw.push(vn - step);
@@ -407,16 +408,20 @@ function shrinkNum(t: GenNumType, v: number | bigint): (number | bigint)[] {
 
 function shrinkStr(s: string): string[] {
   if (!s.length) return [];
+  const chars = Array.from(s);
   const out: string[] = [""];
-  if (s.length > 1) {
-    const h = Math.floor(s.length / 2);
-    out.push(s.slice(0, h), s.slice(h));
+  if (chars.length > 1) {
+    const h = Math.floor(chars.length / 2);
+    out.push(chars.slice(0, h).join(""), chars.slice(h).join(""));
   }
-  const step = Math.max(1, Math.floor(s.length / 8));
-  for (let i = 0; i < s.length && out.length < 14; i += step) {
-    out.push(s.slice(0, i) + s.slice(i + 1));
+  const step = Math.max(1, Math.floor(chars.length / 8));
+  for (let i = 0; i < chars.length && out.length < 14; i += step) {
+    out.push([...chars.slice(0, i), ...chars.slice(i + 1)].join(""));
   }
-  if (s !== "a".repeat(s.length) && out.length < 16) out.push("a".repeat(s.length));
+  if (s !== "a".repeat(chars.length) && out.length < 16) out.push("a".repeat(chars.length));
+  if (s.length !== chars.length && s !== "a".repeat(s.length) && out.length < 16) {
+    out.push("a".repeat(s.length));
+  }
   return [...new Set(out)].filter((x) => x !== s);
 }
 
@@ -541,6 +546,32 @@ export function shrinkRaw(
   return cur;
 }
 
+function rawPrimitiveValue(
+  d: GenDesc,
+  raw: unknown,
+): { readonly ok: true; readonly val: unknown } | { readonly ok: false } {
+  switch (d.k) {
+    case "num":
+    case "bool":
+    case "str":
+    case "null":
+    case "undef":
+    case "lit":
+      return { ok: true, val: Object.is(raw, -0) ? 0 : raw };
+    case "opt": {
+      const o = raw as RawOpt;
+      if (!o.some) return { ok: true, val: d.nullish === "null" ? null : undefined };
+      return rawPrimitiveValue(d.of, o.val);
+    }
+    case "union": {
+      const u = raw as RawUnion;
+      return rawPrimitiveValue(d.m[u.idx]!, u.val);
+    }
+    default:
+      return { ok: false };
+  }
+}
+
 function formatOne(d: GenDesc, raw: unknown): unknown {
   switch (d.k) {
     case "num": {
@@ -580,13 +611,43 @@ function formatOne(d: GenDesc, raw: unknown): unknown {
     }
     case "arr":
     case "vec":
-    case "set":
       return (raw as unknown[]).map((x) => formatOne(d.of, x));
-    case "map":
-      return (raw as [unknown, unknown][]).map(([k, v]) => [
-        formatOne(d.key, k),
-        formatOne(d.val, v),
-      ]);
+    case "set": {
+      const seen = new Set<unknown>();
+      const out: unknown[] = [];
+      for (const x of raw as unknown[]) {
+        const p = rawPrimitiveValue(d.of, x);
+        if (p.ok) {
+          if (seen.has(p.val)) continue;
+          seen.add(p.val);
+          out.push(typeof p.val === "number" && p.val === 0 ? 0 : formatOne(d.of, x));
+        } else {
+          out.push(formatOne(d.of, x));
+        }
+      }
+      return out;
+    }
+    case "map": {
+      const seenIdx = new Map<unknown, number>();
+      const out: [unknown, unknown][] = [];
+      for (const [k, v] of raw as [unknown, unknown][]) {
+        const p = rawPrimitiveValue(d.key, k);
+        const fVal = formatOne(d.val, v);
+        if (p.ok) {
+          const idx = seenIdx.get(p.val);
+          if (idx !== undefined) {
+            out[idx] = [out[idx]![0], fVal];
+          } else {
+            seenIdx.set(p.val, out.length);
+            const fKey = typeof p.val === "number" && p.val === 0 ? 0 : formatOne(d.key, k);
+            out.push([fKey, fVal]);
+          }
+        } else {
+          out.push([formatOne(d.key, k), fVal]);
+        }
+      }
+      return out;
+    }
     case "tup": {
       const xs = raw as unknown[];
       return d.e.map((x, i) => formatOne(x, xs[i]));

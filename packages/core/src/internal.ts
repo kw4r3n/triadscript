@@ -84,6 +84,7 @@ async function captureRun(
       hostGlobals.addEventListener?.("unhandledrejection", onBrowserRejection);
     }
   }
+  const sinkBaseLen = rejectionSinks.length;
   rejectionSinks.push(sink);
   let thrown: { readonly value: unknown } | undefined;
   let timer: unknown;
@@ -123,8 +124,14 @@ async function captureRun(
     return thrown !== undefined ? { thrown, rejected: sink } : { rejected: sink };
   } finally {
     if (timer !== undefined) hostGlobals.clearTimeout?.(timer);
-    const idx = rejectionSinks.lastIndexOf(sink);
-    if (idx >= 0) rejectionSinks.splice(idx, 1);
+    if (timedOut) {
+      if (rejectionSinks.length > sinkBaseLen) {
+        rejectionSinks.length = sinkBaseLen;
+      }
+    } else {
+      const idx = rejectionSinks.lastIndexOf(sink);
+      if (idx >= 0) rejectionSinks.splice(idx, 1);
+    }
     if (rejectionSinks.length === 0) {
       if (hasNodeProcess) {
         proc.off?.("unhandledRejection", onNodeRejection);
@@ -186,7 +193,7 @@ export const PACK_HANDLE_SYMBOL: symbol = Symbol.for("triad.packHandle");
 export const UNPACK_HANDLE_SYMBOL: symbol = Symbol.for("triad.unpackHandle");
 export const RECLAIM_RING_TOKEN_SYMBOL: symbol = Symbol.for("triad.reclaimRingToken");
 export const RT_KERNEL_SYMBOL: symbol = Symbol.for("triad.rtKernel");
-export const ISOLATE_ENTRY_SYMBOL: symbol = Symbol.for("triad.isolateEntry");
+const ISOLATE_ENTRY_SYMBOL: symbol = Symbol.for("triad.isolateEntry");
 export const MATERIALIZE_NATIVE_SYMBOL: symbol = Symbol.for("triad.materializeNative");
 export const DISPOSE_IF_OWNED_SYMBOL: symbol = Symbol.for("triad.disposeIfOwned");
 
@@ -638,7 +645,7 @@ export interface MessagePortLike {
   removeEventListener?(event: string, listener: (ev: { readonly data: unknown }) => void): void;
 }
 
-export interface SerializedTrapPayload {
+interface SerializedTrapPayload {
   readonly code: TrapCode;
   readonly message: string;
   readonly pos?: Pos;

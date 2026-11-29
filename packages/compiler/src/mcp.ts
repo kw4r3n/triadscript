@@ -833,6 +833,7 @@ class McpWorker {
         if (this.pending?.id === id) {
           this.pending = undefined;
           clearTimeout(timer);
+          killWorker(child, "SIGKILL");
           if (this.child === child) this.child = null;
           resolvePromise(
             okTool(
@@ -945,8 +946,8 @@ function parseOverlays(raw: unknown): Record<string, string> | undefined {
     throw new RpcError(-32602, "'overlays' must be a plain object mapping paths to strings");
   }
   for (const [k, v] of Object.entries(raw)) {
-    if (typeof k !== "string" || typeof v !== "string") {
-      throw new RpcError(-32602, "'overlays' values must be strings");
+    if (!k || typeof v !== "string") {
+      throw new RpcError(-32602, "'overlays' must map non-empty paths to strings");
     }
   }
   return raw as Record<string, string>;
@@ -957,8 +958,12 @@ function validateEntryFile(file: string, inOverlays: boolean): string | undefine
     return `unsupported file '${file}': TriadScript only accepts '.ts' files`;
   }
   if (!inOverlays) {
-    if (!existsSync(file)) return `no such file: ${file}`;
-    if (!statSync(file).isFile()) return `not a file: ${file}`;
+    try {
+      if (!existsSync(file)) return `no such file: ${file}`;
+      if (!statSync(file).isFile()) return `not a file: ${file}`;
+    } catch {
+      return `no such file: ${file}`;
+    }
   }
   return undefined;
 }
@@ -1217,15 +1222,22 @@ export async function serveMcp(opts: McpOptions = {}): Promise<number> {
       }
 
       const hasId = Object.hasOwn(msg, "id") && msg.id !== undefined;
-      const id = hasId ? msg.id : null;
-      const method = msg.method;
-      if (typeof method !== "string") {
-        if (hasId) {
-          send({ jsonrpc: "2.0", id, error: { code: -32600, message: "Invalid Request" } });
-        }
+      const validId = typeof msg.id === "string" || typeof msg.id === "number";
+      if (hasId && !validId) {
+        send({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } });
         continue;
       }
-      if (!hasId || method.startsWith("notifications/")) continue;
+      const id = hasId ? (msg.id as string | number) : null;
+      if (msg.jsonrpc !== "2.0") {
+        send({ jsonrpc: "2.0", id, error: { code: -32600, message: "Invalid Request" } });
+        continue;
+      }
+      const method = msg.method;
+      if (typeof method !== "string") {
+        send({ jsonrpc: "2.0", id, error: { code: -32600, message: "Invalid Request" } });
+        continue;
+      }
+      if (!hasId) continue;
 
       if (
         Object.hasOwn(msg, "params") &&
@@ -1303,16 +1315,31 @@ if (
 ) {
   const session = createTsSession();
   const tracker = new DiskCacheTracker();
+  const safeSend = (msg: WorkerReply): void => {
+    if (!process.connected) return;
+    try {
+      process.send?.(msg);
+    } catch {
+      // Ignore broken IPC channel while shutting down.
+    }
+  };
   let closing = false;
   let queue: Promise<void> = Promise.resolve();
   const shutdown = (): void => {
     if (closing) return;
     closing = true;
-    queue = queue.then(async () => {
-      await shutdownSmt();
-      session.close();
-      process.exit(0);
-    });
+    queue = queue
+      .then(async () => {
+        try {
+          await shutdownSmt();
+          session.close();
+        } finally {
+          process.exit(0);
+        }
+      })
+      .catch(() => {
+        process.exit(0);
+      });
   };
   process.on("disconnect", shutdown);
   process.on("SIGINT", shutdown);
@@ -1323,20 +1350,20 @@ if (
       return;
     }
     const { id, req } = msg as { id: number; req: WorkerReq };
-    queue = queue.then(async () => {
-      if (closing) return;
-      try {
-        const okToolArgs = await handleWorker(req, session, tracker);
-        if (process.connected) process.send!({ id, okToolArgs } satisfies WorkerReply);
-      } catch (e) {
-        const errMsg = e instanceof Error ? e.message : String(e);
-        if (process.connected) {
-          process.send!({
+    queue = queue
+      .then(async () => {
+        if (closing) return;
+        try {
+          const okToolArgs = await handleWorker(req, session, tracker);
+          safeSend({ id, okToolArgs });
+        } catch (e) {
+          const errMsg = e instanceof Error ? e.message : String(e);
+          safeSend({
             id,
             okToolArgs: [{ ok: false, file: req.file, error: errMsg }, true],
-          } satisfies WorkerReply);
+          });
         }
-      }
-    });
+      })
+      .catch(() => undefined);
   });
 }

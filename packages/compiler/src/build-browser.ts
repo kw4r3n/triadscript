@@ -4,39 +4,23 @@
 // - `triad-worker.js` (static ESM Web Worker supporting both COI SAB & non-COI credit-based MessagePort rings)
 // - `triad-worklet.js` (AudioWorkletProcessor running Wasm `rtAudioKernel<S>` + COI/non-COI Ring<T>)
 // - `module.wasm` (freestanding Wasm binary when strict/rt functions exist)
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { build, type Plugin } from "esbuild";
+import { rangeOfNode } from "./ast-utils.ts";
 import {
   buildNodeLibrary,
   emitBuildManagedGraph,
-  relativizeIrPaths,
+  installBuildOutputs,
+  prepareBuildContext,
   type BuildProjectOptions,
   type BuildProjectResult,
 } from "./build-node.ts";
 import { dedupeDiagnostics, type Diagnostic } from "./diagnostics.ts";
 import { emitWasmBundle } from "./emit-c-wasm.ts";
-import { lowerCheckedProgramToIr } from "./ir-lower.ts";
-import { checkFilesWithStrict } from "./overlay.ts";
-import {
-  applyProvedChecksToIr,
-  collectReleaseProveDiagnostics,
-  proveIrModule,
-  type ProveResult,
-} from "./prove.ts";
-import {
-  collectE4009Diagnostics,
-  collectIsolateEntryNamesByFile,
-  collectLocalTsGraph,
-  resolveWasmRuntimeEntry,
-} from "./test-runner.ts";
-import {
-  createTsSession,
-  resolveTriadCoreEntry,
-  resolveTriadCoreInternalEntry,
-  safeRealpath,
-} from "./ts-host.ts";
+import { collectModuleSpecifiers } from "./emit-managed.ts";
+import { createTsSession, safeRealpath } from "./ts-host.ts";
 import { buildWasmBinary } from "./wasm-build.ts";
 
 function renderBrowserSpawnHelper(): string {
@@ -103,7 +87,6 @@ function renderBrowserSpawnHelper(): string {
     "        if (msg.__triadDone) {",
     "          reclaimIfUnclaimed();",
     "          tracked.done = true;",
-    "          parentPort.notifyPeerExited();",
     "          worker.terminate();",
     "          resolveDone();",
     "        } else if (msg.__triadTrap) {",
@@ -412,89 +395,39 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
   const session = opts.session ?? createTsSession();
 
   try {
-    const graphFiles = collectLocalTsGraph(absEntry, session, opts.tsconfigPath);
-    const checked = checkFilesWithStrict(graphFiles, {
-      session,
-      ...(opts.tsconfigPath ? { tsconfigPath: opts.tsconfigPath } : {}),
-    });
-    const diagnostics = dedupeDiagnostics(checked.diagnostics);
-    if (diagnostics.some((d) => d.severity === "error")) {
-      return { diagnostics, outDir, target: "browser", backend: "wasm", outputs: [] };
-    }
-
-    const e4009 = collectE4009Diagnostics(
+    const prep = await prepareBuildContext(opts, session, "browser", "wasm");
+    if (prep.kind === "early") return prep.result;
+    const {
+      absEntry,
+      outDir,
+      rootDir,
       graphFiles,
-      checked.hostsByFile,
-      checked.strictByFile,
-      "--target=browser",
-    );
-    if (e4009.length > 0) {
-      return {
-        diagnostics: dedupeDiagnostics([...diagnostics, ...e4009]),
-        outDir,
-        target: "browser",
-        backend: "wasm",
-        outputs: [],
-      };
-    }
-
-    const irEntries = graphFiles.map((f) => {
-      const absF = resolve(f);
-      return {
-        host: checked.hostsByFile.get(absF)!,
-        strict: checked.strictByFile.get(absF)!,
-      };
-    });
-    const rawIr = lowerCheckedProgramToIr(irEntries);
-    const rootDir = dirname(absEntry);
-    let activeIr = rawIr;
-    let provedEliminated: number | undefined;
-    let proveResult: ProveResult | undefined;
-    if (opts.release) {
-      proveResult = await proveIrModule(rawIr, {
-        cache: opts.proveCache !== false,
-        ...(opts.proveCacheFile !== undefined ? { cacheFile: opts.proveCacheFile } : {}),
-        ...(opts.proveTimeoutMs !== undefined ? { timeoutMs: opts.proveTimeoutMs } : {}),
-      });
-      const releaseDiags = collectReleaseProveDiagnostics(proveResult, Boolean(opts.strict));
-      if (releaseDiags.length > 0) {
-        return {
-          diagnostics: dedupeDiagnostics([...diagnostics, ...releaseDiags]),
-          outDir,
-          target: "browser",
-          backend: "wasm",
-          outputs: [],
-          release: true,
-          provedEliminated: 0,
-          proveResult,
-        };
-      }
-      const applied = applyProvedChecksToIr(rawIr, proveResult.proved);
-      activeIr = applied.ir;
-      provedEliminated = applied.eliminated;
-    }
-    const ir = relativizeIrPaths(activeIr, rootDir);
-    const hasNative = ir.fns.length > 0;
-    const isolateEntryNamesByFile = collectIsolateEntryNamesByFile(graphFiles, checked.strictByFile);
-    const coreEntry = resolveTriadCoreEntry(rootDir);
-    const coreInternalEntry = resolveTriadCoreInternalEntry(rootDir);
-    const wasmRtEntry = resolveWasmRuntimeEntry();
-
-    mkdirSync(outDir, { recursive: true });
-    const outputs: string[] = [];
-
-    let wasmSchemaJson = "null";
-    if (hasNative) {
-      const wasmBundle = emitWasmBundle(ir, { trackAllocs: !opts.release });
-      const built = buildWasmBinary(wasmBundle.code, opts.wasmOptions);
-      const wasmDest = join(outDir, "module.wasm");
-      copyFileSync(built.path, wasmDest);
-      outputs.push(wasmDest);
-      wasmSchemaJson = JSON.stringify(wasmBundle.schema);
-    }
+      checked,
+      diagnostics,
+      ir,
+      hasNative,
+      isolateEntryNamesByFile,
+      coreEntry,
+      coreInternalEntry,
+      wasmRtEntry,
+      provedEliminated,
+      proveResult,
+    } = prep;
 
     const tmpDir = mkdtempSync(join(tmpdir(), "triad-build-browser-"));
     try {
+      const stageDir = join(tmpDir, "stage");
+      mkdirSync(stageDir, { recursive: true });
+      const staged: { readonly src: string; readonly name: string }[] = [];
+
+      let wasmSchemaJson = "null";
+      if (hasNative) {
+        const wasmBundle = emitWasmBundle(ir, { trackAllocs: !opts.release });
+        const built = buildWasmBinary(wasmBundle.code, opts.wasmOptions);
+        staged.push({ src: built.path, name: "module.wasm" });
+        wasmSchemaJson = JSON.stringify(wasmBundle.schema);
+      }
+
       const entryRel = emitBuildManagedGraph({
         tmpDir,
         rootDir,
@@ -740,34 +673,80 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
       ].join("\n");
       writeFileSync(appEntryPath, appEntrySrc, "utf8");
 
+      const graphByTmpName = new Map<string, string>();
+      for (let i = 0; i < graphFiles.length; i++) {
+        const f = graphFiles[i]!;
+        const stem = basename(f, ".ts").replace(/[^a-zA-Z0-9._-]/g, "_");
+        graphByTmpName.set(join(tmpDir, `m${i}_${stem}.mjs`), resolve(f));
+      }
+      const forbiddenNodeImports: { readonly spec: string; readonly importer: string }[] = [];
       const browserCorePlugin: Plugin = {
         name: "triad-browser-resolve",
         setup(build) {
           build.onResolve({ filter: /^@triad\/core$/ }, () => ({ path: coreEntry }));
           build.onResolve({ filter: /^@triad\/core\/internal$/ }, () => ({ path: coreInternalEntry }));
-          build.onResolve({ filter: /^node:/ }, (args) => ({
-            errors: [{ text: `Browser target forbids Node built-in module '${args.path}'` }],
-          }));
+          build.onResolve({ filter: /^node:/ }, (args) => {
+            forbiddenNodeImports.push({ spec: args.path, importer: args.importer });
+            return {
+              errors: [{ text: `Browser target forbids Node built-in module '${args.path}'` }],
+            };
+          });
         },
       };
 
-      const nodePaths = collectAncestorNodeModules(rootDir);
-      const appOutPath = join(outDir, "app.js");
-      await build({
-        entryPoints: [appEntryPath],
-        bundle: true,
-        format: "esm",
-        platform: "browser",
-        target: "es2022",
-        minifyWhitespace: true,
-        legalComments: "none",
-        nodePaths,
-        outfile: appOutPath,
-        plugins: [browserCorePlugin],
-      });
-      outputs.push(appOutPath);
+      const makeNodeBuiltinDiags = (): Diagnostic[] => {
+        const out: Diagnostic[] = [];
+        for (const item of forbiddenNodeImports) {
+          const origAbs = graphByTmpName.get(item.importer);
+          const sf = origAbs ? checked.hostsByFile.get(origAbs)?.getSourceFile(origAbs) : undefined;
+          let range = { start: { line: 1, col: 1 }, end: { line: 1, col: 1 } };
+          if (sf) {
+            const lit = collectModuleSpecifiers(sf).find((s) => s.text === item.spec);
+            if (lit) range = rangeOfNode(sf, lit.parent);
+          }
+          out.push({
+            code: "E4009",
+            severity: "error",
+            message: `Browser target forbids Node built-in module '${item.spec}'`,
+            file: safeRealpath(origAbs ?? absEntry),
+            range,
+            data: { target: "--target=browser", feature: "node-builtin", module: item.spec },
+          });
+        }
+        return out;
+      };
 
-      const workerOutPath = join(outDir, "triad-worker.js");
+      const nodePaths = collectAncestorNodeModules(rootDir);
+      const appStagePath = join(stageDir, "app.js");
+      try {
+        await build({
+          entryPoints: [appEntryPath],
+          bundle: true,
+          format: "esm",
+          platform: "browser",
+          target: "es2022",
+          minifyWhitespace: true,
+          legalComments: "none",
+          logLevel: "silent",
+          nodePaths,
+          outfile: appStagePath,
+          plugins: [browserCorePlugin],
+        });
+      } catch (err) {
+        if (forbiddenNodeImports.length > 0) {
+          return {
+            diagnostics: dedupeDiagnostics([...diagnostics, ...makeNodeBuiltinDiags()]),
+            outDir,
+            target: "browser",
+            backend: "wasm",
+            outputs: [],
+          };
+        }
+        throw err;
+      }
+      staged.push({ src: appStagePath, name: "app.js" });
+
+      const workerStagePath = join(stageDir, "triad-worker.js");
       const workerSrc = [
         'import { load, __triadWorkerRuntime } from "./app.js";',
         "",
@@ -830,33 +809,48 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
         "});",
         "",
       ].join("\n");
-      writeFileSync(workerOutPath, workerSrc, "utf8");
-      outputs.push(workerOutPath);
+      writeFileSync(workerStagePath, workerSrc, "utf8");
+      staged.push({ src: workerStagePath, name: "triad-worker.js" });
 
-      const jsOutputs = [appOutPath, workerOutPath];
+      const jsOutputs = [appStagePath, workerStagePath];
       if (hasNative) {
         const workletEntryPath = join(tmpDir, "__triad_worklet_entry.mjs");
         writeFileSync(workletEntryPath, renderBrowserWorkletEntry(wasmRtEntry, wasmSchemaJson), "utf8");
-        const workletOutPath = join(outDir, "triad-worklet.js");
-        await build({
-          entryPoints: [workletEntryPath],
-          bundle: true,
-          format: "esm",
-          platform: "browser",
-          target: "es2022",
-          minifyWhitespace: true,
-          legalComments: "none",
-          nodePaths,
-          outfile: workletOutPath,
-          plugins: [browserCorePlugin],
-        });
-        outputs.push(workletOutPath);
-        jsOutputs.push(workletOutPath);
+        const workletStagePath = join(stageDir, "triad-worklet.js");
+        try {
+          await build({
+            entryPoints: [workletEntryPath],
+            bundle: true,
+            format: "esm",
+            platform: "browser",
+            target: "es2022",
+            minifyWhitespace: true,
+            legalComments: "none",
+            logLevel: "silent",
+            nodePaths,
+            outfile: workletStagePath,
+            plugins: [browserCorePlugin],
+          });
+        } catch (err) {
+          if (forbiddenNodeImports.length > 0) {
+            return {
+              diagnostics: dedupeDiagnostics([...diagnostics, ...makeNodeBuiltinDiags()]),
+              outDir,
+              target: "browser",
+              backend: "wasm",
+              outputs: [],
+            };
+          }
+          throw err;
+        }
+        staged.push({ src: workletStagePath, name: "triad-worklet.js" });
+        jsOutputs.push(workletStagePath);
       }
 
       const leakErr = verifyBrowserBundleCleanliness(jsOutputs, [
         rootDir,
         safeRealpath(rootDir),
+        dirname(absEntry),
         tmpDir,
         safeRealpath(tmpDir),
         outDir,
@@ -867,6 +861,7 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
         throw new Error(leakErr);
       }
 
+      const outputs = installBuildOutputs(outDir, staged);
       return {
         diagnostics,
         outDir,
