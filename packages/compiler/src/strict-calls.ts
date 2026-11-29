@@ -15,7 +15,6 @@ import {
   ALLOWED_MATH_UNARY,
   ALLOWED_MATH_VARIADIC,
   ALLOWED_NUMBER_PREDS,
-  RESERVED_OWNED_STRUCT_PROPS,
   STRICT_ONLY_ARITH_FNS,
   getFunctionDeclLayer,
   getSourceFileOf,
@@ -23,7 +22,7 @@ import {
   isSymbolDisposeExpr,
   unifyTParams,
 } from "./strict-context.ts";
-import { parseFnSig, resolveTypeNode } from "./strict-resolve.ts";
+import { parseFnSig, resolveTypeNode, validateOwnedStructFields } from "./strict-resolve.ts";
 import {
   ALLOC_T,
   ARENA_MARK_T,
@@ -57,7 +56,6 @@ import {
   isOwnedStrictType,
   isPtrTargetStrictType,
   isSendStrictType,
-  isValidOwnedStructFieldType,
   mutT,
   numT,
   optionT,
@@ -436,6 +434,29 @@ function checkCoreFunctionCall(
   return ERR_T;
 }
 
+function checkAllocatingCtorHeader(
+  env: BodyCheckEnv,
+  call: ts.CallExpression,
+  ctorName: string,
+  sizeLabel: string | undefined,
+  ops: BodyExprOps,
+): void {
+  if (env.layer === "rt") {
+    env.ctx.emitStrict("E4004", errSite(env, call), `'${ctorName}' allocates and is forbidden in 'use rt'`);
+  }
+  const allocArg = call.arguments[0];
+  if (allocArg) {
+    const at = ops.checkExpr(env, allocArg, ALLOC_T);
+    if (at.k !== "error" && at.k !== "alloc" && at.k !== "never") {
+      env.ctx.emitStrict("E4002", errSite(env, allocArg), `'${ctorName}' requires an 'Alloc' capability`);
+    }
+  }
+  if (sizeLabel !== undefined && call.arguments[1]) {
+    const ct = ops.checkExpr(env, call.arguments[1], USIZE_T);
+    checkAssignCompat(env, ct, USIZE_T, call.arguments[1], `'${ctorName}' ${sizeLabel}`);
+  }
+}
+
 function checkCoreStaticMethodCall(
   env: BodyCheckEnv,
   call: ts.CallExpression,
@@ -445,21 +466,7 @@ function checkCoreStaticMethodCall(
   ops: BodyExprOps,
 ): StrictType | undefined {
   if (coreRecv === "Vec" && (methodName === "create" || methodName === "filled")) {
-    if (env.layer === "rt") {
-      env.ctx.emitStrict("E4004", errSite(env, call), `'Vec.${methodName}' allocates and is forbidden in 'use rt'`);
-    }
-    const allocArg = call.arguments[0];
-    if (allocArg) {
-      const at = ops.checkExpr(env, allocArg, ALLOC_T);
-      if (at.k !== "error" && at.k !== "alloc" && at.k !== "never") {
-        env.ctx.emitStrict("E4002", errSite(env, allocArg), `'Vec.${methodName}' requires an 'Alloc' capability`);
-      }
-    }
-    const lenArg = call.arguments[1];
-    if (lenArg) {
-      const lt = ops.checkExpr(env, lenArg, USIZE_T);
-      checkAssignCompat(env, lt, USIZE_T, lenArg, `'Vec.${methodName}' capacity/length`);
-    }
+    checkAllocatingCtorHeader(env, call, `Vec.${methodName}`, "capacity/length", ops);
     let elem: StrictType = ERR_T;
     if (call.typeArguments?.[0]) {
       elem = resolveLocalType(env, call.typeArguments[0]);
@@ -473,72 +480,49 @@ function checkCoreStaticMethodCall(
       if (elem.k === "error") elem = vt;
       else checkAssignCompat(env, vt, elem, call.arguments[2], "'Vec.filled' value");
     }
-    if (elem.k !== "error" && !isCopyStrictType(elem)) {
+    if (elem.k === "error") {
+      if (!call.typeArguments?.[0] && want?.k !== "error") {
+        env.ctx.emitStrict(
+          "E4002",
+          errSite(env, call),
+          `'Vec.${methodName}' requires a type argument or contextual 'Vec<T>' type`,
+        );
+      }
+      return ERR_T;
+    }
+    if (!isCopyStrictType(elem)) {
       env.ctx.emitStrict("E4002", errSite(env, call), `'Vec<${formatStrictType(elem)}>' element type must be Native & Copy`);
       return ERR_T;
     }
-    return elem.k === "error" ? ERR_T : vecT(elem);
+    return vecT(elem);
   }
 
   if (coreRecv === "Pool" && methodName === "create") {
-    if (env.layer === "rt") {
-      env.ctx.emitStrict("E4004", errSite(env, call), "'Pool.create' allocates and is forbidden in 'use rt'");
-    }
-    const allocArg = call.arguments[0];
-    if (allocArg) {
-      const at = ops.checkExpr(env, allocArg, ALLOC_T);
-      if (at.k !== "error" && at.k !== "alloc" && at.k !== "never") {
-        env.ctx.emitStrict("E4002", errSite(env, allocArg), "'Pool.create' requires an 'Alloc' capability");
-      }
-    }
-    if (call.arguments[1]) {
-      const ct = ops.checkExpr(env, call.arguments[1], USIZE_T);
-      checkAssignCompat(env, ct, USIZE_T, call.arguments[1], "'Pool.create' capacity");
-    }
+    checkAllocatingCtorHeader(env, call, "Pool.create", "capacity", ops);
     let elem: StrictType = ERR_T;
     if (call.typeArguments?.[0]) elem = resolveLocalType(env, call.typeArguments[0]);
     else if (want?.k === "pool") elem = want.elem;
     else if (want?.k === "option" && want.inner.k === "pool") elem = want.inner.elem;
-    if (elem.k !== "error" && !isCopyStrictType(elem)) {
+    if (elem.k === "error") {
+      if (!call.typeArguments?.[0] && want?.k !== "error") {
+        env.ctx.emitStrict("E4002", errSite(env, call), "'Pool.create' requires a type argument or contextual 'Pool<T>' type");
+      }
+      return ERR_T;
+    }
+    if (!isCopyStrictType(elem)) {
       env.ctx.emitStrict("E4002", errSite(env, call), `'Pool<${formatStrictType(elem)}>' element type must be Native & Copy`);
       return ERR_T;
     }
-    return elem.k === "error" ? ERR_T : poolT(elem);
+    return poolT(elem);
   }
 
   if (coreRecv === "Arena" && methodName === "create") {
-    if (env.layer === "rt") {
-      env.ctx.emitStrict("E4004", errSite(env, call), "'Arena.create' allocates and is forbidden in 'use rt'");
-    }
-    const allocArg = call.arguments[0];
-    if (allocArg) {
-      const at = ops.checkExpr(env, allocArg, ALLOC_T);
-      if (at.k !== "error" && at.k !== "alloc" && at.k !== "never") {
-        env.ctx.emitStrict("E4002", errSite(env, allocArg), "'Arena.create' requires an 'Alloc' capability");
-      }
-    }
-    if (call.arguments[1]) {
-      const bt = ops.checkExpr(env, call.arguments[1], USIZE_T);
-      checkAssignCompat(env, bt, USIZE_T, call.arguments[1], "'Arena.create' byte size");
-    }
+    checkAllocatingCtorHeader(env, call, "Arena.create", "byte size", ops);
     return ARENA_T;
   }
 
   if (coreRecv === "Ring" && methodName === "create") {
-    if (env.layer === "rt") {
-      env.ctx.emitStrict("E4004", errSite(env, call), "'Ring.create' allocates and is forbidden in 'use rt'");
-    }
-    const allocArg = call.arguments[0];
-    if (allocArg) {
-      const at = ops.checkExpr(env, allocArg, ALLOC_T);
-      if (at.k !== "error" && at.k !== "alloc" && at.k !== "never") {
-        env.ctx.emitStrict("E4002", errSite(env, allocArg), "'Ring.create' requires an 'Alloc' capability");
-      }
-    }
-    if (call.arguments[1]) {
-      const ct = ops.checkExpr(env, call.arguments[1], USIZE_T);
-      checkAssignCompat(env, ct, USIZE_T, call.arguments[1], "'Ring.create' capacity");
-    }
+    checkAllocatingCtorHeader(env, call, "Ring.create", "capacity", ops);
     let elem: StrictType = ERR_T;
     if (call.typeArguments?.[0]) {
       elem = resolveLocalType(env, call.typeArguments[0]);
@@ -549,25 +533,29 @@ function checkCoreStaticMethodCall(
       const txField = want.inner.fields.find((f) => f.name === "tx");
       if (txField?.type.k === "ringTx") elem = txField.type.elem;
     }
-    if (elem.k !== "error") {
-      if (!isCopyStrictType(elem)) {
-        env.ctx.emitStrict(
-          "E4002",
-          errSite(env, call),
-          `'Ring<${formatStrictType(elem)}>' element type must be Native & Copy & Send`,
-        );
-        return ERR_T;
+    if (elem.k === "error") {
+      if (!call.typeArguments?.[0] && want?.k !== "error") {
+        env.ctx.emitStrict("E4002", errSite(env, call), "'Ring.create' requires a type argument or contextual 'RingPair<T>' type");
       }
-      if (!isSendStrictType(elem)) {
-        env.ctx.emitStrict(
-          "E2010",
-          errSite(env, call),
-          `'Ring<${formatStrictType(elem)}>' element type is not Send`,
-        );
-        return ERR_T;
-      }
+      return ERR_T;
     }
-    return elem.k === "error" ? ERR_T : ringPairT(elem);
+    if (!isCopyStrictType(elem)) {
+      env.ctx.emitStrict(
+        "E4002",
+        errSite(env, call),
+        `'Ring<${formatStrictType(elem)}>' element type must be Native & Copy & Send`,
+      );
+      return ERR_T;
+    }
+    if (!isSendStrictType(elem)) {
+      env.ctx.emitStrict(
+        "E2010",
+        errSite(env, call),
+        `'Ring<${formatStrictType(elem)}>' element type is not Send`,
+      );
+      return ERR_T;
+    }
+    return ringPairT(elem);
   }
 
   if (coreRecv === "OwnedStruct" && methodName === "create") {
@@ -586,23 +574,8 @@ function checkCoreStaticMethodCall(
         return ERR_T;
       }
       if (parsed.k === "record") {
-        for (const f of parsed.fields) {
-          if (RESERVED_OWNED_STRUCT_PROPS.has(f.name)) {
-            env.ctx.emitStrict(
-              "E4002",
-              errSite(env, call.typeArguments[0]),
-              `OwnedStruct field name '${f.name}' is reserved for native handle prototype methods`,
-            );
-            return ERR_T;
-          }
-          if (!isValidOwnedStructFieldType(f.type)) {
-            env.ctx.emitStrict(
-              "E4002",
-              errSite(env, call.typeArguments[0]),
-              `OwnedStruct field '${f.name}' has invalid type '${formatStrictType(f.type)}'`,
-            );
-            return ERR_T;
-          }
+        if (!validateOwnedStructFields(env.ctx, parsed.fields, errSite(env, call.typeArguments[0]))) {
+          return ERR_T;
         }
         target = { ...parsed, ownedStruct: true };
       } else {
@@ -643,23 +616,8 @@ function checkCoreStaticMethodCall(
       );
       return ERR_T;
     }
-    for (const f of uAt.fields) {
-      if (RESERVED_OWNED_STRUCT_PROPS.has(f.name)) {
-        env.ctx.emitStrict(
-          "E4002",
-          errSite(env, arg),
-          `OwnedStruct field name '${f.name}' is reserved for native handle prototype methods`,
-        );
-        return ERR_T;
-      }
-      if (!isValidOwnedStructFieldType(f.type)) {
-        env.ctx.emitStrict(
-          "E4002",
-          errSite(env, arg),
-          `OwnedStruct field '${f.name}' has invalid type '${formatStrictType(f.type)}'`,
-        );
-        return ERR_T;
-      }
+    if (!validateOwnedStructFields(env.ctx, uAt.fields, errSite(env, arg))) {
+      return ERR_T;
     }
     return { ...uAt, ownedStruct: true };
   }
@@ -702,16 +660,7 @@ function checkCoreStaticMethodCall(
       env.ctx.emitStrict("E6002", errSite(env, call), `Contract cannot call 'Ptr.${methodName}'`);
     }
     if (methodName === "box") {
-      if (env.layer === "rt") {
-        env.ctx.emitStrict("E4004", errSite(env, call), "'Ptr.box' allocates and is forbidden in 'use rt'");
-      }
-      const allocArg = call.arguments[0];
-      if (allocArg) {
-        const at = ops.checkExpr(env, allocArg, ALLOC_T);
-        if (at.k !== "error" && at.k !== "alloc" && at.k !== "never") {
-          env.ctx.emitStrict("E4002", errSite(env, allocArg), "'Ptr.box' requires an 'Alloc' capability");
-        }
-      }
+      checkAllocatingCtorHeader(env, call, "Ptr.box", undefined, ops);
       let target: StrictType = ERR_T;
       if (call.typeArguments?.[0]) {
         target = resolveLocalType(env, call.typeArguments[0]);
@@ -760,7 +709,13 @@ function checkCoreStaticMethodCall(
       } else if (want?.k === "option" && want.inner.k === "ptr") {
         target = want.inner.inner;
       }
-      if (target.k !== "error" && !isPtrTargetStrictType(target, true)) {
+      if (target.k === "error") {
+        if (!call.typeArguments?.[0] && want?.k !== "error") {
+          env.ctx.emitStrict("E4007", errSite(env, call), "'Ptr.null' requires a type argument or contextual 'Ptr<T>' type");
+        }
+        return ERR_T;
+      }
+      if (!isPtrTargetStrictType(target, true)) {
         env.ctx.emitStrict(
           "E4007",
           errSite(env, call.typeArguments?.[0] ?? call),
@@ -768,7 +723,7 @@ function checkCoreStaticMethodCall(
         );
         return ERR_T;
       }
-      return target.k === "error" ? ERR_T : ptrT(target);
+      return ptrT(target);
     }
     if (methodName === "sizeOf") {
       const ta = call.typeArguments?.[0];
@@ -1706,7 +1661,8 @@ function checkDirectUserFnCall(
         deferredLitIdx.push(i);
         continue;
       }
-      const at = ops.checkExpr(env, arg, undefined);
+      const substP = substStrictType(pTy, inferred);
+      const at = ops.checkExpr(env, arg, containsTParam(substP) ? undefined : substP);
       pass1Checked.set(i, at);
       unifyTParams(pTy, at, calleeTpIds, inferred);
     }

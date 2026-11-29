@@ -397,26 +397,36 @@ class StrictOwnershipChecker {
       case SyntaxKind.SwitchStatement: {
         const sw = s as ts.SwitchStatement;
         this.walkExpr(sw.expression, "read");
-        const s0 = copyState(this.state);
-        const f = this.pushFrame(false);
-        let fall: MoveState = null;
+        const clauses = sw.caseBlock.clauses;
+        let testState: MoveState = copyState(this.state);
+        const entryStates: MoveState[] = [];
         let hasDefault = false;
-        for (const c of sw.caseBlock.clauses) {
+        for (const c of clauses) {
           if (c.kind === SyntaxKind.CaseClause) {
-            this.state = copyState(s0);
+            this.state = copyState(testState);
             this.walkExpr((c as ts.CaseClause).expression, "read");
+            testState = copyState(this.state);
+            entryStates.push(copyState(testState));
           } else {
             hasDefault = true;
+            entryStates.push(null);
           }
-          this.state = joinState(s0, fall);
+        }
+        const allTestsState = testState;
+        const f = this.pushFrame(false);
+        let fall: MoveState = null;
+        for (let ci = 0; ci < clauses.length; ci++) {
+          const c = clauses[ci]!;
+          const entryState = c.kind === SyntaxKind.CaseClause ? entryStates[ci]! : allTestsState;
+          this.state = joinState(entryState, fall);
           this.pushScope();
           this.walkStmts(c.statements);
           this.popScope();
           fall = this.state;
         }
         this.frames.pop();
-        const baseOut = hasDefault ? fall : joinState(s0, fall);
-        this.state = f.breaks.reduce(joinState, sw.caseBlock.clauses.length > 0 ? baseOut : s0);
+        const baseOut = hasDefault ? fall : joinState(allTestsState, fall);
+        this.state = f.breaks.reduce(joinState, clauses.length > 0 ? baseOut : allTestsState);
         return;
       }
       case SyntaxKind.BreakStatement: {

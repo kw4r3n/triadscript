@@ -17,6 +17,7 @@ import {
   STRICT_ONLY_CTORS,
   STRICT_ONLY_FFI_FNS,
   createStrictCheckContext,
+  formatMonoKey,
   getFnLocationKey,
   getFunctionDeclLayer,
   getSourceFileOf,
@@ -77,7 +78,7 @@ function instantiateGenericFn(
   if (concreteArgs.some((a) => a.k === "error" || containsTParam(a))) return;
   const argsKey = concreteArgs.map(canonicalStrictTypeKey).join(",");
   const maxDepth = Math.max(0, ...concreteArgs.map(strictTypeDepth));
-  const fullKey = `${calleeDecl.name?.text ?? "anon"}<${argsKey}>@${getFnLocationKey(calleeDecl)}`;
+  const fullKey = formatMonoKey(calleeDecl, argsKey);
 
   const exactHit = ctx.monoStack.find((e) => e.fnDecl === calleeDecl && e.argsKey === argsKey);
   if (exactHit) return;
@@ -147,6 +148,13 @@ function instantiateGenericFn(
   }
   const instRet = substStrictType(sig.ret, substMap);
   validateInstantiatedType(ctx, instRet, callNode);
+  if (instRet.k === "alloc" || instRet.k === "ffi") {
+    ctx.emitStrict(
+      "E4002",
+      callNode,
+      `Instantiated function '${sig.name}' cannot return capability '${instRet.k === "alloc" ? "Alloc" : "Ffi"}'`,
+    );
+  }
   if (sig.layer === "rt" && isOwnedStrictType(instRet)) {
     ctx.emitStrict(
       "E4004",
@@ -286,6 +294,7 @@ function isCoreTypeNamed(ctx: StrictCheckContext, type: Type, names: ReadonlySet
 
 const CORE_PTR_NAMES = new Set(["Ptr", "ConstPtr"]);
 const CORE_CHANDLE_NAMES = new Set(["CHandle"]);
+const CORE_ARENA_NAMES = new Set(["Arena"]);
 
 function isDirectUsingInitializer(node: Node): boolean {
   const cur = unwrapParentParens(node);
@@ -297,39 +306,21 @@ function isDirectUsingInitializer(node: Node): boolean {
   return vdl?.kind === SyntaxKind.VariableDeclarationList && (vdl.flags & NodeFlags.Using) !== 0;
 }
 
-function isCoreArenaTsType(ctx: StrictCheckContext, type: Type): boolean {
-  if (type.isUnionType()) {
-    return (type.getTypes() ?? []).some((m) => isCoreArenaTsType(ctx, m));
-  }
-  const sym = getOwnerSymbol(type);
-  return sym !== undefined && sym.name === "Arena" && ctx.isTopLevelCoreExport(sym);
-}
-
-function getCoreVecElemTsType(ctx: StrictCheckContext, type: Type): Type | undefined {
+function getCoreContainerElemTsType(
+  ctx: StrictCheckContext,
+  type: Type,
+  name: "Vec" | "RingRx",
+): Type | undefined {
   if (type.isUnionType()) {
     for (const m of type.getTypes() ?? []) {
-      const hit = getCoreVecElemTsType(ctx, m);
+      const hit = getCoreContainerElemTsType(ctx, m, name);
       if (hit) return hit;
     }
     return undefined;
   }
   if (!type.isTypeReference()) return undefined;
   const sym = getOwnerSymbol(type);
-  if (!sym || sym.name !== "Vec" || !ctx.isTopLevelCoreExport(sym)) return undefined;
-  return ctx.host.getTypeArguments(type)[0];
-}
-
-function getCoreRingRxElemTsType(ctx: StrictCheckContext, type: Type): Type | undefined {
-  if (type.isUnionType()) {
-    for (const m of type.getTypes() ?? []) {
-      const hit = getCoreRingRxElemTsType(ctx, m);
-      if (hit) return hit;
-    }
-    return undefined;
-  }
-  if (!type.isTypeReference()) return undefined;
-  const sym = getOwnerSymbol(type);
-  if (!sym || sym.name !== "RingRx" || !ctx.isTopLevelCoreExport(sym)) return undefined;
+  if (!sym || sym.name !== name || !ctx.isTopLevelCoreExport(sym)) return undefined;
   return ctx.host.getTypeArguments(type)[0];
 }
 
@@ -662,7 +653,7 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
     }
     if (
       (memberName === "alloc" || memberName === "view" || memberName === "mark" || memberName === "rewind") &&
-      isCoreArenaTsType(ctx, containerTy)
+      isCoreTypeNamed(ctx, containerTy, CORE_ARENA_NAMES)
     ) {
       ctx.emitStrict(
         "E4001",
@@ -673,23 +664,16 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
       return true;
     }
     if (memberName === "pop") {
-      const elemTy = getCoreVecElemTsType(ctx, containerTy);
-      if (elemTy && isNullishOrOptionTsType(elemTy)) {
-        ctx.emitStrict(
-          "E4002",
-          reportNode,
-          `'Vec<${ctx.host.typeToString(elemTy)}>.pop()' is forbidden because the element type is already optional/nullish`,
-        );
-        return true;
-      }
-      const ringElemTy = getCoreRingRxElemTsType(ctx, containerTy);
-      if (ringElemTy && isNullishOrOptionTsType(ringElemTy)) {
-        ctx.emitStrict(
-          "E4002",
-          reportNode,
-          `'RingRx<${ctx.host.typeToString(ringElemTy)}>.pop()' is forbidden because the element type is already optional/nullish`,
-        );
-        return true;
+      for (const kind of ["Vec", "RingRx"] as const) {
+        const elemTy = getCoreContainerElemTsType(ctx, containerTy, kind);
+        if (elemTy && isNullishOrOptionTsType(elemTy)) {
+          ctx.emitStrict(
+            "E4002",
+            reportNode,
+            `'${kind}<${ctx.host.typeToString(elemTy)}>.pop()' is forbidden because the element type is already optional/nullish`,
+          );
+          return true;
+        }
       }
     }
     return false;
@@ -1069,6 +1053,7 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
       const recvTy = ctx.host.getTypeAtLocation(recv);
       if (
         recvTy &&
+        !(ctx.ta.isModuleNamespaceType(recvTy) && isDirectCallCallee(pa)) &&
         (pa.name.text === "alloc" ||
           pa.name.text === "view" ||
           pa.name.text === "mark" ||
@@ -1076,7 +1061,7 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
           pa.name.text === "pop" ||
           pa.name.text === "get" ||
           isCoreTypeNamed(ctx, recvTy, CORE_PTR_NAMES) ||
-          (ctx.ta.isModuleNamespaceType(recvTy) && !isDirectCallCallee(pa)))
+          ctx.ta.isModuleNamespaceType(recvTy))
       ) {
         if (checkMemberOnType(recvTy, pa.name.text, pa, "referenced")) {
           walkManaged(recv);
