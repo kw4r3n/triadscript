@@ -1,6 +1,6 @@
 // Internal host/compiler/runtime APIs for TriadScript (`@triad/core/internal`).
 // User TriadScript code is statically forbidden from importing this module (E5003).
-import type { Alloc, FakeSpawn, Ffi, Port, Ref, Resource, Slice, Spawn } from "./index.ts";
+import type { Alloc, FakeSpawn, Ffi, Js, JsError, Port, Ref, Resource, Result, Slice, Spawn } from "./index.ts";
 import {
   DEFAULT_FORALL_SEED,
   createRng,
@@ -13,7 +13,7 @@ import {
   type GenRecField,
   type NativeMaterializeHooks,
 } from "./arbitrary.ts";
-import { Trap, asTrap, hostGlobals, trap, type Pos, type TrapCode } from "./trap.ts";
+import { Trap, asTrap, hostGlobals, isTrap, trap, type Pos, type TrapCode } from "./trap.ts";
 
 export {
   DEFAULT_FORALL_SEED,
@@ -34,6 +34,37 @@ export function createHostAlloc(): Alloc {
 
 export function createHostFfi(): Ffi {
   return { __triadCapability: true, __triadFfi: true };
+}
+
+function toJsError(e: unknown): JsError {
+  return {
+    name: e instanceof Error ? e.name : "Error",
+    message: e instanceof Error ? e.message : String(e),
+    cause: e,
+  };
+}
+
+export function createHostJs(): Js {
+  return {
+    __triadCapability: true,
+    __triadJs: true,
+    try<T>(fn: () => T): Result<T, JsError> {
+      try {
+        return { kind: "ok", value: fn() };
+      } catch (e) {
+        if (isTrap(e)) throw e;
+        return { kind: "err", error: toJsError(e) };
+      }
+    },
+    async tryAsync<T>(fn: () => Promise<T>): Promise<Result<T, JsError>> {
+      try {
+        return { kind: "ok", value: await fn() };
+      } catch (e) {
+        if (isTrap(e)) throw e;
+        return { kind: "err", error: toJsError(e) };
+      }
+    },
+  };
 }
 
 interface GlobalTestRuntimeState {
@@ -1466,7 +1497,6 @@ export class Test {
     throw new TestFailure(`t.traps: expected ${code}, no trap`, pos, {
       kind: "traps",
       expectedCode: code,
-      actualCode: null,
     });
   }
 
@@ -1486,7 +1516,6 @@ export class Test {
       throw new TestFailure(`t.trapsAsync: expected ${code}, no trap`, pos, {
         kind: "trapsAsync",
         expectedCode: code,
-        actualCode: null,
       });
     }
     if (caught.code === code) return;
@@ -1515,6 +1544,11 @@ export class Test {
   /** Returns an `Alloc` capability for unit tests. */
   alloc(): Alloc {
     return createHostAlloc();
+  }
+
+  /** Returns a `Js` capability for unit tests. */
+  js(): Js {
+    return createHostJs();
   }
 
   /** Returns an `Ffi` capability for C FFI unit tests (`triad test --backend=c` only). */

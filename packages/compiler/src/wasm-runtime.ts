@@ -433,6 +433,18 @@ const I64_MIN = -9223372036854775808n;
 const I64_MAX = 9223372036854775807n;
 const U64_MAX = 18446744073709551615n;
 
+const TYPED_ARRAY_PROTO = Object.getPrototypeOf(Uint8Array.prototype) as object;
+const typedArrayTagGetter = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, Symbol.toStringTag)?.get;
+const typedArrayBufferGetter = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, "buffer")?.get;
+const typedArrayByteOffsetGetter = Object.getOwnPropertyDescriptor(
+  TYPED_ARRAY_PROTO,
+  "byteOffset",
+)?.get;
+const typedArrayByteLengthGetter = Object.getOwnPropertyDescriptor(
+  TYPED_ARRAY_PROTO,
+  "byteLength",
+)?.get;
+
 const INT_BOUNDS: Readonly<Record<string, readonly [number, number]>> = {
   i8: [-128, 127],
   i16: [-32768, 32767],
@@ -1369,6 +1381,32 @@ function buildWasmInstanceRuntime(
         return val;
       };
 
+      const validateUint8Array = (val: unknown): Uint8Array => {
+        if (
+          !ArrayBuffer.isView(val) ||
+          !typedArrayTagGetter ||
+          !typedArrayBufferGetter ||
+          !typedArrayByteOffsetGetter ||
+          !typedArrayByteLengthGetter
+        ) {
+          return throwTrap("T003", "expected Uint8Array");
+        }
+        let tag: unknown;
+        try {
+          tag = typedArrayTagGetter.call(val);
+        } catch {
+          return throwTrap("T003", "expected Uint8Array");
+        }
+        if (tag !== "Uint8Array") {
+          return throwTrap("T003", "expected Uint8Array");
+        }
+        const len = typedArrayByteLengthGetter.call(val) as number;
+        if (len === 0) return new Uint8Array(0);
+        const buf = typedArrayBufferGetter.call(val) as ArrayBufferLike;
+        const off = typedArrayByteOffsetGetter.call(val) as number;
+        return new Uint8Array(buf, off, len);
+      };
+
       const validateJsValue = (
         t: StrictType,
         val: unknown,
@@ -2025,6 +2063,7 @@ function buildWasmInstanceRuntime(
 
         if (t.k === "vec" || t.k === "slice") {
           const isVec = t.k === "vec";
+          const isU8 = t.elem.k === "num" && t.elem.name === "u8";
           const vecHc = isVec ? hc : handleClassOf(vecT(t.elem));
           const slHc = isVec ? schema.handleClasses[hc.sliceClassId!]! : hc;
           const vecSpec = schema.layouts[vecHc.layoutId] as Extract<WasmLayoutMetaSpec, { readonly k: "vec" }>;
@@ -2113,6 +2152,25 @@ function buildWasmInstanceRuntime(
               );
             },
           );
+          if (isU8) {
+            defineZeroArgMethod("toBytes", checkRecv, (_h, sl) => {
+              if (sl.len === 0) return new Uint8Array(0);
+              return getU8().slice(sl.dataPtr, sl.dataPtr + sl.len);
+            });
+            defineHandleMethod(
+              "copyFromBytes",
+              checkRecv,
+              validateUint8Array,
+              (_h, src, dst) => {
+                if (src.length !== dst.len) {
+                  throwTrap("T002", "byte length mismatch in copyFromBytes");
+                }
+                if (dst.len > 0) {
+                  getU8().set(src, dst.dataPtr);
+                }
+              },
+            );
+          }
           if (isVec) {
             const optElemSize = meta[hc.optElemSizeIdx!]!;
             const optElemTy = optionT(t.elem, "undefined");
@@ -2180,6 +2238,34 @@ function buildWasmInstanceRuntime(
                 checkTrap();
               },
             );
+            if (isU8) {
+              const lenOff = meta[vecSpec.lenIdx]!;
+              defineHandleMethod(
+                "extendFromBytes",
+                checkAlive,
+                validateUint8Array,
+                (h, src) => {
+                  if (src.length === 0) return;
+                  const dv = getDv();
+                  const curLen = dv.getUint32(h.payloadPtr + lenOff, true) >>> 0;
+                  const curCap = dv.getUint32(h.payloadPtr + capOff, true) >>> 0;
+                  const need64 = curLen + src.length;
+                  if (src.length > 4294967295 || need64 > 4294967295) {
+                    throwTrap("T006", "allocation size overflow");
+                  }
+                  const needLen = need64 >>> 0;
+                  if (needLen > curCap) {
+                    const dbl = curCap > 0 ? curCap * 2 : 4;
+                    const nextCap = dbl > 4294967295 || dbl < needLen ? needLen : dbl;
+                    wReserve(h.payloadPtr, nextCap);
+                    checkTrap();
+                  }
+                  const backing = readVecBacking(h.payloadPtr, vecHc.layoutId);
+                  getU8().set(src, backing.dataPtr + curLen);
+                  getDv().setUint32(h.payloadPtr + lenOff, needLen, true);
+                },
+              );
+            }
             defineZeroArgMethod("clear", checkAlive, (h) => {
               wClear(h.payloadPtr);
               h.root.sliceEpoch = bumpEpoch(h.root.sliceEpoch);

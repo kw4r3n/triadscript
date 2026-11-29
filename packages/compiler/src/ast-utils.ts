@@ -99,7 +99,7 @@ export const CORE_INTERNAL_MARKERS = new Set([
   "__triadPackedPort",
 ]);
 
-export const CAP_MINTER_NAMES = new Set(["createHostAlloc", "createHostFfi", "createFakeSpawn"]);
+export const CAP_MINTER_NAMES = new Set(["createHostAlloc", "createHostFfi", "createHostJs", "createFakeSpawn"]);
 
 export const ALL_ASSIGNMENT_OPS = new Set<SyntaxKind>([
   SyntaxKind.EqualsToken,

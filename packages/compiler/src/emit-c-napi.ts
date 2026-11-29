@@ -954,6 +954,37 @@ function emitHandleClasses(reg: NapiRegistry): string {
     );
   }
 
+  const hasU8SliceOrVec = reg.handleClasses.some(
+    (hc) =>
+      (hc.ty.k === "vec" || hc.ty.k === "slice") &&
+      hc.ty.elem.k === "num" &&
+      hc.ty.elem.name === "u8",
+  );
+  if (hasU8SliceOrVec) {
+    methodsOut.push(
+      "static TRIAD_UNUSED bool triad_napi_get_uint8_array(",
+      "  napi_env env, TriadNapiCtx *nctx, napi_value v, const uint8_t **out_data, size_t *out_len",
+      ") {",
+      "  bool is_ta = false;",
+      "  if (napi_is_typedarray(env, v, &is_ta) != napi_ok || !is_ta) {",
+      '    triad_set_trap(&nctx->core, 3, 0, 0, "expected Uint8Array", NULL);',
+      "    return false;",
+      "  }",
+      "  napi_typedarray_type ta_type;",
+      "  size_t ta_len = 0u;",
+      "  void *ta_data = NULL;",
+      "  if (napi_get_typedarray_info(env, v, &ta_type, &ta_len, &ta_data, NULL, NULL) != napi_ok || ta_type != napi_uint8_array || (ta_len > 0u && !ta_data)) {",
+      '    triad_set_trap(&nctx->core, 3, 0, 0, "expected Uint8Array", NULL);',
+      "    return false;",
+      "  }",
+      "  *out_data = (const uint8_t *)ta_data;",
+      "  *out_len = ta_len;",
+      "  return true;",
+      "}",
+      "",
+    );
+  }
+
   for (const hc of reg.handleClasses) {
     const cid = hc.classId;
     const t = hc.ty;
@@ -1008,6 +1039,7 @@ function emitHandleClasses(reg: NapiRegistry): string {
 
     if (t.k === "vec" || t.k === "slice") {
       const isVec = t.k === "vec";
+      const isU8 = t.elem.k === "num" && t.elem.name === "u8";
       const vecTy = (isVec ? t : vecT(t.elem)) as Extract<StrictType, { readonly k: "vec" }>;
       const slTy = (isVec ? sliceT(t.elem) : t) as Extract<StrictType, { readonly k: "slice" }>;
       const V = reg.core.cValType(vecTy);
@@ -1076,6 +1108,35 @@ function emitHandleClasses(reg: NapiRegistry): string {
         '  if (!sh) { triad_set_trap(&h->nctx->core, 6, 0, 0, "out of memory", NULL); return triad_napi_throw_trap(env, h->nctx); }',
         `  return triad_napi_wrap_handle(env, h->nctx, ${slClass.classId}u, sh);`,
       ]);
+      if (isU8) {
+        addMethod("toBytes", "to_bytes", 0, prelude, [
+          `  ${S} dst_sl = ${constSliceExpr};`,
+          "  void *ab_data = NULL;",
+          "  napi_value ab = NULL;",
+          "  if (napi_create_arraybuffer(env, (size_t)dst_sl.len, &ab_data, &ab) != napi_ok) return NULL;",
+          "  if (dst_sl.len > 0u) {",
+          "    triad_memcpy(ab_data, dst_sl.data, (size_t)dst_sl.len);",
+          "  }",
+          "  napi_value out = NULL;",
+          "  if (napi_create_typedarray(env, napi_uint8_array, (size_t)dst_sl.len, ab, 0u, &out) != napi_ok) return NULL;",
+          "  return out;",
+        ]);
+        addMethod("copyFromBytes", "copy_from_bytes", 1, prelude, [
+          "  const uint8_t *src_data = NULL;",
+          "  size_t src_len = 0u;",
+          "  if (!triad_napi_get_uint8_array(env, h->nctx, argc > 0u ? argv[0] : undef, &src_data, &src_len)) return triad_napi_throw_trap(env, h->nctx);",
+          ...reval,
+          `  ${S} dst_sl = ${sliceExpr};`,
+          "  if (src_len != (size_t)dst_sl.len) {",
+          '    triad_set_trap(&h->nctx->core, 2, 0, 0, "byte length mismatch in copyFromBytes", NULL);',
+          "    return triad_napi_throw_trap(env, h->nctx);",
+          "  }",
+          "  if (dst_sl.len > 0u) {",
+          "    triad_memcpy(dst_sl.data, src_data, (size_t)dst_sl.len);",
+          "  }",
+          "  return undef;",
+        ]);
+      }
 
       if (isVec) {
         const optTy = optionT(t.elem, "undefined");
@@ -1142,6 +1203,30 @@ function emitHandleClasses(reg: NapiRegistry): string {
           TRAP_RET,
           "  return undef;",
         ]);
+        if (isU8) {
+          addMethod("extendFromBytes", "extend_from_bytes", 1, alive, [
+            "  const uint8_t *src_data = NULL;",
+            "  size_t src_len = 0u;",
+            "  if (!triad_napi_get_uint8_array(env, h->nctx, argc > 0u ? argv[0] : undef, &src_data, &src_len)) return triad_napi_throw_trap(env, h->nctx);",
+            ...alive,
+            "  if (src_len == 0u) return undef;",
+            `  ${V} *v = (${V} *)h->payload_ptr;`,
+            "  if (src_len > (size_t)UINT32_MAX || (uint64_t)v->len + (uint64_t)src_len > (uint64_t)UINT32_MAX) {",
+            '    triad_set_trap(&h->nctx->core, 6, 0, 0, "allocation size overflow", NULL);',
+            "    return triad_napi_throw_trap(env, h->nctx);",
+            "  }",
+            "  uint32_t need_len = v->len + (uint32_t)src_len;",
+            "  if (need_len > v->cap) {",
+            "    uint64_t dbl = v->cap ? (uint64_t)v->cap * 2ULL : 4ULL;",
+            "    uint32_t next_cap = (dbl > (uint64_t)UINT32_MAX || dbl < (uint64_t)need_len) ? need_len : (uint32_t)dbl;",
+            `    ${vpfx}_reserve(&h->nctx->core, v, next_cap, 0, 0, NULL);`,
+            "    if (h->nctx->core.trap_code) return triad_napi_throw_trap(env, h->nctx);",
+            "  }",
+            "  triad_memcpy(v->data + v->len, src_data, src_len);",
+            "  v->len = need_len;",
+            "  return undef;",
+          ]);
+        }
         addMethod("clear", "clear", 0, alive, [
           `  ${vpfx}_clear((${V} *)h->payload_ptr);`,
           "  triad_napi_bump_epoch(&h->root->slice_epoch);",

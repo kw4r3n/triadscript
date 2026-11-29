@@ -113,8 +113,8 @@ const SHARED_ARRAY_BUFFER_MUTATORS = new Set(["grow"]);
 
 /** Mutating methods on @triad/core native containers (single extensible table for contract purity). */
 const CORE_CONTAINER_MUTATORS = new Map<string, ReadonlySet<string>>([
-  ["Slice", new Set(["set", "fill", "copyFrom"])],
-  ["Vec", new Set(["set", "fill", "copyFrom", "push", "tryPush", "reserve", "pop", "swapRemove", "extendFromSlice", "clear", "dispose"])],
+  ["Slice", new Set(["set", "fill", "copyFrom", "copyFromBytes"])],
+  ["Vec", new Set(["set", "fill", "copyFrom", "copyFromBytes", "push", "tryPush", "reserve", "pop", "swapRemove", "extendFromSlice", "extendFromBytes", "clear", "dispose"])],
   ["Pool", new Set(["set", "remove", "clear", "insert", "dispose"])],
   ["Arena", new Set(["alloc", "mark", "rewind", "reset", "dispose"])],
   ["Ptr", new Set(["write", "unbox"])],
@@ -139,12 +139,14 @@ export const REF_MUTATING_METHODS = new Set([
   "set",
   "fill",
   "copyFrom",
+  "copyFromBytes",
   "push",
   "tryPush",
   "reserve",
   "pop",
   "swapRemove",
   "extendFromSlice",
+  "extendFromBytes",
   "clear",
   "insert",
   "remove",

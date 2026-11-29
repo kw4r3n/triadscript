@@ -90,8 +90,16 @@ export interface Ffi extends Capability {
   readonly __triadFfi: true;
 }
 
+export interface JsError {
+  readonly name: string;
+  readonly message: string;
+  readonly cause?: unknown;
+}
+
 export interface Js extends Capability {
   readonly __triadJs: true;
+  try<T>(fn: () => T): Result<T, JsError>;
+  tryAsync<T>(fn: () => Promise<T>): Promise<Result<T, JsError>>;
 }
 
 /** Bi-directional typed message channel between a parent and a spawned isolate. */
@@ -121,6 +129,15 @@ export interface FakeSpawn extends Spawn {
   stop(): Promise<void>;
 }
 
+/** Root host capabilities injected into `main(host: HostCaps)`. */
+export interface HostCaps {
+  readonly alloc: Alloc;
+  readonly spawn: Spawn;
+  readonly js: Js;
+  readonly ffi?: Ffi;
+  readonly args: readonly string[];
+}
+
 export type Ref<T> = T;
 export type Mut<T> = T;
 export type OwnedStruct<T> = T & Disposable & { dispose(): void; readonly __triadOwnedStruct: true };
@@ -138,6 +155,8 @@ export interface Slice<T> {
   fill(value: T): void;
   copyFrom(src: Ref<Slice<T>>): void;
   borrowSlice(start: usize, end: usize): Slice<T>;
+  toBytes(this: Slice<u8>): Uint8Array;
+  copyFromBytes(this: Slice<u8>, src: Uint8Array): void;
 }
 
 export interface Vec<T> extends Slice<T>, Disposable {
@@ -148,6 +167,7 @@ export interface Vec<T> extends Slice<T>, Disposable {
   pop(): T | undefined;
   swapRemove(i: usize): T;
   extendFromSlice(src: Ref<Slice<T>>): void;
+  extendFromBytes(this: Vec<u8>, src: Uint8Array): void;
   clear(): void;
   dispose(): void;
 }
