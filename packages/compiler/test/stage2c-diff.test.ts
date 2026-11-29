@@ -432,6 +432,21 @@ test("pure managed once", (t: Test) => {
       detail: { kind: "backend-mismatch" },
     });
 
+    // 5d. Item 16 regression: liveManagedHandles mismatch between C and Wasm fails parity
+    const handleDiff = compareDifferentialBackendRuns(
+      mkRun([{ result: { name: "h", ok: true }, liveAllocs: 1, liveManagedHandles: 1, strictInternalLive: 0 }]),
+      mkRun([{ result: { name: "h", ok: true }, liveAllocs: 0, liveManagedHandles: 0, strictInternalLive: 0 }]),
+    );
+    expect(handleDiff.results[0]).toMatchObject({
+      ok: false,
+      detail: {
+        kind: "backend-mismatch",
+        c: { liveManagedHandles: 1, liveAllocs: 1 },
+        wasm: { liveManagedHandles: 0, liveAllocs: 0 },
+      },
+    });
+    expect(handleDiff.results[0]!.failure).toContain("live_managed_handles");
+
     // 6. Real E2E CLI `--backend=both --json` detecting a backend divergence via a stateful local helper
     const dir = makeTempDir("triad-diff-e2e-mismatch-");
     const stateFile = join(dir, "run_idx.txt");

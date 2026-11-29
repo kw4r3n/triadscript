@@ -6,15 +6,10 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { buildSync } from "esbuild";
-import {
-  deepEq,
-  type AllocStats,
-  type Ffi,
-  type Pos,
-  type TestResult,
-} from "@triad/core";
-import type { TestAllocHooks, TransferNativeInstance } from "@triad/core/internal";
+import { Worker } from "node:worker_threads";
+import { build, buildSync } from "esbuild";
+import { deepEq, type Pos, type TestResult } from "@triad/core";
+export { createAllocBudgetController, type AllocBudgetController } from "@triad/core/internal";
 import {
   TYPE_ONLY_NODE_KINDS,
   extractStringLiteralKeys,
@@ -28,15 +23,15 @@ import { emitNodeAddonC } from "./emit-c-napi.ts";
 import { emitWasmBundle } from "./emit-c-wasm.ts";
 import { collectModuleSpecifiers, emitManagedJs } from "./emit-managed.ts";
 import { lowerCheckedProgramToIr } from "./ir-lower.ts";
+import type { NativeBuildErrorKind } from "./build-cache.ts";
 import {
   NativeBuildError,
   buildNativeAddon,
-  type AllocBudgetPrev,
   type AllocLeakSite,
   type BuildNativeOptions,
 } from "./native.ts";
 import { checkFilesWithStrict } from "./overlay.ts";
-import { createNodeSpawnHost, renderNodeWorkerBootstrapModule } from "./spawn-node.ts";
+import { renderNodeWorkerBootstrapModule } from "./spawn-node.ts";
 import {
   canonicalStrictTypeKey,
   hasAnyPtrOrCHandleStrictType,
@@ -58,73 +53,6 @@ import {
 } from "./ts-host.ts";
 import { getTypeAnalyzer } from "./type-analysis.ts";
 import { WasmBuildError, buildWasmBinary, type BuildWasmOptions } from "./wasm-build.ts";
-
-export interface AllocBudgetController {
-  readonly enter: (bOpts: { readonly maxLiveDelta?: number; readonly maxTotalBytes?: number }) => AllocBudgetPrev;
-  readonly exit: (prev: AllocBudgetPrev) => void;
-  readonly withAllocBudget: (
-    bOpts: { readonly maxLiveDelta?: number; readonly maxTotalBytes?: number },
-    fn: () => void,
-  ) => void;
-}
-
-/** Tightening-only scoped allocation budget controller shared by `triad test` and MBT harnesses. */
-export function createAllocBudgetController(
-  allocStats: () => AllocStats,
-  setAllocBudget: (liveLimit: number, totalLimit: number, forbidAny: boolean) => AllocBudgetPrev,
-): AllocBudgetController {
-  let curLiveLimit = -1;
-  let curTotalLimit = -1;
-  let curForbidAny = false;
-  const enter = (bOpts: { readonly maxLiveDelta?: number; readonly maxTotalBytes?: number }): AllocBudgetPrev => {
-    const base = allocStats();
-    const reqLive =
-      bOpts.maxLiveDelta !== undefined
-        ? Math.min(Number.MAX_SAFE_INTEGER, base.liveBytes + bOpts.maxLiveDelta)
-        : -1;
-    const reqTotal =
-      bOpts.maxTotalBytes !== undefined
-        ? Math.min(Number.MAX_SAFE_INTEGER, base.totalAllocBytes + bOpts.maxTotalBytes)
-        : -1;
-    const reqForbid = bOpts.maxTotalBytes === 0;
-    const nextLive =
-      curLiveLimit >= 0 && reqLive >= 0
-        ? Math.min(curLiveLimit, reqLive)
-        : curLiveLimit >= 0
-          ? curLiveLimit
-          : reqLive;
-    const nextTotal =
-      curTotalLimit >= 0 && reqTotal >= 0
-        ? Math.min(curTotalLimit, reqTotal)
-        : curTotalLimit >= 0
-          ? curTotalLimit
-          : reqTotal;
-    const nextForbid = curForbidAny || reqForbid;
-    const prev = setAllocBudget(nextLive, nextTotal, nextForbid);
-    curLiveLimit = nextLive;
-    curTotalLimit = nextTotal;
-    curForbidAny = nextForbid;
-    return prev;
-  };
-  const exit = (prev: AllocBudgetPrev): void => {
-    setAllocBudget(prev.prevLiveLimit, prev.prevTotalLimit, prev.prevForbidAny);
-    curLiveLimit = prev.prevLiveLimit;
-    curTotalLimit = prev.prevTotalLimit;
-    curForbidAny = prev.prevForbidAny;
-  };
-  return {
-    enter,
-    exit,
-    withAllocBudget(bOpts, fn) {
-      const prev = enter(bOpts);
-      try {
-        fn();
-      } finally {
-        exit(prev);
-      }
-    },
-  };
-}
 
 export type TestBackend = "c" | "wasm" | "both";
 
@@ -493,16 +421,283 @@ export function transpileIfNodeModulesTs(
   return pathToFileURL(outPath).href;
 }
 
-export function resolveWasmRuntimeEntry(): string {
+export function resolveCompilerSiblingEntry(baseName: string): string {
   const selfExt = extname(fileURLToPath(import.meta.url));
   const cands =
     selfExt === ".ts"
-      ? ["./wasm-runtime.ts", "./wasm-runtime.js", "./wasm-runtime.mjs"]
-      : [`./wasm-runtime${selfExt}`, "./wasm-runtime.js", "./wasm-runtime.mjs", "./wasm-runtime.ts"];
+      ? [`./${baseName}.ts`, `./${baseName}.js`, `./${baseName}.mjs`]
+      : [`./${baseName}${selfExt}`, `./${baseName}.js`, `./${baseName}.mjs`, `./${baseName}.ts`];
   return (
     cands.map((rel) => fileURLToPath(new URL(rel, import.meta.url))).find((p) => existsSync(p)) ??
-    fileURLToPath(new URL("./wasm-runtime.ts", import.meta.url))
+    fileURLToPath(new URL(`./${baseName}.ts`, import.meta.url))
   );
+}
+
+export async function bundleTempCoreSibling(
+  siblingBaseName: string,
+  outFileName: string,
+  coreUrl: string,
+  coreInternalUrl: string,
+  tmpDir: string,
+): Promise<string> {
+  const entryPath = resolveCompilerSiblingEntry(siblingBaseName);
+  const built = await build({
+    entryPoints: [entryPath],
+    bundle: true,
+    format: "esm",
+    target: "es2024",
+    platform: "node",
+    write: false,
+    logLevel: "silent",
+    plugins: [
+      {
+        name: "triad-temp-core-external",
+        setup(pluginBuild) {
+          pluginBuild.onResolve({ filter: /^@triad\/core$/ }, () => ({ path: coreUrl, external: true }));
+          pluginBuild.onResolve({ filter: /^@triad\/core\/internal$/ }, () => ({
+            path: coreInternalUrl,
+            external: true,
+          }));
+        },
+      },
+    ],
+  });
+  const outPath = join(tmpDir, outFileName);
+  writeFileSync(outPath, built.outputFiles[0]!.text, "utf8");
+  return outPath;
+}
+
+export function resolveWasmRuntimeEntry(): string {
+  return resolveCompilerSiblingEntry("wasm-runtime");
+}
+
+type SerializedWorkerError =
+  | { readonly errorKind: "native-build" | "wasm-build"; readonly kind: NativeBuildErrorKind; readonly message: string }
+  | { readonly errorKind: "error"; readonly name: string; readonly message: string; readonly stack?: string }
+  | { readonly errorKind: "raw"; readonly value: unknown };
+
+interface TestExecWorkerInput {
+  readonly mode: "js" | "c" | "wasm";
+  readonly backend: TestBackend;
+  readonly all: boolean;
+  readonly entryFile: string;
+  readonly absEntry: string;
+  readonly graphFiles: readonly string[];
+  readonly outUrlByFileEntries: readonly (readonly [string, string])[];
+  readonly coreUrl: string;
+  readonly coreInternalUrl: string;
+  readonly workerUrl: string;
+  readonly spawnHostUrl?: string;
+  readonly nativeUrl?: string;
+  readonly hasNativeRuntime: boolean;
+  readonly forceMessagePortRing: boolean;
+  readonly filter?: string;
+}
+
+type TestExecWorkerReply =
+  | { readonly ok: true; readonly run: BackendTestRun }
+  | { readonly ok: false; readonly err: SerializedWorkerError };
+
+function rehydrateWorkerError(err: SerializedWorkerError): unknown {
+  if (err.errorKind === "raw") return err.value;
+  if (err.errorKind === "error") {
+    const e = new Error(err.message);
+    e.name = err.name;
+    if (err.stack !== undefined) e.stack = err.stack;
+    return e;
+  }
+  return err.errorKind === "wasm-build"
+    ? new WasmBuildError(err.kind, err.message)
+    : new NativeBuildError(err.kind, err.message);
+}
+
+function renderTestExecWorkerModule(): string {
+  return [
+    'import { parentPort, workerData } from "node:worker_threads";',
+    "",
+    "class TaggedWorkerError extends Error {",
+    "  constructor(payload) {",
+    '    super(payload.errorKind === "raw" ? String(payload.value) : payload.message);',
+    "    this.payload = payload;",
+    "  }",
+    "}",
+    "",
+    "function serializeWorkerError(err) {",
+    "  if (err instanceof TaggedWorkerError) return err.payload;",
+    "  if (err instanceof Error) {",
+    '    return { errorKind: "error", name: err.name, message: err.message, ...(err.stack !== undefined ? { stack: err.stack } : {}) };',
+    "  }",
+    '  return { errorKind: "raw", value: err };',
+    "}",
+    "",
+    "async function executeTestWorker(input) {",
+    "  const { mode, backend, all, entryFile, absEntry, graphFiles, outUrlByFileEntries, coreUrl, coreInternalUrl, workerUrl, spawnHostUrl, nativeUrl, hasNativeRuntime, forceMessagePortRing, filter } = input;",
+    "  const outUrlByFile = new Map(outUrlByFileEntries);",
+    "  const coreMod = await import(coreUrl);",
+    "  const coreInternalMod = await import(coreInternalUrl);",
+    "  let spawnHost;",
+    "  let registeredNativeInst;",
+    "  let nativeMod;",
+    "  try {",
+    "    if (nativeUrl) {",
+    "      try {",
+    "        nativeMod = await import(nativeUrl);",
+    "        registeredNativeInst = nativeMod.inst;",
+    "      } catch (e) {",
+    '        const errName = e && typeof e === "object" ? e.name : undefined;',
+    '        const errKind = e && typeof e === "object" && e.kind === "toolchain" ? "toolchain" : "compile";',
+    "        const msg = e instanceof Error ? e.message : String(e);",
+    '        if (errName === "WasmBuildError") throw new TaggedWorkerError({ errorKind: "wasm-build", kind: errKind, message: msg });',
+    '        if (errName === "NativeBuildError") throw new TaggedWorkerError({ errorKind: "native-build", kind: errKind, message: msg });',
+    '        if (mode === "wasm") throw new TaggedWorkerError({ errorKind: "wasm-build", kind: "compile", message: `Wasm backend: failed to load or instantiate Wasm module: ${msg}` });',
+    '        if (mode === "c") throw new TaggedWorkerError({ errorKind: "native-build", kind: "compile", message: `C backend: failed to load or instantiate Node-API addon: ${msg}` });',
+    "        throw e;",
+    "      }",
+    "    }",
+    "",
+    "    let makeSpawnHost;",
+    "    if (spawnHostUrl) {",
+    "      const { createNodeSpawnHost } = await import(spawnHostUrl);",
+    "      makeSpawnHost = () => createNodeSpawnHost({",
+    "        workerUrl,",
+    "        getInst: () => nativeMod?.inst,",
+    "        getTrapBusPtr: () => nativeMod?.trapBusPtr ?? 0n,",
+    "        retainTrapBus: () => nativeMod?.retainTrapBus() ?? 0n,",
+    "        releaseTrapBus: () => nativeMod?.releaseTrapBus(),",
+    "        checkNativeTrapBus: () => nativeMod?.checkNativeTrapBus(),",
+    "        forceMessagePortRing,",
+    "      });",
+    "    } else {",
+    "      makeSpawnHost = () => {",
+    "        let stopped = false;",
+    "        const failIso = () => coreMod.trap(",
+    '          stopped ? "T008" : "T006",',
+    '          stopped ? "cannot spawn isolate on stopped Spawn host" : "Spawn.isolate requires a statically registered top-level managed function",',
+    "        );",
+    "        return { spawn: { isolate: failIso, isolateWithAlloc: failIso }, checkTrap() { nativeMod?.checkNativeTrapBus?.(); }, async stop() { stopped = true; } };",
+    "      };",
+    "    }",
+    "    spawnHost = makeSpawnHost();",
+    "    let needFreshSpawnHost = false;",
+    "    const getSpawnHost = () => {",
+    "      if (needFreshSpawnHost) {",
+    "        needFreshSpawnHost = false;",
+    "        spawnHost = makeSpawnHost();",
+    "      }",
+    "      return spawnHost;",
+    "    };",
+    "    const stopIsolatesHook = async () => {",
+    "      await spawnHost.stop();",
+    "      needFreshSpawnHost = true;",
+    "    };",
+    "    nativeMod?.setHostTrapChecker(() => spawnHost.checkTrap());",
+    "",
+    "    const normalizeResult = (r) => {",
+    "      if (all) return r;",
+    "      const { file: _f, ...rest } = r;",
+    "      return rest;",
+    "    };",
+    "    const captureSnap = (r) => {",
+    "      const liveAllocs = hasNativeRuntime && nativeMod?.liveAllocs ? nativeMod.liveAllocs() : 0;",
+    "      const liveManagedHandles = hasNativeRuntime && nativeMod?.liveManagedHandles ? nativeMod.liveManagedHandles() : 0;",
+    "      const strictInternalLive = liveAllocs - liveManagedHandles;",
+    "      const leakSites = hasNativeRuntime && nativeMod?.allocLeakSites && (strictInternalLive !== 0 || (liveManagedHandles === 0 && liveAllocs !== 0))",
+    "        ? nativeMod.allocLeakSites()",
+    "        : undefined;",
+    "      return { result: r, liveAllocs, liveManagedHandles, strictInternalLive, ...(leakSites && leakSites.length > 0 ? { leakSites } : {}) };",
+    "    };",
+    "    const budgetCtrl = hasNativeRuntime && nativeMod",
+    "      ? coreInternalMod.createAllocBudgetController(() => nativeMod.allocStats(), (liveLim, totalLim, forbidAny) => nativeMod.setAllocBudget(liveLim, totalLim, forbidAny))",
+    "      : undefined;",
+    "    const makeFfiCap = () => coreInternalMod.createHostFfi();",
+    "    const allocHooks = hasNativeRuntime && nativeMod && budgetCtrl",
+    "      ? {",
+    "          allocStats: () => nativeMod.allocStats(),",
+    "          withAllocBudget: budgetCtrl.withAllocBudget,",
+    '          ...(mode === "c" ? { ffi: makeFfiCap } : {}),',
+    "          spawn: () => getSpawnHost().spawn,",
+    "          stopIsolates: stopIsolatesHook,",
+    "          checkTrapBus: () => spawnHost.checkTrap(),",
+    "          ...(nativeMod.materializeNative ? { materializeNative: nativeMod.materializeNative } : {}),",
+    "          ...(nativeMod.disposeIfOwned ? { disposeIfOwned: nativeMod.disposeIfOwned } : {}),",
+    "        }",
+    "      : {",
+    "          allocStats: () => ({ liveAllocs: 0, liveBytes: 0, peakBytes: 0, totalAllocs: 0, totalAllocBytes: 0, totalReallocs: 0 }),",
+    "          withAllocBudget: (_opts, fn) => fn(),",
+    '          ...(backend === "c" ? { ffi: makeFfiCap } : {}),',
+    "          spawn: () => getSpawnHost().spawn,",
+    "          stopIsolates: stopIsolatesHook,",
+    "          checkTrapBus: () => spawnHost.checkTrap(),",
+    "        };",
+    "    const buildModuleTrapSnap = (trapped, suffix = \"\") => {",
+    "      const modFailure = {",
+    "        ...(all ? { file: trapped.pos?.file ?? entryFile } : {}),",
+    '        name: "<module>",',
+    "        ok: false,",
+    "        failure: `${trapped.message}${suffix}`,",
+    "        trap: { code: trapped.code, ...(trapped.pos ? { pos: trapped.pos } : {}) },",
+    "        ...(trapped.pos ? { pos: trapped.pos } : {}),",
+    "      };",
+    "      return { snapshots: [captureSnap(modFailure)], skipped: 0 };",
+    "    };",
+    "",
+    "    coreInternalMod.clearTests();",
+    "    try {",
+    "      try {",
+    "        const rejected = await coreInternalMod.capturing(async () => {",
+    "          await import(outUrlByFile.get(absEntry));",
+    "          if (all) {",
+    "            for (const f of graphFiles) {",
+    "              if (f !== absEntry) await import(outUrlByFile.get(f));",
+    "            }",
+    "          }",
+    "        });",
+    "        if (rejected.length > 0) {",
+    "          const nonTrap = rejected.find((r) => coreMod.asTrap(r) === undefined);",
+    "          if (nonTrap !== undefined) throw nonTrap;",
+    "          if (rejected.length === 1) throw rejected[0];",
+    "          const extra = rejected.length - 1;",
+    '          return buildModuleTrapSnap(coreMod.asTrap(rejected[0]), ` (+${extra} more unhandled rejection${extra === 1 ? "" : "s"})`);',
+    "        }",
+    "      } catch (x) {",
+    "        const trapped = coreMod.asTrap(x);",
+    "        if (!trapped) throw x;",
+    "        return buildModuleTrapSnap(trapped);",
+    "      }",
+    "      const total = coreInternalMod.registeredTestCount();",
+    "      const snapshots = [];",
+    "      await coreInternalMod.runTests(filter, (r) => { snapshots.push(captureSnap(normalizeResult(r))); }, allocHooks);",
+    "      return { snapshots, skipped: total - snapshots.length };",
+    "    } finally {",
+    "      coreInternalMod.clearTests();",
+    "    }",
+    "  } finally {",
+    "    try { nativeMod?.setHostTrapChecker?.(null); } catch {}",
+    "    if (spawnHost) { try { await spawnHost.stop(); } catch {} }",
+    "    if (registeredNativeInst) { try { coreInternalMod.unregisterActiveNativeInstance(registeredNativeInst); } catch {} }",
+    "  }",
+    "}",
+    "",
+    "if (parentPort) {",
+    "  void (async () => {",
+    "    let reply;",
+    "    try {",
+    "      reply = { ok: true, run: await executeTestWorker(workerData) };",
+    "    } catch (e) {",
+    "      reply = { ok: false, err: serializeWorkerError(e) };",
+    "    }",
+    "    try {",
+    "      parentPort.postMessage(reply);",
+    "    } catch (cloneErr) {",
+    "      parentPort.postMessage({",
+    "        ok: false,",
+    '        err: { errorKind: "error", name: "Error", message: !reply.ok && reply.err.errorKind === "raw" ? String(reply.err.value) : cloneErr instanceof Error ? cloneErr.message : String(cloneErr) },',
+    "      });",
+    "    }",
+    "  })();",
+    "}",
+    "",
+  ].join("\n");
 }
 
 export function collectLocalTsGraph(
@@ -655,12 +850,18 @@ export function compareDifferentialBackendRuns(
         `strict_internal_live non-zero (c=${cs.strictInternalLive}, wasm=${ws.strictInternalLive})`,
       );
     }
-    if (cs.liveManagedHandles === 0 && ws.liveManagedHandles === 0) {
-      if (cs.liveAllocs !== ws.liveAllocs || cs.liveAllocs !== 0) {
-        reasons.push(
-          `live_allocs mismatch after full dispose (c=${cs.liveAllocs}, wasm=${ws.liveAllocs})`,
-        );
-      }
+    if (cs.liveManagedHandles !== ws.liveManagedHandles) {
+      reasons.push(
+        `live_managed_handles mismatch (c=${cs.liveManagedHandles}, wasm=${ws.liveManagedHandles})`,
+      );
+    }
+    if (
+      cs.liveAllocs !== ws.liveAllocs ||
+      (cs.liveManagedHandles === 0 && ws.liveManagedHandles === 0 && cs.liveAllocs !== 0)
+    ) {
+      reasons.push(
+        `live_allocs mismatch (c=${cs.liveAllocs}, wasm=${ws.liveAllocs})`,
+      );
     }
 
     if (reasons.length > 0) {
@@ -785,6 +986,115 @@ export function collectIsolateEntryNamesByFile(
   return out;
 }
 
+export function prepareTempCoreModules(
+  baseDir: string,
+  tmpDir: string,
+): { readonly coreUrl: string; readonly coreInternalUrl: string } {
+  const coreEntry = resolveTriadCoreEntry(baseDir);
+  const coreInternalEntry = resolveTriadCoreInternalEntry(baseDir);
+  // Node forbids native TS type stripping under node_modules; transpile .ts entries into tmpDir.
+  return {
+    coreUrl: transpileIfNodeModulesTs(coreEntry, "__triad_core.mjs", "node", tmpDir),
+    coreInternalUrl: transpileIfNodeModulesTs(
+      coreInternalEntry,
+      "__triad_core_internal.mjs",
+      "node",
+      tmpDir,
+    ),
+  };
+}
+
+export interface TempManagedGraphEmitOptions {
+  readonly tmpDir: string;
+  readonly graphFiles: readonly string[];
+  readonly session: TsHostSession;
+  readonly checked: ReturnType<typeof checkFilesWithStrict>;
+  readonly ir: ReturnType<typeof lowerCheckedProgramToIr>;
+  readonly coreUrl: string;
+  readonly coreInternalUrl: string;
+  readonly nativeUrl: string | undefined;
+  readonly sourcemap: "inline" | false;
+  readonly shouldIncludeTests: (absF: string, realF: string) => boolean;
+  readonly getDisplayFile: (absF: string, realF: string) => string;
+  readonly getExtraEmitOptions?: (
+    absF: string,
+    realF: string,
+    fileIdx: number,
+  ) => Partial<Parameters<typeof emitManagedJs>[2]>;
+}
+
+export function emitTempManagedGraph(opts: TempManagedGraphEmitOptions): {
+  readonly outUrlByFile: Map<string, string>;
+  readonly outPathByFile: Map<string, string>;
+} {
+  const {
+    tmpDir,
+    graphFiles,
+    session,
+    checked,
+    ir,
+    coreUrl,
+    coreInternalUrl,
+    nativeUrl,
+    sourcemap,
+    shouldIncludeTests,
+    getDisplayFile,
+    getExtraEmitOptions,
+  } = opts;
+  const outUrlByFile = new Map<string, string>();
+  const outPathByFile = new Map<string, string>();
+  const canonicalToGraph = new Map<string, string>();
+  for (let i = 0; i < graphFiles.length; i++) {
+    const f = graphFiles[i]!;
+    const stem = basename(f, ".ts").replace(/[^a-zA-Z0-9._-]/g, "_");
+    const outPath = join(tmpDir, `m${i}_${stem}.mjs`);
+    outPathByFile.set(f, outPath);
+    outUrlByFile.set(f, pathToFileURL(outPath).href);
+    canonicalToGraph.set(safeRealpath(f), f);
+  }
+  for (let fi = 0; fi < graphFiles.length; fi++) {
+    const f = graphFiles[fi]!;
+    const absF = resolve(f);
+    const host = checked.hostsByFile.get(absF)!;
+    const strict = checked.strictByFile.get(absF);
+    const realF = safeRealpath(absF);
+    const extra = getExtraEmitOptions?.(absF, realF, fi);
+    const emitted = emitManagedJs(host, absF, {
+      includeTests: shouldIncludeTests(f, realF),
+      displayFile: getDisplayFile(f, realF),
+      coreSpecifier: coreUrl,
+      coreInternalSpecifier: coreInternalUrl,
+      sourcemap,
+      ...(nativeUrl
+        ? {
+            native: {
+              specifier: nativeUrl,
+              ir,
+              ...(strict ? { strict } : {}),
+              checkTrapBus: true,
+            },
+          }
+        : {}),
+      resolveImport(spec, fromFile) {
+        if (spec === "@triad/core") return coreUrl;
+        if (spec === "@triad/core/internal") return coreInternalUrl;
+        const local = resolveLocalSpecifier(spec, fromFile, session);
+        if (local) {
+          if (local.kind === "local-ts") {
+            const targetGraphFile = canonicalToGraph.get(local.path) ?? resolve(local.path);
+            return outUrlByFile.get(targetGraphFile);
+          }
+          return pathToFileURL(local.path).href;
+        }
+        return resolveBareSpecifierFrom(spec, fromFile);
+      },
+      ...extra,
+    });
+    writeFileSync(outPathByFile.get(f)!, emitted.code, "utf8");
+  }
+  return { outUrlByFile, outPathByFile };
+}
+
 async function runTestFileNow(
   entryFile: string,
   opts?: RunTestFileOptions,
@@ -831,8 +1141,6 @@ async function runTestFileNow(
       };
     });
     const ir = lowerCheckedProgramToIr(irEntries);
-    const coreEntry = resolveTriadCoreEntry(dirname(absEntry));
-    const coreInternalEntry = resolveTriadCoreInternalEntry(dirname(absEntry));
     const canonicalSkip = new Set<string>();
     for (const s of opts?.skipTestFiles ?? []) {
       canonicalSkip.add(safeRealpath(s));
@@ -860,18 +1168,8 @@ async function runTestFileNow(
 
     const runSingleBackend = async (mode: "js" | "c" | "wasm"): Promise<BackendTestRun> => {
       const tmpDir = mkdtempSync(join(tmpdir(), `triad-test-${mode}-`));
-      let spawnHost: ReturnType<typeof createNodeSpawnHost> | undefined;
-      let coreInternalModRef: typeof import("@triad/core/internal") | undefined;
-      let registeredNativeInst: TransferNativeInstance | undefined;
       try {
-        // Node forbids native TS type stripping under node_modules; transpile .ts entries into tmpDir.
-        const coreUrl = transpileIfNodeModulesTs(coreEntry, "__triad_core.mjs", "node", tmpDir);
-        const coreInternalUrl = transpileIfNodeModulesTs(
-          coreInternalEntry,
-          "__triad_core_internal.mjs",
-          "node",
-          tmpDir,
-        );
+        const { coreUrl, coreInternalUrl } = prepareTempCoreModules(dirname(absEntry), tmpDir);
         const workerPath = join(tmpDir, "__triad_worker.mjs");
         writeFileSync(workerPath, renderNodeWorkerBootstrapModule(coreUrl, coreInternalUrl), "utf8");
         const workerUrl = pathToFileURL(workerPath).href;
@@ -929,255 +1227,99 @@ async function runTestFileNow(
           nativeUrl = pathToFileURL(nativePath).href;
         }
 
-        const outUrlByFile = new Map<string, string>();
-        const outPathByFile = new Map<string, string>();
-        const canonicalToGraph = new Map<string, string>();
-
-        for (let i = 0; i < graphFiles.length; i++) {
-          const f = graphFiles[i]!;
-          const stem = basename(f, ".ts").replace(/[^a-zA-Z0-9._-]/g, "_");
-          const outPath = join(tmpDir, `m${i}_${stem}.mjs`);
-          outPathByFile.set(f, outPath);
-          outUrlByFile.set(f, pathToFileURL(outPath).href);
-          canonicalToGraph.set(safeRealpath(f), f);
-        }
-
-        for (let fi = 0; fi < graphFiles.length; fi++) {
-          const f = graphFiles[fi]!;
-          const absF = resolve(f);
-          const host = checked.hostsByFile.get(absF)!;
-          const strict = checked.strictByFile.get(absF);
-          const realF = safeRealpath(absF);
-          const includeFileTests = all ? !canonicalSkip.has(realF) : f === absEntry;
-          const displayFile = f === absEntry ? entryFile : f;
-          const fileIsoNames = isolateEntryNamesByFile.get(realF);
-          const fileForAllCalls = checked.forAllCallsByFile.get(absF);
-
-          const emitted = emitManagedJs(host, absF, {
-            includeTests: includeFileTests,
-            displayFile,
-            coreSpecifier: coreUrl,
-            coreInternalSpecifier: coreInternalUrl,
-            sourcemap: "inline",
-            ...(fileIsoNames && fileIsoNames.size > 0
-              ? { isolateEntryNames: fileIsoNames, isolatePrefix: `m${fi}_` }
-              : {}),
-            ...(fileForAllCalls && fileForAllCalls.size > 0 ? { forAllCalls: fileForAllCalls } : {}),
-            ...(nativeUrl
-              ? {
-                  native: {
-                    specifier: nativeUrl,
-                    ir,
-                    ...(strict ? { strict } : {}),
-                    checkTrapBus: true,
-                  },
-                }
-              : {}),
-            resolveImport(spec, fromFile) {
-              if (spec === "@triad/core") return coreUrl;
-              if (spec === "@triad/core/internal") return coreInternalUrl;
-              const local = resolveLocalSpecifier(spec, fromFile, session);
-              if (local) {
-                if (local.kind === "local-ts") {
-                  const targetGraphFile = canonicalToGraph.get(local.path) ?? resolve(local.path);
-                  return outUrlByFile.get(targetGraphFile);
-                }
-                return pathToFileURL(local.path).href;
-              }
-              return resolveBareSpecifierFrom(spec, fromFile);
-            },
-          });
-          writeFileSync(outPathByFile.get(f)!, emitted.code, "utf8");
-        }
-
-        // shortcut: dynamic ESM import() of temp `.mjs`/Wasm bridge URLs pins module records in V8's ESM cache for process lifetime; isolate in worker_threads if long-lived watch mode is added.
-        const coreMod = (await import(coreUrl)) as typeof import("@triad/core");
-        const coreInternalMod = (await import(coreInternalUrl)) as typeof import("@triad/core/internal");
-        coreInternalModRef = coreInternalMod;
-        interface BridgeMod {
-          readonly inst?: TransferNativeInstance;
-          readonly liveAllocs?: () => number;
-          readonly liveManagedHandles?: () => number;
-          readonly allocStats?: () => AllocStats;
-          readonly allocLeakSites?: () => AllocLeakSite[];
-          readonly setAllocBudget?: (
-            liveLimit: number,
-            totalLimit: number,
-            forbidAny: boolean,
-          ) => AllocBudgetPrev;
-          readonly checkNativeTrapBus: () => void;
-          readonly checkTrapBus: () => void;
-          readonly setHostTrapChecker: (fn: (() => void) | null) => void;
-          readonly trapBusPtr: bigint;
-          readonly retainTrapBus: () => bigint;
-          readonly releaseTrapBus: () => void;
-          readonly materializeNative?: (nativeKey: string, payload: unknown) => unknown;
-          readonly disposeIfOwned?: (handle: unknown) => void;
-        }
-        let nativeMod: BridgeMod | undefined;
-        if (nativeUrl) {
-          try {
-            nativeMod = (await import(nativeUrl)) as BridgeMod;
-            registeredNativeInst = nativeMod.inst;
-          } catch (e) {
-            if (e instanceof NativeBuildError) throw e;
-            if (mode === "wasm") {
-              throw new WasmBuildError(
-                "compile",
-                `Wasm backend: failed to load or instantiate Wasm module: ${(e as Error).message}`,
-              );
-            }
-            if (mode === "c") {
-              throw new NativeBuildError(
-                "compile",
-                `C backend: failed to load or instantiate Node-API addon: ${(e as Error).message}`,
-              );
-            }
-            throw e;
-          }
-        }
-
-        spawnHost = createNodeSpawnHost({
-          workerUrl,
-          getInst: () => nativeMod?.inst,
-          getTrapBusPtr: () => nativeMod?.trapBusPtr ?? 0n,
-          retainTrapBus: () => nativeMod?.retainTrapBus() ?? 0n,
-          releaseTrapBus: () => nativeMod?.releaseTrapBus(),
-          checkNativeTrapBus: () => nativeMod?.checkNativeTrapBus(),
-          forceMessagePortRing: Boolean(opts?.forceMessagePortRing),
+        const { outUrlByFile } = emitTempManagedGraph({
+          tmpDir,
+          graphFiles,
+          session,
+          checked,
+          ir,
+          coreUrl,
+          coreInternalUrl,
+          nativeUrl,
+          sourcemap: "inline",
+          shouldIncludeTests: (f, realF) => (all ? !canonicalSkip.has(realF) : f === absEntry),
+          getDisplayFile: (f) => (f === absEntry ? entryFile : f),
+          getExtraEmitOptions: (_f, realF, fi) => {
+            const fileIsoNames = isolateEntryNamesByFile.get(realF);
+            const fileForAllCalls = checked.forAllCallsByFile.get(resolve(graphFiles[fi]!));
+            return {
+              ...(fileIsoNames && fileIsoNames.size > 0
+                ? { isolateEntryNames: fileIsoNames, isolatePrefix: `m${fi}_` }
+                : {}),
+              ...(fileForAllCalls && fileForAllCalls.size > 0 ? { forAllCalls: fileForAllCalls } : {}),
+            };
+          },
         });
-        nativeMod?.setHostTrapChecker(() => spawnHost!.checkTrap());
 
-        const normalizeResult = (r: TestResult): TestResult => {
-          if (all) return r;
-          const { file: _f, ...rest } = r;
-          return rest;
+        const spawnHostUrl = hasIsolates
+          ? pathToFileURL(
+              await bundleTempCoreSibling(
+                "spawn-node",
+                "__triad_spawn_host.mjs",
+                coreUrl,
+                coreInternalUrl,
+                tmpDir,
+              ),
+            ).href
+          : undefined;
+        const execWorkerPath = join(tmpDir, "__triad_test_exec.mjs");
+        writeFileSync(execWorkerPath, renderTestExecWorkerModule(), "utf8");
+        const input: TestExecWorkerInput = {
+          mode,
+          backend,
+          all,
+          entryFile,
+          absEntry,
+          graphFiles,
+          outUrlByFileEntries: [...outUrlByFile.entries()],
+          coreUrl,
+          coreInternalUrl,
+          workerUrl,
+          ...(spawnHostUrl !== undefined ? { spawnHostUrl } : {}),
+          ...(nativeUrl !== undefined ? { nativeUrl } : {}),
+          hasNativeRuntime,
+          forceMessagePortRing: Boolean(opts?.forceMessagePortRing),
+          ...(opts?.filter !== undefined ? { filter: opts.filter } : {}),
         };
-
-        const captureSnap = (r: TestResult): BackendTestSnapshot => {
-          const liveAllocs = hasNativeRuntime && nativeMod?.liveAllocs ? nativeMod.liveAllocs() : 0;
-          const liveManagedHandles =
-            hasNativeRuntime && nativeMod?.liveManagedHandles ? nativeMod.liveManagedHandles() : 0;
-          const strictInternalLive = liveAllocs - liveManagedHandles;
-          const leakSites =
-            hasNativeRuntime &&
-            nativeMod?.allocLeakSites &&
-            (strictInternalLive !== 0 || (liveManagedHandles === 0 && liveAllocs !== 0))
-              ? nativeMod.allocLeakSites()
-              : undefined;
-          return {
-            result: r,
-            liveAllocs,
-            liveManagedHandles,
-            strictInternalLive,
-            ...(leakSites && leakSites.length > 0 ? { leakSites } : {}),
-          };
-        };
-
-        const budgetCtrl =
-          hasNativeRuntime && nativeMod
-            ? createAllocBudgetController(
-                () => nativeMod!.allocStats!(),
-                (liveLim, totalLim, forbidAny) => nativeMod!.setAllocBudget!(liveLim, totalLim, forbidAny),
-              )
-            : undefined;
-        const makeFfiCap = (): Ffi => ({ __triadCapability: true, __triadFfi: true }) as Ffi;
-        const allocHooks: TestAllocHooks =
-          hasNativeRuntime && nativeMod && budgetCtrl
-            ? {
-                allocStats: () => nativeMod!.allocStats!(),
-                withAllocBudget: budgetCtrl.withAllocBudget,
-                ...(mode === "c" ? { ffi: makeFfiCap } : {}),
-                spawn: () => spawnHost!.spawn,
-                stopIsolates: () => spawnHost!.stop(),
-                checkTrapBus: () => spawnHost!.checkTrap(),
-                ...(nativeMod.materializeNative ? { materializeNative: nativeMod.materializeNative } : {}),
-                ...(nativeMod.disposeIfOwned ? { disposeIfOwned: nativeMod.disposeIfOwned } : {}),
-              }
-            : {
-                allocStats: () => ({
-                  liveAllocs: 0,
-                  liveBytes: 0,
-                  peakBytes: 0,
-                  totalAllocs: 0,
-                  totalAllocBytes: 0,
-                  totalReallocs: 0,
-                }),
-                withAllocBudget: (_opts, fn) => fn(),
-                ...(backend === "c" ? { ffi: makeFfiCap } : {}),
-                spawn: () => spawnHost!.spawn,
-                stopIsolates: () => spawnHost!.stop(),
-                checkTrapBus: () => spawnHost!.checkTrap(),
-              };
-
-        const buildModuleTrapSnap = (
-          trapped: { readonly code: TestResult["trap"] extends { readonly code: infer C } | undefined ? C : never; readonly message: string; readonly pos?: Pos },
-          suffix = "",
-        ): BackendTestRun => {
-          const modFailure: TestResult = {
-            ...(all ? { file: trapped.pos?.file ?? entryFile } : {}),
-            name: "<module>",
-            ok: false,
-            failure: `${trapped.message}${suffix}`,
-            trap: { code: trapped.code, ...(trapped.pos ? { pos: trapped.pos } : {}) },
-            ...(trapped.pos ? { pos: trapped.pos } : {}),
-          };
-          return { snapshots: [captureSnap(modFailure)], skipped: 0 };
-        };
-
-        coreInternalMod.clearTests();
+        const worker = new Worker(execWorkerPath, { workerData: input, execArgv: [] });
         try {
-          try {
-            const rejected = await coreInternalMod.capturing(async () => {
-              await import(outUrlByFile.get(absEntry)!);
-              if (all) {
-                for (const f of graphFiles) {
-                  if (f !== absEntry) {
-                    await import(outUrlByFile.get(f)!);
-                  }
-                }
-              }
-            });
-            if (rejected.length > 0) {
-              const nonTrap = rejected.find((r) => coreMod.asTrap(r) === undefined);
-              if (nonTrap !== undefined) throw nonTrap;
-              if (rejected.length === 1) throw rejected[0];
-              const extra = rejected.length - 1;
-              return buildModuleTrapSnap(
-                coreMod.asTrap(rejected[0])!,
-                ` (+${extra} more unhandled rejection${extra === 1 ? "" : "s"})`,
-              );
-            }
-          } catch (x) {
-            const trapped = coreMod.asTrap(x);
-            if (!trapped) throw x;
-            return buildModuleTrapSnap(trapped);
+          const reply = await new Promise<TestExecWorkerReply>((resolveRun, rejectRun) => {
+            let settled = false;
+            const cleanup = (): void => {
+              worker.off("message", onMessage);
+              worker.off("error", onError);
+              worker.off("exit", onExit);
+            };
+            const onMessage = (msg: TestExecWorkerReply): void => {
+              if (settled) return;
+              settled = true;
+              cleanup();
+              resolveRun(msg);
+            };
+            const onError = (err: Error): void => {
+              if (settled) return;
+              settled = true;
+              cleanup();
+              rejectRun(err);
+            };
+            const onExit = (code: number): void => {
+              if (settled) return;
+              settled = true;
+              cleanup();
+              rejectRun(new Error(`test worker exited unexpectedly (code ${code})`));
+            };
+            worker.on("message", onMessage);
+            worker.on("error", onError);
+            worker.on("exit", onExit);
+          });
+          if (!reply.ok) {
+            throw rehydrateWorkerError(reply.err);
           }
-
-          const total = coreInternalMod.registeredTestCount();
-          const snapshots: BackendTestSnapshot[] = [];
-          await coreInternalMod.runTests(
-            opts?.filter,
-            (r) => {
-              snapshots.push(captureSnap(normalizeResult(r)));
-            },
-            allocHooks,
-          );
-          return { snapshots, skipped: total - snapshots.length };
+          return reply.run;
         } finally {
-          coreInternalMod.clearTests();
+          await worker.terminate();
         }
       } finally {
-        if (spawnHost) {
-          try {
-            await spawnHost.stop();
-          } catch {
-            // ensure temp dir is cleaned even if worker shutdown throws
-          }
-        }
-        if (registeredNativeInst) {
-          coreInternalModRef?.unregisterActiveNativeInstance(registeredNativeInst);
-        }
         rmSync(tmpDir, { recursive: true, force: true });
       }
     };

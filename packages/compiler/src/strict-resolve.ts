@@ -35,6 +35,7 @@ import {
   checkNumericLiteralRange,
   constPtrT,
   ctypeT,
+  findCapabilityKindInStrictType,
   fnT,
   formatStrictType,
   handleT,
@@ -44,6 +45,7 @@ import {
   isBorrowStrictType,
   isBorrowableStrictType,
   isCopyStrictType,
+  isDisallowedResultPayloadStrictType,
   isNumericMismatch,
   isOwnedStrictType,
   isPtrTargetStrictType,
@@ -286,6 +288,7 @@ function collectInterfaceHierarchy(
         } else if (baseAlias) {
           const aliasTy = resolveTypeNode(ctx, baseAlias.type, {
             ...tctx,
+            allowOwnedStructBody: false,
             tparams: baseTParams,
             reportNode: rNode,
             expansionStack: baseStack,
@@ -519,11 +522,11 @@ function resolveCoreTypeRef(
     const ok = resolveArg(0, { allowVoid: true });
     const err = resolveArg(1, { allowVoid: true });
     if (ok.k === "error" || err.k === "error") return ERR_T;
-    if (isBorrowStrictType(ok) || ok.k === "alloc" || ok.k === "ffi" || ok.k === "resource" || ok.k === "ctype" || ok.k === "fn") {
+    if (isDisallowedResultPayloadStrictType(ok)) {
       ctx.emitStrict("E4002", rNode, `'Result' ok type cannot be '${formatStrictType(ok)}'`);
       return ERR_T;
     }
-    if (isBorrowStrictType(err) || err.k === "alloc" || err.k === "ffi" || err.k === "resource" || err.k === "ctype" || err.k === "fn") {
+    if (isDisallowedResultPayloadStrictType(err)) {
       ctx.emitStrict("E4002", rNode, `'Result' error type cannot be '${formatStrictType(err)}'`);
       return ERR_T;
     }
@@ -1029,11 +1032,12 @@ export function parseFnSig(
         const tpByName = new Map<string, StrictType>(tparams.map((tp) => [tp.name, tparamT(tp.name, tp.id)]));
         const inferredRet = ctx.hooks.checkFnBody(ctx, fn, sig, new Map(), tpByName, false);
         if (inThisFile) ctx.checkedBodyFns.add(fn);
-        if (inThisFile && (inferredRet.k === "alloc" || inferredRet.k === "ffi")) {
+        const retCapKind = inThisFile ? findCapabilityKindInStrictType(inferredRet) : undefined;
+        if (retCapKind !== undefined) {
           ctx.emitStrict(
             "E4002",
             fn,
-            `Strict/rt function cannot return capability '${inferredRet.k === "alloc" ? "Alloc" : "Ffi"}'`,
+            `Strict/rt function cannot return capability '${retCapKind}'`,
           );
         }
         if (inThisFile && strictLayer === "rt" && isOwnedStrictType(inferredRet)) {
@@ -1422,20 +1426,7 @@ export function validateInstantiatedType(
       }
       return validateInstantiatedType(ctx, t.inner, reportNode);
     case "result":
-      if (
-        isBorrowStrictType(t.ok) ||
-        t.ok.k === "alloc" ||
-        t.ok.k === "ffi" ||
-        t.ok.k === "resource" ||
-        t.ok.k === "ctype" ||
-        t.ok.k === "fn" ||
-        isBorrowStrictType(t.err) ||
-        t.err.k === "alloc" ||
-        t.err.k === "ffi" ||
-        t.err.k === "resource" ||
-        t.err.k === "ctype" ||
-        t.err.k === "fn"
-      ) {
+      if (isDisallowedResultPayloadStrictType(t.ok) || isDisallowedResultPayloadStrictType(t.err)) {
         ctx.emitStrict("E4002", reportNode, `Invalid Result type '${formatStrictType(t)}'`);
         return false;
       }

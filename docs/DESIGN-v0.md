@@ -52,10 +52,10 @@
 
 TS の意味論（`?`、`undefined`、`indexOf === -1`、構造的部分型、`class extends`、`noUncheckedIndexedAccess` による `T | undefined`、`exactOptionalPropertyTypes` による厳密な省略可能プロパティ）はそのまま維持し、`tsconfig.json` で `strict: true`（各サブフラグ無効化なし）・`noUncheckedIndexedAccess: true`・`exactOptionalPropertyTypes: true`・`"types": []` を必須（`E7003`）とした上で、以下のみ禁止・強制する。
 
-- **健全性**: `any`（明示・暗黙推論・外部 `.d.ts` 流入とも `E1004`、`unknown` 境界での明示隔離と絞り込み、および動的 JS/npm 境界の `Js` 権限での封じ込めを要求。非宣言分割代入・`for..of` 分割代入は要素分解せず右辺/要素型全体の外部 `any` を一律禁止）、`as` / `<T>`（`E1005`、`as const` のみ許可）、`!` 非 null / 確定代入表明（`E1006`）、`throw`/`try`/`catch`/`finally`（`E1007` → `Result<T, E>` を使用）、未 `await` の `Promise` 文（`E2002`）、可変配列・可変タプルの共変代入/引数/返り値/`override`/`implements`（`E2005`、ジェネリック型制約への誤爆検査は行わない。非宣言分割代入および `new Map`/`new Set`/`Promise.resolve` は型レベル `findMutableVarianceViolation` へ統一し、フレッシュ配列を広げる場合は明示型引数を要求）、`ensures` 述語と返り値型の不一致（`E2006`）。
+- **健全性**: `any`（明示・暗黙推論・外部 `.d.ts` 流入とも `E1004`、`unknown` 境界での明示隔離と絞り込み、および動的 JS/npm 境界の `Js` 権限での封じ込めを要求。ローカル `any` の重複抑止は直接のローカルシンボル定義スパン判定を用い、汎用 AST 型評価器は持たない。非宣言分割代入・`for..of` 分割代入は要素分解せず右辺/要素型全体の外部 `any` を一律禁止）、`as` / `<T>`（`E1005`、`as const` のみ許可）、`!` 非 null / 確定代入表明（`E1006`）、`throw`/`try`/`catch`/`finally`（`E1007` → `Result<T, E>` を使用）、未 `await` の `Promise` 文（`E2002`）、可変配列・可変タプルの共変代入/引数/返り値/`override`/`implements`・直接の `Map`/`Set`/`Promise` 型引数・`OwnedStruct readonly` 剥奪（`E2005`、ジェネリック型制約への誤爆検査、サブクラス `.forEach`/`.then` 逆推論、オブジェクト拡散上書き分解、非対称 setter、`yield*` 追跡は行わない。非宣言分割代入および `new Map`/`new Set`/`Promise.resolve` は型レベル `findMutableVarianceViolation` へ統一し、フレッシュ配列を広げる場合は明示型引数を要求）、`ensures` 述語と返り値型の不一致（`E2006`）。
 - **曖昧さの排除**: `var`（`E1001`）、`==`/`!=`（`E1002`）、暗黙の truthiness（`if (n)` 等は `E2004` → 明示比較を強制）。
 - **契約・テスト**: `requires` / `ensures` / `invariant` の配置・純粋性（`E6001`/`E6002`）とトップレベル `test(...)` 配置（`E6003`）。
-- **効果と大域状態の境界**: トップレベル `let` / `var` / `using` および `Capability` を保持するトップレベル `const` 束縛（`E5002`）、ambient / 非決定グローバル（`console`, `fetch`, `Date`, `Math.random`, `JSON.parse`, `process`, `globalThis`, `eval`, `Function` 等は `E5001`）。`Math` / `JSON` および `@triad/core` 名前空間は直接メンバーアクセス（`Math.floor`, `JSON.stringify`, `core.requires(...)` 等）と素の宣言分割代入（`const { floor } = Math` 等）のレシーバ位置のみ許可し、裸のファーストクラス値参照は一律禁止する（`E5001` / `E6001` / `E6003`）。`tsconfig.json` の `"types": []` と組み合わせる。
+- **効果と大域状態の境界**: トップレベル `let` / `var` / `using` および `Capability` を保持するトップレベル `const` 束縛（`E5002`）、ambient / 非決定グローバル（`console`, `fetch`, `Date`, `Math.random`, `JSON.parse`, `process`, `globalThis`, `eval`, `Function` 等は `E5001`）。`Math` / `JSON` および `@triad/core` 名前空間は直接メンバーアクセス（`Math.floor`, `JSON.stringify`, `core.requires(...)` 等）と素の宣言分割代入（`const { floor } = Math` 等）のレシーバ位置のみ許可し、裸のファーストクラス値参照は一律禁止する（`E5001` / `E6001` / `E6003`）。非サンドボックス境界として、`E5003` は静的 `import`/`export`・リテラル `import("@triad/core/internal")`・直接リテラル `__triad*` マーカー偽造の禁止に留め、リフレクション・計算キー・`fn.constructor`・バレル別名迂回の敵対的追跡は行わない（詳細は [REFACTOR-PLAN.md](REFACTOR-PLAN.md)）。`tsconfig.json` の `"types": []` と組み合わせる。
 - **シンボル照会（`triad query`）**: 宣言メタデータ・層（`layer`、クラスメソッドは常に `managed`）・`Capability`（継承チェーン上の名前付き権限を保持）・決定性（`deterministic` は `strict`/`rt` 層関数専用で、`managed` には付与しない）を返却し、クロスファイルの関数本体クロールは行わない。
 
 ### 標準 `tsc` 赤波線ゼロを実現する記法ルール
@@ -157,5 +157,7 @@ TS の意味論（`?`、`undefined`、`indexOf === -1`、構造的部分型、`c
   - `headercheck` 統合、Cross-thread trap、Node-API / Browser AudioWorklet ビルド。
 - **Stage 4: `forAll` / 単一 C ビルド `mutate` / IR ベース SMT `prove` / 薄い `mcp`**（詳細設計: [STAGE4-DESIGN.md](STAGE4-DESIGN.md)）
   - 証明済み検査の `--release` 除去、witness 探索、MCP サーバ統合。
+- **Stage 4.5（剪定・リファクタリング）: 脅威モデル再定義・バグ修正・重複統合**（詳細計画: [REFACTOR-PLAN.md](REFACTOR-PLAN.md)）
+  - Tier 1（検証済み実バグ修正・無リスク重複削除）→ Tier 2（非サンドボックス方針に基づく脱出対策削減・`strict`/`managed` 規則単純化）→ Tier 3（共通 AST 型解決・`ir-walk` 統一・`prove.ts` 同期化/分割・C ランタイム `.h` 外出し/テーブル駆動化・Spawn/Worker/`@triad/core` 整理）。
 - **Stage 5: `@triad/std`・拡張パッケージ・実アプリ移植**
   - `Fs`/`Net`/`Proc`/`Clock`/`Random`/`Log`/`Fake*` と `Display`/`Audio` の分離実装、および実アプリの移植検証。

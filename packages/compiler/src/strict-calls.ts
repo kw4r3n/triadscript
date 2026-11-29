@@ -50,6 +50,7 @@ import {
   isBorrowableStrictType,
   isBoxableStrictType,
   isCopyStrictType,
+  isDisallowedResultPayloadStrictType,
   isFloatNum,
   isIntNum,
   isNumType,
@@ -638,7 +639,7 @@ function checkCoreStaticMethodCall(
       checkAssignCompat(env, valTy, payloadWant, arg, `'Result.${methodName}'`);
     }
     const finalPayload = payloadWant && payloadWant.k !== "error" ? payloadWant : valTy;
-    if (isBorrowStrictType(finalPayload) || finalPayload.k === "alloc") {
+    if (isDisallowedResultPayloadStrictType(finalPayload)) {
       env.ctx.emitStrict(
         "E4002",
         errSite(env, call),

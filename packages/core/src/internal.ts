@@ -458,7 +458,7 @@ function disposeUnpackedResource(res: unknown): void {
   }
 }
 
-function disposeUnpackedGraph(value: unknown): void {
+export function disposeUnpackedGraph(value: unknown): void {
   const seen = new Set<object>();
   const walk = (v: unknown): void => {
     if (v === null || v === undefined || typeof v !== "object") return;
@@ -1233,6 +1233,76 @@ export interface AllocStats {
 export interface AllocBudgetOptions {
   readonly maxLiveDelta?: number;
   readonly maxTotalBytes?: number;
+}
+
+export interface AllocBudgetPrev {
+  readonly prevLiveLimit: number;
+  readonly prevTotalLimit: number;
+  readonly prevForbidAny: boolean;
+}
+
+export interface AllocBudgetController {
+  readonly enter: (bOpts: AllocBudgetOptions) => AllocBudgetPrev;
+  readonly exit: (prev: AllocBudgetPrev) => void;
+  readonly withAllocBudget: (bOpts: AllocBudgetOptions, fn: () => void) => void;
+}
+
+/** Tightening-only scoped allocation budget controller shared by `triad test`, `triad mutate`, and MBT harnesses. */
+export function createAllocBudgetController(
+  allocStats: () => AllocStats,
+  setAllocBudget: (liveLimit: number, totalLimit: number, forbidAny: boolean) => AllocBudgetPrev,
+): AllocBudgetController {
+  let curLiveLimit = -1;
+  let curTotalLimit = -1;
+  let curForbidAny = false;
+  const enter = (bOpts: AllocBudgetOptions): AllocBudgetPrev => {
+    const base = allocStats();
+    const reqLive =
+      bOpts.maxLiveDelta !== undefined
+        ? Math.min(Number.MAX_SAFE_INTEGER, base.liveBytes + bOpts.maxLiveDelta)
+        : -1;
+    const reqTotal =
+      bOpts.maxTotalBytes !== undefined
+        ? Math.min(Number.MAX_SAFE_INTEGER, base.totalAllocBytes + bOpts.maxTotalBytes)
+        : -1;
+    const reqForbid = bOpts.maxTotalBytes === 0;
+    const nextLive =
+      curLiveLimit >= 0 && reqLive >= 0
+        ? Math.min(curLiveLimit, reqLive)
+        : curLiveLimit >= 0
+          ? curLiveLimit
+          : reqLive;
+    const nextTotal =
+      curTotalLimit >= 0 && reqTotal >= 0
+        ? Math.min(curTotalLimit, reqTotal)
+        : curTotalLimit >= 0
+          ? curTotalLimit
+          : reqTotal;
+    const nextForbid = curForbidAny || reqForbid;
+    const prev = setAllocBudget(nextLive, nextTotal, nextForbid);
+    curLiveLimit = nextLive;
+    curTotalLimit = nextTotal;
+    curForbidAny = nextForbid;
+    return prev;
+  };
+  const exit = (prev: AllocBudgetPrev): void => {
+    setAllocBudget(prev.prevLiveLimit, prev.prevTotalLimit, prev.prevForbidAny);
+    curLiveLimit = prev.prevLiveLimit;
+    curTotalLimit = prev.prevTotalLimit;
+    curForbidAny = prev.prevForbidAny;
+  };
+  return {
+    enter,
+    exit,
+    withAllocBudget(bOpts, fn) {
+      const prev = enter(bOpts);
+      try {
+        fn();
+      } finally {
+        exit(prev);
+      }
+    },
+  };
 }
 
 export interface ForAllOptions {

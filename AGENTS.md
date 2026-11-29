@@ -17,8 +17,10 @@ TriadScript（CLI `triad` / 拡張子 `.ts`）は、前身 `szigyr`（v1）の�
 - **`strict` / `rt` を JS バッキングや生の AST+WeakMap 結合で作らない**: メモリ実体は純ネイティブ確保＋スコープ終端の平坦 Drop とし、C/Wasm/SMT `prove`/C `mutate` はすべて共通の型付き IR から生成する。
 - **ドメイン I/O 権限をコンパイラ本体へハードコードしない**: コンパイラ内蔵は `Alloc` / `Ffi` / `Js` / `Spawn` / RT コールバック基盤＋汎用 `Capability` マーカー型だけに限定する。`Fs` / `Net` / `Proc` / `Clock` / `Random` / `Log` 等は `@triad/std`、メディア系（`Display` / `Audio`）は拡張パッケージへ分離する。
 - **既存 TS ツールで足りる機能を抱え込まない**: LSP・VS Code 拡張は TS 本家へ、npm バンドルは `esbuild` 等へ委譲する。
+- **敵対的 JS サンドボックス的脱出追跡を行わない**: TriadScript は AI・開発者のうっかりミス防止と C/Wasm メモリ安全・`--release` 健全性を担保するコンパイラであり、悪意ある JS 呼び出し元を静的に封じるサンドボックス（SES 等）ではない。リフレクション（`Object.defineProperty` エイリアス・`Reflect.apply`・`fn.constructor`）、動的/算出キー・バレル経由の偽造追跡、`.bind()` 転送再現、透過 `Ref`/`Mut` 越しの高階型体操逆推論などのモグラ叩き的追跡をコンパイラへ積み増さない。境界の単純化は `shortcut:` と設計書に明記し、実行時のメモリ安全性は C/Wasm 境界防御（`T008`/`T013`・2-phase getter 防御・ハンドルタグ）へ委ねる。
 
 ## 3. 参照資産
 
 - 前身 v1 リポジトリ `/home/kw4/Work/Projects/Tools/szigyr` は参照・移植元として変更せず保持する。
 - 実験段階の近道には `shortcut: <制限>, <いつ拡張するか>` の 1 行コメントを残す。
+- Stage 4 完了後の全体剪定・リファクタリング方針および非サンドボックス境界の詳細は [docs/REFACTOR-PLAN.md](docs/REFACTOR-PLAN.md) を参照。レビュー指摘を理由に `shortcut:` で確定した境界を無断で再膨張させない。

@@ -265,7 +265,10 @@ function createTypeAnalyzer(host: TsProjectHost) {
       }
       if (typeArgs.some((a) => a !== undefined && visit(a))) return true;
     } else if (type.isClassOrInterface() && isPureDefaultLibrarySymbol(type.getSymbol())) {
-      return false;
+      const symName = type.getSymbol()?.name;
+      if (symName !== "PropertyDescriptor" && symName !== "PropertyDescriptorMap") {
+        return false;
+      }
     }
     if (includeBase && getBaseTypesOf(type).some(visit)) return true;
     const props = checker.getPropertiesOfType(type);

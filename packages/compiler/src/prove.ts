@@ -1,9 +1,9 @@
 // Stage 4B: Typed-IR SMT-LIB2 verification condition generator, loop auto-invariant synthesizer,
 // function-level cache (`.triad-cache/prove.json`), RT trap-site extraction, and `--release` check eliminator.
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { resolve } from "node:path";
 import { unwrapParens } from "./ast-utils.ts";
+import { mergeWriteJsonCacheAtomic, readJsonCache } from "./build-cache.ts";
 import { createCorePrimitiveResolver } from "./contracts.ts";
 import { dedupeDiagnostics, type Diagnostic, type Range } from "./diagnostics.ts";
 import { emitCheckedCastCall } from "./emit-c-types.ts";
@@ -23,12 +23,19 @@ import {
   type IrStmt,
   type IrSwitchCase,
 } from "./ir.ts";
-import { forEachIrStmtChild, someIrExpr, someIrExprInStmts, walkIrExpr, walkIrStmts } from "./ir-walk.ts";
+import {
+  collectDirectCalledFnNames,
+  forEachIrStmtChild,
+  someIrExpr,
+  someIrExprInStmts,
+  walkIrExpr,
+  walkIrStmts,
+} from "./ir-walk.ts";
 import { lowerCheckedProgramToIr } from "./ir-lower.ts";
 import { checkFilesWithStrict } from "./overlay.ts";
 import { detectSolver, runSmtBatch, type SmtQuery, type SmtValue } from "./smt.ts";
 import { getFunctionDeclLayer, type StrictCheckResult } from "./strict-context.ts";
-import { isFloatNum, unwrapBorrow, type NumType, type StrictType } from "./strict-types.ts";
+import { BOOL_T, isFloatNum, unwrapBorrow, type NumType, type StrictType } from "./strict-types.ts";
 import { collectLocalTsGraph } from "./test-runner.ts";
 import {
   SyntaxKind,
@@ -42,7 +49,7 @@ import {
 } from "./ts-host.ts";
 import { getTypeAnalyzer } from "./type-analysis.ts";
 
-const PROVE_VERSION = "triad-ir-v2";
+const PROVE_VERSION = "triad-ir-v3";
 const DEFAULT_CACHE_DIR = ".triad-cache";
 const MAX_U32 = 4294967295n;
 
@@ -222,32 +229,38 @@ function wrapBigIntToBound(v: bigint, b: IntBound): bigint {
   return u >= half ? u - mod : u;
 }
 
-function getLeadingRequires(fn: IrFn): readonly Extract<IrStmt, { readonly k: "requires" }>[] {
-  const out: Extract<IrStmt, { readonly k: "requires" }>[] = [];
-  for (const s of fn.body) {
-    if (s.k === "requires") out.push(s);
-    else break;
-  }
-  return out;
+interface LeadingRequiresInfo {
+  readonly reqs: readonly { readonly stmt: Extract<IrStmt, { readonly k: "requires" }>; readonly index: number }[];
+  readonly reqIndices: ReadonlySet<number>;
+  readonly lastReq: number;
 }
 
-function getDirectCalledFnNames(fn: IrFn): Set<string> {
-  const out = new Set<string>();
-  const onExpr = (e: IrExpr): void => {
-    if (e.k === "call") out.add(e.fn);
-  };
-  const onStmt = (s: IrStmt): void => {
-    if (s.k === "resourceDrop") out.add(s.cleanupFn);
-    else if (s.k === "break" || s.k === "continue" || s.k === "return") {
-      for (const d of s.drops) {
-        if (d.k === "resourceDrop") out.add(d.cleanupFn);
-      }
+function collectLeadingRequires(fn: IrFn): LeadingRequiresInfo {
+  const reqs: { readonly stmt: Extract<IrStmt, { readonly k: "requires" }>; readonly index: number }[] = [];
+  const reqIndices = new Set<number>();
+  let lastReq = -1;
+  for (let k = 0; k < fn.body.length; k++) {
+    const s = fn.body[k]!;
+    if (s.k === "requires") {
+      lastReq = k;
+      reqs.push({ stmt: s, index: k });
+      reqIndices.add(k);
+    } else if ("fromContract" in s && s.fromContract === true) {
+      continue;
+    } else if (
+      ("range" in s && s.range !== undefined) ||
+      s.k === "return" ||
+      s.k === "break" ||
+      s.k === "continue" ||
+      s.k === "while" ||
+      s.k === "doWhile" ||
+      s.k === "for" ||
+      s.k === "switch"
+    ) {
+      break;
     }
-  };
-  walkIrStmts(fn.body, onExpr, onStmt);
-  for (const ens of fn.ensures) walkIrStmts(ens.body, onExpr, onStmt);
-  for (const rs of fn.resourceSlots ?? []) out.add(rs.cleanupFn);
-  return out;
+  }
+  return { reqs, reqIndices, lastReq };
 }
 
 // ---- RT trap-site extraction & contract trap scanning directly from IR (D9: owned by `prove.ts`)
@@ -259,7 +272,7 @@ function createRtTrapWalker(
     readonly onOpaqueInContract?: () => void;
     readonly trapFreeFns?: ReadonlySet<string>;
     readonly alwaysWalkClearedContracts?: boolean;
-    readonly leadingReq?: { readonly count: number; readonly cleared: boolean };
+    readonly leadingReq?: { readonly indices: ReadonlySet<number>; readonly cleared: boolean };
   },
 ) {
   const add = (code: string, pos: IrPos, pathKey: string): void => {
@@ -535,7 +548,7 @@ function createRtTrapWalker(
           break;
         case "requires": {
           const isLeadingReq =
-            opts?.leadingReq !== undefined && prefix === "s" && i < opts.leadingReq.count;
+            opts?.leadingReq !== undefined && prefix === "s" && opts.leadingReq.indices.has(i);
           const cleared = opts?.leadingReq?.cleared === true && isLeadingReq;
           if (s.checked !== false) {
             if (!cleared || opts?.alwaysWalkClearedContracts) {
@@ -626,10 +639,10 @@ export function extractRtTrapSites(
   privateRequiresProved = false,
 ): TrapSite[] {
   const sites: TrapSite[] = [];
-  const leadingReqCount = getLeadingRequires(fn).length;
+  const leadingReqIndices = collectLeadingRequires(fn).reqIndices;
   const walker = createRtTrapWalker(provedKeys, (site) => sites.push(site), {
     alwaysWalkClearedContracts: true,
-    leadingReq: { count: leadingReqCount, cleared: privateRequiresProved },
+    leadingReq: { indices: leadingReqIndices, cleared: privateRequiresProved },
   });
 
   fn.ensures.forEach((ens, ei) => {
@@ -667,7 +680,7 @@ export function applyProvedChecksToIr(
     }
 
     const isProved = (p: string): boolean => provedPaths?.has(p) === true;
-    const leadingReqCount = getLeadingRequires(fn).length;
+    const leadingReqIndices = collectLeadingRequires(fn).reqIndices;
 
     const rwExpr = (e: IrExpr, p: string): IrExpr => {
       switch (e.k) {
@@ -885,7 +898,7 @@ export function applyProvedChecksToIr(
               ...(s.ctx ? { ctx: rwExpr(s.ctx, `${p}.c`) } : {}),
             };
           case "requires": {
-            const isLeadingReq = prefix === "s" && i < leadingReqCount;
+            const isLeadingReq = prefix === "s" && leadingReqIndices.has(i);
             const canDrop = stripPrivateRequires && isLeadingReq && s.checked !== false;
             if (canDrop) {
               eliminated++;
@@ -1719,6 +1732,12 @@ class IrFnProver {
   }
 
   private mergeCondVals(c: TermVal, tv: TermVal, fv: TermVal, ty: StrictType): TermVal {
+    if (c.exact && c.smt === "true") {
+      return c.havoced && !tv.havoced ? { ...tv, havoced: true } : tv;
+    }
+    if (c.exact && c.smt === "false") {
+      return c.havoced && !fv.havoced ? { ...fv, havoced: true } : fv;
+    }
     const u = unwrapBorrow(ty);
     const exact = c.exact && tv.exact && fv.exact;
     const havoced = Boolean(c.havoced || tv.havoced || fv.havoced);
@@ -1762,6 +1781,47 @@ class IrFnProver {
       tv.tag !== undefined && fv.tag !== undefined
         ? `(ite ${c.smt} ${tv.tag} ${fv.tag})`
         : undefined;
+    let fields: Map<string, TermVal> | undefined;
+    if (tv.fields || fv.fields) {
+      if (u.k === "record") {
+        fields = new Map<string, TermVal>();
+        for (const f of u.fields) {
+          const tf = tv.fields?.get(f.name) ?? { smt: this.freshScalar(f.type, f.name), exact: false };
+          const ff = fv.fields?.get(f.name) ?? { smt: this.freshScalar(f.type, f.name), exact: false };
+          fields.set(f.name, this.mergeCondVals(c, tf, ff, f.type));
+        }
+      } else if (u.k === "taggedUnion") {
+        fields = new Map<string, TermVal>();
+        for (const v of u.variants) {
+          const vTag = smtInt(this.tagId(v.tag));
+          const fvImpossible = fv.tag !== undefined && /^\d+$/.test(fv.tag) && fv.tag !== vTag;
+          const tvImpossible = tv.tag !== undefined && /^\d+$/.test(tv.tag) && tv.tag !== vTag;
+          for (const f of v.fields) {
+            if (f.name === "kind") continue;
+            const k = `${v.tag}.${f.name}`;
+            const tf = tv.fields?.get(k) ?? tv.fields?.get(f.name);
+            const ff = fv.fields?.get(k) ?? fv.fields?.get(f.name);
+            if (tf && ff) {
+              fields.set(k, this.mergeCondVals(c, tf, ff, f.type));
+            } else if (tf && fvImpossible) {
+              fields.set(k, tf);
+            } else if (ff && tvImpossible) {
+              fields.set(k, ff);
+            } else if (tf || ff) {
+              fields.set(
+                k,
+                this.mergeCondVals(
+                  c,
+                  tf ?? { smt: this.freshScalar(f.type, f.name), exact: false },
+                  ff ?? { smt: this.freshScalar(f.type, f.name), exact: false },
+                  f.type,
+                ),
+              );
+            }
+          }
+        }
+      }
+    }
     const smt =
       isIntType(u) || u.k === "bool" || isStrTagType(u)
         ? `(ite ${c.smt} ${tv.smt} ${fv.smt})`
@@ -1801,6 +1861,7 @@ class IrFnProver {
             tagHavoced: Boolean(c.havoced || tv.tagHavoced || tv.havoced || fv.tagHavoced || fv.havoced),
           }
         : {}),
+      ...(fields ? { fields } : {}),
     };
   }
 
@@ -1868,6 +1929,48 @@ class IrFnProver {
       };
     }
     return { smt: this.fresh("Int", "kind"), exact: false };
+  }
+
+  private evalContractStmts(
+    stmts: readonly IrStmt[],
+    st: Readonly<SymState>,
+    bindings: Map<IrSlotId, TermVal>,
+    slotTypes: ReadonlyMap<IrSlotId, StrictType>,
+  ): void {
+    for (const s of stmts) {
+      switch (s.k) {
+        case "let":
+          if (s.init) bindings.set(s.slot, this.evalPureExpr(s.init, st, bindings, true));
+          break;
+        case "assign":
+          bindings.set(s.slot, this.evalPureExpr(s.value, st, bindings, true));
+          break;
+        case "expr":
+          this.evalPureExpr(s.expr, st, bindings, true);
+          break;
+        case "if": {
+          const cond = this.evalPureExpr(s.cond, st, bindings, true);
+          const thenB = new Map(bindings);
+          this.evalContractStmts(s.then, st, thenB, slotTypes);
+          const elseB = new Map(bindings);
+          if (s.else) this.evalContractStmts(s.else, st, elseB, slotTypes);
+          const keys = new Set<IrSlotId>([...thenB.keys(), ...elseB.keys()]);
+          for (const k of keys) {
+            const tv = thenB.get(k);
+            const ev = elseB.get(k);
+            const prev = bindings.get(k);
+            if (tv === prev && ev === prev) continue;
+            const ty = slotTypes.get(k) ?? BOOL_T;
+            const tVal = tv ?? { smt: this.freshScalar(ty, "uninit"), exact: false };
+            const eVal = ev ?? { smt: this.freshScalar(ty, "uninit"), exact: false };
+            bindings.set(k, this.mergeCondVals(cond, tVal, eVal, ty));
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    }
   }
 
   private evalPureExpr(
@@ -2186,6 +2289,38 @@ class IrFnProver {
           };
         }
         return { smt: this.fresh("Int", "view_len", [0n, MAX_U32]), exact: false };
+      }
+      case "recordLit": {
+        const fields = new Map<string, TermVal>();
+        let allExact = true;
+        let anyHavoced = false;
+        let tag: string | undefined;
+        let tagName: string | undefined;
+        for (const fl of e.fields) {
+          const fv = this.evalPureExpr(fl.value, st, bindings, trackNonLinear);
+          fields.set(fl.name, fv);
+          if (fl.name === "kind" && fl.value.k === "lit" && typeof fl.value.value === "string") {
+            tagName = fl.value.value;
+            tag = smtInt(this.tagId(tagName));
+          }
+          if (!fv.exact) allExact = false;
+          if (fv.havoced) anyHavoced = true;
+        }
+        if (e.ty.k === "taggedUnion" && tagName) {
+          const taggedFields = new Map<string, TermVal>();
+          for (const [fnm, fv] of fields) {
+            if (fnm !== "kind") taggedFields.set(`${tagName}.${fnm}`, fv);
+          }
+          return {
+            smt: tag!,
+            exact: allExact,
+            havoced: anyHavoced,
+            tag: tag!,
+            tagExact: true,
+            fields: taggedFields,
+          };
+        }
+        return { smt: this.fresh("Int", "rec"), exact: allExact, havoced: anyHavoced, fields };
       }
       default:
         return { smt: this.freshScalar(e.ty, e.k), exact: false };
@@ -3089,29 +3224,38 @@ class IrFnProver {
         }
         const callee = this.fnByName.get(e.fn);
         if (callee) {
-          const leadReqs = getLeadingRequires(callee);
-          const preBindings = new Map<IrSlotId, TermVal>();
-          callee.params.forEach((param, idx) => {
-            const av = argVals[idx];
-            if (av) preBindings.set(param.id, av);
-          });
-          for (const req of leadReqs) {
-            const cond = this.evalPureExpr(req.cond, st, preBindings, true);
-            this.addObligation(
-              "T004",
-              `requires for ${callee.sourceName}`,
-              p,
-              e.pos,
-              e.range,
-              st,
-              cond.smt,
-              cond.exact,
-              cond.havoced,
-              callee.name,
-            );
-            st.assumptions.push(cond.smt);
-            st.pathExact &&= cond.exact;
-            st.pathHavoced ||= Boolean(cond.havoced);
+          const leading = collectLeadingRequires(callee);
+          if (leading.reqs.length > 0) {
+            const preBindings = new Map<IrSlotId, TermVal>();
+            callee.params.forEach((param, idx) => {
+              const av = argVals[idx];
+              if (av) preBindings.set(param.id, av);
+            });
+            const slotTypes = new Map<IrSlotId, StrictType>();
+            for (const sl of callee.slots) slotTypes.set(sl.id, sl.ty);
+            for (let k = 0; k <= leading.lastReq; k++) {
+              const cs = callee.body[k]!;
+              if (cs.k === "requires") {
+                const cond = this.evalPureExpr(cs.cond, st, preBindings, true);
+                this.addObligation(
+                  "T004",
+                  `requires for ${callee.sourceName}`,
+                  p,
+                  e.pos,
+                  e.range,
+                  st,
+                  cond.smt,
+                  cond.exact,
+                  cond.havoced,
+                  callee.name,
+                );
+                st.assumptions.push(cond.smt);
+                st.pathExact &&= cond.exact;
+                st.pathHavoced ||= Boolean(cond.havoced);
+              } else {
+                this.evalContractStmts([cs], st, preBindings, slotTypes);
+              }
+            }
           }
           // Havoc non-slice mutable arguments BEFORE evaluating callee `ensures` postconditions.
           for (const a of e.args) {
@@ -4106,32 +4250,29 @@ interface CachedFnEntry {
 
 type ProveCacheStore = Record<string, CachedFnEntry>;
 
-function readProveCache(file: string): ProveCacheStore {
-  if (!existsSync(file)) return {};
-  try {
-    const parsed = JSON.parse(readFileSync(file, "utf8")) as unknown;
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as ProveCacheStore)
-      : {};
-  } catch {
-    return {};
-  }
-}
-
-function writeProveCache(file: string, store: ProveCacheStore): void {
-  const tmp = `${file}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
-  try {
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(tmp, JSON.stringify(store, null, 2), "utf8");
-    renameSync(tmp, file);
-  } catch {
-    // D7: harmlessly skip when cache directory is read-only.
-    try {
-      unlinkSync(tmp);
-    } catch {
-      // best effort cleanup
-    }
-  }
+function leadingContractHasTrap(
+  fn: IrFn,
+  leading: LeadingRequiresInfo,
+  cleared: ReadonlySet<string>,
+  trapFreeFns?: ReadonlySet<string>,
+): boolean {
+  let hasTrap = false;
+  const walker = createRtTrapWalker(
+    cleared,
+    () => {
+      hasTrap = true;
+    },
+    {
+      onOpaqueInContract: () => {
+        hasTrap = true;
+      },
+      alwaysWalkClearedContracts: true,
+      leadingReq: { indices: leading.reqIndices, cleared: true },
+      ...(trapFreeFns ? { trapFreeFns } : {}),
+    },
+  );
+  walker.walkStmts(fn.body.slice(0, leading.lastReq + 1), "s");
+  return hasTrap;
 }
 
 function jsonWithBigInt(v: unknown): string {
@@ -4159,7 +4300,7 @@ function computeIrFnCacheKey(
   seen.add(fn.name);
   while (queue.length > 0) {
     const cur = queue.shift()!;
-    for (const calledName of getDirectCalledFnNames(cur)) {
+    for (const calledName of collectDirectCalledFnNames(cur)) {
       if (seen.has(calledName)) continue;
       seen.add(calledName);
       const target = fnByName.get(calledName);
@@ -4174,12 +4315,13 @@ function computeIrFnCacheKey(
           return false;
         })
         .sort();
+      const targetLeading = collectLeadingRequires(target);
       calleeContracts.push([
         target.name,
         {
           params: target.params,
           ret: target.ret,
-          requires: getLeadingRequires(target),
+          requires: targetLeading.lastReq >= 0 ? target.body.slice(0, targetLeading.lastReq + 1) : [],
           ensures: target.ensures,
           mutatedParamPaths,
         },
@@ -4502,15 +4644,15 @@ export async function proveIrModule(
   const calledByUnprovedIrFn = new Set<string>();
   for (const fn of ir.fns) {
     if (targetNameSet.has(fn.name)) continue;
-    for (const calleeName of getDirectCalledFnNames(fn)) {
+    for (const calleeName of collectDirectCalledFnNames(fn)) {
       calledByUnprovedIrFn.add(calleeName);
     }
   }
 
   const useCache = opts.cache !== false;
   const cacheFile = opts.cacheFile ?? resolve(DEFAULT_CACHE_DIR, "prove.json");
-  const cacheStore: ProveCacheStore = useCache ? readProveCache(cacheFile) : {};
-  let cacheDirty = false;
+  const cacheStore: ProveCacheStore = useCache ? readJsonCache<CachedFnEntry>(cacheFile) : {};
+  const dirtyCacheEntries = new Map<string, CachedFnEntry>();
   const timeoutMs = opts.timeoutMs ?? 2000;
 
   const provedPathsByFn = new Map<string, Set<string>>();
@@ -4645,12 +4787,13 @@ export async function proveIrModule(
 
     const hadSolverError = allRes.some((r) => r.status === "error");
     if (useCache && !hadSolverError) {
-      cacheStore[cacheId] = {
+      const entry: CachedFnEntry = {
         key,
         obligations: cachedObs,
         ...(noMinSet.size > 0 ? { noMinDivRemPaths: [...noMinSet].sort() } : {}),
       };
-      cacheDirty = true;
+      cacheStore[cacheId] = entry;
+      dirtyCacheEntries.set(cacheId, entry);
     }
   };
 
@@ -4663,22 +4806,25 @@ export async function proveIrModule(
     }),
   );
 
-  if (useCache && cacheDirty) writeProveCache(cacheFile, cacheStore);
+  if (useCache && dirtyCacheEntries.size > 0) {
+    mergeWriteJsonCacheAtomic(cacheFile, dirtyCacheEntries);
+  }
 
   const emptySet: ReadonlySet<string> = new Set();
   // Determine completely private callees whose leading `requires` were proved at EVERY caller,
   // have no unproved internal sub-obligations, and contain no non-eliminated local traps.
   const provedPrivateRequires = new Set<string>();
+  const leadingByFnName = new Map<string, LeadingRequiresInfo>();
   for (const fn of targets) {
     if (fn.externallyCallable) continue;
     if (calledByUnprovedIrFn.has(fn.name)) continue;
-    const reqs = getLeadingRequires(fn);
-    if (reqs.length === 0) continue;
+    const leading = collectLeadingRequires(fn);
+    if (leading.reqs.length === 0) continue;
     const fnUnproved = unprovedPathsByFn.get(fn.name);
     const fnCleared = clearedTrapKeysByFn.get(fn.name) ?? emptySet;
     let blocked = false;
-    for (let ri = 0; ri < reqs.length; ri++) {
-      const prefix = `s.${ri}.`;
+    for (let k = 0; k <= leading.lastReq; k++) {
+      const prefix = `s.${k}.`;
       if (fnUnproved && fnUnproved.size > 0) {
         for (const up of fnUnproved) {
           if (up.startsWith(prefix)) {
@@ -4688,15 +4834,12 @@ export async function proveIrModule(
         }
         if (blocked) break;
       }
-      if (subtreeHasNonEliminatedTrap("expr", reqs[ri]!.cond, `s.${ri}.c`, fnCleared)) {
-        blocked = true;
-        break;
-      }
     }
-    if (blocked) continue;
+    if (blocked || leadingContractHasTrap(fn, leading, fnCleared)) continue;
     const stat = calleeCalls.get(fn.name);
     if (stat && stat.called > 0 && stat.allProved) {
       provedPrivateRequires.add(fn.name);
+      leadingByFnName.set(fn.name, leading);
     }
   }
 
@@ -4724,7 +4867,7 @@ export async function proveIrModule(
           continue;
         }
         let allCalleesSafe = true;
-        for (const cName of getDirectCalledFnNames(fn)) {
+        for (const cName of collectDirectCalledFnNames(fn)) {
           if (!trapFreeFns.has(cName)) {
             allCalleesSafe = false;
             break;
@@ -4752,16 +4895,11 @@ export async function proveIrModule(
         if (provedPaths.size === 0) provedPathsByFn.delete(fn.name);
       }
       if (provedPrivateRequires.has(fn.name)) {
-        const reqs = getLeadingRequires(fn);
+        const leading = leadingByFnName.get(fn.name)!;
         const fnCleared = cleared ?? emptySet;
-        for (let ri = 0; ri < reqs.length; ri++) {
-          if (
-            subtreeHasNonEliminatedTrap("expr", reqs[ri]!.cond, `s.${ri}.c`, fnCleared, trapFreeFns)
-          ) {
-            provedPrivateRequires.delete(fn.name);
-            fnChanged = true;
-            break;
-          }
+        if (leadingContractHasTrap(fn, leading, fnCleared, trapFreeFns)) {
+          provedPrivateRequires.delete(fn.name);
+          fnChanged = true;
         }
       }
       if (fnChanged) {

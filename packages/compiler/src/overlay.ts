@@ -1027,7 +1027,7 @@ export function checkLoadedSourceFileWithStrict(
     } else if (node.kind === SyntaxKind.Parameter) {
       const p = node as ts.ParameterDeclaration;
       if (p.type && p.type.kind !== SyntaxKind.AnyKeyword) {
-        typeAnnotationChecks.push({ node: p.type, directOnly: nextInType });
+        typeAnnotationChecks.push({ node: p.type, directOnly: false });
       }
     } else if (
       node.kind === SyntaxKind.PropertySignature ||
@@ -1041,7 +1041,7 @@ export function checkLoadedSourceFileWithStrict(
     ) {
       const tn = (node as { readonly type?: ts.TypeNode }).type;
       if (tn && tn.kind !== SyntaxKind.AnyKeyword) {
-        typeAnnotationChecks.push({ node: tn, directOnly: true });
+        typeAnnotationChecks.push({ node: tn, directOnly: false });
       }
     } else if (node.kind === SyntaxKind.ExpressionWithTypeArguments) {
       for (const typeArg of (node as ts.ExpressionWithTypeArguments).typeArguments ?? []) {

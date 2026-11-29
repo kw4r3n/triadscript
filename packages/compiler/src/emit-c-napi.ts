@@ -3026,7 +3026,6 @@ function emitMaterializeAndDisposeHelpers(reg: NapiRegistry): string {
       );
     } else if (t.k === "record" && t.ownedStruct) {
       const S = hc.cTypeName;
-      const dropFn = reg.core.dropFnName(t)!;
       const fieldMaxMoves = Math.max(
         1,
         t.fields.reduce((acc, f) => acc + maxMovesInType(f.type), 0),
@@ -3061,13 +3060,16 @@ function emitMaterializeAndDisposeHelpers(reg: NapiRegistry): string {
         "        return triad_napi_throw_trap(env, nctx);",
         "      }",
         "    }",
-        "    triad_napi_commit_moves(nctx, &moves);",
         `    TriadHandle *h = triad_napi_alloc_root_handle(nctx, ${hc.kindEnum}, ${hc.classId}u, ${hc.layoutId}u, 0u, sizeof(${S}), &val, ${cStringLiteral(hc.label)});`,
         "    if (!h) {",
-        `      ${dropFn}(&nctx->core, &val);`,
         '      triad_set_trap(&nctx->core, 6, 0, 0, "out of memory", NULL);',
         "      return triad_napi_throw_trap(env, nctx);",
         "    }",
+        "    triad_napi_commit_moves(nctx, &moves);",
+        `    memcpy(h->payload_ptr, &val, sizeof(${S}));`,
+        "    nctx->core.live_managed_handles -= h->owned_allocs;",
+        "    h->owned_allocs = triad_napi_count_allocs_by_layout_id(h->layout_id, h->payload_ptr);",
+        "    nctx->core.live_managed_handles += h->owned_allocs;",
         `    return triad_napi_wrap_handle(env, nctx, ${hc.classId}u, h);`,
         "  }",
       );
@@ -3497,7 +3499,6 @@ function emitRtAudioKernels(mod: IrModule, reg: NapiRegistry): string {
       "  TriadCtx local_ctx;",
       "  triad_ctx_init(&local_ctx);",
       "  local_ctx.budget_forbid_alloc = true;",
-      "  triad_ctx_init_stack_limit(&local_ctx);",
       "  TRIAD_SYNC_EXT_TRAP_SEQ(&local_ctx);",
       `  ${cSliceF32} sl = { out, samples };`,
       `  ${cTarget}(&local_ctx, ${stateArg}, sl, frames);`,

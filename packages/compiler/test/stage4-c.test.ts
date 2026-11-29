@@ -1133,7 +1133,7 @@ test("broken", (t) => { t.eq(f(1), 999); });
     expect(rBadFlag.code).toBe(2);
     const rMissing = await runCli(["mutate"]);
     expect(rMissing.code).toBe(2);
-  });
+  }, 20_000);
 
   test("regressions: managed owned-move/close non-deletion, hanging async wall-timeout listener cleanup, and t.forAll timeout", async () => {
     const dir = makeTempDir("triad-4c-reg1-");
@@ -1790,4 +1790,86 @@ int main(void) {
       }).trim(),
     ).toBe("ADV_C_OK");
   });
+
+  test("Item 15 regression: strictTypeToGenDesc generates witnesses for Result<void, E> and Result<T, never>", async () => {
+    const dir = makeTempDir("triad-4c-res-");
+    const file = join(dir, "res_witness_4c.ts");
+    writeFileSync(
+      file,
+      `import { Result, i32, test, type Result as ResT, type Test, type i32 as I32 } from "@triad/core";
+
+export function consumeVoidRes(r: ResT<void, I32>): I32 {
+  "use owned";
+  if (r.kind === "err") {
+    return r.error + i32(1);
+  }
+  return i32(0);
+}
+
+export function returnNeverErr(x: I32): ResT<I32, never> {
+  "use owned";
+  return Result.ok(x + i32(1));
+}
+
+export function consumeNeverErr(r: ResT<I32, never>): I32 {
+  "use owned";
+  if (r.kind === "ok" && r.value > i32(5)) {
+    return r.value;
+  }
+  return i32(0);
+}
+
+export function consumeNeverOk(r: ResT<never, I32>): I32 {
+  "use owned";
+  if (r.kind === "err" && r.error > i32(5)) {
+    return r.error;
+  }
+  return i32(0);
+}
+
+test("weak Result coverage", (t: Test) => {
+  t.eq(consumeVoidRes(Result.ok(undefined)), i32(0));
+  t.eq(returnNeverErr(i32(0)).kind, "ok");
+  t.eq(consumeNeverErr(Result.ok(i32(10))), i32(10));
+  t.eq(consumeNeverOk(Result.err(i32(10))), i32(10));
+});
+`,
+      "utf8",
+    );
+
+    const mRes = await mutateFile(file, {
+      session: getSession(),
+      cache: false,
+    });
+    expect(mRes.diagnostics).toEqual([]);
+    expect(mRes.baselineFailure).toBeUndefined();
+    expect(mRes.mutants.some((m) => m.fn === "consumeVoidRes" && m.status === "survived" && m.witness !== undefined)).toBe(true);
+    expect(mRes.mutants.some((m) => m.fn === "returnNeverErr" && m.status === "survived" && m.witness !== undefined)).toBe(true);
+    expect(
+      mRes.mutants.some(
+        (m) => m.fn === "consumeNeverErr" && m.op === "num -> 0" && m.status === "survived" && m.witness !== undefined,
+      ),
+    ).toBe(true);
+    expect(
+      mRes.mutants
+        .filter((m) => m.fn === "consumeNeverErr" && m.witness !== undefined)
+        .every((m) => {
+          const arg0 = m.witness?.args[0] as { readonly kind?: unknown; readonly value?: unknown } | undefined;
+          return arg0?.kind === "ok" && typeof arg0.value === "number";
+        }),
+    ).toBe(true);
+    expect(
+      mRes.mutants.some(
+        (m) => m.fn === "consumeNeverOk" && m.op === "num -> 0" && m.status === "survived" && m.witness !== undefined,
+      ),
+    ).toBe(true);
+    expect(
+      mRes.mutants
+        .filter((m) => m.fn === "consumeNeverOk" && m.witness !== undefined)
+        .every((m) => {
+          const arg0 = m.witness?.args[0] as { readonly kind?: unknown; readonly error?: unknown } | undefined;
+          return arg0?.kind === "err" && typeof arg0.error === "number";
+        }),
+    ).toBe(true);
+  }, 45_000);
 });

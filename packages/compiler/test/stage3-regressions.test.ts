@@ -1774,7 +1774,11 @@ test("kernel.free idempotency matches across C and Wasm, render after free traps
       const wrapIdx = napiC.indexOf("napi_wrap(env, obj, box, triad_rt_box_finalize_");
       expect(tagIdx).toBeGreaterThan(-1);
       expect(wrapIdx).toBeGreaterThan(tagIdx);
-      expect(napiC).toContain("triad_ctx_init_stack_limit(&local_ctx);");
+      const rtRenderStart = napiC.indexOf("static void triad_rt_render_c_");
+      const rtRenderEnd = napiC.indexOf("static bool triad_rt_unwrap_box_", rtRenderStart);
+      expect(rtRenderStart).toBeGreaterThan(-1);
+      expect(rtRenderEnd).toBeGreaterThan(rtRenderStart);
+      expect(napiC.slice(rtRenderStart, rtRenderEnd)).not.toContain("triad_ctx_init_stack_limit(&local_ctx);");
       expect(napiC).toContain('triad_napi_attach_cb(env, obj, "init", NULL, "init"');
       expect(napiC).toContain('triad_napi_attach_cb(env, obj, "render", NULL, "render"');
 

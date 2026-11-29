@@ -986,6 +986,7 @@ export function emitWasmBundle(mod: IrModule, opts?: EmitWasmBundleOptions): Emi
       const renderFn = `triad_rt_render_${cId}`;
       const freeFn = `triad_rt_free_${cId}`;
       const stateSizeIdx = builder.addMeta(`(uint32_t)sizeof(${cStateT})`);
+      const stateOffsetIdx = builder.addMeta(`(uint32_t)offsetof(TriadWasmRtBox_${cId}, state)`);
       rtKernelCode.push(
         `typedef struct TriadWasmRtBox_${cId} {`,
         "  uint32_t alive;",
@@ -1047,6 +1048,7 @@ export function emitWasmBundle(mod: IrModule, opts?: EmitWasmBundleOptions): Emi
         freeFn,
         stateType: rk.stateTy,
         stateSizeIdx,
+        stateOffsetIdx,
       });
     }
   }

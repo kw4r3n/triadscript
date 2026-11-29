@@ -307,6 +307,34 @@ export function isBorrowStrictType(t: StrictType): boolean {
   return t.k === "ref" || t.k === "mut" || t.k === "slice";
 }
 
+export function findCapabilityKindInStrictType(t: StrictType): "Alloc" | "Ffi" | undefined {
+  let found: "Alloc" | "Ffi" | undefined;
+  someStrictType(t, (u) => {
+    if (u.k === "alloc") {
+      found = "Alloc";
+      return "match";
+    }
+    if (u.k === "ffi") {
+      found = "Ffi";
+      return "match";
+    }
+    return "recurse";
+  });
+  return found;
+}
+
+export function isDisallowedResultPayloadStrictType(t: StrictType): boolean {
+  return (
+    isBorrowStrictType(t) ||
+    t.k === "alloc" ||
+    t.k === "ffi" ||
+    t.k === "resource" ||
+    t.k === "ctype" ||
+    t.k === "fn" ||
+    findCapabilityKindInStrictType(t) !== undefined
+  );
+}
+
 export function unwrapBorrow(t: StrictType): StrictType {
   return t.k === "ref" || t.k === "mut" ? t.inner : t;
 }

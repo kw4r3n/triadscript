@@ -2075,24 +2075,18 @@ export function emitManagedJs(
     }
 
     const callee = unwrapParens(call.expression);
-    const callQdot = call.questionDotToken ? "?." : "";
     if (callee.kind === SyntaxKind.PropertyAccessExpression) {
       const pa = callee as ts.PropertyAccessExpression;
       const recv = unwrapParens(pa.expression);
       const propText = sf.text.slice(pa.name.getStart(sf), pa.name.getEnd());
       if (recv.kind === SyntaxKind.SuperKeyword) {
         const valTail = argValues.length > 0 ? `, ${argValues.join(", ")}` : "";
-        return `${natId}.run((${paramNames.join(", ")}) => (${checksPrefix}super.${propText}${callQdot}(${argsJoined}))${valTail})`;
+        return `${natId}.run((${paramNames.join(", ")}) => (${checksPrefix}super.${propText}(${argsJoined}))${valTail})`;
       }
       const recvParam = `${natId}_c${id}_r`;
       const allParams = [recvParam, ...paramNames].join(", ");
       const allValues = [renderNode(pa.expression), ...argValues].join(", ");
-      const paQdot = pa.questionDotToken ? "?." : ".";
-      const callExpr =
-        pa.questionDotToken
-          ? `(${recvParam} == null ? undefined : (${checksPrefix}${recvParam}.${propText}${callQdot}(${argsJoined})))`
-          : `(${checksPrefix}${recvParam}${paQdot}${propText}${callQdot}(${argsJoined}))`;
-      return `${natId}.run((${allParams}) => ${callExpr}, ${allValues})`;
+      return `${natId}.run((${allParams}) => (${checksPrefix}${recvParam}.${propText}(${argsJoined})), ${allValues})`;
     }
 
     if (callee.kind === SyntaxKind.ElementAccessExpression) {
@@ -2102,7 +2096,7 @@ export function emitManagedJs(
       if (recv.kind === SyntaxKind.SuperKeyword) {
         const allParams = [keyParam, ...paramNames].join(", ");
         const allValues = [renderNode(ea.argumentExpression), ...argValues].join(", ");
-        return `${natId}.run((${allParams}) => (${checksPrefix}super[${keyParam}]${callQdot}(${argsJoined})), ${allValues})`;
+        return `${natId}.run((${allParams}) => (${checksPrefix}super[${keyParam}](${argsJoined})), ${allValues})`;
       }
       const recvParam = `${natId}_c${id}_r`;
       const allParams = [recvParam, keyParam, ...paramNames].join(", ");
@@ -2111,19 +2105,13 @@ export function emitManagedJs(
         renderNode(ea.argumentExpression),
         ...argValues,
       ].join(", ");
-      const callExpr = ea.questionDotToken
-        ? `(${recvParam} == null ? undefined : (${checksPrefix}${recvParam}[${keyParam}]${callQdot}(${argsJoined})))`
-        : `(${checksPrefix}${recvParam}[${keyParam}]${callQdot}(${argsJoined}))`;
-      return `${natId}.run((${allParams}) => ${callExpr}, ${allValues})`;
+      return `${natId}.run((${allParams}) => (${checksPrefix}${recvParam}[${keyParam}](${argsJoined})), ${allValues})`;
     }
 
     const fnParam = `${natId}_c${id}_f`;
     const allParams = [fnParam, ...paramNames].join(", ");
     const allValues = [renderNode(call.expression), ...argValues].join(", ");
-    const callExpr = call.questionDotToken
-      ? `(${fnParam} == null ? undefined : (${checksPrefix}${fnParam}(${argsJoined})))`
-      : `(${checksPrefix}${fnParam}(${argsJoined}))`;
-    return `${natId}.run((${allParams}) => ${callExpr}, ${allValues})`;
+    return `${natId}.run((${allParams}) => (${checksPrefix}${fnParam}(${argsJoined})), ${allValues})`;
   };
 
   const spliceChildren = (

@@ -2,49 +2,35 @@
 // mutation testing orchestrator with reached filtering, `.triad-cache/mutate.json` diff caching,
 // `// triad-equivalent[op,...]: reason` suppression, and both-layer witness search (D5-D7).
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { asTrap, type Ffi, type Spawn } from "@triad/core";
-import {
-  DEFAULT_FORALL_SEED,
-  NATIVE_HANDLE_SYMBOL,
-  createRng,
-  deepEq,
-  formatArgs,
-  generateRaw,
-  materializeArgs,
-  shrinkRaw,
-  type AllocStats,
-  type GenDesc,
-  type GenNumType,
-  type GenRecField,
-  type NativeMaterializeHooks,
-  type RegisteredTest,
-  type TestAllocHooks,
-} from "@triad/core/internal";
+import { Worker } from "node:worker_threads";
+import type { GenDesc, GenNumType, GenRecField } from "@triad/core/internal";
 import { isAsyncFn, unwrapParens } from "./ast-utils.ts";
-import { fingerprintCIncludes, writeJsonCacheAtomic } from "./build-cache.ts";
+import { fingerprintCIncludes, mergeWriteJsonCacheAtomic, readJsonCache } from "./build-cache.ts";
 import { sanitizeCflags } from "./cdecl.ts";
 import { dedupeDiagnostics, type Diagnostic, type Range } from "./diagnostics.ts";
 import type { IrMutantSpec } from "./emit-c-core.ts";
 import { isMaterializableHandleType } from "./emit-c-handles.ts";
 import { emitNodeAddonC } from "./emit-c-napi.ts";
-import {
-  emitManagedJs,
-  type EmitManagedMutateTarget,
-} from "./emit-managed.ts";
+import { type EmitManagedMutateTarget } from "./emit-managed.ts";
 import { resolveGenDescFromTypeNode } from "./gendesc.ts";
 import { pkgConfigCflags } from "./headercheck.ts";
-import type { IrExpr, IrFn, IrModule, IrRange, IrStmt } from "./ir.ts";
+import type { IrFn, IrRange } from "./ir.ts";
+import { collectDirectCalledFnNames } from "./ir-walk.ts";
 import { lowerCheckedProgramToIr } from "./ir-lower.ts";
-import {
-  buildNativeAddon,
-  type AllocBudgetPrev,
-  type BuildNativeOptions,
-  type MutReachedSnapshot,
-} from "./native.ts";
+import { buildNativeAddon, type BuildNativeOptions } from "./native.ts";
+import type {
+  MutateWorkerCommand,
+  MutateWorkerInit,
+  MutateWorkerMutantTask,
+  MutateWorkerReply,
+  MutateWorkerTargetResult,
+  MutateWorkerTargetTask,
+  WitnessPlan,
+} from "./mutate-exec-worker.ts";
 import { checkFilesWithStrict, type Layer } from "./overlay.ts";
 import {
   getFunctionDeclLayer,
@@ -60,8 +46,9 @@ import {
 } from "./strict-types.ts";
 import {
   collectLocalTsGraph,
-  createAllocBudgetController,
-  resolveBareSpecifierFrom,
+  emitTempManagedGraph,
+  prepareTempCoreModules,
+  resolveCompilerSiblingEntry,
   resolveLocalSpecifier,
   runExclusive,
   transpileIfNodeModulesTs,
@@ -69,8 +56,6 @@ import {
 import {
   SyntaxKind,
   createTsSession,
-  resolveTriadCoreEntry,
-  resolveTriadCoreInternalEntry,
   safeRealpath,
   type Node,
   type SourceFile,
@@ -82,10 +67,6 @@ import { getTypeAnalyzer } from "./type-analysis.ts";
 
 const MUTATE_CACHE_VERSION = "triad-mutate-v1";
 const DEFAULT_CACHE_DIR = ".triad-cache";
-const WITNESS_TRIALS = 80;
-const WITNESS_MAX_REJECTS = 400;
-const WITNESS_STEP_LIMIT = 50_000;
-const MAX_SNAPSHOT_ELEMS = 1024;
 
 export type MutantStatus = "killed" | "survived" | "timeout";
 
@@ -255,25 +236,6 @@ interface MutateCacheEntry {
 }
 
 type MutateCacheStore = Record<string, MutateCacheEntry>;
-
-function readMutateCache(cacheFile: string): MutateCacheStore {
-  try {
-    if (!existsSync(cacheFile)) return {};
-    const parsed = JSON.parse(readFileSync(cacheFile, "utf8")) as unknown;
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return {};
-    return parsed as MutateCacheStore;
-  } catch {
-    return {};
-  }
-}
-
-function writeMutateCache(cacheFile: string, store: MutateCacheStore): void {
-  try {
-    writeJsonCacheAtomic(cacheFile, store);
-  } catch {
-    // Gracefully skip cache writes on read-only directories (D7).
-  }
-}
 
 // ---- Runtime Helper Module Renderers ----
 
@@ -449,6 +411,7 @@ function strictTypeToGenDesc(
     case "null":
       return { k: "null" };
     case "undefined":
+    case "void":
       return { k: "undef" };
     case "strLit":
       return { k: "lit", v: [ty.value] };
@@ -460,16 +423,19 @@ function strictTypeToGenDesc(
       return { k: "opt", nullish: ty.nullish, of: inner };
     }
     case "result": {
-      const ok = strictTypeToGenDesc(ty.ok, nativeTypes, false);
-      const err = strictTypeToGenDesc(ty.err, nativeTypes, false);
-      if (!ok || !err) return undefined;
-      return {
-        k: "union",
-        m: [
-          { k: "rec", f: [{ n: "kind", d: { k: "lit", v: ["ok"] } }, { n: "value", d: ok }] },
-          { k: "rec", f: [{ n: "kind", d: { k: "lit", v: ["err"] } }, { n: "error", d: err }] },
-        ],
-      };
+      const branches: GenDesc[] = [];
+      if (ty.ok.k !== "never") {
+        const ok = strictTypeToGenDesc(ty.ok, nativeTypes, false);
+        if (!ok) return undefined;
+        branches.push({ k: "rec", f: [{ n: "kind", d: { k: "lit", v: ["ok"] } }, { n: "value", d: ok }] });
+      }
+      if (ty.err.k !== "never") {
+        const err = strictTypeToGenDesc(ty.err, nativeTypes, false);
+        if (!err) return undefined;
+        branches.push({ k: "rec", f: [{ n: "kind", d: { k: "lit", v: ["err"] } }, { n: "error", d: err }] });
+      }
+      if (branches.length === 0) return undefined;
+      return branches.length === 1 ? branches[0]! : { k: "union", m: branches };
     }
     case "taggedUnion": {
       const variants: GenDesc[] = [];
@@ -538,316 +504,6 @@ function isManagedCallableIrFn(fn: IrFn): boolean {
     !hasRawPtrStrictType(fn.ret) &&
     fn.params.every((p) => !hasRawPtrStrictType(p.ty))
   );
-}
-
-// ---- Structural Snapshot & Witness Formatting (handles Vec/Slice/OwnedStruct without T008) ----
-
-function isNativeHandleObj(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && NATIVE_HANDLE_SYMBOL in v;
-}
-
-function setOwnProp(obj: Record<string, unknown>, key: string, value: unknown): void {
-  Object.defineProperty(obj, key, {
-    value,
-    enumerable: true,
-    writable: true,
-    configurable: true,
-  });
-}
-
-function isDisposedHandleError(err: unknown): boolean {
-  return asTrap(err)?.code === "T008";
-}
-
-function snapshotByGenDesc(val: unknown, desc: GenDesc, seen = new Set<unknown>()): unknown {
-  if (val === null || val === undefined || typeof val !== "object") return val;
-  if (seen.has(val)) return "[Circular]";
-  seen.add(val);
-  try {
-    switch (desc.k) {
-      case "vec": {
-        const h = val as { readonly length: number; get(i: number): unknown };
-        const origLen = h.length;
-        const len = Math.min(origLen, MAX_SNAPSHOT_ELEMS);
-        const arr: unknown[] = [];
-        for (let i = 0; i < len; i++) arr.push(snapshotByGenDesc(h.get(i), desc.of, seen));
-        if (origLen > MAX_SNAPSHOT_ELEMS) arr.push({ __triadTruncatedLen: origLen });
-        return arr;
-      }
-      case "ownedStruct": {
-        const h = val as Record<string, unknown>;
-        const out: Record<string, unknown> = {};
-        for (const f of desc.f) {
-          setOwnProp(out, f.n, snapshotByGenDesc(h[f.n], f.d, seen));
-        }
-        return out;
-      }
-      case "rec": {
-        const o = val as Record<string, unknown>;
-        const out: Record<string, unknown> = {};
-        for (const f of desc.f) {
-          if (f.opt && !Object.hasOwn(o, f.n)) continue;
-          setOwnProp(out, f.n, snapshotByGenDesc(o[f.n], f.d, seen));
-        }
-        return out;
-      }
-      case "opt":
-        return snapshotByGenDesc(val, desc.of, seen);
-      case "union": {
-        const o = val as Record<string, unknown>;
-        if (typeof o.kind === "string") {
-          const match = desc.m.find(
-            (m) =>
-              m.k === "rec" &&
-              m.f.some((f) => f.n === "kind" && f.d.k === "lit" && f.d.v.includes(o.kind as string)),
-          );
-          if (match) return snapshotByGenDesc(val, match, seen);
-        }
-        return snapshotDynamic(val, seen);
-      }
-      case "arr": {
-        const a = val as unknown[];
-        const origLen = a.length;
-        const len = Math.min(origLen, MAX_SNAPSHOT_ELEMS);
-        const out: unknown[] = [];
-        for (let i = 0; i < len; i++) out.push(snapshotByGenDesc(a[i], desc.of, seen));
-        if (origLen > MAX_SNAPSHOT_ELEMS) out.push({ __triadTruncatedLen: origLen });
-        return out;
-      }
-      case "tup": {
-        const a = val as unknown[];
-        return desc.e.map((d, i) => snapshotByGenDesc(a[i], d, seen));
-      }
-      case "set": {
-        const s = val as Set<unknown>;
-        const items: unknown[] = [];
-        for (const item of s) {
-          if (items.length >= MAX_SNAPSHOT_ELEMS) break;
-          items.push(snapshotByGenDesc(item, desc.of, seen));
-        }
-        return {
-          __triadSet: items,
-          ...(s.size > MAX_SNAPSHOT_ELEMS ? { __triadTruncatedLen: s.size } : {}),
-        };
-      }
-      case "map": {
-        const m = val as Map<unknown, unknown>;
-        const entries: [unknown, unknown][] = [];
-        for (const [k, v] of m) {
-          if (entries.length >= MAX_SNAPSHOT_ELEMS) break;
-          entries.push([snapshotByGenDesc(k, desc.key, seen), snapshotByGenDesc(v, desc.val, seen)]);
-        }
-        return {
-          __triadMap: entries,
-          ...(m.size > MAX_SNAPSHOT_ELEMS ? { __triadTruncatedLen: m.size } : {}),
-        };
-      }
-      default:
-        return snapshotDynamic(val, seen);
-    }
-  } catch (err) {
-    if (isDisposedHandleError(err)) return "[DisposedHandle]";
-    throw err;
-  } finally {
-    seen.delete(val);
-  }
-}
-
-function snapshotByStrictType(val: unknown, ty: StrictType, seen = new Set<unknown>()): unknown {
-  if (val === null || val === undefined || typeof val !== "object") return val;
-  if (seen.has(val)) return "[Circular]";
-  seen.add(val);
-  try {
-    switch (ty.k) {
-      case "vec":
-      case "slice": {
-        const h = val as { readonly length: number; get(i: number): unknown };
-        const origLen = h.length;
-        const len = Math.min(origLen, MAX_SNAPSHOT_ELEMS);
-        const arr: unknown[] = [];
-        for (let i = 0; i < len; i++) arr.push(snapshotByStrictType(h.get(i), ty.elem, seen));
-        if (origLen > MAX_SNAPSHOT_ELEMS) arr.push({ __triadTruncatedLen: origLen });
-        return arr;
-      }
-      case "record": {
-        const o = val as Record<string, unknown>;
-        const out: Record<string, unknown> = {};
-        for (const f of ty.fields) {
-          setOwnProp(out, f.name, snapshotByStrictType(o[f.name], f.type, seen));
-        }
-        return out;
-      }
-      case "option":
-        return snapshotByStrictType(val, ty.inner, seen);
-      case "result": {
-        const o = val as Record<string, unknown>;
-        if (o.kind === "ok") return { kind: "ok", value: snapshotByStrictType(o.value, ty.ok, seen) };
-        if (o.kind === "err") return { kind: "err", error: snapshotByStrictType(o.error, ty.err, seen) };
-        return snapshotDynamic(val, seen);
-      }
-      case "taggedUnion": {
-        const o = val as Record<string, unknown>;
-        const v = ty.variants.find((vr) => vr.tag === o.kind);
-        if (v) {
-          const out: Record<string, unknown> = {};
-          for (const f of v.fields) {
-            setOwnProp(out, f.name, f.name === "kind" ? v.tag : snapshotByStrictType(o[f.name], f.type, seen));
-          }
-          return out;
-        }
-        return snapshotDynamic(val, seen);
-      }
-      case "ref":
-      case "mut":
-        return snapshotByStrictType(val, ty.inner, seen);
-      default:
-        return snapshotDynamic(val, seen);
-    }
-  } catch (err) {
-    if (isDisposedHandleError(err)) return "[DisposedHandle]";
-    throw err;
-  } finally {
-    seen.delete(val);
-  }
-}
-
-function snapshotDynamic(val: unknown, seen = new Set<unknown>()): unknown {
-  if (val === null || val === undefined || typeof val !== "object") return val;
-  if (seen.has(val)) return "[Circular]";
-  seen.add(val);
-  try {
-    if (isNativeHandleObj(val)) {
-      const h = val as { readonly length?: unknown; get?: unknown; insert?: unknown };
-      if (typeof h.length === "number" && typeof h.get === "function" && typeof h.insert !== "function") {
-        const origLen = h.length;
-        const len = Math.min(origLen, MAX_SNAPSHOT_ELEMS);
-        const arr: unknown[] = [];
-        const getFn = h.get as (this: unknown, idx: number) => unknown;
-        for (let i = 0; i < len; i++) arr.push(snapshotDynamic(getFn.call(val, i), seen));
-        if (origLen > MAX_SNAPSHOT_ELEMS) arr.push({ __triadTruncatedLen: origLen });
-        return arr;
-      }
-      // OwnedStruct fallback: read non-enumerable prototype getters defined directly on handle's prototype.
-      const proto = Object.getPrototypeOf(val) as Record<string, unknown> | null;
-      if (proto && proto !== Object.prototype) {
-        const out: Record<string, unknown> = {};
-        for (const name of Object.getOwnPropertyNames(proto)) {
-          if (name === "constructor" || name === "dispose") continue;
-          const desc = Object.getOwnPropertyDescriptor(proto, name);
-          if (desc?.get) {
-            setOwnProp(out, name, snapshotDynamic((val as Record<string, unknown>)[name], seen));
-          }
-        }
-        return out;
-      }
-      return "[NativeHandle]";
-    }
-    if (Array.isArray(val)) {
-      const origLen = val.length;
-      const len = Math.min(origLen, MAX_SNAPSHOT_ELEMS);
-      const out: unknown[] = [];
-      for (let i = 0; i < len; i++) out.push(snapshotDynamic(val[i], seen));
-      if (origLen > MAX_SNAPSHOT_ELEMS) out.push({ __triadTruncatedLen: origLen });
-      return out;
-    }
-    if (val instanceof Map) {
-      const entries: [unknown, unknown][] = [];
-      for (const [k, v] of val) {
-        if (entries.length >= MAX_SNAPSHOT_ELEMS) break;
-        entries.push([snapshotDynamic(k, seen), snapshotDynamic(v, seen)]);
-      }
-      return {
-        __triadMap: entries,
-        ...(val.size > MAX_SNAPSHOT_ELEMS ? { __triadTruncatedLen: val.size } : {}),
-      };
-    }
-    if (val instanceof Set) {
-      const items: unknown[] = [];
-      for (const v of val) {
-        if (items.length >= MAX_SNAPSHOT_ELEMS) break;
-        items.push(snapshotDynamic(v, seen));
-      }
-      return {
-        __triadSet: items,
-        ...(val.size > MAX_SNAPSHOT_ELEMS ? { __triadTruncatedLen: val.size } : {}),
-      };
-    }
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(val)) {
-      setOwnProp(out, k, snapshotDynamic(v, seen));
-    }
-    return out;
-  } catch (err) {
-    if (isDisposedHandleError(err)) return "[DisposedHandle]";
-    throw err;
-  } finally {
-    seen.delete(val);
-  }
-}
-
-function disposeHandlesInValue(
-  val: unknown,
-  disposeIfOwned: (h: unknown) => void,
-  seen = new Set<unknown>(),
-): void {
-  if (val === null || val === undefined || typeof val !== "object") return;
-  if (seen.has(val)) return;
-  seen.add(val);
-  if (isNativeHandleObj(val)) {
-    disposeIfOwned(val);
-    return;
-  }
-  if (Array.isArray(val)) {
-    for (const el of val) disposeHandlesInValue(el, disposeIfOwned, seen);
-    return;
-  }
-  if (val instanceof Map) {
-    for (const [k, v] of val) {
-      disposeHandlesInValue(k, disposeIfOwned, seen);
-      disposeHandlesInValue(v, disposeIfOwned, seen);
-    }
-    return;
-  }
-  if (val instanceof Set) {
-    for (const v of val) disposeHandlesInValue(v, disposeIfOwned, seen);
-    return;
-  }
-  for (const v of Object.values(val)) {
-    disposeHandlesInValue(v, disposeIfOwned, seen);
-  }
-}
-
-function formatSnapVal(v: unknown): string {
-  if (v === undefined) return "undefined";
-  if (v === null) return "null";
-  if (typeof v === "bigint") return `${v}n`;
-  if (typeof v === "number") {
-    if (Object.is(v, -0)) return "-0";
-    return String(v);
-  }
-  if (typeof v === "boolean" || typeof v === "string") return JSON.stringify(v);
-  if (Array.isArray(v)) return `[${v.map(formatSnapVal).join(",")}]`;
-  if (typeof v === "object") {
-    const o = v as Record<string, unknown>;
-    if (typeof o.__triadTruncatedLen === "number" && Object.keys(o).length === 1) {
-      return `...(${o.__triadTruncatedLen})`;
-    }
-    if (Array.isArray(o.__triadSet)) {
-      const items = (o.__triadSet as unknown[]).map(formatSnapVal);
-      if (typeof o.__triadTruncatedLen === "number") items.push(`...(${o.__triadTruncatedLen})`);
-      return `Set(${items.join(",")})`;
-    }
-    if (Array.isArray(o.__triadMap)) {
-      const pairs = (o.__triadMap as [unknown, unknown][]).map(
-        ([k, val]) => `${formatSnapVal(k)}=>${formatSnapVal(val)}`,
-      );
-      if (typeof o.__triadTruncatedLen === "number") pairs.push(`...(${o.__triadTruncatedLen})`);
-      return `Map(${pairs.join(",")})`;
-    }
-    const keys = Object.keys(o);
-    return `{${keys.map((k) => `${JSON.stringify(k)}:${formatSnapVal(o[k])}`).join(",")}}`;
-  }
-  return String(v);
 }
 
 // ---- Managed Parameter Mutability / Ownership Inspection ----
@@ -987,242 +643,6 @@ function inspectManagedParamWriteback(
 
 // ---- Transitive Call Graph & Cache Key Helpers ----
 
-function collectIrFnCalls(fn: IrFn): Set<string> {
-  const calls = new Set<string>();
-  const walkExpr = (e: IrExpr): void => {
-    switch (e.k) {
-      case "call":
-        calls.add(e.fn);
-        for (const a of e.args) walkExpr(a.expr);
-        return;
-      case "un":
-      case "cast":
-        walkExpr(e.expr);
-        return;
-      case "bin":
-        walkExpr(e.left);
-        walkExpr(e.right);
-        return;
-      case "cond":
-        walkExpr(e.cond);
-        walkExpr(e.then);
-        walkExpr(e.else);
-        return;
-      case "math":
-      case "cCall":
-        for (const a of e.args) walkExpr(a);
-        return;
-      case "recordLit":
-      case "ownedStructCreate":
-      case "cStructLit":
-        for (const f of e.fields) walkExpr(f.value);
-        return;
-      case "fieldGet":
-      case "optionIsSome":
-      case "optionUnwrap":
-      case "resultIsOk":
-      case "resultUnwrapOk":
-      case "resultUnwrapErr":
-      case "taggedKind":
-      case "taggedFieldGet":
-      case "vecPop":
-      case "poolFirstHandle":
-      case "arenaMark":
-      case "ringPop":
-      case "containerProp":
-      case "ptrIsNull":
-      case "ptrCast":
-      case "ptrRead":
-      case "ptrBorrow":
-      case "ptrUnbox":
-      case "cHandleGet":
-        walkExpr(e.target);
-        return;
-      case "optionSome":
-      case "resultOk":
-      case "ptrBox":
-        walkExpr(e.value);
-        return;
-      case "resultErr":
-        walkExpr(e.error);
-        return;
-      case "cHandleCreate":
-        walkExpr(e.ptr);
-        return;
-      case "vecCreate":
-      case "poolCreate":
-      case "ringCreate":
-        walkExpr(e.cap);
-        return;
-      case "vecFilled":
-        walkExpr(e.len);
-        walkExpr(e.value);
-        return;
-      case "vecTryPush":
-      case "poolInsert":
-      case "ringPush":
-        walkExpr(e.target);
-        walkExpr(e.value);
-        return;
-      case "vecSwapRemove":
-      case "sliceGet":
-        walkExpr(e.target);
-        walkExpr(e.index);
-        return;
-      case "borrowSlice":
-        walkExpr(e.target);
-        walkExpr(e.start);
-        walkExpr(e.end);
-        return;
-      case "poolGet":
-      case "poolRemove":
-      case "poolHas":
-      case "poolNextHandle":
-        walkExpr(e.target);
-        walkExpr(e.handle);
-        return;
-      case "arenaCreate":
-        walkExpr(e.bytes);
-        return;
-      case "arenaAlloc":
-        walkExpr(e.target);
-        walkExpr(e.len);
-        walkExpr(e.init);
-        return;
-      case "arenaView":
-        walkExpr(e.target);
-        walkExpr(e.buf);
-        return;
-      case "ptrOffset":
-        walkExpr(e.target);
-        walkExpr(e.count);
-        return;
-      case "ptrSlice":
-        walkExpr(e.target);
-        walkExpr(e.len);
-        return;
-      default:
-        return;
-    }
-  };
-  const walkStmt = (s: IrStmt): void => {
-    switch (s.k) {
-      case "let":
-        if (s.init) walkExpr(s.init);
-        return;
-      case "assign":
-        walkExpr(s.value);
-        return;
-      case "fieldAssign":
-      case "vecPush":
-      case "sliceFill":
-      case "ptrWrite":
-        walkExpr(s.target);
-        walkExpr(s.value);
-        return;
-      case "expr":
-        walkExpr(s.expr);
-        return;
-      case "vecReserve":
-        walkExpr(s.target);
-        walkExpr(s.minCap);
-        return;
-      case "vecExtendFromSlice":
-      case "sliceCopyFrom":
-        walkExpr(s.target);
-        walkExpr(s.src);
-        return;
-      case "vecClear":
-      case "poolClear":
-      case "arenaReset":
-        walkExpr(s.target);
-        return;
-      case "sliceSet":
-        walkExpr(s.target);
-        walkExpr(s.index);
-        walkExpr(s.value);
-        return;
-      case "poolSet":
-        walkExpr(s.target);
-        walkExpr(s.handle);
-        walkExpr(s.value);
-        return;
-      case "arenaRewind":
-        walkExpr(s.target);
-        walkExpr(s.mark);
-        return;
-      case "resourceInit":
-        walkExpr(s.value);
-        if (s.ctx) walkExpr(s.ctx);
-        return;
-      case "resourceDrop":
-        calls.add(s.cleanupFn);
-        return;
-      case "requires":
-        walkExpr(s.cond);
-        return;
-      case "if":
-        walkExpr(s.cond);
-        for (const st of s.then) walkStmt(st);
-        if (s.else) for (const st of s.else) walkStmt(st);
-        return;
-      case "while":
-        if (s.invariants) {
-          for (const inv of s.invariants) {
-            if (inv.pre) for (const st of inv.pre) walkStmt(st);
-            walkExpr(inv.cond);
-          }
-        }
-        walkExpr(s.cond);
-        for (const st of s.body) walkStmt(st);
-        return;
-      case "doWhile":
-        if (s.invariants) {
-          for (const inv of s.invariants) {
-            if (inv.pre) for (const st of inv.pre) walkStmt(st);
-            walkExpr(inv.cond);
-          }
-        }
-        if (s.condPre) for (const st of s.condPre) walkStmt(st);
-        walkExpr(s.cond);
-        for (const st of s.body) walkStmt(st);
-        return;
-      case "for":
-        if (s.init) for (const st of s.init) walkStmt(st);
-        if (s.invariants) {
-          for (const inv of s.invariants) {
-            if (inv.pre) for (const st of inv.pre) walkStmt(st);
-            walkExpr(inv.cond);
-          }
-        }
-        if (s.cond) walkExpr(s.cond);
-        if (s.step) for (const st of s.step) walkStmt(st);
-        for (const st of s.body) walkStmt(st);
-        return;
-      case "switch":
-        walkExpr(s.disc);
-        for (const c of s.cases) {
-          for (const v of c.values) walkExpr(v);
-          for (const st of c.body) walkStmt(st);
-        }
-        return;
-      case "return":
-        if (s.value) walkExpr(s.value);
-        return;
-      default:
-        return;
-    }
-  };
-  for (const s of fn.body) walkStmt(s);
-  for (const ens of fn.ensures) {
-    for (const s of ens.body) walkStmt(s);
-  }
-  for (const rs of fn.resourceSlots ?? []) {
-    calls.add(rs.cleanupFn);
-  }
-  return calls;
-}
-
 function collectReferencedIdents(node: Node): Set<string> {
   const names = new Set<string>();
   const walk = (n: Node): void => {
@@ -1241,13 +661,6 @@ function collectReferencedIdents(node: Node): Set<string> {
   return names;
 }
 
-class MutateSkippedTest extends Error {
-  constructor(reason: string) {
-    super(`skipped test (${reason})`);
-    this.name = "MutateSkippedTest";
-  }
-}
-
 interface TargetInfo {
   readonly id: number;
   readonly kind: "ir" | "managed";
@@ -1260,85 +673,6 @@ interface TargetInfo {
   readonly classNode?: ts.ClassDeclaration;
   readonly irFn?: IrFn;
   readonly witness?: WitnessPlan;
-}
-
-interface WitnessPlan {
-  readonly descs: readonly GenDesc[];
-  readonly isMutWriteback: readonly boolean[];
-  readonly isMovedByValue: readonly boolean[];
-  readonly retStrictTy?: StrictType;
-  readonly isManaged: boolean;
-  readonly exportAlias?: string;
-  readonly exportFile?: string;
-}
-
-interface MutControllerMod {
-  readonly StepLimitReached: new (msg?: string) => Error;
-  readonly OwnRequiresError: new (msg?: string) => Error;
-  readonly arm: (mId: number, limit: number, rec: boolean, watch?: number) => number;
-  readonly runWith: <T>(token: number, f: () => T) => T;
-  readonly abort: (token?: number) => void;
-  readonly readReached: () => MutReachedSnapshot;
-}
-
-interface MutNativeBridgeMod {
-  readonly resetInstance: () => unknown;
-  readonly disposeInstance: () => void;
-  readonly inst: Record<string, (...args: unknown[]) => unknown>;
-  readonly liveAllocs: () => number;
-  readonly liveManagedHandles: () => number;
-  readonly allocStats: () => AllocStats;
-  readonly setAllocBudget: (live: number, total: number, forbid: boolean) => AllocBudgetPrev;
-  readonly checkTrapBus: () => void;
-  readonly materializeNative: (nativeKey: string, payload: unknown) => unknown;
-  readonly disposeIfOwned: (handle: unknown) => void;
-  readonly mutArm: (mId: number, limit: number, rec: boolean, watch?: number) => void;
-  readonly mutReadReached: () => MutReachedSnapshot;
-}
-
-type WitnessOutcome =
-  | { readonly kind: "own-req" }
-  | { readonly kind: "timeout" }
-  | { readonly kind: "trap"; readonly code: string }
-  | { readonly kind: "throw"; readonly message: string }
-  | { readonly kind: "ok"; readonly ret: unknown; readonly writebacks: readonly (readonly [number, unknown])[] };
-
-function outcomesEqual(a: WitnessOutcome, b: WitnessOutcome): boolean {
-  if (a.kind !== b.kind) return false;
-  if (a.kind === "trap" && b.kind === "trap") return a.code === b.code;
-  if (a.kind === "throw" && b.kind === "throw") return a.message === b.message;
-  if (a.kind === "ok" && b.kind === "ok") {
-    if (!deepEq(a.ret, b.ret)) return false;
-    if (a.writebacks.length !== b.writebacks.length) return false;
-    for (let i = 0; i < a.writebacks.length; i++) {
-      if (a.writebacks[i]![0] !== b.writebacks[i]![0]) return false;
-      if (!deepEq(a.writebacks[i]![1], b.writebacks[i]![1])) return false;
-    }
-    return true;
-  }
-  return true;
-}
-
-function formatWitnessOutcome(o: WitnessOutcome, other?: WitnessOutcome): string {
-  if (o.kind === "trap") return `trap:${o.code}`;
-  if (o.kind === "timeout") return "timeout";
-  if (o.kind === "throw") return `throw:${o.message}`;
-  if (o.kind === "own-req") return "own-req";
-  const parts: string[] = [];
-  const retMatchesOther = other?.kind === "ok" && deepEq(o.ret, other.ret);
-  if (!retMatchesOther || o.writebacks.length === 0) {
-    if (!(o.ret === undefined && o.writebacks.length > 0)) {
-      parts.push(o.writebacks.length > 0 ? `ret=${formatSnapVal(o.ret)}` : formatSnapVal(o.ret));
-    }
-  }
-  for (let i = 0; i < o.writebacks.length; i++) {
-    const [idx, val] = o.writebacks[i]!;
-    if (other?.kind === "ok" && other.writebacks[i] && deepEq(val, other.writebacks[i]![1])) {
-      continue;
-    }
-    parts.push(`arg${idx}=${formatSnapVal(val)}`);
-  }
-  return parts.length > 0 ? parts.join("; ") : formatSnapVal(o.ret);
 }
 
 function irRangeToRange(r: IrRange): Range {
@@ -1699,19 +1033,9 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
 
     // Emit single C build (`-DTRIAD_MUTATE=1 -O1`) + single JS 1-build switch into a temp directory.
     const tmpDir = mkdtempSync(join(tmpdir(), "triad-mutate-"));
-    let coreInternalModRef: typeof import("@triad/core/internal") | undefined;
-    let nativeModRef: MutNativeBridgeMod | undefined;
 
     try {
-      const coreEntry = resolveTriadCoreEntry(dirname(absEntry));
-      const coreInternalEntry = resolveTriadCoreInternalEntry(dirname(absEntry));
-      const coreUrl = transpileIfNodeModulesTs(coreEntry, "__triad_core.mjs", "node", tmpDir);
-      const coreInternalUrl = transpileIfNodeModulesTs(
-        coreInternalEntry,
-        "__triad_core_internal.mjs",
-        "node",
-        tmpDir,
-      );
+      const { coreUrl, coreInternalUrl } = prepareTempCoreModules(dirname(absEntry), tmpDir);
 
       const mutPath = join(tmpDir, "__triad_mut.mjs");
       writeFileSync(mutPath, renderMutControllerModule(coreUrl), "utf8");
@@ -1758,248 +1082,141 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
         nativeUrl = pathToFileURL(nativePath).href;
       }
 
-      const outUrlByFile = new Map<string, string>();
-      const outPathByFile = new Map<string, string>();
-      const canonicalToGraph = new Map<string, string>();
-      for (let i = 0; i < graphFiles.length; i++) {
-        const f = graphFiles[i]!;
-        const stem = basename(f, ".ts").replace(/[^a-zA-Z0-9._-]/g, "_");
-        const outPath = join(tmpDir, `m${i}_${stem}.mjs`);
-        outPathByFile.set(f, outPath);
-        outUrlByFile.set(f, pathToFileURL(outPath).href);
-        canonicalToGraph.set(safeRealpath(f), f);
-      }
-
-      for (const f of graphFiles) {
-        const absF = resolve(f);
-        const host = checked.hostsByFile.get(absF)!;
-        const strict = checked.strictByFile.get(absF);
-        const realF = safeRealpath(absF);
-        const includeFileTests = all ? !canonicalSkip.has(realF) : f === absEntry;
-        const fileForAllCalls = checked.forAllCallsByFile.get(absF);
-        const fileTargets = managedTargetsByFile.get(realF) ?? new Map<Node, EmitManagedMutateTarget>();
-        const fileWitnessExports = witnessExportsByFile.get(realF);
-
-        const emitted = emitManagedJs(host, absF, {
-          includeTests: includeFileTests,
-          displayFile: dispFile(realF),
-          coreSpecifier: coreUrl,
-          coreInternalSpecifier: coreInternalUrl,
-          sourcemap: false,
-          ...(fileForAllCalls && fileForAllCalls.size > 0 ? { forAllCalls: fileForAllCalls } : {}),
-          ...(nativeUrl
-            ? {
-                native: {
-                  specifier: nativeUrl,
-                  ir,
-                  ...(strict ? { strict } : {}),
-                  checkTrapBus: true,
-                },
-              }
-            : {}),
-          mutate: {
-            runtimeSpecifier: mutUrl,
-            targets: fileTargets,
-            isSuppressed,
-            mutants: allMutants,
-            ...(fileWitnessExports && fileWitnessExports.size > 0
-              ? { witnessExports: fileWitnessExports }
-              : {}),
-          },
-          resolveImport(spec, fromFile) {
-            if (spec === "@triad/core") return coreUrl;
-            if (spec === "@triad/core/internal") return coreInternalUrl;
-            const local = resolveLocalSpecifier(spec, fromFile, session);
-            if (local) {
-              if (local.kind === "local-ts") {
-                const targetGraphFile = canonicalToGraph.get(local.path) ?? resolve(local.path);
-                return outUrlByFile.get(targetGraphFile);
-              }
-              return pathToFileURL(local.path).href;
-            }
-            return resolveBareSpecifierFrom(spec, fromFile);
-          },
-        });
-        writeFileSync(outPathByFile.get(f)!, emitted.code, "utf8");
-      }
-
-      // Import runtime modules and user test modules once.
-      const coreMod = (await import(coreUrl)) as typeof import("@triad/core");
-      const coreInternalMod = (await import(coreInternalUrl)) as typeof import("@triad/core/internal");
-      coreInternalModRef = coreInternalMod;
-      const mutMod = (await import(mutUrl)) as MutControllerMod;
-      const nativeMod = nativeUrl ? ((await import(nativeUrl)) as MutNativeBridgeMod) : undefined;
-      nativeModRef = nativeMod;
-
-      const importedModByCanon = new Map<string, Record<string, unknown>>();
-      coreInternalMod.clearTests();
-      try {
-        mutMod.arm(0, 0, false, -1);
-        nativeMod?.mutArm(0, 0, false, -1);
-        try {
-          const entryMod = (await import(outUrlByFile.get(absEntry)!)) as Record<string, unknown>;
-          importedModByCanon.set(entryReal, entryMod);
-          for (const f of graphFiles) {
-            const real = safeRealpath(f);
-            if (importedModByCanon.has(real)) continue;
-            if (all || witnessExportsByFile.has(real)) {
-              importedModByCanon.set(real, (await import(outUrlByFile.get(f)!)) as Record<string, unknown>);
-            }
-          }
-        } catch (x) {
-          const tr = coreMod.asTrap(x);
-          const msg = tr ? tr.message : x instanceof Error ? x.message : String(x);
+      const { outUrlByFile } = emitTempManagedGraph({
+        tmpDir,
+        graphFiles,
+        session,
+        checked,
+        ir,
+        coreUrl,
+        coreInternalUrl,
+        nativeUrl,
+        sourcemap: false,
+        shouldIncludeTests: (f, realF) => (all ? !canonicalSkip.has(realF) : f === absEntry),
+        getDisplayFile: (_f, realF) => dispFile(realF),
+        getExtraEmitOptions: (absF, realF) => {
+          const fileForAllCalls = checked.forAllCallsByFile.get(absF);
+          const fileTargets = managedTargetsByFile.get(realF) ?? new Map<Node, EmitManagedMutateTarget>();
+          const fileWitnessExports = witnessExportsByFile.get(realF);
           return {
-            diagnostics,
-            baselineFailure: {
-              test: "<module>",
-              file: entryFile,
-              message: msg,
-              ...(tr ? { trap: tr.code } : {}),
+            ...(fileForAllCalls && fileForAllCalls.size > 0 ? { forAllCalls: fileForAllCalls } : {}),
+            mutate: {
+              runtimeSpecifier: mutUrl,
+              targets: fileTargets,
+              isSuppressed,
+              mutants: allMutants,
+              ...(fileWitnessExports && fileWitnessExports.size > 0
+                ? { witnessExports: fileWitnessExports }
+                : {}),
             },
-            mutants: [],
-            summary: emptySummary(skipped, []),
-            files: graphFiles,
           };
+        },
+      });
+
+      const execWorkerUrl = transpileIfNodeModulesTs(
+        resolveCompilerSiblingEntry("mutate-exec-worker"),
+        "__triad_mutate_exec.mjs",
+        "node",
+        tmpDir,
+      );
+      const baselineTimeoutMs = opts?.timeoutMs !== undefined ? Math.max(opts.timeoutMs, 1000) : 10_000;
+      const workerInit: MutateWorkerInit = {
+        coreUrl,
+        coreInternalUrl,
+        mutUrl,
+        ...(nativeUrl !== undefined ? { nativeUrl } : {}),
+        entryUrl: outUrlByFile.get(absEntry)!,
+        entryFile,
+        entryReal,
+        all,
+        graphModules: graphFiles.map((f) => ({ canon: safeRealpath(f), url: outUrlByFile.get(f)! })),
+        witnessExportFiles: [...witnessExportsByFile.keys()],
+        baselineTimeoutMs,
+        ...(opts?.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+      };
+      const worker = new Worker(new URL(execWorkerUrl), { workerData: workerInit, execArgv: [] });
+      const replyQueue: MutateWorkerReply[] = [];
+      const replyWaiters: { readonly res: (r: MutateWorkerReply) => void; readonly rej: (e: Error) => void }[] = [];
+      let terminalErr: Error | undefined;
+      let workerExited = false;
+      const failPending = (err: Error): void => {
+        terminalErr = err;
+        while (replyWaiters.length > 0) replyWaiters.shift()!.rej(err);
+      };
+      worker.on("message", (msg: MutateWorkerReply) => {
+        const w = replyWaiters.shift();
+        if (w) w.res(msg);
+        else replyQueue.push(msg);
+      });
+      worker.on("error", (err: Error) => failPending(err));
+      worker.on("exit", (code: number) => {
+        workerExited = true;
+        if (replyQueue.length === 0) {
+          failPending(new Error(`mutate worker exited unexpectedly (code ${code})`));
         }
+      });
+      const recvReply = (): Promise<MutateWorkerReply> => {
+        const q = replyQueue.shift();
+        if (q) return Promise.resolve(q);
+        if (terminalErr) return Promise.reject(terminalErr);
+        if (workerExited) return Promise.reject(new Error("mutate worker already exited"));
+        return new Promise<MutateWorkerReply>((res, rej) => replyWaiters.push({ res, rej }));
+      };
+      const throwWorkerReplyErr = (r: Extract<MutateWorkerReply, { readonly kind: "error" }>): never => {
+        const e = new Error(r.message);
+        e.name = r.name;
+        if (r.stack !== undefined) e.stack = r.stack;
+        throw e;
+      };
 
-        const registeredTests = coreInternalMod.getRegisteredTests();
-
-        const makeTestAllocHooks = (): TestAllocHooks => {
-          const budgetCtrl = nativeMod
-            ? createAllocBudgetController(
-                () => nativeMod.allocStats(),
-                (live, total, forbid) => nativeMod.setAllocBudget(live, total, forbid),
-              )
-            : undefined;
-          return {
-            allocStats: nativeMod
-              ? () => nativeMod.allocStats()
-              : () => ({
-                  liveAllocs: 0,
-                  liveBytes: 0,
-                  peakBytes: 0,
-                  totalAllocs: 0,
-                  totalAllocBytes: 0,
-                  totalReallocs: 0,
-                }),
-            withAllocBudget: budgetCtrl ? budgetCtrl.withAllocBudget : (_o, fn) => fn(),
-            ffi: (): Ffi => {
-              throw new MutateSkippedTest("ffi");
-            },
-            spawn: (): Spawn => {
-              throw new MutateSkippedTest("spawn");
-            },
-            checkTrapBus: () => nativeMod?.checkTrapBus(),
-            ...(nativeMod ? { materializeNative: nativeMod.materializeNative } : {}),
-            ...(nativeMod ? { disposeIfOwned: nativeMod.disposeIfOwned } : {}),
-          };
-        };
-
-        // ---- Step 1: Baseline run (m = 0, recording reached fns & mutants, steps S, duration T) ----
+      try {
+        // ---- Step 1: Baseline run inside ephemeral worker ----
         interface BaselineTest {
           readonly index: number;
-          readonly entry: RegisteredTest;
+          readonly name: string;
+          readonly file?: string;
+          readonly fnSource: string;
           readonly durationMs: number;
           readonly steps: number;
           readonly reachedFns: ReadonlySet<number>;
           readonly reachedMutants: ReadonlySet<number>;
         }
-        const baselineTests: BaselineTest[] = [];
-        const skippedTests: string[] = [];
-        const baselineTimeoutMs = opts?.timeoutMs !== undefined ? Math.max(opts.timeoutMs, 1000) : 10_000;
-
-        for (let ti = 0; ti < registeredTests.length; ti++) {
-          const entry = registeredTests[ti]!;
-          nativeMod?.resetInstance();
-          const runTok = mutMod.arm(0, 0, true, -1);
-          nativeMod?.mutArm(0, 0, true, -1);
-          const t0 = performance.now();
-          let res: Awaited<ReturnType<typeof coreInternalMod.runSingleTest>>;
-          try {
-            res = await mutMod.runWith(runTok, () =>
-              coreInternalMod.runSingleTest(entry, makeTestAllocHooks(), {
-                ms: baselineTimeoutMs,
-                onTimeout: () => mutMod.abort(runTok),
-                createError: () => new mutMod.StepLimitReached("baseline test timed out"),
-              }),
-            );
-          } catch (x) {
-            if (x instanceof MutateSkippedTest) {
-              skippedTests.push(entry.name);
-              continue;
-            }
-            const tr = coreMod.asTrap(x);
-            return {
-              diagnostics,
-              baselineFailure: {
-                test: entry.name,
-                ...(entry.file !== undefined ? { file: entry.file } : {}),
-                message: tr ? tr.message : x instanceof Error ? x.message : String(x),
-                ...(tr ? { trap: tr.code } : {}),
-              },
-              mutants: [],
-              summary: emptySummary(skipped, skippedTests),
-              files: graphFiles,
-            };
-          }
-          const durationMs = performance.now() - t0;
-          if (!res.ok) {
-            return {
-              diagnostics,
-              baselineFailure: {
-                test: entry.name,
-                ...(entry.file !== undefined ? { file: entry.file } : {}),
-                message: res.failure ?? "test failed",
-                ...(res.trap ? { trap: res.trap.code } : {}),
-              },
-              mutants: [],
-              summary: emptySummary(skipped, skippedTests),
-              files: graphFiles,
-            };
-          }
-          const strictInternalLive = nativeMod ? nativeMod.liveAllocs() - nativeMod.liveManagedHandles() : 0;
-          if (strictInternalLive !== 0) {
-            return {
-              diagnostics,
-              baselineFailure: {
-                test: entry.name,
-                ...(entry.file !== undefined ? { file: entry.file } : {}),
-                message: `native internal allocation leak: strictInternalLive=${strictInternalLive}`,
-              },
-              mutants: [],
-              summary: emptySummary(skipped, skippedTests),
-              files: graphFiles,
-            };
-          }
-          const jsR = mutMod.readReached();
-          const cR = nativeMod?.mutReadReached();
-          const reachedFns = new Set<number>(jsR.fns);
-          const reachedMutants = new Set<number>(jsR.mutants);
-          if (cR) {
-            for (const f of cR.fns) reachedFns.add(f);
-            for (const m of cR.mutants) reachedMutants.add(m);
-          }
-          baselineTests.push({
-            index: ti,
-            entry,
-            durationMs,
-            steps: jsR.steps + (cR?.steps ?? 0),
-            reachedFns,
-            reachedMutants,
-          });
+        const firstReply = await recvReply();
+        if (firstReply.kind === "error") throwWorkerReplyErr(firstReply);
+        if (firstReply.kind === "baseline-failure") {
+          return {
+            diagnostics,
+            baselineFailure: firstReply.baselineFailure,
+            mutants: [],
+            summary: emptySummary(skipped, firstReply.skippedTests),
+            files: graphFiles,
+          };
         }
+        if (firstReply.kind !== "baseline") {
+          throw new Error(`unexpected mutate worker baseline reply: ${firstReply.kind}`);
+        }
+        const skippedTests = [...firstReply.skippedTests];
+        const baselineTests: BaselineTest[] = firstReply.tests.map((t) => ({
+          index: t.index,
+          name: t.name,
+          ...(t.file !== undefined ? { file: t.file } : {}),
+          fnSource: t.fnSource,
+          durationMs: t.durationMs,
+          steps: t.steps,
+          reachedFns: new Set<number>(t.reachedFns),
+          reachedMutants: new Set<number>(t.reachedMutants),
+        }));
 
         // ---- Step 2: Prepare cache hashing metadata ----
         const useCache = opts?.cache !== false;
         const cacheFile = opts?.cacheFile ?? resolve(DEFAULT_CACHE_DIR, "mutate.json");
-        const cacheStore: MutateCacheStore = useCache ? readMutateCache(cacheFile) : {};
-        let cacheDirty = false;
+        const cacheStore: MutateCacheStore = useCache ? readJsonCache<MutateCacheEntry>(cacheFile) : {};
+        const dirtyCacheEntries = new Map<string, MutateCacheEntry>();
 
         // Precompute non-function/non-test top-level context + named declarations per file for accurate diff cache keys.
         const irFnByName = new Map<string, IrFn>(ir.fns.map((f) => [f.name, f]));
         const irCallsByName = new Map<string, Set<string>>();
-        for (const f of ir.fns) irCallsByName.set(f.name, collectIrFnCalls(f));
+        for (const f of ir.fns) irCallsByName.set(f.name, collectDirectCalledFnNames(f));
 
         const nonFnContextHash = (() => {
           const h = createHash("sha256")
@@ -2343,152 +1560,24 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
           // Reaching tests + their transitive helper dependencies
           const sortedTests = [...reachingTestsForFn].sort((a, b) => a.index - b.index);
           for (const bt of sortedTests) {
-            h.update("\0T\0").update(bt.entry.name).update("\0").update(bt.entry.file ?? "");
+            h.update("\0T\0").update(bt.name).update("\0").update(bt.file ?? "");
             const tInfo =
-              testAstByKey.get(`${bt.entry.file ?? ""}::${bt.entry.name}`) ??
-              testAstByKey.get(`::${bt.entry.name}`);
+              testAstByKey.get(`${bt.file ?? ""}::${bt.name}`) ??
+              testAstByKey.get(`::${bt.name}`);
             if (tInfo) {
               h.update("\0").update(tInfo.text);
               hashTransitiveNames(tInfo.refs, h);
             } else {
-              h.update("\0").update(String(bt.entry.fn));
+              h.update("\0").update(bt.fnSource);
             }
           }
           return h.digest("hex").slice(0, 32);
         };
 
-        // ---- Step 3: Both-layer Witness Search (D6) ----
-        const findWitness = (target: TargetInfo, mutId: number): MutateWitness | undefined => {
-          const plan = target.witness;
-          if (!plan) return undefined;
 
-          const callTarget = (args: unknown[]): unknown => {
-            if (plan.isManaged) {
-              const mod = importedModByCanon.get(plan.exportFile!);
-              const fn = mod?.[plan.exportAlias!] as ((...a: unknown[]) => unknown) | undefined;
-              if (typeof fn !== "function") {
-                throw new Error(`missing managed witness alias '${plan.exportAlias}'`);
-              }
-              return fn(...args);
-            }
-            const fn = nativeMod?.inst[target.name];
-            if (typeof fn !== "function") {
-              throw new Error(`missing native witness fn '${target.name}'`);
-            }
-            return fn(...args);
-          };
 
-          const evalOnce = (mId: number, raw: readonly unknown[]): WitnessOutcome => {
-            nativeMod?.resetInstance();
-            mutMod.arm(mId, WITNESS_STEP_LIMIT, false, plan.isManaged ? target.id : -1);
-            nativeMod?.mutArm(mId, WITNESS_STEP_LIMIT, false, plan.isManaged ? -1 : target.id);
-            const hooks: NativeMaterializeHooks | undefined = nativeMod
-              ? {
-                  materializeNative: nativeMod.materializeNative,
-                  disposeIfOwned: nativeMod.disposeIfOwned,
-                }
-              : undefined;
-            const ownedHandles: unknown[] = [];
-            let retVal: unknown;
-            let hasRet = false;
-            try {
-              const args = materializeArgs(plan.descs, raw, hooks, ownedHandles);
-              try {
-                retVal = callTarget(args);
-                hasRet = true;
-                nativeMod?.checkTrapBus();
-                const retSnap = plan.retStrictTy
-                  ? plan.retStrictTy.k === "void" || plan.retStrictTy.k === "never"
-                    ? undefined
-                    : snapshotByStrictType(retVal, plan.retStrictTy)
-                  : snapshotDynamic(retVal);
-                const writebacks: [number, unknown][] = [];
-                for (let i = 0; i < args.length; i++) {
-                  if (plan.isMovedByValue[i] || !plan.isMutWriteback[i]) continue;
-                  writebacks.push([i, snapshotByGenDesc(args[i], plan.descs[i]!)]);
-                }
-                return { kind: "ok", ret: retSnap, writebacks };
-              } catch (x) {
-                if (x instanceof mutMod.OwnRequiresError) return { kind: "own-req" };
-                if (x instanceof mutMod.StepLimitReached) return { kind: "timeout" };
-                const tr = coreMod.asTrap(x);
-                if (tr) return { kind: "trap", code: tr.code };
-                return { kind: "throw", message: x instanceof Error ? `${x.name}: ${x.message}` : String(x) };
-              }
-            } finally {
-              if (hooks) {
-                if (hasRet) disposeHandlesInValue(retVal, hooks.disposeIfOwned);
-                for (let i = ownedHandles.length - 1; i >= 0; i--) {
-                  hooks.disposeIfOwned(ownedHandles[i]);
-                }
-              }
-            }
-          };
 
-          let nonDeterministicDetected = false;
-          const testCandidate = (
-            raw: readonly unknown[],
-          ): { readonly diff: true; readonly base: WitnessOutcome; readonly mut: WitnessOutcome } | { readonly diff: false; readonly rejected: boolean } => {
-            const base1 = evalOnce(0, raw);
-            if (base1.kind === "own-req") return { diff: false, rejected: true };
-            if (plan.isManaged) {
-              // Double-run determinism guard (D6) prevents false witnesses from mutable top-level `const` containers.
-              const base2 = evalOnce(0, raw);
-              if (base2.kind === "own-req") return { diff: false, rejected: true };
-              if (!outcomesEqual(base1, base2)) {
-                nonDeterministicDetected = true;
-                return { diff: false, rejected: false };
-              }
-            }
-            const rawMut = evalOnce(mutId, raw);
-            const mut: WitnessOutcome = rawMut.kind === "own-req" ? { kind: "trap", code: "T004" } : rawMut;
-            if (!outcomesEqual(base1, mut)) {
-              return { diff: true, base: base1, mut };
-            }
-            return { diff: false, rejected: false };
-          };
-
-          if (plan.descs.length === 0) {
-            const hit = testCandidate([]);
-            if (!hit.diff) return undefined;
-            return {
-              args: [],
-              base: formatWitnessOutcome(hit.base, hit.mut),
-              mutant: formatWitnessOutcome(hit.mut, hit.base),
-            };
-          }
-
-          const rng = createRng((DEFAULT_FORALL_SEED ^ Math.imul(mutId, 0x9e3779b1)) >>> 0);
-          let trials = 0;
-          let rejects = 0;
-          while (trials < WITNESS_TRIALS && rejects < WITNESS_MAX_REJECTS) {
-            const raw = generateRaw(plan.descs, rng, Math.min(20, 1 + Math.floor((trials + rejects) / 4)));
-            const hit = testCandidate(raw);
-            if (nonDeterministicDetected) return undefined;
-            if (hit.diff) {
-              let bestBase = hit.base;
-              let bestMut = hit.mut;
-              const shrunk = shrinkRaw(plan.descs, raw, (cand) => {
-                const r = testCandidate(cand);
-                if (nonDeterministicDetected || !r.diff) return false;
-                bestBase = r.base;
-                bestMut = r.mut;
-                return true;
-              });
-              if (nonDeterministicDetected) return undefined;
-              return {
-                args: formatArgs(plan.descs, shrunk),
-                base: formatWitnessOutcome(bestBase, bestMut),
-                mutant: formatWitnessOutcome(bestMut, bestBase),
-              };
-            }
-            if (hit.rejected) rejects++;
-            else trials++;
-          }
-          return undefined;
-        };
-
-        // ---- Step 4: Execute uncached mutants fastest-first per target ----
+        // ---- Step 3 & 4: Resolve cache hits and execute uncached mutants + witnesses inside worker ----
         const mutantsByFnId = new Map<number, IrMutantSpec[]>();
         for (const m of allMutants) {
           let list = mutantsByFnId.get(m.fnId);
@@ -2499,12 +1588,9 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
           list.push(m);
         }
 
-        const reports: MutantReport[] = [];
-        let killed = 0;
-        let survived = 0;
-        let timeout = 0;
-        let unreached = 0;
-        let cachedCount = 0;
+        const cachedByFnId = new Map<number, readonly CachedMutantEntry[]>();
+        const cacheKeyByFnId = new Map<number, string>();
+        const uncachedTasks: MutateWorkerTargetTask[] = [];
 
         for (const [fnId, fnMutants] of mutantsByFnId) {
           const target = targetsById.get(fnId);
@@ -2514,6 +1600,7 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
           );
           const cacheId = `${target.file}::${target.name}`;
           const cacheKey = useCache ? computeTargetCacheKey(target, fnMutants, reachingFnTests) : "";
+          cacheKeyByFnId.set(fnId, cacheKey);
           const cachedEntry =
             useCache && Object.hasOwn(cacheStore, cacheId) ? cacheStore[cacheId] : undefined;
 
@@ -2531,9 +1618,61 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
                 (c.status === "killed" || c.status === "survived" || c.status === "timeout"),
             )
           ) {
+            cachedByFnId.set(fnId, cachedEntry.mutants);
+            continue;
+          }
+
+          const mutantTasks: MutateWorkerMutantTask[] = fnMutants.map((m) => ({
+            id: m.id,
+            isDeleteStmt: m.isDeleteStmt,
+            reaching: baselineTests
+              .filter((bt) => bt.reachedMutants.has(m.id))
+              .sort((a, b) => a.durationMs - b.durationMs)
+              .map((bt) => ({ index: bt.index, durationMs: bt.durationMs, steps: bt.steps })),
+          }));
+          uncachedTasks.push({
+            fnId,
+            targetName: target.name,
+            ...(target.witness ? { witness: target.witness } : {}),
+            mutants: mutantTasks,
+          });
+        }
+
+        const resultsByFnId = new Map<number, MutateWorkerTargetResult>();
+        if (uncachedTasks.length > 0) {
+          worker.postMessage({ kind: "run-targets", tasks: uncachedTasks } satisfies MutateWorkerCommand);
+          const targetsReply = await recvReply();
+          if (targetsReply.kind === "error") throwWorkerReplyErr(targetsReply);
+          if (targetsReply.kind !== "targets") {
+            throw new Error(`unexpected mutate worker targets reply: ${targetsReply.kind}`);
+          }
+          for (const r of targetsReply.results) {
+            resultsByFnId.set(r.fnId, r);
+          }
+        } else {
+          worker.postMessage({ kind: "done" } satisfies MutateWorkerCommand);
+          const doneReply = await recvReply();
+          if (doneReply.kind === "error") throwWorkerReplyErr(doneReply);
+        }
+
+        const reports: MutantReport[] = [];
+        let killed = 0;
+        let survived = 0;
+        let timeout = 0;
+        let unreached = 0;
+        let cachedCount = 0;
+
+        for (const [fnId, fnMutants] of mutantsByFnId) {
+          const target = targetsById.get(fnId);
+          if (!target) continue;
+          const cacheId = `${target.file}::${target.name}`;
+          const cacheKey = cacheKeyByFnId.get(fnId) ?? "";
+          const cachedMutants = cachedByFnId.get(fnId);
+
+          if (cachedMutants) {
             for (let i = 0; i < fnMutants.length; i++) {
               const m = fnMutants[i]!;
-              const c = cachedEntry.mutants[i]!;
+              const c = cachedMutants[i]!;
               const isUnreached = !baselineTests.some((bt) => bt.reachedMutants.has(m.id));
               if (c.status === "killed") killed++;
               else if (c.status === "timeout") timeout++;
@@ -2559,82 +1698,22 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
             continue;
           }
 
+          const targetRes = resultsByFnId.get(fnId)!;
+          unreached += targetRes.unreachedCount;
           const newCachedMutants: CachedMutantEntry[] = [];
-          for (const m of fnMutants) {
-            const reaching = baselineTests
-              .filter((bt) => bt.reachedMutants.has(m.id))
-              .sort((a, b) => a.durationMs - b.durationMs);
-
-            let status: MutantStatus = "survived";
-            let killedBy: string | undefined;
-
-            if (reaching.length === 0) {
-              unreached++;
-            } else {
-              for (const bt of reaching) {
-                const stepLimit = Math.max(bt.steps * 8 + 1000, 2000);
-                const wallTimeoutMs =
-                  opts?.timeoutMs !== undefined
-                    ? opts.timeoutMs
-                    : Math.max(2000, Math.ceil(bt.durationMs * 10 + 500));
-                nativeMod?.resetInstance();
-                const runTok = mutMod.arm(m.id, stepLimit, false, -1);
-                nativeMod?.mutArm(m.id, stepLimit, false, -1);
-                try {
-                  const res = await mutMod.runWith(runTok, () =>
-                    coreInternalMod.runSingleTest(bt.entry, makeTestAllocHooks(), {
-                      ms: wallTimeoutMs,
-                      onTimeout: () => mutMod.abort(runTok),
-                      createError: () => new mutMod.StepLimitReached("mutation wall-clock timeout"),
-                    }),
-                  );
-                  if (!res.ok) {
-                    status = "killed";
-                    killedBy = bt.entry.name;
-                    break;
-                  }
-                  const strictInternalLive = nativeMod
-                    ? nativeMod.liveAllocs() - nativeMod.liveManagedHandles()
-                    : 0;
-                  if (strictInternalLive !== 0) {
-                    status = "killed";
-                    killedBy = bt.entry.name;
-                    break;
-                  }
-                } catch (x) {
-                  if (x instanceof MutateSkippedTest) {
-                    continue;
-                  }
-                  if (x instanceof mutMod.StepLimitReached) {
-                    status = "timeout";
-                    killedBy = undefined;
-                    break;
-                  }
-                  // Unexpected runtime error (e.g. TypeError/RangeError from mutated JS) kills the mutant.
-                  status = "killed";
-                  killedBy = bt.entry.name;
-                  break;
-                }
-              }
-            }
-
-            let witness: MutateWitness | undefined;
-            const deadCode = status === "survived" && m.isDeleteStmt ? (true as const) : undefined;
-            if (status === "survived") {
-              survived++;
-              witness = findWitness(target, m.id);
-            } else if (status === "killed") {
-              killed++;
-            } else {
-              timeout++;
-            }
-
-            newCachedMutants.push({
-              status,
-              ...(killedBy !== undefined ? { killedBy } : {}),
-              ...(deadCode ? { deadCode: true } : {}),
-              ...(witness ? { witness } : {}),
-            });
+          for (let i = 0; i < fnMutants.length; i++) {
+            const m = fnMutants[i]!;
+            const res = targetRes.mutants[i]!;
+            if (res.status === "killed") killed++;
+            else if (res.status === "timeout") timeout++;
+            else survived++;
+            const entry: CachedMutantEntry = {
+              status: res.status,
+              ...(res.killedBy !== undefined ? { killedBy: res.killedBy } : {}),
+              ...(res.deadCode ? { deadCode: true } : {}),
+              ...(res.witness ? { witness: res.witness } : {}),
+            };
+            newCachedMutants.push(entry);
             reports.push({
               id: m.id,
               file: target.displayFile,
@@ -2642,21 +1721,19 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
               layer: target.layer,
               op: m.op,
               range: irRangeToRange(m.range),
-              status,
-              ...(killedBy !== undefined ? { killedBy } : {}),
-              ...(deadCode ? { deadCode: true } : {}),
-              ...(witness ? { witness } : {}),
+              ...entry,
             });
           }
 
           if (useCache) {
-            cacheStore[cacheId] = { key: cacheKey, mutants: newCachedMutants };
-            cacheDirty = true;
+            const entry: MutateCacheEntry = { key: cacheKey, mutants: newCachedMutants };
+            cacheStore[cacheId] = entry;
+            dirtyCacheEntries.set(cacheId, entry);
           }
         }
 
-        if (useCache && cacheDirty) {
-          writeMutateCache(cacheFile, cacheStore);
+        if (useCache && dirtyCacheEntries.size > 0) {
+          mergeWriteJsonCacheAtomic(cacheFile, dirtyCacheEntries);
         }
 
         const total = reports.length;
@@ -2678,12 +1755,9 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
           files: graphFiles,
         };
       } finally {
-        mutMod.abort();
-        coreInternalMod.clearTests();
+        await worker.terminate();
       }
     } finally {
-      nativeModRef?.disposeInstance();
-      coreInternalModRef?.clearTests();
       rmSync(tmpDir, { recursive: true, force: true });
     }
   } finally {

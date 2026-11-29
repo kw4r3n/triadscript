@@ -13,6 +13,7 @@ import {
   isAsyncFn,
   isDeclarationOrMemberName,
   isParameterProperty,
+  isTopLevelCoreExport,
   nonThisParams,
   rangeOfOffsets,
   unwrapParentParens,
@@ -121,6 +122,35 @@ interface ManagedCallUse {
   readonly argIndex: number;
   readonly sliceAnchor?: Node;
 }
+
+interface TypeParamEnvEntry {
+  readonly tn: ts.TypeNode;
+  readonly env: TypeParamEnv;
+}
+type TypeParamEnv = ReadonlyMap<number, TypeParamEnvEntry>;
+
+type CtxPathStep =
+  | { readonly k: "prop"; readonly name: string }
+  | { readonly k: "elem"; readonly index: number }
+  | { readonly k: "ret" };
+
+const EMPTY_TPARAM_ENV: TypeParamEnv = new Map();
+const EMPTY_SEEN_SYMS: ReadonlySet<number> = new Set();
+
+const SIGNATURE_DECL_KINDS = new Set<SyntaxKind>([
+  SyntaxKind.FunctionDeclaration,
+  SyntaxKind.FunctionExpression,
+  SyntaxKind.ArrowFunction,
+  SyntaxKind.MethodDeclaration,
+  SyntaxKind.MethodSignature,
+  SyntaxKind.CallSignature,
+  SyntaxKind.Constructor,
+  SyntaxKind.ConstructSignature,
+  SyntaxKind.FunctionType,
+  SyntaxKind.ConstructorType,
+]);
+
+const UNWRAP_UTIL_TYPE_NAMES = new Set(["Readonly", "Partial", "Required", "Pick", "Omit"]);
 
 function isOwnedStructTsType(ctx: StrictCheckContext, type: Type): boolean {
   if (type.isUnionType()) {
@@ -2170,25 +2200,29 @@ class ManagedOwnershipChecker {
       }
     }
     const resolvedCallDecl = this.ctx.host.checker.getResolvedSignature(node)?.declaration?.resolve();
-    let managedCalleeParamBorrows: readonly ("ref" | "mut" | undefined)[];
+    let managedCalleeParamBorrows: readonly ("ref" | "mut" | undefined)[] | undefined;
     if (
       resolvedCallDecl &&
-      (resolvedCallDecl.kind === SyntaxKind.FunctionDeclaration ||
-        resolvedCallDecl.kind === SyntaxKind.MethodDeclaration ||
-        resolvedCallDecl.kind === SyntaxKind.MethodSignature ||
-        resolvedCallDecl.kind === SyntaxKind.CallSignature)
+      SIGNATURE_DECL_KINDS.has(resolvedCallDecl.kind) &&
+      resolvedCallDecl.kind !== SyntaxKind.FunctionType
     ) {
-      managedCalleeParamBorrows = nonThisParams(
-        (resolvedCallDecl as ts.SignatureDeclaration).parameters,
-      ).map((p) => borrowModeFromTypeNode(this.ctx.host, p.type));
-    } else {
-      managedCalleeParamBorrows = this.getManagedCalleeParamBorrows(callee);
+      const direct = this.signatureBorrowsWithMethodContext(resolvedCallDecl);
+      if (
+        direct &&
+        (direct.some(Boolean) ||
+          (resolvedCallDecl.kind !== SyntaxKind.MethodSignature &&
+            resolvedCallDecl.kind !== SyntaxKind.CallSignature &&
+            resolvedCallDecl.kind !== SyntaxKind.ConstructSignature))
+      ) {
+        managedCalleeParamBorrows = direct;
+      }
     }
+    managedCalleeParamBorrows ??= this.getManagedCalleeParamBorrows(callee);
     if (
       calleeMem &&
       node.kind === SyntaxKind.CallExpression &&
       !managedCalleeParamBorrows.some(Boolean) &&
-      (calleeMem.keys.includes("call") || calleeMem.keys.includes("apply"))
+      (calleeMem.keys.includes("call") || calleeMem.keys.includes("apply") || calleeMem.keys.includes("bind"))
     ) {
       const fnTarget = unwrapTransparentExpr(calleeMem.base);
       const targetBorrows = this.getManagedCalleeParamBorrows(fnTarget);
@@ -2215,7 +2249,8 @@ class ManagedOwnershipChecker {
         } else if (targetBorrows.some(Boolean)) {
           managedCalleeParamBorrows = [undefined, ...targetBorrows];
         }
-      } else if (calleeMem.keys.includes("apply")) {
+      } else if (calleeMem.keys.includes("apply") || calleeMem.keys.includes("bind")) {
+        const isBind = calleeMem.keys.includes("bind");
         if (targetMutMethod !== undefined && args[0]) {
           const thisPlace = this.placeOf(args[0]) ?? this.borrowRootOf(args[0]);
           if (thisPlace?.borrow === "ref") {
@@ -2231,7 +2266,9 @@ class ManagedOwnershipChecker {
           this.emit(
             "E3008",
             node,
-            "Cannot invoke a function with 'Ref'/'Mut' borrow parameters via '.apply()'; call it directly",
+            isBind
+              ? "Cannot bind a function with 'Ref'/'Mut' borrow parameters via '.bind()'; call it directly"
+              : "Cannot invoke a function with 'Ref'/'Mut' borrow parameters via '.apply()'; call it directly",
             { kind: "invalid-borrow-place" },
           );
         }
@@ -2377,19 +2414,248 @@ class ManagedOwnershipChecker {
     }
   }
 
-  private extractParamBorrowsFromTypeNode(
+  private bindDeclTypeParams(
+    typeParams: readonly ts.TypeParameterDeclaration[] | undefined,
+    typeArgs: readonly ts.TypeNode[] | undefined,
+    outerEnv: TypeParamEnv,
+  ): TypeParamEnv {
+    if (!typeParams || typeParams.length === 0) return outerEnv;
+    const next = new Map<number, TypeParamEnvEntry>(outerEnv);
+    for (let i = 0; i < typeParams.length; i++) {
+      const tp = typeParams[i]!;
+      const explicitArg = typeArgs?.[i];
+      const argNode = explicitArg ?? tp.defaultType;
+      if (!argNode) continue;
+      const tpSym = this.ctx.resolveSymbol(tp.name);
+      if (tpSym) {
+        next.set(tpSym.id, { tn: argNode, env: explicitArg ? outerEnv : new Map(next) });
+      }
+    }
+    return next;
+  }
+
+  private borrowModeFromAstType(
     tn: ts.TypeNode | undefined,
-    seen = new Set<number>(),
-  ): readonly ("ref" | "mut" | undefined)[] | undefined {
+    tparamEnv: TypeParamEnv,
+    seenSyms: ReadonlySet<number> = EMPTY_SEEN_SYMS,
+  ): "ref" | "mut" | undefined {
     if (!tn) return undefined;
-    let cur: ts.TypeNode = tn;
+    let cur = tn;
     while (cur.kind === SyntaxKind.ParenthesizedType) {
       cur = (cur as ts.ParenthesizedTypeNode).type;
     }
-    if (cur.kind === SyntaxKind.FunctionType) {
-      return nonThisParams((cur as ts.FunctionTypeNode).parameters).map((p) =>
-        borrowModeFromTypeNode(this.ctx.host, p.type),
-      );
+    if (cur.kind !== SyntaxKind.TypeReference) return undefined;
+    const tr = cur as ts.TypeReferenceNode;
+    const sym = this.ctx.resolveSymbol(tr.typeName);
+    if (!sym) return borrowModeFromTypeNode(this.ctx.host, cur);
+    if (isTopLevelCoreExport(this.ctx.host, sym)) {
+      if (sym.name === "Ref") return "ref";
+      if (sym.name === "Mut") return "mut";
+      return undefined;
+    }
+    if (seenSyms.has(sym.id)) return undefined;
+    const nextSeen = new Set(seenSyms);
+    nextSeen.add(sym.id);
+    const bound = tparamEnv.get(sym.id);
+    if (bound) {
+      return this.borrowModeFromAstType(bound.tn, bound.env, nextSeen);
+    }
+    for (const dh of sym.declarations) {
+      const d = dh.resolve();
+      if (d?.kind === SyntaxKind.TypeAliasDeclaration) {
+        const ta = d as ts.TypeAliasDeclaration;
+        const nextEnv = this.bindDeclTypeParams(ta.typeParameters, tr.typeArguments, tparamEnv);
+        const hit = this.borrowModeFromAstType(ta.type, nextEnv, nextSeen);
+        if (hit) return hit;
+      }
+    }
+    return undefined;
+  }
+
+  private extractParamBorrowsFromSignatureDecl(
+    decl: Node | undefined,
+    tparamEnv: TypeParamEnv = EMPTY_TPARAM_ENV,
+  ): readonly ("ref" | "mut" | undefined)[] | undefined {
+    if (!decl || !SIGNATURE_DECL_KINDS.has(decl.kind)) return undefined;
+    return nonThisParams((decl as ts.SignatureDeclaration).parameters).map((p) =>
+      this.borrowModeFromAstType(p.type, tparamEnv),
+    );
+  }
+
+  private signatureBorrowsWithMethodContext(
+    decl: Node,
+  ): readonly ("ref" | "mut" | undefined)[] | undefined {
+    if (!SIGNATURE_DECL_KINDS.has(decl.kind)) return undefined;
+    const ctxBorrows =
+      decl.kind === SyntaxKind.MethodDeclaration
+        ? this.contextualParamBorrowsOf(decl as ts.FunctionLikeDeclaration)
+        : undefined;
+    return nonThisParams((decl as ts.SignatureDeclaration).parameters).map(
+      (p, i) => borrowModeFromTypeNode(this.ctx.host, p.type) ?? (!p.type ? ctxBorrows?.[i] : undefined),
+    );
+  }
+
+  private extractParamBorrowsFromTsType(
+    t: Type | undefined,
+    allowConstruct = false,
+  ): readonly ("ref" | "mut" | undefined)[] | undefined {
+    if (!t) return undefined;
+    const checker = this.ctx.host.checker;
+    const nn = checker.getNonNullableType(t);
+    if (!nn) return undefined;
+    const sigs = checker.getSignaturesOfType(nn, SignatureKind.Call);
+    const allSigs =
+      allowConstruct && sigs.length === 0
+        ? checker.getSignaturesOfType(nn, SignatureKind.Construct)
+        : sigs;
+    let merged: readonly ("ref" | "mut" | undefined)[] | undefined;
+    for (const sig of allSigs) {
+      const decl = sig.declaration?.resolve();
+      const hit = this.extractParamBorrowsFromSignatureDecl(decl);
+      if (hit && hit.some(Boolean)) {
+        merged = merged ? mergeParamBorrowLists(merged, hit) : hit;
+      }
+    }
+    return merged;
+  }
+
+  private extractParamBorrowsFromMembers(
+    members: readonly ts.TypeElement[],
+    path: readonly CtxPathStep[],
+    memberEnv: TypeParamEnv,
+  ): readonly ("ref" | "mut" | undefined)[] | undefined {
+    if (path.length === 0) {
+      let merged: readonly ("ref" | "mut" | undefined)[] | undefined;
+      for (const m of members) {
+        if (m.kind === SyntaxKind.CallSignature || m.kind === SyntaxKind.ConstructSignature) {
+          const hit = this.extractParamBorrowsFromSignatureDecl(m, memberEnv);
+          if (hit) merged = merged ? mergeParamBorrowLists(merged, hit) : hit;
+        }
+      }
+      return merged?.some(Boolean) ? merged : undefined;
+    }
+
+    const step = path[path.length - 1]!;
+    const rest = path.slice(0, -1);
+    if (step.k === "ret") {
+      for (const m of members) {
+        if (m.kind === SyntaxKind.CallSignature || m.kind === SyntaxKind.ConstructSignature) {
+          const sig = m as ts.CallSignatureDeclaration | ts.ConstructSignatureDeclaration;
+          const hit = this.extractParamBorrowsFromTypeNode(sig.type, rest, EMPTY_SEEN_SYMS, memberEnv);
+          if (hit?.some(Boolean)) return hit;
+        }
+      }
+      return undefined;
+    }
+
+    if (step.k === "prop") {
+      for (const m of members) {
+        if (m.kind === SyntaxKind.MethodSignature) {
+          const ms = m as ts.MethodSignatureDeclaration;
+          if (ms.name && this.propKeyOf(ms.name) === step.name) {
+            if (rest.length === 0) {
+              const hit = this.extractParamBorrowsFromSignatureDecl(ms, memberEnv);
+              if (hit?.some(Boolean)) return hit;
+            } else if (rest[rest.length - 1]!.k === "ret") {
+              const hit = this.extractParamBorrowsFromTypeNode(
+                ms.type,
+                rest.slice(0, -1),
+                EMPTY_SEEN_SYMS,
+                memberEnv,
+              );
+              if (hit?.some(Boolean)) return hit;
+            }
+          }
+        } else if (m.kind === SyntaxKind.PropertySignature) {
+          const ps = m as ts.PropertySignatureDeclaration;
+          if (ps.name && this.propKeyOf(ps.name) === step.name) {
+            const hit = this.extractParamBorrowsFromTypeNode(ps.type, rest, EMPTY_SEEN_SYMS, memberEnv);
+            if (hit?.some(Boolean)) return hit;
+          }
+        }
+      }
+    }
+
+    for (const m of members) {
+      if (m.kind === SyntaxKind.IndexSignature) {
+        const hit = this.extractParamBorrowsFromTypeNode(
+          (m as ts.IndexSignatureDeclaration).type,
+          rest,
+          EMPTY_SEEN_SYMS,
+          memberEnv,
+        );
+        if (hit?.some(Boolean)) return hit;
+      }
+    }
+    return undefined;
+  }
+
+  private extractParamBorrowsFromHeritageBase(
+    bt: ts.ExpressionWithTypeArguments,
+    path: readonly CtxPathStep[],
+    seen: ReadonlySet<number>,
+    tparamEnv: TypeParamEnv,
+  ): readonly ("ref" | "mut" | undefined)[] | undefined {
+    const sym = this.ctx.resolveSymbol(bt.expression);
+    if (!sym) return undefined;
+    if (this.ctx.host.isPureDefaultLibrarySymbol(sym) && UNWRAP_UTIL_TYPE_NAMES.has(sym.name)) {
+      return this.extractParamBorrowsFromTypeNode(bt.typeArguments?.[0], path, seen, tparamEnv);
+    }
+    if (seen.has(sym.id)) return undefined;
+    const nextSeen = new Set(seen);
+    nextSeen.add(sym.id);
+    return this.extractParamBorrowsFromSymbolDecls(sym, bt.typeArguments, path, nextSeen, tparamEnv);
+  }
+
+  private extractParamBorrowsFromSymbolDecls(
+    sym: TsSymbol,
+    typeArgs: readonly ts.TypeNode[] | undefined,
+    path: readonly CtxPathStep[],
+    seen: ReadonlySet<number>,
+    tparamEnv: TypeParamEnv,
+  ): readonly ("ref" | "mut" | undefined)[] | undefined {
+    for (const dHandle of sym.declarations) {
+      const d = dHandle.resolve();
+      if (!d) continue;
+      if (d.kind === SyntaxKind.TypeAliasDeclaration) {
+        const ta = d as ts.TypeAliasDeclaration;
+        const nextEnv = this.bindDeclTypeParams(ta.typeParameters, typeArgs, tparamEnv);
+        const hit = this.extractParamBorrowsFromTypeNode(ta.type, path, seen, nextEnv);
+        if (hit) return hit;
+      } else if (d.kind === SyntaxKind.InterfaceDeclaration) {
+        const iface = d as ts.InterfaceDeclaration;
+        const nextEnv = this.bindDeclTypeParams(iface.typeParameters, typeArgs, tparamEnv);
+        const hit = this.extractParamBorrowsFromMembers(iface.members, path, nextEnv);
+        if (hit) return hit;
+        for (const hc of iface.heritageClauses ?? []) {
+          if (hc.token !== SyntaxKind.ExtendsKeyword) continue;
+          for (const bt of hc.types) {
+            const baseHit = this.extractParamBorrowsFromHeritageBase(bt, path, seen, nextEnv);
+            if (baseHit) return baseHit;
+          }
+        }
+      }
+    }
+    return undefined;
+  }
+
+  private extractParamBorrowsFromTypeNode(
+    tn: ts.TypeNode | undefined,
+    path: readonly CtxPathStep[] = [],
+    seen: ReadonlySet<number> = EMPTY_SEEN_SYMS,
+    tparamEnv: TypeParamEnv = EMPTY_TPARAM_ENV,
+  ): readonly ("ref" | "mut" | undefined)[] | undefined {
+    if (!tn) return undefined;
+    let cur: ts.TypeNode = tn;
+    while (
+      cur.kind === SyntaxKind.ParenthesizedType ||
+      (cur.kind === SyntaxKind.TypeOperator &&
+        (cur as ts.TypeOperatorNode).operator === SyntaxKind.ReadonlyKeyword)
+    ) {
+      cur =
+        cur.kind === SyntaxKind.ParenthesizedType
+          ? (cur as ts.ParenthesizedTypeNode).type
+          : (cur as ts.TypeOperatorNode).type;
     }
     if (cur.kind === SyntaxKind.UnionType) {
       const members = (cur as ts.UnionTypeNode).types.filter(
@@ -2399,32 +2665,192 @@ class ManagedOwnershipChecker {
           !(m.kind === SyntaxKind.LiteralType && (m as ts.LiteralTypeNode).literal.kind === SyntaxKind.NullKeyword),
       );
       if (members.length === 1) {
-        return this.extractParamBorrowsFromTypeNode(members[0], seen);
+        return this.extractParamBorrowsFromTypeNode(members[0], path, seen, tparamEnv);
       }
       return undefined;
     }
     if (cur.kind === SyntaxKind.TypeReference) {
-      const sym = this.ctx.resolveSymbol((cur as ts.TypeReferenceNode).typeName);
-      if (!sym || seen.has(sym.id)) return undefined;
-      seen.add(sym.id);
-      for (const dHandle of sym.declarations) {
-        const d = dHandle.resolve();
-        if (d?.kind === SyntaxKind.TypeAliasDeclaration) {
-          const hit = this.extractParamBorrowsFromTypeNode((d as ts.TypeAliasDeclaration).type, seen);
-          if (hit) return hit;
+      const tr = cur as ts.TypeReferenceNode;
+      const sym = this.ctx.resolveSymbol(tr.typeName);
+      if (!sym) return undefined;
+      const bound = tparamEnv.get(sym.id);
+      if (bound) {
+        if (seen.has(sym.id)) return undefined;
+        const nextSeen = new Set(seen);
+        nextSeen.add(sym.id);
+        return this.extractParamBorrowsFromTypeNode(bound.tn, path, nextSeen, bound.env);
+      }
+      if (this.ctx.host.isPureDefaultLibrarySymbol(sym)) {
+        if (UNWRAP_UTIL_TYPE_NAMES.has(sym.name)) {
+          return this.extractParamBorrowsFromTypeNode(tr.typeArguments?.[0], path, seen, tparamEnv);
         }
+        if (path.length > 0) {
+          const step = path[path.length - 1]!;
+          const rest = path.slice(0, -1);
+          if (step.k === "elem" && (sym.name === "Array" || sym.name === "ReadonlyArray")) {
+            return this.extractParamBorrowsFromTypeNode(
+              tr.typeArguments?.[0],
+              rest,
+              EMPTY_SEEN_SYMS,
+              tparamEnv,
+            );
+          }
+          if ((step.k === "prop" || step.k === "elem") && sym.name === "Record") {
+            return this.extractParamBorrowsFromTypeNode(
+              tr.typeArguments?.[1],
+              rest,
+              EMPTY_SEEN_SYMS,
+              tparamEnv,
+            );
+          }
+        }
+      }
+      if (seen.has(sym.id)) return undefined;
+      const nextSeen = new Set(seen);
+      nextSeen.add(sym.id);
+      return this.extractParamBorrowsFromSymbolDecls(sym, tr.typeArguments, path, nextSeen, tparamEnv);
+    }
+    if (cur.kind === SyntaxKind.TypeLiteral) {
+      return this.extractParamBorrowsFromMembers((cur as ts.TypeLiteralNode).members, path, tparamEnv);
+    }
+    if (path.length === 0) {
+      if (cur.kind === SyntaxKind.FunctionType || cur.kind === SyntaxKind.ConstructorType) {
+        return this.extractParamBorrowsFromSignatureDecl(cur, tparamEnv);
+      }
+      return undefined;
+    }
+
+    const step = path[path.length - 1]!;
+    const rest = path.slice(0, -1);
+    if (step.k === "ret") {
+      if (cur.kind === SyntaxKind.FunctionType || cur.kind === SyntaxKind.ConstructorType) {
+        return this.extractParamBorrowsFromTypeNode(
+          (cur as ts.FunctionTypeNode | ts.ConstructorTypeNode).type,
+          rest,
+          EMPTY_SEEN_SYMS,
+          tparamEnv,
+        );
+      }
+      return undefined;
+    }
+    if (step.k === "elem") {
+      if (cur.kind === SyntaxKind.ArrayType) {
+        return this.extractParamBorrowsFromTypeNode(
+          (cur as ts.ArrayTypeNode).elementType,
+          rest,
+          EMPTY_SEEN_SYMS,
+          tparamEnv,
+        );
+      }
+      if (cur.kind === SyntaxKind.TupleType) {
+        const elems = (cur as ts.TupleTypeNode).elements;
+        const raw = elems[step.index];
+        const elTy = raw?.kind === SyntaxKind.NamedTupleMember ? (raw as ts.NamedTupleMember).type : raw;
+        return this.extractParamBorrowsFromTypeNode(
+          elTy as ts.TypeNode | undefined,
+          rest,
+          EMPTY_SEEN_SYMS,
+          tparamEnv,
+        );
       }
     }
     return undefined;
   }
 
+  private extractParamBorrowsFromExprPath(
+    expr: Node,
+    tailSteps: readonly CtxPathStep[],
+  ): readonly ("ref" | "mut" | undefined)[] | undefined {
+    const lhsSteps: CtxPathStep[] = [...tailSteps];
+    let target: Node = unwrapParens(expr);
+    for (;;) {
+      const sym = this.resolveManagedCalleeSymbol(target);
+      if (sym) {
+        for (const dh of sym.declarations) {
+          const d = dh.resolve();
+          if (!d) continue;
+          if (d.kind === SyntaxKind.MethodSignature) {
+            const ms = d as ts.MethodSignatureDeclaration;
+            if (lhsSteps.length === 0) {
+              const hit = this.extractParamBorrowsFromSignatureDecl(ms);
+              if (hit?.some(Boolean)) return hit;
+            } else if (lhsSteps[lhsSteps.length - 1]!.k === "ret") {
+              const hit = this.extractParamBorrowsFromTypeNode(ms.type, lhsSteps.slice(0, -1));
+              if (hit?.some(Boolean)) return hit;
+            }
+          }
+          if (
+            (d.kind === SyntaxKind.VariableDeclaration ||
+              d.kind === SyntaxKind.Parameter ||
+              d.kind === SyntaxKind.PropertyDeclaration ||
+              d.kind === SyntaxKind.PropertySignature) &&
+            (d as ts.VariableDeclaration).type
+          ) {
+            const hit = this.extractParamBorrowsFromTypeNode((d as ts.VariableDeclaration).type, lhsSteps);
+            if (hit?.some(Boolean)) return hit;
+          }
+        }
+      }
+      if (target.kind === SyntaxKind.PropertyAccessExpression) {
+        const pa = target as ts.PropertyAccessExpression;
+        lhsSteps.push({ k: "prop", name: pa.name.text });
+        target = unwrapParens(pa.expression);
+        continue;
+      }
+      if (target.kind === SyntaxKind.ElementAccessExpression) {
+        const ea = target as ts.ElementAccessExpression;
+        const staticKey = this.staticOrLiteralKeyOf(ea.argumentExpression);
+        const idxNum = staticKey !== undefined ? Number(staticKey) : NaN;
+        if (Number.isInteger(idxNum) && idxNum >= 0) {
+          lhsSteps.push({ k: "elem", index: idxNum });
+        } else if (staticKey !== undefined) {
+          lhsSteps.push({ k: "prop", name: staticKey });
+        } else {
+          lhsSteps.push({ k: "elem", index: 0 });
+        }
+        target = unwrapParens(ea.expression);
+        continue;
+      }
+      return undefined;
+    }
+  }
+
+  private extractContextualTypeBorrows(
+    fn: ts.FunctionLikeDeclaration,
+  ): readonly ("ref" | "mut" | undefined)[] | undefined {
+    let ctxTy: Type | undefined;
+    if (fn.kind === SyntaxKind.MethodDeclaration) {
+      if (fn.parent?.kind !== SyntaxKind.ObjectLiteralExpression) return undefined;
+      const mName = (fn as ts.MethodDeclaration).name;
+      const key = mName ? this.propKeyOf(mName) : undefined;
+      if (key === undefined) return undefined;
+      const objTy = this.ctx.host.checker.getContextualType(fn.parent as ts.Expression);
+      const prop = objTy ? this.ctx.host.getPropertyOfType(objTy, key) : undefined;
+      ctxTy = prop ? this.ctx.host.getDeclaredSymbolType(prop) : undefined;
+    } else if (fn.kind === SyntaxKind.ArrowFunction || fn.kind === SyntaxKind.FunctionExpression) {
+      ctxTy = this.ctx.host.checker.getContextualType(fn as ts.Expression);
+    }
+    return this.extractParamBorrowsFromTsType(ctxTy);
+  }
+
   private contextualParamBorrowsOf(
     fn: ts.FunctionLikeDeclaration,
   ): readonly ("ref" | "mut" | undefined)[] | undefined {
-    if (fn.kind !== SyntaxKind.ArrowFunction && fn.kind !== SyntaxKind.FunctionExpression) {
+    const steps: CtxPathStep[] = [];
+    let cur: Node;
+    if (fn.kind === SyntaxKind.MethodDeclaration) {
+      if (fn.parent?.kind !== SyntaxKind.ObjectLiteralExpression) return undefined;
+      const mName = (fn as ts.MethodDeclaration).name;
+      const key = mName ? this.propKeyOf(mName) : undefined;
+      if (key === undefined) return undefined;
+      steps.push({ k: "prop", name: key });
+      cur = fn.parent;
+    } else if (fn.kind === SyntaxKind.ArrowFunction || fn.kind === SyntaxKind.FunctionExpression) {
+      cur = fn;
+    } else {
       return undefined;
     }
-    let cur: Node = fn;
+
     while (cur.parent) {
       const p = cur.parent;
       if (
@@ -2441,24 +2867,89 @@ class ManagedOwnershipChecker {
         cur = p;
         continue;
       }
-      if (p.kind === SyntaxKind.SatisfiesExpression) {
-        return this.extractParamBorrowsFromTypeNode((p as ts.SatisfiesExpression).type);
+      if (p.kind === SyntaxKind.PropertyAssignment && (p as ts.PropertyAssignment).initializer === cur) {
+        const pa = p as ts.PropertyAssignment;
+        if (pa.parent?.kind !== SyntaxKind.ObjectLiteralExpression) break;
+        const key = this.propKeyOf(pa.name);
+        if (key === undefined) break;
+        steps.push({ k: "prop", name: key });
+        cur = pa.parent;
+        continue;
       }
-      if (p.kind === SyntaxKind.VariableDeclaration && (p as ts.VariableDeclaration).initializer === cur) {
-        return this.extractParamBorrowsFromTypeNode((p as ts.VariableDeclaration).type);
+      if (p.kind === SyntaxKind.ArrayLiteralExpression) {
+        const idx = (p as ts.ArrayLiteralExpression).elements.indexOf(cur as ts.Expression);
+        if (idx < 0) break;
+        steps.push({ k: "elem", index: idx });
+        cur = p;
+        continue;
       }
-      if (p.kind === SyntaxKind.PropertyDeclaration && (p as ts.PropertyDeclaration).initializer === cur) {
-        return this.extractParamBorrowsFromTypeNode((p as ts.PropertyDeclaration).type);
+      if (p.kind === SyntaxKind.BindingElement && (p as ts.BindingElement).initializer === cur) {
+        const be = p as ts.BindingElement;
+        const pat = be.parent;
+        if (pat?.kind === SyntaxKind.ObjectBindingPattern) {
+          const propKey = be.propertyName
+            ? this.propKeyOf(be.propertyName)
+            : be.name?.kind === SyntaxKind.Identifier
+              ? (be.name as ts.Identifier).text
+              : undefined;
+          if (propKey === undefined) break;
+          steps.push({ k: "prop", name: propKey });
+          cur = pat;
+          continue;
+        }
+        if (pat?.kind === SyntaxKind.ArrayBindingPattern) {
+          const idx = (pat as ts.ArrayBindingPattern).elements.indexOf(be);
+          if (idx < 0) break;
+          steps.push({ k: "elem", index: idx });
+          cur = pat;
+          continue;
+        }
+      }
+      if (p.kind === SyntaxKind.SatisfiesExpression || p.kind === SyntaxKind.AsExpression) {
+        const astHit = this.extractParamBorrowsFromTypeNode((p as ts.SatisfiesExpression | ts.AsExpression).type, steps);
+        if (astHit) return astHit;
+        break;
+      }
+      if (
+        (p.kind === SyntaxKind.VariableDeclaration ||
+          p.kind === SyntaxKind.PropertyDeclaration ||
+          p.kind === SyntaxKind.Parameter) &&
+        (p as ts.VariableDeclaration).initializer === cur
+      ) {
+        const astHit = this.extractParamBorrowsFromTypeNode((p as ts.VariableDeclaration).type, steps);
+        if (astHit) return astHit;
+        break;
+      }
+      if (p.kind === SyntaxKind.ArrowFunction && (p as ts.ArrowFunction).body === cur) {
+        const af = p as ts.ArrowFunction;
+        if (af.type) {
+          const astHit = this.extractParamBorrowsFromTypeNode(af.type, steps);
+          if (astHit) return astHit;
+          break;
+        }
+        steps.push({ k: "ret" });
+        cur = af;
+        continue;
       }
       if (p.kind === SyntaxKind.ReturnStatement && (p as ts.ReturnStatement).expression === cur) {
         let anc: Node | undefined = p.parent;
         while (anc) {
           if (FUNCTION_LIKE_SCOPE_KINDS.has(anc.kind)) {
-            return this.extractParamBorrowsFromTypeNode((anc as ts.FunctionLikeDeclaration).type);
+            const retTn = (anc as ts.FunctionLikeDeclaration).type;
+            if (retTn) {
+              const astHit = this.extractParamBorrowsFromTypeNode(retTn, steps);
+              if (astHit) return astHit;
+              anc = undefined;
+              break;
+            }
+            steps.push({ k: "ret" });
+            cur = anc;
+            break;
           }
           anc = anc.parent;
         }
-        return undefined;
+        if (anc) continue;
+        break;
       }
       if (p.kind === SyntaxKind.CallExpression || p.kind === SyntaxKind.NewExpression) {
         const call = p as ts.CallExpression | ts.NewExpression;
@@ -2470,14 +2961,28 @@ class ManagedOwnershipChecker {
           if (decl && "parameters" in decl) {
             const paramDecl = nonThisParams((decl as ts.SignatureDeclaration).parameters)[idx];
             if (paramDecl?.type) {
-              return this.extractParamBorrowsFromTypeNode(paramDecl.type);
+              const astHit = this.extractParamBorrowsFromTypeNode(paramDecl.type, steps);
+              if (astHit) return astHit;
             }
           }
         }
+        break;
+      }
+      if (
+        p.kind === SyntaxKind.BinaryExpression &&
+        (p as ts.BinaryExpression).right === cur &&
+        ((p as ts.BinaryExpression).operatorToken.kind === SyntaxKind.EqualsToken ||
+          (p as ts.BinaryExpression).operatorToken.kind === SyntaxKind.QuestionQuestionEqualsToken ||
+          (p as ts.BinaryExpression).operatorToken.kind === SyntaxKind.AmpersandAmpersandEqualsToken ||
+          (p as ts.BinaryExpression).operatorToken.kind === SyntaxKind.BarBarEqualsToken)
+      ) {
+        const astHit = this.extractParamBorrowsFromExprPath((p as ts.BinaryExpression).left, steps);
+        if (astHit) return astHit;
+        break;
       }
       break;
     }
-    return undefined;
+    return this.extractContextualTypeBorrows(fn);
   }
 
   private resolveManagedCalleeSymbol(callee: Node): TsSymbol | undefined {
@@ -2502,9 +3007,15 @@ class ManagedOwnershipChecker {
     seenSyms = new Set<number>(),
   ): readonly ("ref" | "mut" | undefined)[] {
     const inner = unwrapTransparentExpr(callee);
-    if (inner.kind === SyntaxKind.ArrowFunction || inner.kind === SyntaxKind.FunctionExpression) {
-      return nonThisParams((inner as ts.ArrowFunction | ts.FunctionExpression).parameters).map((p) =>
-        borrowModeFromTypeNode(this.ctx.host, p.type),
+    if (
+      inner.kind === SyntaxKind.ArrowFunction ||
+      inner.kind === SyntaxKind.FunctionExpression ||
+      inner.kind === SyntaxKind.MethodDeclaration
+    ) {
+      const fn = inner as ts.FunctionLikeDeclaration;
+      const ctxBorrows = this.contextualParamBorrowsOf(fn);
+      return nonThisParams(fn.parameters).map(
+        (p, i) => borrowModeFromTypeNode(this.ctx.host, p.type) ?? (!p.type ? ctxBorrows?.[i] : undefined),
       );
     }
     if (inner.kind === SyntaxKind.ConditionalExpression) {
@@ -2532,46 +3043,94 @@ class ManagedOwnershipChecker {
       }
     }
     // shortcut: higher-order call results (`getFn()(x)`) and dynamic bracket keys are not chased for managed `Ref`/`Mut` borrows; bind to a typed variable first.
+    const classCtorBorrows = (
+      cls: ts.ClassLikeDeclaration,
+      visited = new Set<ts.ClassLikeDeclaration>(),
+    ): readonly ("ref" | "mut" | undefined)[] | undefined => {
+      if (visited.has(cls)) return undefined;
+      visited.add(cls);
+      for (const m of cls.members) {
+        if (m.kind === SyntaxKind.Constructor) {
+          return nonThisParams((m as ts.ConstructorDeclaration).parameters).map((p) =>
+            borrowModeFromTypeNode(this.ctx.host, p.type),
+          );
+        }
+      }
+      for (const hc of cls.heritageClauses ?? []) {
+        if (hc.token !== SyntaxKind.ExtendsKeyword) continue;
+        for (const baseType of hc.types) {
+          const baseSym = this.ctx.resolveSymbol(baseType.expression);
+          for (const bd of baseSym?.declarations ?? []) {
+            const br = bd.resolve();
+            if (br && (br.kind === SyntaxKind.ClassDeclaration || br.kind === SyntaxKind.ClassExpression)) {
+              const hit = classCtorBorrows(br as ts.ClassLikeDeclaration, visited);
+              if (hit) return hit;
+            }
+          }
+        }
+      }
+      return undefined;
+    };
+
     const sym = this.resolveManagedCalleeSymbol(inner);
-    if (!sym || seenSyms.has(sym.id)) return [];
+    if (!sym || seenSyms.has(sym.id)) {
+      if (!sym) {
+        return (
+          this.extractParamBorrowsFromExprPath(inner, []) ??
+          this.extractParamBorrowsFromTsType(this.ctx.host.getTypeAtLocation(inner), true) ??
+          []
+        );
+      }
+      return [];
+    }
     seenSyms.add(sym.id);
     for (const dHandle of sym.declarations) {
       const d = dHandle.resolve();
       if (!d) continue;
-      if (
-        d.kind === SyntaxKind.FunctionDeclaration ||
-        d.kind === SyntaxKind.MethodDeclaration ||
-        d.kind === SyntaxKind.MethodSignature ||
-        d.kind === SyntaxKind.CallSignature
-      ) {
-        return nonThisParams((d as ts.SignatureDeclaration).parameters).map(
-          (p: ts.ParameterDeclaration) => borrowModeFromTypeNode(this.ctx.host, p.type),
-        );
+      if (d.kind === SyntaxKind.ClassDeclaration || d.kind === SyntaxKind.ClassExpression) {
+        const ctorHit = classCtorBorrows(d as ts.ClassLikeDeclaration);
+        if (ctorHit) return ctorHit;
+      }
+      if (SIGNATURE_DECL_KINDS.has(d.kind) && d.kind !== SyntaxKind.FunctionType) {
+        const hit = this.signatureBorrowsWithMethodContext(d);
+        if (
+          hit &&
+          (hit.some(Boolean) ||
+            (d.kind !== SyntaxKind.MethodSignature &&
+              d.kind !== SyntaxKind.CallSignature &&
+              d.kind !== SyntaxKind.ConstructSignature))
+        ) {
+          return hit;
+        }
       }
       if (d.kind === SyntaxKind.VariableDeclaration || d.kind === SyntaxKind.PropertyDeclaration) {
         const decl = d as ts.VariableDeclaration | ts.PropertyDeclaration;
         const fromType = this.extractParamBorrowsFromTypeNode(decl.type);
-        if (fromType) return fromType;
+        if (fromType?.some(Boolean)) return fromType;
         if (decl.initializer) {
           const fromInit = this.getManagedCalleeParamBorrows(decl.initializer, seenSyms);
-          if (fromInit.length > 0) return fromInit;
+          if (fromInit.some(Boolean)) return fromInit;
         }
       }
       if (d.kind === SyntaxKind.Parameter || d.kind === SyntaxKind.PropertySignature) {
         const fromType = this.extractParamBorrowsFromTypeNode(
           (d as ts.ParameterDeclaration | ts.PropertySignatureDeclaration).type,
         );
-        if (fromType) return fromType;
+        if (fromType?.some(Boolean)) return fromType;
       }
       if (d.kind === SyntaxKind.PropertyAssignment) {
         const fromInit = this.getManagedCalleeParamBorrows(
           (d as ts.PropertyAssignment).initializer,
           seenSyms,
         );
-        if (fromInit.length > 0) return fromInit;
+        if (fromInit.some(Boolean)) return fromInit;
       }
     }
-    return [];
+    return (
+      this.extractParamBorrowsFromExprPath(inner, []) ??
+      this.extractParamBorrowsFromTsType(this.ctx.host.getTypeAtLocation(inner), true) ??
+      []
+    );
   }
 
   private resolveSpawnIsolateKind(

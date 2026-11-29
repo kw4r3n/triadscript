@@ -253,6 +253,7 @@ export interface WasmRtAudioKernelSchema {
   readonly freeFn: string;
   readonly stateType: StrictType;
   readonly stateSizeIdx: number;
+  readonly stateOffsetIdx?: number;
 }
 
 export interface WasmModuleSchema {
@@ -1289,16 +1290,23 @@ function buildWasmInstanceRuntime(
 
       const handleCtors: (new (tok?: symbol) => object)[] = [];
 
-      const wrapRootHandle = (hc: WasmHandleClassSchema, srcPtr: number): object => {
+      const wrapRootHandle = (
+        hc: WasmHandleClassSchema,
+        srcPtr: number,
+        preallocBoxPtr?: number,
+      ): object => {
         const payloadSize = meta[hc.payloadSizeIdx]!;
-        const boxPtr = exports.triad_wasm_alloc(payloadSize) >>> 0;
-        if (boxPtr === 0) {
-          exports.triad_wasm_drop_by_layout(hc.layoutId, srcPtr);
-          return throwTrap("T006", "out of memory");
+        let boxPtr = preallocBoxPtr;
+        if (boxPtr === undefined) {
+          boxPtr = exports.triad_wasm_alloc(payloadSize) >>> 0;
+          if (boxPtr === 0) {
+            exports.triad_wasm_drop_by_layout(hc.layoutId, srcPtr);
+            return throwTrap("T006", "out of memory");
+          }
+          const u8 = getU8();
+          u8.copyWithin(boxPtr, srcPtr, srcPtr + payloadSize);
+          u8.fill(0, srcPtr, srcPtr + payloadSize);
         }
-        const u8 = getU8();
-        u8.copyWithin(boxPtr, srcPtr, srcPtr + payloadSize);
-        u8.fill(0, srcPtr, srcPtr + payloadSize);
         const ownedAllocs = Number(exports.triad_wasm_count_allocs_by_layout(hc.layoutId, boxPtr));
         exports.triad_wasm_add_managed_handles(BigInt(ownedAllocs));
 
@@ -3349,26 +3357,41 @@ function buildWasmInstanceRuntime(
                 return throwTrap("T008", "use of moved, disposed, or borrowed native handle");
               }
             }
-            const allocSz = Math.max(1, stateSize);
-            const tmpPtr = exports.triad_wasm_alloc(allocSz) >>> 0;
-            if (tmpPtr === 0) return throwTrap("T006", "out of memory");
             let ownedAllocs = 0;
             for (const mh of pendingMoves) ownedAllocs += mh.ownedAllocs;
             let boxPtr = 0;
-            try {
-              getU8().fill(0, tmpPtr, tmpPtr + allocSz);
-              writeValidatedValue(ks.stateType, tmpPtr, validated);
-              boxPtr = initWasm(tmpPtr) >>> 0;
+            if (ks.stateOffsetIdx !== undefined) {
+              boxPtr = initWasm(0) >>> 0;
               if (boxPtr === 0) {
-                if (isOwnedStrictType(ks.stateType)) {
-                  const layId = schema.layoutIdByKey[cLayoutKey(ks.stateType)];
-                  if (layId !== undefined) exports.triad_wasm_drop_by_layout(layId, tmpPtr);
-                }
                 checkTrap();
                 return throwTrap("T006", "out of memory allocating RtAudioBox");
               }
-            } finally {
-              exports.triad_wasm_free(tmpPtr);
+              const stateOff = meta[ks.stateOffsetIdx]!;
+              try {
+                writeValidatedValue(ks.stateType, (boxPtr + stateOff) >>> 0, validated);
+              } catch (err) {
+                (exports[ks.freeFn] as (bp: number) => void)(boxPtr);
+                throw err;
+              }
+            } else {
+              const allocSz = Math.max(1, stateSize);
+              const tmpPtr = exports.triad_wasm_alloc(allocSz) >>> 0;
+              if (tmpPtr === 0) return throwTrap("T006", "out of memory");
+              try {
+                getU8().fill(0, tmpPtr, tmpPtr + allocSz);
+                writeValidatedValue(ks.stateType, tmpPtr, validated);
+                boxPtr = initWasm(tmpPtr) >>> 0;
+                if (boxPtr === 0) {
+                  if (isOwnedStrictType(ks.stateType)) {
+                    const layId = schema.layoutIdByKey[cLayoutKey(ks.stateType)];
+                    if (layId !== undefined) exports.triad_wasm_drop_by_layout(layId, tmpPtr);
+                  }
+                  checkTrap();
+                  return throwTrap("T006", "out of memory allocating RtAudioBox");
+                }
+              } finally {
+                exports.triad_wasm_free(tmpPtr);
+              }
             }
             if (ownedAllocs !== 0) {
               exports.triad_wasm_add_managed_handles(BigInt(ownedAllocs));
@@ -3495,17 +3518,24 @@ function buildWasmInstanceRuntime(
           }
           const spec = layoutMetaOf(recTy).spec as Extract<WasmLayoutMetaSpec, { readonly k: "record" }>;
           const payloadSize = meta[hc.payloadSizeIdx]!;
-          return withScratch(payloadSize, (tmpPtr) => {
-            getU8().fill(0, tmpPtr, tmpPtr + payloadSize);
+          const boxPtr = exports.triad_wasm_alloc(payloadSize) >>> 0;
+          if (boxPtr === 0) {
+            return throwTrap("T006", "out of memory");
+          }
+          try {
+            getU8().fill(0, boxPtr, boxPtr + payloadSize);
             for (let i = 0; i < recTy.fields.length; i++) {
               writeValidatedValue(
                 recTy.fields[i]!.type,
-                (tmpPtr + meta[spec.fieldOffsetIdxs[i]!]!) >>> 0,
+                (boxPtr + meta[spec.fieldOffsetIdxs[i]!]!) >>> 0,
                 validatedFields[i],
               );
             }
-            return wrapRootHandle(hc, tmpPtr);
-          });
+            return wrapRootHandle(hc, boxPtr, boxPtr);
+          } catch (err) {
+            exports.triad_wasm_free(boxPtr);
+            throw err;
+          }
         }
         return throwTrap("T003", `handle class '${nativeKey}' cannot be materialized`);
       };

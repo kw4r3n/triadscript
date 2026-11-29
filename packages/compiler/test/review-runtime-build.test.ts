@@ -832,14 +832,16 @@ export function run(x: i32): i32 {
 
   test("5.5: captureRun truncates stale rejectionSinks on timeout and mutate isolates timed-out async coroutines", async () => {
     const dir = makeTempDir();
+    const abortLogPath = join(dir, "stale-abort.log");
     writeFileSync(
       join(dir, "async_helpers.mjs"),
       [
-        "export let staleAbortCount = 0;",
+        'import { appendFileSync } from "node:fs";',
+        `const LOG_PATH = ${JSON.stringify(abortLogPath)};`,
         "export function delay(ms) { return new Promise((r) => setTimeout(r, ms)); }",
         "export function spawnBackground(fn, ms) {",
         "  void delay(ms).then(() => fn()).catch((err) => {",
-        '    if (err instanceof Error && err.name === "StepLimitReached") staleAbortCount++;',
+        '    if (err instanceof Error && err.name === "StepLimitReached") appendFileSync(LOG_PATH, "x");',
         "  });",
         "}",
       ].join("\n") + "\n",
@@ -848,7 +850,6 @@ export function run(x: i32): i32 {
     writeFileSync(
       join(dir, "async_helpers.d.mts"),
       [
-        "export const staleAbortCount: number;",
         "export function delay(ms: number): Promise<void>;",
         "export function spawnBackground(fn: () => void, ms: number): void;",
       ].join("\n") + "\n",
@@ -916,10 +917,8 @@ test("second test stays clean", async (t: Test) => {
     expect(mutAsyncRes.baselineFailure).toBeUndefined();
     expect(mutAsyncRes.mutants.some((m) => m.fn === "asyncLoop" && m.status === "timeout")).toBe(true);
     expect(mutAsyncRes.mutants.some((m) => m.fn === "addOne" && m.status === "killed")).toBe(true);
-    const asyncMod = (await import(pathToFileURL(join(dir, "async_helpers.mjs")).href)) as {
-      staleAbortCount: number;
-    };
-    expect(asyncMod.staleAbortCount).toBeGreaterThan(0);
+    const staleAbortCount = readFileSync(abortLogPath, "utf8").length;
+    expect(staleAbortCount).toBeGreaterThan(0);
   }, 30_000);
 
   test("Round 1 (6.1 & 9): ASI guards wrapped ExpressionStatements and AST suppression scan ignores regex/strings while allowing interpolation comments", async () => {

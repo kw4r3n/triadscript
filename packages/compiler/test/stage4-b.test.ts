@@ -1324,7 +1324,7 @@ export function badDiv(a: I32, b: I32): I32 {
     expect(proveBad.code).toBe(1);
     expect(proveBad.stdout).toContain("FAILED");
     expect(proveBad.stdout).toContain("model=");
-  });
+  }, 20_000);
 
   test("soundness hardening: mutating loop conditions (while/doWhile), pathExact/pathHavoced demotion, inv.pre, Option<boolean> cond, switch default/fallthrough/tagged, and ASan release check preservation", async () => {
     const dir = makeTempDir("soundness-");

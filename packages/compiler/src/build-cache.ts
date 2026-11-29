@@ -3,15 +3,18 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  closeSync,
   existsSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   readdirSync,
   realpathSync,
   renameSync,
   rmSync,
   statSync,
+  unlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -319,6 +322,79 @@ export function writeJsonCacheAtomic(cacheFile: string, data: unknown): void {
   } catch (err) {
     rmSync(tmpPath, { force: true });
     throw err;
+  }
+}
+
+export function readJsonCache<T extends object>(cacheFile: string): Record<string, T> {
+  try {
+    if (!existsSync(cacheFile)) return {};
+    const parsed = JSON.parse(readFileSync(cacheFile, "utf8")) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, T>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Re-reads the latest on-disk JSON cache under a best-effort sibling lock, merges `dirtyEntries`,
+ * and writes atomically so parallel processes do not drop each other's newly cached entries.
+ */
+export function mergeWriteJsonCacheAtomic<T extends object>(
+  cacheFile: string,
+  dirtyEntries: ReadonlyMap<string, T>,
+): void {
+  if (dirtyEntries.size === 0) return;
+  const lockPath = `${cacheFile}.lock`;
+  let lockFd: number | undefined;
+  try {
+    mkdirSync(dirname(cacheFile), { recursive: true });
+    const waitBuf = new Int32Array(new SharedArrayBuffer(4));
+    const deadline = Date.now() + 2000;
+    let nonWaitSpins = 0;
+    for (;;) {
+      try {
+        lockFd = openSync(lockPath, "wx");
+        break;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "EEXIST") return;
+        try {
+          if (Date.now() - statSync(lockPath).mtimeMs > 10_000) unlinkSync(lockPath);
+        } catch {
+          // ignore race deleting stale lock
+        }
+        const rem = deadline - Date.now();
+        if (rem <= 0) break;
+        let waited = false;
+        try {
+          Atomics.wait(waitBuf, 0, 0, Math.min(5, rem));
+          waited = true;
+        } catch {
+          // ignore if main-thread wait is disallowed in host embedder
+        }
+        if (!waited && ++nonWaitSpins >= 200) break;
+      }
+    }
+    if (lockFd === undefined) return;
+    const merged: Record<string, T> = { ...readJsonCache<T>(cacheFile) };
+    for (const [k, v] of dirtyEntries) merged[k] = v;
+    writeJsonCacheAtomic(cacheFile, merged);
+  } catch {
+    // Gracefully skip cache writes on read-only directories (D7).
+  } finally {
+    if (lockFd !== undefined) {
+      try {
+        closeSync(lockFd);
+      } catch {
+        // ignore
+      }
+      try {
+        unlinkSync(lockPath);
+      } catch {
+        // ignore
+      }
+    }
   }
 }
 

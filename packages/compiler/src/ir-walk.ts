@@ -1,5 +1,5 @@
 // Shared exhaustive traversal helpers over Typed IR (`IrExpr` and `IrStmt`).
-import type { IrExpr, IrStmt } from "./ir.ts";
+import type { IrExpr, IrFn, IrStmt } from "./ir.ts";
 
 /** Invokes `visit` on every direct child `IrExpr` of `e`. */
 export function forEachIrExprChild(e: IrExpr, visit: (child: IrExpr) => void): void {
@@ -301,4 +301,24 @@ export function someIrExprInStmts(
   };
   visitStmts(stmts);
   return found;
+}
+
+/** Collects every callee function name directly called or referenced via Resource cleanup inside `fn`. */
+export function collectDirectCalledFnNames(fn: IrFn): Set<string> {
+  const out = new Set<string>();
+  const onExpr = (e: IrExpr): void => {
+    if (e.k === "call") out.add(e.fn);
+  };
+  const onStmt = (s: IrStmt): void => {
+    if (s.k === "resourceDrop") out.add(s.cleanupFn);
+    else if (s.k === "break" || s.k === "continue" || s.k === "return") {
+      for (const d of s.drops) {
+        if (d.k === "resourceDrop") out.add(d.cleanupFn);
+      }
+    }
+  };
+  walkIrStmts(fn.body, onExpr, onStmt);
+  for (const ens of fn.ensures) walkIrStmts(ens.body, onExpr, onStmt);
+  for (const rs of fn.resourceSlots ?? []) out.add(rs.cleanupFn);
+  return out;
 }

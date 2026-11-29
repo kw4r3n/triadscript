@@ -602,6 +602,7 @@ export function createFakeSpawn(): FakeSpawn {
         if (peer.pendingError) {
           const err = peer.pendingError.value;
           peer.pendingError = undefined;
+          errorPorts.delete(peer);
           w.reject(err);
         } else {
           w.resolve(undefined);
@@ -612,10 +613,10 @@ export function createFakeSpawn(): FakeSpawn {
 
   const allPorts = new Set<FakePortState>();
   const runningTasks = new Set<Promise<void>>();
+  const errorPorts = new Set<FakePortState>();
   let runnableIsolates = 0;
   let pendingScheduledStarts = 0;
   let deadlockCheckScheduled = false;
-  let pendingTrap: Trap | undefined;
 
   const scheduleTurn = (cb: () => void): void => {
     if (typeof hostGlobals.setImmediate === "function") {
@@ -758,7 +759,7 @@ export function createFakeSpawn(): FakeSpawn {
         if (st.pendingError) {
           const err = st.pendingError.value;
           st.pendingError = undefined;
-          if (pendingTrap === err) pendingTrap = undefined;
+          errorPorts.delete(st);
           throw err;
         }
         if (st.peer.closed || st.closed) return undefined;
@@ -846,13 +847,14 @@ export function createFakeSpawn(): FakeSpawn {
           await runEntry(child, unpackedArgs);
         } catch (err) {
           const t = asTrap(err);
+          const storedErr = t ?? err;
           if (parentSt.waiters.length > 0) {
             while (parentSt.waiters.length > 0) {
-              parentSt.waiters.shift()!.reject(t ?? err);
+              parentSt.waiters.shift()!.reject(storedErr);
             }
           } else {
-            if (t && !pendingTrap) pendingTrap = t;
-            parentSt.pendingError = { value: t ?? err };
+            parentSt.pendingError = { value: storedErr };
+            errorPorts.add(parentSt);
           }
         } finally {
           runnableIsolates--;
@@ -866,6 +868,7 @@ export function createFakeSpawn(): FakeSpawn {
               if (parentSt.pendingError) {
                 const e = parentSt.pendingError.value;
                 parentSt.pendingError = undefined;
+                errorPorts.delete(parentSt);
                 w.reject(e);
               } else {
                 w.resolve(undefined);
@@ -915,10 +918,16 @@ export function createFakeSpawn(): FakeSpawn {
       }
       await Promise.all([...runningTasks]);
       allPorts.clear();
-      if (pendingTrap) {
-        const t = pendingTrap;
-        pendingTrap = undefined;
-        throw t;
+      if (errorPorts.size > 0) {
+        let firstErr: { value: unknown } | undefined;
+        for (const p of errorPorts) {
+          if (p.pendingError) {
+            if (!firstErr) firstErr = p.pendingError;
+            p.pendingError = undefined;
+          }
+        }
+        errorPorts.clear();
+        if (firstErr) throw firstErr.value;
       }
     },
   };

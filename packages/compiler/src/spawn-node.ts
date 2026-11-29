@@ -46,6 +46,7 @@ export interface NodeSpawnHost {
 }
 
 interface WorkerTrapState {
+  readonly id: number;
   trap?: Trap;
   error?: Error;
   delivered: boolean;
@@ -150,9 +151,18 @@ export function createNodeSpawnHost(opts: NodeSpawnHostOptions): NodeSpawnHost {
   const trapStates: WorkerTrapState[] = [];
   const trapStateById = new Map<number, WorkerTrapState>();
   let nextTrapId = 1;
+  let stopped = false;
+  const removeTrapState = (st: WorkerTrapState): void => {
+    trapStateById.delete(st.id);
+    const idx = trapStates.indexOf(st);
+    if (idx !== -1) trapStates.splice(idx, 1);
+  };
   const onTrapIdDelivered = (id: number): void => {
     const st = trapStateById.get(id);
-    if (st) st.delivered = true;
+    if (st) {
+      st.delivered = true;
+      removeTrapState(st);
+    }
   };
   const stopTimeoutMs = opts.stopTimeoutMs ?? 3000;
 
@@ -160,13 +170,20 @@ export function createNodeSpawnHost(opts: NodeSpawnHostOptions): NodeSpawnHost {
     opts.checkNativeTrapBus?.();
     for (let i = 0; i < trapStates.length; i++) {
       const st = trapStates[i]!;
-      if (st.delivered) continue;
+      if (st.delivered) {
+        trapStates.splice(i, 1);
+        i--;
+        trapStateById.delete(st.id);
+        continue;
+      }
       if (st.trap) {
         st.delivered = true;
+        removeTrapState(st);
         throw st.trap;
       }
       if (st.error) {
         st.delivered = true;
+        removeTrapState(st);
         throw st.error;
       }
     }
@@ -177,6 +194,9 @@ export function createNodeSpawnHost(opts: NodeSpawnHostOptions): NodeSpawnHost {
     entry: unknown,
     args: Args,
   ): Port<S, R> => {
+    if (stopped) {
+      trap("T008", "cannot spawn isolate on stopped Spawn host");
+    }
     const meta = getIsolateEntryMeta(entry);
     if (!meta) {
       trap(
@@ -190,8 +210,8 @@ export function createNodeSpawnHost(opts: NodeSpawnHostOptions): NodeSpawnHost {
     const packedArgs = packTransferMessage(args, transferList, inst) as unknown[];
     const { port1, port2 } = new MessageChannel();
 
-    const wState: WorkerTrapState = { delivered: false };
     const trapId = nextTrapId++;
+    const wState: WorkerTrapState = { id: trapId, delivered: false };
 
     const parentPort = createMessagePortTriadPort<S, R>(port1 as unknown as MessagePortLike, {
       ...(opts.getInst ? { getInst: opts.getInst } : {}),
@@ -203,6 +223,7 @@ export function createNodeSpawnHost(opts: NodeSpawnHostOptions): NodeSpawnHost {
       },
       onErrorDelivered() {
         wState.delivered = true;
+        removeTrapState(wState);
       },
     });
 
@@ -222,6 +243,7 @@ export function createNodeSpawnHost(opts: NodeSpawnHostOptions): NodeSpawnHost {
         busPtr = opts.getTrapBusPtr?.() ?? 0n;
       }
       worker = new Worker(new URL(opts.workerUrl), {
+        execArgv: [],
         workerData: {
           moduleUrl: meta.moduleUrl,
           exportName: meta.exportName,
@@ -288,6 +310,8 @@ export function createNodeSpawnHost(opts: NodeSpawnHostOptions): NodeSpawnHost {
 
     worker.on("exit", (code: number) => {
       tracked.exited = true;
+      const wi = workers.indexOf(tracked);
+      if (wi !== -1) workers.splice(wi, 1);
       if (!argsClaimedByChild) {
         try {
           reclaimTransferTokens(
@@ -304,6 +328,9 @@ export function createNodeSpawnHost(opts: NodeSpawnHostOptions): NodeSpawnHost {
         const t = new Trap("T006", `Isolate worker exited with code ${code}`);
         wState.trap = t;
         parentPort.notifyPeerTrap(t);
+      }
+      if (code === 0 && !wState.trap && !wState.error) {
+        removeTrapState(wState);
       }
       if (!doneReceived || code !== 0) {
         parentPort.notifyPeerExited();
@@ -333,6 +360,7 @@ export function createNodeSpawnHost(opts: NodeSpawnHostOptions): NodeSpawnHost {
   };
 
   const stop = async (): Promise<void> => {
+    stopped = true;
     const active = workers.splice(0, workers.length);
     for (const w of active) {
       w.port.close();

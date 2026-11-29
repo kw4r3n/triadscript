@@ -2043,7 +2043,7 @@ class FnLowerer {
       const op = bin.operatorToken.kind;
       if (op >= SyntaxKind.FirstAssignment && op <= SyntaxKind.LastAssignment) {
         const deferred: IrDropStmt[] = [];
-        this.lowerAssignment(bin, false, out, deferred, this.range(bin));
+        this.lowerAssignment(bin, false, out, deferred, this.range(bin), false);
         this.flushDeferredDrops(deferred, out);
         return { terminated: false };
       }
@@ -2144,6 +2144,7 @@ class FnLowerer {
     out: IrStmt[],
     deferred: IrDropStmt[],
     stmtRange?: IrRange,
+    needValue = true,
   ): IrExpr {
     const op = bin.operatorToken.kind;
     const lhs = unwrapParens(bin.left);
@@ -2218,6 +2219,9 @@ class FnLowerer {
         },
         then: rhsBody,
       });
+      if (needValue && sameStrictType(this.exprTy(bin), target.ty.inner)) {
+        return { k: "optionUnwrap", ty: target.ty.inner, target: target.finishVal() };
+      }
       return target.finishVal();
     }
 

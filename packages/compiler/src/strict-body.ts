@@ -340,35 +340,38 @@ function checkBinaryOp(
     const clearLhsNarrowing = (): void => {
       if (lhsIdentName !== undefined) clearNarrowing(env, lhsIdentName);
     };
+    const decl = lhsIdentName !== undefined ? lookupVar(env, lhsIdentName) : undefined;
+    const lt = decl ? decl.type : checkExpr(env, bin.left, undefined);
+    if (decl) {
+      env.exprTypes.set(bin.left, lt);
+      if (lhsInner !== bin.left) env.exprTypes.set(lhsInner, lt);
+    }
     if (op === SyntaxKind.EqualsToken) {
       // Evaluate RHS while pre-assignment narrowing of `lhs` is still active (e.g. `cur = p.nextHandle(cur)`),
       // while typing the assignment target against the un-narrowed declared slot type.
-      const decl = lhsIdentName !== undefined ? lookupVar(env, lhsIdentName) : undefined;
-      const lt = decl ? decl.type : checkExpr(env, bin.left, undefined);
-      if (decl) {
-        env.exprTypes.set(bin.left, lt);
-        if (lhsInner !== bin.left) env.exprTypes.set(lhsInner, lt);
-      }
       const rt = checkExpr(env, bin.right, lt.k !== "error" ? lt : undefined);
       clearLhsNarrowing();
       checkAssignCompat(env, rt, lt, bin.right, "assignment");
       return lt;
     }
-    const lt = checkExpr(env, bin.left, undefined);
+    clearLhsNarrowing();
     if (op === SyntaxKind.AmpersandAmpersandEqualsToken || op === SyntaxKind.BarBarEqualsToken) {
       checkExpr(env, bin.right, BOOL_T);
-      clearLhsNarrowing();
       return BOOL_T;
     }
     if (op === SyntaxKind.QuestionQuestionEqualsToken) {
       const inner = lt.k === "option" ? lt.inner : lt;
       const rt = checkExpr(env, bin.right, inner.k !== "error" ? inner : undefined);
-      clearLhsNarrowing();
-      if (lt.k === "option") checkAssignCompat(env, rt, lt, bin.right, "'??='");
+      if (lt.k === "option") {
+        checkAssignCompat(env, rt, lt, bin.right, "'??='");
+        if (rt.k === "error") return lt;
+        if (rt.k === "option") return optionT(lt.inner, rt.nullish);
+        if (rt.k === "null" || rt.k === "undefined") return optionT(lt.inner, rt.k);
+        return lt.inner;
+      }
       return lt;
     }
     const rt = checkExpr(env, bin.right, lt.k !== "error" ? lt : undefined);
-    clearLhsNarrowing();
     if (op === SyntaxKind.SlashEqualsToken) {
       if (lt.k === "num" && isIntNum(lt.name) && (rt.k === "error" || (rt.k === "num" && rt.name === lt.name))) {
         env.ctx.emitStrict("E2007", errSite(env, bin), "Integer '/=' is forbidden in strict/rt; use 'divTrunc'");
@@ -1447,6 +1450,40 @@ function checkSwitchStmt(env: BodyCheckEnv, sw: ts.SwitchStatement): void {
   for (const v of switchMutated) clearNarrowing(env, v);
 }
 
+function leadingInvariantCount(env: BodyCheckEnv, stmt: ts.Statement): number {
+  if (stmt.kind !== SyntaxKind.Block) return 0;
+  const stmts = (stmt as ts.Block).statements;
+  let count = 0;
+  while (count < stmts.length) {
+    const s = stmts[count]!;
+    if (s.kind !== SyntaxKind.ExpressionStatement) break;
+    const expr = unwrapParens((s as ts.ExpressionStatement).expression);
+    if (expr.kind !== SyntaxKind.CallExpression) break;
+    const call = expr as ts.CallExpression;
+    if (call.questionDotToken) break;
+    const callee = unwrapParens(call.expression);
+    if (
+      (callee.kind !== SyntaxKind.Identifier && callee.kind !== SyntaxKind.PropertyAccessExpression) ||
+      env.ctx.resolveCoreName(callee) !== "invariant"
+    ) {
+      break;
+    }
+    count++;
+  }
+  return count;
+}
+
+function checkLoopBodyAfterInvariants(env: BodyCheckEnv, stmt: ts.Statement, invCount: number): void {
+  if (invCount > 0 && stmt.kind === SyntaxKind.Block) {
+    pushScope(env);
+    checkBlockStmts(env, (stmt as ts.Block).statements.slice(invCount), false);
+    const mutated = popScope(env);
+    for (const v of mutated) clearNarrowing(env, v);
+    return;
+  }
+  checkStmt(env, stmt, false);
+}
+
 function checkStmt(env: BodyCheckEnv, stmt: ts.Statement, isLeadingPrologue: boolean): void {
   switch (stmt.kind) {
     case SyntaxKind.EmptyStatement:
@@ -1476,6 +1513,11 @@ function checkStmt(env: BodyCheckEnv, stmt: ts.Statement, isLeadingPrologue: boo
       collectAssignedIdentNames(ws.statement, loopMutated);
       collectAssignedIdentNames(ws.expression, loopMutated);
       for (const v of loopMutated) clearNarrowing(env, v);
+      const invCount = leadingInvariantCount(env, ws.statement);
+      if (invCount > 0) {
+        const invStmts = (ws.statement as ts.Block).statements.slice(0, invCount);
+        for (const is of invStmts) checkStmt(env, is, false);
+      }
       checkExpr(env, ws.expression, BOOL_T);
       const narr = extractNarrowing(env, ws.expression);
       pushScope(env);
@@ -1483,7 +1525,7 @@ function checkStmt(env: BodyCheckEnv, stmt: ts.Statement, isLeadingPrologue: boo
       env.breakTargets.push(undefined);
       env.continueTargets.push(undefined);
       try {
-        checkStmt(env, ws.statement, false);
+        checkLoopBodyAfterInvariants(env, ws.statement, invCount);
       } finally {
         env.breakTargets.pop();
         env.continueTargets.pop();
@@ -1527,6 +1569,11 @@ function checkStmt(env: BodyCheckEnv, stmt: ts.Statement, isLeadingPrologue: boo
       if (fs.condition) collectAssignedIdentNames(fs.condition, loopMutated);
       if (fs.incrementor) collectAssignedIdentNames(fs.incrementor, loopMutated);
       for (const v of loopMutated) clearNarrowing(env, v);
+      const invCount = leadingInvariantCount(env, fs.statement);
+      if (invCount > 0) {
+        const invStmts = (fs.statement as ts.Block).statements.slice(0, invCount);
+        for (const is of invStmts) checkStmt(env, is, false);
+      }
       let condNarr: NarrowingSet | undefined;
       if (fs.condition) {
         checkExpr(env, fs.condition, BOOL_T);
@@ -1538,7 +1585,7 @@ function checkStmt(env: BodyCheckEnv, stmt: ts.Statement, isLeadingPrologue: boo
       env.breakTargets.push(undefined);
       env.continueTargets.push(continueTarget);
       try {
-        checkStmt(env, fs.statement, false);
+        checkLoopBodyAfterInvariants(env, fs.statement, invCount);
       } finally {
         env.breakTargets.pop();
         env.continueTargets.pop();

@@ -45,6 +45,7 @@ import {
   canonicalStrictTypeKey,
   containsTParam,
   formatStrictType,
+  findCapabilityKindInStrictType,
   hasRawPtrStrictType,
   isOwnedStrictType,
   numT,
@@ -148,11 +149,12 @@ function instantiateGenericFn(
   }
   const instRet = substStrictType(sig.ret, substMap);
   validateInstantiatedType(ctx, instRet, callNode);
-  if (instRet.k === "alloc" || instRet.k === "ffi") {
+  const instRetCap = findCapabilityKindInStrictType(instRet);
+  if (instRetCap !== undefined) {
     ctx.emitStrict(
       "E4002",
       callNode,
-      `Instantiated function '${sig.name}' cannot return capability '${instRet.k === "alloc" ? "Alloc" : "Ffi"}'`,
+      `Instantiated function '${sig.name}' cannot return capability '${instRetCap}'`,
     );
   }
   if (sig.layer === "rt" && isOwnedStrictType(instRet)) {

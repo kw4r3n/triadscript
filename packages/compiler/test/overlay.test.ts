@@ -1774,11 +1774,15 @@ export function b31(s: SubIface): unknown { let ok = 0; let rest: { readonly a: 
     const badRes = checkFile(badFile);
     expect(badRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
     const badE1004 = badRes.diagnostics.filter((d) => d.code === "E1004");
-    const expectedLines = badSrc
-      .split("\n")
-      .map((line, i) => (line.startsWith("export function b") ? i + 1 : -1))
-      .filter((n) => n > 0);
-    expect(expectedLines.length).toBe(25);
+    const badSrcLines = badSrc.split("\n");
+    const wrapLine = badSrcLines.findIndex((line) => line.startsWith("type Wrap =")) + 1;
+    const expectedLines = [
+      wrapLine,
+      ...badSrcLines
+        .map((line, i) => (line.startsWith("export function b") ? i + 1 : -1))
+        .filter((n) => n > 0),
+    ];
+    expect(expectedLines.length).toBe(26);
     expect(badE1004.map((d) => d.range.start.line)).toEqual(expectedLines);
     expect(badE1004.every((d) => d.data?.kind === "external-any")).toBe(true);
 
