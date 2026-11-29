@@ -86,6 +86,8 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
     getBaseTypesOf,
     someObjectChildType,
     isBuiltinPromiseSymbol,
+    isOwnedStructType,
+    isOwnedStructMetaProp,
     collectIterableElementTypes,
     getIterableElementTypes,
     getAsyncIterableElementTypes,
@@ -194,28 +196,48 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
     });
   };
 
-  const isOwnedStructType = (t: Type): boolean => {
-    if (t.isUnionType()) return false;
-    const aliasSym = t.getAliasSymbol();
-    if (aliasSym?.name === "OwnedStruct" && aliasSym.declarations.some((d) => host.isTriadCorePath(d.path))) {
-      return true;
-    }
-    if ((t.flags & (TypeFlags.Object | TypeFlags.Intersection)) !== 0) {
-      const marker = checker.getPropertyOfType(t, "__triadOwnedStruct");
-      if (marker && marker.declarations.some((d) => host.isTriadCorePath(d.path))) {
-        return true;
+  const findBaseArgs = (
+    root: Type,
+    matchesSym: (sym: TsSymbol | undefined) => boolean,
+  ): readonly (Type | undefined)[] | undefined => {
+    const seen = new Set<number>();
+    const visit = (
+      t: Type,
+      subst: ReadonlyMap<number, Type>,
+    ): readonly (Type | undefined)[] | undefined => {
+      if (seen.has(t.id)) return undefined;
+      seen.add(t.id);
+      const substArg = (a: Type | undefined): Type | undefined =>
+        a && a.isTypeParameter() ? (subst.get(a.id) ?? a) : a;
+      if (t.isTypeReference()) {
+        const target = t.getTarget();
+        const sym = getOwnerSymbol(t);
+        const tArgs = safeGetTypeArguments(t).map(substArg);
+        if (matchesSym(sym)) return tArgs;
+        if (target.isClassOrInterface()) {
+          const nextSubst = new Map(subst);
+          const tps = target.getTypeParameters();
+          for (let i = 0; i < tps.length && i < tArgs.length; i++) {
+            const arg = tArgs[i];
+            if (tps[i] && arg) nextSubst.set(tps[i]!.id, arg);
+          }
+          for (const b of checker.getBaseTypes(target)) {
+            const hit = visit(b, nextSubst);
+            if (hit) return hit;
+          }
+        }
+        return undefined;
       }
-    }
-    return false;
-  };
-
-  const isOwnedStructMetaProp = (prop: TsSymbol): boolean => {
-    if (prop.name === "__triadOwnedStruct" || prop.name === "dispose") return true;
-    if (prop.name.startsWith("__@dispose") || prop.name === "[Symbol.dispose]") return true;
-    return (
-      prop.declarations.length > 0 &&
-      prop.declarations.every((d) => host.isTriadCorePath(d.path) || isFromDefaultLibrary(d))
-    );
+      if (t.isClassOrInterface()) {
+        if (matchesSym(t.getSymbol())) return [];
+        for (const b of checker.getBaseTypes(t)) {
+          const hit = visit(b, subst);
+          if (hit) return hit;
+        }
+      }
+      return undefined;
+    };
+    return visit(root, new Map());
   };
 
   const containsMutableArrayOrTuple = makeCachedTypePredicate((root, seen, cache) => {
@@ -265,15 +287,10 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
     const seen = new Set<number>();
     while (!seen.has(cur.id)) {
       seen.add(cur.id);
-      if (cur.isTypeReference()) {
-        const targetSym = getOwnerSymbol(cur);
-        if (isBuiltinPromiseSymbol(targetSym)) {
-          const arg = safeGetTypeArguments(cur)[0];
-          if (arg) {
-            cur = arg;
-            continue;
-          }
-        }
+      const args = findBaseArgs(cur, isBuiltinPromiseSymbol);
+      if (args?.[0]) {
+        cur = args[0];
+        continue;
       }
       break;
     }
@@ -497,11 +514,50 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
       return undefined;
     }
 
+    const checkTupleElementsVariance = (
+      src: Type,
+      tgt: Type,
+      nestedPos: VariancePosition,
+    ): VarianceViolation | undefined => {
+      // shortcut: trailing fixed elements after a rest element in variadic tuples are not individually aligned.
+      const tLayout = getTupleLayout(tgt);
+      if (!tLayout) return undefined;
+      const leadEnd = tLayout.firstVar >= 0 ? tLayout.firstVar : tLayout.args.length;
+      for (let i = 0; i < leadEnd; i++) {
+        const tArg = tLayout.args[i];
+        if (!tArg) continue;
+        for (const sElem of getIterableElementTypes(src, i, false)) {
+          const v = findMutableVarianceViolation(sElem, tArg, seen, undefined, nestedPos);
+          if (v) return v;
+        }
+      }
+      if (tLayout.firstVar >= 0 && tLayout.firstVar === tLayout.args.length - 1) {
+        const tArg = tLayout.args[tLayout.firstVar];
+        if (tArg) {
+          const f = tLayout.flags[tLayout.firstVar] ?? 0;
+          const tTargets =
+            (f & ElementFlags.Variadic) !== 0 ? getIterableElementTypes(tArg, 0, true) : [tArg];
+          for (const sElem of getIterableElementTypes(src, tLayout.firstVar, true)) {
+            for (const tv of tTargets) {
+              const v = findMutableVarianceViolation(sElem, tv, seen, undefined, nestedPos);
+              if (v) return v;
+            }
+          }
+        }
+      }
+      return undefined;
+    };
+
+    const nestedPos: VariancePosition =
+      position === "contravariant-param" ? "contravariant-param" : "nested";
+
     if (isMutableTupleType(target)) {
       if (source.isIntersectionType()) {
         for (const sm of source.getTypes() ?? []) {
           if (isMutableTupleType(sm) && safeIsAssignableTo(sm, target)) {
-            if (safeIsAssignableTo(target, sm)) return undefined;
+            if (safeIsAssignableTo(target, sm)) {
+              return checkTupleElementsVariance(sm, target, nestedPos);
+            }
             return {
               kind: "mutable-tuple-covariance",
               source: checker.typeToString(sm),
@@ -519,7 +575,7 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
           position,
         };
       }
-      return undefined;
+      return checkTupleElementsVariance(source, target, nestedPos);
     }
 
     if (source.isIntersectionType()) {
@@ -530,9 +586,6 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
         }
       }
     }
-
-    const nestedPos: VariancePosition =
-      position === "contravariant-param" ? "contravariant-param" : "nested";
 
     if (isReadonlyArrayType(target)) {
       const tElem = safeGetTypeArguments(target)[0];
@@ -546,32 +599,7 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
     }
 
     if (isReadonlyTupleType(target) && target.isTypeReference()) {
-      // shortcut: trailing fixed elements after a rest element in variadic tuples are not individually aligned.
-      const tLayout = getTupleLayout(target)!;
-      const leadEnd = tLayout.firstVar >= 0 ? tLayout.firstVar : tLayout.args.length;
-      for (let i = 0; i < leadEnd; i++) {
-        const tArg = tLayout.args[i];
-        if (!tArg) continue;
-        for (const sElem of getIterableElementTypes(source, i, false)) {
-          const v = findMutableVarianceViolation(sElem, tArg, seen, undefined, nestedPos);
-          if (v) return v;
-        }
-      }
-      if (tLayout.firstVar >= 0 && tLayout.firstVar === tLayout.args.length - 1) {
-        const tArg = tLayout.args[tLayout.firstVar];
-        if (tArg) {
-          const f = tLayout.flags[tLayout.firstVar] ?? 0;
-          const tTargets =
-            (f & ElementFlags.Variadic) !== 0 ? getIterableElementTypes(tArg, 0, true) : [tArg];
-          for (const sElem of getIterableElementTypes(source, tLayout.firstVar, true)) {
-            for (const tv of tTargets) {
-              const v = findMutableVarianceViolation(sElem, tv, seen, undefined, nestedPos);
-              if (v) return v;
-            }
-          }
-        }
-      }
-      return undefined;
+      return checkTupleElementsVariance(source, target, nestedPos);
     }
 
     if (target.isTypeReference()) {
@@ -589,19 +617,18 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
           return undefined;
         }
         if (tSym.name === "ReadonlyMap" || tSym.name === "Map") {
-          if (source.isTypeReference()) {
-            const sSym = getOwnerSymbol(source);
-            if (
-              sSym &&
+          const sArgs = findBaseArgs(
+            source,
+            (sSym) =>
+              sSym !== undefined &&
               isPureDefaultLibrarySymbol(sSym) &&
-              (sSym.name === "Map" || sSym.name === "ReadonlyMap")
-            ) {
-              const sArgs = safeGetTypeArguments(source);
-              for (let i = 0; i < 2; i++) {
-                if (sArgs[i] && tArgs[i]) {
-                  const v = findMutableVarianceViolation(sArgs[i]!, tArgs[i]!, seen, undefined, nestedPos);
-                  if (v) return v;
-                }
+              (sSym.name === "Map" || sSym.name === "ReadonlyMap"),
+          );
+          if (sArgs) {
+            for (let i = 0; i < 2; i++) {
+              if (sArgs[i] && tArgs[i]) {
+                const v = findMutableVarianceViolation(sArgs[i]!, tArgs[i]!, seen, undefined, nestedPos);
+                if (v) return v;
               }
             }
           }

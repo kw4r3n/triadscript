@@ -3,6 +3,7 @@
 import { resolve } from "node:path";
 import {
   forEachBoundIdentifier,
+  isParameterProperty,
   rangeOfNode,
   scanLeadingLayerDirective,
   unwrapParens,
@@ -383,12 +384,7 @@ function queryLoadedSourceFile(
       if (member.kind === SyntaxKind.Constructor) {
         const ctor = member as ts.ConstructorDeclaration;
         for (const p of ctor.parameters) {
-          const isParamProp =
-            hasModifier(p, SyntaxKind.PublicKeyword) ||
-            hasModifier(p, SyntaxKind.PrivateKeyword) ||
-            hasModifier(p, SyntaxKind.ProtectedKeyword) ||
-            hasModifier(p, SyntaxKind.ReadonlyKeyword);
-          if (!isParamProp || p.name.kind !== SyntaxKind.Identifier) continue;
+          if (!isParameterProperty(p) || p.name.kind !== SyntaxKind.Identifier) continue;
           const pt = host.getTypeAtLocation(p);
           if (pt) fieldCaps.push(...ta.collectHeldCapabilityNames(pt));
           fields.push({
@@ -535,7 +531,7 @@ export function queryFiles(
       const fileConfigDiags = opened.configDiagnosticsByFile.get(absFile) ?? [];
       const res = queryLoadedSourceFile(host, absFile, fileConfigDiags);
       results.push(res);
-      allDiags.push(...res.diagnostics.slice(fileConfigDiags.length));
+      allDiags.push(...res.diagnostics);
     }
     return { results, diagnostics: dedupeDiagnostics(allDiags) };
   } finally {

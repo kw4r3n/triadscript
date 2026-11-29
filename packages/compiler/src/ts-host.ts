@@ -94,34 +94,38 @@ export const BUNDLED_CORE_INTERNAL_ENTRY = safeRealpath(
   resolve(fileURLToPath(new URL("../../core/src/internal.ts", import.meta.url))),
 );
 
-const corePathCache = new Map<string, boolean>();
+const MAX_CORE_PATH_CACHE = 4096;
 
-function isTriadCorePath(filePath: string): boolean {
-  const cached = corePathCache.get(filePath);
-  if (cached !== undefined) return cached;
+function checkIsTriadCorePath(filePath: string, cache: Map<string, boolean>): boolean {
   const real = safeRealpath(filePath);
-  if (real === BUNDLED_CORE_ENTRY || real === BUNDLED_CORE_INTERNAL_ENTRY) {
-    corePathCache.set(filePath, true);
-    return true;
-  }
-  let cur = dirname(real);
+  const cached = cache.get(real);
+  if (cached !== undefined) return cached;
   let found = false;
-  while (true) {
-    const pkgPath = join(cur, "package.json");
-    if (existsSync(pkgPath)) {
-      try {
-        const parsed = JSON.parse(readFileSync(pkgPath, "utf8")) as { name?: unknown };
-        found = parsed.name === "@triad/core";
-      } catch {
-        found = false;
+  if (real === BUNDLED_CORE_ENTRY || real === BUNDLED_CORE_INTERNAL_ENTRY) {
+    found = true;
+  } else {
+    let cur = dirname(real);
+    while (true) {
+      const pkgPath = join(cur, "package.json");
+      if (existsSync(pkgPath)) {
+        try {
+          const parsed = JSON.parse(readFileSync(pkgPath, "utf8")) as { name?: unknown };
+          found = parsed.name === "@triad/core";
+        } catch {
+          found = false;
+        }
+        break;
       }
-      break;
+      const parent = dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
     }
-    const parent = dirname(cur);
-    if (parent === cur) break;
-    cur = parent;
   }
-  corePathCache.set(filePath, found);
+  if (cache.size >= MAX_CORE_PATH_CACHE) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(real, found);
   return found;
 }
 
@@ -150,7 +154,7 @@ function resolveConditionEntry(entry: unknown): string | null | undefined {
 }
 
 /** Resolves a package.json `exports` field for `subPath` (e.g. `"."` or `"./math"`), supporting conditions, arrays, `null`, and `*` wildcards. */
-export function resolvePackageExportsTarget(exportsField: unknown, subPath: string): string | undefined {
+function resolvePackageExportsTarget(exportsField: unknown, subPath: string): string | undefined {
   if (exportsField === null || exportsField === undefined) return undefined;
   if (typeof exportsField === "string") return subPath === "." ? exportsField : undefined;
   if (Array.isArray(exportsField)) {
@@ -214,7 +218,7 @@ const isExistingFile = (p: string): boolean => existsSync(p) && statSync(p).isFi
 export function resolvePackageEntryFile(
   pkgDir: string,
   subPath = ".",
-  rootFallbacks: readonly string[] = ["index.mjs", "index.js"],
+  fallbacks?: readonly string[],
 ): string | undefined {
   const pkgJsonPath = join(pkgDir, "package.json");
   let pkg: { exports?: unknown; module?: unknown; main?: unknown } | undefined;
@@ -241,7 +245,7 @@ export function resolvePackageEntryFile(
     const cands = [
       ...(typeof pkg?.module === "string" ? [pkg.module] : []),
       ...(typeof pkg?.main === "string" ? [pkg.main] : []),
-      ...rootFallbacks,
+      ...(fallbacks ?? ["index.mjs", "index.js"]),
     ];
     for (const rel of cands) {
       const abs = resolve(pkgDir, rel);
@@ -256,6 +260,7 @@ export function resolvePackageEntryFile(
     `${relBase}.js`,
     join(relBase, "index.mjs"),
     join(relBase, "index.js"),
+    ...(fallbacks ?? []).map((rel) => resolve(pkgDir, rel)),
   ]) {
     if (isExistingFile(cand)) return safeRealpath(cand);
   }
@@ -509,6 +514,7 @@ function buildProjectHost(
   timingsRef: { current: HostTimings },
   onClose: () => void,
   isActive: () => boolean = () => true,
+  corePathCache = new Map<string, boolean>(),
 ): TsProjectHost {
   const program: Program = project.program;
   const checker: Checker = project.checker;
@@ -820,7 +826,7 @@ function buildProjectHost(
     isFromDefaultLibrary,
     isPureDefaultLibrarySymbol,
     hasDefaultLibraryDeclaration,
-    isTriadCorePath,
+    isTriadCorePath: (p) => checkIsTriadCorePath(p, corePathCache),
     isErrorType: (t) => isErrorType(t),
     isAnyType,
     isUnknownType: (t) => (t.flags & TypeFlags.Unknown) !== 0,
@@ -964,6 +970,7 @@ export function createTsSession(cwd?: string): TsHostSession {
   // so overlaid `tsconfig.json` files still undergo `validateTsConfig` (`E7003`).
   const virtualFiles = new Map<string, string>();
   const userOverlays = new Map<string, string>();
+  const corePathCache = new Map<string, boolean>();
 
   const prefixOfDir = (canonDir: string): string =>
     canonDir.endsWith(sep) ? canonDir : `${canonDir}${sep}`;
@@ -1198,7 +1205,14 @@ export function createTsSession(cwd?: string): TsHostSession {
         const isLoaded = [...(snap?.getProjects() ?? [])].some(
           (p) => p.program.getSourceFile(realPath) !== undefined,
         );
-        if (!openedRealProjects.has(realPath) && !virtualFiles.has(realPath) && !isLoaded) {
+        const isJsonInRealProject =
+          openedRealProjects.size > 0 && realPath.toLowerCase().endsWith(".json");
+        if (
+          !openedRealProjects.has(realPath) &&
+          !virtualFiles.has(realPath) &&
+          !isLoaded &&
+          !isJsonInRealProject
+        ) {
           createdFiles.push(realPath);
         } else {
           changedFiles.push(realPath);
@@ -1469,7 +1483,13 @@ export function createTsSession(cwd?: string): TsHostSession {
         let cached = cachedHostsByCfg.get(cfgPath);
         if (!cached) {
           const timingsRef = { current: { startupMs: reportStartupMs, snapshotMs } };
-          const host = buildProjectHost(project, timingsRef, () => {}, () => currentState.active);
+          const host = buildProjectHost(
+            project,
+            timingsRef,
+            () => {},
+            () => currentState.active,
+            corePathCache,
+          );
           cached = { host, timingsRef };
           cachedHostsByCfg.set(cfgPath, cached);
         } else {
@@ -1571,6 +1591,7 @@ export function createTsSession(cwd?: string): TsHostSession {
       virtualByDir.clear();
       virtualFiles.clear();
       userOverlays.clear();
+      corePathCache.clear();
     },
   };
 }

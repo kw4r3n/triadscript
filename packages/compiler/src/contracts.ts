@@ -3,9 +3,11 @@ import type { GenDesc } from "@triad/core/internal";
 import {
   CORE_PRIMITIVE_NAMES,
   borrowModeFromTypeNode,
+  collectValueImports,
   extractStringLiteralKeys,
   hasContainedSpan,
   isAsyncFn,
+  nonThisParams,
   unwrapParens,
   type EmitFn,
   type EmitNodeFn,
@@ -44,7 +46,8 @@ export interface ContractMutCheck {
 
 export interface CoreMemberDestructCheck {
   readonly containerNode: Node;
-  readonly staticMember: string;
+  readonly staticMember?: string;
+  readonly keyExpr?: Node;
   readonly targetNode: Node;
 }
 
@@ -58,6 +61,7 @@ export interface ForAllCallCandidate {
 export interface ForAllValueRefCandidate {
   readonly node: Node;
   readonly recvExpr: Node;
+  readonly keyExpr?: Node;
 }
 
 export interface ForAllCallInfo {
@@ -67,6 +71,29 @@ export interface ForAllCallInfo {
   readonly nativeTypes: readonly StrictType[];
   readonly leadingRequires: readonly ts.CallExpression[];
   readonly inTopLevelTest: boolean;
+}
+
+function extractDirectCoreStmtCall(
+  stmt: ts.Statement,
+  resolveCorePrimitiveNode: (node: Node) => TriadCorePrimitive | undefined,
+): { call: ts.CallExpression; kind: TriadCorePrimitive } | undefined {
+  if (stmt.kind !== SyntaxKind.ExpressionStatement) return undefined;
+  const expr = (stmt as ts.ExpressionStatement).expression;
+  if (expr.kind !== SyntaxKind.CallExpression) return undefined;
+  const call = expr as ts.CallExpression;
+  if (call.questionDotToken) return undefined;
+  const callee = call.expression;
+  if (
+    callee.kind === SyntaxKind.PropertyAccessExpression &&
+    (callee as ts.PropertyAccessExpression).questionDotToken
+  ) {
+    return undefined;
+  }
+  if (callee.kind !== SyntaxKind.Identifier && callee.kind !== SyntaxKind.PropertyAccessExpression) {
+    return undefined;
+  }
+  const kind = resolveCorePrimitiveNode(callee);
+  return kind ? { call, kind } : undefined;
 }
 
 /** Extracts consecutive leading `requires(cond)` calls from an inline `t.forAll` predicate block. */
@@ -86,28 +113,13 @@ export function extractLeadingRequiresCalls(
   }
   const out: ts.CallExpression[] = [];
   for (; i < stmts.length; i++) {
-    const stmt = stmts[i]!;
-    if (stmt.kind !== SyntaxKind.ExpressionStatement) break;
-    const expr = (stmt as ts.ExpressionStatement).expression;
-    if (expr.kind !== SyntaxKind.CallExpression) break;
-    const call = expr as ts.CallExpression;
-    if (call.questionDotToken) break;
-    const callee = call.expression;
+    const hit = extractDirectCoreStmtCall(stmts[i]!, resolveCorePrimitiveNode);
+    if (hit?.kind !== "requires") break;
     if (
-      callee.kind === SyntaxKind.PropertyAccessExpression &&
-      (callee as ts.PropertyAccessExpression).questionDotToken
+      hit.call.arguments.length === 1 &&
+      !hit.call.arguments.some((a) => a.kind === SyntaxKind.SpreadElement)
     ) {
-      break;
-    }
-    if (callee.kind !== SyntaxKind.Identifier && callee.kind !== SyntaxKind.PropertyAccessExpression) {
-      break;
-    }
-    if (resolveCorePrimitiveNode(callee) !== "requires") break;
-    if (
-      call.arguments.length === 1 &&
-      !call.arguments.some((a) => a.kind === SyntaxKind.SpreadElement)
-    ) {
-      out.push(call);
+      out.push(hit.call);
     }
   }
   return out;
@@ -118,22 +130,8 @@ export function createCorePrimitiveResolver(
   sf: SourceFile,
   ta: TypeAnalyzer,
 ): (node: Node) => TriadCorePrimitive | undefined {
-  const importedBindingNames = new Set<string>();
-  const importedNamespaceNames = new Set<string>();
-  for (const stmt of sf.statements) {
-    if (stmt.kind !== SyntaxKind.ImportDeclaration) continue;
-    const ic = (stmt as ts.ImportDeclaration).importClause;
-    if (!ic || ic.phaseModifier === SyntaxKind.TypeKeyword) continue;
-    if (ic.name) importedBindingNames.add(ic.name.text);
-    const nb = ic.namedBindings;
-    if (nb?.kind === SyntaxKind.NamespaceImport) {
-      importedNamespaceNames.add((nb as ts.NamespaceImport).name.text);
-    } else if (nb?.kind === SyntaxKind.NamedImports) {
-      for (const el of (nb as ts.NamedImports).elements) {
-        if (!el.isTypeOnly) importedBindingNames.add(el.name.text);
-      }
-    }
-  }
+  const { bindingNames: importedBindingNames, namespaceNames: importedNamespaceNames } =
+    collectValueImports(sf);
 
   const coreKindCache = new Map<Node, TriadCorePrimitive | null>();
   return (node: Node): TriadCorePrimitive | undefined => {
@@ -190,28 +188,6 @@ export function createContractContext(
   const reportedCoreCalls = new Set<Node>();
   const ensuresTypeChecks: EnsuresTypeCheck[] = [];
 
-  const extractDirectCoreStmtCall = (
-    stmt: ts.Statement,
-  ): { call: ts.CallExpression; kind: TriadCorePrimitive } | undefined => {
-    if (stmt.kind !== SyntaxKind.ExpressionStatement) return undefined;
-    const expr = (stmt as ts.ExpressionStatement).expression;
-    if (expr.kind !== SyntaxKind.CallExpression) return undefined;
-    const call = expr as ts.CallExpression;
-    if (call.questionDotToken) return undefined;
-    const callee = call.expression;
-    if (
-      callee.kind === SyntaxKind.PropertyAccessExpression &&
-      (callee as ts.PropertyAccessExpression).questionDotToken
-    ) {
-      return undefined;
-    }
-    if (callee.kind !== SyntaxKind.Identifier && callee.kind !== SyntaxKind.PropertyAccessExpression) {
-      return undefined;
-    }
-    const kind = resolveCorePrimitiveNode(callee);
-    return kind ? { call, kind } : undefined;
-  };
-
   const checkFixedArity = (
     call: ts.CallExpression,
     expectedArity: number,
@@ -229,7 +205,7 @@ export function createContractContext(
 
   // Top-level test(...) declarations (E6003).
   for (const stmt of sf.statements) {
-    const hit = extractDirectCoreStmtCall(stmt);
+    const hit = extractDirectCoreStmtCall(stmt, resolveCorePrimitiveNode);
     if (hit?.kind !== "test") continue;
     if (
       checkFixedArity(hit.call, 2, "E6003", "'test(...)' requires exactly 2 arguments (name, fn)", {
@@ -257,7 +233,7 @@ export function createContractContext(
     }
     let seenEnsures = false;
     for (; i < stmts.length; i++) {
-      const hit = extractDirectCoreStmtCall(stmts[i]!);
+      const hit = extractDirectCoreStmtCall(stmts[i]!, resolveCorePrimitiveNode);
       if (!hit) break;
       if (hit.kind === "requires" && !seenEnsures) {
         if (
@@ -297,7 +273,7 @@ export function createContractContext(
   const markLoopPrologueInvariants = (loopBody: ts.Statement): void => {
     if (loopBody.kind !== SyntaxKind.Block) return;
     for (const stmt of (loopBody as ts.Block).statements) {
-      const hit = extractDirectCoreStmtCall(stmt);
+      const hit = extractDirectCoreStmtCall(stmt, resolveCorePrimitiveNode);
       if (hit?.kind !== "invariant") break;
       if (
         checkFixedArity(
@@ -384,8 +360,8 @@ function declHasMutParam(
   hasSpread = false,
 ): boolean {
   if (!decl || !("parameters" in decl)) return false;
-  const params = (decl as ts.SignatureDeclaration).parameters;
-  if (!params || params.length === 0) return false;
+  const params = nonThisParams((decl as ts.SignatureDeclaration).parameters);
+  if (params.length === 0) return false;
   const limit = hasSpread ? params.length : Math.min(argCount, params.length);
   for (let i = 0; i < limit; i++) {
     if (borrowModeFromTypeNode(host, params[i]?.type) === "mut") return true;
@@ -456,13 +432,24 @@ export function runContractChecks(
   for (const item of coreMemberDestructChecks) {
     const containerType = typeOf(item.containerNode);
     if (!containerType) continue;
-    const kind = ta.getTriadCoreMemberKind(containerType, item.staticMember);
-    if (kind) {
-      emitCoreMemberValueRef(
-        kind,
-        item.targetNode,
-        "cannot be destructured from '@triad/core' as a first-class value",
-      );
+    if (item.keyExpr && ta.getCoreNamespacePrimitive(containerType)) continue;
+    const keys =
+      item.staticMember !== undefined
+        ? [item.staticMember]
+        : item.keyExpr
+          ? extractStringLiteralKeys(host, item.keyExpr)
+          : undefined;
+    if (!keys) continue;
+    for (const k of keys) {
+      const kind = ta.getTriadCoreMemberKind(containerType, k);
+      if (kind) {
+        emitCoreMemberValueRef(
+          kind,
+          item.targetNode,
+          "cannot be destructured from '@triad/core' as a first-class value",
+        );
+        break;
+      }
     }
   }
 
@@ -487,36 +474,87 @@ export function runContractChecks(
     tryEmitMutatingCall(item.targetNode, item.recvExpr, [item.methodName]);
   }
 
-  // E6002: Const/union bracket mutating method calls, bracketed `.call`/`.apply`, and functions taking `Mut<T>`.
-  for (const call of contractCallChecks) {
-    const calleeMem = extractMemberKeys(host, call.expression);
-    const usesCallOrApply = calleeMem?.keys.some((k) => k === "call" || k === "apply") ?? false;
+  const unwrapBindTarget = (
+    expr: Node,
+  ): { readonly target: Node; readonly boundArgCount: number; readonly hasBoundSpread: boolean } => {
+    let target = unwrapParens(expr);
+    let boundArgCount = 0;
+    let hasBoundSpread = false;
+    while (target.kind === SyntaxKind.CallExpression) {
+      const innerCall = target as ts.CallExpression;
+      const bindMem = extractMemberKeys(host, innerCall.expression);
+      if (!bindMem || !bindMem.keys.includes("bind")) break;
+      boundArgCount += Math.max(0, innerCall.arguments.length - 1);
+      if (innerCall.arguments.some((a) => a.kind === SyntaxKind.SpreadElement)) {
+        hasBoundSpread = true;
+      }
+      target = unwrapParens(bindMem.base);
+    }
+    return { target, boundArgCount, hasBoundSpread };
+  };
 
-    if (!emittedMutCalls.has(call) && calleeMem) {
-      if (calleeMem.isElement) {
+  const checkFnTypeMut = (
+    fnExpr: Node,
+    effArgs: number,
+    spread: boolean,
+    sigKind: SignatureKind = SignatureKind.Call,
+  ): boolean => {
+    const fnTy = host.getTypeAtLocation(unwrapParens(fnExpr));
+    if (!fnTy) return false;
+    for (const fs of host.checker.getSignaturesOfType(fnTy, sigKind)) {
+      if (declHasMutParam(host, fs.declaration?.resolve(), effArgs, spread)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // E6002: Const/union bracket mutating method calls, bracketed `.call`/`.apply`, `.bind()()`, `Reflect.apply`, and functions taking `Mut<T>`.
+  for (const call of contractCallChecks) {
+    const { target: boundTarget, boundArgCount, hasBoundSpread } = unwrapBindTarget(call.expression);
+    const isBoundCall = boundTarget !== unwrapParens(call.expression);
+    const calleeMem = extractMemberKeys(host, boundTarget);
+    const usesCallOrApply = calleeMem?.keys.some((k) => k === "call" || k === "apply") ?? false;
+    const isReflectApply = ta.isReflectApplyOrConstruct(call);
+    const reflectTarget =
+      isReflectApply && call.arguments[0]
+        ? unwrapBindTarget(call.arguments[0]).target
+        : undefined;
+
+    if (!emittedMutCalls.has(call)) {
+      if (calleeMem && (calleeMem.isElement || isBoundCall)) {
         tryEmitMutatingCall(call, calleeMem.base, calleeMem.keys);
       }
-      if (!emittedMutCalls.has(call) && usesCallOrApply) {
-        const fnMem = extractMemberKeys(host, calleeMem.base);
+      if (!emittedMutCalls.has(call) && calleeMem && usesCallOrApply) {
+        const fnMem = extractMemberKeys(host, unwrapBindTarget(calleeMem.base).target);
+        if (fnMem) tryEmitMutatingCall(call, fnMem.base, fnMem.keys);
+      }
+      if (!emittedMutCalls.has(call) && reflectTarget) {
+        const fnMem = extractMemberKeys(host, reflectTarget);
         if (fnMem) tryEmitMutatingCall(call, fnMem.base, fnMem.keys);
       }
     }
 
-    const hasSpread = call.arguments.some((a) => a.kind === SyntaxKind.SpreadElement);
-    const sig = host.checker.getResolvedSignature(call);
-    let takesMut = declHasMutParam(host, sig?.declaration?.resolve(), call.arguments.length, hasSpread);
+    const hasSpread = hasBoundSpread || call.arguments.some((a) => a.kind === SyntaxKind.SpreadElement);
+    const sig = !isBoundCall ? host.checker.getResolvedSignature(call) : undefined;
+    let takesMut = declHasMutParam(
+      host,
+      sig?.declaration?.resolve(),
+      call.arguments.length + boundArgCount,
+      hasSpread,
+    );
+    if (!takesMut && isBoundCall) {
+      takesMut = checkFnTypeMut(boundTarget, call.arguments.length + boundArgCount, hasSpread);
+    }
     if (!takesMut && calleeMem && usesCallOrApply) {
-      const fnTy = host.getTypeAtLocation(unwrapParens(calleeMem.base));
-      if (fnTy) {
-        const usesApply = calleeMem.keys.includes("apply");
-        const effArgs = usesApply ? 0 : Math.max(0, call.arguments.length - 1);
-        for (const fs of host.checker.getSignaturesOfType(fnTy, SignatureKind.Call)) {
-          if (declHasMutParam(host, fs.declaration?.resolve(), effArgs, usesApply || hasSpread)) {
-            takesMut = true;
-            break;
-          }
-        }
-      }
+      const usesApply = calleeMem.keys.includes("apply");
+      const effArgs = usesApply ? 0 : Math.max(0, call.arguments.length + boundArgCount - 1);
+      takesMut = checkFnTypeMut(unwrapBindTarget(calleeMem.base).target, effArgs, usesApply || hasSpread);
+    }
+    if (!takesMut && reflectTarget) {
+      takesMut =
+        checkFnTypeMut(reflectTarget, 0, true, SignatureKind.Call) ||
+        checkFnTypeMut(reflectTarget, 0, true, SignatureKind.Construct);
     }
     if (takesMut) {
       emitNode("E6002", call, "Contract expression cannot call function with 'Mut<T>' parameter", {
@@ -573,6 +611,7 @@ export function runContractChecks(
 
   // E6004: t.forAll(...) value references outside direct `t.forAll(fn, opts?)` call position.
   for (const ref of forAllValueRefChecks) {
+    if (ref.keyExpr && !extractStringLiteralKeys(host, ref.keyExpr)?.includes("forAll")) continue;
     const recvTy = typeOf(ref.recvExpr) ?? host.getTypeAtLocation(unwrapParens(ref.recvExpr));
     if (!recvTy || !ta.isTriadTestType(recvTy)) continue;
     emitNode(

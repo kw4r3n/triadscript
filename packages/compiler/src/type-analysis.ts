@@ -702,9 +702,6 @@ function createTypeAnalyzer(host: TsProjectHost) {
     return out;
   };
 
-  const getArrayElementType = (type: Type, index: number): Type | undefined =>
-    getIterableElementTypes(type, index, false)[0];
-
   const parseCanonicalNumericKey = (name: string): number | undefined => {
     if (name.length === 0) return undefined;
     const n = Number(name);
@@ -1191,16 +1188,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
 
     for (const sig of callSigs) {
       const sigTpIds = new Set<number>((sig.getTypeParameters() ?? []).map((tp) => tp.id));
-      if (sig.parameters.length === 0) {
-        if (!sig.hasRestParameter) return undefined;
-        const rest = checker.getRestTypeOfSignature(sig);
-        if (!rest) return undefined;
-        const elem = getArrayElementType(rest, 0);
-        if (elem && effectiveRets.every((rt) => canAcceptReturnType(rt, elem, sigTpIds))) {
-          return undefined;
-        }
-        continue;
-      }
+      if (sig.parameters.length === 0) return undefined;
       const p0 = checker.getParameterType(sig, 0);
       if (p0 && effectiveRets.every((rt) => canAcceptReturnType(rt, p0, sigTpIds))) {
         return undefined;
@@ -1453,6 +1441,25 @@ function createTypeAnalyzer(host: TsProjectHost) {
     return false;
   };
 
+  const isOwnedStructType = (ty: Type): boolean => {
+    if (ty.isUnionType()) return false;
+    const aSym = ty.getAliasSymbol();
+    if (aSym?.name === "OwnedStruct" && aSym.declarations.some((d) => isTriadCorePath(d.path))) {
+      return true;
+    }
+    if ((ty.flags & (TypeFlags.Object | TypeFlags.Intersection)) !== 0) {
+      const m = checker.getPropertyOfType(ty, "__triadOwnedStruct");
+      return m !== undefined && m.declarations.some((d) => isTriadCorePath(d.path));
+    }
+    return false;
+  };
+
+  const isOwnedStructMetaProp = (prop: TsSymbol): boolean =>
+    prop.name === "__triadOwnedStruct" ||
+    prop.name === "dispose" ||
+    prop.name.startsWith("__@") ||
+    prop.name === "[Symbol.dispose]";
+
   const isSendType = makeCachedTypePredicate((root, seen, cache) => {
     const check = (t: Type): boolean => {
       const hit = cache.get(t.id);
@@ -1498,21 +1505,9 @@ function createTypeAnalyzer(host: TsProjectHost) {
         }
       }
 
-      const isOwnedStruct =
-        (t.flags & (TypeFlags.Object | TypeFlags.Intersection)) !== 0 &&
-        (() => {
-          const m = checker.getPropertyOfType(t, "__triadOwnedStruct");
-          return m !== undefined && m.declarations.some((d) => isTriadCorePath(d.path));
-        })();
-      if (isOwnedStruct) {
+      if (isOwnedStructType(t)) {
         for (const prop of checker.getPropertiesOfType(t)) {
-          if (
-            prop.name === "__triadOwnedStruct" ||
-            prop.name === "dispose" ||
-            prop.name.startsWith("__@")
-          ) {
-            continue;
-          }
+          if (isOwnedStructMetaProp(prop)) continue;
           const pt = safeGetTypeOfSymbol(prop);
           if (pt && !check(pt)) return false;
         }
@@ -1545,12 +1540,12 @@ function createTypeAnalyzer(host: TsProjectHost) {
 
       if (isCoreOwner && ownerSym.name === "Arena") return true;
       if (isCoreOwner && SEND_CORE_GENERIC_1.has(ownerSym.name)) {
-        const targs = t.isTypeReference() ? checker.getTypeArguments(t) : [];
-        return targs.length > 0 ? targs.every(check) : true;
+        const targs = t.isTypeReference() ? safeGetTypeArguments(t) : [];
+        return targs.length > 0 ? targs.every((ta) => ta === undefined || check(ta)) : true;
       }
       if (isCoreOwner && ownerSym.name === "Port") {
-        const targs = t.isTypeReference() ? checker.getTypeArguments(t) : [];
-        return targs.every((ta) => check(ta) && !typeIncludesUndefined(ta));
+        const targs = t.isTypeReference() ? safeGetTypeArguments(t) : [];
+        return targs.every((ta) => ta === undefined || (check(ta) && !typeIncludesUndefined(ta)));
       }
       if (isCoreAlias && aliasSym.name === "Result") {
         return t.getAliasTypeArguments().every(check);
@@ -1559,15 +1554,15 @@ function createTypeAnalyzer(host: TsProjectHost) {
       if (ownerSym && host.isPureDefaultLibrarySymbol(ownerSym)) {
         if (SEND_TYPED_ARRAY_NAMES.has(ownerSym.name)) return true;
         if (ownerSym.name === "Array" || ownerSym.name === "ReadonlyArray") {
-          const targs = t.isTypeReference() ? checker.getTypeArguments(t) : [];
-          return targs.every(check);
+          const targs = t.isTypeReference() ? safeGetTypeArguments(t) : [];
+          return targs.every((ta) => ta === undefined || check(ta));
         }
         return false;
       }
 
       if (checker.isTupleType(t) || checker.isArrayType(t)) {
-        const targs = t.isTypeReference() ? checker.getTypeArguments(t) : [];
-        return targs.every(check);
+        const targs = t.isTypeReference() ? safeGetTypeArguments(t) : [];
+        return targs.every((ta) => ta === undefined || check(ta));
       }
 
       // Reject all class instances (structuredClone strips prototypes, packTransferMessage only traverses plain records, and FakeSpawn shares class references).
@@ -1747,6 +1742,8 @@ function createTypeAnalyzer(host: TsProjectHost) {
     collectConstructorCapabilities,
     collectFunctionCapabilities,
     hasNonDeterministicSignature,
+    isOwnedStructType,
+    isOwnedStructMetaProp,
     isSendType,
     typeIncludesUndefined,
     getTypeAliasString,
