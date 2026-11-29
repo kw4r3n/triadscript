@@ -27,7 +27,7 @@ import {
   type MergedCSpec,
 } from "./cdecl.ts";
 import type { Diagnostic } from "./diagnostics.ts";
-import { INT_RANGES, type StrictType } from "./strict-types.ts";
+import { INT_RANGES } from "./strict-types.ts";
 import type { Node, SourceFile } from "./ts-host.ts";
 
 interface ProbeRes {
@@ -260,7 +260,7 @@ function checkMergedSpec(
         lo < 0n
           ? `(((__typeof__(+(${n})))-1 < 0) ? ((long long)(${n}) >= ${loC} && (long long)(${n}) <= ${hi}LL) : ((unsigned long long)(${n}) <= ${hiU}))`
           : `(((__typeof__(+(${n})))-1 < 0) ? ((long long)(${n}) >= 0 && (unsigned long long)(${n}) <= ${hiU}) : ((unsigned long long)(${n}) <= ${hiU}))`;
-      const extExpr = `(sizeof(${n}) <= sizeof(${ct}) && (((__typeof__(+(${n})))-1 < 0) == ((${ct})-1 < 0) || (sizeof(${n}) < sizeof(${ct}) && ((${ct})-1 < 0))))`;
+      const extExpr = `(sizeof(${n}) <= sizeof(${ct}) && (((__typeof__(${n}))-1 < 0) == ((${ct})-1 < 0) || (sizeof(${n}) < sizeof(${ct}) && ((${ct})-1 < 0))))`;
       check =
         `_Static_assert(TRIAD_IS_INT(+(${n})), "${n}");\n` +
         `_Static_assert(__builtin_constant_p(${n}) ? (${rangeExpr}) : (${extExpr}), "${n}");\n`;
@@ -405,7 +405,10 @@ export function runHeaderCheck(
     const hdrLines = [...new Set(headers)].map((h) => `#include <${h}>`).join("\n");
     const combPrelude = `#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n${hdrLines}\n`;
     const res = probeC(
-      `${combPrelude}_Static_assert(sizeof(${site.cname}) > 0 && sizeof(${site.cname}) <= 4294967295ULL, "${site.cname}");\n`,
+      `${combPrelude}` +
+        `typedef ${site.cname} __triad_sz_t;\n` +
+        `struct __triad_sz_chk { __triad_sz_t _f; };\n` +
+        `_Static_assert(sizeof(__triad_sz_t) > 0 && sizeof(__triad_sz_t) <= 4294967295ULL, "${site.cname}");\n`,
       combinedFlags,
     );
     if (!res.ok) {
@@ -423,9 +426,4 @@ export function runHeaderCheck(
   }
 
   return out;
-}
-
-/** Convenience: collects `StrictType`s from a spec's declarations for downstream consumers. */
-export function isProbeableCType(t: StrictType): boolean {
-  return isCAbiParamType(t);
 }

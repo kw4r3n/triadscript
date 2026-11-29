@@ -1,0 +1,687 @@
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { join, resolve } from "node:path";
+import { afterAll, afterEach, describe, expect, test } from "vitest";
+import { trap, type Arena, type Pool, type Vec } from "@triad/core";
+import { RT_KERNEL_SYMBOL, createHostAlloc } from "@triad/core/internal";
+import {
+  BUNDLED_CORE_ENTRY,
+  CONSUME_OWNED_STRUCT_SYMBOL,
+  LIVE_ALLOCS_SYMBOL,
+  LIVE_MANAGED_HANDLES_SYMBOL,
+  PACK_HANDLE_SYMBOL,
+  RECLAIM_RING_TOKEN_SYMBOL,
+  SET_ALLOC_BUDGET_SYMBOL,
+  UNPACK_HANDLE_SYMBOL,
+  WASM_CFLAGS,
+  WASM_LDFLAGS,
+  applyProvedChecksToIr,
+  checkFile,
+  clearHeaderCheckCache,
+  emitCCore,
+  emitNodeAddonC,
+  emitWasmBundle,
+  loadWasmModule,
+  lowerFileToIr,
+  proveFile,
+  proveIrModule,
+  shutdownSmt,
+} from "../src/index.ts";
+import type { IrFn, IrModule } from "../src/ir.ts";
+import { numT } from "../src/strict-types.ts";
+import { createTempDirFactory, expectTrapCode, hasClang } from "./helpers.ts";
+
+const makeTempDir = createTempDirFactory("triad-review-pc-");
+const req = createRequire(import.meta.url);
+const origPkgConfigPath = process.env.PKG_CONFIG_PATH;
+
+afterEach(() => {
+  if (origPkgConfigPath === undefined) delete process.env.PKG_CONFIG_PATH;
+  else process.env.PKG_CONFIG_PATH = origPkgConfigPath;
+  clearHeaderCheckCache();
+});
+
+afterAll(async () => {
+  await shutdownSmt();
+});
+
+function writeTsconfig(dir: string): void {
+  writeFileSync(
+    join(dir, "tsconfig.json"),
+    JSON.stringify(
+      {
+        compilerOptions: {
+          target: "ES2024",
+          lib: ["ES2024", "ESNext.Disposable"],
+          module: "NodeNext",
+          moduleResolution: "NodeNext",
+          strict: true,
+          noEmit: true,
+          noUncheckedIndexedAccess: true,
+          exactOptionalPropertyTypes: true,
+          allowImportingTsExtensions: true,
+          types: [],
+          paths: { "@triad/core": [BUNDLED_CORE_ENTRY] },
+        },
+        include: ["*.ts", "*.c.d.ts"],
+      },
+      null,
+      2,
+    ),
+  );
+}
+
+function makeFakeCPkg(
+  dir: string,
+  pkgName: string,
+  headerName: string,
+  headerBody: string,
+): { readonly pcDir: string } {
+  const incDir = join(dir, "include");
+  const pcDir = join(dir, "pkgconfig");
+  mkdirSync(incDir, { recursive: true });
+  mkdirSync(pcDir, { recursive: true });
+  writeFileSync(join(incDir, headerName), headerBody);
+  writeFileSync(
+    join(pcDir, `${pkgName}.pc`),
+    `Name: ${pkgName}\nDescription: test pkg\nVersion: 1.0.0\nCflags: -I${incDir}\nLibs:\n`,
+  );
+  return { pcDir };
+}
+
+function compileWasmAddon(dir: string, name: string, file: string) {
+  const lowered = lowerFileToIr(file);
+  expect(lowered.diagnostics).toEqual([]);
+  const ir = lowered.ir!;
+  const bundle = emitWasmBundle(ir);
+  const srcPath = join(dir, `${name}.c`);
+  const objPath = join(dir, `${name}.o`);
+  const wasmPath = join(dir, `${name}.wasm`);
+  writeFileSync(srcPath, bundle.code);
+  execFileSync("clang", [...WASM_CFLAGS, "-c", srcPath, "-o", objPath], { stdio: "pipe" });
+  execFileSync("wasm-ld", [...WASM_LDFLAGS, objPath, "-o", wasmPath], { stdio: "pipe" });
+  return loadWasmModule(wasmPath, bundle.schema);
+}
+
+function compileNapiAddon(dir: string, name: string, file: string) {
+  const inc = resolve(process.execPath, "../../include/node");
+  if (!existsSync(join(inc, "node_api.h"))) {
+    throw new Error(`Node-API headers not found at ${inc}`);
+  }
+  const lowered = lowerFileToIr(file);
+  expect(lowered.diagnostics).toEqual([]);
+  const cSrc = emitNodeAddonC(lowered.ir!);
+  const srcPath = join(dir, `${name}.c`);
+  const outPath = join(dir, `${name}.node`);
+  writeFileSync(srcPath, cSrc);
+  const compiler = hasClang() ? "clang" : process.env.CC || "cc";
+  execFileSync(
+    compiler,
+    ["-std=gnu11", "-O2", "-shared", "-fPIC", `-I${inc}`, srcPath, "-o", outPath, "-lm"],
+    { stdio: "pipe" },
+  );
+  return req(outPath) as {
+    createInstance(opts?: { trap?: typeof trap }): Record<PropertyKey, (...a: unknown[]) => unknown>;
+  };
+}
+
+describe("Codegen & Prover review regressions", () => {
+  test("4.1.1 mutated non-Mut callee param in ensures is NOT falsely proved at call site", async () => {
+    const dir = makeTempDir("triad-411-");
+    writeTsconfig(dir);
+    const file = join(dir, "mut_param.ts");
+    writeFileSync(
+      file,
+      `import { divTrunc, ensures, i32, type i32 as I32 } from "@triad/core";
+
+function mutateParam(x: I32): I32 {
+  "use rt";
+  ensures((r: I32) => r === x + i32(1));
+  x = i32(-1);
+  return i32(0);
+}
+
+export function caller(): I32 {
+  "use rt";
+  const r = mutateParam(i32(1));
+  return divTrunc(i32(10), r);
+}
+`,
+    );
+
+    const res = await proveFile(file, { cache: false });
+    const callerRes = res.functions.find((f) => f.fn === "caller");
+    expect(callerRes).toBeDefined();
+    const divObl = callerRes!.obligations.find((o) => o.kind === "T007");
+    expect(divObl).toBeDefined();
+    expect(divObl!.status).not.toBe("proved");
+
+    const ir = lowerFileToIr(file).ir!;
+    const pr = await proveIrModule(ir, { cache: false });
+    const applied = applyProvedChecksToIr(ir, pr.proved);
+    const irCaller = applied.ir.fns.find((f) => f.sourceName === "caller")!;
+    const retStmt = irCaller.body.find((s) => s.k === "return");
+    expect(retStmt?.k === "return" && retStmt.value?.k === "bin" && retStmt.value.checked).toBe(true);
+  });
+
+  test("4.1.2 dead-branch bitwise in ensures does NOT poison caller state to falsely prove divTrunc(10, 0)", async () => {
+    const dir = makeTempDir("triad-412-");
+    writeTsconfig(dir);
+    const file = join(dir, "dead_bit.ts");
+    writeFileSync(
+      file,
+      `import { divTrunc, ensures, i32, u32, type i32 as I32, type u32 as U32 } from "@triad/core";
+
+function deadBitwiseCallee(x: U32, y: U32): U32 {
+  "use rt";
+  ensures((_r: U32) => (x === u32(0) ? true : ((x - u32(1)) & y) <= y));
+  return u32(1);
+}
+
+export function callerDeadBitwise(y: U32): I32 {
+  "use rt";
+  void deadBitwiseCallee(u32(0), y);
+  return divTrunc(i32(10), i32(0));
+}
+
+export function deadArmInBody(x: U32, y: U32): I32 {
+  "use rt";
+  if (x === u32(0) && x === u32(1)) {
+    const _b = x & y;
+    void _b;
+  }
+  return divTrunc(i32(10), i32(0));
+}
+`,
+    );
+
+    const res = await proveFile(file, { cache: false });
+    const callerRes = res.functions.find((f) => f.fn === "callerDeadBitwise");
+    expect(callerRes).toBeDefined();
+    const divObl = callerRes!.obligations.find((o) => o.kind === "T007");
+    expect(divObl?.status).not.toBe("proved");
+    expect(divObl?.status).toBe("unknown");
+
+    const bodyRes = res.functions.find((f) => f.fn === "deadArmInBody");
+    expect(bodyRes?.obligations.find((o) => o.kind === "T007")?.status).toBe("failed");
+  });
+
+  test("4.1.3 contracts with panic / pool.get / trapping callees are NOT stripped and retain RT trap sites", async () => {
+    const dir = makeTempDir("triad-413-");
+    writeTsconfig(dir);
+    const file = join(dir, "contract_traps.ts");
+    writeFileSync(
+      file,
+      `import {
+  ensures,
+  i32,
+  invariant,
+  panic,
+  requires,
+  type Handle,
+  type Pool,
+  type Ref,
+  type i32 as I32,
+} from "@triad/core";
+
+export function poolGetInContracts(p: Ref<Pool<I32>>, h: Handle<I32>, n: I32): I32 {
+  "use rt";
+  ensures((_r: I32) => p.get(h) >= i32(0) || true);
+  let i = i32(0);
+  while (i < n) {
+    invariant(p.get(h) >= i32(0) || true);
+    i = i + i32(1);
+  }
+  return i;
+}
+
+function trappingInner(x: I32): I32 {
+  "use rt";
+  if (x < i32(0)) panic("inner trap");
+  return x;
+}
+
+function trappingMiddle(x: I32): I32 {
+  "use rt";
+  return trappingInner(x);
+}
+
+function privateReqWithTrap(x: I32): I32 {
+  "use rt";
+  requires(trappingMiddle(x) >= i32(0) || true);
+  return x;
+}
+
+export function callerOfTrapping(x: I32): I32 {
+  "use rt";
+  ensures((r: I32) => trappingMiddle(r) >= i32(0) || true);
+  return privateReqWithTrap(x);
+}
+`,
+    );
+
+    const lowered = lowerFileToIr(file);
+    expect(lowered.diagnostics).toEqual([]);
+    const ir = lowered.ir!;
+    const pr = await proveIrModule(ir, { cache: false });
+
+    const poolFn = pr.functions.find((f) => f.fn === "poolGetInContracts")!;
+    expect(poolFn.remainingRtTrapSites?.some((s) => s.code === "T005")).toBe(true);
+    expect(poolFn.remainingRtTrapSites?.some((s) => s.code === "T010")).toBe(true);
+    expect(poolFn.remainingRtTrapSites?.some((s) => s.code === "T011")).toBe(true);
+
+    const privReqFn = pr.functions.find((f) => f.fn === "privateReqWithTrap")!;
+    expect(pr.proved.provedPrivateRequires.has("privateReqWithTrap")).toBe(false);
+    expect(privReqFn.remainingRtTrapSites?.some((s) => s.code === "T004")).toBe(true);
+
+    const callerFn = pr.functions.find((f) => f.fn === "callerOfTrapping")!;
+    expect(callerFn.remainingRtTrapSites?.some((s) => s.code === "T005")).toBe(true);
+
+    const applied = applyProvedChecksToIr(ir, pr.proved);
+    for (const fnName of ["poolGetInContracts", "callerOfTrapping"]) {
+      const fn = applied.ir.fns.find((f) => f.sourceName === fnName)!;
+      expect(fn.ensures.every((e) => e.checked !== false)).toBe(true);
+    }
+    const cCode = emitCCore(applied.ir);
+    expect(cCode).toContain("trappingInner");
+
+    // Cache hit pass must preserve the exact same contract-trap protection & remainingRtTrapSites
+    const cacheFile = join(dir, ".triad-cache", "prove.json");
+    const missRun = await proveIrModule(ir, { cache: true, cacheFile });
+    const hitRun = await proveIrModule(ir, { cache: true, cacheFile });
+    expect(hitRun.functions.every((f) => f.cached)).toBe(true);
+    expect(hitRun.proved.provedPrivateRequires.has("privateReqWithTrap")).toBe(false);
+    expect(hitRun.functions.find((f) => f.fn === "callerOfTrapping")!.remainingRtTrapSites).toEqual(
+      missRun.functions.find((f) => f.fn === "callerOfTrapping")!.remainingRtTrapSites,
+    );
+
+    // Synthetic IR: direct `panic` inside `ensures` / `invariant` must fail T005/T010 and keep checks
+    const i32Ty = numT("i32");
+    const pos = { line: 1, col: 1 };
+    const xSlot = { id: 1, name: "x", ty: i32Ty, isParam: true };
+    const rSlot = { id: 2, name: "r", ty: i32Ty, isParam: false };
+    const panicExpr = { k: "panic", ty: { k: "bool" }, message: "boom", pos } as const;
+    const panicIrFn: IrFn = {
+      name: "synth_panic_contract",
+      sourceName: "synth_panic_contract",
+      file,
+      layer: "rt",
+      unsafe: false,
+      externallyCallable: true,
+      params: [xSlot],
+      ret: i32Ty,
+      slots: [xSlot, rSlot],
+      ownedSlots: [],
+      ensures: [
+        {
+          pos,
+          resultSlot: 2,
+          body: [{ k: "return", value: panicExpr, drops: [] }],
+          checked: true,
+        },
+      ],
+      body: [{ k: "return", value: { k: "var", slot: 1, ty: i32Ty }, drops: [] }],
+    };
+    const synthMod: IrModule = {
+      fns: [panicIrFn],
+      fileExports: new Map(),
+      irNameByKey: new Map(),
+    };
+    const synthPr = await proveIrModule(synthMod, { cache: false });
+    const synthRes = synthPr.functions[0]!;
+    expect(synthRes.summary.failed).toBeGreaterThanOrEqual(1);
+    expect(synthRes.remainingRtTrapSites?.some((s) => s.code === "T005")).toBe(true);
+    expect(synthRes.remainingRtTrapSites?.some((s) => s.code === "T006")).toBe(true);
+    const synthApplied = applyProvedChecksToIr(synthMod, synthPr.proved);
+    expect(synthApplied.ir.fns[0]!.ensures[0]!.checked).not.toBe(false);
+  });
+
+  test("4.2.1 inexact callee contract propagates pathExact=false into caller (demoting impossible check to unknown)", async () => {
+    const dir = makeTempDir("triad-421-");
+    writeTsconfig(dir);
+    const file = join(dir, "inexact_contract.ts");
+    writeFileSync(
+      file,
+      `import { divTrunc, ensures, i32, type i32 as I32 } from "@triad/core";
+
+function helperMut(x: I32): I32 {
+  "use rt";
+  ensures((_r: I32) => x === i32(1));
+  x = i32(1);
+  return x;
+}
+
+export function callerInexact(): I32 {
+  "use rt";
+  void helperMut(i32(0));
+  return divTrunc(i32(10), i32(0));
+}
+`,
+    );
+
+    const res = await proveFile(file, { cache: false });
+    const callerRes = res.functions.find((f) => f.fn === "callerInexact");
+    expect(callerRes).toBeDefined();
+    const divObl = callerRes!.obligations.find((o) => o.kind === "T007");
+    expect(divObl).toBeDefined();
+    expect(divObl!.status).toBe("unknown");
+    expect(divObl!.counterexample).toBeUndefined();
+  });
+
+  test("3.1 & 3.5 headercheck validates unsigned const without + promotion and rejects void/printf/SEEK_SET in Ptr.sizeOf", () => {
+    const dir = makeTempDir("triad-31-35-hc-");
+    const pkg = makeFakeCPkg(
+      dir,
+      "triad_hdr_rev",
+      "hdr_rev.h",
+      `#ifndef HDR_REV_H
+#define HDR_REV_H
+#include <stdint.h>
+#include <stdio.h>
+extern const uint8_t EXT_U8;
+#endif
+`,
+    );
+    process.env.PKG_CONFIG_PATH = pkg.pcDir;
+
+    // Valid u8 declaration + bad Ptr.sizeOf sites (tested together so spec stays ok and sizeOf probes run)
+    const okDir = join(dir, "ok");
+    mkdirSync(okDir);
+    writeTsconfig(okDir);
+    writeFileSync(
+      join(okDir, "ok.c.d.ts"),
+      `declare module "c:triad_hdr_rev:hdr_rev.h" {
+  import type { u8 } from "@triad/core";
+  export const EXT_U8: u8;
+}
+`,
+    );
+    const okApp = join(okDir, "app.ts");
+    writeFileSync(
+      okApp,
+      `import { EXT_U8 } from "c:triad_hdr_rev:hdr_rev.h";
+import type { u8 } from "@triad/core";
+export function getExt(): u8 { "use owned"; "use unsafe"; return EXT_U8; }
+`,
+    );
+    expect(checkFile(okApp).diagnostics.filter((d) => d.code === "E2009")).toEqual([]);
+
+    const szApp = join(okDir, "bad_sizeof.ts");
+    writeFileSync(
+      szApp,
+      `import { Ptr, type CType, type u8, type usize } from "@triad/core";
+import { EXT_U8 } from "c:triad_hdr_rev:hdr_rev.h";
+export function getExt(): u8 { "use owned"; "use unsafe"; return EXT_U8; }
+export function szVoid(): usize { "use owned"; return Ptr.sizeOf<CType<"void">>(); }
+export function szPrintf(): usize { "use owned"; return Ptr.sizeOf<CType<"printf">>(); }
+export function szSeek(): usize { "use owned"; return Ptr.sizeOf<CType<"SEEK_SET">>(); }
+`,
+    );
+    const szE2009 = checkFile(szApp).diagnostics.filter((d) => d.code === "E2009");
+    expect(szE2009.some((d) => d.message.includes("'void'"))).toBe(true);
+    expect(szE2009.some((d) => d.message.includes("'printf'"))).toBe(true);
+    expect(szE2009.some((d) => d.message.includes("'SEEK_SET'"))).toBe(true);
+
+    // Invalid i8 declaration (would pass if signedness probe had `+`)
+    const badDir = join(dir, "bad");
+    mkdirSync(badDir);
+    writeTsconfig(badDir);
+    writeFileSync(
+      join(badDir, "bad.c.d.ts"),
+      `declare module "c:triad_hdr_rev:hdr_rev.h" {
+  import type { i8 } from "@triad/core";
+  export const EXT_U8: i8;
+}
+`,
+    );
+    const badApp = join(badDir, "app.ts");
+    writeFileSync(
+      badApp,
+      `import type { i8 } from "@triad/core";
+import { EXT_U8 } from "c:triad_hdr_rev:hdr_rev.h";
+export function badConst(): i8 { "use owned"; "use unsafe"; return EXT_U8; }
+`,
+    );
+    const badE2009 = checkFile(badApp).diagnostics.filter((d) => d.code === "E2009");
+    expect(badE2009.some((d) => d.message.includes("EXT_U8"))).toBe(true);
+  });
+
+  test("3.2, 3.3, 3.4 Wasm unpackPayload overflow/non-u32 traps, prototype/NUL classKey & rtKernel rejection, and SAB Ring claim/reclaim guards", () => {
+    const dir = makeTempDir("triad-3234-wasm-");
+    writeTsconfig(dir);
+    const tsFile = join(dir, "wasm_hard.ts");
+    writeFileSync(
+      tsFile,
+      `import {
+  Arena,
+  OwnedStruct,
+  Pool,
+  Ring,
+  Vec,
+  f32,
+  i32,
+  rtAudioKernel,
+  usize,
+  type Alloc,
+  type Arena as ArenaT,
+  type Mut,
+  type Pool as PoolT,
+  type RingPair,
+  type Slice,
+} from "@triad/core";
+
+export function makeVec(alloc: Alloc): Vec<i32> {
+  "use owned";
+  return Vec.filled<i32>(alloc, usize(2), i32(7));
+}
+export function makePool(alloc: Alloc): PoolT<i32> {
+  "use owned";
+  return Pool.create<i32>(alloc, usize(4));
+}
+export function makeArena(alloc: Alloc): ArenaT {
+  "use owned";
+  return Arena.create(alloc, usize(64));
+}
+export function makeBox(): OwnedStruct<{ x: i32 }> {
+  "use owned";
+  return OwnedStruct.create<{ x: i32 }>({ x: i32(5) });
+}
+export function makePair(alloc: Alloc): RingPair<i32> {
+  "use owned";
+  return Ring.create<i32>(alloc, usize(4));
+}
+function renderFn(_st: Mut<Vec<f32>>, _out: Mut<Slice<f32>>, _frames: usize): void {
+  "use rt";
+}
+export function mkF32Vec(alloc: Alloc): Vec<f32> {
+  "use owned";
+  return Vec.filled<f32>(alloc, usize(1), f32(0));
+}
+export const k = rtAudioKernel(renderFn);
+`,
+    );
+
+    const addon = compileWasmAddon(dir, "wasm_hard", tsFile);
+    const inst = addon.createInstance({ trap }) as Record<PropertyKey, (...a: unknown[]) => unknown>;
+    const instB = addon.createInstance({ trap }) as Record<PropertyKey, (...a: unknown[]) => unknown>;
+    const alloc = createHostAlloc();
+
+    // 3.3: prototype key "toString" and NUL byte in classKey / rtKernel rejected
+    expectTrapCode(() => inst[UNPACK_HANDLE_SYMBOL]!({ classKey: "toString" }), "T003");
+    const box = inst.makeBox!();
+    const boxTok = inst[PACK_HANDLE_SYMBOL]!(box, []) as { classKey: string };
+    expectTrapCode(() => inst[UNPACK_HANDLE_SYMBOL]!({ ...boxTok, classKey: `${boxTok.classKey}\0x` }), "T003");
+    expectTrapCode(() => inst[RT_KERNEL_SYMBOL]!("__proto__"), "T006");
+    expectTrapCode(() => inst[RT_KERNEL_SYMBOL]!("constructor\0"), "T006");
+
+    // 3.2: unpackPayload validates u32 and checks nbytes >= 2^32
+    const v = inst.makeVec!(alloc) as Vec<number>;
+    const vTok = inst[PACK_HANDLE_SYMBOL]!(v, []) as Record<string, unknown>;
+    expectTrapCode(() => inst[UNPACK_HANDLE_SYMBOL]!({ ...vTok, len: 0x4000_0000 }), "T006");
+    expectTrapCode(() => inst[UNPACK_HANDLE_SYMBOL]!({ ...vTok, len: -1 }), "T003");
+    expectTrapCode(() => inst[UNPACK_HANDLE_SYMBOL]!({ ...vTok, cap: 1.5 }), "T003");
+    const vOk = inst[UNPACK_HANDLE_SYMBOL]!(vTok) as Vec<number>;
+    vOk.dispose();
+
+    const p = inst.makePool!(alloc) as Pool<number>;
+    const pTok = inst[PACK_HANDLE_SYMBOL]!(p, []) as Record<string, unknown>;
+    expectTrapCode(() => inst[UNPACK_HANDLE_SYMBOL]!({ ...pTok, freeTop: -1 }), "T003");
+    const pOk = inst[UNPACK_HANDLE_SYMBOL]!(pTok) as Pool<number>;
+    pOk.dispose();
+
+    const a = inst.makeArena!(alloc) as Arena;
+    const aTok = inst[PACK_HANDLE_SYMBOL]!(a, []) as Record<string, unknown>;
+    expectTrapCode(() => inst[UNPACK_HANDLE_SYMBOL]!({ ...aTok, cap: 0xffff_fffe }), "T006");
+    expectTrapCode(() => inst[UNPACK_HANDLE_SYMBOL]!({ ...aTok, offset: 0x1_0000_0000 }), "T003");
+    const aOk = inst[UNPACK_HANDLE_SYMBOL]!(aTok) as Arena;
+    aOk.dispose();
+
+    // 3.2: renderBoxState samples > 0x3fffffff overflow guard
+    const kern = inst[RT_KERNEL_SYMBOL]!("renderFn") as {
+      init(s: unknown): { render(out: Float32Array, frames: number): void; free(): void };
+    };
+    const stVec = inst.mkF32Vec!(alloc);
+    const rtBox = kern.init(stVec);
+    const hugeOut = new Float32Array(0);
+    Object.defineProperty(hugeOut, "length", { value: 0x4000_0000 });
+    expectTrapCode(() => rtBox.render(hugeOut, 0), "T006");
+    rtBox.free();
+
+    // 3.4: SAB Ring double-unpack and post-unpack/double reclaim guards
+    const pair1 = inst.makePair!(alloc);
+    const { tx: tx1, rx: rx1 } = inst[CONSUME_OWNED_STRUCT_SYMBOL]!(pair1) as {
+      tx: { dispose(): void };
+      rx: unknown;
+    };
+    const rxTok = inst[PACK_HANDLE_SYMBOL]!(rx1, []) as { sab: SharedArrayBuffer } & Record<string, unknown>;
+    const ctrl1 = new Int32Array(rxTok.sab, 0, 36);
+    expect(Atomics.load(ctrl1, 32)).toBe(2);
+    const rxUnpacked = instB[UNPACK_HANDLE_SYMBOL]!(rxTok) as { dispose(): void };
+    // Second unpack of same SAB rx token must fail
+    expectTrapCode(() => instB[UNPACK_HANDLE_SYMBOL]!(rxTok), "T003");
+    // Reclaiming already-unpacked SAB rx token must be ignored and must NOT decrement refcount
+    inst[RECLAIM_RING_TOKEN_SYMBOL]!(rxTok);
+    expect(Atomics.load(ctrl1, 32)).toBe(2);
+    rxUnpacked.dispose();
+    expect(Atomics.load(ctrl1, 32)).toBe(1);
+    tx1.dispose();
+    expect(Atomics.load(ctrl1, 32)).toBe(0);
+
+    // Reclaiming an unclaimed token twice: second attempt must NOT decrement refcount again
+    const pair2 = inst.makePair!(alloc);
+    const { tx: tx2, rx: rx2 } = inst[CONSUME_OWNED_STRUCT_SYMBOL]!(pair2) as {
+      tx: { dispose(): void };
+      rx: unknown;
+    };
+    const rx2Tok = inst[PACK_HANDLE_SYMBOL]!(rx2, []) as { sab: SharedArrayBuffer } & Record<string, unknown>;
+    const ctrl2 = new Int32Array(rx2Tok.sab, 0, 36);
+    inst[RECLAIM_RING_TOKEN_SYMBOL]!(rx2Tok);
+    expect(Atomics.load(ctrl2, 32)).toBe(1);
+    inst[RECLAIM_RING_TOKEN_SYMBOL]!(rx2Tok);
+    expect(Atomics.load(ctrl2, 32)).toBe(1);
+    expectTrapCode(() => instB[UNPACK_HANDLE_SYMBOL]!(rx2Tok), "T003");
+    tx2.dispose();
+    expect(Atomics.load(ctrl2, 32)).toBe(0);
+
+    expect(inst[LIVE_ALLOCS_SYMBOL]!()).toBe(0);
+    expect(instB[LIVE_ALLOCS_SYMBOL]!()).toBe(0);
+    expect(inst[LIVE_MANAGED_HANDLES_SYMBOL]!()).toBe(0);
+
+    // 3.8: setAllocBudget clamps NaN/Infinity/out-of-range doubles without RangeError or UB
+    const prevBudget = inst[SET_ALLOC_BUDGET_SYMBOL]!(Number.NaN, 1e30, false) as {
+      prevLiveLimit: number;
+      prevTotalLimit: number;
+      prevForbidAny: boolean;
+    };
+    const nextBudget = inst[SET_ALLOC_BUDGET_SYMBOL]!(-1e30, Number.POSITIVE_INFINITY, false) as {
+      prevLiveLimit: number;
+      prevTotalLimit: number;
+      prevForbidAny: boolean;
+    };
+    expect(nextBudget.prevLiveLimit).toBe(prevBudget.prevLiveLimit);
+    expect(nextBudget.prevTotalLimit).toBeGreaterThan(0);
+    inst[SET_ALLOC_BUDGET_SYMBOL]!(prevBudget.prevLiveLimit, prevBudget.prevTotalLimit, prevBudget.prevForbidAny);
+  });
+
+  test("3.3 & 3.7 N-API exact-length/NUL rejection and frozen Ring token unpack/reclaim without pending JS exception", () => {
+    const dir = makeTempDir("triad-3337-napi-");
+    writeTsconfig(dir);
+    const tsFile = join(dir, "napi_hard.ts");
+    writeFileSync(
+      tsFile,
+      `import { OwnedStruct, Ring, i32, rtAudioKernel, usize, type Alloc, type Mut, type RingPair, type Slice, type f32 } from "@triad/core";
+
+export function makeBox(): OwnedStruct<{ x: i32 }> {
+  "use owned";
+  return OwnedStruct.create<{ x: i32 }>({ x: i32(1) });
+}
+export function makePair(alloc: Alloc): RingPair<i32> {
+  "use owned";
+  return Ring.create<i32>(alloc, usize(4));
+}
+function napiKern(_st: Mut<OwnedStruct<{ x: i32 }>>, _out: Mut<Slice<f32>>, _frames: usize): void {
+  "use rt";
+}
+export const k = rtAudioKernel(napiKern);
+`,
+    );
+
+    const addon = compileNapiAddon(dir, "napi_hard", tsFile);
+    const inst = addon.createInstance({ trap });
+    const instB = addon.createInstance({ trap });
+    const alloc = createHostAlloc();
+
+    // 3.3: NUL-byte in classKey and kernelId must be rejected cleanly
+    const box = inst.makeBox!();
+    const boxTok = inst[PACK_HANDLE_SYMBOL]!(box, []) as { classKey: string };
+    expectTrapCode(() => inst[UNPACK_HANDLE_SYMBOL]!({ ...boxTok, classKey: `${boxTok.classKey}\0trailing` }), "T003");
+    expectTrapCode(() => inst[RT_KERNEL_SYMBOL]!("napiKern\0extra"), "T006");
+    expectTrapCode(() => inst[RT_KERNEL_SYMBOL]!("x".repeat(512)), "T006");
+
+    // 3.7: frozen Ring token unpack & reclaim must clear napi_set_named_property error before continuing
+    const pair1 = inst.makePair!(alloc);
+    const { tx: tx1, rx: rx1 } = inst[CONSUME_OWNED_STRUCT_SYMBOL]!(pair1) as {
+      tx: { dispose(): void };
+      rx: unknown;
+    };
+    const rxTok1 = Object.freeze(inst[PACK_HANDLE_SYMBOL]!(rx1, []) as Record<string, unknown>);
+    const rxB = instB[UNPACK_HANDLE_SYMBOL]!(rxTok1) as { dispose(): void };
+    rxB.dispose();
+    tx1.dispose();
+
+    const pair2 = inst.makePair!(alloc);
+    const { tx: tx2, rx: rx2 } = inst[CONSUME_OWNED_STRUCT_SYMBOL]!(pair2) as {
+      tx: { dispose(): void };
+      rx: unknown;
+    };
+    const rxTok2 = Object.freeze(inst[PACK_HANDLE_SYMBOL]!(rx2, []) as Record<string, unknown>);
+    inst[RECLAIM_RING_TOKEN_SYMBOL]!(rxTok2);
+    tx2.dispose();
+
+    // 3.8: N-API setAllocBudget clamps NaN/Infinity/out-of-range doubles cleanly (no signed-overflow UB)
+    const prevNapiBudget = inst[SET_ALLOC_BUDGET_SYMBOL]!(Number.NaN, 1e30, false) as {
+      prevLiveLimit: number;
+      prevTotalLimit: number;
+      prevForbidAny: boolean;
+    };
+    const nextNapiBudget = inst[SET_ALLOC_BUDGET_SYMBOL]!(-1e30, Number.POSITIVE_INFINITY, false) as {
+      prevLiveLimit: number;
+      prevTotalLimit: number;
+      prevForbidAny: boolean;
+    };
+    expect(nextNapiBudget.prevLiveLimit).toBe(prevNapiBudget.prevLiveLimit);
+    expect(nextNapiBudget.prevTotalLimit).toBeGreaterThan(0);
+    inst[SET_ALLOC_BUDGET_SYMBOL]!(
+      prevNapiBudget.prevLiveLimit,
+      prevNapiBudget.prevTotalLimit,
+      prevNapiBudget.prevForbidAny,
+    );
+
+    // Ensure no lingering pending JS exception breaks subsequent N-API calls
+    const okBox = inst.makeBox!() as { dispose(): void };
+    okBox.dispose();
+    expect(inst[LIVE_ALLOCS_SYMBOL]!()).toBe(0);
+    expect(instB[LIVE_ALLOCS_SYMBOL]!()).toBe(0);
+  });
+});

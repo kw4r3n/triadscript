@@ -451,7 +451,7 @@ function isVoidOrNever(t: StrictType): boolean {
  * Returns true iff `e` is a side-effect-free constant whose valid C/Wasm representation is all-bits-zero.
  * Deliberately rejects `-0.0` (sign bit 1), `Result` (`tag != 0`), and `taggedUnion` (`tag != 0`).
  */
-export function isAllBitsZeroIrExpr(e: IrExpr): boolean {
+function isAllBitsZeroIrExpr(e: IrExpr): boolean {
   switch (e.k) {
     case "lit":
       switch (e.ty.k) {
@@ -605,6 +605,20 @@ function someIrExpr(e: IrExpr, pred: (node: IrExpr) => boolean): boolean {
   }
 }
 
+function invariantsHaveExpr(
+  invs: readonly IrLoopInvariant[] | undefined,
+  pred: (node: IrExpr) => boolean,
+): boolean {
+  return (
+    invs !== undefined &&
+    invs.some(
+      (inv) =>
+        (inv.pre !== undefined && inv.pre.some((st) => someIrStmtExpr(st, pred))) ||
+        someIrExpr(inv.cond, pred),
+    )
+  );
+}
+
 function someIrStmtExpr(s: IrStmt, pred: (node: IrExpr) => boolean): boolean {
   switch (s.k) {
     case "drop":
@@ -651,9 +665,14 @@ function someIrStmtExpr(s: IrStmt, pred: (node: IrExpr) => boolean): boolean {
         (s.else !== undefined && s.else.some((st) => someIrStmtExpr(st, pred)))
       );
     case "while":
-      return someIrExpr(s.cond, pred) || s.body.some((st) => someIrStmtExpr(st, pred));
+      return (
+        someIrExpr(s.cond, pred) ||
+        invariantsHaveExpr(s.invariants, pred) ||
+        s.body.some((st) => someIrStmtExpr(st, pred))
+      );
     case "doWhile":
       return (
+        invariantsHaveExpr(s.invariants, pred) ||
         s.body.some((st) => someIrStmtExpr(st, pred)) ||
         (s.condPre !== undefined && s.condPre.some((st) => someIrStmtExpr(st, pred))) ||
         someIrExpr(s.cond, pred)
@@ -662,6 +681,7 @@ function someIrStmtExpr(s: IrStmt, pred: (node: IrExpr) => boolean): boolean {
       return (
         (s.init !== undefined && s.init.some((st) => someIrStmtExpr(st, pred))) ||
         (s.cond !== undefined && someIrExpr(s.cond, pred)) ||
+        invariantsHaveExpr(s.invariants, pred) ||
         (s.step !== undefined && s.step.some((st) => someIrStmtExpr(st, pred))) ||
         s.body.some((st) => someIrStmtExpr(st, pred))
       );
@@ -2444,52 +2464,100 @@ class FnEmitter {
     }
   }
 
+  private emitResourceCleanup(
+    out: string[],
+    indent: string,
+    res: {
+      readonly slot: IrSlotId;
+      readonly valTy: StrictType;
+      readonly ctxTy?: StrictType;
+      readonly cleanupFn: string;
+    },
+    unwind: boolean,
+  ): void {
+    const rv = this.tmp(unwind ? "crv" : "rv");
+    const cd = this.tmp("cd");
+    const sl = this.tmp("sl");
+    out.push(`${indent}if (s_${res.slot}.active) {`);
+    out.push(`${indent}  s_${res.slot}.active = false;`);
+    out.push(`${indent}  ${this.reg.cValType(res.valTy)} ${rv} = s_${res.slot}.val;`);
+    out.push(`${indent}  triad_memset(&s_${res.slot}.val, 0, sizeof(s_${res.slot}.val));`);
+    let rc = "";
+    if (res.ctxTy) {
+      rc = this.tmp(unwind ? "crc" : "rc");
+      out.push(`${indent}  ${this.reg.cValType(res.ctxTy)} ${rc} = s_${res.slot}.ctx;`);
+      out.push(`${indent}  triad_memset(&s_${res.slot}.ctx, 0, sizeof(s_${res.slot}.ctx));`);
+    }
+    let tc = "";
+    let tl = "";
+    let tcol = "";
+    let tm = "";
+    let tf = "";
+    if (unwind) {
+      tc = this.tmp("tc");
+      tl = this.tmp("tl");
+      tcol = this.tmp("tcol");
+      tm = this.tmp("tm");
+      tf = this.tmp("tf");
+      out.push(
+        `${indent}  int32_t ${tc} = ctx->trap_code;`,
+        `${indent}  int32_t ${tl} = ctx->trap_line;`,
+        `${indent}  int32_t ${tcol} = ctx->trap_col;`,
+        `${indent}  const char *${tm} = ctx->trap_msg;`,
+        `${indent}  const char *${tf} = ctx->trap_file;`,
+        `${indent}  triad_clear_trap(ctx);`,
+      );
+    }
+    // Grant bounded call-depth/stack headroom once at top-level cleanup entry so normal-exit/unwind
+    // Resource cleanup at call_depth == TRIAD_MAX_CALL_DEPTH still runs while recursive cleanups still trap T006.
+    out.push(`${indent}  uint32_t ${cd} = ctx->call_depth;`);
+    out.push(`${indent}  uintptr_t ${sl} = ctx->stack_limit;`);
+    out.push(`${indent}  if (ctx->cleanup_depth == 0u) {`);
+    out.push(`${indent}    if (ctx->call_depth > TRIAD_MAX_CALL_DEPTH - 256u) ctx->call_depth = TRIAD_MAX_CALL_DEPTH - 256u;`);
+    out.push(`${indent}    if (ctx->stack_limit > ctx->stack_base) ctx->stack_limit = ctx->stack_base + (ctx->stack_limit - ctx->stack_base) / 2u;`);
+    out.push(`${indent}  }`);
+    let msl = "";
+    if (this.mutateEnabled) {
+      msl = this.tmp("msl");
+      out.push("#if defined(TRIAD_MUTATE) && TRIAD_MUTATE");
+      out.push(`${indent}  uint64_t ${msl} = triad_mut_grant_cleanup_headroom(ctx);`);
+      out.push("#endif");
+    }
+    out.push(`${indent}  ctx->cleanup_depth++;`);
+    if (unwind) out.push(`${indent}  ctx->unwinding++;`);
+    if (res.ctxTy) {
+      out.push(`${indent}  ${cFnName(res.cleanupFn)}(ctx, ${rc}, ${rv});`);
+    } else {
+      out.push(`${indent}  ${cFnName(res.cleanupFn)}(ctx, ${rv});`);
+    }
+    if (unwind) out.push(`${indent}  ctx->unwinding--;`);
+    out.push(`${indent}  ctx->cleanup_depth--;`);
+    if (this.mutateEnabled) {
+      out.push("#if defined(TRIAD_MUTATE) && TRIAD_MUTATE");
+      out.push(`${indent}  ctx->mut_step_limit = ${msl};`);
+      out.push("#endif");
+    }
+    out.push(`${indent}  ctx->call_depth = ${cd};`);
+    out.push(`${indent}  ctx->stack_limit = ${sl};`);
+    if (unwind) {
+      out.push(
+        `${indent}  if (${tc}) {`,
+        `${indent}    ctx->trap_code = ${tc};`,
+        `${indent}    ctx->trap_line = ${tl};`,
+        `${indent}    ctx->trap_col = ${tcol};`,
+        `${indent}    ctx->trap_msg = ${tm};`,
+        `${indent}    ctx->trap_file = ${tf};`,
+        `${indent}  }`,
+      );
+    } else {
+      this.emitTrapCheck(out, indent + "  ");
+    }
+    out.push(`${indent}}`);
+  }
+
   private emitDrop(d: IrDropStmt, out: string[], indent: string): void {
     if (d.k === "resourceDrop") {
-      const rv = this.tmp("rv");
-      const cd = this.tmp("cd");
-      const sl = this.tmp("sl");
-      out.push(`${indent}if (s_${d.slot}.active) {`);
-      out.push(`${indent}  s_${d.slot}.active = false;`);
-      out.push(`${indent}  ${this.reg.cValType(d.valTy)} ${rv} = s_${d.slot}.val;`);
-      out.push(`${indent}  triad_memset(&s_${d.slot}.val, 0, sizeof(s_${d.slot}.val));`);
-      let rc = "";
-      if (d.ctxTy) {
-        rc = this.tmp("rc");
-        out.push(`${indent}  ${this.reg.cValType(d.ctxTy)} ${rc} = s_${d.slot}.ctx;`);
-        out.push(`${indent}  triad_memset(&s_${d.slot}.ctx, 0, sizeof(s_${d.slot}.ctx));`);
-      }
-      // Grant bounded call-depth/stack headroom once at top-level cleanup entry so normal-exit
-      // Resource cleanup at call_depth == TRIAD_MAX_CALL_DEPTH still runs while recursive cleanups still trap T006.
-      out.push(`${indent}  uint32_t ${cd} = ctx->call_depth;`);
-      out.push(`${indent}  uintptr_t ${sl} = ctx->stack_limit;`);
-      out.push(`${indent}  if (ctx->cleanup_depth == 0u) {`);
-      out.push(`${indent}    if (ctx->call_depth > TRIAD_MAX_CALL_DEPTH - 256u) ctx->call_depth = TRIAD_MAX_CALL_DEPTH - 256u;`);
-      out.push(`${indent}    if (ctx->stack_limit > ctx->stack_base) ctx->stack_limit = ctx->stack_base + (ctx->stack_limit - ctx->stack_base) / 2u;`);
-      out.push(`${indent}  }`);
-      let msl = "";
-      if (this.mutateEnabled) {
-        msl = this.tmp("msl");
-        out.push("#if defined(TRIAD_MUTATE) && TRIAD_MUTATE");
-        out.push(`${indent}  uint64_t ${msl} = triad_mut_grant_cleanup_headroom(ctx);`);
-        out.push("#endif");
-      }
-      out.push(`${indent}  ctx->cleanup_depth++;`);
-      if (d.ctxTy) {
-        out.push(`${indent}  ${cFnName(d.cleanupFn)}(ctx, ${rc}, ${rv});`);
-      } else {
-        out.push(`${indent}  ${cFnName(d.cleanupFn)}(ctx, ${rv});`);
-      }
-      out.push(`${indent}  ctx->cleanup_depth--;`);
-      if (this.mutateEnabled) {
-        out.push("#if defined(TRIAD_MUTATE) && TRIAD_MUTATE");
-        out.push(`${indent}  ctx->mut_step_limit = ${msl};`);
-        out.push("#endif");
-      }
-      out.push(`${indent}  ctx->call_depth = ${cd};`);
-      out.push(`${indent}  ctx->stack_limit = ${sl};`);
-      this.emitTrapCheck(out, indent + "  ");
-      out.push(`${indent}}`);
+      this.emitResourceCleanup(out, indent, d, false);
       return;
     }
     const dropFn = this.reg.dropFnName(d.ty);
@@ -3341,61 +3409,7 @@ class FnEmitter {
           const dropFn = this.reg.dropFnName(item.slot.ty);
           if (dropFn) out.push(`  ${dropFn}(ctx, &s_${item.slot.id});`);
         } else {
-          const rs = item.rs;
-          const rv = this.tmp("crv");
-          out.push(`  if (s_${rs.slot}.active) {`);
-          out.push(`    s_${rs.slot}.active = false;`);
-          out.push(`    ${this.reg.cValType(rs.valTy)} ${rv} = s_${rs.slot}.val;`);
-          out.push(`    triad_memset(&s_${rs.slot}.val, 0, sizeof(s_${rs.slot}.val));`);
-          let rcVar = "";
-          if (rs.ctxTy) {
-            rcVar = this.tmp("crc");
-            out.push(`    ${this.reg.cValType(rs.ctxTy)} ${rcVar} = s_${rs.slot}.ctx;`);
-            out.push(`    triad_memset(&s_${rs.slot}.ctx, 0, sizeof(s_${rs.slot}.ctx));`);
-          }
-          // Decision 7 & Trap 1: save/clear trap and grant bounded headroom once at top-level unwind
-          // so cleanup runs to completion without allowing recursive cleanups to bypass stack guards.
-          out.push("    int32_t __tc = ctx->trap_code;");
-          out.push("    int32_t __tl = ctx->trap_line;");
-          out.push("    int32_t __tcol = ctx->trap_col;");
-          out.push("    const char *__tm = ctx->trap_msg;");
-          out.push("    const char *__tf = ctx->trap_file;");
-          out.push("    uint32_t __cd = ctx->call_depth;");
-          out.push("    uintptr_t __sl = ctx->stack_limit;");
-          out.push("    triad_clear_trap(ctx);");
-          out.push("    if (ctx->cleanup_depth == 0u) {");
-          out.push("      if (ctx->call_depth > TRIAD_MAX_CALL_DEPTH - 256u) ctx->call_depth = TRIAD_MAX_CALL_DEPTH - 256u;");
-          out.push("      if (ctx->stack_limit > ctx->stack_base) ctx->stack_limit = ctx->stack_base + (ctx->stack_limit - ctx->stack_base) / 2u;");
-          out.push("    }");
-          if (this.mutateEnabled) {
-            out.push("#if defined(TRIAD_MUTATE) && TRIAD_MUTATE");
-            out.push("    uint64_t __msl = triad_mut_grant_cleanup_headroom(ctx);");
-            out.push("#endif");
-          }
-          out.push("    ctx->cleanup_depth++;");
-          out.push("    ctx->unwinding++;");
-          if (rs.ctxTy) {
-            out.push(`    ${cFnName(rs.cleanupFn)}(ctx, ${rcVar}, ${rv});`);
-          } else {
-            out.push(`    ${cFnName(rs.cleanupFn)}(ctx, ${rv});`);
-          }
-          out.push("    ctx->unwinding--;");
-          out.push("    ctx->cleanup_depth--;");
-          if (this.mutateEnabled) {
-            out.push("#if defined(TRIAD_MUTATE) && TRIAD_MUTATE");
-            out.push("    ctx->mut_step_limit = __msl;");
-            out.push("#endif");
-          }
-          out.push("    ctx->call_depth = __cd;");
-          out.push("    ctx->stack_limit = __sl;");
-          out.push("    if (__tc) {");
-          out.push("      ctx->trap_code = __tc;");
-          out.push("      ctx->trap_line = __tl;");
-          out.push("      ctx->trap_col = __tcol;");
-          out.push("      ctx->trap_msg = __tm;");
-          out.push("      ctx->trap_file = __tf;");
-          out.push("    }");
-          out.push("  }");
+          this.emitResourceCleanup(out, "  ", item.rs, true);
         }
       }
       if (this.mutateEnabled && this.fnId >= 0) {

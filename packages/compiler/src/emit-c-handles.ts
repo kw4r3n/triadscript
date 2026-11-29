@@ -1,8 +1,10 @@
 // Shared opaque-handle class registry, compatibility/mutation metadata, and layout-dispatch C emitter
 // helpers used by both Node-API (`emit-c-napi.ts`) and freestanding Wasm (`emit-c-wasm.ts`) wrappers.
+import type { IrFn } from "./ir.ts";
 import {
   canonicalStrictTypeKey,
   handleT,
+  hasRawPtrStrictType,
   isMaterializableHandleType,
   isOwnedStrictType,
   isOwnedStructReadonlyCompat,
@@ -15,6 +17,14 @@ import {
 
 export { isMaterializableHandleType };
 import type { CTypeRegistry } from "./emit-c-types.ts";
+
+export function isManagedCallableFn(fn: IrFn): boolean {
+  return (
+    !(fn.layer === "rt" && fn.unsafe) &&
+    !hasRawPtrStrictType(fn.ret) &&
+    fn.params.every((p) => !hasRawPtrStrictType(p.ty))
+  );
+}
 
 type HandleKind = "vec" | "slice" | "pool" | "arena" | "ownedStruct" | "chandle" | "ringTx" | "ringRx";
 

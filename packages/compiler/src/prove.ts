@@ -1,7 +1,7 @@
 // Stage 4B: Typed-IR SMT-LIB2 verification condition generator, loop auto-invariant synthesizer,
 // function-level cache (`.triad-cache/prove.json`), RT trap-site extraction, and `--release` check eliminator.
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { unwrapParens } from "./ast-utils.ts";
 import { createCorePrimitiveResolver } from "./contracts.ts";
@@ -17,11 +17,13 @@ import {
   type IrModule,
   type IrPos,
   type IrRange,
+  type IrSliceOverlapGroup,
   type IrSlot,
   type IrSlotId,
   type IrStmt,
   type IrSwitchCase,
 } from "./ir.ts";
+import { forEachIrStmtChild, someIrExpr, walkIrExpr, walkIrStmts } from "./ir-walk.ts";
 import { lowerCheckedProgramToIr } from "./ir-lower.ts";
 import { checkFilesWithStrict } from "./overlay.ts";
 import { detectSolver, runSmtBatch, type SmtQuery, type SmtValue } from "./smt.ts";
@@ -40,7 +42,7 @@ import {
 } from "./ts-host.ts";
 import { getTypeAnalyzer } from "./type-analysis.ts";
 
-const PROVE_VERSION = "triad-ir-v1";
+const PROVE_VERSION = "triad-ir-v2";
 const DEFAULT_CACHE_DIR = ".triad-cache";
 const MAX_U32 = 4294967295n;
 
@@ -182,7 +184,10 @@ function inBounds(term: string, lo: bigint, hi: bigint): string {
 }
 
 function truncDivSmt(l: string, r: string, signed: boolean, rConst?: bigint): string {
-  if (!signed) return `(div ${l} ${r})`;
+  if (!signed) {
+    const rTerm = rConst !== undefined && rConst > 0n ? smtInt(rConst) : r;
+    return `(div ${l} ${rTerm})`;
+  }
   if (rConst !== undefined && rConst !== 0n) {
     if (rConst > 0n) {
       return `(ite (>= ${l} 0) (div ${l} ${rConst}) (- (div (- ${l}) ${rConst})))`;
@@ -194,7 +199,8 @@ function truncDivSmt(l: string, r: string, signed: boolean, rConst?: bigint): st
 }
 
 function truncRemSmt(l: string, r: string, signed: boolean, rConst?: bigint): string {
-  return `(- ${l} (* ${r} ${truncDivSmt(l, r, signed, rConst)}))`;
+  const rTerm = rConst !== undefined && rConst !== 0n && (signed || rConst > 0n) ? smtInt(rConst) : r;
+  return `(- ${l} (* ${rTerm} ${truncDivSmt(l, r, signed, rConst)}))`;
 }
 
 function rangeFromPos(pos: IrPos, range?: IrRange): Range {
@@ -227,257 +233,36 @@ function getLeadingRequires(fn: IrFn): readonly Extract<IrStmt, { readonly k: "r
 
 function getDirectCalledFnNames(fn: IrFn): Set<string> {
   const out = new Set<string>();
-  const walkExpr = (e: IrExpr): void => {
-    switch (e.k) {
-      case "call":
-        out.add(e.fn);
-        for (const a of e.args) walkExpr(a.expr);
-        return;
-      case "un":
-      case "cast":
-        walkExpr(e.expr);
-        return;
-      case "bin":
-        walkExpr(e.left);
-        walkExpr(e.right);
-        return;
-      case "math":
-      case "cCall":
-        for (const a of e.args) walkExpr(a);
-        return;
-      case "cond":
-        walkExpr(e.cond);
-        walkExpr(e.then);
-        walkExpr(e.else);
-        return;
-      case "recordLit":
-      case "ownedStructCreate":
-      case "cStructLit":
-        for (const f of e.fields) walkExpr(f.value);
-        return;
-      case "fieldGet":
-      case "optionIsSome":
-      case "optionUnwrap":
-      case "resultIsOk":
-      case "resultUnwrapOk":
-      case "resultUnwrapErr":
-      case "taggedKind":
-      case "taggedFieldGet":
-      case "vecPop":
-      case "poolFirstHandle":
-      case "arenaMark":
-      case "ringPop":
-      case "containerProp":
-      case "ptrIsNull":
-      case "ptrCast":
-      case "ptrRead":
-      case "ptrBorrow":
-      case "ptrUnbox":
-      case "cHandleGet":
-        walkExpr(e.target);
-        return;
-      case "optionSome":
-      case "resultOk":
-      case "ptrBox":
-        walkExpr(e.value);
-        return;
-      case "resultErr":
-        walkExpr(e.error);
-        return;
-      case "vecCreate":
-      case "poolCreate":
-      case "ringCreate":
-        walkExpr(e.cap);
-        return;
-      case "vecFilled":
-        walkExpr(e.len);
-        walkExpr(e.value);
-        return;
-      case "vecTryPush":
-      case "ringPush":
-      case "poolInsert":
-        walkExpr(e.target);
-        walkExpr(e.value);
-        return;
-      case "vecSwapRemove":
-      case "sliceGet":
-        walkExpr(e.target);
-        walkExpr(e.index);
-        return;
-      case "borrowSlice":
-        walkExpr(e.target);
-        walkExpr(e.start);
-        walkExpr(e.end);
-        return;
-      case "poolGet":
-      case "poolRemove":
-      case "poolHas":
-      case "poolNextHandle":
-        walkExpr(e.target);
-        walkExpr(e.handle);
-        return;
-      case "arenaCreate":
-        walkExpr(e.bytes);
-        return;
-      case "arenaAlloc":
-        walkExpr(e.target);
-        walkExpr(e.len);
-        walkExpr(e.init);
-        return;
-      case "arenaView":
-        walkExpr(e.target);
-        walkExpr(e.buf);
-        return;
-      case "ptrOffset":
-        walkExpr(e.target);
-        walkExpr(e.count);
-        return;
-      case "ptrSlice":
-        walkExpr(e.target);
-        walkExpr(e.len);
-        return;
-      case "cHandleCreate":
-        walkExpr(e.ptr);
-        return;
-      default:
-        return;
-    }
+  const onExpr = (e: IrExpr): void => {
+    if (e.k === "call") out.add(e.fn);
   };
-  const walkStmts = (stmts: readonly IrStmt[]): void => {
-    for (const s of stmts) {
-      switch (s.k) {
-        case "let":
-          if (s.init) walkExpr(s.init);
-          break;
-        case "assign":
-          walkExpr(s.value);
-          break;
-        case "fieldAssign":
-        case "vecPush":
-        case "sliceFill":
-        case "ptrWrite":
-          walkExpr(s.target);
-          walkExpr(s.value);
-          break;
-        case "expr":
-          walkExpr(s.expr);
-          break;
-        case "vecReserve":
-          walkExpr(s.target);
-          walkExpr(s.minCap);
-          break;
-        case "vecExtendFromSlice":
-        case "sliceCopyFrom":
-          walkExpr(s.target);
-          walkExpr(s.src);
-          break;
-        case "vecClear":
-        case "poolClear":
-        case "arenaReset":
-        case "dropField":
-          walkExpr(s.target);
-          break;
-        case "sliceSet":
-          walkExpr(s.target);
-          walkExpr(s.index);
-          walkExpr(s.value);
-          break;
-        case "poolSet":
-          walkExpr(s.target);
-          walkExpr(s.handle);
-          walkExpr(s.value);
-          break;
-        case "arenaRewind":
-          walkExpr(s.target);
-          walkExpr(s.mark);
-          break;
-        case "resourceInit":
-          walkExpr(s.value);
-          if (s.ctx) walkExpr(s.ctx);
-          break;
-        case "requires":
-          walkExpr(s.cond);
-          break;
-        case "if":
-          walkExpr(s.cond);
-          walkStmts(s.then);
-          if (s.else) walkStmts(s.else);
-          break;
-        case "while":
-          if (s.invariants) {
-            for (const inv of s.invariants) {
-              if (inv.pre) walkStmts(inv.pre);
-              walkExpr(inv.cond);
-            }
-          }
-          walkExpr(s.cond);
-          walkStmts(s.body);
-          break;
-        case "doWhile":
-          if (s.invariants) {
-            for (const inv of s.invariants) {
-              if (inv.pre) walkStmts(inv.pre);
-              walkExpr(inv.cond);
-            }
-          }
-          walkStmts(s.body);
-          if (s.condPre) walkStmts(s.condPre);
-          walkExpr(s.cond);
-          break;
-        case "for":
-          if (s.init) walkStmts(s.init);
-          if (s.invariants) {
-            for (const inv of s.invariants) {
-              if (inv.pre) walkStmts(inv.pre);
-              walkExpr(inv.cond);
-            }
-          }
-          if (s.cond) walkExpr(s.cond);
-          if (s.step) walkStmts(s.step);
-          walkStmts(s.body);
-          break;
-        case "switch":
-          walkExpr(s.disc);
-          for (const c of s.cases) {
-            for (const v of c.values) walkExpr(v);
-            walkStmts(c.body);
-          }
-          break;
-        case "return":
-          if (s.value) walkExpr(s.value);
-          break;
-        default:
-          break;
-      }
-    }
-  };
-  walkStmts(fn.body);
-  for (const ens of fn.ensures) walkStmts(ens.body);
+  walkIrStmts(fn.body, onExpr);
+  for (const ens of fn.ensures) walkIrStmts(ens.body, onExpr);
   return out;
 }
 
-// ---- RT trap-site extraction directly from IR (D9: owned by `prove.ts`)
+// ---- RT trap-site extraction & contract trap scanning directly from IR (D9: owned by `prove.ts`)
 
-/** Extracts all remaining runtime trap sites of an `IrFn` after filtering out proved path keys. */
-export function extractRtTrapSites(
-  fn: IrFn,
+function createRtTrapWalker(
   provedKeys: ReadonlySet<string>,
-  privateRequiresProved = false,
-): TrapSite[] {
-  const sites: TrapSite[] = [];
-  const leadingReqCount = getLeadingRequires(fn).length;
+  onSite: (site: TrapSite) => void,
+  opts?: {
+    readonly onOpaqueInContract?: () => void;
+    readonly trapFreeFns?: ReadonlySet<string>;
+    readonly alwaysWalkClearedContracts?: boolean;
+    readonly leadingReq?: { readonly count: number; readonly cleared: boolean };
+  },
+) {
   const add = (code: string, pos: IrPos, pathKey: string): void => {
     if (provedKeys.has(`${code}@${pathKey}`)) return;
-    sites.push({ code, line: pos.line, col: pos.col });
+    onSite({ code, line: pos.line, col: pos.col });
   };
 
   const walkExpr = (e: IrExpr, p: string): void => {
     switch (e.k) {
       case "un":
         walkExpr(e.expr, `${p}.e`);
-        if (e.op === "-" && e.checked && intBoundOf(e.ty)?.signed) {
-          add("T001", e.pos, p);
-        }
+        if (e.op === "-" && e.checked && intBoundOf(e.ty)?.signed) add("T001", e.pos, p);
         return;
       case "bin":
         walkExpr(e.left, `${p}.l`);
@@ -485,24 +270,18 @@ export function extractRtTrapSites(
         if (e.checked) {
           const b = intBoundOf(e.left.ty);
           if (b) {
-            if (e.op === "+" || e.op === "-" || e.op === "*") {
-              add("T001", e.pos, p);
-            } else if (e.op === "divTrunc" || e.op === "/") {
+            if (e.op === "+" || e.op === "-" || e.op === "*") add("T001", e.pos, p);
+            else if (e.op === "divTrunc" || e.op === "/") {
               add("T007", e.pos, p);
               if (b.signed) add("T001", e.pos, p);
-            } else if (e.op === "rem" || e.op === "%") {
-              add("T007", e.pos, p);
-            } else if (e.op === "<<" || e.op === ">>" || e.op === ">>>") {
-              add("T009", e.pos, p);
-            }
+            } else if (e.op === "rem" || e.op === "%") add("T007", e.pos, p);
+            else if (e.op === "<<" || e.op === ">>" || e.op === ">>>") add("T009", e.pos, p);
           }
         }
         return;
       case "cast":
         walkExpr(e.expr, `${p}.e`);
-        if (e.checked && isCastFallible(e.from, e.to)) {
-          add("T003", e.pos, p);
-        }
+        if (e.checked && isCastFallible(e.from, e.to)) add("T003", e.pos, p);
         return;
       case "math":
         e.args.forEach((a, i) => walkExpr(a, `${p}.a.${i}`));
@@ -520,12 +299,7 @@ export function extractRtTrapSites(
         return;
       case "fieldGet":
         walkExpr(e.target, `${p}.t`);
-        if (
-          unwrapBorrow(e.target.ty).k === "cstruct" &&
-          e.ty.k === "num" &&
-          e.ty.name === "usize" &&
-          e.pos
-        ) {
+        if (unwrapBorrow(e.target.ty).k === "cstruct" && e.ty.k === "num" && e.ty.name === "usize" && e.pos) {
           add("T003", e.pos, p);
         }
         return;
@@ -570,10 +344,6 @@ export function extractRtTrapSites(
         walkExpr(e.value, `${p}.v`);
         return;
       case "vecSwapRemove":
-        walkExpr(e.target, `${p}.t`);
-        walkExpr(e.index, `${p}.i`);
-        if (e.checked) add("T002", e.pos, p);
-        return;
       case "sliceGet":
         walkExpr(e.target, `${p}.t`);
         walkExpr(e.index, `${p}.i`);
@@ -621,10 +391,13 @@ export function extractRtTrapSites(
           for (const g of e.sliceOverlapGroups) {
             for (let j = 1; j < g.length; j++) {
               if (g.slice(0, j).some((w) => w.mut || g[j]!.mut)) {
-                sites.push({ code: "T013", line: g[j]!.pos.line, col: g[j]!.pos.col });
+                onSite({ code: "T013", line: g[j]!.pos.line, col: g[j]!.pos.col });
               }
             }
           }
+        }
+        if (opts?.trapFreeFns && !opts.trapFreeFns.has(e.fn)) {
+          opts.onOpaqueInContract?.();
         }
         return;
       case "cConst":
@@ -633,6 +406,7 @@ export function extractRtTrapSites(
       case "cCall":
         e.args.forEach((a, i) => walkExpr(a, `${p}.a.${i}`));
         if (e.ty.k === "num" && e.ty.name === "usize") add("T003", e.pos, p);
+        opts?.onOpaqueInContract?.();
         return;
       case "ptrBox":
         walkExpr(e.value, `${p}.v`);
@@ -669,10 +443,13 @@ export function extractRtTrapSites(
     if (!invs) return;
     invs.forEach((inv, ii) => {
       const ip = `${loopPath}.inv.${ii}`;
-      if (inv.checked === false || provedKeys.has(`T010@${ip}`)) return;
-      if (inv.pre) walkStmts(inv.pre, `${ip}.pre`);
-      walkExpr(inv.cond, `${ip}.c`);
-      add("T010", inv.pos, ip);
+      if (inv.checked === false) return;
+      const cleared = provedKeys.has(`T010@${ip}`);
+      if (!cleared || opts?.alwaysWalkClearedContracts) {
+        if (inv.pre) walkStmts(inv.pre, `${ip}.pre`);
+        walkExpr(inv.cond, `${ip}.c`);
+      }
+      if (!cleared) add("T010", inv.pos, ip);
     });
   };
 
@@ -687,16 +464,16 @@ export function extractRtTrapSites(
           walkExpr(s.value, `${p}.v`);
           break;
         case "fieldAssign":
+        case "vecPush":
+        case "sliceFill":
+        case "ptrWrite":
           walkExpr(s.target, `${p}.t`);
           walkExpr(s.value, `${p}.v`);
+          if (s.k === "vecPush") add("T006", s.pos, p);
+          else if (s.k === "ptrWrite") add("T015", s.pos, p);
           break;
         case "expr":
           walkExpr(s.expr, `${p}.x`);
-          break;
-        case "vecPush":
-          walkExpr(s.target, `${p}.t`);
-          walkExpr(s.value, `${p}.v`);
-          add("T006", s.pos, p);
           break;
         case "vecReserve":
           walkExpr(s.target, `${p}.t`);
@@ -707,6 +484,13 @@ export function extractRtTrapSites(
           walkExpr(s.target, `${p}.t`);
           walkExpr(s.src, `${p}.s`);
           add("T006", s.pos, p);
+          break;
+        case "sliceCopyFrom":
+          walkExpr(s.target, `${p}.t`);
+          walkExpr(s.src, `${p}.s`);
+          if (s.checked !== false) add("T002", s.pos, p);
+          // T013 overlap check always stays in sliceCopyFrom even when T002 length match is proved.
+          onSite({ code: "T013", line: s.pos.line, col: s.pos.col });
           break;
         case "vecClear":
         case "poolClear":
@@ -719,17 +503,6 @@ export function extractRtTrapSites(
           walkExpr(s.index, `${p}.i`);
           walkExpr(s.value, `${p}.v`);
           if (s.checked) add("T002", s.pos, p);
-          break;
-        case "sliceFill":
-          walkExpr(s.target, `${p}.t`);
-          walkExpr(s.value, `${p}.v`);
-          break;
-        case "sliceCopyFrom":
-          walkExpr(s.target, `${p}.t`);
-          walkExpr(s.src, `${p}.s`);
-          if (s.checked !== false) add("T002", s.pos, p);
-          // T013 overlap check always stays in sliceCopyFrom even when T002 length match is proved.
-          sites.push({ code: "T013", line: s.pos.line, col: s.pos.col });
           break;
         case "poolSet":
           walkExpr(s.target, `${p}.t`);
@@ -746,16 +519,20 @@ export function extractRtTrapSites(
           walkExpr(s.value, `${p}.v`);
           if (s.ctx) walkExpr(s.ctx, `${p}.c`);
           break;
-        case "ptrWrite":
-          walkExpr(s.target, `${p}.t`);
-          walkExpr(s.value, `${p}.v`);
-          add("T015", s.pos, p);
+        case "resourceDrop":
+          if (opts?.trapFreeFns && !opts.trapFreeFns.has(s.cleanupFn)) {
+            opts.onOpaqueInContract?.();
+          }
           break;
         case "requires": {
-          const isLeadingReq = prefix === "s" && i < leadingReqCount;
-          if (!(privateRequiresProved && isLeadingReq) && s.checked !== false) {
-            walkExpr(s.cond, `${p}.c`);
-            sites.push({ code: "T004", line: s.pos.line, col: s.pos.col });
+          const isLeadingReq =
+            opts?.leadingReq !== undefined && prefix === "s" && i < opts.leadingReq.count;
+          const cleared = opts?.leadingReq?.cleared === true && isLeadingReq;
+          if (s.checked !== false) {
+            if (!cleared || opts?.alwaysWalkClearedContracts) {
+              walkExpr(s.cond, `${p}.c`);
+            }
+            if (!cleared) onSite({ code: "T004", line: s.pos.line, col: s.pos.col });
           }
           break;
         }
@@ -798,13 +575,63 @@ export function extractRtTrapSites(
     });
   };
 
+  return { walkExpr, walkStmts, walkInvs };
+}
+
+function subtreeHasNonEliminatedTrap(
+  kind: "expr" | "stmts" | "inv",
+  node: IrExpr | readonly IrStmt[] | IrLoopInvariant,
+  path: string,
+  provedKeys: ReadonlySet<string>,
+  trapFreeFns?: ReadonlySet<string>,
+): boolean {
+  let hasTrap = false;
+  const walker = createRtTrapWalker(
+    provedKeys,
+    () => {
+      hasTrap = true;
+    },
+    {
+      onOpaqueInContract: () => {
+        hasTrap = true;
+      },
+      ...(trapFreeFns ? { trapFreeFns } : {}),
+    },
+  );
+  if (kind === "expr") {
+    walker.walkExpr(node as IrExpr, path);
+  } else if (kind === "stmts") {
+    walker.walkStmts(node as readonly IrStmt[], path);
+  } else {
+    const inv = node as IrLoopInvariant;
+    if (inv.pre) walker.walkStmts(inv.pre, `${path}.pre`);
+    walker.walkExpr(inv.cond, `${path}.c`);
+  }
+  return hasTrap;
+}
+
+/** Extracts all remaining runtime trap sites of an `IrFn` after filtering out proved path keys. */
+export function extractRtTrapSites(
+  fn: IrFn,
+  provedKeys: ReadonlySet<string>,
+  privateRequiresProved = false,
+): TrapSite[] {
+  const sites: TrapSite[] = [];
+  const leadingReqCount = getLeadingRequires(fn).length;
+  const walker = createRtTrapWalker(provedKeys, (site) => sites.push(site), {
+    alwaysWalkClearedContracts: true,
+    leadingReq: { count: leadingReqCount, cleared: privateRequiresProved },
+  });
+
   fn.ensures.forEach((ens, ei) => {
     const ep = `ens.${ei}`;
-    if (ens.checked === false || provedKeys.has(`T005@${ep}`)) return;
-    walkStmts(ens.body, `${ep}.b`);
-    add("T005", ens.pos, ep);
+    if (ens.checked === false) return;
+    walker.walkStmts(ens.body, `${ep}.b`);
+    if (!provedKeys.has(`T005@${ep}`)) {
+      sites.push({ code: "T005", line: ens.pos.line, col: ens.pos.col });
+    }
   });
-  walkStmts(fn.body, "s");
+  walker.walkStmts(fn.body, "s");
   return sites;
 }
 
@@ -1248,102 +1075,132 @@ function isMutatingSliceArg(arg: { readonly mode: string; readonly asSlice: bool
   return unwrapBorrow(arg.expr.ty).k !== "slice";
 }
 
+function pathIsInside(p: string, m: string): boolean {
+  return p === m || p.startsWith(`${m}.`) || p.startsWith(`${m}@`);
+}
+
+function envKeyMatchesPath(k: string, path: string): boolean {
+  return (
+    k === `val:${path}` ||
+    k === `len:${path}` ||
+    k === `opt:${path}` ||
+    k === `res:${path}` ||
+    k === `tag:${path}` ||
+    k.includes(`:${path}.`) ||
+    k.includes(`:${path}@`) ||
+    k.includes(`(${path})`) ||
+    k.includes(`(${path}.`) ||
+    k.includes(`(${path}@`)
+  );
+}
+
+const fnModPathsCache = new WeakMap<IrFn, ReadonlySet<string>>();
+
+function collectModPathsFrom(stmts: readonly IrStmt[], extraExprs?: readonly IrExpr[]): Set<string> {
+  const out = new Set<string>();
+  const onExpr = (e: IrExpr): void => {
+    switch (e.k) {
+      case "vecPop":
+      case "vecTryPush":
+      case "vecSwapRemove":
+      case "poolInsert":
+      case "poolRemove": {
+        const pp = placePathOf(e.target);
+        if (pp) out.add(pp);
+        return;
+      }
+      case "call":
+        for (const a of e.args) {
+          if (isMutatingSliceArg(a)) {
+            const pp = placePathOf(a.expr);
+            if (pp) out.add(pp);
+          }
+        }
+        return;
+    }
+  };
+  const onStmt = (s: IrStmt): void => {
+    switch (s.k) {
+      case "let":
+      case "assign":
+      case "resourceInit":
+        out.add(`s${s.slot}`);
+        return;
+      case "fieldAssign": {
+        const base = placePathOf(s.target);
+        if (base) out.add(`${base}.${s.field}`);
+        return;
+      }
+      case "vecPush":
+      case "vecReserve":
+      case "vecExtendFromSlice":
+      case "vecClear":
+      case "poolClear": {
+        const pp = placePathOf(s.target);
+        if (pp) out.add(pp);
+        return;
+      }
+    }
+  };
+  walkIrStmts(stmts, onExpr, onStmt);
+  if (extraExprs) {
+    for (const ex of extraExprs) walkIrExpr(ex, onExpr);
+  }
+  return out;
+}
+
+function getFnModPaths(fn: IrFn): ReadonlySet<string> {
+  let cached = fnModPathsCache.get(fn);
+  if (!cached) {
+    cached = collectModPathsFrom(fn.body);
+    fnModPathsCache.set(fn, cached);
+  }
+  return cached;
+}
+
+function stmtsContainEarlyExit(stmts: readonly IrStmt[], inNestedBreakTarget = false): boolean {
+  const isPanic = (e: IrExpr): boolean => e.k === "panic";
+  for (const s of stmts) {
+    if (s.k === "return") return true;
+    if (s.k === "break") {
+      if (!inNestedBreakTarget) return true;
+      continue;
+    }
+    const childInNested =
+      inNestedBreakTarget ||
+      s.k === "switch" ||
+      s.k === "while" ||
+      s.k === "doWhile" ||
+      s.k === "for";
+    let found = false;
+    forEachIrStmtChild(
+      s,
+      (e) => {
+        if (!found && someIrExpr(e, isPanic)) found = true;
+      },
+      (sub) => {
+        if (!found && stmtsContainEarlyExit(sub, childInNested)) found = true;
+      },
+      false,
+    );
+    if (found) return true;
+  }
+  return false;
+}
+
 function exprMentionsAnyModPath(e: IrExpr, modPaths: ReadonlySet<string>): boolean {
   const isPathMod = (p: string): boolean => {
     if (modPaths.has(p)) return true;
     for (const m of modPaths) {
-      if (p.startsWith(`${m}.`) || p.startsWith(`${m}@`) || m.startsWith(`${p}.`) || m.startsWith(`${p}@`)) {
-        return true;
-      }
+      if (pathIsInside(p, m) || pathIsInside(m, p)) return true;
     }
     return false;
   };
-  const visit = (x: IrExpr): boolean => {
+  return someIrExpr(e, (x) => {
     const pp = placePathOf(x);
     if (pp && isPathMod(pp)) return true;
-    switch (x.k) {
-      case "var":
-      case "move":
-        return isPathMod(`s${x.slot}`);
-      case "un":
-      case "cast":
-        return visit(x.expr);
-      case "bin":
-        return visit(x.left) || visit(x.right);
-      case "math":
-      case "cCall":
-        return x.args.some(visit);
-      case "cond":
-        return visit(x.cond) || visit(x.then) || visit(x.else);
-      case "recordLit":
-      case "ownedStructCreate":
-      case "cStructLit":
-        return x.fields.some((f) => visit(f.value));
-      case "fieldGet":
-      case "optionIsSome":
-      case "optionUnwrap":
-      case "resultIsOk":
-      case "resultUnwrapOk":
-      case "resultUnwrapErr":
-      case "taggedKind":
-      case "taggedFieldGet":
-      case "vecPop":
-      case "poolFirstHandle":
-      case "arenaMark":
-      case "ringPop":
-      case "containerProp":
-      case "ptrIsNull":
-      case "ptrCast":
-      case "ptrRead":
-      case "ptrBorrow":
-      case "ptrUnbox":
-      case "cHandleGet":
-        return visit(x.target);
-      case "optionSome":
-      case "resultOk":
-      case "ptrBox":
-        return visit(x.value);
-      case "resultErr":
-        return visit(x.error);
-      case "vecCreate":
-      case "poolCreate":
-      case "ringCreate":
-        return visit(x.cap);
-      case "vecFilled":
-        return visit(x.len) || visit(x.value);
-      case "vecTryPush":
-      case "ringPush":
-      case "poolInsert":
-        return visit(x.target) || visit(x.value);
-      case "vecSwapRemove":
-      case "sliceGet":
-        return visit(x.target) || visit(x.index);
-      case "borrowSlice":
-        return visit(x.target) || visit(x.start) || visit(x.end);
-      case "poolGet":
-      case "poolRemove":
-      case "poolHas":
-      case "poolNextHandle":
-        return visit(x.target) || visit(x.handle);
-      case "arenaCreate":
-        return visit(x.bytes);
-      case "arenaAlloc":
-        return visit(x.target) || visit(x.len) || visit(x.init);
-      case "arenaView":
-        return visit(x.target) || visit(x.buf);
-      case "call":
-        return x.args.some((a) => visit(a.expr));
-      case "ptrOffset":
-        return visit(x.target) || visit(x.count);
-      case "ptrSlice":
-        return visit(x.target) || visit(x.len);
-      case "cHandleCreate":
-        return visit(x.ptr);
-      default:
-        return false;
-    }
-  };
-  return visit(e);
+    return (x.k === "var" || x.k === "move") && isPathMod(`s${x.slot}`);
+  });
 }
 
 class IrFnProver {
@@ -1363,6 +1220,20 @@ class IrFnProver {
   private loopDepth = 0;
   private jumpFrames: { breaks: SymState[]; continues?: SymState[] }[] = [];
   private ensuresReturns: { readonly st: SymState; readonly val: TermVal }[] | undefined;
+  private contractContext: { readonly kind: "T004" | "T005" | "T010"; readonly label: string } | undefined;
+
+  private async withContractContext<T>(
+    ctx: { readonly kind: "T004" | "T005" | "T010"; readonly label: string } | undefined,
+    run: () => Promise<T>,
+  ): Promise<T> {
+    const prev = this.contractContext;
+    this.contractContext = ctx;
+    try {
+      return await run();
+    } finally {
+      this.contractContext = prev;
+    }
+  }
 
   constructor(fn: IrFn, fnByName: ReadonlyMap<string, IrFn>) {
     this.fn = fn;
@@ -1423,22 +1294,8 @@ class IrFnProver {
   }
 
   private clearPathKeys(st: SymState, path: string): void {
-    const prefixes = [
-      `val:${path}`,
-      `len:${path}`,
-      `opt:${path}`,
-      `res:${path}`,
-      `tag:${path}`,
-    ];
     for (const k of [...st.env.keys()]) {
-      if (
-        prefixes.includes(k) ||
-        k.includes(`:${path}.`) ||
-        k.includes(`:${path}@`) ||
-        k.includes(`(${path})`) ||
-        k.includes(`(${path}.`) ||
-        k.includes(`(${path}@`)
-      ) {
+      if (envKeyMatchesPath(k, path)) {
         st.env.delete(k);
         st.inexact.delete(k);
         st.havoced.delete(k);
@@ -1641,24 +1498,13 @@ class IrFnProver {
 
   private markPathInexact(st: SymState, path: string): void {
     for (const k of st.env.keys()) {
-      if (
-        k === `val:${path}` ||
-        k === `len:${path}` ||
-        k === `opt:${path}` ||
-        k === `res:${path}` ||
-        k === `tag:${path}` ||
-        k.includes(`:${path}.`) ||
-        k.includes(`:${path}@`) ||
-        k.includes(`(${path})`) ||
-        k.includes(`(${path}.`) ||
-        k.includes(`(${path}@`)
-      ) {
+      if (envKeyMatchesPath(k, path)) {
         st.inexact.add(k);
       }
     }
   }
 
-  private readPathVal(st: SymState, path: string, ty: StrictType): TermVal {
+  private readPathVal(st: Readonly<SymState>, path: string, ty: StrictType): TermVal {
     const u = unwrapBorrow(ty);
     if (intBoundOf(u) || isStrTagType(u) || u.k === "bool") {
       const key = `val:${path}`;
@@ -1954,7 +1800,6 @@ class IrFnProver {
     op: "&" | "|" | "^",
     l: TermVal,
     r: TermVal,
-    st: SymState,
   ): TermVal {
     const b = intBoundOf(ty)!;
     if (l.constVal !== undefined && r.constVal !== undefined) {
@@ -1973,32 +1818,52 @@ class IrFnProver {
       };
     }
     const v = this.fresh("Int", "bit", [b.lo, b.hi]);
+    const inB = `(and ${inBounds(l.smt, b.lo, b.hi)} ${inBounds(r.smt, b.lo, b.hi)})`;
     if (b.signed) {
       if (op === "&") {
-        st.assumptions.push(
-          `(=> (>= ${l.smt} 0) (and (>= ${v} 0) (<= ${v} ${l.smt})))`,
-          `(=> (>= ${r.smt} 0) (and (>= ${v} 0) (<= ${v} ${r.smt})))`,
+        this.preamble.push(
+          `(assert (=> ${inB} (and (=> (>= ${l.smt} 0) (and (>= ${v} 0) (<= ${v} ${l.smt}))) (=> (>= ${r.smt} 0) (and (>= ${v} 0) (<= ${v} ${r.smt}))))))`,
         );
       }
       return { smt: v, exact: false };
     }
+    const props: string[] = [];
     if (op === "&") {
-      st.assumptions.push(`(<= ${v} ${l.smt})`, `(<= ${v} ${r.smt})`);
+      props.push(`(<= ${v} ${l.smt})`, `(<= ${v} ${r.smt})`);
     } else {
-      st.assumptions.push(`(<= ${v} (+ ${l.smt} ${r.smt}))`);
-      if (op === "|") st.assumptions.push(`(>= ${v} ${l.smt})`, `(>= ${v} ${r.smt})`);
-      st.assumptions.push(
+      props.push(`(<= ${v} (+ ${l.smt} ${r.smt}))`);
+      if (op === "|") props.push(`(>= ${v} ${l.smt})`, `(>= ${v} ${r.smt})`);
+      props.push(
         `(=> (and (<= ${l.smt} 255) (<= ${r.smt} 255)) (<= ${v} 255))`,
         `(=> (and (<= ${l.smt} 65535) (<= ${r.smt} 65535)) (<= ${v} 65535))`,
         `(=> (and (<= ${l.smt} 4294967295) (<= ${r.smt} 4294967295)) (<= ${v} 4294967295))`,
       );
     }
+    this.preamble.push(`(assert (=> ${inB} (and ${props.join(" ")})))`);
     return { smt: v, exact: false };
+  }
+
+  private taggedKindFromVal(tv: TermVal): TermVal {
+    if (tv.tag !== undefined) {
+      return {
+        smt: tv.tag,
+        exact: tv.tagExact ?? tv.exact,
+        havoced: tv.tagHavoced ?? tv.havoced,
+      };
+    }
+    if (tv.resOk !== undefined) {
+      return {
+        smt: `(ite ${tv.resOk} ${smtInt(this.tagId("ok"))} ${smtInt(this.tagId("err"))})`,
+        exact: tv.resOkExact ?? tv.exact,
+        havoced: tv.resOkHavoced ?? tv.havoced,
+      };
+    }
+    return { smt: this.fresh("Int", "kind"), exact: false };
   }
 
   private evalPureExpr(
     e: IrExpr,
-    st: SymState,
+    st: Readonly<SymState>,
     bindings: ReadonlyMap<IrSlotId, TermVal> | undefined,
     trackNonLinear = true,
   ): TermVal {
@@ -2021,7 +1886,11 @@ class IrFnProver {
       }
       case "var":
       case "move": {
-        if (bindings?.has(e.slot)) return bindings.get(e.slot)!;
+        if (bindings) {
+          const b = bindings.get(e.slot);
+          if (b) return b;
+          return { smt: this.freshScalar(e.ty, `u_s${e.slot}`), exact: false };
+        }
         return this.readPathVal(st, `s${e.slot}`, e.ty);
       }
       case "un": {
@@ -2126,7 +1995,7 @@ class IrFnProver {
             }
           }
           if (e.op === "&" || e.op === "|" || e.op === "^") {
-            return this.bitwiseTerm(e.left.ty, e.op, l, r, st);
+            return this.bitwiseTerm(e.left.ty, e.op, l, r);
           }
         }
         return { smt: this.freshScalar(e.ty, "bin"), exact: false };
@@ -2243,14 +2112,7 @@ class IrFnProver {
       }
       case "taggedKind": {
         const tv = this.evalPureExpr(e.target, st, bindings, trackNonLinear);
-        if (tv.tag !== undefined) {
-          return {
-            smt: tv.tag,
-            exact: tv.tagExact ?? tv.exact,
-            havoced: tv.tagHavoced ?? tv.havoced,
-          };
-        }
-        return { smt: this.fresh("Int", "kind"), exact: false };
+        return this.taggedKindFromVal(tv);
       }
       case "taggedFieldGet": {
         if (!bindings) {
@@ -2323,7 +2185,7 @@ class IrFnProver {
 
   private evalPureEnsuresBody(
     body: readonly IrStmt[],
-    st: SymState,
+    st: Readonly<SymState>,
     bindings: Map<IrSlotId, TermVal>,
   ): TermVal | undefined {
     // Handle single-return and simple straight-line `let` + `if` + `return` ensures predicates.
@@ -2704,7 +2566,7 @@ class IrFnProver {
         }
 
         if (e.op === "&" || e.op === "|" || e.op === "^") {
-          return this.bitwiseTerm(e.left.ty, e.op, l, r, st);
+          return this.bitwiseTerm(e.left.ty, e.op, l, r);
         }
 
         return { smt: this.freshScalar(e.ty, "bin"), exact: false };
@@ -2838,6 +2700,7 @@ class IrFnProver {
 
       case "optionSome": {
         const v = await this.checkExpr(e.value, `${p}.v`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         return {
           smt: v.smt,
           exact: v.exact,
@@ -2858,6 +2721,7 @@ class IrFnProver {
         };
       case "optionIsSome": {
         const tv = await this.checkExpr(e.target, `${p}.t`, st);
+        if (st.terminated) return { smt: "false", exact: false };
         if (tv.optSome !== undefined) {
           return {
             smt: tv.optSome,
@@ -2869,6 +2733,7 @@ class IrFnProver {
       }
       case "optionUnwrap": {
         const tv = await this.checkExpr(e.target, `${p}.t`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         if (tv.optVal) return tv.optVal;
         const pp = placePathOf(e);
         if (pp) return this.readPathVal(st, pp, e.ty);
@@ -2877,6 +2742,7 @@ class IrFnProver {
 
       case "resultOk": {
         const v = await this.checkExpr(e.value, `${p}.v`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         return {
           smt: v.smt,
           exact: v.exact,
@@ -2889,6 +2755,7 @@ class IrFnProver {
       }
       case "resultErr": {
         const err = await this.checkExpr(e.error, `${p}.e`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         return {
           smt: err.smt,
           exact: err.exact,
@@ -2901,6 +2768,7 @@ class IrFnProver {
       }
       case "resultIsOk": {
         const tv = await this.checkExpr(e.target, `${p}.t`, st);
+        if (st.terminated) return { smt: "false", exact: false };
         if (tv.resOk !== undefined) {
           return {
             smt: tv.resOk,
@@ -2912,6 +2780,7 @@ class IrFnProver {
       }
       case "resultUnwrapOk": {
         const tv = await this.checkExpr(e.target, `${p}.t`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         if (tv.resOkVal) return tv.resOkVal;
         const pp = placePathOf(e);
         if (pp) return this.readPathVal(st, pp, e.ty);
@@ -2919,6 +2788,7 @@ class IrFnProver {
       }
       case "resultUnwrapErr": {
         const tv = await this.checkExpr(e.target, `${p}.t`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         if (tv.resErrVal) return tv.resErrVal;
         const pp = placePathOf(e);
         if (pp) return this.readPathVal(st, pp, e.ty);
@@ -2927,17 +2797,12 @@ class IrFnProver {
 
       case "taggedKind": {
         const tv = await this.checkExpr(e.target, `${p}.t`, st);
-        if (tv.tag !== undefined) {
-          return {
-            smt: tv.tag,
-            exact: tv.tagExact ?? tv.exact,
-            havoced: tv.tagHavoced ?? tv.havoced,
-          };
-        }
-        return { smt: this.fresh("Int", "kind"), exact: false };
+        if (st.terminated) return { smt: "0", exact: false };
+        return this.taggedKindFromVal(tv);
       }
       case "taggedFieldGet": {
         const tv = await this.checkExpr(e.target, `${p}.t`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         const pp = placePathOf(e);
         if (pp && this.pathTypes.has(pp)) return this.readPathVal(st, pp, e.ty);
         const fv = tv.fields?.get(`${e.tag}.${e.field}`) ?? tv.fields?.get(e.field);
@@ -2947,11 +2812,14 @@ class IrFnProver {
 
       case "vecCreate": {
         await this.checkExpr(e.cap, `${p}.cap`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         return { smt: "0", exact: true, constVal: 0n, containerLen: "0", containerLenExact: true };
       }
       case "vecFilled": {
         const len = await this.checkExpr(e.len, `${p}.len`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         await this.checkExpr(e.value, `${p}.v`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         return {
           smt: len.smt,
           exact: len.exact,
@@ -2963,23 +2831,27 @@ class IrFnProver {
       }
       case "vecPop": {
         const tv = await this.checkExpr(e.target, `${p}.t`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         const cur = this.containerLenOf(e.target, tv, st);
         const nv = this.fresh("Int", "vpop", [0n, MAX_U32]);
         st.assumptions.push(`(= ${nv} (ite (> ${cur.smt} 0) (- ${cur.smt} 1) 0))`);
         this.updateContainerLen(e.target, st, nv, cur.exact, cur.havoced);
         const elemTy = e.ty.k === "option" ? e.ty.inner : e.ty;
+        const optVal = this.allocFreshCalleeRet(elemTy, "pop");
         return {
-          smt: this.freshScalar(elemTy, "pop"),
+          smt: optVal.smt,
           exact: false,
           optSome: `(> ${cur.smt} 0)`,
           optSomeExact: cur.exact,
           optSomeHavoced: cur.havoced,
-          optVal: { smt: this.freshScalar(elemTy, "pop"), exact: false },
+          optVal,
         };
       }
       case "vecTryPush": {
         const tv = await this.checkExpr(e.target, `${p}.t`, st);
+        if (st.terminated) return { smt: "false", exact: false };
         await this.checkExpr(e.value, `${p}.v`, st);
+        if (st.terminated) return { smt: "false", exact: false };
         const cur = this.containerLenOf(e.target, tv, st);
         const ok = this.fresh("Bool", "trypush");
         const nv = this.fresh("Int", "vtrypush", [0n, MAX_U32]);
@@ -2989,7 +2861,9 @@ class IrFnProver {
       }
       case "vecSwapRemove": {
         const tv = await this.checkExpr(e.target, `${p}.t`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         const idx = await this.checkExpr(e.index, `${p}.i`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         const cur = this.containerLenOf(e.target, tv, st);
         if (e.checked) {
           const ok = `(and (>= ${idx.smt} 0) (< ${idx.smt} ${cur.smt}))`;
@@ -3013,7 +2887,9 @@ class IrFnProver {
       }
       case "sliceGet": {
         const tv = await this.checkExpr(e.target, `${p}.t`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         const idx = await this.checkExpr(e.index, `${p}.i`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         const cur = this.containerLenOf(e.target, tv, st);
         if (e.checked) {
           const ok = `(and (>= ${idx.smt} 0) (< ${idx.smt} ${cur.smt}))`;
@@ -3035,8 +2911,11 @@ class IrFnProver {
       }
       case "borrowSlice": {
         const tv = await this.checkExpr(e.target, `${p}.t`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         const start = await this.checkExpr(e.start, `${p}.s`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         const end = await this.checkExpr(e.end, `${p}.e`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         const cur = this.containerLenOf(e.target, tv, st);
         if (e.checked) {
           const ok = `(and (>= ${start.smt} 0) (<= ${start.smt} ${end.smt}) (<= ${end.smt} ${cur.smt}))`;
@@ -3068,11 +2947,14 @@ class IrFnProver {
 
       case "poolCreate": {
         await this.checkExpr(e.cap, `${p}.cap`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         return { smt: "0", exact: true, containerLen: "0", containerLenExact: true };
       }
       case "poolInsert": {
         const tv = await this.checkExpr(e.target, `${p}.t`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         await this.checkExpr(e.value, `${p}.v`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         const cur = this.containerLenOf(e.target, tv, st);
         const nv = this.fresh("Int", "pinsert", [0n, MAX_U32]);
         st.assumptions.push(`(or (= ${nv} ${cur.smt}) (= ${nv} (+ ${cur.smt} 1)))`);
@@ -3083,12 +2965,16 @@ class IrFnProver {
       case "poolHas":
       case "poolNextHandle": {
         await this.checkExpr(e.target, `${p}.t`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         await this.checkExpr(e.handle, `${p}.h`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         return this.allocFreshCalleeRet(e.ty, e.k);
       }
       case "poolRemove": {
         const tv = await this.checkExpr(e.target, `${p}.t`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         await this.checkExpr(e.handle, `${p}.h`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         const cur = this.containerLenOf(e.target, tv, st);
         const nv = this.fresh("Int", "premove", [0n, MAX_U32]);
         st.assumptions.push(`(= ${nv} (ite (> ${cur.smt} 0) (- ${cur.smt} 1) 0))`);
@@ -3097,17 +2983,22 @@ class IrFnProver {
       }
       case "poolFirstHandle": {
         await this.checkExpr(e.target, `${p}.t`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         return this.allocFreshCalleeRet(e.ty, "pfirst");
       }
 
       case "arenaCreate": {
         await this.checkExpr(e.bytes, `${p}.b`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         return { smt: this.fresh("Int", "arena"), exact: false };
       }
       case "arenaAlloc": {
         await this.checkExpr(e.target, `${p}.t`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         const len = await this.checkExpr(e.len, `${p}.len`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         await this.checkExpr(e.init, `${p}.init`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         const bufVal: TermVal = {
           smt: len.smt,
           exact: len.exact,
@@ -3129,7 +3020,9 @@ class IrFnProver {
       }
       case "arenaView": {
         await this.checkExpr(e.target, `${p}.t`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         const buf = await this.checkExpr(e.buf, `${p}.buf`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         const len = this.containerLenOf(e.buf, buf, st);
         return {
           smt: len.smt,
@@ -3142,25 +3035,31 @@ class IrFnProver {
       }
       case "arenaMark": {
         await this.checkExpr(e.target, `${p}.t`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         return { smt: this.fresh("Int", "mark"), exact: false };
       }
 
       case "ringCreate": {
         await this.checkExpr(e.cap, `${p}.cap`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         return { smt: this.fresh("Int", "ring"), exact: false };
       }
       case "ringPush": {
         await this.checkExpr(e.target, `${p}.t`, st);
+        if (st.terminated) return { smt: "false", exact: false };
         await this.checkExpr(e.value, `${p}.v`, st);
+        if (st.terminated) return { smt: "false", exact: false };
         return { smt: this.fresh("Bool", "rpush"), exact: false };
       }
       case "ringPop": {
         await this.checkExpr(e.target, `${p}.t`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         return this.allocFreshCalleeRet(e.ty, "rpop");
       }
 
       case "containerProp": {
         const tv = await this.checkExpr(e.target, `${p}.t`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         if (e.prop === "length") {
           const len = this.containerLenOf(e.target, tv, st);
           return { smt: len.smt, exact: len.exact, havoced: len.havoced };
@@ -3202,6 +3101,8 @@ class IrFnProver {
               callee.name,
             );
             st.assumptions.push(cond.smt);
+            st.pathExact &&= cond.exact;
+            st.pathHavoced ||= Boolean(cond.havoced);
           }
           // Havoc non-slice mutable arguments BEFORE evaluating callee `ensures` postconditions.
           for (const a of e.args) {
@@ -3218,6 +3119,7 @@ class IrFnProver {
           }
           const retTerm = this.allocFreshCalleeRet(e.ty, `${callee.sourceName}_ret`);
           if (callee.ensures.length > 0) {
+            const calleeModPaths = getFnModPaths(callee);
             const postBindings = new Map<IrSlotId, TermVal>();
             callee.params.forEach((param, idx) => {
               const arg = e.args[idx];
@@ -3227,6 +3129,20 @@ class IrFnProver {
                   postBindings.set(param.id, this.readPathVal(st, pp, param.ty));
                   return;
                 }
+                postBindings.set(param.id, this.allocFreshCalleeRet(param.ty, `post_${param.name}`));
+                return;
+              }
+              const paramPath = `s${param.id}`;
+              let mutatedInCallee = false;
+              for (const m of calleeModPaths) {
+                if (pathIsInside(m, paramPath)) {
+                  mutatedInCallee = true;
+                  break;
+                }
+              }
+              if (mutatedInCallee) {
+                postBindings.set(param.id, this.allocFreshCalleeRet(param.ty, `post_${param.name}`));
+                return;
               }
               const av = argVals[idx];
               if (av) postBindings.set(param.id, av);
@@ -3235,7 +3151,11 @@ class IrFnProver {
               const eBindings = new Map(postBindings);
               eBindings.set(ens.resultSlot, retTerm);
               const post = this.evalPureEnsuresBody(ens.body, st, eBindings);
-              if (post) st.assumptions.push(post.smt);
+              if (post) {
+                st.assumptions.push(post.smt);
+                st.pathExact &&= post.exact;
+                st.pathHavoced ||= Boolean(post.havoced);
+              }
             }
           }
           return retTerm;
@@ -3246,20 +3166,25 @@ class IrFnProver {
       case "cCall": {
         for (let i = 0; i < e.args.length; i++) {
           await this.checkExpr(e.args[i]!, `${p}.a.${i}`, st);
-          if (st.terminated) break;
+          if (st.terminated) return { smt: "0", exact: false };
         }
         return this.allocFreshCalleeRet(e.ty, "ccall");
       }
       case "ptrBox":
         await this.checkExpr(e.value, `${p}.v`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         return { smt: this.fresh("Int", "ptr"), exact: false };
       case "ptrOffset":
         await this.checkExpr(e.target, `${p}.t`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         await this.checkExpr(e.count, `${p}.c`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         return { smt: this.fresh("Int", "ptr"), exact: false };
       case "ptrSlice":
         await this.checkExpr(e.target, `${p}.t`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         await this.checkExpr(e.len, `${p}.len`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         return this.allocFreshCalleeRet(e.ty, "pslice");
       case "ptrIsNull":
       case "ptrCast":
@@ -3268,346 +3193,30 @@ class IrFnProver {
       case "ptrUnbox":
       case "cHandleGet":
         await this.checkExpr(e.target, `${p}.t`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         return this.allocFreshCalleeRet(e.ty, e.k);
       case "cHandleCreate":
         await this.checkExpr(e.ptr, `${p}.p`, st);
+        if (st.terminated) return { smt: "0", exact: false };
         return { smt: this.fresh("Int", "chandle"), exact: false };
       case "panic":
+        if (this.contractContext) {
+          this.addObligation(
+            this.contractContext.kind,
+            `${this.contractContext.label}: panic`,
+            p,
+            e.pos,
+            undefined,
+            st,
+            "false",
+            true,
+          );
+        }
         st.terminated = true;
         return { smt: this.freshScalar(e.ty, "panic"), exact: false };
       default:
         return { smt: this.freshScalar(e.ty, e.k), exact: false };
     }
-  }
-
-  private collectModPaths(stmts: readonly IrStmt[], extraExprs?: readonly IrExpr[]): Set<string> {
-    const out = new Set<string>();
-    const walkExpr = (e: IrExpr): void => {
-      switch (e.k) {
-        case "vecPop":
-        case "vecTryPush":
-        case "vecSwapRemove":
-        case "poolInsert":
-        case "poolRemove": {
-          const pp = placePathOf(e.target);
-          if (pp) out.add(pp);
-          walkExpr(e.target);
-          if ("value" in e) walkExpr(e.value);
-          if ("index" in e) walkExpr(e.index);
-          if ("handle" in e) walkExpr(e.handle);
-          return;
-        }
-        case "call":
-          for (const a of e.args) {
-            if (isMutatingSliceArg(a)) {
-              const pp = placePathOf(a.expr);
-              if (pp) out.add(pp);
-            }
-            walkExpr(a.expr);
-          }
-          return;
-        case "un":
-        case "cast":
-          walkExpr(e.expr);
-          return;
-        case "bin":
-          walkExpr(e.left);
-          walkExpr(e.right);
-          return;
-        case "math":
-        case "cCall":
-          for (const a of e.args) walkExpr(a);
-          return;
-        case "cond":
-          walkExpr(e.cond);
-          walkExpr(e.then);
-          walkExpr(e.else);
-          return;
-        case "recordLit":
-        case "ownedStructCreate":
-        case "cStructLit":
-          for (const f of e.fields) walkExpr(f.value);
-          return;
-        case "fieldGet":
-        case "optionIsSome":
-        case "optionUnwrap":
-        case "resultIsOk":
-        case "resultUnwrapOk":
-        case "resultUnwrapErr":
-        case "taggedKind":
-        case "taggedFieldGet":
-        case "poolFirstHandle":
-        case "arenaMark":
-        case "ringPop":
-        case "containerProp":
-        case "ptrIsNull":
-        case "ptrCast":
-        case "ptrRead":
-        case "ptrBorrow":
-        case "ptrUnbox":
-        case "cHandleGet":
-          walkExpr(e.target);
-          return;
-        case "optionSome":
-        case "resultOk":
-        case "ptrBox":
-          walkExpr(e.value);
-          return;
-        case "resultErr":
-          walkExpr(e.error);
-          return;
-        case "vecCreate":
-        case "poolCreate":
-        case "ringCreate":
-          walkExpr(e.cap);
-          return;
-        case "vecFilled":
-          walkExpr(e.len);
-          walkExpr(e.value);
-          return;
-        case "ringPush":
-          walkExpr(e.target);
-          walkExpr(e.value);
-          return;
-        case "sliceGet":
-          walkExpr(e.target);
-          walkExpr(e.index);
-          return;
-        case "borrowSlice":
-          walkExpr(e.target);
-          walkExpr(e.start);
-          walkExpr(e.end);
-          return;
-        case "poolGet":
-        case "poolHas":
-        case "poolNextHandle":
-          walkExpr(e.target);
-          walkExpr(e.handle);
-          return;
-        case "arenaCreate":
-          walkExpr(e.bytes);
-          return;
-        case "arenaAlloc":
-          walkExpr(e.target);
-          walkExpr(e.len);
-          walkExpr(e.init);
-          return;
-        case "arenaView":
-          walkExpr(e.target);
-          walkExpr(e.buf);
-          return;
-        case "ptrOffset":
-          walkExpr(e.target);
-          walkExpr(e.count);
-          return;
-        case "ptrSlice":
-          walkExpr(e.target);
-          walkExpr(e.len);
-          return;
-        case "cHandleCreate":
-          walkExpr(e.ptr);
-          return;
-        default:
-          return;
-      }
-    };
-    const walk = (ss: readonly IrStmt[]): void => {
-      for (const s of ss) {
-        switch (s.k) {
-          case "let":
-            out.add(`s${s.slot}`);
-            if (s.init) walkExpr(s.init);
-            break;
-          case "assign":
-            out.add(`s${s.slot}`);
-            walkExpr(s.value);
-            break;
-          case "fieldAssign": {
-            const base = placePathOf(s.target);
-            if (base) out.add(`${base}.${s.field}`);
-            walkExpr(s.target);
-            walkExpr(s.value);
-            break;
-          }
-          case "expr":
-            walkExpr(s.expr);
-            break;
-          case "vecPush":
-          case "vecReserve":
-          case "vecExtendFromSlice":
-          case "vecClear":
-          case "poolClear": {
-            const pp = placePathOf(s.target);
-            if (pp) out.add(pp);
-            walkExpr(s.target);
-            if ("value" in s) walkExpr(s.value);
-            if ("minCap" in s) walkExpr(s.minCap);
-            if ("src" in s) walkExpr(s.src);
-            break;
-          }
-          case "sliceSet":
-            // sliceSet preserves length! Only walk subexpressions for nested mutations.
-            walkExpr(s.target);
-            walkExpr(s.index);
-            walkExpr(s.value);
-            break;
-          case "sliceFill":
-            walkExpr(s.target);
-            walkExpr(s.value);
-            break;
-          case "sliceCopyFrom":
-            walkExpr(s.target);
-            walkExpr(s.src);
-            break;
-          case "poolSet":
-            walkExpr(s.target);
-            walkExpr(s.handle);
-            walkExpr(s.value);
-            break;
-          case "arenaReset":
-            walkExpr(s.target);
-            break;
-          case "arenaRewind":
-            walkExpr(s.target);
-            walkExpr(s.mark);
-            break;
-          case "resourceInit":
-            out.add(`s${s.slot}`);
-            walkExpr(s.value);
-            if (s.ctx) walkExpr(s.ctx);
-            break;
-          case "ptrWrite":
-            walkExpr(s.target);
-            walkExpr(s.value);
-            break;
-          case "if":
-            walkExpr(s.cond);
-            walk(s.then);
-            if (s.else) walk(s.else);
-            break;
-          case "while":
-            walkExpr(s.cond);
-            walk(s.body);
-            break;
-          case "doWhile":
-            walk(s.body);
-            if (s.condPre) walk(s.condPre);
-            walkExpr(s.cond);
-            break;
-          case "for":
-            if (s.init) walk(s.init);
-            if (s.cond) walkExpr(s.cond);
-            if (s.step) walk(s.step);
-            walk(s.body);
-            break;
-          case "switch":
-            walkExpr(s.disc);
-            for (const c of s.cases) {
-              for (const v of c.values) walkExpr(v);
-              walk(c.body);
-            }
-            break;
-          case "return":
-            if (s.value) walkExpr(s.value);
-            break;
-          default:
-            break;
-        }
-      }
-    };
-    walk(stmts);
-    if (extraExprs) {
-      for (const ex of extraExprs) walkExpr(ex);
-    }
-    return out;
-  }
-
-  private stmtsContainEarlyExit(stmts: readonly IrStmt[], inNestedBreakTarget = false): boolean {
-    const exprHasPanic = (e: IrExpr): boolean => {
-      switch (e.k) {
-        case "panic":
-          return true;
-        case "un":
-        case "cast":
-          return exprHasPanic(e.expr);
-        case "bin":
-          return exprHasPanic(e.left) || exprHasPanic(e.right);
-        case "cond":
-          return exprHasPanic(e.cond) || exprHasPanic(e.then) || exprHasPanic(e.else);
-        case "call":
-          return e.args.some((a) => exprHasPanic(a.expr));
-        case "math":
-        case "cCall":
-          return e.args.some(exprHasPanic);
-        case "recordLit":
-        case "ownedStructCreate":
-        case "cStructLit":
-          return e.fields.some((f) => exprHasPanic(f.value));
-        default:
-          return false;
-      }
-    };
-    for (const s of stmts) {
-      switch (s.k) {
-        case "return":
-          return true;
-        case "break":
-          if (!inNestedBreakTarget) return true;
-          break;
-        case "expr":
-          if (exprHasPanic(s.expr)) return true;
-          break;
-        case "let":
-          if (s.init && exprHasPanic(s.init)) return true;
-          break;
-        case "assign":
-          if (exprHasPanic(s.value)) return true;
-          break;
-        case "fieldAssign":
-          if (exprHasPanic(s.target) || exprHasPanic(s.value)) return true;
-          break;
-        case "if":
-          if (
-            exprHasPanic(s.cond) ||
-            this.stmtsContainEarlyExit(s.then, inNestedBreakTarget) ||
-            (s.else && this.stmtsContainEarlyExit(s.else, inNestedBreakTarget))
-          ) {
-            return true;
-          }
-          break;
-        case "switch":
-          if (exprHasPanic(s.disc)) return true;
-          for (const c of s.cases) {
-            if (this.stmtsContainEarlyExit(c.body, true)) return true;
-          }
-          break;
-        case "while":
-          if (exprHasPanic(s.cond) || this.stmtsContainEarlyExit(s.body, true)) return true;
-          break;
-        case "doWhile":
-          if (
-            this.stmtsContainEarlyExit(s.body, true) ||
-            (s.condPre && this.stmtsContainEarlyExit(s.condPre, true)) ||
-            exprHasPanic(s.cond)
-          ) {
-            return true;
-          }
-          break;
-        case "for":
-          if (
-            (s.init && this.stmtsContainEarlyExit(s.init, true)) ||
-            (s.cond && exprHasPanic(s.cond)) ||
-            (s.step && this.stmtsContainEarlyExit(s.step, true)) ||
-            this.stmtsContainEarlyExit(s.body, true)
-          ) {
-            return true;
-          }
-          break;
-        default:
-          break;
-      }
-    }
-    return false;
   }
 
   private havocModPaths(
@@ -3618,7 +3227,7 @@ class IrFnProver {
     const pathsToHavoc = new Set<string>();
     for (const p of this.pathTypes.keys()) {
       for (const m of modPaths) {
-        if (p === m || p.startsWith(`${m}.`) || p.startsWith(`${m}@`)) {
+        if (pathIsInside(p, m)) {
           pathsToHavoc.add(p);
           break;
         }
@@ -3658,7 +3267,7 @@ class IrFnProver {
     if (!s.cond || !s.step || s.step.length !== 1) return { templates: [], unitStep: false };
 
     // Loop index must not be modified inside loop body.
-    const bodyMods = this.collectModPaths(s.body);
+    const bodyMods = collectModPathsFrom(s.body);
     if (bodyMods.has(`s${initSlot}`)) return { templates: [], unitStep: false };
 
     // Match canonical step: `i = i + k` or `i = i - k` with integer literal k > 0.
@@ -3712,7 +3321,7 @@ class IrFnProver {
 
     if (exprMentionsAnyModPath(s.cond.right, modPaths)) return { templates: [], unitStep: false };
 
-    const bound = this.evalPureExpr(s.cond.right, entrySt, undefined, false);
+    const bound = this.evalPureExpr(s.cond.right, entrySt, undefined, true);
     if (!bound.exact) return { templates: [], unitStep: false };
 
     const iTest = this.fresh("Int", "auto_i", [initBound.lo, initBound.hi]);
@@ -3770,11 +3379,13 @@ class IrFnProver {
     }
     const subSt = cloneState(st);
     if (emitSubObligations) {
-      if (inv.pre && inv.pre.length > 0) {
-        await this.checkStmts(inv.pre, `${invPath}.pre`, subSt);
-      }
-      const val = await this.checkExpr(inv.cond, `${invPath}.c`, subSt);
-      return { val, st: subSt };
+      return this.withContractContext({ kind: "T010", label: "invariant" }, async () => {
+        if (inv.pre && inv.pre.length > 0) {
+          await this.checkStmts(inv.pre, `${invPath}.pre`, subSt);
+        }
+        const val = await this.checkExpr(inv.cond, `${invPath}.c`, subSt);
+        return { val, st: subSt };
+      });
     }
     const baseLen = st.assumptions.length;
     const savedOblLen = this.obligations.length;
@@ -3837,7 +3448,9 @@ class IrFnProver {
       const inv = invs[ii]!;
       const ip = `${p}.inv.${ii}`;
       const res = await this.evalInvariantCond(inv, ip, st, true);
-      this.addObligation("T010", "invariant (entry)", ip, inv.pos, inv.range, res.st, res.val.smt, res.val.exact, res.val.havoced);
+      if (!res.st.terminated) {
+        this.addObligation("T010", "invariant (entry)", ip, inv.pos, inv.range, res.st, res.val.smt, res.val.exact, res.val.havoced);
+      }
     }
 
     // 3. Collect all paths modified inside loop body/step/cond/condPre.
@@ -3845,8 +3458,8 @@ class IrFnProver {
     if (isFor && s.step) loopStmts.push(...s.step);
     if (isDo && s.condPre) loopStmts.push(...s.condPre);
     const condExprAll = isFor ? s.cond : s.cond;
-    const modPaths = this.collectModPaths(loopStmts, condExprAll ? [condExprAll] : undefined);
-    const condModPaths = this.collectModPaths(
+    const modPaths = collectModPathsFrom(loopStmts, condExprAll ? [condExprAll] : undefined);
+    const condModPaths = collectModPathsFrom(
       isDo && s.condPre ? s.condPre : [],
       condExprAll ? [condExprAll] : undefined,
     );
@@ -3864,7 +3477,7 @@ class IrFnProver {
         st,
       );
       autoTemplates = synth.templates;
-      keepCounterExact = synth.unitStep && autoTemplates.length > 0 && !this.stmtsContainEarlyExit(s.body);
+      keepCounterExact = synth.unitStep && autoTemplates.length > 0 && !stmtsContainEarlyExit(s.body);
     }
 
     // 5. Havoc modified paths for an arbitrary iteration.
@@ -3941,7 +3554,9 @@ class IrFnProver {
           const inv = invs[ii]!;
           const ip = `${p}.inv.${ii}`;
           const res = await this.evalInvariantCond(inv, ip, be, true);
-          this.addObligation("T010", "invariant (step)", ip, inv.pos, inv.range, res.st, res.val.smt, res.val.exact, res.val.havoced);
+          if (!res.st.terminated) {
+            this.addObligation("T010", "invariant (step)", ip, inv.pos, inv.range, res.st, res.val.smt, res.val.exact, res.val.havoced);
+          }
         }
         if (s.condPre && s.condPre.length > 0) {
           await this.checkStmts(s.condPre, `${p}.cp`, be);
@@ -3958,7 +3573,9 @@ class IrFnProver {
             const inv = invs[ii]!;
             const ip = `${p}.inv.${ii}`;
             const res = await this.evalInvariantCond(inv, ip, be, true);
-            this.addObligation("T010", "invariant (post-cond)", ip, inv.pos, inv.range, res.st, res.val.smt, res.val.exact, res.val.havoced);
+            if (!res.st.terminated) {
+              this.addObligation("T010", "invariant (post-cond)", ip, inv.pos, inv.range, res.st, res.val.smt, res.val.exact, res.val.havoced);
+            }
           }
         }
       } else {
@@ -3966,7 +3583,9 @@ class IrFnProver {
           const inv = invs[ii]!;
           const ip = `${p}.inv.${ii}`;
           const res = await this.evalInvariantCond(inv, ip, be, true);
-          this.addObligation("T010", "invariant (step)", ip, inv.pos, inv.range, res.st, res.val.smt, res.val.exact, res.val.havoced);
+          if (!res.st.terminated) {
+            this.addObligation("T010", "invariant (step)", ip, inv.pos, inv.range, res.st, res.val.smt, res.val.exact, res.val.havoced);
+          }
         }
       }
     }
@@ -3976,7 +3595,12 @@ class IrFnProver {
       st.terminated = true;
     } else if (breaks.length > 0 || isDo) {
       this.havocModPaths(modPaths, st);
-      if (breaks.length > 0 && (exitFalseSt.terminated || (!isDo && condVal.smt === "true"))) {
+      if (
+        breaks.length > 0 &&
+        (exitFalseSt.terminated ||
+          (!isDo && condVal.smt === "true") ||
+          (isDo && this.evalPureExpr(s.cond, st, undefined, false).smt === "true"))
+      ) {
         if (breaks.some((b) => !b.pathExact)) st.pathExact = false;
         if (breaks.some((b) => b.pathHavoced)) st.pathHavoced = true;
       }
@@ -4024,14 +3648,20 @@ class IrFnProver {
         );
       }
       const collected: { readonly st: SymState; readonly val: TermVal }[] = [];
+      const savedOblLen = this.obligations.length;
       this.ensuresReturns = collected;
       try {
-        await this.checkStmts(ens.body, `${ep}.b`, ensSt);
+        await this.withContractContext({ kind: "T005", label: "ensures" }, () =>
+          this.checkStmts(ens.body, `${ep}.b`, ensSt),
+        );
       } finally {
         this.ensuresReturns = savedReturns;
       }
+      const emittedPanicT005 = this.obligations.slice(savedOblLen).some((o) => o.kind === "T005");
       if (collected.length === 0) {
-        this.addObligation("T005", "ensures postcondition", ep, ens.pos, ens.range, ensSt, "false", false, false);
+        if (!emittedPanicT005) {
+          this.addObligation("T005", "ensures postcondition", ep, ens.pos, ens.range, ensSt, "false", false, false);
+        }
       } else {
         for (const item of collected) {
           this.addObligation(
@@ -4241,7 +3871,9 @@ class IrFnProver {
         return;
 
       case "requires": {
-        const cond = await this.checkExpr(s.cond, `${p}.c`, st);
+        const cond = await this.withContractContext({ kind: "T004", label: "requires" }, () =>
+          this.checkExpr(s.cond, `${p}.c`, st),
+        );
         if (st.terminated) return;
         st.assumptions.push(cond.smt);
         st.pathExact &&= cond.exact;
@@ -4478,16 +4110,32 @@ function readProveCache(file: string): ProveCacheStore {
 }
 
 function writeProveCache(file: string, store: ProveCacheStore): void {
+  const tmp = `${file}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
   try {
     mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, JSON.stringify(store, null, 2), "utf8");
+    writeFileSync(tmp, JSON.stringify(store, null, 2), "utf8");
+    renameSync(tmp, file);
   } catch {
     // D7: harmlessly skip when cache directory is read-only.
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // best effort cleanup
+    }
   }
 }
 
 function jsonWithBigInt(v: unknown): string {
-  return JSON.stringify(v, (_k, val) => (typeof val === "bigint" ? `${val}n` : val));
+  return JSON.stringify(v, (_k, val) => {
+    if (typeof val === "bigint") return `${val}n`;
+    if (typeof val === "number") {
+      if (Number.isNaN(val)) return "__num:NaN__";
+      if (val === Infinity) return "__num:Inf__";
+      if (val === -Infinity) return "__num:-Inf__";
+      if (Object.is(val, -0)) return "__num:-0__";
+    }
+    return val;
+  });
 }
 
 function computeIrFnCacheKey(
@@ -4507,6 +4155,16 @@ function computeIrFnCacheKey(
       seen.add(calledName);
       const target = fnByName.get(calledName);
       if (!target) continue;
+      const modPaths = getFnModPaths(target);
+      const mutatedParamPaths = target.params
+        .map((p) => `s${p.id}`)
+        .filter((pp) => {
+          for (const m of modPaths) {
+            if (pathIsInside(m, pp)) return true;
+          }
+          return false;
+        })
+        .sort();
       calleeContracts.push([
         target.name,
         {
@@ -4514,6 +4172,7 @@ function computeIrFnCacheKey(
           ret: target.ret,
           requires: getLeadingRequires(target),
           ensures: target.ensures,
+          mutatedParamPaths,
         },
       ]);
       queue.push(target);
@@ -4556,26 +4215,143 @@ function summarizeObligations(obs: readonly ProveObligation[]): ProveFnResult["s
   return { proved, failed, unknown, timeout };
 }
 
+function forEachLoopInvariant(
+  stmts: readonly IrStmt[],
+  prefix: string,
+  visit: (ip: string, inv: IrLoopInvariant) => void,
+): void {
+  for (let i = 0; i < stmts.length; i++) {
+    const s = stmts[i]!;
+    const p = `${prefix}.${i}`;
+    switch (s.k) {
+      case "if":
+        forEachLoopInvariant(s.then, `${p}.t`, visit);
+        if (s.else) forEachLoopInvariant(s.else, `${p}.e`, visit);
+        break;
+      case "while":
+        s.invariants?.forEach((inv, ii) => visit(`${p}.inv.${ii}`, inv));
+        forEachLoopInvariant(s.body, `${p}.b`, visit);
+        break;
+      case "doWhile":
+        s.invariants?.forEach((inv, ii) => visit(`${p}.inv.${ii}`, inv));
+        forEachLoopInvariant(s.body, `${p}.b`, visit);
+        if (s.condPre) forEachLoopInvariant(s.condPre, `${p}.cp`, visit);
+        break;
+      case "for":
+        if (s.init) forEachLoopInvariant(s.init, `${p}.i`, visit);
+        s.invariants?.forEach((inv, ii) => visit(`${p}.inv.${ii}`, inv));
+        if (s.step) forEachLoopInvariant(s.step, `${p}.u`, visit);
+        forEachLoopInvariant(s.body, `${p}.b`, visit);
+        break;
+      case "switch":
+        s.cases.forEach((c, ci) => forEachLoopInvariant(c.body, `${p}.c.${ci}`, visit));
+        break;
+    }
+  }
+}
+
 function filterContractProvedPaths(
   provedPaths: Set<string>,
   clearedTrapKeys: Set<string>,
   unprovedPaths: ReadonlySet<string>,
-): void {
-  if (unprovedPaths.size === 0) return;
-  const hasUnprovedSub = (prefix: string): boolean => {
-    const dot = `${prefix}.`;
-    for (const up of unprovedPaths) {
-      if (up.startsWith(dot)) return true;
-    }
-    return false;
+  fn?: IrFn,
+  trapFreeFns?: ReadonlySet<string>,
+): boolean {
+  let changed = false;
+  const blockPath = (pk: string): void => {
+    if (provedPaths.delete(pk)) changed = true;
+    if (clearedTrapKeys.delete(`T005@${pk}`)) changed = true;
+    if (clearedTrapKeys.delete(`T010@${pk}`)) changed = true;
   };
-  for (const pk of [...provedPaths]) {
-    if ((/^ens\.\d+$/.test(pk) || /\.inv\.\d+$/.test(pk)) && hasUnprovedSub(pk)) {
-      provedPaths.delete(pk);
-      clearedTrapKeys.delete(`T005@${pk}`);
-      clearedTrapKeys.delete(`T010@${pk}`);
+  if (unprovedPaths.size > 0) {
+    const hasUnprovedSub = (prefix: string): boolean => {
+      const dot = `${prefix}.`;
+      for (const up of unprovedPaths) {
+        if (up.startsWith(dot)) return true;
+      }
+      return false;
+    };
+    for (const pk of [...provedPaths]) {
+      if ((/^ens\.\d+$/.test(pk) || /\.inv\.\d+$/.test(pk)) && hasUnprovedSub(pk)) {
+        blockPath(pk);
+      }
     }
   }
+  if (fn) {
+    for (let ei = 0; ei < fn.ensures.length; ei++) {
+      const pk = `ens.${ei}`;
+      if (!provedPaths.has(pk) && !clearedTrapKeys.has(`T005@${pk}`)) continue;
+      const ens = fn.ensures[ei]!;
+      if (subtreeHasNonEliminatedTrap("stmts", ens.body, `${pk}.b`, clearedTrapKeys, trapFreeFns)) {
+        blockPath(pk);
+      }
+    }
+    let hasInv = false;
+    for (const pk of provedPaths) {
+      if (/\.inv\.\d+$/.test(pk)) {
+        hasInv = true;
+        break;
+      }
+    }
+    if (!hasInv) {
+      for (const ck of clearedTrapKeys) {
+        if (ck.startsWith("T010@")) {
+          hasInv = true;
+          break;
+        }
+      }
+    }
+    if (hasInv) {
+      forEachLoopInvariant(fn.body, "s", (ip, inv) => {
+        if (!provedPaths.has(ip) && !clearedTrapKeys.has(`T010@${ip}`)) return;
+        if (subtreeHasNonEliminatedTrap("inv", inv, ip, clearedTrapKeys, trapFreeFns)) {
+          blockPath(ip);
+        }
+      });
+    }
+  }
+  return changed;
+}
+
+function summarizeFnObligations(
+  fn: IrFn,
+  fileDisp: string,
+  solverId: string,
+  cached: boolean,
+  obligations: ProveObligation[],
+  provedPaths: Set<string>,
+  unprovedPaths: Set<string>,
+  clearedTrapKeys: Set<string>,
+  callReqStats: ReadonlyMap<string, { allProved: boolean }>,
+  noMinSet: ReadonlySet<string> | undefined,
+  provedPathsByFn: Map<string, Set<string>>,
+  unprovedPathsByFn: Map<string, Set<string>>,
+  noMinDivRemPathsByFn: Map<string, Set<string>>,
+  clearedTrapKeysByFn: Map<string, Set<string>>,
+  calleeCalls: Map<string, { called: number; allProved: boolean }>,
+): ProveFnResult {
+  filterContractProvedPaths(provedPaths, clearedTrapKeys, unprovedPaths, fn);
+  if (provedPaths.size > 0) provedPathsByFn.set(fn.name, provedPaths);
+  if (unprovedPaths.size > 0) unprovedPathsByFn.set(fn.name, unprovedPaths);
+  if (noMinSet && noMinSet.size > 0) noMinDivRemPathsByFn.set(fn.name, new Set(noMinSet));
+  clearedTrapKeysByFn.set(fn.name, clearedTrapKeys);
+  for (const [calleeName, stat] of callReqStats) {
+    const cur = calleeCalls.get(calleeName) ?? { called: 0, allProved: true };
+    cur.called++;
+    cur.allProved = cur.allProved && stat.allProved;
+    calleeCalls.set(calleeName, cur);
+  }
+  const remaining = fn.layer === "rt" ? extractRtTrapSites(fn, clearedTrapKeys, false) : undefined;
+  return {
+    file: fileDisp,
+    fn: fn.name,
+    layer: fn.layer,
+    solver: solverId,
+    cached,
+    obligations,
+    summary: summarizeObligations(obligations),
+    ...(remaining !== undefined ? { remainingRtTrapSites: remaining } : {}),
+  };
 }
 
 function mergeObligations(
@@ -4750,16 +4526,16 @@ export async function proveIrModule(
       const pathOk = new Map<string, boolean>();
       const unprovedPaths = new Set<string>();
       const clearedTrapKeys = new Set<string>();
+      const callReqStats = new Map<string, { allProved: boolean }>();
       const obligations: ProveObligation[] = [];
       for (const o of hit.obligations) {
         if (o.status === "proved") clearedTrapKeys.add(`${o.kind}@${o.pathKey}`);
         else unprovedPaths.add(o.pathKey);
         pathOk.set(o.pathKey, (pathOk.get(o.pathKey) ?? true) && o.status === "proved");
         if (o.kind === "T004" && o.calleeName) {
-          const cur = calleeCalls.get(o.calleeName) ?? { called: 0, allProved: true };
-          cur.called++;
+          const cur = callReqStats.get(o.calleeName) ?? { allProved: true };
           cur.allProved = cur.allProved && o.status === "proved";
-          calleeCalls.set(o.calleeName, cur);
+          callReqStats.set(o.calleeName, cur);
         }
         obligations.push({
           kind: o.kind,
@@ -4773,25 +4549,23 @@ export async function proveIrModule(
       for (const [pk, ok] of pathOk) {
         if (ok) pSet.add(pk);
       }
-      filterContractProvedPaths(pSet, clearedTrapKeys, unprovedPaths);
-      if (pSet.size > 0) provedPathsByFn.set(fn.name, pSet);
-      if (unprovedPaths.size > 0) unprovedPathsByFn.set(fn.name, unprovedPaths);
-      if (hit.noMinDivRemPaths?.length) {
-        noMinDivRemPathsByFn.set(fn.name, new Set(hit.noMinDivRemPaths));
-      }
-      clearedTrapKeysByFn.set(fn.name, clearedTrapKeys);
-      const remaining =
-        fn.layer === "rt" ? extractRtTrapSites(fn, clearedTrapKeys, false) : undefined;
-      fnResults[idx] = {
-        file: fileDisp,
-        fn: fn.name,
-        layer: fn.layer,
-        solver: solver.id,
-        cached: true,
+      fnResults[idx] = summarizeFnObligations(
+        fn,
+        fileDisp,
+        solver.id,
+        true,
         obligations,
-        summary: summarizeObligations(obligations),
-        ...(remaining !== undefined ? { remainingRtTrapSites: remaining } : {}),
-      };
+        pSet,
+        unprovedPaths,
+        clearedTrapKeys,
+        callReqStats,
+        hit.noMinDivRemPaths ? new Set(hit.noMinDivRemPaths) : undefined,
+        provedPathsByFn,
+        unprovedPathsByFn,
+        noMinDivRemPathsByFn,
+        clearedTrapKeysByFn,
+        calleeCalls,
+      );
       return;
     }
 
@@ -4842,30 +4616,23 @@ export async function proveIrModule(
 
     const { merged, cachedObs, provedPaths, unprovedPaths, clearedTrapKeys, callReqStats } =
       mergeObligations(raw);
-    if (provedPaths.size > 0) provedPathsByFn.set(fn.name, provedPaths);
-    if (unprovedPaths.size > 0) unprovedPathsByFn.set(fn.name, unprovedPaths);
-    if (noMinSet.size > 0) noMinDivRemPathsByFn.set(fn.name, noMinSet);
-    clearedTrapKeysByFn.set(fn.name, clearedTrapKeys);
-
-    for (const [calleeName, stat] of callReqStats) {
-      const cur = calleeCalls.get(calleeName) ?? { called: 0, allProved: true };
-      cur.called++;
-      cur.allProved = cur.allProved && stat.allProved;
-      calleeCalls.set(calleeName, cur);
-    }
-
-    const remaining =
-      fn.layer === "rt" ? extractRtTrapSites(fn, clearedTrapKeys, false) : undefined;
-    fnResults[idx] = {
-      file: fileDisp,
-      fn: fn.name,
-      layer: fn.layer,
-      solver: solver.id,
-      cached: false,
-      obligations: merged,
-      summary: summarizeObligations(merged),
-      ...(remaining !== undefined ? { remainingRtTrapSites: remaining } : {}),
-    };
+    fnResults[idx] = summarizeFnObligations(
+      fn,
+      fileDisp,
+      solver.id,
+      false,
+      merged,
+      provedPaths,
+      unprovedPaths,
+      clearedTrapKeys,
+      callReqStats,
+      noMinSet,
+      provedPathsByFn,
+      unprovedPathsByFn,
+      noMinDivRemPathsByFn,
+      clearedTrapKeysByFn,
+      calleeCalls,
+    );
 
     const hadSolverError = allRes.some((r) => r.status === "error");
     if (useCache && !hadSolverError) {
@@ -4889,8 +4656,9 @@ export async function proveIrModule(
 
   if (useCache && cacheDirty) writeProveCache(cacheFile, cacheStore);
 
-  // Determine completely private callees whose leading `requires` were proved at EVERY caller
-  // and have no unproved internal sub-obligations inside their `requires` conditions.
+  const emptySet: ReadonlySet<string> = new Set();
+  // Determine completely private callees whose leading `requires` were proved at EVERY caller,
+  // have no unproved internal sub-obligations, and contain no non-eliminated local traps.
   const provedPrivateRequires = new Set<string>();
   for (const fn of targets) {
     if (fn.externallyCallable) continue;
@@ -4898,34 +4666,106 @@ export async function proveIrModule(
     const reqs = getLeadingRequires(fn);
     if (reqs.length === 0) continue;
     const fnUnproved = unprovedPathsByFn.get(fn.name);
-    let hasUnprovedInReq = false;
-    if (fnUnproved && fnUnproved.size > 0) {
-      for (let ri = 0; ri < reqs.length; ri++) {
-        const prefix = `s.${ri}.`;
+    const fnCleared = clearedTrapKeysByFn.get(fn.name) ?? emptySet;
+    let blocked = false;
+    for (let ri = 0; ri < reqs.length; ri++) {
+      const prefix = `s.${ri}.`;
+      if (fnUnproved && fnUnproved.size > 0) {
         for (const up of fnUnproved) {
           if (up.startsWith(prefix)) {
-            hasUnprovedInReq = true;
+            blocked = true;
             break;
           }
         }
-        if (hasUnprovedInReq) break;
+        if (blocked) break;
+      }
+      if (subtreeHasNonEliminatedTrap("expr", reqs[ri]!.cond, `s.${ri}.c`, fnCleared)) {
+        blocked = true;
+        break;
       }
     }
-    if (hasUnprovedInReq) continue;
+    if (blocked) continue;
     const stat = calleeCalls.get(fn.name);
     if (stat && stat.called > 0 && stat.allProved) {
       provedPrivateRequires.add(fn.name);
     }
   }
 
-  // Update `remainingRtTrapSites` for RT functions whose private `requires` were fully proved.
+  const dirtyRtIndices = new Set<number>();
   for (let i = 0; i < targets.length; i++) {
+    if (targets[i]!.layer === "rt" && provedPrivateRequires.has(targets[i]!.name)) {
+      dirtyRtIndices.add(i);
+    }
+  }
+
+  // Fixed point over trap-free callees and contract stripping (`ens.*`, `*.inv.*`, private `requires`):
+  // contracts referencing unproved/trapping callees (directly or transitively) must not be stripped.
+  for (;;) {
+    const trapFreeFns = new Set<string>();
+    for (;;) {
+      let added = false;
+      for (const fn of targets) {
+        if (trapFreeFns.has(fn.name)) continue;
+        const cleared = clearedTrapKeysByFn.get(fn.name) ?? emptySet;
+        if (extractRtTrapSites(fn, cleared, provedPrivateRequires.has(fn.name)).length > 0) {
+          continue;
+        }
+        let allCalleesSafe = true;
+        for (const cName of getDirectCalledFnNames(fn)) {
+          if (!trapFreeFns.has(cName)) {
+            allCalleesSafe = false;
+            break;
+          }
+        }
+        if (allCalleesSafe) {
+          trapFreeFns.add(fn.name);
+          added = true;
+        }
+      }
+      if (!added) break;
+    }
+
+    let strippedChanged = false;
+    for (let i = 0; i < targets.length; i++) {
+      const fn = targets[i]!;
+      const provedPaths = provedPathsByFn.get(fn.name);
+      const cleared = clearedTrapKeysByFn.get(fn.name);
+      let fnChanged = false;
+      if (provedPaths && cleared) {
+        const unproved = unprovedPathsByFn.get(fn.name) ?? emptySet;
+        if (filterContractProvedPaths(provedPaths, cleared, unproved, fn, trapFreeFns)) {
+          fnChanged = true;
+        }
+        if (provedPaths.size === 0) provedPathsByFn.delete(fn.name);
+      }
+      if (provedPrivateRequires.has(fn.name)) {
+        const reqs = getLeadingRequires(fn);
+        const fnCleared = cleared ?? emptySet;
+        for (let ri = 0; ri < reqs.length; ri++) {
+          if (
+            subtreeHasNonEliminatedTrap("expr", reqs[ri]!.cond, `s.${ri}.c`, fnCleared, trapFreeFns)
+          ) {
+            provedPrivateRequires.delete(fn.name);
+            fnChanged = true;
+            break;
+          }
+        }
+      }
+      if (fnChanged) {
+        strippedChanged = true;
+        if (fn.layer === "rt") dirtyRtIndices.add(i);
+      }
+    }
+    if (!strippedChanged) break;
+  }
+
+  // Recompute `remainingRtTrapSites` for RT functions whose stripped contracts or private `requires` changed.
+  for (const i of dirtyRtIndices) {
     const fn = targets[i]!;
-    if (fn.layer !== "rt" || !provedPrivateRequires.has(fn.name)) continue;
-    const cleared = clearedTrapKeysByFn.get(fn.name) ?? new Set<string>();
+    const cleared = clearedTrapKeysByFn.get(fn.name) ?? emptySet;
     fnResults[i] = {
       ...fnResults[i]!,
-      remainingRtTrapSites: extractRtTrapSites(fn, cleared, true),
+      remainingRtTrapSites: extractRtTrapSites(fn, cleared, provedPrivateRequires.has(fn.name)),
     };
   }
 
