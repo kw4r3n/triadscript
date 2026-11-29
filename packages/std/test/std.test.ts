@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Trap, type Capability, type Js } from "@triad/core";
+import { createHostJs } from "@triad/core/internal";
 import {
   FakeClock,
   FakeFs,
@@ -30,11 +31,6 @@ import {
 import { afterEach, describe, expect, test } from "vitest";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
-
-// Local helper so Stage 5A Wave 1 tests stay independent of Wave 1's `createHostJs()` in @triad/core.
-function makeJs(): Js {
-  return { __triadCapability: true, __triadJs: true } as Js;
-}
 
 const tempDirs: string[] = [];
 function makeTempDir(prefix = "triad-std-test-"): string {
@@ -411,7 +407,19 @@ describe("Fake* test doubles", () => {
 
 describe("@triad/std/node real adapters", () => {
   test("all Node factories trap T003 on invalid Js capability", () => {
-    const badValues: unknown[] = [null, undefined, 42, "js", {}, { __triadJs: false }, () => {}];
+    const badValues: unknown[] = [
+      null,
+      undefined,
+      42,
+      "js",
+      {},
+      { __triadJs: false },
+      { __triadCapability: true, __triadJs: true },
+      { __triadCapability: true, __triadJs: true, try: () => {} },
+      { __triadCapability: true, __triadJs: true, tryAsync: async () => {} },
+      { __triadCapability: true, __triadJs: true, try: "not-fn", tryAsync: () => {} },
+      () => {},
+    ];
     for (const bad of badValues) {
       const fakeJs = bad as Js;
       expectTrapT003(() => createNodeFs(fakeJs));
@@ -426,7 +434,7 @@ describe("@triad/std/node real adapters", () => {
 
   test("createNodeFs performs real temp-dir file I/O, symlinks, atomic writes, and temp cleanup on error", () => {
     const dir = makeTempDir("triad-node-fs-");
-    const fs = createNodeFs(makeJs());
+    const fs = createNodeFs(createHostJs());
 
     const nested = join(dir, "a", "b");
     expect(fs.mkdir(nested).kind).toBe("err");
@@ -499,7 +507,7 @@ describe("@triad/std/node real adapters", () => {
 
   test("createNodeProc runs processes, captures streams/stdin/env/exitCode, and enforces timeoutMs cleanly", async () => {
     const dir = makeTempDir("triad-node-proc-");
-    const proc = createNodeProc(makeJs(), ["--one", "two"]);
+    const proc = createNodeProc(createHostJs(), ["--one", "two"]);
 
     expect(proc.cwd()).toBe(process.cwd());
     expect(proc.args()).toEqual(["--one", "two"]);
@@ -507,7 +515,7 @@ describe("@triad/std/node real adapters", () => {
     expect(proc.env("__TRIAD_MISSING_ENV_XYZ__")).toBeUndefined();
     expect(proc.env("toString")).toBeUndefined();
 
-    const defaultArgsProc = createNodeProc(makeJs());
+    const defaultArgsProc = createNodeProc(createHostJs());
     expect(defaultArgsProc.args()).toEqual(process.argv.slice(2));
 
     const okRes = await proc.run(
@@ -563,7 +571,7 @@ describe("@triad/std/node real adapters", () => {
   });
 
   test("createNodeClock, createNodeRandom, createNodeLog, and createNodeStd work end-to-end", async () => {
-    const std: NodeStdCaps = createNodeStd({ js: makeJs(), args: ["arg0"] });
+    const std: NodeStdCaps = createNodeStd({ js: createHostJs(), args: ["arg0"] });
 
     expect(std.proc.args()).toEqual(["arg0"]);
     const t0 = std.clock.nowMs();

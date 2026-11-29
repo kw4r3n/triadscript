@@ -426,7 +426,7 @@ function checkCoreFunctionCall(
     env.ctx.emitStrict("E4001", errSite(env, call), "'createHostAlloc' is managed-only and cannot be called in strict/rt");
     return ERR_T;
   }
-  // Other @triad/core exports (e.g. Json, runTests, etc.)
+  // Other @triad/core exports (e.g. runTests, etc.)
   env.ctx.emitStrict(
     "E4001",
     errSite(env, call),
@@ -1035,11 +1035,6 @@ function checkCoreStaticMethodCall(
       });
     }
     return resourceT(valTy);
-  }
-
-  if (coreRecv === "Json") {
-    env.ctx.emitStrict("E4001", errSite(env, call), "'Json' is managed-only and cannot be called in strict/rt");
-    return ERR_T;
   }
 
   return undefined;
@@ -1840,7 +1835,7 @@ export function checkCall(
     const methodName = pa.name.text;
     const recvNode = unwrapParens(pa.expression);
 
-    // B1. @triad/core static namespace methods: Vec.*, Pool.*, Arena.*, OwnedStruct.*, Result.*, Json.*
+    // B1. @triad/core static namespace methods: Vec.*, Pool.*, Arena.*, OwnedStruct.*, Result.*, Resource.*
     const coreRecv =
       recvNode.kind === SyntaxKind.Identifier || recvNode.kind === SyntaxKind.PropertyAccessExpression
         ? env.ctx.resolveCoreName(recvNode)

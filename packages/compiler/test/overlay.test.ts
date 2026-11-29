@@ -1016,7 +1016,7 @@ export function badDeclareNs(): number {
     writeFileSync(
       okFile,
       `
-import { Json } from "@triad/core";
+import { Json } from "@triad/std";
 
 export function okLocal(): unknown {
   const console = { log(_s: string): void {} };

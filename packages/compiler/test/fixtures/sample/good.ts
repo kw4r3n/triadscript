@@ -1,7 +1,6 @@
 import {
   type Alloc,
   type Capability,
-  Json,
   type Ref,
   Result,
   type Slice,
@@ -11,6 +10,7 @@ import {
   requires,
   type usize,
 } from "@triad/core";
+import { Json } from "@triad/std";
 
 export interface AppLog extends Capability {
   info(msg: string): void;

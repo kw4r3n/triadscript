@@ -258,6 +258,18 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
   const outDir = resolve(opts.outDir);
   const backend = opts.backend ?? "wasm";
 
+  if (opts.mode === "app") {
+    const diag: Diagnostic = {
+      code: "E4009",
+      severity: "error",
+      message: "Browser '--mode=app' is planned for Stage 5B",
+      file: safeRealpath(absEntry),
+      range: { start: { line: 1, col: 1 }, end: { line: 1, col: 1 } },
+      data: { target: "browser", mode: "app" },
+    };
+    return { diagnostics: [diag], outDir, target: "browser", backend, outputs: [] };
+  }
+
   if (backend === "c") {
     const diag: Diagnostic = {
       code: "E4009",
@@ -288,6 +300,7 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
         isolateEntryNamesByFile,
         coreEntry,
         coreInternalEntry,
+        stdEntry,
         wasmRtEntry,
       } = prep;
 
@@ -318,7 +331,7 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
           ? [`import { instantiateWasmModuleAsync } from ${JSON.stringify(wasmRtEntry)};`]
           : []),
         'import { Trap, trap } from "@triad/core";',
-        'import { createHostAlloc, createHostSpawnController, getActiveNativeInstance, getIsolateEntryById, packTransferMessage, reclaimTransferTokens, registerActiveNativeInstance, runWorkerIsolate, unregisterActiveNativeInstance } from "@triad/core/internal";',
+        'import { createHostAlloc, createHostJs, createHostSpawnController, getActiveNativeInstance, getIsolateEntryById, packTransferMessage, reclaimTransferTokens, registerActiveNativeInstance, runWorkerIsolate, unregisterActiveNativeInstance } from "@triad/core/internal";',
         'import { __bindUserExports, __clearTriadLoadCtx, __createTriadLoadCtx } from "./__triad_native.mjs";',
         `import * as __userMod from ${JSON.stringify(entryRel)};`,
         "",
@@ -521,6 +534,8 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
         "      return {",
         "        alloc: createHostAlloc(),",
         "        spawn: spawnHost.spawn,",
+        "        js: createHostJs(),",
+        "        args: Object.freeze([]),",
         "      };",
         "    },",
         "    async stop() {",
@@ -560,6 +575,13 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
         setup(build) {
           build.onResolve({ filter: /^@triad\/core$/ }, () => ({ path: coreEntry }));
           build.onResolve({ filter: /^@triad\/core\/internal$/ }, () => ({ path: coreInternalEntry }));
+          build.onResolve({ filter: /^@triad\/std$/ }, () => ({ path: stdEntry }));
+          build.onResolve({ filter: /^@triad\/std\/node$/ }, (args) => {
+            forbiddenNodeImports.push({ spec: args.path, importer: args.importer });
+            return {
+              errors: [{ text: "Browser target forbids Node-only module '@triad/std/node'" }],
+            };
+          });
           build.onResolve({ filter: /^node:/ }, (args) => {
             forbiddenNodeImports.push({ spec: args.path, importer: args.importer });
             return {
@@ -579,13 +601,20 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
             const lit = collectModuleSpecifiers(sf).find((s) => s.text === item.spec);
             if (lit) range = rangeOfNode(sf, lit.parent);
           }
+          const isNodeBuiltin = item.spec.startsWith("node:");
           out.push({
             code: "E4009",
             severity: "error",
-            message: `Browser target forbids Node built-in module '${item.spec}'`,
+            message: isNodeBuiltin
+              ? `Browser target forbids Node built-in module '${item.spec}'`
+              : `Browser target forbids Node-only module '${item.spec}'`,
             file: safeRealpath(origAbs ?? absEntry),
             range,
-            data: { target: "--target=browser", feature: "node-builtin", module: item.spec },
+            data: {
+              target: "--target=browser",
+              feature: isNodeBuiltin ? "node-builtin" : "node-std",
+              module: item.spec,
+            },
           });
         }
         return out;
@@ -668,6 +697,7 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
         safeRealpath(tmpDir),
         outDir,
         dirname(coreEntry),
+        dirname(stdEntry),
         dirname(wasmRtEntry),
       ]);
       if (leakErr) {
@@ -680,7 +710,7 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
   );
 }
 
-/** Unified entry point for `triad build --target=node|browser [--backend=c|wasm] [--mode=lib] [-o <dir>]`. */
+/** Unified entry point for `triad build --target=node|browser [--backend=c|wasm] [--mode=lib|app] [-o <dir>]`. */
 export async function buildProject(opts: BuildProjectOptions): Promise<BuildProjectResult> {
   if (opts.target === "browser") {
     return await buildBrowserLibrary(opts);

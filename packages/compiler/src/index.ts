@@ -271,8 +271,15 @@ export {
 export {
   BUNDLED_CORE_ENTRY,
   BUNDLED_CORE_INTERNAL_ENTRY,
+  BUNDLED_STD_ENTRY,
+  BUNDLED_STD_NODE_ENTRY,
+  BUNDLED_STD_NODE_TYPES,
+  hasInstalledTriadCore,
+  hasInstalledTriadStd,
   resolveTriadCoreEntry,
   resolveTriadCoreInternalEntry,
+  resolveTriadStdEntry,
+  resolveTriadStdNodeEntry,
 } from "./pkg-resolve.ts";
 export {
   SyntaxKind,

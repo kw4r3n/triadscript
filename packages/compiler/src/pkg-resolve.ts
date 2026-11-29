@@ -12,6 +12,18 @@ export const BUNDLED_CORE_INTERNAL_ENTRY = safeRealpath(
   resolve(fileURLToPath(new URL("../../core/src/internal.ts", import.meta.url))),
 );
 
+export const BUNDLED_STD_ENTRY = safeRealpath(
+  resolve(fileURLToPath(new URL("../../std/src/index.ts", import.meta.url))),
+);
+
+export const BUNDLED_STD_NODE_ENTRY = safeRealpath(
+  resolve(fileURLToPath(new URL("../../std/src/node.ts", import.meta.url))),
+);
+
+export const BUNDLED_STD_NODE_TYPES = safeRealpath(
+  resolve(fileURLToPath(new URL("../../std/src/node.d.ts", import.meta.url))),
+);
+
 const MAX_CORE_PATH_CACHE = 4096;
 
 /** Checks whether `filePath` belongs to bundled or installed `@triad/core`, caching normalized paths. */
@@ -194,15 +206,18 @@ const CORE_INTERNAL_FALLBACKS = [
   "internal.js",
   "internal.ts",
 ];
+const STD_ROOT_FALLBACKS = ["src/index.ts", "dist/index.js", "index.mjs", "index.js", "index.ts"];
+const STD_NODE_FALLBACKS = ["src/node.ts", "dist/node.js", "node.mjs", "node.js", "node.ts"];
 
-function findInstalledCoreSubpathEntry(
+function findInstalledTriadSubpathEntry(
   startDir: string,
-  subpath: "." | "./internal",
+  pkgSubdir: "core" | "std",
+  subpath: string,
   fallbacks: readonly string[],
 ): string | undefined {
   let cur = resolve(startDir);
   while (true) {
-    const pkgDir = join(cur, "node_modules", "@triad", "core");
+    const pkgDir = join(cur, "node_modules", "@triad", pkgSubdir);
     if (existsSync(pkgDir)) {
       const hit = resolvePackageEntryFile(pkgDir, subpath, fallbacks);
       if (hit) return hit;
@@ -215,18 +230,36 @@ function findInstalledCoreSubpathEntry(
 
 /** Returns true iff `node_modules/@triad/core` is installed above `startDir`. */
 export function hasInstalledTriadCore(startDir: string): boolean {
-  return findInstalledCoreSubpathEntry(startDir, ".", CORE_ROOT_FALLBACKS) !== undefined;
+  return findInstalledTriadSubpathEntry(startDir, "core", ".", CORE_ROOT_FALLBACKS) !== undefined;
 }
 
 /** Resolves project-installed `node_modules/@triad/core` first, falling back to compiler-bundled `@triad/core`. */
 export function resolveTriadCoreEntry(fromDir: string): string {
-  return findInstalledCoreSubpathEntry(fromDir, ".", CORE_ROOT_FALLBACKS) ?? BUNDLED_CORE_ENTRY;
+  return findInstalledTriadSubpathEntry(fromDir, "core", ".", CORE_ROOT_FALLBACKS) ?? BUNDLED_CORE_ENTRY;
 }
 
 /** Resolves project-installed `node_modules/@triad/core/internal` first, falling back to compiler-bundled `@triad/core/internal`. */
 export function resolveTriadCoreInternalEntry(fromDir: string): string {
   return (
-    findInstalledCoreSubpathEntry(fromDir, "./internal", CORE_INTERNAL_FALLBACKS) ??
+    findInstalledTriadSubpathEntry(fromDir, "core", "./internal", CORE_INTERNAL_FALLBACKS) ??
     BUNDLED_CORE_INTERNAL_ENTRY
+  );
+}
+
+/** Returns true iff `node_modules/@triad/std` is installed above `startDir`. */
+export function hasInstalledTriadStd(startDir: string): boolean {
+  return findInstalledTriadSubpathEntry(startDir, "std", ".", STD_ROOT_FALLBACKS) !== undefined;
+}
+
+/** Resolves project-installed `node_modules/@triad/std` first, falling back to compiler-bundled `@triad/std`. */
+export function resolveTriadStdEntry(fromDir: string): string {
+  return findInstalledTriadSubpathEntry(fromDir, "std", ".", STD_ROOT_FALLBACKS) ?? BUNDLED_STD_ENTRY;
+}
+
+/** Resolves project-installed `node_modules/@triad/std/node` first, falling back to compiler-bundled `@triad/std/node`. */
+export function resolveTriadStdNodeEntry(fromDir: string): string {
+  return (
+    findInstalledTriadSubpathEntry(fromDir, "std", "./node", STD_NODE_FALLBACKS) ??
+    BUNDLED_STD_NODE_ENTRY
   );
 }

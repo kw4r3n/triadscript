@@ -1,7 +1,20 @@
 #!/usr/bin/env node
-// TriadScript CLI (check, test, build, prove, mutate, query, explain, mcp). Exit codes: 0 ok, 1 compile/test/prove/mutate errors, 2 usage / CLI error, 70 internal error.
-import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+// TriadScript CLI (check, test, build, run, prove, mutate, query, explain, mcp). Exit codes: 0 ok, 1 compile/test/prove/mutate errors, 2 usage / CLI error, 70 internal error.
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { isTriadTsFile } from "./ast-utils.ts";
@@ -16,12 +29,45 @@ import { checkFiles } from "./overlay.ts";
 import { proveFile, type ProveSkippedFn } from "./prove.ts";
 import { queryFiles } from "./query.ts";
 import { shutdownSmt } from "./smt.ts";
-import { runTestFile, type TestBackend } from "./test-runner.ts";
-import { createTsSession, safeRealpath } from "./ts-host.ts";
+import {
+  collectLocalTsGraph,
+  resolveLocalSpecifier,
+  runTestFile,
+  type TestBackend,
+} from "./test-runner.ts";
+import {
+  createTsSession,
+  isInsideNodeModules,
+  resolveTriadCoreEntry,
+  resolveTriadCoreInternalEntry,
+  resolveTriadStdEntry,
+  resolveTriadStdNodeEntry,
+  safeRealpath,
+  type TsHostSession,
+} from "./ts-host.ts";
 import { WasmBuildError } from "./wasm-build.ts";
 
 const CLI_NAME = "triad";
-const USAGE = `usage: ${CLI_NAME} <check|test|build|prove|mutate|query|explain|mcp> [--json] [--fix] [--all] [--filter=<pat>] [--backend=c|wasm|both] [--target=node|browser] [--mode=lib] [--release] [--strict] [--no-cache] [--fail-on-survived] [--timeout=<ms>] [-o <dir>] <file...|code...>`;
+const USAGE = `usage: ${CLI_NAME} <check|test|build|run|prove|mutate|query|explain|mcp> [--json] [--fix] [--all] [--filter=<pat>] [--backend=c|wasm|both] [--target=node|browser] [--mode=lib|app] [--release] [--strict] [--no-cache] [--fail-on-survived] [--timeout=<ms>] [-o <dir>] <file...|code...> [-- app-args...]`;
+const RUN_CACHE_VERSION = "triad-run-v1";
+let runTmpSeq = 0;
+
+const CLI_PARSE_OPTIONS = {
+  help: { type: "boolean", short: "h" },
+  json: { type: "boolean" },
+  fix: { type: "boolean" },
+  all: { type: "boolean" },
+  filter: { type: "string" },
+  backend: { type: "string" },
+  target: { type: "string" },
+  mode: { type: "string" },
+  out: { type: "string", short: "o" },
+  release: { type: "boolean" },
+  strict: { type: "boolean" },
+  "no-cache": { type: "boolean" },
+  "fail-on-survived": { type: "boolean" },
+  timeout: { type: "string" },
+} as const;
 
 class CliError extends Error {
   constructor(message: string) {
@@ -127,6 +173,226 @@ function applyDiagnosticFixes(
   return results;
 }
 
+function findNearestTsconfigPath(startDir: string): string | undefined {
+  let cur = safeRealpath(startDir);
+  while (true) {
+    if (isInsideNodeModules(cur)) return undefined;
+    const cand = join(cur, "tsconfig.json");
+    if (existsSync(cand)) {
+      try {
+        if (statSync(cand).isFile()) return safeRealpath(cand);
+      } catch {
+        // ignore transient fs errors
+      }
+    }
+    const parent = dirname(cur);
+    if (parent === cur) return undefined;
+    cur = parent;
+  }
+}
+
+function collectRunInputFiles(
+  absEntry: string,
+  session: TsHostSession,
+): {
+  readonly graphFiles: readonly string[];
+  readonly extraInputFiles: readonly string[];
+} {
+  const graphFiles = collectLocalTsGraph(absEntry, session);
+  const extraSet = new Set<string>();
+  const scannedDirs = new Set<string>();
+
+  const nearestTsconfig = findNearestTsconfigPath(dirname(safeRealpath(absEntry)));
+  if (nearestTsconfig) {
+    extraSet.add(nearestTsconfig);
+    try {
+      const parsed = JSON.parse(readFileSync(nearestTsconfig, "utf8")) as { extends?: unknown };
+      if (typeof parsed.extends === "string" && parsed.extends.startsWith(".")) {
+        const extCand = resolve(dirname(nearestTsconfig), parsed.extends);
+        for (const p of [extCand, `${extCand}.json`]) {
+          if (existsSync(p) && statSync(p).isFile()) {
+            extraSet.add(safeRealpath(p));
+            break;
+          }
+        }
+      }
+    } catch {
+      // ignore invalid JSON here; ts-host will surface diagnostics during build
+    }
+  }
+
+  const opened = session.openForFiles(graphFiles);
+  for (const f of graphFiles) {
+    const absF = resolve(f);
+    const host = opened.hostsByFile.get(absF);
+    const sf = host?.getSourceFile(absF);
+    if (host) {
+      for (const cSf of host.getAmbientCDeclFiles()) {
+        extraSet.add(safeRealpath(cSf.fileName));
+      }
+    }
+    const dir = dirname(safeRealpath(absF));
+    if (!scannedDirs.has(dir)) {
+      scannedDirs.add(dir);
+      try {
+        for (const ent of readdirSync(dir)) {
+          if (!ent.toLowerCase().endsWith(".c.d.ts")) continue;
+          const full = join(dir, ent);
+          if (existsSync(full) && statSync(full).isFile()) {
+            extraSet.add(safeRealpath(full));
+          }
+        }
+      } catch {
+        // ignore dir scan errors
+      }
+    }
+    if (sf) {
+      for (const stmt of sf.statements) {
+        const specNode =
+          "moduleSpecifier" in stmt
+            ? (stmt as { readonly moduleSpecifier?: { readonly text?: unknown } }).moduleSpecifier
+            : undefined;
+        if (specNode && typeof specNode.text === "string") {
+          const local = resolveLocalSpecifier(specNode.text, absF, session);
+          if (local?.kind === "local-other") extraSet.add(local.path);
+        }
+      }
+    }
+  }
+
+  const rootDir = dirname(safeRealpath(absEntry));
+  for (const pkgPath of [
+    resolveTriadCoreEntry(rootDir),
+    resolveTriadCoreInternalEntry(rootDir),
+    resolveTriadStdEntry(rootDir),
+    resolveTriadStdNodeEntry(rootDir),
+  ]) {
+    extraSet.add(safeRealpath(pkgPath));
+  }
+
+  return { graphFiles, extraInputFiles: [...extraSet].sort() };
+}
+
+function computeRunCacheKey(params: {
+  readonly absEntry: string;
+  readonly backend: BuildBackend;
+  readonly release: boolean;
+  readonly strict: boolean;
+  readonly session: TsHostSession;
+}): string {
+  const { absEntry, backend, release, strict, session } = params;
+  const { graphFiles, extraInputFiles } = collectRunInputFiles(absEntry, session);
+  const hash = createHash("sha256");
+  hash.update(`${RUN_CACHE_VERSION}\0${process.platform}\0${process.arch}\0${process.version}\0`);
+  hash.update(`${backend}\0${release ? "1" : "0"}\0${strict ? "1" : "0"}\0${safeRealpath(absEntry)}\0`);
+
+  const allFiles = [...new Set([...graphFiles.map((f) => safeRealpath(f)), ...extraInputFiles])].sort();
+  for (const f of allFiles) {
+    hash.update(`F:${f}\0`);
+    try {
+      const content = readFileSync(f);
+      hash.update(`${content.byteLength}\0`);
+      hash.update(content);
+      hash.update("\0");
+    } catch {
+      hash.update("MISSING\0");
+    }
+  }
+  return hash.digest("hex").slice(0, 32);
+}
+
+const RUN_CACHE_MANIFEST = ".triad-run-cache.json";
+
+function isValidRunCacheDir(cacheDir: string, backend: BuildBackend): boolean {
+  const manifestPath = join(cacheDir, RUN_CACHE_MANIFEST);
+  if (!existsSync(manifestPath)) return false;
+  try {
+    const parsed = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+      version?: unknown;
+      backend?: unknown;
+      outputs?: unknown;
+    };
+    if (parsed.version !== 1 || parsed.backend !== backend || !Array.isArray(parsed.outputs)) {
+      return false;
+    }
+    const outputs = parsed.outputs.filter((x): x is string => typeof x === "string");
+    if (!outputs.includes("app.js")) return false;
+    return outputs.every((name) => {
+      const p = join(cacheDir, name);
+      return existsSync(p) && statSync(p).isFile();
+    });
+  } catch {
+    return false;
+  }
+}
+
+async function execNodeApp(params: {
+  readonly appJsPath: string;
+  readonly appArgs: readonly string[];
+  readonly captureOutput: boolean;
+  readonly timeoutMs?: number;
+}): Promise<{
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly timedOut: boolean;
+}> {
+  const { appJsPath, appArgs, captureOutput, timeoutMs } = params;
+  return await new Promise((resolveRun, rejectRun) => {
+    const child = spawn(process.execPath, [appJsPath, ...appArgs], {
+      stdio: captureOutput ? ["ignore", "pipe", "pipe"] : "inherit",
+    });
+    const outChunks: Buffer[] = [];
+    const errChunks: Buffer[] = [];
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    if (captureOutput) {
+      child.stdout?.on("data", (chunk: Buffer) => outChunks.push(chunk));
+      child.stderr?.on("data", (chunk: Buffer) => errChunks.push(chunk));
+    }
+
+    if (timeoutMs !== undefined) {
+      timer = setTimeout(() => {
+        timer = undefined;
+        timedOut = true;
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore if child already exited
+        }
+      }, timeoutMs);
+    }
+
+    const clearTimer = (): void => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    };
+
+    child.on("error", (e) => {
+      clearTimer();
+      rejectRun(e);
+    });
+
+    child.on("close", (code) => {
+      clearTimer();
+      const stdout = captureOutput ? Buffer.concat(outChunks).toString("utf8") : "";
+      let stderr = captureOutput ? Buffer.concat(errChunks).toString("utf8") : "";
+      if (timedOut && captureOutput && stderr.length === 0) {
+        stderr = `run timed out after ${timeoutMs}ms\n`;
+      }
+      resolveRun({
+        exitCode: timedOut ? 1 : (code ?? 1),
+        stdout,
+        stderr,
+        timedOut,
+      });
+    });
+  });
+}
+
 export async function main(
   argv: string[],
   out: (s: string) => void,
@@ -135,27 +401,29 @@ export async function main(
   const ddIdx = argv.indexOf("--");
   const preDashArgs = ddIdx >= 0 ? argv.slice(0, ddIdx) : argv;
   let jsonMode = preDashArgs.includes("--json");
+  let appArgs: string[] = [];
+  let parseTarget = argv;
+  if (ddIdx >= 0) {
+    try {
+      const preParsed = parseArgs({
+        args: preDashArgs,
+        allowPositionals: true,
+        options: CLI_PARSE_OPTIONS,
+      });
+      if (preParsed.positionals[0] === "run") {
+        parseTarget = preDashArgs;
+        appArgs = argv.slice(ddIdx + 1);
+      }
+    } catch {
+      parseTarget = preDashArgs;
+    }
+  }
   let args;
   try {
     args = parseArgs({
-      args: argv,
+      args: parseTarget,
       allowPositionals: true,
-      options: {
-        help: { type: "boolean", short: "h" },
-        json: { type: "boolean" },
-        fix: { type: "boolean" },
-        all: { type: "boolean" },
-        filter: { type: "string" },
-        backend: { type: "string" },
-        target: { type: "string" },
-        mode: { type: "string" },
-        out: { type: "string", short: "o" },
-        release: { type: "boolean" },
-        strict: { type: "boolean" },
-        "no-cache": { type: "boolean" },
-        "fail-on-survived": { type: "boolean" },
-        timeout: { type: "string" },
-      },
+      options: CLI_PARSE_OPTIONS,
     });
   } catch (e) {
     err(
@@ -202,6 +470,7 @@ export async function main(
       cmd !== "check" &&
       cmd !== "test" &&
       cmd !== "build" &&
+      cmd !== "run" &&
       cmd !== "prove" &&
       cmd !== "mutate" &&
       cmd !== "query" &&
@@ -251,23 +520,23 @@ export async function main(
     if (rawOut !== undefined && cmd !== "build") {
       throw new CliError(`${cmd}: -o/--out is only supported for build\n${USAGE}`);
     }
-    if (rawBackend !== undefined && cmd !== "test" && cmd !== "build") {
-      throw new CliError(`${cmd}: --backend is only supported for test and build\n${USAGE}`);
+    if (rawBackend !== undefined && cmd !== "test" && cmd !== "build" && cmd !== "run") {
+      throw new CliError(`${cmd}: --backend is only supported for test, build, and run\n${USAGE}`);
     }
-    if (release && cmd !== "build") {
-      throw new CliError(`${cmd}: --release is only supported for build\n${USAGE}`);
+    if (release && cmd !== "build" && cmd !== "run") {
+      throw new CliError(`${cmd}: --release is only supported for build and run\n${USAGE}`);
     }
-    if (strict && cmd !== "prove" && !(cmd === "build" && release)) {
-      throw new CliError(`${cmd}: --strict is only supported for prove and build --release\n${USAGE}`);
+    if (strict && cmd !== "prove" && !((cmd === "build" || cmd === "run") && release)) {
+      throw new CliError(`${cmd}: --strict is only supported for prove, build --release, and run --release\n${USAGE}`);
     }
-    if (noCache && cmd !== "prove" && cmd !== "mutate" && !(cmd === "build" && release)) {
-      throw new CliError(`${cmd}: --no-cache is only supported for prove, mutate, and build --release\n${USAGE}`);
+    if (noCache && cmd !== "prove" && cmd !== "mutate" && cmd !== "run" && !(cmd === "build" && release)) {
+      throw new CliError(`${cmd}: --no-cache is only supported for prove, mutate, run, and build --release\n${USAGE}`);
     }
     if (failOnSurvived && cmd !== "mutate") {
       throw new CliError(`${cmd}: --fail-on-survived is only supported for mutate\n${USAGE}`);
     }
-    if (rawTimeout !== undefined && cmd !== "prove" && cmd !== "mutate" && !(cmd === "build" && release)) {
-      throw new CliError(`${cmd}: --timeout is only supported for prove, mutate, and build --release\n${USAGE}`);
+    if (rawTimeout !== undefined && cmd !== "prove" && cmd !== "mutate" && cmd !== "run" && !(cmd === "build" && release)) {
+      throw new CliError(`${cmd}: --timeout is only supported for prove, mutate, run, and build --release\n${USAGE}`);
     }
     let backend: TestBackend = "c";
     if (cmd === "test" && rawBackend !== undefined) {
@@ -299,14 +568,30 @@ export async function main(
         }
       }
       if (rawMode !== undefined) {
-        if (rawMode === "lib") {
-          buildMode = "lib";
+        if (rawMode === "lib" || rawMode === "app") {
+          buildMode = rawMode;
         } else {
-          throw new CliError(`build: unsupported --mode '${rawMode}' (only '--mode=lib' is supported)\n${USAGE}`);
+          throw new CliError(`build: unsupported --mode '${rawMode}' (expected 'lib' or 'app')\n${USAGE}`);
         }
+      }
+      if (buildTarget === "browser" && buildMode === "app") {
+        throw new CliError(`build: Browser '--mode=app' is planned for Stage 5B\n${USAGE}`);
       }
       if (targets.length !== 1) {
         throw new CliError(`build: expected exactly 1 entry '.ts' file\n${USAGE}`);
+      }
+    }
+    let runBackend: BuildBackend = "c";
+    if (cmd === "run") {
+      if (rawBackend !== undefined) {
+        if (rawBackend === "c" || rawBackend === "wasm") {
+          runBackend = rawBackend;
+        } else {
+          throw new CliError(`run: invalid --backend '${rawBackend}' (expected 'c' or 'wasm')\n${USAGE}`);
+        }
+      }
+      if (targets.length !== 1) {
+        throw new CliError(`run: expected exactly 1 entry '.ts' file\n${USAGE}`);
       }
     }
     if (cmd === "explain") {
@@ -388,6 +673,120 @@ export async function main(
           : `built (${res.target}/${res.backend}${res.release ? `, release: ${res.provedEliminated ?? 0} checks eliminated` : ""}) -> ${res.outDir}\n${res.outputs.map((p) => `  ${p}\n`).join("")}`,
       );
       return 0;
+    }
+
+    if (cmd === "run") {
+      const entry = targets[0]!;
+      const absEntry = resolve(entry);
+      const cacheKey = computeRunCacheKey({
+        absEntry,
+        backend: runBackend,
+        release,
+        strict,
+        session,
+      });
+      const preferredCacheRoot = resolve(".triad-cache", "run");
+      let runCacheRoot = preferredCacheRoot;
+      let ephemeralRoot: string | undefined;
+      try {
+        mkdirSync(runCacheRoot, { recursive: true });
+      } catch {
+        ephemeralRoot = mkdtempSync(join(tmpdir(), "triad-run-cache-"));
+        runCacheRoot = ephemeralRoot;
+      }
+      const cacheDir = join(runCacheRoot, cacheKey);
+      let stageOutDir: string | undefined;
+      try {
+        const cacheHit = !noCache && !ephemeralRoot && isValidRunCacheDir(cacheDir, runBackend);
+        if (!cacheHit) {
+          const builtStageDir = join(runCacheRoot, `.tmp-${cacheKey}-${process.pid}-${++runTmpSeq}`);
+          stageOutDir = builtStageDir;
+          const built = await buildProject({
+            entryFile: entry,
+            outDir: builtStageDir,
+            target: "node",
+            backend: runBackend,
+            mode: "app",
+            ...(release ? { release: true } : {}),
+            ...(strict ? { strict: true } : {}),
+            ...(noCache ? { proveCache: false } : {}),
+            ...(timeoutMs !== undefined && release ? { proveTimeoutMs: timeoutMs } : {}),
+            session,
+          });
+          if (built.diagnostics.length > 0) {
+            emitNovelDiags(built.diagnostics);
+            if (built.diagnostics.some((d) => d.severity === "error")) {
+              return 1;
+            }
+          }
+          writeFileSync(
+            join(builtStageDir, RUN_CACHE_MANIFEST),
+            JSON.stringify({
+              version: 1,
+              backend: runBackend,
+              outputs: built.outputs.map((p) => basename(p)),
+            }),
+            "utf8",
+          );
+          const staleDir =
+            noCache && existsSync(cacheDir)
+              ? join(runCacheRoot, `.stale-${cacheKey}-${process.pid}-${++runTmpSeq}`)
+              : undefined;
+          if (staleDir) {
+            try {
+              renameSync(cacheDir, staleDir);
+            } catch {
+              // ignore if concurrently moved/removed
+            }
+          }
+          try {
+            renameSync(builtStageDir, cacheDir);
+            stageOutDir = undefined;
+          } catch {
+            if (!isValidRunCacheDir(cacheDir, runBackend)) {
+              rmSync(cacheDir, { recursive: true, force: true });
+              renameSync(builtStageDir, cacheDir);
+              stageOutDir = undefined;
+            }
+          } finally {
+            if (staleDir) {
+              rmSync(staleDir, { recursive: true, force: true });
+            }
+          }
+        }
+
+        const runRes = await execNodeApp({
+          appJsPath: join(cacheDir, "app.js"),
+          appArgs,
+          captureOutput: json,
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        });
+        if (json) {
+          const trapCode =
+            runRes.exitCode !== 0
+              ? /(?:^|\n)(T0(?:0[1-9]|1[0-5])):\s/.exec(runRes.stderr)?.[1]
+              : undefined;
+          out(
+            line({
+              kind: "run",
+              exitCode: runRes.exitCode,
+              stdout: runRes.stdout,
+              stderr: runRes.stderr,
+              ...(trapCode ? { trap: trapCode } : {}),
+            }),
+          );
+        } else if (runRes.timedOut) {
+          err(`${CLI_NAME}: run timed out after ${timeoutMs}ms\n`);
+        }
+        return runRes.exitCode;
+      } finally {
+        if (stageOutDir) {
+          rmSync(stageOutDir, { recursive: true, force: true });
+        }
+        if (ephemeralRoot) {
+          rmSync(ephemeralRoot, { recursive: true, force: true });
+        }
+      }
     }
 
     if (cmd === "prove") {
