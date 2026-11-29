@@ -181,6 +181,9 @@ importers:
       '@triad/core':
         specifier: workspace:*
         version: link:packages/core
+      '@triad/std':
+        specifier: workspace:*
+        version: link:packages/std
       '@types/node':
         specifier: ^24.0.0
         version: 24.19.2
