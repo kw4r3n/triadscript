@@ -361,6 +361,7 @@ export const kMix = rtAudioKernel(mixVecRender);
       if (isWasm) {
         const v1 = typedInst.makeVec(hostAlloc);
         const v2 = typedInst.makeVec(hostAlloc);
+        const vPad = typedInst.makeVec(hostAlloc);
         const fillers: { dispose(): void }[] = [];
         for (const chunkElems of [8192, 512, 16, 1, 0]) {
           for (;;) {
@@ -371,6 +372,16 @@ export const kMix = rtAudioKernel(mixVecRender);
               throw e;
             }
           }
+        }
+        // `makeCapVec(..., 0)` allocates two 32B blocks (64B), so up to 63B can remain free at heap end;
+        // consume any 48..63B tail with a single-block box so subsequent 48B allocations deterministically trap T006.
+        let padBox: { dispose(): void } | undefined;
+        try {
+          padBox = typedInst[RT_KERNEL_SYMBOL](ir.rtAudioKernels![0]!.id).init(vPad) as unknown as {
+            dispose(): void;
+          };
+        } catch (e) {
+          if (asTrap(e)?.code !== "T006") throw e;
         }
 
         expect(v1.length).toBe(1);
@@ -396,6 +407,8 @@ export const kMix = rtAudioKernel(mixVecRender);
         expect(v2.get(0)).toBe(42);
 
         for (const f of fillers) f.dispose();
+        if (padBox) padBox.dispose();
+        else vPad.dispose();
         v1.dispose();
         v2.dispose();
         expect(typedInst[LIVE_ALLOCS_SYMBOL]()).toBe(0);

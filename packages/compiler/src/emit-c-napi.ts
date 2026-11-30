@@ -1122,6 +1122,7 @@ function emitHandleClasses(reg: NapiRegistry): string {
             "  size_t src_len = 0u;",
             "  if (!triad_napi_get_uint8_array(env, h->nctx, argc > 0u ? argv[0] : undef, &src_data, &src_len)) return triad_napi_throw_trap(env, h->nctx);",
             ...alive,
+            "  if (src_len == 0u) return undef;",
             "  if (src_len > (size_t)UINT32_MAX) {",
             '    triad_set_trap(&h->nctx->core, 6, 0, 0, "allocation size overflow", NULL);',
             "    return triad_napi_throw_trap(env, h->nctx);",
