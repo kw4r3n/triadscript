@@ -174,3 +174,41 @@ Microdaw の時間補間オートメーション（`master gain`、`part vol`/`p
   1. **対数補間（`pow`）と `triad prove --strict` の分離設計**: `evalCurve` 内の配列境界と二分探索インデックス不変条件（`invariant(lo <= hi)` 等）は Z3 が完全に証明する一方、`pow(vb / va, u)` のような非線形超越関数自体は安全性 VC（ゼロ除算／配列外／整数オーバーフロー）へ影響しないため、`evalCurve` のような制御信号補間も `"use rt"` に素直に載せて全 VC 証明を保てた。
   2. **テンポマップ変更点を跨ぐオートメーションの扱い**: DSP エンジン側はフレーム軸のみで補間するため、ビート単位で定義された `auto` カーブが `tempo` 境界を跨ぐ場合は、`buildEngineFromSong`（`managed` 側）であらかじめテンポ境界フレームのノット点を合成して `Vec<AutoPoint>` に積む構成がシンプルで、`"use rt"` 側の二分探索を一切複雑化せずに済んだ。
   3. **型検査／コンパイラ摩擦の解消**: 前節までで解消した `new Map()`（`E1004`）に加え、Slice 4 全体ではコンパイラ・型検査側の新たなブロッカーには一切遭遇せず、既存パターン（フラットスラブ `Vec`・`E3003` 分割代入）のまま順調に完結できた。
+
+---
+
+## 9. Slice 5 追記（`dsp.ts` 完全 SMT 証明・`--release --strict`・`Spawn` 並列レンダー・`triad mutate` 検証）
+
+TriadScript の未検証コア機能であった **オーディオカーネル本体の完全 SMT 証明**（`triad prove --strict dsp.ts` と `--release --strict` ビルド）、**`host.spawn.isolateWithAlloc` 並列ワーカーレンダー**、および **変異テスト (`triad mutate --all --fail-on-survived`)** を実アプリ規模で検証した結果をまとめる。
+
+- **実装と検証結果**:
+  - **`dsp.ts` の 100% `triad prove --strict` 証明達成**: [auto.ts](../../microdaw-ts/auto.ts) へ純整数補間 `evalCurveU32`（固定範囲クランプ＋丸め除算）を追加し、[dsp.ts](../../microdaw-ts/dsp.ts) の `delay time` フレーム換算から `u32(Math.round(float))`（`T003` 未モデル化）を除去、さらに `while` 内の `break` をブールフラグ制御へ置き換えてリミッタ段を `stepLimiter`（`Mut<Slice<...>>` 引数＋`ensures`）へ抽出したことで、**`pitch.ts`・`fx.ts`・`auto.ts`・`dsp.ts` の全 4 ファイル 74 関数・527 VC を `proved=527 failed=0 unknown=0 timeout=0` で完全証明**した。これにより `--release --strict` ビルドでも `node/c`・`browser/wasm` 双方で **467 checks eliminated** が通過した。
+  - **`host.spawn.isolateWithAlloc` 並列ステムレンダー ([render.ts](../../microdaw-ts/render.ts) / [main.ts](../../microdaw-ts/main.ts))**: アクティブなパートごとにアイソレートワーカーを起動して `bypassLimiter=true` でステレオステムを描画・加算し、`applyMasterState` でマスタゲインカーブ＋リミッタを通す `--jobs=<1..16>` を実装した。`createFakeSpawn()` テスト（`triad test --backend=both --all` **18 passed, 0 failed**）および実 CLI（`--from 0 --to 16 --jobs=1` vs `--jobs=4`）で **`2167676 bytes`・`peak=-11.82dBFS`・最大差分 1 LSB (`diffs=66`)** を確認した。
+  - **変異テスト ([mutate.test.ts](../../microdaw-ts/mutate.test.ts))**: `triad mutate --all --fail-on-survived mutate.test.ts` を [wav.ts](../../microdaw-ts/wav.ts) と [scl.ts](../../microdaw-ts/scl.ts) に対して実行し、`scl.ts` の到達不能デッドコード（`if (lo > n) best = n;`）を発見・削除し、`5/4` 分数入力や `1e2/2`・非 `0` 開始ステップ・`0.75` クランプ検査を追加。最終的に **`killed=177 survived=0 timeout=4 total=181 score=100%`** で終了コード `0` を達成した。
+- **新たに観察したコンパイラバグ・設計知見**:
+  1. **`triad mutate --all` が `node_modules` 内パッケージ（`detmath.ts`）まで変異対象に含めてハングする問題**: `collectLocalTsGraphs`（[test-runner.ts](../packages/compiler/src/test-runner.ts#L350-L362)）は `@kw4r3n/triad-std/detmath` の実体（1,123 行の `"use rt"` ファイル）を TU コンパイル用に `entryGraphs` へ追加し、`mutate.ts` 側の `--all` ターゲット収集が `node_modules` を除外していない。その結果、`detmath` を import する `pitch.ts` / `auto.ts` 等に対して `triad mutate --all` を走らせるとライブラリ本体まで変異・Witness 探索が走り、119% CPU / 約 6.3 GB RAM を消費して 60 秒超でも完了しなかった（一方、`detmath` 非依存の `wav.ts` / `scl.ts` に対する `--all` 実行は約 2 秒で完了）。外部ユーザー目線では `mutate --all` は `node_modules` 配下をターゲット除外すべき。
+  2. **`while` 内 `break` と Z3 `T010` `havoced` 伝播**: `renderMicrodaw` のイベント走査ループに `if (...) break;` があると、ループ終了後の次ループの `invariant (entry)` で `state.cursor` / `state.events.length` が `UNKNOWN` になったが、`let scanningEvents = true` による条件制御へ変えただけで即座に 135 VC すべてが証明された。
+  3. **`Port<S, R>` の所有配列制約 (`E3007`) 回避パターン**: `Port` は所有ハンドルであり配列やオブジェクトへ保持すると `E3007` になるが、`async function runStemTask(...): Promise<StemWorkResult>` の内部ローカル `using port = spawn.isolateWithAlloc(...)` へ閉じ込めて `Promise.all` で並列待ち受けするパターンにすると、並列バッチ処理が極めて簡潔に書ける。
+
+---
+
+## 10. Slice 6 追記（コメント保持ラウンドトリップ編集・CLI `--fmt`・インタラクティブ WebView DAW）
+
+Microdaw の双方向ワークフロー（テキスト記述 `.microdaw` のコメント／並び順を壊さずに編集・再直列化し、GUI 操作から即座にエンジンを再構築するインタラクティブ DAW）を [song-edit.ts](../../microdaw-ts/song-edit.ts)・[main.ts](../../microdaw-ts/main.ts)・[web-main.ts](../../microdaw-ts/web-main.ts) に実装し、全検証ゲートと実ブラウザで動作確認した結果をまとめる。
+
+- **実装と検証結果**:
+  - **コメント／順序保持ライン編集 ([song-edit.ts](../../microdaw-ts/song-edit.ts))**: 巨大な具象構文木（AST + Trivia）を持たず、元ソースの行配列に対する最小局所編集として `normalizeSongText`・`togglePartFlag`（行末 `# ...` コメントを保った `mute`/`solo` トグル）・`toggleNoteAtSongTick`（スナップ・逆移調・ビート順挿入／削除）・`formatBeats`（整数 / 3 桁小数 / 既約分数）・純イミュータブル `EditHistory`（最大 64 段 Undo/Redo）を実装し、全操作直後に `parseMicrodaw` で妥当性検証する構造にした。
+  - **CLI `--fmt` ([main.ts](../../microdaw-ts/main.ts))**: `triad run main.ts -- --fmt examples/prism.microdaw` で `lines=686 comments=67 events=1121 (round-trip ok)` を確認し、`-o` 出力ファイルとの `diff -u` 差分ゼロおよび `--check` の警告 0 件通過を確認した。
+  - **インタラクティブ WebView DAW ([web-main.ts](../../microdaw-ts/web-main.ts))**: ツールバーへ `EDIT`（アンバー強調）・`UNDO`・`REDO` を追加し、新設した `PARTS` ストリップから各パートの `Mute`（左クリック）・`Solo`（`S` ボタン / 右クリック）を切り替え、`EDIT` モード時のグリッドクリックでノート追加／削除、`Ctrl+Z`/`Ctrl+Y`（または `U` ボタン）で履歴操作を行い、`AudioWorklet` ストリームを現在再生位置・再生状態を維持したままライブ再構築できるようにした。
+  - **全体検証**:
+    - `pnpm run typecheck` (`tsc --noEmit`): 0 エラー
+    - `pnpm run check` (14 ファイル): 0 エラー
+    - `pnpm run test` (`triad test --backend=both --all test.ts`): **19 passed, 0 failed**
+    - `pnpm run prove` (`pitch.ts`, `fx.ts`, `auto.ts`, `dsp.ts`): **74 関数・527 VC (`proved=527 failed=0 unknown=0 timeout=0`)**
+    - `pnpm run mutate` (`--all --fail-on-survived mutate.test.ts`): **`killed=177 survived=0 timeout=4 total=181 score=100%`**
+    - `pnpm run build:node` / `pnpm run build:web` (`--release --strict`): 両系統 **467 checks eliminated**
+    - **実ブラウザ検証** (`http://127.0.0.1:4173/`): `EDIT` オン → `15/8 @ pad-a` ノート挿入 → `PARTS` の `bass` Mute → `UNDO`/`REDO` → `PLAY` によるライブ再構築後 `AudioWorklet` 再生（`96bpm 4/4 JI B1.5 0.9/30.6s Audio 48000Hz`）まで、コンソールエラー・ページエラーともに 0 件で動作を確認。
+- **新たに観察した設計知見と全 Slice 総括**:
+  1. **UI イベントループでの `RingTx` 再利用とクロージャ捕捉 (`E3007`)**: `applySeekAtX` のようなループ内ローカルヘルパーが所有変数 `activeTx` を捕捉すると `E3007` でコンパイルエラーになる。計算だけを行う純ヘルパー `computeSeekFrame` を返し、`activeTx.push(...)` はループ直下に残す設計にすると所有検査と素直に噛み合う。
+  2. **前節までのコンパイラ改善効果**: Slice 2 で報告・修正された `= new Map()`（`E1004`）解消後、Slice 4〜6 を通じて `managed` 層の型・所有検査で理不尽な詰まりは発生せず、`DisplayEvent.button` / `ctrl` / `shift` や `AudioWorklet` 再オープンを含めて外部パッケージ（`@kw4r3n/triad-*@0.20261201.2`）のみで実用 DAW を組み上げられた。一方で 9 節で記録した `triad mutate --all` の `node_modules`（`detmath.ts`）混入バグのみがコンパイラ側の残課題として特定された。
+
