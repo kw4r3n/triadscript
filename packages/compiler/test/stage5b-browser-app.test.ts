@@ -253,6 +253,59 @@ export async function main(host: HostCaps): Promise<number> {
       await pureStarted.app.stop();
     }
 
+    // 4b. Pure-math native browser app (hasNative && !hasRtAudio): emits module.wasm, omits triad-worklet.js & worklet helpers
+    const pureMathApp = join(dir, "pure_math.ts");
+    writeFileSync(
+      pureMathApp,
+      `import { i32, type HostCaps } from "@triad/core";
+export function addPair(a: i32, b: i32): i32 {
+  "use rt";
+  return i32(a + b);
+}
+export function main(_host: HostCaps): number {
+  return addPair(i32(19), i32(23));
+}
+`,
+      "utf8",
+    );
+    const pureMathOut = join(dir, "out-pure-math");
+    const pureMathBuilt = await buildProject({
+      entryFile: pureMathApp,
+      outDir: pureMathOut,
+      target: "browser",
+      mode: "app",
+      session: getSession(),
+    });
+    expect(pureMathBuilt.diagnostics).toEqual([]);
+    expect(pureMathBuilt.outputs.map((p) => basename(p)).sort()).toEqual([
+      "app.js",
+      "boot.js",
+      "index.html",
+      "module.wasm",
+      "triad-worker.js",
+    ]);
+    expect(existsSync(join(pureMathOut, "triad-worklet.js"))).toBe(false);
+    const pureMathAppJs = readFileSync(join(pureMathOut, "app.js"), "utf8");
+    expect(pureMathAppJs).not.toContain("triad-worklet.js");
+    expect(pureMathAppJs).not.toContain("createWorkletNode");
+    const pureMathMod = (await import(pathToFileURL(join(pureMathOut, "app.js")).href)) as {
+      start: (opts: { wasmBytes: Uint8Array }) => Promise<{
+        app: { stop: () => Promise<void>; createWorkletNode?: unknown };
+        host: { audioWorklet?: unknown };
+        result: number;
+      }>;
+    };
+    const pureMathStarted = await pureMathMod.start({
+      wasmBytes: readFileSync(join(pureMathOut, "module.wasm")),
+    });
+    try {
+      expect(pureMathStarted.result).toBe(42);
+      expect(pureMathStarted.host.audioWorklet).toBeUndefined();
+      expect(pureMathStarted.app.createWorkletNode).toBeUndefined();
+    } finally {
+      await pureMathStarted.app.stop();
+    }
+
     // 5. Rest-tuple and default-initialized `main` (JS `main.length === 0`) still receive `HostCaps` in Browser `start()`
     const e2014 = explainCode("E2014");
     expect(e2014?.description).toContain("--target=node");

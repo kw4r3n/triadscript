@@ -17,15 +17,13 @@ import {
   renderWorkerRuntimeExportLines,
   runWithBuildTempDir,
   stageWasmArtifact,
-  validateAppMain,
   type BuildProjectOptions,
   type BuildProjectResult,
 } from "./build-common.ts";
 import { buildNodeLibrary } from "./build-node.ts";
 import { dedupeDiagnostics, type Diagnostic } from "./diagnostics.ts";
 import { collectModuleSpecifiers } from "./emit-managed.ts";
-import { resolveExternalPackageEntry } from "./pkg-resolve.ts";
-import { safeRealpath } from "./ts-host.ts";
+import { resolveExternalPackageEntry, safeRealpath } from "./ts-host.ts";
 
 function renderBrowserSpawnHelper(): string {
   return [
@@ -380,28 +378,15 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
         wasmRtEntry,
       } = prep;
 
-      if (isAppMode) {
-        const entryHost = checked.hostsByFile.get(absEntry);
-        const mainDiags = entryHost ? validateAppMain(absEntry, entryHost, "browser") : [];
-        if (mainDiags.length > 0) {
-          return {
-            diagnostics: dedupeDiagnostics([...diagnostics, ...mainDiags]),
-            outDir,
-            target: "browser",
-            backend: "wasm",
-            outputs: [],
-          };
-        }
-      }
-
       let wasmSchemaJson = "null";
       if (hasNative) {
         wasmSchemaJson = stageWasmArtifact(ir, opts, staged);
       }
 
+      const hasRtAudio = hasNative && (ir.rtAudioKernels?.length ?? 0) > 0;
       const hasSpawn = isolateEntryNamesByFile.size > 0;
       const hasRuntimeHooks = hasNative || hasSpawn;
-      const entryRel = emitBuildManagedGraph({
+      const { entryRel, graphByTmpName } = emitBuildManagedGraph({
         tmpDir,
         rootDir,
         absEntry,
@@ -420,8 +405,8 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
         ...(hasNative
           ? [`import { instantiateWasmModuleAsync } from ${JSON.stringify(wasmRtEntry)};`]
           : []),
-        'import { Trap, trap } from "@triad/core";',
-        'import { createHostAlloc, createHostJs, createHostSpawnController, getActiveNativeInstance, getIsolateEntryById, packTransferMessage, reclaimTransferTokens, registerActiveNativeInstance, runWorkerIsolate, unregisterActiveNativeInstance } from "@triad/core/internal";',
+        `import { ${hasRtAudio ? "Trap, " : ""}trap } from "@triad/core";`,
+        `import { createHostAlloc, createHostJs, createHostSpawnController, getActiveNativeInstance, getIsolateEntryById, ${hasRtAudio ? "packTransferMessage, reclaimTransferTokens, " : ""}registerActiveNativeInstance, runWorkerIsolate, unregisterActiveNativeInstance } from "@triad/core/internal";`,
         'import { __bindUserExports, __clearTriadLoadCtx, __createTriadLoadCtx } from "./__triad_native.mjs";',
         `import * as __userMod from ${JSON.stringify(entryRel)};`,
         "",
@@ -430,8 +415,7 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
         "",
         ...renderWorkerRuntimeExportLines(),
         "",
-        "const __loadedWorkletContexts = new WeakMap();",
-        "",
+        ...(hasRtAudio ? ["const __loadedWorkletContexts = new WeakMap();", ""] : []),
         "export async function load(opts = {}) {",
         "  let wasmBytes = null;",
         "  let inst = undefined;",
@@ -455,7 +439,9 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
           : []),
         "  const __loadCtx = __createTriadLoadCtx(inst);",
         '  const workerUrl = opts.workerUrl ?? new URL("./triad-worker.js", import.meta.url);',
-        '  const workletUrl = opts.workletUrl ?? new URL("./triad-worklet.js", import.meta.url);',
+        ...(hasRtAudio
+          ? ['  const workletUrl = opts.workletUrl ?? new URL("./triad-worklet.js", import.meta.url);']
+          : []),
         "  const spawnHost = createBrowserSpawnHost({",
         "    workerUrl,",
         "    getInst: () => inst,",
@@ -463,205 +449,211 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
         "    forceMessagePortRing: Boolean(opts.forceMessagePortRing),",
         '    ...(typeof opts.stopTimeoutMs === "number" ? { stopTimeoutMs: opts.stopTimeoutMs } : {}),',
         "  });",
-        "  let stopped = false;",
-        "  let workletTrap = null;",
-        "  const workletEntries = [];",
-        "  const closeWorkletEntry = (entry) => {",
-        "    if (!entry || entry.closed) return;",
-        "    if (entry.abortInit) {",
-        "      entry.abortInit();",
-        "      return;",
-        "    }",
-        "    entry.closed = true;",
-        "    const idx = workletEntries.indexOf(entry);",
-        "    if (idx >= 0) workletEntries.splice(idx, 1);",
-        "    entry.detach();",
-        "    if (entry.node && entry.node.port) {",
-        "      try { entry.node.port.postMessage({ __triadWorkletClose: true }); } catch {}",
-        "      try { entry.node.port.close(); } catch {}",
-        "    }",
-        "  };",
-        "  const closeWorkletNode = (node) => {",
-        "    if (!node) return;",
-        "    const entry = workletEntries.find((e) => e.node === node);",
-        "    if (entry) closeWorkletEntry(entry);",
-        "  };",
-        "  const checkAllTraps = () => {",
-        "    spawnHost.checkTrap();",
-        "    if (workletTrap) { const t = workletTrap; workletTrap = null; throw t; }",
-        "  };",
-        "  __loadCtx.checkHost = checkAllTraps;",
-        "  const createWorkletNode = async (audioCtx, kernel, initialState, workletOpts) => {",
-        "    if (stopped) {",
-        '      throw new Error("Triad app has already been stopped");',
-        "    }",
-        '    if (!kernel || typeof kernel !== "object" || typeof kernel.id !== "string") {',
-        '      throw new TypeError("createWorkletNode requires a valid Triad rtAudioKernel");',
-        "    }",
-        "    const kernelId = kernel.id;",
-        "    const workletUrlKey = String(workletUrl);",
-        "    let byUrl = __loadedWorkletContexts.get(audioCtx);",
-        "    if (!byUrl) {",
-        "      byUrl = new Map();",
-        "      __loadedWorkletContexts.set(audioCtx, byUrl);",
-        "    }",
-        "    let loadModP = byUrl.get(workletUrlKey);",
-        "    if (!loadModP) {",
-        "      loadModP = audioCtx.audioWorklet.addModule(workletUrl).catch((err) => {",
-        "        if (byUrl.get(workletUrlKey) === loadModP) {",
-        "          byUrl.delete(workletUrlKey);",
-        "          if (byUrl.size === 0 && __loadedWorkletContexts.get(audioCtx) === byUrl) {",
-        "            __loadedWorkletContexts.delete(audioCtx);",
-        "          }",
-        "        }",
-        "        throw err;",
-        "      });",
-        "      byUrl.set(workletUrlKey, loadModP);",
-        "    }",
-        "    await loadModP;",
-        "    if (stopped) {",
-        '      throw new Error("Triad app has already been stopped");',
-        "    }",
-        "    const tl = [];",
-        "    const packedState = packTransferMessage(initialState, tl, inst);",
-        "    let node = null;",
-        "    let onMsg = null;",
-        "    let onProcErr = null;",
-        "    let posted = false;",
-        "    let cleaned = false;",
-        "    let entry = null;",
-        "    const detachListeners = () => {",
-        "      if (node && onMsg) {",
-        '        try { node.port.removeEventListener("message", onMsg); } catch {}',
-        "        onMsg = null;",
-        "      }",
-        "      if (node && onProcErr) {",
-        '        try { node.removeEventListener("processorerror", onProcErr); } catch {}',
-        "        onProcErr = null;",
-        "      }",
-        "    };",
-        "    const cleanupNode = (closeRemote) => {",
-        "      if (cleaned) return;",
-        "      cleaned = true;",
-        "      detachListeners();",
-        "      if (entry) {",
-        "        entry.closed = true;",
-        "        const idx = workletEntries.indexOf(entry);",
-        "        if (idx >= 0) workletEntries.splice(idx, 1);",
-        "        entry = null;",
-        "      }",
-        "      if (node) {",
-        "        if (closeRemote) {",
-        "          try { node.port.postMessage({ __triadWorkletClose: true }); } catch {}",
-        "        }",
-        "        try { node.port.close(); } catch {}",
-        "      }",
-        "      if (!posted) {",
-        "        reclaimTransferTokens(packedState, inst);",
-        "      }",
-        "    };",
-        "    try {",
-        '      node = new AudioWorkletNode(audioCtx, "triad-rt-audio-processor", workletOpts);',
-        "      await new Promise((resolveReady, rejectReady) => {",
-        "        let settled = false;",
-        "        const finishResolve = () => {",
-        "          if (settled) return;",
-        "          settled = true;",
-        "          if (node && onProcErr) {",
-        '            try { node.removeEventListener("processorerror", onProcErr); } catch {}',
-        "            onProcErr = null;",
-        "          }",
-        "          if (entry) entry.abortInit = null;",
-        "          resolveReady();",
-        "        };",
-        "        const finishReject = (err, closeRemote) => {",
-        "          if (settled) return;",
-        "          settled = true;",
-        "          cleanupNode(closeRemote);",
-        "          rejectReady(err);",
-        "        };",
-        "        onProcErr = (ev) => {",
-        '          const msg = ev && typeof ev.message === "string" && ev.message ? ev.message : "AudioWorkletProcessor error during init";',
-        "          finishReject(new Error(msg), true);",
-        "        };",
-        "        onMsg = (ev) => {",
-        "          const m = ev.data;",
-        '          if (!m || typeof m !== "object") return;',
-        "          if (m.__triadWorkletReady) {",
-        "            finishResolve();",
-        "          } else if (m.__triadWorkletInitError) {",
-        "            const ie = m.__triadWorkletInitError;",
-        "            if (ie.trap) finishReject(new Trap(ie.trap.code, ie.trap.message, ie.trap.pos), false);",
-        "            else {",
-        '              const e = new Error(ie.error ? ie.error.message : "Worklet init failed");',
-        "              if (ie.error && ie.error.name) e.name = ie.error.name;",
-        "              finishReject(e, false);",
-        "            }",
-        "          } else if (m.__triadWorkletTrap) {",
-        "            const wt = new Trap(m.__triadWorkletTrap.code, m.__triadWorkletTrap.message, m.__triadWorkletTrap.pos);",
-        "            if (!workletTrap) workletTrap = wt;",
-        '            if (typeof opts.onWorkletTrap === "function") opts.onWorkletTrap(wt);',
-        "          } else if (m.__triadWorkletError) {",
-        "            const e = new Error(m.__triadWorkletError.message);",
-        "            e.name = m.__triadWorkletError.name;",
-        "            if (!workletTrap) workletTrap = e;",
-        "          }",
-        "        };",
-        '        node.addEventListener("processorerror", onProcErr);',
-        '        node.port.addEventListener("message", onMsg);',
-        "        node.port.start();",
-        "        node.port.postMessage(",
-        "          {",
-        "            __triadWorkletInit: true,",
-        "            wasmBytes,",
-        "            kernelId,",
-        "            state: packedState,",
-        "            forceMessagePortRing: Boolean(opts.forceMessagePortRing),",
-        "            containerIdBase: __allocBrowserContainerIdBase(),",
-        "          },",
-        "          tl,",
-        "        );",
-        "        posted = true;",
-        "        entry = {",
-        "          node,",
-        "          closed: false,",
-        "          detach: detachListeners,",
-        '          abortInit: () => finishReject(new Error("Triad app stopped while initializing AudioWorkletNode"), true),',
-        "        };",
-        "        workletEntries.push(entry);",
-        "      });",
-        "    } catch (err) {",
-        "      // Any constructed AudioWorkletNode already spawned a remote processor that stays alive until closed; already-handled finishReject paths no-op via `cleaned`.",
-        "      cleanupNode(true);",
-        "      throw err;",
-        "    }",
-        "    return node;",
-        "  };",
+        ...(hasRtAudio
+          ? [
+              "  let stopped = false;",
+              "  let workletTrap = null;",
+              "  const workletEntries = [];",
+              "  const closeWorkletEntry = (entry) => {",
+              "    if (!entry || entry.closed) return;",
+              "    if (entry.abortInit) {",
+              "      entry.abortInit();",
+              "      return;",
+              "    }",
+              "    entry.closed = true;",
+              "    const idx = workletEntries.indexOf(entry);",
+              "    if (idx >= 0) workletEntries.splice(idx, 1);",
+              "    entry.detach();",
+              "    if (entry.node && entry.node.port) {",
+              "      try { entry.node.port.postMessage({ __triadWorkletClose: true }); } catch {}",
+              "      try { entry.node.port.close(); } catch {}",
+              "    }",
+              "  };",
+              "  const closeWorkletNode = (node) => {",
+              "    if (!node) return;",
+              "    const entry = workletEntries.find((e) => e.node === node);",
+              "    if (entry) closeWorkletEntry(entry);",
+              "  };",
+              "  const checkAllTraps = () => {",
+              "    spawnHost.checkTrap();",
+              "    if (workletTrap) { const t = workletTrap; workletTrap = null; throw t; }",
+              "  };",
+              "  __loadCtx.checkHost = checkAllTraps;",
+              "  const createWorkletNode = async (audioCtx, kernel, initialState, workletOpts) => {",
+              "    if (stopped) {",
+              '      throw new Error("Triad app has already been stopped");',
+              "    }",
+              '    if (!kernel || typeof kernel !== "object" || typeof kernel.id !== "string") {',
+              '      throw new TypeError("createWorkletNode requires a valid Triad rtAudioKernel");',
+              "    }",
+              "    const kernelId = kernel.id;",
+              "    const workletUrlKey = String(workletUrl);",
+              "    let byUrl = __loadedWorkletContexts.get(audioCtx);",
+              "    if (!byUrl) {",
+              "      byUrl = new Map();",
+              "      __loadedWorkletContexts.set(audioCtx, byUrl);",
+              "    }",
+              "    let loadModP = byUrl.get(workletUrlKey);",
+              "    if (!loadModP) {",
+              "      loadModP = audioCtx.audioWorklet.addModule(workletUrl).catch((err) => {",
+              "        if (byUrl.get(workletUrlKey) === loadModP) {",
+              "          byUrl.delete(workletUrlKey);",
+              "          if (byUrl.size === 0 && __loadedWorkletContexts.get(audioCtx) === byUrl) {",
+              "            __loadedWorkletContexts.delete(audioCtx);",
+              "          }",
+              "        }",
+              "        throw err;",
+              "      });",
+              "      byUrl.set(workletUrlKey, loadModP);",
+              "    }",
+              "    await loadModP;",
+              "    if (stopped) {",
+              '      throw new Error("Triad app has already been stopped");',
+              "    }",
+              "    const tl = [];",
+              "    const packedState = packTransferMessage(initialState, tl, inst);",
+              "    let node = null;",
+              "    let onMsg = null;",
+              "    let onProcErr = null;",
+              "    let posted = false;",
+              "    let cleaned = false;",
+              "    let entry = null;",
+              "    const detachListeners = () => {",
+              "      if (node && onMsg) {",
+              '        try { node.port.removeEventListener("message", onMsg); } catch {}',
+              "        onMsg = null;",
+              "      }",
+              "      if (node && onProcErr) {",
+              '        try { node.removeEventListener("processorerror", onProcErr); } catch {}',
+              "        onProcErr = null;",
+              "      }",
+              "    };",
+              "    const cleanupNode = (closeRemote) => {",
+              "      if (cleaned) return;",
+              "      cleaned = true;",
+              "      detachListeners();",
+              "      if (entry) {",
+              "        entry.closed = true;",
+              "        const idx = workletEntries.indexOf(entry);",
+              "        if (idx >= 0) workletEntries.splice(idx, 1);",
+              "        entry = null;",
+              "      }",
+              "      if (node) {",
+              "        if (closeRemote) {",
+              "          try { node.port.postMessage({ __triadWorkletClose: true }); } catch {}",
+              "        }",
+              "        try { node.port.close(); } catch {}",
+              "      }",
+              "      if (!posted) {",
+              "        reclaimTransferTokens(packedState, inst);",
+              "      }",
+              "    };",
+              "    try {",
+              '      node = new AudioWorkletNode(audioCtx, "triad-rt-audio-processor", workletOpts);',
+              "      await new Promise((resolveReady, rejectReady) => {",
+              "        let settled = false;",
+              "        const finishResolve = () => {",
+              "          if (settled) return;",
+              "          settled = true;",
+              "          if (node && onProcErr) {",
+              '            try { node.removeEventListener("processorerror", onProcErr); } catch {}',
+              "            onProcErr = null;",
+              "          }",
+              "          if (entry) entry.abortInit = null;",
+              "          resolveReady();",
+              "        };",
+              "        const finishReject = (err, closeRemote) => {",
+              "          if (settled) return;",
+              "          settled = true;",
+              "          cleanupNode(closeRemote);",
+              "          rejectReady(err);",
+              "        };",
+              "        onProcErr = (ev) => {",
+              '          const msg = ev && typeof ev.message === "string" && ev.message ? ev.message : "AudioWorkletProcessor error during init";',
+              "          finishReject(new Error(msg), true);",
+              "        };",
+              "        onMsg = (ev) => {",
+              "          const m = ev.data;",
+              '          if (!m || typeof m !== "object") return;',
+              "          if (m.__triadWorkletReady) {",
+              "            finishResolve();",
+              "          } else if (m.__triadWorkletInitError) {",
+              "            const ie = m.__triadWorkletInitError;",
+              "            if (ie.trap) finishReject(new Trap(ie.trap.code, ie.trap.message, ie.trap.pos), false);",
+              "            else {",
+              '              const e = new Error(ie.error ? ie.error.message : "Worklet init failed");',
+              "              if (ie.error && ie.error.name) e.name = ie.error.name;",
+              "              finishReject(e, false);",
+              "            }",
+              "          } else if (m.__triadWorkletTrap) {",
+              "            const wt = new Trap(m.__triadWorkletTrap.code, m.__triadWorkletTrap.message, m.__triadWorkletTrap.pos);",
+              "            if (!workletTrap) workletTrap = wt;",
+              '            if (typeof opts.onWorkletTrap === "function") opts.onWorkletTrap(wt);',
+              "          } else if (m.__triadWorkletError) {",
+              "            const e = new Error(m.__triadWorkletError.message);",
+              "            e.name = m.__triadWorkletError.name;",
+              "            if (!workletTrap) workletTrap = e;",
+              "          }",
+              "        };",
+              '        node.addEventListener("processorerror", onProcErr);',
+              '        node.port.addEventListener("message", onMsg);',
+              "        node.port.start();",
+              "        node.port.postMessage(",
+              "          {",
+              "            __triadWorkletInit: true,",
+              "            wasmBytes,",
+              "            kernelId,",
+              "            state: packedState,",
+              "            forceMessagePortRing: Boolean(opts.forceMessagePortRing),",
+              "            containerIdBase: __allocBrowserContainerIdBase(),",
+              "          },",
+              "          tl,",
+              "        );",
+              "        posted = true;",
+              "        entry = {",
+              "          node,",
+              "          closed: false,",
+              "          detach: detachListeners,",
+              '          abortInit: () => finishReject(new Error("Triad app stopped while initializing AudioWorkletNode"), true),',
+              "        };",
+              "        workletEntries.push(entry);",
+              "      });",
+              "    } catch (err) {",
+              "      // Any constructed AudioWorkletNode already spawned a remote processor that stays alive until closed; already-handled finishReject paths no-op via `cleaned`.",
+              "      cleanupNode(true);",
+              "      throw err;",
+              "    }",
+              "    return node;",
+              "  };",
+            ]
+          : ["  __loadCtx.checkHost = () => spawnHost.checkTrap();"]),
         "  const exportsObj = __bindUserExports(__userMod, __loadCtx);",
         "  return {",
         "    exports: exportsObj,",
-        "    workletUrl,",
-        "    createWorkletNode,",
-        "    closeWorkletNode,",
+        ...(hasRtAudio ? ["    workletUrl,", "    createWorkletNode,", "    closeWorkletNode,"] : []),
         "    createHostCaps() {",
         "      return {",
         "        alloc: createHostAlloc(),",
         "        spawn: spawnHost.spawn,",
         "        js: createHostJs(),",
-        ...(hasNative
+        ...(hasRtAudio
           ? ["        audioWorklet: { workletUrl: String(workletUrl), createWorkletNode, closeWorkletNode },"]
           : []),
         "        args: Object.freeze([]),",
         "      };",
         "    },",
         "    async stop() {",
-        "      stopped = true;",
+        ...(hasRtAudio ? ["      stopped = true;"] : []),
         "      try {",
-        "        for (const entry of workletEntries.slice()) {",
-        "          closeWorkletEntry(entry);",
-        "        }",
+        ...(hasRtAudio
+          ? [
+              "        for (const entry of workletEntries.slice()) {",
+              "          closeWorkletEntry(entry);",
+              "        }",
+            ]
+          : []),
         "        await spawnHost.stop();",
-        "        checkAllTraps();",
+        ...(hasRtAudio ? ["        checkAllTraps();"] : ["        spawnHost.checkTrap();"]),
         "      } finally {",
         "        if (inst) unregisterActiveNativeInstance(inst);",
         "        __clearTriadLoadCtx(__loadCtx);",
@@ -689,12 +681,6 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
       ].join("\n");
       writeFileSync(appEntryPath, appEntrySrc, "utf8");
 
-      const graphByTmpName = new Map<string, string>();
-      for (let i = 0; i < graphFiles.length; i++) {
-        const f = graphFiles[i]!;
-        const stem = basename(f, ".ts").replace(/[^a-zA-Z0-9._-]/g, "_");
-        graphByTmpName.set(join(tmpDir, `m${i}_${stem}.mjs`), resolve(f));
-      }
       const forbiddenNodeImports: { readonly spec: string; readonly importer: string }[] = [];
       const resolvedTriadDirs = new Set<string>();
       const browserCorePlugin: Plugin = {
@@ -714,14 +700,13 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
           });
           build.onResolve({ filter: /^@triad\// }, (args) => {
             const resolved =
-              resolveExternalPackageEntry(args.path, rootDir, "runtime") ??
-              (args.path === "@triad/core"
+              args.path === "@triad/core"
                 ? coreEntry
                 : args.path === "@triad/core/internal"
                   ? coreInternalEntry
                   : args.path === "@triad/std"
                     ? stdEntry
-                    : undefined);
+                    : resolveExternalPackageEntry(args.path, rootDir, "runtime");
             if (resolved && existsSync(resolved)) {
               resolvedTriadDirs.add(dirname(resolved));
               return { path: resolved };
@@ -761,33 +746,39 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
       };
 
       const nodePaths = collectAncestorNodeModules(rootDir);
-      const appStagePath = join(stageDir, "app.js");
-      try {
-        await build({
-          entryPoints: [appEntryPath],
-          bundle: true,
-          format: "esm",
-          platform: "browser",
-          target: "es2022",
-          minifyWhitespace: true,
-          legalComments: "none",
-          logLevel: "silent",
-          nodePaths,
-          outfile: appStagePath,
-          plugins: [browserCorePlugin],
-        });
-      } catch (err) {
-        if (forbiddenNodeImports.length > 0) {
-          return {
-            diagnostics: dedupeDiagnostics([...diagnostics, ...makeNodeBuiltinDiags()]),
-            outDir,
-            target: "browser",
-            backend: "wasm",
-            outputs: [],
-          };
+      const runBrowserBundle = async (entryPoint: string, outfile: string): Promise<BuildProjectResult | undefined> => {
+        try {
+          await build({
+            entryPoints: [entryPoint],
+            bundle: true,
+            format: "esm",
+            platform: "browser",
+            target: "es2022",
+            minifyWhitespace: true,
+            legalComments: "none",
+            logLevel: "silent",
+            nodePaths,
+            outfile,
+            plugins: [browserCorePlugin],
+          });
+          return undefined;
+        } catch (err) {
+          if (forbiddenNodeImports.length > 0) {
+            return {
+              diagnostics: dedupeDiagnostics([...diagnostics, ...makeNodeBuiltinDiags()]),
+              outDir,
+              target: "browser",
+              backend: "wasm",
+              outputs: [],
+            };
+          }
+          throw err;
         }
-        throw err;
-      }
+      };
+
+      const appStagePath = join(stageDir, "app.js");
+      const appBundleErr = await runBrowserBundle(appEntryPath, appStagePath);
+      if (appBundleErr) return appBundleErr;
       staged.push({ src: appStagePath, name: "app.js" });
 
       const workerStagePath = join(stageDir, "triad-worker.js");
@@ -805,36 +796,12 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
         writeFileSync(htmlStagePath, renderBrowserIndexHtml(), "utf8");
         staged.push({ src: htmlStagePath, name: "index.html" });
       }
-      if (hasNative) {
+      if (hasRtAudio) {
         const workletEntryPath = join(tmpDir, "__triad_worklet_entry.mjs");
         writeFileSync(workletEntryPath, renderBrowserWorkletEntry(wasmRtEntry, wasmSchemaJson), "utf8");
         const workletStagePath = join(stageDir, "triad-worklet.js");
-        try {
-          await build({
-            entryPoints: [workletEntryPath],
-            bundle: true,
-            format: "esm",
-            platform: "browser",
-            target: "es2022",
-            minifyWhitespace: true,
-            legalComments: "none",
-            logLevel: "silent",
-            nodePaths,
-            outfile: workletStagePath,
-            plugins: [browserCorePlugin],
-          });
-        } catch (err) {
-          if (forbiddenNodeImports.length > 0) {
-            return {
-              diagnostics: dedupeDiagnostics([...diagnostics, ...makeNodeBuiltinDiags()]),
-              outDir,
-              target: "browser",
-              backend: "wasm",
-              outputs: [],
-            };
-          }
-          throw err;
-        }
+        const workletBundleErr = await runBrowserBundle(workletEntryPath, workletStagePath);
+        if (workletBundleErr) return workletBundleErr;
         staged.push({ src: workletStagePath, name: "triad-worklet.js" });
         jsOutputs.push(workletStagePath);
       }

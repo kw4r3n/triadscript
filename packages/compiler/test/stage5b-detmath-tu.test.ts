@@ -188,6 +188,7 @@ export function calc(x: f64): f64 {
 /* "use owned"; */
 export const msg = "use rt";
 export const tpl = \`"use owned"\`;
+export const re = /{"use rt";}/g;
 export const obj = { "use rt": 1, a: "use owned" };
 export const arr = ["use rt", "use owned"];
 export type Tag = "use rt" | "use owned";
@@ -202,6 +203,13 @@ export function later(): number {
 `,
     );
     expect(tsFileContainsStrictOrRtDirective(falsePositives)).toBe(false);
+
+    const tplNestedRt = join(dir, "tpl_nested_rt.ts");
+    writeFileSync(
+      tplNestedRt,
+      "export const s = `a ${1} b ${(() => {\n  'use rt'\n  return 2\n})()} c`;\n",
+    );
+    expect(tsFileContainsStrictOrRtDirective(tplNestedRt)).toBe(true);
 
     // Cache invalidates when file content & stat change
     const mutableFile = join(dir, "mutable.ts");

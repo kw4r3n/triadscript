@@ -34,7 +34,6 @@ import {
   resolveTriadCoreEntry,
   resolveTriadCoreInternalEntry,
   resolveTriadStdEntry,
-  resolveTriadStdNodeEntry,
   safeRealpath,
   type Signature,
   type TsHostSession,
@@ -76,7 +75,7 @@ export interface BuildProjectResult {
   readonly proveResult?: ProveResult;
 }
 
-export type PreparedBuildReady = {
+type PreparedBuildReady = {
   readonly kind: "ready";
   readonly absEntry: string;
   readonly outDir: string;
@@ -90,13 +89,12 @@ export type PreparedBuildReady = {
   readonly coreEntry: string;
   readonly coreInternalEntry: string;
   readonly stdEntry: string;
-  readonly stdNodeEntry: string;
   readonly wasmRtEntry: string;
   readonly provedEliminated: number | undefined;
   readonly proveResult: ProveResult | undefined;
 };
 
-export type PreparedBuildResult =
+type PreparedBuildResult =
   | { readonly kind: "early"; readonly result: BuildProjectResult }
   | PreparedBuildReady;
 
@@ -109,7 +107,7 @@ function toPosixRelPath(rootDir: string, filePath: string): string {
 }
 
 /** Replaces absolute host paths in `IrModule` (`IrFn.file`, `IrPos.file`, `IrCfnWrapper.file`) with relative POSIX paths. */
-export function relativizeIrPaths(ir: IrModule, rootDir: string): IrModule {
+function relativizeIrPaths(ir: IrModule, rootDir: string): IrModule {
   const seen = new WeakMap<object, unknown>();
   const mapPath = (p: string): string =>
     p && (p.startsWith("/") || p.includes(sep)) ? toPosixRelPath(rootDir, p) : p;
@@ -139,7 +137,7 @@ export function relativizeIrPaths(ir: IrModule, rootDir: string): IrModule {
 }
 
 /** Renders the lazy native/Wasm bridge module bundled into `app.js` (shared by Node and Browser builds). */
-export function renderBuildNativeBridge(opts?: { readonly useAsyncLocalStorage?: boolean }): string {
+function renderBuildNativeBridge(opts?: { readonly useAsyncLocalStorage?: boolean }): string {
   const useAls = Boolean(opts?.useAsyncLocalStorage);
   return [
     "const __activeCtxs = [];",
@@ -254,7 +252,7 @@ export function renderBuildNativeBridge(opts?: { readonly useAsyncLocalStorage?:
 
 /**
  * Emits `__triad_native.mjs` and all managed `.mjs` modules in `graphFiles` into `tmpDir`,
- * returning the relative ESM specifier for `absEntry` (shared by Node and Browser builds).
+ * returning the relative ESM specifier for `absEntry` and tmp-path -> source-path map (shared by Node and Browser builds).
  */
 export function emitBuildManagedGraph(params: {
   readonly tmpDir: string;
@@ -269,7 +267,7 @@ export function emitBuildManagedGraph(params: {
   readonly preserveAsyncCtx: boolean;
   readonly checkTrapBus?: boolean;
   readonly hasSpawn?: boolean;
-}): string {
+}): { readonly entryRel: string; readonly graphByTmpName: ReadonlyMap<string, string> } {
   const {
     tmpDir,
     rootDir,
@@ -289,13 +287,16 @@ export function emitBuildManagedGraph(params: {
 
   const outPathByFile = new Map<string, string>();
   const relSpecByFile = new Map<string, string>();
+  const graphByTmpName = new Map<string, string>();
   const canonicalToGraph = new Map<string, string>();
   for (let i = 0; i < graphFiles.length; i++) {
     const f = graphFiles[i]!;
     const stem = basename(f, ".ts").replace(/[^a-zA-Z0-9._-]/g, "_");
     const name = `m${i}_${stem}.mjs`;
-    outPathByFile.set(f, join(tmpDir, name));
+    const outPath = join(tmpDir, name);
+    outPathByFile.set(f, outPath);
     relSpecByFile.set(f, `./${name}`);
+    graphByTmpName.set(outPath, resolve(f));
     canonicalToGraph.set(safeRealpath(f), f);
   }
 
@@ -347,11 +348,11 @@ export function emitBuildManagedGraph(params: {
     writeFileSync(outPathByFile.get(f)!, emitted.code, "utf8");
   }
 
-  return relSpecByFile.get(absEntry)!;
+  return { entryRel: relSpecByFile.get(absEntry)!, graphByTmpName };
 }
 
-/** Shared check, E4009, IR lowering, optional release SMT prove, and path canonicalization for Node & Browser builds. */
-export async function prepareBuildContext(
+/** Shared check, E4009, `--mode=app` main validation, IR lowering, optional release SMT prove, and path canonicalization for Node & Browser builds. */
+async function prepareBuildContext(
   opts: BuildProjectOptions,
   session: TsHostSession,
   target: BuildTarget,
@@ -381,6 +382,23 @@ export async function prepareBuildContext(
         kind: "early",
         result: {
           diagnostics: dedupeDiagnostics([...diagnostics, ...e4009]),
+          outDir,
+          target,
+          backend,
+          outputs: [],
+        },
+      };
+    }
+  }
+
+  if (opts.mode === "app") {
+    const entryHost = checked.hostsByFile.get(absEntry);
+    const mainDiags = entryHost ? validateAppMain(absEntry, entryHost, target) : [];
+    if (mainDiags.length > 0) {
+      return {
+        kind: "early",
+        result: {
+          diagnostics: dedupeDiagnostics([...diagnostics, ...mainDiags]),
           outDir,
           target,
           backend,
@@ -444,7 +462,6 @@ export async function prepareBuildContext(
     coreEntry: resolveTriadCoreEntry(rootDir),
     coreInternalEntry: resolveTriadCoreInternalEntry(rootDir),
     stdEntry: resolveTriadStdEntry(rootDir),
-    stdNodeEntry: resolveTriadStdNodeEntry(rootDir),
     wasmRtEntry: resolveWasmRuntimeEntry(),
     provedEliminated,
     proveResult,
@@ -720,7 +737,7 @@ function isValidAppMainSignature(
 }
 
 /** Validates that a `--mode=app` entry exports a `main` function compatible with `HostCaps` (`E2014`). */
-export function validateAppMain(
+function validateAppMain(
   absEntry: string,
   host: TsProjectHost,
   target: BuildTarget = "node",

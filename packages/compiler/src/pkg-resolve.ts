@@ -1,9 +1,8 @@
-// Node ESM package.json exports resolution, bundled @triad/* workspace discovery,
-// and cached strict/rt directive scanning.
+// Node ESM package.json exports resolution and bundled @triad/* workspace discovery.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { safeRealpath } from "./build-cache.ts";
+import { cacheSet, safeRealpath } from "./build-cache.ts";
 
 const BUNDLED_PACKAGES_DIR = safeRealpath(
   resolve(fileURLToPath(new URL("../../", import.meta.url))),
@@ -33,7 +32,6 @@ export const BUNDLED_STD_NODE_TYPES = safeRealpath(
 );
 
 const MAX_CORE_PATH_CACHE = 4096;
-const MAX_DIRECTIVE_CACHE = 4096;
 
 interface ParsedPackageJson {
   readonly name?: unknown;
@@ -60,12 +58,6 @@ const isExistingFile = (p: string): boolean => {
 
 const isTsOrDtsPath = (p: string): boolean => /\.(?:[cm]?ts)$/i.test(p);
 
-const isNonDtsTsPath = (p: string): boolean => {
-  const base = basename(p);
-  const lower = base.toLowerCase();
-  return base.length > 3 && base.endsWith(".ts") && !lower.endsWith(".d.ts");
-};
-
 function readPackageJson(pkgDir: string): ParsedPackageJson | undefined {
   const pkgJsonPath = join(pkgDir, "package.json");
   if (!isExistingFile(pkgJsonPath)) return undefined;
@@ -82,17 +74,10 @@ export function checkIsTriadCorePath(filePath: string, cache: Map<string, boolea
   const rawCached = cache.get(filePath);
   if (rawCached !== undefined) return rawCached;
   const real = safeRealpath(filePath);
-  const putCache = (key: string, val: boolean): void => {
-    if (!cache.has(key) && cache.size >= MAX_CORE_PATH_CACHE) {
-      const oldest = cache.keys().next().value;
-      if (oldest !== undefined) cache.delete(oldest);
-    }
-    cache.set(key, val);
-  };
   if (real !== filePath) {
     const realCached = cache.get(real);
     if (realCached !== undefined) {
-      putCache(filePath, realCached);
+      cacheSet(cache, MAX_CORE_PATH_CACHE, filePath, realCached);
       return realCached;
     }
   }
@@ -116,8 +101,8 @@ export function checkIsTriadCorePath(filePath: string, cache: Map<string, boolea
       cur = parent;
     }
   }
-  putCache(real, found);
-  if (filePath !== real) putCache(filePath, found);
+  cacheSet(cache, MAX_CORE_PATH_CACHE, real, found);
+  if (filePath !== real) cacheSet(cache, MAX_CORE_PATH_CACHE, filePath, found);
   return found;
 }
 
@@ -298,6 +283,18 @@ export function resolvePackageEntryFile(
   return undefined;
 }
 
+function resolveLegacyTypes(pkgDir: string, pkg: ParsedPackageJson | undefined): string | undefined {
+  const legacyTypes =
+    typeof pkg?.types === "string"
+      ? pkg.types
+      : typeof pkg?.typings === "string"
+        ? pkg.typings
+        : undefined;
+  if (!legacyTypes) return undefined;
+  const absLegacy = resolve(pkgDir, legacyTypes);
+  return isExistingFile(absLegacy) && isTsOrDtsPath(absLegacy) ? safeRealpath(absLegacy) : undefined;
+}
+
 /**
  * Resolves the TypeScript declaration/source entry inside `pkgDir` for `subPath` (default `"."`).
  * Prefers `exports[...].types`, falling back to `.ts` runtime entries when `.ts`.
@@ -319,36 +316,15 @@ export function resolvePackageTypesEntryFile(pkgDir: string, subPath = "."): str
         return safeRealpath(absRuntime);
       }
       if (subPath === ".") {
-        const legacyTypes =
-          typeof pkg.types === "string"
-            ? pkg.types
-            : typeof pkg.typings === "string"
-              ? pkg.typings
-              : undefined;
-        if (legacyTypes) {
-          const absLegacy = resolve(pkgDir, legacyTypes);
-          if (isExistingFile(absLegacy) && isTsOrDtsPath(absLegacy)) {
-            return safeRealpath(absLegacy);
-          }
-        }
+        return resolveLegacyTypes(pkgDir, pkg);
       }
     }
     return undefined;
   }
 
   if (subPath === ".") {
-    const legacyTypes =
-      typeof pkg?.types === "string"
-        ? pkg.types
-        : typeof pkg?.typings === "string"
-          ? pkg.typings
-          : undefined;
-    if (legacyTypes) {
-      const absLegacy = resolve(pkgDir, legacyTypes);
-      if (isExistingFile(absLegacy) && isTsOrDtsPath(absLegacy)) {
-        return safeRealpath(absLegacy);
-      }
-    }
+    const legacy = resolveLegacyTypes(pkgDir, pkg);
+    if (legacy) return legacy;
     const runtimeHit = resolvePackageEntryFile(pkgDir, ".", [
       "src/index.ts",
       "index.ts",
@@ -414,23 +390,34 @@ function listExportsSubpaths(exportsField: unknown): string[] {
   return keys.filter((k) => k.startsWith(".") && !k.includes("*"));
 }
 
-function hasInstalledPackage(startDir: string, pkgName: string): boolean {
+function walkAncestorNodeModules<T>(
+  startDir: string,
+  pkgName: string,
+  visit: (pkgDir: string) => T | undefined,
+): T | undefined {
   let cur = resolve(startDir);
   while (true) {
     const pkgDir = join(cur, "node_modules", pkgName);
     if (existsSync(pkgDir)) {
-      if (readPackageJson(pkgDir) !== undefined) return true;
-      if (
-        resolvePackageEntryFile(pkgDir, ".") !== undefined ||
-        resolvePackageTypesEntryFile(pkgDir, ".") !== undefined
-      ) {
-        return true;
-      }
+      const hit = visit(pkgDir);
+      if (hit !== undefined) return hit;
     }
     const parent = dirname(cur);
-    if (parent === cur) return false;
+    if (parent === cur) return undefined;
     cur = parent;
   }
+}
+
+function hasInstalledPackage(startDir: string, pkgName: string): boolean {
+  return (
+    walkAncestorNodeModules(startDir, pkgName, (pkgDir) =>
+      readPackageJson(pkgDir) !== undefined ||
+      resolvePackageEntryFile(pkgDir, ".") !== undefined ||
+      resolvePackageTypesEntryFile(pkgDir, ".") !== undefined
+        ? true
+        : undefined,
+    ) === true
+  );
 }
 
 /**
@@ -446,21 +433,15 @@ export function resolveExternalPackageEntry(
   if (!parsed) return undefined;
   const { pkgName, subPath } = parsed;
 
-  let cur = resolve(fromDir);
-  while (true) {
-    const pkgDir = join(cur, "node_modules", pkgName);
-    if (existsSync(pkgDir)) {
-      const hit =
-        kind === "types"
-          ? resolvePackageTypesEntryFile(pkgDir, subPath)
-          : resolvePackageEntryFile(pkgDir, subPath);
-      if (hit) return hit;
-      if (existsSync(join(pkgDir, "package.json"))) return undefined;
-    }
-    const parent = dirname(cur);
-    if (parent === cur) break;
-    cur = parent;
-  }
+  const installed = walkAncestorNodeModules<string | null>(fromDir, pkgName, (pkgDir) => {
+    const hit =
+      kind === "types"
+        ? resolvePackageTypesEntryFile(pkgDir, subPath)
+        : resolvePackageEntryFile(pkgDir, subPath);
+    if (hit) return hit;
+    return existsSync(join(pkgDir, "package.json")) ? null : undefined;
+  });
+  if (installed !== undefined) return installed ?? undefined;
 
   for (const bundled of discoverBundledTriadPackages()) {
     if (bundled.pkgName !== pkgName) continue;
@@ -491,588 +472,55 @@ export function listBundledTriadTypePaths(fromDir: string): Record<string, strin
   return out;
 }
 
-const CORE_ROOT_FALLBACKS = ["src/index.ts", "dist/index.js", "index.mjs", "index.js", "index.ts"];
-const CORE_INTERNAL_FALLBACKS = [
-  "src/internal.ts",
-  "dist/internal.js",
-  "internal.mjs",
-  "internal.js",
-  "internal.ts",
+const makeEntryFallbacks = (name: string): readonly string[] => [
+  `src/${name}.ts`,
+  `dist/${name}.js`,
+  `${name}.mjs`,
+  `${name}.js`,
+  `${name}.ts`,
 ];
-const STD_ROOT_FALLBACKS = ["src/index.ts", "dist/index.js", "index.mjs", "index.js", "index.ts"];
-const STD_NODE_FALLBACKS = ["src/node.ts", "dist/node.js", "node.mjs", "node.js", "node.ts"];
+const ROOT_FALLBACKS = makeEntryFallbacks("index");
+const CORE_INTERNAL_FALLBACKS = makeEntryFallbacks("internal");
+const STD_NODE_FALLBACKS = makeEntryFallbacks("node");
 
 function findInstalledTriadSubpathEntry(
   startDir: string,
-  pkgSubdir: "core" | "std",
+  pkgName: "@triad/core" | "@triad/std",
   subpath: string,
   fallbacks: readonly string[],
 ): string | undefined {
-  let cur = resolve(startDir);
-  while (true) {
-    const pkgDir = join(cur, "node_modules", "@triad", pkgSubdir);
-    if (existsSync(pkgDir)) {
-      const hit = resolvePackageEntryFile(pkgDir, subpath, fallbacks);
-      if (hit) return hit;
-    }
-    const parent = dirname(cur);
-    if (parent === cur) return undefined;
-    cur = parent;
-  }
-}
-
-/** Returns true iff `node_modules/@triad/core` is installed above `startDir`. */
-export function hasInstalledTriadCore(startDir: string): boolean {
-  return findInstalledTriadSubpathEntry(startDir, "core", ".", CORE_ROOT_FALLBACKS) !== undefined;
+  return walkAncestorNodeModules(startDir, pkgName, (pkgDir) =>
+    resolvePackageEntryFile(pkgDir, subpath, fallbacks),
+  );
 }
 
 /** Resolves project-installed `node_modules/@triad/core` first, falling back to compiler-bundled `@triad/core`. */
 export function resolveTriadCoreEntry(fromDir: string): string {
-  return findInstalledTriadSubpathEntry(fromDir, "core", ".", CORE_ROOT_FALLBACKS) ?? BUNDLED_CORE_ENTRY;
+  return findInstalledTriadSubpathEntry(fromDir, "@triad/core", ".", ROOT_FALLBACKS) ?? BUNDLED_CORE_ENTRY;
 }
 
 /** Resolves project-installed `node_modules/@triad/core/internal` first, falling back to compiler-bundled `@triad/core/internal`. */
 export function resolveTriadCoreInternalEntry(fromDir: string): string {
   return (
-    findInstalledTriadSubpathEntry(fromDir, "core", "./internal", CORE_INTERNAL_FALLBACKS) ??
+    findInstalledTriadSubpathEntry(fromDir, "@triad/core", "./internal", CORE_INTERNAL_FALLBACKS) ??
     BUNDLED_CORE_INTERNAL_ENTRY
   );
 }
 
 /** Returns true iff `node_modules/@triad/std` is installed above `startDir`. */
 export function hasInstalledTriadStd(startDir: string): boolean {
-  return findInstalledTriadSubpathEntry(startDir, "std", ".", STD_ROOT_FALLBACKS) !== undefined;
+  return findInstalledTriadSubpathEntry(startDir, "@triad/std", ".", ROOT_FALLBACKS) !== undefined;
 }
 
 /** Resolves project-installed `node_modules/@triad/std` first, falling back to compiler-bundled `@triad/std`. */
 export function resolveTriadStdEntry(fromDir: string): string {
-  return findInstalledTriadSubpathEntry(fromDir, "std", ".", STD_ROOT_FALLBACKS) ?? BUNDLED_STD_ENTRY;
+  return findInstalledTriadSubpathEntry(fromDir, "@triad/std", ".", ROOT_FALLBACKS) ?? BUNDLED_STD_ENTRY;
 }
 
 /** Resolves project-installed `node_modules/@triad/std/node` first, falling back to compiler-bundled `@triad/std/node`. */
 export function resolveTriadStdNodeEntry(fromDir: string): string {
   return (
-    findInstalledTriadSubpathEntry(fromDir, "std", "./node", STD_NODE_FALLBACKS) ??
+    findInstalledTriadSubpathEntry(fromDir, "@triad/std", "./node", STD_NODE_FALLBACKS) ??
     BUNDLED_STD_NODE_ENTRY
   );
-}
-
-// ---- Lexical/directive statement scanner for `tsFileContainsStrictOrRtDirective` ----
-
-type ScanTok =
-  | { readonly kind: "string"; readonly value: string; readonly hadNewlineBefore: boolean }
-  | { readonly kind: "ident"; readonly value: string; readonly hadNewlineBefore: boolean }
-  | { readonly kind: "number"; readonly hadNewlineBefore: boolean }
-  | { readonly kind: "tpl-head"; readonly hadNewlineBefore: boolean }
-  | { readonly kind: "tpl-nosub"; readonly hadNewlineBefore: boolean }
-  | { readonly kind: "tpl-tail"; readonly hadNewlineBefore: boolean }
-  | { readonly kind: "regex"; readonly hadNewlineBefore: boolean }
-  | { readonly kind: "punct"; readonly value: string; readonly hadNewlineBefore: boolean };
-
-const REGEX_PREFIX_KEYWORDS = new Set([
-  "return",
-  "throw",
-  "case",
-  "delete",
-  "void",
-  "typeof",
-  "in",
-  "instanceof",
-  "new",
-  "of",
-  "await",
-  "yield",
-  "else",
-  "do",
-  "export",
-  "default",
-]);
-
-const NON_DIRECTIVE_CONTINUATION_PUNCTS = new Set([
-  ":",
-  ",",
-  ".",
-  "?.",
-  "?",
-  "=",
-  "+=",
-  "-=",
-  "*=",
-  "**=",
-  "/=",
-  "%=",
-  "<<=",
-  ">>=",
-  ">>>=",
-  "&=",
-  "|=",
-  "^=",
-  "&&=",
-  "||=",
-  "??=",
-  "+",
-  "-",
-  "*",
-  "**",
-  "/",
-  "%",
-  "==",
-  "===",
-  "!=",
-  "!==",
-  "<",
-  "<=",
-  ">",
-  ">=",
-  "&&",
-  "||",
-  "??",
-  "&",
-  "|",
-  "^",
-  "<<",
-  ">>",
-  ">>>",
-  "(",
-  "[",
-  "++",
-  "--",
-]);
-
-const NON_DIRECTIVE_CONTINUATION_KEYWORDS = new Set(["as", "satisfies", "in", "instanceof"]);
-const NON_BLOCK_BRACE_KEYWORDS = new Set(["class", "enum", "interface", "switch", "namespace", "module"]);
-
-function isIdentStartCode(c: number): boolean {
-  return (
-    (c >= 65 && c <= 90) ||
-    (c >= 97 && c <= 122) ||
-    c === 95 ||
-    c === 36 ||
-    c >= 128
-  );
-}
-
-function isIdentPartCode(c: number): boolean {
-  return isIdentStartCode(c) || (c >= 48 && c <= 57);
-}
-
-function isNewlineCode(c: number): boolean {
-  return c === 10 || c === 13 || c === 0x2028 || c === 0x2029;
-}
-
-function decodeStringLiteral(src: string, quote: number, startIdx: number): { value: string; nextIdx: number } {
-  let i = startIdx;
-  let out = "";
-  let chunkStart = i;
-  while (i < src.length) {
-    const c = src.charCodeAt(i);
-    if (c === quote) {
-      out += src.slice(chunkStart, i);
-      return { value: out, nextIdx: i + 1 };
-    }
-    if (c === 92) {
-      out += src.slice(chunkStart, i);
-      i++;
-      if (i >= src.length) break;
-      const esc = src.charCodeAt(i++);
-      if (esc === 110) out += "\n";
-      else if (esc === 114) out += "\r";
-      else if (esc === 116) out += "\t";
-      else if (esc === 98) out += "\b";
-      else if (esc === 102) out += "\f";
-      else if (esc === 118) out += "\v";
-      else if (esc === 48 && (i >= src.length || src.charCodeAt(i) < 48 || src.charCodeAt(i) > 57)) out += "\0";
-      else if (esc === 120 && i + 2 <= src.length) {
-        const hex = Number.parseInt(src.slice(i, i + 2), 16);
-        if (!Number.isNaN(hex)) {
-          out += String.fromCharCode(hex);
-          i += 2;
-        }
-      } else if (esc === 117) {
-        if (src.charCodeAt(i) === 123) {
-          const endBrace = src.indexOf("}", i + 1);
-          if (endBrace > i + 1) {
-            const cp = Number.parseInt(src.slice(i + 1, endBrace), 16);
-            if (!Number.isNaN(cp) && cp <= 0x10ffff) out += String.fromCodePoint(cp);
-            i = endBrace + 1;
-          }
-        } else if (i + 4 <= src.length) {
-          const hex = Number.parseInt(src.slice(i, i + 4), 16);
-          if (!Number.isNaN(hex)) {
-            out += String.fromCharCode(hex);
-            i += 4;
-          }
-        }
-      } else if (esc === 13) {
-        if (src.charCodeAt(i) === 10) i++;
-      } else if (esc === 10 || esc === 0x2028 || esc === 0x2029) {
-        // line continuation
-      } else {
-        out += String.fromCharCode(esc);
-      }
-      chunkStart = i;
-      continue;
-    }
-    if (c === 10 || c === 13) break;
-    i++;
-  }
-  out += src.slice(chunkStart, i);
-  return { value: out, nextIdx: i };
-}
-
-function tokenizeTsDirectives(src: string): ScanTok[] {
-  const tokens: ScanTok[] = [];
-  const tplBraceStack: number[] = [];
-  let braceDepth = 0;
-  let canRegex = true;
-  let i = 0;
-
-  if (src.startsWith("#!")) {
-    const nl = src.indexOf("\n");
-    i = nl < 0 ? src.length : nl;
-  }
-
-  const scanTemplateChunk = (start: number, hadNewlineBefore: boolean): number => {
-    let j = start;
-    while (j < src.length) {
-      const c = src.charCodeAt(j);
-      if (c === 92) {
-        j += 2;
-        continue;
-      }
-      if (c === 96) {
-        tokens.push({ kind: start > 0 && src.charCodeAt(start - 1) === 125 ? "tpl-tail" : "tpl-nosub", hadNewlineBefore });
-        canRegex = false;
-        return j + 1;
-      }
-      if (c === 36 && src.charCodeAt(j + 1) === 123) {
-        tokens.push({ kind: "tpl-head", hadNewlineBefore });
-        tplBraceStack.push(braceDepth);
-        braceDepth++;
-        canRegex = true;
-        return j + 2;
-      }
-      j++;
-    }
-    tokens.push({ kind: "tpl-nosub", hadNewlineBefore });
-    canRegex = false;
-    return j;
-  };
-
-  while (i < src.length) {
-    let hadNewlineBefore = false;
-    while (i < src.length) {
-      const c = src.charCodeAt(i);
-      if (isNewlineCode(c)) {
-        hadNewlineBefore = true;
-        i++;
-        continue;
-      }
-      if (c === 32 || c === 9 || c === 11 || c === 12 || c === 0xfeff || c === 0xa0) {
-        i++;
-        continue;
-      }
-      if (c === 47 && src.charCodeAt(i + 1) === 47) {
-        i += 2;
-        while (i < src.length && !isNewlineCode(src.charCodeAt(i))) i++;
-        continue;
-      }
-      if (c === 47 && src.charCodeAt(i + 1) === 42) {
-        i += 2;
-        while (i < src.length) {
-          const mc = src.charCodeAt(i);
-          if (isNewlineCode(mc)) hadNewlineBefore = true;
-          if (mc === 42 && src.charCodeAt(i + 1) === 47) {
-            i += 2;
-            break;
-          }
-          i++;
-        }
-        continue;
-      }
-      break;
-    }
-    if (i >= src.length) break;
-
-    const c = src.charCodeAt(i);
-
-    if (c === 34 || c === 39) {
-      const dec = decodeStringLiteral(src, c, i + 1);
-      tokens.push({ kind: "string", value: dec.value, hadNewlineBefore });
-      i = dec.nextIdx;
-      canRegex = false;
-      continue;
-    }
-
-    if (c === 96) {
-      i = scanTemplateChunk(i + 1, hadNewlineBefore);
-      continue;
-    }
-
-    if (c === 125 && tplBraceStack.length > 0 && tplBraceStack[tplBraceStack.length - 1] === braceDepth - 1) {
-      tplBraceStack.pop();
-      braceDepth--;
-      i = scanTemplateChunk(i + 1, hadNewlineBefore);
-      continue;
-    }
-
-    if (c === 47 && canRegex) {
-      i++;
-      let inClass = false;
-      while (i < src.length) {
-        const rc = src.charCodeAt(i);
-        if (rc === 92) {
-          i += 2;
-          continue;
-        }
-        if (rc === 91) inClass = true;
-        else if (rc === 93) inClass = false;
-        else if (rc === 47 && !inClass) {
-          i++;
-          break;
-        } else if (isNewlineCode(rc)) {
-          break;
-        }
-        i++;
-      }
-      while (i < src.length && isIdentPartCode(src.charCodeAt(i))) i++;
-      tokens.push({ kind: "regex", hadNewlineBefore });
-      canRegex = false;
-      continue;
-    }
-
-    if ((c >= 48 && c <= 57) || (c === 46 && src.charCodeAt(i + 1) >= 48 && src.charCodeAt(i + 1) <= 57)) {
-      i++;
-      while (i < src.length) {
-        const nc = src.charCodeAt(i);
-        if (isIdentPartCode(nc) || nc === 46 || ((nc === 43 || nc === 45) && (src.charCodeAt(i - 1) === 101 || src.charCodeAt(i - 1) === 69))) {
-          i++;
-        } else {
-          break;
-        }
-      }
-      tokens.push({ kind: "number", hadNewlineBefore });
-      canRegex = false;
-      continue;
-    }
-
-    if (isIdentStartCode(c)) {
-      const start = i++;
-      while (i < src.length && isIdentPartCode(src.charCodeAt(i))) i++;
-      const value = src.slice(start, i);
-      tokens.push({ kind: "ident", value, hadNewlineBefore });
-      canRegex = REGEX_PREFIX_KEYWORDS.has(value);
-      continue;
-    }
-
-    // Multi-char punctuation
-    let matched: string | undefined;
-    for (const op of [
-      ">>>=",
-      "===",
-      "!==",
-      ">>>",
-      "<<=",
-      ">>=",
-      "**=",
-      "&&=",
-      "||=",
-      "??=",
-      "...",
-      "=>",
-      "++",
-      "--",
-      "?.",
-      "??",
-      "&&",
-      "||",
-      "==",
-      "!=",
-      "<=",
-      ">=",
-      "<<",
-      ">>",
-      "**",
-      "+=",
-      "-=",
-      "*=",
-      "/=",
-      "%=",
-      "&=",
-      "|=",
-      "^=",
-    ]) {
-      if (src.startsWith(op, i)) {
-        matched = op;
-        break;
-      }
-    }
-    const punct = matched ?? src[i]!;
-    i += punct.length;
-    if (punct === "{") braceDepth++;
-    else if (punct === "}" && braceDepth > 0) braceDepth--;
-    tokens.push({ kind: "punct", value: punct, hadNewlineBefore });
-    canRegex = punct !== ")" && punct !== "]" && punct !== "++" && punct !== "--";
-  }
-
-  return tokens;
-}
-
-function isDirectiveStatementEnd(next: ScanTok | undefined): boolean {
-  if (!next) return true;
-  if (next.kind === "punct" && (next.value === ";" || next.value === "}")) return true;
-  if (!next.hadNewlineBefore) return false;
-  if (next.kind === "punct") return !NON_DIRECTIVE_CONTINUATION_PUNCTS.has(next.value);
-  if (next.kind === "ident") return !NON_DIRECTIVE_CONTINUATION_KEYWORDS.has(next.value);
-  if (next.kind === "tpl-head" || next.kind === "tpl-nosub") return false;
-  return true;
-}
-
-function hasStrictOrRtDirectiveStatement(text: string): boolean {
-  if (!text.includes("use rt") && !text.includes("use owned")) return false;
-  const tokens = tokenizeTsDirectives(text);
-  let parenDepth = 0;
-  let bracketDepth = 0;
-  let pendingNonBlockBrace = false;
-  const scopes: {
-    readonly isDirectiveScope: boolean;
-    readonly baseParen: number;
-    readonly baseBracket: number;
-    prologue: boolean;
-  }[] = [{ isDirectiveScope: true, baseParen: 0, baseBracket: 0, prologue: true }];
-
-  for (let idx = 0; idx < tokens.length; idx++) {
-    const tok = tokens[idx]!;
-    const top = scopes[scopes.length - 1]!;
-
-    if (tok.kind === "punct") {
-      if (tok.value === "(") {
-        top.prologue = false;
-        parenDepth++;
-        continue;
-      }
-      if (tok.value === ")") {
-        if (parenDepth > 0) parenDepth--;
-        continue;
-      }
-      if (tok.value === "[") {
-        top.prologue = false;
-        bracketDepth++;
-        continue;
-      }
-      if (tok.value === "]") {
-        if (bracketDepth > 0) bracketDepth--;
-        continue;
-      }
-      if (tok.value === "{") {
-        top.prologue = false;
-        const isDirectiveScope = !pendingNonBlockBrace;
-        pendingNonBlockBrace = false;
-        scopes.push({
-          isDirectiveScope,
-          baseParen: parenDepth,
-          baseBracket: bracketDepth,
-          prologue: isDirectiveScope,
-        });
-        continue;
-      }
-      if (tok.value === "}") {
-        if (scopes.length > 1) scopes.pop();
-        continue;
-      }
-      if (tok.value === ";") {
-        if (parenDepth === top.baseParen && bracketDepth === top.baseBracket) {
-          pendingNonBlockBrace = false;
-        }
-        continue;
-      }
-      top.prologue = false;
-      continue;
-    }
-
-    if (tok.kind === "tpl-head") {
-      top.prologue = false;
-      scopes.push({
-        isDirectiveScope: false,
-        baseParen: parenDepth,
-        baseBracket: bracketDepth,
-        prologue: false,
-      });
-      continue;
-    }
-
-    if (tok.kind === "tpl-tail") {
-      if (scopes.length > 1) scopes.pop();
-      continue;
-    }
-
-    if (
-      tok.kind === "string" &&
-      top.isDirectiveScope &&
-      top.prologue &&
-      parenDepth === top.baseParen &&
-      bracketDepth === top.baseBracket
-    ) {
-      const next = tokens[idx + 1];
-      if (isDirectiveStatementEnd(next)) {
-        if (tok.value === "use rt" || tok.value === "use owned") {
-          return true;
-        }
-        if (next?.kind === "punct" && next.value === ";") {
-          idx++;
-        }
-        continue;
-      }
-      top.prologue = false;
-      continue;
-    }
-
-    if (tok.kind === "ident" && NON_BLOCK_BRACE_KEYWORDS.has(tok.value)) {
-      pendingNonBlockBrace = true;
-    }
-    top.prologue = false;
-  }
-
-  return false;
-}
-
-const directiveCorePathCache = new Map<string, boolean>();
-const directiveResultCache = new Map<
-  string,
-  { readonly mtimeMs: number; readonly size: number; readonly result: boolean }
->();
-
-/**
- * Returns true iff `absPath` is a non-`.d.ts` `.ts` file (excluding `@triad/core*`) containing
- * a top-level or function/method-body `"use rt"` or `"use owned"` directive statement.
- * Cached by `(realpath, mtimeMs, size)`.
- */
-export function tsFileContainsStrictOrRtDirective(absPath: string): boolean {
-  if (!isNonDtsTsPath(absPath)) return false;
-  const real = safeRealpath(absPath);
-  if (checkIsTriadCorePath(real, directiveCorePathCache)) return false;
-  let st: import("node:fs").Stats;
-  try {
-    st = statSync(real);
-  } catch {
-    return false;
-  }
-  if (!st.isFile()) return false;
-  const cached = directiveResultCache.get(real);
-  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
-    return cached.result;
-  }
-  let text: string;
-  try {
-    text = readFileSync(real, "utf8");
-  } catch {
-    return false;
-  }
-  const result = hasStrictOrRtDirectiveStatement(text);
-  if (directiveResultCache.size >= MAX_DIRECTIVE_CACHE) {
-    const oldest = directiveResultCache.keys().next().value;
-    if (oldest !== undefined) directiveResultCache.delete(oldest);
-  }
-  directiveResultCache.set(real, { mtimeMs: st.mtimeMs, size: st.size, result });
-  return result;
 }

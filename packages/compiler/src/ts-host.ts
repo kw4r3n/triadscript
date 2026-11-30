@@ -1,24 +1,20 @@
 // The ONLY module importing typescript/unstable/*. Thin, cached tsgo adapter with zero domain dependencies.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { safeRealpath } from "./build-cache.ts";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { cacheSet, safeRealpath } from "./build-cache.ts";
 import {
   BUNDLED_CORE_ENTRY,
   BUNDLED_CORE_INTERNAL_ENTRY,
   BUNDLED_STD_ENTRY,
-  BUNDLED_STD_NODE_ENTRY,
-  BUNDLED_STD_NODE_TYPES,
   checkIsTriadCorePath,
   listBundledTriadTypePaths,
   parseBarePackageSpecifier,
   resolveExternalPackageEntry,
   resolvePackageEntryFile,
-  resolvePackageTypesEntryFile,
   resolveTriadCoreEntry,
   resolveTriadCoreInternalEntry,
   resolveTriadStdEntry,
   resolveTriadStdNodeEntry,
-  tsFileContainsStrictOrRtDirective,
 } from "./pkg-resolve.ts";
 import {
   API,
@@ -41,6 +37,7 @@ import {
   type TypeReference,
 } from "typescript/unstable/sync";
 import { NodeFlags, SyntaxKind, isTypeNode, type Node, type SourceFile } from "typescript/unstable/ast";
+import { createScanner } from "typescript/unstable/ast/scanner";
 import type * as ast from "typescript/unstable/ast";
 import type { FileSystem } from "typescript/unstable/fs";
 import type { Diagnostic, Range } from "./diagnostics.ts";
@@ -108,19 +105,241 @@ export {
   BUNDLED_CORE_ENTRY,
   BUNDLED_CORE_INTERNAL_ENTRY,
   BUNDLED_STD_ENTRY,
-  BUNDLED_STD_NODE_ENTRY,
-  BUNDLED_STD_NODE_TYPES,
-  listBundledTriadTypePaths,
   parseBarePackageSpecifier,
   resolveExternalPackageEntry,
   resolvePackageEntryFile,
-  resolvePackageTypesEntryFile,
   resolveTriadCoreEntry,
   resolveTriadCoreInternalEntry,
   resolveTriadStdEntry,
   resolveTriadStdNodeEntry,
-  tsFileContainsStrictOrRtDirective,
 };
+
+const MAX_DIRECTIVE_CACHE = 4096;
+
+const NON_BLOCK_BRACE_KINDS = new Set<SyntaxKind>([
+  SyntaxKind.ClassKeyword,
+  SyntaxKind.EnumKeyword,
+  SyntaxKind.InterfaceKeyword,
+  SyntaxKind.SwitchKeyword,
+  SyntaxKind.NamespaceKeyword,
+  SyntaxKind.ModuleKeyword,
+]);
+
+const NO_REGEX_AFTER_KINDS = new Set<SyntaxKind>([
+  SyntaxKind.Identifier,
+  SyntaxKind.PrivateIdentifier,
+  SyntaxKind.StringLiteral,
+  SyntaxKind.NumericLiteral,
+  SyntaxKind.BigIntLiteral,
+  SyntaxKind.RegularExpressionLiteral,
+  SyntaxKind.NoSubstitutionTemplateLiteral,
+  SyntaxKind.TemplateTail,
+  SyntaxKind.ThisKeyword,
+  SyntaxKind.SuperKeyword,
+  SyntaxKind.TrueKeyword,
+  SyntaxKind.FalseKeyword,
+  SyntaxKind.NullKeyword,
+  SyntaxKind.CloseParenToken,
+  SyntaxKind.CloseBracketToken,
+  SyntaxKind.PlusPlusToken,
+  SyntaxKind.MinusMinusToken,
+]);
+
+const NON_DIRECTIVE_CONTINUATION_EXTRA = new Set<SyntaxKind>([
+  SyntaxKind.ColonToken,
+  SyntaxKind.CommaToken,
+  SyntaxKind.DotToken,
+  SyntaxKind.QuestionDotToken,
+  SyntaxKind.QuestionToken,
+  SyntaxKind.OpenParenToken,
+  SyntaxKind.OpenBracketToken,
+  SyntaxKind.TemplateHead,
+  SyntaxKind.NoSubstitutionTemplateLiteral,
+  SyntaxKind.AsKeyword,
+  SyntaxKind.SatisfiesKeyword,
+  SyntaxKind.InKeyword,
+  SyntaxKind.InstanceOfKeyword,
+]);
+
+function isDirectiveContinuationKind(k: SyntaxKind): boolean {
+  if (NON_DIRECTIVE_CONTINUATION_EXTRA.has(k)) return true;
+  if (k >= SyntaxKind.FirstBinaryOperator && k <= SyntaxKind.LastBinaryOperator) {
+    return (
+      k !== SyntaxKind.ExclamationToken &&
+      k !== SyntaxKind.TildeToken &&
+      k !== SyntaxKind.AtToken &&
+      k !== SyntaxKind.HashToken &&
+      k !== SyntaxKind.EqualsGreaterThanToken
+    );
+  }
+  return false;
+}
+
+function hasStrictOrRtDirectiveStatement(text: string): boolean {
+  if (!text.includes("use rt") && !text.includes("use owned")) return false;
+  const scanner = createScanner(true, 0, text);
+  const tplBraceStack: number[] = [];
+  const scopes: {
+    readonly isDirectiveScope: boolean;
+    readonly baseParen: number;
+    readonly baseBracket: number;
+    prologue: boolean;
+  }[] = [{ isDirectiveScope: true, baseParen: 0, baseBracket: 0, prologue: true }];
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let braceDepth = 0;
+  let pendingNonBlockBrace = false;
+  let canRegex = true;
+
+  while (true) {
+    let kind = scanner.scan();
+    if (kind === SyntaxKind.EndOfFile) break;
+    if ((kind === SyntaxKind.SlashToken || kind === SyntaxKind.SlashEqualsToken) && canRegex) {
+      kind = scanner.reScanSlashToken();
+    } else if (
+      kind === SyntaxKind.CloseBraceToken &&
+      tplBraceStack.length > 0 &&
+      tplBraceStack[tplBraceStack.length - 1] === braceDepth - 1
+    ) {
+      tplBraceStack.pop();
+      braceDepth--;
+      kind = scanner.reScanTemplateToken(false);
+      if (kind === SyntaxKind.TemplateMiddle) {
+        tplBraceStack.push(braceDepth);
+        braceDepth++;
+        canRegex = true;
+      } else {
+        if (scopes.length > 1) scopes.pop();
+        canRegex = false;
+      }
+      continue;
+    }
+
+    const top = scopes[scopes.length - 1]!;
+    if (kind === SyntaxKind.OpenParenToken) {
+      top.prologue = false;
+      parenDepth++;
+      canRegex = true;
+    } else if (kind === SyntaxKind.CloseParenToken) {
+      if (parenDepth > 0) parenDepth--;
+      canRegex = false;
+    } else if (kind === SyntaxKind.OpenBracketToken) {
+      top.prologue = false;
+      bracketDepth++;
+      canRegex = true;
+    } else if (kind === SyntaxKind.CloseBracketToken) {
+      if (bracketDepth > 0) bracketDepth--;
+      canRegex = false;
+    } else if (kind === SyntaxKind.OpenBraceToken) {
+      top.prologue = false;
+      const isDirectiveScope = !pendingNonBlockBrace;
+      pendingNonBlockBrace = false;
+      braceDepth++;
+      scopes.push({
+        isDirectiveScope,
+        baseParen: parenDepth,
+        baseBracket: bracketDepth,
+        prologue: isDirectiveScope,
+      });
+      canRegex = true;
+    } else if (kind === SyntaxKind.CloseBraceToken) {
+      if (braceDepth > 0) braceDepth--;
+      if (scopes.length > 1) scopes.pop();
+      canRegex = true;
+    } else if (kind === SyntaxKind.SemicolonToken) {
+      if (parenDepth === top.baseParen && bracketDepth === top.baseBracket) {
+        pendingNonBlockBrace = false;
+      }
+      canRegex = true;
+    } else if (kind === SyntaxKind.TemplateHead) {
+      top.prologue = false;
+      tplBraceStack.push(braceDepth);
+      braceDepth++;
+      scopes.push({ isDirectiveScope: false, baseParen: parenDepth, baseBracket: bracketDepth, prologue: false });
+      canRegex = true;
+    } else if (
+      kind === SyntaxKind.StringLiteral &&
+      top.isDirectiveScope &&
+      top.prologue &&
+      parenDepth === top.baseParen &&
+      bracketDepth === top.baseBracket
+    ) {
+      const value = scanner.getTokenValue();
+      const next = scanner.lookAhead(() => {
+        const nk = scanner.scan();
+        return { kind: nk, hadNewline: scanner.hasPrecedingLineBreak() };
+      });
+      const isEnd =
+        next.kind === SyntaxKind.EndOfFile ||
+        next.kind === SyntaxKind.SemicolonToken ||
+        next.kind === SyntaxKind.CloseBraceToken ||
+        (next.hadNewline && !isDirectiveContinuationKind(next.kind));
+      if (isEnd) {
+        if (value === "use rt" || value === "use owned") return true;
+        if (next.kind === SyntaxKind.SemicolonToken) {
+          scanner.scan();
+          canRegex = true;
+        } else {
+          canRegex = false;
+        }
+      } else {
+        top.prologue = false;
+        canRegex = false;
+      }
+    } else {
+      if (NON_BLOCK_BRACE_KINDS.has(kind)) pendingNonBlockBrace = true;
+      top.prologue = false;
+      canRegex = !NO_REGEX_AFTER_KINDS.has(kind);
+    }
+  }
+  return false;
+}
+
+const isNonDtsTsPath = (p: string): boolean => {
+  const base = basename(p);
+  return base.length > 3 && base.endsWith(".ts") && !base.toLowerCase().endsWith(".d.ts");
+};
+
+const directiveCorePathCache = new Map<string, boolean>();
+const directiveResultCache = new Map<
+  string,
+  { readonly mtimeMs: number; readonly size: number; readonly result: boolean }
+>();
+
+/**
+ * Returns true iff `absPath` is a non-`.d.ts` `.ts` file (excluding `@triad/core*`) containing
+ * a top-level or function/method-body `"use rt"` or `"use owned"` directive statement.
+ * Cached by `(realpath, mtimeMs, size)`.
+ */
+export function tsFileContainsStrictOrRtDirective(absPath: string): boolean {
+  if (!isNonDtsTsPath(absPath)) return false;
+  const real = safeRealpath(absPath);
+  if (checkIsTriadCorePath(real, directiveCorePathCache)) return false;
+  let st: import("node:fs").Stats;
+  try {
+    st = statSync(real);
+  } catch {
+    return false;
+  }
+  if (!st.isFile()) return false;
+  const cached = directiveResultCache.get(real);
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    return cached.result;
+  }
+  let text: string;
+  try {
+    text = readFileSync(real, "utf8");
+  } catch {
+    return false;
+  }
+  const result = hasStrictOrRtDirectiveStatement(text);
+  cacheSet(directiveResultCache, MAX_DIRECTIVE_CACHE, real, {
+    mtimeMs: st.mtimeMs,
+    size: st.size,
+    result,
+  });
+  return result;
+}
 
 export interface TsDiag {
   readonly pos: number;
@@ -177,7 +396,6 @@ export interface TsProjectHost {
   isAssignableTo(source: Type, target: Type): boolean;
   resolveAliased(sym: TsSymbol): TsSymbol;
   getPropertyOfType(type: Type, name: string): TsSymbol | undefined;
-  getResolvedCallSourcePath(callNode: Node): string | undefined;
   typeToString(type: Type, enclosingDecl?: Node): string;
   makeCachedTypePredicate(
     evalRoot: (root: Type, seen: Set<number>, cache: Map<number, boolean>) => boolean,
@@ -784,10 +1002,6 @@ function buildProjectHost(
     isAssignableTo,
     resolveAliased,
     getPropertyOfType,
-    getResolvedCallSourcePath: (callNode) => {
-      assertActive();
-      return checker.getResolvedSignature(callNode)?.declaration?.path;
-    },
     typeToString: (t, enclosingDecl) => {
       assertActive();
       return checker.typeToString(t, enclosingDecl, NodeBuilderFlags.NoTruncation);

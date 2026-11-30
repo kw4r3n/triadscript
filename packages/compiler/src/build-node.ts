@@ -10,36 +10,27 @@ import {
   buildOkResult,
   emitBuildManagedGraph,
   installBuildOutputs,
-  prepareBuildContext,
-  relativizeIrPaths,
   renderBuiltWorkerBootstrap,
   renderWorkerRuntimeExportLines,
   runWithBuildTempDir,
   stageWasmArtifact,
-  validateAppMain,
   type BuildBackend,
   type BuildMode,
   type BuildProjectOptions,
   type BuildProjectResult,
   type BuildTarget,
-  type PreparedBuildResult,
 } from "./build-common.ts";
-import { dedupeDiagnostics, type Diagnostic } from "./diagnostics.ts";
 import { emitNodeAddonC } from "./emit-c-napi.ts";
 import { buildNativeAddon } from "./native.ts";
 import { resolveExternalPackageEntry } from "./ts-host.ts";
 
 export {
   emitBuildManagedGraph,
-  installBuildOutputs,
-  prepareBuildContext,
-  relativizeIrPaths,
   type BuildBackend,
   type BuildMode,
   type BuildProjectOptions,
   type BuildProjectResult,
   type BuildTarget,
-  type PreparedBuildResult,
 };
 
 function resolveSpawnNodeEntry(): string {
@@ -72,20 +63,6 @@ export async function buildNodeLibrary(opts: BuildProjectOptions): Promise<Build
         wasmRtEntry,
       } = prep;
 
-      if (isAppMode) {
-        const entryHost = checked.hostsByFile.get(absEntry);
-        const mainDiags = entryHost ? validateAppMain(absEntry, entryHost, "node") : [];
-        if (mainDiags.length > 0) {
-          return {
-            diagnostics: dedupeDiagnostics([...prep.diagnostics, ...mainDiags]),
-            outDir,
-            target: "node",
-            backend,
-            outputs: [],
-          };
-        }
-      }
-
       const spawnNodeEntry = resolveSpawnNodeEntry();
 
       let wasmSchemaJson = "null";
@@ -103,7 +80,7 @@ export async function buildNodeLibrary(opts: BuildProjectOptions): Promise<Build
         wasmSchemaJson = stageWasmArtifact(ir, opts, staged);
       }
 
-      const entryRel = emitBuildManagedGraph({
+      const { entryRel } = emitBuildManagedGraph({
         tmpDir,
         rootDir,
         absEntry,
@@ -171,7 +148,6 @@ export async function buildNodeLibrary(opts: BuildProjectOptions): Promise<Build
         "  const spawnHost = createNodeSpawnHost({",
         "    workerUrl,",
         "    getInst: () => inst,",
-        '    getTrapBusPtr: () => (inst && typeof inst[Symbol.for("triad.trapBusPtr")] === "bigint" ? inst[Symbol.for("triad.trapBusPtr")] : 0n),',
         '    retainTrapBus: () => (inst && typeof inst[Symbol.for("triad.retainTrapBus")] === "function" ? inst[Symbol.for("triad.retainTrapBus")]() : 0n),',
         '    releaseTrapBus: () => { if (inst && typeof inst[Symbol.for("triad.releaseTrapBus")] === "function") inst[Symbol.for("triad.releaseTrapBus")](); },',
         "    checkNativeTrapBus: () => __loadCtx.checkNative(),",

@@ -141,19 +141,21 @@ export {
   WasmBuildError,
   buildAndLoadWasmModule,
   buildWasmBinary,
-  createWasmAddon,
-  createWasmAddonAsync,
   ensureWasmCacheDir,
-  instantiateWasmModule,
-  instantiateWasmModuleAsync,
   loadWasmModule,
-  type AsyncNativeAddon,
   type BuildWasmOptions,
   type BuildWasmResult,
+} from "./wasm-build.ts";
+export {
+  createWasmAddon,
+  createWasmAddonAsync,
+  instantiateWasmModule,
+  instantiateWasmModuleAsync,
+  type AsyncNativeAddon,
   type CreateWasmAddonOptions,
   type InstantiateWasmOptions,
   type WasmModuleSource,
-} from "./wasm.ts";
+} from "./wasm-runtime.ts";
 export {
   createNodeSpawnHost,
   renderNodeWorkerBootstrapModule,
@@ -274,7 +276,6 @@ export {
   BUNDLED_STD_ENTRY,
   BUNDLED_STD_NODE_ENTRY,
   BUNDLED_STD_NODE_TYPES,
-  hasInstalledTriadCore,
   hasInstalledTriadStd,
   listBundledTriadTypePaths,
   parseBarePackageSpecifier,
@@ -285,11 +286,11 @@ export {
   resolveTriadCoreInternalEntry,
   resolveTriadStdEntry,
   resolveTriadStdNodeEntry,
-  tsFileContainsStrictOrRtDirective,
 } from "./pkg-resolve.ts";
 export {
   SyntaxKind,
   createTsSession,
+  tsFileContainsStrictOrRtDirective,
   type HostTimings,
   type Node,
   type OpenedProjectFiles,
