@@ -676,7 +676,7 @@ export function formatJson(n: I32): string {
       "utf8",
     );
 
-    // Browser --mode=app rejected in buildProject, buildBrowserLibrary, and CLI
+    // Browser --mode=app without `main` rejected with E2014 in buildProject, buildBrowserLibrary, and CLI
     const apiReject = await buildProject({
       entryFile: okEntry,
       outDir: join(dir, "bad-app-1"),
@@ -685,7 +685,7 @@ export function formatJson(n: I32): string {
       session: getSession(),
     });
     expect(apiReject.outputs).toEqual([]);
-    expect(apiReject.diagnostics[0]?.message).toContain("Browser '--mode=app' is planned for Stage 5B");
+    expect(apiReject.diagnostics.some((d) => d.code === "E2014")).toBe(true);
 
     const libReject = await buildBrowserLibrary({
       entryFile: okEntry,
@@ -695,11 +695,18 @@ export function formatJson(n: I32): string {
       session: getSession(),
     });
     expect(libReject.outputs).toEqual([]);
-    expect(libReject.diagnostics[0]?.message).toContain("Browser '--mode=app' is planned for Stage 5B");
+    expect(libReject.diagnostics.some((d) => d.code === "E2014")).toBe(true);
 
-    const cliReject = await runCli(["build", okEntry, "--target=browser", "--mode=app"]);
-    expect(cliReject.code).toBe(2);
-    expect(cliReject.stderr).toContain("Browser '--mode=app' is planned for Stage 5B");
+    const cliReject = await runCli([
+      "build",
+      okEntry,
+      "--target=browser",
+      "--mode=app",
+      "-o",
+      join(dir, "bad-app-3"),
+    ]);
+    expect(cliReject.code).toBe(1);
+    expect(cliReject.stdout).toContain("E2014");
 
     // Browser --mode=lib bundles @triad/std cleanly and provides js + frozen args on createHostCaps()
     const okOut = join(dir, "dist-browser");
