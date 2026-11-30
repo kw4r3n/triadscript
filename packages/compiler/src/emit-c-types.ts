@@ -1435,7 +1435,28 @@ export class CTypeRegistry {
 
   private emitArenaBaseHelpers(out: string[]): void {
     const OM = this.cValType(optionT(ARENA_MARK_T));
+    const arenaAlignLines: string[] = [];
+    for (const elem of this.arenaElemKeys.values()) {
+      const E = this.cValType(elem);
+      arenaAlignLines.push(`  if (_Alignof(${E}) > a) a = _Alignof(${E});`);
+    }
     out.push(
+      "static inline TRIAD_UNUSED uint8_t *triad_arena_alloc_raw(uint64_t total) {",
+      ...(arenaAlignLines.length > 0
+        ? [
+            "#ifndef TRIAD_FREESTANDING",
+            "  size_t a = _Alignof(max_align_t);",
+            ...arenaAlignLines,
+            "  if (a > _Alignof(max_align_t)) {",
+            "    uint64_t rounded = (total + (uint64_t)a - 1ULL) & ~((uint64_t)a - 1ULL);",
+            "    if (rounded < total || rounded >= 4294967296ULL) return NULL;",
+            "    return (uint8_t *)aligned_alloc(a, (size_t)rounded);",
+            "  }",
+            "#endif",
+          ]
+        : []),
+      "  return (uint8_t *)triad_malloc((size_t)total);",
+      "}",
       "static TRIAD_UNUSED triad_arena triad_arena_create(TriadCtx *ctx, uint32_t bytes, int32_t line, int32_t col, const char *file) {",
       "  if ((ctx->next_container_id & 0xFFFFFu) == 0xFFFFFu) {",
       '    triad_set_trap(ctx, 6, line, col, "container id overflow", file);',
@@ -1447,7 +1468,7 @@ export class CTypeRegistry {
       "    return (triad_arena){0};",
       "  }",
       "  if (!triad_ctx_check_budget_alloc(ctx, (uint64_t)bytes, line, col, file)) return (triad_arena){0};",
-      "  uint8_t *p = (uint8_t *)triad_malloc((size_t)total);",
+      "  uint8_t *p = triad_arena_alloc_raw(total);",
       '  if (!p) { triad_set_trap(ctx, 6, line, col, "out of memory", file); return (triad_arena){0}; }',
       "  triad_arena_meta *meta = (triad_arena_meta *)(void *)p;",
       "  triad_memset(meta, 0, sizeof(*meta));",
@@ -1509,7 +1530,7 @@ export class CTypeRegistry {
       "    return (triad_arena){0};",
       "  }",
       "  if (!triad_ctx_check_budget_alloc(ctx, (uint64_t)cap, line, col, file)) return (triad_arena){0};",
-      "  uint8_t *p = (uint8_t *)triad_malloc((size_t)total);",
+      "  uint8_t *p = triad_arena_alloc_raw(total);",
       '  if (!p) { triad_set_trap(ctx, 6, line, col, "out of memory", file); return (triad_arena){0}; }',
       "  if (src) triad_memcpy(p, src, (size_t)total);",
       "  if ((id & 0xFFF00000u) == (ctx->next_container_id & 0xFFF00000u) && id > ctx->next_container_id) ctx->next_container_id = id;",

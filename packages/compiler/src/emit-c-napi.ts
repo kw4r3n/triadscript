@@ -2090,6 +2090,39 @@ function emitSliceRangeHelper(reg: NapiRegistry): string {
   return out.join("\n");
 }
 
+/**
+ * Conservative check: true iff unmarshaling a JS argument of type `t` can read JS object properties
+ * (and thus invoke user JS getters / Proxy traps that could mutate or dispose other handle arguments).
+ * Pure primitives, `Ref`/`Mut` handle borrows, and direct owned handles only use `napi_typeof` /
+ * `napi_get_value_*` / `napi_check_object_type_tag` / `napi_unwrap` and never execute JS getters.
+ */
+function paramCanRunJsGetters(t: StrictType): boolean {
+  switch (t.k) {
+    case "alloc":
+    case "ffi":
+    case "void":
+    case "never":
+    case "undefined":
+    case "bool":
+    case "num":
+    case "strLit":
+    case "strLitUnion":
+    case "ref":
+    case "mut":
+    case "vec":
+    case "pool":
+    case "arena":
+    case "ringTx":
+    case "ringRx":
+    case "chandle":
+      return false;
+    case "record":
+      return !t.ownedStruct;
+    default:
+      return true;
+  }
+}
+
 function emitExportedFnWrapper(fn: IrFn, reg: NapiRegistry): string {
   const wName = `triad_napi_fn_${escapeCIdent(fn.name)}`;
   if (!isManagedCallableFn(fn)) {
@@ -2105,6 +2138,16 @@ function emitExportedFnWrapper(fn: IrFn, reg: NapiRegistry): string {
     ].join("\n");
   }
   const pCount = fn.params.length;
+  const anyParamCanRunGetters = fn.params.some((p) => paramCanRunJsGetters(p.ty));
+  const borrowCount = fn.params.reduce((n, p) => n + (p.ty.k === "ref" || p.ty.k === "mut" ? 1 : 0), 0);
+  const totalMaxMoves = fn.params.reduce(
+    (acc, p) => acc + (p.ty.k === "ref" || p.ty.k === "mut" ? 0 : maxMovesInType(p.ty)),
+    0,
+  );
+  const needsBorrowTracking = borrowCount >= 2 || (borrowCount >= 1 && totalMaxMoves > 0);
+  const needsValidateCall = totalMaxMoves > 0 || borrowCount >= 2;
+  const hasMovesVar = totalMaxMoves > 0 || needsValidateCall;
+
   const out: string[] = [
     `static napi_value ${wName}(napi_env env, napi_callback_info info) {`,
     "  void *raw_nctx = NULL;",
@@ -2119,18 +2162,16 @@ function emitExportedFnWrapper(fn: IrFn, reg: NapiRegistry): string {
   ];
 
   // Stack buffers for Phase 1 JS unmarshaling -> Phase 2 non-reentrant re-validation, alias/T013 checks, and atomic move commit.
-  if (pCount > 0) {
-    const maxMoves = Math.max(
-      1,
-      fn.params.reduce(
-        (acc, p) => acc + (p.ty.k === "ref" || p.ty.k === "mut" ? 0 : maxMovesInType(p.ty)),
-        0,
-      ),
-    );
+  if (hasMovesVar) {
+    const maxMoves = Math.max(1, totalMaxMoves);
     out.push(
       `  TriadPendingMove move_items[${maxMoves}] = {0};`,
       `  TriadPendingMoves moves = { move_items, 0u, ${maxMoves}u };`,
       "  (void)moves;",
+    );
+  }
+  if (needsBorrowTracking) {
+    out.push(
       `  TriadBorrowInfo borrows[${pCount}] = {0};`,
       "  size_t borrowed_count = 0u;",
       "  (void)borrows; (void)borrowed_count;",
@@ -2159,6 +2200,7 @@ function emitExportedFnWrapper(fn: IrFn, reg: NapiRegistry): string {
         const slHc = reg.handleClassOf(inner);
         const vecHc = reg.handleClassOf(vecT(inner.elem));
         const vpfx = reg.core.vecHelperPrefix(vecT(inner.elem) as Extract<StrictType, { readonly k: "vec" }>);
+        const recordBorrowLine = `    borrows[borrowed_count++] = (TriadBorrowInfo){ ${bhVar}->root, ${bhVar}->payload_ptr, sizeof(${V}), (const void *)${argVar}.data, (size_t)${argVar}.len * sizeof(${E}), ${isMut}, true };`;
         out.push(
           `  ${S} ${argVar} = { NULL, 0u };`,
           `  TriadHandle *${bhVar} = NULL;`,
@@ -2182,30 +2224,34 @@ function emitExportedFnWrapper(fn: IrFn, reg: NapiRegistry): string {
           '        triad_set_trap(&nctx->core, 8, 0, 0, "use of moved or disposed Vec handle", NULL);',
           "        return triad_napi_throw_trap(env, nctx);",
           "      }",
+          ...(!anyParamCanRunGetters ? [`      ${argVar} = ${vpfx}_as_slice(v);`] : []),
           "    } else {",
           '      triad_set_trap(&nctx->core, 3, 0, 0, "Slice/Vec element type mismatch", NULL);',
           "      return triad_napi_throw_trap(env, nctx);",
           "    }",
+          ...(!anyParamCanRunGetters && needsBorrowTracking ? [recordBorrowLine] : []),
           "  }",
         );
-        phase2Borrows.push(
-          "  {",
-          `    if (${bhVar}->kind == TRIAD_HK_SLICE) {`,
-          `      if (!triad_hc_${slHc.classId}_resolve(${bhVar}, &${argVar})) {`,
-          '        triad_set_trap(&nctx->core, 8, 0, 0, "use of invalidated Slice handle", NULL);',
-          "        return triad_napi_throw_trap(env, nctx);",
-          "      }",
-          "    } else {",
-          `      const ${V} *v = (const ${V} *)${bhVar}->payload_ptr;`,
-          `      if (!triad_napi_handle_is_valid(${bhVar}) || !v->data) {`,
-          '        triad_set_trap(&nctx->core, 8, 0, 0, "use of moved or disposed Vec handle", NULL);',
-          "        return triad_napi_throw_trap(env, nctx);",
-          "      }",
-          `      ${argVar} = ${vpfx}_as_slice(v);`,
-          "    }",
-          `    borrows[borrowed_count++] = (TriadBorrowInfo){ ${bhVar}->root, ${bhVar}->payload_ptr, sizeof(${V}), (const void *)${argVar}.data, (size_t)${argVar}.len * sizeof(${E}), ${isMut}, true };`,
-          "  }",
-        );
+        if (anyParamCanRunGetters) {
+          phase2Borrows.push(
+            "  {",
+            `    if (${bhVar}->kind == TRIAD_HK_SLICE) {`,
+            `      if (!triad_hc_${slHc.classId}_resolve(${bhVar}, &${argVar})) {`,
+            '        triad_set_trap(&nctx->core, 8, 0, 0, "use of invalidated Slice handle", NULL);',
+            "        return triad_napi_throw_trap(env, nctx);",
+            "      }",
+            "    } else {",
+            `      const ${V} *v = (const ${V} *)${bhVar}->payload_ptr;`,
+            `      if (!triad_napi_handle_is_valid(${bhVar}) || !v->data) {`,
+            '        triad_set_trap(&nctx->core, 8, 0, 0, "use of moved or disposed Vec handle", NULL);',
+            "        return triad_napi_throw_trap(env, nctx);",
+            "      }",
+            `      ${argVar} = ${vpfx}_as_slice(v);`,
+            "    }",
+            ...(needsBorrowTracking ? [recordBorrowLine] : []),
+            "  }",
+          );
+        }
       } else {
         const hc = reg.handleClassOf(inner);
         const cPtrTy = reg.core.cValType(p.ty);
@@ -2220,6 +2266,7 @@ function emitExportedFnWrapper(fn: IrFn, reg: NapiRegistry): string {
                 : hc.kind === "ringTx" || hc.kind === "ringRx"
                   ? ` || !((const ${hc.cTypeName} *)${bhVar}->payload_ptr)->ring`
                   : "";
+        const recordBorrowLine = `    borrows[borrowed_count++] = (TriadBorrowInfo){ ${bhVar}->root, ${bhVar}->payload_ptr, sizeof(${hc.cTypeName}), NULL, 0u, ${isMut}, false };`;
         out.push(
           `  ${cPtrTy} ${argVar} = NULL;`,
           `  TriadHandle *${bhVar} = NULL;`,
@@ -2236,18 +2283,22 @@ function emitExportedFnWrapper(fn: IrFn, reg: NapiRegistry): string {
           '      triad_set_trap(&nctx->core, 8, 0, 0, "use of moved, disposed, or foreign native handle", NULL);',
           "      return triad_napi_throw_trap(env, nctx);",
           "    }",
+          ...(!anyParamCanRunGetters ? [`    ${argVar} = (${cPtrTy})${bhVar}->payload_ptr;`] : []),
+          ...(!anyParamCanRunGetters && needsBorrowTracking ? [recordBorrowLine] : []),
           "  }",
         );
-        phase2Borrows.push(
-          "  {",
-          `    if (!triad_napi_handle_is_valid(${bhVar})${backingCheck}) {`,
-          '      triad_set_trap(&nctx->core, 8, 0, 0, "use of moved or disposed native handle", NULL);',
-          "      return triad_napi_throw_trap(env, nctx);",
-          "    }",
-          `    ${argVar} = (${cPtrTy})${bhVar}->payload_ptr;`,
-          `    borrows[borrowed_count++] = (TriadBorrowInfo){ ${bhVar}->root, ${bhVar}->payload_ptr, sizeof(${hc.cTypeName}), NULL, 0u, ${isMut}, false };`,
-          "  }",
-        );
+        if (anyParamCanRunGetters) {
+          phase2Borrows.push(
+            "  {",
+            `    if (!triad_napi_handle_is_valid(${bhVar})${backingCheck}) {`,
+            '      triad_set_trap(&nctx->core, 8, 0, 0, "use of moved or disposed native handle", NULL);',
+            "      return triad_napi_throw_trap(env, nctx);",
+            "    }",
+            `    ${argVar} = (${cPtrTy})${bhVar}->payload_ptr;`,
+            ...(needsBorrowTracking ? [recordBorrowLine] : []),
+            "  }",
+          );
+        }
         if (p.ty.k === "mut") {
           if (inner.k === "vec") {
             postCallInvalidations.push(`  triad_napi_bump_epoch(&${bhVar}->root->slice_epoch);`);
@@ -2266,17 +2317,19 @@ function emitExportedFnWrapper(fn: IrFn, reg: NapiRegistry): string {
       const uFn = reg.unmarshalFn(p.ty);
       out.push(
         `  ${cT} ${argVar} = ${reg.core.cZeroInit(p.ty)};`,
-        `  if (!${uFn}(env, nctx, ${jsArg}, &${argVar}, &moves)) return triad_napi_throw_trap(env, nctx);`,
+        `  if (!${uFn}(env, nctx, ${jsArg}, &${argVar}, ${hasMovesVar ? "&moves" : "NULL"})) return triad_napi_throw_trap(env, nctx);`,
       );
     }
   }
 
   // Phase 2 (zero JS execution): re-validate all pending moves and borrowed handles after JS getters finish,
   // resolve fresh Slice/container pointers, enforce move+borrow / Mut aliasing / T013 overlap, then commit moves!
-  if (pCount > 0) {
+  if (phase2Borrows.length > 0) {
+    out.push(...phase2Borrows);
+  }
+  if (needsValidateCall) {
     out.push(
-      ...phase2Borrows,
-      "  if (!triad_napi_validate_borrows_and_commit(nctx, borrows, borrowed_count, &moves)) return triad_napi_throw_trap(env, nctx);",
+      `  if (!triad_napi_validate_borrows_and_commit(nctx, ${needsBorrowTracking ? "borrows" : "NULL"}, ${needsBorrowTracking ? "borrowed_count" : "0u"}, &moves)) return triad_napi_throw_trap(env, nctx);`,
     );
   }
 

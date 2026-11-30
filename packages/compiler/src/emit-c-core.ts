@@ -19,7 +19,14 @@ import {
   type IrSlotId,
   type IrStmt,
 } from "./ir.ts";
-import { someIrExpr, someIrExprInStmts, walkIrExpr, walkIrStmts } from "./ir-walk.ts";
+import {
+  forEachIrExprChild,
+  forEachIrStmtChild,
+  someIrExpr,
+  someIrExprInStmts,
+  walkIrExpr,
+  walkIrStmts,
+} from "./ir-walk.ts";
 import {
   isFloatNum,
   isOwnedStrictType,
@@ -296,10 +303,86 @@ const isUnionReadExpr = (e: IrExpr): boolean =>
 const isOwnershipTransferExpr = (e: IrExpr): boolean =>
   e.k === "move" || e.k === "resourceTake" || e.k === "ptrUnbox";
 
+const STMT_HAS_UNION_READ = 1;
+const STMT_MAY_EXIT = 2;
+
+const exprUnionReadCache = new WeakMap<IrExpr, boolean>();
+const stmtSummaryCache = new WeakMap<IrStmt, number>();
+const stmtsSummaryCache = new WeakMap<readonly IrStmt[], number>();
+
 const exprHasTagGuard = (e: IrExpr): boolean => someIrExpr(e, isTagGuardExpr);
-const exprHasUnionRead = (e: IrExpr): boolean => someIrExpr(e, isUnionReadExpr);
+
+function exprHasUnionRead(e: IrExpr): boolean {
+  const hit = exprUnionReadCache.get(e);
+  if (hit !== undefined) return hit;
+  let res = isUnionReadExpr(e);
+  if (!res) {
+    forEachIrExprChild(e, (child) => {
+      if (!res && exprHasUnionRead(child)) res = true;
+    });
+  }
+  exprUnionReadCache.set(e, res);
+  return res;
+}
+
+function summarizeStmt(s: IrStmt): number {
+  const hit = stmtSummaryCache.get(s);
+  if (hit !== undefined) return hit;
+  let flags = 0;
+  if (
+    s.k === "return" ||
+    s.k === "break" ||
+    s.k === "continue" ||
+    (s.k === "expr" && s.expr.ty.k === "never")
+  ) {
+    flags |= STMT_MAY_EXIT;
+  }
+  forEachIrStmtChild(
+    s,
+    (e) => {
+      if ((flags & STMT_HAS_UNION_READ) === 0 && exprHasUnionRead(e)) {
+        flags |= STMT_HAS_UNION_READ;
+      }
+    },
+    (ss) => {
+      if ((summarizeStmts(ss) & STMT_HAS_UNION_READ) !== 0) {
+        flags |= STMT_HAS_UNION_READ;
+      }
+    },
+  );
+  if (s.k === "if") {
+    if (((summarizeStmts(s.then) | summarizeStmts(s.else)) & STMT_MAY_EXIT) !== 0) {
+      flags |= STMT_MAY_EXIT;
+    }
+  } else if (s.k === "switch") {
+    if (s.cases.some((c) => (summarizeStmts(c.body) & STMT_MAY_EXIT) !== 0)) {
+      flags |= STMT_MAY_EXIT;
+    }
+  } else if (s.k === "while" || s.k === "doWhile" || s.k === "for") {
+    if ((summarizeStmts(s.body) & STMT_MAY_EXIT) !== 0) {
+      flags |= STMT_MAY_EXIT;
+    }
+  }
+  stmtSummaryCache.set(s, flags);
+  return flags;
+}
+
+function summarizeStmts(stmts: readonly IrStmt[] | undefined): number {
+  if (!stmts || stmts.length === 0) return 0;
+  const hit = stmtsSummaryCache.get(stmts);
+  if (hit !== undefined) return hit;
+  let flags = 0;
+  for (const s of stmts) {
+    flags |= summarizeStmt(s);
+  }
+  stmtsSummaryCache.set(stmts, flags);
+  return flags;
+}
+
 const stmtsHaveUnionRead = (stmts: readonly IrStmt[] | undefined): boolean =>
-  stmts !== undefined && someIrExprInStmts(stmts, isUnionReadExpr);
+  (summarizeStmts(stmts) & STMT_HAS_UNION_READ) !== 0;
+const stmtsMayExit = (stmts: readonly IrStmt[] | undefined): boolean =>
+  (summarizeStmts(stmts) & STMT_MAY_EXIT) !== 0;
 const stmtHasMoveOrTake = (s: IrStmt): boolean => someIrExprInStmts([s], isOwnershipTransferExpr);
 
 function typeContainsNarrowableOrOwned(t: StrictType): boolean {
@@ -317,18 +400,6 @@ function typeContainsNarrowableOrOwned(t: StrictType): boolean {
     default:
       return false;
   }
-}
-
-function stmtsMayExit(stmts: readonly IrStmt[] | undefined): boolean {
-  if (!stmts) return false;
-  for (const s of stmts) {
-    if (s.k === "return" || s.k === "break" || s.k === "continue") return true;
-    if (s.k === "expr" && s.expr.ty.k === "never") return true;
-    if (s.k === "if" && (stmtsMayExit(s.then) || stmtsMayExit(s.else))) return true;
-    if (s.k === "switch" && s.cases.some((c) => stmtsMayExit(c.body))) return true;
-    if ((s.k === "while" || s.k === "doWhile" || s.k === "for") && stmtsMayExit(s.body)) return true;
-  }
-  return false;
 }
 
 interface EnsuresReturnTarget {
@@ -1857,7 +1928,13 @@ class FnEmitter {
         this.emitGotoCleanup(out, indent + "  ");
         out.push(`${indent}}`);
         const tPtr = this.tmp("boxp");
+        out.push("#ifndef TRIAD_FREESTANDING");
+        out.push(
+          `${indent}${ptrC} ${tPtr} = (${ptrC})(_Alignof(${valC}) > _Alignof(max_align_t) ? aligned_alloc(_Alignof(${valC}), (sizeof(${valC}) + _Alignof(${valC}) - 1u) & ~(_Alignof(${valC}) - 1u)) : triad_malloc(sizeof(${valC})));`,
+        );
+        out.push("#else");
         out.push(`${indent}${ptrC} ${tPtr} = (${ptrC})triad_malloc(sizeof(${valC}));`);
+        out.push("#endif");
         this.emitTrapIf(`!${tPtr}`, 6, e.pos.line, e.pos.col, "out of memory", out, indent);
         out.push(
           `${indent}triad_ctx_on_alloc(ctx, (void *)${tPtr}, (uint64_t)sizeof(${valC}), __triad_file, ${e.pos.line}, ${e.pos.col});`,
@@ -2280,12 +2357,15 @@ class FnEmitter {
       leadingContractEnd = lastReq + 1;
     }
 
-    const hasUnionReadAfter = new Array<boolean>(stmts.length);
-    let tailHasUnion = stmtOpts?.subsequentUnionRead === true;
-    for (let i = stmts.length - 1; i >= 0; i--) {
-      hasUnionReadAfter[i] = tailHasUnion;
-      if (!tailHasUnion && someIrExprInStmts([stmts[i]!], isUnionReadExpr)) {
-        tailHasUnion = true;
+    let hasUnionReadAfter: boolean[] | undefined;
+    if (this.canMutate()) {
+      hasUnionReadAfter = new Array<boolean>(stmts.length);
+      let tailHasUnion = stmtOpts?.subsequentUnionRead === true;
+      for (let i = stmts.length - 1; i >= 0; i--) {
+        hasUnionReadAfter[i] = tailHasUnion;
+        if (!tailHasUnion && (summarizeStmt(stmts[i]!) & STMT_HAS_UNION_READ) !== 0) {
+          tailHasUnion = true;
+        }
       }
     }
 
@@ -2467,24 +2547,26 @@ class FnEmitter {
           }
 
           case "if": {
+            const subUnionAfter = hasUnionReadAfter?.[i] === true;
             const hasUnionRead =
-              stmtsHaveUnionRead(s.then) ||
-              stmtsHaveUnionRead(s.else) ||
-              ((stmtsMayExit(s.then) || stmtsMayExit(s.else)) && hasUnionReadAfter[i]!);
+              this.canMutate() &&
+              (stmtsHaveUnionRead(s.then) ||
+                stmtsHaveUnionRead(s.else) ||
+                ((stmtsMayExit(s.then) || stmtsMayExit(s.else)) && subUnionAfter));
             const c = this.emitCondExpr(s.cond, hasUnionRead && !exprHasTagGuard(s.cond), out, innerIndent);
             if (s.cond.ty.k === "never") break;
-            const unsafeFlip = exprHasTagGuard(s.cond) || hasUnionRead;
+            const unsafeFlip = !this.canMutate() || exprHasTagGuard(s.cond) || hasUnionRead;
             const ifMutId =
               !unsafeFlip && s.range ? this.addMutant("cond -> !cond", s.range) : undefined;
             const condExpr = this.emitCondMutFlip(c, ifMutId, out, innerIndent);
             out.push(`${innerIndent}if (${condExpr}) {`);
             this.emitStmts(s.then, out, innerIndent + "  ", {
-              subsequentUnionRead: hasUnionReadAfter[i]!,
+              subsequentUnionRead: subUnionAfter,
             });
             if (s.else) {
               out.push(`${innerIndent}} else {`);
               this.emitStmts(s.else, out, innerIndent + "  ", {
-                subsequentUnionRead: hasUnionReadAfter[i]!,
+                subsequentUnionRead: subUnionAfter,
               });
             }
             out.push(`${innerIndent}}`);
@@ -2492,6 +2574,7 @@ class FnEmitter {
           }
 
           case "while": {
+            const subUnionAfter = hasUnionReadAfter?.[i] === true;
             out.push(`${innerIndent}for (;;) {`);
             this.emitMutStep(out, innerIndent + "  ");
             this.emitInvariants(s.invariants, out, innerIndent + "  ");
@@ -2499,20 +2582,21 @@ class FnEmitter {
               s.cond.k === "lit" && s.cond.ty.k === "bool" && s.cond.value === true;
             const c = this.emitCondExpr(
               s.cond,
-              stmtsHaveUnionRead(s.body) && !exprHasTagGuard(s.cond),
+              this.canMutate() && stmtsHaveUnionRead(s.body) && !exprHasTagGuard(s.cond),
               out,
               innerIndent + "  ",
               isWhileTrue,
             );
             if (s.cond.ty.k !== "never") out.push(`${innerIndent}  if (!(${c})) break;`);
             this.emitStmts(s.body, out, innerIndent + "  ", {
-              subsequentUnionRead: hasUnionReadAfter[i]!,
+              subsequentUnionRead: subUnionAfter,
             });
             out.push(`${innerIndent}}`);
             break;
           }
 
           case "doWhile": {
+            const subUnionAfter = hasUnionReadAfter?.[i] === true;
             const firstVar = this.tmp("dw_first");
             out.push(`${innerIndent}{`);
             out.push(`${innerIndent}  bool ${firstVar} = true;`);
@@ -2533,7 +2617,7 @@ class FnEmitter {
             out.push(`${innerIndent}    ${firstVar} = false;`);
             this.emitInvariants(s.invariants, out, innerIndent + "    ");
             this.emitStmts(s.body, out, innerIndent + "    ", {
-              subsequentUnionRead: hasUnionReadAfter[i]!,
+              subsequentUnionRead: subUnionAfter,
             });
             out.push(`${innerIndent}  }`);
             out.push(`${innerIndent}}`);
@@ -2541,6 +2625,7 @@ class FnEmitter {
           }
 
           case "for": {
+            const subUnionAfter = hasUnionReadAfter?.[i] === true;
             const firstVar = this.tmp("for_first");
             out.push(`${innerIndent}{`);
             if (s.init && s.init.length > 0) {
@@ -2564,14 +2649,14 @@ class FnEmitter {
             if (s.cond) {
               const c = this.emitCondExpr(
                 s.cond,
-                stmtsHaveUnionRead(s.body) && !exprHasTagGuard(s.cond),
+                this.canMutate() && stmtsHaveUnionRead(s.body) && !exprHasTagGuard(s.cond),
                 out,
                 innerIndent + "    ",
               );
               if (s.cond.ty.k !== "never") out.push(`${innerIndent}    if (!(${c})) break;`);
             }
             this.emitStmts(s.body, out, innerIndent + "    ", {
-              subsequentUnionRead: hasUnionReadAfter[i]!,
+              subsequentUnionRead: subUnionAfter,
             });
             out.push(`${innerIndent}  }`);
             out.push(`${innerIndent}}`);
@@ -2601,7 +2686,7 @@ class FnEmitter {
               if (c.body.length > 0) {
                 out.push(`${innerIndent}  {`);
                 this.emitStmts(c.body, out, innerIndent + "    ", {
-                  subsequentUnionRead: hasUnionReadAfter[i]!,
+                  subsequentUnionRead: hasUnionReadAfter?.[i] === true,
                 });
                 out.push(`${innerIndent}  }`);
                 if (c.fallthrough && hasNextClause) {

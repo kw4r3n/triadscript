@@ -627,6 +627,7 @@ static TRIAD_UNUSED bool triad_napi_validate_pending_moves(TriadNapiCtx *nctx, c
 static TRIAD_UNUSED bool triad_napi_validate_borrows_and_commit(
   TriadNapiCtx *nctx, const TriadBorrowInfo *borrows, size_t borrowed_count, TriadPendingMoves *moves
 ) {
+  if (borrowed_count <= 1u && moves->len == 0u) return true;
   if (!triad_napi_validate_pending_moves(nctx, moves)) return false;
   for (size_t bi = 0u; bi < borrowed_count; bi++) {
     for (size_t mi = 0u; mi < moves->len; mi++) {

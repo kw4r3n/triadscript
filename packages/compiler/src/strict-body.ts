@@ -1720,6 +1720,15 @@ export function checkFnBody(
   if (!fnDecl.body) return substStrictType(sig.ret, substMap);
   const env = createBodyCheckEnv(ctx, fnDecl, sig, substMap, tpByName, isMonomorphizing, monoCallSite);
   checkBlockStmts(env, fnDecl.body.statements, true);
+  if (
+    !sig.explicitRet &&
+    env.inferredRet &&
+    env.inferredRet.k !== "void" &&
+    env.inferredRet.k !== "error" &&
+    !fnDecl.body.statements.some((s) => stmtAlwaysTerminates(env, s))
+  ) {
+    recordInferredReturn(env, VOID_T, fnDecl.name ?? fnDecl);
+  }
   const finalRet = sig.explicitRet ? env.expectedRet : env.inferredRet ?? VOID_T;
   const concreteParams = sig.params.map((p) => ({
     name: p.name,

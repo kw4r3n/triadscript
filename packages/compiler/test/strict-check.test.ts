@@ -1,9 +1,14 @@
 import { execFileSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, usize } from "@triad/core";
-import { checkFile as rawCheckFile, explainCode, queryFile as rawQueryFile } from "../src/index.ts";
+import {
+  checkFile as rawCheckFile,
+  clearHeaderCheckCache,
+  explainCode,
+  queryFile as rawQueryFile,
+} from "../src/index.ts";
 import { expectTrapCode, REPO_ROOT, useSharedTsSession, writeStrictConfig } from "./helpers.ts";
 
 const { getSession, makeTempDir } = useSharedTsSession("triad-2a1-");
@@ -1884,5 +1889,185 @@ export const clsExpr = class Vec {};
     expect(codes.some((d) => d.code === "E3004" && d.line === 19 && d.kind === "reassign-borrow")).toBe(true);
     // Lines 23-30: colliding class/enum/accessor/function-expr/class-expr names must produce zero errors
     expect(codes.filter((d) => d.line >= 23)).toEqual([]);
+  });
+
+  test("isNumericMismatch catches Ptr/ConstPtr/fn/CHandle/Resource, width-subtyped record/taggedUnion, record->CStruct, CStruct->CStruct, and module const mismatches (E2003)", () => {
+    const dir = makeTempDir("triad-num-mismatch-");
+    const incDir = join(dir, "include");
+    const pcDir = join(dir, "pkgconfig");
+    mkdirSync(incDir, { recursive: true });
+    mkdirSync(pcDir, { recursive: true });
+    writeFileSync(
+      join(incDir, "nm_test.h"),
+      `#ifndef NM_TEST_H
+#define NM_TEST_H
+#include <stdint.h>
+typedef struct PtI32 { int32_t x; int32_t y; } PtI32;
+typedef struct PtF64 { double x; int32_t y; } PtF64;
+typedef struct RecI32 { struct RecI32 *next; int32_t v; } RecI32;
+typedef struct RecF64 { struct RecF64 *next; double v; } RecF64;
+#endif
+`,
+    );
+    writeFileSync(
+      join(pcDir, "triad_nm_test.pc"),
+      `Name: triad_nm_test\nDescription: test\nVersion: 1.0.0\nCflags: -I${incDir}\nLibs:\n`,
+    );
+    writeFileSync(
+      join(dir, "nm.c.d.ts"),
+      `declare module "c:triad_nm_test:nm_test.h" {
+  import type { CStruct, Ptr, f64, i32 } from "@triad/core";
+  export type PtI32 = CStruct<{ x: i32; y: i32 }>;
+  export type PtF64 = CStruct<{ x: f64; y: i32 }>;
+  export type RecI32 = CStruct<{ next: Ptr<RecI32>; v: i32 }>;
+  export type RecF64 = CStruct<{ next: Ptr<RecF64>; v: f64 }>;
+}
+`,
+    );
+    const file = join(dir, "mismatches.ts");
+    writeFileSync(
+      file,
+      `
+import {
+  Resource,
+  f64,
+  i32,
+  type CHandle,
+  type ConstPtr,
+  type Ptr,
+  type f64 as F64,
+  type i32 as I32,
+} from "@triad/core";
+import type { PtF64, PtI32, RecF64, RecI32 } from "c:triad_nm_test:nm_test.h";
+
+function freePtr(_p: Ptr<F64>): void {
+  "use owned";
+  "use unsafe";
+}
+
+const WIDE_BAD = { x: f64(1.5), extra: i32(2) };
+const NARROW_BAD_CONST: { readonly x: I32 } = WIDE_BAD;
+const WIDE_TU_BAD: { readonly kind: "a"; readonly x: F64; readonly extra: I32 } = {
+  kind: "a",
+  x: f64(2.5),
+  extra: i32(3),
+};
+const TU_BAD_CONST:
+  | { readonly kind: "a"; readonly x: I32 }
+  | { readonly kind: "b"; readonly y: I32 } = WIDE_TU_BAD;
+
+export function badPtr(p: Ptr<F64>): Ptr<I32> {
+  "use owned";
+  "use unsafe";
+  return p;
+}
+
+export function badConstPtr(p: ConstPtr<F64>): ConstPtr<I32> {
+  "use owned";
+  "use unsafe";
+  return p;
+}
+
+export function badFnPtr(p: Ptr<(x: F64) => I32>): Ptr<(x: I32) => I32> {
+  "use owned";
+  "use unsafe";
+  return p;
+}
+
+export function badCHandle(h: CHandle<PtF64>): CHandle<PtI32> {
+  "use owned";
+  "use unsafe";
+  return h;
+}
+
+export function badResource(p: Ptr<F64>): void {
+  "use owned";
+  "use unsafe";
+  using _r: Resource<Ptr<I32>> = Resource.own<Ptr<F64>>(p, freePtr);
+  void _r;
+}
+
+export function badWideRecord(r: { readonly x: F64; readonly extra: I32 }): { readonly x: I32 } {
+  "use rt";
+  return r;
+}
+
+type SmallU =
+  | { readonly kind: "a"; readonly x: I32 }
+  | { readonly kind: "b"; readonly y: I32 };
+type WideU =
+  | { readonly kind: "a"; readonly x: F64; readonly extra: I32 }
+  | { readonly kind: "b"; readonly y: I32 };
+
+export function badWideRecToTaggedUnion(r: {
+  readonly kind: "a";
+  readonly x: F64;
+  readonly extra: I32;
+}): SmallU {
+  "use rt";
+  return r;
+}
+
+export function badWideTaggedUnion(u: WideU): SmallU {
+  "use rt";
+  return u;
+}
+
+export function badRecordToCStruct(r: { readonly x: F64; readonly y: I32 }): PtI32 {
+  "use owned";
+  "use unsafe";
+  return r;
+}
+
+export function badWideRecordToCStruct(r: {
+  readonly x: F64;
+  readonly y: I32;
+  readonly extra: I32;
+}): PtI32 {
+  "use owned";
+  "use unsafe";
+  return r;
+}
+
+export function badCStructToCStruct(p: PtF64): PtI32 {
+  "use owned";
+  "use unsafe";
+  return p;
+}
+
+export function badRecursiveCStruct(p: Ptr<RecF64>): Ptr<RecI32> {
+  "use owned";
+  "use unsafe";
+  return p;
+}
+
+export function readBadConsts(): I32 {
+  "use rt";
+  const a = NARROW_BAD_CONST.x;
+  const b = TU_BAD_CONST.kind === "a" ? TU_BAD_CONST.x : TU_BAD_CONST.y;
+  return a + b;
+}
+
+export function okWideRecord(r: { readonly x: I32; readonly extra: F64 }): { readonly x: I32 } {
+  "use rt";
+  return r;
+}
+`,
+    );
+    const origPkgConfig = process.env.PKG_CONFIG_PATH;
+    process.env.PKG_CONFIG_PATH = pcDir;
+    clearHeaderCheckCache();
+    try {
+      const res = checkFile(file);
+      expect(res.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+      const e2003 = res.diagnostics.filter((d) => d.code === "E2003");
+      // 12 function mismatches + 2 module const mismatches = 14 E2003 (and 0 for okWideRecord)
+      expect(e2003).toHaveLength(14);
+      expect(res.diagnostics.filter((d) => d.code !== "E2003")).toEqual([]);
+    } finally {
+      if (origPkgConfig === undefined) delete process.env.PKG_CONFIG_PATH;
+      else process.env.PKG_CONFIG_PATH = origPkgConfig;
+      clearHeaderCheckCache();
+    }
   });
 });

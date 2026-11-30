@@ -411,6 +411,24 @@ export function extractNarrowing(env: BodyCheckEnv, condNode: Node): NarrowingSe
   return checkDisc(L, R) ?? checkDisc(R, L);
 }
 
+function stmtMayBreak(s: ts.Statement): boolean {
+  switch (s.kind) {
+    case SyntaxKind.BreakStatement:
+      return true;
+    case SyntaxKind.Block:
+      return (s as ts.Block).statements.some(stmtMayBreak);
+    case SyntaxKind.IfStatement: {
+      const ifs = s as ts.IfStatement;
+      return (
+        stmtMayBreak(ifs.thenStatement) ||
+        (ifs.elseStatement !== undefined && stmtMayBreak(ifs.elseStatement))
+      );
+    }
+    default:
+      return false;
+  }
+}
+
 export function stmtAlwaysTerminates(env: BodyCheckEnv, s: ts.Statement): boolean {
   switch (s.kind) {
     case SyntaxKind.ReturnStatement:
@@ -418,11 +436,13 @@ export function stmtAlwaysTerminates(env: BodyCheckEnv, s: ts.Statement): boolea
     case SyntaxKind.ContinueStatement:
       return true;
     case SyntaxKind.ExpressionStatement: {
-      const e = unwrapParens((s as ts.ExpressionStatement).expression);
+      const expr = (s as ts.ExpressionStatement).expression;
+      const e = unwrapParens(expr);
       if (e.kind === SyntaxKind.CallExpression) {
         const c = e as ts.CallExpression;
         if (env.ctx.resolveCoreName(unwrapParens(c.expression)) === "panic") return true;
       }
+      if (env.exprTypes.get(expr)?.k === "never" || env.exprTypes.get(e)?.k === "never") return true;
       return false;
     }
     case SyntaxKind.Block:
@@ -434,6 +454,28 @@ export function stmtAlwaysTerminates(env: BodyCheckEnv, s: ts.Statement): boolea
         stmtAlwaysTerminates(env, ifs.thenStatement) &&
         stmtAlwaysTerminates(env, ifs.elseStatement)
       );
+    }
+    case SyntaxKind.SwitchStatement: {
+      const clauses = (s as ts.SwitchStatement).caseBlock.clauses;
+      if (!clauses.some((c) => c.kind === SyntaxKind.DefaultClause)) return false;
+      for (let i = 0; i < clauses.length; i++) {
+        const c = clauses[i]!;
+        const isLast = i === clauses.length - 1;
+        if (c.statements.length === 0) {
+          if (isLast) return false;
+          continue;
+        }
+        let clauseTerminates = false;
+        for (const inner of c.statements) {
+          if (stmtMayBreak(inner)) return false;
+          if (stmtAlwaysTerminates(env, inner)) {
+            clauseTerminates = true;
+            break;
+          }
+        }
+        if (!clauseTerminates) return false;
+      }
+      return true;
     }
     default:
       return false;

@@ -977,6 +977,97 @@ export function voidExprAndEmpty(alloc: Alloc, flag: boolean) {
     expect(out).toBe("OK");
   }, 30_000);
 
+  test("unannotated strict/rt functions with implicit fallthrough emit E4002, while exhaustive switch/if-else pass", () => {
+    const dir = makeTempDir("triad-fallthrough-ret-");
+    const badFile = join(dir, "fallthrough_bad.ts");
+    writeFileSync(
+      badFile,
+      `
+import { Vec, i32, type Alloc, type i32 as I32 } from "@triad/core";
+
+export function fallthroughScalar(c: boolean) {
+  "use rt";
+  if (c) return i32(42);
+}
+
+export function fallthroughVec(alloc: Alloc, c: boolean) {
+  "use owned";
+  if (c) return Vec.create<I32>(alloc, 4);
+}
+
+export function fallthroughSwitchNoDefault(x: I32) {
+  "use rt";
+  switch (x) {
+    case i32(0):
+      return i32(1);
+  }
+}
+
+export function fallthroughSwitchDefaultBreak(x: I32) {
+  "use rt";
+  switch (x) {
+    case i32(0):
+      return i32(1);
+    default:
+      break;
+  }
+}
+
+export function fallthroughSwitchCondBreak(x: I32, c: boolean) {
+  "use rt";
+  switch (x) {
+    case i32(0):
+      if (c) break;
+      return i32(1);
+    default:
+      return i32(2);
+  }
+}
+`,
+    );
+    const badRes = checkFile(badFile);
+    expect(badRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    expect(badRes.diagnostics.filter((d) => d.code === "E4002")).toHaveLength(5);
+
+    const okFile = join(dir, "fallthrough_ok.ts");
+    writeFileSync(
+      okFile,
+      `
+import { i32, panic, type i32 as I32 } from "@triad/core";
+
+export function exhaustiveSwitch(x: I32) {
+  "use rt";
+  switch (x) {
+    case i32(0):
+    case i32(1):
+      return i32(10);
+    default:
+      return i32(20);
+  }
+}
+
+export function exhaustiveIfElse(c: boolean) {
+  "use rt";
+  if (c) return i32(1);
+  else return i32(2);
+}
+
+export function ifReturnElsePanic(c: boolean) {
+  "use rt";
+  if (c) return i32(1);
+  else panic("unreachable");
+}
+
+export function voidImplicitFallthrough(c: boolean) {
+  "use rt";
+  if (c) return;
+}
+`,
+    );
+    const okRes = checkFile(okFile);
+    expect(okRes.diagnostics).toEqual([]);
+  });
+
   test("Tier 1 #4: managed namespace bracket calls ns['strictFn'](...) register managedCallTargets (mono & generic) without false E4003", () => {
     const dir = makeTempDir("triad-t1-ns-bracket-");
     const libFile = join(dir, "lib.ts");

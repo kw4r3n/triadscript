@@ -822,7 +822,17 @@ export function sameStrictType(a: StrictType, b: StrictType): boolean {
   return sameStrictTypeInner(a, b, undefined);
 }
 
+const canonicalKeyCache = new WeakMap<StrictType, string>();
+
 export function canonicalStrictTypeKey(t: StrictType): string {
+  const hit = canonicalKeyCache.get(t);
+  if (hit !== undefined) return hit;
+  const res = computeCanonicalStrictTypeKey(t);
+  canonicalKeyCache.set(t, res);
+  return res;
+}
+
+function computeCanonicalStrictTypeKey(t: StrictType): string {
   switch (t.k) {
     case "error":
       return "<err>";
@@ -893,7 +903,17 @@ export function canonicalStrictTypeKey(t: StrictType): string {
   }
 }
 
+const formatTypeCache = new WeakMap<StrictType, string>();
+
 export function formatStrictType(t: StrictType): string {
+  const hit = formatTypeCache.get(t);
+  if (hit !== undefined) return hit;
+  const res = computeFormatStrictType(t);
+  formatTypeCache.set(t, res);
+  return res;
+}
+
+function computeFormatStrictType(t: StrictType): string {
   switch (t.k) {
     case "error":
       return "<error>";
@@ -1117,6 +1137,176 @@ export function isOwnedStructReadonlyCompat(
   return true;
 }
 
+interface StrictTypePairWalkOpts {
+  readonly unwrapBorrow?: boolean;
+  readonly unwrapLeftOption?: boolean;
+  readonly unwrapLeftResult?: boolean;
+  readonly unwrapLeftTaggedUnion?: boolean;
+  readonly includeContainers?: boolean;
+  readonly includeFn?: boolean;
+  readonly includeCStruct?: boolean;
+}
+
+type PairStep<R> = { readonly hit: R } | "stop" | "recurse";
+
+/**
+ * Shared structural pair traversal over compatible `(src, dst)` strict types.
+ * Matches record/cstruct/taggedUnion target fields by name (independent of extra width-subtyped fields)
+ * and guards recursive `CStruct` cycles so assignability/numeric/readonly checks cannot drift.
+ */
+function findStrictTypePair<R>(
+  src: StrictType,
+  dst: StrictType,
+  visit: (s: StrictType, d: StrictType) => PairStep<R>,
+  opts: StrictTypePairWalkOpts,
+  seen?: Set<string>,
+): R | undefined {
+  if (src.k === "error" || dst.k === "error" || src.k === "never") return undefined;
+  const s = opts.unwrapBorrow ? unwrapBorrow(src) : src;
+  const d = opts.unwrapBorrow ? unwrapBorrow(dst) : dst;
+  const step = visit(s, d);
+  if (step === "stop") return undefined;
+  if (step !== "recurse") return step.hit;
+
+  const rec = (a: StrictType, b: StrictType, nextSeen = seen): R | undefined =>
+    findStrictTypePair(a, b, visit, opts, nextSeen);
+
+  const matchFieldsByName = (
+    sFields: readonly StrictField[],
+    dFields: readonly StrictField[],
+    nextSeen = seen,
+  ): R | undefined => {
+    for (const df of dFields) {
+      const sf = sFields.find((f) => f.name === df.name);
+      if (sf) {
+        const hit = rec(sf.type, df.type, nextSeen);
+        if (hit !== undefined) return hit;
+      }
+    }
+    return undefined;
+  };
+
+  if (d.k === "option") {
+    if (s.k === "option") return rec(s.inner, d.inner);
+    if (s.k === "undefined") return undefined;
+    return rec(s, d.inner);
+  }
+  if (opts.unwrapLeftOption && s.k === "option") {
+    if (d.k === "undefined") return undefined;
+    return rec(s.inner, d);
+  }
+
+  if (d.k === "result") {
+    if (s.k === "result") return rec(s.ok, d.ok) ?? rec(s.err, d.err);
+    const br = isResultBranchRecord(s);
+    if (br === "ok" && s.k === "record") {
+      const vf = s.fields.find((f) => f.name === "value");
+      return vf ? rec(vf.type, d.ok) : undefined;
+    }
+    if (br === "err" && s.k === "record") {
+      const ef = s.fields.find((f) => f.name === "error");
+      return ef ? rec(ef.type, d.err) : undefined;
+    }
+    return undefined;
+  }
+  if (opts.unwrapLeftResult && s.k === "result") {
+    const br = isResultBranchRecord(d);
+    if (br === "ok" && d.k === "record") {
+      const vf = d.fields.find((f) => f.name === "value");
+      return vf ? rec(s.ok, vf.type) : undefined;
+    }
+    if (br === "err" && d.k === "record") {
+      const ef = d.fields.find((f) => f.name === "error");
+      return ef ? rec(s.err, ef.type) : undefined;
+    }
+    return undefined;
+  }
+
+  if (
+    (s.k === "record" && d.k === "record") ||
+    (opts.includeCStruct &&
+      (s.k === "record" || s.k === "cstruct") &&
+      (d.k === "record" || d.k === "cstruct"))
+  ) {
+    if (s.k === "cstruct" && d.k === "cstruct") {
+      const ck = `${s.spec}\0${s.name}\x01${d.spec}\0${d.name}`;
+      if (seen?.has(ck)) return undefined;
+      const nextSeen = seen ?? new Set<string>();
+      nextSeen.add(ck);
+      try {
+        return matchFieldsByName(s.fields, d.fields, nextSeen);
+      } finally {
+        nextSeen.delete(ck);
+      }
+    }
+    return matchFieldsByName(s.fields, d.fields);
+  }
+
+  if (d.k === "taggedUnion") {
+    if (s.k === "record" && !s.ownedStruct) {
+      const kf = s.fields.find((f) => f.name === d.discriminant);
+      if (kf?.type.k === "strLit") {
+        const tag = kf.type.value;
+        const dv = d.variants.find((v) => v.tag === tag);
+        if (dv) return matchFieldsByName(s.fields, dv.fields);
+      }
+      return undefined;
+    }
+    if (s.k === "taggedUnion") {
+      if (s.discriminant !== d.discriminant) return undefined;
+      for (const sv of s.variants) {
+        const dv = d.variants.find((v) => v.tag === sv.tag);
+        if (dv) {
+          const hit = matchFieldsByName(sv.fields, dv.fields);
+          if (hit !== undefined) return hit;
+        }
+      }
+    }
+    return undefined;
+  }
+  if (opts.unwrapLeftTaggedUnion && s.k === "taggedUnion" && d.k === "record" && !d.ownedStruct) {
+    const kf = d.fields.find((f) => f.name === s.discriminant);
+    if (kf?.type.k === "strLit") {
+      const tag = kf.type.value;
+      const sv = s.variants.find((v) => v.tag === tag);
+      if (sv) return matchFieldsByName(sv.fields, d.fields);
+    }
+    return undefined;
+  }
+
+  if (
+    (s.k === "handle" && d.k === "handle") ||
+    (s.k === "arenaBuf" && d.k === "arenaBuf") ||
+    (opts.includeContainers &&
+      ((s.k === "vec" && (d.k === "vec" || d.k === "slice")) ||
+        (s.k === "slice" && d.k === "slice") ||
+        (s.k === "pool" && d.k === "pool") ||
+        (s.k === "ringTx" && d.k === "ringTx") ||
+        (s.k === "ringRx" && d.k === "ringRx")))
+  ) {
+    return rec(s.elem, d.elem);
+  }
+
+  if (
+    (s.k === "ptr" && d.k === "ptr") ||
+    (s.k === "chandle" && d.k === "chandle") ||
+    (s.k === "resource" && d.k === "resource")
+  ) {
+    return rec(s.inner, d.inner);
+  }
+
+  if (opts.includeFn && s.k === "fn" && d.k === "fn") {
+    const n = Math.min(s.params.length, d.params.length);
+    for (let i = 0; i < n; i++) {
+      const hit = rec(d.params[i]!, s.params[i]!);
+      if (hit !== undefined) return hit;
+    }
+    return rec(s.ret, d.ret);
+  }
+
+  return undefined;
+}
+
 /** Finds the first field name where assigning `src` to `dst` strips `readonly` on an OwnedStruct (or widens a mutable nested OwnedStruct under `Mut`). */
 export function findOwnedStructReadonlyViolation(
   src: StrictType,
@@ -1127,60 +1317,43 @@ export function findOwnedStructReadonlyViolation(
   if (src.k === "error" || dst.k === "error" || src.k === "never") return undefined;
   const underMut = underMutOverride ?? (isArg && dst.k === "mut");
   const unwrapBoth = isArg || ((src.k === "ref" || src.k === "mut") && (dst.k === "ref" || dst.k === "mut"));
-  const s = unwrapBoth ? unwrapBorrow(src) : src;
-  const d = unwrapBoth ? unwrapBorrow(dst) : dst;
-  if (s.k === "record" && d.k === "record" && s.ownedStruct && d.ownedStruct) {
-    if (s.fields.length !== d.fields.length) return undefined;
-    for (let i = 0; i < s.fields.length; i++) {
-      const sf = s.fields[i]!;
-      const df = d.fields[i]!;
-      if (sf.name !== df.name) return undefined;
-      if (sf.readonly && !df.readonly) return sf.name;
-      if (
-        sf.type.k === "record" &&
-        sf.type.ownedStruct &&
-        df.type.k === "record" &&
-        df.type.ownedStruct
-      ) {
-        const nested = findOwnedStructReadonlyViolation(sf.type, df.type, false, underMut);
-        if (nested) return `${sf.name}.${nested}`;
-        if (
-          underMut &&
-          !df.readonly &&
-          !sameStrictType(sf.type, df.type) &&
-          isOwnedStructReadonlyCompat(sf.type, df.type, false)
-        ) {
-          return sf.name;
+  const s0 = unwrapBoth ? unwrapBorrow(src) : src;
+  const d0 = unwrapBoth ? unwrapBorrow(dst) : dst;
+  return findStrictTypePair<string>(
+    s0,
+    d0,
+    (s, d) => {
+      if (s.k === "record" && d.k === "record" && s.ownedStruct && d.ownedStruct) {
+        if (s.fields.length !== d.fields.length) return "stop";
+        for (let i = 0; i < s.fields.length; i++) {
+          const sf = s.fields[i]!;
+          const df = d.fields[i]!;
+          if (sf.name !== df.name) return "stop";
+          if (sf.readonly && !df.readonly) return { hit: sf.name };
+          if (
+            sf.type.k === "record" &&
+            sf.type.ownedStruct &&
+            df.type.k === "record" &&
+            df.type.ownedStruct
+          ) {
+            const nested = findOwnedStructReadonlyViolation(sf.type, df.type, false, underMut);
+            if (nested) return { hit: `${sf.name}.${nested}` };
+            if (
+              underMut &&
+              !df.readonly &&
+              !sameStrictType(sf.type, df.type) &&
+              isOwnedStructReadonlyCompat(sf.type, df.type, false)
+            ) {
+              return { hit: sf.name };
+            }
+          }
         }
+        return "stop";
       }
-    }
-    return undefined;
-  }
-  if (d.k === "option") {
-    if (s.k === "option") {
-      return findOwnedStructReadonlyViolation(s.inner, d.inner, false);
-    }
-    if (s.k !== "undefined") return findOwnedStructReadonlyViolation(s, d.inner, false);
-  }
-  if (d.k === "result") {
-    if (s.k === "result") {
-      return (
-        findOwnedStructReadonlyViolation(s.ok, d.ok, false) ??
-        findOwnedStructReadonlyViolation(s.err, d.err, false)
-      );
-    }
-    if (s.k === "record") {
-      const br = isResultBranchRecord(s);
-      if (br === "ok") {
-        const vf = s.fields.find((f) => f.name === "value");
-        if (vf) return findOwnedStructReadonlyViolation(vf.type, d.ok, false);
-      } else if (br === "err") {
-        const ef = s.fields.find((f) => f.name === "error");
-        if (ef) return findOwnedStructReadonlyViolation(ef.type, d.err, false);
-      }
-    }
-  }
-  return undefined;
+      return "recurse";
+    },
+    {},
+  );
 }
 
 export function isAssignableStrictType(src: StrictType, dst: StrictType, isArg = false): boolean {
@@ -1298,159 +1471,47 @@ export function hasOwnedStructAssignMismatch(
   dst: StrictType,
   isArg = false,
 ): boolean {
-  if (src.k === "error" || dst.k === "error" || src.k === "never") return false;
-  const s = unwrapBorrow(src);
-  const d = unwrapBorrow(dst);
-  if (s.k === "record" && d.k === "record") {
-    if (s.ownedStruct !== d.ownedStruct) return true;
-    if (s.ownedStruct && d.ownedStruct) {
-      return !isOwnedStructReadonlyCompat(s, d, isArg && dst.k === "mut");
-    }
-    return d.fields.some((df) => {
-      const sf = s.fields.find((f) => f.name === df.name);
-      return sf !== undefined && hasOwnedStructAssignMismatch(sf.type, df.type, false);
-    });
-  }
-  if (d.k === "option") {
-    if (s.k === "option") {
-      return hasOwnedStructAssignMismatch(s.inner, d.inner, false);
-    }
-    if (s.k !== "undefined") return hasOwnedStructAssignMismatch(s, d.inner, false);
-    return false;
-  }
-  if (d.k === "result") {
-    if (s.k === "result") {
-      return (
-        hasOwnedStructAssignMismatch(s.ok, d.ok, false) ||
-        hasOwnedStructAssignMismatch(s.err, d.err, false)
-      );
-    }
-    if (s.k === "record") {
-      const br = isResultBranchRecord(s);
-      if (br === "ok") {
-        const vf = s.fields.find((f) => f.name === "value");
-        return vf !== undefined && hasOwnedStructAssignMismatch(vf.type, d.ok, false);
-      }
-      if (br === "err") {
-        const ef = s.fields.find((f) => f.name === "error");
-        return ef !== undefined && hasOwnedStructAssignMismatch(ef.type, d.err, false);
-      }
-    }
-    return false;
-  }
-  if (d.k === "taggedUnion") {
-    if (s.k === "record" && !s.ownedStruct) {
-      const kf = s.fields.find((f) => f.name === d.discriminant);
-      if (kf?.type.k === "strLit") {
-        const tag = kf.type.value;
-        const dv = d.variants.find((v) => v.tag === tag);
-        if (dv) {
-          return dv.fields.some((df) => {
-            const sf = s.fields.find((f) => f.name === df.name);
-            return sf !== undefined && hasOwnedStructAssignMismatch(sf.type, df.type, false);
-          });
+  const underMut = isArg && dst.k === "mut";
+  let isTop = true;
+  return (
+    findStrictTypePair<true>(
+      src,
+      dst,
+      (s, d) => {
+        const curUnderMut = isTop && underMut;
+        isTop = false;
+        if (s.k === "record" && d.k === "record") {
+          if (s.ownedStruct !== d.ownedStruct) return { hit: true };
+          if (s.ownedStruct && d.ownedStruct) {
+            return !isOwnedStructReadonlyCompat(s, d, curUnderMut) ? { hit: true } : "stop";
+          }
         }
-      }
-    } else if (s.k === "taggedUnion") {
-      if (s.discriminant !== d.discriminant) return false;
-      return s.variants.some((sv) => {
-        const dv = d.variants.find((v) => v.tag === sv.tag);
-        return (
-          dv !== undefined &&
-          dv.fields.some((df) => {
-            const sf = sv.fields.find((f) => f.name === df.name);
-            return sf !== undefined && hasOwnedStructAssignMismatch(sf.type, df.type, false);
-          })
-        );
-      });
-    }
-    return false;
-  }
-  if ((s.k === "handle" && d.k === "handle") || (s.k === "arenaBuf" && d.k === "arenaBuf")) {
-    return hasOwnedStructAssignMismatch(s.elem, d.elem, false);
-  }
-  if (
-    (s.k === "ptr" && d.k === "ptr") ||
-    (s.k === "chandle" && d.k === "chandle") ||
-    (s.k === "resource" && d.k === "resource")
-  ) {
-    return hasOwnedStructAssignMismatch(s.inner, d.inner, false);
-  }
-  return false;
+        return "recurse";
+      },
+      { unwrapBorrow: true },
+    ) === true
+  );
 }
 
 /** True if a mismatch between `src` and `dst` is specifically a numeric width/signedness mismatch (E2003), including nested compound types. */
 export function isNumericMismatch(src: StrictType, dst: StrictType): boolean {
-  const s = unwrapBorrow(src);
-  const d = unwrapBorrow(dst);
-  if (s.k === "error" || d.k === "error" || s.k === "never") return false;
-  if (s.k === "num" && d.k === "num") return s.name !== d.name;
-  if (d.k === "option") {
-    if (s.k === "option") return isNumericMismatch(s.inner, d.inner);
-    if (s.k === "undefined") return false;
-    return isNumericMismatch(s, d.inner);
-  }
-  if (s.k === "option") {
-    if (d.k === "undefined") return false;
-    return isNumericMismatch(s.inner, d);
-  }
-  if (
-    (s.k === "vec" && (d.k === "vec" || d.k === "slice")) ||
-    (s.k === "slice" && d.k === "slice") ||
-    (s.k === "pool" && d.k === "pool") ||
-    (s.k === "handle" && d.k === "handle") ||
-    (s.k === "arenaBuf" && d.k === "arenaBuf") ||
-    (s.k === "ringTx" && d.k === "ringTx") ||
-    (s.k === "ringRx" && d.k === "ringRx")
-  ) {
-    return isNumericMismatch(s.elem, d.elem);
-  }
-  if (d.k === "result") {
-    if (s.k === "result") {
-      return isNumericMismatch(s.ok, d.ok) || isNumericMismatch(s.err, d.err);
-    }
-    const br = isResultBranchRecord(s);
-    if (br === "ok" && s.k === "record") {
-      const vf = s.fields.find((f) => f.name === "value");
-      if (vf) return isNumericMismatch(vf.type, d.ok);
-    } else if (br === "err" && s.k === "record") {
-      const ef = s.fields.find((f) => f.name === "error");
-      if (ef) return isNumericMismatch(ef.type, d.err);
-    }
-  }
-  if (s.k === "record" && d.k === "record" && s.fields.length === d.fields.length) {
-    return s.fields.some(
-      (sf, i) => sf.name === d.fields[i]!.name && isNumericMismatch(sf.type, d.fields[i]!.type),
-    );
-  }
-  if (d.k === "taggedUnion") {
-    if (s.k === "record" && !s.ownedStruct) {
-      const kf = s.fields.find((f) => f.name === d.discriminant);
-      if (kf?.type.k === "strLit") {
-        const tag = kf.type.value;
-        const dv = d.variants.find((v) => v.tag === tag);
-        if (dv && dv.fields.length === s.fields.length) {
-          return s.fields.some(
-            (sf, i) => sf.name === dv.fields[i]!.name && isNumericMismatch(sf.type, dv.fields[i]!.type),
-          );
-        }
-      }
-    }
-    if (s.k === "taggedUnion") {
-      if (s.discriminant !== d.discriminant) return false;
-      return s.variants.some((sv) => {
-        const dv = d.variants.find((v) => v.tag === sv.tag);
-        return (
-          dv !== undefined &&
-          dv.fields.length === sv.fields.length &&
-          sv.fields.some(
-            (sf, i) => sf.name === dv.fields[i]!.name && isNumericMismatch(sf.type, dv.fields[i]!.type),
-          )
-        );
-      });
-    }
-  }
-  return false;
+  return (
+    findStrictTypePair<true>(
+      src,
+      dst,
+      (s, d) =>
+        s.k === "num" && d.k === "num" ? (s.name !== d.name ? { hit: true } : "stop") : "recurse",
+      {
+        unwrapBorrow: true,
+        unwrapLeftOption: true,
+        unwrapLeftResult: true,
+        unwrapLeftTaggedUnion: true,
+        includeContainers: true,
+        includeFn: true,
+        includeCStruct: true,
+      },
+    ) === true
+  );
 }
 
 export const I64_MAX = 9223372036854775807n;
@@ -1519,12 +1580,22 @@ export function checkNumericLiteralRange(
   return undefined;
 }
 
+const cLayoutKeyCache = new WeakMap<StrictType, string>();
+
 /**
  * Canonical C/Wasm ABI layout key.
  * Ignores `readonly` flags on record/taggedUnion fields (identical memory layout in C, allowing
  * `OwnedStruct<{ x: i32 }>` pass-through to `OwnedStruct<{ readonly x: i32 }>`).
  */
 export function cLayoutKey(t: StrictType): string {
+  const hit = cLayoutKeyCache.get(t);
+  if (hit !== undefined) return hit;
+  const res = computeCLayoutKey(t);
+  cLayoutKeyCache.set(t, res);
+  return res;
+}
+
+function computeCLayoutKey(t: StrictType): string {
   switch (t.k) {
     case "error":
     case "void":

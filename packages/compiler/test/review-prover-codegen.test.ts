@@ -20,6 +20,7 @@ import {
   WASM_CFLAGS,
   WASM_LDFLAGS,
   applyProvedChecksToIr,
+  cFnName,
   checkFile,
   clearHeaderCheckCache,
   emitCCore,
@@ -1421,5 +1422,121 @@ export function checkBad(): void {
       sanitizeCflags(["-fobjc-arc", "-fms-extensions", "-fblocks", "-fshort-wchar", "-fPIC", "-Wall"]),
     ).toEqual(["-fPIC", "-Wall"]);
     expect(sanitizeLdflags(["-framework", "CoreAudio", "-lz", "-pthread"])).toEqual(["-lz", "-pthread"]);
+  });
+
+  test("Ptr.box<Align32Box> and triad_arena_restore preserve >16B alignment under ASan/UBSan", () => {
+    const dir = makeTempDir("triad-align32-box-");
+    const pkg = makeFakeCPkg(
+      dir,
+      "triad_align32_box",
+      "align32_box.h",
+      `#ifndef ALIGN32_BOX_H
+#define ALIGN32_BOX_H
+#include <stdint.h>
+typedef struct __attribute__((aligned(32))) Align32Box {
+  int32_t tag;
+  int32_t val;
+} Align32Box;
+#endif
+`,
+    );
+    process.env.PKG_CONFIG_PATH = pkg.pcDir;
+
+    writeTsconfig(dir);
+    writeFileSync(
+      join(dir, "align32.c.d.ts"),
+      `declare module "c:triad_align32_box:align32_box.h" {
+  import type { CStruct, i32 } from "@triad/core";
+  export type Align32Box = CStruct<{ tag: i32; val: i32 }>;
+}
+`,
+    );
+    const app = join(dir, "app.ts");
+    writeFileSync(
+      app,
+      `import { Ptr, type Alloc, type i32 } from "@triad/core";
+import type { Align32Box } from "c:triad_align32_box:align32_box.h";
+
+export function boxRoundtrip(alloc: Alloc, tag: i32, val: i32): i32 {
+  "use owned";
+  "use unsafe";
+  const b: Align32Box = { tag, val };
+  const p = Ptr.box(alloc, b);
+  const out = p.unbox();
+  return out.tag + out.val;
+}
+`,
+    );
+    const lowered = lowerFileToIr(app);
+    expect(lowered.diagnostics).toEqual([]);
+    const ir = lowered.ir!;
+    const reg = new CTypeRegistry();
+    const align32Ty = cstructT("Align32Box", "c:triad_align32_box:align32_box.h", [
+      { name: "tag", type: numT("i32"), readonly: false },
+      { name: "val", type: numT("i32"), readonly: false },
+    ]);
+    reg.register({ k: "arena" });
+    reg.registerArenaElem(align32Ty);
+    const allocFn = reg.arenaAllocFnName(align32Ty);
+    const viewFn = reg.arenaViewFnName(align32Ty);
+    const dropArenaFn = reg.dropFnName({ k: "arena" })!;
+    const sliceTyName = reg.cValType(sliceT(align32Ty));
+    const optBufTyName = reg.cValType(optionT(arenaBufT(align32Ty)));
+    const coreC = emitCCore(ir, { registry: reg });
+    const boxFn = cFnName(ir.fns.find((f) => f.sourceName === "boxRoundtrip")!.name);
+
+    const src = join(dir, "box_align32_asan.c");
+    const bin = join(dir, "box_align32_asan.bin");
+    writeFileSync(
+      src,
+      `${coreC}
+#include <assert.h>
+int main(void) {
+  TriadCtx ctx;
+  triad_ctx_init(&ctx);
+  void *decoys[64];
+  for (int i = 0; i < 64; i++) {
+    decoys[i] = malloc(16u);
+    int32_t s = ${boxFn}(&ctx, 0u, i, 100);
+    assert(ctx.trap_code == 0);
+    assert(s == i + 100);
+  }
+  triad_arena a = triad_arena_create(&ctx, 256u, 1, 1, "t");
+  assert(ctx.trap_code == 0);
+  assert((((uintptr_t)a.buf) % _Alignof(Align32Box)) == 0u);
+  ${optBufTyName} ob = ${allocFn}(&a, 2u, (Align32Box){ .tag = 11, .val = 29 });
+  assert(ob.some);
+  uint8_t snapshot[TRIAD_ARENA_HEADER_SIZE + 256u];
+  memcpy(snapshot, a.buf, sizeof(snapshot));
+  uint32_t saved_cap = a.cap, saved_off = a.offset, saved_dep = a.depth, saved_id = a.id;
+  ${dropArenaFn}(&ctx, &a);
+  for (int i = 0; i < 16; i++) {
+    void *d = malloc(16u);
+    triad_arena restored = triad_arena_restore(&ctx, snapshot, saved_cap, saved_off, saved_dep, saved_id, 1, 1, "t");
+    assert(ctx.trap_code == 0);
+    assert((((uintptr_t)restored.buf) % _Alignof(Align32Box)) == 0u);
+    ${sliceTyName} sl = ${viewFn}(&ctx, &restored, ob.val, 1, 1, "t");
+    assert(ctx.trap_code == 0);
+    assert(sl.len == 2u);
+    assert((((uintptr_t)sl.data) % _Alignof(Align32Box)) == 0u);
+    assert(sl.data[1].tag == 11 && sl.data[1].val == 29);
+    ${dropArenaFn}(&ctx, &restored);
+    free(d);
+  }
+  for (int i = 0; i < 64; i++) free(decoys[i]);
+  assert(ctx.live_allocs == 0);
+  triad_ctx_destroy(&ctx);
+  return 0;
+}
+`,
+    );
+    const compiler = process.env.CC || "cc";
+    execFileSync(compiler, [...ASAN_CFLAGS, `-I${join(dir, "include")}`, src, "-o", bin, "-lm"], {
+      stdio: "pipe",
+    });
+    execFileSync(bin, [], {
+      env: { ...process.env, ASAN_OPTIONS: "detect_leaks=1:abort_on_error=1" },
+      stdio: "pipe",
+    });
   });
 });
