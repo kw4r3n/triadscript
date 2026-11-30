@@ -609,9 +609,6 @@ export async function main(
           throw new CliError(`build: unsupported --mode '${rawMode}' (expected 'lib' or 'app')\n${USAGE}`);
         }
       }
-      if (buildTarget === "browser" && buildMode === "app") {
-        throw new CliError(`build: Browser '--mode=app' is planned for Stage 5B\n${USAGE}`);
-      }
       if (targets.length !== 1) {
         throw new CliError(`build: expected exactly 1 entry '.ts' file\n${USAGE}`);
       }

@@ -1,6 +1,7 @@
-// Stage 3E: `triad build --target=browser [--backend=wasm] [--mode=lib] [-o <dir>]`
+// Stage 3E + 5B: `triad build --target=browser [--backend=wasm] [--mode=lib|app] [-o <dir>]`
 // Emits pure ESM browser bundles with ZERO `node:*` imports and ZERO host absolute paths:
-// - `app.js` (`await load(opts?) -> { exports, createHostCaps, stop, workletUrl, createWorkletNode }`)
+// - `app.js` (`await load(opts?) -> { exports, createHostCaps, stop, workletUrl, createWorkletNode, closeWorkletNode }`, plus `await start(opts?)` in `--mode=app`)
+// - `boot.js` + `index.html` (in `--mode=app`)
 // - `triad-worker.js` (static ESM Web Worker supporting both COI SAB & non-COI credit-based MessagePort rings)
 // - `triad-worklet.js` (AudioWorkletProcessor running Wasm `rtAudioKernel<S>` + COI/non-COI Ring<T>)
 // - `module.wasm` (freestanding Wasm binary when strict/rt functions exist)
@@ -16,12 +17,14 @@ import {
   renderWorkerRuntimeExportLines,
   runWithBuildTempDir,
   stageWasmArtifact,
+  validateAppMain,
   type BuildProjectOptions,
   type BuildProjectResult,
 } from "./build-common.ts";
 import { buildNodeLibrary } from "./build-node.ts";
 import { dedupeDiagnostics, type Diagnostic } from "./diagnostics.ts";
 import { collectModuleSpecifiers } from "./emit-managed.ts";
+import { resolveExternalPackageEntry } from "./pkg-resolve.ts";
 import { safeRealpath } from "./ts-host.ts";
 
 function renderBrowserSpawnHelper(): string {
@@ -252,23 +255,96 @@ function collectAncestorNodeModules(startDir: string): string[] {
   return dirs;
 }
 
-/** Builds a TriadScript project for Browser (`--mode=lib`, Wasm-only, zero `node:*`, zero host absolute paths). */
+function renderBrowserBootScript(): string {
+  return [
+    'import { start } from "./app.js";',
+    "",
+    "function formatBootError(err) {",
+    '  if (err && typeof err === "object" && Symbol.for("triad.Trap") in err) {',
+    '    const pos = err.pos ? ` (${err.pos.file}:${err.pos.line}:${err.pos.col})` : "";',
+    "    return `${err.message}${pos}`;",
+    "  }",
+    "  if (err instanceof Error) return err.message || String(err);",
+    "  return String(err);",
+    "}",
+    "",
+    "function reportBootError(err) {",
+    "  const msg = formatBootError(err);",
+    "  console.error(err);",
+    '  const root = typeof document !== "undefined" ? document.getElementById("app") : null;',
+    "  if (!root) return;",
+    "  if (!root.textContent) {",
+    "    root.textContent = msg;",
+    "  } else {",
+    '    const pre = document.createElement("pre");',
+    '    pre.setAttribute("role", "alert");',
+    "    pre.textContent = msg;",
+    "    root.appendChild(pre);",
+    "  }",
+    "}",
+    "",
+    "let activeApp = null;",
+    "let pageHidden = false;",
+    'if (typeof addEventListener === "function") {',
+    '  addEventListener("pagehide", () => {',
+    "    pageHidden = true;",
+    "    if (activeApp) {",
+    "      const app = activeApp;",
+    "      activeApp = null;",
+    "      void Promise.resolve(app.stop()).catch(() => {});",
+    "    }",
+    "  });",
+    '  addEventListener("unhandledrejection", (ev) => {',
+    '    reportBootError(ev && typeof ev === "object" && "reason" in ev ? ev.reason : ev);',
+    "  });",
+    '  addEventListener("error", (ev) => {',
+    '    reportBootError(ev && typeof ev === "object" && "error" in ev && ev.error !== undefined && ev.error !== null ? ev.error : ev?.message ?? ev);',
+    "  });",
+    "}",
+    "",
+    "start().then(",
+    "  ({ app, result }) => {",
+    "    if (pageHidden) {",
+    "      void Promise.resolve(app.stop()).catch(() => {});",
+    "      return;",
+    "    }",
+    "    activeApp = app;",
+    '    if (typeof result === "number" && Number.isFinite(result) && result !== 0) {',
+    "      reportBootError(new Error(`Triad app exited with non-zero code ${Math.trunc(result)}`));",
+    "    }",
+    "  },",
+    "  (err) => {",
+    "    reportBootError(err);",
+    "  },",
+    ");",
+    "",
+  ].join("\n");
+}
+
+function renderBrowserIndexHtml(): string {
+  return [
+    "<!doctype html>",
+    '<html lang="en">',
+    "  <head>",
+    '    <meta charset="utf-8" />',
+    '    <meta name="viewport" content="width=device-width, initial-scale=1" />',
+    "    <title>TriadScript App</title>",
+    "  </head>",
+    "  <body>",
+    '    <main id="app"></main>',
+    '    <script type="module" src="./boot.js"></script>',
+    "  </body>",
+    "</html>",
+    "",
+  ].join("\n");
+}
+
+/** Builds a TriadScript project for Browser (`--mode=lib|app`, Wasm-only, zero `node:*`, zero host absolute paths). */
 export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<BuildProjectResult> {
   const absEntry = resolve(opts.entryFile);
   const outDir = resolve(opts.outDir);
   const backend = opts.backend ?? "wasm";
-
-  if (opts.mode === "app") {
-    const diag: Diagnostic = {
-      code: "E4009",
-      severity: "error",
-      message: "Browser '--mode=app' is planned for Stage 5B",
-      file: safeRealpath(absEntry),
-      range: { start: { line: 1, col: 1 }, end: { line: 1, col: 1 } },
-      data: { target: "browser", mode: "app" },
-    };
-    return { diagnostics: [diag], outDir, target: "browser", backend, outputs: [] };
-  }
+  const isAppMode = (opts.mode ?? "lib") === "app";
 
   if (backend === "c") {
     const diag: Diagnostic = {
@@ -303,6 +379,20 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
         stdEntry,
         wasmRtEntry,
       } = prep;
+
+      if (isAppMode) {
+        const entryHost = checked.hostsByFile.get(absEntry);
+        const mainDiags = entryHost ? validateAppMain(absEntry, entryHost, "browser") : [];
+        if (mainDiags.length > 0) {
+          return {
+            diagnostics: dedupeDiagnostics([...diagnostics, ...mainDiags]),
+            outDir,
+            target: "browser",
+            backend: "wasm",
+            outputs: [],
+          };
+        }
+      }
 
       let wasmSchemaJson = "null";
       if (hasNative) {
@@ -376,6 +466,26 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
         "  let stopped = false;",
         "  let workletTrap = null;",
         "  const workletEntries = [];",
+        "  const closeWorkletEntry = (entry) => {",
+        "    if (!entry || entry.closed) return;",
+        "    if (entry.abortInit) {",
+        "      entry.abortInit();",
+        "      return;",
+        "    }",
+        "    entry.closed = true;",
+        "    const idx = workletEntries.indexOf(entry);",
+        "    if (idx >= 0) workletEntries.splice(idx, 1);",
+        "    entry.detach();",
+        "    if (entry.node && entry.node.port) {",
+        "      try { entry.node.port.postMessage({ __triadWorkletClose: true }); } catch {}",
+        "      try { entry.node.port.close(); } catch {}",
+        "    }",
+        "  };",
+        "  const closeWorkletNode = (node) => {",
+        "    if (!node) return;",
+        "    const entry = workletEntries.find((e) => e.node === node);",
+        "    if (entry) closeWorkletEntry(entry);",
+        "  };",
         "  const checkAllTraps = () => {",
         "    spawnHost.checkTrap();",
         "    if (workletTrap) { const t = workletTrap; workletTrap = null; throw t; }",
@@ -435,6 +545,7 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
         "      cleaned = true;",
         "      detachListeners();",
         "      if (entry) {",
+        "        entry.closed = true;",
         "        const idx = workletEntries.indexOf(entry);",
         "        if (idx >= 0) workletEntries.splice(idx, 1);",
         "        entry = null;",
@@ -513,6 +624,7 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
         "        posted = true;",
         "        entry = {",
         "          node,",
+        "          closed: false,",
         "          detach: detachListeners,",
         '          abortInit: () => finishReject(new Error("Triad app stopped while initializing AudioWorkletNode"), true),',
         "        };",
@@ -530,25 +642,23 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
         "    exports: exportsObj,",
         "    workletUrl,",
         "    createWorkletNode,",
+        "    closeWorkletNode,",
         "    createHostCaps() {",
         "      return {",
         "        alloc: createHostAlloc(),",
         "        spawn: spawnHost.spawn,",
         "        js: createHostJs(),",
+        ...(hasNative
+          ? ["        audioWorklet: { workletUrl: String(workletUrl), createWorkletNode, closeWorkletNode },"]
+          : []),
         "        args: Object.freeze([]),",
         "      };",
         "    },",
         "    async stop() {",
         "      stopped = true;",
         "      try {",
-        "        for (const entry of workletEntries.splice(0, workletEntries.length)) {",
-        "          if (entry.abortInit) {",
-        "            entry.abortInit();",
-        "          } else {",
-        "            try { entry.node.port.postMessage({ __triadWorkletClose: true }); } catch {}",
-        "            entry.detach();",
-        "            try { entry.node.port.close(); } catch {}",
-        "          }",
+        "        for (const entry of workletEntries.slice()) {",
+        "          closeWorkletEntry(entry);",
         "        }",
         "        await spawnHost.stop();",
         "        checkAllTraps();",
@@ -559,6 +669,22 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
         "    },",
         "  };",
         "}",
+        ...(isAppMode
+          ? [
+              "",
+              "export async function start(opts = {}) {",
+              "  const app = await load(opts);",
+              "  const host = app.createHostCaps();",
+              "  try {",
+              "    const result = app.exports.main.length === 0 ? await app.exports.main() : await app.exports.main(host);",
+              "    return { app, host, result };",
+              "  } catch (err) {",
+              "    try { await app.stop(); } catch {}",
+              "    throw err;",
+              "  }",
+              "}",
+            ]
+          : []),
         "",
       ].join("\n");
       writeFileSync(appEntryPath, appEntrySrc, "utf8");
@@ -570,13 +696,11 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
         graphByTmpName.set(join(tmpDir, `m${i}_${stem}.mjs`), resolve(f));
       }
       const forbiddenNodeImports: { readonly spec: string; readonly importer: string }[] = [];
+      const resolvedTriadDirs = new Set<string>();
       const browserCorePlugin: Plugin = {
         name: "triad-browser-resolve",
         setup(build) {
-          build.onResolve({ filter: /^@triad\/core$/ }, () => ({ path: coreEntry }));
-          build.onResolve({ filter: /^@triad\/core\/internal$/ }, () => ({ path: coreInternalEntry }));
-          build.onResolve({ filter: /^@triad\/std$/ }, () => ({ path: stdEntry }));
-          build.onResolve({ filter: /^@triad\/std\/node$/ }, (args) => {
+          build.onResolve({ filter: /^@triad\/std\/node(?:\/|$)/ }, (args) => {
             forbiddenNodeImports.push({ spec: args.path, importer: args.importer });
             return {
               errors: [{ text: "Browser target forbids Node-only module '@triad/std/node'" }],
@@ -587,6 +711,22 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
             return {
               errors: [{ text: `Browser target forbids Node built-in module '${args.path}'` }],
             };
+          });
+          build.onResolve({ filter: /^@triad\// }, (args) => {
+            const resolved =
+              resolveExternalPackageEntry(args.path, rootDir, "runtime") ??
+              (args.path === "@triad/core"
+                ? coreEntry
+                : args.path === "@triad/core/internal"
+                  ? coreInternalEntry
+                  : args.path === "@triad/std"
+                    ? stdEntry
+                    : undefined);
+            if (resolved && existsSync(resolved)) {
+              resolvedTriadDirs.add(dirname(resolved));
+              return { path: resolved };
+            }
+            return undefined;
           });
         },
       };
@@ -655,6 +795,16 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
       staged.push({ src: workerStagePath, name: "triad-worker.js" });
 
       const jsOutputs = [appStagePath, workerStagePath];
+      if (isAppMode) {
+        const bootStagePath = join(stageDir, "boot.js");
+        writeFileSync(bootStagePath, renderBrowserBootScript(), "utf8");
+        staged.push({ src: bootStagePath, name: "boot.js" });
+        jsOutputs.push(bootStagePath);
+
+        const htmlStagePath = join(stageDir, "index.html");
+        writeFileSync(htmlStagePath, renderBrowserIndexHtml(), "utf8");
+        staged.push({ src: htmlStagePath, name: "index.html" });
+      }
       if (hasNative) {
         const workletEntryPath = join(tmpDir, "__triad_worklet_entry.mjs");
         writeFileSync(workletEntryPath, renderBrowserWorkletEntry(wasmRtEntry, wasmSchemaJson), "utf8");
@@ -699,6 +849,7 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
         dirname(coreEntry),
         dirname(stdEntry),
         dirname(wasmRtEntry),
+        ...resolvedTriadDirs,
       ]);
       if (leakErr) {
         throw new Error(leakErr);

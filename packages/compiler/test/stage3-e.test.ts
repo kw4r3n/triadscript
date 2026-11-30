@@ -339,9 +339,17 @@ export function badUnsafe(x: i32): i32 {
       expect(code2).toBe(1);
       expect(out2).toContain('"E4009"');
 
-      // Exit 2 on missing --target, unsupported --mode, or Browser --mode=app
+      // Exit 2 on missing --target or unsupported --mode; Browser --mode=app without main returns exit 1 with E2014
       expect(await cliMain(["build", entry], () => {}, () => {})).toBe(2);
-      expect(await cliMain(["build", entry, "--target=browser", "--mode=app"], () => {}, () => {})).toBe(2);
+      let outMissingMain = "";
+      expect(
+        await cliMain(
+          ["build", entry, "--target=browser", "--mode=app", "-o", join(projDir, "bad-app"), "--json"],
+          (s) => { outMissingMain += s; },
+          () => {},
+        ),
+      ).toBe(1);
+      expect(outMissingMain).toContain('"E2014"');
       expect(await cliMain(["build", entry, "--target=node", "--mode=invalid"], () => {}, () => {})).toBe(2);
     } finally {
       rmSync(projDir, { recursive: true, force: true });
