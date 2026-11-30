@@ -234,4 +234,28 @@ WebView 版のインタラクティブ DAW UI をプラットフォーム中立�
   1. **プラットフォーム中立モジュール境界と `triad test --backend=both`**: `FakeFs` を使うテスト (`test.ts`) は Wasm テストターゲットにもコンパイルされるため、`loadSongBundleFromFs` / `createDiskSongFileAdapter` を `desktop-main.ts`（`/sdl`・`/node` 依存）ではなくプラットフォーム中立な `daw-ui.ts` へ置くことで、Web ビルド隔離と `--backend=both` の両方を壊さずにテストできた。
   2. **`@kw4r3n/triad-display` / `@kw4r3n/triad-audio` 抽象の完成度**: `createWebDisplay` + `createWebAudio` から `createSdlDisplay` + `createSdlAudio` への差し替えだけで、`desktop-main.ts` 側はわずか百行程度の接続コードで Linux ネイティブアプリとしてそのまま起動でき、TriadScript の capability 抽象が外部プロジェクトでも意図通り機能することを確認できた。
 
+---
+
+## 12. Slice 8 追記（デスクトップ WebView DAW アプリ化: `WebKit2GTK 4.1` + `std.net.serve` + HTTP ファイルブリッジ）
+
+SDL3 ネイティブ版に加え、ブラウザ向けビルド（`dist-web/` の Canvas2D + Wasm `AudioWorklet`）をそのままローカルデスクトップアプリウィンドウに包む **WebKit2GTK 4.1 ベースのデスクトップ WebView アプリ**（`microdaw-webview` / CLI `--webview`）を実装・検証した結果をまとめる。
+
+- **アーキテクチャ構成**:
+  - **バックエンドサーバー ([webview-main.ts](../../microdaw-ts/webview-main.ts) / [webview-api.ts](../../microdaw-ts/webview-api.ts))**: TriadScript 標準 capability（`std.net.serve` + `std.fs` + `std.random` + `std.proc`）で `127.0.0.1` エフェメラルポート上にローカル HTTP サーバーを起動し、`dist-web/` 配信と `/api/song`（`GET` / `PUT` 原子的保存）・`/api/scale`・`/api/song/poll`（500ms `mtimeMs` 外部変更検知）・`/api/quit` を提供する。パストラバーサル拒否、`cross-origin-opener-policy: same-origin` / `cross-origin-embedder-policy: require-corp` 付与、および起動時 `?token=...` 検証による `HttpOnly; SameSite=Strict` セッションクッキー＋ヘッダートークン二重認証を入れた。
+  - **極小ネイティブ WebView ホスト ([webview-host.c](../../microdaw-ts/webview-host.c))**: GTK3 + `webkit2gtk-4.1` による約 125 行の C バイナリ（`1024x600` 固定・暗色背景 `#121216`・コンテキストメニュー抑止による右クリック `Solo` 対応・動的タイトル同期・`Ctrl+Q` / ウィンドウ閉鎖ハンドリング）。
+  - **フロントエンド HTTP ブリッジ ([web-main.ts](../../microdaw-ts/web-main.ts) / [daw-ui.ts](../../microdaw-ts/daw-ui.ts))**: `SongFileAdapter` を同期／非同期両対応へ拡張し、`web-main.ts` 起動時に `GET /api/song` へプローブする。静的配信サーバー（`serve-web.mjs`）等では即座に内蔵プリセット（`DEMO` / `COMMA` / `PRISM`）へフォールバックし、WebView ホスト起動時のみディスク編集・`Ctrl+S` 保存・`.scl` 読込・外部変更ホットリロードを有効化する。
+- **検証結果**:
+  - `pnpm run typecheck` (`tsc --noEmit`): 0 エラー
+  - `pnpm run check` (18 ファイル): 0 エラー
+  - `pnpm run test` (`triad test --backend=both --all test.ts`): **21 passed, 0 failed**（`webview-api` の COOP/COEP ヘッダ・`Set-Cookie` / トークン認証・パストラバーサル拒否・`PUT` 原子的保存・外部更新ポーリングテストを含む）
+  - `pnpm run prove`: **74 関数・527 VC (`proved=527 failed=0 unknown=0 timeout=0`)**
+  - `pnpm run mutate`: **`killed=177 survived=0 timeout=4 total=181 score=100%`**
+  - `pnpm run build:node` / `pnpm run build:desktop` / `pnpm run build:web` / `pnpm run build:webview` (`--release --strict` + `webview-host.c` コンパイル): 全ターゲット **467 checks eliminated** で成功、`desktop-file-validate ./microdaw-ts-webview.desktop` 0 エラー。
+  - **実 WebKit2GTK 4.1 ウィンドウ実起動テスト**: `./microdaw-webview examples/prism.microdaw --auto-close-ms=2500` および `./dist-node/app.js --webview examples/prism.microdaw --auto-close-ms=2000` を実ディスプレイセッション上で実行し、双方とも `WEBVIEW_LOAD_FINISHED` および `WEBVIEW_TITLE: microdaw-ts — prism.microdaw` を出力して終了コード `0` で正常終了した（Wasm + Canvas2D + `/api/song` + `prism-11.scl` ロード完了を実ウィンドウ上で確認）。
+- **新たに観察した設計知見（SDL3 版との比較・`managed` 制約）**:
+  1. **WebKit2GTK 4.1 での `SharedArrayBuffer` 有効化条件**: Linux の素の `webkit2gtk-4.1`（2.54.3）は COOP/COEP ヘッダだけでは `self.crossOriginIsolated === true` でも `SharedArrayBuffer` が `undefined` になり、起動環境に **`JSC_useSharedArrayBuffer=1`** を渡して `http://localhost:<port>/`（`127.0.0.1` ではなくセキュアコンテキスト扱いの `localhost`）から読み込むことで `SharedArrayBuffer` と共有 `WebAssembly.Memory` が同時に有効化された。
+  2. **`E5001` (`globalThis` 禁止) と `HttpOnly; SameSite=Strict` セッションクッキー**: 最初は `?token=...` を `web-main.ts` 側から `globalThis.location` で読む設計を試みたが TriadScript の `E5001` で抑止された。サーバー側で `GET /?token=...` を検証して `Set-Cookie: microdaw_tok=...; HttpOnly; SameSite=Strict; Path=/` を発行する設計へ切り替えた結果、`web-main.ts` 側の `globalThis` 参照自体が不要になり、よりクリーンで安全な実装になった。
+  3. **SDL3 版 (`microdaw-desktop`) と WebView 版 (`microdaw-webview`) の使い分け**: UI コード（[daw-ui.ts](../../microdaw-ts/daw-ui.ts)）は完全に共通のままで、高リアルタイム性・低レイテンシ音声を優先するなら SDL3 版、今後のリッチ DOM UI 拡張やブラウザ互換配布を重視するなら WebView 版を同一コードベースから選べる状態になった。
+
+
 
