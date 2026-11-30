@@ -166,9 +166,9 @@
 
 ## 4. Tier 2: 条件付き保留（Stage 4–5 の実需検証後に判断）
 
-> **Stage 5C-2 ゲート 1 トリアージ結果（確定 ADR: [STAGE5-DESIGN.md §10.3](STAGE5-DESIGN.md#103-先送り機能-7-群の正式トリアージ-adr)）**:
-> - **`@(require_results)`（`Result<T, E>` 未使用診断）** → **採用確定（`E2015`・Stage 5C-2a で実装）**
-> - **`FixedArray<T, N>` / `SmallVec<T, N>`（§3.3）** → **5C-2a 回帰ベンチ（`bench/workloads/`）実測待ち（ゲート後判定）**
+> **Stage 5C-2 最終トリアージ結果（確定 ADR・Stage 5 完了: [STAGE5-DESIGN.md §10.3](STAGE5-DESIGN.md#103-先送り機能-7-群の正式トリアージ-adr)）**:
+> - **`@(require_results)`（`Result<T, E>` 未使用診断）** → **採用確定（`E2015`・Stage 5C-2a `5a0d6fc` で実装）**
+> - **`FixedArray<T, N>` / `SmallVec<T, N>`（§3.3）** → **正式見送り確定（Gate 2 / Stage 5C-2b・言語コア凍結）**: `27fb76e` 実測で Wasm `alloc_small` が `56.00 ns`（dev `70.00 ns`）、C/Wasm `t1`–`t5` が `0.92x`–`1.43x` 対 `rust-same`（C `push_grow` `0.85 ns` で Rust 同等）に達し、`examples/{gzlog,web-synth,synth-pad}` でも未充足需要がないため、コンパイラ大改修コストに対し不要と判断。
 > - **残る保留項目（`#soa` / `SoaVec`, `Distinct`, `bit_set` / `BitSet`, `GrowArena`, `sizeOf`, および [STAGE3-DESIGN.md §4](STAGE3-DESIGN.md#L103-L104) の `OwnedCell` / `managed` 直接コンテナ生成）** → **正式見送り確定（Stage 5 スコープ外）**
 
 | 機能（Odin 由来） | TriadScript での `tsc` 互換案 | メリット | 保留理由・再評価トリガー |
