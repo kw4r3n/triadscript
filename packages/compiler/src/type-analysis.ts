@@ -155,7 +155,6 @@ export const REF_MUTATING_METHODS = new Set([
   "rewind",
   "reset",
   "dispose",
-  "free",
   "render",
 ]);
 

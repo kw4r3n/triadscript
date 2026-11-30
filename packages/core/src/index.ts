@@ -129,12 +129,46 @@ export interface FakeSpawn extends Spawn {
   stop(): Promise<void>;
 }
 
+/** DOM-free options subset for creating an `AudioWorkletNode` hosting an `RtAudioKernel`. */
+export interface RtAudioWorkletOptions {
+  readonly numberOfInputs?: number;
+  readonly numberOfOutputs?: number;
+  readonly outputChannelCount?: readonly number[];
+  readonly channelCount?: number;
+  readonly channelCountMode?: "max" | "clamped-max" | "explicit";
+  readonly channelInterpretation?: "speakers" | "discrete";
+  readonly processorOptions?: Readonly<Record<string, unknown>>;
+}
+
+/** DOM-free structural handle for an active browser `AudioWorkletNode`. */
+export interface RtAudioWorkletNodeHandle {
+  connect(destination: unknown): unknown;
+  disconnect(): void;
+  readonly port: {
+    postMessage(message: unknown, transfer?: unknown[]): void;
+    close(): void;
+  };
+}
+
+/** Browser host capability for mounting a compiled `RtAudioKernel<S>` onto an `AudioWorklet`. */
+export interface RtAudioWorkletHost {
+  readonly workletUrl: string;
+  createWorkletNode<S>(
+    audioContext: unknown,
+    kernel: RtAudioKernel<S>,
+    initialState: S,
+    options?: RtAudioWorkletOptions,
+  ): Promise<RtAudioWorkletNodeHandle>;
+  closeWorkletNode?(node: RtAudioWorkletNodeHandle): void;
+}
+
 /** Root host capabilities injected into `main(host: HostCaps)`. */
 export interface HostCaps {
   readonly alloc: Alloc;
   readonly spawn: Spawn;
   readonly js: Js;
   readonly ffi?: Ffi;
+  readonly audioWorklet?: RtAudioWorkletHost;
   readonly args: readonly string[];
 }
 
@@ -359,8 +393,7 @@ export interface RtAudioBox<S> extends Disposable {
   readonly renderCAddr: bigint;
   /** Renders `frames` audio frames into `out` (`Float32Array`, interleaved samples). Zero-fills on trap. */
   render(out: Float32Array, frames: usize): void;
-  /** Idempotently frees the RT box and drops `S`. */
-  free(): void;
+  /** Idempotently disposes the RT box and drops `S`. */
   dispose(): void;
   [Symbol.dispose](): void;
 }
@@ -374,10 +407,6 @@ export interface RtAudioKernel<S> {
   readonly renderCAddr: bigint;
   /** Moves `state` into an RT-safe box (`RtAudioBox<S>`). */
   init(state: S): RtAudioBox<S>;
-  /** Renders `frames` audio frames using `box` into `out`. */
-  render(box: RtAudioBox<S>, out: Float32Array, frames: usize): void;
-  /** Frees `box` and drops its state `S`. */
-  free(box: RtAudioBox<S>): void;
 }
 
 /** Registers a top-level non-generic safe `"use rt"` audio render function as an RT audio kernel (`E2013`). */

@@ -3,7 +3,8 @@
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
-import { dedupeDiagnostics, type Diagnostic } from "./diagnostics.ts";
+import { rangeOfNode } from "./ast-utils.ts";
+import { dedupeDiagnostics, type Diagnostic, type Range } from "./diagnostics.ts";
 import { emitWasmBundle } from "./emit-c-wasm.ts";
 import { emitManagedJs } from "./emit-managed.ts";
 import type { IrModule } from "./ir.ts";
@@ -24,14 +25,22 @@ import {
   resolveWasmRuntimeEntry,
 } from "./test-runner.ts";
 import {
+  SignatureKind,
+  SymbolFlags,
+  TypeFlags,
   createTsSession,
+  getOwnerSymbol,
   resolveTriadCoreEntry,
   resolveTriadCoreInternalEntry,
   resolveTriadStdEntry,
   resolveTriadStdNodeEntry,
   safeRealpath,
+  type Signature,
   type TsHostSession,
+  type TsProjectHost,
+  type Type,
 } from "./ts-host.ts";
+import { getTypeAnalyzer, type TypeAnalyzer } from "./type-analysis.ts";
 import { buildWasmBinary, type BuildWasmOptions } from "./wasm-build.ts";
 
 export type BuildTarget = "node" | "browser";
@@ -204,8 +213,6 @@ export function renderBuildNativeBridge(opts?: { readonly useAsyncLocalStorage?:
     "        [__RT_KERNEL_ID_SYM]: kid,",
     '        get renderCAddr() { return ctx.inst[Symbol.for("triad.rtKernel")](kid).renderCAddr; },',
     '        init(state) { return ctx.inst[Symbol.for("triad.rtKernel")](kid).init(state); },',
-    '        render(box, outBuf, frames) { return ctx.inst[Symbol.for("triad.rtKernel")](kid).render(box, outBuf, frames); },',
-    '        free(box) { return ctx.inst[Symbol.for("triad.rtKernel")](kid).free(box); },',
     "      };",
     "    } else {",
     "      out[k] = v;",
@@ -238,8 +245,6 @@ export function renderBuildNativeBridge(opts?: { readonly useAsyncLocalStorage?:
     "    [__RT_KERNEL_ID_SYM]: id,",
     '    get renderCAddr() { return __getTriadInstance()[Symbol.for("triad.rtKernel")](id).renderCAddr; },',
     '    init(state) { return __getTriadInstance()[Symbol.for("triad.rtKernel")](id).init(state); },',
-    '    render(box, out, frames) { return __getTriadInstance()[Symbol.for("triad.rtKernel")](id).render(box, out, frames); },',
-    '    free(box) { return __getTriadInstance()[Symbol.for("triad.rtKernel")](id).free(box); },',
     "  };",
     "}",
     "",
@@ -570,6 +575,207 @@ export async function runWithBuildTempDir(
   } finally {
     if (ownSession) session.close();
   }
+}
+
+function isCompatibleWithHostCapsFallback(host: TsProjectHost, paramTy: Type): boolean {
+  const checker = host.checker;
+  if (host.isErrorType(paramTy) || host.isAnyType(paramTy)) return false;
+  if ((paramTy.flags & (TypeFlags.Unknown | TypeFlags.NonPrimitive)) !== 0) return true;
+  if (paramTy.isUnionType()) {
+    return (paramTy.getTypes() ?? []).some((m) => isCompatibleWithHostCapsFallback(host, m));
+  }
+  if (paramTy.isIntersectionType()) {
+    const members = paramTy.getTypes() ?? [];
+    return members.length > 0 && members.every((m) => isCompatibleWithHostCapsFallback(host, m));
+  }
+  if (!paramTy.isObjectType()) return false;
+  if (checker.isArrayType(paramTy) || checker.isTupleType(paramTy)) return false;
+  if (
+    checker.getSignaturesOfType(paramTy, SignatureKind.Call).length > 0 ||
+    checker.getSignaturesOfType(paramTy, SignatureKind.Construct).length > 0 ||
+    checker.getIndexInfosOfType(paramTy).length > 0
+  ) {
+    return false;
+  }
+  const acceptsUnknownObject = (t: Type): boolean => {
+    if ((t.flags & (TypeFlags.Unknown | TypeFlags.NonPrimitive)) !== 0) return true;
+    if (t.isUnionType()) return (t.getTypes() ?? []).some(acceptsUnknownObject);
+    if (t.isObjectType() && !checker.isArrayType(t) && !checker.isTupleType(t)) {
+      return (
+        checker.getPropertiesOfType(t).length === 0 &&
+        checker.getIndexInfosOfType(t).length === 0 &&
+        checker.getSignaturesOfType(t, SignatureKind.Call).length === 0 &&
+        checker.getSignaturesOfType(t, SignatureKind.Construct).length === 0
+      );
+    }
+    return false;
+  };
+  const acceptsReadonlyStringArray = (t: Type): boolean => {
+    if (acceptsUnknownObject(t)) return true;
+    if (t.isUnionType()) return (t.getTypes() ?? []).some(acceptsReadonlyStringArray);
+    if (t.isTypeReference()) {
+      const ownerSym = getOwnerSymbol(t);
+      if (ownerSym?.name === "ReadonlyArray" && host.isPureDefaultLibrarySymbol(ownerSym)) {
+        const elem = host.getTypeArguments(t)[0];
+        return elem !== undefined && host.isAssignableTo(checker.getStringType(), elem);
+      }
+    }
+    return false;
+  };
+  for (const prop of checker.getPropertiesOfType(paramTy)) {
+    const pt = host.getDeclaredSymbolType(prop);
+    if (!pt) return false;
+    if (prop.name === "alloc" || prop.name === "spawn" || prop.name === "js") {
+      if (!acceptsUnknownObject(pt)) return false;
+    } else if (prop.name === "ffi" || prop.name === "audioWorklet") {
+      const isOpt =
+        (prop.flags & SymbolFlags.Optional) !== 0 ||
+        host.isAssignableTo(checker.getUndefinedType(), pt);
+      if (!isOpt || !acceptsUnknownObject(pt)) return false;
+    } else if (prop.name === "args") {
+      if (!acceptsReadonlyStringArray(pt)) return false;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isValidAppMainReturnType(host: TsProjectHost, ta: TypeAnalyzer, retTy: Type): boolean {
+  const voidTy = host.checker.getVoidType();
+  const numTy = host.checker.getNumberType();
+  const checkSyncReturn = (t: Type): boolean => {
+    if (host.isErrorType(t) || host.isAnyType(t)) return false;
+    if (t.isUnionType()) {
+      const members = t.getTypes() ?? [];
+      return members.length > 0 && members.every(checkSyncReturn);
+    }
+    return host.isAssignableTo(t, voidTy) || host.isAssignableTo(t, numTy);
+  };
+  const checkReturn = (t: Type): boolean => {
+    if (host.isErrorType(t) || host.isAnyType(t)) return false;
+    if (t.isUnionType()) {
+      const members = t.getTypes() ?? [];
+      return members.length > 0 && members.every(checkReturn);
+    }
+    if (t.isTypeReference()) {
+      const ownerSym = getOwnerSymbol(t);
+      if (ownerSym && ta.isBuiltinPromiseSymbol(ownerSym)) {
+        const inner = host.getTypeArguments(t)[0];
+        return inner !== undefined && checkSyncReturn(inner);
+      }
+    }
+    return checkSyncReturn(t);
+  };
+  return checkReturn(retTy);
+}
+
+function isValidAppMainSignature(
+  host: TsProjectHost,
+  ta: TypeAnalyzer,
+  sig: Signature,
+  hostCapsType: Type | undefined,
+): boolean {
+  if ((sig.typeParameters?.length ?? 0) > 0) return false;
+  const thisParam = sig.getThisParameter();
+  if (thisParam) {
+    const thisTy = host.getDeclaredSymbolType(thisParam);
+    if (
+      !thisTy ||
+      (!host.isAssignableTo(host.checker.getVoidType(), thisTy) &&
+        (thisTy.flags & TypeFlags.Unknown) === 0)
+    ) {
+      return false;
+    }
+  }
+  const params = sig.getParameters();
+  if (params.length > 1) return false;
+  if (params.length === 1) {
+    if (sig.hasRestParameter) {
+      const restDeclTy = host.getDeclaredSymbolType(params[0]!);
+      if (restDeclTy && host.checker.isTupleType(restDeclTy)) {
+        const tuple = host.getTupleTarget(restDeclTy);
+        if (tuple && tuple.fixedLength > 1) return false;
+      }
+    }
+    const param0Ty = host.checker.getParameterType(sig, 0);
+    if (!param0Ty || host.isErrorType(param0Ty) || host.isAnyType(param0Ty)) return false;
+    if (hostCapsType !== undefined) {
+      if (!host.isAssignableTo(hostCapsType, param0Ty)) return false;
+    } else if (!isCompatibleWithHostCapsFallback(host, param0Ty)) {
+      return false;
+    }
+  }
+  const retTy = host.checker.getReturnTypeOfSignature(sig);
+  return retTy !== undefined && isValidAppMainReturnType(host, ta, retTy);
+}
+
+/** Validates that a `--mode=app` entry exports a `main` function compatible with `HostCaps` (`E2014`). */
+export function validateAppMain(
+  absEntry: string,
+  host: TsProjectHost,
+  target: BuildTarget = "node",
+): Diagnostic[] {
+  const sf = host.getSourceFile(absEntry);
+  const canonEntry = safeRealpath(absEntry);
+  const defaultRange: Range = { start: { line: 1, col: 1 }, end: { line: 1, col: 1 } };
+  if (!sf) return [];
+
+  const modSym = host.getSymbolAtLocation(sf);
+  const mainExport = modSym ? host.checker.getMemberInModuleExports(modSym, "main") : undefined;
+  const makeDiag = (message: string, range: Range = defaultRange): Diagnostic => ({
+    code: "E2014",
+    severity: "error",
+    message,
+    file: canonEntry,
+    range,
+    data: { target, mode: "app" },
+  });
+
+  if (!mainExport) {
+    return [makeDiag(`'--mode=app' requires entry file '${basename(absEntry)}' to export a 'main' function`)];
+  }
+
+  let anchorRange = defaultRange;
+  const anchorNode = mainExport.valueDeclaration?.resolve() ?? mainExport.declarations[0]?.resolve();
+  if (anchorNode && anchorNode.getSourceFile() === sf) {
+    anchorRange = rangeOfNode(sf, anchorNode);
+  }
+
+  const resolvedMain = host.resolveAliased(mainExport);
+  if ((resolvedMain.flags & SymbolFlags.Value) === 0) {
+    return [
+      makeDiag(
+        `'main' exported by '${basename(absEntry)}' must be a callable function (found type-only export)`,
+        anchorRange,
+      ),
+    ];
+  }
+
+  const mainType = host.getDeclaredSymbolType(mainExport);
+  const callSigs = mainType ? host.checker.getSignaturesOfType(mainType, SignatureKind.Call) : [];
+  if (callSigs.length === 0) {
+    return [
+      makeDiag(
+        `'main' exported by '${basename(absEntry)}' must be a callable function (found '${mainType ? host.typeToString(mainType) : "unknown"}')`,
+        anchorRange,
+      ),
+    ];
+  }
+
+  const ta = getTypeAnalyzer(host);
+  const hostCapsType = host.getHostCapsType();
+  if (callSigs.some((sig) => isValidAppMainSignature(host, ta, sig, hostCapsType))) {
+    return [];
+  }
+
+  const actualSigStr = mainType ? host.typeToString(mainType) : "unknown";
+  return [
+    makeDiag(
+      `Exported 'main' in '${basename(absEntry)}' has incompatible signature '${actualSigStr}'; expected 0..1 parameters compatible with HostCaps and return type 'void | number | Promise<void | number>'`,
+      anchorRange,
+    ),
+  ];
 }
 
 export function buildOkResult(

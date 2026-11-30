@@ -3371,9 +3371,6 @@ function buildWasmInstanceRuntime(
               render(this: unknown, out: unknown, frames: unknown): void {
                 renderBoxState(unwrapBoxThis(this), out, frames);
               },
-              free(this: unknown): void {
-                freeRtBox(unwrapBoxThis(this));
-              },
               dispose(this: unknown): void {
                 freeRtBox(unwrapBoxThis(this));
               },
@@ -3385,20 +3382,6 @@ function buildWasmInstanceRuntime(
             rtBoxMap.set(boxObj, bState);
             rtBoxFinalizer.register(boxObj, bState, bState);
             return boxObj;
-          },
-          render(box: unknown, out: unknown, frames: unknown): void {
-            const bState = typeof box === "object" && box !== null ? rtBoxMap.get(box) : undefined;
-            if (!bState || bState.kernelId !== ks.id) {
-              throwTrap("T003", "expected RtAudioBox for this kernel");
-            }
-            renderBoxState(bState, out, frames);
-          },
-          free(box: unknown): void {
-            const bState = typeof box === "object" && box !== null ? rtBoxMap.get(box) : undefined;
-            if (!bState || bState.kernelId !== ks.id) {
-              throwTrap("T003", "expected RtAudioBox for this kernel");
-            }
-            freeRtBox(bState);
           },
         };
       };

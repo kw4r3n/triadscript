@@ -563,14 +563,14 @@ export const k = rtAudioKernel(renderFn);
 
     // 3.2: renderBoxState samples > 0x3fffffff overflow guard
     const kern = inst[RT_KERNEL_SYMBOL]!("renderFn") as {
-      init(s: unknown): { render(out: Float32Array, frames: number): void; free(): void };
+      init(s: unknown): { render(out: Float32Array, frames: number): void; dispose(): void };
     };
     const stVec = inst.mkF32Vec!(alloc);
     const rtBox = kern.init(stVec);
     const hugeOut = new Float32Array(0);
     Object.defineProperty(hugeOut, "length", { value: 0x4000_0000 });
     expectTrapCode(() => rtBox.render(hugeOut, 0), "T006");
-    rtBox.free();
+    rtBox.dispose();
 
     // 3.4: SAB Ring double-unpack and post-unpack/double reclaim guards
     const pair1 = inst.makePair!(alloc);
@@ -1173,25 +1173,31 @@ export const kScalar = rtAudioKernel(renderScalar);
       const k1 = inst[RT_KERNEL_SYMBOL]!("renderVec") as {
         init(s: unknown): {
           render(out: Float32Array, frames: number): void;
-          free(): void;
           dispose(): void;
           [Symbol.dispose](): void;
         };
       };
       const k2 = inst[RT_KERNEL_SYMBOL]!("renderScalar") as {
-        init(s: unknown): { free(): void };
+        init(s: unknown): { dispose(): void; [Symbol.dispose](): void };
       };
       const b1 = k1.init(inst.mkF32Vec!(alloc));
       const b2 = k2.init(0);
+      expect("free" in k1).toBe(false);
+      expect("render" in k1).toBe(false);
+      expect("free" in b1).toBe(false);
       expectTrapCode(() => b1.render.call({}, new Float32Array(2), 1), "T003");
       expectTrapCode(() => b1.render.call(b2, new Float32Array(2), 1), "T003");
       if (isWasm) {
-        expectTrapCode(() => b1.free.call({}), "T003");
         expectTrapCode(() => b1.dispose.call({}), "T003");
         expectTrapCode(() => b1[Symbol.dispose].call({}), "T003");
       }
-      b1.free();
-      b2.free();
+      b1.dispose();
+      b2.dispose();
+      expect(inst[LIVE_ALLOCS_SYMBOL]!()).toBe(0);
+
+      const b3 = k1.init(inst.mkF32Vec!(alloc));
+      expect(inst[LIVE_ALLOCS_SYMBOL]!()).toBeGreaterThan(0);
+      b3[Symbol.dispose]();
       expect(inst[LIVE_ALLOCS_SYMBOL]!()).toBe(0);
     }
 

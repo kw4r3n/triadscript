@@ -2380,8 +2380,6 @@ function emitRtAudioKernels(mod: IrModule, reg: NapiRegistry): string {
       `static napi_value triad_rt_box_get_render_addr_${cId}(napi_env env, napi_callback_info info) { (void)info; napi_value out; napi_create_bigint_uint64(env, (uint64_t)(uintptr_t)&triad_rt_render_c_${cId}, &out); return out; }`,
       `static napi_value triad_rt_box_render_m_${cId}(napi_env env, napi_callback_info info) { return triad_rt_box_render_m_impl(env, info, ${magic0}, ${magic1}); }`,
       `static napi_value triad_rt_box_free_m_${cId}(napi_env env, napi_callback_info info) { return triad_rt_box_free_m_impl(env, info, ${magic0}, ${magic1}); }`,
-      `static napi_value triad_rt_k_render_${cId}(napi_env env, napi_callback_info info) { return triad_rt_k_render_impl(env, info, ${magic0}, ${magic1}); }`,
-      `static napi_value triad_rt_k_free_${cId}(napi_env env, napi_callback_info info) { return triad_rt_k_free_impl(env, info, ${magic0}, ${magic1}); }`,
       `static napi_value triad_rt_k_init_${cId}(napi_env env, napi_callback_info info) {`,
       "  size_t argc = 1u; napi_value argv[1]; void *raw = NULL;",
       "  napi_get_cb_info(env, info, &argc, argv, NULL, &raw);",
@@ -2417,7 +2415,7 @@ function emitRtAudioKernels(mod: IrModule, reg: NapiRegistry): string {
       "",
     );
     descEntries.push(
-      `  { ${cStringLiteral(k.id)}, ${Buffer.byteLength(k.id, "utf8")}u, ${magic0}, ${magic1}, triad_rt_render_c_${cId}, triad_rt_k_init_${cId}, triad_rt_k_render_${cId}, triad_rt_k_free_${cId} },`,
+      `  { ${cStringLiteral(k.id)}, ${Buffer.byteLength(k.id, "utf8")}u, ${magic0}, ${magic1}, triad_rt_render_c_${cId}, triad_rt_k_init_${cId} },`,
     );
   }
 
@@ -2457,9 +2455,7 @@ function emitRtAudioKernels(mod: IrModule, reg: NapiRegistry): string {
           '        { "renderCAddr", NULL, NULL, NULL, NULL, addr_val, napi_enumerable, NULL },',
           "      };",
           "      if (napi_define_properties(env, obj, 2u, kprops) != napi_ok) return NULL;",
-          '      if (!triad_napi_attach_fn(env, obj, "init", kd->init_cb, nctx) ||',
-          '          !triad_napi_attach_fn(env, obj, "render", kd->render_cb, nctx) ||',
-          '          !triad_napi_attach_fn(env, obj, "free", kd->free_cb, nctx)) return NULL;',
+          '      if (!triad_napi_attach_fn(env, obj, "init", kd->init_cb, nctx)) return NULL;',
           "      return obj;",
           "    }",
           "  }",

@@ -915,8 +915,6 @@ typedef struct TriadRtKernelDesc {
   uint64_t magic1;
   triad_rt_render_fn render_c;
   napi_callback init_cb;
-  napi_callback render_cb;
-  napi_callback free_cb;
 } TriadRtKernelDesc;
 
 static TRIAD_UNUSED void triad_rt_box_release_state(TriadRtBoxBase *box) {
@@ -1059,36 +1057,6 @@ static TRIAD_UNUSED napi_value triad_rt_box_free_m_impl(napi_env env, napi_callb
   napi_value undef; napi_get_undefined(env, &undef); return undef;
 }
 
-static TRIAD_UNUSED napi_value triad_rt_k_render_impl(napi_env env, napi_callback_info info, uint64_t m0, uint64_t m1) {
-  size_t argc = 3u; napi_value argv[3]; void *raw = NULL;
-  napi_get_cb_info(env, info, &argc, argv, NULL, &raw);
-  TriadNapiCtx *nctx = (TriadNapiCtx *)raw;
-  napi_value undef; napi_get_undefined(env, &undef);
-  TriadRtBoxBase *box = NULL;
-  if (argc < 1u || !triad_rt_unwrap_box(env, argv[0], m0, m1, &box)) {
-    triad_set_trap(&nctx->core, 3, 0, 0, "expected RtAudioBox for this kernel", NULL);
-    return triad_napi_throw_trap(env, nctx);
-  }
-  return triad_rt_render_common(env, nctx, box, argc > 1u ? argv[1] : undef, argc > 2u ? argv[2] : undef);
-}
-
-static TRIAD_UNUSED napi_value triad_rt_k_free_impl(napi_env env, napi_callback_info info, uint64_t m0, uint64_t m1) {
-  size_t argc = 1u; napi_value argv[1]; void *raw = NULL;
-  napi_get_cb_info(env, info, &argc, argv, NULL, &raw);
-  TriadNapiCtx *nctx = (TriadNapiCtx *)raw;
-  TriadRtBoxBase *box = NULL;
-  if (argc < 1u || !triad_rt_unwrap_box(env, argv[0], m0, m1, &box)) {
-    triad_set_trap(&nctx->core, 3, 0, 0, "expected RtAudioBox for this kernel", NULL);
-    return triad_napi_throw_trap(env, nctx);
-  }
-  if (box->nctx != nctx) {
-    triad_set_trap(&nctx->core, 8, 0, 0, "use of foreign RtAudioBox", NULL);
-    return triad_napi_throw_trap(env, nctx);
-  }
-  triad_rt_box_release_state(box);
-  napi_value undef; napi_get_undefined(env, &undef); return undef;
-}
-
 static TRIAD_UNUSED napi_value triad_rt_wrap_box_obj(
   napi_env env, TriadNapiCtx *nctx, TriadRtBoxBase *box,
   napi_callback get_ptr_cb, napi_callback get_raddr_cb, napi_callback render_cb, napi_callback free_cb
@@ -1105,15 +1073,14 @@ static TRIAD_UNUSED napi_value triad_rt_wrap_box_obj(
     triad_rt_box_destroy(env, box);
     return NULL;
   }
-  napi_property_descriptor bprops[6] = {
+  napi_property_descriptor bprops[5] = {
     { "boxPtr", NULL, NULL, get_ptr_cb, NULL, NULL, napi_enumerable, NULL },
     { "renderCAddr", NULL, NULL, get_raddr_cb, NULL, NULL, napi_enumerable, NULL },
-    { "free", NULL, free_cb, NULL, NULL, NULL, napi_default_method, NULL },
     { "dispose", NULL, free_cb, NULL, NULL, NULL, napi_default_method, NULL },
     { NULL, dispose_sym, free_cb, NULL, NULL, NULL, napi_default_method, NULL },
     { NULL, handle_sym, NULL, NULL, NULL, true_val, napi_default, NULL },
   };
-  if (napi_define_properties(env, obj, 6u, bprops) != napi_ok) return NULL;
+  if (napi_define_properties(env, obj, 5u, bprops) != napi_ok) return NULL;
   if (!triad_napi_attach_cb(env, obj, "render", NULL, "render", render_cb, napi_default_method, nctx)) return NULL;
   return obj;
 }

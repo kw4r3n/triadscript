@@ -222,7 +222,7 @@ export function checkTypes(
     });
   });
 
-  test("5.2, 5.3, 5.10, 5.12, 5.16: mutate handles disposed/aliased/optional writebacks, default/re-export/timeoutMs cache keys, comment scan, and RtAudioBox.free", async () => {
+  test("5.2, 5.3, 5.10, 5.12, 5.16: mutate handles disposed/aliased/optional writebacks, default/re-export/timeoutMs cache keys, comment scan, and RtAudioBox.dispose", async () => {
     const dir = makeTempDir();
     const depFile = join(dir, "dep.ts");
     const barrelFile = join(dir, "barrel.ts");
@@ -323,7 +323,7 @@ export const k = rtAudioKernel(renderAudio);
 
 export function freeBox(): number {
   const box = k.init(i32(1));
-  box.free();
+  box.dispose();
   return 42;
 }
 
@@ -359,7 +359,7 @@ test("mutate suite", (t: Test) => {
     expect(res1.baselineFailure).toBeUndefined();
     // Empty [] and string literal did NOT suppress + -> - in stringAndEmptySuppress
     expect(res1.mutants.some((m) => m.fn === "stringAndEmptySuppress" && m.op === "+ -> -")).toBe(true);
-    // box.free() must NOT get delete-stmt
+    // box.dispose() must NOT get delete-stmt
     expect(res1.mutants.some((m) => m.fn === "freeBox" && m.op === "delete-stmt")).toBe(false);
 
     // Second run with same timeoutMs hits cache

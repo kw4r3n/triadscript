@@ -639,8 +639,8 @@ export async function testCredit(
         const mod = (await import(pathToFileURL(join(outDir, "app.js")).href)) as {
           load: (o?: { forceMessagePortRing?: boolean }) => Promise<{
             exports: {
-              kern1: { init(s: number): { render(b: Float32Array, f: number): void; free(): void }; render(b: unknown, o: Float32Array, f: number): void; free(b: unknown): void };
-              kern2: { init(s: number): { render(b: Float32Array, f: number): void; free(): void } };
+              kern1: { init(s: number): { render(b: Float32Array, f: number): void; dispose(): void } };
+              kern2: { init(s: number): { render(b: Float32Array, f: number): void; dispose(): void } };
               makeVecWith(a: unknown, v: number): { dispose(): void };
               asyncRoundtrip(a: unknown, v: number, ms: number): Promise<number>;
               testCredit(a: unknown, s: unknown): Promise<{ saturatedFalse: boolean; resumedTrue: boolean; sum: number }>;
@@ -667,12 +667,16 @@ export async function testCredit(
         ]);
         expect([r1, r2]).toEqual([101, 202]);
 
-        // TriadRtBox: wrong handle type-tag -> T003; cross-instance free -> T008; colliding multi-file kernels + zero-len Float32Array!
+        // TriadRtBox: wrong handle type-tag -> T003; cross-instance render -> T008/T003; colliding multi-file kernels + zero-len Float32Array!
         const v1 = app1.exports.makeVecWith(c1.alloc, 7);
         const b1 = app1.exports.kern1.init(0.25);
         const b2 = app1.exports.kern2.init(0.25);
-        expect(() => app1.exports.kern1.render(v1, new Float32Array(2), 2)).toThrow(/T003/);
-        expect(() => app2.exports.kern1.free(b1)).toThrow(backend === "c" ? /T008/ : /T003/);
+        const b1App2 = app2.exports.kern1.init(0.25);
+        expect("free" in app1.exports.kern1).toBe(false);
+        expect("render" in app1.exports.kern1).toBe(false);
+        expect("free" in b1).toBe(false);
+        expect(() => b1.render.call(v1, new Float32Array(2), 2)).toThrow(/T003/);
+        expect(() => b1App2.render.call(b1, new Float32Array(2), 2)).toThrow(backend === "c" ? /T008/ : /T003/);
         const o1 = new Float32Array(2);
         const o2 = new Float32Array(2);
         b1.render(o1, 2);
@@ -680,8 +684,9 @@ export async function testCredit(
         b1.render(new Float32Array(0), 0);
         expect(Array.from(o1)).toEqual([0.25, 0.25]);
         expect(Array.from(o2)).toEqual([0.5, 0.5]);
-        b1.free();
-        b2.free();
+        b1.dispose();
+        b2.dispose();
+        b1App2.dispose();
         v1.dispose();
 
         if (backend === "wasm") {
@@ -1699,7 +1704,7 @@ test("cCall immediately unwinds on synchronous cfn trap, leaves Mut untouched, a
     }
   }, 30_000);
 
-  test("13. RtAudioBox kernel.free idempotency (--backend=both), C codegen hardening checks, and TSan stress for concurrent renderC/free & bus registry", async () => {
+  test("13. RtAudioBox dispose / Symbol.dispose idempotency (--backend=both), C codegen hardening checks, and TSan stress for concurrent renderC/dispose & bus registry", async () => {
     const dir = mkdtempSync(join(tmpdir(), "triad-3reg-rtbox-"));
     try {
       const file = join(dir, "rtbox_idem.ts");
@@ -1731,24 +1736,33 @@ function renderTrapOob(st: Mut<Vec<f32>>, out: Mut<Slice<f32>>, frames: usize): 
 const gainK = rtAudioKernel(renderGain);
 const trapK = rtAudioKernel(renderTrapOob);
 
-test("kernel.free idempotency matches across C and Wasm, render after free traps T008, and RT trap silences output", (t: Test) => {
+test("dispose and Symbol.dispose idempotency match across C and Wasm, render after dispose traps T008, and RT trap silences output", (t: Test) => {
   const alloc = t.alloc();
   const out = new Float32Array(4);
 
-  // kernel.free twice
+  // box.dispose twice
   const b1 = gainK.init(mkState(alloc));
-  gainK.render(b1, out, usize(4));
+  b1.render(out, usize(4));
   t.eq(out[0], 0.5);
-  gainK.free(b1);
-  gainK.free(b1);
+  b1.dispose();
+  b1.dispose();
   t.traps("T008", () => { b1.render(out, usize(4)); });
-  t.traps("T008", () => { gainK.render(b1, out, usize(4)); });
 
-  // box.free then kernel.free
+  // box[Symbol.dispose]() then box.dispose()
   const b2 = gainK.init(mkState(alloc));
-  b2.free();
-  gainK.free(b2);
+  b2[Symbol.dispose]();
+  b2.dispose();
   t.traps("T008", () => { b2.render(out, usize(4)); });
+
+  // using box = kernel.init(...) releases on scope exit
+  t.eq(t.allocStats().liveAllocs, 0);
+  {
+    using bUsing = gainK.init(mkState(alloc));
+    bUsing.render(out, usize(4));
+    t.eq(out[0], 0.5);
+    t.ok(t.allocStats().liveAllocs > 0);
+  }
+  t.eq(t.allocStats().liveAllocs, 0);
 
   // RT OOB trap silences output
   out.fill(1.0);
@@ -1786,6 +1800,9 @@ test("kernel.free idempotency matches across C and Wasm, render after free traps
       expect(napiC.slice(rtEnterStart, rtEnterEnd)).not.toContain("triad_ctx_init_stack_limit(");
       expect(napiC).toContain('triad_napi_attach_fn(env, obj, "init", kd->init_cb, nctx)');
       expect(napiC).toContain('triad_napi_attach_cb(env, obj, "render", NULL, "render"');
+      expect(napiC).not.toContain('triad_napi_attach_fn(env, obj, "render"');
+      expect(napiC).not.toContain('triad_napi_attach_fn(env, obj, "free"');
+      expect(napiC).not.toContain('{ "free",');
 
       // Standalone ThreadSanitizer test: concurrent TriadTrapBus create/release/publish (TLS == NULL)
       // AND concurrent TriadRtBox rt_state renderC / release_state race stress!
@@ -3015,7 +3032,7 @@ export const toneK = rtAudioKernel(renderTone);
       const toneKid = capp.exports.toneK.id;
       await capp.stop();
 
-      // 6d. P0 #2: Forced --expose-gc survival of RtAudioKernel, detached callbacks, and freed RtAudioBox after inst GC
+      // 6d. P0 #2: Forced --expose-gc survival of RtAudioKernel, detached callbacks, and disposed RtAudioBox after inst GC
       const gcScript = `
 import { createRequire } from "node:module";
 import * as core from ${JSON.stringify(pathToFileURL(corePath).href)};
@@ -3024,11 +3041,11 @@ let inst = addon.createInstance({ trap: core.trap });
 let kernel = inst[Symbol.for("triad.rtKernel")](${JSON.stringify(toneKid)});
 const boxAlive = kernel.init(inst.mkF32Vec(0));
 const boxFreed = kernel.init(inst.mkF32Vec(0));
-boxFreed.free();
+if ("free" in kernel || "render" in kernel || "free" in boxAlive) throw new Error("unexpected legacy RT method");
+boxFreed.dispose();
 const detachedInit = kernel.init;
-const detachedRender = kernel.render;
-const detachedFree = kernel.free;
 const detachedBoxRender = boxAlive.render;
+const detachedBoxDispose = boxAlive.dispose;
 const extraVec = inst.mkF32Vec(0);
 inst = null;
 kernel = null;
@@ -3042,19 +3059,16 @@ if (out[0] !== 0.5) throw new Error("bad render 1");
 out.fill(0);
 detachedBoxRender.call(boxAlive, out, 4);
 if (out[0] !== 0.5) throw new Error("bad render 2");
-out.fill(0);
-detachedRender(boxAlive, out, 4);
-if (out[0] !== 0.5) throw new Error("bad render 3");
 let freedTrapped = false;
 try { boxFreed.render(out, 4); } catch (e) { freedTrapped = /T008/.test(String(e)); }
 if (!freedTrapped) throw new Error("freed box did not trap T008");
 const boxNew = detachedInit(extraVec);
 out.fill(0);
 boxNew.render(out, 4);
-if (out[0] !== 0.5) throw new Error("bad render 4");
-detachedFree(boxNew);
-detachedFree(boxAlive);
-detachedFree(boxAlive);
+if (out[0] !== 0.5) throw new Error("bad render 3");
+boxNew.dispose();
+detachedBoxDispose.call(boxAlive);
+detachedBoxDispose.call(boxAlive);
 console.log("EXPOSE_GC_RTBOX_OK");
 `;
       const gcScriptPath = join(dir, "gc_rtbox_check.mjs");

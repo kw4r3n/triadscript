@@ -114,7 +114,7 @@ function renderBrowserWorkletEntry(wasmRtEntry: string, wasmSchemaJson: string):
     '    if (!msg || typeof msg !== "object") return;',
     "    if (msg.__triadWorkletClose) {",
     "      this._closed = true;",
-    "      if (this._box) { this._box.free(); this._box = null; }",
+    "      if (this._box) { this._box.dispose(); this._box = null; }",
     "      if (this._inst) { unregisterActiveNativeInstance(this._inst); this._inst = null; }",
     "      return;",
     "    }",

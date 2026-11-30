@@ -177,7 +177,7 @@ test("t.alloc(), custom fake capability, and isolateWithAlloc work cleanly", asy
     try {
       const cfg = writeProjectConfig(dir);
 
-      // H2: conditional, comma, satisfies, Symbol.dispose on Ref, RtAudioBox.free/render on Ref
+      // H2: conditional, comma, satisfies, Symbol.dispose on Ref, RtAudioBox.dispose/render on Ref
       const h2File = join(dir, "h2.ts");
       writeFileSync(
         h2File,
@@ -203,10 +203,10 @@ export function badH2(
   (p satisfies Vec<i32>).push(3 as i32);
   // (d) Symbol.dispose on Ref<Vec>
   p[Symbol.dispose]();
-  // (e) Ref<RtAudioBox>.free() / .render()
+  // (e) Ref<RtAudioBox>.dispose() / .render()
   const out = new Float32Array(4);
   box.render(out, 4);
-  box.free();
+  box.dispose();
   return { a, b, c };
 }
 `,

@@ -1,9 +1,17 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
-import { checkFile, clearHeaderCheckCache, runTestFile } from "../src/index.ts";
+import {
+  BUNDLED_CORE_ENTRY,
+  checkFile,
+  clearHeaderCheckCache,
+  emitNodeAddonC,
+  lowerFileToIr,
+  runTestFile,
+} from "../src/index.ts";
+import { REPO_ROOT, writeStrictConfig } from "./helpers.ts";
 
 const C_LIB_HEADER_CLEAN = `#ifndef TRIAD3D_H
 #define TRIAD3D_H
@@ -133,12 +141,16 @@ export function renderGain(cfg: GainCfg, out: Mut<Slice<f32>>, frames: usize): v
 
       writeFileSync(
         join(dir, "wrong_box.mjs"),
-        `export function callWrongRender(k, box, out, frames) { return k.render(box, out, frames); }\n`,
+        `export function callWrongRender(targetBox, wrongBox, out, frames) { return targetBox.render.call(wrongBox, out, frames); }
+export function hasLegacyProp(obj, key) { return obj !== null && typeof obj === "object" && key in obj; }
+`,
         "utf8",
       );
       writeFileSync(
         join(dir, "wrong_box.d.mts"),
-        `export function callWrongRender(k: unknown, box: unknown, out: Float32Array, frames: number): void;\n`,
+        `export function callWrongRender(targetBox: unknown, wrongBox: unknown, out: Float32Array, frames: number): void;
+export function hasLegacyProp(obj: unknown, key: string): boolean;
+`,
         "utf8",
       );
 
@@ -160,7 +172,7 @@ export function renderGain(cfg: GainCfg, out: Mut<Slice<f32>>, frames: usize): v
   type Test,
 } from "@triad/core";
 import { renderGain, type GainCfg } from "./dsp.ts";
-import { callWrongRender } from "./wrong_box.mjs";
+import { callWrongRender, hasLegacyProp } from "./wrong_box.mjs";
 
 type SynthState = {
   level: f32;
@@ -213,12 +225,16 @@ test("Mut<OwnedStruct> kernel with RingRx, by-value Copy cross-file kernel, and 
     void state.level;
   });
 
+  t.eq(hasLegacyProp(box, "free"), false);
+  t.eq(hasLegacyProp(synthKernel, "free"), false);
+  t.eq(hasLegacyProp(synthKernel, "render"), false);
+
   const out = new Float32Array(4);
   box.render(out, usize(4));
   t.eq(Array.from(out), [0.25, 0.25, 0.25, 0.25]);
 
   t.eq(_tx.push(f32(0.75)), true);
-  synthKernel.render(box, out, usize(4));
+  box.render(out, usize(4));
   t.eq(Array.from(out), [0.75, 0.75, 0.75, 0.75]);
 
   const backing = new Float32Array([9.0, 9.0, 1.0, 2.0, 3.0, 4.0, 9.0, 9.0]);
@@ -228,14 +244,25 @@ test("Mut<OwnedStruct> kernel with RingRx, by-value Copy cross-file kernel, and 
   t.eq(Array.from(backing), [9.0, 9.0, 0.5, 1.0, 1.5, 2.0, 9.0, 9.0]);
 
   t.traps("T003", () => {
-    callWrongRender(gainKernel, box, out, usize(4));
+    callWrongRender(gBox, box, out, usize(4));
   });
 
-  synthKernel.free(box);
-  box.free();
+  box.dispose();
+  box.dispose();
   t.traps("T008", () => {
     box.render(out, usize(4));
   });
+
+  const beforeUsing = t.allocStats().liveAllocs;
+  {
+    const { tx: uTx, state: uState } = makeSynthBundle(alloc);
+    using _uTx = uTx;
+    using uBox = synthKernel.init(uState);
+    uBox.render(out, usize(4));
+    t.eq(Array.from(out), [0.25, 0.25, 0.25, 0.25]);
+    t.ok(t.allocStats().liveAllocs > beforeUsing);
+  }
+  t.eq(t.allocStats().liveAllocs, beforeUsing);
 });
 
 test("RT trap zero-fills output buffer (silence) and latches silence on subsequent renders", (t: Test) => {
@@ -516,6 +543,122 @@ export function checkAll(): void {
       const e2013 = res.diagnostics.filter((d) => d.code === "E2013");
       // arrow, nestedRt, managed, strict, unsafeRt, genericRt, badRefState, badArenaBufState, badPtrState, badCHandleState, badCallInsideStrict = >= 11
       expect(e2013.length).toBeGreaterThanOrEqual(11);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("4. Unified RT disposal & HostCaps.audioWorklet type surface (types: [] + exactOptionalPropertyTypes) and zero -Wunused-function in C", () => {
+    const dir = mkdtempSync(join(tmpdir(), "triad-5b1a-types-"));
+    try {
+      const tscBin = join(REPO_ROOT, "node_modules/.bin/tsc");
+      const cfg = writeStrictConfig(dir, {
+        paths: { "@triad/core": [BUNDLED_CORE_ENTRY] },
+      });
+
+      const okFile = join(dir, "ok.ts");
+      writeFileSync(
+        okFile,
+        `import {
+  Resource,
+  f32,
+  rtAudioKernel,
+  usize,
+  type HostCaps,
+  type Mut,
+  type RtAudioBox,
+  type RtAudioKernel,
+  type RtAudioWorkletHost,
+  type RtAudioWorkletNodeHandle,
+  type RtAudioWorkletOptions,
+  type Slice,
+} from "@triad/core";
+
+function renderTone(st: f32, out: Mut<Slice<f32>>, frames: usize): void {
+  "use rt";
+  for (let i: usize = 0; i < frames; i += 1) {
+    out.set(i, st);
+  }
+}
+
+export const toneKernel: RtAudioKernel<f32> = rtAudioKernel(renderTone);
+
+export async function runHost(host: HostCaps, audioCtx: unknown, dest: unknown): Promise<void> {
+  using box: RtAudioBox<f32> = toneKernel.init(f32(0.25));
+  box.render(new Float32Array(4), usize(4));
+  box.dispose();
+
+  using _res: Resource<number> = Resource.own(1, (_v) => {});
+
+  const worklet: RtAudioWorkletHost | undefined = host.audioWorklet;
+  if (worklet !== undefined) {
+    const opts: RtAudioWorkletOptions = {
+      numberOfInputs: 0,
+      numberOfOutputs: 1,
+      outputChannelCount: [2],
+      channelCount: 2,
+      channelCountMode: "explicit",
+      channelInterpretation: "speakers",
+      processorOptions: { gain: 0.5 },
+    };
+    const node: RtAudioWorkletNodeHandle = await worklet.createWorkletNode(audioCtx, toneKernel, f32(0.5), opts);
+    node.connect(dest);
+    node.port.postMessage({ ping: true });
+    node.disconnect();
+    worklet.closeWorkletNode?.(node);
+  }
+}
+`,
+        "utf8",
+      );
+      expect(() =>
+        execFileSync(tscBin, ["-p", cfg, "--noEmit"], { stdio: "pipe" }),
+      ).not.toThrow();
+
+      // Verify legacy methods & Resource.dispose are rejected by tsc.
+      const badFile = join(dir, "bad.ts");
+      writeFileSync(
+        badFile,
+        `import { Resource, type RtAudioBox, type RtAudioKernel } from "@triad/core";
+
+export function badLegacy(k: RtAudioKernel<number>, box: RtAudioBox<number>, r: Resource<number>): void {
+  box.free();
+  k.render(box, new Float32Array(4), 4);
+  k.free(box);
+  r.dispose();
+}
+`,
+        "utf8",
+      );
+      let tscErr = "";
+      try {
+        execFileSync(tscBin, ["-p", cfg, "--noEmit"], { stdio: "pipe" });
+        expect.unreachable("expected tsc to reject removed RT/Resource methods");
+      } catch (e) {
+        tscErr = (e as { stdout?: Buffer; stderr?: Buffer }).stdout?.toString() ?? "";
+      }
+      expect(tscErr).toContain("Property 'free' does not exist on type 'RtAudioBox<number>'");
+      expect(tscErr).toContain("Property 'render' does not exist on type 'RtAudioKernel<number>'");
+      expect(tscErr).toContain("Property 'free' does not exist on type 'RtAudioKernel<number>'");
+      expect(tscErr).toContain("Property 'dispose' does not exist on type 'Resource<number>'");
+
+      // Verify C codegen compiles with zero -Wunused-function warnings.
+      const lowered = lowerFileToIr(okFile);
+      expect(lowered.diagnostics).toEqual([]);
+      const cSrc = emitNodeAddonC(lowered.ir!);
+      const cPath = join(dir, "rt_warn_check.c");
+      const soPath = join(dir, "rt_warn_check.node");
+      writeFileSync(cPath, cSrc, "utf8");
+      const nodeInc = resolve(process.execPath, "../../include/node");
+      if (existsSync(join(nodeInc, "node_api.h"))) {
+        expect(() =>
+          execFileSync(
+            process.env.CC || "cc",
+            ["-std=gnu11", "-O2", "-shared", "-fPIC", "-Wunused-function", "-Werror=unused-function", `-I${nodeInc}`, cPath, "-o", soPath, "-lm", "-pthread"],
+            { stdio: "pipe" },
+          ),
+        ).not.toThrow();
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
