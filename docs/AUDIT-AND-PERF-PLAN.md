@@ -1,7 +1,7 @@
 # TriadScript 保守簡素化（Ponytail 監査）＆高速化計画
 
 作成日: 2026-11-30  
-ステータス: **Phase 1–2 完了（Phase 1: `84526bf..d0ea7a2`、Phase 2: `2aa455b..1a6a62e`）／Phase 3 未着手**  
+ステータス: **Phase 1–3 全件完了（Phase 1: `84526bf..d0ea7a2`、Phase 2: `2aa455b..1a6a62e`、Phase 3: `cda832a..d486b17`）**  
 親ドキュメント: [DESIGN-v0.md](DESIGN-v0.md) / [REFACTOR-PLAN.md](REFACTOR-PLAN.md) / [STAGE5-DESIGN.md](STAGE5-DESIGN.md) / [AGENTS.md](../AGENTS.md)
 
 本書は、Stage 5 完了後の全コードベース（`packages/` 全域 **79,524 LOC** および `bench/workloads/`）に対する読み取り専用 `/ponytail-audit` スウォーム（8 スライス並列監査＋横断検証 `#1–#20`）と、別 AI レビュー（`A1–C28`）の照合・実コード検証結果を統合した保守簡素化（重複・極端なエッジケース削除）および高速化（生成 C/Wasm ランタイム・コンパイラ双方）の実施計画です。
@@ -254,22 +254,22 @@
 | --- | --- | --- |
 | **Phase 1: 必須バグ修正＋即効・無リスク高速化**（**完了** `84526bf..d0ea7a2`） | ・Must fix **#1〜#10** 全件<br>・`#11` 核心（`checkIsTriadCorePath` キャッシュ先行、`host.checker` 7 メソッドメモ化、`B14` `discoverBundledTriadPackages` メモ化、`B17` 型キー `WeakMap`、`B21` MCP `collectGraphSafe` 廃止）<br>・`#12` 核心（Phase 1 `reason-unknown` 削除、リテラル整数キャスト畳み込み、`opts.solver` 渡し）<br>・`A5` borrow `<=1` fast-path、`B9` CLI lazy import、`B16` `mutate` 逆引き Map、`B18` `ir-lower` `Map` 化 & `emit-c-core` 1 パス化 | ・**完了（6 commits: `84526bf..d0ea7a2`）**。C11 UB・`--release` 誤証明・健全性穴・`O(2^d)` emit・キャッシュ破損を解消し、Frontend / SMT / CLI 起動の即効高速化を回収。 |
 | **Phase 2: コード大掃除・重複/dead code 削減**（**完了** `2aa455b..1a6a62e`） | ・`#17` コンパイラ内部整理（`pkg-resolve` `createScanner` 置換、`strict-ir`/`emit-test`/`backends`/`ir-prover`/`overlay`/`build-cli` 重複・dead・Tier 2 `switch` fallthrough 残骸削除）<br>・`#18` `@triad/*` 統合＋非オーディオ `triad-worklet.js` `-92 KB` 出力停止<br>・`#19` `overlay-any.ts` 積極簡素化＋再帰サイクル修正、非サンドボックス算出キー `forAll` 削除<br>・`C27` `wasm.ts` 削除＋過剰 `export` 整理、`A2` `_create`/`_filled_zero` 重複統合、Wasm 19 getter→`triad_wasm_ctx_ptr()` 先行統合、`C28` `docs/mbt-overview.html` 削除 | ・**完了（9 code commits `2aa455b..1a6a62e` + docs commit）**。<br>・実測削減: `packages/` 純減 **`-2,024 LOC`**（本番 `packages/*/src/` **`-2,221 LOC`** `+3,123/-5,344`、テスト `+197 LOC`）＋ `docs/mbt-overview.html` **`-2,384 行`**。<br>・[emit-c-wasm.test.ts](../packages/compiler/test/emit-c-wasm.test.ts#L1343-L1375) の循環依存・隔離テスト含む全スイートパス。 |
-| **Phase 3: ランタイム・ビルド本格高速化＋仕上げ**（未着手） | ・`#13`＋`A1`＋`A4` Wasm `triad_realloc` インプレース化、直接サンク、共有 scratch、`memcpy`/`memset` ワード化（`triad_wasm_ctx_ptr()` は Phase 2 で完了済）<br>・`#14`＋`A6`（予算フラグのみ）＋`A7` C `restrict`・直接分岐、`for` 正規化、コールド N-API `-O1`（＋`clang` 任意）<br>・`#15` `detmath` 6.4×、UTF-8 ネイティブ化、SDL 高水位テクスチャ<br>・`#16`＋`B10`（任意）並列 `mutate`、単発 `headercheck`、複数ターゲット共有<br>・`#19–#20` 仕上げ（大ヘッダキャッシュ・構造分割は要否再評価） | ・`bench/workloads`（C / Wasm / `synth-pad` / `m`）の定量ベンチマークを前後比較で測定。<br>・`emit-c-asan`（ASan+UBSan+LSan）および `--backend=both` 差動テストで 0 リーク・0 UB・全パリティを確認。 |
+| **Phase 3: ランタイム・ビルド本格高速化＋仕上げ**（**完了** `cda832a..d486b17`） | ・`#13`＋`A1`＋`A3`＋`A4` Wasm `triad_realloc` インプレース拡張、`triad_heap_end_bytes` キャッシュ、ワード化 `memcpy`/`memmove`/`memset`、直接サンク、`scratchInUse` 共有 scratch、Worklet `_initializing`・`scratchView` キャッシュ（`cda832a`）<br>・`#14`＋`A6`（Option A 単一分岐）＋`A7`＋`#19` C11 `TriadCtx *restrict`・安全 `!fn.unsafe` スライス `restrict`・`bool` 返却 `vec_push`・inline `drop`/`slice_fill`・`for` 正規化・N-API 軽量化＆コールド `-O1` グルー・C `RtAudioBox.dispose` `T003` パリティ（`d420d31`, `d486b17`）<br>・`#11`＋`#16`＋`#20` File Split Option 1（`managed-spawn-rt.ts`・`query.ts`・`ast-utils.ts`）・フロントエンド IPC バッチ＆キャッシュ・単発 `headercheck`（`41d4ab8`）<br>・`#12`＋`B15`＋`B10`＋`#20` 定数右シフト SMT・`WeakMap` ＆ dirty-only `trapFreeFns`・`proveFiles`・大型 C ヘッダ stat キャッシュ（`9fbbe1e`, `08b9ae2`）<br>・`#16`＋`B10`＋`#20` `--backend=both` 共有ステージング＆`Promise.all`・dev `-O1` テスト・遅延 `resetInstance`/`sanitizeCloneable`・`runTestFiles`/`mutateFiles`（`c044956`）<br>・`#15`＋`#19` `detmath` fdlibm `expm1`/べき乗比較/逆数乗算、HTTP ネイティブ UTF-8、SDL 高水位テクスチャ＆スタック `drawText`、`createNodeNet` `Trap` ソケット破棄（`d7b9211`） | ・**完了（8 code commits `cda832a..d486b17`）**。<br>・`pnpm bench:workloads` 実測（対 `27fb76e` ベースライン）：<br>  - Wasm `--release`: `call_slice_small` **`279.0 → 67.0 ns`（4.16×）**、`call_scalar` **`123.5 → 41.0 ns`（3.01×）**、`push_grow` **`3.75 → 1.90 ns`（1.97×）**、`alloc_small` **`56.0 → 45.0 ns`（-19.6%）**、`t3` **`172.0 → 166.0 ms`（0.96× Rust）**<br>  - C `--release`: `alloc_small` **`17.0 → 13.0 ns`（-23.5%）**、`push_grow` **`0.85 → 0.75 ns`**、`call_scalar` **`56.5 → 45.5 ns`（-19.5%）**、`call_slice_small` **`192.0 → 164.0 ns`（-14.6%）**、`t2` **`71.0 → 65.0 ms`（1.01× Rust）**、`t4` **`41.0 → 37.0 ms`（-9.8%）**、`t5` **`68.0 → 60.0 ms`（0.92× Rust）**<br>  - `node bench/workloads/run.ts --quick` 全チェックサム一致（exit 0）、`triad prove --strict --all examples/synth-pad/dsp.ts` 57/57 全件証明。 |
 
 ---
 
-## 7. 設計・方針メモ（確定済み / Phase 3 継続検討）
+## 7. 設計・方針メモ（全件確定・実施済み）
 
-1. **`A6`: `--release` でも `live_allocs` 等 5 カウンタを維持するか**（Phase 3 対象）
-   - *既定案*: `budget_forbid_alloc`/`budget_total_limit`/`budget_live_limit` の 3 分岐のみ単一フラグ `budget_active` にまとめ、5 カウンタは `--release` でも維持して `Memory.stats()`・リーク検査契約を壊さない。
+1. **`A6`: `--release` 確保会計** — **確定・実施済み（Phase 3: Option A）**
+   - `triad_ctx_check_budget_realloc` の 3 分岐を単一高速分岐 `TRIAD_LIKELY(!ctx->budget_forbid_alloc && (ctx->budget_total_limit & ctx->budget_live_limit) < 0)` に統合し、5 カウンタは `--release` でも無条件維持（`stage3-0.test.ts`・`mbt/asan-replay.ts` および `withAllocBudget` 境界越え確保の健全性のため Option B は不採用）。
 2. **`C28`: `docs/mbt-overview.html`（2,384 行）の扱い** — **確定・実施済み（Phase 2）**
    - コード・テストからの参照ゼロのためリポジトリから削除（`-2,384 行`）。
-3. **`#19`: `overlay-any.ts` 簡素化および非サンドボックス算出キー `forAll` 整理** — **確定・実施済み（Phase 2）**
-   - 積極簡素化案を採用：再帰型サイクル修正＋空短絡＋重複抑止テスト 3 件緩和（`overlay-any.ts` / `type-analysis.ts` 大幅削減）および算出キー `forAll` 静的追跡削除（`shortcut:` 明記、実行時 `T006` へ委譲）。なお `managed-ownership.ts` / `type-analysis.ts` のファイル分割は保留（Phase 2 では未分割）。
-4. **`B19` / `#16`: `test --backend=both` の並列化**（Phase 3 対象）
-   - ステージング（managed JS 生成・`core`/`std` コピー）の共有は確定として、C と Wasm の実行自体を直列に保つ（安全側）か、`Promise.all` で並列化するか。
-5. **`#14`: C コンパイラの `clang` 優先フォールバック**（Phase 3 対象）
-   - コールド N-API `#pragma GCC optimize("O1")`＋dev テスト `optimize: "O1"` を先行させ、`CC` 未設定時に `clang` を自動優先するかをベンチ結果と環境互換性を見て判断する。
+3. **`#19` / `#20`: `overlay-any.ts` 簡素化・算出キー `forAll`・巨大ファイル分割** — **確定・実施済み（Phase 2–3）**
+   - Phase 2 で積極簡素化＋算出キー `forAll` 削除を実施。Phase 3 で File Split Option 1（`managed-ownership.ts` → `managed-spawn-rt.ts`、`type-analysis.ts` → `query.ts`、`getSourceFileOf` → `ast-utils.ts`）を循環依存ゼロで実施。
+4. **`B19` / `#16`: `test --backend=both` 並列化および `mutate` 単一ワーカー** — **確定・実施済み（Phase 3）**
+   - `--backend=both` は親 `tmpDir` 共有ステージング＋`Promise.all` で C/Wasm を並列実行。`mutate` は単一ワーカー＋遅延 `resetInstance()` を維持（複数ワーカー分割は見送り）。
+5. **`#14`: コールド N-API ビルド最適化と `CC` 既定値** — **確定・実施済み（Phase 3: Option A）**
+   - コールド N-API グルーへの `#pragma GCC optimize("O1")` と dev `triad test` の `optimize: "O1"` を採用。`native.ts` の既定 `CC`（`cc`）は環境互換性のため変更しない。
 
 ---
 
@@ -280,4 +280,4 @@
 - `--backend=both` 差動テストおよび `emit-c-asan`（ASan + UBSan + LSan）がリーク・UB ゼロでパス。
 - `pnpm bench:workloads`（および `node bench/workloads/run.ts --quick`）で C / Wasm の速度回帰がないこと（Phase 3 で目標改善を確認）。
 
-*(Phase 1–2 検証済み範囲: `pnpm run typecheck`, `pnpm run typecheck:sample`, `pnpm test` フルスイート（`emit-c-wasm`, `stage2c-diff`, `emit-c-asan`, `stage5b2-sdl`, `stage5b-browser-app` 含む）全件パス。未確認: ネイティブ `z3`/`cvc5` バイナリ（`z3-wasm` で検証）・実機 GUI/オーディオ再生。)*
+*(Phase 1–3 検証済み範囲: `pnpm run typecheck`, `pnpm run typecheck:sample`, `pnpm test` フルスイート **49/49 files・517/517 tests**（`emit-c-wasm`, `stage2c-diff`, `emit-c-asan`, `mbt-state-machines`, `stage5b2-sdl`, `stage5b2-audio-sdl`, `stage5b2-synth-pad`, `stage5b-browser-app`, `stage5c2-bench-smoke` 含む）全件パス、`node bench/workloads/run.ts --quick` & `pnpm bench:workloads` 全チェックサム一致・大幅高速化確認、`triad prove --strict --all examples/synth-pad/dsp.ts` 57/57 証明。未確認: ネイティブ `z3`/`cvc5` バイナリ（`z3-wasm` で検証）・実機 GUI/オーディオ再生。)*
