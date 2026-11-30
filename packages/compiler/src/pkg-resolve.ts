@@ -412,27 +412,36 @@ function hasInstalledPackage(startDir: string, pkgName: string): boolean {
 }
 
 /**
- * Resolves an external bare package specifier (`spec`) from `fromDir`.
+ * Resolves an external bare package specifier (`spec`) from `fromDir` (and optional `fallbackFromDir`).
  * Walks up `node_modules/<pkgName>` first, then falls back to bundled sibling `@kw4r3n/triad-*` packages.
  */
 export function resolveExternalPackageEntry(
   spec: string,
   fromDir: string,
   kind: "runtime" | "types" = "runtime",
+  fallbackFromDir?: string,
 ): string | undefined {
   const parsed = parseBarePackageSpecifier(spec);
   if (!parsed) return undefined;
   const { pkgName, subPath } = parsed;
 
-  const installed = walkAncestorNodeModules<string | null>(fromDir, pkgName, (pkgDir) => {
-    const hit =
-      kind === "types"
-        ? resolvePackageTypesEntryFile(pkgDir, subPath)
-        : resolvePackageEntryFile(pkgDir, subPath);
-    if (hit) return hit;
-    return existsSync(join(pkgDir, "package.json")) ? null : undefined;
-  });
+  const findInstalled = (dir: string): string | null | undefined =>
+    walkAncestorNodeModules<string | null>(dir, pkgName, (pkgDir) => {
+      const hit =
+        kind === "types"
+          ? resolvePackageTypesEntryFile(pkgDir, subPath)
+          : resolvePackageEntryFile(pkgDir, subPath);
+      if (hit) return hit;
+      return existsSync(join(pkgDir, "package.json")) ? null : undefined;
+    });
+
+  const installed = findInstalled(fromDir);
   if (installed !== undefined) return installed ?? undefined;
+
+  if (fallbackFromDir && resolve(fallbackFromDir) !== resolve(fromDir)) {
+    const fallbackInstalled = findInstalled(fallbackFromDir);
+    if (fallbackInstalled !== undefined) return fallbackInstalled ?? undefined;
+  }
 
   for (const bundled of discoverBundledTriadPackages()) {
     if (bundled.pkgName !== pkgName) continue;

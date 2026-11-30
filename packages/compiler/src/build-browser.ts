@@ -15,6 +15,7 @@ import {
   installBuildOutputs,
   renderBuiltWorkerBootstrap,
   renderWorkerRuntimeExportLines,
+  resolveBuiltTriadPackageEntry,
   runWithBuildTempDir,
   stageWasmArtifact,
   type BuildProjectOptions,
@@ -23,7 +24,7 @@ import {
 import { buildNodeLibrary } from "./build-node.ts";
 import { dedupeDiagnostics, type Diagnostic } from "./diagnostics.ts";
 import { collectModuleSpecifiers } from "./emit-managed.ts";
-import { resolveExternalPackageEntry, safeRealpath } from "./ts-host.ts";
+import { safeRealpath } from "./ts-host.ts";
 
 function renderBrowserSpawnHelper(): string {
   return [
@@ -710,7 +711,7 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
                   ? coreInternalEntry
                   : args.path === "@kw4r3n/triad-std"
                     ? stdEntry
-                    : resolveExternalPackageEntry(args.path, rootDir, "runtime");
+                    : resolveBuiltTriadPackageEntry(args.path, args.resolveDir, tmpDir, rootDir);
             if (resolved && existsSync(resolved)) {
               resolvedTriadDirs.add(dirname(resolved));
               return { path: resolved };

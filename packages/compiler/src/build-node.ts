@@ -12,6 +12,7 @@ import {
   installBuildOutputs,
   renderBuiltWorkerBootstrap,
   renderWorkerRuntimeExportLines,
+  resolveBuiltTriadPackageEntry,
   runWithBuildTempDir,
   stageWasmArtifact,
   type BuildBackend,
@@ -22,7 +23,6 @@ import {
 } from "./build-common.ts";
 import { emitNodeAddonC } from "./emit-c-napi.ts";
 import { buildNativeAddon } from "./native.ts";
-import { resolveExternalPackageEntry } from "./ts-host.ts";
 
 export {
   emitBuildManagedGraph,
@@ -234,7 +234,7 @@ export async function buildNodeLibrary(opts: BuildProjectOptions): Promise<Build
             if (args.path === "@kw4r3n/triad-core/internal") return { path: coreInternalEntry };
             if (args.path.startsWith("node:")) return { path: args.path, external: true };
             if (args.path.startsWith("@kw4r3n/triad-")) {
-              const resolved = resolveExternalPackageEntry(args.path, rootDir, "runtime");
+              const resolved = resolveBuiltTriadPackageEntry(args.path, args.resolveDir, tmpDir, rootDir);
               if (resolved && existsSync(resolved)) return { path: resolved };
             }
             // External npm packages stay external per Decision 12.

@@ -47,10 +47,11 @@ pnpm run triad -- mcp
 
 ### 外部プロジェクトでのセットアップ
 
-1. GitHub Packages から取得できるよう、プロジェクト（または `~/.npmrc`）にスコープのレジストリを設定します（将来 npmjs へ移行した後はこの行を削除するだけです）。
+1. GitHub Packages は public パッケージの取得にも認証が必要なため、`~/.npmrc` に `read:packages` 権限付きの PAT とレジストリ設定を記載します（トークンをプロジェクトの `.npmrc` へコミットしないこと。将来 npmjs へ移行した後はこれらを削除するだけです）。
 
 ```ini
 @kw4r3n:registry=https://npm.pkg.github.com
+//npm.pkg.github.com/:_authToken=<GitHub PAT (read:packages)>
 ```
 
 2. パッケージをインストールし、`triad init` で `tsconfig.json` / `main.ts` / `package.json`（任意で `--mcp` で `.mcp.json`）を生成します。
@@ -59,6 +60,7 @@ pnpm run triad -- mcp
 pnpm add @kw4r3n/triad-core @kw4r3n/triad-std
 pnpm add -D @kw4r3n/triad-compiler typescript
 # pnpm v10+ で esbuild のビルドスクリプト確認が出た場合は `pnpm approve-builds`（または pnpm-workspace.yaml の allowBuilds.esbuild: true）
+# 注: `triad init` は既存の package.json / .npmrc をスキップします。`pnpm add` 後に scripts 等も初期化したい場合は `--force` を付けて実行してください
 pnpm exec triad init --mcp
 pnpm run typecheck
 pnpm run check
@@ -85,4 +87,5 @@ pnpm -r publish --access public   # publishConfig.registry=https://npm.pkg.githu
 - [docs/DESIGN-v0.md](docs/DESIGN-v0.md) — `szigyr` v1 の棚卸し総括、TriadScript v0 の設計方針・アーキテクチャ・資産移植台帳・ロードマップ
 - [docs/REFACTOR-PLAN.md](docs/REFACTOR-PLAN.md) — Stage 4.5 剪定・バグ修正・構造統合計画（完了済み）
 - [docs/STAGE5-DESIGN.md](docs/STAGE5-DESIGN.md) — Stage 5（`@kw4r3n/triad-std`・`triad run` / `--mode=app`・`@kw4r3n/triad-audio` / `@kw4r3n/triad-display` / `@kw4r3n/triad-sdl`・`szigyr` 遺産棚卸し）詳細設計
+- [docs/REALWORLD-REPORT-MICRODAW.md](docs/REALWORLD-REPORT-MICRODAW.md) — 実運用テスト報告（外部プロジェクトから Microdaw を書き直した際の導入・3 層・SMT・SDL3 GUI・CLAP の検証記録）
 - [AGENTS.md](AGENTS.md) — コンパイラ開発時の不変ガードレールと設計原則

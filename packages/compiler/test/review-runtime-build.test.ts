@@ -2203,4 +2203,105 @@ export async function runHost(spawn: Spawn): Promise<number> {
     expect(br.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
     expect(readFileSync(join(outBrowser, "triad-worker.js"), "utf8")).toContain("runWorkerIsolate");
   }, 30_000);
+
+  test("transitive @kw4r3n/triad-* package resolution works under pnpm-isolated layout for Node & Browser builds", async () => {
+    const dir = makeTempDir();
+    const storeInner = join(dir, ".pnpm-store", "outer", "node_modules", "@kw4r3n", "triad-inner-test");
+    const storeOuter = join(dir, ".pnpm-store", "outer", "node_modules", "@kw4r3n", "triad-outer-test");
+    const rootScope = join(dir, "node_modules", "@kw4r3n");
+    mkdirSync(storeInner, { recursive: true });
+    mkdirSync(storeOuter, { recursive: true });
+    mkdirSync(rootScope, { recursive: true });
+
+    writeFileSync(
+      join(storeInner, "package.json"),
+      JSON.stringify({
+        name: "@kw4r3n/triad-inner-test",
+        type: "module",
+        exports: { ".": "./index.js" },
+      }),
+      "utf8",
+    );
+    writeFileSync(join(storeInner, "index.js"), "export const val = 42;\n", "utf8");
+
+    writeFileSync(
+      join(storeOuter, "package.json"),
+      JSON.stringify({
+        name: "@kw4r3n/triad-outer-test",
+        type: "module",
+        exports: { ".": { types: "./index.d.ts", import: "./index.js" } },
+      }),
+      "utf8",
+    );
+    writeFileSync(join(storeOuter, "index.d.ts"), "export declare const answer: number;\n", "utf8");
+    writeFileSync(
+      join(storeOuter, "index.js"),
+      'import { val } from "@kw4r3n/triad-inner-test";\nexport const answer = val;\n',
+      "utf8",
+    );
+
+    symlinkSync(storeOuter, join(rootScope, "triad-outer-test"));
+
+    writeFileSync(
+      join(dir, "tsconfig.json"),
+      JSON.stringify({
+        compilerOptions: {
+          target: "ES2024",
+          lib: ["ES2024", "ESNext.Disposable"],
+          module: "NodeNext",
+          moduleResolution: "NodeNext",
+          strict: true,
+          noUncheckedIndexedAccess: true,
+          exactOptionalPropertyTypes: true,
+          allowImportingTsExtensions: true,
+          noEmit: true,
+          types: [],
+          paths: { "@kw4r3n/triad-core": [BUNDLED_CORE_ENTRY] },
+        },
+        include: ["./**/*.ts"],
+      }),
+      "utf8",
+    );
+    const entryFile = join(dir, "main.ts");
+    writeFileSync(
+      entryFile,
+      'import { answer } from "@kw4r3n/triad-outer-test";\nexport function getAnswer(): number {\n  return answer;\n}\n',
+      "utf8",
+    );
+
+    const outNode = join(dir, "dist-node");
+    const nr = await buildNodeLibrary({
+      entryFile,
+      outDir: outNode,
+      target: "node",
+      backend: "wasm",
+      session: getSession(),
+    });
+    expect(nr.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+    const nodeJs = readFileSync(join(outNode, "app.js"), "utf8");
+    expect(nodeJs).not.toContain("@kw4r3n/triad-inner-test");
+    const nodeApp = (await import(pathToFileURL(join(outNode, "app.js")).href)) as {
+      load: () => Promise<{
+        exports: { getAnswer: () => number };
+        stop: () => Promise<void>;
+      }>;
+    };
+    const loaded = await nodeApp.load();
+    try {
+      expect(loaded.exports.getAnswer()).toBe(42);
+    } finally {
+      await loaded.stop();
+    }
+
+    const outBrowser = join(dir, "dist-browser");
+    const br = await buildProject({
+      entryFile,
+      outDir: outBrowser,
+      target: "browser",
+      backend: "wasm",
+      session: getSession(),
+    });
+    expect(br.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+    expect(readFileSync(join(outBrowser, "app.js"), "utf8")).not.toContain("@kw4r3n/triad-inner-test");
+  }, 30_000);
 });

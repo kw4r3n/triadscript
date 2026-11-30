@@ -468,6 +468,26 @@ async function prepareBuildContext(
   };
 }
 
+/**
+ * Resolves a `@kw4r3n/triad-*` package during esbuild bundling, preferring the importer's
+ * `resolveDir` (for pnpm-isolated transitive dependencies) when outside `tmpDir` and falling back to `rootDir`.
+ */
+export function resolveBuiltTriadPackageEntry(
+  spec: string,
+  resolveDir: string,
+  tmpDir: string,
+  rootDir: string,
+): string | undefined {
+  const absTmp = resolve(tmpDir);
+  const absResolve = resolveDir ? resolve(resolveDir) : "";
+  const isInTmp =
+    absResolve === absTmp || absResolve.startsWith(`${absTmp}${sep}`);
+  if (!absResolve || isInTmp) {
+    return resolveExternalPackageEntry(spec, rootDir, "runtime");
+  }
+  return resolveExternalPackageEntry(spec, absResolve, "runtime", rootDir);
+}
+
 /** Copies staged build outputs into `outDir` only after all build & cleanliness checks pass; cleans up partial writes on copy failure. */
 export function installBuildOutputs(
   outDir: string,
