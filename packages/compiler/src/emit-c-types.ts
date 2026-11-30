@@ -485,56 +485,54 @@ export class CTypeRegistry {
       const allOnes = s.bits === 64 ? "(~0ULL)" : "(~0u)";
       out.push(`/* ---- ${s.name} ops ---- */`);
       out.push(
-        `static inline TRIAD_UNUSED ${T} triad_add_${s.name}(TriadCtx *ctx, ${T} a, ${T} b, int32_t line, int32_t col, const char *file) {`,
-        `  ${T} r;`,
-        `  if (__builtin_add_overflow(a, b, &r)) { triad_set_trap(ctx, 1, line, col, "integer overflow", file); return ${zero}; }`,
-        `  return r;`,
+        `static inline TRIAD_UNUSED bool triad_add_${s.name}(TriadCtx *ctx, ${T} a, ${T} b, ${T} *out, int32_t line, int32_t col, const char *file) {`,
+        `  if (TRIAD_UNLIKELY(__builtin_add_overflow(a, b, out))) { triad_set_trap(ctx, 1, line, col, "integer overflow", file); return false; }`,
+        `  return true;`,
         `}`,
-        `static inline TRIAD_UNUSED ${T} triad_sub_${s.name}(TriadCtx *ctx, ${T} a, ${T} b, int32_t line, int32_t col, const char *file) {`,
-        `  ${T} r;`,
-        `  if (__builtin_sub_overflow(a, b, &r)) { triad_set_trap(ctx, 1, line, col, "integer overflow", file); return ${zero}; }`,
-        `  return r;`,
+        `static inline TRIAD_UNUSED bool triad_sub_${s.name}(TriadCtx *ctx, ${T} a, ${T} b, ${T} *out, int32_t line, int32_t col, const char *file) {`,
+        `  if (TRIAD_UNLIKELY(__builtin_sub_overflow(a, b, out))) { triad_set_trap(ctx, 1, line, col, "integer overflow", file); return false; }`,
+        `  return true;`,
         `}`,
-        `static inline TRIAD_UNUSED ${T} triad_mul_${s.name}(TriadCtx *ctx, ${T} a, ${T} b, int32_t line, int32_t col, const char *file) {`,
+        `static inline TRIAD_UNUSED bool triad_mul_${s.name}(TriadCtx *ctx, ${T} a, ${T} b, ${T} *out, int32_t line, int32_t col, const char *file) {`,
         ...(s.bits === 64
           ? [
               "#ifdef TRIAD_FREESTANDING",
               ...(s.signed
                 ? [
-                    "  if (a == 0 || b == 0) return 0LL;",
+                    "  if (a == 0 || b == 0) { *out = 0LL; return true; }",
                     "  bool neg = (a < 0) != (b < 0);",
                     "  uint64_t ua = a < 0 ? (uint64_t)0 - (uint64_t)a : (uint64_t)a;",
                     "  uint64_t ub = b < 0 ? (uint64_t)0 - (uint64_t)b : (uint64_t)b;",
                     "  uint64_t ah = ua >> 32, al = (uint32_t)ua, bh = ub >> 32, bl = (uint32_t)ub;",
-                    '  if (ah && bh) { triad_set_trap(ctx, 1, line, col, "integer overflow", file); return 0LL; }',
+                    '  if (TRIAD_UNLIKELY(ah && bh)) { triad_set_trap(ctx, 1, line, col, "integer overflow", file); return false; }',
                     "  uint64_t p0 = al * bl, p1 = ah * bl, p2 = al * bh;",
-                    '  if ((p1 >> 32) || (p2 >> 32)) { triad_set_trap(ctx, 1, line, col, "integer overflow", file); return 0LL; }',
+                    '  if (TRIAD_UNLIKELY((p1 >> 32) || (p2 >> 32))) { triad_set_trap(ctx, 1, line, col, "integer overflow", file); return false; }',
                     "  uint64_t mid = (p0 >> 32) + (uint32_t)p1 + (uint32_t)p2;",
-                    '  if (mid >> 32) { triad_set_trap(ctx, 1, line, col, "integer overflow", file); return 0LL; }',
+                    '  if (TRIAD_UNLIKELY(mid >> 32)) { triad_set_trap(ctx, 1, line, col, "integer overflow", file); return false; }',
                     "  uint64_t ur = (mid << 32) | (uint32_t)p0;",
                     "  uint64_t lim = neg ? ((uint64_t)INT64_MAX + 1ULL) : (uint64_t)INT64_MAX;",
-                    '  if (ur > lim) { triad_set_trap(ctx, 1, line, col, "integer overflow", file); return 0LL; }',
-                    "  return neg ? (int64_t)((uint64_t)0 - ur) : (int64_t)ur;",
+                    '  if (TRIAD_UNLIKELY(ur > lim)) { triad_set_trap(ctx, 1, line, col, "integer overflow", file); return false; }',
+                    "  *out = neg ? (int64_t)((uint64_t)0 - ur) : (int64_t)ur;",
+                    "  return true;",
                   ]
                 : [
                     "  uint64_t ah = a >> 32, al = (uint32_t)a, bh = b >> 32, bl = (uint32_t)b;",
-                    '  if (ah && bh) { triad_set_trap(ctx, 1, line, col, "integer overflow", file); return 0ULL; }',
+                    '  if (TRIAD_UNLIKELY(ah && bh)) { triad_set_trap(ctx, 1, line, col, "integer overflow", file); return false; }',
                     "  uint64_t p0 = al * bl, p1 = ah * bl, p2 = al * bh;",
-                    '  if ((p1 >> 32) || (p2 >> 32)) { triad_set_trap(ctx, 1, line, col, "integer overflow", file); return 0ULL; }',
+                    '  if (TRIAD_UNLIKELY((p1 >> 32) || (p2 >> 32))) { triad_set_trap(ctx, 1, line, col, "integer overflow", file); return false; }',
                     "  uint64_t mid = (p0 >> 32) + (uint32_t)p1 + (uint32_t)p2;",
-                    '  if (mid >> 32) { triad_set_trap(ctx, 1, line, col, "integer overflow", file); return 0ULL; }',
-                    "  return (mid << 32) | (uint32_t)p0;",
+                    '  if (TRIAD_UNLIKELY(mid >> 32)) { triad_set_trap(ctx, 1, line, col, "integer overflow", file); return false; }',
+                    "  *out = (mid << 32) | (uint32_t)p0;",
+                    "  return true;",
                   ]),
               "#else",
-              `  ${T} r;`,
-              `  if (__builtin_mul_overflow(a, b, &r)) { triad_set_trap(ctx, 1, line, col, "integer overflow", file); return ${zero}; }`,
-              "  return r;",
+              `  if (TRIAD_UNLIKELY(__builtin_mul_overflow(a, b, out))) { triad_set_trap(ctx, 1, line, col, "integer overflow", file); return false; }`,
+              "  return true;",
               "#endif",
             ]
           : [
-              `  ${T} r;`,
-              `  if (__builtin_mul_overflow(a, b, &r)) { triad_set_trap(ctx, 1, line, col, "integer overflow", file); return ${zero}; }`,
-              "  return r;",
+              `  if (TRIAD_UNLIKELY(__builtin_mul_overflow(a, b, out))) { triad_set_trap(ctx, 1, line, col, "integer overflow", file); return false; }`,
+              "  return true;",
             ]),
         `}`,
         `static inline TRIAD_UNUSED ${T} triad_wrap_add_${s.name}(${T} a, ${T} b) { return (${T})(${U})((${W})(${U})a + (${W})(${U})b); }`,
@@ -547,46 +545,46 @@ export class CTypeRegistry {
       );
       if (s.signed) {
         out.push(
-          `static inline TRIAD_UNUSED ${T} triad_neg_${s.name}(TriadCtx *ctx, ${T} a, int32_t line, int32_t col, const char *file) {`,
-          `  if (a == ${s.minExpr}) { triad_set_trap(ctx, 1, line, col, "integer negation overflow", file); return ${zero}; }`,
-          `  return (${T})(-a);`,
+          `static inline TRIAD_UNUSED bool triad_neg_${s.name}(TriadCtx *ctx, ${T} a, ${T} *out, int32_t line, int32_t col, const char *file) {`,
+          `  if (TRIAD_UNLIKELY(a == ${s.minExpr})) { triad_set_trap(ctx, 1, line, col, "integer negation overflow", file); return false; }`,
+          `  *out = (${T})(-a); return true;`,
           `}`,
           `static inline TRIAD_UNUSED ${T} triad_neg_unchecked_${s.name}(${T} a) {`,
           `  return (${T})(${U})((${W})0 - (${W})(${U})a);`,
           `}`,
-          `static inline TRIAD_UNUSED ${T} triad_div_${s.name}(TriadCtx *ctx, ${T} a, ${T} b, int32_t line, int32_t col, const char *file) {`,
-          `  if (b == 0) { triad_set_trap(ctx, 7, line, col, "division by zero", file); return ${zero}; }`,
-          `  if (a == ${s.minExpr} && b == -1) { triad_set_trap(ctx, 1, line, col, "integer division overflow", file); return ${zero}; }`,
-          `  return (${T})(a / b);`,
+          `static inline TRIAD_UNUSED bool triad_div_${s.name}(TriadCtx *ctx, ${T} a, ${T} b, ${T} *out, int32_t line, int32_t col, const char *file) {`,
+          `  if (TRIAD_UNLIKELY(b == 0)) { triad_set_trap(ctx, 7, line, col, "division by zero", file); return false; }`,
+          `  if (TRIAD_UNLIKELY(a == ${s.minExpr} && b == -1)) { triad_set_trap(ctx, 1, line, col, "integer division overflow", file); return false; }`,
+          `  *out = (${T})(a / b); return true;`,
           `}`,
           `static inline TRIAD_UNUSED ${T} triad_div_unchecked_${s.name}(${T} a, ${T} b) {`,
           `  return (${T})(a / b);`,
           `}`,
-          `static inline TRIAD_UNUSED ${T} triad_rem_${s.name}(TriadCtx *ctx, ${T} a, ${T} b, int32_t line, int32_t col, const char *file) {`,
-          `  if (b == 0) { triad_set_trap(ctx, 7, line, col, "remainder by zero", file); return ${zero}; }`,
-          `  if (a == ${s.minExpr} && b == -1) return ${zero};`,
-          `  return (${T})(a % b);`,
+          `static inline TRIAD_UNUSED bool triad_rem_${s.name}(TriadCtx *ctx, ${T} a, ${T} b, ${T} *out, int32_t line, int32_t col, const char *file) {`,
+          `  if (TRIAD_UNLIKELY(b == 0)) { triad_set_trap(ctx, 7, line, col, "remainder by zero", file); return false; }`,
+          `  if (TRIAD_UNLIKELY(a == ${s.minExpr} && b == -1)) { *out = ${zero}; return true; }`,
+          `  *out = (${T})(a % b); return true;`,
           `}`,
           `static inline TRIAD_UNUSED ${T} triad_rem_safe_unchecked_${s.name}(${T} a, ${T} b) {`,
-          `  if (a == ${s.minExpr} && b == -1) return ${zero};`,
+          `  if (TRIAD_UNLIKELY(a == ${s.minExpr} && b == -1)) return ${zero};`,
           `  return (${T})(a % b);`,
           `}`,
           `static inline TRIAD_UNUSED ${T} triad_rem_raw_unchecked_${s.name}(${T} a, ${T} b) {`,
           `  return (${T})(a % b);`,
           `}`,
-          `static inline TRIAD_UNUSED ${T} triad_shl_${s.name}(TriadCtx *ctx, ${T} a, ${T} b, int32_t line, int32_t col, const char *file) {`,
-          `  if (b < 0 || b >= ${s.bits}) { triad_set_trap(ctx, 9, line, col, "invalid shift amount", file); return ${zero}; }`,
-          `  return (${T})(${U})((${W})(${U})a << (uint32_t)b);`,
+          `static inline TRIAD_UNUSED bool triad_shl_${s.name}(TriadCtx *ctx, ${T} a, ${T} b, ${T} *out, int32_t line, int32_t col, const char *file) {`,
+          `  if (TRIAD_UNLIKELY(b < 0 || b >= ${s.bits})) { triad_set_trap(ctx, 9, line, col, "invalid shift amount", file); return false; }`,
+          `  *out = (${T})(${U})((${W})(${U})a << (uint32_t)b); return true;`,
           `}`,
           `static inline TRIAD_UNUSED ${T} triad_shl_unchecked_${s.name}(${T} a, ${T} b) {`,
           `  return (${T})(${U})((${W})(${U})a << (uint32_t)b);`,
           `}`,
-          `static inline TRIAD_UNUSED ${T} triad_shr_${s.name}(TriadCtx *ctx, ${T} a, ${T} b, int32_t line, int32_t col, const char *file) {`,
-          `  if (b < 0 || b >= ${s.bits}) { triad_set_trap(ctx, 9, line, col, "invalid shift amount", file); return ${zero}; }`,
+          `static inline TRIAD_UNUSED bool triad_shr_${s.name}(TriadCtx *ctx, ${T} a, ${T} b, ${T} *out, int32_t line, int32_t col, const char *file) {`,
+          `  if (TRIAD_UNLIKELY(b < 0 || b >= ${s.bits})) { triad_set_trap(ctx, 9, line, col, "invalid shift amount", file); return false; }`,
           `  ${W} ua = (${W})(${U})a;`,
           `  uint32_t sh = (uint32_t)b;`,
           `  ${W} r = (a < 0 && sh > 0u) ? ((ua >> sh) | (${allOnes} << (${s.bits}u - sh))) : (ua >> sh);`,
-          `  return (${T})(${U})r;`,
+          `  *out = (${T})(${U})r; return true;`,
           `}`,
           `static inline TRIAD_UNUSED ${T} triad_shr_unchecked_${s.name}(${T} a, ${T} b) {`,
           `  ${W} ua = (${W})(${U})a;`,
@@ -594,9 +592,9 @@ export class CTypeRegistry {
           `  ${W} r = (a < 0 && sh > 0u) ? ((ua >> sh) | (${allOnes} << (${s.bits}u - sh))) : (ua >> sh);`,
           `  return (${T})(${U})r;`,
           `}`,
-          `static inline TRIAD_UNUSED ${T} triad_ushr_${s.name}(TriadCtx *ctx, ${T} a, ${T} b, int32_t line, int32_t col, const char *file) {`,
-          `  if (b < 0 || b >= ${s.bits}) { triad_set_trap(ctx, 9, line, col, "invalid shift amount", file); return ${zero}; }`,
-          `  return (${T})(${U})((${W})(${U})a >> (uint32_t)b);`,
+          `static inline TRIAD_UNUSED bool triad_ushr_${s.name}(TriadCtx *ctx, ${T} a, ${T} b, ${T} *out, int32_t line, int32_t col, const char *file) {`,
+          `  if (TRIAD_UNLIKELY(b < 0 || b >= ${s.bits})) { triad_set_trap(ctx, 9, line, col, "invalid shift amount", file); return false; }`,
+          `  *out = (${T})(${U})((${W})(${U})a >> (uint32_t)b); return true;`,
           `}`,
           `static inline TRIAD_UNUSED ${T} triad_ushr_unchecked_${s.name}(${T} a, ${T} b) {`,
           `  return (${T})(${U})((${W})(${U})a >> (uint32_t)b);`,
@@ -604,37 +602,37 @@ export class CTypeRegistry {
         );
       } else {
         out.push(
-          `static inline TRIAD_UNUSED ${T} triad_div_${s.name}(TriadCtx *ctx, ${T} a, ${T} b, int32_t line, int32_t col, const char *file) {`,
-          `  if (b == 0) { triad_set_trap(ctx, 7, line, col, "division by zero", file); return ${zero}; }`,
-          `  return (${T})(a / b);`,
+          `static inline TRIAD_UNUSED bool triad_div_${s.name}(TriadCtx *ctx, ${T} a, ${T} b, ${T} *out, int32_t line, int32_t col, const char *file) {`,
+          `  if (TRIAD_UNLIKELY(b == 0)) { triad_set_trap(ctx, 7, line, col, "division by zero", file); return false; }`,
+          `  *out = (${T})(a / b); return true;`,
           `}`,
           `static inline TRIAD_UNUSED ${T} triad_div_unchecked_${s.name}(${T} a, ${T} b) {`,
           `  return (${T})(a / b);`,
           `}`,
-          `static inline TRIAD_UNUSED ${T} triad_rem_${s.name}(TriadCtx *ctx, ${T} a, ${T} b, int32_t line, int32_t col, const char *file) {`,
-          `  if (b == 0) { triad_set_trap(ctx, 7, line, col, "remainder by zero", file); return ${zero}; }`,
-          `  return (${T})(a % b);`,
+          `static inline TRIAD_UNUSED bool triad_rem_${s.name}(TriadCtx *ctx, ${T} a, ${T} b, ${T} *out, int32_t line, int32_t col, const char *file) {`,
+          `  if (TRIAD_UNLIKELY(b == 0)) { triad_set_trap(ctx, 7, line, col, "remainder by zero", file); return false; }`,
+          `  *out = (${T})(a % b); return true;`,
           `}`,
           `static inline TRIAD_UNUSED ${T} triad_rem_unchecked_${s.name}(${T} a, ${T} b) {`,
           `  return (${T})(a % b);`,
           `}`,
-          `static inline TRIAD_UNUSED ${T} triad_shl_${s.name}(TriadCtx *ctx, ${T} a, ${T} b, int32_t line, int32_t col, const char *file) {`,
-          `  if (b >= ${s.bits}u) { triad_set_trap(ctx, 9, line, col, "invalid shift amount", file); return ${zero}; }`,
-          `  return (${T})(${U})((${W})a << (uint32_t)b);`,
+          `static inline TRIAD_UNUSED bool triad_shl_${s.name}(TriadCtx *ctx, ${T} a, ${T} b, ${T} *out, int32_t line, int32_t col, const char *file) {`,
+          `  if (TRIAD_UNLIKELY(b >= ${s.bits}u)) { triad_set_trap(ctx, 9, line, col, "invalid shift amount", file); return false; }`,
+          `  *out = (${T})(${U})((${W})a << (uint32_t)b); return true;`,
           `}`,
           `static inline TRIAD_UNUSED ${T} triad_shl_unchecked_${s.name}(${T} a, ${T} b) {`,
           `  return (${T})(${U})((${W})a << (uint32_t)b);`,
           `}`,
-          `static inline TRIAD_UNUSED ${T} triad_shr_${s.name}(TriadCtx *ctx, ${T} a, ${T} b, int32_t line, int32_t col, const char *file) {`,
-          `  if (b >= ${s.bits}u) { triad_set_trap(ctx, 9, line, col, "invalid shift amount", file); return ${zero}; }`,
-          `  return (${T})(${U})((${W})a >> (uint32_t)b);`,
+          `static inline TRIAD_UNUSED bool triad_shr_${s.name}(TriadCtx *ctx, ${T} a, ${T} b, ${T} *out, int32_t line, int32_t col, const char *file) {`,
+          `  if (TRIAD_UNLIKELY(b >= ${s.bits}u)) { triad_set_trap(ctx, 9, line, col, "invalid shift amount", file); return false; }`,
+          `  *out = (${T})(${U})((${W})a >> (uint32_t)b); return true;`,
           `}`,
           `static inline TRIAD_UNUSED ${T} triad_shr_unchecked_${s.name}(${T} a, ${T} b) {`,
           `  return (${T})(${U})((${W})a >> (uint32_t)b);`,
           `}`,
-          `static inline TRIAD_UNUSED ${T} triad_ushr_${s.name}(TriadCtx *ctx, ${T} a, ${T} b, int32_t line, int32_t col, const char *file) {`,
-          `  if (b >= ${s.bits}u) { triad_set_trap(ctx, 9, line, col, "invalid shift amount", file); return ${zero}; }`,
-          `  return (${T})(${U})((${W})a >> (uint32_t)b);`,
+          `static inline TRIAD_UNUSED bool triad_ushr_${s.name}(TriadCtx *ctx, ${T} a, ${T} b, ${T} *out, int32_t line, int32_t col, const char *file) {`,
+          `  if (TRIAD_UNLIKELY(b >= ${s.bits}u)) { triad_set_trap(ctx, 9, line, col, "invalid shift amount", file); return false; }`,
+          `  *out = (${T})(${U})((${W})a >> (uint32_t)b); return true;`,
           `}`,
           `static inline TRIAD_UNUSED ${T} triad_ushr_unchecked_${s.name}(${T} a, ${T} b) {`,
           `  return (${T})(${U})((${W})a >> (uint32_t)b);`,
@@ -650,37 +648,36 @@ export class CTypeRegistry {
       readonly name: string;
       readonly cType: string;
       readonly cond: string;
-      readonly zero: string;
     }[] = [
-      { name: "i8", cType: "int8_t", cond: "d < -128.0 || d > 127.0", zero: "0" },
-      { name: "i16", cType: "int16_t", cond: "d < -32768.0 || d > 32767.0", zero: "0" },
-      { name: "i32", cType: "int32_t", cond: "d < -2147483648.0 || d > 2147483647.0", zero: "0" },
-      { name: "i64", cType: "int64_t", cond: "d < -0x1p63 || d >= 0x1p63", zero: "0LL" },
-      { name: "u8", cType: "uint8_t", cond: "d < 0.0 || d > 255.0", zero: "0u" },
-      { name: "u16", cType: "uint16_t", cond: "d < 0.0 || d > 65535.0", zero: "0u" },
-      { name: "u32", cType: "uint32_t", cond: "d < 0.0 || d > 4294967295.0", zero: "0u" },
-      { name: "u64", cType: "uint64_t", cond: "d < 0.0 || d >= 0x1p64", zero: "0ULL" },
+      { name: "i8", cType: "int8_t", cond: "d < -128.0 || d > 127.0" },
+      { name: "i16", cType: "int16_t", cond: "d < -32768.0 || d > 32767.0" },
+      { name: "i32", cType: "int32_t", cond: "d < -2147483648.0 || d > 2147483647.0" },
+      { name: "i64", cType: "int64_t", cond: "d < -0x1p63 || d >= 0x1p63" },
+      { name: "u8", cType: "uint8_t", cond: "d < 0.0 || d > 255.0" },
+      { name: "u16", cType: "uint16_t", cond: "d < 0.0 || d > 65535.0" },
+      { name: "u32", cType: "uint32_t", cond: "d < 0.0 || d > 4294967295.0" },
+      { name: "u64", cType: "uint64_t", cond: "d < 0.0 || d >= 0x1p64" },
     ];
     for (const b of floatToIntBounds) {
       out.push(
-        `static inline TRIAD_UNUSED ${b.cType} triad_cast_f64_to_${b.name}(TriadCtx *ctx, double d, int32_t line, int32_t col, const char *file) {`,
-        `  if (!isfinite(d) || trunc(d) != d || ${b.cond}) { triad_set_trap(ctx, 3, line, col, "invalid numeric cast", file); return ${b.zero}; }`,
-        `  return (${b.cType})d;`,
+        `static inline TRIAD_UNUSED bool triad_cast_f64_to_${b.name}(TriadCtx *ctx, double d, ${b.cType} *out, int32_t line, int32_t col, const char *file) {`,
+        `  if (TRIAD_UNLIKELY(!isfinite(d) || trunc(d) != d || ${b.cond})) { triad_set_trap(ctx, 3, line, col, "invalid numeric cast", file); return false; }`,
+        `  *out = (${b.cType})d; return true;`,
         `}`,
       );
     }
     out.push("");
 
     // Generic signed/unsigned int64 -> target integer checked casts (avoids O(N^2) helpers and zero -Wtype-limits!).
-    const intRanges: Readonly<Record<string, { readonly min: bigint; readonly max: bigint; readonly cType: string; readonly zero: string }>> = {
-      i8: { min: -128n, max: 127n, cType: "int8_t", zero: "0" },
-      i16: { min: -32768n, max: 32767n, cType: "int16_t", zero: "0" },
-      i32: { min: -2147483648n, max: 2147483647n, cType: "int32_t", zero: "0" },
-      i64: { min: -9223372036854775808n, max: 9223372036854775807n, cType: "int64_t", zero: "0LL" },
-      u8: { min: 0n, max: 255n, cType: "uint8_t", zero: "0u" },
-      u16: { min: 0n, max: 65535n, cType: "uint16_t", zero: "0u" },
-      u32: { min: 0n, max: 4294967295n, cType: "uint32_t", zero: "0u" },
-      u64: { min: 0n, max: 18446744073709551615n, cType: "uint64_t", zero: "0ULL" },
+    const intRanges: Readonly<Record<string, { readonly min: bigint; readonly max: bigint; readonly cType: string }>> = {
+      i8: { min: -128n, max: 127n, cType: "int8_t" },
+      i16: { min: -32768n, max: 32767n, cType: "int16_t" },
+      i32: { min: -2147483648n, max: 2147483647n, cType: "int32_t" },
+      i64: { min: -9223372036854775808n, max: 9223372036854775807n, cType: "int64_t" },
+      u8: { min: 0n, max: 255n, cType: "uint8_t" },
+      u16: { min: 0n, max: 65535n, cType: "uint16_t" },
+      u32: { min: 0n, max: 4294967295n, cType: "uint32_t" },
+      u64: { min: 0n, max: 18446744073709551615n, cType: "uint64_t" },
     };
     const intTargets = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"] as const;
     for (const dst of intTargets) {
@@ -690,24 +687,24 @@ export class CTypeRegistry {
       if (dr.min > -9223372036854775808n) sChecks.push(`x < INT64_C(${dr.min})`);
       if (dr.max < 9223372036854775807n) sChecks.push(`x > INT64_C(${dr.max})`);
       out.push(
-        `static inline TRIAD_UNUSED ${dr.cType} triad_cast_si64_to_${dst}(TriadCtx *ctx, int64_t x, int32_t line, int32_t col, const char *file) {`,
+        `static inline TRIAD_UNUSED bool triad_cast_si64_to_${dst}(TriadCtx *ctx, int64_t x, ${dr.cType} *out, int32_t line, int32_t col, const char *file) {`,
         `  (void)ctx; (void)line; (void)col; (void)file;`,
         ...(sChecks.length > 0
-          ? [`  if (${sChecks.join(" || ")}) { triad_set_trap(ctx, 3, line, col, "invalid numeric cast", file); return ${dr.zero}; }`]
+          ? [`  if (TRIAD_UNLIKELY(${sChecks.join(" || ")})) { triad_set_trap(ctx, 3, line, col, "invalid numeric cast", file); return false; }`]
           : []),
-        `  return (${dr.cType})x;`,
+        `  *out = (${dr.cType})x; return true;`,
         `}`,
       );
       // From unsigned uint64_t:
       const uChecks: string[] = [];
       if (dr.max < 18446744073709551615n) uChecks.push(`x > UINT64_C(${dr.max})`);
       out.push(
-        `static inline TRIAD_UNUSED ${dr.cType} triad_cast_ui64_to_${dst}(TriadCtx *ctx, uint64_t x, int32_t line, int32_t col, const char *file) {`,
+        `static inline TRIAD_UNUSED bool triad_cast_ui64_to_${dst}(TriadCtx *ctx, uint64_t x, ${dr.cType} *out, int32_t line, int32_t col, const char *file) {`,
         `  (void)ctx; (void)line; (void)col; (void)file;`,
         ...(uChecks.length > 0
-          ? [`  if (${uChecks.join(" || ")}) { triad_set_trap(ctx, 3, line, col, "invalid numeric cast", file); return ${dr.zero}; }`]
+          ? [`  if (TRIAD_UNLIKELY(${uChecks.join(" || ")})) { triad_set_trap(ctx, 3, line, col, "invalid numeric cast", file); return false; }`]
           : []),
-        `  return (${dr.cType})x;`,
+        `  *out = (${dr.cType})x; return true;`,
         `}`,
       );
     }
@@ -905,7 +902,7 @@ export class CTypeRegistry {
     if (t.k === "vec") {
       const E = this.cValType(t.elem);
       out.push(
-        `static TRIAD_UNUSED void ${dropName}(TriadCtx *ctx, ${T} *v) {`,
+        `static inline TRIAD_UNUSED void ${dropName}(TriadCtx *ctx, ${T} *v) {`,
         "  if (v->data) {",
         `    uint64_t bytes = (uint64_t)v->cap * (uint64_t)sizeof(${E});`,
         "    triad_ctx_on_free(ctx, v->data, bytes);",
@@ -925,7 +922,7 @@ export class CTypeRegistry {
 
     if (t.k === "pool") {
       out.push(
-        `static TRIAD_UNUSED void ${dropName}(TriadCtx *ctx, ${T} *p) {`,
+        `static inline TRIAD_UNUSED void ${dropName}(TriadCtx *ctx, ${T} *p) {`,
         "  if (p->buf) {",
         "    triad_ctx_on_free(ctx, p->buf, (uint64_t)p->alloc_bytes);",
         "    triad_free(p->buf);",
@@ -942,7 +939,7 @@ export class CTypeRegistry {
 
     if (t.k === "arena") {
       out.push(
-        `static TRIAD_UNUSED void ${dropName}(TriadCtx *ctx, triad_arena *a) {`,
+        `static inline TRIAD_UNUSED void ${dropName}(TriadCtx *ctx, triad_arena *a) {`,
         "  if (a->buf) {",
         "    triad_ctx_on_free(ctx, a->buf, (uint64_t)a->cap);",
         "    triad_free(a->buf);",
@@ -959,7 +956,7 @@ export class CTypeRegistry {
 
     if (t.k === "chandle") {
       out.push(
-        `static TRIAD_UNUSED void ${dropName}(TriadCtx *ctx, ${T} *h) {`,
+        `static inline TRIAD_UNUSED void ${dropName}(TriadCtx *ctx, ${T} *h) {`,
         "  (void)ctx;",
         "  h->ptr = NULL;",
         "}",
@@ -976,7 +973,7 @@ export class CTypeRegistry {
       const isTx = t.k === "ringTx";
       const E = this.cValType(t.elem);
       out.push(
-        `static TRIAD_UNUSED void ${dropName}(TriadCtx *ctx, ${T} *r) {`,
+        `static inline TRIAD_UNUSED void ${dropName}(TriadCtx *ctx, ${T} *r) {`,
         "#ifndef TRIAD_FREESTANDING",
         "  if (r->ring) {",
         `    triad_ring_drop_raw(ctx, r->ring, ${isTx ? "true" : "false"});`,
@@ -1006,7 +1003,7 @@ export class CTypeRegistry {
 
     if (t.k === "record") {
       const ownedFields: readonly StrictField[] = t.fields.filter((f) => isOwnedStrictType(f.type));
-      out.push(`static TRIAD_UNUSED void ${dropName}(TriadCtx *ctx, ${T} *v) {`, "  (void)ctx;");
+      out.push(`static inline TRIAD_UNUSED void ${dropName}(TriadCtx *ctx, ${T} *v) {`, "  (void)ctx;");
       for (let i = ownedFields.length - 1; i >= 0; i--) {
         const f = ownedFields[i]!;
         out.push(`  ${this.dropFnName(f.type)!}(ctx, &v->${cFieldName(f.name)});`);
@@ -1024,7 +1021,7 @@ export class CTypeRegistry {
       const innerDrop = this.dropFnName(t.inner)!;
       const innerCount = this.countAllocsFnName(t.inner)!;
       out.push(
-        `static TRIAD_UNUSED void ${dropName}(TriadCtx *ctx, ${T} *v) {`,
+        `static inline TRIAD_UNUSED void ${dropName}(TriadCtx *ctx, ${T} *v) {`,
         "  if (v->some) {",
         `    ${innerDrop}(ctx, &v->val);`,
         "    triad_memset(v, 0, sizeof(*v));",
@@ -1043,7 +1040,7 @@ export class CTypeRegistry {
       const errDrop = this.dropFnName(t.err);
       const okCount = this.countAllocsFnName(t.ok);
       const errCount = this.countAllocsFnName(t.err);
-      out.push(`static TRIAD_UNUSED void ${dropName}(TriadCtx *ctx, ${T} *v) {`, "  (void)ctx;");
+      out.push(`static inline TRIAD_UNUSED void ${dropName}(TriadCtx *ctx, ${T} *v) {`, "  (void)ctx;");
       if (okDrop) out.push(`  if (v->tag == 1u) { ${okDrop}(ctx, &v->u.ok); }`);
       if (errDrop) out.push(`  if (v->tag == 2u) { ${errDrop}(ctx, &v->u.err); }`);
       out.push("  triad_memset(v, 0, sizeof(*v));", "}");
@@ -1055,7 +1052,7 @@ export class CTypeRegistry {
     }
 
     if (t.k === "taggedUnion") {
-      out.push(`static TRIAD_UNUSED void ${dropName}(TriadCtx *ctx, ${T} *v) {`, "  (void)ctx;");
+      out.push(`static inline TRIAD_UNUSED void ${dropName}(TriadCtx *ctx, ${T} *v) {`, "  (void)ctx;");
       out.push("  switch (v->tag) {");
       for (let i = 0; i < t.variants.length; i++) {
         const ownedFields = t.variants[i]!.fields.filter((f) => isOwnedStrictType(f.type));
@@ -1101,10 +1098,10 @@ export class CTypeRegistry {
       `  if (TRIAD_UNLIKELY(checked && i >= s.len)) { triad_set_trap(ctx, 2, line, col, "index out of bounds", file); return; }`,
       "  s.data[i] = val;",
       "}",
-      `static TRIAD_UNUSED void ${pfx}_fill(${S} s, ${E} val) {`,
+      `static inline TRIAD_UNUSED void ${pfx}_fill(${S} s, ${E} val) {`,
       "  for (uint32_t i = 0u; i < s.len; i++) s.data[i] = val;",
       "}",
-      `static TRIAD_UNUSED void ${pfx}_fill_zero(${S} s) {`,
+      `static inline TRIAD_UNUSED void ${pfx}_fill_zero(${S} s) {`,
       `  if (s.len > 0u) triad_memset(s.data, 0, (size_t)s.len * sizeof(${E}));`,
       "}",
       `static TRIAD_UNUSED void ${pfx}_copy_from(TriadCtx *ctx, ${S} dst, ${S} src, bool checked, int32_t line, int32_t col, const char *file) {`,
@@ -1181,16 +1178,17 @@ export class CTypeRegistry {
       "  v->data = np;",
       "  v->cap = min_cap;",
       "}",
-      `static inline TRIAD_UNUSED void ${pfx}_push(TriadCtx *ctx, ${V} *v, ${E} val, int32_t line, int32_t col, const char *file) {`,
+      `static inline TRIAD_UNUSED bool ${pfx}_push(TriadCtx *ctx, ${V} *v, ${E} val, int32_t line, int32_t col, const char *file) {`,
       "  if (TRIAD_UNLIKELY(v->len >= v->cap)) {",
       "    uint64_t next64 = v->cap ? (uint64_t)v->cap * 2ULL : 4ULL;",
-      `    if (next64 > UINT32_MAX || next64 * (uint64_t)sizeof(${E}) >= 4294967296ULL) {`,
-      `      triad_set_trap(ctx, 6, line, col, "allocation size overflow", file); return;`,
+      `    if (TRIAD_UNLIKELY(next64 > UINT32_MAX || next64 * (uint64_t)sizeof(${E}) >= 4294967296ULL)) {`,
+      `      triad_set_trap(ctx, 6, line, col, "allocation size overflow", file); return false;`,
       "    }",
       `    ${pfx}_reserve(ctx, v, (uint32_t)next64, line, col, file);`,
-      "    if (TRIAD_UNLIKELY(ctx->trap_code != 0)) return;",
+      "    if (TRIAD_UNLIKELY(ctx->trap_code != 0)) return false;",
       "  }",
       "  v->data[v->len++] = val;",
+      "  return true;",
       "}",
       `static inline TRIAD_UNUSED bool ${pfx}_try_push(${V} *v, ${E} val) {`,
       "  if (v->len >= v->cap) return false;",
@@ -1699,6 +1697,7 @@ export function emitCheckedCastCall(
   valExpr: string,
   line: number,
   col: number,
+  outVar = "__cast_out",
 ): { readonly expr: string; readonly fallible: boolean } {
   if (from === to || (from === "usize" && to === "u32") || (from === "u32" && to === "usize")) {
     return { expr: valExpr, fallible: false };
@@ -1709,7 +1708,7 @@ export function emitCheckedCastCall(
   const dst = canonicalIntHelperName(to);
   if (isFloatNum(from)) {
     return {
-      expr: `triad_cast_f64_to_${dst}(ctx, (double)(${valExpr}), ${line}, ${col}, __triad_file)`,
+      expr: `triad_cast_f64_to_${dst}(ctx, (double)(${valExpr}), &${outVar}, ${line}, ${col}, __triad_file)`,
       fallible: true,
     };
   }
@@ -1726,12 +1725,12 @@ export function emitCheckedCastCall(
   }
   if (fromSigned) {
     return {
-      expr: `triad_cast_si64_to_${dst}(ctx, (int64_t)(${valExpr}), ${line}, ${col}, __triad_file)`,
+      expr: `triad_cast_si64_to_${dst}(ctx, (int64_t)(${valExpr}), &${outVar}, ${line}, ${col}, __triad_file)`,
       fallible: true,
     };
   }
   return {
-    expr: `triad_cast_ui64_to_${dst}(ctx, (uint64_t)(${valExpr}), ${line}, ${col}, __triad_file)`,
+    expr: `triad_cast_ui64_to_${dst}(ctx, (uint64_t)(${valExpr}), &${outVar}, ${line}, ${col}, __triad_file)`,
     fallible: true,
   };
 }

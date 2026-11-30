@@ -315,14 +315,27 @@ const TAGGED_FIELDS_META = {
   },
 } as const;
 
+function isSimpleScalarCodec(t: StrictType): boolean {
+  return (
+    t.k === "void" ||
+    t.k === "never" ||
+    t.k === "undefined" ||
+    t.k === "alloc" ||
+    t.k === "ffi" ||
+    t.k === "bool" ||
+    t.k === "num"
+  );
+}
+
 function emitMarshalHelpers(reg: NapiRegistry): string {
   const out: string[] = ["/* ---- C -> JS Marshalers ---- */"];
   for (const m of reg.marshals) {
     const t = m.ty;
     const fn = `triad_napi_marshal_${m.id}`;
     const cT = reg.core.cValType(t);
+    const qual = isSimpleScalarCodec(t) ? "static inline TRIAD_UNUSED" : "static TRIAD_UNUSED";
     out.push(
-      `static TRIAD_UNUSED bool ${fn}(napi_env env, TriadNapiCtx *nctx, ${cT} val, napi_value *out) {`,
+      `${qual} bool ${fn}(napi_env env, TriadNapiCtx *nctx, ${cT} val, napi_value *out) {`,
       "  (void)env; (void)nctx; (void)val; (void)out;",
     );
     switch (t.k) {
@@ -521,8 +534,9 @@ function emitUnmarshalHelpers(reg: NapiRegistry): string {
     const t = m.ty;
     const fn = `triad_napi_unmarshal_${m.id}`;
     const cT = reg.core.cValType(t);
+    const qual = isSimpleScalarCodec(t) ? "static inline TRIAD_UNUSED" : "static TRIAD_UNUSED";
     out.push(
-      `static TRIAD_UNUSED bool ${fn}(napi_env env, TriadNapiCtx *nctx, napi_value js_val, ${cT} *out, TriadPendingMoves *moves) {`,
+      `${qual} bool ${fn}(napi_env env, TriadNapiCtx *nctx, napi_value js_val, ${cT} *out, TriadPendingMoves *moves) {`,
       "  (void)env; (void)nctx; (void)js_val; (void)moves;",
     );
     switch (t.k) {
@@ -780,6 +794,30 @@ const NAPI_ALIVE_CHECK_BY_KIND: Readonly<Record<string, { readonly field?: strin
   ringRx: { field: "ring", msg: "use of moved or disposed Ring handle" },
 };
 
+function emitSliceResolveHelpers(reg: NapiRegistry): string {
+  const out: string[] = [];
+  for (const hc of reg.handleClasses) {
+    if (hc.ty.k !== "slice") continue;
+    const cid = hc.classId;
+    const vecTy = vecT(hc.ty.elem) as Extract<StrictType, { readonly k: "vec" }>;
+    const V = reg.core.cValType(vecTy);
+    const S = reg.core.cValType(hc.ty);
+    const E = reg.core.cValType(hc.ty.elem);
+    out.push(
+      `static inline TRIAD_UNUSED bool triad_hc_${cid}_resolve(const TriadHandle *h, ${S} *out) {`,
+      "  if (TRIAD_UNLIKELY(!triad_napi_handle_is_valid(h))) return false;",
+      `  const ${V} *v = (const ${V} *)h->payload_ptr;`,
+      "  if (TRIAD_UNLIKELY(!v || !v->data)) return false;",
+      "  if (TRIAD_UNLIKELY((uint64_t)h->slice_offset + (uint64_t)h->slice_len > (uint64_t)v->len)) return false;",
+      `  ${E} *base = (h->slice_offset > 0u) ? (v->data + h->slice_offset) : v->data;`,
+      `  *out = (${S}){ base, h->slice_len };`,
+      "  return true;",
+      "}",
+    );
+  }
+  return out.join("\n");
+}
+
 function emitHandleClasses(reg: NapiRegistry): string {
   const methodsOut: string[] = ["/* ---- Handle Class Methods & Accessors ---- */"];
   const regOut: string[] = [
@@ -816,7 +854,7 @@ function emitHandleClasses(reg: NapiRegistry): string {
     "  }",
   ];
 
-  // Pre-emit Slice resolve & Slice/Vec unwrap helpers so Vec and Slice methods work regardless of classId order.
+  // Pre-emit Slice/Vec unwrap helpers so Vec and Slice methods work regardless of classId order.
   for (const hc of reg.handleClasses) {
     if (hc.ty.k !== "slice") continue;
     const cid = hc.classId;
@@ -824,18 +862,8 @@ function emitHandleClasses(reg: NapiRegistry): string {
     const vecHc = reg.handleClassOf(vecTy);
     const V = reg.core.cValType(vecTy);
     const S = reg.core.cValType(hc.ty);
-    const E = reg.core.cValType(hc.ty.elem);
     const vpfx = reg.core.vecHelperPrefix(vecTy);
     methodsOut.push(
-      `static TRIAD_UNUSED bool triad_hc_${cid}_resolve(const TriadHandle *h, ${S} *out) {`,
-      "  if (!triad_napi_handle_is_valid(h)) return false;",
-      `  const ${V} *v = (const ${V} *)h->payload_ptr;`,
-      "  if (!v || !v->data) return false;",
-      "  if ((uint64_t)h->slice_offset + (uint64_t)h->slice_len > (uint64_t)v->len) return false;",
-      `  ${E} *base = (h->slice_offset > 0u) ? (v->data + h->slice_offset) : v->data;`,
-      `  *out = (${S}){ base, h->slice_len };`,
-      "  return true;",
-      "}",
       `static TRIAD_UNUSED bool triad_hc_${cid}_unwrap_src(napi_env env, const TriadHandle *h, napi_value raw_src, ${S} *out_sl) {`,
       "  TriadHandle *src_h = NULL;",
       "  if (!triad_napi_unwrap_handle(env, raw_src, &src_h)) {",
@@ -1059,8 +1087,7 @@ function emitHandleClasses(reg: NapiRegistry): string {
           `  if (!${uElem}(env, h->nctx, argc > 0u ? argv[0] : undef, &val, NULL)) return triad_napi_throw_trap(env, h->nctx);`,
           ...alive,
           `  ${V} *v = (${V} *)h->payload_ptr;`,
-          `  ${vpfx}_push(&h->nctx->core, v, val, 0, 0, NULL);`,
-          TRAP_RET,
+          `  if (TRIAD_UNLIKELY(!${vpfx}_push(&h->nctx->core, v, val, 0, 0, NULL))) return triad_napi_throw_trap(env, h->nctx);`,
           "  return undef;",
         ]);
         addMethod("tryPush", "try_push", 1, alive, [
@@ -1954,7 +1981,7 @@ function paramCanRunJsGetters(t: StrictType): boolean {
   }
 }
 
-function emitExportedFnWrapper(fn: IrFn, reg: NapiRegistry): string {
+function emitExportedFnWrapper(fn: IrFn, reg: NapiRegistry, hasExternalC: boolean): string {
   const wName = `triad_napi_fn_${escapeCIdent(fn.name)}`;
   if (!isManagedCallableFn(fn)) {
     return [
@@ -1982,14 +2009,21 @@ function emitExportedFnWrapper(fn: IrFn, reg: NapiRegistry): string {
   const out: string[] = [
     `static napi_value ${wName}(napi_env env, napi_callback_info info) {`,
     "  void *raw_nctx = NULL;",
-    `  size_t argc = ${pCount}u;`,
     ...(pCount > 0
-      ? [`  napi_value argv[${pCount}];`, "  napi_get_cb_info(env, info, &argc, argv, NULL, &raw_nctx);"]
-      : ["  napi_get_cb_info(env, info, &argc, NULL, NULL, &raw_nctx);"]),
+      ? [
+          `  size_t argc = ${pCount}u;`,
+          `  napi_value argv[${pCount}];`,
+          "  napi_get_cb_info(env, info, &argc, argv, NULL, &raw_nctx);",
+        ]
+      : ["  napi_get_cb_info(env, info, NULL, NULL, NULL, &raw_nctx);"]),
     "  TriadNapiCtx *nctx = (TriadNapiCtx *)raw_nctx;",
-    "  if (triad_napi_drain_trap_bus(nctx)) return triad_napi_throw_trap(env, nctx);",
-    "  napi_value undef; napi_get_undefined(env, &undef);",
-    "  (void)undef;",
+    "  if (TRIAD_UNLIKELY(triad_napi_drain_trap_bus(nctx))) return triad_napi_throw_trap(env, nctx);",
+    ...(pCount > 0
+      ? [
+          "  napi_value undef = NULL;",
+          `  if (TRIAD_UNLIKELY(argc < ${pCount}u)) napi_get_undefined(env, &undef);`,
+        ]
+      : []),
   ];
 
   // Stack buffers for Phase 1 JS unmarshaling -> Phase 2 non-reentrant re-validation, alias/T013 checks, and atomic move commit.
@@ -2165,25 +2199,31 @@ function emitExportedFnWrapper(fn: IrFn, reg: NapiRegistry): string {
   }
 
   const cTarget = cFnName(fn.name);
-  out.push(
-    "  TriadTrapBus *prev_tls_bus = triad_tls_trap_bus;",
-    "  TriadNapiCtx *prev_tls_nctx = triad_tls_nctx;",
-    "  triad_tls_trap_bus = nctx->trap_bus;",
-    "  triad_tls_nctx = nctx;",
-    "  if (atomic_load_explicit(&triad_active_head, memory_order_relaxed) != nctx->trap_bus) {",
-    "    triad_trap_bus_promote(nctx->trap_bus);",
-    "  }",
-  );
+  if (hasExternalC) {
+    out.push(
+      "  TriadTrapBus *prev_tls_bus = triad_tls_trap_bus;",
+      "  TriadNapiCtx *prev_tls_nctx = triad_tls_nctx;",
+      "  triad_tls_trap_bus = nctx->trap_bus;",
+      "  triad_tls_nctx = nctx;",
+      "  if (TRIAD_UNLIKELY(atomic_load_explicit(&triad_active_head, memory_order_relaxed) != nctx->trap_bus)) {",
+      "    triad_trap_bus_promote(nctx->trap_bus);",
+      "  }",
+    );
+  }
+  const tlsRestoreLines = hasExternalC
+    ? ["  triad_tls_trap_bus = prev_tls_bus;", "  triad_tls_nctx = prev_tls_nctx;"]
+    : [];
   if (fn.ret.k === "void" || fn.ret.k === "never") {
     out.push(
       `  ${cTarget}(${callArgs.join(", ")});`,
-      "  triad_tls_trap_bus = prev_tls_bus;",
-      "  triad_tls_nctx = prev_tls_nctx;",
+      ...tlsRestoreLines,
       ...postCallInvalidations,
       "  bool had_core_trap = (nctx->core.trap_code != 0);",
       "  bool has_trap = triad_napi_drain_trap_bus(nctx);",
-      "  if (had_core_trap || has_trap) return triad_napi_throw_trap(env, nctx);",
-      "  return undef;",
+      "  if (TRIAD_UNLIKELY(had_core_trap || has_trap)) return triad_napi_throw_trap(env, nctx);",
+      ...(pCount > 0
+        ? ["  if (!undef) napi_get_undefined(env, &undef);", "  return undef;"]
+        : ["  napi_value undef; napi_get_undefined(env, &undef);", "  return undef;"]),
     );
   } else {
     const rT = reg.core.cValType(fn.ret);
@@ -2191,17 +2231,16 @@ function emitExportedFnWrapper(fn: IrFn, reg: NapiRegistry): string {
     const retDrop = isOwnedStrictType(fn.ret) ? reg.core.dropFnName(fn.ret) : undefined;
     out.push(
       `  ${rT} res = ${cTarget}(${callArgs.join(", ")});`,
-      "  triad_tls_trap_bus = prev_tls_bus;",
-      "  triad_tls_nctx = prev_tls_nctx;",
+      ...tlsRestoreLines,
       ...postCallInvalidations,
       "  bool had_core_trap = (nctx->core.trap_code != 0);",
       "  bool has_trap = triad_napi_drain_trap_bus(nctx);",
-      "  if (had_core_trap || has_trap) {",
+      "  if (TRIAD_UNLIKELY(had_core_trap || has_trap)) {",
       ...(retDrop ? ["    if (!had_core_trap) {", `      ${retDrop}(&nctx->core, &res);`, "    }"] : []),
       "    return triad_napi_throw_trap(env, nctx);",
       "  }",
       "  napi_value out = NULL;",
-      `  if (!${mFn}(env, nctx, res, &out)) return triad_napi_throw_trap(env, nctx);`,
+      `  if (TRIAD_UNLIKELY(!${mFn}(env, nctx, res, &out))) return triad_napi_throw_trap(env, nctx);`,
       "  return out;",
     );
   }
@@ -2415,6 +2454,7 @@ export function emitNodeAddonC(mod: IrModule, opts?: EmitNodeAddonOptions): stri
 
   const [NAPI_H_TOP, NAPI_H_RUNTIME, NAPI_H_TAIL_RAW, NAPI_H_INIT] = getNapiHeaderParts();
   const hasRtAudio = (mod.rtAudioKernels ?? []).length > 0;
+  const hasExternalC = (mod.cSpecs?.length ?? 0) > 0 || (mod.cfnWrappers?.length ?? 0) > 0;
   const napiTail = replaceOptSection(
     replaceOptSection(
       NAPI_H_TAIL_RAW,
@@ -2426,6 +2466,17 @@ export function emitNodeAddonC(mod: IrModule, opts?: EmitNodeAddonOptions): stri
     Boolean(opts?.mutate),
   );
 
+  const GCC_O1_BEGIN = [
+    "#if defined(__GNUC__) && !defined(__clang__)",
+    '#pragma GCC optimize("O1")',
+    "#endif",
+  ].join("\n");
+  const GCC_O1_END = [
+    "#if defined(__GNUC__) && !defined(__clang__)",
+    "#pragma GCC reset_options",
+    "#endif",
+  ].join("\n");
+
   const sections: string[] = [
     "#ifndef TRIAD_TRACK_ALLOCS",
     `#define TRIAD_TRACK_ALLOCS ${opts?.trackAllocs === false ? "0" : "1"}`,
@@ -2436,16 +2487,21 @@ export function emitNodeAddonC(mod: IrModule, opts?: EmitNodeAddonOptions): stri
     emitNapiRuntimePreamble(napiReg, tagLo, tagHi, NAPI_H_RUNTIME, hasRtAudio),
     emitMarshalHelpers(napiReg),
     emitUnmarshalHelpers(napiReg),
+    emitSliceResolveHelpers(napiReg),
+    GCC_O1_BEGIN,
     emitHandleClasses(napiReg),
     emitTransferAndDestructHelpers(napiReg),
     emitMaterializeAndDisposeHelpers(napiReg),
     emitSliceRangeHelper(napiReg),
+    GCC_O1_END,
     "/* ---- Exported Function Wrappers ---- */",
-    ...mod.fns.map((fn) => emitExportedFnWrapper(fn, napiReg)),
+    ...mod.fns.map((fn) => emitExportedFnWrapper(fn, napiReg, hasExternalC)),
     emitRtAudioKernels(mod, napiReg),
+    GCC_O1_BEGIN,
     napiTail.trim(),
     emitUserExportsAttachFn(mod),
     NAPI_H_INIT.trim(),
+    GCC_O1_END,
     "",
   ];
 

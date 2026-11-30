@@ -317,7 +317,7 @@ describe("Stage 5C-2-2: bench/workloads port, tsc, checkFiles, and C dev / C --r
       expect(recMatch![0]).toContain("triad_current_sp()");
       expect(recMatch![0]).toContain("ctx->call_depth++");
 
-      expect(code).toMatch(/static inline TRIAD_UNUSED void triad_vec_\d+_push\(/);
+      expect(code).toMatch(/static inline TRIAD_UNUSED bool triad_vec_\d+_push\(/);
       expect(code).toMatch(/static TRIAD_NOINLINE TRIAD_UNUSED void triad_vec_\d+_reserve\(/);
       expect(code).toContain("TRIAD_UNLIKELY(v->len >= v->cap)");
       expect(code).toMatch(/static inline TRIAD_UNUSED uint32_t triad_slice_\d+_get\(/);

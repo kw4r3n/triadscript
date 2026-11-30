@@ -39,10 +39,12 @@
 #if defined(__GNUC__) || defined(__clang__)
 #define TRIAD_UNUSED __attribute__((unused))
 #define TRIAD_NOINLINE __attribute__((noinline))
+#define TRIAD_LIKELY(x) __builtin_expect(!!(x), 1)
 #define TRIAD_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #else
 #define TRIAD_UNUSED
 #define TRIAD_NOINLINE
+#define TRIAD_LIKELY(x) (x)
 #define TRIAD_UNLIKELY(x) (x)
 #endif
 
@@ -287,7 +289,7 @@ static inline TRIAD_UNUSED uint64_t triad_mut_grant_cleanup_headroom(TriadCtx *c
 static inline TRIAD_UNUSED uint32_t triad_size_to_usize(
   TriadCtx *ctx, size_t v, int32_t line, int32_t col, const char *file
 ) {
-  if (v > (size_t)UINT32_MAX) {
+  if (TRIAD_UNLIKELY(v > (size_t)UINT32_MAX)) {
     triad_set_trap(ctx, 3, line, col, "C size_t value exceeds usize range", file);
     return 0u;
   }
@@ -297,6 +299,9 @@ static inline TRIAD_UNUSED uint32_t triad_size_to_usize(
 static inline TRIAD_UNUSED bool triad_ctx_check_budget_realloc(
   TriadCtx *ctx, uint64_t old_bytes, uint64_t new_bytes, int32_t line, int32_t col, const char *file
 ) {
+  if (TRIAD_LIKELY(!ctx->budget_forbid_alloc && (ctx->budget_total_limit & ctx->budget_live_limit) < 0)) {
+    return true;
+  }
   uint64_t delta = new_bytes > old_bytes ? (new_bytes - old_bytes) : 0ULL;
   if (ctx->budget_forbid_alloc) {
     triad_set_trap(ctx, 6, line, col, "allocation budget exceeded", file);

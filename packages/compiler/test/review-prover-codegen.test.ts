@@ -1167,10 +1167,7 @@ export const kScalar = rtAudioKernel(renderScalar);
     (cInst.makeVec!(alloc) as { dispose(): void }).dispose();
 
     // 5. RtAudioBox receiver `this` parity (T003 on wrong `this` or mismatched kernel box)
-    for (const [isWasm, inst] of [
-      [true, wInst],
-      [false, cInst],
-    ] as const) {
+    for (const inst of [wInst, cInst] as const) {
       const k1 = inst[RT_KERNEL_SYMBOL]!("renderVec") as {
         init(s: unknown): {
           render(out: Float32Array, frames: number): void;
@@ -1188,10 +1185,10 @@ export const kScalar = rtAudioKernel(renderScalar);
       expect("free" in b1).toBe(false);
       expectTrapCode(() => b1.render.call({}, new Float32Array(2), 1), "T003");
       expectTrapCode(() => b1.render.call(b2, new Float32Array(2), 1), "T003");
-      if (isWasm) {
-        expectTrapCode(() => b1.dispose.call({}), "T003");
-        expectTrapCode(() => b1[Symbol.dispose].call({}), "T003");
-      }
+      expectTrapCode(() => b1.dispose.call({}), "T003");
+      expectTrapCode(() => b1[Symbol.dispose].call({}), "T003");
+      expectTrapCode(() => b1.dispose.call(b2), "T003");
+      expectTrapCode(() => b1[Symbol.dispose].call(b2), "T003");
       b1.dispose();
       b2.dispose();
       expect(inst[LIVE_ALLOCS_SYMBOL]!()).toBe(0);

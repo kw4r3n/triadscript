@@ -811,4 +811,59 @@ export function makeDeepRo(): OwnedStruct<{ readonly a: OwnedStruct<{ inner: Own
     expect(inst.triad_live_allocs!()).toBe(0);
     expect(inst.triad_live_managed_handles!()).toBe(0);
   }, 30_000);
+
+  test("Phase 3 N-API wrapper trims: lazy undef, zero-TLS fast path, 64B stack/heap strLitUnion (>63B), and cold -O1 pragmas", () => {
+    const dir = makeTempDir("triad-napi-p3-");
+    const longLit = "a".repeat(80);
+    const file = join(dir, "p3_napi.ts");
+    writeFileSync(
+      file,
+      `
+import { i32, type i32 as I32 } from "@triad/core";
+
+type Tag = "short" | "${longLit}";
+
+export function add1(x: I32): I32 {
+  "use rt";
+  return x + i32(1);
+}
+
+export function noop(x: I32): void {
+  "use rt";
+  const _y = x + i32(1);
+}
+
+export function matchTag(t: Tag): I32 {
+  "use rt";
+  return t === "short" ? i32(1) : i32(2);
+}
+`,
+    );
+
+    const { diagnostics, ir } = lowerFileToIr(file);
+    expect(diagnostics).toEqual([]);
+    const cSrc = emitNodeAddonC(ir!);
+    expect(cSrc).toContain('#pragma GCC optimize("O1")');
+    expect(cSrc).toContain("#pragma GCC reset_options");
+
+    const add1Wrapper = cSrc.match(/static napi_value triad_napi_fn_add1\([\s\S]*?\n\}/);
+    expect(add1Wrapper).not.toBeNull();
+    expect(add1Wrapper![0]).not.toContain("triad_tls_trap_bus");
+    expect(add1Wrapper![0]).toContain("if (TRIAD_UNLIKELY(argc < 1u)) napi_get_undefined(env, &undef);");
+
+    if (hasClang()) compileNodeAddonPath(dir, "p3_napi_clang", ir!, "clang");
+    const { addon } = compileAndLoadAddon(dir, "p3_napi_gcc", ir!);
+    const inst = addon.createInstance({ trap });
+
+    expect(inst.add1!(41)).toBe(42);
+    expectTrapCode(() => inst.add1!(), "T003");
+    expectTrapCode(() => inst.add1!("bad"), "T003");
+    expect(inst.noop!(7)).toBeUndefined();
+    expectTrapCode(() => inst.noop!(), "T003");
+    expect(inst.matchTag!("short")).toBe(1);
+    expect(inst.matchTag!(longLit)).toBe(2);
+    expectTrapCode(() => inst.matchTag!("x".repeat(80)), "T003");
+    expectTrapCode(() => inst.matchTag!(123), "T003");
+    expectTrapCode(() => inst.matchTag!(), "T003");
+  }, 30_000);
 });

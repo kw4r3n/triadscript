@@ -1576,4 +1576,131 @@ int main(void) {
 `;
     expectAsanCompilers(dir, "p1", res.ir!, cMain, "P1_ASAN_OK");
   }, 30_000);
+
+  test("Phase 3 C11 hot-loop optimizations (restrict slices, A7 for normalization, bool vec_push, exported 0-call leaf) under ASan+UBSan", () => {
+    const dir = makeTempDir("triad-asan-p3-");
+    const file = join(dir, "p3_loops.ts");
+    writeFileSync(
+      file,
+      `
+import {
+  Vec, i32, requires, usize,
+  type Alloc, type Ffi, type Mut, type Ref, type Slice, type i32 as I32, type usize as Usize,
+} from "@triad/core";
+
+export function expLeaf(x: I32): I32 {
+  "use rt";
+  return x + i32(1);
+}
+
+export function addSlicesSafe(a: Ref<Slice<I32>>, b: Mut<Slice<I32>>): I32 {
+  "use rt";
+  requires(a.length === b.length);
+  let sum: I32 = i32(0);
+  for (let i: Usize = usize(0); i < a.length; i += usize(1)) {
+    const v = a.get(i) + b.get(i);
+    b.set(i, v);
+    sum = sum + v;
+  }
+  return sum;
+}
+
+export function addSlicesUnsafe(_ffi: Ffi, a: Ref<Slice<I32>>, b: Mut<Slice<I32>>): I32 {
+  "use owned";
+  "use unsafe";
+  requires(a.length === b.length);
+  let sum: I32 = i32(0);
+  for (let i: Usize = usize(0); i < a.length; i += usize(1)) {
+    const v = a.get(i) + b.get(i);
+    b.set(i, v);
+    sum = sum + v;
+  }
+  return sum;
+}
+
+export function forWithContinue(n: Usize): I32 {
+  "use rt";
+  let sum: I32 = i32(0);
+  for (let i: Usize = usize(0); i < n; i += usize(1)) {
+    if ((i & usize(1)) === usize(0)) continue;
+    sum = sum + i32(i);
+  }
+  return sum;
+}
+
+export function forNestedContinue(n: Usize): I32 {
+  "use rt";
+  let sum: I32 = i32(0);
+  for (let i: Usize = usize(0); i < n; i += usize(1)) {
+    let j: Usize = usize(0);
+    while (j < usize(3)) {
+      j = j + usize(1);
+      if (j === usize(2)) continue;
+      sum = sum + i32(j);
+    }
+  }
+  return sum;
+}
+
+export function driveP3(alloc: Alloc, ffi: Ffi): I32 {
+  "use owned";
+  "use unsafe";
+  const a = Vec.create<I32>(alloc, usize(4));
+  const b = Vec.create<I32>(alloc, usize(4));
+  for (let i: Usize = usize(0); i < usize(4); i += usize(1)) {
+    a.push(i32(i) + i32(1));
+    b.push(i32(10));
+  }
+  const s1 = addSlicesSafe(a, b);
+  const s2 = addSlicesUnsafe(ffi, a, b);
+  return expLeaf(s1) + s2 + forWithContinue(usize(6)) + forNestedContinue(usize(3));
+}
+`,
+    );
+    const res = lowerFileToIr(file);
+    expect(res.diagnostics).toEqual([]);
+    const code = emitCCore(res.ir!);
+
+    const extractBody = (name: string): string => {
+      const m = code.match(new RegExp(`static(?: inline)? TRIAD_UNUSED [^\\n]* ${cFnName(name)}\\([^)]*\\) \\{[\\s\\S]*?\\n\\}`));
+      expect(m, `missing def for ${name}`).not.toBeNull();
+      return m![0];
+    };
+
+    const leafBody = extractBody("expLeaf");
+    expect(leafBody).toContain("static inline TRIAD_UNUSED");
+    expect(leafBody).toContain("TriadCtx *restrict ctx");
+    expect(leafBody).not.toContain("triad_current_sp()");
+    expect(leafBody).not.toContain("call_depth");
+
+    const safeBody = extractBody("addSlicesSafe");
+    expect(safeBody).toContain("const int32_t *restrict __sp_");
+    expect(safeBody).toContain("int32_t *restrict __sp_");
+    expect(safeBody).not.toContain("for_first");
+
+    const unsafeBody = extractBody("addSlicesUnsafe");
+    expect(unsafeBody).not.toContain("*restrict __sp_");
+
+    const contBody = extractBody("forWithContinue");
+    expect(contBody).toContain("for_first");
+
+    const nestedBody = extractBody("forNestedContinue");
+    expect(nestedBody).not.toContain("for_first");
+
+    const driveBody = extractBody("driveP3");
+    expect(driveBody).toMatch(/if \(TRIAD_UNLIKELY\(!triad_vec_\d+_push\(/);
+
+    const cMain = `
+int main(void) {
+  TriadCtx ctx;
+  triad_ctx_init(&ctx);
+  // s1 = (11+12+13+14)=50, expLeaf(50)=51; b becomes [11,12,13,14], s2 = (12+14+16+18)=60
+  // forWithContinue(6) = 1+3+5 = 9; forNestedContinue(3) = 3*(1+3) = 12; total = 51+60+9+12 = 132
+  assert(${cFnName("driveP3")}(&ctx, 0u, 0u) == 132 && ctx.trap_code == 0 && ctx.live_allocs == 0);
+  printf("P3_LOOPS_OK\\n");
+  return 0;
+}
+`;
+    expectAsanCompilers(dir, "p3_loops", res.ir!, cMain, "P3_LOOPS_OK");
+  }, 30_000);
 });

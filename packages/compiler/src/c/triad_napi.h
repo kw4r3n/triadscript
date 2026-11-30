@@ -196,25 +196,31 @@ typedef struct TriadNapiCtx {
   bool env_tearing_down;
 } TriadNapiCtx;
 
-static TRIAD_UNUSED bool triad_napi_drain_trap_bus(TriadNapiCtx *nctx) {
-  if (!nctx || !nctx->trap_bus) return false;
+static TRIAD_NOINLINE TRIAD_UNUSED bool triad_napi_drain_trap_bus_slow(TriadNapiCtx *nctx) {
   TriadTrapBus *bus = nctx->trap_bus;
-  if (atomic_load_explicit(&bus->state, memory_order_acquire) == 2u) {
-    uint32_t expected = 2u;
-    if (atomic_compare_exchange_strong_explicit(&bus->state, &expected, 3u, memory_order_acq_rel, memory_order_relaxed)) {
-      if (!nctx->core.trap_code) {
-        nctx->core.trap_code = bus->trap_code;
-        nctx->core.trap_line = bus->trap_line;
-        nctx->core.trap_col = bus->trap_col;
-        memcpy(nctx->ext_trap_file, bus->trap_file, sizeof(nctx->ext_trap_file));
-        memcpy(nctx->ext_trap_msg, bus->trap_msg, sizeof(nctx->ext_trap_msg));
-        nctx->core.trap_file = nctx->ext_trap_file[0] ? nctx->ext_trap_file : NULL;
-        nctx->core.trap_msg = nctx->ext_trap_msg[0] ? nctx->ext_trap_msg : "runtime trap";
-      }
-      atomic_store_explicit(&bus->state, 0u, memory_order_release);
+  uint32_t expected = 2u;
+  if (atomic_compare_exchange_strong_explicit(&bus->state, &expected, 3u, memory_order_acq_rel, memory_order_relaxed)) {
+    if (!nctx->core.trap_code) {
+      nctx->core.trap_code = bus->trap_code;
+      nctx->core.trap_line = bus->trap_line;
+      nctx->core.trap_col = bus->trap_col;
+      memcpy(nctx->ext_trap_file, bus->trap_file, sizeof(nctx->ext_trap_file));
+      memcpy(nctx->ext_trap_msg, bus->trap_msg, sizeof(nctx->ext_trap_msg));
+      nctx->core.trap_file = nctx->ext_trap_file[0] ? nctx->ext_trap_file : NULL;
+      nctx->core.trap_msg = nctx->ext_trap_msg[0] ? nctx->ext_trap_msg : "runtime trap";
     }
+    atomic_store_explicit(&bus->state, 0u, memory_order_release);
   }
   return nctx->core.trap_code != 0;
+}
+
+static inline TRIAD_UNUSED bool triad_napi_drain_trap_bus(TriadNapiCtx *nctx) {
+  if (TRIAD_UNLIKELY(!nctx || !nctx->trap_bus)) return false;
+  TriadTrapBus *bus = nctx->trap_bus;
+  if (TRIAD_UNLIKELY(atomic_load_explicit(&bus->state, memory_order_acquire) == 2u)) {
+    return triad_napi_drain_trap_bus_slow(nctx);
+  }
+  return TRIAD_UNLIKELY(nctx->core.trap_code != 0);
 }
 
 static TRIAD_UNUSED void triad_sync_ext_trap_seq_ctx(struct TriadCtx *ctx) {
@@ -450,14 +456,14 @@ static TRIAD_UNUSED napi_value triad_ctor_guard(napi_env env, napi_callback_info
   return this_arg;
 }
 
-static TRIAD_UNUSED bool triad_napi_unwrap_handle(napi_env env, napi_value val, TriadHandle **out) {
+static inline TRIAD_UNUSED bool triad_napi_unwrap_handle(napi_env env, napi_value val, TriadHandle **out) {
   *out = NULL;
   napi_valuetype vt;
-  if (napi_typeof(env, val, &vt) != napi_ok || vt != napi_object) return false;
+  if (TRIAD_UNLIKELY(napi_typeof(env, val, &vt) != napi_ok || vt != napi_object)) return false;
   bool tagged = false;
-  if (napi_check_object_type_tag(env, val, &TRIAD_HANDLE_TAG, &tagged) != napi_ok || !tagged) return false;
+  if (TRIAD_UNLIKELY(napi_check_object_type_tag(env, val, &TRIAD_HANDLE_TAG, &tagged) != napi_ok || !tagged)) return false;
   void *raw = NULL;
-  if (napi_unwrap(env, val, &raw) != napi_ok || !raw) return false;
+  if (TRIAD_UNLIKELY(napi_unwrap(env, val, &raw) != napi_ok || !raw)) return false;
   *out = (TriadHandle *)raw;
   return true;
 }
@@ -472,10 +478,10 @@ static TRIAD_UNUSED bool triad_napi_unwrap_arg_handle(
   return true;
 }
 
-static TRIAD_UNUSED bool triad_napi_handle_is_valid(const TriadHandle *h) {
-  if (!h || !h->root || !h->root->alive) return false;
-  if (h->is_view && h->epoch != h->root->epoch) return false;
-  if (h->kind == TRIAD_HK_SLICE && h->slice_epoch != h->root->slice_epoch) return false;
+static inline TRIAD_UNUSED bool triad_napi_handle_is_valid(const TriadHandle *h) {
+  if (TRIAD_UNLIKELY(!h || !h->root || !h->root->alive)) return false;
+  if (TRIAD_UNLIKELY(h->is_view && h->epoch != h->root->epoch)) return false;
+  if (TRIAD_UNLIKELY(h->kind == TRIAD_HK_SLICE && h->slice_epoch != h->root->slice_epoch)) return false;
   return true;
 }
 
@@ -674,15 +680,13 @@ static TRIAD_UNUSED napi_value triad_napi_handle_to_string(napi_env env, napi_ca
 }
 
 /* ---- Checked primitive boundary unmarshalers & shared UTF-8 helpers (T003) ---- */
-static TRIAD_UNUSED bool triad_napi_get_double_int(napi_env env, TriadNapiCtx *nctx, napi_value v, double min_v, double max_v, double *out) {
-  napi_valuetype vt;
-  if (napi_typeof(env, v, &vt) != napi_ok || vt != napi_number) {
+static inline TRIAD_UNUSED bool triad_napi_get_double_int(napi_env env, TriadNapiCtx *nctx, napi_value v, double min_v, double max_v, double *out) {
+  double d = 0.0;
+  if (TRIAD_UNLIKELY(napi_get_value_double(env, v, &d) != napi_ok)) {
     triad_set_trap(&nctx->core, 3, 0, 0, "expected number for integer boundary value", NULL);
     return false;
   }
-  double d = 0.0;
-  if (napi_get_value_double(env, v, &d) != napi_ok) return false;
-  if (!isfinite(d) || trunc(d) != d || d < min_v || d > max_v) {
+  if (TRIAD_UNLIKELY(!isfinite(d) || trunc(d) != d || d < min_v || d > max_v)) {
     triad_set_trap(&nctx->core, 3, 0, 0, "integer boundary value out of range or non-integer", NULL);
     return false;
   }
@@ -690,57 +694,51 @@ static TRIAD_UNUSED bool triad_napi_get_double_int(napi_env env, TriadNapiCtx *n
   return true;
 }
 
-static TRIAD_UNUSED bool triad_napi_get_i64(napi_env env, TriadNapiCtx *nctx, napi_value v, int64_t *out) {
-  napi_valuetype vt;
-  if (napi_typeof(env, v, &vt) != napi_ok || vt != napi_bigint) {
+static inline TRIAD_UNUSED bool triad_napi_get_i64(napi_env env, TriadNapiCtx *nctx, napi_value v, int64_t *out) {
+  bool lossless = false;
+  if (TRIAD_UNLIKELY(napi_get_value_bigint_int64(env, v, out, &lossless) != napi_ok)) {
     triad_set_trap(&nctx->core, 3, 0, 0, "expected bigint for i64 boundary value", NULL);
     return false;
   }
-  bool lossless = false;
-  if (napi_get_value_bigint_int64(env, v, out, &lossless) != napi_ok) return false;
-  if (!lossless) {
+  if (TRIAD_UNLIKELY(!lossless)) {
     triad_set_trap(&nctx->core, 3, 0, 0, "bigint value out of i64 range", NULL);
     return false;
   }
   return true;
 }
 
-static TRIAD_UNUSED bool triad_napi_get_u64(napi_env env, TriadNapiCtx *nctx, napi_value v, uint64_t *out) {
-  napi_valuetype vt;
-  if (napi_typeof(env, v, &vt) != napi_ok || vt != napi_bigint) {
+static inline TRIAD_UNUSED bool triad_napi_get_u64(napi_env env, TriadNapiCtx *nctx, napi_value v, uint64_t *out) {
+  bool lossless = false;
+  if (TRIAD_UNLIKELY(napi_get_value_bigint_uint64(env, v, out, &lossless) != napi_ok)) {
     triad_set_trap(&nctx->core, 3, 0, 0, "expected bigint for u64 boundary value", NULL);
     return false;
   }
-  bool lossless = false;
-  if (napi_get_value_bigint_uint64(env, v, out, &lossless) != napi_ok) return false;
-  if (!lossless) {
+  if (TRIAD_UNLIKELY(!lossless)) {
     triad_set_trap(&nctx->core, 3, 0, 0, "bigint value out of u64 range", NULL);
     return false;
   }
   return true;
 }
 
-static TRIAD_UNUSED bool triad_napi_get_f64(napi_env env, TriadNapiCtx *nctx, napi_value v, double *out) {
-  napi_valuetype vt;
-  if (napi_typeof(env, v, &vt) != napi_ok || vt != napi_number) {
+static inline TRIAD_UNUSED bool triad_napi_get_f64(napi_env env, TriadNapiCtx *nctx, napi_value v, double *out) {
+  if (TRIAD_UNLIKELY(napi_get_value_double(env, v, out) != napi_ok)) {
     triad_set_trap(&nctx->core, 3, 0, 0, "expected number for float boundary value", NULL);
     return false;
   }
-  return napi_get_value_double(env, v, out) == napi_ok;
+  return true;
 }
 
-static TRIAD_UNUSED bool triad_napi_get_bool(napi_env env, TriadNapiCtx *nctx, napi_value v, bool *out) {
-  napi_valuetype vt;
-  if (napi_typeof(env, v, &vt) != napi_ok || vt != napi_boolean) {
+static inline TRIAD_UNUSED bool triad_napi_get_bool(napi_env env, TriadNapiCtx *nctx, napi_value v, bool *out) {
+  if (TRIAD_UNLIKELY(napi_get_value_bool(env, v, out) != napi_ok)) {
     triad_set_trap(&nctx->core, 3, 0, 0, "expected boolean boundary value", NULL);
     return false;
   }
-  return napi_get_value_bool(env, v, out) == napi_ok;
+  return true;
 }
 
-static TRIAD_UNUSED bool triad_napi_get_u32(napi_env env, TriadNapiCtx *nctx, napi_value v, uint32_t *out) {
+static inline TRIAD_UNUSED bool triad_napi_get_u32(napi_env env, TriadNapiCtx *nctx, napi_value v, uint32_t *out) {
   double d = 0.0;
-  if (!triad_napi_get_double_int(env, nctx, v, 0.0, 4294967295.0, &d)) return false;
+  if (TRIAD_UNLIKELY(!triad_napi_get_double_int(env, nctx, v, 0.0, 4294967295.0, &d))) return false;
   *out = (uint32_t)d;
   return true;
 }
@@ -773,29 +771,36 @@ static TRIAD_UNUSED bool triad_napi_read_utf8_bounded(
 static TRIAD_UNUSED bool triad_napi_match_str_table(
   napi_env env, TriadNapiCtx *nctx, napi_value v, const char *const *strs, const size_t *lens, size_t count, size_t max_len, uint32_t *out_idx
 ) {
-  napi_valuetype vt;
-  if (napi_typeof(env, v, &vt) != napi_ok || vt != napi_string) {
+  size_t slen = 0u;
+  if (TRIAD_UNLIKELY(napi_get_value_string_utf8(env, v, NULL, 0u, &slen) != napi_ok)) {
     triad_set_trap(&nctx->core, 3, 0, 0, "expected string literal value", NULL);
     return false;
   }
-  size_t slen = 0u;
-  if (napi_get_value_string_utf8(env, v, NULL, 0u, &slen) != napi_ok) return false;
-  if (slen > max_len) {
+  if (TRIAD_UNLIKELY(slen > max_len)) {
     triad_set_trap(&nctx->core, 3, 0, 0, "unexpected string literal value", NULL);
     return false;
   }
-  char *buf = (char *)malloc(slen + 1u);
-  if (!buf) { triad_set_trap(&nctx->core, 6, 0, 0, "out of memory", NULL); return false; }
+  char stack_buf[64];
+  char *buf = stack_buf;
+  bool heap = false;
+  if (TRIAD_UNLIKELY(slen >= sizeof(stack_buf))) {
+    buf = (char *)malloc(slen + 1u);
+    if (!buf) { triad_set_trap(&nctx->core, 6, 0, 0, "out of memory", NULL); return false; }
+    heap = true;
+  }
   size_t copied = 0u;
-  if (napi_get_value_string_utf8(env, v, buf, slen + 1u, &copied) != napi_ok) { free(buf); return false; }
+  if (TRIAD_UNLIKELY(napi_get_value_string_utf8(env, v, buf, slen + 1u, &copied) != napi_ok)) {
+    if (heap) free(buf);
+    return false;
+  }
   for (size_t i = 0u; i < count; i++) {
     if (copied == lens[i] && (lens[i] == 0u || memcmp(buf, strs[i], lens[i]) == 0)) {
-      free(buf);
+      if (heap) free(buf);
       *out_idx = (uint32_t)i;
       return true;
     }
   }
-  free(buf);
+  if (heap) free(buf);
   triad_set_trap(&nctx->core, 3, 0, 0, "unexpected string literal value", NULL);
   return false;
 }
@@ -1069,6 +1074,8 @@ static TRIAD_UNUSED void triad_rt_render_exit(TriadRtBoxBase *box, float *out, u
 }
 
 static TRIAD_UNUSED bool triad_rt_unwrap_box(napi_env env, napi_value val, uint64_t m0, uint64_t m1, TriadRtBoxBase **out) {
+  napi_valuetype vt;
+  if (napi_typeof(env, val, &vt) != napi_ok || vt != napi_object) return false;
   bool tagged = false;
   if (napi_check_object_type_tag(env, val, &TRIAD_RT_BOX_TAG, &tagged) != napi_ok || !tagged) return false;
   void *raw = NULL;
@@ -1131,10 +1138,15 @@ static TRIAD_UNUSED napi_value triad_rt_box_render_m_impl(napi_env env, napi_cal
 }
 
 static TRIAD_UNUSED napi_value triad_rt_box_free_m_impl(napi_env env, napi_callback_info info, uint64_t m0, uint64_t m1) {
-  napi_value this_arg = NULL;
-  napi_get_cb_info(env, info, NULL, NULL, &this_arg, NULL);
+  napi_value this_arg = NULL; void *raw = NULL;
+  napi_get_cb_info(env, info, NULL, NULL, &this_arg, &raw);
+  TriadNapiCtx *nctx = (TriadNapiCtx *)raw;
   TriadRtBoxBase *box = NULL;
-  if (triad_rt_unwrap_box(env, this_arg, m0, m1, &box)) triad_rt_box_release_state(box);
+  if (!triad_rt_unwrap_box(env, this_arg, m0, m1, &box)) {
+    triad_set_trap(&nctx->core, 3, 0, 0, "expected RtAudioBox", NULL);
+    return triad_napi_throw_trap(env, nctx);
+  }
+  triad_rt_box_release_state(box);
   napi_value undef; napi_get_undefined(env, &undef); return undef;
 }
 
@@ -1154,15 +1166,15 @@ static TRIAD_UNUSED napi_value triad_rt_wrap_box_obj(
     triad_rt_box_destroy(env, box);
     return NULL;
   }
-  napi_property_descriptor bprops[5] = {
+  napi_property_descriptor bprops[3] = {
     { "boxPtr", NULL, NULL, get_ptr_cb, NULL, NULL, napi_enumerable, NULL },
     { "renderCAddr", NULL, NULL, get_raddr_cb, NULL, NULL, napi_enumerable, NULL },
-    { "dispose", NULL, free_cb, NULL, NULL, NULL, napi_default_method, NULL },
-    { NULL, dispose_sym, free_cb, NULL, NULL, NULL, napi_default_method, NULL },
     { NULL, handle_sym, NULL, NULL, NULL, true_val, napi_default, NULL },
   };
-  if (napi_define_properties(env, obj, 5u, bprops) != napi_ok) return NULL;
+  if (napi_define_properties(env, obj, 3u, bprops) != napi_ok) return NULL;
   if (!triad_napi_attach_cb(env, obj, "render", NULL, "render", render_cb, napi_default_method, nctx)) return NULL;
+  if (!triad_napi_attach_cb(env, obj, "dispose", NULL, "dispose", free_cb, napi_default_method, nctx)) return NULL;
+  if (!triad_napi_attach_cb(env, obj, NULL, dispose_sym, "dispose", free_cb, napi_default_method, nctx)) return NULL;
   return obj;
 }
 /* @TRIAD_NAPI_OPT_RT_BOX_END@ */

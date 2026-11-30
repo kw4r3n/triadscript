@@ -501,7 +501,6 @@ type ContainerExprNode = Extract<
       | "vecPop"
       | "vecTryPush"
       | "vecSwapRemove"
-      | "sliceGet"
       | "borrowSlice"
       | "poolInsert"
       | "poolGet"
@@ -524,7 +523,6 @@ type ContainerStmtNode = Extract<
       | "vecReserve"
       | "vecExtendFromSlice"
       | "vecClear"
-      | "sliceSet"
       | "sliceCopyFrom"
       | "poolSet"
       | "poolClear"
@@ -543,6 +541,7 @@ interface ContainerOpSpec<N> {
   readonly targetIsSlice?: (n: N) => boolean;
   readonly args: (n: N) => readonly ContainerArgInput[];
   readonly trap: "never" | "always" | "checked";
+  readonly returnsOkBool?: boolean;
   readonly passChecked?: (n: N) => boolean;
   readonly pos?: (n: N) => IrPos;
   readonly tmpPrefix?: string;
@@ -579,15 +578,6 @@ const CONTAINER_EXPR_SPECS: {
     pos: (e) => e.pos,
     tmpPrefix: "srem",
   },
-  sliceGet: {
-    method: "get",
-    targetIsSlice: (e) => e.isVec,
-    args: (e) => [{ expr: e.index }],
-    trap: "checked",
-    passChecked: (e) => e.checked,
-    pos: (e) => e.pos,
-    tmpPrefix: "sget",
-  },
   borrowSlice: {
     method: "borrow",
     targetIsSlice: (e) => e.isVec,
@@ -605,7 +595,7 @@ const CONTAINER_STMT_SPECS: {
   vecClear: { method: "clear", args: () => [], trap: "never" },
   poolClear: { method: "clear", args: () => [], trap: "never" },
   arenaReset: { method: "reset", args: () => [], trap: "never" },
-  vecPush: { method: "push", args: (s) => [{ expr: s.value }], trap: "always", pos: (s) => s.pos },
+  vecPush: { method: "push", args: (s) => [{ expr: s.value }], trap: "always", returnsOkBool: true, pos: (s) => s.pos },
   vecReserve: { method: "reserve", args: (s) => [{ expr: s.minCap }], trap: "always", pos: (s) => s.pos },
   vecExtendFromSlice: {
     method: "extend_from_slice",
@@ -615,14 +605,6 @@ const CONTAINER_STMT_SPECS: {
   },
   arenaRewind: { method: "rewind", args: (s) => [{ expr: s.mark }], trap: "always", pos: (s) => s.pos },
   poolSet: { method: "set", args: (s) => [{ expr: s.handle }, { expr: s.value }], trap: "always", pos: (s) => s.pos },
-  sliceSet: {
-    method: "set",
-    targetIsSlice: (s) => s.isVec,
-    args: (s) => [{ expr: s.index }, { expr: s.value }],
-    trap: "checked",
-    passChecked: (s) => s.checked,
-    pos: (s) => s.pos,
-  },
   sliceCopyFrom: {
     method: "copy_from",
     targetIsSlice: (s) => s.targetIsVec,
@@ -712,9 +694,8 @@ function smallLeafFieldCount(t: StrictType): number {
   }
 }
 
-// Pure zero-call private functions with small value frames cannot recurse, so skipping C stack probes lets -O2/-O3 inline them cleanly.
+// Pure zero-call functions with small value frames cannot recurse, so skipping C stack probes lets -O2/-O3 inline them cleanly.
 function isPureSmallLeafFn(fn: IrFn): boolean {
-  if (fn.externallyCallable !== false) return false;
   if (fn.ownedSlots.length !== 0 || (fn.resourceSlots?.length ?? 0) !== 0) return false;
   if (smallLeafFieldCount(fn.ret) > 8) return false;
   let totalFields = 0;
@@ -734,12 +715,149 @@ function isPureSmallLeafFn(fn: IrFn): boolean {
   return !fn.ensures.some((ens) => someIrExprInStmts(ens.body, (e) => e.k === "call" || e.k === "cCall"));
 }
 
+function typeHasPtrOrC(t: StrictType): boolean {
+  switch (t.k) {
+    case "ptr":
+    case "chandle":
+    case "cstruct":
+    case "ctype":
+      return true;
+    case "ref":
+    case "mut":
+    case "option":
+    case "resource":
+      return typeHasPtrOrC(t.inner);
+    case "vec":
+    case "slice":
+    case "pool":
+    case "ringTx":
+    case "ringRx":
+    case "arenaBuf":
+      return typeHasPtrOrC(t.elem);
+    case "record":
+      return t.fields.some((f) => typeHasPtrOrC(f.type));
+    case "result":
+      return typeHasPtrOrC(t.ok) || typeHasPtrOrC(t.err);
+    case "taggedUnion":
+      return t.variants.some((v) => v.fields.some((f) => typeHasPtrOrC(f.type)));
+    case "fn":
+      return t.params.some(typeHasPtrOrC) || typeHasPtrOrC(t.ret);
+    default:
+      return false;
+  }
+}
+
+function isPtrOrCCallExpr(e: IrExpr): boolean {
+  switch (e.k) {
+    case "cCall":
+    case "cConst":
+    case "cStructLit":
+    case "cfn":
+    case "ptrBox":
+    case "ptrNull":
+    case "ptrSizeOf":
+    case "ptrIsNull":
+    case "ptrCast":
+    case "ptrRead":
+    case "ptrOffset":
+    case "ptrSlice":
+    case "ptrBorrow":
+    case "ptrUnbox":
+    case "cHandleCreate":
+    case "cHandleGet":
+      return true;
+    default:
+      return false;
+  }
+}
+
+/**
+ * Returns the set of `Ref<Slice<T>>` / `Mut<Slice<T>>` parameter slot IDs that can safely be bound
+ * to local `restrict` pointers. Strictly requires `!fn.unsafe`, zero `Ptr`/`cCall` aliasing in the
+ * function, no reassignment of the slice slot, and that every access to the slot goes exclusively
+ * through the `restrict` binding (`sliceGet`, `sliceSet`, `sliceFill`, `containerProp("length")`).
+ */
+function computeRestrictSliceParams(fn: IrFn): ReadonlySet<IrSlotId> {
+  if (fn.unsafe) return new Set();
+  const candidates = new Set<IrSlotId>();
+  for (const p of fn.params) {
+    if (typeHasPtrOrC(p.ty)) return new Set();
+    if ((p.ty.k === "ref" || p.ty.k === "mut") && p.ty.inner.k === "slice") {
+      candidates.add(p.id);
+    }
+  }
+  if (candidates.size === 0) return candidates;
+  if (typeHasPtrOrC(fn.ret)) return new Set();
+  for (const s of fn.slots) {
+    if (typeHasPtrOrC(s.ty)) return new Set();
+  }
+  if (
+    someIrExprInStmts(fn.body, isPtrOrCCallExpr) ||
+    fn.ensures.some((ens) => someIrExprInStmts(ens.body, isPtrOrCCallExpr))
+  ) {
+    return new Set();
+  }
+
+  const visitExpr = (e: IrExpr): void => {
+    if (candidates.size === 0) return;
+    if (e.k === "var") {
+      candidates.delete(e.slot);
+      return;
+    }
+    if (e.k === "sliceGet" && !e.isVec && e.target.k === "var" && candidates.has(e.target.slot)) {
+      visitExpr(e.index);
+      return;
+    }
+    if (e.k === "containerProp" && e.prop === "length" && e.target.k === "var" && candidates.has(e.target.slot)) {
+      return;
+    }
+    forEachIrExprChild(e, visitExpr);
+  };
+  const visitStmts = (stmts: readonly IrStmt[]): void => {
+    for (const s of stmts) {
+      if (candidates.size === 0) return;
+      if (s.k === "assign") {
+        candidates.delete(s.slot);
+        visitExpr(s.value);
+        continue;
+      }
+      if (s.k === "sliceSet" && !s.isVec && s.target.k === "var" && candidates.has(s.target.slot)) {
+        visitExpr(s.index);
+        visitExpr(s.value);
+        continue;
+      }
+      if (s.k === "sliceFill" && !s.isVec && s.target.k === "var" && candidates.has(s.target.slot)) {
+        visitExpr(s.value);
+        continue;
+      }
+      forEachIrStmtChild(s, visitExpr, visitStmts);
+    }
+  };
+  visitStmts(fn.body);
+  for (const ens of fn.ensures) visitStmts(ens.body);
+  return candidates;
+}
+
+function stmtsHaveDirectContinue(stmts: readonly IrStmt[] | undefined): boolean {
+  if (!stmts) return false;
+  for (const s of stmts) {
+    if (s.k === "continue") return true;
+    if (s.k === "if") {
+      if (stmtsHaveDirectContinue(s.then) || stmtsHaveDirectContinue(s.else)) return true;
+    } else if (s.k === "switch") {
+      if (s.cases.some((c) => stmtsHaveDirectContinue(c.body))) return true;
+    }
+  }
+  return false;
+}
+
 class FnEmitter {
   private readonly fn: IrFn;
   private readonly fnByName: ReadonlyMap<string, IrFn>;
   private readonly reg: CTypeRegistry;
   private readonly slotMap: ReadonlyMap<IrSlotId, IrSlot>;
   private readonly resourceSlotById: ReadonlyMap<IrSlotId, IrResourceSlot>;
+  private readonly restrictSliceParams: ReadonlySet<IrSlotId>;
   private readonly mutate: EmitCCoreMutateOptions | undefined;
   private readonly fnId: number;
   private readonly isLeafInline: boolean;
@@ -764,6 +882,7 @@ class FnEmitter {
     this.mutate = mutate;
     this.fnId = mutate && !fn.unsafe ? (mutate.targetFnIds.get(fn.name) ?? -1) : -1;
     this.isLeafInline = mutate === undefined && isPureSmallLeafFn(fn);
+    this.restrictSliceParams = computeRestrictSliceParams(fn);
     this.slotMap = new Map(fn.slots.map((s) => [s.id, s]));
     this.resourceSlotById = new Map((fn.resourceSlots ?? []).map((rs) => [rs.slot, rs]));
   }
@@ -824,10 +943,22 @@ class FnEmitter {
   private emitTrapCheck(out: string[], indent: string): void {
     this.usedCleanup = true;
     if (this.activeTempCleanup.length === 0) {
-      out.push(`${indent}if (ctx->trap_code) goto __triad_cleanup;`);
+      out.push(`${indent}if (TRIAD_UNLIKELY(ctx->trap_code)) goto __triad_cleanup;`);
       return;
     }
-    out.push(`${indent}if (ctx->trap_code) {`);
+    out.push(`${indent}if (TRIAD_UNLIKELY(ctx->trap_code)) {`);
+    this.emitDropActiveTemps(out, indent + "  ");
+    out.push(`${indent}  goto __triad_cleanup;`);
+    out.push(`${indent}}`);
+  }
+
+  private emitBranchOnFalse(okExpr: string, out: string[], indent: string): void {
+    this.usedCleanup = true;
+    if (this.activeTempCleanup.length === 0) {
+      out.push(`${indent}if (TRIAD_UNLIKELY(!${okExpr})) goto __triad_cleanup;`);
+      return;
+    }
+    out.push(`${indent}if (TRIAD_UNLIKELY(!${okExpr})) {`);
     this.emitDropActiveTemps(out, indent + "  ");
     out.push(`${indent}  goto __triad_cleanup;`);
     out.push(`${indent}}`);
@@ -848,7 +979,7 @@ class FnEmitter {
     out: string[],
     indent: string,
   ): void {
-    out.push(`${indent}if (${cond}) {`);
+    out.push(`${indent}if (TRIAD_UNLIKELY(${cond})) {`);
     out.push(`${indent}  triad_set_trap(ctx, ${code}, ${line}, ${col}, ${cStringLiteral(msg)}, __triad_file);`);
     this.emitGotoCleanup(out, indent + "  ");
     out.push(`${indent}}`);
@@ -1105,6 +1236,10 @@ class FnEmitter {
     const needsTrapCheck = spec.trap === "always" || (spec.trap === "checked" && checked);
 
     if (!retTy) {
+      if (spec.returnsOkBool) {
+        this.emitBranchOnFalse(callExpr, out, indent);
+        return "";
+      }
       out.push(`${indent}${callExpr};`);
       if (needsTrapCheck) this.emitTrapCheck(out, indent);
       return "";
@@ -1189,10 +1324,12 @@ class FnEmitter {
           return `triad_neg_unchecked_${numName}(${op})`;
         }
         const t = this.tmp("neg");
-        out.push(
-          `${indent}${this.reg.cValType(e.ty)} ${t} = triad_neg_${numName}(ctx, ${op}, ${e.pos.line}, ${e.pos.col}, __triad_file);`,
+        out.push(`${indent}${this.reg.cValType(e.ty)} ${t} = ${this.reg.cZeroInit(e.ty)};`);
+        this.emitBranchOnFalse(
+          `triad_neg_${numName}(ctx, ${op}, &${t}, ${e.pos.line}, ${e.pos.col}, __triad_file)`,
+          out,
+          indent,
         );
-        this.emitTrapCheck(out, indent);
         return t;
       }
 
@@ -1380,11 +1517,11 @@ class FnEmitter {
         if (!e.checked && (!isFloatNum(fromNum) || extractExactFloatLit(e.expr, e.from)?.kind === "int")) {
           return `((${cNumType(e.to)})(${val}))`;
         }
-        const { expr, fallible } = emitCheckedCastCall(fromNum, e.to, val, e.pos.line, e.pos.col);
-        if (!fallible) return expr;
         const t = this.tmp("cast");
-        out.push(`${indent}${cNumType(e.to)} ${t} = ${expr};`);
-        this.emitTrapCheck(out, indent);
+        const { expr, fallible } = emitCheckedCastCall(fromNum, e.to, val, e.pos.line, e.pos.col, t);
+        if (!fallible) return expr;
+        out.push(`${indent}${cNumType(e.to)} ${t} = ${this.reg.cZeroInit(e.ty)};`);
+        this.emitBranchOnFalse(expr, out, indent);
         return t;
       }
 
@@ -1665,10 +1802,49 @@ class FnEmitter {
         return t;
       }
 
+      case "sliceGet": {
+        if (e.target.ty.k === "never") {
+          this.emitExpr(e.target, out, indent);
+          return this.reg.cZeroInit(e.ty);
+        }
+        const restrictSlot =
+          !e.isVec && e.target.k === "var" && this.restrictSliceParams.has(e.target.slot)
+            ? e.target.slot
+            : undefined;
+        let dataExpr: string;
+        let lenExpr: string;
+        let slVar: string | undefined;
+        if (restrictSlot !== undefined) {
+          dataExpr = `__sp_${restrictSlot}`;
+          lenExpr = `__sl_${restrictSlot}`;
+        } else {
+          const recv = this.emitSliceArg(e.target, e.isVec, out, indent);
+          const u = unwrapBorrow(e.target.ty);
+          const slTy = u.k === "vec" ? sliceT(u.elem) : u;
+          slVar = this.tmp("sl");
+          out.push(`${indent}${this.reg.cValType(slTy)} ${slVar} = ${recv};`);
+          dataExpr = `${slVar}.data`;
+          lenExpr = `${slVar}.len`;
+        }
+        if (e.index.ty.k === "never") {
+          if (slVar) out.push(`${indent}(void)(${slVar});`);
+          this.emitExpr(e.index, out, indent);
+          return this.reg.cZeroInit(e.ty);
+        }
+        const idxExpr = this.emitExpr(e.index, out, indent);
+        const idx = this.tmp("sidx");
+        out.push(`${indent}uint32_t ${idx} = ${idxExpr};`);
+        if (e.checked) {
+          this.emitTrapIf(`${idx} >= ${lenExpr}`, 2, e.pos.line, e.pos.col, "index out of bounds", out, indent);
+        }
+        const t = this.tmp("sget");
+        out.push(`${indent}${this.reg.cValType(e.ty)} ${t} = ${dataExpr}[${idx}];`);
+        return t;
+      }
+
       case "vecPop":
       case "vecTryPush":
       case "vecSwapRemove":
-      case "sliceGet":
       case "borrowSlice":
       case "poolInsert":
       case "poolGet":
@@ -1692,6 +1868,9 @@ class FnEmitter {
         if (e.target.ty.k === "never") {
           this.emitExpr(e.target, out, indent);
           return this.reg.cZeroInit(e.ty);
+        }
+        if (e.prop === "length" && e.target.k === "var" && this.restrictSliceParams.has(e.target.slot)) {
+          return `__sl_${e.target.slot}`;
         }
         const u = unwrapBorrow(e.target.ty);
         if (u.k === "slice" || u.k === "arenaBuf") {
@@ -1923,7 +2102,7 @@ class FnEmitter {
           this.activeTempCleanup.push({ cVar: tVal, ty: valTy });
         }
         out.push(
-          `${indent}if (!triad_ctx_check_budget_alloc(ctx, (uint64_t)sizeof(${valC}), ${e.pos.line}, ${e.pos.col}, __triad_file)) {`,
+          `${indent}if (TRIAD_UNLIKELY(!triad_ctx_check_budget_alloc(ctx, (uint64_t)sizeof(${valC}), ${e.pos.line}, ${e.pos.col}, __triad_file))) {`,
         );
         this.emitGotoCleanup(out, indent + "  ");
         out.push(`${indent}}`);
@@ -2084,10 +2263,12 @@ class FnEmitter {
   ): string {
     const emitFallible = (helper: string): string => {
       const t = this.tmp("op");
-      out.push(
-        `${indent}${this.reg.cValType(resTy)} ${t} = triad_${helper}_${numName}(ctx, ${l}, ${r}, ${line}, ${col}, __triad_file);`,
+      out.push(`${indent}${this.reg.cValType(resTy)} ${t} = ${this.reg.cZeroInit(resTy)};`);
+      this.emitBranchOnFalse(
+        `triad_${helper}_${numName}(ctx, ${l}, ${r}, &${t}, ${line}, ${col}, __triad_file)`,
+        out,
+        indent,
       );
-      this.emitTrapCheck(out, indent);
       return t;
     };
     if (op === "rem" || op === "%") {
@@ -2481,11 +2662,56 @@ class FnEmitter {
             break;
           }
 
+          case "sliceSet": {
+            if (s.target.ty.k === "never") {
+              this.emitExpr(s.target, out, innerIndent);
+              break;
+            }
+            const restrictSlot =
+              !s.isVec && s.target.k === "var" && this.restrictSliceParams.has(s.target.slot)
+                ? s.target.slot
+                : undefined;
+            let dataExpr: string;
+            let lenExpr: string;
+            let slVar: string | undefined;
+            if (restrictSlot !== undefined) {
+              dataExpr = `__sp_${restrictSlot}`;
+              lenExpr = `__sl_${restrictSlot}`;
+            } else {
+              const recv = this.emitSliceArg(s.target, s.isVec, out, innerIndent);
+              const u = unwrapBorrow(s.target.ty);
+              const slTy = u.k === "vec" ? sliceT(u.elem) : u;
+              slVar = this.tmp("sl");
+              out.push(`${innerIndent}${this.reg.cValType(slTy)} ${slVar} = ${recv};`);
+              dataExpr = `${slVar}.data`;
+              lenExpr = `${slVar}.len`;
+            }
+            if (s.index.ty.k === "never") {
+              if (slVar) out.push(`${innerIndent}(void)(${slVar});`);
+              this.emitExpr(s.index, out, innerIndent);
+              break;
+            }
+            const idxExpr = this.emitExpr(s.index, out, innerIndent);
+            const idx = this.tmp("sidx");
+            out.push(`${innerIndent}uint32_t ${idx} = ${idxExpr};`);
+            if (s.value.ty.k === "never") {
+              if (slVar) out.push(`${innerIndent}(void)(${slVar});`);
+              out.push(`${innerIndent}(void)(${idx});`);
+              this.emitExpr(s.value, out, innerIndent);
+              break;
+            }
+            const valExpr = this.emitExpr(s.value, out, innerIndent);
+            if (s.checked) {
+              this.emitTrapIf(`${idx} >= ${lenExpr}`, 2, s.pos.line, s.pos.col, "index out of bounds", out, innerIndent);
+            }
+            out.push(`${innerIndent}${dataExpr}[${idx}] = ${valExpr};`);
+            break;
+          }
+
           case "vecPush":
           case "vecReserve":
           case "vecExtendFromSlice":
           case "vecClear":
-          case "sliceSet":
           case "sliceCopyFrom":
           case "poolSet":
           case "poolClear":
@@ -2505,8 +2731,15 @@ class FnEmitter {
               this.emitExpr(s.target, out, innerIndent);
               break;
             }
-            const sl = this.emitSliceArg(s.target, s.isVec, out, innerIndent);
+            const restrictSlot =
+              !s.isVec && s.target.k === "var" && this.restrictSliceParams.has(s.target.slot)
+                ? s.target.slot
+                : undefined;
             const pfx = this.slicePrefix(s.target.ty);
+            const sl =
+              restrictSlot !== undefined
+                ? `((${this.reg.cValType(unwrapBorrow(s.target.ty))}){ __sp_${restrictSlot}, __sl_${restrictSlot} })`
+                : this.emitSliceArg(s.target, s.isVec, out, innerIndent);
             if (!this.canMutate() && isAllBitsZeroIrExpr(s.value)) {
               out.push(`${innerIndent}${pfx}_fill_zero(${sl});`);
               break;
@@ -2522,7 +2755,7 @@ class FnEmitter {
             if (s.checked === false) break;
             const c = this.emitCondExpr(s.cond, true, out, innerIndent);
             if (s.cond.ty.k === "never") break;
-            out.push(`${innerIndent}if (!(${c})) {`);
+            out.push(`${innerIndent}if (TRIAD_UNLIKELY(!(${c}))) {`);
             if (inLeadingContract && this.mutateEnabled && this.fnId >= 0) {
               out.push("#if defined(TRIAD_MUTATE) && TRIAD_MUTATE");
               out.push(`${innerIndent}  if (__triad_watched && ctx->mut_watch_depth == 1u) {`);
@@ -2626,6 +2859,42 @@ class FnEmitter {
 
           case "for": {
             const subUnionAfter = hasUnionReadAfter?.[i] === true;
+            const hasCheckedInvariants =
+              s.invariants !== undefined && s.invariants.some((inv) => inv.checked !== false);
+            const hasStep = s.step !== undefined && s.step.length > 0;
+            if (!hasCheckedInvariants && !this.mutateEnabled && (!hasStep || !stmtsHaveDirectContinue(s.body))) {
+              out.push(`${innerIndent}{`);
+              if (s.init && s.init.length > 0) {
+                this.emitStmts(s.init, out, innerIndent + "  ", { inLoopHeader: true });
+              }
+              if (s.cond) {
+                const condPre: string[] = [];
+                const c = this.emitCondExpr(s.cond, false, condPre, innerIndent + "    ");
+                if (condPre.length === 0 && s.cond.ty.k !== "never") {
+                  out.push(`${innerIndent}  while (${c}) {`);
+                } else {
+                  out.push(`${innerIndent}  for (;;) {`);
+                  out.push(...condPre);
+                  if (s.cond.ty.k !== "never") out.push(`${innerIndent}    if (!(${c})) break;`);
+                }
+              } else {
+                out.push(`${innerIndent}  for (;;) {`);
+              }
+              this.emitStmts(s.body, out, innerIndent + "    ", {
+                subsequentUnionRead: subUnionAfter,
+              });
+              if (hasStep) {
+                this.inForStepDepth++;
+                try {
+                  this.emitStmts(s.step!, out, innerIndent + "    ", { inLoopHeader: true });
+                } finally {
+                  this.inForStepDepth--;
+                }
+              }
+              out.push(`${innerIndent}  }`);
+              out.push(`${innerIndent}}`);
+              break;
+            }
             const firstVar = this.tmp("for_first");
             out.push(`${innerIndent}{`);
             if (s.init && s.init.length > 0) {
@@ -2634,11 +2903,11 @@ class FnEmitter {
             out.push(`${innerIndent}  bool ${firstVar} = true;`);
             out.push(`${innerIndent}  for (;;) {`);
             this.emitMutStep(out, innerIndent + "    ");
-            if (s.step && s.step.length > 0) {
+            if (hasStep) {
               out.push(`${innerIndent}    if (!${firstVar}) {`);
               this.inForStepDepth++;
               try {
-                this.emitStmts(s.step, out, innerIndent + "      ", { inLoopHeader: true });
+                this.emitStmts(s.step!, out, innerIndent + "      ", { inLoopHeader: true });
               } finally {
                 this.inForStepDepth--;
               }
@@ -2757,7 +3026,7 @@ class FnEmitter {
   }
 
   emitDefinition(linkage: string): string {
-    const params = ["TriadCtx *ctx", ...this.fn.params.map((p) => `${this.reg.cValType(p.ty)} s_${p.id}`)];
+    const params = ["TriadCtx *restrict ctx", ...this.fn.params.map((p) => `${this.reg.cValType(p.ty)} s_${p.id}`)];
     const hasRetVal = !isVoidOrNever(this.fn.ret);
     const bodyOut: string[] = [];
     this.usedCleanup = !this.isLeafInline;
@@ -2770,6 +3039,13 @@ class FnEmitter {
     out.push("  (void)__triad_file;");
     for (const p of this.fn.params) {
       out.push(`  (void)s_${p.id};`);
+      if (this.restrictSliceParams.has(p.id) && (p.ty.k === "ref" || p.ty.k === "mut") && p.ty.inner.k === "slice") {
+        const eType = this.reg.cValType(p.ty.inner.elem);
+        const q = p.ty.k === "ref" ? "const " : "";
+        out.push(`  ${q}${eType} *restrict __sp_${p.id} = s_${p.id}.data;`);
+        out.push(`  const uint32_t __sl_${p.id} = s_${p.id}.len;`);
+        out.push(`  (void)__sp_${p.id}; (void)__sl_${p.id};`);
+      }
     }
     if (hasRetVal) {
       out.push(`  ${this.reg.cValType(this.fn.ret)} __triad_ret = ${this.reg.cZeroInit(this.fn.ret)};`);
@@ -2797,7 +3073,7 @@ class FnEmitter {
       out.push("  uintptr_t __triad_sp = triad_current_sp();");
       out.push("  ctx->call_depth++;");
       out.push(
-        "  if (ctx->call_depth > TRIAD_MAX_CALL_DEPTH || (ctx->stack_limit != 0u && __triad_sp >= ctx->stack_base && __triad_sp < ctx->stack_limit)) {",
+        "  if (TRIAD_UNLIKELY(ctx->call_depth > TRIAD_MAX_CALL_DEPTH || (ctx->stack_limit != 0u && __triad_sp >= ctx->stack_base && __triad_sp < ctx->stack_limit))) {",
       );
       out.push('    triad_set_trap(ctx, 6, 0, 0, "call stack limit exceeded", __triad_file);');
       out.push("    goto __triad_cleanup;");
@@ -2899,7 +3175,7 @@ function emitCfnWrapperDef(w: IrCfnWrapper, reg: CTypeRegistry): string {
     const p = w.params[i]!;
     if (p.k === "num" && p.name === "usize") {
       out.push(`  uint32_t __p_${i} = triad_size_to_usize(&local_ctx, a_${i}, 0, 0, __triad_file);`);
-      out.push("  if (local_ctx.trap_code) {");
+      out.push("  if (TRIAD_UNLIKELY(local_ctx.trap_code)) {");
       out.push("    TRIAD_PUBLISH_EXTERNAL_TRAP(&local_ctx);");
       out.push(hasRet ? `    return ${zeroRet};` : "    return;");
       out.push("  }");
@@ -2911,11 +3187,11 @@ function emitCfnWrapperDef(w: IrCfnWrapper, reg: CTypeRegistry): string {
   const cTarget = cFnName(w.irName);
   if (!hasRet) {
     out.push(`  ${cTarget}(${callArgs.join(", ")});`);
-    out.push("  if (local_ctx.trap_code) TRIAD_PUBLISH_EXTERNAL_TRAP(&local_ctx);");
+    out.push("  if (TRIAD_UNLIKELY(local_ctx.trap_code)) TRIAD_PUBLISH_EXTERNAL_TRAP(&local_ctx);");
     out.push("  return;");
   } else {
     out.push(`  ${reg.cValType(w.ret)} __ret = ${cTarget}(${callArgs.join(", ")});`);
-    out.push("  if (local_ctx.trap_code) {");
+    out.push("  if (TRIAD_UNLIKELY(local_ctx.trap_code)) {");
     out.push("    TRIAD_PUBLISH_EXTERNAL_TRAP(&local_ctx);");
     out.push(`    return ${zeroRet};`);
     out.push("  }");
