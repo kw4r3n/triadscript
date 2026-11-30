@@ -1,7 +1,7 @@
 # TriadScript Stage 5 詳細設計
 
 作成日: 2026-11-30  
-ステータス: **Stage 5A 完了（コミット `5351563`）／ Stage 5B-1 確定（2026-11-30 グリル完了）**  
+ステータス: **Stage 5A 完了（コミット `5351563`）／ Stage 5B-1 完了（コミット `f9d4b49`）／ Stage 5C-1 確定（2026-11-30 グリル完了）**  
 親ドキュメント: [DESIGN-v0.md](DESIGN-v0.md) / [STAGE3-DESIGN.md](STAGE3-DESIGN.md) / [STAGE4-DESIGN.md](STAGE4-DESIGN.md) / [REFACTOR-PLAN.md](REFACTOR-PLAN.md) / [ODIN-EVALUATION.md](ODIN-EVALUATION.md) / [AGENTS.md](../AGENTS.md)
 
 本書は、[DESIGN-v0.md §8](DESIGN-v0.md#8-%E6%AE%B5%E9%9A%8E%E7%9A%84%E3%83%AD%E3%83%BC%E3%83%89%E3%83%9E%E3%83%83%E3%83%97) に定める **Stage 5（`@triad/std`・アプリ実行基盤・拡張パッケージ・実アプリ構築）** について、Stage 4.5 剪定完了時点の実コード検査・設計グリル（D1–D8）・前身 `szigyr` v1 遺産の棚卸しを経て確定した設計判断、Stage 5A の実装仕様、既知の罠と対策をまとめたものです。
@@ -162,20 +162,22 @@ TriadScript の模範構成として `examples/gzlog/` を新規構築する（`
 
 ## 3. Stage 5B / 5C の位置づけと意図的な見送り
 
-Stage 5B は依存境界とリスク分離（純計算・ネットワーク・Browser Audio 先行 vs SDL3 ネイティブ GUI/Audio 後行）のため **5B-1** と **5B-2** の 2 段階に分割する（5B-D1、詳細設計は §7）。
+Stage 5B は依存境界とリスク分離（純計算・ネットワーク・Browser Audio 先行 vs SDL3 ネイティブ GUI/Audio 後行）のため **5B-1** と **5B-2** の 2 段階に分割し（5B-D1、詳細設計は §7）、さらに設計の綺麗さと手戻り防止のため言語仕様クリーンアップを **5C-1** として 5B-2 に先行させる（**5B-1（完了）→ 5C-1（先行確定・§8）→ 5B-2（5C-1 後）→ 5C-2（5B-2 後）**）：
 
-- **Stage 5B-1（ネットワーク・計算コア・Browser `--mode=app`・`@triad/audio` 基盤 — 先行確定）**:
-  - 所有ハンドルの解放 API を整理し、`RtAudioBox.free()` / `RtAudioKernel.free(box)` / `RtAudioKernel.render(box, ...)` を廃止して `Disposable`（`box.dispose()` / `using`）＋ `box.render()` へ一本化する（`Resource<T>` は `using` 専用を維持、§5.1 #5 / §7.2）。
-  - `@triad/std` へ `HttpClient` / `Net`（`fetch` + `AsyncDisposable` な `serve` + `FakeNet`）・純粋モジュール `Url`（`parse` / `format`）・`@triad/std/browser`・fdlibm 移植の `"use rt"` モジュール `@triad/std/detmath` を追加し、外部 `.ts` パッケージ内 `"use owned"` / `"use rt"` モジュールの汎用 1-TU 取り込みに対応する（§7.3）。
-  - Browser `--mode=app`（副作用なし `app.js` `load`/`start` ＋ `boot.js` ＋最小 `index.html` ＋ `HostCaps.audioWorklet`）を実装する（§7.4）。
-  - 新規ワークスペースパッケージ `packages/audio/` として `@triad/audio`（`Audio` / `AudioStream` / `FakeAudio`）と `@triad/audio/web`（`AudioContext` / `OfflineAudioContext`＋`AudioWorklet`）を構築し、Node サーバー＋Browser RT シンセの統合アプリ `examples/web-synth` で一気通貫検証する（§7.5–§7.6）。
-- **Stage 5B-2（共有 SDL3 ネイティブ基盤・Display・GUI アプリ — 先送り）**:
-  - 共有 SDL3 ネイティブバインディング基盤を構築し、`Ffi` + `cfn` callback 経由の `@triad/audio/sdl` を実装する。
-  - `@triad/display`（`Display` / `Surface` / `Event` / `FakeDisplay`、ブラウザ Canvas/Web 実装と SDL3 ネイティブ実装）を切り出し、Display＋Audio の実アプリ（旧 `szigyr/examples/display`・`szigyr/examples/audio` 相当）で検証する。
-- **Stage 5C（回帰ベンチ・先送り言語機能の再評価・Szigyr 言語遺産整理）**:
+- **Stage 5B-1（完了: `f9d4b49` — ネットワーク・計算コア・Browser `--mode=app`・`@triad/audio` 基盤）**:
+  - 所有ハンドルの解放 API を整理し、`RtAudioBox.free()` / `RtAudioKernel.free(box)` / `RtAudioKernel.render(box, ...)` を廃止して `Disposable`（`box.dispose()` / `using`）＋ `box.render()` へ一本化した（`Resource<T>` は `using` 専用を維持、§5.1 #5 / §7.2）。
+  - `@triad/std` へ `HttpClient` / `Net`（`fetch` + `AsyncDisposable` な `serve` + `FakeNet`）・純粋モジュール `Url`・`@triad/std/browser`・fdlibm 移植の `"use rt"` モジュール `@triad/std/detmath` を追加し、外部 `.ts` パッケージ内 `"use owned"` / `"use rt"` モジュールの汎用 1-TU 取り込みを実装した（§7.3）。
+  - Browser `--mode=app`（副作用なし `app.js` `load`/`start` ＋ `boot.js` ＋最小 `index.html` ＋ `HostCaps.audioWorklet`）と `@triad/audio` / `@triad/audio/web`・統合アプリ `examples/web-synth`（Playwright E2E 含む）を構築・検証した（§7.4–§7.6）。
+- **Stage 5C-1（言語仕様クリーンアップ — 先行確定・詳細: §8）**:
+  - `strict`/`rt` `Option` の `T | undefined` 一本化（`NULL_T` / `null` リテラル・型全面廃止、§5.1 #6 / §8.2）。
+  - `strict`/`rt` `taggedUnion` の任意判別子化（`readonly` 文字列リテラル 1 個一意必須、§5.1 #7 / §8.3）。
+  - `emit-managed-mutate.ts:697` の旧 `"free"` 残滓削除（§8.2）。
+- **Stage 5B-2（共有 SDL3 ネイティブ基盤・Display・GUI アプリ — 5C-1 完了後に着手）**:
+  - 5C-1 で確定した言語仕様の上で共有 SDL3 ネイティブバインディング基盤を構築し、`Ffi` + `cfn` callback 経由の `@triad/audio/sdl` を実装する。
+  - `@triad/display`（`Display` / `Surface` / `Event` / `FakeDisplay`、ブラウザ Canvas/Web 実装と SDL3 ネイティブ実装）を切り出し、Display＋Audio を最小 1 本の実証アプリで検証する。
+- **Stage 5C-2（回帰ベンチ・先送り言語機能の再評価 — 5B-2 後）**:
   - 回帰ベンチ（`t1`–`t5`, `m` 相当）で C / Wasm / `--release` 証明除去の実性能ベースラインを計測する。
-  - [STAGE3-DESIGN.md §4](STAGE3-DESIGN.md#L101-L106) および [ODIN-EVALUATION.md §3.3, §4](ODIN-EVALUATION.md#L109-L176) で先送り中の言語機能（`FixedArray<T, N>` / `SmallVec<T, N>`・`OwnedCell<T>`・`managed` 直接コンテナ生成・`Result` 未使用診断・`SoaVec`・`BitSet`・`GrowArena`）を、5A/5B の実需データに基づいて採否判断する。
-  - 言語仕様の `szigyr` 遺産整理として、`strict`/`rt` `Option` の `T | undefined` 一本化（`T | null` 廃止）および `taggedUnion` の任意判別子プロパティ対応を実施する（§5.1 #6–7）。
+  - [STAGE3-DESIGN.md §4](STAGE3-DESIGN.md#L101-L106) および [ODIN-EVALUATION.md §3.3, §4](ODIN-EVALUATION.md#L109-L176) で先送り中の言語機能（`FixedArray<T, N>` / `SmallVec<T, N>`・`OwnedCell<T>`・`managed` 直接コンテナ生成・`Result` 未使用診断・`SoaVec`・`BitSet`・`GrowArena`）を、5A/5B の実需データとベンチ結果に基づいて採否判断する。
 - **意図的な見送り**:
   - MCP `triad_run` ツール（実 I/O 実行面の拡大回避、テストは `triad_test` で代替）。
   - `Proc.setExitCode`（グローバル変異状態を廃し `main` の戻り値 `number` に統一）。
@@ -217,14 +219,14 @@ Stage 5B は依存境界とリスク分離（純計算・ネットワーク・Br
 | 2 | 4 基盤権限のテストヘルパ非対称（[packages/core/src/internal.ts:1544-1568](../packages/core/src/internal.ts#L1544-L1568)） | `t.alloc()` / `t.ffi()` / `t.spawn()` に対して `t.js()` が無かった | **完了（Stage 5A `5351563`）**: `Test.js(): Js` を追加し 4 基盤権限すべてをテスト内で取得可能にした |
 | 3 | `t.traps` / `t.trapsAsync` 失敗 detail の `actualCode: null`（[packages/core/src/internal.ts:1483-1527](../packages/core/src/internal.ts#L1483-L1527)・[contracts-and-emit.test.ts:759](../packages/compiler/test/contracts-and-emit.test.ts#L759)） | トラップ未発生時の診断 detail に `null` を出力していた | **完了（Stage 5A `5351563`）**: 未発生時は `actualCode` キー自体を省略し公開 JSON 契約から `null` を一掃済み |
 | 4 | C ヘッダ検査の `sz_` 識別子名残（[headercheck.ts:501,522-524](../packages/compiler/src/headercheck.ts#L501-L524)） | 内部 C 識別子に `__triad_sz_*` が残存していた | **完了（Stage 5A `5351563`）**: `__triad_hc_*` へ改名してプレフィックスを統一済み |
-| 5 | 所有ハンドルの解放・実行メソッド不統一と重複（[packages/core/src/index.ts:106-381](../packages/core/src/index.ts#L106-L381)） | `Vec`/`Pool`/`Arena`/`OwnedStruct`/`Ring*`/`CHandle`/`Port` は `Disposable` + `dispose()`、`Resource<T>`（[L321-L327](../packages/core/src/index.ts#L321-L327)）は `[Symbol.dispose]()` のみ、`RtAudioBox<S>`（[L354-L366](../packages/core/src/index.ts#L354-L366)）は `free()` + `dispose()` + `[Symbol.dispose]()`、`RtAudioKernel<S>`（[L369-L381](../packages/core/src/index.ts#L369-L381)）は重複 `render(box, ...)` + `free(box)` が並存 | **Stage 5B-1（`@triad/audio` 整備と同時・§7.2）**: `RtAudioBox.free()`・`RtAudioKernel.free(box)`・`RtAudioKernel.render(box, ...)` を廃止して `box.dispose()` / `using`（`[Symbol.dispose]()`）/ `box.render()` へ一本化。`Resource<T>` は `using` 専用（`[Symbol.dispose]()` のみ）を確定維持する |
-| 6 | `strict`/`rt` `Option` の `T \| null` と `T \| undefined` 二重保持（[strict-types.ts:52,79,174](../packages/compiler/src/strict-types.ts#L52-L178) 他 12 ファイル） | `strict-resolve` / `strict-body` / `ir-lower` / `gendesc` / C・Wasm マーシャラ等が `null` と `undefined` の両系統を分岐保持 | **Stage 5C**: `strict`/`rt` の Option を **`T \| undefined` 一本へ統一**（`NULL_T` / `nullish` 二重分岐を撤去しコンパイラを簡素化；`managed` 層は TS 標準どおり `null` 許容を維持） |
-| 7 | `strict`/`rt` タグ付きユニオンの判別子 `readonly kind` 固定（[strict-resolve.ts:194-211](../packages/compiler/src/strict-resolve.ts#L194-L211) 他 14 ファイル） | `taggedUnion` の判別子名が `kind` にハードコードされており、TS 標準で一般的な `type` / `tag` / `status` 等を使えない | **Stage 5C**: 全バリアントで一意に定まる `readonly` 文字列リテラルプロパティを自動検出して `StrictType.taggedUnion` に `discriminant: string` を保持するよう一般化（`Result<T, E>` は `kind` のまま維持） |
+| 5 | 所有ハンドルの解放・実行メソッド不統一と重複（[packages/core/src/index.ts:106-410](../packages/core/src/index.ts#L106-L410)） | `Vec`/`Pool`/`Arena`/`OwnedStruct`/`Ring*`/`CHandle`/`Port` は `Disposable` + `dispose()`、`Resource<T>`（[L355-L361](../packages/core/src/index.ts#L355-L361)）は `[Symbol.dispose]()` のみ、`RtAudioBox<S>`（[L388-L399](../packages/core/src/index.ts#L388-L399)）は `free()` + `dispose()` + `[Symbol.dispose]()`、`RtAudioKernel<S>`（[L402-L410](../packages/core/src/index.ts#L402-L410)）は重複 `render(box, ...)` + `free(box)` が並存していた | **完了（Stage 5B-1 `dd02067` / `f9d4b49`）**: `RtAudioBox.free()`・`RtAudioKernel.free(box)`・`RtAudioKernel.render(box, ...)` を廃止し `box.dispose()` / `using`（`[Symbol.dispose]()`）/ `box.render()` へ一本化済み。`Resource<T>` は `using` 専用（`[Symbol.dispose]()` のみ）を確定維持 |
+| 6 | `strict`/`rt` `Option` の `T \| null` と `T \| undefined` 二重保持（[strict-types.ts:52,79,174](../packages/compiler/src/strict-types.ts#L52-L178) 他 12 ファイル） | `strict-resolve` / `strict-body` / `ir-lower` / `gendesc` / C・Wasm マーシャラ等が `null` と `undefined` の両系統を分岐保持 | **Stage 5C-1（確定・§8.2）**: `NULL_T` と `option.nullish` を撤去して **`T \| undefined` 一本へ統一**。`strict`/`rt` 内の `null` 型・リテラルを全面禁止（`E4002`/`E4001`）し、`managed` 境界への `null` 渡しは厳格 `T003` トラップ維持（`managed` 層と C FFI `Ptr.null<T>()` は不変） |
+| 7 | `strict`/`rt` タグ付きユニオンの判別子 `readonly kind` 固定（[strict-resolve.ts:194-211](../packages/compiler/src/strict-resolve.ts#L194-L211) 他 14 ファイル） | `taggedUnion` の判別子名が `kind` にハードコードされており、TS 標準で一般的な `type` / `tag` / `status` 等を使えない | **Stage 5C-1（確定・§8.3）**: 全バリアントで一意に定まる `readonly` 文字列リテラルプロパティが **ちょうど 1 個** 定まる場合のみ採用して `StrictType.taggedUnion.discriminant: string` を保持（0 個・2 個以上は曖昧エラー `E4002`、`Result<T, E>` は組み込み `kind` 維持） |
 
 - **各フェーズ配置の根拠**:
   - **1–4（Stage 5A — 完了）**: 影響箇所が 1〜2 ファイルに限られ、`@triad/std` 導入や公開 API 確定と合わせて破壊的波及を抑えながら最初に片付けた。
-  - **5（Stage 5B-1）**: `RtAudioBox` / `RtAudioKernel` 周りは `@triad/audio` 導入時にテスト・C/Wasm/Browser ランタイム・呼び出し側を一括見直しするため 5B-1 冒頭スライスに集約する。
-  - **6–7（Stage 5C）**: `NULL_T`/`nullish` は `compiler/src` の 12 ファイル、`taggedUnion` は 14 ファイル（`strict-*`・`ir-lower`・`prove-smt`・`gendesc`・`mutate`・`emit-c-*`・`wasm-runtime`）および多数の既存テストへ横断するため、Stage 5A/5B の機能追加と混ぜず 5C の言語仕様クリーンアップとして専用スライスで一括実施する。
+  - **5（Stage 5B-1 — 完了）**: `RtAudioBox` / `RtAudioKernel` 周りは `@triad/audio` 導入時にテスト・C/Wasm/Browser ランタイム・呼び出し側を一括見直しするため 5B-1 冒頭スライスで完了した。
+  - **6–7（Stage 5C-1）**: `NULL_T`/`nullish` は `compiler/src` の 12 ファイル、`taggedUnion` は 14 ファイル（`strict-*`・`ir-lower`・`prove-smt`・`gendesc`・`mutate`・`emit-c-*`・`wasm-runtime`）および多数の既存テストへ横断するため、Stage 5B-2（SDL3/`@triad/display`）着手前に言語仕様を確定して手戻りを防ぐ目的で先行実施する。
 
 ### 5.2 Szigyr 由来だが TriadScript でも正当に維持すべき設計
 
@@ -432,3 +434,88 @@ Stage 5A（`5351563`）で確定したワークスペース運用・能力境界
 - `pnpm exec tsc -p examples/web-synth/tsconfig.json --noEmit`
 - `pnpm test`（既存全テスト + Stage 5B-1 新規テスト全件パス）
 - `examples/web-synth` に対する `triad check` / `triad test --backend=both` / `--target=node --mode=app --release` ＋ `--target=browser --mode=app --release` Playwright E2E 検証
+
+---
+
+## 8. Stage 5C-1 詳細設計（確定: 5C-D1–D4）
+
+Stage 5B-2（SDL3 / `@triad/display`）へ進む前に、前身 `szigyr` から残っていた言語仕様の二重性（`§5.1 #6–#7`）を解消し、TriadScript の `strict` / `rt` 仕様を標準 TS と整合した最小形へ確定する。
+
+### 8.1 グリル確定判断（5C-D1–D4）
+
+1. **5C-D1（`#6`: `strict`/`rt` `Option` の `T | undefined` 一本化と境界 `null` 扱い）**:
+   - `StrictType` から `NULL_T` および `option.nullish` を完全撤去し、`Option` 表現を `T | undefined` 一本（`optionT(inner)`）に単純化する。
+   - `strict`/`rt` 内の `null` 型・`null` リテラル・`=== null` 等は全面禁止（`E4002` / `E4001` で `undefined` を案内）する。
+   - `managed` 層では TS 標準どおり `null` を許容し続け、C FFI ヌルポインタは既存の `Ptr.null<T>()` をそのまま維持する。`managed` から `strict`/`rt` の `T | undefined` 引数へ誤って JS `null` を渡した場合は暗黙変換せず現行どおり厳格に `T003` トラップとする。
+2. **5C-D2（`#7`: `taggedUnion` 判別子の曖昧性拒否）**:
+   - 全バリアントで一意に値（重複なし）が定まる共通の `readonly` 文字列リテラルプロパティが **ちょうど 1 個** 存在する場合のみ `taggedUnion` として許可する。
+   - 候補が 0 個、または **2 個以上（曖昧）** の場合は暗黙の優先順で選ばず、常に `E4002` で拒否する。
+3. **5C-D3（`#7`: 判別子リテラル型の範囲）**:
+   - 判別子として認めるプロパティ型は **`readonly` 文字列リテラル型（`strLit`）限定**とする（既存の `taggedKind` IR・C/Wasm マーシャラ・SMT・`gendesc` 表現と整合させる）。`Result<T, E>` は組み込み `result`（`kind: "ok" | "err"`）として変更しない。
+4. **5C-D4（Stage 5C-1 の実装スコープ）**:
+   - スコープは **`#6`（`Option` 一本化）＋ `#7`（`taggedUnion` 任意判別子化）＋ [emit-managed-mutate.ts:697](../packages/compiler/src/emit-managed-mutate.ts#L697) の旧 `"free"` 残滓削除 ＋ 関連ドキュメント同期**の最小構成に限定する。`Result` 未使用診断・回帰ベンチ・先送り言語機能採否・SDL3/`@triad/display` は後続フェーズへ分離する。
+
+---
+
+### 8.2 `#6`: `strict` / `rt` `Option` の `T | undefined` 一本化＋小掃除
+
+- **型表現の単純化（[strict-types.ts:52-178](../packages/compiler/src/strict-types.ts#L52-L178)）**:
+  - `StrictType` から `{ readonly k: "null" }`（`NULL_T`）と `option.nullish: "null" | "undefined"` を削除し、`{ readonly k: "option"; readonly inner: StrictType }` のみにする。
+  - `optionT(inner: StrictType)` を 1 引数へ単純化し、全呼び出し元の `"undefined"` 引数および `nullish === "null"` 分岐（`canonicalStrictTypeKey`・`formatStrictType`・`sameStrictType`・`substStrictType`・代入互換・`readonly` 検査）を整理する。
+- **静的検査・診断（`E4002` / `E4001`）**:
+  - [strict-resolve.ts](../packages/compiler/src/strict-resolve.ts)・[strict-body.ts](../packages/compiler/src/strict-body.ts)・[strict-body-state.ts](../packages/compiler/src/strict-body-state.ts)・[ast-type-resolve.ts](../packages/compiler/src/ast-type-resolve.ts)・[gendesc.ts](../packages/compiler/src/gendesc.ts) で、`strict`/`rt` 内の `null` 型注釈（`T | null` や単体 `null`）・`NullKeyword` リテラル・`wrapOpt<null>`・`x === null` 等に対して明快な `E4002` / `E4001` 診断（`undefined` 使用を案内）を出す。
+  - `managed` 層での `null` 使用（例: `JSON.parse` 等 JS 境界の `typeof x === "object" && x !== null`）および C FFI の `Ptr.null<T>()` には影響を与えない。
+- **IR・コード生成・Wasm/C ランタイム・`mutate`・境界安全**:
+  - [ir-lower.ts](../packages/compiler/src/ir-lower.ts)・[emit-c-napi.ts](../packages/compiler/src/emit-c-napi.ts)・[emit-c-wasm.ts](../packages/compiler/src/emit-c-wasm.ts)・[emit-c-types.ts](../packages/compiler/src/emit-c-types.ts)・[emit-c-handles.ts](../packages/compiler/src/emit-c-handles.ts)・[wasm-runtime.ts](../packages/compiler/src/wasm-runtime.ts)・[mutate.ts](../packages/compiler/src/mutate.ts)・[strict-calls.ts](../packages/compiler/src/strict-calls.ts)・[strict-check.ts](../packages/compiler/src/strict-check.ts) から `NULL_T` / `nullish === "null"` の二重分岐を撤去する。
+  - `managed` → `strict`/`rt` の N-API / Wasm 境界アンマーシャラで `T | undefined` に JS `null` が渡された場合は現行通り `T003` トラップを維持する。
+- **小掃除（[emit-managed-mutate.ts:697](../packages/compiler/src/emit-managed-mutate.ts#L697)）**:
+  - `RtAudioBox.free()` 撤去済み（`dd02067`）につき、`pa.name.text === "close" || pa.name.text === "free"` の旧 `"free"` 分岐を削除する。
+
+---
+
+### 8.3 `#7`: `strict` / `rt` `taggedUnion` の任意判別子プロパティ化
+
+- **型表現の一般化（[strict-types.ts:81,181-189](../packages/compiler/src/strict-types.ts#L81-L189)）**:
+  - `{ readonly k: "taggedUnion"; readonly discriminant: string; readonly variants: readonly TaggedVariant[] }` へ拡張し、`taggedUnionT(variants, discriminant)` で `discriminant` を保持する。
+  - `canonicalStrictTypeKey`・`sameStrictType`・部分絞り込み後の `taggedUnionT` 生成にも必ず `discriminant` を含め、判別子名の異なるユニオン同士を誤って同一型扱いしない。
+- **一意判別子の検出規則（[strict-resolve.ts:181-219](../packages/compiler/src/strict-resolve.ts#L181-L219), [gendesc.ts:342-388](../packages/compiler/src/gendesc.ts#L342-L388)）**:
+  - バリアントのフィールド群から「全バリアントに存在し、全バリアントで `readonly === true` かつ `type.k === "strLit"` であり、バリアント間でリテラル値が重複しないプロパティ名」を収集する。
+  - 候補数が **`1` のときだけ** そのプロパティ名を `discriminant` として採用し、`variants` の各 `tag` へそのリテラル値を格納する。
+  - 候補数が **`0`**（有効な判別子なし）または **`2` 以上**（複数候補が競合・曖昧）の場合は `E4002`（`gendesc` では明示エラー）を返す。
+  - 組み込み `Result<T, E>`（`{ k: "result" }`）は従来通り `kind: "ok" | "err"` 固定を維持する。
+- **型チェック・絞り込み・バックエンド波及**:
+  - [strict-body-state.ts:405-423](../packages/compiler/src/strict-body-state.ts#L405-L423): `x.kind === "tag"` 固定を `x[u.discriminant] === "tag"`（`result` 時は `"kind"`）へ一般化し、2 バリアント以上残る `!==` 絞り込みでも元の `u.discriminant` を引き継ぐ。
+  - [strict-body.ts](../packages/compiler/src/strict-body.ts)・[strict-context.ts](../packages/compiler/src/strict-context.ts): `switch (x.<discriminant>)`、オブジェクトリテラル生成時の文脈型推論、および `narrowTaggedByKind`（または一般化版 `narrowTaggedByDiscriminant`）を `u.discriminant` ベースへ更新する。
+  - [ir-lower.ts](../packages/compiler/src/ir-lower.ts)・[prove-smt.ts](../packages/compiler/src/prove-smt.ts)・[gendesc.ts](../packages/compiler/src/gendesc.ts)・[mutate.ts](../packages/compiler/src/mutate.ts)・[emit-c-core.ts](../packages/compiler/src/emit-c-core.ts)・[emit-c-types.ts](../packages/compiler/src/emit-c-types.ts)・[emit-c-handles.ts](../packages/compiler/src/emit-c-handles.ts)・[emit-c-napi.ts](../packages/compiler/src/emit-c-napi.ts)・[emit-c-wasm.ts](../packages/compiler/src/emit-c-wasm.ts)・[wasm-runtime.ts](../packages/compiler/src/wasm-runtime.ts): バリアント構築・`taggedKind` 読み出し・フィールド走査・`GenDesc`（マーシャリング / `forAll` / `mutate`）・SMT 制約のすべてで `"kind"` 決め打ちを排し `u.discriminant` を参照する。
+
+---
+
+### 8.4 Stage 5C-1 固有の既知の罠と対策
+
+1. **コア 9 ファイルの重複による編集競合**:
+   - `#6` と `#7` は `strict-types.ts`・`strict-resolve.ts`・`strict-body.ts`・`strict-body-state.ts`・`gendesc.ts`・`ir-lower.ts`・`mutate.ts`・`emit-c-napi.ts`・`wasm-runtime.ts` の 9 ファイルで密に重複する。並列分割せず **Slice 5C-1a（`#6`＋小掃除）→ Slice 5C-1b（`#7`）** の直列 2 段階で実装し、各段階で全テストを通す。
+2. **既存 `T | null` テスト移行時の境界テスト欠落防止**:
+   - 既存テストには `Option<OwnedStruct>` / `Vec<I32 | null>` ライフサイクル確認や、C/Wasm 境界への JS `null` 渡し確認が多数含まれる。`T | null` 想定の既存ケースは `T | undefined` テストへ移行しつつ、別テストとして **`strict`/`rt` 内の `null` 型・リテラルが `E4002`/`E4001` になる負例** および **JS 境界からの `null` 渡し → `T003` トラップ** を必ず残す（`owned`/境界異常系カバレッジを下げない）。
+3. **部分絞り込み時の `discriminant` 欠落防止**:
+   - 3 バリアント以上のユニオン `{ type: "a" } | { type: "b" } | { type: "c" }` で `if (x.type === "a") return; switch (x.type) { ... }` のように絞り込みが残りの 2 バリアントになった際、`taggedUnionT(rest, u.discriminant)` で元の判別子名を保持しないと後続の `switch` やフィールドアクセスが破綻する。
+4. **`Result<T, E>` とユーザ定義 `taggedUnion` の混同防止**:
+   - `Result`（`k === "result"`）は常に `kind: "ok" | "err"` であり、ユーザが `{ readonly type: "ok" | "err" }` のように定義した `taggedUnion` とは別ルートである。`gendesc`・`prove-smt`・C/Wasm マーシャラで `case "result":` と `case "taggedUnion":` のフィールド名取得を混同しないこと。
+5. **モジュール境界（[REFACTOR-PLAN.md §3.2](REFACTOR-PLAN.md#L91-L96)）**:
+   - 新規ヘルパ追加時も `packages/compiler/src/*.ts` 間の循環依存ゼロと `emit-managed.ts` / `emit-managed-mutate.ts` / `build-cache.ts` の禁止 import 制約を守る（`emit-c-wasm.test.ts` で継続検査）。
+
+---
+
+### 8.5 Stage 5C-1 実装スライスと検証基準
+
+| スライス | スコープ | 主な変更ファイル | 完了条件・検証 |
+| --- | --- | --- | --- |
+| **Slice 5C-1a** | `#6` `strict`/`rt` `Option` 一本化（`T \| undefined`）＋ `emit-managed-mutate.ts:697` 旧 `"free"` 削除 | `strict-types.ts`, `strict-resolve.ts`, `strict-body.ts`, `strict-body-state.ts`, `ast-type-resolve.ts`, `strict-calls.ts`, `strict-check.ts`, `gendesc.ts`, `ir-lower.ts`, `mutate.ts`, `emit-c-napi.ts`, `emit-c-types.ts`, `emit-c-wasm.ts`, `emit-c-handles.ts`, `wasm-runtime.ts`, `emit-managed-mutate.ts`, 既存テスト移行＋負例/境界 `T003` テスト | `NULL_T` / `option.nullish` の完全削除、`strict`/`rt` 内 `null` の `E4002`/`E4001`、JS 境界 `null` → `T003`、`managed` `null` / `Ptr.null` 非破壊、全ワークスペーステストパス |
+| **Slice 5C-1b** | `#7` `taggedUnion` 任意判別子プロパティ化（`readonly` 文字列リテラル 1 個一意） | `strict-types.ts`, `strict-resolve.ts`, `strict-body.ts`, `strict-body-state.ts`, `strict-context.ts`, `gendesc.ts`, `ir-lower.ts`, `prove-smt.ts`, `mutate.ts`, `emit-c-core.ts`, `emit-c-types.ts`, `emit-c-handles.ts`, `emit-c-napi.ts`, `emit-c-wasm.ts`, `wasm-runtime.ts`, 新規テスト群 | `type`/`tag`/`status` 判別子による宣言・絞り込み・`switch`・C/Wasm 境界・`forAll`・`mutate`・SMT `prove` 全通過、0 個/2 個以上競合時の `E4002`、`Result` との非干渉確認 |
+
+### 完了時検証コマンド（Stage 5C-1 完了時）
+- `pnpm run typecheck`
+- `pnpm run typecheck:sample`
+- `pnpm exec tsc -p packages/audio/tsconfig.json --noEmit`
+- `pnpm exec tsc -p examples/gzlog/tsconfig.json --noEmit`
+- `pnpm exec tsc -p examples/web-synth/tsconfig.json --noEmit`
+- `pnpm test`（既存全テスト＋Stage 5C-1 新規/移行テスト全件パス、`emit-c-wasm.test.ts` モジュール境界含む）

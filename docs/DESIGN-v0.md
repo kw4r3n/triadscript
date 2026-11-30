@@ -161,6 +161,7 @@ TS の意味論（`?`、`undefined`、`indexOf === -1`、構造的部分型、`c
   - Tier 1（検証済み実バグ修正・無リスク重複削除）→ Tier 2（非サンドボックス方針に基づく脱出対策削減・`strict`/`managed` 規則単純化）→ Tier 3（共通 AST 型解決・`ir-walk` 統一・`prove.ts` 同期化/分割・C ランタイム `.h` 外出し/テーブル駆動化・Spawn/Worker/`@triad/core` 整理）。
 - **Stage 5: `@triad/std`・実行基盤・拡張パッケージ・実アプリ構築**（詳細設計: [STAGE5-DESIGN.md](STAGE5-DESIGN.md)）
   - **5A（完了: `5351563`）**: `@triad/std` 最小コア（`Fs`/`Proc`/`Clock`/`Random`/`Log`/`Json` + `Fake*`）・`Js` 例外境界・`u8` 一括転送・Node `--mode=app`/`triad run`・`examples/gzlog` 実証。
-  - **5B-1（確定・次期実装）**: 解放 API 統一（`RtAudioBox.dispose`）・`HttpClient`/`Net`/`FakeNet`/`Url`・`@triad/std/browser`・`@triad/std/detmath` + 外部 1-TU 取込・Browser `--mode=app`・`@triad/audio`（Web）・`examples/web-synth`。
-  - **5B-2（先送り）**: 共有 SDL3 ネイティブ基盤・`@triad/audio/sdl`・`@triad/display`（Web Canvas / SDL3）・GUI/Display+Audio アプリ。
-  - **5C**: 回帰ベンチ・先送り言語機能の再評価・言語仕様の `szigyr` 遺産整理（`strict` `Option` 一本化・`taggedUnion` 任意判別子化）。
+  - **5B-1（完了: `f9d4b49`）**: 解放 API 統一（`RtAudioBox.dispose`）・`HttpClient`/`Net`/`FakeNet`/`Url`・`@triad/std/browser`・`@triad/std/detmath` + 外部 1-TU 取込・Browser `--mode=app`・`@triad/audio`（Web）・`examples/web-synth`。
+  - **5C-1（確定・次期実装）**: 言語仕様の `szigyr` 遺産整理（`strict`/`rt` `Option` の `T | undefined` 一本化・`taggedUnion` 任意判別子化・`emit-managed-mutate.ts` 掃除）。
+  - **5B-2（5C-1 後）**: 共有 SDL3 ネイティブ基盤・`@triad/audio/sdl`・`@triad/display`（Web Canvas / SDL3）・最小 Display+Audio アプリ。
+  - **5C-2（5B-2 後）**: 回帰ベンチ・先送り言語機能の再評価。
