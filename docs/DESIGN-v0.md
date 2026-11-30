@@ -164,4 +164,4 @@ TS の意味論（`?`、`undefined`、`indexOf === -1`、構造的部分型、`c
   - **5B-1（完了: `f9d4b49`）**: 解放 API 統一（`RtAudioBox.dispose`）・`HttpClient`/`Net`/`FakeNet`/`Url`・`@triad/std/browser`・`@triad/std/detmath` + 外部 1-TU 取込・Browser `--mode=app`・`@triad/audio`（Web）・`examples/web-synth`。
   - **5C-1（完了: `462aba9`）**: 言語仕様の `szigyr` 遺産整理（`strict`/`rt` `Option` の `T | undefined` 一本化・`taggedUnion` 任意判別子化・`emit-managed-mutate.ts` 掃除）。
   - **5B-2（完了: `ccb3bd9`）**: 共有 SDL3 ネイティブ基盤 `@triad/sdl`・`@triad/audio/sdl`・`@triad/display`（Web Canvas / SDL3 / `FakeDisplay`）・クロスプラットフォーム統合アプリ `examples/synth-pad`。
-  - **5C-2（5B-2 後）**: 回帰ベンチ・先送り言語機能の再評価。
+  - **5C-2（確定・ゲート 1 実装中）**: 独立回帰ベンチ `bench/workloads/` 移植・実測（C / Wasm / `--release` / Rust）、`Result<T, E>` 未使用診断 `E2015`、および先送り 5 群（`OwnedCell`・`managed` 直接コンテナ生成・`SoaVec`・`BitSet`・`GrowArena`・`Distinct`/`sizeOf`）の公式見送り ADR 確定（`FixedArray`/`SmallVec` は 5C-2a 実測後判定、[STAGE5-DESIGN.md §10](STAGE5-DESIGN.md#10-stage-5c-2-詳細設計確定-5c2-d1d5)）。

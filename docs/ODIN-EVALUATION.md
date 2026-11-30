@@ -166,6 +166,11 @@
 
 ## 4. Tier 2: 条件付き保留（Stage 4–5 の実需検証後に判断）
 
+> **Stage 5C-2 ゲート 1 トリアージ結果（確定 ADR: [STAGE5-DESIGN.md §10.3](STAGE5-DESIGN.md#103-先送り機能-7-群の正式トリアージ-adr)）**:
+> - **`@(require_results)`（`Result<T, E>` 未使用診断）** → **採用確定（`E2015`・Stage 5C-2a で実装）**
+> - **`FixedArray<T, N>` / `SmallVec<T, N>`（§3.3）** → **5C-2a 回帰ベンチ（`bench/workloads/`）実測待ち（ゲート後判定）**
+> - **残る保留項目（`#soa` / `SoaVec`, `Distinct`, `bit_set` / `BitSet`, `GrowArena`, `sizeOf`, および [STAGE3-DESIGN.md §4](STAGE3-DESIGN.md#L103-L104) の `OwnedCell` / `managed` 直接コンテナ生成）** → **正式見送り確定（Stage 5 スコープ外）**
+
 | 機能（Odin 由来） | TriadScript での `tsc` 互換案 | メリット | 保留理由・再評価トリガー |
 | --- | --- | --- | --- |
 | **`#soa`（Structure of Arrays）** | `SoaVec<T>` / `SoaSlice<T>`（単一バッファに列別アライン配置、`v.col("x")` が `Slice<T["x"]>` を O(1) 返却）。 | 並列 `Vec` 間の長さ一致を型レベル保証し、構造体配列パディングも解消。 | 所有権（列別非重複 `col("x")` vs `col("y")`）・IR・C/NAPI/Wasm 全層へ波及。まず `OwnedStruct` の手動 SoA で運用し、Stage 4–5 の移植で実需確認後に検討。 |
