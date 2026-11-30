@@ -1,7 +1,7 @@
 # TriadScript Stage 5 詳細設計
 
 作成日: 2026-11-30  
-ステータス: **Stage 5A 完了（コミット `5351563`）／ Stage 5B-1 完了（コミット `f9d4b49`）／ Stage 5C-1 完了（コミット `462aba9`）／ Stage 5B-2 完了（コミット `ccb3bd9`）／ Stage 5C-2 確定・実装中（ゲート 1）**  
+ステータス: **Stage 5A 完了（コミット `5351563`）／ Stage 5B-1 完了（コミット `f9d4b49`）／ Stage 5C-1 完了（コミット `462aba9`）／ Stage 5B-2 完了（コミット `ccb3bd9`）／ Stage 5C-2 ゲート 1 実測完了（5C-2a 完了: `76a28b4`／ゲート 2 判定待ち）**  
 親ドキュメント: [DESIGN-v0.md](DESIGN-v0.md) / [STAGE3-DESIGN.md](STAGE3-DESIGN.md) / [STAGE4-DESIGN.md](STAGE4-DESIGN.md) / [REFACTOR-PLAN.md](REFACTOR-PLAN.md) / [ODIN-EVALUATION.md](ODIN-EVALUATION.md) / [AGENTS.md](../AGENTS.md)
 
 本書は、[DESIGN-v0.md §8](DESIGN-v0.md#8-%E6%AE%B5%E9%9A%8E%E7%9A%84%E3%83%AD%E3%83%BC%E3%83%89%E3%83%9E%E3%83%83%E3%83%97) に定める **Stage 5（`@triad/std`・アプリ実行基盤・拡張パッケージ・実アプリ構築）** について、Stage 4.5 剪定完了時点の実コード検査・設計グリル（D1–D8）・前身 `szigyr` v1 遺産の棚卸しを経て確定した設計判断、Stage 5A の実装仕様、既知の罠と対策をまとめたものです。
@@ -162,7 +162,7 @@ TriadScript の模範構成として `examples/gzlog/` を新規構築する（`
 
 ## 3. Stage 5B / 5C の位置づけと意図的な見送り
 
-Stage 5B は依存境界とリスク分離（純計算・ネットワーク・Browser Audio 先行 vs SDL3 ネイティブ GUI/Audio 後行）のため **5B-1** と **5B-2** の 2 段階に分割し（5B-D1、詳細設計は §7・§9）、さらに設計の綺麗さと手戻り防止のため言語仕様クリーンアップを **5C-1** として 5B-2 に先行させた（**5B-1（完了）→ 5C-1（完了・§8）→ 5B-2（完了・§9）→ 5C-2（確定・実装中・§10）**）：
+Stage 5B は依存境界とリスク分離（純計算・ネットワーク・Browser Audio 先行 vs SDL3 ネイティブ GUI/Audio 後行）のため **5B-1** と **5B-2** の 2 段階に分割し（5B-D1、詳細設計は §7・§9）、さらに設計の綺麗さと手戻り防止のため言語仕様クリーンアップを **5C-1** として 5B-2 に先行させた（**5B-1（完了）→ 5C-1（完了・§8）→ 5B-2（完了・§9）→ 5C-2（ゲート 1 実測完了・ゲート 2 判定待ち・§10）**）：
 
 - **Stage 5B-1（完了: `f9d4b49` — ネットワーク・計算コア・Browser `--mode=app`・`@triad/audio` 基盤）**:
   - 所有ハンドルの解放 API を整理し、`RtAudioBox.free()` / `RtAudioKernel.free(box)` / `RtAudioKernel.render(box, ...)` を廃止して `Disposable`（`box.dispose()` / `using`）＋ `box.render()` へ一本化した（`Resource<T>` は `using` 専用を維持、§5.1 #5 / §7.2）。
@@ -176,8 +176,8 @@ Stage 5B は依存境界とリスク分離（純計算・ネットワーク・Br
   - `packages/sdl`（`@triad/sdl`）に薄い共有 C N-API アドオン（`SDL_INIT_AUDIO`/`SDL_INIT_VIDEO` 参照カウント、既存 `RtAudioBox.boxPtr`/`renderCAddr` 経由の RT オーディオコールバック、2D 描画/イベント）を集約し、コンパイラ本体 `packages/compiler/src` を SDL3 非依存のまま保つ。
   - `createSdlAudio(host)`（`@triad/audio/sdl`）および `createSdlDisplay(host)`（`@triad/display/sdl`）は対称な `host: { readonly js: Js }` を受け取り、Node `--backend=wasm` 下の `createSdlAudio.openOutput()` では `renderCAddr === 0n` を検出して `ENOTSUP` を返す。
   - `packages/display`（`@triad/display`, `@triad/display/web`, `@triad/display/sdl`, `FakeDisplay`）を新設し、共通 `dsp.ts`（`"use owned"`/`"use rt"`）＋ `core.ts` を SDL3 デスクトップと Browser（Canvas + WebAudio）で共有するクロスプラットフォーム最小統合アプリ `examples/synth-pad` で検証する。
-- **Stage 5C-2（確定・ゲート 1 実装中: `5C2-D1`–`D5` — 回帰ベンチ・`E2015`・5 群公式見送り ADR、詳細: §10）**:
-  - **5C-2a（ゲート 1）**: 独立回帰ベンチ `bench/workloads/`（`t1`–`t5`, `m` ＋ Rust 参照）を移植して C dev / C `--release` / Wasm dev / Wasm `--release`（＋証明除去数 `provedEliminated`＋ Rust 比較）の実性能ベースラインを計測し、`Result<T, E>` 未使用診断（`E2015`）の実装と、先送り 5 群（`OwnedCell<T>`・`managed` 直接コンテナ生成・`SoaVec`・`BitSet`・`GrowArena`・`Distinct`/`sizeOf`）の公式見送り確定（ADR）を行う。
+- **Stage 5C-2（ゲート 1 実測完了・ゲート 2 判定待ち: `5C2-D1`–`D5` — 回帰ベンチ・`E2015`・5 群公式見送り ADR、詳細: §10）**:
+  - **5C-2a（ゲート 1 完了: `76a28b4`＋実測記録済み）**: 独立回帰ベンチ `bench/workloads/`（`t1`–`t5`, `m` ＋ Rust 参照）を移植して C dev / C `--release` / Wasm dev / Wasm `--release`（＋証明除去数 `provedEliminated`＋ Rust 比較）の実性能ベースラインを計測し、`Result<T, E>` 未使用診断（`E2015`）の実装と、先送り 5 群（`OwnedCell<T>`・`managed` 直接コンテナ生成・`SoaVec`・`BitSet`・`GrowArena`・`Distinct`/`sizeOf`）の公式見送り確定（ADR）を完了した。
   - **5C-2b（ゲート後判定）**: 5C-2a の実測レポートと実需（`examples/{gzlog,web-synth,synth-pad}` および `bench/workloads/`）に基づき、`FixedArray<T, N>` / `SmallVec<T, N>` の採否および Stage 5 完了を判定する。
 - **意図的な見送り**:
   - MCP `triad_run` ツール（実 I/O 実行面の拡大回避、テストは `triad_test` で代替）。
@@ -687,37 +687,43 @@ Stage 5A〜5B-2・5C-1 で構築した `@triad/std` / `@triad/audio` / `@triad/d
    - `bench/workloads/run.ts`（`pnpm bench:workloads` / 開発用 `--quick`）: `buildProject`（`target: "node"`, `mode: "app"`）で 4 系統（C dev / C `--release` / Wasm dev / Wasm `--release`）をビルド・実行し、`provedEliminated` と `rustc`（導入時のみ `*_same.rs` / `*_idiom.rs`）比較を収集し、チェックサム不一致時は exit 1 とする。
    - `packages/compiler/test/stage5c2-bench-smoke.test.ts`（`pnpm test` 組み込み）: `tsc`・`checkFiles`・極小 N 入力での C dev / C `--release`（`t1`–`t5` すべて `provedEliminated > 0`）/ Wasm dev の実行＆チェックサム一致を検証する。
 
-2. **ベースライン実測結果枠（Wave 2 `bench-runner` 実測待ち）**:
+2. **ベースライン実測結果（`master` `76a28b4`・`pnpm bench:workloads` 実測記録）**:
+   - **計測環境**: コミット `76a28b4` / 計測日 `2026-11-30` / OS `Linux 7.3.6-3-cachyos x86_64` / CPU `AMD Ryzen 9 5900X 12-Core Processor` (24 logical CPUs) / Node `v26.13.1` / `rustc 1.99.1 (58cf8f9c3 2026-10-13)` (`-C opt-level=3`) / `cc (GCC) 16.2.1 20261122` / `clang version 23.1.5`
+   - **実行結果**: `pnpm bench:workloads` 終了コード `0`（全チェックサム一致・全セル出力そのまま転記、詳細・再現手順は [bench/workloads/README.md](../bench/workloads/README.md)）。
 
-> [!NOTE]
-> 下表は Wave 2（`bench-runner`）による `pnpm bench:workloads` 実測結果の記入枠であり、本ドキュメント作成時点では未計測です。
+Workloads（`min best_ms` over `3` runs）:
 
-| Task | checksum | Triad C dev | Triad C `--release` (`provedEliminated`) | Triad Wasm dev | Triad Wasm `--release` (`provedEliminated`) | `rust-same` | `rust-idiom` |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `t1` tokenizer (`16,000,000` B) | `1282472460` | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* |
-| `t2` word frequency (`4,000,000` words) | `4274193343` | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* |
-| `t3` binary search tree (`800,000` keys) | `2574783783` | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* |
-| `t4` grouping (`8,000,000` pairs) | `2207450853` | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* |
-| `t5` event merge (`2 x 4,000,000` events) | `3321175533` | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* |
+| Task | checksum | triad C dev | triad C release | triad Wasm dev | triad Wasm release | provedEliminated | rust-same | rust-idiom |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| t1 tokenizer (16,000,000 B) | 1282472460 | 109.0 ms (1.64x) | 104.0 ms (1.56x) | 85.0 ms (1.28x) | 77.0 ms (1.16x) | 148 | 66.5 ms | 76.6 ms (1.15x) |
+| t2 word frequency (4,000,000 words) | 4274193343 | 93.0 ms (1.46x) | 72.0 ms (1.13x) | 78.0 ms (1.23x) | 77.0 ms (1.21x) | 105 | 63.6 ms | 150.2 ms (2.36x) |
+| t3 binary search tree (800,000 keys) | 2574783783 | 171.0 ms (1.02x) | 169.0 ms (1.01x) | 170.0 ms (1.01x) | 175.0 ms (1.04x) | 54 | 167.6 ms | 238.5 ms (1.42x) |
+| t4 grouping (8,000,000 pairs) | 2207450853 | 39.0 ms (1.39x) | 40.0 ms (1.43x) | 35.0 ms (1.25x) | 34.0 ms (1.21x) | 93 | 28.0 ms | 79.2 ms (2.83x) |
+| t5 event merge (2 x 4,000,000 events) | 3321175533 | 82.0 ms (1.25x) | 79.0 ms (1.21x) | 81.0 ms (1.24x) | 75.0 ms (1.15x) | 61 | 65.5 ms | 70.4 ms (1.07x) |
 
-マイクロベンチ（`m`）（Wave 2 `bench-runner` 実測待ち）:
+Allocation and boundary（`m`; `provedEliminated=31`）:
 
-| Measurement | `n` | Triad C dev | Triad C `--release` | Triad Wasm dev | Triad Wasm `--release` | Rust |
+| Measurement | n | triad C dev | triad C release | triad Wasm dev | triad Wasm release | Rust |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `alloc_small` | `1,000,000` | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* |
-| `push_grow` | `20,000,000` | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* |
-| `call_scalar` | `2,000,000` | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | `n/a` |
-| `call_slice_small` | `1,000,000` | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* |
-| `call_slice_large` | `200` | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* |
+| alloc_small | 1000000 | 37.00 ns (37 ms) | 23.00 ns (23 ms) | 95.00 ns (95 ms) | 130.0 ns (130 ms) | 7.55 ns (7.555 ms) |
+| push_grow | 20000000 | 1.95 ns (39 ms) | 1.10 ns (22 ms) | 5.05 ns (101 ms) | 6.80 ns (136 ms) | 0.86 ns (17.199 ms) |
+| call_scalar | 2000000 | 60.00 ns (120 ms) | 62.00 ns (124 ms) | 140.5 ns (281 ms) | 124.0 ns (248 ms) | n/a |
+| call_slice_small | 1000000 | 188.0 ns (188 ms) | 186.0 ns (186 ms) | 277.0 ns (277 ms) | 288.0 ns (288 ms) | 2.65 ns (2.652 ms) |
+| call_slice_large | 200 | 5000.0 ns (1 ms) | 0.00 ns (0 ms) | 0.00 ns (0 ms) | 0.00 ns (0 ms) | 3.91 ns (0.001 ms) |
 
-Wasm `alloc_small` スケーリング（Wave 2 `bench-runner` 実測待ち）:
+Wasm `alloc_small` scaling:
 
-| Count (`N`) | Triad Wasm dev | Triad Wasm `--release` | `chk` |
-| ---: | ---: | ---: | ---: |
-| `10,000` | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* |
-| `20,000` | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* |
-| `40,000` | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* |
-| `1,000,000` | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* | *(Wave 2 bench-runner 実測待ち)* |
+| Count (N) | Wasm dev total_ms | Wasm dev per_op_ns | vs first | Wasm rel total_ms | Wasm rel per_op_ns | chk |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10000 | 2 | 200.0 ns | 1.00x | 2 | 200.0 ns | 801120000 |
+| 20000 | 4 | 200.0 ns | 2.00x | 4 | 200.0 ns | 3202240000 |
+| 40000 | 5 | 125.0 ns | 2.50x | 7 | 175.0 ns | 4214545408 |
+| 1000000 | 95 | 95.00 ns | 47.50x | 130 | 130.0 ns | 2882894848 |
+
+- **ゲート 2（`FixedArray`/`SmallVec` 採否）への定量的観測**:
+  - `szigyr` Stage 1 で問題視された Wasm `alloc_small`（1,661 ns）は、現行フリーリスト版 Wasm バックエンドで **`95.00 ns`（dev）/ `130.0 ns`（`--release`）** へ約 13–17 倍改善しており、`N = 10,000`（`2 ms`）から `1,000,000`（`95 ms` [`47.50x`] / `130 ms`）まで線形スケーリングしている。
+  - C `alloc_small` も `37.00 ns`（dev）/ `23.00 ns`（`--release`）と `szigyr` Stage 1（51 ns）より改善した一方、Rust `Vec::with_capacity(16)`（`7.55 ns`）比では C `--release` で約 3.0 倍、Wasm で約 12.6–17.2 倍の差が残る。
+  - マクロワークロード `t1`–`t5` では C `--release` が `rust-same` 比 **`1.01x`–`1.56x`**、Wasm `--release` が **`1.04x`–`1.21x`**（`provedEliminated` `54`–`148`、さらに `t2`/`t3`/`t4` で `rust-idiom` を上回る）に達しており、JS ↔ ネイティブ境界呼び出し（`call_scalar` `62.00 ns` C / `124.0 ns` Wasm、`call_slice_small` `186.0 ns` C / `288.0 ns` Wasm）を除けば既存 `Vec`/`Slice`/`Arena` で十分な実用速度を示す。これらを根拠にゲート 2 でスタック固定容量型のコンパイラ改修コスト対効果を判定する。
 
 ---
 
@@ -725,9 +731,9 @@ Wasm `alloc_small` スケーリング（Wave 2 `bench-runner` 実測待ち）:
 
 | スライス | スコープ | 主な変更・新規ファイル | 完了条件・検証 |
 | --- | --- | --- | --- |
-| **Slice 5C2-1** | `E2015`（`Result<T, E>` 未使用診断）の実装と回帰検証 | [type-analysis.ts](../packages/compiler/src/type-analysis.ts), [overlay.ts](../packages/compiler/src/overlay.ts), [explain.ts](../packages/compiler/src/explain.ts), *(新規)* `packages/compiler/test/stage5c2-unused-result.test.ts` | `managed`/`strict`/`rt` 全層での未使用 `Result` / `Result \| undefined` / 交差型 / ジェネリック / エイリアス / `await` / カンマ左辺 / `for` init・incrementor の `E2015` 発火（`fixes` なし）、`void expr`・束縛・`return` 許可、ユーザ独自 `{ kind: "ok" \| "err" }` および `ArenaMark` 非発火、`Promise<Result>` 未 `await` 時 `E2002` のみ発火、`void strictFn()` の `--backend=both` ゼロリーク、`triad explain E2015`、`pnpm test` 全通過 |
-| **Slice 5C2-2** | 独立回帰ベンチ `bench/workloads/` 移植 ＋ `pnpm bench:workloads` ＋ スモークテスト | *(新規)* `bench/workloads/{tsconfig.json,README.md,run.ts}`, `bench/workloads/t1..t5/*`, `bench/workloads/m/*`, `package.json`（`"bench:workloads"`）, *(新規)* `packages/compiler/test/stage5c2-bench-smoke.test.ts` | `tsc -p bench/workloads/tsconfig.json --noEmit` 通過、`checkFiles` ゼロ診断、`pnpm test` 内極小 N スモーク（C dev / C `--release` `provedEliminated > 0` / Wasm dev チェックサム一致）、フルスケール `t1`–`t5` と `*_same.rs` のチェックサム一致確認 |
-| **Doc / Baseline** | Stage 5C-2 詳細設計・公式見送り ADR（ゲート 1）＋ Wave 2 ベースライン実測記録 | [STAGE5-DESIGN.md](STAGE5-DESIGN.md)（§10）, [DESIGN-v0.md](DESIGN-v0.md)（§8）, [ODIN-EVALUATION.md](ODIN-EVALUATION.md)（§4）, `bench/workloads/README.md` | 設計ドキュメント 3 本の整合更新（5 群見送り ADR・`E2015` 仕様・`bench/workloads/` 設計）、Wave 2 での `pnpm bench:workloads` 全実測値（4 系統＋`provedEliminated`＋Rust 比較）記録完了後にゲート 2（`FixedArray`/`SmallVec` 採否・Stage 5 完了判断）へ移行 |
+| **Slice 5C2-1（完了: `5a0d6fc`）** | `E2015`（`Result<T, E>` 未使用診断）の実装と回帰検証 | [type-analysis.ts](../packages/compiler/src/type-analysis.ts), [overlay.ts](../packages/compiler/src/overlay.ts), [explain.ts](../packages/compiler/src/explain.ts), [stage5c2-unused-result.test.ts](../packages/compiler/test/stage5c2-unused-result.test.ts) | `managed`/`strict`/`rt` 全層での未使用 `Result` / `Result \| undefined` / 交差型 / ジェネリック / エイリアス / `await` / カンマ左辺 / `for` init・incrementor の `E2015` 発火（`fixes` なし）、`void expr`・束縛・`return` 許可、ユーザ独自 `{ kind: "ok" \| "err" }` および `ArenaMark` 非発火、`Promise<Result>` 未 `await` 時 `E2002` のみ発火、`void strictFn()` の `--backend=both` ゼロリーク、`triad explain E2015`、`pnpm test` 全通過 |
+| **Slice 5C2-2（完了: `76a28b4`）** | 独立回帰ベンチ `bench/workloads/` 移植 ＋ `pnpm bench:workloads` ＋ スモークテスト | `bench/workloads/`（[README.md](../bench/workloads/README.md), [run.ts](../bench/workloads/run.ts), `tsconfig.json`, `t1`–`t5`, `m`）, [package.json](../package.json)（`"bench:workloads"`）, [stage5c2-bench-smoke.test.ts](../packages/compiler/test/stage5c2-bench-smoke.test.ts) | `tsc -p bench/workloads/tsconfig.json --noEmit` 通過、`checkFiles` ゼロ診断、`pnpm test` 内極小 N スモーク（C dev / C `--release` `provedEliminated > 0` / Wasm dev チェックサム一致）、フルスケール `t1`–`t5` と `*_same.rs` のチェックサム一致確認 |
+| **Doc / Baseline（5C-2a 実測記録完了／ゲート 2 判定待ち）** | Stage 5C-2 詳細設計・公式見送り ADR（ゲート 1）＋ Wave 2 ベースライン実測記録 | [STAGE5-DESIGN.md](STAGE5-DESIGN.md)（§10）, [DESIGN-v0.md](DESIGN-v0.md)（§8）, [ODIN-EVALUATION.md](ODIN-EVALUATION.md)（§4）, [bench/workloads/README.md](../bench/workloads/README.md), [README.md](../README.md) | 設計ドキュメント 3 本の整合更新（5 群見送り ADR・`E2015` 仕様・`bench/workloads/` 設計）および Wave 2 `pnpm bench:workloads` 全実測値（4 系統＋`provedEliminated`＋Rust 比較）記録完了（`76a28b4`）。ゲート 2（`FixedArray`/`SmallVec` 採否・Stage 5 完了判断）へ移行可能 |
 
 ### ゲート 1 検証コマンド（Stage 5C-2a）
 - `pnpm run typecheck`

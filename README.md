@@ -10,15 +10,16 @@
 2. **`strict`（`"use owned"`）**: 所有権・二級借用（`Ref<T>` / `Mut<T>`）・`Native & Copy` 要素による平坦レイアウトとスコープ終端の決定的 Drop を備えたネイティブ層。型付き IR を経由して **C（Node-API + C FFI）と Wasm のみ** にコンパイルします（JS エミュレーションなし）。
 3. **`rt`（`"use rt"`）**: `strict` から確保・解放・権限・再帰を除いたリアルタイム安全層。型付き IR 上の SMT 証明によりトラップゼロを静的に検証します。
 
-## 開発・CLI の実行（Stage 1–5B-2 / 5C-1 実装済み）
+## 開発・CLI の実行（Stage 1–5B-2 / 5C-1 / 5C-2 ゲート 1 完了）
 
-現在、Stage 1（`managed` ハイブリッド検査器・可変配列/タプル変性検査・契約/テスト変換ランタイム・`triad` CLI）、Stage 2（`strict`/`rt` 型付き IR・所有権・二級借用・平坦 Drop・本番 C Node-API & フリースタンディング Wasm バックエンド・`--backend=c|wasm|both` 差動検証）、Stage 3（`Arena.mark`/`rewind`・メモリ計測/予算・C FFI `*.c.d.ts` / `headercheck` / `Resource` / `cfn` / `TriadTrapBus`・`Ring<T>` / `Spawn` / `Port<S, R>`・`rtAudioKernel`・`triad build --target=node|browser --mode=lib`）、Stage 4（`t.forAll` プロパティテスト・`triad prove` SMT 静的検証・`triad build --release [--strict] [--no-cache] [--timeout]` 検査削除・`triad mutate [--fail-on-survived]` 変異テスト＋反例探索・`triad mcp` stdio JSON-RPC 2.0 サーバー）、Stage 4.5（モジュール境界・非サンドボックス方針の剪定整理）、Stage 5A（`@triad/std`・`@triad/std/node`・`Fake*`・`Js.try`/`tryAsync`・`u8` 一括バイト転送・`triad build --target=node --mode=app` / `triad run`・`examples/gzlog`）、Stage 5B-1（`RtAudioBox` 解放統一・`HttpClient`/`Net`/`FakeNet`/`Url`・`@triad/std/browser`・`@triad/std/detmath` + 外部 `.ts` パッケージ汎用 1-TU 取込・`triad build --target=browser --mode=app`・`@triad/audio` / `@triad/audio/web`・`examples/web-synth`）、Stage 5C-1（`462aba9`: `strict`/`rt` `Option` の `T | undefined` 一本化・任意 `readonly` 文字列リテラル判別子の `taggedUnion`）、および Stage 5B-2（`ccb3bd9`: 共有 SDL3 ネイティブ基盤 `@triad/sdl`・`@triad/audio/sdl`・`@triad/display` [Web Canvas / SDL3 / `FakeDisplay`]・`examples/synth-pad`）が実装済みです（詳細は [docs/STAGE5-DESIGN.md](docs/STAGE5-DESIGN.md) を参照してください）。
+現在、Stage 1（`managed` ハイブリッド検査器・可変配列/タプル変性検査・契約/テスト変換ランタイム・`triad` CLI）、Stage 2（`strict`/`rt` 型付き IR・所有権・二級借用・平坦 Drop・本番 C Node-API & フリースタンディング Wasm バックエンド・`--backend=c|wasm|both` 差動検証）、Stage 3（`Arena.mark`/`rewind`・メモリ計測/予算・C FFI `*.c.d.ts` / `headercheck` / `Resource` / `cfn` / `TriadTrapBus`・`Ring<T>` / `Spawn` / `Port<S, R>`・`rtAudioKernel`・`triad build --target=node|browser --mode=lib`）、Stage 4（`t.forAll` プロパティテスト・`triad prove` SMT 静的検証・`triad build --release [--strict] [--no-cache] [--timeout]` 検査削除・`triad mutate [--fail-on-survived]` 変異テスト＋反例探索・`triad mcp` stdio JSON-RPC 2.0 サーバー）、Stage 4.5（モジュール境界・非サンドボックス方針の剪定整理）、Stage 5A（`@triad/std`・`@triad/std/node`・`Fake*`・`Js.try`/`tryAsync`・`u8` 一括バイト転送・`triad build --target=node --mode=app` / `triad run`・`examples/gzlog`）、Stage 5B-1（`RtAudioBox` 解放統一・`HttpClient`/`Net`/`FakeNet`/`Url`・`@triad/std/browser`・`@triad/std/detmath` + 外部 `.ts` パッケージ汎用 1-TU 取込・`triad build --target=browser --mode=app`・`@triad/audio` / `@triad/audio/web`・`examples/web-synth`）、Stage 5C-1（`462aba9`: `strict`/`rt` `Option` の `T | undefined` 一本化・任意 `readonly` 文字列リテラル判別子の `taggedUnion`）、Stage 5B-2（`ccb3bd9`: 共有 SDL3 ネイティブ基盤 `@triad/sdl`・`@triad/audio/sdl`・`@triad/display` [Web Canvas / SDL3 / `FakeDisplay`]・`examples/synth-pad`）、および Stage 5C-2 ゲート 1（`5a0d6fc` / `76a28b4`: 未使用 `Result<T, E>` 診断 `E2015`・先送り機能トリアージ ADR・非 CI 回帰ベンチマーク `pnpm bench:workloads` による C/Wasm/`--release`/Rust ベースライン実測 — [bench/workloads/README.md](bench/workloads/README.md)）が実装済みです（ゲート 2 `FixedArray`/`SmallVec` 採否判定待ち、詳細は [docs/STAGE5-DESIGN.md](docs/STAGE5-DESIGN.md) を参照してください）。
 
 ```bash
 pnpm install
 pnpm run typecheck:sample   # 無改造の標準 tsc でサンプル .ts がエラー 0 で通ることを確認
 pnpm run typecheck          # ワークスペース全体の tsc 検査
 pnpm test                   # Vitest 検証スイート
+pnpm bench:workloads        # 非 CI 回帰ベンチマーク（C / Wasm / --release / Rust 比較、簡易版: node bench/workloads/run.ts --quick）
 
 # triad CLI（check / test / build / run / prove / mutate / query / explain / mcp）
 pnpm run triad -- check packages/compiler/test/fixtures/sample/good.ts
@@ -37,6 +38,7 @@ pnpm run triad -- run examples/gzlog/main.ts -- <args...>
 pnpm run triad -- run examples/synth-pad/desktop-main.ts -- --frames=60
 pnpm run triad -- query --json packages/compiler/test/fixtures/sample/good.ts
 pnpm run triad -- explain E2002
+pnpm run triad -- explain E2015
 pnpm run triad -- mcp
 ```
 
