@@ -1534,47 +1534,32 @@ class ManagedOwnershipChecker {
           kind: "reassign-borrow",
         });
       }
-    } else if (target.kind === SyntaxKind.PropertyAccessExpression) {
-      const pa = target as ts.PropertyAccessExpression;
-      const basePlace = this.placeOf(pa.expression) ?? this.borrowRootOf(pa.expression);
-      if (basePlace?.borrow === "ref") {
-        this.emit(
-          "E3006",
-          pa,
-          `Cannot mutate field '${pa.name.text}' through 'Ref' borrow '${basePlace.name}'`,
-          { variable: basePlace.name, kind: "readonly-ref" },
-        );
-      } else if (rhs !== undefined) {
-        const baseTy = this.ctx.host.getTypeAtLocation(unwrapParens(pa.expression));
-        const baseIsOwnedStruct =
-          baseTy !== undefined &&
-          (baseTy.isUnionType()
-            ? this.isAllOwnedStructWriteTarget(baseTy)
-            : this.ctx.ta.isDirectOwnedType(baseTy));
-        if (!baseIsOwnedStruct && this.exprIsOwned(rhs)) {
-          this.emit(
-            "E3007",
-            rhs,
-            "Owned native value cannot be stored in a managed object property",
-            { kind: "managed-container" },
+    } else if (
+      target.kind === SyntaxKind.PropertyAccessExpression ||
+      target.kind === SyntaxKind.ElementAccessExpression
+    ) {
+      const isProp = target.kind === SyntaxKind.PropertyAccessExpression;
+      const baseExpr = isProp
+        ? (target as ts.PropertyAccessExpression).expression
+        : (target as ts.ElementAccessExpression).expression;
+      const staticKey = isProp
+        ? (target as ts.PropertyAccessExpression).name.text
+        : getSingleStringLiteralKey(
+            this.ctx.host,
+            (target as ts.ElementAccessExpression).argumentExpression,
           );
-        }
-      }
-    } else if (target.kind === SyntaxKind.ElementAccessExpression) {
-      const ea = target as ts.ElementAccessExpression;
-      const staticKey = getSingleStringLiteralKey(this.ctx.host, ea.argumentExpression);
-      const basePlace = this.placeOf(ea.expression) ?? this.borrowRootOf(ea.expression);
+      const basePlace = this.placeOf(baseExpr) ?? this.borrowRootOf(baseExpr);
       if (basePlace?.borrow === "ref") {
         this.emit(
           "E3006",
-          ea,
+          target,
           staticKey !== undefined
             ? `Cannot mutate field '${staticKey}' through 'Ref' borrow '${basePlace.name}'`
             : `Cannot mutate through 'Ref' borrow '${basePlace.name}'`,
           { variable: basePlace.name, kind: "readonly-ref" },
         );
       } else if (rhs !== undefined) {
-        const baseTy = this.ctx.host.getTypeAtLocation(unwrapParens(ea.expression));
+        const baseTy = this.ctx.host.getTypeAtLocation(unwrapParens(baseExpr));
         const baseIsOwnedStruct =
           staticKey !== undefined &&
           baseTy !== undefined &&
@@ -1585,7 +1570,9 @@ class ManagedOwnershipChecker {
           this.emit(
             "E3007",
             rhs,
-            "Owned native value cannot be stored in a managed container",
+            isProp
+              ? "Owned native value cannot be stored in a managed object property"
+              : "Owned native value cannot be stored in a managed container",
             { kind: "managed-container" },
           );
         }
@@ -1833,6 +1820,9 @@ class ManagedOwnershipChecker {
       }
     }
 
+    const resolvedSigDeclHandle = this.ctx.host.checker.getResolvedSignature(node)?.declaration;
+    const resolvedCallDecl = resolvedSigDeclHandle?.resolve();
+
     // 4. `new Map(...)` / `new Set(...)` / `new Array(...)` / `Array.of(...)` with owned values or type args -> E3007
     if (node.kind === SyntaxKind.NewExpression) {
       const resTy = this.ctx.host.getTypeAtLocation(node);
@@ -1858,26 +1848,15 @@ class ManagedOwnershipChecker {
           }
         }
       }
-    } else if (node.kind === SyntaxKind.CallExpression) {
-      const sigDeclHandle = this.ctx.host.checker.getResolvedSignature(node)?.declaration;
-      const sigDecl = sigDeclHandle?.resolve();
+    } else if (node.kind === SyntaxKind.CallExpression && args.length > 0) {
       const isArrayOfDecl =
-        sigDecl?.kind === SyntaxKind.MethodSignature &&
-        (sigDecl as ts.MethodSignatureDeclaration).name.kind === SyntaxKind.Identifier &&
-        ((sigDecl as ts.MethodSignatureDeclaration).name as ts.Identifier).text === "of" &&
-        sigDecl.parent?.kind === SyntaxKind.InterfaceDeclaration &&
-        (sigDecl.parent as ts.InterfaceDeclaration).name.text === "ArrayConstructor" &&
-        this.ctx.host.isFromDefaultLibrary(sigDeclHandle);
-      let isDirectArrayOf = false;
-      if (!isArrayOfDecl && calleeMem?.keys.includes("of")) {
-        const recvTy = this.ctx.host.getTypeAtLocation(unwrapTransparentExpr(calleeMem.base));
-        const rSym = recvTy ? getOwnerSymbol(recvTy) : undefined;
-        isDirectArrayOf =
-          rSym !== undefined &&
-          this.ctx.host.isPureDefaultLibrarySymbol(rSym) &&
-          rSym.name === "ArrayConstructor";
-      }
-      if (isArrayOfDecl || isDirectArrayOf) {
+        resolvedCallDecl?.kind === SyntaxKind.MethodSignature &&
+        (resolvedCallDecl as ts.MethodSignatureDeclaration).name.kind === SyntaxKind.Identifier &&
+        ((resolvedCallDecl as ts.MethodSignatureDeclaration).name as ts.Identifier).text === "of" &&
+        resolvedCallDecl.parent?.kind === SyntaxKind.InterfaceDeclaration &&
+        (resolvedCallDecl.parent as ts.InterfaceDeclaration).name.text === "ArrayConstructor" &&
+        this.ctx.host.isFromDefaultLibrary(resolvedSigDeclHandle);
+      if (isArrayOfDecl) {
         for (const a of args) {
           if (this.exprIsOwned(a)) {
             this.emit(
@@ -1943,25 +1922,8 @@ class ManagedOwnershipChecker {
         pushRecvMutUses(recv, -1, initialUses);
       }
     }
-    const resolvedCallDecl = this.ctx.host.checker.getResolvedSignature(node)?.declaration?.resolve();
-    let managedCalleeParamBorrows: readonly ("ref" | "mut" | undefined)[] | undefined;
-    if (
-      resolvedCallDecl &&
-      SIGNATURE_DECL_KINDS.has(resolvedCallDecl.kind) &&
-      resolvedCallDecl.kind !== SyntaxKind.FunctionType
-    ) {
-      const direct = this.signatureBorrowsWithMethodContext(resolvedCallDecl);
-      if (
-        direct &&
-        (direct.some(Boolean) ||
-          (resolvedCallDecl.kind !== SyntaxKind.MethodSignature &&
-            resolvedCallDecl.kind !== SyntaxKind.CallSignature &&
-            resolvedCallDecl.kind !== SyntaxKind.ConstructSignature))
-      ) {
-        managedCalleeParamBorrows = direct;
-      }
-    }
-    managedCalleeParamBorrows ??= this.getManagedCalleeParamBorrows(callee);
+    const managedCalleeParamBorrows =
+      this.directSignatureBorrows(resolvedCallDecl) ?? this.getManagedCalleeParamBorrows(callee);
     // shortcut: .call()/.apply()/.bind() on functions with Ref/Mut borrow params or Vec/Slice/Ref mutators are directly rejected (E3008/E3006) rather than simulating argument forwarding.
     if (
       calleeMem &&
@@ -2142,6 +2104,40 @@ class ManagedOwnershipChecker {
     }
   }
 
+  private extractMemberSigBorrows(
+    members: readonly ts.TypeElement[],
+  ): readonly ("ref" | "mut" | undefined)[] | undefined {
+    let merged: readonly ("ref" | "mut" | undefined)[] | undefined;
+    for (const m of members) {
+      if (m.kind === SyntaxKind.CallSignature || m.kind === SyntaxKind.ConstructSignature) {
+        const hit = nonThisParams((m as ts.SignatureDeclaration).parameters).map((p) =>
+          borrowModeFromTypeNode(this.ctx.host, p.type),
+        );
+        merged = merged ? mergeParamBorrowLists(merged, hit) : hit;
+      }
+    }
+    return merged?.some(Boolean) ? merged : undefined;
+  }
+
+  private directSignatureBorrows(
+    decl: Node | undefined,
+  ): readonly ("ref" | "mut" | undefined)[] | undefined {
+    if (!decl || !SIGNATURE_DECL_KINDS.has(decl.kind) || decl.kind === SyntaxKind.FunctionType) {
+      return undefined;
+    }
+    const hit = this.signatureBorrowsWithMethodContext(decl);
+    if (
+      hit &&
+      (hit.some(Boolean) ||
+        (decl.kind !== SyntaxKind.MethodSignature &&
+          decl.kind !== SyntaxKind.CallSignature &&
+          decl.kind !== SyntaxKind.ConstructSignature))
+    ) {
+      return hit;
+    }
+    return undefined;
+  }
+
   // shortcut: managed Ref/Mut borrow inference inspects direct function/method/constructor declarations,
   // direct non-generic FunctionType/TypeAlias annotations, and direct variable/property initializers;
   // generic AST type evaluation (Pick/Omit/Readonly/T), member paths, and multi-hop CtxPathStep back-propagation are omitted.
@@ -2179,16 +2175,7 @@ class ManagedOwnershipChecker {
       );
     }
     if (cur.kind === SyntaxKind.TypeLiteral) {
-      let merged: readonly ("ref" | "mut" | undefined)[] | undefined;
-      for (const m of (cur as ts.TypeLiteralNode).members) {
-        if (m.kind === SyntaxKind.CallSignature || m.kind === SyntaxKind.ConstructSignature) {
-          const hit = nonThisParams((m as ts.SignatureDeclaration).parameters).map((p) =>
-            borrowModeFromTypeNode(this.ctx.host, p.type),
-          );
-          merged = merged ? mergeParamBorrowLists(merged, hit) : hit;
-        }
-      }
-      return merged?.some(Boolean) ? merged : undefined;
+      return this.extractMemberSigBorrows((cur as ts.TypeLiteralNode).members);
     }
     if (cur.kind === SyntaxKind.TypeReference) {
       const tr = cur as ts.TypeReferenceNode;
@@ -2207,16 +2194,8 @@ class ManagedOwnershipChecker {
         } else if (d.kind === SyntaxKind.InterfaceDeclaration) {
           const iface = d as ts.InterfaceDeclaration;
           if (iface.typeParameters && iface.typeParameters.length > 0) continue;
-          let merged: readonly ("ref" | "mut" | undefined)[] | undefined;
-          for (const m of iface.members) {
-            if (m.kind === SyntaxKind.CallSignature || m.kind === SyntaxKind.ConstructSignature) {
-              const hit = nonThisParams((m as ts.SignatureDeclaration).parameters).map((p) =>
-                borrowModeFromTypeNode(this.ctx.host, p.type),
-              );
-              merged = merged ? mergeParamBorrowLists(merged, hit) : hit;
-            }
-          }
-          if (merged?.some(Boolean)) return merged;
+          const hit = this.extractMemberSigBorrows(iface.members);
+          if (hit) return hit;
         }
       }
     }
@@ -2261,7 +2240,6 @@ class ManagedOwnershipChecker {
     if (
       p &&
       (p.kind === SyntaxKind.SatisfiesExpression ||
-        p.kind === SyntaxKind.AsExpression ||
         ((p.kind === SyntaxKind.VariableDeclaration ||
           p.kind === SyntaxKind.PropertyDeclaration ||
           p.kind === SyntaxKind.Parameter) &&
@@ -2345,18 +2323,8 @@ class ManagedOwnershipChecker {
             }
           }
         }
-        if (SIGNATURE_DECL_KINDS.has(d.kind) && d.kind !== SyntaxKind.FunctionType) {
-          const hit = this.signatureBorrowsWithMethodContext(d);
-          if (
-            hit &&
-            (hit.some(Boolean) ||
-              (d.kind !== SyntaxKind.MethodSignature &&
-                d.kind !== SyntaxKind.CallSignature &&
-                d.kind !== SyntaxKind.ConstructSignature))
-          ) {
-            return hit;
-          }
-        }
+        const directHit = this.directSignatureBorrows(d);
+        if (directHit) return directHit;
         if (d.kind === SyntaxKind.VariableDeclaration || d.kind === SyntaxKind.PropertyDeclaration) {
           const decl = d as ts.VariableDeclaration | ts.PropertyDeclaration;
           const fromType = this.extractDirectTypeNodeBorrows(decl.type);

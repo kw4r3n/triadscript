@@ -4,10 +4,8 @@ import {
   isAsyncFn,
   isParameterProperty,
   isPrimitiveLiteralExpr,
-  scanLeadingLayerDirective,
   unwrapParens,
   type EmitFn,
-  type Layer,
 } from "./ast-utils.ts";
 import {
   SyntaxKind,
@@ -61,7 +59,6 @@ export interface VarianceYieldCheck {
 interface RunVarianceChecksParams {
   readonly host: TsProjectHost;
   readonly sf: SourceFile;
-  readonly fileLayer: Layer;
   readonly emit: EmitFn;
   readonly typeOf: (n: Node) => Type | undefined;
   readonly varianceExprTargetChecks: readonly VarianceExprTargetCheck[];
@@ -129,7 +126,6 @@ export function runVarianceChecks(params: RunVarianceChecksParams): void {
   const {
     host,
     sf,
-    fileLayer,
     emit,
     typeOf,
     varianceExprTargetChecks,
@@ -145,19 +141,6 @@ export function runVarianceChecks(params: RunVarianceChecksParams): void {
 
   const ta = getTypeAnalyzer(host);
   const va = getVarianceAnalyzer(host);
-
-  const isInStrictOrRtBody = (node: Node): boolean => {
-    if (fileLayer !== "managed") return true;
-    let cur: Node | undefined = node;
-    while (cur && cur !== sf) {
-      if (cur.kind === SyntaxKind.FunctionDeclaration && cur.parent === sf) {
-        const fd = cur as ts.FunctionDeclaration;
-        if (fd.body && scanLeadingLayerDirective(fd.body.statements) !== undefined) return true;
-      }
-      cur = cur.parent;
-    }
-    return false;
-  };
 
   const emittedVarianceSpans = new Set<string>();
   const extraReturnTargets = new Map<Node, Type[]>();
@@ -175,8 +158,6 @@ export function runVarianceChecks(params: RunVarianceChecksParams): void {
     v: VarianceViolation,
     context: VarianceEmitContext = "assignment",
   ): void => {
-    // Strict/rt bodies check OwnedStruct readonly stripping in strict-body-state.ts (marking errorFns).
-    if (v.kind === "owned-struct-readonly" && isInStrictOrRtBody(node)) return;
     const start = node.getStart(sf);
     const end = node.getEnd();
     const key = `${start}:${end}`;
@@ -216,46 +197,6 @@ export function runVarianceChecks(params: RunVarianceChecksParams): void {
       return kt ? va.getTargetComputedPropertyTypes(mt, kt) : [];
     }
     return [];
-  };
-
-  const checkObjSpreadExpr = (
-    sp: ts.SpreadAssignment,
-    expr: Node,
-    mt: Type,
-    stripNullish = false,
-  ): void => {
-    const inner = unwrapParens(expr);
-    if (inner.kind === SyntaxKind.SatisfiesExpression) {
-      checkObjSpreadExpr(sp, (inner as ts.SatisfiesExpression).expression, mt, stripNullish);
-      return;
-    }
-    if (inner.kind === SyntaxKind.ConditionalExpression) {
-      const c = inner as ts.ConditionalExpression;
-      checkObjSpreadExpr(sp, c.whenTrue, mt, stripNullish);
-      checkObjSpreadExpr(sp, c.whenFalse, mt, stripNullish);
-      return;
-    }
-    if (inner.kind === SyntaxKind.BinaryExpression) {
-      const b = inner as ts.BinaryExpression;
-      if (b.operatorToken.kind === SyntaxKind.CommaToken) {
-        checkObjSpreadExpr(sp, b.right, mt, stripNullish);
-        return;
-      }
-      if (b.operatorToken.kind === SyntaxKind.QuestionQuestionToken) {
-        checkObjSpreadExpr(sp, b.left, mt, true);
-        checkObjSpreadExpr(sp, b.right, mt, stripNullish);
-        return;
-      }
-    }
-    if (inner.kind === SyntaxKind.ObjectLiteralExpression) {
-      checkObjLitProperties((inner as ts.ObjectLiteralExpression).properties, mt);
-      return;
-    }
-    let spreadType = host.getTypeAtLocation(inner);
-    if (!spreadType) return;
-    if (stripNullish) spreadType = host.getNonNullableType(spreadType);
-    const v = va.findMutableVarianceViolation(spreadType, mt);
-    if (v) emitVariance(sp, v);
   };
 
   const checkContextualFn = (
@@ -330,7 +271,7 @@ export function runVarianceChecks(params: RunVarianceChecksParams): void {
         }
       } else if (prop.kind === SyntaxKind.SpreadAssignment) {
         const sp = prop as ts.SpreadAssignment;
-        checkObjSpreadExpr(sp, sp.expression, mt);
+        checkValueFlow(sp.expression, mt, false, false, sp);
       }
     }
   };
@@ -340,6 +281,7 @@ export function runVarianceChecks(params: RunVarianceChecksParams): void {
     targetType: Type,
     stripSourceNullish = false,
     unwrapSourcePromise = false,
+    spreadReportNode?: Node,
   ): void => {
     if (!va.containsMutableArrayOrTuple(targetType)) return;
     const inner = unwrapParens(expr);
@@ -350,29 +292,30 @@ export function runVarianceChecks(params: RunVarianceChecksParams): void {
         targetType,
         stripSourceNullish,
         unwrapSourcePromise,
+        spreadReportNode,
       );
       return;
     }
     if (inner.kind === SyntaxKind.ConditionalExpression) {
       const c = inner as ts.ConditionalExpression;
-      checkValueFlow(c.whenTrue, targetType, stripSourceNullish, unwrapSourcePromise);
-      checkValueFlow(c.whenFalse, targetType, stripSourceNullish, unwrapSourcePromise);
+      checkValueFlow(c.whenTrue, targetType, stripSourceNullish, unwrapSourcePromise, spreadReportNode);
+      checkValueFlow(c.whenFalse, targetType, stripSourceNullish, unwrapSourcePromise, spreadReportNode);
       return;
     }
     if (inner.kind === SyntaxKind.BinaryExpression) {
       const b = inner as ts.BinaryExpression;
       if (b.operatorToken.kind === SyntaxKind.CommaToken) {
-        checkValueFlow(b.right, targetType, stripSourceNullish, unwrapSourcePromise);
+        checkValueFlow(b.right, targetType, stripSourceNullish, unwrapSourcePromise, spreadReportNode);
         return;
       }
       if (b.operatorToken.kind === SyntaxKind.QuestionQuestionToken) {
-        checkValueFlow(b.left, targetType, true, unwrapSourcePromise);
-        checkValueFlow(b.right, targetType, stripSourceNullish, unwrapSourcePromise);
+        checkValueFlow(b.left, targetType, true, unwrapSourcePromise, spreadReportNode);
+        checkValueFlow(b.right, targetType, stripSourceNullish, unwrapSourcePromise, spreadReportNode);
         return;
       }
     }
 
-    if (inner.kind === SyntaxKind.ArrayLiteralExpression) {
+    if (!spreadReportNode && inner.kind === SyntaxKind.ArrayLiteralExpression) {
       const litType = typeOf(inner) ?? host.getTypeAtLocation(inner);
       const matchedTargets = litType ? va.getMatchingUnionTargets(litType, targetType) : [targetType];
       // shortcut: nested fresh array spreads (`[...[...x]]`) and fixed/variadic tuple spread offsets are not decomposed element-by-element.
@@ -404,9 +347,13 @@ export function runVarianceChecks(params: RunVarianceChecksParams): void {
     }
 
     if (inner.kind === SyntaxKind.ObjectLiteralExpression) {
+      const props = (inner as ts.ObjectLiteralExpression).properties;
+      if (spreadReportNode) {
+        checkObjLitProperties(props, targetType);
+        return;
+      }
       const litType = typeOf(inner) ?? host.getTypeAtLocation(inner);
       const matchedTargets = litType ? va.getMatchingUnionTargets(litType, targetType) : [targetType];
-      const props = (inner as ts.ObjectLiteralExpression).properties;
       for (const mt of matchedTargets) {
         if (!va.containsMutableArrayOrTuple(mt)) continue;
         checkObjLitProperties(props, mt);
@@ -414,7 +361,10 @@ export function runVarianceChecks(params: RunVarianceChecksParams): void {
       return;
     }
 
-    if (inner.kind === SyntaxKind.ArrowFunction || inner.kind === SyntaxKind.FunctionExpression) {
+    if (
+      !spreadReportNode &&
+      (inner.kind === SyntaxKind.ArrowFunction || inner.kind === SyntaxKind.FunctionExpression)
+    ) {
       const fn = inner as ts.ArrowFunction | ts.FunctionExpression;
       checkContextualFn(fn, typeOf(fn) ?? host.getTypeAtLocation(fn), targetType);
       return;
@@ -428,7 +378,7 @@ export function runVarianceChecks(params: RunVarianceChecksParams): void {
     for (const cand of candidates) {
       const violation = va.findMutableVarianceViolation(cand, targetType);
       if (violation) {
-        emitVariance(inner, violation);
+        emitVariance(spreadReportNode ?? inner, violation);
         return;
       }
     }

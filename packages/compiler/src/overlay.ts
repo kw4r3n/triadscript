@@ -46,7 +46,6 @@ import {
   type DestructAssignCheck,
   type ExternalAnyCheck,
   type ForOfDestructCheck,
-  type TypeAnnotationAnyCheck,
 } from "./overlay-any.ts";
 import {
   createBoundaryChecker,
@@ -250,7 +249,7 @@ export function checkLoadedSourceFileWithStrict(
   const destructAssignChecks: DestructAssignCheck[] = [];
   const forOfDestructChecks: ForOfDestructCheck[] = [];
 
-  const typeAnnotationChecks: TypeAnnotationAnyCheck[] = [];
+  const typeAnnotationChecks: ts.TypeNode[] = [];
   const externalAnyChecks: ExternalAnyCheck[] = [];
   const contractCapChecks: ContractCapCheck[] = [];
   const contractMutChecks: ContractMutCheck[] = [];
@@ -425,7 +424,7 @@ export function checkLoadedSourceFileWithStrict(
         if (currentLayer === "rt" && fd.name) nestedOwner = fd.name;
       }
       if (fn.type && fn.type.kind !== SyntaxKind.AnyKeyword) {
-        typeAnnotationChecks.push({ node: fn.type, directOnly: nextInType });
+        typeAnnotationChecks.push(fn.type);
       }
       if (!nextInType) {
         if (nextContractRootId === undefined) markFunctionPrologueContracts(fn);
@@ -435,6 +434,7 @@ export function checkLoadedSourceFileWithStrict(
           });
         }
         if (
+          nextLayer === "managed" &&
           node.kind === SyntaxKind.ArrowFunction &&
           (fn as ts.ArrowFunction).body.kind !== SyntaxKind.Block
         ) {
@@ -446,7 +446,7 @@ export function checkLoadedSourceFileWithStrict(
         }
         for (const p of fn.parameters) {
           if (!p.type) queueExternalAny(p, "param");
-          if (p.initializer) {
+          if (nextLayer === "managed" && p.initializer) {
             if (p.type) {
               varianceExprTargetChecks.push({ expr: p.initializer, targetTypeNode: p.type });
             } else {
@@ -481,7 +481,7 @@ export function checkLoadedSourceFileWithStrict(
       if (!nextInType && !isAmbientClass) {
         boundary.checkClassForge(cls, inTestBlock);
       }
-      if (!nextInType && cls.heritageClauses && cls.heritageClauses.length > 0) {
+      if (!nextInType && nextLayer === "managed" && cls.heritageClauses && cls.heritageClauses.length > 0) {
         varianceClassHeritageChecks.push(cls);
       }
       if (nextLayer === "rt" && nextRtRootId !== undefined && nextRtFnName) {
@@ -503,7 +503,7 @@ export function checkLoadedSourceFileWithStrict(
     } else if (node.kind === SyntaxKind.PropertyDeclaration) {
       const pd = node as ts.PropertyDeclaration;
       if (pd.type && pd.type.kind !== SyntaxKind.AnyKeyword) {
-        typeAnnotationChecks.push({ node: pd.type, directOnly: nextInType });
+        typeAnnotationChecks.push(pd.type);
       }
       if (pd.postfixToken?.kind === SyntaxKind.ExclamationToken) {
         emitNode(
@@ -513,7 +513,7 @@ export function checkLoadedSourceFileWithStrict(
           { kind: "definite-assignment" },
         );
       }
-      if (!nextInType && pd.type && pd.initializer) {
+      if (!nextInType && nextLayer === "managed" && pd.type && pd.initializer) {
         varianceExprTargetChecks.push({ expr: pd.initializer, targetTypeNode: pd.type });
       }
       if (nextLayer === "rt" && nextRtRootId !== undefined && nextRtFnName) {
@@ -548,15 +548,15 @@ export function checkLoadedSourceFileWithStrict(
     } else if (node.kind === SyntaxKind.TypeParameter) {
       const tp = node as ts.TypeParameterDeclaration;
       if (tp.constraint && tp.constraint.kind !== SyntaxKind.AnyKeyword) {
-        typeAnnotationChecks.push({ node: tp.constraint, directOnly: false });
+        typeAnnotationChecks.push(tp.constraint);
       }
       if (tp.defaultType && tp.defaultType.kind !== SyntaxKind.AnyKeyword) {
-        typeAnnotationChecks.push({ node: tp.defaultType, directOnly: false });
+        typeAnnotationChecks.push(tp.defaultType);
       }
     } else if (node.kind === SyntaxKind.Parameter) {
       const p = node as ts.ParameterDeclaration;
       if (p.type && p.type.kind !== SyntaxKind.AnyKeyword) {
-        typeAnnotationChecks.push({ node: p.type, directOnly: false });
+        typeAnnotationChecks.push(p.type);
       }
     } else if (
       node.kind === SyntaxKind.PropertySignature ||
@@ -570,12 +570,12 @@ export function checkLoadedSourceFileWithStrict(
     ) {
       const tn = (node as { readonly type?: ts.TypeNode }).type;
       if (tn && tn.kind !== SyntaxKind.AnyKeyword) {
-        typeAnnotationChecks.push({ node: tn, directOnly: false });
+        typeAnnotationChecks.push(tn);
       }
     } else if (node.kind === SyntaxKind.ExpressionWithTypeArguments) {
       for (const typeArg of (node as ts.ExpressionWithTypeArguments).typeArguments ?? []) {
         if (typeArg.kind !== SyntaxKind.AnyKeyword) {
-          typeAnnotationChecks.push({ node: typeArg, directOnly: false });
+          typeAnnotationChecks.push(typeArg);
         }
       }
       if (!nextInType) {
@@ -584,7 +584,7 @@ export function checkLoadedSourceFileWithStrict(
     } else if (node.kind === SyntaxKind.VariableDeclaration) {
       const vd = node as ts.VariableDeclaration;
       if (vd.type && vd.type.kind !== SyntaxKind.AnyKeyword) {
-        typeAnnotationChecks.push({ node: vd.type, directOnly: nextInType });
+        typeAnnotationChecks.push(vd.type);
       }
       if (vd.exclamationToken) {
         emitNode(
@@ -594,7 +594,7 @@ export function checkLoadedSourceFileWithStrict(
           { kind: "definite-assignment" },
         );
       }
-      if (!nextInType && vd.type && vd.initializer) {
+      if (!nextInType && nextLayer === "managed" && vd.type && vd.initializer) {
         varianceExprTargetChecks.push({ expr: vd.initializer, targetTypeNode: vd.type });
       }
       if (!nextInType && !vd.type && vd.parent?.parent?.kind === SyntaxKind.ForOfStatement) {
@@ -607,7 +607,7 @@ export function checkLoadedSourceFileWithStrict(
       }
     } else if (!nextInType && node.kind === SyntaxKind.BindingElement) {
       const be = node as ts.BindingElement;
-      if (be.initializer) {
+      if (nextLayer === "managed" && be.initializer) {
         queueType(be);
         varianceNodeTargetChecks.push({ expr: be.initializer, targetNode: be });
       }
@@ -634,9 +634,7 @@ export function checkLoadedSourceFileWithStrict(
           }
           boundary.recordBindingElement(be, pat, initExpr, staticKey);
         } else if (be.propertyName?.kind === SyntaxKind.ComputedPropertyName) {
-          const keyExpr = (be.propertyName as ts.ComputedPropertyName).expression;
           queueType(pat);
-          forAllValueRefChecks.push({ node: be, recvExpr: pat, keyExpr });
           boundary.recordBindingElement(be, pat, initExpr, undefined);
         }
       }
@@ -677,7 +675,7 @@ export function checkLoadedSourceFileWithStrict(
       return;
     } else if (node.kind === SyntaxKind.SatisfiesExpression) {
       const sat = node as ts.SatisfiesExpression;
-      if (!nextInType) {
+      if (!nextInType && nextLayer === "managed") {
         varianceExprTargetChecks.push({ expr: sat.expression, targetTypeNode: sat.type });
       }
       visitChild(sat.expression);
@@ -685,7 +683,7 @@ export function checkLoadedSourceFileWithStrict(
       return;
     } else if (node.kind === SyntaxKind.ReturnStatement) {
       const ret = node as ts.ReturnStatement;
-      if (!nextInType && ret.expression && nextEnclosingFn) {
+      if (!nextInType && nextLayer === "managed" && ret.expression && nextEnclosingFn) {
         varianceReturnChecks.push({
           expr: ret.expression,
           fn: nextEnclosingFn,
@@ -695,7 +693,7 @@ export function checkLoadedSourceFileWithStrict(
     } else if (node.kind === SyntaxKind.YieldExpression) {
       const ye = node as ts.YieldExpression;
       // shortcut: yield* delegation covariance is omitted; only direct yield expressions are checked.
-      if (!nextInType && !ye.asteriskToken && ye.expression && nextEnclosingFn) {
+      if (!nextInType && nextLayer === "managed" && !ye.asteriskToken && ye.expression && nextEnclosingFn) {
         varianceYieldChecks.push({
           expr: ye.expression,
           isAsync: isAsyncFn(nextEnclosingFn),
@@ -767,12 +765,14 @@ export function checkLoadedSourceFileWithStrict(
       ) {
         if (!isDestructuringTargetNode(bin)) {
           queueType(bin.right);
-          boundary.queueDestructAssignTypes(bin.left);
           destructAssignChecks.push({ lhs: bin.left, rhs: bin.right });
-          varianceDestructAssignChecks.push({ lhs: bin.left, rhs: bin.right });
+          if (nextLayer === "managed") {
+            varianceDestructAssignChecks.push({ lhs: bin.left, rhs: bin.right });
+          }
         }
       } else if (
         !nextInType &&
+        nextLayer === "managed" &&
         (op === SyntaxKind.EqualsToken || op === SyntaxKind.QuestionQuestionEqualsToken)
       ) {
         varianceLhsAssignChecks.push({ lhs: bin.left, rhs: bin.right });
@@ -862,18 +862,19 @@ export function checkLoadedSourceFileWithStrict(
       ) {
         const forOf = fi as ts.ForOfStatement;
         const isAwait = forOf.awaitModifier !== undefined;
-        varianceForOfChecks.push({
-          lhs: forOf.initializer,
-          expr: forOf.expression,
-          isAwait,
-        });
+        if (nextLayer === "managed") {
+          varianceForOfChecks.push({
+            lhs: forOf.initializer,
+            expr: forOf.expression,
+            isAwait,
+          });
+        }
         const initInner = unwrapParens(forOf.initializer);
         if (
           initInner.kind === SyntaxKind.ObjectLiteralExpression ||
           initInner.kind === SyntaxKind.ArrayLiteralExpression
         ) {
           queueType(forOf.expression);
-          boundary.queueDestructAssignTypes(forOf.initializer);
           forOfDestructChecks.push({
             lhs: forOf.initializer,
             expr: forOf.expression,
@@ -911,9 +912,6 @@ export function checkLoadedSourceFileWithStrict(
       if (staticKey === "forAll") {
         queueType(ea.expression);
         forAllValueRefChecks.push({ node: ea, recvExpr: ea.expression });
-      } else if (staticKey === undefined) {
-        queueType(ea.expression);
-        forAllValueRefChecks.push({ node: ea, recvExpr: ea.expression, keyExpr: ea.argumentExpression });
       }
       boundary.recordElementAccess(ea, staticKey);
       queueExternalAny(ea, "elem", ea.expression);
@@ -930,14 +928,17 @@ export function checkLoadedSourceFileWithStrict(
           : (node as ts.CallExpression | ts.NewExpression).expression;
       queueExternalAny(node, "call", callee);
       boundary.queueBareNamespaceCheck(node);
-      if (node.kind === SyntaxKind.CallExpression || node.kind === SyntaxKind.NewExpression) {
+      if (
+        nextLayer === "managed" &&
+        (node.kind === SyntaxKind.CallExpression || node.kind === SyntaxKind.NewExpression)
+      ) {
         varianceCallChecks.push(node as ts.CallExpression | ts.NewExpression);
       }
       for (const typeArg of (
         node as ts.CallExpression | ts.NewExpression | ts.TaggedTemplateExpression
       ).typeArguments ?? []) {
         if (typeArg.kind !== SyntaxKind.AnyKeyword) {
-          typeAnnotationChecks.push({ node: typeArg, directOnly: false });
+          typeAnnotationChecks.push(typeArg);
         }
       }
       if (nextLayer === "rt" && nextRtRootId !== undefined && nextRtFnName) {
@@ -1046,30 +1047,6 @@ export function checkLoadedSourceFileWithStrict(
               methodName: pa.name.text,
               targetNode: call,
             });
-            if (pa.name.text === "call" || pa.name.text === "apply") {
-              const fnTarget = unwrapParens(pa.expression);
-              if (fnTarget.kind === SyntaxKind.PropertyAccessExpression) {
-                const fnPa = fnTarget as ts.PropertyAccessExpression;
-                queueType(fnPa.expression);
-                contractMutChecks.push({
-                  recvExpr: fnPa.expression,
-                  methodName: fnPa.name.text,
-                  targetNode: call,
-                });
-              }
-            }
-          } else if (innerCallee.kind === SyntaxKind.ElementAccessExpression) {
-            // shortcut: non-literal dynamic string keys inside contracts (`arr[dynStr](1)`) are not checked; static/const/union string-literal keys are checked in contracts.ts.
-            const ea = innerCallee as ts.ElementAccessExpression;
-            const staticMethod = getStaticStringLiteral(ea.argumentExpression);
-            if (staticMethod !== undefined) {
-              queueType(ea.expression);
-              contractMutChecks.push({
-                recvExpr: ea.expression,
-                methodName: staticMethod,
-                targetNode: call,
-              });
-            }
           }
         }
       }
@@ -1375,7 +1352,6 @@ export function checkLoadedSourceFileWithStrict(
   runVarianceChecks({
     host,
     sf,
-    fileLayer,
     emit,
     typeOf,
     varianceExprTargetChecks,

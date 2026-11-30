@@ -40,7 +40,7 @@ export const PRIMITIVE_OR_BOTTOM_FLAGS =
 export const GENERATOR_TYPE_NAMES = new Set(["Generator", "AsyncGenerator"]);
 
 // Default-lib iterator/iterable/generator interfaces whose trailing TReturn/TNext type arguments default to `any`.
-export const ITERATOR_DEFAULT_ANY_LIB_NAMES = new Set([
+const ITERATOR_DEFAULT_ANY_LIB_NAMES = new Set([
   "Generator", "AsyncGenerator", "Iterable", "Iterator", "IterableIterator",
   "AsyncIterable", "AsyncIterator", "AsyncIterableIterator",
 ]);
@@ -125,7 +125,7 @@ const CORE_CONTAINER_MUTATORS = new Map<string, ReadonlySet<string>>([
   ["Port", new Set(["send", "close", "dispose"])],
 ]);
 
-export const DIRECT_OWNED_CORE_NAMES = new Set([
+const DIRECT_OWNED_CORE_NAMES = new Set([
   "Vec",
   "Pool",
   "Arena",
@@ -272,6 +272,21 @@ function createTypeAnalyzer(host: TsProjectHost) {
   };
 
 
+  const filterOwnOrUserProperties = (
+    type: Type,
+    props: readonly TsSymbol[] = checker.getPropertiesOfType(type),
+  ): readonly TsSymbol[] => {
+    const isNamed =
+      type.isClassOrInterface() ||
+      (type.isTypeReference() && type.getTarget().isClassOrInterface());
+    if (!isNamed) return props;
+    const ownerSym = getOwnerSymbol(type);
+    return props.filter((p) => {
+      const parent = p.getParent();
+      return !parent || parent === ownerSym || !isPureDefaultLibrarySymbol(parent);
+    });
+  };
+
   const someObjectChildType = (
     type: Type,
     opts: ObjectChildTraversalOptions,
@@ -333,15 +348,8 @@ function createTypeAnalyzer(host: TsProjectHost) {
         if (mappedVal && visit(mappedVal)) return true;
       }
     }
-    const isNamedClassOrIface =
-      type.isClassOrInterface() ||
-      (type.isTypeReference() && type.getTarget().isClassOrInterface());
-    for (const prop of props) {
+    for (const prop of filterOwnOrUserProperties(type, props)) {
       if (opts.skipProperty?.(prop)) continue;
-      if (isNamedClassOrIface) {
-        const parent = prop.getParent();
-        if (parent && parent !== ownerSym && isPureDefaultLibrarySymbol(parent)) continue;
-      }
       const pt = safeGetTypeOfSymbol(prop);
       if (pt && (opts.visitPropertyType ? opts.visitPropertyType(pt, prop) : visit(pt))) return true;
     }
@@ -549,64 +557,6 @@ function createTypeAnalyzer(host: TsProjectHost) {
   };
 
   const MAX_TYPE_WALK_DEPTH = 48;
-
-  const containsDirectAny = makeCachedTypePredicate((root, seen, cache) => {
-    const visit = (type: Type, depth = 0): boolean => {
-      if (depth > MAX_TYPE_WALK_DEPTH) return false;
-      const hit = cache.get(type.id);
-      if (hit !== undefined) return hit;
-      if (seen.has(type.id)) return false;
-      seen.add(type.id);
-      const next = (t: Type) => visit(t, depth + 1);
-      if (isAnyType(type)) return true;
-      if (isWrapperType(type)) {
-        const base = checker.getBaseConstraintOfType(type);
-        return base ? next(base) : false;
-      }
-      if (type.isUnionType() || type.isIntersectionType()) {
-        return (type.getTypes() ?? []).some(next);
-      }
-      if (getTupleTarget(type) && type.isTypeReference()) {
-        return safeGetTypeArguments(type).some((a) => a !== undefined && next(a));
-      }
-      if (type.isTypeReference()) {
-        const targetSym = getOwnerSymbol(type);
-        const args = safeGetTypeArguments(type);
-        if (targetSym && isPureDefaultLibrarySymbol(targetSym)) {
-          if (ITERATOR_DEFAULT_ANY_LIB_NAMES.has(targetSym.name)) {
-            return args[0] !== undefined && next(args[0]);
-          }
-          return args.some((a) => a !== undefined && next(a));
-        }
-        if (args.some((a) => a !== undefined && next(a))) return true;
-      }
-      if (type.isObjectType()) {
-        if (type.getAliasTypeArguments().some(next)) return true;
-        if ((type.objectFlags & ObjectFlags.Mapped) !== 0) {
-          const aliasSym = type.getAliasSymbol();
-          if (!aliasSym || !isPureDefaultLibrarySymbol(aliasSym)) {
-            for (const prop of checker.getPropertiesOfType(type)) {
-              const pt = safeGetTypeOfSymbol(prop);
-              if (pt && next(pt)) return true;
-            }
-            for (const idx of checker.getIndexInfosOfType(type)) {
-              if (next(idx.valueType)) return true;
-            }
-          }
-        }
-        const sym = getOwnerSymbol(type);
-        if (!sym || !isPureDefaultLibrarySymbol(sym)) {
-          for (const kind of [SignatureKind.Call, SignatureKind.Construct]) {
-            for (const sig of checker.getSignaturesOfType(type, kind)) {
-              if (someSignatureType(sig, "full", next)) return true;
-            }
-          }
-        }
-      }
-      return false;
-    };
-    return visit(root);
-  });
 
   const containsAnyValue = makeCachedTypePredicate((root, seen, cache) => {
     const visit = (type: Type, depth = 0): boolean => {
@@ -1154,36 +1104,6 @@ function createTypeAnalyzer(host: TsProjectHost) {
         return true;
       }
       return getBaseTypesOf(nn).some(visit);
-    };
-    return visit(root);
-  });
-
-  const hasCallableOrConstructSignature = makeCachedTypePredicate((root, seen, cache) => {
-    const visit = (type: Type): boolean => {
-      const nn = getNonNullableType(type);
-      const hit = cache.get(nn.id);
-      if (hit !== undefined) return hit;
-      if (seen.has(nn.id)) return false;
-      seen.add(nn.id);
-      if (isUntypedFunctionType(nn)) return true;
-      if (nn.isUnionType() || nn.isIntersectionType()) {
-        return (nn.getTypes() ?? []).some(visit);
-      }
-      if (isWrapperType(nn)) {
-        const base = checker.getBaseConstraintOfType(nn);
-        if (base && visit(base)) return true;
-        if (nn.isConditionalType()) {
-          return visit(nn.getTrueType()) || visit(nn.getFalseType());
-        }
-        return false;
-      }
-      if ((nn.flags & TypeFlags.Object) !== 0) {
-        return (
-          checker.getSignaturesOfType(nn, SignatureKind.Call).length > 0 ||
-          checker.getSignaturesOfType(nn, SignatureKind.Construct).length > 0
-        );
-      }
-      return false;
     };
     return visit(root);
   });
@@ -1943,8 +1863,8 @@ function createTypeAnalyzer(host: TsProjectHost) {
   return {
     getOwnerSymbol,
     getBaseTypesOf,
+    filterOwnOrUserProperties,
     someObjectChildType,
-    containsDirectAny,
     containsAnyValue,
     hasCapabilityMarker,
     hasHeldCapability,
@@ -1967,7 +1887,6 @@ function createTypeAnalyzer(host: TsProjectHost) {
     getTriadCoreMemberKind,
     getCoreNamespacePrimitive,
     isUntypedFunctionType,
-    hasCallableOrConstructSignature,
     isReflectApplyOrConstruct,
     isTriadTestType,
     isMutatingContractCall,
@@ -1984,7 +1903,6 @@ function createTypeAnalyzer(host: TsProjectHost) {
     isOwnedStructMetaProp,
     isDirectOwnedType,
     isResourceType,
-    isDirectSliceType,
     isBorrowableManagedType,
     isManagedOwnedType,
     containsBareSliceType,

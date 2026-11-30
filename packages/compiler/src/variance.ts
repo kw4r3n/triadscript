@@ -82,6 +82,7 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
   const {
     getOwnerSymbol,
     getBaseTypesOf,
+    filterOwnOrUserProperties,
     someObjectChildType,
     isBuiltinPromiseSymbol,
     isOwnedStructType,
@@ -627,15 +628,7 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
           if (!anyClean && firstViolation) return firstViolation;
         }
       }
-      const isNamedClassOrIface =
-        target.isClassOrInterface() ||
-        (target.isTypeReference() && target.getTarget().isClassOrInterface());
-      const ownerSym = getOwnerSymbol(target);
-      for (const tProp of checker.getPropertiesOfType(target)) {
-        if (isNamedClassOrIface) {
-          const parent = tProp.getParent();
-          if (parent && parent !== ownerSym && isPureDefaultLibrarySymbol(parent)) continue;
-        }
+      for (const tProp of filterOwnOrUserProperties(target)) {
         const tPropType = safeGetTypeOfSymbol(tProp);
         if (!tPropType || !containsMutableArrayOrTuple(tPropType)) continue;
         const sPropType = getSourcePropTypeForKey(source, tProp.name);
@@ -646,19 +639,12 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
       }
       const tIdxInfos = checker.getIndexInfosOfType(target);
       if (tIdxInfos.length > 0) {
-        const sIsNamed =
-          source.isClassOrInterface() ||
-          (source.isTypeReference() && source.getTarget().isClassOrInterface());
-        const sOwner = getOwnerSymbol(source);
+        const sourceProps = filterOwnOrUserProperties(source);
         for (const tIdx of tIdxInfos) {
           if (!containsMutableArrayOrTuple(tIdx.valueType)) continue;
           const isStrIdx = (tIdx.keyType.flags & TypeFlags.String) !== 0;
           const isNumIdx = (tIdx.keyType.flags & TypeFlags.Number) !== 0;
-          for (const sProp of checker.getPropertiesOfType(source)) {
-            if (sIsNamed) {
-              const parent = sProp.getParent();
-              if (parent && parent !== sOwner && isPureDefaultLibrarySymbol(parent)) continue;
-            }
+          for (const sProp of sourceProps) {
             const matchesKey =
               isStrIdx || (isNumIdx && parseCanonicalNumericKey(sProp.name) !== undefined);
             if (!matchesKey) continue;
@@ -940,15 +926,8 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
     if (!clsType) return out;
     for (const { expr, type: bt } of info.heritageTypes) {
       if (!containsMutableArrayOrTuple(bt)) continue;
-      const btOwner = getOwnerSymbol(bt);
-      const btIsNamed =
-        bt.isClassOrInterface() || (bt.isTypeReference() && bt.getTarget().isClassOrInterface());
-      for (const baseProp of checker.getPropertiesOfType(bt)) {
+      for (const baseProp of filterOwnOrUserProperties(bt)) {
         if (checkedMemberNames.has(baseProp.name)) continue;
-        if (btIsNamed) {
-          const parent = baseProp.getParent();
-          if (parent && parent !== btOwner && isPureDefaultLibrarySymbol(parent)) continue;
-        }
         const baseType = safeGetTypeOfSymbol(baseProp);
         if (!baseType || !containsMutableArrayOrTuple(baseType)) continue;
         const derivedProp = checker.getPropertyOfType(clsType, baseProp.name);

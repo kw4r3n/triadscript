@@ -3,8 +3,6 @@ import type { GenDesc } from "@triad/core/internal";
 import {
   CORE_PRIMITIVE_NAMES,
   borrowModeFromTypeNode,
-  collectValueImports,
-  extractStringLiteralKeys,
   hasContainedSpan,
   isAsyncFn,
   nonThisParams,
@@ -45,7 +43,7 @@ export interface ContractMutCheck {
 
 export interface CoreMemberDestructCheck {
   readonly containerNode: Node;
-  readonly staticMember?: string;
+  readonly staticMember: string;
   readonly targetNode: Node;
 }
 
@@ -59,7 +57,6 @@ export interface ForAllCallCandidate {
 export interface ForAllValueRefCandidate {
   readonly node: Node;
   readonly recvExpr: Node;
-  readonly keyExpr?: Node;
 }
 
 export interface ForAllCallInfo {
@@ -95,7 +92,7 @@ function extractDirectCoreStmtCall(
 }
 
 /** Extracts consecutive leading `requires(cond)` calls from an inline `t.forAll` predicate block. */
-export function extractLeadingRequiresCalls(
+function extractLeadingRequiresCalls(
   fnExpr: ts.ArrowFunction | ts.FunctionExpression,
   resolveCorePrimitiveNode: (node: Node) => TriadCorePrimitive | undefined,
 ): ts.CallExpression[] {
@@ -123,13 +120,34 @@ export function extractLeadingRequiresCalls(
   return out;
 }
 
-/** Pre-scans value imports in `sf` and returns a cached resolver for `@triad/core` primitive nodes. */
+/** Pre-scans `@triad/core` primitive imports in `sf` and returns a cached resolver for `@triad/core` primitive nodes. */
+// shortcut: cross-file renamed barrel exports of @triad/core primitives are only resolved when imported under a CORE_PRIMITIVE_NAMES name or directly aliased from @triad/core / a relative module.
 export function createCorePrimitiveResolver(
   sf: SourceFile,
   ta: TypeAnalyzer,
 ): (node: Node) => TriadCorePrimitive | undefined {
-  const { bindingNames: importedBindingNames, namespaceNames: importedNamespaceNames } =
-    collectValueImports(sf);
+  const corePrimitiveLocalNames = new Set<string>(CORE_PRIMITIVE_NAMES);
+  for (const stmt of sf.statements) {
+    if (stmt.kind !== SyntaxKind.ImportDeclaration) continue;
+    const imp = stmt as ts.ImportDeclaration;
+    const ic = imp.importClause;
+    if (!ic || ic.phaseModifier === SyntaxKind.TypeKeyword) continue;
+    if (
+      imp.moduleSpecifier.kind !== SyntaxKind.StringLiteral ||
+      ic.namedBindings?.kind !== SyntaxKind.NamedImports
+    ) {
+      continue;
+    }
+    const spec = (imp.moduleSpecifier as ts.StringLiteral).text;
+    if (spec !== "@triad/core" && !spec.startsWith("./") && !spec.startsWith("../")) continue;
+    for (const el of (ic.namedBindings as ts.NamedImports).elements) {
+      if (el.isTypeOnly) continue;
+      const origName = (el.propertyName ?? el.name).text;
+      if (CORE_PRIMITIVE_NAMES.has(origName)) {
+        corePrimitiveLocalNames.add(el.name.text);
+      }
+    }
+  }
 
   const coreKindCache = new Map<Node, TriadCorePrimitive | null>();
   return (node: Node): TriadCorePrimitive | undefined => {
@@ -138,25 +156,14 @@ export function createCorePrimitiveResolver(
     if (cached !== undefined) return cached ?? undefined;
     let mayMatch = false;
     if (inner.kind === SyntaxKind.Identifier) {
-      const name = (inner as ts.Identifier).text;
-      mayMatch = CORE_PRIMITIVE_NAMES.has(name) || importedBindingNames.has(name);
+      mayMatch = corePrimitiveLocalNames.has((inner as ts.Identifier).text);
     } else if (inner.kind === SyntaxKind.ShorthandPropertyAssignment) {
       const sp = inner as ts.ShorthandPropertyAssignment;
-      if (sp.name.kind === SyntaxKind.Identifier) {
-        const name = (sp.name as ts.Identifier).text;
-        mayMatch = CORE_PRIMITIVE_NAMES.has(name) || importedBindingNames.has(name);
-      }
-    } else if (inner.kind === SyntaxKind.PropertyAccessExpression) {
-      const pa = inner as ts.PropertyAccessExpression;
-      let root = unwrapParens(pa.expression);
-      while (root.kind === SyntaxKind.PropertyAccessExpression) {
-        root = unwrapParens((root as ts.PropertyAccessExpression).expression);
-      }
       mayMatch =
-        CORE_PRIMITIVE_NAMES.has(pa.name.text) ||
-        (root.kind === SyntaxKind.Identifier &&
-          (importedNamespaceNames.has((root as ts.Identifier).text) ||
-            importedBindingNames.has((root as ts.Identifier).text)));
+        sp.name.kind === SyntaxKind.Identifier &&
+        corePrimitiveLocalNames.has((sp.name as ts.Identifier).text);
+    } else if (inner.kind === SyntaxKind.PropertyAccessExpression) {
+      mayMatch = CORE_PRIMITIVE_NAMES.has((inner as ts.PropertyAccessExpression).name.text);
     }
     const kind = mayMatch ? ta.getTriadCoreSymbolKind(inner) : undefined;
     coreKindCache.set(inner, kind ?? null);
@@ -411,7 +418,6 @@ export function runContractChecks(
   // E6001 / E6003: Direct destructuring from `@triad/core` namespace (`const { requires } = core`).
   // shortcut: dynamic/computed destructuring keys (`const { [k]: r } = core`) are omitted.
   for (const item of coreMemberDestructChecks) {
-    if (item.staticMember === undefined) continue;
     const containerType = typeOf(item.containerNode);
     if (!containerType) continue;
     const kind = ta.getTriadCoreMemberKind(containerType, item.staticMember);
@@ -532,8 +538,8 @@ export function runContractChecks(
   }
 
   // E6004: t.forAll(...) value references outside direct `t.forAll(fn, opts?)` call position.
+  // shortcut: computed-key `t[k]` / `{ [k]: fa } = t` aliasing is not tracked statically; `Test.forAll` already traps `T006` at runtime.
   for (const ref of forAllValueRefChecks) {
-    if (ref.keyExpr && !extractStringLiteralKeys(host, ref.keyExpr)?.includes("forAll")) continue;
     const recvTy = typeOf(ref.recvExpr) ?? host.getTypeAtLocation(unwrapParens(ref.recvExpr));
     if (!recvTy || !ta.isTriadTestType(recvTy)) continue;
     emitNode(

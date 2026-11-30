@@ -39,14 +39,14 @@ import {
 } from "./ts-host.ts";
 import type { TriadCorePrimitive, TypeAnalyzer } from "./type-analysis.ts";
 
-export type EmitCoreMemberValueRefFn = (
+type EmitCoreMemberValueRefFn = (
   kind: TriadCorePrimitive,
   targetNode: Node,
   reason?: string,
   subject?: string,
 ) => boolean;
 
-export interface FileBoundaryPrologue {
+interface FileBoundaryPrologue {
   readonly fileLayer: Layer;
   readonly acceptedDirectiveStmts: Set<Node>;
   readonly rtOverloadFnNames: ReadonlySet<string>;
@@ -226,7 +226,7 @@ interface CapMintSymbolCheck {
   readonly inTestBlock: boolean;
 }
 
-export interface BoundaryVerificationResult {
+interface BoundaryVerificationResult {
   readonly batchSymbolsMs: number;
   readonly symbolNodeCount: number;
   readonly ambientErrorSpans: ReadonlySet<number>;
@@ -346,47 +346,6 @@ export function createBoundaryChecker(params: {
         }
       }
     }
-  };
-
-  const queueDestructAssignTypes = (lhsNode: Node): void => {
-    const inner = unwrapParens(lhsNode);
-    if (
-      inner.kind === SyntaxKind.BinaryExpression &&
-      (inner as ts.BinaryExpression).operatorToken.kind === SyntaxKind.EqualsToken
-    ) {
-      const b = inner as ts.BinaryExpression;
-      queueType(b.right);
-      queueDestructAssignTypes(b.left);
-      return;
-    }
-    if (inner.kind === SyntaxKind.ObjectLiteralExpression) {
-      for (const prop of (inner as ts.ObjectLiteralExpression).properties) {
-        if (prop.kind === SyntaxKind.ShorthandPropertyAssignment) {
-          queueType(prop);
-        } else if (prop.kind === SyntaxKind.PropertyAssignment) {
-          const pa = prop as ts.PropertyAssignment;
-          if (pa.name.kind === SyntaxKind.ComputedPropertyName) {
-            queueType((pa.name as ts.ComputedPropertyName).expression);
-          }
-          queueDestructAssignTypes(pa.initializer);
-        } else if (prop.kind === SyntaxKind.SpreadAssignment) {
-          queueDestructAssignTypes((prop as ts.SpreadAssignment).expression);
-        }
-      }
-      return;
-    }
-    if (inner.kind === SyntaxKind.ArrayLiteralExpression) {
-      for (const el of (inner as ts.ArrayLiteralExpression).elements) {
-        if (el.kind === SyntaxKind.OmittedExpression) continue;
-        if (el.kind === SyntaxKind.SpreadElement) {
-          queueDestructAssignTypes((el as ts.SpreadElement).expression);
-        } else {
-          queueDestructAssignTypes(el);
-        }
-      }
-      return;
-    }
-    queueType(inner);
   };
 
   const ambientMemberIdOf = (expr: Node): ts.Identifier | undefined => {
@@ -984,7 +943,6 @@ export function createBoundaryChecker(params: {
 
   return {
     scanTopLevelStatements,
-    queueDestructAssignTypes,
     queueBareNamespaceCheck,
     checkClassForge,
     checkObjectLiteralForge,
