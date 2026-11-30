@@ -839,9 +839,31 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
     let paramPos = 0;
     for (const arg of args) {
       if (arg.kind === SyntaxKind.SpreadElement) {
-        const elemTarget = checker.getParameterType(sig, paramPos);
-        out.push(elemTarget ? { kind: "spread-rest", elemTarget } : undefined);
-        paramPos += 1;
+        const spreadTy = safeGetTypeAtLocation((arg as ast.SpreadElement).expression);
+        const layout = spreadTy ? getTupleLayout(getNonNullableType(spreadTy)) : undefined;
+        // shortcut: fixed-tuple spread advances paramPos by tuple length and checks each slot; variadic tuple precision alignment remains omitted.
+        if (layout && layout.firstVar < 0) {
+          let violatingTarget: Type | undefined;
+          for (let k = 0; k < layout.args.length; k++) {
+            const pt = checker.getParameterType(sig, paramPos + k);
+            const sElem = layout.args[k];
+            if (
+              pt &&
+              sElem &&
+              containsMutableArrayOrTuple(pt) &&
+              findMutableVarianceViolation(sElem, pt, new Set<string>(), "direct")
+            ) {
+              violatingTarget = pt;
+              break;
+            }
+          }
+          out.push(violatingTarget ? { kind: "spread-rest", elemTarget: violatingTarget } : undefined);
+          paramPos += layout.args.length;
+        } else {
+          const elemTarget = checker.getParameterType(sig, paramPos);
+          out.push(elemTarget ? { kind: "spread-rest", elemTarget } : undefined);
+          paramPos += 1;
+        }
       } else if (isSkippableArg?.(arg)) {
         out.push(undefined);
         paramPos += 1;

@@ -77,11 +77,25 @@ function readPackageJson(pkgDir: string): ParsedPackageJson | undefined {
   }
 }
 
-/** Checks whether `filePath` belongs to bundled or installed `@triad/core`, caching normalized paths. */
+/** Checks whether `filePath` belongs to bundled or installed `@triad/core`, caching raw and canonical paths. */
 export function checkIsTriadCorePath(filePath: string, cache: Map<string, boolean>): boolean {
+  const rawCached = cache.get(filePath);
+  if (rawCached !== undefined) return rawCached;
   const real = safeRealpath(filePath);
-  const cached = cache.get(real);
-  if (cached !== undefined) return cached;
+  const putCache = (key: string, val: boolean): void => {
+    if (!cache.has(key) && cache.size >= MAX_CORE_PATH_CACHE) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+    cache.set(key, val);
+  };
+  if (real !== filePath) {
+    const realCached = cache.get(real);
+    if (realCached !== undefined) {
+      putCache(filePath, realCached);
+      return realCached;
+    }
+  }
   let found = false;
   if (real === BUNDLED_CORE_ENTRY || real === BUNDLED_CORE_INTERNAL_ENTRY) {
     found = true;
@@ -102,11 +116,8 @@ export function checkIsTriadCorePath(filePath: string, cache: Map<string, boolea
       cur = parent;
     }
   }
-  if (cache.size >= MAX_CORE_PATH_CACHE) {
-    const oldest = cache.keys().next().value;
-    if (oldest !== undefined) cache.delete(oldest);
-  }
-  cache.set(real, found);
+  putCache(real, found);
+  if (filePath !== real) putCache(filePath, found);
   return found;
 }
 
@@ -363,7 +374,10 @@ export function resolvePackageTypesEntryFile(pkgDir: string, subPath = "."): str
   return undefined;
 }
 
+let cachedBundledTriadPackages: readonly BundledPackageInfo[] | undefined;
+
 function discoverBundledTriadPackages(): readonly BundledPackageInfo[] {
+  if (cachedBundledTriadPackages !== undefined) return cachedBundledTriadPackages;
   const discovered: BundledPackageInfo[] = [];
   let entries: import("node:fs").Dirent[];
   try {
@@ -387,6 +401,7 @@ function discoverBundledTriadPackages(): readonly BundledPackageInfo[] {
     discovered.push({ pkgName: pkg.name, pkgDir, pkg });
   }
   discovered.sort((a, b) => a.pkgName.localeCompare(b.pkgName));
+  cachedBundledTriadPackages = discovered;
   return discovered;
 }
 

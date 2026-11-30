@@ -198,7 +198,7 @@ export interface TsHostSession {
   clearOverlays(paths?: Iterable<string>): void;
   hasOverlay(filePath: string): boolean;
   readOverlay(filePath: string): string | undefined;
-  getLoadedFiles(): readonly string[];
+  getLoadedFiles(forFiles?: readonly string[]): readonly string[];
   close(): void;
 }
 
@@ -351,9 +351,10 @@ function buildProjectHost(
   onClose: () => void,
   isActive: () => boolean = () => true,
   corePathCache = new Map<string, boolean>(),
+  resolveRealpath: (p: string) => string = safeRealpath,
 ): TsProjectHost {
   const program: Program = project.program;
-  const checker: Checker = project.checker;
+  const rawChecker: Checker = project.checker;
   const emitter = project.emitter;
 
   const assertActive = (): void => {
@@ -370,9 +371,86 @@ function buildProjectHost(
   const aliasedSymCache = new Map<number, TsSymbol>();
   const symTypeCache = new Map<number, Type | undefined>();
   const typeArgsCache = new Map<number, readonly (Type | undefined)[]>();
+  const callSigsCache = new Map<number, readonly Signature[]>();
+  const constructSigsCache = new Map<number, readonly Signature[]>();
+  const isTupleTypeCache = new Map<number, boolean>();
+  const isArrayTypeCache = new Map<number, boolean>();
+  const propsOfTypeCache = new Map<number, readonly TsSymbol[]>();
+  const indexInfosCache = new Map<number, ReturnType<Checker["getIndexInfosOfType"]>>();
+  const resolvedSigCache = new Map<Node, Signature | undefined>();
+  let ambientCDeclFilesCache: readonly SourceFile[] | undefined;
+  let hostCapsTypeCached = false;
+  let hostCapsTypeValue: Type | undefined;
+
+  const checker: Checker = Object.assign(Object.create(rawChecker) as Checker, {
+    getSignaturesOfType(type: Type, kind: SignatureKind): readonly Signature[] {
+      const map =
+        kind === SignatureKind.Call
+          ? callSigsCache
+          : kind === SignatureKind.Construct
+            ? constructSigsCache
+            : undefined;
+      if (!map) return rawChecker.getSignaturesOfType(type, kind);
+      let res = map.get(type.id);
+      if (res === undefined) {
+        res = rawChecker.getSignaturesOfType(type, kind);
+        map.set(type.id, res);
+      }
+      return res;
+    },
+    isTupleType(type: Type): boolean {
+      let res = isTupleTypeCache.get(type.id);
+      if (res === undefined) {
+        res = rawChecker.isTupleType(type);
+        isTupleTypeCache.set(type.id, res);
+      }
+      return res;
+    },
+    isArrayType(type: Type): boolean {
+      let res = isArrayTypeCache.get(type.id);
+      if (res === undefined) {
+        res = rawChecker.isArrayType(type);
+        isArrayTypeCache.set(type.id, res);
+      }
+      return res;
+    },
+    getPropertiesOfType(type: Type): readonly TsSymbol[] {
+      let res = propsOfTypeCache.get(type.id);
+      if (res === undefined) {
+        res = rawChecker.getPropertiesOfType(type);
+        propsOfTypeCache.set(type.id, res);
+      }
+      return res;
+    },
+    getIndexInfosOfType(type: Type): ReturnType<Checker["getIndexInfosOfType"]> {
+      let res = indexInfosCache.get(type.id);
+      if (res === undefined) {
+        res = rawChecker.getIndexInfosOfType(type);
+        indexInfosCache.set(type.id, res);
+      }
+      return res;
+    },
+    getResolvedSignature(node: Node): Signature | undefined {
+      if (resolvedSigCache.has(node)) return resolvedSigCache.get(node);
+      const res = rawChecker.getResolvedSignature(node);
+      resolvedSigCache.set(node, res);
+      return res;
+    },
+    getPropertyOfType(type: Type, name: string): TsSymbol | undefined {
+      let byName = propOfTypeCache.get(type.id);
+      if (byName && byName.has(name)) return byName.get(name);
+      const sym = rawChecker.getPropertyOfType(type, name);
+      if (!byName) {
+        byName = new Map<string, TsSymbol | undefined>();
+        propOfTypeCache.set(type.id, byName);
+      }
+      byName.set(name, sym);
+      return sym;
+    },
+  });
 
   const resolveProgramFile = (filePath: string): string => {
-    const real = safeRealpath(filePath);
+    const real = resolveRealpath(filePath);
     if (program.getSourceFile(real)) return real;
     return resolve(filePath);
   };
@@ -441,16 +519,7 @@ function buildProjectHost(
 
   const getPropertyOfType = (type: Type, name: string): TsSymbol | undefined => {
     assertActive();
-    const nn = getNonNullableType(type);
-    let byName = propOfTypeCache.get(nn.id);
-    if (byName && byName.has(name)) return byName.get(name);
-    const sym = checker.getPropertyOfType(nn, name);
-    if (!byName) {
-      byName = new Map<string, TsSymbol | undefined>();
-      propOfTypeCache.set(nn.id, byName);
-    }
-    byName.set(name, sym);
-    return sym;
+    return checker.getPropertyOfType(getNonNullableType(type), name);
   };
 
   const getTypeArguments = (type: TypeReference): readonly (Type | undefined)[] => {
@@ -584,16 +653,18 @@ function buildProjectHost(
     },
     getSourceFile(filePath) {
       assertActive();
-      return program.getSourceFile(safeRealpath(filePath)) ?? program.getSourceFile(resolve(filePath));
+      return program.getSourceFile(resolveRealpath(filePath)) ?? program.getSourceFile(resolve(filePath));
     },
     getAmbientCDeclFiles() {
       assertActive();
+      if (ambientCDeclFilesCache !== undefined) return ambientCDeclFilesCache;
       const out: SourceFile[] = [];
       for (const name of program.getSourceFileNames()) {
         if (!name.toLowerCase().endsWith(".c.d.ts")) continue;
         const sf = program.getSourceFile(name);
         if (sf) out.push(sf);
       }
+      ambientCDeclFilesCache = out;
       return out;
     },
     getSyntacticDiagnostics(filePath) {
@@ -665,9 +736,11 @@ function buildProjectHost(
     isTriadCorePath: (p) => checkIsTriadCorePath(p, corePathCache),
     getHostCapsType() {
       assertActive();
+      if (hostCapsTypeCached) return hostCapsTypeValue;
+      let found: Type | undefined;
       for (const name of program.getSourceFileNames()) {
         if (!checkIsTriadCorePath(name, corePathCache)) continue;
-        const real = safeRealpath(name);
+        const real = resolveRealpath(name);
         if (real.endsWith("internal.ts") || real.endsWith("internal.js") || real.endsWith("internal.d.ts")) {
           continue;
         }
@@ -676,10 +749,15 @@ function buildProjectHost(
         const hcSym = modSym ? checker.getMemberInModuleExports(modSym, "HostCaps") : undefined;
         if (hcSym) {
           const t = checker.getDeclaredTypeOfSymbol(hcSym);
-          if (t && !isErrorType(t)) return t;
+          if (t && !isErrorType(t)) {
+            found = t;
+            break;
+          }
         }
       }
-      return undefined;
+      hostCapsTypeCached = true;
+      hostCapsTypeValue = found;
+      return found;
     },
     isErrorType: (t) => isErrorType(t),
     isAnyType,
@@ -822,15 +900,25 @@ function discoverVirtualCDeclFiles(
 export function createTsSession(cwd?: string): TsHostSession {
   // Keep user overlays strictly separate from `virtualFiles` (`.triad.virtual.tsconfig.json`)
   // so overlaid `tsconfig.json` files still undergo `validateTsConfig` (`E7003`).
+  const VIRTUAL_TSCONFIG_SUFFIX = ".triad.virtual.tsconfig.json";
   const virtualFiles = new Map<string, string>();
   const userOverlays = new Map<string, string>();
   const corePathCache = new Map<string, boolean>();
+  const realpathCache = new Map<string, string>();
+
+  const sessionRealpath = (p: string): string => {
+    const hit = realpathCache.get(p);
+    if (hit !== undefined) return hit;
+    const real = safeRealpath(p);
+    if (realpathCache.size < 8192) realpathCache.set(p, real);
+    return real;
+  };
 
   const prefixOfDir = (canonDir: string): string =>
     canonDir.endsWith(sep) ? canonDir : `${canonDir}${sep}`;
 
   const readOverlayFile = (p: string): string | undefined => {
-    const canon = safeRealpath(p);
+    const canon = sessionRealpath(p);
     const overlaid = userOverlays.get(canon);
     if (overlaid !== undefined) return overlaid;
     try {
@@ -841,7 +929,7 @@ export function createTsSession(cwd?: string): TsHostSession {
   };
 
   const overlayFileExists = (p: string): boolean => {
-    const canon = safeRealpath(p);
+    const canon = sessionRealpath(p);
     if (userOverlays.has(canon)) return true;
     try {
       return existsSync(canon) && statSync(canon).isFile();
@@ -851,13 +939,13 @@ export function createTsSession(cwd?: string): TsHostSession {
   };
 
   const listOverlayDirFiles = (dir: string): string[] => {
-    const canonDir = safeRealpath(dir);
+    const canonDir = sessionRealpath(dir);
     const out = new Set<string>();
     try {
       for (const ent of readdirSync(canonDir)) {
         const full = join(canonDir, ent);
         try {
-          if (statSync(full).isFile()) out.add(safeRealpath(full));
+          if (statSync(full).isFile()) out.add(sessionRealpath(full));
         } catch {
           // ignore transient fs errors
         }
@@ -885,22 +973,37 @@ export function createTsSession(cwd?: string): TsHostSession {
   const fs: FileSystem = {
     readFile(fileName) {
       if (userOverlays.size > 0) {
-        const hit = userOverlays.get(safeRealpath(fileName)) ?? userOverlays.get(resolve(fileName));
+        const hit =
+          userOverlays.get(fileName) ??
+          userOverlays.get(resolve(fileName)) ??
+          userOverlays.get(sessionRealpath(fileName));
         if (hit !== undefined) return hit;
       }
-      if (virtualFiles.size > 0) {
-        return virtualFiles.get(safeRealpath(fileName)) ?? virtualFiles.get(resolve(fileName));
+      if (virtualFiles.size > 0 && fileName.endsWith(VIRTUAL_TSCONFIG_SUFFIX)) {
+        return (
+          virtualFiles.get(fileName) ??
+          virtualFiles.get(resolve(fileName)) ??
+          virtualFiles.get(sessionRealpath(fileName))
+        );
       }
       return undefined;
     },
     fileExists(fileName) {
       if (userOverlays.size > 0) {
-        if (userOverlays.has(safeRealpath(fileName)) || userOverlays.has(resolve(fileName))) {
+        if (
+          userOverlays.has(fileName) ||
+          userOverlays.has(resolve(fileName)) ||
+          userOverlays.has(sessionRealpath(fileName))
+        ) {
           return true;
         }
       }
-      if (virtualFiles.size > 0) {
-        if (virtualFiles.has(safeRealpath(fileName)) || virtualFiles.has(resolve(fileName))) {
+      if (virtualFiles.size > 0 && fileName.endsWith(VIRTUAL_TSCONFIG_SUFFIX)) {
+        if (
+          virtualFiles.has(fileName) ||
+          virtualFiles.has(resolve(fileName)) ||
+          virtualFiles.has(sessionRealpath(fileName))
+        ) {
           return true;
         }
       }
@@ -908,7 +1011,7 @@ export function createTsSession(cwd?: string): TsHostSession {
     },
     directoryExists(directoryName) {
       if (userOverlays.size === 0) return undefined;
-      const prefix = prefixOfDir(safeRealpath(directoryName));
+      const prefix = prefixOfDir(sessionRealpath(directoryName));
       for (const key of userOverlays.keys()) {
         if (key.startsWith(prefix)) return true;
       }
@@ -916,7 +1019,7 @@ export function createTsSession(cwd?: string): TsHostSession {
     },
     getAccessibleEntries(directoryName) {
       if (userOverlays.size === 0) return undefined;
-      const canonDir = safeRealpath(directoryName);
+      const canonDir = sessionRealpath(directoryName);
       const prefix = prefixOfDir(canonDir);
       const overlayFiles = new Set<string>();
       const overlayDirs = new Set<string>();
@@ -955,6 +1058,7 @@ export function createTsSession(cwd?: string): TsHostSession {
   };
 
   let api: API | undefined;
+  let apiHasFs = false;
   let snap: Snapshot | undefined;
   let pendingStartupMs = 0;
   let snapshotState = { active: true };
@@ -1037,10 +1141,13 @@ export function createTsSession(cwd?: string): TsHostSession {
     set.add(realFile);
   };
 
-  const ensureApi = (): API => {
+  const ensureApi = (needFs = false): API => {
     if (!api) {
+      const useFs = needFs || userOverlays.size > 0 || virtualFiles.size > 0;
       const t0 = performance.now();
-      api = new API({ cwd: cwd ? safeRealpath(cwd) : process.cwd(), fs });
+      const apiCwd = cwd ? sessionRealpath(cwd) : process.cwd();
+      api = new API(useFs ? { cwd: apiCwd, fs } : { cwd: apiCwd });
+      apiHasFs = useFs;
       pendingStartupMs = performance.now() - t0;
     }
     return api;
@@ -1048,11 +1155,38 @@ export function createTsSession(cwd?: string): TsHostSession {
 
   const applySnapshotUpdate = (
     params: Parameters<API["updateSnapshot"]>[0],
+    needFs = false,
   ): { readonly snap: Snapshot; readonly elapsedMs: number } => {
-    const client = ensureApi();
+    const wantsFs = needFs || userOverlays.size > 0 || virtualFiles.size > 0;
+    let effectiveParams = params;
+    let upgradedFromNoFs = false;
+    if (api && !apiHasFs && wantsFs) {
+      upgradedFromNoFs = true;
+      const closedSet = new Set(params?.closeProjects ?? []);
+      const reopenProjects = [...openedRealProjects].filter((p) => !closedSet.has(p));
+      invalidateCurrentSnapshotHosts();
+      snap?.dispose();
+      snap = undefined;
+      api.close();
+      api = undefined;
+      apiHasFs = false;
+      const mergedOpen = [...new Set([...reopenProjects, ...(params?.openProjects ?? [])])];
+      effectiveParams = mergedOpen.length > 0 ? { openProjects: mergedOpen } : {};
+    }
+    const client = ensureApi(wantsFs);
     const prev = snap;
     const t0 = performance.now();
-    const next = client.updateSnapshot(params);
+    let next: Snapshot;
+    try {
+      next = client.updateSnapshot(effectiveParams);
+    } catch (err) {
+      if (upgradedFromNoFs) {
+        openedRealProjects.clear();
+        excludedFromRealProject.clear();
+        recentConfigs.length = 0;
+      }
+      throw err;
+    }
     const elapsedMs = performance.now() - t0;
     invalidateCurrentSnapshotHosts();
     snap = next;
@@ -1082,8 +1216,9 @@ export function createTsSession(cwd?: string): TsHostSession {
   };
 
   const invalidateFilesImpl = (filePaths: readonly string[]): void => {
+    realpathCache.clear();
     if (!api || filePaths.length === 0) return;
-    const realPaths = [...new Set(filePaths.map((p) => safeRealpath(p)))];
+    const realPaths = [...new Set(filePaths.map((p) => sessionRealpath(p)))];
     const closeProjects: string[] = [];
     const closedRealConfigs: string[] = [];
     const createdFiles: string[] = [];
@@ -1169,6 +1304,14 @@ export function createTsSession(cwd?: string): TsHostSession {
       }
     }
 
+    if (
+      deletedFiles.length > 0 ||
+      createdFiles.length > 0 ||
+      realPaths.some((p) => p.endsWith("package.json"))
+    ) {
+      corePathCache.clear();
+    }
+
     api.clearSourceFileCache();
     const fileChanges: { created?: string[]; changed?: string[]; deleted?: string[] } = {};
     if (createdFiles.length > 0) fileChanges.created = createdFiles;
@@ -1205,8 +1348,9 @@ export function createTsSession(cwd?: string): TsHostSession {
 
   return {
     openForFiles(filePaths, explicitTsconfig) {
-      const normalized = filePaths.map((f) => ({ absFile: resolve(f), realFile: safeRealpath(f) }));
-      const absExplicit = explicitTsconfig ? safeRealpath(explicitTsconfig) : undefined;
+      realpathCache.clear();
+      const normalized = filePaths.map((f) => ({ absFile: resolve(f), realFile: sessionRealpath(f) }));
+      const absExplicit = explicitTsconfig ? sessionRealpath(explicitTsconfig) : undefined;
       let snapshotMs = 0;
 
       const assignedConfigByReal = new Map<string, string>();
@@ -1234,9 +1378,14 @@ export function createTsSession(cwd?: string): TsHostSession {
           }
         }
 
-        if ((neededRealConfigs.size > 0 || !snap) && (candidateConfigByReal.size > 0 || !snap)) {
+        const needsVirtualNow = [...candidateConfigByReal.values()].some((c) => c === undefined);
+        if (
+          (neededRealConfigs.size > 0 || (!snap && !needsVirtualNow)) &&
+          (candidateConfigByReal.size > 0 || !snap)
+        ) {
           snapshotMs += applySnapshotUpdate(
             neededRealConfigs.size > 0 ? { openProjects: [...neededRealConfigs] } : {},
+            needsVirtualNow,
           ).elapsedMs;
           for (const cfg of neededRealConfigs) {
             openedRealProjects.add(cfg);
@@ -1452,6 +1601,7 @@ export function createTsSession(cwd?: string): TsHostSession {
             () => {},
             () => currentState.active,
             corePathCache,
+            sessionRealpath,
           );
           cached = { host, timingsRef };
           cachedHostsByCfg.set(cfgPath, cached);
@@ -1467,9 +1617,10 @@ export function createTsSession(cwd?: string): TsHostSession {
     invalidateFiles: invalidateFilesImpl,
 
     setOverlays(overlays) {
+      realpathCache.clear();
       const prevByCanon = new Map<string, string | undefined>();
       for (const [rawPath, text] of overlays) {
-        const canon = safeRealpath(rawPath);
+        const canon = sessionRealpath(rawPath);
         if (!prevByCanon.has(canon)) prevByCanon.set(canon, userOverlays.get(canon));
         userOverlays.set(canon, text);
       }
@@ -1478,6 +1629,19 @@ export function createTsSession(cwd?: string): TsHostSession {
         if (userOverlays.get(canon) !== prev) changedPaths.push(canon);
       }
       if (changedPaths.length === 0 || !api) return;
+      if (!apiHasFs) {
+        invalidateCurrentSnapshotHosts();
+        snap?.dispose();
+        snap = undefined;
+        api.close();
+        api = undefined;
+        apiHasFs = false;
+        openedRealProjects.clear();
+        excludedFromRealProject.clear();
+        virtualByDir.clear();
+        recentConfigs.length = 0;
+        return;
+      }
       try {
         invalidateFilesImpl(changedPaths);
       } catch (err) {
@@ -1490,6 +1654,7 @@ export function createTsSession(cwd?: string): TsHostSession {
     },
 
     clearOverlays(paths) {
+      realpathCache.clear();
       if (userOverlays.size === 0) return;
       const removed: [string, string][] = [];
       if (paths === undefined) {
@@ -1497,7 +1662,7 @@ export function createTsSession(cwd?: string): TsHostSession {
         userOverlays.clear();
       } else {
         for (const rawPath of paths) {
-          const canon = safeRealpath(rawPath);
+          const canon = sessionRealpath(rawPath);
           const prev = userOverlays.get(canon);
           if (prev !== undefined) {
             removed.push([canon, prev]);
@@ -1524,16 +1689,24 @@ export function createTsSession(cwd?: string): TsHostSession {
       return userOverlays.get(safeRealpath(filePath));
     },
 
-    getLoadedFiles() {
+    getLoadedFiles(forFiles) {
       if (!snap) return [];
+      const targetReals =
+        forFiles !== undefined ? [...new Set(forFiles.map((f) => sessionRealpath(f)))] : undefined;
       const out = new Set<string>();
       for (const project of snap.getProjects()) {
+        if (
+          targetReals !== undefined &&
+          !targetReals.some((rf) => project.program.getSourceFile(rf) !== undefined)
+        ) {
+          continue;
+        }
         if (!virtualFiles.has(project.configFileName)) {
-          out.add(safeRealpath(project.configFileName));
+          out.add(sessionRealpath(project.configFileName));
         }
         for (const name of project.program.getSourceFileNames()) {
           if (!isAbsolute(name) || isInsideNodeModules(name) || virtualFiles.has(name)) continue;
-          const real = safeRealpath(name);
+          const real = sessionRealpath(name);
           if (!isInsideNodeModules(real) && !virtualFiles.has(real)) {
             out.add(real);
           }
@@ -1548,6 +1721,7 @@ export function createTsSession(cwd?: string): TsHostSession {
       snap = undefined;
       api?.close();
       api = undefined;
+      apiHasFs = false;
       pendingStartupMs = 0;
       openedRealProjects.clear();
       excludedFromRealProject.clear();
@@ -1556,6 +1730,7 @@ export function createTsSession(cwd?: string): TsHostSession {
       virtualFiles.clear();
       userOverlays.clear();
       corePathCache.clear();
+      realpathCache.clear();
     },
   };
 }

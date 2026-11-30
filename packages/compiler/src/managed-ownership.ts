@@ -290,12 +290,7 @@ class ManagedOwnershipChecker {
         return true;
       }
     }
-    const ty = this.ctx.host.getTypeAtLocation(inner);
-    if (!ty) return false;
-    const hasSym = (t: Type): boolean =>
-      (t.flags & TypeFlags.ESSymbolLike) !== 0 ||
-      (t.isUnionType() && (t.getTypes() ?? []).some(hasSym));
-    return hasSym(ty);
+    return false;
   }
 
   private borrowRootsOf(
@@ -1376,6 +1371,15 @@ class ManagedOwnershipChecker {
             : undefined;
         if (fieldName === undefined) {
           hasNonStatic = true;
+          if (borrowMode !== undefined || varDecl === undefined) {
+            this.emitOwnedFieldExtractError(be, undefined, borrowMode, borrowVarName);
+          } else {
+            this.emit(
+              "E3003",
+              be,
+              "Computed property names cannot be used when destructuring an OwnedStruct with owned fields",
+            );
+          }
           continue;
         }
         boundFields.add(fieldName);
@@ -1424,7 +1428,8 @@ class ManagedOwnershipChecker {
           return;
         }
         if (extractsAnyOwned) {
-          if (hasComputedProp || hasNonStatic) {
+          if (hasNonStatic) return;
+          if (hasComputedProp) {
             this.emit(
               "E3003",
               obp,
@@ -1512,6 +1517,14 @@ class ManagedOwnershipChecker {
     return false;
   }
 
+  private isAllOwnedStructWriteTarget(ty: Type): boolean {
+    if (ty.isUnionType()) {
+      const members = ty.getTypes() ?? [];
+      return members.length > 0 && members.every((m) => this.isAllOwnedStructWriteTarget(m));
+    }
+    return this.ctx.ta.isOwnedStructType(ty);
+  }
+
   private checkWriteTarget(target: Node, rhs?: Node): void {
     if (target.kind === SyntaxKind.Identifier) {
       const place = this.placeOf(target);
@@ -1533,7 +1546,11 @@ class ManagedOwnershipChecker {
         );
       } else if (rhs !== undefined) {
         const baseTy = this.ctx.host.getTypeAtLocation(unwrapParens(pa.expression));
-        const baseIsOwnedStruct = baseTy !== undefined && this.ctx.ta.isDirectOwnedType(baseTy);
+        const baseIsOwnedStruct =
+          baseTy !== undefined &&
+          (baseTy.isUnionType()
+            ? this.isAllOwnedStructWriteTarget(baseTy)
+            : this.ctx.ta.isDirectOwnedType(baseTy));
         if (!baseIsOwnedStruct && this.exprIsOwned(rhs)) {
           this.emit(
             "E3007",
@@ -1559,7 +1576,11 @@ class ManagedOwnershipChecker {
       } else if (rhs !== undefined) {
         const baseTy = this.ctx.host.getTypeAtLocation(unwrapParens(ea.expression));
         const baseIsOwnedStruct =
-          staticKey !== undefined && baseTy !== undefined && this.ctx.ta.isDirectOwnedType(baseTy);
+          staticKey !== undefined &&
+          baseTy !== undefined &&
+          (baseTy.isUnionType()
+            ? this.isAllOwnedStructWriteTarget(baseTy)
+            : this.ctx.ta.isDirectOwnedType(baseTy));
         if (!baseIsOwnedStruct && this.exprIsOwned(rhs)) {
           this.emit(
             "E3007",

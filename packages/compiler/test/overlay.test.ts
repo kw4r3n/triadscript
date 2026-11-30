@@ -1812,4 +1812,47 @@ export function f4(): number { const x = extObj; let a = 0; ({ a } = x); return 
       ["E1004", "external-any"],
     ]);
   });
+
+  test("regression (#5): external type guard narrowing unknown variable or property to { p: any } emits E1004", () => {
+    const dir = makeTempDir("triad-p1-s3-any-guard-");
+    writeFileSync(
+      join(dir, "ext-guard.d.ts"),
+      `
+export declare function isBoxWithAny(x: unknown): x is { readonly p: any };
+`,
+    );
+    const file = join(dir, "use-guard.ts");
+    writeFileSync(
+      file,
+      `
+import { isBoxWithAny } from "./ext-guard.js";
+
+export function badVarGuard(x: unknown): { readonly p: number } {
+  if (isBoxWithAny(x)) {
+    return x;
+  }
+  return { p: 0 };
+}
+
+export function badPropGuard(box: { readonly val: unknown }): { readonly p: number } {
+  if (isBoxWithAny(box.val)) {
+    return box.val;
+  }
+  return { p: 0 };
+}
+
+export function okQuarantined(x: unknown): unknown {
+  if (isBoxWithAny(x)) {
+    const safe: unknown = x;
+    return safe;
+  }
+  return undefined;
+}
+`,
+    );
+    const res = checkFile(file);
+    expect(res.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    const e1004 = res.diagnostics.filter((d) => d.code === "E1004");
+    expect(e1004.map((d) => d.data?.kind)).toEqual(["external-any", "external-any"]);
+  });
 });

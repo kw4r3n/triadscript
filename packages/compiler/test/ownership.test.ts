@@ -1280,4 +1280,109 @@ export default 42;
     );
     expect(checkFile(okFile).diagnostics).toEqual([]);
   });
+
+  test("regression (#5): computed-key OwnedStruct destructuring rejected; unique symbol calls and OwnedStruct union writes allowed", () => {
+    const dir = makeTempDir("triad-p1-s3-own-");
+
+    // 1. Computed-key destructuring of OwnedStruct with owned fields (owned -> E3003, Ref/Mut -> E3004, param -> E3003)
+    const compFile = join(dir, "computed-destruct.ts");
+    writeFileSync(
+      compFile,
+      `
+import { OwnedStruct, Vec, type Alloc, type Mut, type Ref, type i32 } from "@triad/core";
+
+function makeVec(alloc: Alloc): Vec<i32> {
+  "use owned";
+  return Vec.filled<i32>(alloc, 4, 1);
+}
+
+type Box = OwnedStruct<{ v: Vec<i32>; n: i32 }>;
+
+export function badComputedOwned(alloc: Alloc, k: "v" | "n"): void {
+  const s: Box = OwnedStruct.create({ v: makeVec(alloc), n: 1 as i32 });
+  const { [k]: x } = s;
+  void x;
+}
+
+export function badComputedRef(r: Ref<Box>, k: "v" | "n"): void {
+  const { [k]: x } = r;
+  void x;
+}
+
+export function badComputedMut(m: Mut<Box>, k: "v" | "n"): void {
+  const { [k]: x } = m;
+  void x;
+}
+
+export function badComputedParam(k: "v" | "n", { [k]: x }: Box): void {
+  void x;
+}
+
+export function badComputedWithOwned(alloc: Alloc, k: "v" | "n"): void {
+  const s: Box = OwnedStruct.create({ v: makeVec(alloc), n: 1 as i32 });
+  const { [k]: x, v } = s;
+  void x;
+  void v;
+}
+`,
+    );
+    const compRes = checkFile(compFile);
+    expect(compRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    expect(compRes.diagnostics.filter((d) => d.code === "E3003").length).toBe(3);
+    expect(compRes.diagnostics.filter((d) => d.code === "E3004").length).toBe(2);
+
+    // 2. Non-dispose unique symbol calls through Ref must NOT trigger E3006; Symbol.dispose still does
+    const symFile = join(dir, "unique-symbol-ref.ts");
+    writeFileSync(
+      symFile,
+      `
+import type { OwnedStruct, Ref, Vec, i32 } from "@triad/core";
+
+const MY_TAG = Symbol("myTag");
+type Tagged = OwnedStruct<{ x: i32 }> & { readonly [MY_TAG]: () => number };
+
+export function okUniqueSymbolCall(r: Ref<Tagged>): number {
+  return r[MY_TAG]();
+}
+
+export function badDisposeSymbolCall(r: Ref<Vec<i32>>): void {
+  r[Symbol.dispose]();
+  r[Symbol["dispose"]]();
+}
+`,
+    );
+    const symRes = checkFile(symFile);
+    expect(symRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    expect(symRes.diagnostics.map((d) => d.code)).toEqual(["E3006", "E3006"]);
+
+    // 3. Writing an owned field to a union of OwnedStructs must NOT trigger E3007; mixed managed union still does
+    const unionWriteFile = join(dir, "union-owned-write.ts");
+    writeFileSync(
+      unionWriteFile,
+      `
+import { OwnedStruct, Vec, type Alloc, type i32 } from "@triad/core";
+
+function makeVec(alloc: Alloc): Vec<i32> {
+  "use owned";
+  return Vec.filled<i32>(alloc, 2, 1);
+}
+
+type A = OwnedStruct<{ tag: 1; v: Vec<i32> }>;
+type B = OwnedStruct<{ tag: 2; v: Vec<i32> }>;
+
+export function okUnionOwnedStructWrite(alloc: Alloc, s: A | B): void {
+  s.v = makeVec(alloc);
+  s["v"] = makeVec(alloc);
+}
+
+export function badMixedUnionWrite(alloc: Alloc, m: A | { v: Vec<i32> }): void {
+  m.v = makeVec(alloc);
+  m["v"] = makeVec(alloc);
+}
+`,
+    );
+    const unionWriteRes = checkFile(unionWriteFile);
+    expect(unionWriteRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    expect(unionWriteRes.diagnostics.map((d) => d.code)).toEqual(["E3007", "E3007"]);
+  });
 });

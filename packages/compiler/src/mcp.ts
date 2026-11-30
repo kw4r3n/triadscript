@@ -1,7 +1,7 @@
 // Thin stdio JSON-RPC 2.0 MCP server (`triad mcp`) with resident `TsHostSession` + isolated worker child process.
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isTriadTsFile } from "./ast-utils.ts";
@@ -13,9 +13,10 @@ import { checkFiles } from "./overlay.ts";
 import { proveFile } from "./prove.ts";
 import { queryFile } from "./query.ts";
 import { shutdownSmt } from "./smt.ts";
-import { collectLocalTsGraph, runTestFile, type TestBackend } from "./test-runner.ts";
+import { runTestFile, type TestBackend } from "./test-runner.ts";
 import {
   BUNDLED_CORE_ENTRY,
+  BUNDLED_STD_ENTRY,
   REL_IMPORT_RE,
   createTsSession,
   relativeImportCandidates,
@@ -305,13 +306,49 @@ type WorkerMsg = { readonly id: number; readonly req: WorkerReq } | { readonly s
 type WorkerReply = { readonly id: number; readonly okToolArgs: [unknown, boolean?] };
 
 const BUNDLED_CORE_DIR = dirname(BUNDLED_CORE_ENTRY);
+const BUNDLED_STD_DIR = dirname(BUNDLED_STD_ENTRY);
+const BUNDLED_PACKAGES_DIR = dirname(dirname(BUNDLED_CORE_DIR));
+const BUNDLED_TRIAD_PKG_DIRS = [
+  BUNDLED_CORE_DIR,
+  BUNDLED_STD_DIR,
+  join(BUNDLED_PACKAGES_DIR, "display", "src"),
+  join(BUNDLED_PACKAGES_DIR, "audio", "src"),
+  join(BUNDLED_PACKAGES_DIR, "sdl", "src"),
+] as const;
 
 /** Tracks non-overlaid disk mtimes so resident `tsgo` sessions invalidate edits between sequential MCP calls. */
 class DiskCacheTracker {
   private readonly mtimes = new Map<string, string | null>();
   private readonly trackedDirs = new Set<string>();
+  private readonly trackedRoots = new Set<string>();
+  private readonly extraFilesByRoot = new Map<string, Set<string>>();
   private readonly parsedImportStamp = new Map<string, string>();
   private readonly missingByImporter = new Map<string, readonly (readonly string[])[]>();
+
+  private static isInsideDir(p: string, dir: string): boolean {
+    if (p === dir) return true;
+    const prefix = dir.endsWith(sep) ? dir : `${dir}${sep}`;
+    return p.startsWith(prefix);
+  }
+
+  private static isBundledTriadDir(d: string): boolean {
+    return BUNDLED_TRIAD_PKG_DIRS.some((bd) => DiskCacheTracker.isInsideDir(d, bd));
+  }
+
+  private static findScopeRoot(
+    entryCanon: string,
+    getStat: (canonPath: string) => string | null,
+  ): string {
+    const entryDir = dirname(entryCanon);
+    let cur = entryDir;
+    while (true) {
+      const cfg = safeRealpath(join(cur, "tsconfig.json"));
+      if (getStat(cfg) !== null) return dirname(cfg);
+      const parent = dirname(cur);
+      if (parent === cur) return entryDir;
+      cur = parent;
+    }
+  }
 
   private static statMtime(canonPath: string): string | null {
     try {
@@ -392,13 +429,18 @@ class DiskCacheTracker {
 
   syncBeforeCall(session: TsHostSession, entryFile: string): void {
     const getStat = DiskCacheTracker.createStatReader();
-    const candidates = new Set<string>(this.mtimes.keys());
+    const candidates = new Set<string>();
     const entryCanon = safeRealpath(entryFile);
     const entryDir = dirname(entryCanon);
+    const activeRoot = DiskCacheTracker.findScopeRoot(entryCanon, getStat);
+    const extraFiles = this.extraFilesByRoot.get(activeRoot);
+    const fileInScope = (p: string): boolean =>
+      DiskCacheTracker.isInsideDir(p, activeRoot) || (extraFiles?.has(p) ?? false);
+
     candidates.add(entryCanon);
 
     const ancestorConfigs = new Set<string>();
-    if (this.trackedDirs.has(entryDir)) {
+    if (this.trackedDirs.has(entryDir) || this.trackedRoots.has(activeRoot)) {
       let cur = entryDir;
       while (true) {
         const cfg = safeRealpath(join(cur, "tsconfig.json"));
@@ -412,14 +454,22 @@ class DiskCacheTracker {
       }
     }
 
+    for (const tracked of this.mtimes.keys()) {
+      if (fileInScope(tracked) || ancestorConfigs.has(tracked)) {
+        candidates.add(tracked);
+      }
+    }
+
     for (const d of this.trackedDirs) {
+      if (!DiskCacheTracker.isInsideDir(d, activeRoot)) continue;
       for (const f of DiskCacheTracker.scanDirTrackableFiles(d)) {
         candidates.add(f);
       }
     }
 
     const watchedMissing = new Set<string>();
-    for (const groups of this.missingByImporter.values()) {
+    for (const [importer, groups] of this.missingByImporter.entries()) {
+      if (!fileInScope(importer)) continue;
       for (const group of groups) {
         for (const c of group) {
           candidates.add(c);
@@ -459,16 +509,31 @@ class DiskCacheTracker {
     }
   }
 
-  record(session: TsHostSession, files: readonly string[]): void {
+  record(session: TsHostSession, files: readonly string[], entryFile?: string): void {
     const getStat = DiskCacheTracker.createStatReader();
     const newlyTrackedDirs = new Set<string>();
     const checkedDirs = new Set<string>();
     const recordedFiles = new Set<string>();
+    const scopeTarget = entryFile ?? files[0];
+    const activeRoot = scopeTarget
+      ? DiskCacheTracker.findScopeRoot(safeRealpath(scopeTarget), getStat)
+      : undefined;
+    if (activeRoot) this.trackedRoots.add(activeRoot);
+
     const trackDir = (d: string): void => {
       if (!this.trackedDirs.has(d)) {
         this.trackedDirs.add(d);
         newlyTrackedDirs.add(d);
       }
+    };
+    const recordExtraFile = (canon: string): void => {
+      if (!activeRoot) return;
+      let extraFiles = this.extraFilesByRoot.get(activeRoot);
+      if (!extraFiles) {
+        extraFiles = new Set<string>();
+        this.extraFilesByRoot.set(activeRoot, extraFiles);
+      }
+      extraFiles.add(canon);
     };
     const recordAncestors = (startDir: string): void => {
       let cur = startDir;
@@ -497,17 +562,36 @@ class DiskCacheTracker {
 
     for (const f of files) {
       const canon = safeRealpath(f);
-      trackDir(dirname(canon));
+      const d = dirname(canon);
+      if (activeRoot === undefined || DiskCacheTracker.isInsideDir(d, activeRoot)) {
+        trackDir(d);
+      } else {
+        recordExtraFile(canon);
+      }
       recordFileAndAncestors(canon);
       if (!session.hasOverlay(canon)) {
         this.recordMissingImportTargets(canon, getStat(canon), getStat);
       }
     }
-    for (const loaded of session.getLoadedFiles()) {
+    const loadedFor = entryFile ? [entryFile, ...files] : files;
+    for (const loaded of session.getLoadedFiles(loadedFor)) {
       const canon = safeRealpath(loaded);
       const d = dirname(canon);
-      if (d !== BUNDLED_CORE_DIR) trackDir(d);
+      const inActiveRoot = activeRoot !== undefined && DiskCacheTracker.isInsideDir(d, activeRoot);
+      const isBundled = DiskCacheTracker.isBundledTriadDir(d) && !inActiveRoot;
+      if (isBundled) {
+        recordFileAndAncestors(canon);
+        continue;
+      }
+      if (inActiveRoot) {
+        trackDir(d);
+      } else {
+        recordExtraFile(canon);
+      }
       recordFileAndAncestors(canon);
+      if (!session.hasOverlay(canon)) {
+        this.recordMissingImportTargets(canon, getStat(canon), getStat);
+      }
     }
     for (const d of newlyTrackedDirs) {
       for (const canon of DiskCacheTracker.scanDirTrackableFiles(d)) {
@@ -552,14 +636,6 @@ async function withOverlaysAsync<T>(
     return await fn();
   } finally {
     session.clearOverlays(keys);
-  }
-}
-
-function collectGraphSafe(entryFile: string, session: TsHostSession): string[] {
-  try {
-    return collectLocalTsGraph(resolve(entryFile), session);
-  } catch {
-    return [resolve(entryFile)];
   }
 }
 
@@ -621,10 +697,9 @@ async function handleWorker(
           ...(req.all ? { all: true } : {}),
           ...(req.proveTimeoutMs !== undefined ? { timeoutMs: req.proveTimeoutMs } : {}),
         });
-        recordedFiles =
-          req.all && proved.files && proved.files.length > 0
-            ? [...proved.files]
-            : collectGraphSafe(req.file, session);
+        if (req.all && proved.files && proved.files.length > 0) {
+          recordedFiles = [...proved.files];
+        }
         return proved;
       });
       const { proved: _proved, ...rest } = r;
@@ -649,7 +724,6 @@ async function handleWorker(
       ...(req.proveTimeoutMs !== undefined ? { proveTimeoutMs: req.proveTimeoutMs } : {}),
       session,
     });
-    recordedFiles = collectGraphSafe(req.file, session);
     let proveResult: unknown;
     if (r.proveResult) {
       const { proved: _proved, ...proveRest } = r.proveResult;
@@ -667,7 +741,7 @@ async function handleWorker(
       },
     ];
   } finally {
-    tracker.record(session, recordedFiles);
+    tracker.record(session, recordedFiles, req.file);
   }
 }
 
@@ -1080,14 +1154,11 @@ export async function serveMcp(opts: McpOptions = {}): Promise<number> {
       tracker.syncBeforeCall(session, file);
       const t0 = performance.now();
       const absFile = resolve(file);
-      let graphFiles: string[] = [absFile];
       try {
         if (name === "triad_check") {
-          const res = await withOverlaysAsync(session, file, content, overlays, () => {
-            const checked = checkFiles([file], { session });
-            graphFiles = collectGraphSafe(file, session);
-            return checked;
-          });
+          const res = await withOverlaysAsync(session, file, content, overlays, () =>
+            checkFiles([file], { session }),
+          );
           const durationMs = +(performance.now() - t0).toFixed(2);
           return okTool({
             ok: res.diagnostics.every((d) => d.severity !== "error"),
@@ -1096,15 +1167,13 @@ export async function serveMcp(opts: McpOptions = {}): Promise<number> {
             durationMs,
           });
         }
-        const q = await withOverlaysAsync(session, file, content, overlays, () => {
-          const res = queryFile(file, { session });
-          graphFiles = collectGraphSafe(file, session);
-          return res;
-        });
+        const q = await withOverlaysAsync(session, file, content, overlays, () =>
+          queryFile(file, { session }),
+        );
         const durationMs = +(performance.now() - t0).toFixed(2);
         return okTool({ ok: q.diagnostics.every((d) => d.severity !== "error"), ...q, durationMs });
       } finally {
-        tracker.record(session, graphFiles);
+        tracker.record(session, [absFile], file);
       }
     }
 

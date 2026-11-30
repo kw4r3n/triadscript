@@ -382,8 +382,8 @@ export function runExternalAnyChecks(params: RunExternalAnyChecksParams): void {
           ? host.getShorthandValueSymbol(item.node)
           : host.getSymbolAtLocation(item.node);
       if (!ta.isDeclaredOutsideFile(sym, sf)) {
-        // Local variable narrowed to `any` / `any[]` by an external predicate (e.g. `Array.isArray(x)`).
-        if (!sym || !ta.containsDirectAny(t) || host.isEvolvingArrayType(t)) continue;
+        // Local variable narrowed to an `any`-bearing type by an external predicate (e.g. `Array.isArray(x)` or `isExtBox(x)`).
+        if (!sym || host.isEvolvingArrayType(t)) continue;
         const declType = host.getDeclaredSymbolType(sym);
         if (!declType || ta.containsAnyValue(declType)) continue;
       }
@@ -396,8 +396,8 @@ export function runExternalAnyChecks(params: RunExternalAnyChecksParams): void {
       if (item.parentExpr && isLocalAnyDeclaredExpr(item.parentExpr)) continue;
       const propSym = host.getSymbolAtLocation(item.node);
       if (ta.isSymbolDeclaredOnlyInFile(propSym, sf)) {
-        // Local property narrowed to `any` / `any[]` by an external predicate (e.g. `Array.isArray(box.val)`).
-        if (!propSym || !ta.containsDirectAny(t) || host.isEvolvingArrayType(t)) continue;
+        // Local property narrowed to an `any`-bearing type by an external predicate (e.g. `Array.isArray(box.val)` or `isExtBox(box.val)`).
+        if (!propSym || host.isEvolvingArrayType(t)) continue;
         const declType = host.getDeclaredSymbolType(propSym);
         if (!declType || ta.containsAnyValue(declType)) continue;
       }

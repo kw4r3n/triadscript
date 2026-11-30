@@ -1186,4 +1186,45 @@ export function badNestedAndUtility(
       expect(d.data?.kind).toBe("owned-struct-readonly");
     }
   });
+
+  test("regression (#5): fixed-tuple spread advances paramPos and checks each slot for E2005 without false positives", () => {
+    const dir = makeTempDir("triad-var-fixed-spread-");
+    const file = join(dir, "fixed-spread.ts");
+    writeFileSync(
+      file,
+      `
+class Base { readonly b = 1; }
+class Sub extends Base { readonly s = 2; }
+
+function take3(_a: number, _b: string, _xs: Base[]): void {}
+function take2(_a: number, _xs: Base[]): void {}
+function take1(_xs: Base[]): void {}
+function takeOk(_a: Sub[], _b: Base[]): void {}
+
+declare const pair: [number, string];
+declare const roPair: readonly [number, string];
+declare const emptyTuple: readonly [];
+declare const subs: Sub[];
+declare const bases: Base[];
+declare const badSlotPair: [number, Sub[]];
+declare const okPair: [Sub[], Base[]];
+
+export function badCalls(): void {
+  take3(...pair, subs);
+  take3(...roPair, subs);
+  take1(...emptyTuple, subs);
+  take2(...badSlotPair);
+}
+
+export function okCalls(): void {
+  take3(...pair, bases);
+  takeOk(...okPair);
+}
+`,
+    );
+    const res = checkFile(file);
+    expect(res.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    const e2005 = res.diagnostics.filter((d) => d.code === "E2005");
+    expect(e2005.length).toBe(4);
+  });
 });

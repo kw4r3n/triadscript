@@ -1624,4 +1624,148 @@ export function pMain(x: i32): i32 {
       realSession.close();
     }
   }, 45_000);
+
+  test("lazy tsgo fs upgrade preserves real projects and scoped DiskCacheTracker isolates cross-project edits", async () => {
+    const dir = makeTempDir("triad-4d-lazy-fs-scope-");
+    const projA = join(dir, "projA");
+    const projB = join(dir, "projB");
+    const virtDir = join(dir, "virt");
+    mkdirSync(projA, { recursive: true });
+    mkdirSync(projB, { recursive: true });
+    mkdirSync(virtDir, { recursive: true });
+    writeStrictConfig(projA, { paths: { "@triad/core": [BUNDLED_CORE_ENTRY] } });
+    writeStrictConfig(projB, { paths: { "@triad/core": [BUNDLED_CORE_ENTRY] } });
+
+    const fileA = join(projA, "a.ts");
+    const sharedA = join(projA, "shared.ts");
+    const fileB = join(projB, "b.ts");
+    const virtFile = join(virtDir, "v.ts");
+    writeFileSync(
+      sharedA,
+      `import type { i32 } from "@triad/core";\nexport function sharedFn(x: i32): i32 { "use rt"; return x + 10; }\n`,
+    );
+    writeFileSync(
+      fileA,
+      `import type { i32 } from "@triad/core";\nexport function fa(x: i32): i32 { "use rt"; return x + 1; }\n`,
+    );
+    writeFileSync(
+      fileB,
+      `import { sharedFn } from "../projA/shared.ts";\nimport type { i32 } from "@triad/core";\nexport function fb(x: i32): i32 { "use rt"; return sharedFn(x) + 2; }\n`,
+    );
+    writeFileSync(
+      virtFile,
+      `import type { i32 } from "@triad/core";\nexport function fv(x: i32): i32 { "use rt"; return x + 3; }\n`,
+    );
+
+    // 1. Lazy fs upgrade: real project first (no fs callbacks) -> virtual project upgrades API while preserving real project
+    const session = createTsSession();
+    try {
+      expect(checkFile(fileA, { session }).diagnostics).toEqual([]);
+      expect(checkFiles([fileA, virtFile], { session }).diagnostics).toEqual([]);
+      expect(checkFile(fileB, { session }).diagnostics).toEqual([]);
+    } finally {
+      session.close();
+    }
+
+    // 2. Scoped DiskCacheTracker in serveMcp: editing unrelated projA/a.ts does not trigger invalidateFiles while checking projB,
+    //    editing cross-project imported projA/shared.ts DOES invalidate projB, and checking projA invalidates projA/a.ts.
+    const realSession = createTsSession();
+    const invalidatedBatches: (readonly string[])[] = [];
+    const trackedSession: typeof realSession = {
+      ...realSession,
+      invalidateFiles(paths) {
+        invalidatedBatches.push([...paths]);
+        realSession.invalidateFiles(paths);
+      },
+    };
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const outLines: Record<string, any>[] = [];
+    const outWaiters: ((r: Record<string, any>) => void)[] = [];
+    const outRl = createInterface({ input: output, crlfDelay: Infinity });
+    outRl.on("line", (line) => {
+      if (!line.trim()) return;
+      const obj = JSON.parse(line) as Record<string, any>;
+      const w = outWaiters.shift();
+      if (w) w(obj);
+      else outLines.push(obj);
+    });
+    const rpc = (msg: unknown): Promise<Record<string, any>> => {
+      input.write(`${JSON.stringify(msg)}\n`);
+      if (outLines.length > 0) return Promise.resolve(outLines.shift()!);
+      return new Promise((r) => outWaiters.push(r));
+    };
+
+    const serverDone = serveMcp({ input, output, session: trackedSession });
+    try {
+      expect(
+        (
+          await rpc({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "triad_check", arguments: { file: fileA } },
+          })
+        ).result.structuredContent.ok,
+      ).toBe(true);
+      expect(
+        (
+          await rpc({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: { name: "triad_check", arguments: { file: fileB } },
+          })
+        ).result.structuredContent.ok,
+      ).toBe(true);
+      invalidatedBatches.length = 0;
+
+      // Edit unrelated projA/a.ts while checking projB/b.ts: projB check must NOT invalidate projA/a.ts
+      writeFileSync(fileA, `export function fa(x: number): number { var bad = x; return bad; }\n`);
+      expect(
+        (
+          await rpc({
+            jsonrpc: "2.0",
+            id: 3,
+            method: "tools/call",
+            params: { name: "triad_check", arguments: { file: fileB } },
+          })
+        ).result.structuredContent.ok,
+      ).toBe(true);
+      expect(invalidatedBatches).toEqual([]);
+
+      // Edit cross-project imported projA/shared.ts: next check of projB/b.ts MUST invalidate and see the type error
+      writeFileSync(sharedA, `export function sharedFn(x: number): string { return String(x); }\n`);
+      const chkB2 = await rpc({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "triad_check", arguments: { file: fileB } },
+      });
+      expect(invalidatedBatches.length).toBe(1);
+      expect(chkB2.result.structuredContent.ok).toBe(false);
+      expect(
+        chkB2.result.structuredContent.diagnostics.some(
+          (d: any) => d.code === "TS2322" || d.code === "E4002",
+        ),
+      ).toBe(true);
+
+      // Next check of projA/a.ts MUST invalidate projA/a.ts and report E1001
+      const chkA2 = await rpc({
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: { name: "triad_check", arguments: { file: fileA } },
+      });
+      expect(invalidatedBatches.length).toBe(2);
+      expect(chkA2.result.structuredContent.ok).toBe(false);
+      expect(chkA2.result.structuredContent.diagnostics.some((d: any) => d.code === "E1001")).toBe(true);
+
+      input.end();
+      expect(await serverDone).toBe(0);
+    } finally {
+      outRl.close();
+      realSession.close();
+    }
+  }, 30_000);
 });
