@@ -13,6 +13,7 @@
     "test": "vitest run --exclude '**/.triad-cache/**'"
   },
   "devDependencies": {
+    "@triad/audio": "workspace:*",
     "@triad/compiler": "workspace:*",
     "@triad/core": "workspace:*",
     "@triad/std": "workspace:*",

@@ -175,6 +175,9 @@ importers:
 
   .:
     devDependencies:
+      '@triad/audio':
+        specifier: workspace:*
+        version: link:packages/audio
       '@triad/compiler':
         specifier: workspace:*
         version: link:packages/compiler
@@ -193,6 +196,15 @@ importers:
       vitest:
         specifier: ^3.0.0
         version: 3.2.7(@types/node@24.19.2)
+
+  packages/audio:
+    dependencies:
+      '@triad/core':
+        specifier: workspace:*
+        version: link:../core
+      '@triad/std':
+        specifier: workspace:*
+        version: link:../std
 
   packages/compiler:
     dependencies:
