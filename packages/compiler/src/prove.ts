@@ -240,16 +240,51 @@ function summarizeObligations(obs: readonly ProveObligation[]): ProveFnResult["s
   return { proved, failed, unknown, timeout };
 }
 
+interface PathStats {
+  readonly obligations: ProveObligation[];
+  readonly provedPaths: Set<string>;
+  readonly unprovedPaths: Set<string>;
+  readonly clearedTrapKeys: Set<string>;
+  readonly callReqStats: Map<string, { allProved: boolean }>;
+}
+
+function collectPathStats(obs: readonly CachedObligation[]): PathStats {
+  const obligations: ProveObligation[] = [];
+  const pathOk = new Map<string, boolean>();
+  const unprovedPaths = new Set<string>();
+  const clearedTrapKeys = new Set<string>();
+  const callReqStats = new Map<string, { allProved: boolean }>();
+  for (const o of obs) {
+    const ok = o.status === "proved";
+    if (ok) clearedTrapKeys.add(`${o.kind}@${o.pathKey}`);
+    else unprovedPaths.add(o.pathKey);
+    pathOk.set(o.pathKey, (pathOk.get(o.pathKey) ?? true) && ok);
+    if (o.kind === "T004" && o.calleeName) {
+      const cur = callReqStats.get(o.calleeName) ?? { allProved: true };
+      cur.allProved &&= ok;
+      callReqStats.set(o.calleeName, cur);
+    }
+    obligations.push({
+      kind: o.kind,
+      label: o.label,
+      range: o.range,
+      status: o.status,
+      ...(o.counterexample ? { counterexample: o.counterexample } : {}),
+    });
+  }
+  const provedPaths = new Set<string>();
+  for (const [pk, ok] of pathOk) {
+    if (ok) provedPaths.add(pk);
+  }
+  return { obligations, provedPaths, unprovedPaths, clearedTrapKeys, callReqStats };
+}
+
 function summarizeFnObligations(
   fn: IrFn,
   fileDisp: string,
   solverId: string,
   cached: boolean,
-  obligations: ProveObligation[],
-  provedPaths: Set<string>,
-  unprovedPaths: Set<string>,
-  clearedTrapKeys: Set<string>,
-  callReqStats: ReadonlyMap<string, { allProved: boolean }>,
+  stats: PathStats,
   noMinSet: ReadonlySet<string> | undefined,
   provedPathsByFn: Map<string, Set<string>>,
   unprovedPathsByFn: Map<string, Set<string>>,
@@ -257,6 +292,7 @@ function summarizeFnObligations(
   clearedTrapKeysByFn: Map<string, Set<string>>,
   calleeCalls: Map<string, { called: number; allProved: boolean }>,
 ): ProveFnResult {
+  const { obligations, provedPaths, unprovedPaths, clearedTrapKeys, callReqStats } = stats;
   filterContractProvedPaths(provedPaths, clearedTrapKeys, unprovedPaths, fn);
   if (provedPaths.size > 0) provedPathsByFn.set(fn.name, provedPaths);
   if (unprovedPaths.size > 0) unprovedPathsByFn.set(fn.name, unprovedPaths);
@@ -287,14 +323,7 @@ function mergeObligations(
     readonly status: ObligationStatus;
     readonly counterexample?: Record<string, SmtValue>;
   }[],
-): {
-  readonly merged: ProveObligation[];
-  readonly cachedObs: CachedObligation[];
-  readonly provedPaths: Set<string>;
-  readonly unprovedPaths: Set<string>;
-  readonly clearedTrapKeys: Set<string>;
-  readonly callReqStats: Map<string, { allProved: boolean }>;
-} {
+): { readonly cachedObs: CachedObligation[]; readonly stats: PathStats } {
   const rank = (s: ObligationStatus): number =>
     s === "failed" ? 3 : s === "timeout" ? 2 : s === "unknown" ? 1 : 0;
 
@@ -338,13 +367,7 @@ function mergeObligations(
     }
   }
 
-  const merged: ProveObligation[] = [];
   const cachedObs: CachedObligation[] = [];
-  const pathOk = new Map<string, boolean>();
-  const unprovedPaths = new Set<string>();
-  const clearedTrapKeys = new Set<string>();
-  const callReqStats = new Map<string, { allProved: boolean }>();
-
   for (const grp of byKindPath.values()) {
     const status: ObligationStatus = grp.statuses.includes("failed")
       ? "failed"
@@ -353,36 +376,17 @@ function mergeObligations(
         : grp.statuses.includes("unknown")
           ? "unknown"
           : "proved";
-    const pub: ProveObligation = {
+    cachedObs.push({
       kind: grp.kind,
       label: grp.label,
+      pathKey: grp.pathKey,
       range: grp.range,
       status,
       ...(status === "failed" && grp.model ? { counterexample: grp.model } : {}),
-    };
-    merged.push(pub);
-    cachedObs.push({
-      ...pub,
-      pathKey: grp.pathKey,
       ...(grp.calleeName !== undefined ? { calleeName: grp.calleeName } : {}),
     });
-    const prev = pathOk.get(grp.pathKey) ?? true;
-    pathOk.set(grp.pathKey, prev && status === "proved");
-    if (status === "proved") clearedTrapKeys.add(`${grp.kind}@${grp.pathKey}`);
-    else unprovedPaths.add(grp.pathKey);
-    if (grp.kind === "T004" && grp.calleeName) {
-      const cur = callReqStats.get(grp.calleeName) ?? { allProved: true };
-      cur.allProved = cur.allProved && status === "proved";
-      callReqStats.set(grp.calleeName, cur);
-    }
   }
-
-  const provedPaths = new Set<string>();
-  for (const [pk, ok] of pathOk) {
-    if (ok) provedPaths.add(pk);
-  }
-  filterContractProvedPaths(provedPaths, clearedTrapKeys, unprovedPaths);
-  return { merged, cachedObs, provedPaths, unprovedPaths, clearedTrapKeys, callReqStats };
+  return { cachedObs, stats: collectPathStats(cachedObs) };
 }
 
 /** Runs SMT verification over every eligible monomorphized `strict`/`rt` `IrFn` in `ir`. */
@@ -448,42 +452,12 @@ export async function proveIrModule(
     const hit = useCache ? cacheStore[cacheId] : undefined;
 
     if (hit && hit.key === key) {
-      const pathOk = new Map<string, boolean>();
-      const unprovedPaths = new Set<string>();
-      const clearedTrapKeys = new Set<string>();
-      const callReqStats = new Map<string, { allProved: boolean }>();
-      const obligations: ProveObligation[] = [];
-      for (const o of hit.obligations) {
-        if (o.status === "proved") clearedTrapKeys.add(`${o.kind}@${o.pathKey}`);
-        else unprovedPaths.add(o.pathKey);
-        pathOk.set(o.pathKey, (pathOk.get(o.pathKey) ?? true) && o.status === "proved");
-        if (o.kind === "T004" && o.calleeName) {
-          const cur = callReqStats.get(o.calleeName) ?? { allProved: true };
-          cur.allProved = cur.allProved && o.status === "proved";
-          callReqStats.set(o.calleeName, cur);
-        }
-        obligations.push({
-          kind: o.kind,
-          label: o.label,
-          range: o.range,
-          status: o.status,
-          ...(o.counterexample ? { counterexample: o.counterexample } : {}),
-        });
-      }
-      const pSet = new Set<string>();
-      for (const [pk, ok] of pathOk) {
-        if (ok) pSet.add(pk);
-      }
       fnResults[idx] = summarizeFnObligations(
         fn,
         fileDisp,
         solver.id,
         true,
-        obligations,
-        pSet,
-        unprovedPaths,
-        clearedTrapKeys,
-        callReqStats,
+        collectPathStats(hit.obligations),
         hit.noMinDivRemPaths ? new Set(hit.noMinDivRemPaths) : undefined,
         provedPathsByFn,
         unprovedPathsByFn,
@@ -543,18 +517,13 @@ export async function proveIrModule(
       if (ok) noMinSet.add(pk);
     }
 
-    const { merged, cachedObs, provedPaths, unprovedPaths, clearedTrapKeys, callReqStats } =
-      mergeObligations(raw);
+    const { cachedObs, stats } = mergeObligations(raw);
     fnResults[idx] = summarizeFnObligations(
       fn,
       fileDisp,
       solver.id,
       false,
-      merged,
-      provedPaths,
-      unprovedPaths,
-      clearedTrapKeys,
-      callReqStats,
+      stats,
       noMinSet,
       provedPathsByFn,
       unprovedPathsByFn,

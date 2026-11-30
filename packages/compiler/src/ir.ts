@@ -383,7 +383,7 @@ export type IrDropStmt =
 export interface IrSwitchCase {
   readonly values: readonly IrExpr[];
   readonly body: readonly IrStmt[];
-  readonly fallthrough: boolean;
+  readonly fallthrough?: boolean;
   readonly isDefault?: boolean;
 }
 
@@ -859,7 +859,6 @@ function formatIrStmts(
         for (const c of s.cases) {
           out.push(c.isDefault ? `${indent}  default:` : `${indent}  case ${c.values.map(fe).join(", ")}:`);
           formatIrStmts(c.body, slots, indent + "    ", out);
-          if (c.fallthrough) out.push(`${indent}    [fallthrough]`);
         }
         out.push(`${indent}}`);
         break;

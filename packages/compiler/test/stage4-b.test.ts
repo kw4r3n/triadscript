@@ -2411,4 +2411,63 @@ export function castVar(f: F64): I32 {
       else process.env.TRIAD_SMT = origEnv;
     }
   });
+
+  test("Phase 2 cleanup: vecReserve in loop preserves v.length and switch empty case before default lowers cleanly", async () => {
+    const dir = makeTempDir("p2-clean-");
+    const file = join(dir, "clean.ts");
+    writeFileSync(
+      file,
+      `
+import { Vec, divTrunc, i32, usize, type Alloc, type i32 as I32, type usize as Usize } from "@triad/core";
+
+export function reserveInLoopPreservesLen(alloc: Alloc, n: Usize): I32 {
+  "use owned";
+  const v = Vec.create<I32>(alloc, usize(4));
+  v.push(i32(42));
+  for (let i: Usize = 0; i < n; i++) {
+    v.reserve(usize(16));
+  }
+  return v.get(usize(0));
+}
+
+export function switchEmptyCaseBeforeDefault(x: I32): I32 {
+  "use rt";
+  switch (x) {
+    case 0:
+      return i32(1);
+    case 1:
+    default:
+      return divTrunc(i32(10), x);
+  }
+}
+
+export function switchEmptyCaseBeforeDefaultBug(x: I32): I32 {
+  "use rt";
+  switch (x) {
+    case 0:
+      return i32(1);
+    case 1:
+    default:
+      return divTrunc(i32(10), x - 1);
+  }
+}
+`,
+    );
+    const lowered = lowerFileToIr(file);
+    expect(lowered.diagnostics).toEqual([]);
+    const swFn = lowered.ir!.fns.find((f) => f.name === "switchEmptyCaseBeforeDefault")!;
+    const swStmt = swFn.body.find((s) => s.k === "switch")!;
+    expect(swStmt.k === "switch" && swStmt.cases.length).toBe(2);
+
+    const res = await proveFile(file, { cache: false });
+    expect(res.diagnostics).toEqual([]);
+    const byFn = new Map(res.functions.map((f) => [f.fn, f]));
+    expect(byFn.get("reserveInLoopPreservesLen")!.summary).toMatchObject({ failed: 0, unknown: 0, timeout: 0 });
+    expect(byFn.get("reserveInLoopPreservesLen")!.obligations.some((o) => o.kind === "T002" && o.status === "proved")).toBe(true);
+    // In `case 1: default:`, `x === 0` is excluded by `case 0`, while `x === 1` enters `default`.
+    expect(byFn.get("switchEmptyCaseBeforeDefault")!.summary).toMatchObject({ failed: 0, unknown: 0, timeout: 0 });
+    const bugObl = byFn.get("switchEmptyCaseBeforeDefaultBug")!.obligations.find((o) => o.kind === "T007");
+    expect(bugObl?.status).toBe("failed");
+    expect(bugObl?.counterexample?.x).toBe(1);
+  });
 });

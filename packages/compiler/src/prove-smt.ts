@@ -25,25 +25,23 @@ import {
   truncDivSmt,
   truncRemSmt,
   wrapBigIntToBound,
-  type IntBound,
 } from "./ir-rt-traps.ts";
 import {
   collectModPathsFrom,
   envKeyMatchesPath,
   getFnModPaths,
-  isMutatingSliceArg,
+  isMutatingNonSliceArg,
   pathIsInside,
   placePathOf,
   stmtsContainEarlyExit,
   synthesizeCountingAutoInvariants,
 } from "./prove-loop.ts";
-import type { SmtValue } from "./smt.ts";
 import { unwrapBorrow, type StrictType } from "./strict-types.ts";
 
 export type ObligationKind = "T001" | "T002" | "T003" | "T004" | "T005" | "T007" | "T009" | "T010";
 export type ObligationStatus = "proved" | "failed" | "unknown" | "timeout";
 
-export interface SymState {
+interface SymState {
   terminated: boolean;
   env: Map<string, string>;
   /** Keys whose binding is over-approximated due to unmodeled ops (floats, sliceGet values, bitwise, call returns, etc.). */
@@ -58,7 +56,7 @@ export interface SymState {
   pathHavoced: boolean;
 }
 
-export function cloneState(s: SymState): SymState {
+function cloneState(s: SymState): SymState {
   return {
     terminated: s.terminated,
     env: new Map(s.env),
@@ -71,7 +69,7 @@ export function cloneState(s: SymState): SymState {
   };
 }
 
-export interface TermVal {
+interface TermVal {
   readonly smt: string;
   readonly exact: boolean;
   readonly havoced?: boolean;
@@ -106,33 +104,10 @@ export interface PendingObligation {
   readonly calleeName?: string;
 }
 
-export interface InternalNoMinDivQuery {
+interface InternalNoMinDivQuery {
   readonly pathKey: string;
   readonly goal: string;
   readonly assumptions: readonly string[];
-}
-
-export interface MergedObligationsResult {
-  readonly merged: {
-    readonly kind: ObligationKind;
-    readonly label: string;
-    readonly range: Range;
-    readonly status: ObligationStatus;
-    readonly counterexample?: Record<string, SmtValue>;
-  }[];
-  readonly cachedObs: {
-    readonly kind: ObligationKind;
-    readonly label: string;
-    readonly pathKey: string;
-    readonly range: Range;
-    readonly status: ObligationStatus;
-    readonly counterexample?: Record<string, SmtValue>;
-    readonly calleeName?: string;
-  }[];
-  readonly provedPaths: Set<string>;
-  readonly unprovedPaths: Set<string>;
-  readonly clearedTrapKeys: Set<string>;
-  readonly callReqStats: Map<string, { allProved: boolean }>;
 }
 
 /** Synchronous symbolic executor generating SMT preamble and verification obligations for one `IrFn`. */
@@ -689,63 +664,55 @@ export class IrFnProver {
   }
 
   private mergeCondVals(c: TermVal, tv: TermVal, fv: TermVal, ty: StrictType): TermVal {
-    if (c.exact && c.smt === "true") {
-      return c.havoced && !tv.havoced ? { ...tv, havoced: true } : tv;
-    }
-    if (c.exact && c.smt === "false") {
-      return c.havoced && !fv.havoced ? { ...fv, havoced: true } : fv;
+    if (c.exact && (c.smt === "true" || c.smt === "false")) {
+      const picked = c.smt === "true" ? tv : fv;
+      return c.havoced && !picked.havoced ? { ...picked, havoced: true } : picked;
     }
     const u = unwrapBorrow(ty);
-    const exact = c.exact && tv.exact && fv.exact;
-    const havoced = Boolean(c.havoced || tv.havoced || fv.havoced);
-    const containerLen =
-      tv.containerLen !== undefined && fv.containerLen !== undefined
-        ? `(ite ${c.smt} ${tv.containerLen} ${fv.containerLen})`
-        : undefined;
-    const optSome =
-      tv.optSome !== undefined && fv.optSome !== undefined
-        ? `(ite ${c.smt} ${tv.optSome} ${fv.optSome})`
-        : undefined;
-    const optVal: TermVal | undefined =
-      u.k === "option" && tv.optVal && fv.optVal
-        ? this.mergeCondVals(c, tv.optVal, fv.optVal, u.inner)
-        : tv.optVal && fv.optSome === "false"
-          ? tv.optVal
-          : fv.optVal && tv.optSome === "false"
-            ? fv.optVal
+    const mergeTri = <K extends "containerLen" | "optSome" | "resOk" | "tag">(k: K) => {
+      const tSmt = tv[k];
+      const fSmt = fv[k];
+      if (tSmt === undefined || fSmt === undefined) return undefined;
+      return {
+        smt: `(ite ${c.smt} ${tSmt} ${fSmt})`,
+        exact: c.exact && (tv[`${k}Exact`] ?? tv.exact) && (fv[`${k}Exact`] ?? fv.exact),
+        havoced: Boolean(c.havoced || tv[`${k}Havoced`] || tv.havoced || fv[`${k}Havoced`] || fv.havoced),
+      };
+    };
+    const mergePayload = (
+      tVal: TermVal | undefined,
+      fVal: TermVal | undefined,
+      innerTy: StrictType | undefined,
+      tAbsent: boolean,
+      fAbsent: boolean,
+    ): TermVal | undefined =>
+      innerTy && tVal && fVal
+        ? this.mergeCondVals(c, tVal, fVal, innerTy)
+        : tVal && fAbsent
+          ? tVal
+          : fVal && tAbsent
+            ? fVal
             : undefined;
-    const resOk =
-      tv.resOk !== undefined && fv.resOk !== undefined
-        ? `(ite ${c.smt} ${tv.resOk} ${fv.resOk})`
-        : undefined;
-    const resOkVal: TermVal | undefined =
-      u.k === "result" && tv.resOkVal && fv.resOkVal
-        ? this.mergeCondVals(c, tv.resOkVal, fv.resOkVal, u.ok)
-        : tv.resOkVal && fv.resOk === "false"
-          ? tv.resOkVal
-          : fv.resOkVal && tv.resOk === "false"
-            ? fv.resOkVal
-            : undefined;
-    const resErrVal: TermVal | undefined =
-      u.k === "result" && tv.resErrVal && fv.resErrVal
-        ? this.mergeCondVals(c, tv.resErrVal, fv.resErrVal, u.err)
-        : tv.resErrVal && fv.resOk === "true"
-          ? tv.resErrVal
-          : fv.resErrVal && tv.resOk === "true"
-            ? fv.resErrVal
-            : undefined;
-    const tag =
-      tv.tag !== undefined && fv.tag !== undefined
-        ? `(ite ${c.smt} ${tv.tag} ${fv.tag})`
-        : undefined;
+    const lenM = mergeTri("containerLen");
+    const optM = mergeTri("optSome");
+    const resM = mergeTri("resOk");
+    const tagM = mergeTri("tag");
+    const optVal = mergePayload(tv.optVal, fv.optVal, u.k === "option" ? u.inner : undefined, tv.optSome === "false", fv.optSome === "false");
+    const resOkVal = mergePayload(tv.resOkVal, fv.resOkVal, u.k === "result" ? u.ok : undefined, tv.resOk === "false", fv.resOk === "false");
+    const resErrVal = mergePayload(tv.resErrVal, fv.resErrVal, u.k === "result" ? u.err : undefined, tv.resOk === "true", fv.resOk === "true");
     let fields: Map<string, TermVal> | undefined;
     if (tv.fields || fv.fields) {
+      const freshField = (f: { readonly name: string; readonly type: StrictType }): TermVal => ({
+        smt: this.freshScalar(f.type, f.name),
+        exact: false,
+      });
       if (u.k === "record") {
         fields = new Map<string, TermVal>();
         for (const f of u.fields) {
-          const tf = tv.fields?.get(f.name) ?? { smt: this.freshScalar(f.type, f.name), exact: false };
-          const ff = fv.fields?.get(f.name) ?? { smt: this.freshScalar(f.type, f.name), exact: false };
-          fields.set(f.name, this.mergeCondVals(c, tf, ff, f.type));
+          fields.set(
+            f.name,
+            this.mergeCondVals(c, tv.fields?.get(f.name) ?? freshField(f), fv.fields?.get(f.name) ?? freshField(f), f.type),
+          );
         }
       } else if (u.k === "taggedUnion") {
         fields = new Map<string, TermVal>();
@@ -758,68 +725,30 @@ export class IrFnProver {
             const k = `${v.tag}.${f.name}`;
             const tf = tv.fields?.get(k) ?? tv.fields?.get(f.name);
             const ff = fv.fields?.get(k) ?? fv.fields?.get(f.name);
-            if (tf && ff) {
-              fields.set(k, this.mergeCondVals(c, tf, ff, f.type));
-            } else if (tf && fvImpossible) {
-              fields.set(k, tf);
-            } else if (ff && tvImpossible) {
-              fields.set(k, ff);
-            } else if (tf || ff) {
-              fields.set(
-                k,
-                this.mergeCondVals(
-                  c,
-                  tf ?? { smt: this.freshScalar(f.type, f.name), exact: false },
-                  ff ?? { smt: this.freshScalar(f.type, f.name), exact: false },
-                  f.type,
-                ),
-              );
-            }
+            if (!tf && !ff) continue;
+            fields.set(
+              k,
+              mergePayload(tf, ff, f.type, tvImpossible, fvImpossible) ??
+                this.mergeCondVals(c, tf ?? freshField(f), ff ?? freshField(f), f.type),
+            );
           }
         }
       }
     }
-    const smt =
-      isIntType(u) || u.k === "bool" || isStrTagType(u)
-        ? `(ite ${c.smt} ${tv.smt} ${fv.smt})`
-        : this.freshScalar(u, "cond");
     return {
-      smt,
-      exact,
-      havoced,
-      ...(containerLen !== undefined
-        ? {
-            containerLen,
-            containerLenExact: c.exact && (tv.containerLenExact ?? tv.exact) && (fv.containerLenExact ?? fv.exact),
-            containerLenHavoced: Boolean(
-              c.havoced || tv.containerLenHavoced || tv.havoced || fv.containerLenHavoced || fv.havoced,
-            ),
-          }
-        : {}),
-      ...(optSome !== undefined
-        ? {
-            optSome,
-            optSomeExact: c.exact && (tv.optSomeExact ?? tv.exact) && (fv.optSomeExact ?? fv.exact),
-            optSomeHavoced: Boolean(c.havoced || tv.optSomeHavoced || tv.havoced || fv.optSomeHavoced || fv.havoced),
-          }
-        : {}),
+      smt:
+        isIntType(u) || u.k === "bool" || isStrTagType(u)
+          ? `(ite ${c.smt} ${tv.smt} ${fv.smt})`
+          : this.freshScalar(u, "cond"),
+      exact: c.exact && tv.exact && fv.exact,
+      havoced: Boolean(c.havoced || tv.havoced || fv.havoced),
+      ...(lenM ? { containerLen: lenM.smt, containerLenExact: lenM.exact, containerLenHavoced: lenM.havoced } : {}),
+      ...(optM ? { optSome: optM.smt, optSomeExact: optM.exact, optSomeHavoced: optM.havoced } : {}),
       ...(optVal ? { optVal } : {}),
-      ...(resOk !== undefined
-        ? {
-            resOk,
-            resOkExact: c.exact && (tv.resOkExact ?? tv.exact) && (fv.resOkExact ?? fv.exact),
-            resOkHavoced: Boolean(c.havoced || tv.resOkHavoced || tv.havoced || fv.resOkHavoced || fv.havoced),
-          }
-        : {}),
+      ...(resM ? { resOk: resM.smt, resOkExact: resM.exact, resOkHavoced: resM.havoced } : {}),
       ...(resOkVal ? { resOkVal } : {}),
       ...(resErrVal ? { resErrVal } : {}),
-      ...(tag !== undefined
-        ? {
-            tag,
-            tagExact: c.exact && (tv.tagExact ?? tv.exact) && (fv.tagExact ?? fv.exact),
-            tagHavoced: Boolean(c.havoced || tv.tagHavoced || tv.havoced || fv.tagHavoced || fv.havoced),
-          }
-        : {}),
+      ...(tagM ? { tag: tagM.smt, tagExact: tagM.exact, tagHavoced: tagM.havoced } : {}),
       ...(fields ? { fields } : {}),
     };
   }
@@ -1765,7 +1694,7 @@ export class IrFnProver {
 
           // Havoc non-slice mutable arguments BEFORE evaluating callee `ensures` postconditions.
           for (const a of e.args) {
-            if (isMutatingSliceArg(a)) {
+            if (isMutatingNonSliceArg(a)) {
               const pp = placePathOf(a.expr);
               if (pp) {
                 const ty = this.pathTypes.get(pp) ?? unwrapBorrow(a.expr.ty);
@@ -1782,7 +1711,7 @@ export class IrFnProver {
             const calleeModPaths = getFnModPaths(callee);
             const postArgs: TermVal[] = callee.params.map((param, idx) => {
               const arg = e.args[idx];
-              if (arg && isMutatingSliceArg(arg)) {
+              if (arg && isMutatingNonSliceArg(arg)) {
                 const pp = placePathOf(arg.expr);
                 if (pp) return this.readPathVal(st, pp, param.ty);
                 return this.allocFreshCalleeRet(param.ty, `post_${param.name}`);
@@ -1953,7 +1882,6 @@ export class IrFnProver {
     const invs = s.invariants ?? [];
 
     let initSlot: IrSlotId | undefined;
-    let initBound: IntBound | undefined;
     let initTerm: string | undefined;
     if (isFor && s.init && s.init.length > 0) {
       this.checkStmts(s.init, `${p}.i`, st);
@@ -1961,11 +1889,9 @@ export class IrFnProver {
       if (s.init.length === 1) {
         const i0 = s.init[0]!;
         if ((i0.k === "let" && i0.init) || i0.k === "assign") {
-          const b = intBoundOf(i0.ty);
           const v = st.env.get(`val:s${i0.slot}`);
-          if (b && v !== undefined && !st.inexact.has(`val:s${i0.slot}`) && !st.havoced.has(`val:s${i0.slot}`)) {
+          if (intBoundOf(i0.ty) && v !== undefined && !st.inexact.has(`val:s${i0.slot}`) && !st.havoced.has(`val:s${i0.slot}`)) {
             initSlot = i0.slot;
-            initBound = b;
             initTerm = v;
           }
         }
@@ -1993,11 +1919,10 @@ export class IrFnProver {
 
     let autoTemplates: string[] = [];
     let keepCounterExact = false;
-    if (isFor && initSlot !== undefined && initBound && initTerm) {
+    if (isFor && initSlot !== undefined && initTerm) {
       const synth = synthesizeCountingAutoInvariants(
         s,
         initSlot,
-        initBound,
         initTerm,
         modPaths,
         (boundExpr) => this.withSuppressedObligations(() => this.checkExpr(boundExpr, `${p}.c.r`, cloneState(st))),
@@ -2424,7 +2349,6 @@ export class IrFnProver {
         const discTy = unwrapBorrow(s.disc.ty);
         const branchStates: SymState[] = [];
         let seenDefault = false;
-        let prevFall: SymState | undefined;
         const joinPair = (a: SymState, b: SymState): SymState => {
           const merged = cloneState(st);
           const dummy = this.fresh("Bool", "sw_br");
@@ -2437,7 +2361,6 @@ export class IrFnProver {
         const allNonDefaultNegs: string[] = [];
         let allNonDefaultExact = true;
         let allNonDefaultHavoced = false;
-        const valEvalSt = cloneState(st);
         for (let ci = 0; ci < s.cases.length; ci++) {
           const c = s.cases[ci]!;
           if (c.isDefault) continue;
@@ -2445,7 +2368,7 @@ export class IrFnProver {
           let cExact = disc.exact;
           let cHavoced = Boolean(disc.havoced);
           for (let vi = 0; vi < c.values.length; vi++) {
-            const cv = this.checkExpr(c.values[vi]!, `${p}.cv.${ci}.${vi}`, valEvalSt);
+            const cv = this.checkExpr(c.values[vi]!, `${p}.cv.${ci}.${vi}`, st);
             const canEq = isIntType(discTy) || discTy.k === "bool" || isStrTagType(discTy);
             const eq = canEq ? `(= ${disc.smt} ${cv.smt})` : this.fresh("Bool", "case_eq");
             caseConds.push(eq);
@@ -2466,28 +2389,26 @@ export class IrFnProver {
         let priorHavoced = false;
         for (let ci = 0; ci < s.cases.length; ci++) {
           const c = s.cases[ci]!;
-          const directSt = cloneState(st);
+          const clSt = cloneState(st);
           if (c.isDefault) {
             seenDefault = true;
-            for (const neg of allNonDefaultNegs) directSt.assumptions.push(neg);
-            directSt.pathExact &&= allNonDefaultExact;
-            directSt.pathHavoced ||= allNonDefaultHavoced;
+            for (const neg of allNonDefaultNegs) clSt.assumptions.push(neg);
+            clSt.pathExact &&= allNonDefaultExact;
+            clSt.pathHavoced ||= allNonDefaultHavoced;
           } else {
-            for (const neg of priorNegs) directSt.assumptions.push(neg);
-            directSt.pathExact &&= priorExact;
-            directSt.pathHavoced ||= priorHavoced;
+            for (const neg of priorNegs) clSt.assumptions.push(neg);
+            clSt.pathExact &&= priorExact;
+            clSt.pathHavoced ||= priorHavoced;
             const info = caseInfo[ci];
             if (info) {
-              directSt.assumptions.push(info.disj);
-              directSt.pathExact &&= info.exact;
-              directSt.pathHavoced ||= info.havoced;
+              clSt.assumptions.push(info.disj);
+              clSt.pathExact &&= info.exact;
+              clSt.pathHavoced ||= info.havoced;
               priorNegs.push(`(not ${info.disj})`);
               if (!info.exact) priorExact = false;
               if (info.havoced) priorHavoced = true;
             }
           }
-          const clSt = prevFall ? joinPair(prevFall, directSt) : directSt;
-          prevFall = undefined;
           const swBreaks: SymState[] = [];
           this.jumpFrames.push({ breaks: swBreaks });
           try {
@@ -2499,12 +2420,8 @@ export class IrFnProver {
             br.terminated = false;
             branchStates.push(br);
           }
-          if (!clSt.terminated) {
-            if (c.fallthrough) prevFall = clSt;
-            else branchStates.push(clSt);
-          }
+          if (!clSt.terminated) branchStates.push(clSt);
         }
-        if (prevFall) branchStates.push(prevFall);
         if (!seenDefault) {
           const noMatchSt = cloneState(st);
           for (const neg of allNonDefaultNegs) noMatchSt.assumptions.push(neg);

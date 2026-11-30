@@ -2,7 +2,7 @@
 // algebraic counting-loop auto-invariant synthesis.
 import { extractExactFloatLit, type IrExpr, type IrFn, type IrSlotId, type IrStmt } from "./ir.ts";
 import { forEachIrStmtChild, someIrExpr, walkIrExpr, walkIrStmts } from "./ir-walk.ts";
-import { INT_BOUNDS, isIntType, smtInt, type IntBound } from "./ir-rt-traps.ts";
+import { INT_BOUNDS, isIntType, smtInt } from "./ir-rt-traps.ts";
 import { unwrapBorrow } from "./strict-types.ts";
 
 export function placePathOf(e: IrExpr): string | undefined {
@@ -35,7 +35,7 @@ export function placePathOf(e: IrExpr): string | undefined {
   }
 }
 
-export function isMutatingSliceArg(arg: {
+export function isMutatingNonSliceArg(arg: {
   readonly mode: string;
   readonly asSlice: boolean;
   readonly expr: IrExpr;
@@ -91,7 +91,7 @@ export function collectModPathsFrom(
       }
       case "call":
         for (const a of e.args) {
-          if (isMutatingSliceArg(a)) {
+          if (isMutatingNonSliceArg(a)) {
             const pp = placePathOf(a.expr);
             if (pp) out.add(pp);
           }
@@ -112,7 +112,6 @@ export function collectModPathsFrom(
         return;
       }
       case "vecPush":
-      case "vecReserve":
       case "vecExtendFromSlice":
       case "vecClear":
       case "poolClear": {
@@ -171,7 +170,7 @@ export function stmtsContainEarlyExit(
   return false;
 }
 
-export function exprMentionsAnyModPath(e: IrExpr, modPaths: ReadonlySet<string>): boolean {
+function exprMentionsAnyModPath(e: IrExpr, modPaths: ReadonlySet<string>): boolean {
   const isPathMod = (p: string): boolean => {
     if (modPaths.has(p)) return true;
     for (const m of modPaths) {
@@ -211,7 +210,6 @@ function intLiteralBigInt(e: IrExpr): bigint | undefined {
 export function synthesizeCountingAutoInvariants(
   s: Extract<IrStmt, { readonly k: "for" }>,
   initSlot: IrSlotId,
-  _initBound: IntBound,
   initTerm: string,
   modPaths: ReadonlySet<string>,
   evalBoundExpr: (expr: IrExpr) => { readonly smt: string; readonly exact: boolean },

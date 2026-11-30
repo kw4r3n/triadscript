@@ -32,7 +32,6 @@ import {
   checkFilesWithStrict,
   checkLoadedSourceFileWithStrict,
   type CheckOptions,
-  type OverlayResult,
 } from "./overlay.ts";
 import {
   ALLOWED_MATH_CONSTS,
@@ -613,13 +612,6 @@ class FnLowerer {
   private coerceExpr(expr: IrExpr, targetTy: StrictType | undefined, out: IrStmt[]): IrExpr {
     if (!targetTy || targetTy.k === "error" || expr.ty.k === "error" || expr.ty.k === "never") return expr;
     if (sameStrictType(expr.ty, targetTy)) return expr;
-
-    if (targetTy.k === "undefined") {
-      if (expr.ty.k === "option") {
-        if (!this.isCheapPureExpr(expr)) out.push({ k: "expr", expr });
-        return { k: "lit", ty: targetTy, value: undefined };
-      }
-    }
 
     if (targetTy.k === "option") {
       if (expr.ty.k === "undefined") {
@@ -1381,8 +1373,7 @@ class FnLowerer {
         const preLive = new Set(this.liveOwned);
         const cases: IrSwitchCase[] = [];
         let pendingValues: IrExpr[] = [];
-        let fallLive: Set<IrSlotId> | null = null;
-        let lastClauseFellThrough = false;
+        let exitLive: Set<IrSlotId> | null = null;
         let hasDefault = false;
 
         for (let ci = 0; ci < clauses.length; ci++) {
@@ -1390,64 +1381,37 @@ class FnLowerer {
           if (clause.kind === SyntaxKind.CaseClause) {
             const cc = clause as ts.CaseClause;
             const valConst = evaluateConstExprAst(this.constEvalEnv(), cc.expression, disc.ty);
-            let rawVal: IrExpr;
             if (valConst) {
-              rawVal = this.constValToIrExpr(valConst, out, this.pos(cc.expression));
-            } else {
-              const cDeferred: IrDropStmt[] = [];
-              rawVal = this.flushDeferredPreserving(
-                this.lowerExpr(cc.expression, false, disc.ty, out, cDeferred),
-                cDeferred,
-                out,
-              );
+              const rawVal = this.constValToIrExpr(valConst, out, this.pos(cc.expression));
+              pendingValues.push(this.coerceExpr(rawVal, disc.ty, out));
             }
-            pendingValues.push(this.coerceExpr(rawVal, disc.ty, out));
             if (cc.statements.length === 0) continue; // grouped case labels
             this.liveOwned = new Set(preLive);
-            if (fallLive) for (const id of fallLive) this.liveOwned.add(id);
             const blk = this.lowerBlock(cc.statements);
-            fallLive = blk.terminated ? null : new Set(this.liveOwned);
-            lastClauseFellThrough = !blk.terminated;
-            cases.push({
-              values: pendingValues,
-              body: blk.stmts,
-              fallthrough: !blk.terminated && ci < clauses.length - 1,
-            });
+            exitLive = blk.terminated ? null : new Set(this.liveOwned);
+            cases.push({ values: pendingValues, body: blk.stmts });
             pendingValues = [];
           } else {
             hasDefault = true;
+            pendingValues = [];
             this.liveOwned = new Set(preLive);
-            if (fallLive) for (const id of fallLive) this.liveOwned.add(id);
             const blk = this.lowerBlock(clause.statements);
-            fallLive = blk.terminated ? null : new Set(this.liveOwned);
-            lastClauseFellThrough = !blk.terminated;
-            if (pendingValues.length > 0) {
-              cases.push({ values: pendingValues, body: [], fallthrough: true });
-              pendingValues = [];
-            }
-            cases.push({
-              values: [],
-              body: blk.stmts,
-              fallthrough: !blk.terminated && ci < clauses.length - 1,
-              isDefault: true,
-            });
+            exitLive = blk.terminated ? null : new Set(this.liveOwned);
+            cases.push({ values: [], body: blk.stmts, isDefault: true });
           }
         }
         if (pendingValues.length > 0) {
-          cases.push({ values: pendingValues, body: [], fallthrough: false });
-          lastClauseFellThrough = true;
-          const combined = new Set(preLive);
-          if (fallLive) for (const id of fallLive) combined.add(id);
-          fallLive = combined;
+          cases.push({ values: pendingValues, body: [] });
+          exitLive = new Set(preLive);
         }
         this.controls.pop();
         const mergedLive = new Set<IrSlotId>();
-        if (fallLive) for (const id of fallLive) mergedLive.add(id);
+        if (exitLive) for (const id of exitLive) mergedLive.add(id);
         for (const bl of ctrl.breakLives) for (const id of bl) mergedLive.add(id);
         if (!hasDefault) for (const id of preLive) mergedLive.add(id);
         this.liveOwned = mergedLive;
         out.push({ k: "switch", disc, cases });
-        return { terminated: hasDefault && !lastClauseFellThrough && ctrl.breakLives.length === 0 };
+        return { terminated: hasDefault && !exitLive && ctrl.breakLives.length === 0 };
       }
 
       case SyntaxKind.BreakStatement: {
@@ -1613,30 +1577,23 @@ class FnLowerer {
     this.returnScopeStart = this.scopes.length - 1;
     this.inEnsures = true;
     try {
-      if (inner.kind === SyntaxKind.ArrowFunction) {
-        const af = inner as ts.ArrowFunction;
-        const p0 = af.parameters[0];
-        const pName = p0 && p0.name.kind === SyntaxKind.Identifier ? (p0.name as ts.Identifier).text : "__ret";
-        resultSlot = this.declareLocal(pName, this.body.ret, false);
-        // Do not drop resultSlot inside ensures (owned by caller return value).
-        this.liveOwned.delete(resultSlot.id);
-        if (af.body.kind === SyntaxKind.Block) {
-          this.lowerStmtList((af.body as ts.Block).statements, out, false);
+      const fnExpr =
+        inner.kind === SyntaxKind.ArrowFunction || inner.kind === SyntaxKind.FunctionExpression
+          ? (inner as ts.ArrowFunction | ts.FunctionExpression)
+          : undefined;
+      const p0 = fnExpr?.parameters[0];
+      const pName = p0 && p0.name.kind === SyntaxKind.Identifier ? (p0.name as ts.Identifier).text : "__ret";
+      resultSlot = this.declareLocal(pName, this.body.ret, false);
+      // Do not drop resultSlot inside ensures (owned by caller return value).
+      this.liveOwned.delete(resultSlot.id);
+      if (fnExpr) {
+        if (fnExpr.body.kind === SyntaxKind.Block) {
+          this.lowerStmtList((fnExpr.body as ts.Block).statements, out, false);
         } else {
           const deferred: IrDropStmt[] = [];
-          const cond = this.lowerExpr(af.body, false, BOOL_T, out, deferred);
+          const cond = this.lowerExpr(fnExpr.body, false, BOOL_T, out, deferred);
           out.push({ k: "return", value: cond, drops: [...deferred.reverse()] });
         }
-      } else if (inner.kind === SyntaxKind.FunctionExpression) {
-        const fe = inner as ts.FunctionExpression;
-        const p0 = fe.parameters[0];
-        const pName = p0 && p0.name.kind === SyntaxKind.Identifier ? (p0.name as ts.Identifier).text : "__ret";
-        resultSlot = this.declareLocal(pName, this.body.ret, false);
-        this.liveOwned.delete(resultSlot.id);
-        this.lowerStmtList(fe.body.statements, out, false);
-      } else {
-        resultSlot = this.declareLocal("__ret", this.body.ret, false);
-        this.liveOwned.delete(resultSlot.id);
       }
 
       // Remove ensures' resultSlot from ownedSlots if body.ret is owned (it borrows the return value).
@@ -2987,11 +2944,16 @@ class FnLowerer {
         recvNode.kind === SyntaxKind.Identifier || recvNode.kind === SyntaxKind.PropertyAccessExpression
           ? this.resolveCoreName(recvNode)
           : undefined;
-      if (coreRecv === "Vec" && method === "create") {
+      if (
+        method === "create" &&
+        (coreRecv === "Vec" || coreRecv === "Pool" || coreRecv === "Arena" || coreRecv === "Ring")
+      ) {
         const allocNever = this.lowerCapArg(call.arguments[0], ALLOC_T, out, deferred);
         if (allocNever) return allocNever;
-        const cap = this.lowerExpr(call.arguments[1]!, false, USIZE_T, out, deferred);
-        return { k: "vecCreate", ty, cap, pos };
+        const sizeArg = this.lowerExpr(call.arguments[1]!, false, USIZE_T, out, deferred);
+        if (coreRecv === "Arena") return { k: "arenaCreate", ty, bytes: sizeArg, pos };
+        const k = coreRecv === "Vec" ? "vecCreate" : coreRecv === "Pool" ? "poolCreate" : "ringCreate";
+        return { k, ty, cap: sizeArg, pos };
       }
       if (coreRecv === "Vec" && method === "filled") {
         const allocNever = this.lowerCapArg(call.arguments[0], ALLOC_T, out, deferred);
@@ -3009,24 +2971,6 @@ class FnLowerer {
         }
         out.push(...vOut);
         return { k: "vecFilled", ty, len, value, pos };
-      }
-      if (coreRecv === "Pool" && method === "create") {
-        const allocNever = this.lowerCapArg(call.arguments[0], ALLOC_T, out, deferred);
-        if (allocNever) return allocNever;
-        const cap = this.lowerExpr(call.arguments[1]!, false, USIZE_T, out, deferred);
-        return { k: "poolCreate", ty, cap, pos };
-      }
-      if (coreRecv === "Arena" && method === "create") {
-        const allocNever = this.lowerCapArg(call.arguments[0], ALLOC_T, out, deferred);
-        if (allocNever) return allocNever;
-        const bytes = this.lowerExpr(call.arguments[1]!, false, USIZE_T, out, deferred);
-        return { k: "arenaCreate", ty, bytes, pos };
-      }
-      if (coreRecv === "Ring" && method === "create") {
-        const allocNever = this.lowerCapArg(call.arguments[0], ALLOC_T, out, deferred);
-        if (allocNever) return allocNever;
-        const cap = this.lowerExpr(call.arguments[1]!, false, USIZE_T, out, deferred);
-        return { k: "ringCreate", ty, cap, pos };
       }
       if (coreRecv === "OwnedStruct" && method === "create") {
         const arg = unwrapParens(call.arguments[0]!);
@@ -3843,18 +3787,6 @@ export function lowerCheckedProgramToIr(
   return lowerCheckedProgramToIrInner(entries);
 }
 
-/** Checks and lowers a loaded source file's strict/rt functions to typed IR (omitting IR when diagnostics exist). */
-function lowerLoadedSourceFileToIr(
-  host: TsProjectHost,
-  absFile: string,
-): { readonly result: OverlayResult; readonly ir?: IrModule; readonly extDiagnostics: Diagnostic[] } {
-  const { result, strict } = checkLoadedSourceFileWithStrict(host, absFile);
-  if (result.diagnostics.length > 0) return { result, extDiagnostics: [] };
-  const extDiagnostics: Diagnostic[] = [];
-  const ir = lowerCheckedProgramToIrInner([{ host, strict }], extDiagnostics);
-  return { result, ir, extDiagnostics };
-}
-
 /** Checks and lowers a multi-file TriadScript program graph into a single 1-TU typed `IrModule`. */
 export function lowerProgramToIr(
   graphFiles: readonly string[],
@@ -3907,20 +3839,6 @@ export function lowerFileToIr(
   filePath: string,
   opts?: CheckOptions,
 ): { readonly diagnostics: Diagnostic[]; readonly ir?: IrModule } {
-  const ownSession = opts?.session === undefined;
-  const session = opts?.session ?? createTsSession();
-  try {
-    const absFile = resolve(filePath);
-    const opened = session.openForFiles([absFile], opts?.tsconfigPath);
-    const host = opened.hostsByFile.get(absFile)!;
-    const { result, ir, extDiagnostics } = lowerLoadedSourceFileToIr(host, absFile);
-    const diagnostics = dedupeDiagnostics([
-      ...opened.configDiagnostics,
-      ...result.diagnostics,
-      ...extDiagnostics,
-    ]);
-    return diagnostics.length > 0 ? { diagnostics } : { diagnostics, ...(ir ? { ir } : {}) };
-  } finally {
-    if (ownSession) session.close();
-  }
+  const { diagnostics, ir } = lowerProgramToIr([filePath], opts);
+  return ir ? { diagnostics, ir } : { diagnostics };
 }
