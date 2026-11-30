@@ -29,7 +29,12 @@ pnpm run triad -- mutate --fail-on-survived --json <file.ts>
 pnpm run triad -- build --target=node --mode=lib --release --strict -o dist <file.ts>
 pnpm run triad -- build --target=node --mode=app --release --strict -o dist-app examples/gzlog/main.ts
 pnpm run triad -- build --target=browser --mode=app --release --strict -o dist-web examples/web-synth/web-main.ts
+pnpm run triad -- build --target=node --mode=app --release -o dist-synth-desktop examples/synth-pad/desktop-main.ts
+pnpm run triad -- build --target=browser --mode=app --release -o dist-synth-web examples/synth-pad/web-main.ts
+pnpm run triad -- prove --strict examples/synth-pad/dsp.ts
+pnpm run triad -- test --backend=both examples/synth-pad/test.ts
 pnpm run triad -- run examples/gzlog/main.ts -- <args...>
+pnpm run triad -- run examples/synth-pad/desktop-main.ts -- --frames=60
 pnpm run triad -- query --json packages/compiler/test/fixtures/sample/good.ts
 pnpm run triad -- explain E2002
 pnpm run triad -- mcp
