@@ -173,7 +173,8 @@ describe("Stage 5B2-4: examples/synth-pad cross-platform Display+Audio reference
     expect(proveSummary?.failed).toBe(0);
     expect(proveSummary?.unknown).toBe(0);
     expect(proveSummary?.timeout).toBe(0);
-    expect((proveSummary?.proved ?? 0) > 100).toBe(true);
+    // Exact in-range integer literal casts (`usize(0)`, `u8(255)`, etc.) fold in IR; ~57 real obligations remain.
+    expect((proveSummary?.proved ?? 0) >= 50).toBe(true);
 
     const testCli = await runCli(["test", "--backend=both", "--json", testEntry]);
     expect(testCli.code, `${testCli.stderr}\n${testCli.stdout}`).toBe(0);
