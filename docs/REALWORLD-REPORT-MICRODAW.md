@@ -14,7 +14,7 @@
   - `main.ts`（Node CLI: `--check` / `--render` / `--play` via `@kw4r3n/triad-audio/sdl`）
   - `web-main.ts`（Browser/WebView GUI: `@kw4r3n/triad-display/web` + `@kw4r3n/triad-audio/web` で動作するピアノロール＋トランスポート）
   - `test.ts`（`t.forAll`・`FakeAudio`・`t.withAllocBudget(0, ...)` を含む 6 テスト）
-- **実測した検証コマンド結果（`microdaw-ts` 内）**:
+- **実測した検証コマンド結果（`microdaw-ts` 内 / GitHub Packages `0.20261201.2`・`@kw4r3n/triad-sdl` 直接依存なし・コールドキャッシュで再検証済み）**:
   - `tsc --noEmit`: 0 エラー（無改造の TypeScript 7.0.2 で通過）
   - `triad check pitch.ts song.ts dsp.ts wav.ts demo-song.ts main.ts web-main.ts test.ts`: 0 エラー
   - `triad test --backend=both --all test.ts`: **6 passed, 0 failed**（C / Wasm 差動通過）
@@ -44,8 +44,8 @@
 - **原因**: [packages/compiler/src/build-node.ts](../packages/compiler/src/build-node.ts#L236-L241) の `nodeExternalPlugin`（および [packages/compiler/src/build-browser.ts](../packages/compiler/src/build-browser.ts#L705-L718) の `browserCorePlugin`）が、`@kw4r3n/triad-*` 解決時に `resolveExternalPackageEntry(args.path, rootDir, "runtime")` を呼び、**常にプロジェクトルート `rootDir` 起点**で探索していたため。
   - `triadscript` モノレポ自身はルート `package.json` の `devDependencies` に `@kw4r3n/triad-sdl` を直接持っているため顕在化しなかったが、**外部 pnpm プロジェクト**では `@kw4r3n/triad-sdl` が `node_modules/.pnpm/...` 配下に隔離され、`rootDir/node_modules/@kw4r3n/triad-sdl` に存在しない。
   - その結果 `external: true` にフォールバックし、生成された `.triad-cache/run/.../app.js` や `dist-node/app.js` からの ESM import が解決不能になる。
-- **検証時の回避策**: 利用側プロジェクトで `pnpm add @kw4r3n/triad-sdl` を明示追加する。
-- **コンパイラ側の対応（修正済み）**: [packages/compiler/src/pkg-resolve.ts](../packages/compiler/src/pkg-resolve.ts) の `resolveExternalPackageEntry` に `fallbackFromDir` を追加し、[packages/compiler/src/build-common.ts](../packages/compiler/src/build-common.ts) の `resolveBuiltTriadPackageEntry` 経由で `args.resolveDir` 起点（`tmpDir` 内は `rootDir` にフォールバック）から解決するよう修正した。
+- **当初の回避策（`0.1.0` 時）**: 利用側プロジェクトで `pnpm add @kw4r3n/triad-sdl` を明示追加する必要があった。
+- **コンパイラ側の対応（修正・実地再検証済み）**: [packages/compiler/src/pkg-resolve.ts](../packages/compiler/src/pkg-resolve.ts) の `resolveExternalPackageEntry` に `fallbackFromDir` を追加し、[packages/compiler/src/build-common.ts](../packages/compiler/src/build-common.ts) の `resolveBuiltTriadPackageEntry` 経由で `args.resolveDir` 起点（`tmpDir` 内は `rootDir` にフォールバック）から解決するよう修正した。GitHub Packages `0.20261201.2` 公開後、`microdaw-ts` から `@kw4r3n/triad-sdl` を削除し `node_modules/@kw4r3n/triad-sdl` が存在しない状態で `triad run`・`triad build --target=node`・`triad build --target=browser` のすべてが通過することを確認済み。
 
 ### 1.4 `triad init` の生成物
 - `triad init --mcp` は既に `package.json` / `.npmrc` が存在するとスキップするため、`pnpm add` 後に実行すると `package.json` の `scripts` が追加されない（先発で `triad init` してから `pnpm add` するか、`--force` を付ける前提の設計）。また `tsconfig.json` の `include` が `["./*.ts", "./*.c.d.ts"]` 固定なため、ファイルをサブディレクトリ（例: `src/*.ts`）に分けたい場合は手動で `tsconfig.json` を書き換える必要がある。
@@ -122,7 +122,8 @@
 - **SMT 証明の実用価値**: `pitch.ts` の `gcdU64` のような境界条件の思い違いを Z3 が即座に反例モデル付きで指摘してくれた。
 
 ### 優先度付き改善候補（今回の実運用で得た知見）
-1. **[P0 / バグ修正・対応済み] `build-node.ts` / `build-browser.ts` の `@kw4r3n/triad-*` 解決起点**: `resolveBuiltTriadPackageEntry`（`build-common.ts`）+ `resolveExternalPackageEntry(..., fallbackFromDir)`（`pkg-resolve.ts`）で `args.resolveDir` 起点から探索し `rootDir` へフォールバックするよう修正済み。外部 pnpm プロジェクトでも `@kw4r3n/triad-audio` 等の間接依存 `@kw4r3n/triad-sdl` を正しく解決できる。
+1. **[P0 / バグ修正・対応 & 実地検証済み] `build-node.ts` / `build-browser.ts` の `@kw4r3n/triad-*` 解決起点**: `resolveBuiltTriadPackageEntry`（`build-common.ts`）+ `resolveExternalPackageEntry(..., fallbackFromDir)`（`pkg-resolve.ts`）で `args.resolveDir` 起点から探索し `rootDir` へフォールバックするよう修正済み。`0.20261201.2` で `@kw4r3n/triad-sdl` 直接依存なしの外部 pnpm 環境から通過を確認した。
 2. **[P1 / ドキュメント・対応済み] GitHub Packages 認証手順の追記**: `README.md` の外部導入節に `~/.npmrc` への `//npm.pkg.github.com/:_authToken=...`（`read:packages`）設定例と `triad init` の既存ファイルスキップ仕様を追記済み。
-3. **[P2 / ライブラリ拡張] `@kw4r3n/triad-sdl` のデスクトップ UI 基本機能**: ウィンドウリサイズ（`SDL_WINDOW_RESIZABLE` + `resize` イベント）、フォント描画/計測（`SDL3_ttf` またはテクスチャアトラス）、クリップボードを整備すれば、Browser ではなくネイティブデスクトップアプリとしての表現幅が大きく広がる。
-4. **[P2 / 言語・証明エルゴノミクス] 固定長インライン配列または構造化バッファの扱い改善**: `FixedArray<T, N>` 見送り後の代替として、`"use rt"` 内で複数 `Vec` の同一長不変条件や `OwnedStruct` 内固定容量バッファを簡潔に書けるイディオム（またはヘルパ）を `AI-GUIDE.md` に整理すると DSP 記述性が上がる。
+3. **[P1 / 仕様統一] `@kw4r3n/triad-display` の入力イベント正規化**: `web.ts` と `addon-c.ts` で `pointerDown.button`（`0` vs `1`）およびスペースキー名（`" "` vs `"Space"`）を統一する。
+4. **[P2 / ライブラリ拡張] `@kw4r3n/triad-sdl` のデスクトップ UI 基本機能**: ウィンドウリサイズ（`SDL_WINDOW_RESIZABLE` + `resize` イベント）、フォント描画/計測（`SDL3_ttf` またはテクスチャアトラス）、クリップボードを整備すれば、Browser ではなくネイティブデスクトップアプリとしての表現幅が大きく広がる。
+5. **[P2 / 言語・証明エルゴノミクス] 固定長インライン配列または構造化バッファの扱い改善**: `FixedArray<T, N>` 見送り後の代替として、`"use rt"` 内で複数 `Vec` の同一長不変条件や `OwnedStruct` 内固定容量バッファを簡潔に書けるイディオム（またはヘルパ）を `AI-GUIDE.md` に整理すると DSP 記述性が上がる。
