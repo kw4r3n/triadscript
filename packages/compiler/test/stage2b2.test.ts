@@ -1042,12 +1042,16 @@ export function calc(a: I32, b: I32, c: F32): I32 {
     mkdirSync(symBinDir);
     const symNode = join(symBinDir, "node");
     symlinkSync(process.execPath, symNode);
+    const symCSrcPath = join(dir, "sym_addon.c");
+    writeFileSync(symCSrcPath, cSrc, "utf8");
     const symOut = execFileSync(
       symNode,
       [
         "-e",
-        `import { buildAndLoadNativeAddon } from ${JSON.stringify(nativeModPath)};
-         const built = buildAndLoadNativeAddon(${JSON.stringify(cSrc)}, { cacheDir: ${JSON.stringify(join(dir, "cache-sym"))} });
+        `import { readFileSync } from "node:fs";
+         import { buildAndLoadNativeAddon } from ${JSON.stringify(nativeModPath)};
+         const cSrc = readFileSync(${JSON.stringify(symCSrcPath)}, "utf8");
+         const built = buildAndLoadNativeAddon(cSrc, { cacheDir: ${JSON.stringify(join(dir, "cache-sym"))} });
          console.log(built.addon.createInstance().calc(10, 3, 1.5));`,
       ],
       { encoding: "utf8" },

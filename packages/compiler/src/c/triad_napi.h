@@ -196,6 +196,21 @@ typedef struct TriadNapiCtx {
   bool env_tearing_down;
 } TriadNapiCtx;
 
+#ifndef TRIAD_NOINLINE
+#if defined(__GNUC__) || defined(__clang__)
+#define TRIAD_NOINLINE __attribute__((noinline))
+#else
+#define TRIAD_NOINLINE
+#endif
+#endif
+#ifndef TRIAD_UNLIKELY
+#if defined(__GNUC__) || defined(__clang__)
+#define TRIAD_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define TRIAD_UNLIKELY(x) (x)
+#endif
+#endif
+
 static TRIAD_NOINLINE TRIAD_UNUSED bool triad_napi_drain_trap_bus_slow(TriadNapiCtx *nctx) {
   TriadTrapBus *bus = nctx->trap_bus;
   uint32_t expected = 2u;

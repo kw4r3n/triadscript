@@ -875,13 +875,16 @@ class FnEmitter {
     fnByName: ReadonlyMap<string, IrFn>,
     reg: CTypeRegistry,
     mutate?: EmitCCoreMutateOptions,
+    cfnTargetNames?: ReadonlySet<string>,
   ) {
     this.fn = fn;
     this.fnByName = fnByName;
     this.reg = reg;
     this.mutate = mutate;
     this.fnId = mutate && !fn.unsafe ? (mutate.targetFnIds.get(fn.name) ?? -1) : -1;
-    this.isLeafInline = mutate === undefined && isPureSmallLeafFn(fn);
+    // Keep stack-limit/call-depth probes on cfn targets (may run on tight foreign C pthread stacks).
+    this.isLeafInline =
+      mutate === undefined && !cfnTargetNames?.has(fn.name) && isPureSmallLeafFn(fn);
     this.restrictSliceParams = computeRestrictSliceParams(fn);
     this.slotMap = new Map(fn.slots.map((s) => [s.id, s]));
     this.resourceSlotById = new Map((fn.resourceSlots ?? []).map((rs) => [rs.slot, rs]));
@@ -1816,7 +1819,7 @@ class FnEmitter {
         let slVar: string | undefined;
         if (restrictSlot !== undefined) {
           dataExpr = `__sp_${restrictSlot}`;
-          lenExpr = `__sl_${restrictSlot}`;
+          lenExpr = `__rsl_${restrictSlot}`;
         } else {
           const recv = this.emitSliceArg(e.target, e.isVec, out, indent);
           const u = unwrapBorrow(e.target.ty);
@@ -1870,7 +1873,7 @@ class FnEmitter {
           return this.reg.cZeroInit(e.ty);
         }
         if (e.prop === "length" && e.target.k === "var" && this.restrictSliceParams.has(e.target.slot)) {
-          return `__sl_${e.target.slot}`;
+          return `__rsl_${e.target.slot}`;
         }
         const u = unwrapBorrow(e.target.ty);
         if (u.k === "slice" || u.k === "arenaBuf") {
@@ -2676,7 +2679,7 @@ class FnEmitter {
             let slVar: string | undefined;
             if (restrictSlot !== undefined) {
               dataExpr = `__sp_${restrictSlot}`;
-              lenExpr = `__sl_${restrictSlot}`;
+              lenExpr = `__rsl_${restrictSlot}`;
             } else {
               const recv = this.emitSliceArg(s.target, s.isVec, out, innerIndent);
               const u = unwrapBorrow(s.target.ty);
@@ -2738,7 +2741,7 @@ class FnEmitter {
             const pfx = this.slicePrefix(s.target.ty);
             const sl =
               restrictSlot !== undefined
-                ? `((${this.reg.cValType(unwrapBorrow(s.target.ty))}){ __sp_${restrictSlot}, __sl_${restrictSlot} })`
+                ? `((${this.reg.cValType(unwrapBorrow(s.target.ty))}){ __sp_${restrictSlot}, __rsl_${restrictSlot} })`
                 : this.emitSliceArg(s.target, s.isVec, out, innerIndent);
             if (!this.canMutate() && isAllBitsZeroIrExpr(s.value)) {
               out.push(`${innerIndent}${pfx}_fill_zero(${sl});`);
@@ -3043,8 +3046,8 @@ class FnEmitter {
         const eType = this.reg.cValType(p.ty.inner.elem);
         const q = p.ty.k === "ref" ? "const " : "";
         out.push(`  ${q}${eType} *restrict __sp_${p.id} = s_${p.id}.data;`);
-        out.push(`  const uint32_t __sl_${p.id} = s_${p.id}.len;`);
-        out.push(`  (void)__sp_${p.id}; (void)__sl_${p.id};`);
+        out.push(`  const uint32_t __rsl_${p.id} = s_${p.id}.len;`);
+        out.push(`  (void)__sp_${p.id}; (void)__rsl_${p.id};`);
       }
     }
     if (hasRetVal) {
@@ -3208,10 +3211,11 @@ export function emitCCoreBundle(mod: IrModule, opts?: EmitCCoreOptions): Emitted
   const reg = opts?.registry ?? new CTypeRegistry();
   registerModuleTypes(mod, reg);
 
-  const fnByName = new Map<string, IrFn>(mod.fns.map((f) => [f.name, f]));
-  const emitters = mod.fns.map((fn) => new FnEmitter(fn, fnByName, reg, opts?.mutate));
-  const cIncludes = mod.cSpecs ? [...new Set(mod.cSpecs.map((s) => s.header))] : undefined;
   const cfnWrappers = mod.cfnWrappers ?? [];
+  const cfnTargetNames = new Set<string>(cfnWrappers.map((w) => w.irName));
+  const fnByName = new Map<string, IrFn>(mod.fns.map((f) => [f.name, f]));
+  const emitters = mod.fns.map((fn) => new FnEmitter(fn, fnByName, reg, opts?.mutate, cfnTargetNames));
+  const cIncludes = mod.cSpecs ? [...new Set(mod.cSpecs.map((s) => s.header))] : undefined;
 
   // Emit function definitions before assembling preamble so TRIAD_MUT_FN_COUNT / TRIAD_MUT_COUNT match emitted mutants.
   const fnDefs = emitters.map((em) => em.emitDefinition(linkage));
