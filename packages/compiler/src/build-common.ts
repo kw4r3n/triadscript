@@ -30,6 +30,7 @@ import {
   TypeFlags,
   createTsSession,
   getOwnerSymbol,
+  resolveExternalPackageEntry,
   resolveTriadCoreEntry,
   resolveTriadCoreInternalEntry,
   resolveTriadStdEntry,
@@ -325,8 +326,6 @@ export function emitBuildManagedGraph(params: {
       resolveImport(spec, fromFile) {
         if (spec === "@triad/core") return "@triad/core";
         if (spec === "@triad/core/internal") return "@triad/core/internal";
-        if (spec === "@triad/std") return "@triad/std";
-        if (spec === "@triad/std/node") return "@triad/std/node";
         const local = resolveLocalSpecifier(spec, fromFile);
         if (local) {
           if (local.kind === "local-ts") {
@@ -334,6 +333,13 @@ export function emitBuildManagedGraph(params: {
             return relSpecByFile.get(targetGraphFile);
           }
           return local.path;
+        }
+        const extResolved = resolveExternalPackageEntry(spec, dirname(resolve(fromFile)), "runtime");
+        if (extResolved) {
+          const targetGraphFile = canonicalToGraph.get(extResolved);
+          if (targetGraphFile) {
+            return relSpecByFile.get(targetGraphFile);
+          }
         }
         return spec;
       },

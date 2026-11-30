@@ -276,10 +276,16 @@ export {
   BUNDLED_STD_NODE_TYPES,
   hasInstalledTriadCore,
   hasInstalledTriadStd,
+  listBundledTriadTypePaths,
+  parseBarePackageSpecifier,
+  resolveExternalPackageEntry,
+  resolvePackageEntryFile,
+  resolvePackageTypesEntryFile,
   resolveTriadCoreEntry,
   resolveTriadCoreInternalEntry,
   resolveTriadStdEntry,
   resolveTriadStdNodeEntry,
+  tsFileContainsStrictOrRtDirective,
 } from "./pkg-resolve.ts";
 export {
   SyntaxKind,

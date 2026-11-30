@@ -1,17 +1,19 @@
 // Shared temporary runtime staging, native/Wasm/mutate bridge module generation,
 // and worker-thread channel management used by `test-runner.ts` and `mutate.ts`.
 import { existsSync, writeFileSync } from "node:fs";
-import { extname, join } from "node:path";
+import { basename, dirname, extname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 import { build, buildSync } from "esbuild";
 import { isTriadTsFile } from "./ast-utils.ts";
 import {
   isInsideNodeModules,
+  resolveExternalPackageEntry,
   resolveTriadCoreEntry,
   resolveTriadCoreInternalEntry,
   resolveTriadStdEntry,
   resolveTriadStdNodeEntry,
+  safeRealpath,
 } from "./ts-host.ts";
 
 const TEST_BRIDGE_EXPORTS: readonly [string, string][] = [
@@ -380,6 +382,169 @@ export async function bundleTempCoreSibling(
   return outPath;
 }
 
+export interface TempTriadModuleResolver {
+  readonly coreUrl: string;
+  readonly coreInternalUrl: string;
+  readonly stdUrl: string;
+  readonly stdNodeUrl: string;
+  readonly resolveEntryUrl: (entryPath: string, hintName?: string, explicitOutName?: string) => string;
+  readonly resolveSpecifierUrl: (spec: string, fromDir: string) => string | undefined;
+}
+
+/**
+ * Creates a per-`tmpDir` cached transpiler/resolver for managed `@triad/*` `.ts` entries.
+ * Rewrites internal `@triad/*` imports via an esbuild plugin using `resolveExternalPackageEntry`.
+ */
+export function createTempTriadModuleResolver(params: {
+  readonly tmpDir: string;
+  readonly baseDir: string;
+  readonly coreUrl?: string;
+  readonly coreInternalUrl?: string;
+  readonly stdUrl?: string;
+  readonly stdNodeUrl?: string;
+}): TempTriadModuleResolver {
+  const { tmpDir, baseDir } = params;
+  const coreEntry = safeRealpath(resolveTriadCoreEntry(baseDir));
+  const coreInternalEntry = safeRealpath(resolveTriadCoreInternalEntry(baseDir));
+  const stdEntry = safeRealpath(resolveTriadStdEntry(baseDir));
+  const stdNodeEntry = safeRealpath(resolveTriadStdNodeEntry(baseDir));
+
+  // Node forbids native TS type stripping under node_modules; transpile .ts entries into tmpDir.
+  const coreUrl =
+    params.coreUrl ?? transpileIfNodeModulesTs(coreEntry, "__triad_core.mjs", "node", tmpDir);
+  const coreInternalUrl =
+    params.coreInternalUrl ??
+    transpileIfNodeModulesTs(coreInternalEntry, "__triad_core_internal.mjs", "node", tmpDir);
+
+  const tmpDirUrl = pathToFileURL(safeRealpath(tmpDir)).href;
+  const forceTranspileExternalTriad =
+    coreUrl.startsWith(tmpDirUrl) || coreInternalUrl.startsWith(tmpDirUrl);
+
+  const cache = new Map<string, string>();
+  cache.set(coreEntry, coreUrl);
+  cache.set(coreInternalEntry, coreInternalUrl);
+
+  let pkgSeq = 0;
+
+  const resolveEntryUrl = (
+    entryPath: string,
+    hintName?: string,
+    explicitOutName?: string,
+  ): string => {
+    const canon = safeRealpath(entryPath);
+    const hit = cache.get(canon);
+    if (hit !== undefined) return hit;
+
+    if (!existsSync(canon) || !isTriadTsFile(canon)) {
+      const directUrl = pathToFileURL(canon).href;
+      cache.set(canon, directUrl);
+      return directUrl;
+    }
+
+    if (!isInsideNodeModules(canon) && !forceTranspileExternalTriad) {
+      const directUrl = pathToFileURL(canon).href;
+      cache.set(canon, directUrl);
+      return directUrl;
+    }
+
+    const stem = (hintName ?? basename(canon, ".ts")).replace(/[^a-zA-Z0-9._-]/g, "_");
+    const outFileName = explicitOutName ?? `__triad_pkg_${pkgSeq++}_${stem}.mjs`;
+    const outPath = join(tmpDir, outFileName);
+    const outUrl = pathToFileURL(outPath).href;
+    cache.set(canon, outUrl);
+
+    const built = buildSync({
+      entryPoints: [canon],
+      bundle: true,
+      format: "esm",
+      target: "es2024",
+      platform: "node",
+      packages: "external",
+      metafile: true,
+      write: false,
+      logLevel: "silent",
+    });
+    const canonDir = dirname(canon);
+    const mappedTriadSpecs = new Map<string, string>();
+    for (const outMeta of Object.values(built.metafile.outputs)) {
+      for (const imp of outMeta.imports) {
+        if (!imp.external || !imp.path.startsWith("@triad/") || mappedTriadSpecs.has(imp.path)) {
+          continue;
+        }
+        if (imp.path === "@triad/core") {
+          mappedTriadSpecs.set(imp.path, coreUrl);
+        } else if (imp.path === "@triad/core/internal") {
+          mappedTriadSpecs.set(imp.path, coreInternalUrl);
+        } else {
+          const depEntry = resolveExternalPackageEntry(imp.path, canonDir, "runtime");
+          if (depEntry && existsSync(depEntry)) {
+            mappedTriadSpecs.set(imp.path, resolveEntryUrl(depEntry, imp.path));
+          }
+        }
+      }
+    }
+    let code = built.outputFiles[0]!.text;
+    if (mappedTriadSpecs.size > 0) {
+      code = code.replace(
+        /^((?:import|export)\b[^;"']*?\bfrom\s*|import\s*)(["'])([^"']+)\2|(\bimport\s*\(\s*)(["'])([^"']+)\5/gm,
+        (
+          full,
+          sPrefix: string | undefined,
+          sQuote: string | undefined,
+          sSpec: string | undefined,
+          dPrefix: string | undefined,
+          dQuote: string | undefined,
+          dSpec: string | undefined,
+        ) => {
+          const spec = sSpec ?? dSpec;
+          if (spec === undefined) return full;
+          const mapped = mappedTriadSpecs.get(spec);
+          if (mapped === undefined) return full;
+          return sPrefix !== undefined
+            ? `${sPrefix}${sQuote}${mapped}${sQuote}`
+            : `${dPrefix}${dQuote}${mapped}${dQuote}`;
+        },
+      );
+    }
+    writeFileSync(outPath, code, "utf8");
+    return outUrl;
+  };
+
+  const stdUrl =
+    params.stdUrl ??
+    (existsSync(stdEntry)
+      ? resolveEntryUrl(stdEntry, "@triad/std", "__triad_std.mjs")
+      : pathToFileURL(stdEntry).href);
+  cache.set(stdEntry, stdUrl);
+
+  const stdNodeUrl =
+    params.stdNodeUrl ??
+    (existsSync(stdNodeEntry)
+      ? resolveEntryUrl(stdNodeEntry, "@triad/std/node", "__triad_std_node.mjs")
+      : pathToFileURL(stdNodeEntry).href);
+  cache.set(stdNodeEntry, stdNodeUrl);
+
+  const resolveSpecifierUrl = (spec: string, fromDir: string): string | undefined => {
+    if (spec === "@triad/core") return coreUrl;
+    if (spec === "@triad/core/internal") return coreInternalUrl;
+    if (spec === "@triad/std") return stdUrl;
+    if (spec === "@triad/std/node") return stdNodeUrl;
+    if (!spec.startsWith("@triad/")) return undefined;
+    const entryPath = resolveExternalPackageEntry(spec, fromDir, "runtime");
+    if (!entryPath || !existsSync(entryPath)) return undefined;
+    return resolveEntryUrl(entryPath, spec);
+  };
+
+  return {
+    coreUrl,
+    coreInternalUrl,
+    stdUrl,
+    stdNodeUrl,
+    resolveEntryUrl,
+    resolveSpecifierUrl,
+  };
+}
+
 /** Stages `@triad/core`, `@triad/core/internal`, `@triad/std`, and `@triad/std/node` entry URLs for temporary worker execution. */
 export function prepareTempCoreModules(
   baseDir: string,
@@ -390,30 +555,13 @@ export function prepareTempCoreModules(
   readonly stdUrl: string;
   readonly stdNodeUrl: string;
 } {
-  const coreEntry = resolveTriadCoreEntry(baseDir);
-  const coreInternalEntry = resolveTriadCoreInternalEntry(baseDir);
-  const stdEntry = resolveTriadStdEntry(baseDir);
-  const stdNodeEntry = resolveTriadStdNodeEntry(baseDir);
-  // Node forbids native TS type stripping under node_modules; transpile .ts entries into tmpDir.
-  const coreUrl = transpileIfNodeModulesTs(coreEntry, "__triad_core.mjs", "node", tmpDir);
-  const coreInternalUrl = transpileIfNodeModulesTs(
-    coreInternalEntry,
-    "__triad_core_internal.mjs",
-    "node",
-    tmpDir,
-  );
-  const stdUrl = existsSync(stdEntry)
-    ? transpileIfNodeModulesTs(stdEntry, "__triad_std.mjs", "node", tmpDir, {
-        "@triad/core": coreUrl,
-      })
-    : pathToFileURL(stdEntry).href;
-  const stdNodeUrl = existsSync(stdNodeEntry)
-    ? transpileIfNodeModulesTs(stdNodeEntry, "__triad_std_node.mjs", "node", tmpDir, {
-        "@triad/core": coreUrl,
-        "@triad/std": stdUrl,
-      })
-    : pathToFileURL(stdNodeEntry).href;
-  return { coreUrl, coreInternalUrl, stdUrl, stdNodeUrl };
+  const resolver = createTempTriadModuleResolver({ tmpDir, baseDir });
+  return {
+    coreUrl: resolver.coreUrl,
+    coreInternalUrl: resolver.coreInternalUrl,
+    stdUrl: resolver.stdUrl,
+    stdNodeUrl: resolver.stdNodeUrl,
+  };
 }
 
 export interface WorkerChannel<TReply, TCmd = never> {
