@@ -4,7 +4,6 @@ import { MAX_MONO_DEPTH, getStaticPropName } from "./strict-context.ts";
 import {
   BOOL_T,
   F64_T,
-  NULL_T,
   NUM_TYPE_SET,
   UNDEF_T,
   isBorrowStrictType,
@@ -171,19 +170,19 @@ export function resolveBasicScalarOrLiteralTypeNode(
   node: ts.TypeNode,
 ):
   | { readonly ok: true; readonly ty: StrictType }
-  | { readonly ok: false; readonly reason: "unsupported-literal" | "not-basic" } {
+  | { readonly ok: false; readonly reason: "null-type" | "unsupported-literal" | "not-basic" } {
   switch (node.kind) {
     case SyntaxKind.NumberKeyword:
       return { ok: true, ty: F64_T };
     case SyntaxKind.BooleanKeyword:
       return { ok: true, ty: BOOL_T };
     case SyntaxKind.NullKeyword:
-      return { ok: true, ty: NULL_T };
+      return { ok: false, reason: "null-type" };
     case SyntaxKind.UndefinedKeyword:
       return { ok: true, ty: UNDEF_T };
     case SyntaxKind.LiteralType: {
       const lit = (node as ts.LiteralTypeNode).literal;
-      if (lit.kind === SyntaxKind.NullKeyword) return { ok: true, ty: NULL_T };
+      if (lit.kind === SyntaxKind.NullKeyword) return { ok: false, reason: "null-type" };
       if (lit.kind === SyntaxKind.StringLiteral || lit.kind === SyntaxKind.NoSubstitutionTemplateLiteral) {
         return { ok: true, ty: strLitT((lit as ts.StringLiteral).text) };
       }
@@ -199,7 +198,7 @@ export function resolveCoreNumTypeName(name: string): StrictType | undefined {
   return NUM_TYPE_SET.has(name) ? numT(name as NumType) : undefined;
 }
 
-/** True iff `t` is valid as the inner type of `T | null` or `T | undefined` in strict/rt. */
+/** True iff `t` is valid as the inner type of `T | undefined` in strict/rt. */
 export function isValidStrictOptionInner(t: StrictType): boolean {
   return (
     !isBorrowStrictType(t) &&
@@ -210,12 +209,11 @@ export function isValidStrictOptionInner(t: StrictType): boolean {
     t.k !== "ctype" &&
     t.k !== "fn" &&
     t.k !== "void" &&
-    t.k !== "null" &&
     t.k !== "undefined"
   );
 }
 
-/** True iff `t` is a Copy native inner type valid inside `T | null` or `T | undefined` for `GenDesc`. */
+/** True iff `t` is a Copy native inner type valid inside `T | undefined` for `GenDesc`. */
 export function isValidNativeCopyOptionInner(t: StrictType): boolean {
   return isValidStrictOptionInner(t) && t.k !== "never" && t.k !== "error" && isCopyStrictType(t);
 }

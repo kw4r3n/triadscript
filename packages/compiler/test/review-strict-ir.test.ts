@@ -673,12 +673,12 @@ function useI32(v: I32): I32 {
 
 export function forContinueMut(flag: boolean): I32 {
   "use rt";
-  let x: I32 | null = i32(5);
+  let x: I32 | undefined = i32(5);
   let bodyVal: I32 = i32(0);
   let incVal: I32 = i32(0);
-  for (; x !== null; x = (incVal = x ?? i32(99)) >= i32(-1) ? null : null) {
+  for (; x !== undefined; x = (incVal = x ?? i32(99)) >= i32(-1) ? undefined : undefined) {
     if (flag) {
-      x = null;
+      x = undefined;
       continue;
     }
     bodyVal = useI32(x); // intra-body still narrowed to i32
@@ -688,13 +688,13 @@ export function forContinueMut(flag: boolean): I32 {
 
 export function switchBreakMut(k: I32, flag: boolean): I32 {
   "use rt";
-  let x: I32 | null = i32(10);
-  if (x === null) return i32(-1);
+  let x: I32 | undefined = i32(10);
+  if (x === undefined) return i32(-1);
   let bodySum: I32 = i32(0);
   switch (k) {
     case i32(1):
       if (flag) {
-        x = null;
+        x = undefined;
         break;
       }
       bodySum = useI32(x); // intra-case still narrowed to i32
@@ -707,11 +707,11 @@ export function switchBreakMut(k: I32, flag: boolean): I32 {
 
 export function returnBranchKeepsIncNarrow(flag: boolean): I32 {
   "use rt";
-  let x: I32 | null = i32(3);
+  let x: I32 | undefined = i32(3);
   let out: I32 = i32(0);
-  for (; x !== null; x = (out = x + i32(1)) >= i32(0) ? null : null) {
+  for (; x !== undefined; x = (out = x + i32(1)) >= i32(0) ? undefined : undefined) {
     if (flag) {
-      x = null;
+      x = undefined;
       return i32(42);
     }
   }
@@ -1150,7 +1150,7 @@ type Ev = EvAB | EvC;
 
 const OPT_REC: { readonly opt: I32 | undefined } = { opt: 9 };
 
-export function tier2LowerOk(x: I32, a: I32 | undefined, c: I32 | null, sub: EvAB): I32 {
+export function tier2LowerOk(x: I32, a: I32 | undefined, c: I32 | undefined, sub: EvAB): I32 {
   "use rt";
   const widened: Ev = sub;
   const optMatch: I32 = a === c ? 1 : 0;

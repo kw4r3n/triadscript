@@ -694,7 +694,7 @@ export function collectManagedMutationPlan(params: {
                     borrowFlags = strictParamIsBorrow.get((callee as ts.Identifier).text);
                   } else if (callee.kind === SyntaxKind.PropertyAccessExpression) {
                     const pa = callee as ts.PropertyAccessExpression;
-                    if (pa.name.text === "close" || pa.name.text === "free") {
+                    if (pa.name.text === "close") {
                       ownedCheckNodes.push(pa.expression);
                       qType(pa.expression);
                     }

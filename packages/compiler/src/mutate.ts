@@ -259,8 +259,6 @@ function strictTypeToGenDesc(
       return { k: "num", t: ty.name as GenNumType };
     case "bool":
       return { k: "bool" };
-    case "null":
-      return { k: "null" };
     case "undefined":
     case "void":
       return { k: "undef" };
@@ -271,7 +269,7 @@ function strictTypeToGenDesc(
     case "option": {
       const inner = strictTypeToGenDesc(ty.inner, nativeTypes, false);
       if (!inner) return undefined;
-      return { k: "opt", nullish: ty.nullish, of: inner };
+      return { k: "opt", nullish: "undefined", of: inner };
     }
     case "result": {
       const branches: GenDesc[] = [];

@@ -18,7 +18,6 @@ import {
 import { MAX_MONO_DEPTH, RESERVED_OWNED_STRUCT_PROPS } from "./strict-context.ts";
 import {
   NEVER_T,
-  NULL_T,
   UNDEF_T,
   VOID_T,
   canonicalStrictTypeKey,
@@ -710,6 +709,10 @@ export function resolveGenDescFromTypeNode(
         }
         const basic = resolveBasicScalarOrLiteralTypeNode(node);
         if (!basic.ok) {
+          if (basic.reason === "null-type") {
+            if (st.mode === "managed") return { ok: true, desc: { k: "null" } };
+            return fail("'null' is not allowed in strict/rt; use 'undefined'");
+          }
           return fail("only string and null literal types are supported by 't.forAll'");
         }
         const ty = basic.ty;
@@ -718,11 +721,9 @@ export function resolveGenDescFromTypeNode(
             ? { k: "num", t: ty.name as GenNumType }
             : ty.k === "bool"
               ? { k: "bool" }
-              : ty.k === "null"
-                ? { k: "null" }
-                : ty.k === "undefined"
-                  ? { k: "undef" }
-                  : { k: "lit", v: [(ty as Extract<StrictType, { readonly k: "strLit" }>).value] };
+              : ty.k === "undefined"
+                ? { k: "undef" }
+                : { k: "lit", v: [(ty as Extract<StrictType, { readonly k: "strLit" }>).value] };
         return { ok: true, desc, strictTy: ty };
       }
 
@@ -840,33 +841,24 @@ export function resolveGenDescFromTypeNode(
             pushNative(mr.desc, mr.strictTy);
           }
           if (items.length === 0) return fail("uninhabited union cannot be generated");
-          const hasNull = items.some((x) => x.strictTy.k === "null");
           const hasUndef = items.some((x) => x.strictTy.k === "undefined");
-          if (hasNull && hasUndef) {
-            return fail("cannot mix 'null' and 'undefined' in a native union");
-          }
-          const nonNullish = items.filter(
-            (x) => x.strictTy.k !== "null" && x.strictTy.k !== "undefined",
-          );
-          if (hasNull || hasUndef) {
-            const nullish: "null" | "undefined" = hasNull ? "null" : "undefined";
-            if (nonNullish.length === 0) {
-              return hasNull
-                ? { ok: true, desc: { k: "null" }, strictTy: NULL_T }
-                : { ok: true, desc: { k: "undef" }, strictTy: UNDEF_T };
+          const nonUndef = items.filter((x) => x.strictTy.k !== "undefined");
+          if (hasUndef) {
+            if (nonUndef.length === 0) {
+              return { ok: true, desc: { k: "undef" }, strictTy: UNDEF_T };
             }
-            const inner = combineNativeNonNullish(nonNullish);
+            const inner = combineNativeNonNullish(nonUndef);
             if (!inner.ok) return inner;
             if (!inner.strictTy || !isValidNativeCopyOptionInner(inner.strictTy)) {
               return fail("invalid native option union inner type");
             }
             return {
               ok: true,
-              desc: { k: "opt", nullish, of: inner.desc },
-              strictTy: optionT(inner.strictTy, nullish),
+              desc: { k: "opt", nullish: "undefined", of: inner.desc },
+              strictTy: optionT(inner.strictTy),
             };
           }
-          return combineNativeNonNullish(nonNullish);
+          return combineNativeNonNullish(nonUndef);
         }
 
         // Managed union: flatten nested unions/opts, merge string literals, extract single nullish into `opt`.

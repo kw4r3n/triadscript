@@ -1334,7 +1334,7 @@ export function touchBox(b: Align32Box): I32 {
     const viewFn = reg.arenaViewFnName(align32Ty);
     const dropArenaFn = reg.dropFnName({ k: "arena" })!;
     const sliceTyName = reg.cValType(sliceT(align32Ty));
-    const optBufTyName = reg.cValType(optionT(arenaBufT(align32Ty), "undefined"));
+    const optBufTyName = reg.cValType(optionT(arenaBufT(align32Ty)));
     const coreAlignC = emitCCore(
       {
         fns: [],

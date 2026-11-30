@@ -147,7 +147,6 @@ export function fmod32(a: F32, b: F32): F32 { "use rt"; return a % b; }
 export function echoBool(b: boolean): boolean { "use rt"; return !b; }
 export function echoMode(m: Mode): Mode { "use rt"; return m === "fast" ? "safe" : "fast"; }
 export function optUndef(x: i32 | undefined): i32 | undefined { "use rt"; return x === undefined ? undefined : x + 1; }
-export function optNull(x: i32 | null): i32 | null { "use rt"; return x === null ? null : x + 2; }
 export function echoPt(p: Pt): Pt { "use rt"; return { x: p.x + 1, y: p.y + f32(0.5) }; }
 export function echoEv(e: Ev): Ev {
   "use rt";
@@ -479,10 +478,10 @@ export function takeResultAndPt(r: Result<Vec<I32>, I32>, p: Pt): I32 {
 export function makeU32Vec(alloc: Alloc): Vec<u32> { "use owned"; return Vec.filled<u32>(alloc, 3, 1); }
 export function makeColorVec(alloc: Alloc): Vec<Color> { "use owned"; return Vec.filled<Color>(alloc, 3, "red"); }
 export function readColorSlice(s: Ref<Slice<Color>>): Color { "use rt"; return s.get(0); }
-export function makeNullOptVec(alloc: Alloc): Vec<I32 | null> {
+export function makeU32OptVec(alloc: Alloc): Vec<u32 | undefined> {
   "use owned";
-  const v = Vec.create<I32 | null>(alloc, 2);
-  v.push(null);
+  const v = Vec.create<u32 | undefined>(alloc, 2);
+  v.push(undefined);
   return v;
 }
 export function readUndefOptVec(v: Ref<Vec<I32 | undefined>>): usize { "use rt"; return v.length; }

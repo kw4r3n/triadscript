@@ -42,7 +42,6 @@ import {
   FFI_T,
   I64_MAX,
   NEVER_T,
-  NULL_T,
   NUM_TYPE_SET,
   UNDEF_T,
   VOID_T,
@@ -213,7 +212,7 @@ function combineNonNullishUnion(
   ctx.emitStrict(
     "E4002",
     reportNode,
-    "Unsupported union in strict/rt; use Result<T, E>, T | undefined, T | null, string literal unions, or kind-discriminated tagged unions",
+    "Unsupported union in strict/rt; use Result<T, E>, T | undefined, string literal unions, or kind-discriminated tagged unions",
   );
   return ERR_T;
 }
@@ -674,6 +673,10 @@ export function resolveTypeNode(
   const rNode = getSourceFileOf(node) === ctx.sf ? node : tctx.reportNode;
   const basic = resolveBasicScalarOrLiteralTypeNode(node);
   if (basic.ok) return basic.ty;
+  if (basic.reason === "null-type") {
+    ctx.emitStrict("E4002", rNode, "'null' is not allowed in strict/rt; use 'undefined'");
+    return ERR_T;
+  }
   if (basic.reason === "unsupported-literal") {
     ctx.emitStrict("E4002", rNode, "Unsupported literal type in strict/rt");
     return ERR_T;
@@ -829,29 +832,23 @@ export function resolveTypeNode(
         if (mt.k === "error") return ERR_T;
         flatten(mt);
       }
-      const hasNull = resolved.some((m) => m.k === "null");
       const hasUndef = resolved.some((m) => m.k === "undefined");
-      if (hasNull && hasUndef) {
-        ctx.emitStrict("E4002", rNode, "Cannot mix 'null' and 'undefined' in the same strict/rt union");
-        return ERR_T;
-      }
-      const nonNullish = resolved.filter((m) => m.k !== "null" && m.k !== "undefined");
-      if (hasNull || hasUndef) {
-        const nullish: "null" | "undefined" = hasNull ? "null" : "undefined";
-        if (nonNullish.length === 0) return hasNull ? NULL_T : UNDEF_T;
-        const inner = combineNonNullishUnion(ctx, nonNullish, rNode);
+      const nonUndef = resolved.filter((m) => m.k !== "undefined");
+      if (hasUndef) {
+        if (nonUndef.length === 0) return UNDEF_T;
+        const inner = combineNonNullishUnion(ctx, nonUndef, rNode);
         if (inner.k === "error") return ERR_T;
         if (!isValidStrictOptionInner(inner)) {
           ctx.emitStrict(
             "E4002",
             rNode,
-            `Cannot form option type '${formatStrictType(inner)} | ${nullish}' in strict/rt`,
+            `Cannot form option type '${formatStrictType(inner)} | undefined' in strict/rt`,
           );
           return ERR_T;
         }
-        return optionT(inner, nullish);
+        return optionT(inner);
       }
-      return combineNonNullishUnion(ctx, nonNullish, rNode);
+      return combineNonNullishUnion(ctx, nonUndef, rNode);
     }
     case SyntaxKind.TypeReference:
       return resolveTypeRef(ctx, node as ts.TypeReferenceNode, tctx, rNode);
@@ -1082,9 +1079,6 @@ export function evaluateConstExprAst(
 
   if (inner.kind === SyntaxKind.TrueKeyword || inner.kind === SyntaxKind.FalseKeyword) {
     return { k: "lit", ty: BOOL_T, value: inner.kind === SyntaxKind.TrueKeyword };
-  }
-  if (inner.kind === SyntaxKind.NullKeyword) {
-    return { k: "lit", ty: NULL_T, value: null };
   }
   if (inner.kind === SyntaxKind.StringLiteral || inner.kind === SyntaxKind.NoSubstitutionTemplateLiteral) {
     const text = (inner as ts.StringLiteral).text;

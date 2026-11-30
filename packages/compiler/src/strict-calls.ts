@@ -739,7 +739,6 @@ function checkCoreStaticMethodCall(
         target.k === "ctype" ||
         target.k === "ptr" ||
         (isCopyStrictType(target) &&
-          target.k !== "null" &&
           target.k !== "undefined" &&
           target.k !== "never");
       if (!okSize) {
@@ -1206,15 +1205,15 @@ function checkContainerMethodCall(
         return VOID_T;
       }
       if (methodName === "pop") {
-        if (elem.k === "option" || elem.k === "null" || elem.k === "undefined") {
+        if (elem.k === "option" || elem.k === "undefined") {
           env.ctx.emitStrict(
             "E4002",
             errSite(env, call),
-            `'Vec<${formatStrictType(elem)}>.pop()' is forbidden because the element type is already optional/nullish`,
+            `'Vec<${formatStrictType(elem)}>.pop()' is forbidden because the element type is already optional`,
           );
           return ERR_T;
         }
-        return optionT(elem, "undefined");
+        return optionT(elem);
       }
       if (methodName === "swapRemove") {
         if (call.arguments[0]) {
@@ -1258,7 +1257,7 @@ function checkContainerMethodCall(
         const vt = ops.checkExpr(env, call.arguments[0], elem);
         checkAssignCompat(env, vt, elem, call.arguments[0], "'Pool.insert' value");
       }
-      return optionT(hTy, "undefined");
+      return optionT(hTy);
     }
     if (methodName === "get") {
       if (call.arguments[0]) {
@@ -1293,13 +1292,13 @@ function checkContainerMethodCall(
       return BOOL_T;
     }
     if (methodName === "clear") return VOID_T;
-    if (methodName === "firstHandle") return optionT(hTy, "undefined");
+    if (methodName === "firstHandle") return optionT(hTy);
     if (methodName === "nextHandle") {
       if (call.arguments[0]) {
         const ht = ops.checkExpr(env, call.arguments[0], hTy);
         checkAssignCompat(env, ht, hTy, call.arguments[0], "'Pool.nextHandle' handle");
       }
-      return optionT(hTy, "undefined");
+      return optionT(hTy);
     }
   }
 
@@ -1328,7 +1327,7 @@ function checkContainerMethodCall(
         );
         return ERR_T;
       }
-      return elem.k === "error" ? ERR_T : optionT(arenaBufT(elem), "undefined");
+      return elem.k === "error" ? ERR_T : optionT(arenaBufT(elem));
     }
     if (methodName === "view") {
       const arg = call.arguments[0];
@@ -1340,7 +1339,7 @@ function checkContainerMethodCall(
       }
       return elem.k === "error" ? ERR_T : sliceT(elem);
     }
-    if (methodName === "mark") return optionT(ARENA_MARK_T, "undefined");
+    if (methodName === "mark") return optionT(ARENA_MARK_T);
     if (methodName === "rewind") {
       if (call.arguments[0]) {
         const mt = ops.checkExpr(env, call.arguments[0], ARENA_MARK_T);
@@ -1364,15 +1363,15 @@ function checkContainerMethodCall(
   if (unwrapped.k === "ringRx") {
     if (methodName === "pop") {
       const elem = unwrapped.elem;
-      if (elem.k === "option" || elem.k === "null" || elem.k === "undefined") {
+      if (elem.k === "option" || elem.k === "undefined") {
         env.ctx.emitStrict(
           "E4002",
           errSite(env, call),
-          `'RingRx<${formatStrictType(elem)}>.pop()' is forbidden because the element type is already optional/nullish`,
+          `'RingRx<${formatStrictType(elem)}>.pop()' is forbidden because the element type is already optional`,
         );
         return ERR_T;
       }
-      return optionT(elem, "undefined");
+      return optionT(elem);
     }
   }
 
@@ -1409,7 +1408,6 @@ function checkContainerMethodCall(
     const isReadablePointee =
       target.k === "cstruct" ||
       (isCopyStrictType(target) &&
-        target.k !== "null" &&
         target.k !== "undefined" &&
         target.k !== "never");
     if (methodName === "read") {

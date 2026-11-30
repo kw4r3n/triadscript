@@ -470,7 +470,7 @@ import type { i32, i64 } from "@triad/core";
 export function optCmp(
   a: i32 | undefined,
   b: i32 | undefined,
-  c: i32 | null,
+  c: i32 | undefined,
   big: i64 | undefined,
 ): boolean {
   "use rt";
@@ -873,9 +873,9 @@ function makeOptVec(alloc: Alloc): Vec<i32 | undefined> {
   return Vec.create<i32 | undefined>(alloc, 4);
 }
 
-function makeNullVec(alloc: Alloc): Vec<i32 | null> {
+function makeF32OptVec(alloc: Alloc): Vec<f32 | undefined> {
   "use owned";
-  return Vec.create<i32 | null>(alloc, 4);
+  return Vec.create<f32 | undefined>(alloc, 4);
 }
 
 function makeVec(alloc: Alloc): Vec<f32> {
@@ -899,9 +899,9 @@ export function badManagedRules(alloc: Alloc, buf: ArenaBuf<f32>): Vec<f32> {
 
   // E4002: Vec<Option>.pop() in managed
   using ov = makeOptVec(alloc);
-  using nv = makeNullVec(alloc);
+  using fv = makeF32OptVec(alloc);
   const p1 = ov.pop();
-  const p2 = nv.pop();
+  const p2 = fv.pop();
   const { pop } = ov;
   void p1; void p2; void pop;
 
@@ -944,7 +944,7 @@ export function okEqAndLoops(
   b2: ArenaBuf<f32>,
   optVec: Vec<f32> | undefined,
   optPt: Pt | undefined,
-  optRes: Result<i32, i32> | null,
+  optRes: Result<i32, i32> | undefined,
   optEv: Ev | undefined,
 ): boolean {
   "use owned";
@@ -954,9 +954,9 @@ export function okEqAndLoops(
   ov.push(undefined);
   const v0 = ov.get(0);
 
-  // Allowed: Handle/ArenaBuf equality + nullish checks on ANY Option
+  // Allowed: Handle/ArenaBuf equality + undefined checks on ANY Option
   const ok1 = h1 === h2 || b1 !== b2 || v0 === 1;
-  const ok2 = optVec !== undefined && optPt === undefined && optRes === null && optEv !== undefined;
+  const ok2 = optVec !== undefined && optPt === undefined && optRes === undefined && optEv !== undefined;
 
   // Elevated IR loop invariants on while, for, and do-while (including condPre)
   let i: usize = 0;
@@ -1043,9 +1043,9 @@ export function badEqAndPop(
   const c6 = genEq<Pt>(p1, p2);
 
   const ov = Vec.create<i32 | undefined>(alloc, 2);
-  const nv = Vec.create<i32 | null>(alloc, 2);
+  const fv = Vec.create<f32 | undefined>(alloc, 2);
   const x = ov.pop();
-  const y = nv.pop();
+  const y = fv.pop();
   const z = genPop<i32 | undefined>(ov);
   void x; void y; void z;
   return c1 || c2 || c3 || c4 || c5 || c6;

@@ -274,8 +274,8 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     "E4002",
     "P2",
     "Non-Native value in strict/rt layer",
-    "Managed-only types (GC arrays, Map, Set, classes, closures) cannot be used in 'strict' or 'rt' code.",
-    "Use Native types (i8..f64, i64/u64, boolean, OwnedStruct, Vec, Slice, Pool, Arena, Result).",
+    "Managed-only types (GC arrays, Map, Set, classes, closures, null) cannot be used in 'strict' or 'rt' code.",
+    "Use Native types (i8..f64, i64/u64, boolean, undefined, OwnedStruct, Vec, Slice, Pool, Arena, Result).",
   ),
   e(
     "E4003",

@@ -970,11 +970,11 @@ import {
 export function nonOptionNullishCoalesce(hasOpt: boolean): I32 {
   "use owned";
   const opt: I32 | undefined = hasOpt ? i32(20) : undefined;
-  const optNull: I32 | null = hasOpt ? i32(30) : null;
+  const optAlt: I32 | undefined = hasOpt ? i32(30) : undefined;
   const a: I32 = i32(5) ?? i32(99);
   let b: I32 = 0;
-  if (optNull === null) {
-    b = optNull ?? i32(7);
+  if (optAlt === undefined) {
+    b = optAlt ?? i32(7);
   } else {
     b = i32(7);
   }
@@ -1004,13 +1004,13 @@ function narrowedUndefInner(x: I32 | undefined): undefined {
   return undefined;
 }
 
-function narrowedNullInner(y: I32 | null): null {
+function narrowedUndefVarInner(y: I32 | undefined): undefined {
   "use rt";
-  if (y === null) {
-    const n: null = y;
+  if (y === undefined) {
+    const n: undefined = y;
     return n;
   }
-  return null;
+  return undefined;
 }
 
 function narrowedOwnedInner(v: Vec<f32> | undefined): undefined {
@@ -1023,8 +1023,8 @@ export function testNarrowedNullish(alloc: Alloc): I32 {
   "use owned";
   const u1: undefined = narrowedUndefInner(undefined);
   const u2: undefined = narrowedUndefInner(i32(4));
-  const n1: null = narrowedNullInner(null);
-  const n2: null = narrowedNullInner(i32(5));
+  const n1: undefined = narrowedUndefVarInner(undefined);
+  const n2: undefined = narrowedUndefVarInner(i32(5));
   const o1: undefined = narrowedOwnedInner(undefined);
   const o2: undefined = narrowedOwnedInner(Vec.filled<f32>(alloc, 2, 1));
   void u1; void u2; void n1; void n2; void o1; void o2;

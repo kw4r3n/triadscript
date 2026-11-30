@@ -103,7 +103,6 @@ export function ubigAdd(a: u64, b: u64): u64 { "use rt"; return a + b; }
 export function echoBool(b: boolean): boolean { "use rt"; return !b; }
 export function echoMode(m: Mode): Mode { "use rt"; return m === "fast" ? "safe" : "fast"; }
 export function optUndef(x: I32 | undefined): I32 | undefined { "use rt"; return x === undefined ? undefined : x + 1; }
-export function optNull(x: I32 | null): I32 | null { "use rt"; return x === null ? null : x + 2; }
 export function echoPt(p: Pt): Pt { "use rt"; return { x: p.x + 1, y: p.y + 0.5 }; }
 export function echoEv(e: Ev): Ev {
   "use rt";
@@ -287,11 +286,6 @@ export function consumeOptVec(v: Vec<Pt> | undefined): usize {
   return v !== undefined ? v.length : 0;
 }
 
-export function consumeNullVec(v: Vec<Pt> | null): usize {
-  "use owned";
-  return v !== null ? v.length : 0;
-}
-
 export function consumeResVec(r: Result<Vec<Pt>, i32>): i32 {
   "use owned";
   return r.kind === "ok" ? i32(r.value.length) : r.error;
@@ -393,15 +387,12 @@ export function echoHandle(h: Handle<Ev>): Handle<Ev> {
       expect(inst.readRoBox!(mb)).toBe(55);
     }
 
-    // 6. Option<Vec> (undefined & null) and Result<Vec, i32> as params + throwing JS getter safety
+    // 6. Option<Vec> (undefined; null traps T003) and Result<Vec, i32> as params + throwing JS getter safety
     expect(inst.consumeOptVec!(undefined)).toBe(0);
-    expect(inst.consumeNullVec!(null)).toBe(0);
+    expectTrapCode(() => inst.consumeOptVec!(null), "T003");
     const ov1 = inst.makePtVec!(alloc) as Vec<{ readonly x: number; readonly y: number }>;
     expect(inst.consumeOptVec!(ov1)).toBe(1);
     expectTrapCode(() => ov1.length, "T008");
-    const ov2 = inst.makePtVec!(alloc) as Vec<{ readonly x: number; readonly y: number }>;
-    expect(inst.consumeNullVec!(ov2)).toBe(1);
-    expectTrapCode(() => ov2.length, "T008");
     const rv = inst.makePtVec!(alloc) as Vec<{ readonly x: number; readonly y: number }>;
     expect(inst.consumeResVec!({ kind: "ok", value: rv })).toBe(1);
     expectTrapCode(() => rv.length, "T008");
@@ -654,10 +645,10 @@ export function readColorSlice(s: Ref<Slice<Color>>): Color {
   "use rt";
   return s.get(0);
 }
-export function makeNullOptVec(alloc: Alloc): Vec<I32 | null> {
+export function makeU32OptVec(alloc: Alloc): Vec<u32 | undefined> {
   "use owned";
-  const v = Vec.create<I32 | null>(alloc, 2);
-  v.push(null);
+  const v = Vec.create<u32 | undefined>(alloc, 2);
+  v.push(undefined);
   return v;
 }
 export function readUndefOptVec(v: Ref<Vec<I32 | undefined>>): usize {
@@ -672,9 +663,13 @@ export function readRoColorBox(b: Ref<OwnedStruct<{ readonly x: Color }>>): Colo
   "use rt";
   return b.x;
 }
-export function makeNullBox(): OwnedStruct<{ x: I32 | null }> {
+export function makeU32OptBox(): OwnedStruct<{ x: u32 | undefined }> {
   "use owned";
-  return OwnedStruct.create<{ x: I32 | null }>({ x: null });
+  return OwnedStruct.create<{ x: u32 | undefined }>({ x: undefined });
+}
+export function makeUndefBox(): OwnedStruct<{ x: I32 | undefined }> {
+  "use owned";
+  return OwnedStruct.create<{ x: I32 | undefined }>({ x: undefined });
 }
 export function readRoUndefBox(b: Ref<OwnedStruct<{ readonly x: I32 | undefined }>>): boolean {
   "use rt";
@@ -761,9 +756,12 @@ export function makeDeepRo(): OwnedStruct<{ readonly a: OwnedStruct<{ inner: Own
     expect(v5.get(v5.length - 1)).toEqual({ x: 123 });
     v5.dispose();
 
-    const bn = inst.makeNullBox!() as OwnedStruct<{ x: number | null }>;
+    const bn = inst.makeU32OptBox!() as OwnedStruct<{ x: number | undefined }>;
     expectTrapCode(() => inst.readRoUndefBox!(bn), "T003");
     bn.dispose();
+    const buOpt = inst.makeUndefBox!() as OwnedStruct<{ x: number | undefined }>;
+    expect(inst.readRoUndefBox!(buOpt)).toBe(true);
+    buOpt.dispose();
 
     const nested = inst.makeNestedMut!() as OwnedStruct<{ inner: OwnedStruct<{ x: number }> }>;
     const nestedRoInner = inst.makeNestedRoInner!() as OwnedStruct<{ inner: OwnedStruct<{ readonly x: number }> }>;

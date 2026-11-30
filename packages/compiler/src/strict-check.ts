@@ -39,7 +39,6 @@ import {
   BOOL_T,
   ERR_T,
   F64_T,
-  NULL_T,
   NUM_TYPE_SET,
   UNDEF_T,
   canonicalStrictTypeKey,
@@ -345,7 +344,7 @@ function getCoreContainerElemTsType(
   return ctx.host.getTypeArguments(type)[0];
 }
 
-function isNullishOrOptionTsType(type: Type): boolean {
+function isOptionalTsType(type: Type): boolean {
   if ((type.flags & (TypeFlags.Null | TypeFlags.Undefined)) !== 0) return true;
   if (type.isUnionType()) {
     return (type.getTypes() ?? []).some((m) => (m.flags & (TypeFlags.Null | TypeFlags.Undefined)) !== 0);
@@ -516,7 +515,11 @@ function inferManagedArgStrictType(
   const lit = isSimpleLiteralExpr(inner);
   if (lit && !lit.isBigInt) return F64_T;
   if (inner.kind === SyntaxKind.TrueKeyword || inner.kind === SyntaxKind.FalseKeyword) return BOOL_T;
-  if (inner.kind === SyntaxKind.NullKeyword) return NULL_T;
+  if (inner.kind === SyntaxKind.NullKeyword) {
+    ctx.emitStrict("E4002", reportAt, "'null' is not allowed in strict/rt; use 'undefined'");
+    state.reportedTypeError = true;
+    return ERR_T;
+  }
   if (inner.kind === SyntaxKind.StringLiteral || inner.kind === SyntaxKind.NoSubstitutionTemplateLiteral) {
     return strLitT((inner as ts.StringLiteral).text);
   }
@@ -714,11 +717,11 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
     if (memberName === "pop") {
       for (const kind of ["Vec", "RingRx"] as const) {
         const elemTy = getCoreContainerElemTsType(ctx, containerTy, kind);
-        if (elemTy && isNullishOrOptionTsType(elemTy)) {
+        if (elemTy && isOptionalTsType(elemTy)) {
           ctx.emitStrict(
             "E4002",
             reportNode,
-            `'${kind}<${ctx.host.typeToString(elemTy)}>.pop()' is forbidden because the element type is already optional/nullish`,
+            `'${kind}<${ctx.host.typeToString(elemTy)}>.pop()' is forbidden because the element type is already optional`,
           );
           return true;
         }

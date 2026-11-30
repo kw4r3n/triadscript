@@ -49,7 +49,6 @@ export type StrictType =
   | { readonly k: "never" }
   | { readonly k: "alloc" }
   | { readonly k: "ffi" }
-  | { readonly k: "null" }
   | { readonly k: "undefined" }
   | { readonly k: "strLit"; readonly value: string }
   | { readonly k: "strLitUnion"; readonly values: readonly string[] }
@@ -76,7 +75,7 @@ export type StrictType =
   | { readonly k: "resource"; readonly inner: StrictType }
   | { readonly k: "ref"; readonly inner: StrictType }
   | { readonly k: "mut"; readonly inner: StrictType }
-  | { readonly k: "option"; readonly inner: StrictType; readonly nullish: "null" | "undefined" }
+  | { readonly k: "option"; readonly inner: StrictType }
   | { readonly k: "result"; readonly ok: StrictType; readonly err: StrictType }
   | { readonly k: "taggedUnion"; readonly variants: readonly TaggedVariant[] }
   | { readonly k: "tparam"; readonly name: string; readonly id: number };
@@ -87,7 +86,6 @@ export const VOID_T: StrictType = { k: "void" };
 export const NEVER_T: StrictType = { k: "never" };
 export const ALLOC_T: StrictType = { k: "alloc" };
 export const FFI_T: StrictType = { k: "ffi" };
-export const NULL_T: StrictType = { k: "null" };
 export const UNDEF_T: StrictType = { k: "undefined" };
 export const ARENA_T: StrictType = { k: "arena" };
 export const ARENA_MARK_T: StrictType = { k: "arenaMark" };
@@ -171,10 +169,9 @@ export const resourceT = (inner: StrictType): Extract<StrictType, { readonly k: 
 });
 export const refT = (inner: StrictType): StrictType => ({ k: "ref", inner });
 export const mutT = (inner: StrictType): StrictType => ({ k: "mut", inner });
-export const optionT = (inner: StrictType, nullish: "null" | "undefined"): StrictType => ({
+export const optionT = (inner: StrictType): StrictType => ({
   k: "option",
   inner,
-  nullish,
 });
 export const resultT = (ok: StrictType, err: StrictType): StrictType => ({ k: "result", ok, err });
 
@@ -283,9 +280,9 @@ export function joinStrictTypes(a: StrictType, b: StrictType): StrictType | unde
   if (b.k === "never") return a;
   if (isAssignableStrictType(a, b)) return b;
   if (isAssignableStrictType(b, a)) return a;
-  if (a.k === "option" && b.k === "option" && a.nullish === b.nullish) {
+  if (a.k === "option" && b.k === "option") {
     const inner = joinStrictTypes(a.inner, b.inner);
-    if (inner) return optionT(inner, a.nullish);
+    if (inner) return optionT(inner);
   }
   if (a.k === "result" && b.k === "result") {
     const ok = joinStrictTypes(a.ok, b.ok);
@@ -345,7 +342,6 @@ export function isCopyStrictType(t: StrictType): boolean {
     case "error":
     case "num":
     case "bool":
-    case "null":
     case "undefined":
     case "never":
     case "strLit":
@@ -391,7 +387,6 @@ export function isSendStrictType(t: StrictType): boolean {
     case "tparam":
     case "num":
     case "bool":
-    case "null":
     case "undefined":
     case "never":
     case "strLit":
@@ -467,7 +462,6 @@ export function isValidRtAudioStateStrictType(t: StrictType): boolean {
       return t.variants.every((v) => v.fields.every((f) => isValidRtAudioStateStrictType(f.type)));
     case "num":
     case "bool":
-    case "null":
     case "undefined":
     case "strLit":
     case "strLitUnion":
@@ -496,7 +490,6 @@ export function isPtrTargetStrictType(t: StrictType, allowFn = false): boolean {
     case "num":
     case "bool":
     case "void":
-    case "null":
     case "undefined":
     case "strLit":
     case "strLitUnion":
@@ -542,7 +535,6 @@ export function isBoxableStrictType(t: StrictType): boolean {
     case "tparam":
     case "num":
     case "bool":
-    case "null":
     case "undefined":
     case "strLit":
     case "strLitUnion":
@@ -695,7 +687,6 @@ function sameStrictTypeInner(a: StrictType, b: StrictType, seen?: Set<string>): 
     case "never":
     case "alloc":
     case "ffi":
-    case "null":
     case "undefined":
     case "arena":
     case "arenaMark":
@@ -755,7 +746,7 @@ function sameStrictTypeInner(a: StrictType, b: StrictType, seen?: Set<string>): 
       return sameStrictTypeInner(a.inner, (b as typeof a).inner, seen);
     case "option": {
       const bo = b as Extract<StrictType, { readonly k: "option" }>;
-      return a.nullish === bo.nullish && sameStrictTypeInner(a.inner, bo.inner, seen);
+      return sameStrictTypeInner(a.inner, bo.inner, seen);
     }
     case "result": {
       const br = b as Extract<StrictType, { readonly k: "result" }>;
@@ -793,8 +784,6 @@ export function canonicalStrictTypeKey(t: StrictType): string {
       return "Alloc";
     case "ffi":
       return "Ffi";
-    case "null":
-      return "null";
     case "undefined":
       return "undefined";
     case "arena":
@@ -840,7 +829,7 @@ export function canonicalStrictTypeKey(t: StrictType): string {
     case "mut":
       return `Mut<${canonicalStrictTypeKey(t.inner)}>`;
     case "option":
-      return `(${canonicalStrictTypeKey(t.inner)}|${t.nullish})`;
+      return `(${canonicalStrictTypeKey(t.inner)}|undefined)`;
     case "result":
       return `Result<${canonicalStrictTypeKey(t.ok)},${canonicalStrictTypeKey(t.err)}>`;
     case "taggedUnion":
@@ -866,8 +855,6 @@ export function formatStrictType(t: StrictType): string {
       return "Alloc";
     case "ffi":
       return "Ffi";
-    case "null":
-      return "null";
     case "undefined":
       return "undefined";
     case "arena":
@@ -913,7 +900,7 @@ export function formatStrictType(t: StrictType): string {
     case "mut":
       return `Mut<${formatStrictType(t.inner)}>`;
     case "option":
-      return `${formatStrictType(t.inner)} | ${t.nullish}`;
+      return `${formatStrictType(t.inner)} | undefined`;
     case "result":
       return `Result<${formatStrictType(t.ok)}, ${formatStrictType(t.err)}>`;
     case "taggedUnion":
@@ -968,7 +955,7 @@ export function substStrictType(t: StrictType, map: ReadonlyMap<number, StrictTy
     case "mut":
       return mutT(substStrictType(t.inner, map));
     case "option":
-      return optionT(substStrictType(t.inner, map), t.nullish);
+      return optionT(substStrictType(t.inner, map));
     case "result":
       return resultT(substStrictType(t.ok, map), substStrictType(t.err, map));
     case "taggedUnion":
@@ -1115,10 +1102,10 @@ export function findOwnedStructReadonlyViolation(
     return undefined;
   }
   if (d.k === "option") {
-    if (s.k === "option" && s.nullish === d.nullish) {
+    if (s.k === "option") {
       return findOwnedStructReadonlyViolation(s.inner, d.inner, false);
     }
-    if (s.k !== "option" && s.k !== d.nullish) return findOwnedStructReadonlyViolation(s, d.inner, false);
+    if (s.k !== "undefined") return findOwnedStructReadonlyViolation(s, d.inner, false);
   }
   if (d.k === "result") {
     if (s.k === "result") {
@@ -1162,9 +1149,9 @@ export function isAssignableStrictType(src: StrictType, dst: StrictType, isArg =
   }
 
   if (dst.k === "option") {
-    if (src.k === dst.nullish) return true;
+    if (src.k === "undefined") return true;
     if (src.k === "option") {
-      return src.nullish === dst.nullish && isAssignableStrictType(src.inner, dst.inner, false);
+      return isAssignableStrictType(src.inner, dst.inner, false);
     }
     return isAssignableStrictType(src, dst.inner, false);
   }
@@ -1270,9 +1257,9 @@ export function hasOwnedStructAssignMismatch(
   }
   if (d.k === "option") {
     if (s.k === "option") {
-      return s.nullish === d.nullish && hasOwnedStructAssignMismatch(s.inner, d.inner, false);
+      return hasOwnedStructAssignMismatch(s.inner, d.inner, false);
     }
-    if (s.k !== d.nullish) return hasOwnedStructAssignMismatch(s, d.inner, false);
+    if (s.k !== "undefined") return hasOwnedStructAssignMismatch(s, d.inner, false);
     return false;
   }
   if (d.k === "result") {
@@ -1343,11 +1330,11 @@ export function isNumericMismatch(src: StrictType, dst: StrictType): boolean {
   if (s.k === "num" && d.k === "num") return s.name !== d.name;
   if (d.k === "option") {
     if (s.k === "option") return isNumericMismatch(s.inner, d.inner);
-    if (s.k === d.nullish) return false;
+    if (s.k === "undefined") return false;
     return isNumericMismatch(s, d.inner);
   }
   if (s.k === "option") {
-    if (d.k === s.nullish) return false;
+    if (d.k === "undefined") return false;
     return isNumericMismatch(s.inner, d);
   }
   if (
@@ -1477,8 +1464,7 @@ export function checkNumericLiteralRange(
 /**
  * Canonical C/Wasm ABI layout key.
  * Ignores `readonly` flags on record/taggedUnion fields (identical memory layout in C, allowing
- * `OwnedStruct<{ x: i32 }>` pass-through to `OwnedStruct<{ readonly x: i32 }>`) and merges
- * `T | null` / `T | undefined` options into a single `{ bool some; T val; }` C layout.
+ * `OwnedStruct<{ x: i32 }>` pass-through to `OwnedStruct<{ readonly x: i32 }>`).
  */
 export function cLayoutKey(t: StrictType): string {
   switch (t.k) {
@@ -1487,7 +1473,6 @@ export function cLayoutKey(t: StrictType): string {
     case "never":
     case "alloc":
     case "ffi":
-    case "null":
     case "undefined":
     case "strLit":
       return "unit";

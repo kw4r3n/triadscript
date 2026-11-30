@@ -66,7 +66,7 @@ export interface CTypeRegistryLike {
 }
 
 export function isOptionLikeType(t: StrictType): boolean {
-  return t.k === "option" || t.k === "null" || t.k === "undefined";
+  return t.k === "option" || t.k === "undefined";
 }
 
 export function isManagedCallableFn(fn: IrFn): boolean {
@@ -146,18 +146,18 @@ export class HandleClassRegistry {
       const sl = this.register(sliceT(u.elem));
       spec.sliceClassId = sl.classId;
       this.onBoundaryType(u.elem, "both");
-      this.onBoundaryType(optionT(u.elem, "undefined"), "out");
+      this.onBoundaryType(optionT(u.elem), "out");
     } else if (u.k === "slice") {
       this.onBoundaryType(u.elem, "both");
     } else if (u.k === "pool") {
       this.onBoundaryType(u.elem, "both");
       this.onBoundaryType(handleT(u.elem), "both");
-      this.onBoundaryType(optionT(handleT(u.elem), "undefined"), "out");
+      this.onBoundaryType(optionT(handleT(u.elem)), "out");
     } else if (u.k === "ringTx") {
       this.onBoundaryType(u.elem, "both");
     } else if (u.k === "ringRx") {
       this.onBoundaryType(u.elem, "both");
-      this.onBoundaryType(optionT(u.elem, "undefined"), "out");
+      this.onBoundaryType(optionT(u.elem), "out");
     } else if (u.k === "record" && u.ownedStruct) {
       for (const f of u.fields) {
         if (isOwnedStrictType(f.type)) {

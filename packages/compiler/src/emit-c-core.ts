@@ -237,7 +237,6 @@ function isAllBitsZeroIrExpr(e: IrExpr): boolean {
           if (typeof e.value === "bigint") return e.value === 0n;
           return typeof e.value === "number" && e.value === 0 && !Object.is(e.value, -0);
         case "strLit":
-        case "null":
         case "undefined":
         case "void":
           return true;

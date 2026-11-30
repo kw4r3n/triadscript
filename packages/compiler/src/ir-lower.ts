@@ -66,7 +66,6 @@ import {
   FFI_T,
   I64_MAX,
   NEVER_T,
-  NULL_T,
   NUM_TYPE_SET,
   UNDEF_T,
   USIZE_T,
@@ -615,15 +614,15 @@ class FnLowerer {
     if (!targetTy || targetTy.k === "error" || expr.ty.k === "error" || expr.ty.k === "never") return expr;
     if (sameStrictType(expr.ty, targetTy)) return expr;
 
-    if (targetTy.k === "null" || targetTy.k === "undefined") {
-      if (expr.ty.k === "option" && expr.ty.nullish === targetTy.k) {
+    if (targetTy.k === "undefined") {
+      if (expr.ty.k === "option") {
         if (!this.isCheapPureExpr(expr)) out.push({ k: "expr", expr });
-        return { k: "lit", ty: targetTy, value: targetTy.k === "null" ? null : undefined };
+        return { k: "lit", ty: targetTy, value: undefined };
       }
     }
 
     if (targetTy.k === "option") {
-      if (expr.ty.k === targetTy.nullish) {
+      if (expr.ty.k === "undefined") {
         return { k: "optionNone", ty: targetTy };
       }
       if (expr.ty.k === "option") {
@@ -1876,7 +1875,7 @@ class FnLowerer {
 
     // Nullish coalescing assignment `x ??= rhs`
     if (op === SyntaxKind.QuestionQuestionEqualsToken) {
-      if (target.ty.k === "null" || target.ty.k === "undefined") {
+      if (target.ty.k === "undefined") {
         const rhsVal = this.coerceExpr(
           this.lowerExpr(bin.right, true, target.ty, out, deferred),
           target.ty,
@@ -2112,8 +2111,6 @@ class FnLowerer {
         return { k: "lit", ty: BOOL_T, value: true, range: this.range(inner) };
       case SyntaxKind.FalseKeyword:
         return { k: "lit", ty: BOOL_T, value: false, range: this.range(inner) };
-      case SyntaxKind.NullKeyword:
-        return { k: "lit", ty: NULL_T, value: null };
       case SyntaxKind.StringLiteral:
       case SyntaxKind.NoSubstitutionTemplateLiteral:
         return { k: "lit", ty, value: (inner as ts.StringLiteral).text };
@@ -2128,11 +2125,11 @@ class FnLowerer {
         const slot = this.lookupSlot(id.text);
         if (!slot) return this.lowerModuleConst(id, ty, out);
 
-        // Check if variable was narrowed from `option(T)` to `null`/`undefined` or to `T`!
+        // Check if variable was narrowed from `option(T)` to `undefined` or to `T`!
         const baseTy = unwrapBorrow(slot.ty);
         if (baseTy.k === "option") {
-          if (ty.k === "null" || ty.k === "undefined") {
-            return { k: "lit", ty, value: ty.k === "null" ? null : undefined };
+          if (ty.k === "undefined") {
+            return { k: "lit", ty, value: undefined };
           }
           if (ty.k !== "option" && ty.k !== "error") {
             const shouldMove = move && isOwnedStrictType(slot.ty);
@@ -2298,7 +2295,7 @@ class FnLowerer {
       const coalMove = move || isOwnedStrictType(resTy) || isOwnedStrictType(this.exprTy(bin.left));
       const lhsExpr = this.lowerExpr(bin.left, coalMove, undefined, out, deferred);
       if (lhsExpr.ty.k === "never") return lhsExpr;
-      if (lhsExpr.ty.k === "null" || lhsExpr.ty.k === "undefined") {
+      if (lhsExpr.ty.k === "undefined") {
         if (!this.isCheapPureExpr(lhsExpr)) out.push({ k: "expr", expr: lhsExpr });
         return this.coerceExpr(
           this.lowerExpr(bin.right, move || isOwnedStrictType(resTy), resTy, out, deferred),
@@ -2390,11 +2387,11 @@ class FnLowerer {
       return cur;
     }
 
-    // Strict equality: `opt === undefined/null`, `res.kind === "ok"/"err"`, option comparisons, and aligned scalar equality.
+    // Strict equality: `opt === undefined`, `res.kind === "ok"/"err"`, option comparisons, and aligned scalar equality.
     if (op === SyntaxKind.EqualsEqualsEqualsToken || op === SyntaxKind.ExclamationEqualsEqualsToken) {
       const isEq = op === SyntaxKind.EqualsEqualsEqualsToken;
-      const optCheck = this.tryLowerOptionNullishCmp(bin.left, bin.right, isEq, bin, out, deferred) ??
-        this.tryLowerOptionNullishCmp(bin.right, bin.left, isEq, bin, out, deferred);
+      const optCheck = this.tryLowerOptionUndefCmp(bin.left, bin.right, isEq, bin, out, deferred) ??
+        this.tryLowerOptionUndefCmp(bin.right, bin.left, isEq, bin, out, deferred);
       if (optCheck) return optCheck;
 
       const resCheck = this.tryLowerResultKindCmp(bin.left, bin.right, isEq, bin, out, deferred) ??
@@ -2478,18 +2475,11 @@ class FnLowerer {
     };
   }
 
-  private lowerOptVsNullish(
+  private lowerOptVsUndef(
     target: IrExpr,
-    optNullish: "null" | "undefined",
-    nullishKind: "null" | "undefined",
     isEq: boolean,
     pos: IrPos,
-    out: IrStmt[],
   ): IrExpr {
-    if (optNullish !== nullishKind) {
-      if (!this.isCheapPureExpr(target)) out.push({ k: "expr", expr: target });
-      return { k: "lit", ty: BOOL_T, value: !isEq };
-    }
     const isSome: IrExpr = { k: "optionIsSome", ty: BOOL_T, target };
     return isEq ? { k: "un", ty: BOOL_T, op: "!", expr: isSome, checked: false, pos } : isSome;
   }
@@ -2502,7 +2492,6 @@ class FnLowerer {
     out: IrStmt[],
     range?: IrRange,
   ): IrExpr {
-    const isNullish = (t: StrictType): boolean => t.k === "null" || t.k === "undefined";
     const mkBin = (op: "===" | "!==" | "&&" | "||", l: IrExpr, r: IrExpr): IrExpr => ({
       k: "bin",
       ty: BOOL_T,
@@ -2514,29 +2503,22 @@ class FnLowerer {
     });
     const mkNot = (e: IrExpr): IrExpr => ({ k: "un", ty: BOOL_T, op: "!", expr: e, checked: false, pos });
 
-    if (isNullish(left.ty) && isNullish(right.ty)) {
+    if (left.ty.k === "undefined" && right.ty.k === "undefined") {
       if (!this.isCheapPureExpr(left)) out.push({ k: "expr", expr: left });
       if (!this.isCheapPureExpr(right)) out.push({ k: "expr", expr: right });
-      return { k: "lit", ty: BOOL_T, value: (left.ty.k === right.ty.k) === isEq };
+      return { k: "lit", ty: BOOL_T, value: isEq };
     }
-    if ((left.ty.k === "option" && isNullish(right.ty)) || (right.ty.k === "option" && isNullish(left.ty))) {
+    if ((left.ty.k === "option" && right.ty.k === "undefined") || (right.ty.k === "option" && left.ty.k === "undefined")) {
       const opt = left.ty.k === "option" ? left : right;
       const nul = left.ty.k === "option" ? right : left;
-      return this.lowerOptVsNullish(
-        opt,
-        (opt.ty as Extract<StrictType, { readonly k: "option" }>).nullish,
-        nul.ty.k as "null" | "undefined",
-        isEq,
-        pos,
-        out,
-      );
+      if (!this.isCheapPureExpr(nul)) out.push({ k: "expr", expr: nul });
+      return this.lowerOptVsUndef(opt, isEq, pos);
     }
     if (left.ty.k === "option" && right.ty.k === "option") {
       const lRef = this.materializeCopy(left, out, "__eq_l");
       const rRef = this.materializeCopy(right, out, "__eq_r");
       const lSome: IrExpr = { k: "optionIsSome", ty: BOOL_T, target: lRef };
       const rSome: IrExpr = { k: "optionIsSome", ty: BOOL_T, target: rRef };
-      const sameNullish = left.ty.nullish === right.ty.nullish;
       const valCmp = this.lowerScalarEq(
         { k: "optionUnwrap", ty: left.ty.inner, target: lRef },
         { k: "optionUnwrap", ty: right.ty.inner, target: rRef },
@@ -2544,12 +2526,8 @@ class FnLowerer {
         pos,
         out,
       );
-      const tagCond = sameNullish
-        ? mkBin(isEq ? "===" : "!==", lSome, rSome)
-        : isEq
-          ? mkBin("&&", lSome, rSome)
-          : mkBin("||", mkNot(lSome), mkNot(rSome));
-      const bodyCond = !sameNullish ? valCmp : isEq ? mkBin("||", mkNot(lSome), valCmp) : mkBin("&&", lSome, valCmp);
+      const tagCond = mkBin(isEq ? "===" : "!==", lSome, rSome);
+      const bodyCond = isEq ? mkBin("||", mkNot(lSome), valCmp) : mkBin("&&", lSome, valCmp);
       return mkBin(isEq ? "&&" : "||", tagCond, bodyCond);
     }
     if (left.ty.k === "option" || right.ty.k === "option") {
@@ -2571,22 +2549,16 @@ class FnLowerer {
     return this.lowerScalarEq(left, right, isEq, pos, out, range);
   }
 
-  private tryLowerOptionNullishCmp(
+  private tryLowerOptionUndefCmp(
     optNode: Node,
-    nullishNode: Node,
+    undefNode: Node,
     isEq: boolean,
     bin: ts.BinaryExpression,
     out: IrStmt[],
     deferred: IrDropStmt[],
   ): IrExpr | undefined {
-    const nn = unwrapParens(nullishNode);
-    const nullishKind: "null" | "undefined" | undefined =
-      nn.kind === SyntaxKind.NullKeyword
-        ? "null"
-        : nn.kind === SyntaxKind.Identifier && (nn as ts.Identifier).text === "undefined"
-          ? "undefined"
-          : undefined;
-    if (!nullishKind) return undefined;
+    const un = unwrapParens(undefNode);
+    if (un.kind !== SyntaxKind.Identifier || (un as ts.Identifier).text !== "undefined") return undefined;
     const optInner = unwrapParens(optNode);
     const slot =
       optInner.kind === SyntaxKind.Identifier ? this.lookupSlot((optInner as ts.Identifier).text) : undefined;
@@ -2599,7 +2571,7 @@ class FnLowerer {
       slot && slotTy?.k === "option"
         ? { k: "var", ty: slot.ty, slot: slot.id }
         : this.lowerReceiver(optInner, out, deferred);
-    return this.lowerOptVsNullish(target, optTy.nullish, nullishKind, isEq, this.pos(bin), out);
+    return this.lowerOptVsUndef(target, isEq, this.pos(bin));
   }
 
   private tryLowerResultKindCmp(
@@ -2656,7 +2628,6 @@ class FnLowerer {
     if (
       baseUnderlying.k === "option" &&
       baseExprTy.k !== "option" &&
-      baseExprTy.k !== "null" &&
       baseExprTy.k !== "undefined" &&
       baseExprTy.k !== "error"
     ) {

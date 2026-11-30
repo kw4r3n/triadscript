@@ -586,7 +586,7 @@ export function unifyTParams(
   if (pattern.k === "option") {
     if (actual.k === "option") {
       unifyTParams(pattern.inner, actual.inner, targetIds, out);
-    } else if (actual.k !== "null" && actual.k !== "undefined") {
+    } else if (actual.k !== "undefined") {
       unifyTParams(pattern.inner, actual, targetIds, out);
     }
     return;

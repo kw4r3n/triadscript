@@ -728,14 +728,14 @@ function badStrictRing(
   _p2: RingRx<Ptr<i32>>,
   _p3: RingPair<Vec<i32>>,
   rxOpt: RingRx<i32 | undefined>,
-  rxNull: RingRx<i32 | null>,
+  rxOptF32: RingRx<f32 | undefined>,
 ): void {
   "use owned";
   const r1 = Ring.create<ArenaBuf<f32>>(alloc, 4);
   const r2 = Ring.create<Vec<i32>>(alloc, 4);
   void r1; void r2;
   const _a = rxOpt.pop();
-  const _b = rxNull.pop();
+  const _b = rxOptF32.pop();
   void _a; void _b;
 
   // E3003: partial, duplicate, rest, nested OwnedStruct destructuring in strict
@@ -836,7 +836,7 @@ function okWorkerNonSend4(_p: Port<i32, i32>, _cb: () => number): void { void _p
       expect(codes("E2011").length).toBeGreaterThanOrEqual(5);
       // E3003: 3 strict + 3 managed
       expect(codes("E3003").length).toBeGreaterThanOrEqual(6);
-      // E4002: RingPair<Vec>, Ring.create<Vec>, strict rxOpt/rxNull.pop(), managed rxOpt.pop()
+      // E4002: RingPair<Vec>, Ring.create<Vec>, strict rxOpt/rxOptF32.pop(), managed rxOpt.pop()
       expect(codes("E4002").length).toBeGreaterThanOrEqual(5);
       // E4004: Ring.create in rt
       expect(codes("E4004").length).toBeGreaterThanOrEqual(1);

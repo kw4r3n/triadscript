@@ -69,13 +69,13 @@ export function callWrapNull(): void {
 
 export function badTernaryRef(v: Ref<Vec<i32>>, flag: boolean): void {
   "use rt";
-  const x = flag ? v : null;
+  const x = flag ? v : undefined;
   void x;
 }
 
 export function badInferredReturnRef(v: Ref<Vec<i32>>, flag: boolean) {
   "use rt";
-  if (flag) return null;
+  if (flag) return undefined;
   return v;
 }
 
@@ -92,28 +92,26 @@ export function callResAlloc(alloc: Alloc): void {
   void w;
 }
 
-export function optionNullishMismatch(a: i32 | null): i32 | undefined {
+export function optionNullRejected(a: i32 | null): boolean {
   "use rt";
-  return a as unknown as i32 | undefined;
+  return a === null;
 }
 
 export function plainVsOwned(s: { readonly x: i32 }): OS<{ readonly x: i32 }> {
   "use owned";
   const o = OwnedStruct.create<{ readonly x: i32 }>({ x: toI32(1) });
-  let dst: i32 | undefined = undefined;
-  const src: i32 | null = null;
-  dst = src;
-  void dst;
-  void s;
-  return o;
+  let dst: OS<{ readonly x: i32 }> = o;
+  dst = s;
+  return dst;
 }
 `,
     );
     const res = checkFile(file);
     const e4002s = res.diagnostics.filter((d) => d.code === "E4002");
     const e2003s = res.diagnostics.filter((d) => d.code === "E2003");
-    // wrapOpt<null>, wrapOpt<undefined>, badTernaryRef, badInferredReturnRef, makeRes<Alloc>, dst = src (option null/undefined)
+    // wrapOpt<null>, wrapOpt<undefined>, badTernaryRef, badInferredReturnRef, makeRes<Alloc>, dst = src (u32|undefined -> i32|undefined)
     expect(e4002s.length).toBeGreaterThanOrEqual(5);
+    expect(e4002s.some((d) => d.message.includes("'null' is not allowed in strict/rt; use 'undefined'"))).toBe(true);
     expect(e4002s.some((d) => d.message.includes("Invalid option type"))).toBe(true);
     expect(e4002s.some((d) => d.message.includes("Cannot form option type"))).toBe(true);
     expect(e4002s.some((d) => d.message.includes("Cannot form option return type"))).toBe(true);

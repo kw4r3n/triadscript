@@ -14,7 +14,6 @@ import type { CConstDecl, CFnDecl } from "./cdecl.ts";
 import { isValidOptionInner, resolveTypeNode } from "./strict-resolve.ts";
 import {
   ERR_T,
-  NULL_T,
   UNDEF_T,
   containsTParam,
   findOwnedStructReadonlyViolation,
@@ -202,32 +201,24 @@ export function recordInferredReturn(env: BodyCheckEnv, rt: StrictType, node: No
   }
   if (env.inferredRet.k === "error") return;
   if (sameStrictType(env.inferredRet, rt)) return;
-  const formRetOption = (inner: StrictType, nullish: "null" | "undefined"): void => {
+  const formRetOption = (inner: StrictType): void => {
     if (!isValidOptionInner(inner)) {
       env.ctx.emitStrict(
         "E4002",
         errSite(env, node),
-        `Cannot form option return type '${formatStrictType(inner)} | ${nullish}' in strict/rt`,
+        `Cannot form option return type '${formatStrictType(inner)} | undefined' in strict/rt`,
       );
       env.inferredRet = ERR_T;
       return;
     }
-    env.inferredRet = optionT(inner, nullish);
+    env.inferredRet = optionT(inner);
   };
-  if (env.inferredRet.k === "undefined" && rt.k !== "null" && rt.k !== "option") {
-    formRetOption(rt, "undefined");
+  if (env.inferredRet.k === "undefined" && rt.k !== "option") {
+    formRetOption(rt);
     return;
   }
-  if (rt.k === "undefined" && env.inferredRet.k !== "null" && env.inferredRet.k !== "option") {
-    formRetOption(env.inferredRet, "undefined");
-    return;
-  }
-  if (env.inferredRet.k === "null" && rt.k !== "undefined" && rt.k !== "option") {
-    formRetOption(rt, "null");
-    return;
-  }
-  if (rt.k === "null" && env.inferredRet.k !== "undefined" && env.inferredRet.k !== "option") {
-    formRetOption(env.inferredRet, "null");
+  if (rt.k === "undefined" && env.inferredRet.k !== "option") {
+    formRetOption(env.inferredRet);
     return;
   }
   const joined = joinStrictTypes(env.inferredRet, rt);
@@ -314,10 +305,7 @@ export function checkAssignCompat(
     return;
   }
   // Don't emit redundant type error if tsgo already handles standard TS incompatibilities unless it's a strict-only distinction.
-  if (
-    (src.k === "option" && dst.k === "option" && src.nullish !== dst.nullish) ||
-    hasOwnedStructAssignMismatch(src, dst, isArg)
-  ) {
+  if (hasOwnedStructAssignMismatch(src, dst, isArg)) {
     env.ctx.emitStrict(
       "E4002",
       errSite(env, node),
@@ -384,22 +372,20 @@ export function extractNarrowing(env: BodyCheckEnv, condNode: Node): NarrowingSe
     elseNarrow: new Map([[name, elseType]]),
   });
 
-  // x === undefined / x !== undefined / x === null / x !== null
-  const checkNullish = (idNode: Node, otherNode: Node): NarrowingSet | undefined => {
+  // x === undefined / x !== undefined
+  const checkUndef = (idNode: Node, otherNode: Node): NarrowingSet | undefined => {
     if (idNode.kind !== SyntaxKind.Identifier) return undefined;
-    const isNull = otherNode.kind === SyntaxKind.NullKeyword;
-    const isUndef = otherNode.kind === SyntaxKind.Identifier && (otherNode as ts.Identifier).text === "undefined";
-    if (!isNull && !isUndef) return undefined;
+    if (otherNode.kind !== SyntaxKind.Identifier || (otherNode as ts.Identifier).text !== "undefined") {
+      return undefined;
+    }
     const name = (idNode as ts.Identifier).text;
     const v = lookupVar(env, name);
     if (!v) return undefined;
     const cur = v.narrowed ?? v.type;
     if (cur.k !== "option") return undefined;
-    if ((isNull && cur.nullish !== "null") || (isUndef && cur.nullish !== "undefined")) return undefined;
-    const nullishT = isNull ? NULL_T : UNDEF_T;
-    return single(name, isEq ? nullishT : cur.inner, isEq ? cur.inner : nullishT);
+    return single(name, isEq ? UNDEF_T : cur.inner, isEq ? cur.inner : UNDEF_T);
   };
-  const n1 = checkNullish(L, R) ?? checkNullish(R, L);
+  const n1 = checkUndef(L, R) ?? checkUndef(R, L);
   if (n1) return n1;
 
   // x.kind === "tag" / x.kind !== "tag"

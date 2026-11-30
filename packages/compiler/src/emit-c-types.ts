@@ -177,7 +177,6 @@ export class CTypeRegistry {
       case "never":
       case "alloc":
       case "ffi":
-      case "null":
       case "undefined":
       case "strLit":
       case "strLitUnion":
@@ -214,7 +213,7 @@ export class CTypeRegistry {
       case "arena":
         this.usesArena = true;
         this.register(ARENA_MARK_T);
-        this.register(optionT(ARENA_MARK_T, "undefined"));
+        this.register(optionT(ARENA_MARK_T));
         this.ensureLayout(t, "triad_arena");
         return;
       case "arenaBuf":
@@ -234,7 +233,7 @@ export class CTypeRegistry {
       case "vec": {
         this.register(t.elem);
         this.register(sliceT(t.elem));
-        this.register(optionT(t.elem, "undefined"));
+        this.register(optionT(t.elem));
         this.ensureLayout(t);
         return;
       }
@@ -246,7 +245,7 @@ export class CTypeRegistry {
       case "pool": {
         this.register(t.elem);
         this.register(handleT(t.elem));
-        this.register(optionT(handleT(t.elem), "undefined"));
+        this.register(optionT(handleT(t.elem)));
         this.ensureLayout(t);
         return;
       }
@@ -259,7 +258,7 @@ export class CTypeRegistry {
       case "ringRx": {
         this.usesRing = true;
         this.register(t.elem);
-        this.register(optionT(t.elem, "undefined"));
+        this.register(optionT(t.elem));
         this.ensureLayout(t);
         return;
       }
@@ -297,7 +296,7 @@ export class CTypeRegistry {
     this.ensureLayout({ k: "arena" }, "triad_arena");
     this.register(elem);
     this.register(arenaBufT(elem));
-    this.register(optionT(arenaBufT(elem), "undefined"));
+    this.register(optionT(arenaBufT(elem)));
     this.register(sliceT(elem));
     const k = cLayoutKey(elem);
     if (!this.arenaElemKeys.has(k)) {
@@ -334,7 +333,6 @@ export class CTypeRegistry {
       case "never":
       case "alloc":
       case "ffi":
-      case "null":
       case "undefined":
       case "strLit":
         return "uint8_t";
@@ -373,7 +371,6 @@ export class CTypeRegistry {
       case "never":
       case "alloc":
       case "ffi":
-      case "null":
       case "undefined":
       case "strLit":
         return "0u";
@@ -1137,7 +1134,7 @@ export class CTypeRegistry {
   ): void {
     const V = lay.cName;
     const S = this.cValType(sliceT(ty.elem));
-    const O = this.cValType(optionT(ty.elem, "undefined"));
+    const O = this.cValType(optionT(ty.elem));
     const E = this.cValType(ty.elem);
     const ez = this.cZeroInit(ty.elem);
     const pfx = `triad_vec_${lay.id}`;
@@ -1267,7 +1264,7 @@ export class CTypeRegistry {
     const E = this.cValType(ty.elem);
     const ez = this.cZeroInit(ty.elem);
     const H = this.cValType(handleT(ty.elem));
-    const OH = this.cValType(optionT(handleT(ty.elem), "undefined"));
+    const OH = this.cValType(optionT(handleT(ty.elem)));
     const pfx = `triad_pool_${lay.id}`;
     out.push(
       `static TRIAD_UNUSED ${P} ${pfx}_create(TriadCtx *ctx, uint32_t cap, int32_t line, int32_t col, const char *file) {`,
@@ -1437,7 +1434,7 @@ export class CTypeRegistry {
   }
 
   private emitArenaBaseHelpers(out: string[]): void {
-    const OM = this.cValType(optionT(ARENA_MARK_T, "undefined"));
+    const OM = this.cValType(optionT(ARENA_MARK_T));
     out.push(
       "static TRIAD_UNUSED triad_arena triad_arena_create(TriadCtx *ctx, uint32_t bytes, int32_t line, int32_t col, const char *file) {",
       "  if ((ctx->next_container_id & 0xFFFFFu) == 0xFFFFFu) {",
@@ -1526,7 +1523,7 @@ export class CTypeRegistry {
   private emitArenaElemHelpers(elem: StrictType, out: string[]): void {
     const E = this.cValType(elem);
     const S = this.cValType(sliceT(elem));
-    const OB = this.cValType(optionT(arenaBufT(elem), "undefined"));
+    const OB = this.cValType(optionT(arenaBufT(elem)));
     const allocFn = this.arenaAllocFnName(elem);
     const viewFn = this.arenaViewFnName(elem);
     for (const zeroInit of [false, true]) {
@@ -1640,7 +1637,7 @@ export class CTypeRegistry {
   ): void {
     const T = lay.cName;
     const E = this.cValType(ty.elem);
-    const OE = this.cValType(optionT(ty.elem, "undefined"));
+    const OE = this.cValType(optionT(ty.elem));
     const pfx = `triad_ring_rx_${lay.id}`;
     out.push(
       `static TRIAD_UNUSED uint32_t ${pfx}_cap(const ${T} *r) {`,

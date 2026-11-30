@@ -557,7 +557,7 @@ export function badDisposeAndSyntax(alloc: Alloc, pt: { readonly x: i32; readonl
     expect(res.diagnostics.filter((d) => d.code === "E4002").length).toBeGreaterThanOrEqual(11);
   });
 
-  test("validates option T | null and T | undefined, Result<Owned, E>, and switch/if/?? narrowing", () => {
+  test("validates option T | undefined, Result<Owned, E>, and switch/if/?? narrowing", () => {
     const dir = makeTempDir("triad-unions-ok-");
     const file = join(dir, "unions-ok.ts");
     writeFileSync(
@@ -570,9 +570,9 @@ type Shape =
   | { readonly kind: "line"; readonly a: f32; readonly b: f32 }
   | { readonly kind: "none" };
 
-export function measure(s: Shape, optNull: f32 | null, optUndef: f32 | undefined): f32 {
+export function measure(s: Shape, optA: f32 | undefined, optUndef: f32 | undefined): f32 {
   "use rt";
-  const base: f32 = (optNull ?? 0) + (optUndef ?? 0);
+  const base: f32 = (optA ?? 0) + (optUndef ?? 0);
   switch (s.kind) {
     case "dot":
       return base + s.v;
@@ -603,6 +603,68 @@ export function optOwned(alloc: Alloc, make: boolean): Vec<f32> | undefined {
     expect(q.symbols.find((s) => s.name === "measure")?.deterministic).toBe(true);
     expect(q.symbols.find((s) => s.name === "makeMaybeVec")?.deterministic).toBe(false); // takes Alloc
     expect(q.symbols.find((s) => s.name === "optOwned")?.deterministic).toBe(false); // takes Alloc
+  });
+
+  test("rejects null types and literals in strict/rt with E4002 guiding to undefined while keeping managed null and Ptr.null<T>() intact", () => {
+    const okDir = makeTempDir("triad-null-managed-ptr-ok-");
+    const okFile = join(okDir, "ok.ts");
+    writeFileSync(
+      okFile,
+      `
+import { Ptr, type i32 } from "@triad/core";
+
+export function okManagedNull(raw: string | null): boolean {
+  const s: string | null = raw === null ? null : raw;
+  const box: { readonly v: string } | null = s === null ? null : { v: s };
+  return box === null;
+}
+
+export function okPtrNull(): boolean {
+  "use owned";
+  "use unsafe";
+  const np = Ptr.null<i32>();
+  return np.isNull();
+}
+`,
+    );
+    expect(checkFile(okFile).diagnostics).toEqual([]);
+
+    const badDir = makeTempDir("triad-null-strict-bad-");
+    const badFile = join(badDir, "bad.ts");
+    writeFileSync(
+      badFile,
+      `
+import type { i32 } from "@triad/core";
+
+function wrapOpt<T>(x: T): T | undefined {
+  "use rt";
+  return x;
+}
+
+export function badNullParam(_a: i32 | null): boolean {
+  "use rt";
+  return _a === null;
+}
+
+export function badNullLiteralAndReturn(): null {
+  "use rt";
+  const x = null;
+  if (x === null) return null;
+  return x;
+}
+
+export function badWrapNull(): void {
+  "use rt";
+  const w = wrapOpt<null>(null);
+  void w;
+}
+`,
+    );
+    const badRes = checkFile(badFile);
+    expect(badRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    const e4002s = badRes.diagnostics.filter((d) => d.code === "E4002");
+    expect(e4002s.length).toBeGreaterThanOrEqual(7);
+    expect(e4002s.every((d) => d.message.includes("undefined"))).toBe(true);
   });
 });
 

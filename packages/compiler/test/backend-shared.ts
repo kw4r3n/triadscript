@@ -125,8 +125,6 @@ export function assertBoundaryMarshalCore(addon: TriadBackendAddon, expectedFile
   expect(inst.echoMode!("fast")).toBe("safe");
   expect(inst.optUndef!(undefined)).toBeUndefined();
   expect(inst.optUndef!(10)).toBe(11);
-  expect(inst.optNull!(null)).toBeNull();
-  expect(inst.optNull!(10)).toBe(12);
   expect(inst.echoPt!({ x: 3, y: 1.5 })).toEqual({ x: 4, y: 2 });
   expect(inst.echoEv!({ kind: "a", v: 7 })).toEqual({ kind: "a", v: 14 });
   expect(inst.echoEv!({ kind: "b", msg: "fast" })).toEqual({ kind: "b", msg: "safe" });
@@ -153,7 +151,6 @@ export function assertBoundaryMarshalCore(addon: TriadBackendAddon, expectedFile
   expectTrapCode(() => inst.echoBool!(1), "T003");
   expectTrapCode(() => inst.echoMode!("unknown"), "T003");
   expectTrapCode(() => inst.optUndef!(null), "T003");
-  expectTrapCode(() => inst.optNull!(undefined), "T003");
   expectTrapCode(() => inst.echoEv!({ kind: "z", v: 1 }), "T003");
   expectTrapCode(() => inst.unwrapOrZero!({ kind: "bad" }), "T003");
 
@@ -609,7 +606,7 @@ export function assertReentrancyAndCompatCore(inst: Record<string, (...args: unk
   vu.dispose();
   vc.dispose();
 
-  const vn = inst.makeNullOptVec!(alloc) as Vec<number | null>;
+  const vn = inst.makeU32OptVec!(alloc) as Vec<number | undefined>;
   expectTrapCode(() => inst.readUndefOptVec!(vn), "T003");
   vn.dispose();
 
@@ -648,6 +645,7 @@ export function assertReentrancyAndCompatCore(inst: Record<string, (...args: unk
 
   const stOpt = inst.makePtBox!(alloc) as OwnedStruct<{ pt: { readonly x: number }; items: Vec<number>; other: Vec<number> }>;
   expectTrapCode(() => inst.takeOptBoxAndPt!(stOpt, { get x() { stOpt.dispose(); return 1; } }), "T008");
+  expectTrapCode(() => inst.takeOptBoxAndPt!(null, { x: 1, y: 2 }), "T003");
 
   const stOv = inst.makePtBox!(alloc) as OwnedStruct<{ pt: { readonly x: number }; items: Vec<number>; other: Vec<number> }>;
   const stOvView = stOv.items;

@@ -42,7 +42,6 @@ import {
   BOOL_T,
   ERR_T,
   F64_T,
-  NULL_T,
   UNDEF_T,
   USIZE_T,
   VOID_T,
@@ -126,10 +125,9 @@ function checkStrictEqualityTypes(
   if (lt.k === "error" || rt.k === "error" || lt.k === "never" || rt.k === "never") return;
   if (env.isTemplate && (containsTParam(lt) || containsTParam(rt))) return;
 
-  const isNullish = (t: StrictType): boolean => t.k === "null" || t.k === "undefined";
-  if (isNullish(lt) && isNullish(rt)) return;
-  if (isNullish(lt) || isNullish(rt)) {
-    const other = isNullish(lt) ? rt : lt;
+  if (lt.k === "undefined" && rt.k === "undefined") return;
+  if (lt.k === "undefined" || rt.k === "undefined") {
+    const other = lt.k === "undefined" ? rt : lt;
     if (other.k === "option") return;
     if (!isEquatableScalarStrictType(other)) {
       const opStr = op === SyntaxKind.EqualsEqualsEqualsToken ? "===" : "!==";
@@ -149,7 +147,7 @@ function checkStrictEqualityTypes(
     env.ctx.emitStrict(
       "E4002",
       errSite(env, node),
-      `Strict equality '${opStr}' is not allowed on '${formatStrictType(lt)}' and '${formatStrictType(rt)}' in strict/rt; only scalars, Handle<T>, ArenaBuf<T>, ArenaMark, and their Option/nullish comparisons are supported`,
+      `Strict equality '${opStr}' is not allowed on '${formatStrictType(lt)}' and '${formatStrictType(rt)}' in strict/rt; only scalars, Handle<T>, ArenaBuf<T>, ArenaMark, and their Option comparisons are supported`,
     );
     return;
   }
@@ -284,22 +282,22 @@ function checkBinaryOp(
     const rhsWant =
       lt.k === "option"
         ? lt.inner
-        : lt.k === "null" || lt.k === "undefined" || lt.k === "error" || lt.k === "never"
+        : lt.k === "undefined" || lt.k === "error" || lt.k === "never"
           ? want
           : lt;
     const rt = checkExpr(env, bin.right, rhsWant);
     if (lt.k === "option" && rt.k !== "error") {
       if (rt.k === "option") {
         checkAssignCompat(env, rt.inner, lt.inner, bin.right, "'??' fallback");
-        return optionT(lt.inner, rt.nullish);
+        return optionT(lt.inner);
       }
-      if (rt.k === "null" || rt.k === "undefined") {
-        return optionT(lt.inner, rt.k);
+      if (rt.k === "undefined") {
+        return optionT(lt.inner);
       }
       checkAssignCompat(env, rt, lt.inner, bin.right, "'??' fallback");
       return lt.inner;
     }
-    if (lt.k === "null" || lt.k === "undefined" || lt.k === "error") {
+    if (lt.k === "undefined" || lt.k === "error") {
       return rt.k !== "error" ? rt : lt;
     }
     return lt;
@@ -365,8 +363,7 @@ function checkBinaryOp(
       if (lt.k === "option") {
         checkAssignCompat(env, rt, lt, bin.right, "'??='");
         if (rt.k === "error") return lt;
-        if (rt.k === "option") return optionT(lt.inner, rt.nullish);
-        if (rt.k === "null" || rt.k === "undefined") return optionT(lt.inner, rt.k);
+        if (rt.k === "option" || rt.k === "undefined") return optionT(lt.inner);
         return lt.inner;
       }
       return lt;
@@ -806,31 +803,19 @@ function checkConditionalExpr(
   if (want && isAssignableStrictType(tt, want) && isAssignableStrictType(ft, want)) return checkCondResult(want);
   const joined = joinStrictTypes(tt, ft);
   if (joined) return checkCondResult(joined);
-  if (
-    (tt.k === "null" && (ft.k === "undefined" || (ft.k === "option" && ft.nullish === "undefined"))) ||
-    (ft.k === "null" && (tt.k === "undefined" || (tt.k === "option" && tt.nullish === "undefined"))) ||
-    (tt.k === "undefined" && ft.k === "option" && ft.nullish === "null") ||
-    (ft.k === "undefined" && tt.k === "option" && tt.nullish === "null") ||
-    (tt.k === "option" && ft.k === "option" && tt.nullish !== ft.nullish)
-  ) {
-    env.ctx.emitStrict("E4002", errSite(env, ce), "Cannot mix 'null' and 'undefined' in the same strict/rt union");
-    return ERR_T;
-  }
-  const formCondOption = (inner: StrictType, nullish: "null" | "undefined"): StrictType => {
+  const formCondOption = (inner: StrictType): StrictType => {
     if (!isValidOptionInner(inner)) {
       env.ctx.emitStrict(
         "E4002",
         errSite(env, ce),
-        `Cannot form option type '${formatStrictType(inner)} | ${nullish}' in strict/rt`,
+        `Cannot form option type '${formatStrictType(inner)} | undefined' in strict/rt`,
       );
       return ERR_T;
     }
-    return optionT(inner, nullish);
+    return optionT(inner);
   };
-  if (tt.k === "null" && ft.k !== "option") return formCondOption(ft, "null");
-  if (ft.k === "null" && tt.k !== "option") return formCondOption(tt, "null");
-  if (tt.k === "undefined" && ft.k !== "option") return formCondOption(ft, "undefined");
-  if (ft.k === "undefined" && tt.k !== "option") return formCondOption(tt, "undefined");
+  if (tt.k === "undefined" && ft.k !== "option") return formCondOption(ft);
+  if (ft.k === "undefined" && tt.k !== "option") return formCondOption(tt);
   if (isNumericMismatch(tt, ft)) {
     env.ctx.emitStrict(
       "E2003",
@@ -947,7 +932,8 @@ function checkExprInner(env: BodyCheckEnv, node: Node, want: StrictType | undefi
     case SyntaxKind.FalseKeyword:
       return BOOL_T;
     case SyntaxKind.NullKeyword:
-      return NULL_T;
+      env.ctx.emitStrict("E4002", errSite(env, node), "'null' is not allowed in strict/rt; use 'undefined'");
+      return ERR_T;
     case SyntaxKind.StringLiteral:
     case SyntaxKind.NoSubstitutionTemplateLiteral:
       return strLitT((node as ts.StringLiteral).text);

@@ -257,7 +257,7 @@ function emitWasmContainerThunks(builder: WasmSchemaBuilder): string {
       seenVec.add(hc.layoutId);
       const V = hc.cTypeName;
       const E = builder.core.cValType(t.elem);
-      const O = builder.core.cValType(optionT(t.elem, "undefined"));
+      const O = builder.core.cValType(optionT(t.elem));
       const vpfx = builder.core.vecHelperPrefix(t);
       const slTy = sliceT(t.elem) as Extract<StrictType, { readonly k: "slice" }>;
       const S = builder.core.cValType(slTy);
@@ -354,7 +354,7 @@ function emitWasmContainerThunks(builder: WasmSchemaBuilder): string {
       const P = hc.cTypeName;
       const E = builder.core.cValType(t.elem);
       const H = builder.core.cValType(handleT(t.elem));
-      const OH = builder.core.cValType(optionT(handleT(t.elem), "undefined"));
+      const OH = builder.core.cValType(optionT(handleT(t.elem)));
       const ppfx = builder.core.poolHelperPrefix(t);
       const w = `triad_wp_${hc.layoutId}`;
       out.push(
@@ -418,7 +418,7 @@ function emitWasmContainerThunks(builder: WasmSchemaBuilder): string {
     } else if (t.k === "ringRx" && !seenRingRx.has(hc.layoutId)) {
       seenRingRx.add(hc.layoutId);
       const R = hc.cTypeName;
-      const O = builder.core.cValType(optionT(t.elem, "undefined"));
+      const O = builder.core.cValType(optionT(t.elem));
       const rpfx = builder.core.ringRxHelperPrefix(t);
       const w = `triad_wrr_${hc.layoutId}`;
       out.push(
@@ -594,7 +594,7 @@ export function emitWasmBundle(mod: IrModule, opts?: EmitWasmBundleOptions): Emi
     if (hc.ty.k === "vec") {
       elemSizeIdx = builder.addMeta(`(uint32_t)sizeof(${coreReg.cValType(hc.ty.elem)})`);
       optElemSizeIdx = builder.addMeta(
-        `(uint32_t)sizeof(${coreReg.cValType(optionT(hc.ty.elem, "undefined"))})`,
+        `(uint32_t)sizeof(${coreReg.cValType(optionT(hc.ty.elem))})`,
       );
       isOptionElem = isOptionLikeType(hc.ty.elem);
     } else if (hc.ty.k === "slice") {
@@ -604,14 +604,14 @@ export function emitWasmBundle(mod: IrModule, opts?: EmitWasmBundleOptions): Emi
       elemSizeIdx = builder.addMeta(`(uint32_t)sizeof(${coreReg.cValType(hc.ty.elem)})`);
       handleSizeIdx = builder.addMeta(`(uint32_t)sizeof(${coreReg.cValType(handleT(hc.ty.elem))})`);
       optHandleSizeIdx = builder.addMeta(
-        `(uint32_t)sizeof(${coreReg.cValType(optionT(handleT(hc.ty.elem), "undefined"))})`,
+        `(uint32_t)sizeof(${coreReg.cValType(optionT(handleT(hc.ty.elem)))})`,
       );
     } else if (hc.ty.k === "ringTx") {
       elemSizeIdx = builder.addMeta(`(uint32_t)sizeof(${coreReg.cValType(hc.ty.elem)})`);
     } else if (hc.ty.k === "ringRx") {
       elemSizeIdx = builder.addMeta(`(uint32_t)sizeof(${coreReg.cValType(hc.ty.elem)})`);
       optElemSizeIdx = builder.addMeta(
-        `(uint32_t)sizeof(${coreReg.cValType(optionT(hc.ty.elem, "undefined"))})`,
+        `(uint32_t)sizeof(${coreReg.cValType(optionT(hc.ty.elem))})`,
       );
       isOptionElem = isOptionLikeType(hc.ty.elem);
     }

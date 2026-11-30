@@ -1421,9 +1421,6 @@ function buildWasmInstanceRuntime(
           case "undefined":
             if (val !== undefined) return throwTrap("T003", "expected undefined");
             return 0;
-          case "null":
-            if (val !== null) return throwTrap("T003", "expected null");
-            return 0;
           case "bool":
             if (typeof val !== "boolean") return throwTrap("T003", "expected boolean boundary value");
             return val;
@@ -1563,11 +1560,7 @@ function buildWasmInstanceRuntime(
             return { __move: true, handle: h } satisfies PendingMoveMarker;
           }
           case "option": {
-            if (t.nullish === "null") {
-              if (val === null) return { some: false };
-            } else {
-              if (val === undefined) return { some: false };
-            }
+            if (val === undefined) return { some: false };
             return { some: true, val: validateJsValue(t.inner, val, pendingMoves) };
           }
           case "result": {
@@ -1647,7 +1640,6 @@ function buildWasmInstanceRuntime(
           case "alloc":
           case "void":
           case "never":
-          case "null":
           case "undefined":
           case "strLit":
             dv.setUint8(ptr, 0);
@@ -1797,8 +1789,6 @@ function buildWasmInstanceRuntime(
           case "undefined":
           case "alloc":
             return undefined;
-          case "null":
-            return null;
           case "bool":
             return dv.getUint8(ptr) !== 0;
           case "num":
@@ -1851,7 +1841,7 @@ function buildWasmInstanceRuntime(
             const { id, spec } = layoutMetaOf(t);
             const oSpec = spec as Extract<WasmLayoutMetaSpec, { readonly k: "option" }>;
             if (dv.getUint8(ptr + meta[oSpec.someIdx]!) === 0) {
-              return t.nullish === "null" ? null : undefined;
+              return undefined;
             }
             return withOwnedDrop(t, id, ptr, () => readWasmValue(t.inner, ptr + meta[oSpec.valIdx]!));
           }
@@ -2173,7 +2163,7 @@ function buildWasmInstanceRuntime(
           }
           if (isVec) {
             const optElemSize = meta[hc.optElemSizeIdx!]!;
-            const optElemTy = optionT(t.elem, "undefined");
+            const optElemTy = optionT(t.elem);
             const optSpec = layoutMetaOf(optElemTy).spec as Extract<WasmLayoutMetaSpec, { readonly k: "option" }>;
             const optSomeOff = meta[optSpec.someIdx]!;
             const wPush = exports[`${vpfx}_push`] as (vp: number, ep: number) => void;
@@ -2277,7 +2267,7 @@ function buildWasmInstanceRuntime(
           const capOff = meta[poolSpec.capIdx]!;
           const elemSize = meta[hc.elemSizeIdx!]!;
           const handleTy = handleT(t.elem);
-          const optHandleTy = optionT(handleTy, "undefined");
+          const optHandleTy = optionT(handleTy);
           const handleSize = meta[hc.handleSizeIdx!]!;
           const optHandleSize = meta[hc.optHandleSizeIdx!]!;
           const pfx = `triad_wp_${hc.layoutId}`;
@@ -2390,7 +2380,7 @@ function buildWasmInstanceRuntime(
         } else if (t.k === "ringRx") {
           const rSpec = schema.layouts[hc.layoutId] as Extract<WasmLayoutMetaSpec, { readonly k: "ringTx" | "ringRx" }>;
           const capOff = meta[rSpec.capIdx]!;
-          const optElemTy = optionT(t.elem, "undefined");
+          const optElemTy = optionT(t.elem);
           const optElemSize = meta[hc.optElemSizeIdx!]!;
           const wPop = exports[`triad_wrr_${hc.layoutId}_pop`] as (rp: number, retp: number) => void;
 

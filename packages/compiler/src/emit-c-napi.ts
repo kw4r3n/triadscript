@@ -312,9 +312,6 @@ function emitMarshalHelpers(reg: NapiRegistry): string {
       case "ffi":
         out.push("  return napi_get_undefined(env, out) == napi_ok;");
         break;
-      case "null":
-        out.push("  return napi_get_null(env, out) == napi_ok;");
-        break;
       case "bool":
         out.push("  return napi_get_boolean(env, val, out) == napi_ok;");
         break;
@@ -449,9 +446,8 @@ function emitMarshalHelpers(reg: NapiRegistry): string {
       }
       case "option": {
         const innerFn = reg.marshalFn(t.inner);
-        const noneStmt = t.nullish === "null" ? "napi_get_null(env, out)" : "napi_get_undefined(env, out)";
         out.push(
-          `  if (!val.some) return ${noneStmt} == napi_ok;`,
+          "  if (!val.some) return napi_get_undefined(env, out) == napi_ok;",
           `  return ${innerFn}(env, nctx, val.val, out);`,
         );
         break;
@@ -576,16 +572,6 @@ function emitUnmarshalHelpers(reg: NapiRegistry): string {
           "  napi_valuetype vt;",
           "  if (napi_typeof(env, js_val, &vt) != napi_ok || vt != napi_undefined) {",
           '    triad_set_trap(&nctx->core, 3, 0, 0, "expected undefined", NULL);',
-          "    return false;",
-          "  }",
-          "  *out = 0u; return true;",
-        );
-        break;
-      case "null":
-        out.push(
-          "  napi_valuetype vt;",
-          "  if (napi_typeof(env, js_val, &vt) != napi_ok || vt != napi_null) {",
-          '    triad_set_trap(&nctx->core, 3, 0, 0, "expected null", NULL);',
           "    return false;",
           "  }",
           "  *out = 0u; return true;",
@@ -748,11 +734,10 @@ function emitUnmarshalHelpers(reg: NapiRegistry): string {
       }
       case "option": {
         const innerFn = reg.unmarshalFn(t.inner);
-        const nullishVt = t.nullish === "null" ? "napi_null" : "napi_undefined";
         out.push(
           "  napi_valuetype vt;",
           "  if (napi_typeof(env, js_val, &vt) != napi_ok) return false;",
-          `  if (vt == ${nullishVt}) { *out = (${cT}){0}; return true; }`,
+          `  if (vt == napi_undefined) { *out = (${cT}){0}; return true; }`,
           `  *out = (${cT}){0};`,
           `  if (!${innerFn}(env, nctx, js_val, &out->val, moves)) return false;`,
           "  out->some = true;",
@@ -1139,7 +1124,7 @@ function emitHandleClasses(reg: NapiRegistry): string {
       }
 
       if (isVec) {
-        const optTy = optionT(t.elem, "undefined");
+        const optTy = optionT(t.elem);
         const mOpt = reg.marshalFn(optTy);
         addMethod("push", "push", 1, alive, [
           `  ${E} val = ${reg.core.cZeroInit(t.elem)};`,
@@ -1238,7 +1223,7 @@ function emitHandleClasses(reg: NapiRegistry): string {
       const P = hc.cTypeName;
       const E = reg.core.cValType(t.elem);
       const hTy = handleT(t.elem);
-      const optHTy = optionT(hTy, "undefined");
+      const optHTy = optionT(hTy);
       const H = reg.core.cValType(hTy);
       const optHC = reg.core.cValType(optHTy);
       const ppfx = reg.core.poolHelperPrefix(t);
@@ -1348,7 +1333,7 @@ function emitHandleClasses(reg: NapiRegistry): string {
           "  napi_value out; napi_get_boolean(env, ok, &out); return out;",
         ]);
       } else {
-        const optTy = optionT(t.elem, "undefined");
+        const optTy = optionT(t.elem);
         const mOpt = reg.marshalFn(optTy);
         addMethod(
           "pop",
