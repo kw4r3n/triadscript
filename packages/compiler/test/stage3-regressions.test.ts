@@ -2386,10 +2386,10 @@ export function pushOne(v: Mut<Vec<i32>>, x: i32): void {
           getInst: () => fakeInst as never,
           checkTrapBus() {
             checkCount++;
-            if (trapMode === "before" && checkCount === 2) {
+            if (trapMode === "before" && checkCount === 1) {
               core.trap("T001", "trap-before-unpack");
             }
-            if (trapMode === "after" && checkCount === 3) {
+            if (trapMode === "after" && checkCount === 2) {
               core.trap("T001", "trap-after-unpack");
             }
           },
@@ -2407,7 +2407,7 @@ export function pushOne(v: Mut<Vec<i32>>, x: i32): void {
         trapMode = "before";
         checkCount = 0;
         await expect(p.recv()).rejects.toThrow(/T001/);
-        expect(reclaimed).toBe(1);
+        expect(reclaimed).toBe(0);
         expect(disposed).toBe(0);
 
         trapMode = "after";
@@ -2415,6 +2415,7 @@ export function pushOne(v: Mut<Vec<i32>>, x: i32): void {
         await expect(p.recv()).rejects.toThrow(/T001/);
         expect(disposed).toBe(1);
         p.close();
+        expect(reclaimed).toBe(1);
         port2.close();
       }
 
@@ -3082,4 +3083,117 @@ console.log("EXPOSE_GC_RTBOX_OK");
       rmSync(dir, { recursive: true, force: true });
     }
   }, 60_000);
+
+  test("FakeSpawn PACK_PORT_SYMBOL T008 parity and O(1) FifoQueue burst/compaction correctness on real & fake Ports", async () => {
+    const { MessageChannel } = await import("node:worker_threads");
+    const core = await import("@triad/core");
+    const internal = await import("@triad/core/internal");
+
+    // 1. FakeSpawn T008 parity: cannot transfer a Port with active recv() or unread queued messages
+    {
+      const fs = core.createFakeSpawn();
+      let resolveGate!: () => void;
+      const gate = new Promise<void>((r) => { resolveGate = r; });
+
+      const pActive = fs.isolate<number, string, []>(async (port) => {
+        await gate;
+        port.send("secret-for-child2");
+      });
+      // Register an active waiter on pActive before attempting to transfer it
+      const pendingRecv = pActive.recv();
+      expect(() =>
+        fs.isolate<void, void, [typeof pActive]>(async (_p, transferred) => {
+          transferred.close();
+        }, pActive),
+      ).toThrow(/T008/);
+      resolveGate();
+      expect(await pendingRecv).toBe("secret-for-child2");
+      pActive.close();
+
+      // Unread queued message blocks transfer with T008; once drained, transfer succeeds!
+      const pQueued = fs.isolate<number, number, []>(async (port) => {
+        port.send(101);
+        const ack = await port.recv();
+        if (ack !== undefined) port.send(ack + 1);
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(() =>
+        fs.isolate<void, void, [typeof pQueued]>(async (_p, transferred) => {
+          transferred.close();
+        }, pQueued),
+      ).toThrow(/T008/);
+
+      // Drain unread message -> queue is now empty (even with advanced head cursor) -> transfer succeeds!
+      expect(await pQueued.recv()).toBe(101);
+      const relayPort = fs.isolate<void, number, [typeof pQueued]>(async (relay, transferred) => {
+        using pr = transferred;
+        pr.send(200);
+        const reply = await pr.recv();
+        relay.send(reply ?? -1);
+      }, pQueued);
+      expect(await relayPort.recv()).toBe(201);
+      relayPort.close();
+      await fs.stop();
+    }
+
+    // 2. Burst FIFO ordering & compaction across head > 64 boundary for FakeSpawn
+    {
+      const N = 2000;
+      const fs = core.createFakeSpawn();
+      const port = fs.isolate<number, number, []>(async (child) => {
+        for (let i = 0; i < N; i++) child.send(i);
+        // Wait for ack after partial drain, then send another batch crossing compaction threshold
+        const nextBase = await child.recv();
+        if (nextBase !== undefined) {
+          for (let i = 0; i < 200; i++) child.send(nextBase + i);
+        }
+      });
+      for (let i = 0; i < N; i++) {
+        expect(await port.recv()).toBe(i);
+      }
+      port.send(N);
+      for (let i = 0; i < 200; i++) {
+        expect(await port.recv()).toBe(N + i);
+      }
+      expect(await port.recv()).toBeUndefined();
+      port.close();
+      await fs.stop();
+    }
+
+    // 3. Burst FIFO ordering, compaction, & post-drain T008 check on real MessagePortTriadPort
+    {
+      const ch = new MessageChannel();
+      const tx = internal.createMessagePortTriadPort<number, number>(
+        ch.port1 as unknown as import("@triad/core/internal").MessagePortLike,
+      );
+      const rx = internal.createMessagePortTriadPort<number, number>(
+        ch.port2 as unknown as import("@triad/core/internal").MessagePortLike,
+      );
+      try {
+        const N = 1500;
+        for (let i = 0; i < N; i++) tx.send(i);
+        // Allow Node MessageChannel events to populate rx's JS FifoQueue before partial drain
+        await new Promise((r) => setTimeout(r, 50));
+        // Drain first 100 (triggers head advancement & compaction), then verify T008 still fires while unread remain
+        for (let i = 0; i < 100; i++) {
+          expect(await rx.recv()).toBe(i);
+        }
+        const packFn = (rx as unknown as Record<symbol, (tl: unknown[]) => unknown>)[internal.PACK_PORT_SYMBOL]!;
+        expect(() => packFn([])).toThrow(/T008/);
+        for (let i = 100; i < N; i++) {
+          expect(await rx.recv()).toBe(i);
+        }
+        // Now queue is empty after draining N > 64 items -> transfer must succeed!
+        const tl: unknown[] = [];
+        const tok = packFn(tl);
+        expect(tok).toBeDefined();
+        expect(tl).toHaveLength(1);
+      } finally {
+        tx.close();
+        try { rx.close(); } catch {}
+        try { ch.port2.close(); } catch {}
+      }
+    }
+  }, 30_000);
 });

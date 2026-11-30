@@ -169,7 +169,7 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     "E2014",
     "P2",
     "Invalid '--mode=app' entrypoint 'main'",
-    "'triad build --target=node --mode=app' and 'triad run' require the entry file to export a callable 'main' function accepting 0..1 parameters compatible with 'HostCaps' and returning 'void | number | Promise<void | number>'.",
+    "'triad build --mode=app' ('--target=node' or '--target=browser') and 'triad run' require the entry file to export a callable 'main' function accepting 0..1 parameters compatible with 'HostCaps' and returning 'void | number | Promise<void | number>'.",
     "Export 'export function main(host: HostCaps): number | void' (or 'async function main(...)') from the entry file.",
   ),
   e(

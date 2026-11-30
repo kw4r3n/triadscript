@@ -676,7 +676,7 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
               "  const app = await load(opts);",
               "  const host = app.createHostCaps();",
               "  try {",
-              "    const result = app.exports.main.length === 0 ? await app.exports.main() : await app.exports.main(host);",
+              "    const result = await app.exports.main(host);",
               "    return { app, host, result };",
               "  } catch (err) {",
               "    try { await app.stop(); } catch {}",

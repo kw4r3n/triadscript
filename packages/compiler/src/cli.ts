@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -14,46 +15,26 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, extname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { isTriadTsFile } from "./ast-utils.ts";
-import { buildProject } from "./build-browser.ts";
+import {
+  DEFAULT_PRUNE_MAX_AGE_MS,
+  NativeBuildError,
+  safeRealpath,
+  touchCacheEntry,
+} from "./build-cache.ts";
 import type { BuildBackend, BuildMode, BuildTarget } from "./build-node.ts";
 import { dedupeDiagnostics, diagnosticKey, type Diagnostic } from "./diagnostics.ts";
-import { explainCode } from "./explain.ts";
-import { serveMcp } from "./mcp.ts";
-import { mutateFile, type MutateSkippedTarget } from "./mutate.ts";
-import { NativeBuildError } from "./native.ts";
-import { checkFiles } from "./overlay.ts";
-import { proveFile, type ProveSkippedFn } from "./prove.ts";
-import { queryFiles } from "./query.ts";
-import { shutdownSmt } from "./smt.ts";
-import {
-  collectLocalTsGraph,
-  resolveLocalSpecifier,
-  runTestFile,
-  type TestBackend,
-} from "./test-runner.ts";
-import {
-  SyntaxKind,
-  createTsSession,
-  isInsideNodeModules,
-  resolveExternalPackageEntry,
-  resolveTriadCoreEntry,
-  resolveTriadCoreInternalEntry,
-  resolveTriadStdEntry,
-  resolveTriadStdNodeEntry,
-  safeRealpath,
-  type Node,
-  type TsHostSession,
-  type ts,
-} from "./ts-host.ts";
-import { WasmBuildError } from "./wasm-build.ts";
+import type { MutateSkippedTarget } from "./mutate.ts";
+import type { ProveSkippedFn } from "./prove.ts";
+import type { TestBackend } from "./test-runner.ts";
+import type { TsHostSession } from "./ts-host.ts";
 
 const CLI_NAME = "triad";
 const USAGE = `usage: ${CLI_NAME} <check|test|build|run|prove|mutate|query|explain|mcp> [--json] [--fix] [--all] [--filter=<pat>] [--backend=c|wasm|both] [--target=node|browser] [--mode=lib|app] [--release] [--strict] [--no-cache] [--fail-on-survived] [--timeout=<ms>] [-o <dir>] <file...|code...> [-- app-args...]`;
-const RUN_CACHE_VERSION = "triad-run-v1";
+const RUN_CACHE_VERSION = "triad-run-v2";
+const RUN_CACHE_MAX_ENTRIES = 64;
 let runTmpSeq = 0;
 
 const CLI_PARSE_OPTIONS = {
@@ -177,163 +158,294 @@ function applyDiagnosticFixes(
   return results;
 }
 
-function findNearestTsconfigPath(startDir: string): string | undefined {
-  let cur = safeRealpath(startDir);
+function isTriadTsFile(filePath: string): boolean {
+  const base = basename(filePath);
+  const lower = base.toLowerCase();
+  return base.length > 3 && base.endsWith(".ts") && !lower.endsWith(".d.ts");
+}
+
+function isInsideNodeModules(p: string): boolean {
+  return /(?:^|[\\/])node_modules(?:[\\/]|$)/.test(p);
+}
+
+function isExistingFile(p: string): boolean {
+  try {
+    return existsSync(p) && statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
+const JS_TS_SCAN_EXTS = new Set([".ts", ".mts", ".cts", ".js", ".mjs", ".cjs"]);
+
+const MODULE_SPEC_RE =
+  /(?:^|[^\w$])(?:(?:import|export)\b[^"'`;=]*?\bfrom\s*|import\s+)["']([^"'`]+)["']|\bimport\s*\(\s*["']([^"'`]+)["']\s*\)/g;
+
+function findNearestTsconfigPath(startDir: string, rp: (p: string) => string): string | undefined {
+  let cur = rp(startDir);
   while (true) {
     if (isInsideNodeModules(cur)) return undefined;
     const cand = join(cur, "tsconfig.json");
-    if (existsSync(cand)) {
-      try {
-        if (statSync(cand).isFile()) return safeRealpath(cand);
-      } catch {
-        // ignore transient fs errors
-      }
-    }
+    if (isExistingFile(cand)) return rp(cand);
     const parent = dirname(cur);
     if (parent === cur) return undefined;
     cur = parent;
   }
 }
 
-function collectRunInputFiles(
-  absEntry: string,
-  session: TsHostSession,
-): {
-  readonly graphFiles: readonly string[];
-  readonly extraInputFiles: readonly string[];
-} {
-  const graphFiles = collectLocalTsGraph(absEntry, session);
-  const extraSet = new Set<string>();
-  const scannedDirs = new Set<string>();
-
-  const nearestTsconfig = findNearestTsconfigPath(dirname(safeRealpath(absEntry)));
-  if (nearestTsconfig) {
-    extraSet.add(nearestTsconfig);
-    try {
-      const parsed = JSON.parse(readFileSync(nearestTsconfig, "utf8")) as { extends?: unknown };
-      if (typeof parsed.extends === "string" && parsed.extends.startsWith(".")) {
-        const extCand = resolve(dirname(nearestTsconfig), parsed.extends);
-        for (const p of [extCand, `${extCand}.json`]) {
-          if (existsSync(p) && statSync(p).isFile()) {
-            extraSet.add(safeRealpath(p));
-            break;
-          }
-        }
-      }
-    } catch {
-      // ignore invalid JSON here; ts-host will surface diagnostics during build
+function resolveLocalRunSpecifier(
+  spec: string,
+  fromFile: string,
+  rp: (p: string) => string,
+): { readonly path: string; readonly isLocalTs: boolean } | undefined {
+  const isBareDirRef = spec === "." || spec === "..";
+  if (!isBareDirRef && !spec.startsWith("./") && !spec.startsWith("../")) return undefined;
+  const base = resolve(dirname(fromFile), spec);
+  if (!isBareDirRef && isExistingFile(base)) {
+    const real = rp(base);
+    return { path: real, isLocalTs: isTriadTsFile(real) };
+  }
+  if (spec.endsWith(".js") || spec.endsWith(".mjs")) {
+    const tsCand = base.slice(0, -extname(base).length) + ".ts";
+    if (isExistingFile(tsCand)) {
+      return { path: rp(tsCand), isLocalTs: true };
     }
   }
+  const tsCands = isBareDirRef ? [join(base, "index.ts")] : [`${base}.ts`, join(base, "index.ts")];
+  for (const cand of tsCands) {
+    if (isExistingFile(cand)) return { path: rp(cand), isLocalTs: true };
+  }
+  const otherCands = isBareDirRef
+    ? [join(base, "index.mjs"), join(base, "index.js"), join(base, "index.cjs")]
+    : [
+        `${base}.mjs`,
+        `${base}.js`,
+        `${base}.cjs`,
+        join(base, "index.mjs"),
+        join(base, "index.js"),
+        join(base, "index.cjs"),
+      ];
+  for (const cand of otherCands) {
+    if (isExistingFile(cand)) return { path: rp(cand), isLocalTs: false };
+  }
+  return undefined;
+}
 
-  const opened = session.openForFiles(graphFiles);
-  for (const f of graphFiles) {
-    const absF = resolve(f);
-    const host = opened.hostsByFile.get(absF);
-    const sf = host?.getSourceFile(absF);
-    if (host) {
-      for (const cSf of host.getAmbientCDeclFiles()) {
-        extraSet.add(safeRealpath(cSf.fileName));
+async function computeRunCacheKey(params: {
+  readonly absEntry: string;
+  readonly backend: BuildBackend;
+  readonly release: boolean;
+  readonly strict: boolean;
+}): Promise<string> {
+  const { absEntry, backend, release, strict } = params;
+  const {
+    resolveExternalPackageEntry,
+    resolveTriadCoreEntry,
+    resolveTriadCoreInternalEntry,
+    resolveTriadStdEntry,
+    resolveTriadStdNodeEntry,
+  } = await import("./pkg-resolve.ts");
+
+  const rpCache = new Map<string, string>();
+  const rp = (p: string): string => {
+    const hit = rpCache.get(p);
+    if (hit !== undefined) return hit;
+    const real = safeRealpath(p);
+    rpCache.set(p, real);
+    return real;
+  };
+
+  const fileContents = new Map<string, Buffer | null>();
+  const scannedCDeclDirs = new Set<string>();
+  const queue: { readonly realPath: string; readonly scanCDecls: boolean }[] = [];
+
+  const scanDirCDecls = (dir: string): void => {
+    if (scannedCDeclDirs.has(dir)) return;
+    scannedCDeclDirs.add(dir);
+    try {
+      for (const ent of readdirSync(dir)) {
+        if (!ent.toLowerCase().endsWith(".c.d.ts")) continue;
+        const full = join(dir, ent);
+        if (isExistingFile(full)) addFile(full, false, false);
       }
+    } catch {
+      // ignore dir scan errors
     }
-    const dir = dirname(safeRealpath(absF));
-    if (!scannedDirs.has(dir)) {
-      scannedDirs.add(dir);
+  };
+
+  const addFile = (p: string, scanImports: boolean, scanCDecls: boolean): void => {
+    const real = rp(p);
+    if (scanCDecls) scanDirCDecls(dirname(real));
+    if (fileContents.has(real)) return;
+    let buf: Buffer | null;
+    try {
+      buf = readFileSync(real);
+    } catch {
+      buf = null;
+    }
+    fileContents.set(real, buf);
+    if (buf !== null && scanImports && JS_TS_SCAN_EXTS.has(extname(real).toLowerCase())) {
+      queue.push({ realPath: real, scanCDecls });
+    }
+  };
+
+  const addSiblingDecl = (jsRealPath: string): void => {
+    const ext = extname(jsRealPath).toLowerCase();
+    const dtsExt =
+      ext === ".mjs" ? ".d.mts" : ext === ".cjs" ? ".d.cts" : ext === ".js" ? ".d.ts" : undefined;
+    if (!dtsExt) return;
+    const dtsCand = jsRealPath.slice(0, -ext.length) + dtsExt;
+    if (isExistingFile(dtsCand)) addFile(dtsCand, true, false);
+  };
+
+  const entryReal = rp(absEntry);
+  const rootDir = dirname(entryReal);
+  addFile(entryReal, true, true);
+
+  const nearestTsconfig = findNearestTsconfigPath(rootDir, rp);
+  if (nearestTsconfig) {
+    scanDirCDecls(dirname(nearestTsconfig));
+    let cfgPath: string | undefined = nearestTsconfig;
+    const seenCfg = new Set<string>();
+    while (cfgPath && !seenCfg.has(cfgPath) && seenCfg.size < 16) {
+      seenCfg.add(cfgPath);
+      addFile(cfgPath, false, false);
+      const buf = fileContents.get(cfgPath);
+      if (!buf) break;
+      let nextCfg: string | undefined;
       try {
-        for (const ent of readdirSync(dir)) {
-          if (!ent.toLowerCase().endsWith(".c.d.ts")) continue;
-          const full = join(dir, ent);
-          if (existsSync(full) && statSync(full).isFile()) {
-            extraSet.add(safeRealpath(full));
+        const parsed = JSON.parse(buf.toString("utf8")) as { extends?: unknown };
+        if (typeof parsed.extends === "string" && parsed.extends.startsWith(".")) {
+          const extCand = resolve(dirname(cfgPath), parsed.extends);
+          for (const p of [extCand, `${extCand}.json`]) {
+            if (isExistingFile(p)) {
+              nextCfg = rp(p);
+              break;
+            }
           }
         }
       } catch {
-        // ignore dir scan errors
+        // ignore invalid JSON here; ts-host will surface diagnostics during build
       }
-    }
-    if (sf) {
-      for (const stmt of sf.statements) {
-        const specNode =
-          "moduleSpecifier" in stmt
-            ? (stmt as { readonly moduleSpecifier?: { readonly text?: unknown } }).moduleSpecifier
-            : undefined;
-        if (specNode && typeof specNode.text === "string") {
-          const local = resolveLocalSpecifier(specNode.text, absF, session);
-          if (local?.kind === "local-other") extraSet.add(local.path);
-        }
-      }
+      cfgPath = nextCfg;
     }
   }
 
-  const rootDir = dirname(safeRealpath(absEntry));
   for (const pkgPath of [
     resolveTriadCoreEntry(rootDir),
     resolveTriadCoreInternalEntry(rootDir),
     resolveTriadStdEntry(rootDir),
     resolveTriadStdNodeEntry(rootDir),
   ]) {
-    extraSet.add(safeRealpath(pkgPath));
+    addFile(pkgPath, true, false);
   }
-  for (const f of graphFiles) {
-    const absF = resolve(f);
-    const sf = opened.hostsByFile.get(absF)?.getSourceFile(absF);
-    if (!sf) continue;
-    const fDir = dirname(absF);
-    const addTriadSpec = (spec: string): void => {
-      if (!spec.startsWith("@triad/")) return;
-      const resolved = resolveExternalPackageEntry(spec, fDir, "runtime");
-      if (resolved) extraSet.add(safeRealpath(resolved));
-    };
-    for (const stmt of sf.statements) {
-      const specNode =
-        "moduleSpecifier" in stmt
-          ? (stmt as { readonly moduleSpecifier?: { readonly text?: unknown } }).moduleSpecifier
-          : undefined;
-      if (specNode && typeof specNode.text === "string") {
-        addTriadSpec(specNode.text);
+  const stdNodeTypes = resolveExternalPackageEntry("@triad/std/node", rootDir, "types");
+  if (stdNodeTypes) addFile(stdNodeTypes, true, false);
+
+  const resolvedTriadSpecs = new Set<string>();
+  let qIdx = 0;
+  while (qIdx < queue.length) {
+    const item = queue[qIdx++]!;
+    const buf = fileContents.get(item.realPath);
+    if (!buf) continue;
+    const text = buf.toString("utf8");
+    const curDir = dirname(item.realPath);
+    MODULE_SPEC_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = MODULE_SPEC_RE.exec(text)) !== null) {
+      const spec = m[1] ?? m[2];
+      if (!spec) continue;
+      if (spec === "." || spec === ".." || spec.startsWith("./") || spec.startsWith("../")) {
+        const local = resolveLocalRunSpecifier(spec, item.realPath, rp);
+        if (!local) continue;
+        addFile(local.path, true, item.scanCDecls && local.isLocalTs);
+        if (!local.isLocalTs) addSiblingDecl(local.path);
+      } else if (spec.startsWith("@triad/")) {
+        const cacheSpecKey = `${curDir}\0${spec}`;
+        if (resolvedTriadSpecs.has(cacheSpecKey)) continue;
+        resolvedTriadSpecs.add(cacheSpecKey);
+        const runtimePath = resolveExternalPackageEntry(spec, curDir, "runtime");
+        if (runtimePath) addFile(runtimePath, true, false);
+        const typesPath = resolveExternalPackageEntry(spec, curDir, "types");
+        if (typesPath) addFile(typesPath, true, false);
       }
     }
-    const scanDyn = (n: Node): void => {
-      if (
-        n.kind === SyntaxKind.CallExpression &&
-        (n as ts.CallExpression).expression.kind === SyntaxKind.ImportKeyword &&
-        (n as ts.CallExpression).arguments[0]?.kind === SyntaxKind.StringLiteral
-      ) {
-        addTriadSpec(((n as ts.CallExpression).arguments[0] as ts.StringLiteral).text);
-      }
-      n.forEachChild(scanDyn);
-    };
-    scanDyn(sf);
   }
 
-  return { graphFiles, extraInputFiles: [...extraSet].sort() };
-}
-
-function computeRunCacheKey(params: {
-  readonly absEntry: string;
-  readonly backend: BuildBackend;
-  readonly release: boolean;
-  readonly strict: boolean;
-  readonly session: TsHostSession;
-}): string {
-  const { absEntry, backend, release, strict, session } = params;
-  const { graphFiles, extraInputFiles } = collectRunInputFiles(absEntry, session);
   const hash = createHash("sha256");
   hash.update(`${RUN_CACHE_VERSION}\0${process.platform}\0${process.arch}\0${process.version}\0`);
-  hash.update(`${backend}\0${release ? "1" : "0"}\0${strict ? "1" : "0"}\0${safeRealpath(absEntry)}\0`);
+  hash.update(`${backend}\0${release ? "1" : "0"}\0${strict ? "1" : "0"}\0${entryReal}\0`);
 
-  const allFiles = [...new Set([...graphFiles.map((f) => safeRealpath(f)), ...extraInputFiles])].sort();
+  const allFiles = [...fileContents.keys()].sort();
   for (const f of allFiles) {
     hash.update(`F:${f}\0`);
-    try {
-      const content = readFileSync(f);
+    const content = fileContents.get(f);
+    if (content) {
       hash.update(`${content.byteLength}\0`);
       hash.update(content);
       hash.update("\0");
-    } catch {
+    } else {
       hash.update("MISSING\0");
     }
   }
   return hash.digest("hex").slice(0, 32);
+}
+
+// shortcut: `.triad-cache/run/<hash>` entries are directories, whereas `build-cache.ts` `pruneCacheDir` only prunes regular files; unify via an `includeDirs` option in Phase 2.
+function pruneRunCacheDir(
+  dir: string,
+  keepName: string,
+  opts?: { readonly maxEntries?: number; readonly maxAgeMs?: number },
+): void {
+  const maxEntries = opts?.maxEntries ?? RUN_CACHE_MAX_ENTRIES;
+  const maxAgeMs = opts?.maxAgeMs ?? DEFAULT_PRUNE_MAX_AGE_MS;
+  try {
+    const now = Date.now();
+    const names = readdirSync(dir);
+    if (names.length <= maxEntries) return;
+    const cutoff = now - maxAgeMs;
+    const recentTmpCutoff = now - 60_000;
+    const survivors: { readonly path: string; readonly mtimeMs: number }[] = [];
+    let fixedCount = 0;
+    for (const name of names) {
+      if (name === keepName) {
+        fixedCount++;
+        continue;
+      }
+      const p = join(dir, name);
+      try {
+        const st = lstatSync(p);
+        if (!st.isDirectory()) {
+          fixedCount++;
+          continue;
+        }
+        if ((name.startsWith(".tmp-") || name.startsWith(".stale-")) && st.mtimeMs >= recentTmpCutoff) {
+          fixedCount++;
+          continue;
+        }
+        if (st.mtimeMs < cutoff) {
+          rmSync(p, { recursive: true, force: true });
+        } else {
+          survivors.push({ path: p, mtimeMs: st.mtimeMs });
+        }
+      } catch {
+        // Entry disappeared concurrently.
+      }
+    }
+    const excess = fixedCount + survivors.length - maxEntries;
+    if (excess > 0) {
+      survivors.sort((a, b) => a.mtimeMs - b.mtimeMs);
+      for (let i = 0; i < excess && i < survivors.length; i++) {
+        try {
+          rmSync(survivors[i]!.path, { recursive: true, force: true });
+        } catch {
+          // Entry disappeared concurrently.
+        }
+      }
+    }
+  } catch {
+    // Cache pruning is purely an optimization.
+  }
 }
 
 const RUN_CACHE_MANIFEST = ".triad-run-cache.json";
@@ -499,7 +611,15 @@ export async function main(
       )
       .join("");
 
-  const session = createTsSession();
+  let session: TsHostSession | undefined;
+  let mayUseSmt = false;
+  const getSession = async (): Promise<TsHostSession> => {
+    if (!session) {
+      const { createTsSession } = await import("./ts-host.ts");
+      session = createTsSession();
+    }
+    return session;
+  };
   try {
     if (
       cmd !== "check" &&
@@ -523,7 +643,9 @@ export async function main(
           throw new CliError(`mcp: unexpected flag '--${k}'\n${USAGE}`);
         }
       }
-      return await serveMcp({ session });
+      mayUseSmt = true;
+      const [{ serveMcp }, tsSession] = await Promise.all([import("./mcp.ts"), getSession()]);
+      return await serveMcp({ session: tsSession });
     }
     let timeoutMs: number | undefined;
     if (rawTimeout !== undefined) {
@@ -628,6 +750,7 @@ export async function main(
     }
     if (cmd === "explain") {
       if (!targets.length) throw new CliError(`explain: at least one code required\n${USAGE}`);
+      const { explainCode } = await import("./explain.ts");
       const entries = targets.map((code) => {
         const entry = explainCode(code);
         if (!entry) throw new CliError(`unknown diagnostic or trap code '${code}'`);
@@ -674,6 +797,11 @@ export async function main(
     if (cmd === "build") {
       const entry = targets[0]!;
       const outDir = resolve(rawOut ?? "dist");
+      if (release) mayUseSmt = true;
+      const [{ buildProject }, tsSession] = await Promise.all([
+        import("./build-browser.ts"),
+        getSession(),
+      ]);
       const res = await buildProject({
         entryFile: entry,
         outDir,
@@ -684,7 +812,7 @@ export async function main(
         ...(strict ? { strict: true } : {}),
         ...(noCache ? { proveCache: false } : {}),
         ...(timeoutMs !== undefined ? { proveTimeoutMs: timeoutMs } : {}),
-        session,
+        session: tsSession,
       });
       if (res.diagnostics.length > 0) {
         emitNovelDiags(res.diagnostics);
@@ -710,12 +838,11 @@ export async function main(
     if (cmd === "run") {
       const entry = targets[0]!;
       const absEntry = resolve(entry);
-      const cacheKey = computeRunCacheKey({
+      const cacheKey = await computeRunCacheKey({
         absEntry,
         backend: runBackend,
         release,
         strict,
-        session,
       });
       const preferredCacheRoot = resolve(".triad-cache", "run");
       let runCacheRoot = preferredCacheRoot;
@@ -730,9 +857,16 @@ export async function main(
       let stageOutDir: string | undefined;
       try {
         const cacheHit = !noCache && !ephemeralRoot && isValidRunCacheDir(cacheDir, runBackend);
-        if (!cacheHit) {
+        if (cacheHit) {
+          touchCacheEntry(cacheDir);
+        } else {
           const builtStageDir = join(runCacheRoot, `.tmp-${cacheKey}-${process.pid}-${++runTmpSeq}`);
           stageOutDir = builtStageDir;
+          if (release) mayUseSmt = true;
+          const [{ buildProject }, tsSession] = await Promise.all([
+            import("./build-browser.ts"),
+            getSession(),
+          ]);
           const built = await buildProject({
             entryFile: entry,
             outDir: builtStageDir,
@@ -743,7 +877,7 @@ export async function main(
             ...(strict ? { strict: true } : {}),
             ...(noCache ? { proveCache: false } : {}),
             ...(timeoutMs !== undefined && release ? { proveTimeoutMs: timeoutMs } : {}),
-            session,
+            session: tsSession,
           });
           if (built.diagnostics.length > 0) {
             emitNovelDiags(built.diagnostics);
@@ -785,6 +919,9 @@ export async function main(
               rmSync(staleDir, { recursive: true, force: true });
             }
           }
+          if (!ephemeralRoot) {
+            pruneRunCacheDir(runCacheRoot, cacheKey);
+          }
         }
 
         const runRes = await execNodeApp({
@@ -822,6 +959,8 @@ export async function main(
     }
 
     if (cmd === "prove") {
+      mayUseSmt = true;
+      const [{ proveFile }, tsSession] = await Promise.all([import("./prove.ts"), getSession()]);
       let solver = "";
       let fnCount = 0;
       let proved = 0;
@@ -835,7 +974,7 @@ export async function main(
 
       for (const f of targets) {
         const res = await proveFile(f, {
-          session,
+          session: tsSession,
           all,
           cache: !noCache,
           ...(timeoutMs !== undefined ? { timeoutMs } : {}),
@@ -900,6 +1039,7 @@ export async function main(
     }
 
     if (cmd === "mutate") {
+      const [{ mutateFile }, tsSession] = await Promise.all([import("./mutate.ts"), getSession()]);
       let total = 0;
       let killed = 0;
       let survived = 0;
@@ -914,7 +1054,7 @@ export async function main(
 
       for (const f of targets) {
         const res = await mutateFile(f, {
-          session,
+          session: tsSession,
           all,
           cache: !noCache,
           ...(timeoutMs !== undefined ? { timeoutMs } : {}),
@@ -993,7 +1133,8 @@ export async function main(
     }
 
     if (cmd === "query") {
-      const { results } = queryFiles(targets, { session });
+      const [{ queryFiles }, tsSession] = await Promise.all([import("./query.ts"), getSession()]);
+      const { results } = queryFiles(targets, { session: tsSession });
       let bad = false;
       for (let idx = 0; idx < results.length; idx++) {
         const r = results[idx]!;
@@ -1033,6 +1174,10 @@ export async function main(
     }
 
     if (cmd === "test") {
+      const [{ runTestFile }, tsSession] = await Promise.all([
+        import("./test-runner.ts"),
+        getSession(),
+      ]);
       let passed = 0;
       let failed = 0;
       let skipped = 0;
@@ -1041,7 +1186,7 @@ export async function main(
 
       for (const f of targets) {
         const res = await runTestFile(f, {
-          session,
+          session: tsSession,
           backend,
           ...(all ? { all: true, skipTestFiles: seenTestFiles } : {}),
           ...(filter !== undefined ? { filter } : {}),
@@ -1094,12 +1239,13 @@ export async function main(
       return bad || failed > 0 ? 1 : 0;
     }
 
-    let ds = dedupeDiagnostics(checkFiles(targets, { session }).diagnostics);
+    const [{ checkFiles }, tsSession] = await Promise.all([import("./overlay.ts"), getSession()]);
+    let ds = dedupeDiagnostics(checkFiles(targets, { session: tsSession }).diagnostics);
     if (fix) {
       const applied = applyDiagnosticFixes(ds);
       if (applied.length) {
-        session.invalidateFiles(applied.map((item) => resolve(item.file)));
-        ds = dedupeDiagnostics(checkFiles(targets, { session }).diagnostics);
+        tsSession.invalidateFiles(applied.map((item) => resolve(item.file)));
+        ds = dedupeDiagnostics(checkFiles(targets, { session: tsSession }).diagnostics);
         for (const item of applied) {
           out(
             json
@@ -1124,7 +1270,7 @@ export async function main(
       const code =
         e.kind === "toolchain"
           ? "TOOLCHAIN_ERROR"
-          : e instanceof WasmBuildError
+          : e.name === "WasmBuildError"
             ? "WASM_COMPILE_ERROR"
             : "NATIVE_COMPILE_ERROR";
       err(
@@ -1147,8 +1293,11 @@ export async function main(
     );
     return 70;
   } finally {
-    await shutdownSmt();
-    session.close();
+    if (mayUseSmt) {
+      const { shutdownSmt } = await import("./smt.ts");
+      await shutdownSmt();
+    }
+    session?.close();
   }
 }
 

@@ -335,8 +335,10 @@ function parseAuthority(
 
 function normalizeDotSegments(rawPath: string): string {
   const leadingSlash = rawPath.startsWith("/");
-  const trailingSlash = rawPath.endsWith("/") && rawPath.length > 1;
   const parts = rawPath.split("/");
+  const lastSeg = parts[parts.length - 1] ?? "";
+  const trailingSlash =
+    (rawPath.endsWith("/") && rawPath.length > 1) || lastSeg === "." || lastSeg === "..";
   const stack: string[] = [];
   for (let i = 0; i < parts.length; i += 1) {
     const seg = parts[i] ?? "";
@@ -488,7 +490,9 @@ export const Url = {
     if (baseParsed.kind === "err") return baseParsed;
     const bp = baseParsed.value;
     if (relative.length === 0) {
-      return Result.ok(Url.format(bp));
+      return Result.ok(
+        Url.format(buildUrlParts(bp.scheme, bp.host, bp.port, bp.path, bp.query, undefined)),
+      );
     }
     if (relative.startsWith("//")) {
       const combined = Url.parse(`${bp.scheme}:${relative}`);

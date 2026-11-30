@@ -700,4 +700,62 @@ describe("triad CLI (Stage 1C: query & variance explain)", () => {
     expect(sub.stdout).toContain("export function f: (x: number) => number [managed]");
     expect(sub.stdout).not.toContain("deterministic=");
   });
+
+  test("cli.ts lazy subcommand imports avoid loading ts-host/tsgo/esbuild/prover/mutator on --help, usage errors, and explain", () => {
+    const probeScript = `
+import { registerHooks } from "node:module";
+import { pathToFileURL } from "node:url";
+
+const loaded = new Set();
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    const res = nextResolve(specifier, context);
+    loaded.add(res.url);
+    return res;
+  },
+});
+
+const cli = await import(pathToFileURL(process.argv[2]).href);
+const args = JSON.parse(process.argv[3]);
+let stdout = "";
+let stderr = "";
+const code = await cli.main(args, (s) => { stdout += s; }, (s) => { stderr += s; });
+process.stdout.write(JSON.stringify({ code, stdout, stderr, loaded: [...loaded] }));
+`;
+    const runProbe = (args: readonly string[]) => {
+      const res = spawnSync(
+        process.execPath,
+        ["--input-type=module", "-e", probeScript, "probe", CLI_PATH, JSON.stringify(args)],
+        { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+      );
+      expect(res.status, res.stderr).toBe(0);
+      return JSON.parse(res.stdout) as {
+        code: number;
+        stdout: string;
+        stderr: string;
+        loaded: string[];
+      };
+    };
+
+    const heavyPattern =
+      /(?:ts-host|overlay|prove|mutate|smt|build-browser|build-node|test-runner|query|mcp|native|wasm-build)\.ts$|esbuild|z3-solver|typescript\/unstable/;
+
+    const helpRes = runProbe(["--help"]);
+    expect(helpRes.code).toBe(0);
+    expect(helpRes.stdout).toContain("usage: triad");
+    expect(helpRes.loaded.filter((u) => heavyPattern.test(u))).toEqual([]);
+    expect(helpRes.loaded.some((u) => u.endsWith("/explain.ts"))).toBe(false);
+
+    const errRes = runProbe(["no-such-cmd"]);
+    expect(errRes.code).toBe(2);
+    expect(errRes.loaded.filter((u) => heavyPattern.test(u))).toEqual([]);
+    expect(errRes.loaded.some((u) => u.endsWith("/explain.ts"))).toBe(false);
+
+    const expRes = runProbe(["explain", "E2014"]);
+    expect(expRes.code).toBe(0);
+    expect(expRes.stdout).toContain("--target=node");
+    expect(expRes.stdout).toContain("--target=browser");
+    expect(expRes.loaded.some((u) => u.endsWith("/explain.ts"))).toBe(true);
+    expect(expRes.loaded.filter((u) => heavyPattern.test(u))).toEqual([]);
+  });
 });

@@ -7,7 +7,7 @@ import { basename, extname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, test } from "vitest";
 import * as detmath from "@triad/std/detmath";
-import { buildBrowserLibrary, buildProject } from "../src/index.ts";
+import { buildBrowserLibrary, buildProject, explainCode } from "../src/index.ts";
 import { REPO_ROOT, parseNdjson, runCli, useSharedTsSession, writeStrictConfig } from "./helpers.ts";
 
 const { getSession, makeTempDir } = useSharedTsSession("triad-5b-browser-app-");
@@ -251,6 +251,71 @@ export async function main(host: HostCaps): Promise<number> {
       expect(pureStarted.result).toBe(0);
     } finally {
       await pureStarted.app.stop();
+    }
+
+    // 5. Rest-tuple and default-initialized `main` (JS `main.length === 0`) still receive `HostCaps` in Browser `start()`
+    const e2014 = explainCode("E2014");
+    expect(e2014?.description).toContain("--target=node");
+    expect(e2014?.description).toContain("--target=browser");
+
+    const restMainApp = join(dir, "rest_main.ts");
+    writeFileSync(
+      restMainApp,
+      `import type { HostCaps } from "@triad/core";
+export function main(...args: [HostCaps]): number {
+  const host = args[0];
+  return host.js.try(() => 42).kind === "ok" && Array.isArray(host.args) ? 42 : 99;
+}
+`,
+      "utf8",
+    );
+    const restOut = join(dir, "out-rest-main");
+    const restBuilt = await buildProject({
+      entryFile: restMainApp,
+      outDir: restOut,
+      target: "browser",
+      mode: "app",
+      session: getSession(),
+    });
+    expect(restBuilt.diagnostics).toEqual([]);
+    const restMod = (await import(pathToFileURL(join(restOut, "app.js")).href)) as {
+      start: () => Promise<{ app: { stop: () => Promise<void> }; result: number }>;
+    };
+    const restStarted = await restMod.start();
+    try {
+      expect(restStarted.result).toBe(42);
+    } finally {
+      await restStarted.app.stop();
+    }
+
+    const defaultMainApp = join(dir, "default_main.ts");
+    writeFileSync(
+      defaultMainApp,
+      `import type { HostCaps } from "@triad/core";
+export function main(host: HostCaps | undefined = undefined): number {
+  if (host === undefined) return 99;
+  return host.js.try(() => 7).kind === "ok" ? 7 : 98;
+}
+`,
+      "utf8",
+    );
+    const defaultOut = join(dir, "out-default-main");
+    const defaultBuilt = await buildProject({
+      entryFile: defaultMainApp,
+      outDir: defaultOut,
+      target: "browser",
+      mode: "app",
+      session: getSession(),
+    });
+    expect(defaultBuilt.diagnostics).toEqual([]);
+    const defaultMod = (await import(pathToFileURL(join(defaultOut, "app.js")).href)) as {
+      start: () => Promise<{ app: { stop: () => Promise<void> }; result: number }>;
+    };
+    const defaultStarted = await defaultMod.start();
+    try {
+      expect(defaultStarted.result).toBe(7);
+    } finally {
+      await defaultStarted.app.stop();
     }
   }, 45_000);
 

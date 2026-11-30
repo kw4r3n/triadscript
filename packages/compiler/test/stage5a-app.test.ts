@@ -8,6 +8,7 @@ import {
   readFileSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
@@ -979,5 +980,166 @@ export function safeAdd(a: I32, b: I32): I32 {
     const badRun = runSubprocessCli(["run", "--json", badRunEntry], workDir);
     expect(badRun.status).toBe(1);
     expect(badRun.stdout).toContain('"E2014"');
+  }, 60_000);
+
+  test("triad run cache invalidates on transitive @triad/* & local-other edits, prunes .triad-cache/run, and avoids loading ts-host/esbuild on warm hit", async () => {
+    const workDir = makeTempDir("triad-run-cache-trans-");
+    const coreDir = join(workDir, "node_modules", "@triad", "core");
+    const stdDir = join(workDir, "node_modules", "@triad", "std");
+    const coreSrcDir = dirname(BUNDLED_CORE_ENTRY);
+    const stdSrcDir = dirname(BUNDLED_STD_ENTRY);
+
+    mkdirSync(join(coreDir, "src"), { recursive: true });
+    writeFileSync(
+      join(coreDir, "package.json"),
+      JSON.stringify({
+        name: "@triad/core",
+        type: "module",
+        exports: { ".": "./src/index.ts", "./internal": "./src/internal.ts" },
+      }),
+      "utf8",
+    );
+    for (const f of ["index.ts", "internal.ts", "trap.ts", "arbitrary.ts"]) {
+      writeFileSync(join(coreDir, "src", f), readFileSync(join(coreSrcDir, f), "utf8"), "utf8");
+    }
+
+    mkdirSync(join(stdDir, "src"), { recursive: true });
+    writeFileSync(
+      join(stdDir, "package.json"),
+      JSON.stringify({
+        name: "@triad/std",
+        type: "module",
+        exports: {
+          ".": "./src/index.ts",
+          "./node": { types: "./src/node.d.ts", default: "./src/node.ts" },
+        },
+      }),
+      "utf8",
+    );
+    for (const f of readdirSync(stdSrcDir).filter((name) => name.endsWith(".ts"))) {
+      writeFileSync(join(stdDir, "src", f), readFileSync(join(stdSrcDir, f), "utf8"), "utf8");
+    }
+
+    const helperBPath = join(workDir, "helper_b.mjs");
+    const helperAPath = join(workDir, "helper_a.mjs");
+    const helperADts = join(workDir, "helper_a.d.mts");
+    writeFileSync(helperBPath, `export const TAG = "b-v1";\n`, "utf8");
+    writeFileSync(helperAPath, `import { TAG } from "./helper_b.mjs";\nexport function getTag() { return TAG; }\n`, "utf8");
+    writeFileSync(helperADts, `export function getTag(): string;\n`, "utf8");
+
+    const appFile = join(workDir, "app.ts");
+    const writeApp = (ver: string): void => {
+      writeFileSync(
+        appFile,
+        `import type { HostCaps } from "@triad/core";
+import { Json } from "@triad/std";
+import { createNodeStd } from "@triad/std/node";
+import { getTag } from "./helper_a.mjs";
+
+export function main(host: HostCaps): number {
+  const std = createNodeStd(host);
+  const res = Json.stringify({ ver: ${JSON.stringify(ver)}, tag: getTag() });
+  std.log.info(res.kind === "ok" ? res.value : "err");
+  return 0;
+}
+`,
+        "utf8",
+      );
+    };
+    writeApp("app-v1");
+
+    // 1. Cold run
+    const r1 = runSubprocessCli(["run", "--json", appFile], workDir);
+    expect(r1.status, r1.stderr).toBe(0);
+    const out1 = JSON.parse(r1.stdout.trim()) as { stdout: string };
+    expect(JSON.parse(out1.stdout.trim())).toEqual({ ver: "app-v1", tag: "b-v1" });
+
+    // 2. Warm hit does NOT import ts-host / typescript/unstable / build-browser / esbuild / smt
+    const probeScript = `
+import { registerHooks } from "node:module";
+import { pathToFileURL } from "node:url";
+
+const loaded = new Set();
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    const res = nextResolve(specifier, context);
+    loaded.add(res.url);
+    return res;
+  },
+});
+
+const cli = await import(pathToFileURL(process.argv[2]).href);
+let stdout = "";
+let stderr = "";
+const code = await cli.main(["run", "--json", process.argv[3]], (s) => { stdout += s; }, (s) => { stderr += s; });
+process.stdout.write(JSON.stringify({ code, stdout, stderr, loaded: [...loaded] }));
+`;
+    const warmProbe = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", probeScript, "probe", CLI_PATH, appFile],
+      { cwd: workDir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    );
+    expect(warmProbe.status, warmProbe.stderr).toBe(0);
+    const warmParsed = JSON.parse(warmProbe.stdout) as {
+      code: number;
+      stdout: string;
+      loaded: string[];
+    };
+    expect(warmParsed.code).toBe(0);
+    expect(JSON.parse((JSON.parse(warmParsed.stdout.trim()) as { stdout: string }).stdout.trim())).toEqual({
+      ver: "app-v1",
+      tag: "b-v1",
+    });
+    const heavyPattern =
+      /(?:ts-host|overlay|prove|mutate|smt|build-browser|build-node|test-runner|query|mcp|native|wasm-build)\.ts$|esbuild|z3-solver|typescript\/unstable/;
+    expect(warmParsed.loaded.filter((u) => heavyPattern.test(u))).toEqual([]);
+
+    // 3. Edit ONLY transitive `@triad/std/src/json.ts` (NOT `index.ts`) -> cache MUST invalidate
+    const stdJsonPath = join(stdDir, "src", "json.ts");
+    const origJsonSrc = readFileSync(stdJsonPath, "utf8");
+    const patchedJsonSrc = origJsonSrc.replace(
+      "Result.ok(text)",
+      `Result.ok(text.replace('"app-v1"', '"std-json-v2"'))`,
+    );
+    expect(patchedJsonSrc).not.toBe(origJsonSrc);
+    writeFileSync(stdJsonPath, patchedJsonSrc, "utf8");
+    const r2 = runSubprocessCli(["run", "--json", appFile], workDir);
+    expect(r2.status, r2.stderr).toBe(0);
+    const out2 = JSON.parse(r2.stdout.trim()) as { stdout: string };
+    expect(JSON.parse(out2.stdout.trim())).toEqual({ ver: "std-json-v2", tag: "b-v1" });
+
+    // 4. Edit ONLY transitive local-other `helper_b.mjs` (imported by `helper_a.mjs`) -> cache MUST invalidate
+    writeFileSync(helperBPath, `export const TAG = "b-v2";\n`, "utf8");
+    const r3 = runSubprocessCli(["run", "--json", appFile], workDir);
+    expect(r3.status, r3.stderr).toBe(0);
+    const out3 = JSON.parse(r3.stdout.trim()) as { stdout: string };
+    expect(JSON.parse(out3.stdout.trim())).toEqual({ ver: "std-json-v2", tag: "b-v2" });
+
+    // 5. `.triad-cache/run` prunes old/excess cache dirs on cache miss while preserving keepName & recent `.tmp-*`
+    const runCacheDir = join(workDir, ".triad-cache", "run");
+    const nowSec = Math.floor(Date.now() / 1000);
+    for (let i = 0; i < 70; i++) {
+      const dummy = join(runCacheDir, `old_dummy_${String(i).padStart(2, "0")}`);
+      mkdirSync(dummy, { recursive: true });
+      const ts = nowSec - 10_000 + i;
+      utimesSync(dummy, ts, ts);
+    }
+    const staleTmp = join(runCacheDir, ".tmp-stale-orphan");
+    mkdirSync(staleTmp, { recursive: true });
+    utimesSync(staleTmp, nowSec - 8 * 86_400, nowSec - 8 * 86_400);
+    const recentTmp = join(runCacheDir, ".tmp-inflight-recent");
+    mkdirSync(recentTmp, { recursive: true });
+
+    writeApp("app-v3-prune");
+    const r4 = runSubprocessCli(["run", "--json", appFile], workDir);
+    expect(r4.status, r4.stderr).toBe(0);
+    const out4 = JSON.parse(r4.stdout.trim()) as { stdout: string };
+    expect(JSON.parse(out4.stdout.trim())).toEqual({ ver: "app-v3-prune", tag: "b-v2" });
+
+    const remaining = readdirSync(runCacheDir);
+    expect(remaining.length).toBeLessThanOrEqual(64);
+    expect(existsSync(join(runCacheDir, "old_dummy_00"))).toBe(false);
+    expect(existsSync(staleTmp)).toBe(false);
+    expect(existsSync(recentTmp)).toBe(true);
   }, 60_000);
 });

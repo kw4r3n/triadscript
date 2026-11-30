@@ -651,6 +651,11 @@ function splitRelativeTarget(rawUrl: string): {
   return { url, path, query };
 }
 
+function normalizeFakeHost(host: string): string {
+  const stripped = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+  return stripped.toLowerCase();
+}
+
 export class FakeNet implements Net, HttpClient {
   readonly __triadCapability = true as const;
   readonly __triadHttpClient = true as const;
@@ -695,7 +700,7 @@ export class FakeNet implements Net, HttpClient {
   }
 
   #isPortInUse(host: string, port: number): boolean {
-    const normHost = host.toLowerCase();
+    const normHost = normalizeFakeHost(host);
     for (const s of this.#servers.values()) {
       if (s.port !== port) continue;
       if (
@@ -712,7 +717,7 @@ export class FakeNet implements Net, HttpClient {
   }
 
   #findServer(host: string, port: number): FakeServerRecord | undefined {
-    const normHost = host.toLowerCase();
+    const normHost = normalizeFakeHost(host);
     const exact = this.#servers.get(`${normHost}:${port}`);
     if (exact) return exact;
     for (const s of this.#servers.values()) {
@@ -745,7 +750,7 @@ export class FakeNet implements Net, HttpClient {
 
   async serve(opts: ServeOptions, handler: HttpHandler): Promise<Result<HttpServer, IoError>> {
     const rawHost = opts.host ?? "127.0.0.1";
-    const host = rawHost.toLowerCase();
+    const host = normalizeFakeHost(rawHost);
     if (host.length === 0) {
       return Result.err({ code: "EINVAL", message: "Net.serve: empty host" });
     }
@@ -756,10 +761,10 @@ export class FakeNet implements Net, HttpClient {
 
     let boundPort = reqPort;
     if (boundPort === 0) {
-      while (this.#isPortInUse(host, this.#nextPort) && this.#nextPort < 65535) {
+      while (this.#nextPort <= 65535 && this.#isPortInUse(host, this.#nextPort)) {
         this.#nextPort += 1;
       }
-      if (this.#isPortInUse(host, this.#nextPort)) {
+      if (this.#nextPort > 65535) {
         return Result.err({ code: "EADDRINUSE", message: "Net.serve: no ephemeral port available" });
       }
       boundPort = this.#nextPort;

@@ -184,6 +184,30 @@ describe("Stage 5B-1b: Url pure module", () => {
       kind: "ok",
       value: "http://another.test/p",
     });
+    expect(Url.resolve("https://example.com/a/b/c", "..")).toEqual({
+      kind: "ok",
+      value: "https://example.com/a/",
+    });
+    expect(Url.resolve("https://example.com/a/b/c", ".")).toEqual({
+      kind: "ok",
+      value: "https://example.com/a/b/",
+    });
+    expect(Url.resolve("https://example.com/a/b/c", "d/..")).toEqual({
+      kind: "ok",
+      value: "https://example.com/a/b/",
+    });
+    expect(Url.resolve("https://example.com/a/b/c", "/a/.")).toEqual({
+      kind: "ok",
+      value: "https://example.com/a/",
+    });
+    expect(Url.resolve("https://example.com/a/b/c", "/..")).toEqual({
+      kind: "ok",
+      value: "https://example.com/",
+    });
+    expect(Url.resolve("https://example.com/a/b?x=1#old", "")).toEqual({
+      kind: "ok",
+      value: "https://example.com/a/b?x=1",
+    });
     expect(Url.resolve("not-a-base", "/x").kind).toBe("err");
   });
 });
@@ -328,6 +352,87 @@ describe("Stage 5B-1b: FakeNet and createFakeStd", () => {
       throw new Trap("T006", "trap inside fake route");
     });
     await expect(fakeNet.fetch("/trap")).rejects.toThrow(Trap);
+  });
+
+  test("FakeNet normalizes IPv6 brackets across serve/#findServer/#isPortInUse and enforces ephemeral port <= 65535", async () => {
+    const net = new FakeNet();
+
+    // Unbracketed "::1" serve -> bracketed URL roundtrip & collision against "[::1]"
+    const srvRes = await net.serve({ host: "::1", port: 0 }, (req) => ({
+      status: 200,
+      body: `ipv6:${req.path}`,
+    }));
+    expect(srvRes.kind).toBe("ok");
+    if (srvRes.kind !== "ok") throw new Error(srvRes.error.message);
+    const srv = srvRes.value;
+    try {
+      expect(srv.url).toBe(`http://[::1]:${srv.port}`);
+      const got = await net.fetch(`${srv.url}/hello`);
+      expect(got.kind).toBe("ok");
+      if (got.kind === "ok") {
+        expect(got.value.status).toBe(200);
+        expect(got.value.text()).toBe("ipv6:/hello");
+      }
+
+      // Bracketed "[::1]" on the same port must collide with EADDRINUSE
+      const conflict = await net.serve({ host: "[::1]", port: srv.port }, () => ({ status: 200 }));
+      expect(conflict.kind).toBe("err");
+      if (conflict.kind === "err") expect(conflict.error.code).toBe("EADDRINUSE");
+    } finally {
+      await srv.close();
+    }
+
+    // Bracketed uppercase "[FE80::1]" serve -> lowercase normalized lookup & wildcard "[::]"
+    const upperRes = await net.serve({ host: "[FE80::1]", port: 8081 }, (req) => ({
+      status: 200,
+      body: `upper:${req.path}`,
+    }));
+    expect(upperRes.kind).toBe("ok");
+    if (upperRes.kind !== "ok") throw new Error(upperRes.error.message);
+    try {
+      const r = await net.fetch("http://[fe80::1]:8081/ping");
+      expect(r.kind).toBe("ok");
+      if (r.kind === "ok") expect(r.value.text()).toBe("upper:/ping");
+    } finally {
+      await upperRes.value.close();
+    }
+
+    const wildRes = await net.serve({ host: "[::]", port: 8082 }, (req) => ({
+      status: 200,
+      body: `wild:${req.path}`,
+    }));
+    expect(wildRes.kind).toBe("ok");
+    if (wildRes.kind !== "ok") throw new Error(wildRes.error.message);
+    try {
+      const r = await net.fetch("http://[::1]:8082/any");
+      expect(r.kind).toBe("ok");
+      if (r.kind === "ok") expect(r.value.text()).toBe("wild:/any");
+      const conflictWild = await net.serve({ host: "::1", port: 8082 }, () => ({ status: 200 }));
+      expect(conflictWild.kind).toBe("err");
+      if (conflictWild.kind === "err") expect(conflictWild.error.code).toBe("EADDRINUSE");
+    } finally {
+      await wildRes.value.close();
+    }
+
+    // Empty bracket host "[]" -> EINVAL
+    const emptyBracket = await net.serve({ host: "[]" }, () => ({ status: 200 }));
+    expect(emptyBracket.kind).toBe("err");
+    if (emptyBracket.kind === "err") expect(emptyBracket.error.code).toBe("EINVAL");
+
+    // Ephemeral port allocation stops at 65535 and never overflows to 65536
+    const ephNet = new FakeNet();
+    let lastPort = 0;
+    for (let port = 10000; port <= 65535; port += 1) {
+      const r = await ephNet.serve({ port: 0 }, () => ({ status: 200 }));
+      expect(r.kind).toBe("ok");
+      if (r.kind !== "ok") break;
+      lastPort = r.value.port;
+      await r.value.close();
+    }
+    expect(lastPort).toBe(65535);
+    const overflow = await ephNet.serve({ port: 0 }, () => ({ status: 200 }));
+    expect(overflow.kind).toBe("err");
+    if (overflow.kind === "err") expect(overflow.error.code).toBe("EADDRINUSE");
   });
 });
 

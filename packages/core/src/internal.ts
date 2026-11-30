@@ -765,13 +765,48 @@ export interface MessagePortTriadPortOptions {
   readonly onTrapIdDelivered?: (trapId: number) => void;
 }
 
+class FifoQueue<T> {
+  #items: T[] = [];
+  #head = 0;
+
+  get size(): number {
+    return this.#items.length - this.#head;
+  }
+
+  push(item: T): void {
+    this.#items.push(item);
+  }
+
+  shift(): T | undefined {
+    if (this.#head >= this.#items.length) return undefined;
+    const item = this.#items[this.#head]!;
+    this.#items[this.#head] = undefined as unknown as T;
+    this.#head += 1;
+    if (this.#head === this.#items.length) {
+      this.#items.length = 0;
+      this.#head = 0;
+    } else if (this.#head > 64 && this.#head * 2 >= this.#items.length) {
+      this.#items.splice(0, this.#head);
+      this.#head = 0;
+    }
+    return item;
+  }
+
+  some(pred: (item: T) => boolean): boolean {
+    for (let i = this.#head; i < this.#items.length; i += 1) {
+      if (pred(this.#items[i]!)) return true;
+    }
+    return false;
+  }
+}
+
 /** Wraps a Node `worker_threads.MessagePort` or Web `MessagePort` as a TriadScript `Port<S, R>` with handle transfer & trap propagation. */
 export function createMessagePortTriadPort<S, R>(
   rawPort: MessagePortLike,
   opts?: MessagePortTriadPortOptions,
 ): ManagedTriadPort<S, R> {
-  const queue: unknown[] = [];
-  const waiters: { resolve: (v: R | undefined) => void; reject: (e: unknown) => void }[] = [];
+  const queue = new FifoQueue<unknown>();
+  const waiters = new FifoQueue<{ resolve: (v: R | undefined) => void; reject: (e: unknown) => void }>();
   let localClosed = false;
   let peerClosed = false;
   let pendingError: unknown = undefined;
@@ -790,9 +825,9 @@ export function createMessagePortTriadPort<S, R>(
 
   const failWaiters = (err: unknown): void => {
     if (localClosed || movedOut || errorDelivered || hasPendingError) return;
-    if (waiters.length > 0) {
+    if (waiters.size > 0) {
       notifyErrorDelivered(err);
-      while (waiters.length > 0) {
+      while (waiters.size > 0) {
         waiters.shift()!.reject(err);
       }
       return;
@@ -802,18 +837,18 @@ export function createMessagePortTriadPort<S, R>(
   };
 
   const finishWaiters = (): void => {
-    if (waiters.length === 0) return;
+    if (waiters.size === 0) return;
     if (hasPendingError) {
       const err = pendingError;
       hasPendingError = false;
       pendingError = undefined;
       notifyErrorDelivered(err);
-      while (waiters.length > 0) {
+      while (waiters.size > 0) {
         waiters.shift()!.reject(err);
       }
       return;
     }
-    while (waiters.length > 0) {
+    while (waiters.size > 0) {
       waiters.shift()!.resolve(undefined);
     }
   };
@@ -841,7 +876,7 @@ export function createMessagePortTriadPort<S, R>(
         const e = new Error(env.error.message);
         e.name = env.error.name;
         failWaiters(e);
-      } else if (queue.length === 0) {
+      } else if (queue.size === 0) {
         finishWaiters();
       }
       return;
@@ -851,7 +886,7 @@ export function createMessagePortTriadPort<S, R>(
         reclaimTransferTokens(env.payload, getInst());
         return;
       }
-      if (waiters.length > 0) {
+      if (waiters.size > 0) {
         const w = waiters.shift()!;
         try {
           opts?.checkTrapBus?.();
@@ -880,7 +915,7 @@ export function createMessagePortTriadPort<S, R>(
 
   const drainUnread = (): void => {
     const inst = getInst();
-    while (queue.length > 0) {
+    while (queue.size > 0) {
       reclaimTransferTokens(queue.shift(), inst);
     }
   };
@@ -920,17 +955,11 @@ export function createMessagePortTriadPort<S, R>(
     async recv(): Promise<R | undefined> {
       if (movedOut) trap("T008", "use of moved Port");
       opts?.checkTrapBus?.();
-      if (queue.length > 0) {
+      if (queue.size > 0) {
         const raw = queue.shift();
         if (localClosed) {
           reclaimTransferTokens(raw, getInst());
           return undefined;
-        }
-        try {
-          opts?.checkTrapBus?.();
-        } catch (err) {
-          reclaimTransferTokens(raw, getInst());
-          throw err;
         }
         const unpacked = unpackTransferMessage(raw, getInst(), makeForwardedPort) as R;
         try {
@@ -992,14 +1021,14 @@ export function createMessagePortTriadPort<S, R>(
     },
     notifyPeerExited(): void {
       peerClosed = true;
-      if (queue.length === 0) finishWaiters();
+      if (queue.size === 0) finishWaiters();
     },
   };
 
   Object.defineProperty(portObj, PACK_PORT_SYMBOL, {
     value(transferList: unknown[]): PackedPortToken {
       if (movedOut || localClosed) trap("T008", "cannot transfer closed or moved Port");
-      if (queue.length > 0 || waiters.length > 0) {
+      if (queue.size > 0 || waiters.size > 0) {
         trap("T008", "cannot transfer Port with pending unread messages or active recv()");
       }
       transferList.push(rawPort);
@@ -1881,13 +1910,15 @@ export function makeManagedResource<T>(val: T, runCleanup: (v: T) => void): Reso
 }
 
 export function createFakeSpawnImpl(): FakeSpawn {
+  interface FakePortWaiter {
+    readonly resolve: (v: unknown) => void;
+    readonly reject: (e: unknown) => void;
+    readonly trackIsolateSuspend: boolean;
+  }
+
   interface FakePortState {
-    readonly queue: unknown[];
-    readonly waiters: {
-      readonly resolve: (v: unknown) => void;
-      readonly reject: (e: unknown) => void;
-      readonly trackIsolateSuspend: boolean;
-    }[];
+    readonly queue: FifoQueue<unknown>;
+    readonly waiters: FifoQueue<FakePortWaiter>;
     closed: boolean;
     peer: FakePortState;
     pendingError: { readonly value: unknown } | undefined;
@@ -1897,15 +1928,15 @@ export function createFakeSpawnImpl(): FakeSpawn {
   const closeFakePortState = (st: FakePortState): void => {
     if (st.closed) return;
     st.closed = true;
-    while (st.queue.length > 0) {
+    while (st.queue.size > 0) {
       reclaimTransferTokens(st.queue.shift());
     }
-    while (st.waiters.length > 0) {
+    while (st.waiters.size > 0) {
       st.waiters.shift()!.resolve(undefined);
     }
     const peer = st.peer;
-    if (peer.queue.length === 0) {
-      while (peer.waiters.length > 0) {
+    if (peer.queue.size === 0) {
+      while (peer.waiters.size > 0) {
         const w = peer.waiters.shift()!;
         if (peer.pendingError) {
           const err = peer.pendingError.value;
@@ -1941,20 +1972,18 @@ export function createFakeSpawnImpl(): FakeSpawn {
     if (pendingScheduledStarts > 0 || runnableIsolates > 0) return;
     let hasParentWaiter = false;
     for (const p of allPorts) {
-      if (p.queue.length > 0 && p.waiters.length > 0) return;
-      for (const w of p.waiters) {
-        if (!w.trackIsolateSuspend) hasParentWaiter = true;
-      }
+      if (p.queue.size > 0 && p.waiters.size > 0) return;
+      if (p.waiters.some((w) => !w.trackIsolateSuspend)) hasParentWaiter = true;
     }
     // Only declare deadlock when the parent itself is blocked on Port.recv() (avoid false T006 while parent awaits timers/I/O).
     if (!hasParentWaiter) return;
     const dlTrap = new Trap("T006", "FakeSpawn deadlock: all isolates are blocked waiting on Port.recv()");
     for (const p of allPorts) {
       p.closed = true;
-      while (p.queue.length > 0) {
+      while (p.queue.size > 0) {
         reclaimTransferTokens(p.queue.shift());
       }
-      while (p.waiters.length > 0) {
+      while (p.waiters.size > 0) {
         p.waiters.shift()!.reject(dlTrap);
       }
     }
@@ -2036,7 +2065,7 @@ export function createFakeSpawnImpl(): FakeSpawn {
           reclaimTransferTokens(packed);
           return;
         }
-        if (peer.waiters.length > 0) {
+        if (peer.waiters.size > 0) {
           const w = peer.waiters.shift()!;
           try {
             w.resolve(
@@ -2054,7 +2083,7 @@ export function createFakeSpawnImpl(): FakeSpawn {
       },
       async recv(): Promise<R | undefined> {
         if (movedOut) trap("T008", "use of moved Port");
-        if (st.queue.length > 0) {
+        if (st.queue.size > 0) {
           const raw = st.queue.shift();
           if (st.closed) {
             reclaimTransferTokens(raw);
@@ -2100,6 +2129,9 @@ export function createFakeSpawnImpl(): FakeSpawn {
       value: (_transferList: unknown[]): PackedPortToken => {
         if (movedOut) trap("T008", "use of moved Port");
         if (st.closed) trap("T008", "cannot transfer closed Port");
+        if (st.queue.size > 0 || st.waiters.size > 0) {
+          trap("T008", "cannot transfer Port with pending unread messages or active recv()");
+        }
         movedOut = true;
         return { __triadPackedPort: true, port: st };
       },
@@ -2110,15 +2142,15 @@ export function createFakeSpawnImpl(): FakeSpawn {
 
   const makePair = <S, R>(): { readonly parent: Port<S, R>; readonly child: Port<R, S>; readonly parentSt: FakePortState; readonly childSt: FakePortState } => {
     const parentSt = {
-      queue: [],
-      waiters: [],
+      queue: new FifoQueue<unknown>(),
+      waiters: new FifoQueue<FakePortWaiter>(),
       closed: false,
       pendingError: undefined,
       close() { closeFakePortState(parentSt); },
     } as unknown as FakePortState;
     const childSt = {
-      queue: [],
-      waiters: [],
+      queue: new FifoQueue<unknown>(),
+      waiters: new FifoQueue<FakePortWaiter>(),
       closed: false,
       pendingError: undefined,
       close() { closeFakePortState(childSt); },
@@ -2156,8 +2188,8 @@ export function createFakeSpawnImpl(): FakeSpawn {
         } catch (err) {
           const t = asTrap(err);
           const storedErr = t ?? err;
-          if (parentSt.waiters.length > 0) {
-            while (parentSt.waiters.length > 0) {
+          if (parentSt.waiters.size > 0) {
+            while (parentSt.waiters.size > 0) {
               parentSt.waiters.shift()!.reject(storedErr);
             }
           } else {
@@ -2167,11 +2199,11 @@ export function createFakeSpawnImpl(): FakeSpawn {
         } finally {
           runnableIsolates--;
           childSt.closed = true;
-          while (childSt.queue.length > 0) {
+          while (childSt.queue.size > 0) {
             reclaimTransferTokens(childSt.queue.shift());
           }
-          if (parentSt.queue.length === 0) {
-            while (parentSt.waiters.length > 0) {
+          if (parentSt.queue.size === 0) {
+            while (parentSt.waiters.size > 0) {
               const w = parentSt.waiters.shift()!;
               if (parentSt.pendingError) {
                 const e = parentSt.pendingError.value;
@@ -2217,10 +2249,10 @@ export function createFakeSpawnImpl(): FakeSpawn {
     async stop(): Promise<void> {
       for (const p of allPorts) {
         p.closed = true;
-        while (p.queue.length > 0) {
+        while (p.queue.size > 0) {
           reclaimTransferTokens(p.queue.shift());
         }
-        while (p.waiters.length > 0) {
+        while (p.waiters.size > 0) {
           p.waiters.shift()!.resolve(undefined);
         }
       }
