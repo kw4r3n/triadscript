@@ -433,6 +433,44 @@ function emitWasmContainerThunks(builder: WasmSchemaBuilder): string {
   return out.join("\n");
 }
 
+function isDirectWasmParam(ty: StrictType): boolean {
+  if (ty.k === "num" || ty.k === "bool" || ty.k === "alloc") return true;
+  if ((ty.k === "ref" || ty.k === "mut") && (ty.inner.k === "slice" || ty.inner.k === "vec")) {
+    return true;
+  }
+  return false;
+}
+
+function isDirectWasmRet(ty: StrictType): boolean {
+  return ty.k === "void" || ty.k === "never" || ty.k === "bool" || ty.k === "num";
+}
+
+function isDirectWasmFn(fn: IrFn): boolean {
+  return isDirectWasmRet(fn.ret) && fn.params.every((p) => isDirectWasmParam(p.ty));
+}
+
+function directWasmNumCType(name: Extract<StrictType, { readonly k: "num" }>["name"]): string {
+  switch (name) {
+    case "i8":
+    case "i16":
+    case "i32":
+      return "int32_t";
+    case "u8":
+    case "u16":
+    case "u32":
+    case "usize":
+      return "uint32_t";
+    case "i64":
+      return "int64_t";
+    case "u64":
+      return "uint64_t";
+    case "f32":
+      return "float";
+    case "f64":
+      return "double";
+  }
+}
+
 function emitWasmFnThunk(
   fn: IrFn,
   index: number,
@@ -459,6 +497,77 @@ function emitWasmFnThunk(
       },
     };
   }
+
+  const cTarget = cFnName(fn.name);
+  const isVoid = fn.ret.k === "void" || fn.ret.k === "never";
+
+  if (isDirectWasmFn(fn)) {
+    const cParams: string[] = [];
+    const callArgs: string[] = ["&g_ctx"];
+    const paramsSchema: WasmFnParamSchema[] = [];
+
+    for (let i = 0; i < fn.params.length; i++) {
+      const p = fn.params[i]!;
+      const mode: "value" | "ref" | "mut" =
+        p.ty.k === "ref" ? "ref" : p.ty.k === "mut" ? "mut" : "value";
+      paramsSchema.push({ ty: p.ty, mode, offsetIdx: -1 });
+      if (p.ty.k === "alloc") {
+        callArgs.push("0u");
+      } else if (p.ty.k === "bool") {
+        cParams.push(`int32_t a_${i}`);
+        callArgs.push(`a_${i} != 0`);
+      } else if (p.ty.k === "num") {
+        const wCTy = directWasmNumCType(p.ty.name);
+        const origCTy = builder.core.cValType(p.ty);
+        cParams.push(`${wCTy} a_${i}`);
+        callArgs.push(wCTy === origCTy ? `a_${i}` : `(${origCTy})a_${i}`);
+      } else if ((p.ty.k === "ref" || p.ty.k === "mut") && p.ty.inner.k === "slice") {
+        const cSliceT = builder.core.cValType(p.ty);
+        const cElemT = builder.core.cValType(p.ty.inner.elem);
+        cParams.push(`uint32_t a_${i}_data`, `uint32_t a_${i}_len`);
+        callArgs.push(`(${cSliceT}){ (${cElemT} *)(uintptr_t)a_${i}_data, a_${i}_len }`);
+      } else if ((p.ty.k === "ref" || p.ty.k === "mut") && p.ty.inner.k === "vec") {
+        const cVecPtrT = builder.core.cValType(p.ty);
+        cParams.push(`uint32_t a_${i}`);
+        callArgs.push(`(${cVecPtrT})(uintptr_t)a_${i}`);
+      }
+    }
+
+    const cSigParams = cParams.length > 0 ? cParams.join(", ") : "void";
+    const cRetTy = isVoid
+      ? "void"
+      : fn.ret.k === "bool"
+        ? "int32_t"
+        : directWasmNumCType((fn.ret as Extract<StrictType, { readonly k: "num" }>).name);
+    const callExpr = `${cTarget}(${callArgs.join(", ")})`;
+    const bodyLine = isVoid
+      ? `  ${callExpr};`
+      : fn.ret.k === "bool"
+        ? `  return ${callExpr} ? 1 : 0;`
+        : cRetTy === builder.core.cValType(fn.ret)
+          ? `  return ${callExpr};`
+          : `  return (${cRetTy})${callExpr};`;
+
+    return {
+      code: [
+        `TRIAD_EXP(${exportName}) ${cRetTy} ${exportName}(${cSigParams}) {`,
+        bodyLine,
+        "}",
+        "",
+      ].join("\n"),
+      schema: {
+        index,
+        name: fn.name,
+        exportName,
+        direct: true,
+        params: paramsSchema,
+        argsSizeIdx: -1,
+        ret: fn.ret,
+        retSizeIdx: -1,
+      },
+    };
+  }
+
   const argsStruct = `triad_wargs_${index}`;
   const out: string[] = [];
   const paramsSchema: WasmFnParamSchema[] = [];
@@ -484,7 +593,6 @@ function emitWasmFnThunk(
     }
   }
 
-  const isVoid = fn.ret.k === "void" || fn.ret.k === "never";
   const retSizeIdx = isVoid
     ? -1
     : builder.addMeta(`(uint32_t)sizeof(${builder.core.cValType(fn.ret)})`);
@@ -498,7 +606,6 @@ function emitWasmFnThunk(
     out.push("  (void)args_raw;");
   }
 
-  const cTarget = cFnName(fn.name);
   if (isVoid) {
     out.push("  (void)ret_raw;", `  ${cTarget}(${callArgs.join(", ")});`);
   } else {

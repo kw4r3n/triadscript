@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { runInNewContext } from "node:vm";
 import { Worker } from "node:worker_threads";
 import { buildSync } from "esbuild";
 import { describe, expect, test } from "vitest";
@@ -22,6 +23,7 @@ import {
 import { createHostAlloc } from "@triad/core/internal";
 import {
   NativeBuildError,
+  RT_KERNEL_SYMBOL,
   WASM_CFLAGS,
   WASM_LDFLAGS,
   WasmBuildError,
@@ -1377,5 +1379,343 @@ test("nm-sum", (t) => { t.eq(sumVec(t.alloc()), 12); });
       if (!state.has(f)) dfs(f, []);
     }
     expect(cycles).toEqual([]);
+  }, 30_000);
+
+  test("Phase 3 Wasm speedups: in-place triad_realloc (tail + adjacent coalesce), word-loop memcpy/memmove/memset, direct thunks, shared scratch reentrancy, and cross-realm RtAudioBox scratchView cache", () => {
+    const dir = makeTempDir("triad-p3-wasm-perf-");
+
+    // 1. Direct unit test of triad_wasm.h in-place triad_realloc (tail + adjacent coalesce + split) & word-loop memcpy/memmove/memset
+    const wasmHeaderSrc = readFileSync(join(ROOT, "packages/compiler/src/c/triad_wasm.h"), "utf8");
+    const preamble = wasmHeaderSrc.split("/* @TRIAD_WASM_EXPORTS@ */")[0]!;
+    const memTestC = `
+${preamble}
+TRIAD_EXP(t_malloc) uint32_t t_malloc(uint32_t n) { return (uint32_t)(uintptr_t)triad_malloc(n); }
+TRIAD_EXP(t_realloc) uint32_t t_realloc(uint32_t p, uint32_t n) { return (uint32_t)(uintptr_t)triad_realloc((void *)(uintptr_t)p, n); }
+TRIAD_EXP(t_free) void t_free(uint32_t p) { triad_free((void *)(uintptr_t)p); }
+TRIAD_EXP(t_memcpy) void t_memcpy(uint32_t d, uint32_t s, uint32_t n) { (void)memcpy((void *)(uintptr_t)d, (const void *)(uintptr_t)s, n); }
+TRIAD_EXP(t_memmove) void t_memmove(uint32_t d, uint32_t s, uint32_t n) { (void)memmove((void *)(uintptr_t)d, (const void *)(uintptr_t)s, n); }
+TRIAD_EXP(t_memset) void t_memset(uint32_t d, int32_t c, uint32_t n) { (void)memset((void *)(uintptr_t)d, c, n); }
+`;
+    const memCPath = join(dir, "mem_ops.c");
+    const memOPath = join(dir, "mem_ops.o");
+    const memWPath = join(dir, "mem_ops.wasm");
+    writeFileSync(memCPath, memTestC);
+    execFileSync("clang", [...STRICT_WASM_CFLAGS, "-c", memCPath, "-o", memOPath], { stdio: "pipe" });
+    execFileSync("wasm-ld", [...WASM_LDFLAGS, memOPath, "-o", memWPath], { stdio: "pipe" });
+    const WasmNs = (
+      globalThis as unknown as {
+        WebAssembly: {
+          Module: new (b: Uint8Array) => unknown;
+          Instance: new (
+            m: unknown,
+            imp: Record<string, Record<string, unknown>>,
+          ) => {
+            exports: {
+              memory: { buffer: ArrayBuffer };
+              t_malloc: (n: number) => number;
+              t_realloc: (p: number, n: number) => number;
+              t_free: (p: number) => void;
+              t_memcpy: (d: number, s: number, n: number) => void;
+              t_memmove: (d: number, s: number, n: number) => void;
+              t_memset: (d: number, c: number, n: number) => void;
+            };
+          };
+        };
+      }
+    ).WebAssembly;
+    const rawInst = new WasmNs.Instance(new WasmNs.Module(readFileSync(memWPath)), {
+      env: {
+        triad_fmod: (a: number, b: number) => a % b,
+        triad_ring_create: () => 0,
+        triad_ring_push: () => 0,
+        triad_ring_pop: () => 0,
+        triad_ring_drop: () => {},
+      },
+    });
+    const ex = rawInst.exports;
+    const u8 = (): Uint8Array => new Uint8Array(ex.memory.buffer);
+
+    // 1a. Tail block expands in-place across multiple sizes including Wasm memory.grow!
+    const basePtr = ex.t_malloc(32) >>> 0;
+    for (let i = 0; i < 32; i++) u8()[basePtr + i] = (i * 7 + 3) & 0xff;
+    const grown1 = ex.t_realloc(basePtr, 128) >>> 0;
+    expect(grown1).toBe(basePtr);
+    const grown2 = ex.t_realloc(grown1, 131072) >>> 0; // crosses 64 KiB page boundary
+    expect(grown2).toBe(basePtr);
+    for (let i = 0; i < 32; i++) expect(u8()[grown2 + i]).toBe((i * 7 + 3) & 0xff);
+    ex.t_free(grown2);
+
+    // 1b. Adjacent free-block coalescing in triad_realloc (with split remainder) + pinned tail intact
+    const blkA = ex.t_malloc(32) >>> 0;
+    const blkB = ex.t_malloc(256) >>> 0;
+    const blkC = ex.t_malloc(32) >>> 0;
+    for (let i = 0; i < 32; i++) {
+      u8()[blkA + i] = 0xa0 + i;
+      u8()[blkC + i] = 0xc0 + i;
+    }
+    ex.t_free(blkB);
+    // Grow blkA from 32 -> 128: coalesces with freed blkB in-place and splits remainder back to free list
+    const blkA2 = ex.t_realloc(blkA, 128) >>> 0;
+    expect(blkA2).toBe(blkA);
+    for (let i = 0; i < 32; i++) {
+      expect(u8()[blkA2 + i]).toBe(0xa0 + i);
+      expect(u8()[blkC + i]).toBe(0xc0 + i);
+    }
+    // Allocate a block from the split remainder and verify it doesn't overlap blkA2 or blkC
+    const blkRem = ex.t_malloc(64) >>> 0;
+    expect(blkRem).toBeGreaterThanOrEqual(blkA2 + 128);
+    expect(blkRem + 64).toBeLessThanOrEqual(blkC - 16);
+    ex.t_free(blkRem);
+    ex.t_free(blkA2);
+    ex.t_free(blkC);
+    // Full heap retraction back to basePtr
+    const probe = ex.t_malloc(16) >>> 0;
+    expect(probe).toBe(basePtr);
+    ex.t_free(probe);
+
+    // 1c. Word-loop memset, memcpy, and overlapping memmove (forward & backward, aligned & unaligned)
+    const scratch = ex.t_malloc(256) >>> 0;
+    for (const off of [0, 1, 3, 7, 8]) {
+      for (const len of [0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 63]) {
+        u8().fill(0xee, scratch, scratch + 128);
+        ex.t_memset(scratch + off, 0x5a, len);
+        for (let i = 0; i < 128; i++) {
+          expect(u8()[scratch + i]).toBe(i >= off && i < off + len ? 0x5a : 0xee);
+        }
+      }
+    }
+    for (const dstOff of [0, 1, 5, 8]) {
+      for (const srcOff of [0, 1, 5, 8]) {
+        for (const len of [0, 1, 7, 8, 15, 24, 37]) {
+          const srcBase = scratch + 128 + srcOff;
+          const dstBase = scratch + dstOff;
+          u8().fill(0xcc, scratch, scratch + 128);
+          for (let i = 0; i < len; i++) u8()[srcBase + i] = (i * 19 + 11) & 0xff;
+          ex.t_memcpy(dstBase, srcBase, len);
+          for (let i = 0; i < 128; i++) {
+            const want = i >= dstOff && i < dstOff + len ? ((i - dstOff) * 19 + 11) & 0xff : 0xcc;
+            expect(u8()[scratch + i]).toBe(want);
+          }
+        }
+      }
+    }
+    // Overlapping memmove: both d < s (shift left) and d > s (shift right), aligned deltas (8, 16) and unaligned deltas (1, 3, 9)
+    for (const delta of [-16, -9, -8, -3, -1, 0, 1, 3, 8, 9, 16]) {
+      for (const start of [24, 25, 29]) {
+        for (const len of [0, 1, 7, 8, 15, 16, 25, 40]) {
+          const ref = new Uint8Array(128);
+          for (let i = 0; i < 128; i++) ref[i] = (i * 31 + 5) & 0xff;
+          u8().set(ref, scratch);
+          const dstOff = start + delta;
+          ref.copyWithin(dstOff, start, start + len);
+          ex.t_memmove(scratch + dstOff, scratch + start, len);
+          for (let i = 0; i < 128; i++) {
+            expect(u8()[scratch + i]).toBe(ref[i]);
+          }
+        }
+      }
+    }
+    ex.t_free(scratch);
+
+    // 2. Direct Wasm thunks + shared scratch reentrancy + cross-realm RtAudioBox scratchView cache
+    const tsFile = join(dir, "direct_and_rt.ts");
+    writeFileSync(
+      tsFile,
+      `
+import {
+  Vec,
+  f32,
+  f64,
+  i8,
+  i16,
+  i32,
+  i64,
+  panic,
+  rtAudioKernel,
+  u8,
+  u16,
+  u32,
+  u64,
+  usize,
+  type Alloc,
+  type Mut,
+  type Ref,
+  type Slice,
+} from "@triad/core";
+
+export function constU32Max(): u32 { "use rt"; return u32(0xFFFFFFFF); }
+export function constU64Max(): u64 { "use rt"; return u64(18446744073709551615n); }
+export function addScalars(a: i8, b: i16, c: i32, d: boolean): i32 {
+  "use rt";
+  return d ? i32(i32(a) + i32(b) + c) : i32(c - i32(a));
+}
+export function mix5(a: u8, b: u16, c: u32, d: i64, e: f64): f64 {
+  "use rt";
+  return f64(u32(a) + u32(b)) + f64(c) + f64(d) + e;
+}
+export function echoU64(x: u64): u64 { "use rt"; return x; }
+export function isNeg(x: i32): boolean { "use rt"; return x < 0; }
+export function allocAndSum(alloc: Alloc, n: usize): i32 {
+  "use owned";
+  const v = Vec.filled<i32>(alloc, n, 3);
+  let s: i32 = 0;
+  for (let i: usize = 0; i < v.length; i += 1) s += v.get(i);
+  return s;
+}
+export function makeI32Vec(alloc: Alloc, n: usize, fill: i32): Vec<i32> {
+  "use owned";
+  return Vec.filled<i32>(alloc, n, fill);
+}
+export function sumSlice(s: Ref<Slice<i32>>): i32 {
+  "use rt";
+  let acc: i32 = 0;
+  for (let i: usize = 0; i < s.length; i += 1) acc += s.get(i);
+  return acc;
+}
+export function addSlices(dst: Mut<Slice<i32>>, src: Ref<Slice<i32>>): void {
+  "use rt";
+  const n = dst.length < src.length ? dst.length : src.length;
+  for (let i: usize = 0; i < n; i += 1) dst.set(i, i32(dst.get(i) + src.get(i)));
+}
+export function pushToVec(v: Mut<Vec<i32>>, x: i32, failAfter: boolean): void {
+  "use owned";
+  v.push(x);
+  if (failAfter) panic("after-push-trap");
+}
+export function vecAndSlice(v: Mut<Vec<i32>>, s: Ref<Slice<i32>>): i32 {
+  "use owned";
+  v.push(i32(s.length));
+  return i32(v.length);
+}
+export function sumPair(p: { readonly a: i32; readonly b: i32 }): i32 {
+  "use rt";
+  return i32(p.a + p.b);
+}
+export function renderGain(gain: f32, out: Mut<Slice<f32>>, frames: usize): void {
+  "use rt";
+  for (let i: usize = 0; i < out.length; i += 1) {
+    out.set(i, f32(out.get(i) * gain + f32(1.0)));
+  }
+  void frames;
+}
+export const gainKernel = rtAudioKernel(renderGain);
+`,
+    );
+    const ir = lowerFileToIr(tsFile).ir!;
+    const { bytes, schema } = compileStrictWasm(dir, "direct_and_rt", ir);
+    const fnByName = new Map(schema.fns.map((f) => [f.name, f]));
+    // Verify direct thunk classification
+    for (const directName of [
+      "constU32Max",
+      "constU64Max",
+      "addScalars",
+      "mix5",
+      "echoU64",
+      "isNeg",
+      "allocAndSum",
+      "sumSlice",
+      "addSlices",
+      "pushToVec",
+      "vecAndSlice",
+    ]) {
+      expect(fnByName.get(directName)?.direct, directName).toBe(true);
+    }
+    expect(fnByName.get("makeI32Vec")?.direct).toBeUndefined();
+    expect(fnByName.get("sumPair")?.direct).toBeUndefined();
+
+    const addon = loadWasmModule(join(dir, "direct_and_rt.wasm"), schema);
+    const inst = addon.createInstance({ trap });
+    const inst2 = addon.createInstance({ trap });
+    const alloc = createHostAlloc();
+
+    // High-bit unsigned returns (must NOT sign-extend to negative)
+    expect(inst.constU32Max!()).toBe(0xffffffff);
+    expect(inst.constU64Max!()).toBe(18446744073709551615n);
+    expect(inst.echoU64!(18446744073709551615n)).toBe(18446744073709551615n);
+    expect(inst.addScalars!(-10, -20, 100, true)).toBe(70);
+    expect(inst.addScalars!(-10, -20, 100, false)).toBe(110);
+    expect(inst.mix5!(255, 65535, 10, -5n, 0.5)).toBe(65795.5);
+    expect(inst.isNeg!(-1)).toBe(true);
+    expect(inst.isNeg!(0)).toBe(false);
+    expect(inst.isNeg!(-0)).toBe(false);
+    expect(inst.allocAndSum!(alloc, 5)).toBe(15);
+
+    // Direct scalar validation traps
+    expectTrapCode(() => inst.addScalars!(128, 0, 0, true), "T003");
+    expectTrapCode(() => inst.addScalars!(0, 0, 1.5, true), "T003");
+    expectTrapCode(() => inst.addScalars!(0, 0, 0, 1 as unknown as boolean), "T003");
+    expectTrapCode(() => inst.echoU64!(-1n), "T003");
+    expectTrapCode(() => inst.allocAndSum!(alloc, -1), "T003");
+
+    // Direct single-slice, 2-slice T013 overlap, Mut<Vec> epoch invalidation (even on trap!), and cross-instance T008
+    const v1 = inst.makeI32Vec!(alloc, 4, 10) as Vec<number>;
+    const vOther = inst2.makeI32Vec!(alloc, 4, 1) as Vec<number>;
+    expect(inst.sumSlice!(v1)).toBe(40);
+    expectTrapCode(() => inst.sumSlice!(vOther), "T008");
+    const slAll = v1.borrowSlice(0, 4);
+    const slLo = v1.borrowSlice(0, 2);
+    const slHi = v1.borrowSlice(2, 4);
+    expect(inst.sumSlice!(slLo)).toBe(20);
+    // Disjoint 2-slice direct call succeeds
+    inst.addSlices!(slHi, slLo);
+    expect(v1.get(2)).toBe(20);
+    expect(v1.get(3)).toBe(20);
+    // Overlapping 2-slice direct call traps T013
+    expectTrapCode(() => inst.addSlices!(slAll, slHi), "T013");
+    // Mut<Vec> + Ref<Slice> on same Vec traps T008
+    expectTrapCode(() => inst.vecAndSlice!(v1, slLo), "T008");
+    // Mut<Vec> direct call invalidates borrowed slice even when Wasm traps after push
+    expectTrapCode(() => inst.pushToVec!(v1, 99, true), "T006");
+    expectTrapCode(() => inst.sumSlice!(slLo), "T008");
+    expect(v1.length).toBe(5);
+    expect(v1.get(4)).toBe(99);
+
+    // Shared scratch reentrancy: getter on sumPair argument re-enters sumPair AND Vec.push/get (exercises scratchInUse fallback)
+    let nestedSum = 0;
+    const reentrantPair = {
+      get a(): number {
+        nestedSum = inst.sumPair!({ a: 100, b: 200 }) as number;
+        v1.push(7);
+        return v1.get(v1.length - 1);
+      },
+      b: 5,
+    };
+    expect(inst.sumPair!(reentrantPair)).toBe(12);
+    expect(nestedSum).toBe(300);
+
+    // RtAudioBox cross-realm Float32Array + cached scratchView across varying sizes & memory.grow
+    const kernel = (
+      inst[RT_KERNEL_SYMBOL] as (id: string) => {
+        init: (state: unknown) => { render: (out: unknown, frames: number) => void; dispose: () => void };
+      }
+    )(schema.rtAudioKernels![0]!.id);
+    const box = kernel.init(2.0);
+    const sameRealm = new Float32Array([1, 2, 3, 4]);
+    box.render(sameRealm, 4);
+    expect(Array.from(sameRealm)).toEqual([3, 5, 7, 9]);
+    // Smaller buffer after larger buffer (must not throw RangeError on cached scratchView!)
+    const smaller = new Float32Array([10, 20]);
+    box.render(smaller, 2);
+    expect(Array.from(smaller)).toEqual([21, 41]);
+    // Cross-realm Float32Array accepted
+    const crossRealm = runInNewContext("new Float32Array([0.5, 1.5, 2.5, 3.5])") as Float32Array;
+    expect(crossRealm instanceof Float32Array).toBe(false);
+    box.render(crossRealm, 4);
+    expect(Array.from(crossRealm)).toEqual([2, 4, 6, 8]);
+    // Force memory.grow in the instance, then render again to ensure cached scratchView refreshes cleanly
+    const bigGrow = inst.makeI32Vec!(alloc, 32768, 1) as Vec<number>;
+    const afterGrow = new Float32Array([4, 5, 6, 7]);
+    box.render(afterGrow, 4);
+    expect(Array.from(afterGrow)).toEqual([9, 11, 13, 15]);
+    // Forged objects and non-Float32Array TypedArrays rejected with T003
+    expectTrapCode(() => box.render({ [Symbol.toStringTag]: "Float32Array", length: 4 }, 4), "T003");
+    expectTrapCode(() => box.render(new Int32Array(4), 4), "T003");
+    box.dispose();
+    bigGrow.dispose();
+    v1.dispose();
+    vOther.dispose();
+    expect(inst.triad_live_allocs!()).toBe(0);
+    expect(inst2.triad_live_allocs!()).toBe(0);
+    void bytes;
   }, 30_000);
 });

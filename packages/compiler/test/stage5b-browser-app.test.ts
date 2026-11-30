@@ -557,6 +557,68 @@ export async function main(host: HostCaps): Promise<void> {
     } finally {
       await loaded.stop();
     }
+
+    // Verify triad-worklet.js guards concurrent __triadWorkletInit messages with _initializing so only 1 Wasm instance initializes
+    const workletPath = join(outDir, "triad-worklet.js");
+    const workletSrc = readFileSync(workletPath, "utf8");
+    expect(workletSrc).toContain("_initializing");
+    const workletProbe = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `
+        import { readFileSync } from "node:fs";
+        const origInstantiate = WebAssembly.instantiate.bind(WebAssembly);
+        let instantiateCalls = 0;
+        let releaseFirst;
+        const gate = new Promise((r) => { releaseFirst = r; });
+        WebAssembly.instantiate = async (...args) => {
+          instantiateCalls += 1;
+          await gate;
+          return await origInstantiate(...args);
+        };
+        let ProcessorCtor = null;
+        globalThis.AudioWorkletProcessor = class {
+          constructor() {
+            this.posted = [];
+            this.port = {
+              onmessage: null,
+              postMessage: (m) => { this.posted.push(m); },
+            };
+          }
+        };
+        globalThis.registerProcessor = (_name, ctor) => { ProcessorCtor = ctor; };
+        await import(${JSON.stringify(pathToFileURL(workletPath).href)});
+        const proc = new ProcessorCtor();
+        const wasmBytes = new Uint8Array(readFileSync(${JSON.stringify(join(outDir, "module.wasm"))}));
+        let closedSecond = 0;
+        const secondState = {
+          __triadPackedHandle: true,
+          kind: "ringRx",
+          mode: "port",
+          port: { close: () => { closedSecond += 1; } },
+        };
+        const p1 = proc._onMessage({ __triadWorkletInit: true, wasmBytes, kernelId: "renderOsc", state: null });
+        const p2 = proc._onMessage({ __triadWorkletInit: true, wasmBytes, kernelId: "renderOsc", state: secondState });
+        await p2;
+        releaseFirst();
+        await p1;
+        await proc._onMessage({ __triadWorkletClose: true });
+        console.log(JSON.stringify({ instantiateCalls, closedSecond, posted: proc.posted.length }));
+        `,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(workletProbe.status, `${workletProbe.stdout}\n${workletProbe.stderr}`).toBe(0);
+    const probeJson = JSON.parse(workletProbe.stdout.trim()) as {
+      instantiateCalls: number;
+      closedSecond: number;
+      posted: number;
+    };
+    expect(probeJson.instantiateCalls).toBe(1);
+    expect(probeJson.closedSecond).toBe(1);
+    expect(probeJson.posted).toBe(1);
   }, 60_000);
 });
 

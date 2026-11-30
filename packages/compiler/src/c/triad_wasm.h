@@ -32,20 +32,64 @@ static inline __attribute__((unused)) double fmod(double a, double b) { return t
 static inline __attribute__((unused)) float fmodf(float a, float b) { return (float)triad_host_fmod((double)a, (double)b); }
 
 /* Freestanding memory ops in case clang lowers struct copies or zero-init to libc calls. */
+#if defined(__GNUC__) || defined(__clang__)
+typedef uint64_t __attribute__((may_alias)) triad_u64_a;
+#else
+typedef uint64_t triad_u64_a;
+#endif
 TRIAD_NO_BUILTIN void *memcpy(void *dst, const void *src, size_t n) {
-  uint8_t *d = (uint8_t *)dst; const uint8_t *s = (const uint8_t *)src;
-  for (size_t i = 0u; i < n; i++) d[i] = s[i];
+  uint8_t *d = (uint8_t *)dst;
+  const uint8_t *s = (const uint8_t *)src;
+  if (n >= 8u && (((uintptr_t)d ^ (uintptr_t)s) & 7u) == 0u) {
+    while (((uintptr_t)d & 7u) != 0u) { *d++ = *s++; n--; }
+    triad_u64_a *dw = (triad_u64_a *)(void *)d;
+    const triad_u64_a *sw = (const triad_u64_a *)(const void *)s;
+    while (n >= 8u) { *dw++ = *sw++; n -= 8u; }
+    d = (uint8_t *)dw;
+    s = (const uint8_t *)sw;
+  }
+  while (n--) *d++ = *s++;
   return dst;
 }
 TRIAD_NO_BUILTIN void *memmove(void *dst, const void *src, size_t n) {
-  uint8_t *d = (uint8_t *)dst; const uint8_t *s = (const uint8_t *)src;
-  if (d < s) for (size_t i = 0u; i < n; i++) d[i] = s[i];
-  else if (d > s) for (size_t i = n; i > 0u; i--) d[i - 1u] = s[i - 1u];
+  uint8_t *d = (uint8_t *)dst;
+  const uint8_t *s = (const uint8_t *)src;
+  if (d < s) {
+    if (n >= 8u && (((uintptr_t)d ^ (uintptr_t)s) & 7u) == 0u) {
+      while (((uintptr_t)d & 7u) != 0u) { *d++ = *s++; n--; }
+      triad_u64_a *dw = (triad_u64_a *)(void *)d;
+      const triad_u64_a *sw = (const triad_u64_a *)(const void *)s;
+      while (n >= 8u) { *dw++ = *sw++; n -= 8u; }
+      d = (uint8_t *)dw;
+      s = (const uint8_t *)sw;
+    }
+    while (n--) *d++ = *s++;
+  } else if (d > s) {
+    d += n;
+    s += n;
+    if (n >= 8u && (((uintptr_t)d ^ (uintptr_t)s) & 7u) == 0u) {
+      while (((uintptr_t)d & 7u) != 0u) { *--d = *--s; n--; }
+      triad_u64_a *dw = (triad_u64_a *)(void *)d;
+      const triad_u64_a *sw = (const triad_u64_a *)(const void *)s;
+      while (n >= 8u) { *--dw = *--sw; n -= 8u; }
+      d = (uint8_t *)dw;
+      s = (const uint8_t *)sw;
+    }
+    while (n--) *--d = *--s;
+  }
   return dst;
 }
 TRIAD_NO_BUILTIN void *memset(void *dst, int c, size_t n) {
-  uint8_t *d = (uint8_t *)dst; uint8_t v = (uint8_t)c;
-  for (size_t i = 0u; i < n; i++) d[i] = v;
+  uint8_t *d = (uint8_t *)dst;
+  uint8_t v = (uint8_t)c;
+  if (n >= 8u) {
+    while (((uintptr_t)d & 7u) != 0u) { *d++ = v; n--; }
+    uint64_t w = (uint64_t)v * 0x0101010101010101ULL;
+    triad_u64_a *dw = (triad_u64_a *)(void *)d;
+    while (n >= 8u) { *dw++ = w; n -= 8u; }
+    d = (uint8_t *)dw;
+  }
+  while (n--) *d++ = v;
   return dst;
 }
 
@@ -68,9 +112,26 @@ _Static_assert(sizeof(triad_fnode) <= 16, "triad_fnode must fit in minimum 16-by
 _Static_assert(_Alignof(triad_fnode) <= 16, "triad_fnode alignment must not exceed 16");
 
 static uint8_t *triad_heap_cur = NULL;
+static uint64_t triad_heap_end_bytes = 0ULL;
 static triad_blk *triad_heap_tail = NULL;
 static triad_blk *triad_free_bins[32];
 static uint32_t triad_free_mask = 0u;
+
+static inline bool triad_heap_ensure(uint64_t total) {
+  if (total > (uint64_t)UINT32_MAX) return false;
+  if (total <= triad_heap_end_bytes) return true;
+  uint64_t have = (uint64_t)__builtin_wasm_memory_size(0) * 65536ULL;
+  if (total > have) {
+    uint64_t need = ((total - have) + 65535ULL) >> 16;
+    if (need > (uint64_t)SIZE_MAX || __builtin_wasm_memory_grow(0, (size_t)need) == (size_t)-1) {
+      triad_heap_end_bytes = have;
+      return false;
+    }
+    have += need * 65536ULL;
+  }
+  triad_heap_end_bytes = have;
+  return true;
+}
 
 static inline triad_fnode *triad_fn(triad_blk *b) { return (triad_fnode *)(void *)(b + 1); }
 
@@ -101,12 +162,7 @@ static void triad_free_del(triad_blk *b) {
 static void triad_heap_init(void) {
   if (triad_heap_cur) return;
   uint64_t b = ((uint64_t)(uintptr_t)&__heap_base + 15ULL) & ~15ULL;
-  if (b > (uint64_t)UINT32_MAX) return;
-  uint64_t have = (uint64_t)__builtin_wasm_memory_size(0) * 65536ULL;
-  if (b > have) {
-    uint64_t need = ((b - have) + 65535ULL) >> 16;
-    if (need > (uint64_t)SIZE_MAX || __builtin_wasm_memory_grow(0, (size_t)need) == (size_t)-1) return;
-  }
+  if (!triad_heap_ensure(b)) return;
   triad_heap_cur = (uint8_t *)(uintptr_t)b;
 }
 
@@ -150,12 +206,7 @@ static __attribute__((unused)) void *triad_malloc(size_t n) {
     return (void *)(b + 1);
   }
   uint64_t total = (uint64_t)(uintptr_t)triad_heap_cur + 16ULL + (uint64_t)req;
-  if (total > (uint64_t)UINT32_MAX) return NULL;
-  uint64_t have = (uint64_t)__builtin_wasm_memory_size(0) * 65536ULL;
-  if (total > have) {
-    uint64_t need = ((total - have) + 65535ULL) >> 16;
-    if (need > (uint64_t)SIZE_MAX || __builtin_wasm_memory_grow(0, (size_t)need) == (size_t)-1) return NULL;
-  }
+  if (!triad_heap_ensure(total)) return NULL;
   b = (triad_blk *)(void *)triad_heap_cur;
   triad_heap_cur = (uint8_t *)(uintptr_t)total;
   b->size = req;
@@ -207,6 +258,43 @@ static __attribute__((unused)) void *triad_realloc(void *p, size_t n) {
   if (!p) return triad_malloc(n);
   triad_blk *b = ((triad_blk *)p) - 1;
   if (b->size >= n) return p;
+  uint64_t req64 = ((uint64_t)n + 15ULL) & ~15ULL;
+  if (req64 > (uint64_t)UINT32_MAX - 16ULL) return NULL;
+  uint32_t req = (uint32_t)req64;
+  if (b == triad_heap_tail) {
+    uint64_t new_end = (uint64_t)(uintptr_t)(b + 1) + (uint64_t)req;
+    if (triad_heap_ensure(new_end)) {
+      triad_heap_cur = (uint8_t *)(uintptr_t)new_end;
+      b->size = req;
+      return p;
+    }
+  } else if (b->next && b->next->free) {
+    uint64_t combined = (uint64_t)b->size + 16ULL + (uint64_t)b->next->size;
+    if (combined >= (uint64_t)req) {
+      triad_blk *nx = b->next;
+      triad_free_del(nx);
+      b->next = nx->next;
+      if (b->next) b->next->prev = b; else triad_heap_tail = b;
+      b->size = (uint32_t)combined;
+      if (b->size - req >= 32u) {
+        if (b->next) {
+          triad_blk *rem = (triad_blk *)(void *)((uint8_t *)(b + 1) + req);
+          rem->size = b->size - req - 16u;
+          rem->free = 1u;
+          rem->prev = b;
+          rem->next = b->next;
+          b->next->prev = rem;
+          b->next = rem;
+          b->size = req;
+          triad_free_add(rem);
+        } else {
+          triad_heap_cur = (uint8_t *)(b + 1) + req;
+          b->size = req;
+        }
+      }
+      return p;
+    }
+  }
   void *q = triad_malloc(n);
   if (!q) return NULL;
   __builtin_memcpy(q, p, (size_t)b->size);

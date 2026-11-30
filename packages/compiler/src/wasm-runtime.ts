@@ -247,6 +247,7 @@ export interface WasmFnSchema {
   readonly index: number;
   readonly name: string;
   readonly exportName: string;
+  readonly direct?: boolean;
   readonly params: readonly WasmFnParamSchema[];
   readonly argsSizeIdx: number;
   readonly ret: StrictType;
@@ -1201,6 +1202,10 @@ function buildWasmInstanceRuntime(
         return schema.handleClasses[cid]!;
       };
 
+      const SHARED_SCRATCH_SIZE = 256;
+      const sharedScratchPtr = exports.triad_wasm_alloc(SHARED_SCRATCH_SIZE) >>> 0;
+      let scratchInUse = false;
+
       const allocScratch = (size: number): number => {
         const p = exports.triad_wasm_alloc(size > 0 ? size : 1) >>> 0;
         if (p === 0) throwTrap("T006", "out of memory");
@@ -1208,7 +1213,16 @@ function buildWasmInstanceRuntime(
       };
 
       const withScratch = <R>(size: number, fn: (ptr: number) => R): R => {
-        const ptr = allocScratch(size);
+        const need = size > 0 ? size : 1;
+        if (!scratchInUse && sharedScratchPtr !== 0 && need <= SHARED_SCRATCH_SIZE) {
+          scratchInUse = true;
+          try {
+            return fn(sharedScratchPtr);
+          } finally {
+            scratchInUse = false;
+          }
+        }
+        const ptr = allocScratch(need);
         try {
           return fn(ptr);
         } finally {
@@ -1221,10 +1235,21 @@ function buildWasmInstanceRuntime(
         sizeB: number,
         fn: (ptrA: number, ptrB: number) => R,
       ): R => {
-        const ptrA = allocScratch(sizeA);
+        const needA = sizeA > 0 ? sizeA : 1;
+        const needB = sizeB > 0 ? sizeB : 1;
+        const offB = (needA + 15) & ~15;
+        if (!scratchInUse && sharedScratchPtr !== 0 && offB + needB <= SHARED_SCRATCH_SIZE) {
+          scratchInUse = true;
+          try {
+            return fn(sharedScratchPtr, (sharedScratchPtr + offB) >>> 0);
+          } finally {
+            scratchInUse = false;
+          }
+        }
+        const ptrA = allocScratch(needA);
         let ptrB = 0;
         try {
-          ptrB = allocScratch(sizeB);
+          ptrB = allocScratch(needB);
           return fn(ptrA, ptrB);
         } finally {
           exports.triad_wasm_free(ptrA);
@@ -2522,9 +2547,434 @@ function buildWasmInstanceRuntime(
         }
       };
 
-      /* ---- Exported Function Wrappers (2-Phase Reentrancy Safe) ---- */
+      /* ---- Exported Function Wrappers (Direct Fast-Path + 2-Phase Reentrancy Safe) ---- */
+
+      const makeDirectScalarValidator = (ty: StrictType): ((val: unknown) => number | bigint) => {
+        if (ty.k === "bool") {
+          return (val: unknown): number => {
+            if (typeof val !== "boolean") return throwTrap("T003", "expected boolean boundary value");
+            return val ? 1 : 0;
+          };
+        }
+        if (ty.k === "num") {
+          switch (ty.name) {
+            case "i32":
+              return (val: unknown): number => {
+                if (typeof val !== "number") {
+                  return throwTrap("T003", "expected number for integer boundary value");
+                }
+                if ((val | 0) !== val) {
+                  return throwTrap("T003", "integer boundary value out of range or non-integer");
+                }
+                return val | 0;
+              };
+            case "u32":
+            case "usize":
+              return (val: unknown): number => {
+                if (typeof val !== "number") {
+                  return throwTrap("T003", "expected number for integer boundary value");
+                }
+                if ((val >>> 0) !== val) {
+                  return throwTrap("T003", "integer boundary value out of range or non-integer");
+                }
+                return val >>> 0;
+              };
+            case "i8":
+            case "i16":
+            case "u8":
+            case "u16": {
+              const [lo, hi] = INT_BOUNDS[ty.name]!;
+              return (val: unknown): number => {
+                if (typeof val !== "number") {
+                  return throwTrap("T003", "expected number for integer boundary value");
+                }
+                if ((val | 0) !== val || val < lo || val > hi) {
+                  return throwTrap("T003", "integer boundary value out of range or non-integer");
+                }
+                return val | 0;
+              };
+            }
+            case "i64":
+              return (val: unknown): bigint => {
+                if (typeof val !== "bigint") {
+                  return throwTrap("T003", "expected bigint for i64 boundary value");
+                }
+                if (val < I64_MIN || val > I64_MAX) {
+                  return throwTrap("T003", "bigint value out of i64 range");
+                }
+                return val;
+              };
+            case "u64":
+              return (val: unknown): bigint => {
+                if (typeof val !== "bigint") {
+                  return throwTrap("T003", "expected bigint for u64 boundary value");
+                }
+                if (val < 0n || val > U64_MAX) {
+                  return throwTrap("T003", "bigint value out of u64 range");
+                }
+                return val;
+              };
+            case "f32":
+            case "f64":
+              return (val: unknown): number => {
+                if (typeof val !== "number") {
+                  return throwTrap("T003", "expected number for float boundary value");
+                }
+                return val;
+              };
+          }
+        }
+        return () => 0;
+      };
+
+      const makeDirectExportedFn = (fn: WasmFnSchema): ((...args: unknown[]) => unknown) => {
+        const directThunk = exports[fn.exportName] as (...args: (number | bigint)[]) => unknown;
+        const retKind =
+          fn.ret.k === "void" || fn.ret.k === "never"
+            ? 0
+            : fn.ret.k === "bool"
+              ? 1
+              : fn.ret.k === "num" && (fn.ret.name === "u32" || fn.ret.name === "usize")
+                ? 2
+                : fn.ret.k === "num" && fn.ret.name === "u64"
+                  ? 3
+                  : 4;
+        const finishDirect = (raw: unknown): unknown => {
+          if (memory.buffer !== cachedBuf) refreshViews();
+          if (cachedI32[trapCodeI32Idx] !== 0) throwCoreTrap();
+          if (retKind === 4) return raw;
+          if (retKind === 0) return undefined;
+          if (retKind === 1) return raw !== 0;
+          if (retKind === 2) return (raw as number) >>> 0;
+          return BigInt.asUintN(64, raw as bigint);
+        };
+
+        type DirectParam =
+          | { readonly kind: "alloc" }
+          | { readonly kind: "scalar"; readonly validate: (v: unknown) => number | bigint }
+          | {
+              readonly kind: "sliceBorrow";
+              readonly isMut: boolean;
+              readonly slHc: WasmHandleClassSchema;
+              readonly vecHc: WasmHandleClassSchema;
+              readonly vecDataOff: number;
+              readonly vecLenOff: number;
+              readonly vecPayloadSize: number;
+              readonly elemSize: number;
+            }
+          | {
+              readonly kind: "vecBorrow";
+              readonly isMut: boolean;
+              readonly hc: WasmHandleClassSchema;
+              readonly vecDataOff: number;
+              readonly payloadSize: number;
+            };
+
+        const dParams: DirectParam[] = [];
+        let wasmArity = 0;
+        let borrowCount = 0;
+        let hasMutBorrow = false;
+        let hasMutVec = false;
+        let hasAlloc = false;
+
+        for (const p of fn.params) {
+          if (p.ty.k === "alloc") {
+            hasAlloc = true;
+            dParams.push({ kind: "alloc" });
+          } else if (p.mode === "ref" || p.mode === "mut") {
+            const inner = unwrapBorrow(p.ty);
+            const isMut = p.mode === "mut";
+            borrowCount++;
+            if (isMut) hasMutBorrow = true;
+            if (inner.k === "slice") {
+              const slHc = handleClassOf(inner);
+              const vecHc = handleClassOf(vecT(inner.elem));
+              const slSpec = schema.layouts[slHc.layoutId] as Extract<
+                WasmLayoutMetaSpec,
+                { readonly k: "slice" }
+              >;
+              const vecSpec = schema.layouts[vecHc.layoutId] as Extract<
+                WasmLayoutMetaSpec,
+                { readonly k: "vec" }
+              >;
+              wasmArity += 2;
+              dParams.push({
+                kind: "sliceBorrow",
+                isMut,
+                slHc,
+                vecHc,
+                vecDataOff: meta[vecSpec.dataIdx]!,
+                vecLenOff: meta[vecSpec.lenIdx]!,
+                vecPayloadSize: meta[vecHc.payloadSizeIdx]!,
+                elemSize: meta[slSpec.elemSizeIdx]!,
+              });
+            } else {
+              const hc = handleClassOf(inner);
+              const vecSpec = schema.layouts[hc.layoutId] as Extract<
+                WasmLayoutMetaSpec,
+                { readonly k: "vec" }
+              >;
+              wasmArity += 1;
+              if (isMut) hasMutVec = true;
+              dParams.push({
+                kind: "vecBorrow",
+                isMut,
+                hc,
+                vecDataOff: meta[vecSpec.dataIdx]!,
+                payloadSize: meta[hc.payloadSizeIdx]!,
+              });
+            }
+          } else {
+            wasmArity += 1;
+            dParams.push({ kind: "scalar", validate: makeDirectScalarValidator(p.ty) });
+          }
+        }
+
+        // Ultra-hot zero-alloc positional fast paths for pure scalars (0..4 args, no alloc/borrows).
+        if (borrowCount === 0 && !hasAlloc && dParams.length <= 4) {
+          if (dParams.length === 0) {
+            return (): unknown => finishDirect(directThunk());
+          }
+          if (dParams.length === 1) {
+            const v0 = (dParams[0] as Extract<DirectParam, { readonly kind: "scalar" }>).validate;
+            return (a0?: unknown): unknown => finishDirect(directThunk(v0(a0)));
+          }
+          if (dParams.length === 2) {
+            const v0 = (dParams[0] as Extract<DirectParam, { readonly kind: "scalar" }>).validate;
+            const v1 = (dParams[1] as Extract<DirectParam, { readonly kind: "scalar" }>).validate;
+            return (a0?: unknown, a1?: unknown): unknown => finishDirect(directThunk(v0(a0), v1(a1)));
+          }
+          if (dParams.length === 3) {
+            const v0 = (dParams[0] as Extract<DirectParam, { readonly kind: "scalar" }>).validate;
+            const v1 = (dParams[1] as Extract<DirectParam, { readonly kind: "scalar" }>).validate;
+            const v2 = (dParams[2] as Extract<DirectParam, { readonly kind: "scalar" }>).validate;
+            return (a0?: unknown, a1?: unknown, a2?: unknown): unknown =>
+              finishDirect(directThunk(v0(a0), v1(a1), v2(a2)));
+          }
+          const v0 = (dParams[0] as Extract<DirectParam, { readonly kind: "scalar" }>).validate;
+          const v1 = (dParams[1] as Extract<DirectParam, { readonly kind: "scalar" }>).validate;
+          const v2 = (dParams[2] as Extract<DirectParam, { readonly kind: "scalar" }>).validate;
+          const v3 = (dParams[3] as Extract<DirectParam, { readonly kind: "scalar" }>).validate;
+          return (a0?: unknown, a1?: unknown, a2?: unknown, a3?: unknown): unknown =>
+            finishDirect(directThunk(v0(a0), v1(a1), v2(a2), v3(a3)));
+        }
+
+        // Ultra-hot zero-alloc fast path for single borrowed Slice parameter (e.g. sum(s), fill(s)).
+        if (dParams.length === 1 && dParams[0]!.kind === "sliceBorrow") {
+          const pm = dParams[0]!;
+          return (jsArg?: unknown): unknown => {
+            const bh = unwrapHandle(jsArg);
+            if (!bh) throwTrap("T003", "expected Slice or Vec handle");
+            if (bh.ctx !== ctx) throwTrap("T008", "native handle belongs to a different instance");
+            if (memory.buffer !== cachedBuf) refreshViews();
+            let dataPtr: number;
+            let len: number;
+            if (
+              bh.kind === "slice" &&
+              bh.layoutId === pm.slHc.layoutId &&
+              classCompat(bh.classId, pm.slHc.classId)
+            ) {
+              if (!isHandleValid(bh)) throwTrap("T008", "use of invalidated Slice handle");
+              const vData = cachedDv.getUint32(bh.payloadPtr + pm.vecDataOff, true) >>> 0;
+              const vLen = cachedDv.getUint32(bh.payloadPtr + pm.vecLenOff, true) >>> 0;
+              if (vData === 0 || bh.sliceOffset + bh.sliceLen > vLen) {
+                throwTrap("T008", "use of invalidated Slice handle");
+              }
+              dataPtr = bh.sliceOffset > 0 ? (vData + bh.sliceOffset * pm.elemSize) >>> 0 : vData;
+              len = bh.sliceLen;
+            } else if (
+              bh.kind === "vec" &&
+              bh.layoutId === pm.vecHc.layoutId &&
+              classCompat(bh.classId, pm.vecHc.classId)
+            ) {
+              if (!isHandleValid(bh)) throwTrap("T008", "use of moved or disposed Vec handle");
+              dataPtr = cachedDv.getUint32(bh.payloadPtr + pm.vecDataOff, true) >>> 0;
+              if (dataPtr === 0) throwTrap("T008", "use of moved or disposed Vec handle");
+              len = cachedDv.getUint32(bh.payloadPtr + pm.vecLenOff, true) >>> 0;
+            } else {
+              throwTrap("T003", "Slice/Vec element type mismatch");
+            }
+            return finishDirect(directThunk(dataPtr, len));
+          };
+        }
+
+        const needsAliasCheck = borrowCount >= 2 && hasMutBorrow;
+        const wasmArgs: (number | bigint)[] = new Array(wasmArity);
+        const bRoots: (WasmHandleState | undefined)[] = needsAliasCheck ? new Array(borrowCount) : [];
+        const bContainerPtr: number[] = needsAliasCheck ? new Array(borrowCount) : [];
+        const bContainerBytes: number[] = needsAliasCheck ? new Array(borrowCount) : [];
+        const bSlicePtr: number[] = needsAliasCheck ? new Array(borrowCount) : [];
+        const bSliceBytes: number[] = needsAliasCheck ? new Array(borrowCount) : [];
+        const bIsMut: boolean[] = needsAliasCheck ? new Array(borrowCount) : [];
+        const bIsSlice: boolean[] = needsAliasCheck ? new Array(borrowCount) : [];
+        const mutVecHandles: (WasmHandleState | undefined)[] = hasMutVec ? new Array(borrowCount) : [];
+
+        return (...jsArgs: unknown[]): unknown => {
+          let wi = 0;
+          let bi = 0;
+          let mvi = 0;
+          if (borrowCount > 0 && memory.buffer !== cachedBuf) refreshViews();
+          try {
+            for (let i = 0; i < dParams.length; i++) {
+              const pm = dParams[i]!;
+              const jsArg = i < jsArgs.length ? jsArgs[i] : undefined;
+              if (pm.kind === "alloc") continue;
+              if (pm.kind === "scalar") {
+                wasmArgs[wi++] = pm.validate(jsArg);
+              } else if (pm.kind === "sliceBorrow") {
+                const bh = unwrapHandle(jsArg);
+                if (!bh) throwTrap("T003", "expected Slice or Vec handle");
+                if (bh.ctx !== ctx) throwTrap("T008", "native handle belongs to a different instance");
+                let dataPtr: number;
+                let len: number;
+                if (
+                  bh.kind === "slice" &&
+                  bh.layoutId === pm.slHc.layoutId &&
+                  classCompat(bh.classId, pm.slHc.classId)
+                ) {
+                  if (!isHandleValid(bh)) throwTrap("T008", "use of invalidated Slice handle");
+                  const vData = cachedDv.getUint32(bh.payloadPtr + pm.vecDataOff, true) >>> 0;
+                  const vLen = cachedDv.getUint32(bh.payloadPtr + pm.vecLenOff, true) >>> 0;
+                  if (vData === 0 || bh.sliceOffset + bh.sliceLen > vLen) {
+                    throwTrap("T008", "use of invalidated Slice handle");
+                  }
+                  dataPtr = bh.sliceOffset > 0 ? (vData + bh.sliceOffset * pm.elemSize) >>> 0 : vData;
+                  len = bh.sliceLen;
+                } else if (
+                  bh.kind === "vec" &&
+                  bh.layoutId === pm.vecHc.layoutId &&
+                  classCompat(bh.classId, pm.vecHc.classId)
+                ) {
+                  if (!isHandleValid(bh)) throwTrap("T008", "use of moved or disposed Vec handle");
+                  dataPtr = cachedDv.getUint32(bh.payloadPtr + pm.vecDataOff, true) >>> 0;
+                  if (dataPtr === 0) throwTrap("T008", "use of moved or disposed Vec handle");
+                  len = cachedDv.getUint32(bh.payloadPtr + pm.vecLenOff, true) >>> 0;
+                } else {
+                  throwTrap("T003", "Slice/Vec element type mismatch");
+                }
+                wasmArgs[wi++] = dataPtr;
+                wasmArgs[wi++] = len;
+                if (needsAliasCheck) {
+                  bRoots[bi] = bh.root;
+                  bContainerPtr[bi] = bh.payloadPtr;
+                  bContainerBytes[bi] = pm.vecPayloadSize;
+                  bSlicePtr[bi] = dataPtr;
+                  bSliceBytes[bi] = len * pm.elemSize;
+                  bIsMut[bi] = pm.isMut;
+                  bIsSlice[bi] = true;
+                  bi++;
+                }
+              } else {
+                const bh = unwrapHandle(jsArg);
+                if (!bh) throwTrap("T003", "expected native handle");
+                const compat = pm.isMut ? classCompatMut : classCompat;
+                if (
+                  bh.kind !== pm.hc.kind ||
+                  bh.layoutId !== pm.hc.layoutId ||
+                  !compat(bh.classId, pm.hc.classId)
+                ) {
+                  throwTrap("T003", "native handle type mismatch");
+                }
+                if (
+                  bh.ctx !== ctx ||
+                  !isHandleValid(bh) ||
+                  (cachedDv.getUint32(bh.payloadPtr + pm.vecDataOff, true) >>> 0) === 0
+                ) {
+                  throwTrap("T008", "use of moved, disposed, or foreign native handle");
+                }
+                wasmArgs[wi++] = bh.payloadPtr;
+                if (needsAliasCheck) {
+                  bRoots[bi] = bh.root;
+                  bContainerPtr[bi] = bh.payloadPtr;
+                  bContainerBytes[bi] = pm.payloadSize;
+                  bSlicePtr[bi] = 0;
+                  bSliceBytes[bi] = 0;
+                  bIsMut[bi] = pm.isMut;
+                  bIsSlice[bi] = false;
+                  bi++;
+                }
+                if (pm.isMut) {
+                  mutVecHandles[mvi++] = bh;
+                }
+              }
+            }
+
+            if (needsAliasCheck) {
+              for (let a = 0; a < bi; a++) {
+                const aMut = bIsMut[a]!;
+                const aRoot = bRoots[a]!;
+                const aSlice = bIsSlice[a]!;
+                for (let b = a + 1; b < bi; b++) {
+                  if (!aMut && !bIsMut[b]!) continue;
+                  if (aRoot !== bRoots[b]!) continue;
+                  if (aSlice && bIsSlice[b]!) {
+                    if (rangesOverlap(bSlicePtr[a]!, bSliceBytes[a]!, bSlicePtr[b]!, bSliceBytes[b]!)) {
+                      throwTrap("T013", "overlapping slice arguments");
+                    }
+                  } else if (
+                    rangesOverlap(bContainerPtr[a]!, bContainerBytes[a]!, bContainerPtr[b]!, bContainerBytes[b]!)
+                  ) {
+                    throwTrap("T008", "exclusive mutable borrow aliasing violation");
+                  }
+                }
+              }
+            }
+          } catch (err) {
+            for (let k = 0; k < mvi; k++) mutVecHandles[k] = undefined;
+            throw err;
+          } finally {
+            for (let k = 0; k < bi; k++) bRoots[k] = undefined;
+          }
+
+          let raw: unknown;
+          try {
+            switch (wasmArity) {
+              case 0:
+                raw = directThunk();
+                break;
+              case 1:
+                raw = directThunk(wasmArgs[0]!);
+                break;
+              case 2:
+                raw = directThunk(wasmArgs[0]!, wasmArgs[1]!);
+                break;
+              case 3:
+                raw = directThunk(wasmArgs[0]!, wasmArgs[1]!, wasmArgs[2]!);
+                break;
+              case 4:
+                raw = directThunk(wasmArgs[0]!, wasmArgs[1]!, wasmArgs[2]!, wasmArgs[3]!);
+                break;
+              case 5:
+                raw = directThunk(wasmArgs[0]!, wasmArgs[1]!, wasmArgs[2]!, wasmArgs[3]!, wasmArgs[4]!);
+                break;
+              case 6:
+                raw = directThunk(
+                  wasmArgs[0]!,
+                  wasmArgs[1]!,
+                  wasmArgs[2]!,
+                  wasmArgs[3]!,
+                  wasmArgs[4]!,
+                  wasmArgs[5]!,
+                );
+                break;
+              default:
+                raw = directThunk(...wasmArgs);
+                break;
+            }
+            for (let k = 0; k < mvi; k++) {
+              const bh = mutVecHandles[k]!;
+              bh.root.sliceEpoch = bumpEpoch(bh.root.sliceEpoch);
+            }
+          } finally {
+            for (let k = 0; k < mvi; k++) mutVecHandles[k] = undefined;
+          }
+
+          return finishDirect(raw);
+        };
+      };
 
       const makeExportedFn = (fn: WasmFnSchema): ((...args: unknown[]) => unknown) => {
+        if (fn.direct) return makeDirectExportedFn(fn);
         const wasmThunk = exports[fn.exportName] as (argsPtr: number, retPtr: number) => void;
         const argsSize = fn.argsSizeIdx >= 0 ? meta[fn.argsSizeIdx]! : 0;
         const retSize = fn.retSizeIdx >= 0 ? meta[fn.retSizeIdx]! : 0;
@@ -2703,10 +3153,24 @@ function buildWasmInstanceRuntime(
           }
 
           // Allocate Wasm scratch BEFORE committing moves so OOM leaves all input handles untouched.
-          const argsPtr = argsSize > 0 ? allocScratch(argsSize) : 0;
+          const alignedArgs = argsSize > 0 ? (argsSize + 15) & ~15 : 0;
+          const totalScratch = alignedArgs + retSize;
+          const useShared =
+            totalScratch > 0 &&
+            !scratchInUse &&
+            sharedScratchPtr !== 0 &&
+            totalScratch <= SHARED_SCRATCH_SIZE;
+          let argsPtr = 0;
           let retPtr = 0;
+          if (useShared) {
+            scratchInUse = true;
+            argsPtr = argsSize > 0 ? sharedScratchPtr : 0;
+            retPtr = retSize > 0 ? (sharedScratchPtr + alignedArgs) >>> 0 : 0;
+          } else {
+            argsPtr = argsSize > 0 ? allocScratch(argsSize) : 0;
+          }
           try {
-            if (retSize > 0) retPtr = allocScratch(retSize);
+            if (!useShared && retSize > 0) retPtr = allocScratch(retSize);
             for (let i = 0; i < paramMeta.length; i++) {
               const pm = paramMeta[i]!;
               if (pm.kind === "sliceBorrow") {
@@ -2744,8 +3208,12 @@ function buildWasmInstanceRuntime(
             if (fn.ret.k === "void" || fn.ret.k === "never") return undefined;
             return readWasmValue(fn.ret, retPtr);
           } finally {
-            if (argsPtr !== 0) exports.triad_wasm_free(argsPtr);
-            if (retPtr !== 0) exports.triad_wasm_free(retPtr);
+            if (useShared) {
+              scratchInUse = false;
+            } else {
+              if (argsPtr !== 0) exports.triad_wasm_free(argsPtr);
+              if (retPtr !== 0) exports.triad_wasm_free(retPtr);
+            }
           }
         };
       };
@@ -3173,12 +3641,26 @@ function buildWasmInstanceRuntime(
         }
       };
 
+      const isFloat32Array = (val: unknown): val is Float32Array => {
+        if (val instanceof Float32Array) return true;
+        if (!ArrayBuffer.isView(val)) return false;
+        if (typedArrayTagGetter) {
+          try {
+            return typedArrayTagGetter.call(val) === "Float32Array";
+          } catch {
+            return false;
+          }
+        }
+        return Object.prototype.toString.call(val) === "[object Float32Array]";
+      };
+
       interface WasmRtBoxState {
         readonly kernelId: string;
         readonly freeFn: string;
         boxPtr: number;
         scratchPtr: number;
         scratchSamples: number;
+        scratchView: Float32Array | null;
         ownedAllocs: number;
         alive: boolean;
       }
@@ -3191,6 +3673,7 @@ function buildWasmInstanceRuntime(
           exports.triad_wasm_free(b.scratchPtr);
           b.scratchPtr = 0;
           b.scratchSamples = 0;
+          b.scratchView = null;
         }
         if (b.ownedAllocs !== 0) {
           exports.triad_wasm_add_managed_handles(-BigInt(b.ownedAllocs));
@@ -3219,11 +3702,23 @@ function buildWasmInstanceRuntime(
         const initWasm = exports[ks.initFn] as () => number;
         const renderWasm = exports[ks.renderFn] as (bp: number, op: number, s: number, f: number) => number;
 
+        const getScratchView = (b: WasmRtBoxState): Float32Array => {
+          if (
+            b.scratchView === null ||
+            b.scratchView.buffer !== memory.buffer ||
+            b.scratchView.byteOffset !== b.scratchPtr ||
+            b.scratchView.length !== b.scratchSamples
+          ) {
+            b.scratchView = new Float32Array(memory.buffer, b.scratchPtr, b.scratchSamples);
+          }
+          return b.scratchView;
+        };
+
         const renderBoxState = (b: WasmRtBoxState, out: unknown, framesRaw: unknown): void => {
           if (!b.alive) {
             throwTrap("T008", "use of freed RtAudioBox");
           }
-          if (!(out instanceof Float32Array)) {
+          if (!isFloat32Array(out)) {
             throwTrap("T003", "expected Float32Array for RT audio output");
           }
           const frames = validateU32(framesRaw);
@@ -3237,13 +3732,15 @@ function buildWasmInstanceRuntime(
             if (b.scratchPtr !== 0) exports.triad_wasm_free(b.scratchPtr);
             b.scratchPtr = nextPtr;
             b.scratchSamples = samples;
+            b.scratchView = null;
           }
           if (samples > 0) {
-            new Float32Array(memory.buffer, b.scratchPtr, samples).set(out);
+            getScratchView(b).set(out);
           }
           const trapCode = renderWasm(b.boxPtr, b.scratchPtr, samples, frames) >>> 0;
           if (samples > 0) {
-            out.set(new Float32Array(memory.buffer, b.scratchPtr, samples));
+            const view = getScratchView(b);
+            out.set(samples === view.length ? view : view.subarray(0, samples));
           }
           if (trapCode !== 0) checkTrap();
         };
@@ -3282,6 +3779,7 @@ function buildWasmInstanceRuntime(
               boxPtr,
               scratchPtr: 0,
               scratchSamples: 0,
+              scratchView: null,
               ownedAllocs,
               alive: true,
             };
