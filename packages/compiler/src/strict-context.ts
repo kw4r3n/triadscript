@@ -1,6 +1,8 @@
 // Shared context, constants, and pure AST/StrictType helpers for Stage 2A-1 strict/rt checking.
+export { MAX_MONO_DEPTH, getStaticPropName } from "./ast-type-resolve.ts";
 import {
   TYPE_ONLY_NODE_KINDS,
+  getStaticStringLiteral,
   isCDeclFile,
   isTopLevelCoreExport,
   scanLeadingDirectives,
@@ -41,6 +43,7 @@ import {
   type SourceFile,
   type TsProjectHost,
   type TsSymbol,
+  type Type,
   type ts,
 } from "./ts-host.ts";
 import { getTypeAnalyzer, type TypeAnalyzer } from "./type-analysis.ts";
@@ -127,7 +130,7 @@ export interface CheckedFnBody {
   readonly monoCallSite?: Node;
 }
 
-export interface CheckedRtAudioKernel {
+interface CheckedRtAudioKernel {
   readonly call: ts.CallExpression;
   readonly fnDecl: ts.FunctionDeclaration;
   readonly fnName: string;
@@ -221,7 +224,6 @@ export const ALLOWED_NUMBER_PREDS = new Set(["isFinite", "isNaN", "isInteger"]);
 export const ALLOWED_NUMBER_CONSTS = new Set(Object.keys(NUMBER_CONST_VALUES));
 
 export const MAX_MONO_PER_FN = 64;
-export const MAX_MONO_DEPTH = 32;
 
 const INVALIDATING_STRICT_CODES = new Set([
   "E4001",
@@ -475,13 +477,6 @@ export function collectAssignedIdentNames(node: Node, out: Set<string>): void {
     }
   }
   node.forEachChild((c) => collectAssignedIdentNames(c, out));
-}
-
-export function getStaticPropName(name: ts.PropertyName): string | undefined {
-  if (name.kind === SyntaxKind.Identifier || name.kind === SyntaxKind.StringLiteral) {
-    return (name as ts.Identifier | ts.StringLiteral).text;
-  }
-  return undefined;
 }
 
 export function isResultLikeRecord(t: StrictType): t is Extract<StrictType, { readonly k: "record" }> {
@@ -883,26 +878,65 @@ export function createStrictCheckContext(
   return ctx;
 }
 
+export function resolveFnDeclFromSymbol(
+  sym: TsSymbol | undefined,
+  requireBody = false,
+): ts.FunctionDeclaration | undefined {
+  if (!sym) return undefined;
+  let first: ts.FunctionDeclaration | undefined;
+  for (const d of sym.declarations) {
+    const resolved = d.resolve();
+    if (resolved?.kind !== SyntaxKind.FunctionDeclaration) continue;
+    const fn = resolved as ts.FunctionDeclaration;
+    if (fn.body !== undefined) return fn;
+    if (!first) first = fn;
+  }
+  return requireBody ? undefined : first;
+}
+
+export function resolveModuleFnDecl(
+  ctx: StrictCheckContext,
+  expr: Node,
+  opts?: {
+    readonly allowElementAccess?: boolean;
+    readonly requireBody?: boolean;
+    readonly isLocalVar?: (name: string) => boolean;
+    readonly getRecvTy?: (recv: Node) => Type | undefined;
+  },
+): ts.FunctionDeclaration | undefined {
+  const inner = unwrapParens(expr);
+  let sym: TsSymbol | undefined;
+  if (inner.kind === SyntaxKind.Identifier) {
+    if (opts?.isLocalVar?.((inner as ts.Identifier).text)) return undefined;
+    sym = ctx.resolveSymbol(inner);
+  } else if (inner.kind === SyntaxKind.PropertyAccessExpression) {
+    const pa = inner as ts.PropertyAccessExpression;
+    if (!opts?.allowElementAccess && pa.questionDotToken) return undefined;
+    const recv = unwrapParens(pa.expression);
+    const recvTy = opts?.getRecvTy ? opts.getRecvTy(recv) : ctx.host.getTypeAtLocation(recv);
+    if (recvTy && ctx.ta.isModuleNamespaceType(recvTy)) {
+      sym = ctx.resolveSymbol(pa);
+    }
+  } else if (opts?.allowElementAccess && inner.kind === SyntaxKind.ElementAccessExpression) {
+    const ea = inner as ts.ElementAccessExpression;
+    const memberName = getStaticStringLiteral(ea.argumentExpression);
+    if (memberName !== undefined) {
+      const recv = unwrapParens(ea.expression);
+      const recvTy = opts?.getRecvTy ? opts.getRecvTy(recv) : ctx.host.getTypeAtLocation(recv);
+      if (recvTy && ctx.ta.isModuleNamespaceType(recvTy)) {
+        const propSym = ctx.host.getPropertyOfType(recvTy, memberName);
+        sym = propSym ? ctx.host.resolveAliased(propSym) : undefined;
+      }
+    }
+  }
+  return resolveFnDeclFromSymbol(sym, opts?.requireBody);
+}
+
 function scanExternalRtBody(ctx: StrictCheckContext, fn: ts.FunctionDeclaration): void {
   if (!fn.body || ctx.scannedExternalRtFns.has(fn) || getSourceFileOf(fn) === ctx.sf) return;
   ctx.scannedExternalRtFns.add(fn);
   const resolveExternalRtFn = (expr: Node): ts.FunctionDeclaration | undefined => {
-    const inner = unwrapParens(expr);
-    let sym: TsSymbol | undefined;
-    if (inner.kind === SyntaxKind.Identifier) {
-      sym = ctx.resolveSymbol(inner);
-    } else if (inner.kind === SyntaxKind.PropertyAccessExpression) {
-      const pa = inner as ts.PropertyAccessExpression;
-      const recvType = ctx.host.getTypeAtLocation(unwrapParens(pa.expression));
-      if (recvType && ctx.ta.isModuleNamespaceType(recvType)) {
-        sym = ctx.resolveSymbol(pa);
-      }
-    }
-    if (!sym) return undefined;
-    const fnDecls = sym.declarations
-      .map((d) => d.resolve())
-      .filter((d): d is ts.FunctionDeclaration => d?.kind === SyntaxKind.FunctionDeclaration);
-    const targetFn = fnDecls.find((d) => d.body !== undefined) ?? fnDecls[0];
+    const targetFn = resolveModuleFnDecl(ctx, expr);
     return targetFn && getFunctionDeclLayer(targetFn) === "rt" ? targetFn : undefined;
   };
   const visit = (n: Node): void => {

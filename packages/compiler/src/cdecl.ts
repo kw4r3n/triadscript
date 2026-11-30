@@ -12,7 +12,6 @@ import {
   errorDetail,
   pruneCacheDir,
   resolveToolCommand,
-  splitShellFlags,
   touchCacheEntry,
   type NativeBuildErrorKind,
 } from "./build-cache.ts";
@@ -75,7 +74,7 @@ const SAFE_CFLAG_PREFIX =
 const SAFE_FFLAG =
   /^-f(?:PIC|pic|PIE|pie|(?:no-)?(?:exceptions|rtti|strict-aliasing|omit-frame-pointer|wrapv|common|math-errno|fast-math|short-enums|stack-protector)|stack-protector-(?:strong|all)|function-sections|data-sections|unsigned-char|signed-char|gnu89-inline|visibility=(?:default|hidden|internal|protected)|fp-contract=(?:off|on|fast)|excess-precision=(?:standard|fast))$/;
 
-export interface FlagSanitizerSpec {
+interface FlagSanitizerSpec {
   readonly twoTokenFlags: ReadonlySet<string>;
   readonly allowTwoTokenArg: (next: string) => boolean;
   readonly allowSingle: (flag: string) => boolean;
@@ -125,12 +124,7 @@ export function parseCSpec(spec: string): { readonly pkg: string; readonly heade
   return m ? { pkg: m[1]!, header: m[2]! } : undefined;
 }
 
-/** Splits `pkg-config --cflags` / `--libs` output respecting shell quotes and backslash escapes. */
-export function splitFlags(s: string): string[] {
-  return splitShellFlags(s);
-}
-
-export type BuildErrorFactory = (kind: NativeBuildErrorKind, message: string) => NativeBuildError;
+type BuildErrorFactory = (kind: NativeBuildErrorKind, message: string) => NativeBuildError;
 
 /** Computes a truncated 32-hex SHA-256 cache key over null-delimited segments. */
 export function hashCacheKey(parts: readonly string[]): string {
@@ -333,9 +327,73 @@ function isCAbiPointeeType(t: StrictType, allowFn: boolean): boolean {
 /** True iff `t` is valid as a `CStruct` field type in `declare module "c:..."`. */
 export function isCStructFieldType(t: StrictType): boolean {
   if (isCAbiParamType(t)) return true;
-  if (t.k === "cstruct") return true;
   if (t.k === "ctype") return C_IDENT.test(t.name);
   return false;
+}
+
+/** Parses and validates the string-literal argument of `CType<"name">`. */
+export function parseCTypeArg(
+  tr: ts.TypeReferenceNode,
+  onError: (node: Node, msg: string) => void,
+  fallbackNode: Node = tr,
+): string | undefined {
+  const arg0 = tr.typeArguments?.[0];
+  if (
+    tr.typeArguments?.length !== 1 ||
+    !arg0 ||
+    arg0.kind !== SyntaxKind.LiteralType ||
+    (arg0 as ts.LiteralTypeNode).literal.kind !== SyntaxKind.StringLiteral
+  ) {
+    onError(fallbackNode, "'CType' requires a single string literal C type name");
+    return undefined;
+  }
+  const cname = ((arg0 as ts.LiteralTypeNode).literal as ts.StringLiteral).text;
+  if (!C_IDENT.test(cname)) {
+    onError(arg0, `'${cname}' is not a valid C type identifier`);
+    return undefined;
+  }
+  return cname;
+}
+
+/** Resolves and validates a C-ABI function pointer `FunctionTypeNode` (`(a: T, ...) => R`). */
+export function resolveCAbiFnTypeNode(
+  ft: ts.FunctionTypeNode,
+  resolveChild: (tn: ts.TypeNode, allowVoid: boolean) => StrictType,
+  onError: (node: Node, msg: string) => void,
+): StrictType {
+  if (ft.typeParameters?.length) {
+    onError(ft, "C function pointer type cannot be generic");
+    return ERR_T;
+  }
+  const params: StrictType[] = [];
+  let bad = false;
+  for (const p of ft.parameters) {
+    if (p.dotDotDotToken || p.questionToken || p.initializer || !p.type) {
+      onError(p, "C function pointer parameter must be required and explicitly typed");
+      bad = true;
+      continue;
+    }
+    const pt = resolveChild(p.type, false);
+    if (pt.k === "error") {
+      bad = true;
+    } else if (!isCAbiParamType(pt)) {
+      onError(p.type, `Type '${formatStrictType(pt)}' is not valid in a C function pointer parameter`);
+      bad = true;
+    }
+    params.push(pt);
+  }
+  if (!ft.type) {
+    onError(ft, "C function pointer requires an explicit return type");
+    return ERR_T;
+  }
+  const ret = resolveChild(ft.type, true);
+  if (ret.k === "error") {
+    bad = true;
+  } else if (!isCAbiReturnType(ret)) {
+    onError(ft.type, `Type '${formatStrictType(ret)}' is not valid as a C function pointer return type`);
+    bad = true;
+  }
+  return bad ? ERR_T : fnT(params, ret);
 }
 
 export interface CFnDecl {
@@ -818,62 +876,12 @@ export function collectCDecls(host: TsProjectHost): CDeclRegistry {
           return ERR_T;
         case SyntaxKind.NumberKeyword:
           return numT("f64");
-        case SyntaxKind.FunctionType: {
-          const ft = tn as ts.FunctionTypeNode;
-          if (ft.typeParameters?.length) {
-            merged.diagnostics.push(
-              diagAt(sf, file, "E4007", ft, "C function pointer type cannot be generic"),
-            );
-            return ERR_T;
-          }
-          const params: StrictType[] = [];
-          let bad = false;
-          for (const p of ft.parameters) {
-            if (p.dotDotDotToken || p.questionToken || p.initializer || !p.type) {
-              merged.diagnostics.push(
-                diagAt(sf, file, "E4007", p, "C function pointer parameter must be required and typed"),
-              );
-              bad = true;
-              continue;
-            }
-            const pt = resolveCTypeNode(p.type, sf, file, coreMap, {});
-            if (pt.k === "error") bad = true;
-            else if (!isCAbiParamType(pt)) {
-              merged.diagnostics.push(
-                diagAt(
-                  sf,
-                  file,
-                  "E4007",
-                  p.type,
-                  `Type '${formatStrictType(pt)}' is not valid in a C function pointer parameter`,
-                ),
-              );
-              bad = true;
-            }
-            params.push(pt);
-          }
-          if (!ft.type) {
-            merged.diagnostics.push(
-              diagAt(sf, file, "E4007", ft, "C function pointer requires an explicit return type"),
-            );
-            return ERR_T;
-          }
-          const ret = resolveCTypeNode(ft.type, sf, file, coreMap, { allowVoid: true });
-          if (ret.k === "error") bad = true;
-          else if (!isCAbiReturnType(ret)) {
-            merged.diagnostics.push(
-              diagAt(
-                sf,
-                file,
-                "E4007",
-                ft.type,
-                `Type '${formatStrictType(ret)}' is not valid as a C function pointer return type`,
-              ),
-            );
-            bad = true;
-          }
-          return bad ? ERR_T : fnT(params, ret);
-        }
+        case SyntaxKind.FunctionType:
+          return resolveCAbiFnTypeNode(
+            tn as ts.FunctionTypeNode,
+            (child, allowVoid) => resolveCTypeNode(child, sf, file, coreMap, { allowVoid }),
+            (errNode, msg) => merged.diagnostics.push(diagAt(sf, file, "E4007", errNode, msg)),
+          );
         case SyntaxKind.TypeReference: {
           const tr = tn as ts.TypeReferenceNode;
           if (tr.typeName.kind !== SyntaxKind.Identifier) {
@@ -903,26 +911,10 @@ export function collectCDecls(host: TsProjectHost): CDeclRegistry {
             return numT(coreName as NumType);
           }
           if (coreName === "CType") {
-            const arg0 = tr.typeArguments?.[0];
-            if (
-              tr.typeArguments?.length !== 1 ||
-              !arg0 ||
-              arg0.kind !== SyntaxKind.LiteralType ||
-              (arg0 as ts.LiteralTypeNode).literal.kind !== SyntaxKind.StringLiteral
-            ) {
-              merged.diagnostics.push(
-                diagAt(sf, file, "E4007", tr, "'CType' requires a single string literal C type name"),
-              );
-              return ERR_T;
-            }
-            const cname = ((arg0 as ts.LiteralTypeNode).literal as ts.StringLiteral).text;
-            if (!C_IDENT.test(cname)) {
-              merged.diagnostics.push(
-                diagAt(sf, file, "E4007", arg0, `'${cname}' is not a valid C type identifier`),
-              );
-              return ERR_T;
-            }
-            return ctypeT(cname);
+            const cname = parseCTypeArg(tr, (errNode, msg) =>
+              merged.diagnostics.push(diagAt(sf, file, "E4007", errNode, msg)),
+            );
+            return cname !== undefined ? ctypeT(cname) : ERR_T;
           }
           if (coreName === "Ptr" || coreName === "ConstPtr") {
             const arg0 = tr.typeArguments?.[0];

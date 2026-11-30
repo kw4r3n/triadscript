@@ -20,6 +20,8 @@ import {
   getSourceFileOf,
   isSimpleLiteralExpr,
   isSymbolDisposeExpr,
+  resolveFnDeclFromSymbol,
+  resolveModuleFnDecl,
   unifyTParams,
 } from "./strict-context.ts";
 import { parseFnSig, resolveTypeNode, validateOwnedStructFields } from "./strict-resolve.ts";
@@ -91,43 +93,33 @@ export interface BodyExprOps {
   ) => void;
 }
 
+function unwrapOption(t: StrictType | undefined): StrictType | undefined {
+  return t?.k === "option" ? t.inner : t;
+}
+
 function checkEnsuresPredicate(env: BodyCheckEnv, predNode: Node, ops: BodyExprOps): void {
   const inner = unwrapParens(predNode);
-  const bindPredParam = (p: ts.ParameterDeclaration | undefined): void => {
-    if (!p || p.name.kind !== SyntaxKind.Identifier) return;
-    let pTy = env.expectedRet;
-    if (p.type) {
-      pTy = resolveLocalType(env, p.type);
-      if (env.sig.explicitRet && env.expectedRet.k !== "error" && pTy.k !== "error") {
-        checkAssignCompat(env, env.expectedRet, pTy, p.type, "'ensures' predicate parameter");
-      }
-    }
-    declareVar(env, (p.name as ts.Identifier).text, pTy, true);
-  };
-  if (inner.kind === SyntaxKind.ArrowFunction) {
-    const af = inner as ts.ArrowFunction;
+  if (inner.kind === SyntaxKind.ArrowFunction || inner.kind === SyntaxKind.FunctionExpression) {
+    const fn = inner as ts.ArrowFunction | ts.FunctionExpression;
     pushScope(env);
     env.retStack.push({ type: BOOL_T, explicit: true });
     try {
-      bindPredParam(af.parameters[0]);
-      if (af.body.kind === SyntaxKind.Block) {
-        ops.checkBlockStmts(env, (af.body as ts.Block).statements, false);
+      const p = fn.parameters[0];
+      if (p && p.name.kind === SyntaxKind.Identifier) {
+        let pTy = env.expectedRet;
+        if (p.type) {
+          pTy = resolveLocalType(env, p.type);
+          if (env.sig.explicitRet && env.expectedRet.k !== "error" && pTy.k !== "error") {
+            checkAssignCompat(env, env.expectedRet, pTy, p.type, "'ensures' predicate parameter");
+          }
+        }
+        declareVar(env, (p.name as ts.Identifier).text, pTy, true);
+      }
+      if (fn.body.kind === SyntaxKind.Block) {
+        ops.checkBlockStmts(env, (fn.body as ts.Block).statements, false);
       } else {
-        ops.checkExpr(env, af.body, BOOL_T);
+        ops.checkExpr(env, fn.body, BOOL_T);
       }
-    } finally {
-      env.retStack.pop();
-      popScope(env);
-    }
-    return;
-  }
-  if (inner.kind === SyntaxKind.FunctionExpression) {
-    const fe = inner as ts.FunctionExpression;
-    pushScope(env);
-    env.retStack.push({ type: BOOL_T, explicit: true });
-    try {
-      bindPredParam(fe.parameters[0]);
-      ops.checkBlockStmts(env, fe.body.statements, false);
     } finally {
       env.retStack.pop();
       popScope(env);
@@ -135,28 +127,6 @@ function checkEnsuresPredicate(env: BodyCheckEnv, predNode: Node, ops: BodyExprO
     return;
   }
   ops.checkExpr(env, inner, undefined);
-}
-
-function resolveModuleFnDeclArg(env: BodyCheckEnv, arg: Node): ts.FunctionDeclaration | undefined {
-  const inner = unwrapParens(arg);
-  let sym: TsSymbol | undefined;
-  if (inner.kind === SyntaxKind.Identifier) {
-    const id = inner as ts.Identifier;
-    if (lookupVar(env, id.text)) return undefined;
-    sym = env.ctx.resolveSymbol(id);
-  } else if (inner.kind === SyntaxKind.PropertyAccessExpression) {
-    const pa = inner as ts.PropertyAccessExpression;
-    if (pa.questionDotToken) return undefined;
-    const recvTy = env.ctx.host.getTypeAtLocation(unwrapParens(pa.expression));
-    if (recvTy && env.ctx.ta.isModuleNamespaceType(recvTy)) {
-      sym = env.ctx.resolveSymbol(pa);
-    }
-  }
-  if (!sym) return undefined;
-  const fnDecls = sym.declarations
-    .map((d) => d.resolve())
-    .filter((d): d is ts.FunctionDeclaration => d?.kind === SyntaxKind.FunctionDeclaration);
-  return fnDecls.find((d) => d.body !== undefined) ?? fnDecls[0];
 }
 
 function checkDirectCFnCall(
@@ -257,7 +227,9 @@ function checkCoreFunctionCall(
       env.ctx.emitStrict("E4007", errSite(env, call), "'cfn' expects exactly 1 argument");
       return ERR_T;
     }
-    const targetFn = resolveModuleFnDeclArg(env, arg0);
+    const targetFn = resolveModuleFnDecl(env.ctx, arg0, {
+      isLocalVar: (name) => lookupVar(env, name) !== undefined,
+    });
     if (!targetFn) {
       env.ctx.emitStrict(
         "E4003",
@@ -466,15 +438,14 @@ function checkCoreStaticMethodCall(
   want: StrictType | undefined,
   ops: BodyExprOps,
 ): StrictType | undefined {
+  const wantInner = unwrapOption(want);
   if (coreRecv === "Vec" && (methodName === "create" || methodName === "filled")) {
     checkAllocatingCtorHeader(env, call, `Vec.${methodName}`, "capacity/length", ops);
     let elem: StrictType = ERR_T;
     if (call.typeArguments?.[0]) {
       elem = resolveLocalType(env, call.typeArguments[0]);
-    } else if (want?.k === "vec") {
-      elem = want.elem;
-    } else if (want?.k === "option" && want.inner.k === "vec") {
-      elem = want.inner.elem;
+    } else if (wantInner?.k === "vec") {
+      elem = wantInner.elem;
     }
     if (methodName === "filled" && call.arguments[2]) {
       const vt = ops.checkExpr(env, call.arguments[2], elem.k !== "error" ? elem : undefined);
@@ -502,8 +473,7 @@ function checkCoreStaticMethodCall(
     checkAllocatingCtorHeader(env, call, "Pool.create", "capacity", ops);
     let elem: StrictType = ERR_T;
     if (call.typeArguments?.[0]) elem = resolveLocalType(env, call.typeArguments[0]);
-    else if (want?.k === "pool") elem = want.elem;
-    else if (want?.k === "option" && want.inner.k === "pool") elem = want.inner.elem;
+    else if (wantInner?.k === "pool") elem = wantInner.elem;
     if (elem.k === "error") {
       if (!call.typeArguments?.[0] && want?.k !== "error") {
         env.ctx.emitStrict("E4002", errSite(env, call), "'Pool.create' requires a type argument or contextual 'Pool<T>' type");
@@ -527,11 +497,8 @@ function checkCoreStaticMethodCall(
     let elem: StrictType = ERR_T;
     if (call.typeArguments?.[0]) {
       elem = resolveLocalType(env, call.typeArguments[0]);
-    } else if (want?.k === "record" && want.ownedStruct) {
-      const txField = want.fields.find((f) => f.name === "tx");
-      if (txField?.type.k === "ringTx") elem = txField.type.elem;
-    } else if (want?.k === "option" && want.inner.k === "record" && want.inner.ownedStruct) {
-      const txField = want.inner.fields.find((f) => f.name === "tx");
+    } else if (wantInner?.k === "record" && wantInner.ownedStruct) {
+      const txField = wantInner.fields.find((f) => f.name === "tx");
       if (txField?.type.k === "ringTx") elem = txField.type.elem;
     }
     if (elem.k === "error") {
@@ -587,10 +554,8 @@ function checkCoreStaticMethodCall(
         );
         return ERR_T;
       }
-    } else if (want?.k === "record" && want.ownedStruct) {
-      target = want;
-    } else if (want?.k === "option" && want.inner.k === "record" && want.inner.ownedStruct) {
-      target = want.inner;
+    } else if (wantInner?.k === "record" && wantInner.ownedStruct) {
+      target = wantInner;
     }
     const arg = call.arguments[0];
     if (!arg) return target ?? ERR_T;
@@ -628,10 +593,8 @@ function checkCoreStaticMethodCall(
     let payloadWant: StrictType | undefined;
     if (call.typeArguments?.[0]) {
       payloadWant = resolveLocalType(env, call.typeArguments[0], { allowVoid: true });
-    } else if (want?.k === "result") {
-      payloadWant = isOk ? want.ok : want.err;
-    } else if (want?.k === "option" && want.inner.k === "result") {
-      payloadWant = isOk ? want.inner.ok : want.inner.err;
+    } else if (wantInner?.k === "result") {
+      payloadWant = isOk ? wantInner.ok : wantInner.err;
     }
     const arg = call.arguments[0];
     const valTy = arg ? ops.checkExpr(env, arg, payloadWant) : VOID_T;
@@ -665,10 +628,8 @@ function checkCoreStaticMethodCall(
       let target: StrictType = ERR_T;
       if (call.typeArguments?.[0]) {
         target = resolveLocalType(env, call.typeArguments[0]);
-      } else if (want?.k === "ptr") {
-        target = want.inner;
-      } else if (want?.k === "option" && want.inner.k === "ptr") {
-        target = want.inner.inner;
+      } else if (wantInner?.k === "ptr") {
+        target = wantInner.inner;
       }
       const valArg = call.arguments[1];
       if (valArg) {
@@ -705,10 +666,8 @@ function checkCoreStaticMethodCall(
           allowPtrFn: true,
           allowCType: true,
         });
-      } else if (want?.k === "ptr") {
-        target = want.inner;
-      } else if (want?.k === "option" && want.inner.k === "ptr") {
-        target = want.inner.inner;
+      } else if (wantInner?.k === "ptr") {
+        target = wantInner.inner;
       }
       if (target.k === "error") {
         if (!call.typeArguments?.[0] && want?.k !== "error") {
@@ -781,10 +740,8 @@ function checkCoreStaticMethodCall(
     let target: StrictType = ERR_T;
     if (call.typeArguments?.[0]) {
       target = resolveLocalType(env, call.typeArguments[0], { allowVoid: true, allowCType: true });
-    } else if (want?.k === "chandle") {
-      target = want.inner;
-    } else if (want?.k === "option" && want.inner.k === "chandle") {
-      target = want.inner.inner;
+    } else if (wantInner?.k === "chandle") {
+      target = wantInner.inner;
     }
     const ptrArg = call.arguments[0];
     if (ptrArg) {
@@ -857,7 +814,9 @@ function checkCoreStaticMethodCall(
     const ctxArg = isWith ? call.arguments[1]! : undefined;
     const cleanupArg = call.arguments[wantArgs - 1]!;
 
-    const cleanupFn = resolveModuleFnDeclArg(env, cleanupArg);
+    const cleanupFn = resolveModuleFnDecl(env.ctx, cleanupArg, {
+      isLocalVar: (name) => lookupVar(env, name) !== undefined,
+    });
     let cleanupSig = undefined;
     if (!cleanupFn) {
       env.ctx.emitStrict(
@@ -1561,10 +1520,7 @@ function checkDirectUserFnCall(
   if (!sym) return ERR_T;
   if (env.ctx.hasRtCapabilityType(call, env.layer)) return ERR_T; // Overlay already emits E4006.
 
-  const fnDecls = sym.declarations
-    .map((d) => d.resolve())
-    .filter((d): d is ts.FunctionDeclaration => d?.kind === SyntaxKind.FunctionDeclaration);
-  const targetFn = fnDecls.find((d) => d.body !== undefined) ?? fnDecls[0];
+  const targetFn = resolveFnDeclFromSymbol(sym);
   if (!targetFn) {
     env.ctx.emitStrict("E4001", errSite(env, call), `Callee '${calleeName}' is not a strict/rt function`);
     return ERR_T;

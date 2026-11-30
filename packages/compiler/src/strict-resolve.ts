@@ -11,7 +11,7 @@ import {
   walkInterfaceHierarchyAst,
   type TypeExpansionEntry,
 } from "./ast-type-resolve.ts";
-import { C_IDENT, isCAbiParamType, isCAbiReturnType } from "./cdecl.ts";
+import { parseCTypeArg, resolveCAbiFnTypeNode } from "./cdecl.ts";
 import {
   ALLOWED_MATH_CONSTS,
   ALLOWED_NUMBER_CONSTS,
@@ -53,7 +53,6 @@ import {
   ctypeT,
   findCapabilityKindInStrictType,
   findUniqueTaggedDiscriminant,
-  fnT,
   formatStrictType,
   handleT,
   hasPtrStrictType,
@@ -368,6 +367,133 @@ export function validateOwnedStructFields(
   return true;
 }
 
+/** Validates per-node semantic constraints for a strict/rt `StrictType` (shared by `resolveCoreTypeRef` and `validateInstantiatedType`). */
+function validateStrictTypeConstraints(
+  ctx: StrictCheckContext,
+  t: StrictType,
+  site: Node,
+  prefix = "",
+): boolean {
+  const label = prefix ? `${prefix} '${formatStrictType(t)}'` : `'${formatStrictType(t)}'`;
+  switch (t.k) {
+    case "vec":
+    case "slice":
+    case "pool":
+    case "handle":
+    case "arenaBuf":
+      if (!isCopyStrictType(t.elem)) {
+        ctx.emitStrict("E4002", site, `${label} element type must be Native & Copy`);
+        return false;
+      }
+      return true;
+    case "ringTx":
+    case "ringRx":
+      if (!isCopyStrictType(t.elem)) {
+        ctx.emitStrict("E4002", site, `${label} element type must be Native & Copy & Send`);
+        return false;
+      }
+      if (!isSendStrictType(t.elem)) {
+        ctx.emitStrict("E2010", site, `${label} element type is not Send`);
+        return false;
+      }
+      return true;
+    case "ptr":
+      if (!isPtrTargetStrictType(t.inner, !t.isConst)) {
+        ctx.emitStrict(
+          "E4007",
+          site,
+          `${label} target type is not valid for '${t.isConst ? "ConstPtr" : "Ptr"}'`,
+        );
+        return false;
+      }
+      return true;
+    case "chandle":
+      if (t.inner.k === "fn" || hasPtrStrictType(t.inner)) {
+        ctx.emitStrict("E4008", site, `${label} cannot wrap function pointers or raw pointer types`);
+        return false;
+      }
+      if (!isPtrTargetStrictType(t.inner, false)) {
+        ctx.emitStrict("E4007", site, `${label} target type is not valid for 'CHandle'`);
+        return false;
+      }
+      return true;
+    case "resource":
+      if (
+        t.inner.k === "resource" ||
+        isBorrowStrictType(t.inner) ||
+        t.inner.k === "alloc" ||
+        t.inner.k === "ffi"
+      ) {
+        ctx.emitStrict("E4002", site, `${label} cannot wrap '${formatStrictType(t.inner)}'`);
+        return false;
+      }
+      return true;
+    case "record":
+      if (t.ownedStruct) {
+        return validateOwnedStructFields(
+          ctx,
+          t.fields,
+          site,
+          prefix ? `${prefix} OwnedStruct` : "OwnedStruct",
+        );
+      }
+      for (const f of t.fields) {
+        if (!isCopyStrictType(f.type)) {
+          ctx.emitStrict(
+            "E4002",
+            site,
+            `${prefix ? `${prefix} plain` : "Plain"} record field '${f.name}' must be Copy (got '${formatStrictType(f.type)}')`,
+          );
+          return false;
+        }
+      }
+      return true;
+    case "ref":
+    case "mut":
+      if (!isBorrowableStrictType(t.inner) || (prefix !== "" && t.inner.k === "tparam")) {
+        ctx.emitStrict(
+          "E4002",
+          site,
+          `${label} can only wrap Slice, Vec, Pool, Arena, RingTx, RingRx, CHandle, or OwnedStruct (got '${formatStrictType(t.inner)}')`,
+        );
+        return false;
+      }
+      return true;
+    case "option":
+      if (!isValidStrictOptionInner(t.inner)) {
+        ctx.emitStrict("E4002", site, `Invalid option type ${label}`);
+        return false;
+      }
+      return true;
+    case "result":
+      if (isDisallowedResultPayloadStrictType(t.ok)) {
+        ctx.emitStrict("E4002", site, `Invalid Result type ${label}: ok type cannot be '${formatStrictType(t.ok)}'`);
+        return false;
+      }
+      if (isDisallowedResultPayloadStrictType(t.err)) {
+        ctx.emitStrict("E4002", site, `Invalid Result type ${label}: error type cannot be '${formatStrictType(t.err)}'`);
+        return false;
+      }
+      return true;
+    case "taggedUnion":
+      for (const v of t.variants) {
+        for (const f of v.fields) {
+          if (!isCopyStrictType(f.type)) {
+            ctx.emitStrict(
+              "E4002",
+              site,
+              `${prefix ? `${prefix} tagged` : "Tagged"} union variant '${v.tag}' field '${f.name}' must be Copy (got '${formatStrictType(f.type)}')`,
+            );
+            return false;
+          }
+        }
+      }
+      return true;
+    default:
+      return true;
+  }
+}
+
 function resolveCoreTypeRef(
   ctx: StrictCheckContext,
   tr: ts.TypeReferenceNode,
@@ -395,21 +521,8 @@ function resolveCoreTypeRef(
     return ERR_T;
   }
   if (name === "CType") {
-    const arg0 = tr.typeArguments?.[0];
-    if (
-      tr.typeArguments?.length !== 1 ||
-      !arg0 ||
-      arg0.kind !== SyntaxKind.LiteralType ||
-      (arg0 as ts.LiteralTypeNode).literal.kind !== SyntaxKind.StringLiteral
-    ) {
-      ctx.emitStrict("E4007", rNode, "'CType' requires a single string literal C type name");
-      return ERR_T;
-    }
-    const cname = ((arg0 as ts.LiteralTypeNode).literal as ts.StringLiteral).text;
-    if (!C_IDENT.test(cname)) {
-      ctx.emitStrict("E4007", arg0, `'${cname}' is not a valid C type identifier`);
-      return ERR_T;
-    }
+    const cname = parseCTypeArg(tr, (errNode, msg) => ctx.emitStrict("E4007", errNode, msg), rNode);
+    if (cname === undefined) return ERR_T;
     if (!tctx.allowCType) {
       ctx.emitStrict(
         "E4007",
@@ -432,36 +545,14 @@ function resolveCoreTypeRef(
     const isConst = name === "ConstPtr";
     const inner = resolveArg(0, { allowVoid: true, allowPtrFn: !isConst, allowCType: true });
     if (inner.k === "error") return ERR_T;
-    if (!isPtrTargetStrictType(inner, !isConst)) {
-      ctx.emitStrict(
-        "E4007",
-        rNode,
-        `'${name}<${formatStrictType(inner)}>' target type is not valid for '${name}'`,
-      );
-      return ERR_T;
-    }
-    return isConst ? constPtrT(inner) : ptrT(inner);
+    const ty = isConst ? constPtrT(inner) : ptrT(inner);
+    return validateStrictTypeConstraints(ctx, ty, rNode) ? ty : ERR_T;
   }
   if (name === "CHandle") {
     const inner = resolveArg(0, { allowVoid: true, allowCType: true });
     if (inner.k === "error") return ERR_T;
-    if (inner.k === "fn" || hasPtrStrictType(inner)) {
-      ctx.emitStrict(
-        "E4008",
-        rNode,
-        `'CHandle<${formatStrictType(inner)}>' cannot wrap function pointers or raw pointer types`,
-      );
-      return ERR_T;
-    }
-    if (!isPtrTargetStrictType(inner, false)) {
-      ctx.emitStrict(
-        "E4007",
-        rNode,
-        `'CHandle<${formatStrictType(inner)}>' target type is not valid for 'CHandle'`,
-      );
-      return ERR_T;
-    }
-    return chandleT(inner);
+    const ty = chandleT(inner);
+    return validateStrictTypeConstraints(ctx, ty, rNode) ? ty : ERR_T;
   }
   if (name === "Resource") {
     if (!tctx.allowResource) {
@@ -470,50 +561,32 @@ function resolveCoreTypeRef(
     }
     const inner = resolveArg(0);
     if (inner.k === "error") return ERR_T;
-    if (
-      inner.k === "resource" ||
-      isBorrowStrictType(inner) ||
-      inner.k === "alloc" ||
-      inner.k === "ffi"
-    ) {
-      ctx.emitStrict(
-        "E4002",
-        rNode,
-        `'Resource<${formatStrictType(inner)}>' cannot wrap '${formatStrictType(inner)}'`,
-      );
-      return ERR_T;
-    }
-    return resourceT(inner);
+    const ty = resourceT(inner);
+    return validateStrictTypeConstraints(ctx, ty, rNode) ? ty : ERR_T;
   }
   if (name === "Arena") return ARENA_T;
   if (name === "ArenaMark") return ARENA_MARK_T;
   if (name === "Vec" || name === "Slice" || name === "Pool" || name === "Handle" || name === "ArenaBuf") {
     const elem = resolveArg(0);
     if (elem.k === "error") return ERR_T;
-    if (!isCopyStrictType(elem)) {
-      ctx.emitStrict("E4002", rNode, `'${name}<${formatStrictType(elem)}>' element type must be Native & Copy`);
-      return ERR_T;
-    }
-    if (name === "Vec") return vecT(elem);
-    if (name === "Slice") return sliceT(elem);
-    if (name === "Pool") return poolT(elem);
-    if (name === "Handle") return handleT(elem);
-    return arenaBufT(elem);
+    const ty =
+      name === "Vec"
+        ? vecT(elem)
+        : name === "Slice"
+          ? sliceT(elem)
+          : name === "Pool"
+            ? poolT(elem)
+            : name === "Handle"
+              ? handleT(elem)
+              : arenaBufT(elem);
+    return validateStrictTypeConstraints(ctx, ty, rNode) ? ty : ERR_T;
   }
   if (name === "RingTx" || name === "RingRx" || name === "RingPair") {
     const elem = resolveArg(0);
     if (elem.k === "error") return ERR_T;
-    if (!isCopyStrictType(elem)) {
-      ctx.emitStrict("E4002", rNode, `'${name}<${formatStrictType(elem)}>' element type must be Native & Copy & Send`);
-      return ERR_T;
-    }
-    if (!isSendStrictType(elem)) {
-      ctx.emitStrict("E2010", rNode, `'${name}<${formatStrictType(elem)}>' element type is not Send`);
-      return ERR_T;
-    }
-    if (name === "RingTx") return ringTxT(elem);
-    if (name === "RingRx") return ringRxT(elem);
-    return ringPairT(elem);
+    const checkTy = name === "RingRx" ? ringRxT(elem) : ringTxT(elem);
+    if (!validateStrictTypeConstraints(ctx, checkTy, rNode)) return ERR_T;
+    return name === "RingPair" ? ringPairT(elem) : checkTy;
   }
   if (name === "OwnedStruct") {
     const inner = resolveArg(0, { allowOwnedStructBody: true });
@@ -522,35 +595,21 @@ function resolveCoreTypeRef(
       ctx.emitStrict("E4002", rNode, `'OwnedStruct<T>' requires a struct/record type (got '${formatStrictType(inner)}')`);
       return ERR_T;
     }
-    if (!validateOwnedStructFields(ctx, inner.fields, rNode)) return ERR_T;
-    return { ...inner, ownedStruct: true };
+    const ty: StrictType = { ...inner, ownedStruct: true };
+    return validateStrictTypeConstraints(ctx, ty, rNode) ? ty : ERR_T;
   }
   if (name === "Ref" || name === "Mut") {
     const inner = resolveArg(0);
     if (inner.k === "error") return ERR_T;
-    if (!isBorrowableStrictType(inner)) {
-      ctx.emitStrict(
-        "E4002",
-        rNode,
-        `'${name}<T>' can only wrap Slice, Vec, Pool, Arena, RingTx, RingRx, CHandle, or OwnedStruct (got '${formatStrictType(inner)}')`,
-      );
-      return ERR_T;
-    }
-    return name === "Ref" ? refT(inner) : mutT(inner);
+    const ty = name === "Ref" ? refT(inner) : mutT(inner);
+    return validateStrictTypeConstraints(ctx, ty, rNode) ? ty : ERR_T;
   }
   if (name === "Result") {
     const ok = resolveArg(0, { allowVoid: true });
     const err = resolveArg(1, { allowVoid: true });
     if (ok.k === "error" || err.k === "error") return ERR_T;
-    if (isDisallowedResultPayloadStrictType(ok)) {
-      ctx.emitStrict("E4002", rNode, `'Result' ok type cannot be '${formatStrictType(ok)}'`);
-      return ERR_T;
-    }
-    if (isDisallowedResultPayloadStrictType(err)) {
-      ctx.emitStrict("E4002", rNode, `'Result' error type cannot be '${formatStrictType(err)}'`);
-      return ERR_T;
-    }
-    return resultT(ok, err);
+    const ty = resultT(ok, err);
+    return validateStrictTypeConstraints(ctx, ty, rNode) ? ty : ERR_T;
   }
   return ctx.emitStrictUnlessRtCap(tr, tctx.layer, "E4002", rNode, `'${name}' is not a Native type allowed in strict/rt`);
 }
@@ -723,69 +782,23 @@ export function resolveTypeNode(
       return ERR_T;
     case SyntaxKind.FunctionType: {
       if (tctx.allowPtrFn) {
-        const ft = node as ts.FunctionTypeNode;
-        if (ft.typeParameters && ft.typeParameters.length > 0) {
-          ctx.emitStrict("E4007", rNode, "C function pointer types cannot have type parameters");
-          return ERR_T;
-        }
-        const paramTypes: StrictType[] = [];
-        for (const p of ft.parameters) {
-          if (p.dotDotDotToken || p.questionToken) {
-            ctx.emitStrict("E4007", getSourceFileOf(p) === ctx.sf ? p : rNode, "C function pointer parameters cannot be optional or rest");
-            return ERR_T;
-          }
-          if (!p.type) {
-            ctx.emitStrict("E4007", getSourceFileOf(p) === ctx.sf ? p : rNode, "C function pointer parameters require explicit types");
-            return ERR_T;
-          }
-          const pt = resolveTypeNode(ctx, p.type, {
-            ...tctx,
-            allowOwnedStructBody: false,
-            allowVoid: false,
-            allowAlloc: false,
-            allowFfi: false,
-            allowPtrFn: false,
-            allowCType: false,
-            allowResource: false,
-            reportNode: getSourceFileOf(p.type) === ctx.sf ? p.type : rNode,
-          });
-          if (pt.k === "error") return ERR_T;
-          if (!isCAbiParamType(pt)) {
-            ctx.emitStrict(
-              "E4007",
-              getSourceFileOf(p.type) === ctx.sf ? p.type : rNode,
-              `C function pointer parameter type '${formatStrictType(pt)}' is not C-ABI compatible`,
-            );
-            return ERR_T;
-          }
-          paramTypes.push(pt);
-        }
-        if (!ft.type) {
-          ctx.emitStrict("E4007", rNode, "C function pointer requires an explicit return type");
-          return ERR_T;
-        }
-        const ftRetNode = ft.type;
-        const rt = resolveTypeNode(ctx, ftRetNode, {
-          ...tctx,
-          allowOwnedStructBody: false,
-          allowVoid: true,
-          allowAlloc: false,
-          allowFfi: false,
-          allowPtrFn: false,
-          allowCType: false,
-          allowResource: false,
-          reportNode: getSourceFileOf(ftRetNode) === ctx.sf ? ftRetNode : rNode,
-        });
-        if (rt.k === "error") return ERR_T;
-        if (!isCAbiReturnType(rt)) {
-          ctx.emitStrict(
-            "E4007",
-            getSourceFileOf(ftRetNode) === ctx.sf ? ftRetNode : rNode,
-            `C function pointer return type '${formatStrictType(rt)}' is not C-ABI compatible`,
-          );
-          return ERR_T;
-        }
-        return fnT(paramTypes, rt);
+        return resolveCAbiFnTypeNode(
+          node as ts.FunctionTypeNode,
+          (child, allowVoid) =>
+            resolveTypeNode(ctx, child, {
+              ...tctx,
+              allowOwnedStructBody: false,
+              allowVoid,
+              allowAlloc: false,
+              allowFfi: false,
+              allowPtrFn: false,
+              allowCType: false,
+              allowResource: false,
+              reportNode: getSourceFileOf(child) === ctx.sf ? child : rNode,
+            }),
+          (errNode, msg) =>
+            ctx.emitStrict("E4007", getSourceFileOf(errNode) === ctx.sf ? errNode : rNode, msg),
+        );
       }
       return ctx.emitStrictUnlessRtCap(
         node,
@@ -852,15 +865,8 @@ export function resolveTypeNode(
         if (nonUndef.length === 0) return UNDEF_T;
         const inner = combineNonNullishUnion(ctx, nonUndef, rNode);
         if (inner.k === "error") return ERR_T;
-        if (!isValidStrictOptionInner(inner)) {
-          ctx.emitStrict(
-            "E4002",
-            rNode,
-            `Cannot form option type '${formatStrictType(inner)} | undefined' in strict/rt`,
-          );
-          return ERR_T;
-        }
-        return optionT(inner);
+        const optTy = optionT(inner);
+        return validateStrictTypeConstraints(ctx, optTy, rNode) ? optTy : ERR_T;
       }
       return combineNonNullishUnion(ctx, nonUndef, rNode);
     }
@@ -1408,122 +1414,28 @@ export function validateInstantiatedType(
   t: StrictType,
   reportNode: Node,
 ): boolean {
+  if (!validateStrictTypeConstraints(ctx, t, reportNode, "Instantiated")) return false;
   switch (t.k) {
     case "vec":
     case "slice":
     case "pool":
     case "handle":
     case "arenaBuf":
-      if (!isCopyStrictType(t.elem)) {
-        ctx.emitStrict(
-          "E4002",
-          reportNode,
-          `Instantiated '${formatStrictType(t)}' requires a Native & Copy element type`,
-        );
-        return false;
-      }
-      return validateInstantiatedType(ctx, t.elem, reportNode);
     case "ringTx":
     case "ringRx":
-      if (!isCopyStrictType(t.elem)) {
-        ctx.emitStrict(
-          "E4002",
-          reportNode,
-          `Instantiated '${formatStrictType(t)}' requires a Native & Copy & Send element type`,
-        );
-        return false;
-      }
-      if (!isSendStrictType(t.elem)) {
-        ctx.emitStrict(
-          "E2010",
-          reportNode,
-          `Instantiated '${formatStrictType(t)}' element type is not Send`,
-        );
-        return false;
-      }
       return validateInstantiatedType(ctx, t.elem, reportNode);
     case "ptr":
-      if (!isPtrTargetStrictType(t.inner, !t.isConst)) {
-        ctx.emitStrict(
-          "E4007",
-          reportNode,
-          `Instantiated '${formatStrictType(t)}' has invalid pointer target type`,
-        );
-        return false;
-      }
-      return validateInstantiatedType(ctx, t.inner, reportNode);
     case "chandle":
-      if (t.inner.k === "fn" || hasPtrStrictType(t.inner)) {
-        ctx.emitStrict(
-          "E4008",
-          reportNode,
-          `Instantiated '${formatStrictType(t)}' cannot wrap function pointers or raw pointer types`,
-        );
-        return false;
-      }
-      if (!isPtrTargetStrictType(t.inner, false)) {
-        ctx.emitStrict(
-          "E4007",
-          reportNode,
-          `Instantiated '${formatStrictType(t)}' has invalid CHandle target type`,
-        );
-        return false;
-      }
-      return validateInstantiatedType(ctx, t.inner, reportNode);
-    case "record":
-      if (t.ownedStruct) {
-        if (!validateOwnedStructFields(ctx, t.fields, reportNode, "Instantiated OwnedStruct")) return false;
-      }
-      for (const f of t.fields) {
-        if (!t.ownedStruct && !isCopyStrictType(f.type)) {
-          ctx.emitStrict(
-            "E4002",
-            reportNode,
-            `Instantiated plain record field '${f.name}' must be Copy (got '${formatStrictType(f.type)}')`,
-          );
-          return false;
-        }
-        if (!validateInstantiatedType(ctx, f.type, reportNode)) return false;
-      }
-      return true;
     case "ref":
     case "mut":
-      if (!isBorrowableStrictType(t.inner) || t.inner.k === "tparam") {
-        ctx.emitStrict(
-          "E4002",
-          reportNode,
-          `Instantiated '${formatStrictType(t)}' can only wrap Slice, Vec, Pool, Arena, CHandle, or OwnedStruct`,
-        );
-        return false;
-      }
-      return validateInstantiatedType(ctx, t.inner, reportNode);
     case "option":
-      if (!isValidStrictOptionInner(t.inner)) {
-        ctx.emitStrict("E4002", reportNode, `Invalid option type '${formatStrictType(t)}'`);
-        return false;
-      }
       return validateInstantiatedType(ctx, t.inner, reportNode);
+    case "record":
+      return t.fields.every((f) => validateInstantiatedType(ctx, f.type, reportNode));
     case "result":
-      if (isDisallowedResultPayloadStrictType(t.ok) || isDisallowedResultPayloadStrictType(t.err)) {
-        ctx.emitStrict("E4002", reportNode, `Invalid Result type '${formatStrictType(t)}'`);
-        return false;
-      }
       return validateInstantiatedType(ctx, t.ok, reportNode) && validateInstantiatedType(ctx, t.err, reportNode);
     case "taggedUnion":
-      for (const v of t.variants) {
-        for (const f of v.fields) {
-          if (!isCopyStrictType(f.type)) {
-            ctx.emitStrict(
-              "E4002",
-              reportNode,
-              `Instantiated tagged union variant '${v.tag}' field '${f.name}' must be Copy (got '${formatStrictType(f.type)}')`,
-            );
-            return false;
-          }
-          if (!validateInstantiatedType(ctx, f.type, reportNode)) return false;
-        }
-      }
-      return true;
+      return t.variants.every((v) => v.fields.every((f) => validateInstantiatedType(ctx, f.type, reportNode)));
     default:
       return true;
   }

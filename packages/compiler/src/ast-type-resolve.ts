@@ -1,6 +1,5 @@
 // Shared AST TypeNode, symbol/alias/interface hierarchy, and type-parameter binding helpers
-// consumed by `strict-resolve.ts` (Stage 2A-1) and `gendesc.ts`/`mutate.ts` (Stage 4A/4C).
-import { MAX_MONO_DEPTH, getStaticPropName } from "./strict-context.ts";
+// consumed by `ast-utils.ts`, `strict-resolve.ts` (Stage 2A-1), and `gendesc.ts`/`mutate.ts` (Stage 4A/4C).
 import {
   BOOL_T,
   F64_T,
@@ -14,6 +13,15 @@ import {
   type StrictType,
 } from "./strict-types.ts";
 import { SyntaxKind, type Node, type TsProjectHost, type TsSymbol, type ts } from "./ts-host.ts";
+
+export const MAX_MONO_DEPTH = 32;
+
+export function getStaticPropName(name: ts.PropertyName): string | undefined {
+  if (name.kind === SyntaxKind.Identifier || name.kind === SyntaxKind.StringLiteral) {
+    return (name as ts.Identifier | ts.StringLiteral).text;
+  }
+  return undefined;
+}
 
 /** Entry in an AST type expansion cycle-detection stack. */
 export interface TypeExpansionEntry {
@@ -29,7 +37,7 @@ export interface BoundTypeNodeArg {
 }
 
 /** Parsed header metadata of an interface or type-literal property signature. */
-export interface ParsedPropertySignatureHeader {
+interface ParsedPropertySignatureHeader {
   readonly name: string;
   readonly optional: boolean;
   readonly readonly: boolean;
@@ -74,7 +82,7 @@ export function extractTypeAliasOrInterfaces(sym: TsSymbol): {
 }
 
 /** True iff `sym` refers to `@triad/core`'s `Capability` marker interface. */
-export function isCapabilityBaseSymbol(host: TsProjectHost, sym: TsSymbol): boolean {
+function isCapabilityBaseSymbol(host: TsProjectHost, sym: TsSymbol): boolean {
   return sym.name === "Capability" && sym.declarations.some((d) => host.isTriadCorePath(d.path));
 }
 
@@ -219,7 +227,7 @@ export function isValidNativeCopyOptionInner(t: StrictType): boolean {
 }
 
 /** Callbacks for traversing interface `extends` chains and collecting inherited members. */
-export interface InterfaceHierarchyWalkerOps<S> {
+interface InterfaceHierarchyWalkerOps<S> {
   readonly host: TsProjectHost;
   readonly maxDepth?: number;
   readonly onUnresolvedBase: (curSym: TsSymbol, baseExpr: ts.ExpressionWithTypeArguments) => void;

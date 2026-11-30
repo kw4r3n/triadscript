@@ -1332,8 +1332,6 @@ function checkSwitchStmt(env: BodyCheckEnv, sw: ts.SwitchStatement): void {
   const matchedTags = new Set<string>();
   let pendingTags: string[] = [];
   let pendingGroupValid = true;
-  let prevCanFallthrough = false;
-  let fallthroughMutated = new Set<string>();
   const switchMutated = new Set<string>();
   const breakTarget: JumpTarget = { minScopeIdx: env.scopes.length, mutated: new Set() };
   env.breakTargets.push(breakTarget);
@@ -1360,9 +1358,6 @@ function checkSwitchStmt(env: BodyCheckEnv, sw: ts.SwitchStatement): void {
             pendingGroupValid = false;
           }
         }
-        const caseExprMutated = new Set<string>();
-        collectAssignedIdentNames(cc.expression, caseExprMutated);
-        for (const v of caseExprMutated) switchMutated.add(v);
         if (kindVarName) {
           if (ct.k === "strLit") {
             if (!pendingTags.includes(ct.value)) pendingTags.push(ct.value);
@@ -1372,8 +1367,7 @@ function checkSwitchStmt(env: BodyCheckEnv, sw: ts.SwitchStatement): void {
         }
         if (cc.statements.length === 0) continue; // grouped empty case labels
         pushScope(env);
-        for (const v of fallthroughMutated) clearNarrowing(env, v);
-        const canNarrowClause = !prevCanFallthrough && pendingGroupValid && pendingTags.length > 0;
+        const canNarrowClause = pendingGroupValid && pendingTags.length > 0;
         if (kindVarName && kindBaseType && canNarrowClause) {
           if (pendingTags.length === 1) {
             const split = narrowTaggedByKind(kindBaseType, pendingTags[0]!);
@@ -1404,23 +1398,15 @@ function checkSwitchStmt(env: BodyCheckEnv, sw: ts.SwitchStatement): void {
             "Implicit fallthrough from a non-empty 'switch' case is not allowed in strict/rt; end the clause with 'break', 'return', or 'continue'",
           );
         }
-        if (terminates) {
-          prevCanFallthrough = false;
-          fallthroughMutated = new Set<string>();
-          if (canNarrowClause) {
-            for (const tag of clauseTags) matchedTags.add(tag);
-          }
-        } else {
-          prevCanFallthrough = true;
-          for (const v of clauseMutated) fallthroughMutated.add(v);
+        if (terminates && canNarrowClause) {
+          for (const tag of clauseTags) matchedTags.add(tag);
         }
       } else {
         const dc = clause as ts.DefaultClause;
         pendingTags = [];
         pendingGroupValid = true;
         pushScope(env);
-        for (const v of fallthroughMutated) clearNarrowing(env, v);
-        if (kindVarName && kindBaseType && !prevCanFallthrough && matchedTags.size > 0) {
+        if (kindVarName && kindBaseType && matchedTags.size > 0) {
           let rem = kindBaseType;
           for (const t of matchedTags) {
             const split = narrowTaggedByKind(rem, t);
@@ -1438,13 +1424,6 @@ function checkSwitchStmt(env: BodyCheckEnv, sw: ts.SwitchStatement): void {
             errSite(env, dc),
             "Implicit fallthrough from 'default' into a subsequent 'case' is not allowed in strict/rt; end 'default' with 'break', 'return', or 'continue' or place it last",
           );
-        }
-        if (defTerminates) {
-          prevCanFallthrough = false;
-          fallthroughMutated = new Set<string>();
-        } else {
-          prevCanFallthrough = true;
-          for (const v of clauseMutated) fallthroughMutated.add(v);
         }
       }
     }

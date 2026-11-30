@@ -1,5 +1,10 @@
 // Shared AST classification, span/position, directive, and destructuring helpers for overlay and query.
 import { basename } from "node:path";
+import {
+  extractTypeAliasOrInterfaces,
+  resolveTypeRefTargetSymbol,
+  unwrapParenTypeNode,
+} from "./ast-type-resolve.ts";
 import type { Fix, Range } from "./diagnostics.ts";
 import {
   NodeFlags,
@@ -212,7 +217,7 @@ export function isUnsafeDirective(stmt: ts.Statement): boolean {
   return expr.kind === SyntaxKind.StringLiteral && (expr as ts.StringLiteral).text === "use unsafe";
 }
 
-export interface LeadingDirectives {
+interface LeadingDirectives {
   readonly layer?: Layer;
   readonly layerStmt?: ts.Statement;
   readonly unsafeStmt?: ts.Statement;
@@ -418,30 +423,15 @@ export function getCoreTypeAliasName(
   seen = new Set<number>(),
 ): string | undefined {
   if (!tn) return undefined;
-  let cur: ts.TypeNode = tn;
-  while (cur.kind === SyntaxKind.ParenthesizedType) {
-    cur = (cur as ts.ParenthesizedTypeNode).type;
-  }
+  const cur = unwrapParenTypeNode(tn);
   if (cur.kind !== SyntaxKind.TypeReference) return undefined;
-  const tr = cur as ts.TypeReferenceNode;
-  const loc =
-    tr.typeName.kind === SyntaxKind.QualifiedName
-      ? (tr.typeName as ts.QualifiedName).right
-      : tr.typeName;
-  const rawSym = host.getSymbolAtLocation(loc);
-  const sym = rawSym ? host.resolveAliased(rawSym) : undefined;
+  const sym = resolveTypeRefTargetSymbol(host, (cur as ts.TypeReferenceNode).typeName);
   if (!sym) return undefined;
   if (isTopLevelCoreExport(host, sym)) return sym.name;
   if (seen.has(sym.id)) return undefined;
   seen.add(sym.id);
-  for (const dh of sym.declarations) {
-    const d = dh.resolve();
-    if (d?.kind === SyntaxKind.TypeAliasDeclaration) {
-      const hit = getCoreTypeAliasName(host, (d as ts.TypeAliasDeclaration).type, seen);
-      if (hit !== undefined) return hit;
-    }
-  }
-  return undefined;
+  const { aliasDecl } = extractTypeAliasOrInterfaces(sym);
+  return aliasDecl ? getCoreTypeAliasName(host, aliasDecl.type, seen) : undefined;
 }
 
 export function borrowModeFromTypeNode(
@@ -862,20 +852,6 @@ export function isPrimitiveLiteralExpr(node: Node): boolean {
     default:
       return false;
   }
-}
-
-export function flattenFreshArrayElements(els: readonly Node[], out: Node[] = []): Node[] {
-  for (const el of els) {
-    if (el.kind === SyntaxKind.SpreadElement) {
-      const inner = unwrapParens((el as ts.SpreadElement).expression);
-      if (inner.kind === SyntaxKind.ArrayLiteralExpression) {
-        flattenFreshArrayElements((inner as ts.ArrayLiteralExpression).elements, out);
-        continue;
-      }
-    }
-    out.push(el);
-  }
-  return out;
 }
 
 export function nonThisParams(

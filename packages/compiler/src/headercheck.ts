@@ -11,6 +11,7 @@ import {
   clearToolVersionCache,
   fingerprintCIncludes,
   getToolVersionFingerprint,
+  splitShellFlags,
 } from "./build-cache.ts";
 import {
   C_IDENT,
@@ -25,7 +26,6 @@ import {
   isValidPkgName,
   pkgConfigEnvKey,
   sanitizeCflags,
-  splitFlags,
   type CDeclRegistry,
   type MergedCSpec,
 } from "./cdecl.ts";
@@ -88,7 +88,7 @@ export function pkgConfigExists(pkg: string): boolean {
 /** Fetches sanitized `--cflags` for `pkg-config` package `pkg` (cached with `PKG_CONFIG_*` env vars). */
 export function pkgConfigCflags(pkg: string): readonly string[] {
   return cachedPkgConfigQuery(pkgFlags, pkg, [], ["--cflags"], (out) =>
-    sanitizeCflags(splitFlags(out)),
+    sanitizeCflags(splitShellFlags(out)),
   );
 }
 

@@ -1211,30 +1211,22 @@ class StrictOwnershipChecker {
     this.inEnsuresPred = true;
     const retBorrow: BorrowMode | undefined = isOwnedStrictType(this.body.ret) ? "ref" : undefined;
     try {
-      if (inner.kind === SyntaxKind.ArrowFunction) {
-        const af = inner as ts.ArrowFunction;
+      if (inner.kind === SyntaxKind.ArrowFunction || inner.kind === SyntaxKind.FunctionExpression) {
+        const fn = inner as ts.ArrowFunction | ts.FunctionExpression;
         this.pushScope();
-        const p0 = af.parameters[0];
-        if (p0 && p0.name.kind === SyntaxKind.Identifier) {
-          this.declareLocal((p0.name as ts.Identifier).text, this.body.ret, retBorrow);
+        try {
+          const p0 = fn.parameters[0];
+          if (p0 && p0.name.kind === SyntaxKind.Identifier) {
+            this.declareLocal((p0.name as ts.Identifier).text, this.body.ret, retBorrow);
+          }
+          if (fn.body.kind === SyntaxKind.Block) {
+            this.walkStmts((fn.body as ts.Block).statements);
+          } else {
+            this.walkExpr(fn.body, "read");
+          }
+        } finally {
+          this.popScope();
         }
-        if (af.body.kind === SyntaxKind.Block) {
-          this.walkStmts((af.body as ts.Block).statements);
-        } else {
-          this.walkExpr(af.body, "read");
-        }
-        this.popScope();
-        return;
-      }
-      if (inner.kind === SyntaxKind.FunctionExpression) {
-        const fe = inner as ts.FunctionExpression;
-        this.pushScope();
-        const p0 = fe.parameters[0];
-        if (p0 && p0.name.kind === SyntaxKind.Identifier) {
-          this.declareLocal((p0.name as ts.Identifier).text, this.body.ret, retBorrow);
-        }
-        this.walkStmts(fe.body.statements);
-        this.popScope();
         return;
       }
       this.walkExpr(inner, "read");

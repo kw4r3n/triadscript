@@ -14,6 +14,7 @@ import {
   resolveToolCommand,
   runAtomicCachedCompile,
   safeRealpath,
+  splitShellFlags,
   type NativeBuildErrorKind,
 } from "./build-cache.ts";
 import {
@@ -50,7 +51,6 @@ import {
   loadCachedByPath,
   sanitizeCflags,
   sanitizeFlagTokens,
-  splitFlags,
 } from "./cdecl.ts";
 import {
   cachedPkgConfigQuery,
@@ -128,7 +128,7 @@ registerHeaderCheckCacheClearer(() => pkgLibsCache.clear());
 /** Fetches sanitized `--libs` linker flags for `pkg-config` package `pkg` (cached with `PKG_CONFIG_*` env vars). */
 export function pkgConfigLibs(pkg: string): readonly string[] {
   return cachedPkgConfigQuery(pkgLibsCache, pkg, [], ["--libs"], (out) =>
-    sanitizeLdflags(splitFlags(out)),
+    sanitizeLdflags(splitShellFlags(out)),
   );
 }
 

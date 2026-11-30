@@ -185,7 +185,7 @@ export function taggedUnionT(variants: readonly TaggedVariant[], discriminant: s
   return { k: "taggedUnion", discriminant, variants: sorted };
 }
 
-export type TaggedDiscriminantResult =
+type TaggedDiscriminantResult =
   | { readonly kind: "ok"; readonly discriminant: string }
   | { readonly kind: "none" }
   | { readonly kind: "ambiguous"; readonly candidates: readonly string[] }
@@ -485,21 +485,7 @@ export function isValidRtAudioStateStrictType(t: StrictType): boolean {
   switch (t.k) {
     case "error":
     case "tparam":
-    case "void":
     case "never":
-    case "alloc":
-    case "ffi":
-    case "ref":
-    case "mut":
-    case "slice":
-    case "resource":
-    case "arenaBuf":
-    case "arenaMark":
-    case "ptr":
-    case "chandle":
-    case "ctype":
-    case "cstruct":
-    case "fn":
       return false;
     case "option":
       return !isOwnedStrictType(t.inner) && isValidRtAudioStateStrictType(t.inner);
@@ -514,17 +500,7 @@ export function isValidRtAudioStateStrictType(t: StrictType): boolean {
       return t.fields.every((f) => isValidRtAudioStateStrictType(f.type));
     case "taggedUnion":
       return t.variants.every((v) => v.fields.every((f) => isValidRtAudioStateStrictType(f.type)));
-    case "num":
-    case "bool":
-    case "undefined":
-    case "strLit":
-    case "strLitUnion":
-    case "handle":
-    case "vec":
-    case "pool":
-    case "arena":
-    case "ringTx":
-    case "ringRx":
+    default:
       return true;
   }
 }
@@ -647,6 +623,7 @@ function someStrictType(
     case "option":
     case "ref":
     case "mut":
+    case "ptr":
     case "resource":
     case "chandle":
       return someStrictType(t.inner, classify, seen);
@@ -1046,35 +1023,7 @@ export function substStrictType(t: StrictType, map: ReadonlyMap<number, StrictTy
 }
 
 export function containsTParam(t: StrictType): boolean {
-  switch (t.k) {
-    case "tparam":
-      return true;
-    case "record":
-      return t.fields.some((f) => containsTParam(f.type));
-    case "fn":
-      return t.params.some(containsTParam) || containsTParam(t.ret);
-    case "ptr":
-    case "chandle":
-    case "resource":
-    case "ref":
-    case "mut":
-    case "option":
-      return containsTParam(t.inner);
-    case "vec":
-    case "slice":
-    case "pool":
-    case "handle":
-    case "arenaBuf":
-    case "ringTx":
-    case "ringRx":
-      return containsTParam(t.elem);
-    case "result":
-      return containsTParam(t.ok) || containsTParam(t.err);
-    case "taggedUnion":
-      return t.variants.some((v) => v.fields.some((f) => containsTParam(f.type)));
-    default:
-      return false;
-  }
+  return someStrictType(t, (u) => (u.k === "tparam" ? "match" : "recurse"));
 }
 
 export function strictTypeDepth(t: StrictType): number {
