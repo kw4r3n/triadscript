@@ -11,6 +11,7 @@ import {
 } from "./ast-utils.ts";
 import {
   SyntaxKind,
+  TypeFlags,
   type Node,
   type SourceFile,
   type TsProjectHost,
@@ -203,6 +204,30 @@ export function runExternalAnyChecks(params: RunExternalAnyChecksParams): void {
     return tpLocalIds.size > 0 && !hasExternalAnyRef(retTn, tpLocalIds, false);
   };
 
+  // TS lib.es2015.collection.d.ts declares non-generic `new (): Map<any, any>` before `new <K, V>(...)`,
+  // so 0-arg `new Map()` never gets contextual inference unlike `new Set()`. Safe when contextually typed without `any`.
+  const isContextualEmptyMapNew = (expr: Node): boolean => {
+    const inner = unwrapParens(expr);
+    if (inner.kind !== SyntaxKind.NewExpression) return false;
+    const ne = inner as ts.NewExpression;
+    if (ne.arguments?.length || ne.typeArguments?.length) return false;
+    const callee = unwrapParens(ne.expression);
+    const symLoc =
+      callee.kind === SyntaxKind.PropertyAccessExpression
+        ? (callee as ts.PropertyAccessExpression).name
+        : callee;
+    const rawSym = host.getSymbolAtLocation(symLoc);
+    const sym = rawSym ? host.resolveAliased(rawSym) : undefined;
+    if (!sym || sym.name !== "Map" || !host.isPureDefaultLibrarySymbol(sym)) return false;
+    const ctx = host.checker.getContextualType(ne);
+    return (
+      ctx !== undefined &&
+      !host.isErrorType(ctx) &&
+      !(ctx.flags & TypeFlags.TypeParameter) &&
+      !ta.containsAnyValue(ctx)
+    );
+  };
+
   // shortcut: untyped Function detection checks direct call/new targets only; .call/.apply/.bind and Reflect.apply/construct are omitted.
   const isUntypedFunctionInvocation = (calleeExpr?: Node): boolean => {
     if (!calleeExpr) return false;
@@ -295,6 +320,7 @@ export function runExternalAnyChecks(params: RunExternalAnyChecksParams): void {
       }
     } else if (item.kind === "call") {
       if (!ta.containsAnyValue(t)) continue;
+      if (isContextualEmptyMapNew(item.node)) continue;
       if (isLocalAnyCallExpr(item.node)) continue;
       if (item.parentExpr && isLocalAnyDeclaredExpr(item.parentExpr)) continue;
     } else if (item.kind === "prop") {

@@ -1861,4 +1861,42 @@ export function okQuarantined(x: unknown): unknown {
     const e1004 = res.diagnostics.filter((d) => d.code === "E1004");
     expect(e1004.map((d) => d.data?.kind)).toEqual(["external-any", "external-any"]);
   });
+
+  test("E1004 permits contextually-typed 0-arg standard new Map() while rejecting untyped or any-bearing cases", () => {
+    const dir = makeTempDir("triad-new-map-");
+    const okFile = join(dir, "ok.ts");
+    writeFileSync(
+      okFile,
+      `
+export function f1(m: Map<string, number> = new Map()): number { return m.size; }
+export function f2(m: ReadonlyMap<string, number> = new Map()): number { return m.size; }
+export function f3<K, V>(m: Map<K, V> = new Map()): Map<K, V> { return m; }
+export function f4(): Map<string, number> { const m: Map<string, number> = new Map(); return m; }
+export function f5(): Map<string, number> { const m: Map<string, number> = (new Map()); return m; }
+export function f6(): Map<string, number> { return new Map(); }
+export function f7(): number { return f1(new Map()); }
+export function f8(): { readonly m: Map<string, number> } { return { m: new Map() }; }
+export function f9(): Map<string, number>[] { return [new Map()]; }
+export function f10(): Map<string, number> { let m: Map<string, number> = new Map(); m = new Map(); return m; }
+`,
+    );
+    const okRes = checkFile(okFile);
+    expect(okRes.diagnostics).toEqual([]);
+
+    const badFile = join(dir, "bad.ts");
+    writeFileSync(
+      badFile,
+      `
+export function b1(): unknown { const m = new Map(); return m; }
+export function b2(): unknown { return new Map().get("a"); }
+export function b3(m: Map<string, any> = new Map()): number { return m.size; }
+function id<T>(x: T): T { return x; }
+export function b4(): unknown { return id(new Map()); }
+`,
+    );
+    const badRes = checkFile(badFile);
+    expect(badRes.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    const e1004 = badRes.diagnostics.filter((d) => d.code === "E1004");
+    expect(e1004.map((d) => d.range.start.line)).toEqual([2, 3, 4, 4, 6]);
+  });
 });

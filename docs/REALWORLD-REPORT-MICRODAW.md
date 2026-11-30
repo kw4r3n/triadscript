@@ -23,6 +23,7 @@
   - `triad run main.ts -- --check` / `--render`: `demo.microdaw`（83 イベント / 30.60s）から `5,876,200` バイト（48 kHz stereo PCM, peak `-24.25 dBFS`）の有効な WAV を出力、`septimal.microdaw` / `blue31.microdaw` / `surge.microdaw` の `--check` も通過
   - `triad build --target=node --mode=app --release -o dist-node main.ts`: `native.node` + `app.js` + `triad-worker.js` を生成（`63 checks eliminated`）し、`node dist-node/app.js --check` が動作
   - `triad build --target=browser --mode=app --release -o dist-web web-main.ts`: `module.wasm` + `app.js` + `boot.js` + `index.html` + `triad-worker.js` + `triad-worklet.js` を生成（`63 checks eliminated`）
+  - **実ブラウザ実測（COOP/COEP 配信経由 `dist-web/`）**: 1024×600 Canvas 上のピアノロール描画・`PLAY`/`PAUSE` 遷移・グリッドクリックによるシーク・`AudioWorklet` 初期化（`Audio 48000Hz`）がコンソールエラー・Trap 表示なしで動作することを確認
 
 ---
 
@@ -92,7 +93,8 @@
 | **イベント種別** | テキスト入力（`SDL_EVENT_TEXT_INPUT`）、ウィンドウフォーカス等 | `pointerDown/Move/Up`, `wheel`, `keyDown/Up`, `close` | 数値入力・日本語 IME 入力が組めない |
 
 ### WebView / Browser UI との比較
-- 同じ `song.ts` + `dsp.ts` エンジンを `@kw4r3n/triad-display/web` + `@kw4r3n/triad-audio/web` に繋いだ `web-main.ts` は、そのまま `triad build --target=browser --mode=app` で Wasm + AudioWorklet アプリとしてビルドできた。
+- 同じ `song.ts` + `dsp.ts` エンジンを `@kw4r3n/triad-display/web` + `@kw4r3n/triad-audio/web` に繋いだ `web-main.ts` は、`triad build --target=browser --mode=app` でそのまま Wasm + AudioWorklet アプリとしてビルドでき、実ブラウザ上でも `Audio 48000Hz` の AudioWorklet 駆動・Canvas 2D ピアノロール・シーク・一時停止がエラーなしで動作した。
+- **ブラウザ配信時の必須条件（COOP/COEP）**: `dist-web/` の `Ring<T>` / `AudioWorklet` は `SharedArrayBuffer` に依存するため、`Cross-Origin-Opener-Policy: same-origin` と `Cross-Origin-Embedder-Policy: require-corp` ヘッダを付与する HTTP サーバーが必要（`file://` 直開きや通常の静的サーバーでは `crossOriginIsolated` にならず動作しない）。現状 `triad` CLI には COOP/COEP 付きの簡易プレビューサーバー（`triad preview` 相当）が無いため、外部プロジェクト側で `serve-web.mjs` のような薄い静的サーバーを用意する必要があった。
 - 現時点の TriadScript で本格的な DAW UI を組むなら、以下の 2 択になる:
   1. **WebView / Browser UI 方式（推奨・即戦力）**: コア DSP（`dsp.ts`）と理論演算（`pitch.ts`）を `"use rt"` で書いて Wasm AudioWorklet に載せ、UI 側は Browser / WebView（Canvas 2D や標準 DOM / Web フロントエンド、あるいは Node 側 `@kw4r3n/triad-std` HTTP サーバー＋ローカル WebView）に任せる。
   2. **`@kw4r3n/triad-sdl` 拡張方式**: ネイティブ SDL3 ウィンドウ単体にこだわるなら、`@kw4r3n/triad-sdl` に `SDL_WINDOW_RESIZABLE` + `resize` イベント、`SDL3_ttf`（`drawText` フォント指定＋`measureText`）、クリップボード API、`fillTriangle` 等を追加する必要がある（あるいは `*.c.d.ts` + `"use unsafe"` で直接 SDL3/SDL3_ttf を呼ぶ）。
@@ -124,6 +126,20 @@
 ### 優先度付き改善候補（今回の実運用で得た知見）
 1. **[P0 / バグ修正・対応 & 実地検証済み] `build-node.ts` / `build-browser.ts` の `@kw4r3n/triad-*` 解決起点**: `resolveBuiltTriadPackageEntry`（`build-common.ts`）+ `resolveExternalPackageEntry(..., fallbackFromDir)`（`pkg-resolve.ts`）で `args.resolveDir` 起点から探索し `rootDir` へフォールバックするよう修正済み。`0.20261201.2` で `@kw4r3n/triad-sdl` 直接依存なしの外部 pnpm 環境から通過を確認した。
 2. **[P1 / ドキュメント・対応済み] GitHub Packages 認証手順の追記**: `README.md` の外部導入節に `~/.npmrc` への `//npm.pkg.github.com/:_authToken=...`（`read:packages`）設定例と `triad init` の既存ファイルスキップ仕様を追記済み。
-3. **[P1 / 仕様統一] `@kw4r3n/triad-display` の入力イベント正規化**: `web.ts` と `addon-c.ts` で `pointerDown.button`（`0` vs `1`）およびスペースキー名（`" "` vs `"Space"`）を統一する。
-4. **[P2 / ライブラリ拡張] `@kw4r3n/triad-sdl` のデスクトップ UI 基本機能**: ウィンドウリサイズ（`SDL_WINDOW_RESIZABLE` + `resize` イベント）、フォント描画/計測（`SDL3_ttf` またはテクスチャアトラス）、クリップボードを整備すれば、Browser ではなくネイティブデスクトップアプリとしての表現幅が大きく広がる。
+3. **[P2 / ライブラリ拡張] `@kw4r3n/triad-sdl` のデスクトップ UI 基本機能**: ウィンドウリサイズ（`SDL_WINDOW_RESIZABLE` + `resize` イベント）、フォント描画/計測（`SDL3_ttf` またはテクスチャアトラス）、クリップボードを整備すれば、Browser ではなくネイティブデスクトップアプリとしての表現幅が大きく広がる。
+4. **[P2 / DX] ブラウザビルド向け COOP/COEP 付き簡易プレビューコマンド（または案内）**: `triad build --target=browser` 後の `dist-web/` をワンコマンドで開ける COOP/COEP 付きローカルサーバー（あるいは docs への明記）があると外部ユーザーがすぐ試せる。
 5. **[P2 / 言語・証明エルゴノミクス] 固定長インライン配列または構造化バッファの扱い改善**: `FixedArray<T, N>` 見送り後の代替として、`"use rt"` 内で複数 `Vec` の同一長不変条件や `OwnedStruct` 内固定容量バッファを簡潔に書けるイディオム（またはヘルパ）を `AI-GUIDE.md` に整理すると DSP 記述性が上がる。
+
+---
+
+## 6. Slice 2 追記（音律＆時間マップ: `tempo` / `meter` / `shift` / 曲中 `edo` / `.scl`）
+
+追加で Microdaw の受入楽曲 `comma-drift.microdaw`（`otonal.scl` 使用）および `prism.microdaw`（`prism-11.scl` 使用）まで対応させた際の知見をまとめる。
+
+- **実装と検証結果**:
+  - `pitch.ts` に 13-limit 指数表現 `Exps`・`expsOf`・`edoVal`・`tonicCentsEdo`・二分探索スナップ `snapTableCents` を `"use rt"` で追加し、**全 20 関数・92 VC を `triad prove --strict` で完全証明（`proved=92 failed=0 unknown=0 timeout=0`）** できた。
+  - `scl.ts`（Scala `.scl` パーサ）と `song.ts`（`Timeline` / `Tuning` マップ・`--from`/`--to` レンジ切り出し）を追加し、`triad test --backend=both --all` で **10 passed, 0 failed**、`comma-drift.microdaw`（407 イベント / `84-112` BPM / `7/8` 変拍子 / コンマドリフト / `31-EDO` / `otonal.scl`）と `prism.microdaw`（1,121 イベント）の検査・WAV レンダリング・Browser/AudioWorklet での楽曲切替とリアルタイム再生（`Audio 48000Hz`）まで確認済み。
+- **新たに観察した設計・言語上のポイント**:
+  1. **`i32(Math.floor(...))` と固定小数点 `u64`**: `edoVal` を浮動小数 `i32(Math.floor(n * LOG2_P + 0.5))` で書くと Z3 の `T003`（`i32(float)` 整数性・範囲チェック）で `unknown` になったが、Q30 固定小数点の `u64` 除算へ書き換えたところ即座に全証明できた。SMT 証明を通したい整数テーブル計算では固定小数点整数演算との相性が非常に良い。
+  2. **`managed` 層での `RingTx` スワップ（`E3007` / `E3003`）**: WebView 側で曲切替時に `RingTx<EngineCmd>` を入れ替える際、`RingTx` を `{ tx, stream }` のようなオブジェクトへ格納すると `E3007`、クロージャで捕捉すると `E3007`、`bundle.tx` の個別アクセスは `E3003` になる。ループ直下のローカル変数に置き、分割代入 `const { tx, state } = ...` で移動するパターンで綺麗に書けた。
+  3. **`managed` のデフォルト引数 `= new Map()`（`E1004`）**: 型注釈があっても `= new Map()` のように型引数なしだと外部 `any` 流入 `E1004` になるため `= new Map<K, V>()` の明示が必要だった（本報告後に [overlay-any.ts](../packages/compiler/src/overlay-any.ts) で文脈型に `any` を含まない引数なし標準 `new Map()` を許容するよう修正済み）。
