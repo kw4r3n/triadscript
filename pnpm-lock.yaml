@@ -184,6 +184,9 @@ importers:
       '@triad/core':
         specifier: workspace:*
         version: link:packages/core
+      '@triad/sdl':
+        specifier: workspace:*
+        version: link:packages/sdl
       '@triad/std':
         specifier: workspace:*
         version: link:packages/std
@@ -222,6 +225,8 @@ importers:
         version: 5.4.1
 
   packages/core: {}
+
+  packages/sdl: {}
 
   packages/std:
     dependencies:

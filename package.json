@@ -16,6 +16,7 @@
     "@triad/audio": "workspace:*",
     "@triad/compiler": "workspace:*",
     "@triad/core": "workspace:*",
+    "@triad/sdl": "workspace:*",
     "@triad/std": "workspace:*",
     "@types/node": "^24.0.0",
     "typescript": "7.0.2",
