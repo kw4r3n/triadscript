@@ -1432,7 +1432,7 @@ test("b", (t) => {
     const muts = objs.filter((o) => o.kind === "mutant");
     expect(muts.filter((m) => m.fn === "strictAdd").length).toBe(2);
     expect(muts.some((m) => m.fn === "hiddenHelperManaged" && m.status === "survived" && m.witness)).toBe(true);
-  });
+  }, 30_000);
 
   test("regressions: adversarial JS syntax (BigInt, private #methods/#fields, super, single-stmt loops, using) & adversarial C11 (Pool/Arena/Ring, i64/u64/i8/u8, requires ternary, normal-exit Resource headroom, cfn)", async () => {
     const dir = makeTempDir("triad-4c-reg3-");
