@@ -5,6 +5,7 @@
   "type": "module",
   "dependencies": {
     "@triad/core": "workspace:*",
+    "@triad/sdl": "workspace:*",
     "@triad/std": "workspace:*"
   },
   "exports": {
@@ -13,6 +14,11 @@
       "types": "./src/web.d.ts",
       "import": "./src/web.ts",
       "default": "./src/web.ts"
+    },
+    "./sdl": {
+      "types": "./src/sdl.d.ts",
+      "import": "./src/sdl.ts",
+      "default": "./src/sdl.ts"
     }
   }
 }
