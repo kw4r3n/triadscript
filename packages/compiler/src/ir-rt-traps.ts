@@ -13,7 +13,7 @@ import {
   type IrRange,
   type IrStmt,
 } from "./ir.ts";
-import { mapIrExpr, mapIrStmts, type IrPathMapHooks } from "./ir-walk.ts";
+import { mapIrExpr, mapIrStmt, mapIrStmts, type IrPathMapHooks } from "./ir-walk.ts";
 import { isFloatNum, unwrapBorrow, type NumType, type StrictType } from "./strict-types.ts";
 
 export const MAX_U32 = 4294967295n;
@@ -126,15 +126,25 @@ function buildRtTrapHooks(
     readonly trapFreeFns?: ReadonlySet<string>;
     readonly alwaysWalkClearedContracts?: boolean;
     readonly leadingReq?: { readonly end: number; readonly cleared: boolean };
+    readonly shouldStop?: () => boolean;
   },
 ): IrPathMapHooks {
+  const stop = opts?.shouldStop;
   const add = (code: string, pos: IrPos, pathKey: string): void => {
     if (provedKeys.has(`${code}@${pathKey}`)) return;
     onSite({ code, line: pos.line, col: pos.col });
   };
 
   return {
+    ...(stop
+      ? {
+          preExpr(e) {
+            return stop() ? e : undefined;
+          },
+        }
+      : {}),
     onExpr(e, p) {
+      if (stop?.()) return e;
       switch (e.k) {
         case "un":
           if (e.op === "-" && e.checked && intBoundOf(e.ty)?.signed) add("T001", e.pos, p);
@@ -221,16 +231,19 @@ function buildRtTrapHooks(
       }
     },
     preInv(inv, ip) {
+      if (stop?.()) return inv;
       if (inv.checked === false) return inv;
       const cleared = provedKeys.has(`T010@${ip}`);
       if (cleared && !opts?.alwaysWalkClearedContracts) return inv;
       return undefined;
     },
     onInv(inv, ip) {
+      if (stop?.()) return inv;
       add("T010", inv.pos, ip);
       return inv;
     },
     preStmt(s, _p, i, prefix) {
+      if (stop?.()) return s;
       if (s.k !== "requires") return undefined;
       if (s.checked === false) return s;
       const isLeadingReq = opts?.leadingReq !== undefined && prefix === "s" && i < opts.leadingReq.end;
@@ -238,6 +251,7 @@ function buildRtTrapHooks(
       return cleared && !opts?.alwaysWalkClearedContracts ? s : undefined;
     },
     onStmt(s, p, i, prefix) {
+      if (stop?.()) return s;
       switch (s.k) {
         case "vecPush":
         case "vecReserve":
@@ -296,6 +310,7 @@ function subtreeHasNonEliminatedTrap(
       onOpaqueInContract: () => {
         hasTrap = true;
       },
+      shouldStop: () => hasTrap,
       ...(trapFreeFns ? { trapFreeFns } : {}),
     },
   );
@@ -306,7 +321,7 @@ function subtreeHasNonEliminatedTrap(
   } else {
     const inv = node as IrLoopInvariant;
     if (inv.pre) mapIrStmts(inv.pre, `${path}.pre`, hooks);
-    mapIrExpr(inv.cond, `${path}.c`, hooks);
+    if (!hasTrap) mapIrExpr(inv.cond, `${path}.c`, hooks);
   }
   return hasTrap;
 }
@@ -331,10 +346,13 @@ export function leadingContractHasTrap(
       },
       alwaysWalkClearedContracts: true,
       leadingReq: { end, cleared: true },
+      shouldStop: () => hasTrap,
       ...(trapFreeFns ? { trapFreeFns } : {}),
     },
   );
-  mapIrStmts(fn.body.slice(0, end), "s", hooks);
+  for (let i = 0; i < end && !hasTrap; i++) {
+    mapIrStmt(fn.body[i]!, `s.${i}`, hooks, i, "s");
+  }
   return hasTrap;
 }
 
@@ -344,12 +362,51 @@ export function forEachLoopInvariant(
   prefix: string,
   visit: (ip: string, inv: IrLoopInvariant) => void,
 ): void {
-  mapIrStmts(stmts, prefix, {
-    preInv(inv, ip) {
-      visit(ip, inv);
-      return inv;
-    },
-  });
+  const walk = (ss: readonly IrStmt[], pfx: string): void => {
+    for (let i = 0; i < ss.length; i++) {
+      const s = ss[i]!;
+      const p = `${pfx}.${i}`;
+      switch (s.k) {
+        case "if":
+          walk(s.then, `${p}.t`);
+          if (s.else) walk(s.else, `${p}.e`);
+          break;
+        case "while":
+          if (s.invariants) {
+            for (let ii = 0; ii < s.invariants.length; ii++) {
+              visit(`${p}.inv.${ii}`, s.invariants[ii]!);
+            }
+          }
+          walk(s.body, `${p}.b`);
+          break;
+        case "doWhile":
+          if (s.invariants) {
+            for (let ii = 0; ii < s.invariants.length; ii++) {
+              visit(`${p}.inv.${ii}`, s.invariants[ii]!);
+            }
+          }
+          walk(s.body, `${p}.b`);
+          if (s.condPre) walk(s.condPre, `${p}.cp`);
+          break;
+        case "for":
+          if (s.init) walk(s.init, `${p}.i`);
+          if (s.invariants) {
+            for (let ii = 0; ii < s.invariants.length; ii++) {
+              visit(`${p}.inv.${ii}`, s.invariants[ii]!);
+            }
+          }
+          if (s.step) walk(s.step, `${p}.u`);
+          walk(s.body, `${p}.b`);
+          break;
+        case "switch":
+          for (let ci = 0; ci < s.cases.length; ci++) {
+            walk(s.cases[ci]!.body, `${p}.c.${ci}`);
+          }
+          break;
+      }
+    }
+  };
+  walk(stmts, prefix);
 }
 
 /** Filters proved contract path keys (`ens.*`, `*.inv.*`) whenever any sub-obligation or contract trap remains. */

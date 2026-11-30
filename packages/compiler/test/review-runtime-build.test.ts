@@ -1630,7 +1630,7 @@ export function checkTrapBus() { trapChecks.push("checkTrapBus"); }
       rmSync(busyLock, { force: true });
     }
 
-    // 7d: fingerprintCIncludes >128 headers falls back to uncacheable distinct fingerprints
+    // 7d: fingerprintCIncludes >128 headers hashes overflow headers by (real, size, mtimeMs) deterministically
     const manyIncDir = join(dir, "many_inc");
     mkdirSync(manyIncDir, { recursive: true });
     const manySrcLines: string[] = [];
@@ -1641,20 +1641,55 @@ export function checkTrapBus() { trapChecks.push("checkTrapBus"); }
     const manySrc = `${manySrcLines.join("\n")}\n`;
     const manyFp1 = fingerprintCIncludes(manySrc, [`-I${manyIncDir}`]);
     const manyFp2 = fingerprintCIncludes(manySrc, [`-I${manyIncDir}`]);
-    expect(manyFp1).not.toBe("");
-    expect(manyFp2).not.toBe("");
-    expect(manyFp1).not.toBe(manyFp2);
+    expect(manyFp1).toMatch(/^[0-9a-f]{64}$/);
+    expect(manyFp1).toBe(manyFp2);
+    // Editing a header past the 128-file cap still invalidates the deterministic fingerprint.
+    const lastHdr = join(manyIncDir, "h129.h");
+    writeFileSync(lastHdr, "#define H_129 99999\n", "utf8");
+    const manyFp3 = fingerprintCIncludes(manySrc, [`-I${manyIncDir}`]);
+    expect(manyFp3).toMatch(/^[0-9a-f]{64}$/);
+    expect(manyFp3).not.toBe(manyFp1);
 
-    // 7e: fingerprintCIncludes >256 KiB header falls back to uncacheable distinct fingerprints
+    // 7e: fingerprintCIncludes >256 KiB header hashes by (real, size, mtimeMs) deterministically without reading it
     const bigIncDir = join(dir, "big_inc");
     mkdirSync(bigIncDir, { recursive: true });
-    writeFileSync(join(bigIncDir, "big.h"), `/* ${"x".repeat(260 * 1024)} */\n#include "sub.h"\n`, "utf8");
+    const bigHdr = join(bigIncDir, "big.h");
+    writeFileSync(bigHdr, `/* ${"x".repeat(260 * 1024)} */\n#include "sub.h"\n`, "utf8");
     writeFileSync(join(bigIncDir, "sub.h"), "#define SUB 1\n", "utf8");
     const bigFp1 = fingerprintCIncludes('#include "big.h"\n', [`-I${bigIncDir}`]);
     const bigFp2 = fingerprintCIncludes('#include "big.h"\n', [`-I${bigIncDir}`]);
-    expect(bigFp1).not.toBe("");
-    expect(bigFp2).not.toBe("");
-    expect(bigFp1).not.toBe(bigFp2);
+    expect(bigFp1).toMatch(/^[0-9a-f]{64}$/);
+    expect(bigFp1).toBe(bigFp2);
+    // Editing the oversized header invalidates the deterministic fingerprint.
+    writeFileSync(bigHdr, `/* ${"x".repeat(260 * 1024 + 1)} */\n#include "sub.h"\n`, "utf8");
+    const bigFp3 = fingerprintCIncludes('#include "big.h"\n', [`-I${bigIncDir}`]);
+    expect(bigFp3).toMatch(/^[0-9a-f]{64}$/);
+    expect(bigFp3).not.toBe(bigFp1);
+
+    // 7f: mergeWriteJsonCacheAtomic enforces maxEntries by evicting oldest entries while keeping dirtyEntries
+    const cachePrune = join(dir, "prune.json");
+    mergeWriteJsonCacheAtomic(
+      cachePrune,
+      new Map([
+        ["k1", { v: 1 }],
+        ["k2", { v: 2 }],
+        ["k3", { v: 3 }],
+      ]),
+      3,
+    );
+    mergeWriteJsonCacheAtomic(
+      cachePrune,
+      new Map([
+        ["k4", { v: 4 }],
+        ["k2", { v: 20 }],
+      ]),
+      3,
+    );
+    expect(readJsonCache<{ v: number }>(cachePrune)).toEqual({
+      k3: { v: 3 },
+      k4: { v: 4 },
+      k2: { v: 20 },
+    });
   }, 15_000);
 
   test("Tier 2 (1): lexical flattener, comment-safe for(;;) invariant, preserveAsyncCtx pruning, and pushDirectDiscObjs mutation skips", async () => {

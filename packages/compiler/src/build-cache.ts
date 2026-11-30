@@ -435,7 +435,7 @@ function releaseFileLockIfOwned(lockPath: string, id: LockIdentity): void {
   }
 }
 
-function tryReclaimStaleLock(lockPath: string, tmpBase: string): void {
+function tryReclaimStaleLock(lockPath: string, tmpBase: string): boolean {
   let staleIno: number;
   let staleRaw: string;
   let staleMtimeMs: number;
@@ -445,9 +445,9 @@ function tryReclaimStaleLock(lockPath: string, tmpBase: string): void {
     staleMtimeMs = st.mtimeMs;
     staleRaw = readFileSync(lockPath, "utf8");
   } catch {
-    return;
+    return false;
   }
-  if (!isLockStale(staleRaw, staleMtimeMs)) return;
+  if (!isLockStale(staleRaw, staleMtimeMs)) return false;
 
   const reclaimPath = `${lockPath}.reclaim`;
   let guard = tryAcquireFileLock(reclaimPath, tmpBase);
@@ -467,14 +467,16 @@ function tryReclaimStaleLock(lockPath: string, tmpBase: string): void {
       // ignore
     }
   }
-  if (!guard) return;
+  if (!guard) return false;
   try {
     const curSt = lstatSync(lockPath);
-    if (curSt.ino !== staleIno) return;
-    if (readFileSync(lockPath, "utf8") !== staleRaw) return;
+    if (curSt.ino !== staleIno) return false;
+    if (readFileSync(lockPath, "utf8") !== staleRaw) return false;
     unlinkSync(lockPath);
+    return true;
   } catch {
     // ignore if lock disappeared or changed
+    return false;
   } finally {
     releaseFileLockIfOwned(reclaimPath, guard);
   }
@@ -482,11 +484,13 @@ function tryReclaimStaleLock(lockPath: string, tmpBase: string): void {
 
 /**
  * Re-reads the latest on-disk JSON cache under a best-effort sibling lock, merges `dirtyEntries`,
- * and writes atomically so parallel processes do not drop each other's newly cached entries.
+ * optionally evicting oldest entries above `maxEntries`, and writes atomically so parallel
+ * processes do not drop each other's newly cached entries.
  */
 export function mergeWriteJsonCacheAtomic<T extends object>(
   cacheFile: string,
   dirtyEntries: ReadonlyMap<string, T>,
+  maxEntries?: number,
 ): void {
   if (dirtyEntries.size === 0) return;
   const lockPath = `${cacheFile}.lock`;
@@ -503,9 +507,10 @@ export function mergeWriteJsonCacheAtomic<T extends object>(
     for (;;) {
       lockId = tryAcquireFileLock(lockPath, tmpBase);
       if (lockId) break;
-      tryReclaimStaleLock(lockPath, tmpBase);
-      lockId = tryAcquireFileLock(lockPath, tmpBase);
-      if (lockId) break;
+      if (tryReclaimStaleLock(lockPath, tmpBase)) {
+        lockId = tryAcquireFileLock(lockPath, tmpBase);
+        if (lockId) break;
+      }
       const rem = deadline - Date.now();
       if (rem <= 0) break;
       if (canWait && waitBuf) {
@@ -519,8 +524,21 @@ export function mergeWriteJsonCacheAtomic<T extends object>(
       }
       if (!canWait && ++nonWaitSpins >= 64) break;
     }
-    const merged: Record<string, T> = { ...readJsonCache<T>(cacheFile) };
+    const existing = readJsonCache<T>(cacheFile);
+    const merged: Record<string, T> = {};
+    for (const [k, v] of Object.entries(existing)) {
+      if (!dirtyEntries.has(k)) merged[k] = v;
+    }
     for (const [k, v] of dirtyEntries) merged[k] = v;
+    if (maxEntries !== undefined && maxEntries > 0) {
+      const keys = Object.keys(merged);
+      if (keys.length > maxEntries) {
+        const dropCount = keys.length - maxEntries;
+        for (let i = 0; i < dropCount; i++) {
+          delete merged[keys[i]!];
+        }
+      }
+    }
     writeJsonCacheAtomic(cacheFile, merged);
   } catch {
     // Gracefully skip cache writes on read-only directories (D7).
@@ -613,8 +631,9 @@ function extractIncludeDirs(cflags: readonly string[]): string[] {
  * Fingerprints all C header files referenced by `#include` directives in `cSource` (and
  * transitively inside headers located under `-I`/`-isystem`/`-iquote` dirs in `cflags`) by
  * canonical path + SHA-256 content hash so header edits invalidate both `headercheck` and native caches.
- * When header count or header size exceeds safe bounds, returns a unique uncacheable fingerprint
- * so stale caches are never falsely hit.
+ * When a header exceeds `MAX_FINGERPRINTED_HEADER_BYTES` or file count exceeds `MAX_FINGERPRINTED_HEADERS`,
+ * hashes `(real, st.size, st.mtimeMs)` deterministically without reading the file so large SDK headers
+ * (e.g. SDL3) still hit caches while invalidating on edit.
  */
 export function fingerprintCIncludes(cSource: string, cflags: readonly string[]): string {
   const incDirs = extractIncludeDirs(cflags);
@@ -634,12 +653,11 @@ export function fingerprintCIncludes(cSource: string, cflags: readonly string[])
 
   enqueueIncludes(cSource);
   let count = 0;
-  while (queue.length > 0) {
-    const item = queue.shift()!;
+  for (let qi = 0; qi < queue.length; qi++) {
+    const item = queue[qi]!;
     const searchDirs = item.fromDir ? [item.fromDir, ...incDirs] : incDirs;
     for (const dir of searchDirs) {
       const cand = resolve(dir, item.header);
-      if (!existsSync(cand)) continue;
       let st;
       try {
         st = statSync(cand);
@@ -649,11 +667,19 @@ export function fingerprintCIncludes(cSource: string, cflags: readonly string[])
       if (!st.isFile()) continue;
       const real = safeRealpath(cand);
       if (visitedFiles.has(real)) break;
-      if (count >= MAX_FINGERPRINTED_HEADERS) {
-        return makeUncacheableHeaderFingerprint();
-      }
       visitedFiles.add(real);
+      const overCap = count >= MAX_FINGERPRINTED_HEADERS || st.size > MAX_FINGERPRINTED_HEADER_BYTES;
       count++;
+      if (overCap) {
+        hash.update("stat\0");
+        hash.update(real);
+        hash.update("\0");
+        hash.update(String(st.size));
+        hash.update("\0");
+        hash.update(String(st.mtimeMs));
+        hash.update("\0");
+        break;
+      }
       let bytes: Buffer;
       try {
         bytes = readFileSync(real);
@@ -661,8 +687,16 @@ export function fingerprintCIncludes(cSource: string, cflags: readonly string[])
         return makeUncacheableHeaderFingerprint();
       }
       if (bytes.length > MAX_FINGERPRINTED_HEADER_BYTES) {
-        return makeUncacheableHeaderFingerprint();
+        hash.update("stat\0");
+        hash.update(real);
+        hash.update("\0");
+        hash.update(String(bytes.length));
+        hash.update("\0");
+        hash.update(String(st.mtimeMs));
+        hash.update("\0");
+        break;
       }
+      hash.update("data\0");
       hash.update(real);
       hash.update("\0");
       hash.update(String(st.size));

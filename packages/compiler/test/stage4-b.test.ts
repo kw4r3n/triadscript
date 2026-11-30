@@ -22,6 +22,8 @@ import {
   shutdownSmt,
 } from "../src/index.ts";
 import { numT, sliceT } from "../src/strict-types.ts";
+import { proveFiles } from "../src/prove.ts";
+import { safeRealpath } from "../src/build-cache.ts";
 import {
   CLI_PATH,
   compileAndRunAsanC,
@@ -2469,5 +2471,172 @@ export function switchEmptyCaseBeforeDefaultBug(x: I32): I32 {
     const bugObl = byFn.get("switchEmptyCaseBeforeDefaultBug")!.obligations.find((o) => o.kind === "T007");
     expect(bugObl?.status).toBe("failed");
     expect(bugObl?.counterexample?.x).toBe(1);
+  });
+
+  test("Phase 3 #12: constant right-shift SMT encoding (u32 >>> const, i32 >> const) and signed >>> soundness", async () => {
+    const dir = makeTempDir("p3-rshift-");
+    const file = join(dir, "rshift.ts");
+    writeFileSync(
+      file,
+      `
+import { ensures, i32, requires, u32, type i32 as I32, type u32 as U32 } from "@triad/core";
+
+export function u32UshrAddSafe(s: U32): U32 {
+  "use rt";
+  return u32(1) + (s >>> u32(29));
+}
+
+export function u32UshrToI32Safe(x: U32): I32 {
+  "use rt";
+  return i32(x >>> u32(1));
+}
+
+export function u32UshrAddOverflowBug(s: U32): U32 {
+  "use rt";
+  return u32(4294967290) + (s >>> u32(29));
+}
+
+export function i32ShrDoubleSafe(x: I32): I32 {
+  "use rt";
+  ensures((r: I32) => (x === -3 ? r === -4 : x === -1 ? r === -2 : true));
+  const h: I32 = x >> i32(1);
+  return h + h;
+}
+
+export function signedUshrStaysUnmodeled(x: I32): I32 {
+  "use rt";
+  requires(x < i32(0));
+  ensures((r: I32) => r < i32(0));
+  return x >>> i32(1);
+}
+`,
+    );
+
+    const res = await proveFile(file, { cache: false });
+    expect(res.diagnostics).toEqual([]);
+    const byFn = new Map(res.functions.map((f) => [f.fn, f]));
+
+    // u32(1) + (s >>> u32(29)): T009 + T001 both proved, zero RT traps remaining
+    const uAdd = byFn.get("u32UshrAddSafe")!;
+    expect(uAdd.summary).toMatchObject({ failed: 0, unknown: 0, timeout: 0 });
+    expect(uAdd.summary.proved).toBeGreaterThanOrEqual(2);
+    expect(uAdd.remainingRtTrapSites).toEqual([]);
+
+    // i32(x >>> u32(1)): T009 + T003 both proved, zero RT traps remaining
+    const uCast = byFn.get("u32UshrToI32Safe")!;
+    expect(uCast.summary).toMatchObject({ failed: 0, unknown: 0, timeout: 0 });
+    expect(uCast.summary.proved).toBeGreaterThanOrEqual(2);
+    expect(uCast.remainingRtTrapSites).toEqual([]);
+
+    // u32(4294967290) + (s >>> u32(29)): T001 overflow detected with counterexample
+    const uBug = byFn.get("u32UshrAddOverflowBug")!;
+    const bugT001 = uBug.obligations.find((o) => o.kind === "T001");
+    expect(bugT001?.status).toBe("failed");
+    expect(Number(bugT001?.counterexample?.s)).toBeGreaterThanOrEqual(6 * 2 ** 29);
+
+    // i32 >> const: arithmetic shift equals Euclidean floor div (even on -1, -3) and h + h never overflows
+    const iShr = byFn.get("i32ShrDoubleSafe")!;
+    expect(iShr.summary).toMatchObject({ failed: 0, unknown: 0, timeout: 0 });
+    expect(iShr.summary.proved).toBeGreaterThanOrEqual(3);
+    expect(iShr.remainingRtTrapSites).toEqual([]);
+
+    // Signed `>>>` is NOT floor div: `ensures(r < 0)` when `x < 0` is false for (-1) >>> 1 and must NOT be proved
+    const sUshr = byFn.get("signedUshrStaysUnmodeled")!;
+    const sEns = sUshr.obligations.find((o) => o.kind === "T005");
+    expect(sEns?.status).toBe("unknown");
+  });
+
+  test("Phase 3 B10: proveFiles verifies union graph once, deduplicates shared deps, respects all/skipFiles/cache", async () => {
+    const dir = makeTempDir("p3-prove-files-");
+    const shared = join(dir, "shared.ts");
+    const entryA = join(dir, "entryA.ts");
+    const entryB = join(dir, "entryB.ts");
+    const cacheFile = join(dir, ".triad-cache", "prove.json");
+
+    writeFileSync(
+      shared,
+      `
+import { ensures, i32, requires, type i32 as I32 } from "@triad/core";
+
+export function incBounded(x: I32): I32 {
+  "use rt";
+  requires(x >= i32(0) && x < i32(100));
+  ensures((r: I32) => r === x + i32(1));
+  return x + i32(1);
+}
+`,
+    );
+    writeFileSync(
+      entryA,
+      `
+import { i32, type i32 as I32 } from "@triad/core";
+import { incBounded } from "./shared.ts";
+
+export function callFromA(): I32 {
+  "use rt";
+  return incBounded(i32(10));
+}
+`,
+    );
+    writeFileSync(
+      entryB,
+      `
+import { i32, requires, type i32 as I32 } from "@triad/core";
+import { incBounded } from "./shared.ts";
+
+export function callFromB(): I32 {
+  "use rt";
+  return incBounded(i32(20));
+}
+
+export function managedWithContract(x: number): number {
+  requires(x > 0);
+  return x;
+}
+`,
+    );
+
+    const solver = detectSolver();
+
+    // 1. Empty entry list returns clean empty result
+    const empty = await proveFiles([], { cache: false, solver });
+    expect(empty.diagnostics).toEqual([]);
+    expect(empty.functions).toEqual([]);
+    expect(empty.files).toEqual([]);
+
+    // 2. Multi-target `all: true` proves each unique file & function once (even with duplicate entry)
+    const rAll1 = await proveFiles([entryA, entryB, entryA], { all: true, cacheFile, solver });
+    expect(rAll1.diagnostics).toEqual([]);
+    expect(rAll1.files).toEqual([safeRealpath(entryA), safeRealpath(shared), safeRealpath(entryB)]);
+    expect(rAll1.functions.map((f) => f.fn).sort()).toEqual(["callFromA", "callFromB", "incBounded"]);
+    expect(rAll1.summary.failed).toBe(0);
+    expect(rAll1.summary.unknown).toBe(0);
+    expect(rAll1.summary.cached).toBe(0);
+    expect(rAll1.summary.skipped).toEqual([
+      { file: safeRealpath(entryB), fn: "managedWithContract", reason: "managed" },
+    ]);
+
+    // 3. Second call hits prove cache for all 3 functions
+    const rAll2 = await proveFiles([entryA, entryB], { all: true, cacheFile, solver });
+    expect(rAll2.diagnostics).toEqual([]);
+    expect(rAll2.summary.functions).toBe(3);
+    expect(rAll2.summary.cached).toBe(3);
+
+    // 4. `all: false` proves only the specified entry files (excludes shared.ts from report)
+    const rEntriesOnly = await proveFiles([entryA, entryB], { all: false, cache: false, solver });
+    expect(rEntriesOnly.diagnostics).toEqual([]);
+    expect(rEntriesOnly.files).toEqual([safeRealpath(entryA), safeRealpath(entryB)]);
+    expect(rEntriesOnly.functions.map((f) => f.fn).sort()).toEqual(["callFromA", "callFromB"]);
+    expect(rEntriesOnly.summary.failed).toBe(0);
+
+    // 5. `skipFiles` filters already-proved files cleanly
+    const rSkipped = await proveFiles([entryA, entryB], {
+      all: true,
+      skipFiles: new Set([safeRealpath(shared)]),
+      cache: false,
+      solver,
+    });
+    expect(rSkipped.diagnostics).toEqual([]);
+    expect(rSkipped.functions.map((f) => f.fn).sort()).toEqual(["callFromA", "callFromB"]);
   });
 });

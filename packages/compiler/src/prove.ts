@@ -51,8 +51,9 @@ export {
   type TrapSite,
 };
 
-const PROVE_VERSION = "triad-ir-v4";
+const PROVE_VERSION = "triad-ir-v5";
 const DEFAULT_CACHE_DIR = ".triad-cache";
+const MAX_PROVE_CACHE_ENTRIES = 2000;
 
 export interface ProveSkippedFn {
   readonly file: string;
@@ -109,6 +110,8 @@ export interface ProveOptions {
   readonly tsconfigPath?: string;
   /** Canonical paths already proved in an earlier CLI entry file under `--all`. */
   readonly skipFiles?: ReadonlySet<string>;
+  /** Optional pre-resolved SMT solver to avoid re-probing `detectSolver()` per call. */
+  readonly solver?: SmtSolverInfo;
 }
 
 export interface ProveResult {
@@ -161,36 +164,47 @@ function jsonWithBigInt(v: unknown, stripPos = false): string {
   });
 }
 
-function computeIrFnCacheKey(
-  fn: IrFn,
-  fnByName: ReadonlyMap<string, IrFn>,
-  solverId: string,
-  timeoutMs: number,
-): string {
-  const seen = new Set<string>();
-  const calleeContracts: [string, unknown][] = [];
-  const queue: IrFn[] = [fn];
-  seen.add(fn.name);
-  while (queue.length > 0) {
-    const cur = queue.shift()!;
-    for (const calledName of collectDirectCalledFnNames(cur)) {
-      if (seen.has(calledName)) continue;
-      seen.add(calledName);
-      const target = fnByName.get(calledName);
-      if (!target) continue;
-      const modPaths = getFnModPaths(target);
-      const mutatedParamPaths = target.params
-        .map((p) => `s${p.id}`)
-        .filter((pp) => {
-          for (const m of modPaths) {
-            if (pathIsInside(m, pp)) return true;
-          }
-          return false;
-        })
-        .sort();
-      const targetEnd = target.leadingContractEnd ?? 0;
-      calleeContracts.push([
-        target.name,
+const ownIrHashCache = new WeakMap<IrFn, string>();
+const calleeContractHashCache = new WeakMap<IrFn, string>();
+
+function getOwnIrHash(fn: IrFn): string {
+  const cached = ownIrHashCache.get(fn);
+  if (cached !== undefined) return cached;
+  const h = createHash("sha256")
+    .update(
+      jsonWithBigInt({
+        name: fn.name,
+        sourceName: fn.sourceName,
+        layer: fn.layer,
+        params: fn.params,
+        ret: fn.ret,
+        slots: fn.slots,
+        ensures: fn.ensures,
+        body: fn.body,
+      }),
+    )
+    .digest("hex");
+  ownIrHashCache.set(fn, h);
+  return h;
+}
+
+function getCalleeContractHash(target: IrFn): string {
+  const cached = calleeContractHashCache.get(target);
+  if (cached !== undefined) return cached;
+  const modPaths = getFnModPaths(target);
+  const mutatedParamPaths = target.params
+    .map((p) => `s${p.id}`)
+    .filter((pp) => {
+      for (const m of modPaths) {
+        if (pathIsInside(m, pp)) return true;
+      }
+      return false;
+    })
+    .sort();
+  const targetEnd = target.leadingContractEnd ?? 0;
+  const h = createHash("sha256")
+    .update(
+      jsonWithBigInt(
         {
           params: target.params,
           ret: target.ret,
@@ -198,32 +212,48 @@ function computeIrFnCacheKey(
           ensures: target.ensures,
           mutatedParamPaths,
         },
-      ]);
+        true,
+      ),
+    )
+    .digest("hex");
+  calleeContractHashCache.set(target, h);
+  return h;
+}
+
+function computeIrFnCacheKey(
+  fn: IrFn,
+  fnByName: ReadonlyMap<string, IrFn>,
+  solverId: string,
+  timeoutMs: number,
+): string {
+  const seen = new Set<string>();
+  const calleeHashes: [string, string][] = [];
+  const queue: IrFn[] = [fn];
+  seen.add(fn.name);
+  for (let qi = 0; qi < queue.length; qi++) {
+    const cur = queue[qi]!;
+    for (const calledName of collectDirectCalledFnNames(cur)) {
+      if (seen.has(calledName)) continue;
+      seen.add(calledName);
+      const target = fnByName.get(calledName);
+      if (!target) continue;
+      calleeHashes.push([target.name, getCalleeContractHash(target)]);
       queue.push(target);
     }
   }
-  calleeContracts.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
-  return createHash("sha256")
-    .update(
-      jsonWithBigInt({
-        v: PROVE_VERSION,
-        solverId,
-        timeoutMs,
-        fn: {
-          name: fn.name,
-          sourceName: fn.sourceName,
-          layer: fn.layer,
-          params: fn.params,
-          ret: fn.ret,
-          slots: fn.slots,
-          ensures: fn.ensures,
-          body: fn.body,
-        },
-      }),
-    )
+  calleeHashes.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const h = createHash("sha256");
+  h.update(PROVE_VERSION)
     .update("\0")
-    .update(jsonWithBigInt(calleeContracts, true))
-    .digest("hex");
+    .update(solverId)
+    .update("\0")
+    .update(String(timeoutMs))
+    .update("\0")
+    .update(getOwnIrHash(fn));
+  for (const [name, contractHash] of calleeHashes) {
+    h.update("\0").update(name).update("\0").update(contractHash);
+  }
+  return h.digest("hex");
 }
 
 function summarizeObligations(obs: readonly ProveObligation[]): ProveFnResult["summary"] {
@@ -402,8 +432,18 @@ export async function proveIrModule(
   const targets: IrFn[] = [];
   const targetNameSet = new Set<string>();
 
+  const canonCache = new Map<string, string>();
+  const canonOf = (p: string): string => {
+    let c = canonCache.get(p);
+    if (c === undefined) {
+      c = safeRealpath(p);
+      canonCache.set(p, c);
+    }
+    return c;
+  };
+
   for (const fn of ir.fns) {
-    const canon = safeRealpath(fn.file);
+    const canon = canonOf(fn.file);
     if (opts.targetFiles && !opts.targetFiles.has(canon)) continue;
     if (opts.skipFiles?.has(canon)) continue;
     if (fn.unsafe) {
@@ -445,7 +485,7 @@ export async function proveIrModule(
 
   const processOne = async (idx: number): Promise<void> => {
     const fn = targets[idx]!;
-    const canon = safeRealpath(fn.file);
+    const canon = canonOf(fn.file);
     const fileDisp = disp(canon);
     const cacheId = `${canon}::${fn.name}`;
     const key = computeIrFnCacheKey(fn, fnByName, solver.id, timeoutMs);
@@ -554,7 +594,7 @@ export async function proveIrModule(
   );
 
   if (useCache && dirtyCacheEntries.size > 0) {
-    mergeWriteJsonCacheAtomic(cacheFile, dirtyCacheEntries);
+    mergeWriteJsonCacheAtomic(cacheFile, dirtyCacheEntries, MAX_PROVE_CACHE_ENTRIES);
   }
 
   const emptySet: ReadonlySet<string> = new Set();
@@ -597,20 +637,37 @@ export async function proveIrModule(
 
   // Fixed point over trap-free callees and contract stripping (`ens.*`, `*.inv.*`, private `requires`):
   // contracts referencing unproved/trapping callees (directly or transitively) must not be stripped.
+  const fnHasCCall = new Array<boolean>(targets.length);
+  const locallyTrapFree = new Array<boolean>(targets.length);
+  const dirtyLocalTrapCheck = new Array<boolean>(targets.length);
+  for (let i = 0; i < targets.length; i++) {
+    const fn = targets[i]!;
+    const hasC =
+      someIrExprInStmts(fn.body, (e) => e.k === "cCall") ||
+      fn.ensures.some((ens) => someIrExprInStmts(ens.body, (e) => e.k === "cCall"));
+    fnHasCCall[i] = hasC;
+    locallyTrapFree[i] = false;
+    dirtyLocalTrapCheck[i] = !hasC;
+  }
+
   for (;;) {
+    for (let i = 0; i < targets.length; i++) {
+      if (!dirtyLocalTrapCheck[i]) continue;
+      dirtyLocalTrapCheck[i] = false;
+      const fn = targets[i]!;
+      const cleared = clearedTrapKeysByFn.get(fn.name) ?? emptySet;
+      locallyTrapFree[i] =
+        !fnHasCCall[i] &&
+        extractRtTrapSites(fn, cleared, provedPrivateRequires.has(fn.name)).length === 0;
+    }
+
     const trapFreeFns = new Set<string>();
     for (;;) {
       let added = false;
-      for (const fn of targets) {
+      for (let i = 0; i < targets.length; i++) {
+        if (!locallyTrapFree[i]) continue;
+        const fn = targets[i]!;
         if (trapFreeFns.has(fn.name)) continue;
-        const cleared = clearedTrapKeysByFn.get(fn.name) ?? emptySet;
-        if (
-          extractRtTrapSites(fn, cleared, provedPrivateRequires.has(fn.name)).length > 0 ||
-          someIrExprInStmts(fn.body, (e) => e.k === "cCall") ||
-          fn.ensures.some((ens) => someIrExprInStmts(ens.body, (e) => e.k === "cCall"))
-        ) {
-          continue;
-        }
         let allCalleesSafe = true;
         for (const cName of collectDirectCalledFnNames(fn)) {
           if (!trapFreeFns.has(cName)) {
@@ -648,6 +705,7 @@ export async function proveIrModule(
       }
       if (fnChanged) {
         strippedChanged = true;
+        if (!fnHasCCall[i]) dirtyLocalTrapCheck[i] = true;
         if (fn.layer === "rt") dirtyRtIndices.add(i);
       }
     }
@@ -786,18 +844,66 @@ function collectSkippedModuleFns(
   return skipped;
 }
 
-/** Checks, lowers, and runs SMT verification over `entryFile` (`all: true` includes locally imported modules). */
-export async function proveFile(entryFile: string, opts: ProveOptions = {}): Promise<ProveResult> {
-  const absEntry = resolve(entryFile);
-  const entryReal = safeRealpath(absEntry);
+/**
+ * Checks, lowers, and runs SMT verification once across the union of `entryFiles`
+ * (`all: true` includes locally imported modules), proving each unique file/function once.
+ */
+export async function proveFiles(
+  entryFiles: readonly string[],
+  opts: ProveOptions = {},
+): Promise<ProveResult> {
+  const solver = opts.solver ?? detectSolver();
+  const seenEntryReal = new Set<string>();
+  const uniqueEntries: { readonly abs: string; readonly real: string }[] = [];
+  for (const entryFile of entryFiles) {
+    const abs = resolve(entryFile);
+    const real = safeRealpath(abs);
+    if (seenEntryReal.has(real)) continue;
+    seenEntryReal.add(real);
+    uniqueEntries.push({ abs, real });
+  }
+  if (uniqueEntries.length === 0) {
+    return {
+      diagnostics: [],
+      solver: solver.id,
+      functions: [],
+      summary: { functions: 0, proved: 0, failed: 0, unknown: 0, timeout: 0, cached: 0, skipped: [] },
+      proved: {
+        provedPathsByFn: new Map(),
+        noMinDivRemPathsByFn: new Map(),
+        provedPrivateRequires: new Set(),
+      },
+      files: [],
+    };
+  }
+
   const ownSession = opts.session === undefined;
   const session = opts.session ?? createTsSession();
-  const solver = detectSolver();
 
   try {
-    const graphFiles = opts.all
-      ? collectLocalTsGraph(absEntry, session, opts.tsconfigPath)
-      : [absEntry];
+    const graphFiles: string[] = [];
+    const graphRealFiles: string[] = [];
+    const graphRealSet = new Set<string>();
+    if (opts.all) {
+      for (const e of uniqueEntries) {
+        if (graphRealSet.has(e.real)) continue;
+        for (const gf of collectLocalTsGraph(e.abs, session, opts.tsconfigPath)) {
+          const absGf = resolve(gf);
+          const realGf = safeRealpath(absGf);
+          if (graphRealSet.has(realGf)) continue;
+          graphRealSet.add(realGf);
+          graphFiles.push(absGf);
+          graphRealFiles.push(realGf);
+        }
+      }
+    } else {
+      for (const e of uniqueEntries) {
+        graphRealSet.add(e.real);
+        graphFiles.push(e.abs);
+        graphRealFiles.push(e.real);
+      }
+    }
+
     const checked = checkFilesWithStrict(graphFiles, {
       session,
       ...(opts.tsconfigPath ? { tsconfigPath: opts.tsconfigPath } : {}),
@@ -814,7 +920,7 @@ export async function proveFile(entryFile: string, opts: ProveOptions = {}): Pro
           noMinDivRemPathsByFn: new Map(),
           provedPrivateRequires: new Set(),
         },
-        files: graphFiles.map((f) => safeRealpath(f)),
+        files: graphRealFiles,
       };
     }
 
@@ -826,9 +932,6 @@ export async function proveFile(entryFile: string, opts: ProveOptions = {}): Pro
       };
     });
     const ir = lowerCheckedProgramToIr(irEntries);
-    const targetFiles = new Set<string>(
-      opts.all ? graphFiles.map((f) => safeRealpath(f)) : [entryReal],
-    );
     const extraSkipped = collectSkippedModuleFns(
       graphFiles,
       checked.hostsByFile,
@@ -838,7 +941,7 @@ export async function proveFile(entryFile: string, opts: ProveOptions = {}): Pro
     );
 
     const res = await proveIrModule(ir, {
-      targetFiles,
+      targetFiles: graphRealSet,
       ...(opts.skipFiles ? { skipFiles: opts.skipFiles } : {}),
       extraSkipped,
       ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
@@ -849,11 +952,16 @@ export async function proveFile(entryFile: string, opts: ProveOptions = {}): Pro
     return {
       ...res,
       diagnostics,
-      files: graphFiles.map((f) => safeRealpath(f)),
+      files: graphRealFiles,
     };
   } finally {
     if (ownSession) session.close();
   }
+}
+
+/** Checks, lowers, and runs SMT verification over `entryFile` (`all: true` includes locally imported modules). */
+export async function proveFile(entryFile: string, opts: ProveOptions = {}): Promise<ProveResult> {
+  return proveFiles([entryFile], opts);
 }
 
 /** Converts failed (and under `--strict`, unknown/timeout) prove obligations into release build error diagnostics. */

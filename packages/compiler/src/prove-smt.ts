@@ -1122,6 +1122,18 @@ export class IrFnProver {
             else cv = b.signed ? l.constVal >> r.constVal : ul >> r.constVal;
             return { smt: smtInt(cv), exact, havoced, constVal: cv };
           }
+          if (
+            r.constVal !== undefined &&
+            r.constVal >= 0n &&
+            r.constVal < bits &&
+            (e.op === ">>" || (e.op === ">>>" && !b.signed))
+          ) {
+            return {
+              smt: `(div ${l.smt} ${1n << r.constVal})`,
+              exact,
+              havoced,
+            };
+          }
           return { smt: this.fresh("Int", "sh", [b.lo, b.hi]), exact: false };
         }
 

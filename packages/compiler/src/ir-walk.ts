@@ -303,8 +303,15 @@ export function someIrExprInStmts(
   return found;
 }
 
-/** Collects every callee function name directly called or referenced via Resource cleanup inside `fn`. */
+const directCalledFnNamesCache = new WeakMap<IrFn, Set<string>>();
+
+/**
+ * Collects every callee function name directly called or referenced via Resource cleanup inside `fn`.
+ * Results are memoized per `IrFn`; callers must treat the returned set as read-only.
+ */
 export function collectDirectCalledFnNames(fn: IrFn): Set<string> {
+  const cached = directCalledFnNamesCache.get(fn);
+  if (cached) return cached;
   const out = new Set<string>();
   const onExpr = (e: IrExpr): void => {
     if (e.k === "call") out.add(e.fn);
@@ -320,6 +327,7 @@ export function collectDirectCalledFnNames(fn: IrFn): Set<string> {
   walkIrStmts(fn.body, onExpr, onStmt);
   for (const ens of fn.ensures) walkIrStmts(ens.body, onExpr, onStmt);
   for (const rs of fn.resourceSlots ?? []) out.add(rs.cleanupFn);
+  directCalledFnNamesCache.set(fn, out);
   return out;
 }
 
