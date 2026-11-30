@@ -21,6 +21,7 @@ TriadScript（CLI `triad` / 拡張子 `.ts`）は、前身 `szigyr`（v1）の�
 
 ## 3. 参照資産
 
+- TriadScript 言語でアプリやライブラリを記述・検証する AI エージェント向けの実用リファレンスは [docs/AI-GUIDE.md](docs/AI-GUIDE.md)（人間向け解説は [docs/LANGUAGE.md](docs/LANGUAGE.md)）を参照。
 - 前身 v1 リポジトリ `/home/kw4/Work/Projects/Tools/szigyr` は参照・移植元として変更せず保持する。
 - 実験段階の近道には `shortcut: <制限>, <いつ拡張するか>` の 1 行コメントを残す。
 - Stage 4 完了後の全体剪定・リファクタリング方針および非サンドボックス境界の詳細は [docs/REFACTOR-PLAN.md](docs/REFACTOR-PLAN.md) を参照。レビュー指摘を理由に `shortcut:` で確定した境界を無断で再膨張させない。
