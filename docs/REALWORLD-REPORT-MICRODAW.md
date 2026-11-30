@@ -143,3 +143,34 @@
   1. **`i32(Math.floor(...))` と固定小数点 `u64`**: `edoVal` を浮動小数 `i32(Math.floor(n * LOG2_P + 0.5))` で書くと Z3 の `T003`（`i32(float)` 整数性・範囲チェック）で `unknown` になったが、Q30 固定小数点の `u64` 除算へ書き換えたところ即座に全証明できた。SMT 証明を通したい整数テーブル計算では固定小数点整数演算との相性が非常に良い。
   2. **`managed` 層での `RingTx` スワップ（`E3007` / `E3003`）**: WebView 側で曲切替時に `RingTx<EngineCmd>` を入れ替える際、`RingTx` を `{ tx, stream }` のようなオブジェクトへ格納すると `E3007`、クロージャで捕捉すると `E3007`、`bundle.tx` の個別アクセスは `E3003` になる。ループ直下のローカル変数に置き、分割代入 `const { tx, state } = ...` で移動するパターンで綺麗に書けた。
   3. **`managed` のデフォルト引数 `= new Map()`（`E1004`）**: 型注釈があっても `= new Map()` のように型引数なしだと外部 `any` 流入 `E1004` になるため `= new Map<K, V>()` の明示が必要だった（本報告後に [overlay-any.ts](../packages/compiler/src/overlay-any.ts) で文脈型に `any` を含まない引数なし標準 `new Map()` を許容するよう修正済み）。
+
+---
+
+## 7. Slice 3 追記（パート別ステレオバス＋内蔵インサート FX: `eq` / `delay` / `reverb`）
+
+パートごとのステレオバスと直列インサート FX（4 バンド biquad `eq`・テンポ同期 `delay`・Freeverb `reverb`）をゼロアロケーション `"use rt"` で実装し、`comma-drift.microdaw`（6 FX）および 9 パート構成の `prism.microdaw`（16 FX）で検証した知見をまとめる。
+
+- **実装と検証結果**:
+  - [fx.ts](../../microdaw-ts/fx.ts) でフラットスラブ `Vec` プール＋`Copy` メタデータ（`EqBand` / `DelayState` / `ReverbState` / `CombMeta` / `ApMeta`）によるステートフル DSP を実装し、**全 14 関数・154 VC を `triad prove --strict` で完全証明（`proved=154 failed=0 unknown=0 timeout=0`）** できた。
+  - [dsp.ts](../../microdaw-ts/dsp.ts) を 512 フレームチャンク単位のパート別ステレオバス処理＋テンポ同期ディレイ＋`fxBypass` コマンド対応へ拡張し、`triad test --backend=both --all` で **14 passed, 0 failed**、`comma-drift.microdaw`（`peak=-16.32dBFS`）と `prism.microdaw`（9 パート / 16 FX / `peak=-19.15dBFS`）の WAV レンダリング、`310 checks eliminated` の Node / Browser リリースビルド、および実ブラウザ上での `Audio 48000Hz` 再生＋`FX` バイパス切替までエラーゼロで通過した。
+- **新たに観察した設計・言語上のポイント**:
+  1. **フラットスラブ `Vec` プールが `FixedArray` 不在の有力パターンになる**: `Vec` 要素は `Native & Copy` 限定のためネストした `Vec<Vec<f32>>` は持てないが、全ディレイ線／コムフィルタ／オールパスを 1 本の `Vec<f32>` スラブに詰め、`offset`/`len`/`pos` の `Copy` メタデータで参照する構造にすると、`"use rt"` 側が複数 `Mut<Vec<...>>` 引数でも `E3005` 借用競合なしで素直に書け、かつ `triad prove --strict` でも 100% 境界証明できた。
+  2. **Wasm 線形メモリと複数パート FX のスケーリング**: 9 パート・16 インサート FX（Delay 3 基＋Freeverb 4 基＋EQ 9 基）の `prism.microdaw` でも Wasm 側で OOM（`T006`）を起こさず、`t.withAllocBudget(0, ...)` および `AudioWorklet` で安定動作した。ただし、事前確保時に `delay` バッファ長を楽曲内の最遅テンポ（`slowestBpm`）に合わせて切り詰める工夫（固定最大 288,000 サンプルを全ディレイ分確保しない）は Wasm 側のメモリ節約に効いている。
+  3. **`managed` テストからの `Vec` 生成（`E4001` / `E4002`）**: テストから `"use rt"` FX を単体検証する際、`Vec.create` は `"use owned"` 関数内に閉じる必要があり（`E4001`）、かつ `strict` 層では `using` ではなく自動平坦 Drop に任せる必要がある（`E4002`）。
+  4. **未着手の残範囲**: CLAP プラグインホスティングと GUI 上でのノート直接編集機能は今回の縦切り対象外としている。
+
+---
+
+## 8. Slice 4 追記（`auto` オートメーションカーブ・`prism.microdaw` 警告ゼロ達成）
+
+Microdaw の時間補間オートメーション（`master gain`、`part vol`/`pan`、`fx eq` 全 8 パラメータ、`fx delay time/fb/mix`、`fx reverb size/damp/mix`）を 240 フレームブロックグリッド上でゼロアロケーション `"use rt"` 実装し、`prism.microdaw`（全 14 本の `auto` カーブ）と `comma-drift.microdaw`（非 CLAP 機能フルパリティ）を検証した知見をまとめる。
+
+- **実装と検証結果**:
+  - [auto.ts](../../microdaw-ts/auto.ts) にフラットスラブ `Vec<AutoCurve>` + `Vec<AutoPoint>` と `"use rt"` 二分探索補間 `evalCurve`（線形／対数補間・同フレームジャンプ対応・クランプ）および `dbToLinear` を実装し、**全 4 関数・29 VC を `triad prove --strict` で完全証明**した。また `Empty` な `emptyEqBand`/`designEqBand` の `"use rt"` 化と `EqState`・`DelayState`・`ReverbState` のカーブランプ対応を行った [fx.ts](../../microdaw-ts/fx.ts) も含め、`pitch.ts` + `fx.ts` + `auto.ts` 合計 **41 関数・288 VC（`proved=288 failed=0 unknown=0 timeout=0`）** を完全証明できた。
+  - [dsp.ts](../../microdaw-ts/dsp.ts) のブロック単位を `AUTO_GRID = 240` フレーム（5ms）へ揃え、パート別の `partRamp` スラブとマスターゲイン・各インサート FX のブロック内線形ランプを `"use rt"` で評価するようにした（EQ はカーブ指定バンドを 0 dB でも `on` 維持して `z0..z1` 状態を保持し再設計）。
+  - [song.ts](../../microdaw-ts/song.ts) でオーナー文脈・所有行との競合・範囲（`lowcut` の `0` 禁止や対数指定を含む）・時刻ソート・曲長延長・`--from`/`--to` スライス時の起点分割＋**テンポ変化境界でのノット合成**（ビート空間の線形/対数補間をフレーム空間で歪めないための前計算）を実装した。また `comma-drift.microdaw` の CLAP パラメータ ID（`849359077` 等 u32 ID、および `clap` パート直下の数値 ID）も警告つきバイパスとして受理するようにした。
+  - 検証結果：`tsc --noEmit` 0 エラー、`triad check` 11 ファイル全通過、`triad test --backend=both --all` で **17 passed, 0 failed**（C / Wasm 両系統）、`triad run main.ts -- --check examples/prism.microdaw` は **警告 0 件**（`bpm=72-112 ... parts=9 fx=16 autos=14 clips=38 places=224 events=1121 beats=183.00 duration=112.02s`）、WAV レンダーは `peak=-4.09dBFS`、Node / Browser リリースビルドで **389 checks eliminated**、実ブラウザ（`http://127.0.0.1:4173/`）で `PRISM` 選択と `drift`（`7/8` `22EDO+273c`）／`lantern`（`6/8` `prism-11.scl`）再生・シークをコンソール／ページエラー 0 件で確認した。
+- **新たに観察した設計・言語上のポイント**:
+  1. **対数補間（`pow`）と `triad prove --strict` の分離設計**: `evalCurve` 内の配列境界と二分探索インデックス不変条件（`invariant(lo <= hi)` 等）は Z3 が完全に証明する一方、`pow(vb / va, u)` のような非線形超越関数自体は安全性 VC（ゼロ除算／配列外／整数オーバーフロー）へ影響しないため、`evalCurve` のような制御信号補間も `"use rt"` に素直に載せて全 VC 証明を保てた。
+  2. **テンポマップ変更点を跨ぐオートメーションの扱い**: DSP エンジン側はフレーム軸のみで補間するため、ビート単位で定義された `auto` カーブが `tempo` 境界を跨ぐ場合は、`buildEngineFromSong`（`managed` 側）であらかじめテンポ境界フレームのノット点を合成して `Vec<AutoPoint>` に積む構成がシンプルで、`"use rt"` 側の二分探索を一切複雑化せずに済んだ。
+  3. **型検査／コンパイラ摩擦の解消**: 前節までで解消した `new Map()`（`E1004`）に加え、Slice 4 全体ではコンパイラ・型検査側の新たなブロッカーには一切遭遇せず、既存パターン（フラットスラブ `Vec`・`E3003` 分割代入）のまま順調に完結できた。
