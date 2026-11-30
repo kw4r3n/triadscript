@@ -1,7 +1,7 @@
 # TriadScript Stage 5 詳細設計
 
 作成日: 2026-11-30  
-ステータス: **Stage 5A 完了（コミット `5351563`）／ Stage 5B-1 完了（コミット `f9d4b49`）／ Stage 5C-1 完了（コミット `462aba9`）／ Stage 5B-2 確定（2026-11-30 グリル完了）**  
+ステータス: **Stage 5A 完了（コミット `5351563`）／ Stage 5B-1 完了（コミット `f9d4b49`）／ Stage 5C-1 完了（コミット `462aba9`）／ Stage 5B-2 完了（コミット `ccb3bd9`）**  
 親ドキュメント: [DESIGN-v0.md](DESIGN-v0.md) / [STAGE3-DESIGN.md](STAGE3-DESIGN.md) / [STAGE4-DESIGN.md](STAGE4-DESIGN.md) / [REFACTOR-PLAN.md](REFACTOR-PLAN.md) / [ODIN-EVALUATION.md](ODIN-EVALUATION.md) / [AGENTS.md](../AGENTS.md)
 
 本書は、[DESIGN-v0.md §8](DESIGN-v0.md#8-%E6%AE%B5%E9%9A%8E%E7%9A%84%E3%83%AD%E3%83%BC%E3%83%89%E3%83%9E%E3%83%83%E3%83%97) に定める **Stage 5（`@triad/std`・アプリ実行基盤・拡張パッケージ・実アプリ構築）** について、Stage 4.5 剪定完了時点の実コード検査・設計グリル（D1–D8）・前身 `szigyr` v1 遺産の棚卸しを経て確定した設計判断、Stage 5A の実装仕様、既知の罠と対策をまとめたものです。
@@ -162,7 +162,7 @@ TriadScript の模範構成として `examples/gzlog/` を新規構築する（`
 
 ## 3. Stage 5B / 5C の位置づけと意図的な見送り
 
-Stage 5B は依存境界とリスク分離（純計算・ネットワーク・Browser Audio 先行 vs SDL3 ネイティブ GUI/Audio 後行）のため **5B-1** と **5B-2** の 2 段階に分割し（5B-D1、詳細設計は §7・§9）、さらに設計の綺麗さと手戻り防止のため言語仕様クリーンアップを **5C-1** として 5B-2 に先行させた（**5B-1（完了）→ 5C-1（完了・§8）→ 5B-2（確定・§9）→ 5C-2（5B-2 後）**）：
+Stage 5B は依存境界とリスク分離（純計算・ネットワーク・Browser Audio 先行 vs SDL3 ネイティブ GUI/Audio 後行）のため **5B-1** と **5B-2** の 2 段階に分割し（5B-D1、詳細設計は §7・§9）、さらに設計の綺麗さと手戻り防止のため言語仕様クリーンアップを **5C-1** として 5B-2 に先行させた（**5B-1（完了）→ 5C-1（完了・§8）→ 5B-2（完了・§9）→ 5C-2（次期）**）：
 
 - **Stage 5B-1（完了: `f9d4b49` — ネットワーク・計算コア・Browser `--mode=app`・`@triad/audio` 基盤）**:
   - 所有ハンドルの解放 API を整理し、`RtAudioBox.free()` / `RtAudioKernel.free(box)` / `RtAudioKernel.render(box, ...)` を廃止して `Disposable`（`box.dispose()` / `using`）＋ `box.render()` へ一本化した（`Resource<T>` は `using` 専用を維持、§5.1 #5 / §7.2）。
@@ -172,7 +172,7 @@ Stage 5B は依存境界とリスク分離（純計算・ネットワーク・Br
   - `strict`/`rt` `Option` の `T | undefined` 一本化（`NULL_T` / `null` リテラル・型全面廃止、§5.1 #6 / §8.2）。
   - `strict`/`rt` `taggedUnion` の任意判別子化（`readonly` 文字列リテラル 1 個一意必須、§5.1 #7 / §8.3）。
   - `emit-managed-mutate.ts:697` の旧 `"free"` 残滓削除（§8.2）。
-- **Stage 5B-2（確定・詳細: §9 — 共有 SDL3 ネイティブ基盤・`@triad/display`・`examples/synth-pad`）**:
+- **Stage 5B-2（完了: `ccb3bd9` — 共有 SDL3 ネイティブ基盤・`@triad/display`・`examples/synth-pad`、詳細: §9）**:
   - `packages/sdl`（`@triad/sdl`）に薄い共有 C N-API アドオン（`SDL_INIT_AUDIO`/`SDL_INIT_VIDEO` 参照カウント、既存 `RtAudioBox.boxPtr`/`renderCAddr` 経由の RT オーディオコールバック、2D 描画/イベント）を集約し、コンパイラ本体 `packages/compiler/src` を SDL3 非依存のまま保つ。
   - `createSdlAudio(host)`（`@triad/audio/sdl`）および `createSdlDisplay(host)`（`@triad/display/sdl`）は対称な `host: { readonly js: Js }` を受け取り、Node `--backend=wasm` 下の `createSdlAudio.openOutput()` では `renderCAddr === 0n` を検出して `ENOTSUP` を返す。
   - `packages/display`（`@triad/display`, `@triad/display/web`, `@triad/display/sdl`, `FakeDisplay`）を新設し、共通 `dsp.ts`（`"use owned"`/`"use rt"`）＋ `core.ts` を SDL3 デスクトップと Browser（Canvas + WebAudio）で共有するクロスプラットフォーム最小統合アプリ `examples/synth-pad` で検証する。
@@ -523,7 +523,7 @@ Stage 5B-2（SDL3 / `@triad/display`）へ進む前に、前身 `szigyr` から�
 
 ---
 
-## 9. Stage 5B-2 詳細設計（確定: 5B2-D1–D5）
+## 9. Stage 5B-2 詳細設計（完了: `ccb3bd9`・5B2-D1–D5）
 
 Stage 5C-1（`462aba9`）で確定した言語仕様と Stage 5B-1（`f9d4b49`）の拡張パッケージ基盤の上に、共有 SDL3 ネイティブバックエンド（`@triad/sdl`）・SDL3 音声出力（`@triad/audio/sdl`）・クロスプラットフォーム 2D 描画/入力（`@triad/display`）・統合リファレンス（`examples/synth-pad`）を構築する。
 
@@ -561,7 +561,7 @@ Stage 5C-1（`462aba9`）で確定した言語仕様と Stage 5B-1（`f9d4b49`�
   - `createSdlAudio(host: { readonly js: Js }, opts?: SdlAudioOptions): Audio`（`sdl.d.ts` は `node:*` 非露出）。`openOutput` は `normalizeAudioConfig` 検証後、`kernel.renderCAddr === 0n` を検知すると `Result.err({ code: "ENOTSUP", ... })` を返し、C バックエンド時は `kernel.init(initialState)` で `RtAudioBox` を生成して `@triad/sdl` の `openAudio` へ `box`, `box.boxPtr`, `box.renderCAddr` を渡す。
 - **`packages/display`（`@triad/display`）**:
   - `exports`: `"."`（`./src/index.ts`）、`"./web"`（`types: "./src/web.d.ts"`, `import`/`default: "./src/web.ts"`）、`"./sdl"`（`types: "./src/sdl.d.ts"`, `import`/`default: "./src/sdl.ts"`）。
-  - コア型: `DisplayConfig`, `RgbaColor`, `DisplayEvent`（`readonly kind: "close" | "resize" | "keyDown" | "keyUp" | "pointerMove" | "pointerDown" | "pointerUp" | "wheel"` 等の判別付きユニオン）, `DisplaySurface extends AsyncDisposable`, `Display extends Capability`, `FakeDisplay` / `FakeDisplaySurface`。
+  - コア型: `DisplayConfig`, `DisplayColor`, `DisplayEvent`（`readonly kind: "close" | "keyDown" | "keyUp" | "pointerMove" | "pointerDown" | "pointerUp" | "wheel"` の判別付きユニオン）, `DisplaySurface extends AsyncDisposable`, `Display extends Capability`, `FakeDisplay` / `FakeDisplaySurface`。
   - `createWebDisplay(host: { readonly js: Js }, opts?: WebDisplayOptions): Display`（Browser Canvas 2D + `requestAnimationFrame`/DOM イベントキュー + DPR/サイズ管理、`web.d.ts` は DOM 型非露出）。
   - `createSdlDisplay(host: { readonly js: Js }, opts?: SdlDisplayOptions): Display`（`@triad/sdl` 経由のウィンドウ・レンダラ・イベントポーリング、`sdl.d.ts` は `node:*` 型非露出）。
 
@@ -586,10 +586,10 @@ Stage 5C-1（`462aba9`）で確定した言語仕様と Stage 5B-1（`f9d4b49`�
 
 | スライス | スコープ | 主な変更・新規ファイル | 完了条件・検証 |
 | --- | --- | --- | --- |
-| **Slice 5B2-1** | 共有 SDL3 ネイティブ基盤 `packages/sdl`（`@triad/sdl`）構築 | *(新規)* `packages/sdl/{package.json,src/{index.d.ts,addon-c.ts,index.ts}}`, `package.json`, `packages/compiler/test/stage5b2-sdl.test.ts` | オンデマンド `pkg-config`+`cc` ビルドと `0o700` キャッシュ、欠落時 `ENOENT`/非 Linux `ENOTSUP`、独立参照カウント＋`napi_add_env_cleanup_hook`＋UAF 防止破棄順序、2D/Audio/Event 動作（`dummy`/`disk` ドライバ含む）、`"types": []` `index.d.ts` と Node 24 実行確認 |
-| **Slice 5B2-2** | `@triad/audio/sdl`（SDL3 音声バックエンド） | `packages/audio/{package.json,src/sdl.d.ts,src/sdl.ts}`, テスト追加 | `createSdlAudio(host)` の `host: { readonly js: Js }` 契約、Wasm `renderCAddr === 0n` の `ENOTSUP`、Missing SDL3 `ENOENT`、`SDL_AUDIO_DRIVER=disk` での RT 波形出力・`close()`/`dispose()` UAF ゼロ検証 |
-| **Slice 5B2-3** | `packages/display`（`@triad/display` / `web` / `sdl`） | *(新規)* `packages/display/{package.json,tsconfig.json,src/{index.ts,types.ts,fake.ts,web.d.ts,web.ts,sdl.d.ts,sdl.ts}}`, `package.json`, テスト追加 | `Display` / `DisplaySurface` / `DisplayEvent` / `FakeDisplay` 検証、Browser Canvas 2D（`web.d.ts` DOM 非依存）＋ SDL3（`sdl.d.ts` Node 非依存、`SDL_VIDEO_DRIVER=dummy`＋`present()` `setImmediate` 譲歩）両動作確認 |
-| **Slice 5B2-4** | クロスプラットフォーム統合アプリ `examples/synth-pad` ＋ E2E | *(新規)* `examples/synth-pad/{tsconfig.json,dsp.ts,core.ts,desktop-main.ts,web-main.ts,test.ts}`, E2E テスト追加 | `tsc`（`"types": []`）・`triad check`・`triad test --backend=both`（`FakeDisplay` + `FakeAudio`）・`triad prove --strict`、`SDL_VIDEO_DRIVER=dummy` + `SDL_AUDIO_DRIVER=disk` Node App 実行、Playwright `chromium_headless_shell` Browser App E2E 全通過 |
+| **Slice 5B2-1（完了: `8959c20`）** | 共有 SDL3 ネイティブ基盤 `packages/sdl`（`@triad/sdl`）構築 | *(新規)* `packages/sdl/{package.json,src/{index.d.ts,addon-c.ts,index.ts}}`, `package.json`, `pnpm-lock.yaml`, [stage5b2-sdl.test.ts](../packages/compiler/test/stage5b2-sdl.test.ts) | オンデマンド `pkg-config`+`cc` ビルドと `0o700` キャッシュ、欠落時 `ENOENT`/非 Linux `ENOTSUP`、独立参照カウント＋`napi_add_env_cleanup_hook`＋UAF 防止破棄順序、2D/Audio/Event 動作（`dummy`/`disk` ドライバ含む）、`"types": []` `index.d.ts` と Node 24 実行確認 |
+| **Slice 5B2-2（完了: `ac259ea`）** | `@triad/audio/sdl`（SDL3 音声バックエンド） | `packages/audio/{package.json,src/sdl.d.ts,src/sdl.ts}`, `pnpm-lock.yaml`, [stage5b2-audio-sdl.test.ts](../packages/compiler/test/stage5b2-audio-sdl.test.ts) | `createSdlAudio(host)` の `host: { readonly js: Js }` 契約、Wasm `renderCAddr === 0n` の `ENOTSUP`、Missing SDL3 `ENOENT`、`SDL_AUDIO_DRIVER=disk` での RT 波形出力・`close()`/`dispose()` UAF ゼロ検証 |
+| **Slice 5B2-3（完了: `6d334fe`）** | `packages/display`（`@triad/display` / `web` / `sdl`） | *(新規)* `packages/display/{package.json,tsconfig.json,src/{index.ts,web.d.ts,web.ts,sdl.d.ts,sdl.ts}}`, `package.json`, `pnpm-lock.yaml`, [stage5b2-display.test.ts](../packages/compiler/test/stage5b2-display.test.ts) | `Display` / `DisplaySurface` / `DisplayEvent` / `FakeDisplay` 検証、Browser Canvas 2D（`web.d.ts` DOM 非依存）＋ SDL3（`sdl.d.ts` Node 非依存、`SDL_VIDEO_DRIVER=dummy`＋`present()` `setImmediate` 譲歩）両動作確認 |
+| **Slice 5B2-4（完了: `ccb3bd9`）** | クロスプラットフォーム統合アプリ `examples/synth-pad` ＋ E2E | *(新規)* `examples/synth-pad/{tsconfig.json,dsp.ts,core.ts,desktop-main.ts,web-main.ts,test.ts}`, `README.md`, [stage5b2-synth-pad.test.ts](../packages/compiler/test/stage5b2-synth-pad.test.ts) | `tsc`（`"types": []`）・`triad check`・`triad test --backend=both`（`FakeDisplay` + `FakeAudio`）・`triad prove --strict`、`SDL_VIDEO_DRIVER=dummy` + `SDL_AUDIO_DRIVER=disk` Node App 実行、Playwright `chromium_headless_shell` Browser App E2E 全通過 |
 
 ### 完了時検証コマンド（Stage 5B-2 完了時）
 - `pnpm run typecheck`
