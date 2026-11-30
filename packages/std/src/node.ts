@@ -38,7 +38,6 @@ import type {
 import {
   assertValidJs,
   assertValidJsHost,
-  decodeUtf8,
   errorToIoError,
   setSafeRecordProp,
 } from "./url.ts";
@@ -468,7 +467,10 @@ export function createNodeNet(js: Js): Net {
         try {
           bodyBytes = await readNodeRequestBody(req);
         } catch (e) {
-          if (isTrap(e)) throw e;
+          if (isTrap(e)) {
+            if (!res.destroyed) res.destroy();
+            throw e;
+          }
           if (!res.headersSent && !res.destroyed) {
             res.writeHead(400, { "content-type": "text/plain; charset=utf-8" });
             res.end("Bad Request");
@@ -497,7 +499,11 @@ export function createNodeNet(js: Js): Net {
           headers,
           body: bodyBytes,
           text(): string {
-            return decodeUtf8(bodyBytes);
+            return Buffer.from(
+              bodyBytes.buffer,
+              bodyBytes.byteOffset,
+              bodyBytes.byteLength,
+            ).toString("utf8");
           },
         };
 
@@ -518,7 +524,10 @@ export function createNodeNet(js: Js): Net {
             res.end(init.body);
           }
         } catch (e) {
-          if (isTrap(e)) throw e;
+          if (isTrap(e)) {
+            if (!res.destroyed) res.destroy();
+            throw e;
+          }
           if (!res.headersSent && !res.destroyed) {
             res.writeHead(500, { "content-type": "text/plain; charset=utf-8" });
             res.end("Internal Server Error");

@@ -66,12 +66,20 @@ type BrowserFetchFn = (
   init?: BrowserFetchInitLike,
 ) => Promise<BrowserFetchResponseLike>;
 
+interface BrowserTextDecoderLike {
+  decode(input?: Uint8Array): string;
+}
+
 interface BrowserGlobalLike {
   readonly performance?: BrowserPerformance;
   readonly crypto?: BrowserCrypto;
   readonly console?: BrowserConsole;
   readonly fetch?: BrowserFetchFn;
   readonly AbortController?: new () => BrowserAbortControllerLike;
+  readonly TextDecoder?: new (
+    label?: string,
+    options?: { readonly ignoreBOM?: boolean },
+  ) => BrowserTextDecoderLike;
   readonly setTimeout?: (cb: () => void, ms: number) => unknown;
   readonly clearTimeout?: (id: unknown) => void;
 }
@@ -79,8 +87,23 @@ interface BrowserGlobalLike {
 const MAX_TIMEOUT_MS = 2_147_483_647;
 const CRYPTO_CHUNK_BYTES = 65_536;
 
+let cachedTextDecoderCtor: BrowserGlobalLike["TextDecoder"];
+let cachedTextDecoder: BrowserTextDecoderLike | undefined;
+
 function getBrowserGlobal(): BrowserGlobalLike {
   return globalThis as unknown as BrowserGlobalLike;
+}
+
+function decodeResponseUtf8(bytes: Uint8Array): string {
+  const ctor = getBrowserGlobal().TextDecoder;
+  if (typeof ctor === "function") {
+    if (cachedTextDecoderCtor !== ctor) {
+      cachedTextDecoderCtor = ctor;
+      cachedTextDecoder = new ctor("utf-8", { ignoreBOM: true });
+    }
+    return cachedTextDecoder!.decode(bytes);
+  }
+  return decodeUtf8(bytes);
 }
 
 function readU32LE(buf: Uint8Array, offset: number): number {
@@ -244,7 +267,7 @@ export function createFetchHttpClient(js: Js, caller: string): HttpClient {
           headers,
           body: bytes,
           text(): string {
-            return decodeUtf8(bytes);
+            return decodeResponseUtf8(bytes);
           },
         });
       } catch (e) {

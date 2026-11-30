@@ -3,34 +3,52 @@ import type { HttpHeaders, HttpMethod, HttpRequest, IoError, UrlError, UrlParts 
 
 // Pure ES2024 UTF-8 codec so @triad/std stays free of DOM (`TextEncoder`) and Node (`Buffer`) globals.
 export function encodeUtf8(text: string): Uint8Array<ArrayBuffer> {
-  const out: number[] = [];
-  for (let i = 0; i < text.length; i += 1) {
+  const len = text.length;
+  if (len === 0) return new Uint8Array(0);
+  const ascii = new Uint8Array(len);
+  let i = 0;
+  for (; i < len; i += 1) {
+    const c = text.charCodeAt(i);
+    if (c >= 0x80) break;
+    ascii[i] = c;
+  }
+  if (i === len) return ascii;
+
+  const out = new Uint8Array(i + (len - i) * 3);
+  out.set(ascii.subarray(0, i), 0);
+  let pos = i;
+  for (; i < len; i += 1) {
     const c1 = text.charCodeAt(i);
     if (c1 < 0x80) {
-      out.push(c1);
+      out[pos++] = c1;
     } else if (c1 < 0x800) {
-      out.push(0xc0 | (c1 >> 6), 0x80 | (c1 & 0x3f));
+      out[pos++] = 0xc0 | (c1 >> 6);
+      out[pos++] = 0x80 | (c1 & 0x3f);
     } else if (c1 >= 0xd800 && c1 <= 0xdbff) {
-      const c2 = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+      const c2 = i + 1 < len ? text.charCodeAt(i + 1) : 0;
       if (c2 >= 0xdc00 && c2 <= 0xdfff) {
         const cp = 0x10000 + ((c1 - 0xd800) << 10) + (c2 - 0xdc00);
-        out.push(
-          0xf0 | (cp >> 18),
-          0x80 | ((cp >> 12) & 0x3f),
-          0x80 | ((cp >> 6) & 0x3f),
-          0x80 | (cp & 0x3f),
-        );
+        out[pos++] = 0xf0 | (cp >> 18);
+        out[pos++] = 0x80 | ((cp >> 12) & 0x3f);
+        out[pos++] = 0x80 | ((cp >> 6) & 0x3f);
+        out[pos++] = 0x80 | (cp & 0x3f);
         i += 1;
       } else {
-        out.push(0xef, 0xbf, 0xbd);
+        out[pos++] = 0xef;
+        out[pos++] = 0xbf;
+        out[pos++] = 0xbd;
       }
     } else if (c1 >= 0xdc00 && c1 <= 0xdfff) {
-      out.push(0xef, 0xbf, 0xbd);
+      out[pos++] = 0xef;
+      out[pos++] = 0xbf;
+      out[pos++] = 0xbd;
     } else {
-      out.push(0xe0 | (c1 >> 12), 0x80 | ((c1 >> 6) & 0x3f), 0x80 | (c1 & 0x3f));
+      out[pos++] = 0xe0 | (c1 >> 12);
+      out[pos++] = 0x80 | ((c1 >> 6) & 0x3f);
+      out[pos++] = 0x80 | (c1 & 0x3f);
     }
   }
-  return new Uint8Array(out);
+  return pos === out.length ? out : out.slice(0, pos);
 }
 
 export function decodeUtf8(bytes: Uint8Array): string {

@@ -1040,11 +1040,17 @@ NAPI_MODULE_INIT() {
       sdl.strokeRect(w1, 4, 5, 12, 14, 0, 255, 0, 255);
       sdl.drawLine(w1, 0, 0, 63, 47, 0, 0, 255, 255);
       sdl.drawText(w1, 4, 4, "hello sdl3", 255, 255, 255, 255);
+      // Long text (> 255 bytes) exercises heap fallback path in n_draw_text
+      sdl.drawText(w1, 4, 14, "A".repeat(320), 255, 255, 255, 255);
       const backing = new Uint8Array(32);
       backing.fill(0x7f);
       const subPixels = backing.subarray(8, 8 + 16); // 2x2 RGBA with byteOffset = 8
       expect(subPixels.byteOffset).toBe(8);
       sdl.blitRgba(w1, subPixels, 2, 2, 8, 8, 16, 16);
+      // Varying sprite sizes exercise high-water GPU texture growth & sub-rect reuse
+      sdl.blitRgba(w1, new Uint8Array(8 * 4 * 4).fill(0xaa), 8, 4, 0, 0, 8, 4);
+      sdl.blitRgba(w1, new Uint8Array(4 * 8 * 4).fill(0xbb), 4, 8, 8, 0, 4, 8);
+      sdl.blitRgba(w1, subPixels, 2, 2, 16, 0, 4, 4);
       sdl.blitRgba(w1, subPixels.subarray(0, 8), 2, 2, 8, 8, 16, 16); // too small -> safe no-op
       sdl.present(w1);
       sdl.present(w2);

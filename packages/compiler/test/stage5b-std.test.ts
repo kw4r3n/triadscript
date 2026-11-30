@@ -574,6 +574,76 @@ describe("Stage 5B-1b: @triad/std/node HttpClient and Net", () => {
     } finally {
       globalThis.fetch = origFetch;
     }
+
+    // UTF-8 multibyte request body decoding via Buffer in createNodeNet().serve()
+    {
+      await using utf8Server = await (async (): Promise<HttpServer> => {
+        const res = await std.net.serve({ port: 0 }, (req): HttpResponseInit => ({
+          status: 200,
+          body: `echo:${req.text()}`,
+        }));
+        expect(res.kind).toBe("ok");
+        if (res.kind !== "ok") throw new Error(res.error.message);
+        return res.value;
+      })();
+      const utf8Payload = "\uFEFFhello 世界 😀";
+      const utf8Res = await std.http.fetch({
+        url: `${utf8Server.url}/utf8`,
+        method: "POST",
+        body: utf8Payload,
+      });
+      expect(utf8Res.kind).toBe("ok");
+      if (utf8Res.kind === "ok") {
+        expect(utf8Res.value.text()).toBe(`echo:${utf8Payload}`);
+      }
+    }
+  });
+
+  test("createNodeNet().serve() destroys client HTTP socket before rethrowing Trap from handler", () => {
+    const child = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `import { Trap, isTrap } from ${JSON.stringify(join(REPO_ROOT, "packages/core/src/index.ts"))};
+import { createHostJs } from ${JSON.stringify(join(REPO_ROOT, "packages/core/src/internal.ts"))};
+import { createNodeNet } from ${JSON.stringify(join(STD_SRC_DIR, "node.ts"))};
+
+const traps = [];
+process.on("unhandledRejection", (reason) => {
+  if (isTrap(reason)) traps.push(reason.code);
+});
+
+const net = createNodeNet(createHostJs());
+const srvRes = await net.serve({ port: 0 }, () => {
+  throw new Trap("T006", "handler trap");
+});
+if (srvRes.kind !== "ok") throw new Error(srvRes.error.message);
+const srv = srvRes.value;
+try {
+  const t0 = Date.now();
+  const res = await net.fetch({ url: srv.url + "/boom", timeoutMs: 5000 });
+  const elapsedMs = Date.now() - t0;
+  await new Promise((r) => setTimeout(r, 20));
+  console.log(JSON.stringify({ kind: res.kind, code: res.kind === "err" ? res.error.code : "", elapsedMs, traps }));
+} finally {
+  await srv.close();
+}
+`,
+      ],
+      { encoding: "utf8", timeout: 10_000 },
+    );
+    expect(child.status, `stderr=${child.stderr}\nstdout=${child.stdout}`).toBe(0);
+    const parsed = JSON.parse(child.stdout.trim()) as {
+      kind: string;
+      code: string;
+      elapsedMs: number;
+      traps: string[];
+    };
+    expect(parsed.kind).toBe("err");
+    expect(parsed.code).not.toBe("ETIMEDOUT");
+    expect(parsed.elapsedMs).toBeLessThan(2000);
+    expect(parsed.traps).toEqual(["T006"]);
   });
 });
 
@@ -705,6 +775,20 @@ describe("Stage 5B-1b: @triad/std/browser with mocked globalThis", () => {
       expect(okResp?.text()).toBe("ok");
       expect(fetchCalls).toHaveLength(1);
 
+      // Fallback to pure-JS decodeUtf8 when globalThis.TextDecoder is absent
+      const origTdDesc = Object.getOwnPropertyDescriptor(g, "TextDecoder");
+      try {
+        Object.defineProperty(g, "TextDecoder", {
+          configurable: true,
+          writable: true,
+          value: undefined,
+        });
+        expect(okResp?.text()).toBe("ok");
+      } finally {
+        if (origTdDesc) Object.defineProperty(g, "TextDecoder", origTdDesc);
+        else delete g["TextDecoder"];
+      }
+
       const failRes = await std.http.fetch("/fail");
       expect(failRes.kind).toBe("err");
       if (failRes.kind === "err") expect(failRes.error.message).toBe("offline");
@@ -760,9 +844,44 @@ describe("Stage 5B-1b: @triad/std/detmath JS + TriadScript C/Wasm parity", () =>
     expect(detmath.atan2(1, 0)).toBeCloseTo(Math.PI / 2, 15);
 
     expect(detmath.tanh(0)).toBe(0);
+    expect(Object.is(detmath.tanh(-0), -0)).toBe(true);
     expect(detmath.tanh(Number.POSITIVE_INFINITY)).toBe(1);
     expect(detmath.tanh(Number.NEGATIVE_INFINITY)).toBe(-1);
     expect(Math.abs(detmath.tanh(0.5) - Math.tanh(0.5))).toBeLessThan(1e-15);
+
+    // Accuracy sweep across |x| < 1 tanh, kernelCos [0.3, 0.78125], remPio2Medium, and subnormal frexpParts
+    const f64View = new Float64Array(2);
+    const u64View = new BigUint64Array(f64View.buffer);
+    const ulpDiff = (a: number, b: number): bigint => {
+      if (a === b) return 0n;
+      f64View[0] = a;
+      f64View[1] = b;
+      const toOrdered = (bits: bigint): bigint =>
+        (bits & 0x8000_0000_0000_0000n) !== 0n ? ~bits : bits | 0x8000_0000_0000_0000n;
+      const oa = toOrdered(u64View[0]!);
+      const ob = toOrdered(u64View[1]!);
+      return oa >= ob ? oa - ob : ob - oa;
+    };
+    for (let i = -200; i <= 200; i += 1) {
+      const x = i * 0.005;
+      expect(ulpDiff(detmath.tanh(x), Math.tanh(x))).toBeLessThanOrEqual(2n);
+    }
+    for (let i = 0; i <= 200; i += 1) {
+      const x = 0.25 + i * 0.003;
+      expect(ulpDiff(detmath.cos(x), Math.cos(x))).toBeLessThanOrEqual(2n);
+    }
+    for (const x of [
+      Math.PI / 2 - 1e-7,
+      Math.PI - 1e-9,
+      100 * Math.PI + 1e-10,
+      100000 * Math.PI - 1e-10,
+      1647100.5,
+    ]) {
+      expect(Math.abs(detmath.sin(x) - Math.sin(x))).toBeLessThan(1e-12);
+      expect(Math.abs(detmath.cos(x) - Math.cos(x))).toBeLessThan(1e-12);
+    }
+    expect(Math.abs(detmath.log(Number.MIN_VALUE) - Math.log(Number.MIN_VALUE))).toBeLessThan(1e-12);
+    expect(Math.abs(detmath.atan2(Number.MIN_VALUE, Number.MIN_VALUE * 2) - Math.atan2(Number.MIN_VALUE, Number.MIN_VALUE * 2))).toBeLessThan(1e-12);
 
     expect(detmath.pow(2, 10)).toBe(1024);
     expect(detmath.pow(-2, 3)).toBe(-8);

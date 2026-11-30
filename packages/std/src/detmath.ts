@@ -5,8 +5,8 @@
 // ECMAScript `Math.*` special-value semantics.
 //
 // The algorithms are ports of fdlibm (the FreeBSD libm sources, themselves from SunPro):
-// s_exp, s_expm1, s_log, s_atan, s_tan, k_sin, k_cos, k_tan, e_rem_pio2 and the Payne-Hanek
-// kernel of e_rem_pio2 (prec 2). log10, tanh and pow are assembled from double-double
+// s_exp, s_expm1, s_log, s_atan, s_tan, s_tanh, k_sin, k_cos, k_tan, e_rem_pio2 and the Payne-Hanek
+// kernel of e_rem_pio2 (prec 2). log10 and pow are assembled from double-double
 // (two-sum / two-product) pieces over the same kernels. The 2/pi bit sequence used by
 // Payne-Hanek is written out as f64 constants (ipio2At), because strict/rt has no constant
 // tables; the same holds for the PIo2 pieces (pio2At) and the fixed-size work arrays of
@@ -430,17 +430,18 @@ function frexpParts(x: f64): Fx {
   let e: f64 = 0;
   const ax = Math.abs(x);
   if (ax >= 1) {
-    if (m >= P512) { m /= P512; e += 512; }
-    if (m >= 1.157920892373162e77) { m /= 1.157920892373162e77; e += 256; }
-    if (m >= 3.4028236692093846e38) { m /= 3.4028236692093846e38; e += 128; }
-    if (m >= 18446744073709551616) { m /= 18446744073709551616; e += 64; }
-    if (m >= 4294967296) { m /= 4294967296; e += 32; }
-    if (m >= 65536) { m /= 65536; e += 16; }
-    if (m >= 256) { m /= 256; e += 8; }
-    if (m >= 16) { m /= 16; e += 4; }
-    if (m >= 4) { m /= 4; e += 2; }
-    if (m >= 2) { m /= 2; e += 1; }
+    if (m >= P512) { m *= P512I; e += 512; }
+    if (m >= 1.157920892373162e77) { m *= 8.636168555094445e-78; e += 256; }
+    if (m >= 3.4028236692093846e38) { m *= 2.9387358770557188e-39; e += 128; }
+    if (m >= 18446744073709551616) { m *= 5.421010862427522e-20; e += 64; }
+    if (m >= 4294967296) { m *= 2.3283064365386963e-10; e += 32; }
+    if (m >= 65536) { m *= 1.52587890625e-05; e += 16; }
+    if (m >= 256) { m *= 0.00390625; e += 8; }
+    if (m >= 16) { m *= 0.0625; e += 4; }
+    if (m >= 4) { m *= 0.25; e += 2; }
+    if (m >= 2) { m *= 0.5; e += 1; }
   } else {
+    if (m < 2.2250738585072014e-308) { m *= TWO54; e -= 54; }
     if (m < P512I) { m *= P512; e -= 512; }
     if (m < 8.636168555094445e-78) { m *= 1.157920892373162e77; e -= 256; }
     if (m < 2.9387358770557188e-39) { m *= 3.4028236692093846e38; e -= 128; }
@@ -469,12 +470,6 @@ function chop21(v: f64): f64 {
 function roundHalfAway(v: f64): f64 {
   "use rt";
   return v >= 0 ? Math.floor(v + 0.5) : -Math.floor(-v + 0.5);
-}
-
-function expField(v: f64): f64 {
-  "use rt";
-  if (v === 0) return 0;
-  return frexpParts(Math.abs(v)).e + 1023;
 }
 
 // ---- exp (fdlibm s_exp) ----
@@ -700,7 +695,7 @@ export function atan2(y: f64, x: f64): f64 {
   return yNeg ? (z - PI_LO_C) - PI_C : PI_C - (z - PI_LO_C);
 }
 
-// ---- tanh ----
+// ---- tanh (fdlibm s_tanh) ----
 function expKernelDD(r: Dd): Dd {
   "use rt";
   const t = ddMul(r, r);
@@ -712,16 +707,6 @@ function expKernelDD(r: Dd): Dd {
   const cp = ddSub(r, ddMul(t, p));
   const q = ddDiv(ddMul(r, cp), ddSub(ddFrom(2), cp));
   return ddAdd(ddAdd(ddFrom(1), r), q);
-}
-
-function expm1dd(u: f64): Dd {
-  "use rt";
-  let k: f64 = 0;
-  if (Math.abs(u) > 0.34657359027997265) k = roundHalfAway(u * INVLN2);
-  const r = ddSub(ddFrom(u), ddMulF(ln2dd(), k));
-  const yv = expKernelDD(r);
-  const e2: Dd = { hi: scalbn(yv.hi, k), lo: scalbn(yv.lo, k) };
-  return ddSub(e2, ddFrom(1));
 }
 
 export function tanh(x: f64): f64 {
@@ -739,10 +724,9 @@ export function tanh(x: f64): f64 {
     const z = 1 - 2 / (t + 2);
     return x < 0 ? -z : z;
   }
-  const t = expm1dd(-2 * ax);
-  const z = ddDiv(ddNeg(t), ddAdd(t, ddFrom(2)));
-  const zz = z.hi + z.lo;
-  return x < 0 ? -zz : zz;
+  const t = expm1(-2 * ax);
+  const z = -t / (t + 2);
+  return x < 0 ? -z : z;
 }
 
 // ---- trig kernels (fdlibm k_sin, k_cos, k_tan) ----
@@ -763,7 +747,7 @@ function kernelCos(x: f64, y: f64): f64 {
   const z = x * x;
   const r = z * (KC1 + z * (KC2 + z * (KC3 + z * (KC4 + z * (KC5 + z * KC6)))));
   if (ax < 0.2999999523162842) return 1 - (0.5 * z - (z * r - x * y));
-  const qx: f64 = ax > 0.78125 ? 0.28125 : chop21(ax * 0.25);
+  const qx: f64 = ax > 0.78125 ? 0.28125 : Math.floor(ax * 0.25 * 4194304) * 2.384185791015625e-7;
   const hz = 0.5 * z - qx;
   const a = 1 - qx;
   return a - (hz - (z * r - x * y));
@@ -824,16 +808,13 @@ function remPio2Medium(ax: f64): Rm {
   let r = ax - fn * PIO2_1;
   let w = fn * PIO2_1T;
   let y0 = r - w;
-  const j = expField(ax);
-  let i = j - expField(y0);
-  if (i > 16) {
+  if (Math.abs(y0) * 65536 < ax) {
     const t = r;
     w = fn * PIO2_2;
     r = t - w;
     w = fn * PIO2_2T - ((t - r) - w);
     y0 = r - w;
-    i = j - expField(y0);
-    if (i > 49) {
+    if (Math.abs(y0) * 562949953421312 < ax) {
       const t2 = r;
       w = fn * PIO2_3;
       r = t2 - w;

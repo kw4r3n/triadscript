@@ -707,13 +707,19 @@ static napi_value n_draw_text(napi_env env, napi_callback_info info) {
   }
   size_t slen = 0u;
   if (napi_get_value_string_utf8(env, argv[3], NULL, 0u, &slen) != napi_ok) return make_undef(env);
-  char *txt = (char *)malloc(slen + 1u);
-  if (!txt) return make_undef(env);
+  char stack[256];
+  char *heap = NULL;
+  char *txt = stack;
+  if (slen >= sizeof(stack)) {
+    heap = (char *)malloc(slen + 1u);
+    if (!heap) return make_undef(env);
+    txt = heap;
+  }
   if (napi_get_value_string_utf8(env, argv[3], txt, slen + 1u, &slen) == napi_ok) {
     SDL_SetRenderDrawColor(w->ren, c[0], c[1], c[2], c[3]);
     SDL_RenderDebugText(w->ren, (float)d[0], (float)d[1], txt);
   }
-  free(txt);
+  if (heap) free(heap);
   return make_undef(env);
 }
 
@@ -750,21 +756,29 @@ static napi_value n_blit_rgba(napi_env env, napi_callback_info info) {
   size_t pitch = sw * 4u;
   if (pitch > (size_t)INT32_MAX || len < need) return make_undef(env);
 
-  if (!w->tex || w->tex_w != (int)sw || w->tex_h != (int)sh) {
+  int isw = (int)sw;
+  int ish = (int)sh;
+  if (!w->tex || isw > w->tex_w || ish > w->tex_h) {
+    int new_w = (w->tex && w->tex_w > isw) ? w->tex_w : isw;
+    int new_h = (w->tex && w->tex_h > ish) ? w->tex_h : ish;
     if (w->tex) {
       SDL_DestroyTexture(w->tex);
       w->tex = NULL;
+      w->tex_w = 0;
+      w->tex_h = 0;
     }
-    w->tex = SDL_CreateTexture(w->ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING, (int)sw, (int)sh);
-    w->tex_w = (int)sw;
-    w->tex_h = (int)sh;
+    w->tex = SDL_CreateTexture(w->ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING, new_w, new_h);
     if (!w->tex) return make_undef(env);
+    w->tex_w = new_w;
+    w->tex_h = new_h;
     SDL_SetTextureBlendMode(w->tex, SDL_BLENDMODE_BLEND);
     SDL_SetTextureScaleMode(w->tex, SDL_SCALEMODE_NEAREST);
   }
-  if (SDL_UpdateTexture(w->tex, NULL, data, (int)pitch)) {
+  SDL_Rect upd = { 0, 0, isw, ish };
+  if (SDL_UpdateTexture(w->tex, &upd, data, (int)pitch)) {
+    SDL_FRect src = { 0.0f, 0.0f, (float)isw, (float)ish };
     SDL_FRect dst = { (float)d[0], (float)d[1], (float)d[2], (float)d[3] };
-    SDL_RenderTexture(w->ren, w->tex, NULL, &dst);
+    SDL_RenderTexture(w->ren, w->tex, &src, &dst);
   }
   return make_undef(env);
 }
