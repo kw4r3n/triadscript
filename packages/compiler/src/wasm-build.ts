@@ -70,6 +70,8 @@ export interface BuildWasmOptions {
   readonly cacheDir?: string;
   readonly pruneMaxEntries?: number;
   readonly pruneMaxAgeMs?: number;
+  /** Clang optimization level (`"O2"` default; `"O3"` for `--release` builds). */
+  readonly optimize?: "O2" | "O3";
 }
 
 export interface BuildWasmResult {
@@ -122,7 +124,18 @@ export function ensureWasmCacheDir(overrideDir?: string): string {
   return ensurePrivateCacheDirWith(overrideDir, "triad-wasm", "Wasm backend", makeWasmError);
 }
 
-function computeWasmCacheHash(cSource: string, tc: ResolvedWasmToolchain): string {
+function resolveWasmCflags(optimize?: "O2" | "O3"): readonly string[] {
+  if (optimize === "O3") {
+    return WASM_CFLAGS.map((f) => (f === "-O2" ? "-O3" : f));
+  }
+  return WASM_CFLAGS;
+}
+
+function computeWasmCacheHash(
+  cSource: string,
+  tc: ResolvedWasmToolchain,
+  cflags: readonly string[],
+): string {
   const clangVer = getToolVersionFingerprint(tc.clang, tc.clangArgs);
   const ldVer = getToolVersionFingerprint(tc.wasmLd, tc.wasmLdArgs);
   return hashCacheKey([
@@ -132,13 +145,18 @@ function computeWasmCacheHash(cSource: string, tc: ResolvedWasmToolchain): strin
     tc.wasmLd,
     tc.wasmLdArgs.join("\0"),
     ldVer,
-    WASM_CFLAGS.join(" "),
+    cflags.join(" "),
     WASM_LDFLAGS.join(" "),
     cSource,
   ]);
 }
 
-function compileWasmToPath(cSource: string, outPath: string, tc: ResolvedWasmToolchain): void {
+function compileWasmToPath(
+  cSource: string,
+  outPath: string,
+  tc: ResolvedWasmToolchain,
+  cflags: readonly string[],
+): void {
   runAtomicCachedCompile({
     cSource,
     outPath,
@@ -151,7 +169,7 @@ function compileWasmToPath(cSource: string, outPath: string, tc: ResolvedWasmToo
       const objPath = `${tmpBase}.o`;
       execBuildTool({
         bin: tc.clang,
-        args: [...tc.clangArgs, ...WASM_CFLAGS, "-c", srcPath, "-o", objPath],
+        args: [...tc.clangArgs, ...cflags, "-c", srcPath, "-o", objPath],
         backendLabel: "Wasm backend",
         toolRole: "clang compiler",
         failAction: "failed to compile generated C to wasm32 object",
@@ -179,7 +197,8 @@ function compileWasmToPath(cSource: string, outPath: string, tc: ResolvedWasmToo
 /** Compiles (or fetches from private `0o700` cache) a freestanding `.wasm` binary for `cSource`. */
 export function buildWasmBinary(cSource: string, opts?: BuildWasmOptions): BuildWasmResult {
   const tc = resolveWasmToolchain(opts);
-  const hash = computeWasmCacheHash(cSource, tc);
+  const cflags = resolveWasmCflags(opts?.optimize);
+  const hash = computeWasmCacheHash(cSource, tc, cflags);
   return buildCachedArtifact({
     hash,
     ext: ".wasm",
@@ -189,7 +208,7 @@ export function buildWasmBinary(cSource: string, opts?: BuildWasmOptions): Build
     makeError: makeWasmError,
     pruneMaxEntries: opts?.pruneMaxEntries,
     pruneMaxAgeMs: opts?.pruneMaxAgeMs,
-    compile: (outPath) => compileWasmToPath(cSource, outPath, tc),
+    compile: (outPath) => compileWasmToPath(cSource, outPath, tc, cflags),
   });
 }
 

@@ -95,6 +95,7 @@ export async function buildNodeLibrary(opts: BuildProjectOptions): Promise<Build
         const mergedPkgs = [...new Set([...(opts.nativeOptions?.cPackages ?? []), ...irPkgs])];
         const built = buildNativeAddon(cSource, {
           ...opts.nativeOptions,
+          optimize: opts.nativeOptions?.optimize ?? (opts.release ? "O3" : "O2"),
           ...(mergedPkgs.length > 0 ? { cPackages: mergedPkgs } : {}),
         });
         staged.push({ src: built.path, name: "native.node" });

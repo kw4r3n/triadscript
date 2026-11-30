@@ -603,6 +603,66 @@ const INT_BINOP_SPECS: Partial<
   "^": { unchecked: "bitxor" },
 };
 
+function smallLeafFieldCount(t: StrictType): number {
+  switch (t.k) {
+    case "void":
+    case "never":
+    case "bool":
+    case "num":
+    case "undefined":
+    case "strLit":
+    case "strLitUnion":
+    case "alloc":
+    case "ffi":
+    case "ptr":
+    case "handle":
+    case "arenaMark":
+    case "arenaBuf":
+    case "ref":
+    case "mut":
+      return 1;
+    case "slice":
+      return 2;
+    case "option":
+      return 1 + smallLeafFieldCount(t.inner);
+    case "result":
+      return 1 + Math.max(smallLeafFieldCount(t.ok), smallLeafFieldCount(t.err));
+    case "record": {
+      if (t.ownedStruct) return Infinity;
+      let total = 0;
+      for (const f of t.fields) {
+        total += smallLeafFieldCount(f.type);
+        if (total > 8) return Infinity;
+      }
+      return Math.max(total, 1);
+    }
+    default:
+      return Infinity;
+  }
+}
+
+// Pure zero-call private functions with small value frames cannot recurse, so skipping C stack probes lets -O2/-O3 inline them cleanly.
+function isPureSmallLeafFn(fn: IrFn): boolean {
+  if (fn.externallyCallable !== false) return false;
+  if (fn.ownedSlots.length !== 0 || (fn.resourceSlots?.length ?? 0) !== 0) return false;
+  if (smallLeafFieldCount(fn.ret) > 8) return false;
+  let totalFields = 0;
+  for (const p of fn.params) {
+    const n = smallLeafFieldCount(p.ty);
+    if (n > 8) return false;
+    totalFields += n;
+  }
+  for (const s of fn.slots) {
+    if (s.isParam) continue;
+    const n = smallLeafFieldCount(s.ty);
+    if (n > 8) return false;
+    totalFields += n;
+  }
+  if (totalFields > 16) return false;
+  if (someIrExprInStmts(fn.body, (e) => e.k === "call" || e.k === "cCall")) return false;
+  return !fn.ensures.some((ens) => someIrExprInStmts(ens.body, (e) => e.k === "call" || e.k === "cCall"));
+}
+
 class FnEmitter {
   private readonly fn: IrFn;
   private readonly fnByName: ReadonlyMap<string, IrFn>;
@@ -611,6 +671,7 @@ class FnEmitter {
   private readonly resourceSlotById: ReadonlyMap<IrSlotId, IrResourceSlot>;
   private readonly mutate: EmitCCoreMutateOptions | undefined;
   private readonly fnId: number;
+  private readonly isLeafInline: boolean;
   private nextTmp = 0;
   private nextLabel = 0;
   private usedCleanup = false;
@@ -631,8 +692,15 @@ class FnEmitter {
     this.reg = reg;
     this.mutate = mutate;
     this.fnId = mutate && !fn.unsafe ? (mutate.targetFnIds.get(fn.name) ?? -1) : -1;
+    this.isLeafInline = mutate === undefined && isPureSmallLeafFn(fn);
     this.slotMap = new Map(fn.slots.map((s) => [s.id, s]));
     this.resourceSlotById = new Map((fn.resourceSlots ?? []).map((rs) => [rs.slot, rs]));
+  }
+
+  private effectiveLinkage(linkage: string): string {
+    return this.isLeafInline && linkage === "static TRIAD_UNUSED"
+      ? "static inline TRIAD_UNUSED"
+      : linkage;
   }
 
   private get mutateEnabled(): boolean {
@@ -2588,7 +2656,7 @@ class FnEmitter {
               out.push(`${innerIndent}if (__triad_watched) ctx->mut_watch_depth--;`);
               out.push("#endif");
             }
-            out.push(`${innerIndent}ctx->call_depth--;`);
+            if (!this.isLeafInline) out.push(`${innerIndent}ctx->call_depth--;`);
             out.push(hasRetVal ? `${innerIndent}return __triad_ret;` : `${innerIndent}return;`);
             break;
           }
@@ -2604,18 +2672,18 @@ class FnEmitter {
 
   emitForwardDecl(linkage: string): string {
     const params = ["TriadCtx *ctx", ...this.fn.params.map((p) => `${this.reg.cValType(p.ty)} s_${p.id}`)];
-    return `${linkage} ${this.reg.cRetType(this.fn.ret)} ${cFnName(this.fn.name)}(${params.join(", ")});`;
+    return `${this.effectiveLinkage(linkage)} ${this.reg.cRetType(this.fn.ret)} ${cFnName(this.fn.name)}(${params.join(", ")});`;
   }
 
   emitDefinition(linkage: string): string {
     const params = ["TriadCtx *ctx", ...this.fn.params.map((p) => `${this.reg.cValType(p.ty)} s_${p.id}`)];
     const hasRetVal = !isVoidOrNever(this.fn.ret);
     const bodyOut: string[] = [];
-    this.usedCleanup = true;
+    this.usedCleanup = !this.isLeafInline;
     this.emitStmts(this.fn.body, bodyOut, "  ", { leadingRequires: true });
 
     const out: string[] = [];
-    out.push(`${linkage} ${this.reg.cRetType(this.fn.ret)} ${cFnName(this.fn.name)}(${params.join(", ")}) {`);
+    out.push(`${this.effectiveLinkage(linkage)} ${this.reg.cRetType(this.fn.ret)} ${cFnName(this.fn.name)}(${params.join(", ")}) {`);
     out.push("  (void)ctx;");
     out.push(`  static const char *const __triad_file = ${cStringLiteral(this.fn.file)};`);
     out.push("  (void)__triad_file;");
@@ -2643,15 +2711,17 @@ class FnEmitter {
       out.push("  (void)__triad_watched;");
       out.push("#endif");
     }
-    // Call-depth and C stack lower-bound guard (T006); jumps to __triad_cleanup so owned params still drop!
-    out.push("  uintptr_t __triad_sp = triad_current_sp();");
-    out.push("  ctx->call_depth++;");
-    out.push(
-      "  if (ctx->call_depth > TRIAD_MAX_CALL_DEPTH || (ctx->stack_limit != 0u && __triad_sp >= ctx->stack_base && __triad_sp < ctx->stack_limit)) {",
-    );
-    out.push('    triad_set_trap(ctx, 6, 0, 0, "call stack limit exceeded", __triad_file);');
-    out.push("    goto __triad_cleanup;");
-    out.push("  }");
+    if (!this.isLeafInline) {
+      // Call-depth and C stack lower-bound guard (T006); jumps to __triad_cleanup so owned params still drop!
+      out.push("  uintptr_t __triad_sp = triad_current_sp();");
+      out.push("  ctx->call_depth++;");
+      out.push(
+        "  if (ctx->call_depth > TRIAD_MAX_CALL_DEPTH || (ctx->stack_limit != 0u && __triad_sp >= ctx->stack_base && __triad_sp < ctx->stack_limit)) {",
+      );
+      out.push('    triad_set_trap(ctx, 6, 0, 0, "call stack limit exceeded", __triad_file);');
+      out.push("    goto __triad_cleanup;");
+      out.push("  }");
+    }
     if (this.mutateEnabled) {
       out.push("#if defined(TRIAD_MUTATE) && TRIAD_MUTATE");
       if (this.fnId >= 0) {
@@ -2668,7 +2738,7 @@ class FnEmitter {
       out.push("  if (__triad_watched) ctx->mut_watch_depth--;");
       out.push("#endif");
     }
-    out.push("  ctx->call_depth--;");
+    if (!this.isLeafInline) out.push("  ctx->call_depth--;");
     out.push(hasRetVal ? `  return ${this.reg.cZeroInit(this.fn.ret)};` : "  return;");
 
     if (this.usedCleanup) {
@@ -2703,7 +2773,7 @@ class FnEmitter {
         out.push("  if (__triad_watched) ctx->mut_watch_depth--;");
         out.push("#endif");
       }
-      out.push("  ctx->call_depth--;");
+      if (!this.isLeafInline) out.push("  ctx->call_depth--;");
       out.push(hasRetVal ? `  return ${this.reg.cZeroInit(this.fn.ret)};` : "  return;");
     }
     out.push("}");

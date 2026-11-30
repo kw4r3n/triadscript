@@ -38,9 +38,13 @@
 
 #if defined(__GNUC__) || defined(__clang__)
 #define TRIAD_UNUSED __attribute__((unused))
+#define TRIAD_NOINLINE __attribute__((noinline))
+#define TRIAD_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #define TRIAD_FALLTHROUGH __attribute__((fallthrough))
 #else
 #define TRIAD_UNUSED
+#define TRIAD_NOINLINE
+#define TRIAD_UNLIKELY(x) (x)
 #define TRIAD_FALLTHROUGH ((void)0)
 #endif
 

@@ -482,7 +482,10 @@ export function stageWasmArtifact(
   staged: { readonly src: string; readonly name: string }[],
 ): string {
   const wasmBundle = emitWasmBundle(ir, { trackAllocs: !opts.release });
-  const built = buildWasmBinary(wasmBundle.code, opts.wasmOptions);
+  const built = buildWasmBinary(wasmBundle.code, {
+    ...opts.wasmOptions,
+    optimize: opts.wasmOptions?.optimize ?? (opts.release ? "O3" : "O2"),
+  });
   staged.push({ src: built.path, name: "module.wasm" });
   return JSON.stringify(wasmBundle.schema);
 }

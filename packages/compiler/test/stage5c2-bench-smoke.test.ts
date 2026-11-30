@@ -1,10 +1,20 @@
-import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, readFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, describe, expect, test } from "vitest";
+import { createHostAlloc } from "@triad/core/internal";
 import {
+  WASM_CFLAGS,
+  WASM_LDFLAGS,
+  buildNativeAddon,
   buildProject,
+  buildWasmBinary,
   checkFiles,
+  emitNodeAddonC,
+  emitWasmBundle,
+  loadNativeAddon,
+  loadWasmModule,
+  lowerFileToIr,
   shutdownSmt,
   type BuildBackend,
 } from "../src/index.ts";
@@ -233,4 +243,120 @@ describe("Stage 5C-2-2: bench/workloads port, tsc, checkFiles, and C dev / C --r
     expect([...allocOnlyRows.keys()]).toEqual(["alloc_small"]);
     expect(allocOnlyRows.get("alloc_small")?.n).toBe("500");
   }, 120_000);
+
+  test("inlines pure small leaf fns and hot Vec/Slice helpers, compiles cleanly under -Werror, and differentiates -O2/-O3 caches", () => {
+    const tmp = makeTempDir();
+    const pkgDir = join(tmp, "leaf-opt");
+    mkdirSync(pkgDir, { recursive: true });
+    writeFileSync(
+      join(pkgDir, "tsconfig.json"),
+      JSON.stringify({
+        compilerOptions: {
+          target: "ES2024",
+          lib: ["ES2024", "ESNext.Disposable"],
+          module: "NodeNext",
+          moduleResolution: "NodeNext",
+          strict: true,
+          exactOptionalPropertyTypes: true,
+          noUncheckedIndexedAccess: true,
+          allowImportingTsExtensions: true,
+          noEmit: true,
+          types: [],
+          paths: {
+            "@triad/core": [join(REPO_ROOT, "packages", "core", "src", "index.ts")],
+          },
+        },
+        include: ["./*.ts"],
+      }),
+    );
+    const srcPath = join(pkgDir, "app.ts");
+    writeFileSync(
+      srcPath,
+      [
+        'import { Vec, u32, usize, wrapAdd, wrapMul, type Alloc } from "@triad/core";',
+        "",
+        "function leafStep(x: u32): u32 {",
+        '  "use rt";',
+        "  return wrapAdd(wrapMul(x, x), x);",
+        "}",
+        "",
+        "function sumDown(n: u32): u32 {",
+        '  "use owned";',
+        "  if (n === u32(0)) return u32(0);",
+        "  return wrapAdd(leafStep(n), sumDown(n - u32(1)));",
+        "}",
+        "",
+        "export function driveLeaf(alloc: Alloc, n: u32): u32 {",
+        '  "use owned";',
+        "  const v = Vec.create<u32>(alloc, usize(4));",
+        "  v.push(sumDown(n));",
+        "  return v.get(usize(0));",
+        "}",
+        "",
+      ].join("\n"),
+    );
+
+    const lowered = lowerFileToIr(srcPath, {
+      session: getSession(),
+      tsconfigPath: join(pkgDir, "tsconfig.json"),
+    });
+    expect(lowered.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+    const ir = lowered.ir!;
+    const cSrc = emitNodeAddonC(ir, { trackAllocs: false });
+    const wasmBun = emitWasmBundle(ir, { trackAllocs: false });
+
+    for (const code of [cSrc, wasmBun.code]) {
+      const leafMatch = code.match(/static inline TRIAD_UNUSED uint32_t triad_fn_leafStep\([^)]*\) \{[\s\S]*?\n\}/);
+      expect(leafMatch, "leafStep emitted as static inline").not.toBeNull();
+      expect(leafMatch![0]).not.toContain("triad_current_sp()");
+      expect(leafMatch![0]).not.toContain("call_depth");
+      expect(leafMatch![0]).not.toContain("__triad_cleanup:");
+
+      const recMatch = code.match(/static TRIAD_UNUSED uint32_t triad_fn_sumDown\([^)]*\) \{[\s\S]*?\n\}/);
+      expect(recMatch, "recursive fn keeps stack guard").not.toBeNull();
+      expect(recMatch![0]).toContain("triad_current_sp()");
+      expect(recMatch![0]).toContain("ctx->call_depth++");
+
+      expect(code).toMatch(/static inline TRIAD_UNUSED void triad_vec_\d+_push\(/);
+      expect(code).toMatch(/static TRIAD_NOINLINE TRIAD_UNUSED void triad_vec_\d+_reserve\(/);
+      expect(code).toContain("TRIAD_UNLIKELY(v->len >= v->cap)");
+      expect(code).toMatch(/static inline TRIAD_UNUSED uint32_t triad_slice_\d+_get\(/);
+    }
+
+    const strictSrc = join(pkgDir, "strict.c");
+    const strictObj = join(pkgDir, "strict.o");
+    const strictWasm = join(pkgDir, "strict.wasm");
+    writeFileSync(strictSrc, wasmBun.code);
+    execFileSync(
+      "clang",
+      [...WASM_CFLAGS.filter((f) => f !== "-w"), "-O3", "-Wall", "-Wextra", "-Werror", "-c", strictSrc, "-o", strictObj],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+    execFileSync("wasm-ld", [...WASM_LDFLAGS, strictObj, "-o", strictWasm], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    const cacheC = join(pkgDir, "cache-c");
+    const cacheW = join(pkgDir, "cache-w");
+    const cO2 = buildNativeAddon(cSrc, { cacheDir: cacheC });
+    const cO3 = buildNativeAddon(cSrc, { cacheDir: cacheC, optimize: "O3" });
+    expect(cO3.hash).not.toBe(cO2.hash);
+
+    const wO2 = buildWasmBinary(wasmBun.code, { cacheDir: cacheW });
+    const wO3 = buildWasmBinary(wasmBun.code, { cacheDir: cacheW, optimize: "O3" });
+    expect(wO3.hash).not.toBe(wO2.hash);
+
+    const alloc = createHostAlloc();
+    const trap = (t: unknown) => {
+      throw new Error(JSON.stringify(t));
+    };
+    const cInst = loadNativeAddon(cO3.path).createInstance({ trap }) as unknown as {
+      driveLeaf: (a: unknown, n: number) => number;
+    };
+    const wInst = loadWasmModule(wO3.path, wasmBun.schema).createInstance({ trap }) as unknown as {
+      driveLeaf: (a: unknown, n: number) => number;
+    };
+    expect(cInst.driveLeaf(alloc, 10)).toBe(440);
+    expect(wInst.driveLeaf(alloc, 10)).toBe(440);
+  });
 });

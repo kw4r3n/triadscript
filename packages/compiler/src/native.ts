@@ -154,8 +154,8 @@ export interface BuildNativeOptions {
   readonly cPackages?: readonly string[];
   readonly extraCflags?: readonly string[];
   readonly extraLdflags?: readonly string[];
-  /** C compiler optimization level (`"O2"` default; `"O1"` for single-build mutation addons). */
-  readonly optimize?: "O1" | "O2";
+  /** C compiler optimization level (`"O2"` default; `"O1"` for mutation addons; `"O3"` for `--release` builds). */
+  readonly optimize?: "O1" | "O2" | "O3";
 }
 
 export interface BuildNativeResult {
@@ -241,9 +241,9 @@ function resolvePkgFlags(opts?: BuildNativeOptions): {
   return { cflags, ldflags };
 }
 
-function resolveBaseCflags(optimize?: "O1" | "O2"): readonly string[] {
-  if (optimize === "O1") {
-    return NATIVE_CFLAGS.map((f) => (f === "-O2" ? "-O1" : f));
+function resolveBaseCflags(optimize?: "O1" | "O2" | "O3"): readonly string[] {
+  if (optimize === "O1" || optimize === "O3") {
+    return NATIVE_CFLAGS.map((f) => (f === "-O2" ? `-${optimize}` : f));
   }
   return NATIVE_CFLAGS;
 }
