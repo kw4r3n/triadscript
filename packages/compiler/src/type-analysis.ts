@@ -720,6 +720,51 @@ function createTypeAnalyzer(host: TsProjectHost) {
     return visit(root);
   });
 
+  const isCoreResultVariantObject = (type: Type): boolean => {
+    if ((type.flags & TypeFlags.Object) === 0) return false;
+    const ownerSym = getOwnerSymbol(type);
+    if (!ownerSym || !ownerSym.declarations.some((d) => isTriadCorePath(d.path))) return false;
+    const kindProp = checker.getPropertyOfType(type, "kind");
+    if (!kindProp) return false;
+    const kindTy = safeGetTypeOfSymbol(kindProp);
+    if (!kindTy?.isStringLiteralType()) return false;
+    if (kindTy.value === "ok") {
+      return checker.getPropertyOfType(type, "value") !== undefined;
+    }
+    if (kindTy.value === "err") {
+      return checker.getPropertyOfType(type, "error") !== undefined;
+    }
+    return false;
+  };
+
+  /** Cached per-host predicate: true iff `type` is (or contains) `@triad/core` `Result<T, E>`. */
+  const isResultType = makeCachedTypePredicate((root, seen, cache) => {
+    const visit = (type: Type, depth = 0): boolean => {
+      if (depth > MAX_TYPE_WALK_DEPTH) return false;
+      if (isErrorType(type) || (type.flags & TypeFlags.Any) !== 0) return false;
+      const hit = cache.get(type.id);
+      if (hit !== undefined) return hit;
+      if (seen.has(type.id)) return false;
+      seen.add(type.id);
+      const next = (t: Type): boolean => visit(t, depth + 1);
+      if (isWrapperType(type)) {
+        const base = checker.getBaseConstraintOfType(type);
+        if (base) return next(base);
+        if (type.isConditionalType()) {
+          return next(type.getTrueType()) || next(type.getFalseType());
+        }
+        return false;
+      }
+      const aliasSym = type.getAliasSymbol();
+      if (aliasSym?.name === "Result" && isTopLevelCoreExport(host, aliasSym)) return true;
+      if (type.isUnionType() || type.isIntersectionType()) {
+        return (type.getTypes() ?? []).some(next);
+      }
+      return isCoreResultVariantObject(type);
+    };
+    return visit(root);
+  });
+
   const matchesTypeMask = (
     root: Type,
     mask: number,
@@ -1906,6 +1951,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
     getFunctionSignatureCapabilityType,
     isBuiltinPromiseSymbol,
     isPromiseType,
+    isResultType,
     isBooleanType,
     isSafeStrictEqualityPair,
     isAmbientGlobalSymbol,

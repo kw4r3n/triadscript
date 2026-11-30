@@ -217,7 +217,7 @@ export function checkLoadedSourceFileWithStrict(
   boundary.scanTopLevelStatements(sf.statements);
 
   const boolChecks: Node[] = [];
-  const promiseChecks: Node[] = [];
+  const discardedExprChecks: Node[] = [];
   const eqChecks: { bin: ts.BinaryExpression; op: "==" | "!=" }[] = [];
 
   const rtParamChecks: {
@@ -726,7 +726,7 @@ export function checkLoadedSourceFileWithStrict(
         const target = unwrapTrailingExpr(es.expression);
         if (!isAssignmentExpr(target)) {
           queueType(target);
-          promiseChecks.push(target);
+          discardedExprChecks.push(target);
         }
       }
     } else if (node.kind === SyntaxKind.BinaryExpression) {
@@ -757,7 +757,7 @@ export function checkLoadedSourceFileWithStrict(
         const discarded = unwrapTrailingExpr(bin.left);
         if (!isAssignmentExpr(discarded)) {
           queueType(discarded);
-          promiseChecks.push(discarded);
+          discardedExprChecks.push(discarded);
         }
       } else if (
         !nextInType &&
@@ -833,14 +833,14 @@ export function checkLoadedSourceFileWithStrict(
           const target = unwrapTrailingExpr(f.initializer);
           if (!isAssignmentExpr(target)) {
             queueType(target);
-            promiseChecks.push(target);
+            discardedExprChecks.push(target);
           }
         }
         if (f.incrementor) {
           const target = unwrapTrailingExpr(f.incrementor);
           if (!isAssignmentExpr(target)) {
             queueType(target);
-            promiseChecks.push(target);
+            discardedExprChecks.push(target);
           }
         }
       }
@@ -1181,12 +1181,21 @@ export function checkLoadedSourceFileWithStrict(
   }
 
   // E2002: Unawaited Promise / PromiseLike / subclass / intersection / comma-discarded statements.
-  for (const n of promiseChecks) {
+  // E2015: Unused Result<T, E> value in expression statements, comma LHS, or for init/incrementor.
+  for (const n of discardedExprChecks) {
     const t = typeOf(n);
-    if (t && ta.isPromiseType(t)) {
+    if (!t) continue;
+    if (ta.isPromiseType(t)) {
       emitNode("E2002", n, "Unawaited Promise statement; await it explicitly", {
         kind: "unawaited-promise",
       });
+    } else if (ta.isResultType(t)) {
+      emitNode(
+        "E2015",
+        n,
+        "Unused Result<T, E> value; handle it, return it, or discard explicitly with 'void expr'",
+        { kind: "unused-result" },
+      );
     }
   }
 

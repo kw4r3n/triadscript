@@ -287,8 +287,8 @@ test("t.js() try and tryAsync", async (t: Test) => {
   t.eq(js.try(() => 10 + 2), Result.ok(12));
   const errRes = js.try(() => { return decodeURIComponent("%"); });
   t.ok(errRes.kind === "err" && errRes.error.name === "URIError");
-  t.traps("T004", () => { js.try(() => { mustPos(0); }); });
-  t.traps("T006", () => { js.try(() => { panic("sync boom"); }); });
+  t.traps("T004", () => { void js.try(() => { mustPos(0); }); });
+  t.traps("T006", () => { void js.try(() => { panic("sync boom"); }); });
 
   const asyncErr = await js.tryAsync(async () => {
     await Promise.resolve();
@@ -296,10 +296,10 @@ test("t.js() try and tryAsync", async (t: Test) => {
   });
   t.ok(asyncErr.kind === "err" && asyncErr.error.name === "URIError");
   await t.trapsAsync("T006", async () => {
-    await js.tryAsync(async () => {
+    void (await js.tryAsync(async () => {
       await Promise.resolve();
       panic("async boom");
-    });
+    }));
   });
 });
 

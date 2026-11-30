@@ -172,6 +172,13 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     "'triad build --target=node --mode=app' and 'triad run' require the entry file to export a callable 'main' function accepting 0..1 parameters compatible with 'HostCaps' and returning 'void | number | Promise<void | number>'.",
     "Export 'export function main(host: HostCaps): number | void' (or 'async function main(...)') from the entry file.",
   ),
+  e(
+    "E2015",
+    "P2",
+    "Unused Result<T, E> value",
+    "A Result<T, E> value cannot be silently ignored in an expression statement, comma expression, or 'for' loop header; discarding errors or owned Result payloads hides failures and native drops.",
+    "Bind and inspect the Result ('if (res.kind === \"err\") ...'), return it, or discard explicitly with 'void expr' (no auto-fix).",
+  ),
 
   // P3 Ownership & Borrowing
   e(
