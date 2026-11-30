@@ -10,9 +10,9 @@
 2. **`strict`（`"use owned"`）**: 所有権・二級借用（`Ref<T>` / `Mut<T>`）・`Native & Copy` 要素による平坦レイアウトとスコープ終端の決定的 Drop を備えたネイティブ層。型付き IR を経由して **C（Node-API + C FFI）と Wasm のみ** にコンパイルします（JS エミュレーションなし）。
 3. **`rt`（`"use rt"`）**: `strict` から確保・解放・権限・再帰を除いたリアルタイム安全層。型付き IR 上の SMT 証明によりトラップゼロを静的に検証します。
 
-## 開発・CLI の実行（Stage 1–5B-1 実装済み）
+## 開発・CLI の実行（Stage 1–5C-1 実装済み）
 
-現在、Stage 1（`managed` ハイブリッド検査器・可変配列/タプル変性検査・契約/テスト変換ランタイム・`triad` CLI）、Stage 2（`strict`/`rt` 型付き IR・所有権・二級借用・平坦 Drop・本番 C Node-API & フリースタンディング Wasm バックエンド・`--backend=c|wasm|both` 差動検証）、Stage 3（`Arena.mark`/`rewind`・メモリ計測/予算・C FFI `*.c.d.ts` / `headercheck` / `Resource` / `cfn` / `TriadTrapBus`・`Ring<T>` / `Spawn` / `Port<S, R>`・`rtAudioKernel`・`triad build --target=node|browser --mode=lib`）、Stage 4（`t.forAll` プロパティテスト・`triad prove` SMT 静的検証・`triad build --release [--strict] [--no-cache] [--timeout]` 検査削除・`triad mutate [--fail-on-survived]` 変異テスト＋反例探索・`triad mcp` stdio JSON-RPC 2.0 サーバー）、Stage 4.5（モジュール境界・非サンドボックス方針の剪定整理）、Stage 5A（`@triad/std`・`@triad/std/node`・`Fake*`・`Js.try`/`tryAsync`・`u8` 一括バイト転送・`triad build --target=node --mode=app` / `triad run`・`examples/gzlog`）、および Stage 5B-1（`RtAudioBox` 解放統一・`HttpClient`/`Net`/`FakeNet`/`Url`・`@triad/std/browser`・`@triad/std/detmath` + 外部 `.ts` パッケージ汎用 1-TU 取込・`triad build --target=browser --mode=app`・`@triad/audio` / `@triad/audio/web`・`examples/web-synth`）が実装済みです（Stage 5C-1 確定設計は [docs/STAGE5-DESIGN.md](docs/STAGE5-DESIGN.md) を参照）。
+現在、Stage 1（`managed` ハイブリッド検査器・可変配列/タプル変性検査・契約/テスト変換ランタイム・`triad` CLI）、Stage 2（`strict`/`rt` 型付き IR・所有権・二級借用・平坦 Drop・本番 C Node-API & フリースタンディング Wasm バックエンド・`--backend=c|wasm|both` 差動検証）、Stage 3（`Arena.mark`/`rewind`・メモリ計測/予算・C FFI `*.c.d.ts` / `headercheck` / `Resource` / `cfn` / `TriadTrapBus`・`Ring<T>` / `Spawn` / `Port<S, R>`・`rtAudioKernel`・`triad build --target=node|browser --mode=lib`）、Stage 4（`t.forAll` プロパティテスト・`triad prove` SMT 静的検証・`triad build --release [--strict] [--no-cache] [--timeout]` 検査削除・`triad mutate [--fail-on-survived]` 変異テスト＋反例探索・`triad mcp` stdio JSON-RPC 2.0 サーバー）、Stage 4.5（モジュール境界・非サンドボックス方針の剪定整理）、Stage 5A（`@triad/std`・`@triad/std/node`・`Fake*`・`Js.try`/`tryAsync`・`u8` 一括バイト転送・`triad build --target=node --mode=app` / `triad run`・`examples/gzlog`）、Stage 5B-1（`RtAudioBox` 解放統一・`HttpClient`/`Net`/`FakeNet`/`Url`・`@triad/std/browser`・`@triad/std/detmath` + 外部 `.ts` パッケージ汎用 1-TU 取込・`triad build --target=browser --mode=app`・`@triad/audio` / `@triad/audio/web`・`examples/web-synth`）、および Stage 5C-1（`462aba9`: `strict`/`rt` `Option` の `T | undefined` 一本化・任意 `readonly` 文字列リテラル判別子の `taggedUnion`）が実装済みです。Stage 5B-2（`@triad/sdl`・`@triad/audio/sdl`・`@triad/display`・`examples/synth-pad`）の確定設計は [docs/STAGE5-DESIGN.md](docs/STAGE5-DESIGN.md) を参照してください。
 
 ```bash
 pnpm install
@@ -39,5 +39,5 @@ pnpm run triad -- mcp
 
 - [docs/DESIGN-v0.md](docs/DESIGN-v0.md) — `szigyr` v1 の棚卸し総括、TriadScript v0 の設計方針・アーキテクチャ・資産移植台帳・ロードマップ
 - [docs/REFACTOR-PLAN.md](docs/REFACTOR-PLAN.md) — Stage 4.5 剪定・バグ修正・構造統合計画（完了済み）
-- [docs/STAGE5-DESIGN.md](docs/STAGE5-DESIGN.md) — Stage 5（`@triad/std`・`triad run` / `--mode=app`・`szigyr` 遺産棚卸し）詳細設計
+- [docs/STAGE5-DESIGN.md](docs/STAGE5-DESIGN.md) — Stage 5（`@triad/std`・`triad run` / `--mode=app`・`@triad/audio` / `@triad/display` / `@triad/sdl`・`szigyr` 遺産棚卸し）詳細設計
 - [AGENTS.md](AGENTS.md) — 開発時の不変ガードレールと設計原則
