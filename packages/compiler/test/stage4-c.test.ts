@@ -1137,13 +1137,15 @@ test("broken", (t) => { t.eq(f(1), 999); });
   test("regressions: managed owned-move/close non-deletion, hanging async wall-timeout listener cleanup, and t.forAll timeout", async () => {
     const dir = makeTempDir("triad-4c-reg1-");
 
-    // 1. Managed owned-handle consumption (`consumeV(v)`) & `Port.close()` must NOT get `delete-stmt`,
-    //    while borrowing (`bumpFirst(v)`) still gets `delete-stmt`.
+    // 1. Managed owned-handle consumption (`consumeV(v)`, `consumeOwnedStruct(box)`) & `Port.close()` must NOT get `delete-stmt`,
+    //    while borrowing (`bump0(v)`, `bumpBox(box)`) still gets `delete-stmt`.
     const ownFile = join(dir, "own-managed.ts");
     writeFileSync(
       ownFile,
       `
-import { test, i32, usize, Vec, createFakeSpawn, type Alloc, type Spawn, type i32 as I32, type Mut, type Slice, type Port } from "@triad/core";
+import { test, i32, usize, Vec, OwnedStruct, createFakeSpawn, type Alloc, type Spawn, type i32 as I32, type Mut, type Slice, type Port } from "@triad/core";
+
+type BoxRec = OwnedStruct<{ a: I32; b: I32 }>;
 
 function makeV(alloc: Alloc): Vec<I32> {
   "use owned";
@@ -1162,6 +1164,21 @@ function bump0(s: Mut<Slice<I32>>): void {
   }
 }
 
+function makeBox(a: I32, b: I32): BoxRec {
+  "use owned";
+  return OwnedStruct.create({ a, b });
+}
+
+function bumpBox(b: Mut<BoxRec>): void {
+  "use rt";
+  b.a = b.a + i32(1);
+}
+
+function consumeOwnedStruct(b: BoxRec): void {
+  "use owned";
+  const _s: I32 = b.a + b.b;
+}
+
 async function echoWorker(p: Port<number, number>): Promise<void> {
   const x = await p.recv();
   if (x !== undefined) p.send(x);
@@ -1174,6 +1191,13 @@ export function dropViaCall(alloc: Alloc, x: number): number {
   return x + 1;
 }
 
+export function dropBoxViaCall(x: number): number {
+  const box = makeBox(i32(1), i32(2));
+  bumpBox(box);
+  consumeOwnedStruct(box);
+  return x + 1;
+}
+
 export function closePortFn(sp: Spawn): number {
   const p = sp.isolate(echoWorker);
   p.close();
@@ -1182,6 +1206,7 @@ export function closePortFn(sp: Spawn): number {
 
 test("owned managed", async (t) => {
   t.eq(dropViaCall(t.alloc(), 5), 6);
+  t.eq(dropBoxViaCall(5), 6);
   const fake = createFakeSpawn();
   t.eq(closePortFn(fake), 1);
   await fake.stop();
@@ -1200,6 +1225,16 @@ test("owned managed", async (t) => {
         (m) => m.fn === "dropViaCall" && m.op === "delete-stmt" && m.range.start.line === ownLineOf("consumeV(v);"),
       ),
     ).toBe(false);
+    expect(
+      ownRes.mutants.some(
+        (m) => m.fn === "dropBoxViaCall" && m.op === "delete-stmt" && m.range.start.line === ownLineOf("consumeOwnedStruct(box);"),
+      ),
+    ).toBe(false);
+    expect(
+      ownRes.mutants.some(
+        (m) => m.fn === "dropBoxViaCall" && m.op === "delete-stmt" && m.range.start.line === ownLineOf("bumpBox(box);"),
+      ),
+    ).toBe(true);
     expect(
       ownRes.mutants.some(
         (m) => m.fn === "closePortFn" && m.op === "delete-stmt" && m.range.start.line === ownLineOf("p.close();"),
@@ -1995,5 +2030,132 @@ test("slow-killer", (t) => {
     expect(plusMut).toBeDefined();
     expect(plusMut!.status).toBe("killed");
     expect(plusMut!.killedBy).toBe("slow-killer");
+  }, 45_000);
+
+  test("regression #7: cross-file same-name strict borrow vs managed consume, user-defined Pool non-suppression, and static/instance method cache separation", async () => {
+    const dir = makeTempDir("triad-4c-reg7-");
+
+    // 1. Same-name cross-file/cross-layer functions (`strict` borrow vs `managed` consume)
+    //    plus user-defined `class Pool` (must NOT be misclassified as `@triad/core` `Pool`).
+    const strictLib = join(dir, "strict-borrow.ts");
+    const appFile = join(dir, "cross-layer-same-name.ts");
+    writeFileSync(
+      strictLib,
+      `import { i32, usize, type i32 as I32, type Mut, type Slice } from "@triad/core";
+
+export function touch(s: Mut<Slice<I32>>): void {
+  "use rt";
+  if (s.length > usize(0)) {
+    s.set(usize(0), s.get(usize(0)) + i32(1));
+  }
+}
+`,
+      "utf8",
+    );
+    writeFileSync(
+      appFile,
+      `import { test, i32, usize, Vec, type Alloc, type i32 as I32 } from "@triad/core";
+import { touch as strictTouch } from "./strict-borrow.ts";
+
+function makeV(alloc: Alloc): Vec<I32> {
+  "use owned";
+  return Vec.filled<I32>(alloc, usize(2), i32(5));
+}
+
+// Same bare name \`touch\` as strict-borrow.ts, but managed & consumes \`v\`.
+function touch(v: Vec<I32>): void {
+  v.dispose();
+}
+
+export function useBoth(alloc: Alloc, x: number): number {
+  const v = makeV(alloc);
+  strictTouch(v);
+  touch(v);
+  return x + 1;
+}
+
+class Pool {
+  n = 0;
+}
+
+function bumpUserPool(p: Pool): void {
+  p.n += 1;
+}
+
+export function useUserPool(): number {
+  const p = new Pool();
+  bumpUserPool(p);
+  return p.n;
+}
+
+test("cross-layer same-name and user Pool", (t) => {
+  t.eq(useBoth(t.alloc(), 3), 4);
+  t.eq(useUserPool(), 1);
+  t.eq(t.allocStats().liveAllocs, 0);
+});
+`,
+      "utf8",
+    );
+    const crossRes = await mutateFile(appFile, { session: getSession(), cache: false });
+    expect(crossRes.diagnostics).toEqual([]);
+    expect(crossRes.baselineFailure).toBeUndefined();
+    const appLines = readFileSync(appFile, "utf8").split("\n");
+    const appLineOf = (needle: string): number => appLines.findIndex((l) => l.includes(needle)) + 1;
+    // Local managed consuming `touch(v);` must NOT get `delete-stmt` (would leak native Vec).
+    expect(
+      crossRes.mutants.some(
+        (m) => m.fn === "useBoth" && m.op === "delete-stmt" && m.range.start.line === appLineOf("touch(v);"),
+      ),
+    ).toBe(false);
+    // Aliased strict borrowing `strictTouch(v);` STILL gets `delete-stmt`.
+    expect(
+      crossRes.mutants.some(
+        (m) => m.fn === "useBoth" && m.op === "delete-stmt" && m.range.start.line === appLineOf("strictTouch(v);"),
+      ),
+    ).toBe(true);
+    // User-defined `class Pool` is NOT a `@triad/core` owned handle, so `bumpUserPool(p);` gets `delete-stmt` and is killed.
+    const userPoolDel = crossRes.mutants.find(
+      (m) => m.fn === "useUserPool" && m.op === "delete-stmt" && m.range.start.line === appLineOf("bumpUserPool(p);"),
+    );
+    expect(userPoolDel).toBeDefined();
+    expect(userPoolDel!.status).toBe("killed");
+
+    // 2. Static vs instance methods with the same name use distinct labels & cache keys.
+    const dualFile = join(dir, "static-vs-instance.ts");
+    const dualCache = join(dir, ".triad-cache", "dual-mutate.json");
+    writeFileSync(
+      dualFile,
+      `import { test } from "@triad/core";
+
+export class Dual {
+  base = 10;
+  static calc(x: number): number {
+    return x + 1;
+  }
+  calc(x: number): number {
+    return x + this.base;
+  }
+}
+
+test("dual static and instance", (t) => {
+  t.eq(Dual.calc(4), 5);
+  t.eq(new Dual().calc(4), 14);
+});
+`,
+      "utf8",
+    );
+    const d1 = await mutateFile(dualFile, { session: getSession(), cacheFile: dualCache });
+    expect(d1.diagnostics).toEqual([]);
+    expect(d1.baselineFailure).toBeUndefined();
+    expect(d1.summary.cached).toBe(0);
+    expect(d1.mutants.some((m) => m.fn === "Dual.static.calc")).toBe(true);
+    expect(d1.mutants.some((m) => m.fn === "Dual.calc")).toBe(true);
+    const cacheKeys = Object.keys(JSON.parse(readFileSync(dualCache, "utf8")) as Record<string, unknown>);
+    expect(cacheKeys.some((k) => k.endsWith("::Dual.static.calc"))).toBe(true);
+    expect(cacheKeys.some((k) => k.endsWith("::Dual.calc"))).toBe(true);
+
+    const d2 = await mutateFile(dualFile, { session: getSession(), cacheFile: dualCache });
+    expect(d2.diagnostics).toEqual([]);
+    expect(d2.summary.cached).toBe(d2.mutants.length);
   }, 45_000);
 });

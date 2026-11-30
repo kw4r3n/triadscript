@@ -1261,7 +1261,6 @@ export function emitManagedJs(
       host,
       ta,
       mutateOpt,
-      ...(nativeBridge ? { nativeFns: nativeBridge.ir.fns } : {}),
       strictTopFns,
       droppedStmts,
       droppedTestStmts,
@@ -1718,6 +1717,7 @@ export function emitManagedJs(
         if (body.trimStart().startsWith("(")) {
           return preserveNewlines(origText, `;${body}`);
         }
+        return body;
       }
     }
     if (n.kind === SyntaxKind.ForStatement) {

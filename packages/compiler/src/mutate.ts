@@ -725,7 +725,8 @@ function discoverMutateTargets(params: {
               ? (md.name as ts.PrivateIdentifier).text
               : getStaticPropName(md.name);
           if (!mName) continue;
-          const label = `${clsName}.${mName}`;
+          const isStatic = !!md.modifiers?.some((m) => m.kind === SyntaxKind.StaticKeyword);
+          const label = isStatic ? `${clsName}.static.${mName}` : `${clsName}.${mName}`;
           const isTestHelper = md.parameters.some((p) => {
             const pt = host.getTypeAtLocation(p);
             return pt !== undefined && ta.isTriadTestType(pt);
@@ -964,7 +965,7 @@ function createTargetCacheHasher(params: {
   readonly session: TsHostSession;
   readonly dispFile: (canonPath: string) => string;
   readonly strictDeclByKey: ReadonlyMap<string, StrictDeclEntry>;
-  readonly baselineTests: readonly BaselineTest[];
+  readonly testsByMutantId: ReadonlyMap<number, readonly BaselineTest[]>;
 }) {
   const {
     opts,
@@ -977,7 +978,7 @@ function createTargetCacheHasher(params: {
     session,
     dispFile,
     strictDeclByKey,
-    baselineTests,
+    testsByMutantId,
   } = params;
   const irFnByName = new Map<string, IrFn>(ir.fns.map((f) => [f.name, f]));
   const irCallsByName = new Map<string, Set<string>>();
@@ -1338,7 +1339,7 @@ function createTargetCacheHasher(params: {
       }
     }
     for (const m of fnMutants) {
-      const reachedCount = baselineTests.filter((bt) => bt.reachedMutants.has(m.id)).length;
+      const reachedCount = testsByMutantId.get(m.id)?.length ?? 0;
       h.update("\0M\0")
         .update(m.op)
         .update(":")
@@ -1374,7 +1375,7 @@ function collectMutateReports(params: {
   readonly skippedTests: readonly string[];
   readonly mutantsByFnId: ReadonlyMap<number, IrMutantSpec[]>;
   readonly targetsById: ReadonlyMap<number, TargetInfo>;
-  readonly baselineTests: readonly BaselineTest[];
+  readonly testsByMutantId: ReadonlyMap<number, readonly BaselineTest[]>;
   readonly cachedByFnId: ReadonlyMap<number, readonly CachedMutantEntry[]>;
   readonly cacheKeyByFnId: ReadonlyMap<number, string>;
   readonly resultsByFnId: ReadonlyMap<number, MutateWorkerTargetResult>;
@@ -1389,7 +1390,7 @@ function collectMutateReports(params: {
     skippedTests,
     mutantsByFnId,
     targetsById,
-    baselineTests,
+    testsByMutantId,
     cachedByFnId,
     cacheKeyByFnId,
     resultsByFnId,
@@ -1416,7 +1417,7 @@ function collectMutateReports(params: {
       for (let i = 0; i < fnMutants.length; i++) {
         const m = fnMutants[i]!;
         const c = cachedMutants[i]!;
-        const isUnreached = !baselineTests.some((bt) => bt.reachedMutants.has(m.id));
+        const isUnreached = (testsByMutantId.get(m.id)?.length ?? 0) === 0;
         if (c.status === "killed") killed++;
         else if (c.status === "timeout") timeout++;
         else {
@@ -1627,6 +1628,54 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
           reachedMutants: new Set<number>(t.reachedMutants),
         }));
 
+        const mutantsByFnId = new Map<number, IrMutantSpec[]>();
+        const fnIdByMutantId = new Map<number, number>();
+        for (const m of allMutants) {
+          fnIdByMutantId.set(m.id, m.fnId);
+          let list = mutantsByFnId.get(m.fnId);
+          if (!list) {
+            list = [];
+            mutantsByFnId.set(m.fnId, list);
+          }
+          list.push(m);
+        }
+
+        const testsByFnId = new Map<number, BaselineTest[]>();
+        const testsByMutantId = new Map<number, BaselineTest[]>();
+        const sortedBaselineTests = [...baselineTests].sort((a, b) => a.durationMs - b.durationMs);
+        for (const bt of sortedBaselineTests) {
+          for (const fnId of bt.reachedFns) {
+            let list = testsByFnId.get(fnId);
+            if (!list) {
+              list = [];
+              testsByFnId.set(fnId, list);
+            }
+            list.push(bt);
+          }
+          let extraFnIds: Set<number> | undefined;
+          for (const mid of bt.reachedMutants) {
+            let mList = testsByMutantId.get(mid);
+            if (!mList) {
+              mList = [];
+              testsByMutantId.set(mid, mList);
+            }
+            mList.push(bt);
+            const mFnId = fnIdByMutantId.get(mid);
+            if (mFnId !== undefined && !bt.reachedFns.has(mFnId)) {
+              if (!extraFnIds) extraFnIds = new Set<number>();
+              if (!extraFnIds.has(mFnId)) {
+                extraFnIds.add(mFnId);
+                let list = testsByFnId.get(mFnId);
+                if (!list) {
+                  list = [];
+                  testsByFnId.set(mFnId, list);
+                }
+                list.push(bt);
+              }
+            }
+          }
+        }
+
         const useCache = opts?.cache !== false;
         const cacheFile = opts?.cacheFile ?? resolve(DEFAULT_CACHE_DIR, "mutate.json");
         const cacheStore: MutateCacheStore = useCache ? readJsonCache<MutateCacheEntry>(cacheFile) : {};
@@ -1641,18 +1690,8 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
           session,
           dispFile,
           strictDeclByKey,
-          baselineTests,
+          testsByMutantId,
         });
-
-        const mutantsByFnId = new Map<number, IrMutantSpec[]>();
-        for (const m of allMutants) {
-          let list = mutantsByFnId.get(m.fnId);
-          if (!list) {
-            list = [];
-            mutantsByFnId.set(m.fnId, list);
-          }
-          list.push(m);
-        }
 
         const cachedByFnId = new Map<number, readonly CachedMutantEntry[]>();
         const cacheKeyByFnId = new Map<number, string>();
@@ -1660,9 +1699,7 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
         for (const [fnId, fnMutants] of mutantsByFnId) {
           const target = targetsById.get(fnId);
           if (!target) continue;
-          const reachingFnTests = baselineTests.filter(
-            (bt) => bt.reachedFns.has(fnId) || fnMutants.some((m) => bt.reachedMutants.has(m.id)),
-          );
+          const reachingFnTests = testsByFnId.get(fnId) ?? [];
           const cacheId = `${target.file}::${target.name}`;
           const cacheKey = useCache ? computeTargetCacheKey(target, fnMutants, reachingFnTests) : "";
           cacheKeyByFnId.set(fnId, cacheKey);
@@ -1692,10 +1729,11 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
             mutants: fnMutants.map((m) => ({
               id: m.id,
               isDeleteStmt: m.isDeleteStmt,
-              reaching: baselineTests
-                .filter((bt) => bt.reachedMutants.has(m.id))
-                .sort((a, b) => a.durationMs - b.durationMs)
-                .map((bt) => ({ index: bt.index, durationMs: bt.durationMs, steps: bt.steps })),
+              reaching: (testsByMutantId.get(m.id) ?? []).map((bt) => ({
+                index: bt.index,
+                durationMs: bt.durationMs,
+                steps: bt.steps,
+              })),
             })),
           });
         }
@@ -1722,7 +1760,7 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
           skippedTests,
           mutantsByFnId,
           targetsById,
-          baselineTests,
+          testsByMutantId,
           cachedByFnId,
           cacheKeyByFnId,
           resultsByFnId,

@@ -2,10 +2,13 @@
 // Module boundary: must never import test-runner|emit-c-|native|wasm|overlay|ir-lower|node:fs|node:module|node:os.
 import {
   FUNCTION_LIKE_SCOPE_KINDS,
+  borrowModeFromTypeNode,
+  isTopLevelCoreExport,
+  nonThisParams,
   rangeOfNode,
   unwrapParens,
 } from "./ast-utils.ts";
-import type { IrFn, IrMutantSpec, IrRange } from "./ir.ts";
+import type { IrMutantSpec, IrRange } from "./ir.ts";
 import {
   SyntaxKind,
   TypeFlags,
@@ -279,46 +282,6 @@ function unwrapDirectLitTarget(node: Node): Node {
   return cur;
 }
 
-const NATIVE_OWNED_NAMES = new Set([
-  "Vec",
-  "Pool",
-  "Arena",
-  "OwnedStruct",
-  "RingTx",
-  "RingRx",
-  "CHandle",
-  "Resource",
-  "Port",
-  "Ptr",
-  "RtAudioBox",
-]);
-
-function isNativeOwnedType(host: TsProjectHost, ta: TypeAnalyzer, t: Type | undefined, seen = new Set<number>()): boolean {
-  if (!t || seen.has(t.id)) return false;
-  seen.add(t.id);
-  if (t.isUnionType() || t.isIntersectionType()) {
-    return (t.getTypes() ?? []).some((m) => isNativeOwnedType(host, ta, m, seen));
-  }
-  const sym = ta.getOwnerSymbol(t);
-  if (sym !== undefined && NATIVE_OWNED_NAMES.has(sym.name)) return true;
-  const aliasSym = t.getAliasSymbol();
-  if (aliasSym?.name === "Result") {
-    return t.getAliasTypeArguments().some((a) => isNativeOwnedType(host, ta, a, seen));
-  }
-  if ((t.flags & TypeFlags.Object) !== 0) {
-    const kindProp = host.getPropertyOfType(t, "kind");
-    if (kindProp) {
-      const kindTy = host.getDeclaredSymbolType(kindProp);
-      if (kindTy?.isStringLiteralType() && (kindTy.value === "ok" || kindTy.value === "err")) {
-        const payloadProp = host.getPropertyOfType(t, kindTy.value === "ok" ? "value" : "error");
-        const payloadTy = payloadProp ? host.getDeclaredSymbolType(payloadProp) : undefined;
-        if (isNativeOwnedType(host, ta, payloadTy, seen)) return true;
-      }
-    }
-  }
-  return false;
-}
-
 // shortcut: non-recursive direct tag check (`s.kind === "a"` / `!(s.kind === "a")`); alias consts and nested compound guards rely on expression-level type checks rather than alias/recursive tracking.
 function pushDirectDiscObjs(expr: Node, out: Node[]): void {
   let inner = unwrapParens(expr);
@@ -355,7 +318,6 @@ export function collectManagedMutationPlan(params: {
   readonly host: TsProjectHost;
   readonly ta: TypeAnalyzer;
   readonly mutateOpt: EmitManagedMutateOptions;
-  readonly nativeFns?: readonly IrFn[];
   readonly strictTopFns: ReadonlySet<ts.FunctionDeclaration>;
   readonly droppedStmts: ReadonlySet<Node>;
   readonly droppedTestStmts: ReadonlySet<Node>;
@@ -371,7 +333,6 @@ export function collectManagedMutationPlan(params: {
     host,
     ta,
     mutateOpt,
-    nativeFns,
     strictTopFns,
     droppedStmts,
     droppedTestStmts,
@@ -393,24 +354,63 @@ export function collectManagedMutationPlan(params: {
   const mutCondWraps = new Map<Node, number>();
   const mutStmtDeletes = new Map<ts.ExpressionStatement, number>();
 
-  // Map strict/rt function names to per-parameter borrow flags (conservatively false if any overload/same-name fn moves).
-  const strictParamIsBorrow = new Map<string, boolean[]>();
-  if (nativeFns) {
-    for (const fn of nativeFns) {
-      const flags = fn.params.map((p) => p.ty.k === "ref" || p.ty.k === "mut");
-      for (const key of [fn.sourceName, fn.name]) {
-        const prev = strictParamIsBorrow.get(key);
-        if (!prev) {
-          strictParamIsBorrow.set(key, [...flags]);
-        } else {
-          const len = Math.max(prev.length, flags.length);
-          for (let i = 0; i < len; i++) {
-            prev[i] = Boolean(prev[i]) && Boolean(flags[i]);
-          }
-        }
+  const isCorePortOrPtr = host.makeCachedTypePredicate((root, seen, cache) => {
+    const check = (t: Type): boolean => {
+      const hit = cache.get(t.id);
+      if (hit !== undefined) return hit;
+      if ((t.flags & (TypeFlags.Object | TypeFlags.UnionOrIntersection)) === 0 || seen.has(t.id)) {
+        return false;
       }
+      seen.add(t.id);
+      const sym = ta.getOwnerSymbol(t);
+      if (
+        sym &&
+        (sym.name === "Port" || sym.name === "Ptr" || sym.name === "Resource") &&
+        isTopLevelCoreExport(host, sym)
+      ) {
+        return true;
+      }
+      if (t.isUnionType() || t.isIntersectionType()) {
+        return (t.getTypes() ?? []).some(check);
+      }
+      if (ta.isResultType(t)) {
+        const args = t.getAliasTypeArguments();
+        if (args.length > 0) return args.some(check);
+        const prop = host.getPropertyOfType(t, "value") ?? host.getPropertyOfType(t, "error");
+        const payload = prop ? host.getDeclaredSymbolType(prop) : undefined;
+        return payload !== undefined && check(payload);
+      }
+      return false;
+    };
+    return check(root);
+  });
+
+  const isOwnedMutateType = (t: Type | undefined): boolean =>
+    t !== undefined && (ta.isManagedOwnedType(t) || ta.isResourceType(t) || isCorePortOrPtr(t));
+
+  const callSigParamsCache = new Map<Node, readonly ts.ParameterDeclaration[] | null>();
+  const isCallArgBorrowed = (
+    call: ts.CallExpression | ts.NewExpression,
+    argIndex: number,
+  ): boolean => {
+    const args = call.arguments ?? [];
+    for (let i = 0; i <= argIndex; i++) {
+      if (args[i]?.kind === SyntaxKind.SpreadElement) return false;
     }
-  }
+    let sigParams = callSigParamsCache.get(call);
+    if (sigParams === undefined) {
+      const decl = host.checker.getResolvedSignature(call)?.declaration?.resolve();
+      sigParams =
+        decl && "parameters" in decl
+          ? nonThisParams((decl as ts.SignatureDeclaration).parameters)
+          : null;
+      callSigParamsCache.set(call, sigParams);
+    }
+    if (!sigParams) return false;
+    const param = sigParams[argIndex];
+    if (!param || param.dotDotDotToken) return false;
+    return borrowModeFromTypeNode(host, param.type) !== undefined;
+  };
 
   // 1. Collect step-fuel locations across the whole managed file (skipping strict/rt & dropped tests).
   const testCallbackNodes = new Set<Node>();
@@ -534,7 +534,11 @@ export function collectManagedMutationPlan(params: {
         readonly stmt: ts.ExpressionStatement;
         readonly exprNode: Node;
         readonly lhsNode?: Node;
-        readonly ownedCheckNodes: readonly Node[];
+        readonly ownedChecks: readonly {
+          readonly node: Node;
+          readonly call?: ts.CallExpression | ts.NewExpression;
+          readonly argIndex?: number;
+        }[];
       };
 
   const rawCands: RawCand[] = [];
@@ -682,29 +686,30 @@ export function collectManagedMutationPlan(params: {
             }
           }
           if (!skipDel) {
-            const ownedCheckNodes: Node[] = [];
+            const ownedChecks: {
+              readonly node: Node;
+              readonly call?: ts.CallExpression | ts.NewExpression;
+              readonly argIndex?: number;
+            }[] = [];
             const collectOwnedChecks = (node: Node): void => {
               if (JS_TYPE_ONLY_KINDS.has(node.kind) || FUNCTION_LIKE_SCOPE_KINDS.has(node.kind)) return;
               if (node.kind === SyntaxKind.CallExpression || node.kind === SyntaxKind.NewExpression) {
                 const ce = node as ts.CallExpression | ts.NewExpression;
                 const callee = unwrapParens(ce.expression);
-                let borrowFlags: readonly boolean[] | undefined;
-                if (node.kind === SyntaxKind.CallExpression) {
-                  if (callee.kind === SyntaxKind.Identifier) {
-                    borrowFlags = strictParamIsBorrow.get((callee as ts.Identifier).text);
-                  } else if (callee.kind === SyntaxKind.PropertyAccessExpression) {
-                    const pa = callee as ts.PropertyAccessExpression;
-                    if (pa.name.text === "close") {
-                      ownedCheckNodes.push(pa.expression);
-                      qType(pa.expression);
-                    }
+                if (
+                  node.kind === SyntaxKind.CallExpression &&
+                  callee.kind === SyntaxKind.PropertyAccessExpression
+                ) {
+                  const pa = callee as ts.PropertyAccessExpression;
+                  if (pa.name.text === "close") {
+                    ownedChecks.push({ node: pa.expression });
+                    qType(pa.expression);
                   }
                 }
                 const args = ce.arguments ?? [];
                 for (let ai = 0; ai < args.length; ai++) {
-                  if (borrowFlags?.[ai] === true) continue;
                   const arg = args[ai]!;
-                  ownedCheckNodes.push(arg);
+                  ownedChecks.push({ node: arg, call: ce, argIndex: ai });
                   qType(arg);
                 }
               }
@@ -718,7 +723,7 @@ export function collectManagedMutationPlan(params: {
               stmt: es,
               exprNode: expr,
               ...(lhsNode ? { lhsNode } : {}),
-              ownedCheckNodes,
+              ownedChecks,
             });
           }
         }
@@ -1052,18 +1057,26 @@ export function collectManagedMutationPlan(params: {
       }
       case "del": {
         const et = typeByNode.get(c.exprNode);
-        if (et && ((et.flags & TypeFlags.Never) !== 0 || isNativeOwnedType(host, ta, et))) break;
+        if (et && ((et.flags & TypeFlags.Never) !== 0 || isOwnedMutateType(et))) break;
         if (c.lhsNode) {
           const lt = typeByNode.get(c.lhsNode);
           if (
             isUnionOrNullishJsType(lt) ||
-            isNativeOwnedType(host, ta, lt) ||
+            isOwnedMutateType(lt) ||
             (lt && ta.hasCapabilityMarker(lt))
           ) {
             break;
           }
         }
-        if (c.ownedCheckNodes.some((node) => isNativeOwnedType(host, ta, typeByNode.get(node)))) break;
+        if (
+          c.ownedChecks.some(
+            (chk) =>
+              isOwnedMutateType(typeByNode.get(chk.node)) &&
+              !(chk.call !== undefined && isCallArgBorrowed(chk.call, chk.argIndex!)),
+          )
+        ) {
+          break;
+        }
         const id = addManagedMutant(c.target, "delete-stmt", rangeOfNode(sf, c.stmt), true);
         if (id !== undefined) {
           mutStmtDeletes.set(c.stmt, id);

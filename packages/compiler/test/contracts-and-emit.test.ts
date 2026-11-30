@@ -1279,4 +1279,94 @@ test("for-in, for-await, super ensures, getter ensures", async (t: Test) => {
     expect(deepEq(new Float64Array(nanBuf1), new Float64Array(nanBuf2))).toBe(true);
     expect(deepEq(nanBuf1, nanBuf2)).toBe(false);
   });
+
+  test("regression #6: emitManagedJs renders deeply nested ExpressionStatement callbacks in linear time while preserving ASI guard", async () => {
+    const dir = makeTempDir("triad-reg-6-");
+
+    // 1. Deeply nested ExpressionStatement callbacks with a dirty inner node must render in O(d), not O(2^d).
+    const depth = 26;
+    const deepFile = join(dir, "deep-nested.ts");
+    const open = Array.from({ length: depth }, () => "wrap(() => {").join("\n");
+    const close = Array.from({ length: depth }, () => "});").join("\n");
+    writeFileSync(
+      deepFile,
+      `import { panic } from "@triad/core";
+function wrap(fn: () => void): void { fn(); }
+export function deepNested(trigger: boolean): number {
+${open}
+if (trigger) panic("deep-boom");
+${close}
+return 42;
+}
+`,
+    );
+
+    // 2. ASI guard still inserts leading `;` when a rewritten ExpressionStatement begins with `(`.
+    //    Without `;`, `let out = a\n(out = ...)` would parse as `a(out = ...)` and throw TypeError.
+    const asiFile = join(dir, "asi-guard.ts");
+    writeFileSync(
+      asiFile,
+      `export function asiGuard(a: number): number {
+  let out = a
+  out += 2, out = out + 1
+  return out
+}
+`,
+    );
+    const mutStubPath = join(dir, "mut-stub.mjs");
+    writeFileSync(
+      mutStubPath,
+      `export const fn = () => {};
+export const step = () => {};
+export const hit = () => false;
+export const add = (_id, a, b) => a + b;
+export const lit = (_id, v) => v;
+`,
+    );
+
+    const session = createTsSession(dir);
+    try {
+      const opened = session.openForFiles([deepFile, asiFile]);
+
+      const t0 = performance.now();
+      const emDeep = emitManagedJs(opened.hostsByFile.get(deepFile)!, deepFile, {
+        includeTests: false,
+        sourcemap: false,
+      });
+      const elapsedMs = performance.now() - t0;
+      expect(elapsedMs).toBeLessThan(5_000);
+
+      const deepMjs = join(dir, "deep-nested.mjs");
+      writeFileSync(deepMjs, emDeep.code, "utf8");
+      const deepMod = (await import(pathToFileURL(deepMjs).href)) as {
+        deepNested: (trigger: boolean) => number;
+      };
+      expect(deepMod.deepNested(false)).toBe(42);
+      expect(() => deepMod.deepNested(true)).toThrow(/T006/);
+
+      const asiHost = opened.hostsByFile.get(asiFile)!;
+      const asiSf = asiHost.getSourceFile(asiFile)!;
+      const asiFn = asiSf.statements[0]!;
+      const emAsi = emitManagedJs(asiHost, asiFile, {
+        includeTests: false,
+        sourcemap: false,
+        mutate: {
+          runtimeSpecifier: pathToFileURL(mutStubPath).href,
+          targets: new Map([[asiFn, { id: 1, name: "asiGuard", sourceName: "asiGuard" }]]),
+          isSuppressed: (_f, _l, op) => op === "delete-stmt",
+          mutants: [],
+        },
+      });
+      expect(emAsi.code).not.toContain("a(out");
+
+      const asiMjs = join(dir, "asi-guard.mjs");
+      writeFileSync(asiMjs, emAsi.code, "utf8");
+      const asiMod = (await import(pathToFileURL(asiMjs).href)) as {
+        asiGuard: (a: number) => number;
+      };
+      expect(asiMod.asiGuard(3)).toBe(6);
+    } finally {
+      session.close();
+    }
+  });
 });
