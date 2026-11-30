@@ -23,7 +23,7 @@ export const RING_HDR_BYTES = 192;
 /** Byte size of `triad_arena_meta` header preceding bump-allocated Arena storage. */
 export const TRIAD_ARENA_HEADER_SIZE = 144;
 
-export type HandleKind =
+type HandleKind =
   | "vec"
   | "slice"
   | "pool"
@@ -35,31 +35,30 @@ export type HandleKind =
 
 export type WasmHandleKind = Exclude<HandleKind, "chandle">;
 
-export interface HandleKindMeta {
+interface HandleKindMeta {
   readonly kind: HandleKind;
   readonly kindEnum: string;
-  readonly cEnumValue: number;
   readonly label: string;
 }
 
-export const HANDLE_KIND_META: Readonly<Record<HandleKind, HandleKindMeta>> = {
-  vec: { kind: "vec", kindEnum: "TRIAD_HK_VEC", cEnumValue: 1, label: "TriadVec" },
-  slice: { kind: "slice", kindEnum: "TRIAD_HK_SLICE", cEnumValue: 2, label: "TriadSlice" },
-  pool: { kind: "pool", kindEnum: "TRIAD_HK_POOL", cEnumValue: 3, label: "TriadPool" },
-  arena: { kind: "arena", kindEnum: "TRIAD_HK_ARENA", cEnumValue: 4, label: "TriadArena" },
-  ownedStruct: { kind: "ownedStruct", kindEnum: "TRIAD_HK_OWNED_STRUCT", cEnumValue: 5, label: "TriadOwnedStruct" },
-  chandle: { kind: "chandle", kindEnum: "TRIAD_HK_CHANDLE", cEnumValue: 6, label: "TriadCHandle" },
-  ringTx: { kind: "ringTx", kindEnum: "TRIAD_HK_RING_TX", cEnumValue: 7, label: "TriadRingTx" },
-  ringRx: { kind: "ringRx", kindEnum: "TRIAD_HK_RING_RX", cEnumValue: 8, label: "TriadRingRx" },
+const HANDLE_KIND_META: Readonly<Record<HandleKind, HandleKindMeta>> = {
+  vec: { kind: "vec", kindEnum: "TRIAD_HK_VEC", label: "TriadVec" },
+  slice: { kind: "slice", kindEnum: "TRIAD_HK_SLICE", label: "TriadSlice" },
+  pool: { kind: "pool", kindEnum: "TRIAD_HK_POOL", label: "TriadPool" },
+  arena: { kind: "arena", kindEnum: "TRIAD_HK_ARENA", label: "TriadArena" },
+  ownedStruct: { kind: "ownedStruct", kindEnum: "TRIAD_HK_OWNED_STRUCT", label: "TriadOwnedStruct" },
+  chandle: { kind: "chandle", kindEnum: "TRIAD_HK_CHANDLE", label: "TriadCHandle" },
+  ringTx: { kind: "ringTx", kindEnum: "TRIAD_HK_RING_TX", label: "TriadRingTx" },
+  ringRx: { kind: "ringRx", kindEnum: "TRIAD_HK_RING_RX", label: "TriadRingRx" },
 };
 
-export interface CTypeLayoutLike {
+interface CTypeLayoutLike {
   readonly id: number;
   readonly cName: string;
   readonly owned: boolean;
 }
 
-export interface CTypeRegistryLike {
+interface CTypeRegistryLike {
   readonly layouts: readonly CTypeLayoutLike[];
   register(t: StrictType): unknown;
   layoutOf(t: StrictType): CTypeLayoutLike | undefined;
@@ -172,7 +171,7 @@ export class HandleClassRegistry {
   }
 }
 
-export interface ModuleBoundaryCallbacks {
+interface ModuleBoundaryCallbacks {
   readonly onParam: (ty: StrictType) => void;
   readonly onReturn: (ty: StrictType) => void;
   readonly onRtState: (ty: StrictType) => void;

@@ -2689,12 +2689,8 @@ class FnEmitter {
                   subsequentUnionRead: hasUnionReadAfter?.[i] === true,
                 });
                 out.push(`${innerIndent}  }`);
-                if (c.fallthrough && hasNextClause) {
-                  out.push(`${innerIndent}    TRIAD_FALLTHROUGH;`);
-                } else {
-                  out.push(`${innerIndent}    break;`);
-                }
-              } else if (!c.fallthrough) {
+                out.push(`${innerIndent}    break;`);
+              } else if (!hasNextClause) {
                 out.push(`${innerIndent}    break;`);
               }
             }

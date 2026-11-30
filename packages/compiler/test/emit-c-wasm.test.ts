@@ -309,7 +309,7 @@ export function makeBox(alloc: Alloc, n: usize): OwnedStruct<{ tag: i32; items: 
     const { path: wasmPath, schema } = compileStrictWasm(dir, "gc_wasm", ir!);
     const schemaPath = join(dir, "gc_schema.json");
     writeFileSync(schemaPath, JSON.stringify(schema), "utf8");
-    const wasmModPath = join(ROOT, "packages/compiler/src/wasm.ts");
+    const wasmModPath = join(ROOT, "packages/compiler/src/wasm-build.ts");
 
     const script = `
       import { readFileSync } from "node:fs";
@@ -550,7 +550,7 @@ export function readVecB(v: Ref<Vec<f32>>): usize { "use rt"; return v.length + 
     expect(emptyInst.triad_live_managed_handles!()).toBe(0);
 
     // 9. Worker teardown with live undisposed handles exits cleanly
-    const wasmModPath = join(ROOT, "packages/compiler/src/wasm.ts");
+    const wasmModPath = join(ROOT, "packages/compiler/src/wasm-build.ts");
     const workerExit = await new Promise<number>((res, rej) => {
       const w = new Worker(
         `
@@ -591,7 +591,7 @@ export function add(a: i32, b: i32): i32 {
     const { diagnostics, ir } = lowerFileToIr(tsFile);
     expect(diagnostics).toEqual([]);
     const bundle = emitWasmBundle(ir!);
-    const wasmModPath = join(ROOT, "packages/compiler/src/wasm.ts");
+    const wasmModPath = join(ROOT, "packages/compiler/src/wasm-build.ts");
 
     const { firstPath, cacheDir } = await assertCachedBuilderContract({
       dir,

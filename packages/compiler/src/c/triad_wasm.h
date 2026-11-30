@@ -235,73 +235,44 @@ TRIAD_EXP(triad_wasm_free) void triad_wasm_free(uint32_t ptr) {
   triad_free((void *)(uintptr_t)ptr);
 }
 
-TRIAD_EXP(triad_wasm_live_allocs) int64_t triad_wasm_live_allocs(void) {
-  return g_ctx.live_allocs;
+TRIAD_EXP(triad_wasm_ctx_ptr) uint32_t triad_wasm_ctx_ptr(void) {
+  return (uint32_t)(uintptr_t)&g_ctx;
 }
 
-TRIAD_EXP(triad_wasm_live_managed_handles) int64_t triad_wasm_live_managed_handles(void) {
-  return g_ctx.live_managed_handles;
-}
+/* Kept for raw Wasm linear-memory observer in test/mbt/wasm-allocator.ts. */
+TRIAD_EXP(triad_wasm_live_allocs) int64_t triad_wasm_live_allocs(void) { return g_ctx.live_allocs; }
 
 TRIAD_EXP(triad_wasm_add_managed_handles) void triad_wasm_add_managed_handles(int64_t delta) {
   g_ctx.live_managed_handles += delta;
 }
 
-TRIAD_EXP(triad_wasm_live_bytes) int64_t triad_wasm_live_bytes(void) { return g_ctx.live_bytes; }
-TRIAD_EXP(triad_wasm_peak_bytes) int64_t triad_wasm_peak_bytes(void) { return g_ctx.peak_bytes; }
-TRIAD_EXP(triad_wasm_total_allocs) uint64_t triad_wasm_total_allocs(void) { return g_ctx.total_allocs; }
-TRIAD_EXP(triad_wasm_total_alloc_bytes) uint64_t triad_wasm_total_alloc_bytes(void) { return g_ctx.total_alloc_bytes; }
-TRIAD_EXP(triad_wasm_total_reallocs) uint64_t triad_wasm_total_reallocs(void) { return g_ctx.total_reallocs; }
-TRIAD_EXP(triad_wasm_budget_live_limit) int64_t triad_wasm_budget_live_limit(void) { return g_ctx.budget_live_limit; }
-TRIAD_EXP(triad_wasm_budget_total_limit) int64_t triad_wasm_budget_total_limit(void) { return g_ctx.budget_total_limit; }
-TRIAD_EXP(triad_wasm_budget_forbid_alloc) int32_t triad_wasm_budget_forbid_alloc(void) { return g_ctx.budget_forbid_alloc ? 1 : 0; }
 TRIAD_EXP(triad_wasm_set_alloc_budget) void triad_wasm_set_alloc_budget(int64_t live_lim, int64_t total_lim, int32_t forbid_any) {
   g_ctx.budget_live_limit = live_lim;
   g_ctx.budget_total_limit = total_lim;
   g_ctx.budget_forbid_alloc = forbid_any != 0;
 }
-TRIAD_EXP(triad_wasm_alloc_sites_len) uint32_t triad_wasm_alloc_sites_len(void) {
-#if defined(TRIAD_TRACK_ALLOCS) && TRIAD_TRACK_ALLOCS
-  return g_ctx.alloc_sites_len;
-#else
-  return 0u;
-#endif
-}
-TRIAD_EXP(triad_wasm_alloc_site_bytes) uint64_t triad_wasm_alloc_site_bytes(uint32_t i) {
-#if defined(TRIAD_TRACK_ALLOCS) && TRIAD_TRACK_ALLOCS
-  return i < g_ctx.alloc_sites_len ? g_ctx.alloc_sites[i].bytes : 0ULL;
-#else
-  (void)i; return 0ULL;
-#endif
-}
-TRIAD_EXP(triad_wasm_alloc_site_file) uint32_t triad_wasm_alloc_site_file(uint32_t i) {
-#if defined(TRIAD_TRACK_ALLOCS) && TRIAD_TRACK_ALLOCS
-  return i < g_ctx.alloc_sites_len ? (uint32_t)(uintptr_t)g_ctx.alloc_sites[i].file : 0u;
-#else
-  (void)i; return 0u;
-#endif
-}
-TRIAD_EXP(triad_wasm_alloc_site_line) int32_t triad_wasm_alloc_site_line(uint32_t i) {
-#if defined(TRIAD_TRACK_ALLOCS) && TRIAD_TRACK_ALLOCS
-  return i < g_ctx.alloc_sites_len ? g_ctx.alloc_sites[i].line : 0;
-#else
-  (void)i; return 0;
-#endif
-}
-TRIAD_EXP(triad_wasm_alloc_site_col) int32_t triad_wasm_alloc_site_col(uint32_t i) {
-#if defined(TRIAD_TRACK_ALLOCS) && TRIAD_TRACK_ALLOCS
-  return i < g_ctx.alloc_sites_len ? g_ctx.alloc_sites[i].col : 0;
-#else
-  (void)i; return 0;
-#endif
-}
 
-TRIAD_EXP(triad_wasm_trap_code) int32_t triad_wasm_trap_code(void) { return g_ctx.trap_code; }
-TRIAD_EXP(triad_wasm_trap_line) int32_t triad_wasm_trap_line(void) { return g_ctx.trap_line; }
-TRIAD_EXP(triad_wasm_trap_col) int32_t triad_wasm_trap_col(void) { return g_ctx.trap_col; }
-TRIAD_EXP(triad_wasm_trap_msg) uint32_t triad_wasm_trap_msg(void) { return (uint32_t)(uintptr_t)g_ctx.trap_msg; }
-TRIAD_EXP(triad_wasm_trap_file) uint32_t triad_wasm_trap_file(void) { return (uint32_t)(uintptr_t)g_ctx.trap_file; }
 TRIAD_EXP(triad_wasm_clear_trap) void triad_wasm_clear_trap(void) { triad_clear_trap(&g_ctx); }
+
+#if defined(TRIAD_TRACK_ALLOCS) && TRIAD_TRACK_ALLOCS
+#define TRIAD_WASM_ALLOC_SITES_META \
+  (uint32_t)offsetof(TriadCtx, alloc_sites), (uint32_t)offsetof(TriadCtx, alloc_sites_len), \
+  (uint32_t)sizeof(TriadAllocSite), (uint32_t)offsetof(TriadAllocSite, bytes), \
+  (uint32_t)offsetof(TriadAllocSite, file), (uint32_t)offsetof(TriadAllocSite, line), \
+  (uint32_t)offsetof(TriadAllocSite, col)
+#else
+#define TRIAD_WASM_ALLOC_SITES_META 0xFFFFFFFFu, 0xFFFFFFFFu, 0u, 0u, 0u, 0u, 0u
+#endif
+
+#define TRIAD_WASM_CTX_META_ENTRIES \
+  (uint32_t)offsetof(TriadCtx, trap_code), (uint32_t)offsetof(TriadCtx, trap_line), \
+  (uint32_t)offsetof(TriadCtx, trap_col), (uint32_t)offsetof(TriadCtx, trap_msg), \
+  (uint32_t)offsetof(TriadCtx, trap_file), (uint32_t)offsetof(TriadCtx, live_allocs), \
+  (uint32_t)offsetof(TriadCtx, live_managed_handles), (uint32_t)offsetof(TriadCtx, live_bytes), \
+  (uint32_t)offsetof(TriadCtx, peak_bytes), (uint32_t)offsetof(TriadCtx, total_allocs), \
+  (uint32_t)offsetof(TriadCtx, total_alloc_bytes), (uint32_t)offsetof(TriadCtx, total_reallocs), \
+  (uint32_t)offsetof(TriadCtx, budget_live_limit), (uint32_t)offsetof(TriadCtx, budget_total_limit), \
+  (uint32_t)offsetof(TriadCtx, budget_forbid_alloc), TRIAD_WASM_ALLOC_SITES_META
 
 /* @TRIAD_WASM_LAYOUT_SWITCHES@ */
 #if defined(TRIAD_HAS_RING) && TRIAD_HAS_RING

@@ -40,12 +40,10 @@
 #define TRIAD_UNUSED __attribute__((unused))
 #define TRIAD_NOINLINE __attribute__((noinline))
 #define TRIAD_UNLIKELY(x) __builtin_expect(!!(x), 0)
-#define TRIAD_FALLTHROUGH __attribute__((fallthrough))
 #else
 #define TRIAD_UNUSED
 #define TRIAD_NOINLINE
 #define TRIAD_UNLIKELY(x) (x)
-#define TRIAD_FALLTHROUGH ((void)0)
 #endif
 
 #ifndef TRIAD_MAX_CALL_DEPTH
@@ -296,30 +294,6 @@ static inline TRIAD_UNUSED uint32_t triad_size_to_usize(
   return (uint32_t)v;
 }
 
-static inline TRIAD_UNUSED bool triad_ctx_check_budget_alloc(
-  TriadCtx *ctx, uint64_t bytes, int32_t line, int32_t col, const char *file
-) {
-  if (ctx->budget_forbid_alloc) {
-    triad_set_trap(ctx, 6, line, col, "allocation budget exceeded", file);
-    return false;
-  }
-  if (ctx->budget_total_limit >= 0) {
-    uint64_t lim = (uint64_t)ctx->budget_total_limit;
-    if (ctx->total_alloc_bytes > lim || bytes > lim - ctx->total_alloc_bytes) {
-      triad_set_trap(ctx, 6, line, col, "allocation budget exceeded", file);
-      return false;
-    }
-  }
-  if (ctx->budget_live_limit >= 0) {
-    int64_t lim = ctx->budget_live_limit;
-    if (ctx->live_bytes > lim || bytes > (uint64_t)(lim - ctx->live_bytes)) {
-      triad_set_trap(ctx, 6, line, col, "allocation budget exceeded", file);
-      return false;
-    }
-  }
-  return true;
-}
-
 static inline TRIAD_UNUSED bool triad_ctx_check_budget_realloc(
   TriadCtx *ctx, uint64_t old_bytes, uint64_t new_bytes, int32_t line, int32_t col, const char *file
 ) {
@@ -343,6 +317,12 @@ static inline TRIAD_UNUSED bool triad_ctx_check_budget_realloc(
     }
   }
   return true;
+}
+
+static inline TRIAD_UNUSED bool triad_ctx_check_budget_alloc(
+  TriadCtx *ctx, uint64_t bytes, int32_t line, int32_t col, const char *file
+) {
+  return triad_ctx_check_budget_realloc(ctx, 0ULL, bytes, line, col, file);
 }
 
 #if defined(TRIAD_TRACK_ALLOCS) && TRIAD_TRACK_ALLOCS

@@ -294,6 +294,27 @@ function emitUnmarshalObjectField(
   ];
 }
 
+const TAGGED_FIELDS_META = {
+  handle: {
+    tag: "__triadHandle",
+    err: "expected Handle object",
+    u32: [["poolId", "pool_id"], ["index", "index"], ["gen", "gen"]] as const,
+    hasU64Gen: false,
+  },
+  arenaBuf: {
+    tag: "__triadArenaBuf",
+    err: "expected ArenaBuf object",
+    u32: [["arenaId", "arena_id"], ["offset", "offset"], ["length", "len"], ["depth", "depth"]] as const,
+    hasU64Gen: true,
+  },
+  arenaMark: {
+    tag: "__triadArenaMark",
+    err: "expected ArenaMark object",
+    u32: [["arenaId", "arena_id"], ["offset", "offset"], ["depth", "depth"]] as const,
+    hasU64Gen: true,
+  },
+} as const;
+
 function emitMarshalHelpers(reg: NapiRegistry): string {
   const out: string[] = ["/* ---- C -> JS Marshalers ---- */"];
   for (const m of reg.marshals) {
@@ -344,68 +365,17 @@ function emitMarshalHelpers(reg: NapiRegistry): string {
         break;
       }
       case "handle":
-        out.push(
-          "  napi_value obj, tv, pid, idx, gen;",
-          "  if (napi_create_object(env, &obj) != napi_ok ||",
-          "      napi_get_boolean(env, true, &tv) != napi_ok ||",
-          "      napi_create_uint32(env, val.pool_id, &pid) != napi_ok ||",
-          "      napi_create_uint32(env, val.index, &idx) != napi_ok ||",
-          "      napi_create_uint32(env, val.gen, &gen) != napi_ok) return false;",
-          "  napi_property_descriptor props[4] = {",
-          '    { "__triadHandle", NULL, NULL, NULL, NULL, tv, napi_default_jsproperty, NULL },',
-          '    { "poolId", NULL, NULL, NULL, NULL, pid, napi_default_jsproperty, NULL },',
-          '    { "index", NULL, NULL, NULL, NULL, idx, napi_default_jsproperty, NULL },',
-          '    { "gen", NULL, NULL, NULL, NULL, gen, napi_default_jsproperty, NULL },',
-          "  };",
-          "  if (napi_define_properties(env, obj, 4u, props) != napi_ok) return false;",
-          "  *out = obj;",
-          "  return true;",
-        );
-        break;
       case "arenaBuf":
+      case "arenaMark": {
+        const m = TAGGED_FIELDS_META[t.k];
+        const n = m.u32.length;
         out.push(
-          "  napi_value obj, tv, aid, off, len, dep, gen;",
-          "  if (napi_create_object(env, &obj) != napi_ok ||",
-          "      napi_get_boolean(env, true, &tv) != napi_ok ||",
-          "      napi_create_uint32(env, val.arena_id, &aid) != napi_ok ||",
-          "      napi_create_uint32(env, val.offset, &off) != napi_ok ||",
-          "      napi_create_uint32(env, val.len, &len) != napi_ok ||",
-          "      napi_create_uint32(env, val.depth, &dep) != napi_ok ||",
-          "      napi_create_bigint_uint64(env, val.gen, &gen) != napi_ok) return false;",
-          "  napi_property_descriptor props[6] = {",
-          '    { "__triadArenaBuf", NULL, NULL, NULL, NULL, tv, napi_default_jsproperty, NULL },',
-          '    { "arenaId", NULL, NULL, NULL, NULL, aid, napi_default_jsproperty, NULL },',
-          '    { "offset", NULL, NULL, NULL, NULL, off, napi_default_jsproperty, NULL },',
-          '    { "length", NULL, NULL, NULL, NULL, len, napi_default_jsproperty, NULL },',
-          '    { "depth", NULL, NULL, NULL, NULL, dep, napi_default_jsproperty, NULL },',
-          '    { "gen", NULL, NULL, NULL, NULL, gen, napi_default_jsproperty, NULL },',
-          "  };",
-          "  if (napi_define_properties(env, obj, 6u, props) != napi_ok) return false;",
-          "  *out = obj;",
-          "  return true;",
+          `  static const char *const fnames[${n}] = { ${m.u32.map(([js]) => cStringLiteral(js)).join(", ")} };`,
+          `  uint32_t fvals[${n}] = { ${m.u32.map(([, cf]) => `val.${cf}`).join(", ")} };`,
+          `  return triad_napi_marshal_tagged_fields(env, ${cStringLiteral(m.tag)}, fnames, fvals, ${n}u, ${m.hasU64Gen ? "true, val.gen" : "false, 0ULL"}, out);`,
         );
         break;
-      case "arenaMark":
-        out.push(
-          "  napi_value obj, tv, aid, off, dep, gen;",
-          "  if (napi_create_object(env, &obj) != napi_ok ||",
-          "      napi_get_boolean(env, true, &tv) != napi_ok ||",
-          "      napi_create_uint32(env, val.arena_id, &aid) != napi_ok ||",
-          "      napi_create_uint32(env, val.offset, &off) != napi_ok ||",
-          "      napi_create_uint32(env, val.depth, &dep) != napi_ok ||",
-          "      napi_create_bigint_uint64(env, val.gen, &gen) != napi_ok) return false;",
-          "  napi_property_descriptor props[5] = {",
-          '    { "__triadArenaMark", NULL, NULL, NULL, NULL, tv, napi_default_jsproperty, NULL },',
-          '    { "arenaId", NULL, NULL, NULL, NULL, aid, napi_default_jsproperty, NULL },',
-          '    { "offset", NULL, NULL, NULL, NULL, off, napi_default_jsproperty, NULL },',
-          '    { "depth", NULL, NULL, NULL, NULL, dep, napi_default_jsproperty, NULL },',
-          '    { "gen", NULL, NULL, NULL, NULL, gen, napi_default_jsproperty, NULL },',
-          "  };",
-          "  if (napi_define_properties(env, obj, 5u, props) != napi_ok) return false;",
-          "  *out = obj;",
-          "  return true;",
-        );
-        break;
+      }
       case "vec":
       case "pool":
       case "arena":
@@ -634,59 +604,17 @@ function emitUnmarshalHelpers(reg: NapiRegistry): string {
         break;
       }
       case "handle":
-        out.push(
-          "  if (!triad_napi_is_plain_object(env, js_val)) {",
-          '    triad_set_trap(&nctx->core, 3, 0, 0, "expected Handle object", NULL);',
-          "    return false;",
-          "  }",
-          "  napi_value v_pid, v_idx, v_gen;",
-          '  if (napi_get_named_property(env, js_val, "poolId", &v_pid) != napi_ok || triad_napi_check_pending(env)) return false;',
-          '  if (napi_get_named_property(env, js_val, "index", &v_idx) != napi_ok || triad_napi_check_pending(env)) return false;',
-          '  if (napi_get_named_property(env, js_val, "gen", &v_gen) != napi_ok || triad_napi_check_pending(env)) return false;',
-          "  if (!triad_napi_get_u32(env, nctx, v_pid, &out->pool_id)) return false;",
-          "  if (!triad_napi_get_u32(env, nctx, v_idx, &out->index)) return false;",
-          "  if (!triad_napi_get_u32(env, nctx, v_gen, &out->gen)) return false;",
-          "  return true;",
-        );
-        break;
       case "arenaBuf":
+      case "arenaMark": {
+        const m = TAGGED_FIELDS_META[t.k];
+        const n = m.u32.length;
         out.push(
-          "  if (!triad_napi_is_plain_object(env, js_val)) {",
-          '    triad_set_trap(&nctx->core, 3, 0, 0, "expected ArenaBuf object", NULL);',
-          "    return false;",
-          "  }",
-          "  napi_value v_aid, v_off, v_len, v_dep, v_gen;",
-          '  if (napi_get_named_property(env, js_val, "arenaId", &v_aid) != napi_ok || triad_napi_check_pending(env)) return false;',
-          '  if (napi_get_named_property(env, js_val, "offset", &v_off) != napi_ok || triad_napi_check_pending(env)) return false;',
-          '  if (napi_get_named_property(env, js_val, "length", &v_len) != napi_ok || triad_napi_check_pending(env)) return false;',
-          '  if (napi_get_named_property(env, js_val, "depth", &v_dep) != napi_ok || triad_napi_check_pending(env)) return false;',
-          '  if (napi_get_named_property(env, js_val, "gen", &v_gen) != napi_ok || triad_napi_check_pending(env)) return false;',
-          "  if (!triad_napi_get_u32(env, nctx, v_aid, &out->arena_id)) return false;",
-          "  if (!triad_napi_get_u32(env, nctx, v_off, &out->offset)) return false;",
-          "  if (!triad_napi_get_u32(env, nctx, v_len, &out->len)) return false;",
-          "  if (!triad_napi_get_u32(env, nctx, v_dep, &out->depth)) return false;",
-          "  if (!triad_napi_get_u64(env, nctx, v_gen, &out->gen)) return false;",
-          "  return true;",
+          `  static const char *const fnames[${n}] = { ${m.u32.map(([js]) => cStringLiteral(js)).join(", ")} };`,
+          `  uint32_t *fouts[${n}] = { ${m.u32.map(([, cf]) => `&out->${cf}`).join(", ")} };`,
+          `  return triad_napi_unmarshal_tagged_fields(env, nctx, js_val, ${cStringLiteral(m.err)}, fnames, fouts, ${n}u, ${m.hasU64Gen ? "&out->gen" : "NULL"});`,
         );
         break;
-      case "arenaMark":
-        out.push(
-          "  if (!triad_napi_is_plain_object(env, js_val)) {",
-          '    triad_set_trap(&nctx->core, 3, 0, 0, "expected ArenaMark object", NULL);',
-          "    return false;",
-          "  }",
-          "  napi_value v_aid, v_off, v_dep, v_gen;",
-          '  if (napi_get_named_property(env, js_val, "arenaId", &v_aid) != napi_ok || triad_napi_check_pending(env)) return false;',
-          '  if (napi_get_named_property(env, js_val, "offset", &v_off) != napi_ok || triad_napi_check_pending(env)) return false;',
-          '  if (napi_get_named_property(env, js_val, "depth", &v_dep) != napi_ok || triad_napi_check_pending(env)) return false;',
-          '  if (napi_get_named_property(env, js_val, "gen", &v_gen) != napi_ok || triad_napi_check_pending(env)) return false;',
-          "  if (!triad_napi_get_u32(env, nctx, v_aid, &out->arena_id)) return false;",
-          "  if (!triad_napi_get_u32(env, nctx, v_off, &out->offset)) return false;",
-          "  if (!triad_napi_get_u32(env, nctx, v_dep, &out->depth)) return false;",
-          "  if (!triad_napi_get_u64(env, nctx, v_gen, &out->gen)) return false;",
-          "  return true;",
-        );
-        break;
+      }
       case "vec":
       case "pool":
       case "arena":
@@ -1194,21 +1122,13 @@ function emitHandleClasses(reg: NapiRegistry): string {
             "  size_t src_len = 0u;",
             "  if (!triad_napi_get_uint8_array(env, h->nctx, argc > 0u ? argv[0] : undef, &src_data, &src_len)) return triad_napi_throw_trap(env, h->nctx);",
             ...alive,
-            "  if (src_len == 0u) return undef;",
-            `  ${V} *v = (${V} *)h->payload_ptr;`,
-            "  if (src_len > (size_t)UINT32_MAX || (uint64_t)v->len + (uint64_t)src_len > (uint64_t)UINT32_MAX) {",
+            "  if (src_len > (size_t)UINT32_MAX) {",
             '    triad_set_trap(&h->nctx->core, 6, 0, 0, "allocation size overflow", NULL);',
             "    return triad_napi_throw_trap(env, h->nctx);",
             "  }",
-            "  uint32_t need_len = v->len + (uint32_t)src_len;",
-            "  if (need_len > v->cap) {",
-            "    uint64_t dbl = v->cap ? (uint64_t)v->cap * 2ULL : 4ULL;",
-            "    uint32_t next_cap = (dbl > (uint64_t)UINT32_MAX || dbl < (uint64_t)need_len) ? need_len : (uint32_t)dbl;",
-            `    ${vpfx}_reserve(&h->nctx->core, v, next_cap, 0, 0, NULL);`,
-            "    if (h->nctx->core.trap_code) return triad_napi_throw_trap(env, h->nctx);",
-            "  }",
-            "  triad_memcpy(v->data + v->len, src_data, src_len);",
-            "  v->len = need_len;",
+            `  ${S} src_sl = { (uint8_t *)(uintptr_t)src_data, (uint32_t)src_len };`,
+            `  ${vpfx}_extend_from_slice(&h->nctx->core, (${V} *)h->payload_ptr, src_sl, 0, 0, NULL);`,
+            TRAP_RET,
             "  return undef;",
           ]);
         }
@@ -1510,104 +1430,41 @@ function emitTransferAndDestructHelpers(reg: NapiRegistry): string {
   for (const hc of sendClasses) {
     const t = hc.ty;
     out.push(`    case ${hc.classId}u: {`);
-    if (t.k === "vec") {
-      const V = hc.cTypeName;
-      const E = reg.core.cValType(t.elem);
+    if (t.k === "vec" || t.k === "pool" || t.k === "arena") {
+      const C = t.k === "arena" ? "triad_arena" : hc.cTypeName;
       const dropFn = reg.core.dropFnName(t)!;
+      const spec =
+        t.k === "vec"
+          ? {
+              src: "p->data",
+              nbytes: `(size_t)p->len * sizeof(${reg.core.cValType(t.elem)})`,
+              fields: [["len", "p->len"], ["cap", "p->cap"]],
+            }
+          : t.k === "pool"
+            ? {
+                src: "p->buf",
+                nbytes: "(size_t)p->alloc_bytes",
+                fields: [
+                  ["allocBytes", "p->alloc_bytes"],
+                  ["cap", "p->cap"],
+                  ["len", "p->len"],
+                  ["freeTop", "p->free_top"],
+                  ["id", "p->id"],
+                ],
+              }
+            : {
+                src: "p->buf",
+                nbytes: "(size_t)TRIAD_ARENA_HEADER_SIZE + (size_t)p->cap",
+                fields: [["cap", "p->cap"], ["offset", "p->offset"], ["depth", "p->depth"], ["id", "p->id"]],
+              };
+      const n = spec.fields.length;
       out.push(
-        `      ${V} *v = (${V} *)payload_ptr;`,
-        "      uint32_t len = v->len, cap = v->cap;",
-        `      size_t nbytes = (size_t)len * sizeof(${E});`,
-        "      void *ab_data = NULL; napi_value ab = NULL;",
-        "      if (napi_create_arraybuffer(env, nbytes, &ab_data, &ab) != napi_ok) return false;",
-        "      if (nbytes > 0u && v->data) memcpy(ab_data, v->data, nbytes);",
-        "      napi_value obj, tv, kv, ckv, lenv, capv;",
-        "      if (napi_create_object(env, &obj) != napi_ok ||",
-        "          napi_get_boolean(env, true, &tv) != napi_ok ||",
-        '          napi_create_string_utf8(env, "vec", 3u, &kv) != napi_ok ||',
-        `          napi_create_string_utf8(env, ${cStringLiteral(hc.key)}, NAPI_AUTO_LENGTH, &ckv) != napi_ok ||`,
-        "          napi_create_uint32(env, len, &lenv) != napi_ok ||",
-        "          napi_create_uint32(env, cap, &capv) != napi_ok) return false;",
-        "      napi_property_descriptor props[6] = {",
-        '        { "__triadPackedHandle", NULL, NULL, NULL, NULL, tv, napi_default_jsproperty, NULL },',
-        '        { "kind", NULL, NULL, NULL, NULL, kv, napi_default_jsproperty, NULL },',
-        '        { "classKey", NULL, NULL, NULL, NULL, ckv, napi_default_jsproperty, NULL },',
-        '        { "len", NULL, NULL, NULL, NULL, lenv, napi_default_jsproperty, NULL },',
-        '        { "cap", NULL, NULL, NULL, NULL, capv, napi_default_jsproperty, NULL },',
-        '        { "buf", NULL, NULL, NULL, NULL, ab, napi_default_jsproperty, NULL },',
-        "      };",
-        "      if (napi_define_properties(env, obj, 6u, props) != napi_ok) return false;",
-        "      if (!triad_napi_array_push(env, transfer_arr, ab)) return false;",
-        `      ${dropFn}(&nctx->core, v);`,
-        "      *out_tok = obj; return true;",
-      );
-    } else if (t.k === "pool") {
-      const P = hc.cTypeName;
-      const dropFn = reg.core.dropFnName(t)!;
-      out.push(
-        `      ${P} *p = (${P} *)payload_ptr;`,
-        "      uint32_t abytes = p->alloc_bytes, cap = p->cap, len = p->len, ftop = p->free_top, pid = p->id;",
-        "      void *ab_data = NULL; napi_value ab = NULL;",
-        "      if (napi_create_arraybuffer(env, (size_t)abytes, &ab_data, &ab) != napi_ok) return false;",
-        "      if (abytes > 0u && p->buf) memcpy(ab_data, p->buf, (size_t)abytes);",
-        "      napi_value obj, tv, kv, ckv, abv, capv, lenv, ftv, idv;",
-        "      if (napi_create_object(env, &obj) != napi_ok ||",
-        "          napi_get_boolean(env, true, &tv) != napi_ok ||",
-        '          napi_create_string_utf8(env, "pool", 4u, &kv) != napi_ok ||',
-        `          napi_create_string_utf8(env, ${cStringLiteral(hc.key)}, NAPI_AUTO_LENGTH, &ckv) != napi_ok ||`,
-        "          napi_create_uint32(env, abytes, &abv) != napi_ok ||",
-        "          napi_create_uint32(env, cap, &capv) != napi_ok ||",
-        "          napi_create_uint32(env, len, &lenv) != napi_ok ||",
-        "          napi_create_uint32(env, ftop, &ftv) != napi_ok ||",
-        "          napi_create_uint32(env, pid, &idv) != napi_ok) return false;",
-        "      napi_property_descriptor props[9] = {",
-        '        { "__triadPackedHandle", NULL, NULL, NULL, NULL, tv, napi_default_jsproperty, NULL },',
-        '        { "kind", NULL, NULL, NULL, NULL, kv, napi_default_jsproperty, NULL },',
-        '        { "classKey", NULL, NULL, NULL, NULL, ckv, napi_default_jsproperty, NULL },',
-        '        { "allocBytes", NULL, NULL, NULL, NULL, abv, napi_default_jsproperty, NULL },',
-        '        { "cap", NULL, NULL, NULL, NULL, capv, napi_default_jsproperty, NULL },',
-        '        { "len", NULL, NULL, NULL, NULL, lenv, napi_default_jsproperty, NULL },',
-        '        { "freeTop", NULL, NULL, NULL, NULL, ftv, napi_default_jsproperty, NULL },',
-        '        { "id", NULL, NULL, NULL, NULL, idv, napi_default_jsproperty, NULL },',
-        '        { "buf", NULL, NULL, NULL, NULL, ab, napi_default_jsproperty, NULL },',
-        "      };",
-        "      if (napi_define_properties(env, obj, 9u, props) != napi_ok) return false;",
-        "      if (!triad_napi_array_push(env, transfer_arr, ab)) return false;",
+        `      ${C} *p = (${C} *)payload_ptr;`,
+        `      static const char *const fn[${n}] = { ${spec.fields.map(([k]) => cStringLiteral(k!)).join(", ")} };`,
+        `      uint32_t fv[${n}] = { ${spec.fields.map(([, v]) => v!).join(", ")} };`,
+        `      if (!triad_napi_pack_buf_handle(env, transfer_arr, ${cStringLiteral(t.k)}, ${cStringLiteral(hc.key)}, ${spec.src}, ${spec.nbytes}, fn, fv, ${n}u, out_tok)) return false;`,
         `      ${dropFn}(&nctx->core, p);`,
-        "      *out_tok = obj; return true;",
-      );
-    } else if (t.k === "arena") {
-      const dropFn = reg.core.dropFnName(t)!;
-      out.push(
-        "      triad_arena *a = (triad_arena *)payload_ptr;",
-        "      uint32_t cap = a->cap, off = a->offset, dep = a->depth, aid = a->id;",
-        "      size_t nbytes = (size_t)TRIAD_ARENA_HEADER_SIZE + (size_t)cap;",
-        "      void *ab_data = NULL; napi_value ab = NULL;",
-        "      if (napi_create_arraybuffer(env, nbytes, &ab_data, &ab) != napi_ok) return false;",
-        "      if (a->buf) memcpy(ab_data, a->buf, nbytes);",
-        "      napi_value obj, tv, kv, ckv, capv, offv, depv, idv;",
-        "      if (napi_create_object(env, &obj) != napi_ok ||",
-        "          napi_get_boolean(env, true, &tv) != napi_ok ||",
-        '          napi_create_string_utf8(env, "arena", 5u, &kv) != napi_ok ||',
-        `          napi_create_string_utf8(env, ${cStringLiteral(hc.key)}, NAPI_AUTO_LENGTH, &ckv) != napi_ok ||`,
-        "          napi_create_uint32(env, cap, &capv) != napi_ok ||",
-        "          napi_create_uint32(env, off, &offv) != napi_ok ||",
-        "          napi_create_uint32(env, dep, &depv) != napi_ok ||",
-        "          napi_create_uint32(env, aid, &idv) != napi_ok) return false;",
-        "      napi_property_descriptor props[8] = {",
-        '        { "__triadPackedHandle", NULL, NULL, NULL, NULL, tv, napi_default_jsproperty, NULL },',
-        '        { "kind", NULL, NULL, NULL, NULL, kv, napi_default_jsproperty, NULL },',
-        '        { "classKey", NULL, NULL, NULL, NULL, ckv, napi_default_jsproperty, NULL },',
-        '        { "cap", NULL, NULL, NULL, NULL, capv, napi_default_jsproperty, NULL },',
-        '        { "offset", NULL, NULL, NULL, NULL, offv, napi_default_jsproperty, NULL },',
-        '        { "depth", NULL, NULL, NULL, NULL, depv, napi_default_jsproperty, NULL },',
-        '        { "id", NULL, NULL, NULL, NULL, idv, napi_default_jsproperty, NULL },',
-        '        { "buf", NULL, NULL, NULL, NULL, ab, napi_default_jsproperty, NULL },',
-        "      };",
-        "      if (napi_define_properties(env, obj, 8u, props) != napi_ok) return false;",
-        "      if (!triad_napi_array_push(env, transfer_arr, ab)) return false;",
-        `      ${dropFn}(&nctx->core, a);`,
-        "      *out_tok = obj; return true;",
+        "      return true;",
       );
     } else if (t.k === "ringTx" || t.k === "ringRx") {
       const R = hc.cTypeName;
@@ -1710,65 +1567,38 @@ function emitTransferAndDestructHelpers(reg: NapiRegistry): string {
   for (const hc of sendClasses) {
     const t = hc.ty;
     out.push(`    case ${hc.classId}u: {`);
-    if (t.k === "vec") {
-      const V = hc.cTypeName;
-      const E = reg.core.cValType(t.elem);
-      const vpfx = reg.core.vecHelperPrefix(t);
+    if (t.k === "vec" || t.k === "pool" || t.k === "arena") {
+      const C = t.k === "arena" ? "triad_arena" : hc.cTypeName;
+      const spec =
+        t.k === "vec"
+          ? {
+              fields: ["len", "cap"],
+              minBytes: `(size_t)fv[0] * sizeof(${reg.core.cValType(t.elem)})`,
+              err: "truncated transferred Vec buffer",
+              restore: `${reg.core.vecHelperPrefix(t)}_restore(&nctx->core, ab_data, fv[0], fv[1], 0, 0, NULL)`,
+            }
+          : t.k === "pool"
+            ? {
+                fields: ["allocBytes", "cap", "len", "freeTop", "id"],
+                minBytes: "(size_t)fv[0]",
+                err: "truncated transferred Pool buffer",
+                restore: `${reg.core.poolHelperPrefix(t)}_restore(&nctx->core, ab_data, fv[0], fv[1], fv[2], fv[3], fv[4], 0, 0, NULL)`,
+              }
+            : {
+                fields: ["cap", "offset", "depth", "id"],
+                minBytes: "(size_t)TRIAD_ARENA_HEADER_SIZE + (size_t)fv[0]",
+                err: "truncated transferred Arena buffer",
+                restore: "triad_arena_restore(&nctx->core, ab_data, fv[0], fv[1], fv[2], fv[3], 0, 0, NULL)",
+              };
+      const n = spec.fields.length;
       out.push(
-        "      napi_value v_len, v_cap, v_buf;",
-        '      if (napi_get_named_property(env, tok, "len", &v_len) != napi_ok ||',
-        '          napi_get_named_property(env, tok, "cap", &v_cap) != napi_ok ||',
-        '          napi_get_named_property(env, tok, "buf", &v_buf) != napi_ok) return false;',
-        "      uint32_t len = 0u, cap = 0u;",
-        "      if (!triad_napi_get_u32(env, nctx, v_len, &len) || !triad_napi_get_u32(env, nctx, v_cap, &cap)) return false;",
-        "      void *ab_data = NULL; size_t ab_len = 0u;",
-        "      if (!triad_napi_get_ab_bytes(env, nctx, v_buf, &ab_data, &ab_len)) return false;",
-        `      if (ab_len < (size_t)len * sizeof(${E})) { triad_set_trap(&nctx->core, 3, 0, 0, "truncated transferred Vec buffer", NULL); return false; }`,
-        `      ${V} v = ${vpfx}_restore(&nctx->core, ab_data, len, cap, 0, 0, NULL);`,
+        `      static const char *const fn[${n}] = { ${spec.fields.map(cStringLiteral).join(", ")} };`,
+        `      uint32_t fv[${n}] = {0}; void *ab_data = NULL; size_t ab_len = 0u;`,
+        `      if (!triad_napi_unpack_buf_handle(env, nctx, tok, fn, fv, ${n}u, &ab_data, &ab_len)) return false;`,
+        `      if (ab_len < ${spec.minBytes}) { triad_set_trap(&nctx->core, 3, 0, 0, ${cStringLiteral(spec.err)}, NULL); return false; }`,
+        `      ${C} val = ${spec.restore};`,
         "      if (nctx->core.trap_code) return false;",
-        `      *(${V} *)dst_ptr = v;`,
-        "      return true;",
-      );
-    } else if (t.k === "pool") {
-      const P = hc.cTypeName;
-      const ppfx = reg.core.poolHelperPrefix(t);
-      out.push(
-        "      napi_value v_ab, v_cap, v_len, v_ft, v_id, v_buf;",
-        '      if (napi_get_named_property(env, tok, "allocBytes", &v_ab) != napi_ok ||',
-        '          napi_get_named_property(env, tok, "cap", &v_cap) != napi_ok ||',
-        '          napi_get_named_property(env, tok, "len", &v_len) != napi_ok ||',
-        '          napi_get_named_property(env, tok, "freeTop", &v_ft) != napi_ok ||',
-        '          napi_get_named_property(env, tok, "id", &v_id) != napi_ok ||',
-        '          napi_get_named_property(env, tok, "buf", &v_buf) != napi_ok) return false;',
-        "      uint32_t abytes = 0u, cap = 0u, len = 0u, ftop = 0u, pid = 0u;",
-        "      if (!triad_napi_get_u32(env, nctx, v_ab, &abytes) || !triad_napi_get_u32(env, nctx, v_cap, &cap) ||",
-        "          !triad_napi_get_u32(env, nctx, v_len, &len) || !triad_napi_get_u32(env, nctx, v_ft, &ftop) ||",
-        "          !triad_napi_get_u32(env, nctx, v_id, &pid)) return false;",
-        "      void *ab_data = NULL; size_t ab_len = 0u;",
-        "      if (!triad_napi_get_ab_bytes(env, nctx, v_buf, &ab_data, &ab_len)) return false;",
-        '      if (ab_len < (size_t)abytes) { triad_set_trap(&nctx->core, 3, 0, 0, "truncated transferred Pool buffer", NULL); return false; }',
-        `      ${P} p = ${ppfx}_restore(&nctx->core, ab_data, abytes, cap, len, ftop, pid, 0, 0, NULL);`,
-        "      if (nctx->core.trap_code) return false;",
-        `      *(${P} *)dst_ptr = p;`,
-        "      return true;",
-      );
-    } else if (t.k === "arena") {
-      out.push(
-        "      napi_value v_cap, v_off, v_dep, v_id, v_buf;",
-        '      if (napi_get_named_property(env, tok, "cap", &v_cap) != napi_ok ||',
-        '          napi_get_named_property(env, tok, "offset", &v_off) != napi_ok ||',
-        '          napi_get_named_property(env, tok, "depth", &v_dep) != napi_ok ||',
-        '          napi_get_named_property(env, tok, "id", &v_id) != napi_ok ||',
-        '          napi_get_named_property(env, tok, "buf", &v_buf) != napi_ok) return false;',
-        "      uint32_t cap = 0u, off = 0u, dep = 0u, aid = 0u;",
-        "      if (!triad_napi_get_u32(env, nctx, v_cap, &cap) || !triad_napi_get_u32(env, nctx, v_off, &off) ||",
-        "          !triad_napi_get_u32(env, nctx, v_dep, &dep) || !triad_napi_get_u32(env, nctx, v_id, &aid)) return false;",
-        "      void *ab_data = NULL; size_t ab_len = 0u;",
-        "      if (!triad_napi_get_ab_bytes(env, nctx, v_buf, &ab_data, &ab_len)) return false;",
-        '      if (ab_len < (size_t)TRIAD_ARENA_HEADER_SIZE + (size_t)cap) { triad_set_trap(&nctx->core, 3, 0, 0, "truncated transferred Arena buffer", NULL); return false; }',
-        "      triad_arena a = triad_arena_restore(&nctx->core, ab_data, cap, off, dep, aid, 0, 0, NULL);",
-        "      if (nctx->core.trap_code) return false;",
-        "      *(triad_arena *)dst_ptr = a;",
+        `      *(${C} *)dst_ptr = val;`,
         "      return true;",
       );
     } else if (t.k === "ringTx" || t.k === "ringRx") {

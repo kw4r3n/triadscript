@@ -35,14 +35,15 @@ import {
   visitBoundaryType,
   type HandleClassRecord,
 } from "./emit-c-handles.ts";
-import type {
-  WasmFnParamSchema,
-  WasmFnSchema,
-  WasmHandleClassSchema,
-  WasmHandleKind,
-  WasmLayoutMetaSpec,
-  WasmModuleSchema,
-  WasmRtAudioKernelSchema,
+import {
+  WASM_CTX_META_LEN,
+  type WasmFnParamSchema,
+  type WasmFnSchema,
+  type WasmHandleClassSchema,
+  type WasmHandleKind,
+  type WasmLayoutMetaSpec,
+  type WasmModuleSchema,
+  type WasmRtAudioKernelSchema,
 } from "./wasm-runtime.ts";
 
 const getWasmHeaderParts = (): [string, string, string] =>
@@ -90,7 +91,7 @@ class WasmSchemaBuilder {
   }
 
   addMeta(cExpr: string): number {
-    const idx = this.metaExprs.length;
+    const idx = WASM_CTX_META_LEN + this.metaExprs.length;
     this.metaExprs.push(cExpr);
     return idx;
   }
@@ -665,7 +666,6 @@ export function emitWasmBundle(mod: IrModule, opts?: EmitWasmBundleOptions): Emi
       const initFn = `triad_rt_init_${cId}`;
       const renderFn = `triad_rt_render_${cId}`;
       const freeFn = `triad_rt_free_${cId}`;
-      const stateSizeIdx = builder.addMeta(`(uint32_t)sizeof(${cStateT})`);
       const stateOffsetIdx = builder.addMeta(`(uint32_t)offsetof(TriadWasmRtBox_${cId}, state)`);
       rtKernelCode.push(
         `typedef struct TriadWasmRtBox_${cId} {`,
@@ -674,7 +674,7 @@ export function emitWasmBundle(mod: IrModule, opts?: EmitWasmBundleOptions): Emi
         `  ${cStateT} state;`,
         `} TriadWasmRtBox_${cId};`,
         "",
-        `TRIAD_EXP(${initFn}) uint32_t ${initFn}(uint32_t state_ptr) {`,
+        `TRIAD_EXP(${initFn}) uint32_t ${initFn}(void) {`,
         "  g_ctx.trap_code = 0; g_ctx.trap_line = 0; g_ctx.trap_col = 0; g_ctx.trap_msg = NULL; g_ctx.trap_file = NULL;",
         `  TriadWasmRtBox_${cId} *box = (TriadWasmRtBox_${cId} *)triad_calloc(1u, sizeof(TriadWasmRtBox_${cId}));`,
         "  if (!box) {",
@@ -683,9 +683,6 @@ export function emitWasmBundle(mod: IrModule, opts?: EmitWasmBundleOptions): Emi
         "  }",
         "  box->alive = 1u;",
         "  box->trapped = 0u;",
-        "  if (state_ptr != 0u) {",
-        `    triad_memcpy(&box->state, (const void *)(uintptr_t)state_ptr, sizeof(${cStateT}));`,
-        "  }",
         "  return (uint32_t)(uintptr_t)box;",
         "}",
         "",
@@ -727,17 +724,16 @@ export function emitWasmBundle(mod: IrModule, opts?: EmitWasmBundleOptions): Emi
         renderFn,
         freeFn,
         stateType: rk.stateTy,
-        stateSizeIdx,
         stateOffsetIdx,
       });
     }
   }
 
-  const metaBody = builder.metaExprs.length > 0 ? builder.metaExprs.join(",\n  ") : "0u";
+  const extraMeta = builder.metaExprs.length > 0 ? `,\n  ${builder.metaExprs.join(",\n  ")}` : "";
   const metaTable = [
     "/* ---- C-Computed ABI Metadata Table ---- */",
     "static const uint32_t triad_wasm_meta[] = {",
-    `  ${metaBody}`,
+    `  TRIAD_WASM_CTX_META_ENTRIES${extraMeta}`,
     "};",
     "",
     "TRIAD_EXP(triad_wasm_meta_ptr) uint32_t triad_wasm_meta_ptr(void) {",
@@ -758,7 +754,7 @@ export function emitWasmBundle(mod: IrModule, opts?: EmitWasmBundleOptions): Emi
   ].join("\n");
 
   const schema: WasmModuleSchema = {
-    metaLen: Math.max(builder.metaExprs.length, 1),
+    metaLen: WASM_CTX_META_LEN + builder.metaExprs.length,
     layoutIdByKey,
     layouts,
     handleClassIdByKey,

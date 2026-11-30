@@ -259,8 +259,7 @@ export interface WasmRtAudioKernelSchema {
   readonly renderFn: string;
   readonly freeFn: string;
   readonly stateType: StrictType;
-  readonly stateSizeIdx: number;
-  readonly stateOffsetIdx?: number;
+  readonly stateOffsetIdx: number;
 }
 
 export interface WasmModuleSchema {
@@ -315,35 +314,18 @@ export interface InstantiateWasmOptions {
   readonly containerIdBase?: number;
 }
 
+export const WASM_CTX_META_LEN = 22;
+
 interface WasmRawExports {
   readonly memory: WasmMemory;
   readonly triad_wasm_meta_ptr: () => number;
+  readonly triad_wasm_ctx_ptr: () => number;
   readonly triad_wasm_init: () => void;
   readonly triad_wasm_set_container_id_base?: (base: number) => void;
   readonly triad_wasm_alloc: (size: number) => number;
   readonly triad_wasm_free: (ptr: number) => void;
-  readonly triad_wasm_live_allocs: () => bigint;
-  readonly triad_wasm_live_managed_handles: () => bigint;
   readonly triad_wasm_add_managed_handles: (delta: bigint) => void;
-  readonly triad_wasm_live_bytes: () => bigint;
-  readonly triad_wasm_peak_bytes: () => bigint;
-  readonly triad_wasm_total_allocs: () => bigint;
-  readonly triad_wasm_total_alloc_bytes: () => bigint;
-  readonly triad_wasm_total_reallocs: () => bigint;
-  readonly triad_wasm_budget_live_limit: () => bigint;
-  readonly triad_wasm_budget_total_limit: () => bigint;
-  readonly triad_wasm_budget_forbid_alloc: () => number;
   readonly triad_wasm_set_alloc_budget: (liveLim: bigint, totalLim: bigint, forbidAny: number) => void;
-  readonly triad_wasm_alloc_sites_len: () => number;
-  readonly triad_wasm_alloc_site_bytes: (i: number) => bigint;
-  readonly triad_wasm_alloc_site_file: (i: number) => number;
-  readonly triad_wasm_alloc_site_line: (i: number) => number;
-  readonly triad_wasm_alloc_site_col: (i: number) => number;
-  readonly triad_wasm_trap_code: () => number;
-  readonly triad_wasm_trap_line: () => number;
-  readonly triad_wasm_trap_col: () => number;
-  readonly triad_wasm_trap_msg: () => number;
-  readonly triad_wasm_trap_file: () => number;
   readonly triad_wasm_clear_trap: () => void;
   readonly triad_wasm_drop_by_layout: (layoutId: number, ptr: number) => void;
   readonly triad_wasm_count_allocs_by_layout: (layoutId: number, ptr: number) => bigint;
@@ -1091,15 +1073,27 @@ function buildWasmInstanceRuntime(
   // Copy C-computed sizeof/offsetof metadata out of linear memory so memory.grow never detaches it.
   const metaPtr = exports.triad_wasm_meta_ptr() >>> 0;
   const meta = new Uint32Array(memory.buffer, metaPtr, schema.metaLen).slice();
+  const ctxPtr = exports.triad_wasm_ctx_ptr() >>> 0;
+  const [
+    ctxTrapCodeOff = 0, ctxTrapLineOff = 0, ctxTrapColOff = 0, ctxTrapMsgOff = 0, ctxTrapFileOff = 0,
+    ctxLiveAllocsOff = 0, ctxLiveManagedHandlesOff = 0, ctxLiveBytesOff = 0, ctxPeakBytesOff = 0,
+    ctxTotalAllocsOff = 0, ctxTotalAllocBytesOff = 0, ctxTotalReallocsOff = 0,
+    ctxBudgetLiveLimitOff = 0, ctxBudgetTotalLimitOff = 0, ctxBudgetForbidAllocOff = 0,
+    ctxAllocSitesOff = 0, ctxAllocSitesLenOff = 0, allocSiteSize = 0,
+    allocSiteBytesOff = 0, allocSiteFileOff = 0, allocSiteLineOff = 0, allocSiteColOff = 0,
+  ] = meta;
+  const trapCodeI32Idx = (ctxPtr + ctxTrapCodeOff) >>> 2;
 
   let cachedBuf = memory.buffer;
   let cachedDv = new DataView(cachedBuf);
   let cachedU8 = new Uint8Array(cachedBuf);
+  let cachedI32 = new Int32Array(cachedBuf);
   const refreshViews = (): void => {
     if (memory.buffer !== cachedBuf) {
       cachedBuf = memory.buffer;
       cachedDv = new DataView(cachedBuf);
       cachedU8 = new Uint8Array(cachedBuf);
+      cachedI32 = new Int32Array(cachedBuf);
     }
   };
   const getDv = (): DataView => {
@@ -1133,12 +1127,13 @@ function buildWasmInstanceRuntime(
       }
 
       function throwCoreTrap(): never {
-        const rawCode = exports.triad_wasm_trap_code();
+        const dv = getDv();
+        const rawCode = dv.getInt32(ctxPtr + ctxTrapCodeOff, true);
         const codeNum = rawCode !== 0 ? rawCode : 6;
-        const line = exports.triad_wasm_trap_line();
-        const col = exports.triad_wasm_trap_col();
-        const msgPtr = exports.triad_wasm_trap_msg() >>> 0;
-        const filePtr = exports.triad_wasm_trap_file() >>> 0;
+        const line = dv.getInt32(ctxPtr + ctxTrapLineOff, true);
+        const col = dv.getInt32(ctxPtr + ctxTrapColOff, true);
+        const msgPtr = dv.getUint32(ctxPtr + ctxTrapMsgOff, true) >>> 0;
+        const filePtr = dv.getUint32(ctxPtr + ctxTrapFileOff, true) >>> 0;
         const msg = msgPtr !== 0 ? readCString(msgPtr) : "runtime trap";
         const file = filePtr !== 0 ? readCString(filePtr) : "";
         exports.triad_wasm_clear_trap();
@@ -1148,7 +1143,8 @@ function buildWasmInstanceRuntime(
       }
 
       const checkTrap = (): void => {
-        if (exports.triad_wasm_trap_code() !== 0) throwCoreTrap();
+        if (memory.buffer !== cachedBuf) refreshViews();
+        if (cachedI32[trapCodeI32Idx] !== 0) throwCoreTrap();
       };
 
       const bumpEpoch = (cur: number): number => {
@@ -2755,26 +2751,35 @@ function buildWasmInstanceRuntime(
       };
 
       const inst: Record<PropertyKey, unknown> = {};
-      const liveAllocsFn = (): number => Number(exports.triad_wasm_live_allocs());
-      const liveManagedHandlesFn = (): number => Number(exports.triad_wasm_live_managed_handles());
-      const allocStatsFn = (): AllocStats => ({
-        liveAllocs: Number(exports.triad_wasm_live_allocs()),
-        liveBytes: Number(exports.triad_wasm_live_bytes()),
-        peakBytes: Number(exports.triad_wasm_peak_bytes()),
-        totalAllocs: Number(BigInt.asUintN(64, exports.triad_wasm_total_allocs())),
-        totalAllocBytes: Number(BigInt.asUintN(64, exports.triad_wasm_total_alloc_bytes())),
-        totalReallocs: Number(BigInt.asUintN(64, exports.triad_wasm_total_reallocs())),
-      });
+      const liveAllocsFn = (): number => Number(getDv().getBigInt64(ctxPtr + ctxLiveAllocsOff, true));
+      const liveManagedHandlesFn = (): number =>
+        Number(getDv().getBigInt64(ctxPtr + ctxLiveManagedHandlesOff, true));
+      const allocStatsFn = (): AllocStats => {
+        const dv = getDv();
+        return {
+          liveAllocs: Number(dv.getBigInt64(ctxPtr + ctxLiveAllocsOff, true)),
+          liveBytes: Number(dv.getBigInt64(ctxPtr + ctxLiveBytesOff, true)),
+          peakBytes: Number(dv.getBigInt64(ctxPtr + ctxPeakBytesOff, true)),
+          totalAllocs: Number(dv.getBigUint64(ctxPtr + ctxTotalAllocsOff, true)),
+          totalAllocBytes: Number(dv.getBigUint64(ctxPtr + ctxTotalAllocBytesOff, true)),
+          totalReallocs: Number(dv.getBigUint64(ctxPtr + ctxTotalReallocsOff, true)),
+        };
+      };
       const allocLeakSitesFn = (): AllocLeakSite[] => {
-        const len = exports.triad_wasm_alloc_sites_len() >>> 0;
+        if (ctxAllocSitesOff === 0xffffffff) return [];
+        const dv = getDv();
+        const len = dv.getUint32(ctxPtr + ctxAllocSitesLenOff, true) >>> 0;
+        const arrPtr = dv.getUint32(ctxPtr + ctxAllocSitesOff, true) >>> 0;
         const sites: AllocLeakSite[] = [];
+        if (arrPtr === 0) return sites;
         for (let i = 0; i < len; i++) {
-          const filePtr = exports.triad_wasm_alloc_site_file(i) >>> 0;
+          const base = (arrPtr + i * allocSiteSize) >>> 0;
+          const filePtr = dv.getUint32(base + allocSiteFileOff, true) >>> 0;
           sites.push({
-            bytes: Number(BigInt.asUintN(64, exports.triad_wasm_alloc_site_bytes(i))),
+            bytes: Number(dv.getBigUint64(base + allocSiteBytesOff, true)),
             file: filePtr !== 0 ? readCString(filePtr) : "",
-            line: exports.triad_wasm_alloc_site_line(i),
-            col: exports.triad_wasm_alloc_site_col(i),
+            line: dv.getInt32(base + allocSiteLineOff, true),
+            col: dv.getInt32(base + allocSiteColOff, true),
           });
         }
         return sites;
@@ -2793,12 +2798,13 @@ function buildWasmInstanceRuntime(
         totalLimit: number,
         forbidAny: boolean,
       ): AllocBudgetPrev => {
-        const prevLiveBi = exports.triad_wasm_budget_live_limit();
-        const prevTotalBi = exports.triad_wasm_budget_total_limit();
+        const dv = getDv();
+        const prevLiveBi = dv.getBigInt64(ctxPtr + ctxBudgetLiveLimitOff, true);
+        const prevTotalBi = dv.getBigInt64(ctxPtr + ctxBudgetTotalLimitOff, true);
         const prev: AllocBudgetPrev = {
           prevLiveLimit: Number(prevLiveBi),
           prevTotalLimit: Number(prevTotalBi),
-          prevForbidAny: exports.triad_wasm_budget_forbid_alloc() !== 0,
+          prevForbidAny: dv.getUint8(ctxPtr + ctxBudgetForbidAllocOff) !== 0,
         };
         exports.triad_wasm_set_alloc_budget(
           clampBudget(liveLimit, prevLiveBi),
@@ -2882,71 +2888,49 @@ function buildWasmInstanceRuntime(
         const t = hc.ty;
         const dv = getDv();
         const u8 = getU8();
-        if (t.k === "vec") {
-          const spec = schema.layouts[hc.layoutId] as Extract<WasmLayoutMetaSpec, { readonly k: "vec" }>;
-          const dataPtr = dv.getUint32(payloadPtr + meta[spec.dataIdx]!, true) >>> 0;
-          const len = dv.getUint32(payloadPtr + meta[spec.lenIdx]!, true) >>> 0;
-          const cap = dv.getUint32(payloadPtr + meta[spec.capIdx]!, true) >>> 0;
-          const elemSize = meta[spec.elemSizeIdx]!;
-          const nbytes = len * elemSize;
+        const u32At = (idx: number): number => dv.getUint32(payloadPtr + meta[idx]!, true) >>> 0;
+        const packBufToken = (
+          kind: "vec" | "pool" | "arena",
+          srcPtr: number,
+          nbytes: number,
+          fields: Record<string, number>,
+        ): Record<string, unknown> => {
           const ab = new ArrayBuffer(nbytes);
-          if (nbytes > 0 && dataPtr !== 0) {
-            new Uint8Array(ab).set(u8.subarray(dataPtr, dataPtr + nbytes));
+          if (nbytes > 0 && srcPtr !== 0) {
+            new Uint8Array(ab).set(u8.subarray(srcPtr, srcPtr + nbytes));
           }
           if (Array.isArray(transferList)) transferList.push(ab);
           exports.triad_wasm_drop_by_layout(hc.layoutId, payloadPtr);
-          return { __triadPackedHandle: true, kind: "vec", classKey: hc.key, len, cap, buf: ab };
+          return { __triadPackedHandle: true, kind, classKey: hc.key, ...fields, buf: ab };
+        };
+        if (t.k === "vec") {
+          const spec = schema.layouts[hc.layoutId] as Extract<WasmLayoutMetaSpec, { readonly k: "vec" }>;
+          const len = u32At(spec.lenIdx);
+          return packBufToken("vec", u32At(spec.dataIdx), len * meta[spec.elemSizeIdx]!, {
+            len,
+            cap: u32At(spec.capIdx),
+          });
         }
         if (t.k === "pool") {
           const spec = schema.layouts[hc.layoutId] as Extract<WasmLayoutMetaSpec, { readonly k: "pool" }>;
-          const bufPtr = dv.getUint32(payloadPtr + meta[spec.bufIdx]!, true) >>> 0;
-          const len = dv.getUint32(payloadPtr + meta[spec.lenIdx]!, true) >>> 0;
-          const cap = dv.getUint32(payloadPtr + meta[spec.capIdx]!, true) >>> 0;
-          const freeTop = dv.getUint32(payloadPtr + meta[spec.freeTopIdx]!, true) >>> 0;
-          const id = dv.getUint32(payloadPtr + meta[spec.idIdx]!, true) >>> 0;
-          const allocBytes = dv.getUint32(payloadPtr + meta[spec.allocBytesIdx]!, true) >>> 0;
-          const ab = new ArrayBuffer(allocBytes);
-          if (allocBytes > 0 && bufPtr !== 0) {
-            new Uint8Array(ab).set(u8.subarray(bufPtr, bufPtr + allocBytes));
-          }
-          if (Array.isArray(transferList)) transferList.push(ab);
-          exports.triad_wasm_drop_by_layout(hc.layoutId, payloadPtr);
-          return {
-            __triadPackedHandle: true,
-            kind: "pool",
-            classKey: hc.key,
+          const allocBytes = u32At(spec.allocBytesIdx);
+          return packBufToken("pool", u32At(spec.bufIdx), allocBytes, {
             allocBytes,
-            cap,
-            len,
-            freeTop,
-            id,
-            buf: ab,
-          };
+            cap: u32At(spec.capIdx),
+            len: u32At(spec.lenIdx),
+            freeTop: u32At(spec.freeTopIdx),
+            id: u32At(spec.idIdx),
+          });
         }
         if (t.k === "arena") {
           const spec = schema.layouts[hc.layoutId] as Extract<WasmLayoutMetaSpec, { readonly k: "arena" }>;
-          const bufPtr = dv.getUint32(payloadPtr + meta[spec.bufIdx]!, true) >>> 0;
-          const cap = dv.getUint32(payloadPtr + meta[spec.capIdx]!, true) >>> 0;
-          const offset = dv.getUint32(payloadPtr + meta[spec.offsetIdx]!, true) >>> 0;
-          const depth = dv.getUint32(payloadPtr + meta[spec.depthIdx]!, true) >>> 0;
-          const id = dv.getUint32(payloadPtr + meta[spec.idIdx]!, true) >>> 0;
-          const nbytes = TRIAD_ARENA_HEADER_SIZE + cap;
-          const ab = new ArrayBuffer(nbytes);
-          if (bufPtr !== 0) {
-            new Uint8Array(ab).set(u8.subarray(bufPtr, bufPtr + nbytes));
-          }
-          if (Array.isArray(transferList)) transferList.push(ab);
-          exports.triad_wasm_drop_by_layout(hc.layoutId, payloadPtr);
-          return {
-            __triadPackedHandle: true,
-            kind: "arena",
-            classKey: hc.key,
+          const cap = u32At(spec.capIdx);
+          return packBufToken("arena", u32At(spec.bufIdx), TRIAD_ARENA_HEADER_SIZE + cap, {
             cap,
-            offset,
-            depth,
-            id,
-            buf: ab,
-          };
+            offset: u32At(spec.offsetIdx),
+            depth: u32At(spec.depthIdx),
+            id: u32At(spec.idIdx),
+          });
         }
         if (t.k === "ringTx" || t.k === "ringRx") {
           const spec = schema.layouts[hc.layoutId] as Extract<WasmLayoutMetaSpec, { readonly k: "ringTx" | "ringRx" }>;
@@ -3046,26 +3030,31 @@ function buildWasmInstanceRuntime(
         dstPtr: number,
       ): void => {
         const t = hc.ty;
+        const restoreBuf = (
+          nbytes: number,
+          errMsg: string,
+          restore: (srcPtr: number) => void,
+        ): void => {
+          if (nbytes >= 4294967296) throwTrap("T006", "allocation size overflow");
+          const ab = tok.buf;
+          if (!(ab instanceof ArrayBuffer) || ab.byteLength < nbytes) {
+            throwTrap("T003", errMsg);
+          }
+          withScratch(Math.max(1, nbytes), (srcPtr) => {
+            if (nbytes > 0) getU8().set(new Uint8Array(ab, 0, nbytes), srcPtr);
+            restore(srcPtr);
+            checkTrap();
+          });
+        };
         if (t.k === "vec") {
           const spec = schema.layouts[hc.layoutId] as Extract<WasmLayoutMetaSpec, { readonly k: "vec" }>;
           const len = validateU32(tok.len);
           const cap = validateU32(tok.cap);
-          const elemSize = meta[spec.elemSizeIdx]!;
-          const nbytes = len * elemSize;
-          if (nbytes >= 4294967296) throwTrap("T006", "allocation size overflow");
-          const ab = tok.buf;
-          if (!(ab instanceof ArrayBuffer)) throwTrap("T003", "expected ArrayBuffer in transferred Vec");
-          if (ab.byteLength < nbytes) throwTrap("T003", "truncated transferred Vec buffer");
           const wRestore = exports[`triad_wv_${hc.layoutId}_restore`] as (
-            dst: number,
-            src: number,
-            l: number,
-            c: number,
+            dst: number, src: number, l: number, c: number,
           ) => void;
-          withScratch(Math.max(1, nbytes), (srcPtr) => {
-            if (nbytes > 0) getU8().set(new Uint8Array(ab, 0, nbytes), srcPtr);
+          restoreBuf(len * meta[spec.elemSizeIdx]!, "invalid transferred Vec buffer", (srcPtr) => {
             wRestore(dstPtr, srcPtr, len, cap);
-            checkTrap();
           });
           return;
         }
@@ -3075,23 +3064,11 @@ function buildWasmInstanceRuntime(
           const len = validateU32(tok.len);
           const freeTop = validateU32(tok.freeTop);
           const id = validateU32(tok.id);
-          const ab = tok.buf;
-          if (!(ab instanceof ArrayBuffer) || ab.byteLength < allocBytes) {
-            throwTrap("T003", "invalid transferred Pool buffer");
-          }
           const wRestore = exports[`triad_wp_${hc.layoutId}_restore`] as (
-            dst: number,
-            src: number,
-            abLen: number,
-            c: number,
-            l: number,
-            ft: number,
-            pid: number,
+            dst: number, src: number, abLen: number, c: number, l: number, ft: number, pid: number,
           ) => void;
-          withScratch(Math.max(1, allocBytes), (srcPtr) => {
-            if (allocBytes > 0) getU8().set(new Uint8Array(ab, 0, allocBytes), srcPtr);
+          restoreBuf(allocBytes, "invalid transferred Pool buffer", (srcPtr) => {
             wRestore(dstPtr, srcPtr, allocBytes, cap, len, freeTop, id);
-            checkTrap();
           });
           return;
         }
@@ -3100,24 +3077,11 @@ function buildWasmInstanceRuntime(
           const offset = validateU32(tok.offset);
           const depth = validateU32(tok.depth);
           const id = validateU32(tok.id);
-          const nbytes = TRIAD_ARENA_HEADER_SIZE + cap;
-          if (nbytes >= 4294967296) throwTrap("T006", "allocation size overflow");
-          const ab = tok.buf;
-          if (!(ab instanceof ArrayBuffer) || ab.byteLength < nbytes) {
-            throwTrap("T003", "invalid transferred Arena buffer");
-          }
           const wRestore = exports.triad_wa_restore as (
-            dst: number,
-            src: number,
-            c: number,
-            off: number,
-            dep: number,
-            aid: number,
+            dst: number, src: number, c: number, off: number, dep: number, aid: number,
           ) => void;
-          withScratch(nbytes, (srcPtr) => {
-            getU8().set(new Uint8Array(ab, 0, nbytes), srcPtr);
+          restoreBuf(TRIAD_ARENA_HEADER_SIZE + cap, "invalid transferred Arena buffer", (srcPtr) => {
             wRestore(dstPtr, srcPtr, cap, offset, depth, id);
-            checkTrap();
           });
           return;
         }
@@ -3252,8 +3216,7 @@ function buildWasmInstanceRuntime(
         if (!ks) {
           return throwTrap("T006", `unknown RT audio kernel id: ${id}`);
         }
-        const stateSize = meta[ks.stateSizeIdx]!;
-        const initWasm = exports[ks.initFn] as (p: number) => number;
+        const initWasm = exports[ks.initFn] as () => number;
         const renderWasm = exports[ks.renderFn] as (bp: number, op: number, s: number, f: number) => number;
 
         const renderBoxState = (b: WasmRtBoxState, out: unknown, framesRaw: unknown): void => {
@@ -3298,39 +3261,17 @@ function buildWasmInstanceRuntime(
             }
             let ownedAllocs = 0;
             for (const mh of pendingMoves) ownedAllocs += mh.ownedAllocs;
-            let boxPtr = 0;
-            if (ks.stateOffsetIdx !== undefined) {
-              boxPtr = initWasm(0) >>> 0;
-              if (boxPtr === 0) {
-                checkTrap();
-                return throwTrap("T006", "out of memory allocating RtAudioBox");
-              }
-              const stateOff = meta[ks.stateOffsetIdx]!;
-              try {
-                writeValidatedValue(ks.stateType, (boxPtr + stateOff) >>> 0, validated);
-              } catch (err) {
-                (exports[ks.freeFn] as (bp: number) => void)(boxPtr);
-                throw err;
-              }
-            } else {
-              const allocSz = Math.max(1, stateSize);
-              const tmpPtr = exports.triad_wasm_alloc(allocSz) >>> 0;
-              if (tmpPtr === 0) return throwTrap("T006", "out of memory");
-              try {
-                getU8().fill(0, tmpPtr, tmpPtr + allocSz);
-                writeValidatedValue(ks.stateType, tmpPtr, validated);
-                boxPtr = initWasm(tmpPtr) >>> 0;
-                if (boxPtr === 0) {
-                  if (isOwnedStrictType(ks.stateType)) {
-                    const layId = schema.layoutIdByKey[cLayoutKey(ks.stateType)];
-                    if (layId !== undefined) exports.triad_wasm_drop_by_layout(layId, tmpPtr);
-                  }
-                  checkTrap();
-                  return throwTrap("T006", "out of memory allocating RtAudioBox");
-                }
-              } finally {
-                exports.triad_wasm_free(tmpPtr);
-              }
+            const boxPtr = initWasm() >>> 0;
+            if (boxPtr === 0) {
+              checkTrap();
+              return throwTrap("T006", "out of memory allocating RtAudioBox");
+            }
+            const stateOff = meta[ks.stateOffsetIdx]!;
+            try {
+              writeValidatedValue(ks.stateType, (boxPtr + stateOff) >>> 0, validated);
+            } catch (err) {
+              (exports[ks.freeFn] as (bp: number) => void)(boxPtr);
+              throw err;
             }
             if (ownedAllocs !== 0) {
               exports.triad_wasm_add_managed_handles(BigInt(ownedAllocs));
@@ -3533,6 +3474,25 @@ function wrapWasmInstantiateError(e: unknown, addonOpts?: CreateWasmAddonOptions
   throw new Error(`Wasm backend: failed to instantiate Wasm module: ${(e as Error).message}`);
 }
 
+function createAddonRuntimeBuilder(schema: WasmModuleSchema) {
+  const moduleHandleMap = new WeakMap<object, WasmHandleState>();
+  const ctorToken = Symbol("triad.wasmHandleCtor");
+  const compatSets = schema.handleClasses.map((hc) => new Set<number>(hc.compatTargets));
+  const mutCompatSets = schema.handleClasses.map((hc) => new Set<number>(hc.mutCompatTargets));
+  return (wasmInst: WasmInstance, env: ReturnType<typeof prepareInstanceEnv>): NativeInstance =>
+    buildWasmInstanceRuntime(
+      wasmInst,
+      schema,
+      moduleHandleMap,
+      ctorToken,
+      compatSets,
+      mutCompatSets,
+      env.ringHost,
+      env.trapFn,
+      env.containerIdBase,
+    );
+}
+
 /**
  * Wraps a compiled `WebAssembly.Module` (or raw Wasm bytes) and its `WasmModuleSchema` into a
  * multi-instance `NativeAddon` matching Node-API's per-addon handle identity isolation.
@@ -3543,31 +3503,17 @@ export function createWasmAddon(
   addonOpts?: CreateWasmAddonOptions,
 ): NativeAddon {
   const wasmModule = toWasmModule(source);
-  const moduleHandleMap = new WeakMap<object, WasmHandleState>();
-  const ctorToken = Symbol("triad.wasmHandleCtor");
-  const compatSets = schema.handleClasses.map((hc) => new Set<number>(hc.compatTargets));
-  const mutCompatSets = schema.handleClasses.map((hc) => new Set<number>(hc.mutCompatTargets));
-
+  const finish = createAddonRuntimeBuilder(schema);
   return {
     createInstance(opts?: InstantiateWasmOptions): NativeInstance {
-      const { trapFn, containerIdBase, ringHost, imports } = prepareInstanceEnv(opts);
+      const env = prepareInstanceEnv(opts);
       let wasmInst: WasmInstance;
       try {
-        wasmInst = new WasmApi.Instance(wasmModule, imports);
+        wasmInst = new WasmApi.Instance(wasmModule, env.imports);
       } catch (e) {
         wrapWasmInstantiateError(e, addonOpts);
       }
-      return buildWasmInstanceRuntime(
-        wasmInst,
-        schema,
-        moduleHandleMap,
-        ctorToken,
-        compatSets,
-        mutCompatSets,
-        ringHost,
-        trapFn,
-        containerIdBase,
-      );
+      return finish(wasmInst, env);
     },
   };
 }
@@ -3582,31 +3528,17 @@ export async function createWasmAddonAsync(
   addonOpts?: CreateWasmAddonOptions,
 ): Promise<AsyncNativeAddon> {
   const wasmModule = await toWasmModuleAsync(source);
-  const moduleHandleMap = new WeakMap<object, WasmHandleState>();
-  const ctorToken = Symbol("triad.wasmHandleCtor");
-  const compatSets = schema.handleClasses.map((hc) => new Set<number>(hc.compatTargets));
-  const mutCompatSets = schema.handleClasses.map((hc) => new Set<number>(hc.mutCompatTargets));
-
+  const finish = createAddonRuntimeBuilder(schema);
   return {
     async createInstance(opts?: InstantiateWasmOptions): Promise<NativeInstance> {
-      const { trapFn, containerIdBase, ringHost, imports } = prepareInstanceEnv(opts);
+      const env = prepareInstanceEnv(opts);
       let wasmInst: WasmInstance;
       try {
-        wasmInst = await WasmApi.instantiate(wasmModule, imports);
+        wasmInst = await WasmApi.instantiate(wasmModule, env.imports);
       } catch (e) {
         wrapWasmInstantiateError(e, addonOpts);
       }
-      return buildWasmInstanceRuntime(
-        wasmInst,
-        schema,
-        moduleHandleMap,
-        ctorToken,
-        compatSets,
-        mutCompatSets,
-        ringHost,
-        trapFn,
-        containerIdBase,
-      );
+      return finish(wasmInst, env);
     },
   };
 }

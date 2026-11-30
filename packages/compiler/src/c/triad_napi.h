@@ -352,6 +352,18 @@ static TRIAD_UNUSED void triad_handle_finalize(napi_env env, void *data, void *h
   triad_handle_release(env, (TriadHandle *)data);
 }
 
+static TRIAD_UNUSED napi_value triad_napi_make_pos_obj(napi_env env, const char *file, int32_t line, int32_t col) {
+  napi_value pos_obj, f_val, l_val, c_val;
+  napi_create_object(env, &pos_obj);
+  napi_create_string_utf8(env, file, NAPI_AUTO_LENGTH, &f_val);
+  napi_create_int32(env, line, &l_val);
+  napi_create_int32(env, col, &c_val);
+  napi_set_named_property(env, pos_obj, "file", f_val);
+  napi_set_named_property(env, pos_obj, "line", l_val);
+  napi_set_named_property(env, pos_obj, "col", c_val);
+  return pos_obj;
+}
+
 static TRIAD_UNUSED napi_value triad_napi_throw_trap(napi_env env, TriadNapiCtx *nctx) {
   bool is_pending = false;
   napi_is_exception_pending(env, &is_pending);
@@ -382,18 +394,7 @@ static TRIAD_UNUSED napi_value triad_napi_throw_trap(napi_env env, TriadNapiCtx 
         napi_value argv[2];
         napi_create_string_utf8(env, msg_copy, NAPI_AUTO_LENGTH, &argv[0]);
         size_t argc = 1u;
-        if (line > 0) {
-          napi_value pos_obj, f_val, l_val, c_val;
-          napi_create_object(env, &pos_obj);
-          napi_create_string_utf8(env, file_copy, NAPI_AUTO_LENGTH, &f_val);
-          napi_create_int32(env, line, &l_val);
-          napi_create_int32(env, col, &c_val);
-          napi_set_named_property(env, pos_obj, "file", f_val);
-          napi_set_named_property(env, pos_obj, "line", l_val);
-          napi_set_named_property(env, pos_obj, "col", c_val);
-          argv[1] = pos_obj;
-          argc = 2u;
-        }
+        if (line > 0) { argv[1] = triad_napi_make_pos_obj(env, file_copy, line, col); argc = 2u; }
         napi_value undef, ignored;
         napi_get_undefined(env, &undef);
         napi_call_function(env, undef, cb_fn, argc, argv, &ignored);
@@ -412,18 +413,7 @@ static TRIAD_UNUSED napi_value triad_napi_throw_trap(napi_env env, TriadNapiCtx 
       napi_create_string_utf8(env, code_str, NAPI_AUTO_LENGTH, &argv[0]);
       napi_create_string_utf8(env, msg_copy, NAPI_AUTO_LENGTH, &argv[1]);
       size_t argc = 2u;
-      if (line > 0) {
-        napi_value pos_obj, f_val, l_val, c_val;
-        napi_create_object(env, &pos_obj);
-        napi_create_string_utf8(env, file_copy, NAPI_AUTO_LENGTH, &f_val);
-        napi_create_int32(env, line, &l_val);
-        napi_create_int32(env, col, &c_val);
-        napi_set_named_property(env, pos_obj, "file", f_val);
-        napi_set_named_property(env, pos_obj, "line", l_val);
-        napi_set_named_property(env, pos_obj, "col", c_val);
-        argv[2] = pos_obj;
-        argc = 3u;
-      }
+      if (line > 0) { argv[2] = triad_napi_make_pos_obj(env, file_copy, line, col); argc = 3u; }
       napi_value undef, ignored;
       napi_get_undefined(env, &undef);
       napi_call_function(env, undef, trap_fn, argc, argv, &ignored);
@@ -832,6 +822,96 @@ static TRIAD_UNUSED bool triad_napi_get_ab_bytes(napi_env env, TriadNapiCtx *nct
   }
   if (napi_get_arraybuffer_info(env, v, out_data, out_len) != napi_ok) return false;
   return true;
+}
+
+static TRIAD_UNUSED bool triad_napi_marshal_tagged_fields(
+  napi_env env, const char *tag_prop, const char *const *u32_names, const uint32_t *u32_vals, size_t u32_count,
+  bool has_u64_gen, uint64_t u64_gen, napi_value *out
+) {
+  napi_value obj = NULL, tv = NULL;
+  if (napi_create_object(env, &obj) != napi_ok || napi_get_boolean(env, true, &tv) != napi_ok) return false;
+  napi_property_descriptor props[8];
+  props[0] = (napi_property_descriptor){ tag_prop, NULL, NULL, NULL, NULL, tv, napi_default_jsproperty, NULL };
+  size_t n = 1u;
+  for (size_t i = 0u; i < u32_count; i++) {
+    napi_value fv = NULL;
+    if (napi_create_uint32(env, u32_vals[i], &fv) != napi_ok) return false;
+    props[n++] = (napi_property_descriptor){ u32_names[i], NULL, NULL, NULL, NULL, fv, napi_default_jsproperty, NULL };
+  }
+  if (has_u64_gen) {
+    napi_value gv = NULL;
+    if (napi_create_bigint_uint64(env, u64_gen, &gv) != napi_ok) return false;
+    props[n++] = (napi_property_descriptor){ "gen", NULL, NULL, NULL, NULL, gv, napi_default_jsproperty, NULL };
+  }
+  if (napi_define_properties(env, obj, n, props) != napi_ok) return false;
+  *out = obj;
+  return true;
+}
+
+static TRIAD_UNUSED bool triad_napi_unmarshal_tagged_fields(
+  napi_env env, TriadNapiCtx *nctx, napi_value js_val, const char *type_err,
+  const char *const *u32_names, uint32_t *const *u32_outs, size_t u32_count, uint64_t *u64_gen_out
+) {
+  if (!triad_napi_is_plain_object(env, js_val)) {
+    triad_set_trap(&nctx->core, 3, 0, 0, type_err, NULL);
+    return false;
+  }
+  napi_value vals[5];
+  napi_value v_gen = NULL;
+  for (size_t i = 0u; i < u32_count; i++) {
+    if (napi_get_named_property(env, js_val, u32_names[i], &vals[i]) != napi_ok || triad_napi_check_pending(env)) return false;
+  }
+  if (u64_gen_out && (napi_get_named_property(env, js_val, "gen", &v_gen) != napi_ok || triad_napi_check_pending(env))) return false;
+  for (size_t i = 0u; i < u32_count; i++) {
+    if (!triad_napi_get_u32(env, nctx, vals[i], u32_outs[i])) return false;
+  }
+  return !u64_gen_out || triad_napi_get_u64(env, nctx, v_gen, u64_gen_out);
+}
+
+static TRIAD_UNUSED bool triad_napi_pack_buf_handle(
+  napi_env env, napi_value transfer_arr, const char *kind, const char *class_key,
+  const void *src, size_t nbytes, const char *const *fnames, const uint32_t *fvals, size_t fcount,
+  napi_value *out_tok
+) {
+  void *ab_data = NULL; napi_value ab = NULL, obj = NULL, tv = NULL, kv = NULL, ckv = NULL;
+  if (napi_create_arraybuffer(env, nbytes, &ab_data, &ab) != napi_ok) return false;
+  if (nbytes > 0u && src) memcpy(ab_data, src, nbytes);
+  if (napi_create_object(env, &obj) != napi_ok ||
+      napi_get_boolean(env, true, &tv) != napi_ok ||
+      napi_create_string_utf8(env, kind, NAPI_AUTO_LENGTH, &kv) != napi_ok ||
+      napi_create_string_utf8(env, class_key, NAPI_AUTO_LENGTH, &ckv) != napi_ok) return false;
+  napi_property_descriptor props[10];
+  props[0] = (napi_property_descriptor){ "__triadPackedHandle", NULL, NULL, NULL, NULL, tv, napi_default_jsproperty, NULL };
+  props[1] = (napi_property_descriptor){ "kind", NULL, NULL, NULL, NULL, kv, napi_default_jsproperty, NULL };
+  props[2] = (napi_property_descriptor){ "classKey", NULL, NULL, NULL, NULL, ckv, napi_default_jsproperty, NULL };
+  size_t n = 3u;
+  for (size_t i = 0u; i < fcount; i++) {
+    napi_value fv = NULL;
+    if (napi_create_uint32(env, fvals[i], &fv) != napi_ok) return false;
+    props[n++] = (napi_property_descriptor){ fnames[i], NULL, NULL, NULL, NULL, fv, napi_default_jsproperty, NULL };
+  }
+  props[n++] = (napi_property_descriptor){ "buf", NULL, NULL, NULL, NULL, ab, napi_default_jsproperty, NULL };
+  if (napi_define_properties(env, obj, n, props) != napi_ok) return false;
+  if (!triad_napi_array_push(env, transfer_arr, ab)) return false;
+  *out_tok = obj;
+  return true;
+}
+
+static TRIAD_UNUSED bool triad_napi_unpack_buf_handle(
+  napi_env env, TriadNapiCtx *nctx, napi_value tok,
+  const char *const *fnames, uint32_t *fvals, size_t fcount,
+  void **out_data, size_t *out_len
+) {
+  napi_value vals[6];
+  napi_value v_buf = NULL;
+  for (size_t i = 0u; i < fcount; i++) {
+    if (napi_get_named_property(env, tok, fnames[i], &vals[i]) != napi_ok) return false;
+  }
+  if (napi_get_named_property(env, tok, "buf", &v_buf) != napi_ok) return false;
+  for (size_t i = 0u; i < fcount; i++) {
+    if (!triad_napi_get_u32(env, nctx, vals[i], &fvals[i])) return false;
+  }
+  return triad_napi_get_ab_bytes(env, nctx, v_buf, out_data, out_len);
 }
 
 /* @TRIAD_NAPI_OPT_RING_LIST_START@ */
