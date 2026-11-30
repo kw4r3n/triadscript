@@ -22,7 +22,9 @@ import {
   ERR_T,
   NEVER_T,
   canonicalStrictTypeKey,
+  mutT,
   recordT,
+  refT,
   sameStrictType,
   strLitT,
   strLitUnionT,
@@ -496,8 +498,8 @@ export function getFieldOfStrictType(t: StrictType, name: string): StrictField |
     return undefined;
   }
   if (u.k === "taggedUnion") {
-    if (name === "kind") {
-      return { name: "kind", type: strLitUnionT(u.variants.map((v) => v.tag)), readonly: true };
+    if (name === u.discriminant) {
+      return { name: u.discriminant, type: strLitUnionT(u.variants.map((v) => v.tag)), readonly: true };
     }
     if (u.variants.length > 0) {
       const first = u.variants[0]!.fields.find((f) => f.name === name);
@@ -516,6 +518,13 @@ export function getFieldOfStrictType(t: StrictType, name: string): StrictField |
   return undefined;
 }
 
+export function rewrapBorrow(base: StrictType, inner: StrictType): StrictType {
+  if (inner.k === "never") return inner;
+  if (base.k === "ref") return refT(inner);
+  if (base.k === "mut") return mutT(inner);
+  return inner;
+}
+
 export function narrowTaggedByKind(
   t: StrictType,
   tag: string,
@@ -530,8 +539,8 @@ export function narrowTaggedByKind(
       { name: "kind", type: strLitT("err"), readonly: true },
       { name: "error", type: u.err, readonly: true },
     ]);
-    if (tag === "ok") return { matched: okRec, rest: errRec };
-    if (tag === "err") return { matched: errRec, rest: okRec };
+    if (tag === "ok") return { matched: rewrapBorrow(t, okRec), rest: rewrapBorrow(t, errRec) };
+    if (tag === "err") return { matched: rewrapBorrow(t, errRec), rest: rewrapBorrow(t, okRec) };
     return undefined;
   }
   if (u.k === "taggedUnion") {
@@ -544,8 +553,8 @@ export function narrowTaggedByKind(
         ? NEVER_T
         : remaining.length === 1
           ? recordT(remaining[0]!.fields, false)
-          : taggedUnionT(remaining);
-    return { matched, rest };
+          : taggedUnionT(remaining, u.discriminant);
+    return { matched: rewrapBorrow(t, matched), rest: rewrapBorrow(t, rest) };
   }
   return undefined;
 }

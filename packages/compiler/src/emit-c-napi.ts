@@ -804,7 +804,7 @@ function emitUnmarshalHelpers(reg: NapiRegistry): string {
           "    return false;",
           "  }",
           "  napi_value kv = NULL;",
-          '  if (napi_get_named_property(env, js_val, "kind", &kv) != napi_ok || triad_napi_check_pending(env)) return false;',
+          `  if (napi_get_named_property(env, js_val, ${cStringLiteral(t.discriminant)}, &kv) != napi_ok || triad_napi_check_pending(env)) return false;`,
           `  static const char *const kstrs[${tags.length}] = { ${tags.map(cStringLiteral).join(", ")} };`,
           `  static const size_t klens[${tags.length}] = { ${lens.map((n) => `${n}u`).join(", ")} };`,
           "  uint32_t kidx = 0u;",
@@ -817,7 +817,7 @@ function emitUnmarshalHelpers(reg: NapiRegistry): string {
           const v = t.variants[i]!;
           out.push(`    case ${i}u: {`);
           for (const f of v.fields) {
-            if (f.name === "kind") {
+            if (f.name === t.discriminant) {
               out.push(`      out->u.v_${i}.${cFieldName(f.name)} = 0u;`);
               continue;
             }

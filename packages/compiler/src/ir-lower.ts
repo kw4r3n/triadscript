@@ -770,7 +770,8 @@ class FnLowerer {
         }
       }
       if (expr.ty.k === "taggedUnion") {
-        const kf = targetTy.fields.find((f) => f.name === "kind");
+        const disc = expr.ty.discriminant;
+        const kf = targetTy.fields.find((f) => f.name === disc);
         if (kf?.type.k === "strLit") {
           const tag = kf.type.value;
           const variant = expr.ty.variants.find((v) => v.tag === tag);
@@ -780,7 +781,7 @@ class FnLowerer {
               k: "recordLit",
               ty: targetTy,
               fields: targetTy.fields.map((f) => {
-                if (f.name === "kind") return { name: "kind", value: { k: "lit", ty: f.type, value: tag } };
+                if (f.name === disc) return { name: disc, value: { k: "lit", ty: f.type, value: tag } };
                 const vf = variant.fields.find((x) => x.name === f.name);
                 return {
                   name: f.name,
@@ -823,8 +824,9 @@ class FnLowerer {
     }
 
     if (targetTy.k === "taggedUnion") {
+      const disc = targetTy.discriminant;
       if (expr.k === "recordLit") {
-        const kindEntry = expr.fields.find((f) => f.name === "kind");
+        const kindEntry = expr.fields.find((f) => f.name === disc);
         const tag =
           kindEntry?.value.k === "lit" && typeof kindEntry.value.value === "string"
             ? kindEntry.value.value
@@ -848,8 +850,8 @@ class FnLowerer {
         k: "recordLit",
         ty: targetTy,
         fields: tv.fields.map((vf) =>
-          vf.name === "kind"
-            ? { name: "kind", value: { k: "lit", ty: vf.type, value: tv.tag } }
+          vf.name === disc
+            ? { name: disc, value: { k: "lit", ty: vf.type, value: tv.tag } }
             : {
                 name: vf.name,
                 value: this.coerceExpr(
@@ -861,7 +863,7 @@ class FnLowerer {
         ),
       });
       if (expr.ty.k === "record" && !expr.ty.ownedStruct) {
-        const kf = expr.ty.fields.find((f) => f.name === "kind");
+        const kf = expr.ty.fields.find((f) => f.name === disc);
         const tag = kf?.type.k === "strLit" ? kf.type.value : undefined;
         const variant = tag !== undefined ? targetTy.variants.find((v) => v.tag === tag) : undefined;
         if (variant) {
@@ -2675,13 +2677,13 @@ class FnLowerer {
       }
     }
 
-    // Tagged union kind or variant/shared field access
+    // Tagged union discriminant or variant/shared field access
     if (baseUnderlying.k === "taggedUnion") {
       const target = this.lowerReceiver(base, out, deferred);
-      if (prop === "kind") return { k: "taggedKind", ty, target };
+      if (prop === baseUnderlying.discriminant) return { k: "taggedKind", ty, target };
       const narrowed = baseExprTy;
       if (narrowed.k === "record") {
-        const kindField = narrowed.fields.find((f) => f.name === "kind");
+        const kindField = narrowed.fields.find((f) => f.name === baseUnderlying.discriminant);
         if (kindField?.type.k === "strLit") {
           return { k: "taggedFieldGet", ty, target, tag: kindField.type.value, field: prop };
         }

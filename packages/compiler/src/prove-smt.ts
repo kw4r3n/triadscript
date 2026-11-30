@@ -353,7 +353,7 @@ export class IrFnProver {
       return;
     }
     if (u.k === "taggedUnion") {
-      const tagSym = this.fresh("Int", `${display}_kind`);
+      const tagSym = this.fresh("Int", `${display}_tag`);
       const eqs = u.variants.map((v) => `(= ${tagSym} ${smtInt(this.tagId(v.tag))})`);
       if (eqs.length > 0) {
         this.preamble.push(`(assert ${eqs.length === 1 ? eqs[0]! : `(or ${eqs.join(" ")})`})`);
@@ -361,7 +361,7 @@ export class IrFnProver {
       this.setEnv(st, `tag:${path}`, "Int", tagSym, true, markHavoced);
       for (const v of u.variants) {
         for (const f of v.fields) {
-          if (f.name === "kind") continue;
+          if (f.name === u.discriminant) continue;
           this.initPath(
             st,
             `${path}@${v.tag}.${f.name}`,
@@ -463,7 +463,7 @@ export class IrFnProver {
         const unreachableVariant =
           knownLiteralTag !== undefined && knownLiteralTag !== smtInt(this.tagId(v.tag));
         for (const f of v.fields) {
-          if (f.name === "kind") continue;
+          if (f.name === u.discriminant) continue;
           const fv = val.fields?.get(`${v.tag}.${f.name}`) ?? val.fields?.get(f.name);
           if (fv) {
             this.bindPathFromVal(st, `${path}@${v.tag}.${f.name}`, f.type, fv, `${display}.${f.name}`, false);
@@ -566,7 +566,7 @@ export class IrFnProver {
       const fields = new Map<string, TermVal>();
       for (const v of u.variants) {
         for (const f of v.fields) {
-          if (f.name === "kind") continue;
+          if (f.name === u.discriminant) continue;
           fields.set(`${v.tag}.${f.name}`, this.readPathVal(st, `${path}@${v.tag}.${f.name}`, f.type));
         }
       }
@@ -754,7 +754,7 @@ export class IrFnProver {
           const fvImpossible = fv.tag !== undefined && /^\d+$/.test(fv.tag) && fv.tag !== vTag;
           const tvImpossible = tv.tag !== undefined && /^\d+$/.test(tv.tag) && tv.tag !== vTag;
           for (const f of v.fields) {
-            if (f.name === "kind") continue;
+            if (f.name === u.discriminant) continue;
             const k = `${v.tag}.${f.name}`;
             const tf = tv.fields?.get(k) ?? tv.fields?.get(f.name);
             const ff = fv.fields?.get(k) ?? fv.fields?.get(f.name);
@@ -861,7 +861,7 @@ export class IrFnProver {
         havoced: tv.resOkHavoced ?? tv.havoced,
       };
     }
-    return { smt: this.fresh("Int", "kind"), exact: false };
+    return { smt: this.fresh("Int", "tag"), exact: false };
   }
 
   private containerLenOf(
@@ -926,7 +926,7 @@ export class IrFnProver {
       return { smt: this.fresh("Int", hint), exact: false, fields };
     }
     if (u.k === "taggedUnion") {
-      const tag = this.fresh("Int", `${hint}_kind`);
+      const tag = this.fresh("Int", `${hint}_tag`);
       const eqs = u.variants.map((v) => `(= ${tag} ${smtInt(this.tagId(v.tag))})`);
       if (eqs.length > 0) {
         this.preamble.push(`(assert ${eqs.length === 1 ? eqs[0]! : `(or ${eqs.join(" ")})`})`);
@@ -934,7 +934,7 @@ export class IrFnProver {
       const fields = new Map<string, TermVal>();
       for (const v of u.variants) {
         for (const f of v.fields) {
-          if (f.name === "kind") continue;
+          if (f.name === u.discriminant) continue;
           fields.set(`${v.tag}.${f.name}`, this.allocFreshCalleeRet(f.type, `${hint}_${f.name}`));
         }
       }
@@ -1267,6 +1267,7 @@ export class IrFnProver {
         const fields = new Map<string, TermVal>();
         let allExact = true;
         let anyHavoced = false;
+        const disc = e.ty.k === "taggedUnion" ? e.ty.discriminant : undefined;
         let tag: string | undefined;
         let tagExact = true;
         let tagName: string | undefined;
@@ -1275,7 +1276,7 @@ export class IrFnProver {
           const fv = this.checkExpr(fl.value, `${p}.f.${i}`, st);
           if (st.terminated) return { smt: "0", exact: false };
           fields.set(fl.name, fv);
-          if (fl.name === "kind" && fl.value.k === "lit" && typeof fl.value.value === "string") {
+          if (disc !== undefined && fl.name === disc && fl.value.k === "lit" && typeof fl.value.value === "string") {
             tagName = fl.value.value;
             tag = smtInt(this.tagId(tagName));
             tagExact = true;
@@ -1286,7 +1287,7 @@ export class IrFnProver {
         if (e.ty.k === "taggedUnion" && tagName) {
           const taggedFields = new Map<string, TermVal>();
           for (const [fnm, fv] of fields) {
-            if (fnm !== "kind") taggedFields.set(`${tagName}.${fnm}`, fv);
+            if (fnm !== disc) taggedFields.set(`${tagName}.${fnm}`, fv);
           }
           return {
             smt: tag!,

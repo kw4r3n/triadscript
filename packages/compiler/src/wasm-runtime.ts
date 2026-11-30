@@ -1585,14 +1585,14 @@ function buildWasmInstanceRuntime(
               return throwTrap("T003", "expected tagged union object");
             }
             const o = val as Record<string, unknown>;
-            const kind = o.kind;
-            if (typeof kind !== "string") return throwTrap("T003", "expected string literal value");
-            const vIdx = t.variants.findIndex((v) => v.tag === kind);
+            const disc = o[t.discriminant];
+            if (typeof disc !== "string") return throwTrap("T003", "expected string literal value");
+            const vIdx = t.variants.findIndex((v) => v.tag === disc);
             if (vIdx < 0) return throwTrap("T003", "unexpected string literal value");
             const variant = t.variants[vIdx]!;
             const fields: unknown[] = [];
             for (const f of variant.fields) {
-              if (f.name === "kind") {
+              if (f.name === t.discriminant) {
                 fields.push(0);
               } else {
                 fields.push(validateJsValue(f.type, o[f.name], pendingMoves));

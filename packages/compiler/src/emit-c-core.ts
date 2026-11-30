@@ -1345,7 +1345,8 @@ class FnEmitter {
         const t = this.tmp("rec");
         out.push(`${indent}${this.reg.cValType(e.ty)} ${t} = ${this.reg.cZeroInit(e.ty)};`);
         if (e.ty.k === "taggedUnion") {
-          const kindField = e.fields.find((f) => f.name === "kind");
+          const tuDisc = e.ty.discriminant;
+          const kindField = e.fields.find((f) => f.name === tuDisc);
           const tagStr =
             kindField?.value.k === "lit" && typeof kindField.value.value === "string"
               ? kindField.value.value
@@ -2151,8 +2152,11 @@ class FnEmitter {
         const slotTy = this.slotMap.get(s.slot)?.ty;
         return slotTy !== undefined && !typeContainsNarrowableOrOwned(slotTy);
       }
-      case "fieldAssign":
-        return s.field !== "kind" && !typeContainsNarrowableOrOwned(s.ty);
+      case "fieldAssign": {
+        const targetU = unwrapBorrow(s.target.ty);
+        const discField = targetU.k === "taggedUnion" ? targetU.discriminant : "kind";
+        return s.field !== discField && !typeContainsNarrowableOrOwned(s.ty);
+      }
       case "vecPush":
       case "vecReserve":
       case "vecExtendFromSlice":

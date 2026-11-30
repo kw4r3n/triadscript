@@ -52,6 +52,7 @@ import {
   constPtrT,
   ctypeT,
   findCapabilityKindInStrictType,
+  findUniqueTaggedDiscriminant,
   fnT,
   formatStrictType,
   handleT,
@@ -187,32 +188,45 @@ function combineNonNullishUnion(
     return strLitUnionT(members.map((m) => (m as Extract<StrictType, { readonly k: "strLit" }>).value));
   }
   if (members.every((m) => isResultLikeRecord(m))) {
-    const variants: TaggedVariant[] = [];
-    const seenTags = new Set<string>();
-    for (const m of members as Extract<StrictType, { readonly k: "record" }>[]) {
-      const kindField = m.fields.find((f) => f.name === "kind");
-      if (!kindField || kindField.type.k !== "strLit") {
-        ctx.emitStrict(
-          "E4002",
-          reportNode,
-          "Tagged union variants in strict/rt must each have a 'readonly kind' string literal discriminant",
-        );
-        return ERR_T;
-      }
-      const tag = kindField.type.value;
-      if (seenTags.has(tag)) {
-        ctx.emitStrict("E4002", reportNode, `Duplicate tagged union discriminant kind '${tag}'`);
-        return ERR_T;
-      }
-      seenTags.add(tag);
-      variants.push({ tag, fields: m.fields });
+    const recs = members as readonly Extract<StrictType, { readonly k: "record" }>[];
+    const disc = findUniqueTaggedDiscriminant(recs);
+    if (disc.kind === "none") {
+      ctx.emitStrict(
+        "E4002",
+        reportNode,
+        "Tagged union variants in strict/rt must share a unique 'readonly' string literal discriminant property",
+      );
+      return ERR_T;
     }
-    return taggedUnionT(variants);
+    if (disc.kind === "duplicate") {
+      ctx.emitStrict(
+        "E4002",
+        reportNode,
+        `Duplicate tagged union discriminant '${disc.discriminant}' value '${disc.tag}'`,
+      );
+      return ERR_T;
+    }
+    if (disc.kind === "ambiguous") {
+      ctx.emitStrict(
+        "E4002",
+        reportNode,
+        `Ambiguous tagged union discriminants (${disc.candidates.map((c) => `'${c}'`).join(", ")}); variants must have a single unique 'readonly' string literal discriminant`,
+      );
+      return ERR_T;
+    }
+    const variants: TaggedVariant[] = recs.map((m) => {
+      const df = m.fields.find((f) => f.name === disc.discriminant)!;
+      return {
+        tag: (df.type as Extract<StrictType, { readonly k: "strLit" }>).value,
+        fields: m.fields,
+      };
+    });
+    return taggedUnionT(variants, disc.discriminant);
   }
   ctx.emitStrict(
     "E4002",
     reportNode,
-    "Unsupported union in strict/rt; use Result<T, E>, T | undefined, string literal unions, or kind-discriminated tagged unions",
+    "Unsupported union in strict/rt; use Result<T, E>, T | undefined, string literal unions, or tagged unions with a unique readonly string literal discriminant",
   );
   return ERR_T;
 }
@@ -1170,7 +1184,7 @@ export function evaluateConstExprAst(
     if (innerTarget?.k === "record" && !innerTarget.ownedStruct) targetRec = innerTarget;
     else if (innerTarget?.k === "taggedUnion") {
       for (const p of ol.properties) {
-        if (p.kind === SyntaxKind.PropertyAssignment && getStaticPropName(p.name) === "kind") {
+        if (p.kind === SyntaxKind.PropertyAssignment && getStaticPropName(p.name) === innerTarget.discriminant) {
           const vInner = unwrapConstExpr((p as ts.PropertyAssignment).initializer);
           if (vInner.kind === SyntaxKind.StringLiteral) {
             const vr = innerTarget.variants.find((v) => v.tag === (vInner as ts.StringLiteral).text);

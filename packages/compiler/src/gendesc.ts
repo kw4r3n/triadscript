@@ -21,6 +21,7 @@ import {
   UNDEF_T,
   VOID_T,
   canonicalStrictTypeKey,
+  findUniqueTaggedDiscriminant,
   isCopyStrictType,
   isOwnedStrictType,
   optionT,
@@ -68,7 +69,7 @@ type InternalResult =
   | { readonly ok: false; readonly reason: string };
 
 function isResultLikeStrictRecord(t: StrictType): t is Extract<StrictType, { readonly k: "record" }> {
-  return t.k === "record" && !t.ownedStruct && t.fields.some((f) => f.name === "kind");
+  return t.k === "record" && !t.ownedStruct;
 }
 
 /** Emits a `GenDesc` as a compact JS literal expression. */
@@ -357,24 +358,29 @@ export function resolveGenDescFromTypeNode(
       };
     }
     if (items.every((it) => isResultLikeStrictRecord(it.strictTy))) {
-      const variants: TaggedVariant[] = [];
-      const seenTags = new Set<string>();
-      const descByTag = new Map<string, GenDesc>();
-      for (const it of items) {
-        const rec = it.strictTy as Extract<StrictType, { readonly k: "record" }>;
-        const kf = rec.fields.find((f) => f.name === "kind");
-        if (!kf || kf.type.k !== "strLit") {
-          return fail("native tagged union variants must each have a 'readonly kind' string literal discriminant");
-        }
-        const tag = kf.type.value;
-        if (seenTags.has(tag)) {
-          return fail(`duplicate tagged union discriminant '${tag}'`);
-        }
-        seenTags.add(tag);
-        variants.push({ tag, fields: rec.fields });
-        descByTag.set(tag, it.desc);
+      const recs = items.map((it) => it.strictTy as Extract<StrictType, { readonly k: "record" }>);
+      const disc = findUniqueTaggedDiscriminant(recs);
+      if (disc.kind === "none") {
+        return fail("native tagged union variants must share a unique 'readonly' string literal discriminant property");
       }
-      const tu = taggedUnionT(variants);
+      if (disc.kind === "duplicate") {
+        return fail(`duplicate tagged union discriminant '${disc.discriminant}' value '${disc.tag}'`);
+      }
+      if (disc.kind === "ambiguous") {
+        return fail(
+          `ambiguous tagged union discriminants (${disc.candidates.map((c) => `'${c}'`).join(", ")}); variants must have a single unique 'readonly' string literal discriminant`,
+        );
+      }
+      const variants: TaggedVariant[] = [];
+      const descByTag = new Map<string, GenDesc>();
+      for (let i = 0; i < recs.length; i++) {
+        const rec = recs[i]!;
+        const df = rec.fields.find((f) => f.name === disc.discriminant)!;
+        const tag = (df.type as Extract<StrictType, { readonly k: "strLit" }>).value;
+        variants.push({ tag, fields: rec.fields });
+        descByTag.set(tag, items[i]!.desc);
+      }
+      const tu = taggedUnionT(variants, disc.discriminant);
       const sortedDescs =
         tu.k === "taggedUnion" ? tu.variants.map((v) => descByTag.get(v.tag)!) : items.map((i) => i.desc);
       return {
@@ -713,7 +719,7 @@ export function resolveGenDescFromTypeNode(
             if (st.mode === "managed") return { ok: true, desc: { k: "null" } };
             return fail("'null' is not allowed in strict/rt; use 'undefined'");
           }
-          return fail("only string and null literal types are supported by 't.forAll'");
+          return fail("only string literal types are supported by 't.forAll'");
         }
         const ty = basic.ty;
         const desc: GenDesc =

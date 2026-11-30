@@ -292,7 +292,7 @@ function strictTypeToGenDesc(
         const fields: GenRecField[] = [];
         for (const f of v.fields) {
           const fd =
-            f.name === "kind"
+            f.name === ty.discriminant
               ? ({ k: "lit", v: [v.tag] } as const)
               : strictTypeToGenDesc(f.type, nativeTypes, false);
           if (!fd) return undefined;

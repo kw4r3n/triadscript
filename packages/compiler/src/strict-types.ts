@@ -77,7 +77,7 @@ export type StrictType =
   | { readonly k: "mut"; readonly inner: StrictType }
   | { readonly k: "option"; readonly inner: StrictType }
   | { readonly k: "result"; readonly ok: StrictType; readonly err: StrictType }
-  | { readonly k: "taggedUnion"; readonly variants: readonly TaggedVariant[] }
+  | { readonly k: "taggedUnion"; readonly discriminant: string; readonly variants: readonly TaggedVariant[] }
   | { readonly k: "tparam"; readonly name: string; readonly id: number };
 
 export const ERR_T: StrictType = { k: "error" };
@@ -175,14 +175,68 @@ export const optionT = (inner: StrictType): StrictType => ({
 });
 export const resultT = (ok: StrictType, err: StrictType): StrictType => ({ k: "result", ok, err });
 
-export function taggedUnionT(variants: readonly TaggedVariant[]): StrictType {
+export function taggedUnionT(variants: readonly TaggedVariant[], discriminant: string): StrictType {
   const sorted = [...variants]
     .map((v) => ({
       tag: v.tag,
       fields: [...v.fields].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)),
     }))
     .sort((a, b) => (a.tag < b.tag ? -1 : a.tag > b.tag ? 1 : 0));
-  return { k: "taggedUnion", variants: sorted };
+  return { k: "taggedUnion", discriminant, variants: sorted };
+}
+
+export type TaggedDiscriminantResult =
+  | { readonly kind: "ok"; readonly discriminant: string }
+  | { readonly kind: "none" }
+  | { readonly kind: "ambiguous"; readonly candidates: readonly string[] }
+  | { readonly kind: "duplicate"; readonly discriminant: string; readonly tag: string };
+
+/**
+ * Finds the unique common `readonly` string-literal property whose literal values
+ * uniquely distinguish all variants of a strict/rt tagged union.
+ */
+export function findUniqueTaggedDiscriminant(
+  records: readonly Extract<StrictType, { readonly k: "record" }>[],
+): TaggedDiscriminantResult {
+  if (records.length === 0) return { kind: "none" };
+  const first = records[0]!;
+  const common = first.fields
+    .filter(
+      (f) =>
+        f.readonly &&
+        f.type.k === "strLit" &&
+        records.every((r) =>
+          r.fields.some((rf) => rf.name === f.name && rf.readonly && rf.type.k === "strLit"),
+        ),
+    )
+    .map((f) => f.name)
+    .sort();
+  if (common.length === 0) return { kind: "none" };
+
+  const distinct: string[] = [];
+  let firstDup: { readonly discriminant: string; readonly tag: string } | undefined;
+  for (const prop of common) {
+    const seen = new Set<string>();
+    let dupTag: string | undefined;
+    for (const r of records) {
+      const rf = r.fields.find((f) => f.name === prop)!;
+      const tag = (rf.type as Extract<StrictType, { readonly k: "strLit" }>).value;
+      if (seen.has(tag)) {
+        dupTag = tag;
+        break;
+      }
+      seen.add(tag);
+    }
+    if (dupTag === undefined) {
+      distinct.push(prop);
+    } else if (!firstDup) {
+      firstDup = { discriminant: prop, tag: dupTag };
+    }
+  }
+  if (distinct.length === 1) return { kind: "ok", discriminant: distinct[0]! };
+  if (distinct.length > 1) return { kind: "ambiguous", candidates: distinct };
+  if (common.length > 1) return { kind: "ambiguous", candidates: common };
+  return { kind: "duplicate", discriminant: firstDup!.discriminant, tag: firstDup!.tag };
 }
 
 export const tparamT = (name: string, id: number): StrictType => ({ k: "tparam", name, id });
@@ -754,7 +808,7 @@ function sameStrictTypeInner(a: StrictType, b: StrictType, seen?: Set<string>): 
     }
     case "taggedUnion": {
       const bu = b as Extract<StrictType, { readonly k: "taggedUnion" }>;
-      if (a.variants.length !== bu.variants.length) return false;
+      if (a.discriminant !== bu.discriminant || a.variants.length !== bu.variants.length) return false;
       return a.variants.every(
         (v, i) => v.tag === bu.variants[i]!.tag && sameFields(v.fields, bu.variants[i]!.fields, seen),
       );
@@ -833,7 +887,7 @@ export function canonicalStrictTypeKey(t: StrictType): string {
     case "result":
       return `Result<${canonicalStrictTypeKey(t.ok)},${canonicalStrictTypeKey(t.err)}>`;
     case "taggedUnion":
-      return `(${t.variants.map((v) => `{${v.fields.map((f) => `${f.name}:${canonicalStrictTypeKey(f.type)}`).join(",")}}`).join("|")})`;
+      return `TU<${JSON.stringify(t.discriminant)}>(${t.variants.map((v) => `{${v.fields.map((f) => `${f.name}:${canonicalStrictTypeKey(f.type)}`).join(",")}}`).join("|")})`;
     case "tparam":
       return `$T${t.id}`;
   }
@@ -964,6 +1018,7 @@ export function substStrictType(t: StrictType, map: ReadonlyMap<number, StrictTy
           tag: v.tag,
           fields: v.fields.map((f) => ({ ...f, type: substStrictType(f.type, map) })),
         })),
+        t.discriminant,
       );
     default:
       return t;
@@ -1180,7 +1235,7 @@ export function isAssignableStrictType(src: StrictType, dst: StrictType, isArg =
 
   if (dst.k === "taggedUnion") {
     if (src.k === "record" && !src.ownedStruct) {
-      const kindField = src.fields.find((f) => f.name === "kind");
+      const kindField = src.fields.find((f) => f.name === dst.discriminant);
       if (kindField?.type.k === "strLit") {
         const tagVal = kindField.type.value;
         const variant = dst.variants.find((v) => v.tag === tagVal);
@@ -1194,6 +1249,7 @@ export function isAssignableStrictType(src: StrictType, dst: StrictType, isArg =
       return false;
     }
     if (src.k === "taggedUnion") {
+      if (src.discriminant !== dst.discriminant) return false;
       return src.variants.every((sv) => {
         const dv = dst.variants.find((v) => v.tag === sv.tag);
         return (
@@ -1284,7 +1340,7 @@ export function hasOwnedStructAssignMismatch(
   }
   if (d.k === "taggedUnion") {
     if (s.k === "record" && !s.ownedStruct) {
-      const kf = s.fields.find((f) => f.name === "kind");
+      const kf = s.fields.find((f) => f.name === d.discriminant);
       if (kf?.type.k === "strLit") {
         const tag = kf.type.value;
         const dv = d.variants.find((v) => v.tag === tag);
@@ -1296,6 +1352,7 @@ export function hasOwnedStructAssignMismatch(
         }
       }
     } else if (s.k === "taggedUnion") {
+      if (s.discriminant !== d.discriminant) return false;
       return s.variants.some((sv) => {
         const dv = d.variants.find((v) => v.tag === sv.tag);
         return (
@@ -1368,7 +1425,7 @@ export function isNumericMismatch(src: StrictType, dst: StrictType): boolean {
   }
   if (d.k === "taggedUnion") {
     if (s.k === "record" && !s.ownedStruct) {
-      const kf = s.fields.find((f) => f.name === "kind");
+      const kf = s.fields.find((f) => f.name === d.discriminant);
       if (kf?.type.k === "strLit") {
         const tag = kf.type.value;
         const dv = d.variants.find((v) => v.tag === tag);
@@ -1380,6 +1437,7 @@ export function isNumericMismatch(src: StrictType, dst: StrictType): boolean {
       }
     }
     if (s.k === "taggedUnion") {
+      if (s.discriminant !== d.discriminant) return false;
       return s.variants.some((sv) => {
         const dv = d.variants.find((v) => v.tag === sv.tag);
         return (
@@ -1521,7 +1579,7 @@ export function cLayoutKey(t: StrictType): string {
     case "result":
       return `Res<${cLayoutKey(t.ok)},${cLayoutKey(t.err)}>`;
     case "taggedUnion":
-      return `TU<${t.variants
+      return `TU<${JSON.stringify(t.discriminant)}:${t.variants
         .map(
           (v) =>
             `${JSON.stringify(v.tag)}:{${v.fields.map((f) => `${JSON.stringify(f.name)}:${cLayoutKey(f.type)}`).join(",")}}`,

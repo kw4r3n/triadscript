@@ -33,6 +33,7 @@ import {
   isSimpleLiteralExpr,
   isSymbolDisposeExpr,
   narrowTaggedByKind,
+  rewrapBorrow,
   type CheckedDestructBinding,
   type ParsedFnSig,
   type StrictCheckContext,
@@ -499,11 +500,11 @@ function checkObjectLiteral(
   } else if (wantInner?.k === "record") {
     targetRec = wantInner;
   } else if (wantInner?.k === "taggedUnion") {
-    // Match by `kind` string literal property in the object literal.
+    // Match by discriminant string literal property in the object literal.
     for (const p of ol.properties) {
       if (p.kind === SyntaxKind.PropertyAssignment) {
         const pa = p as ts.PropertyAssignment;
-        if (getStaticPropName(pa.name) === "kind") {
+        if (getStaticPropName(pa.name) === wantInner.discriminant) {
           const initInner = unwrapParens(pa.initializer);
           if (initInner.kind === SyntaxKind.StringLiteral) {
             const v = wantInner.variants.find((vr) => vr.tag === (initInner as ts.StringLiteral).text);
@@ -1307,19 +1308,22 @@ function checkSwitchStmt(env: BodyCheckEnv, sw: ts.SwitchStatement): void {
     );
   }
   const caseWant = discBase.k === "num" ? discBase : undefined;
-  // Check if switching on `x.kind` for tagged union / Result narrowing.
+  // Check if switching on `x[discriminant]` (`x.kind` for Result) for tagged union / Result narrowing.
   let kindVarName: string | undefined;
   let kindBaseType: StrictType | undefined;
-  if (
-    discExpr.kind === SyntaxKind.PropertyAccessExpression &&
-    (discExpr as ts.PropertyAccessExpression).name.text === "kind"
-  ) {
-    const base = unwrapParens((discExpr as ts.PropertyAccessExpression).expression);
+  if (discExpr.kind === SyntaxKind.PropertyAccessExpression) {
+    const pa = discExpr as ts.PropertyAccessExpression;
+    const base = unwrapParens(pa.expression);
     if (base.kind === SyntaxKind.Identifier) {
       const name = (base as ts.Identifier).text;
       const v = lookupVar(env, name);
       const cur = v?.narrowed ?? v?.type;
-      if (cur && (unwrapBorrow(cur).k === "result" || unwrapBorrow(cur).k === "taggedUnion")) {
+      const u = cur ? unwrapBorrow(cur) : undefined;
+      if (
+        u &&
+        ((u.k === "result" && pa.name.text === "kind") ||
+          (u.k === "taggedUnion" && pa.name.text === u.discriminant))
+      ) {
         kindVarName = name;
         kindBaseType = cur;
       }
@@ -1378,8 +1382,11 @@ function checkSwitchStmt(env: BodyCheckEnv, sw: ts.SwitchStatement): void {
             const u = unwrapBorrow(kindBaseType);
             if (u.k === "taggedUnion") {
               const matched = u.variants.filter((v) => pendingTags.includes(v.tag));
-              if (matched.length === 1) setNarrowing(env, kindVarName, recordT(matched[0]!.fields, false));
-              else if (matched.length > 1) setNarrowing(env, kindVarName, taggedUnionT(matched));
+              if (matched.length === 1) {
+                setNarrowing(env, kindVarName, rewrapBorrow(kindBaseType, recordT(matched[0]!.fields, false)));
+              } else if (matched.length > 1) {
+                setNarrowing(env, kindVarName, rewrapBorrow(kindBaseType, taggedUnionT(matched, u.discriminant)));
+              }
             }
           }
         }

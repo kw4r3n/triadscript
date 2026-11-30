@@ -25,6 +25,7 @@ import {
   optionT,
   sameStrictType,
   substStrictType,
+  unwrapBorrow,
   type StrictType,
 } from "./strict-types.ts";
 import { SyntaxKind, type Node, type ts } from "./ts-host.ts";
@@ -388,11 +389,10 @@ export function extractNarrowing(env: BodyCheckEnv, condNode: Node): NarrowingSe
   const n1 = checkUndef(L, R) ?? checkUndef(R, L);
   if (n1) return n1;
 
-  // x.kind === "tag" / x.kind !== "tag"
-  const checkKind = (propNode: Node, litNode: Node): NarrowingSet | undefined => {
+  // x[discriminant] === "tag" / x[discriminant] !== "tag" (`Result` uses "kind")
+  const checkDisc = (propNode: Node, litNode: Node): NarrowingSet | undefined => {
     if (propNode.kind !== SyntaxKind.PropertyAccessExpression) return undefined;
     const pa = propNode as ts.PropertyAccessExpression;
-    if (pa.name.text !== "kind") return undefined;
     const base = unwrapParens(pa.expression);
     if (base.kind !== SyntaxKind.Identifier) return undefined;
     if (litNode.kind !== SyntaxKind.StringLiteral) return undefined;
@@ -401,11 +401,14 @@ export function extractNarrowing(env: BodyCheckEnv, condNode: Node): NarrowingSe
     const v = lookupVar(env, name);
     if (!v) return undefined;
     const cur = v.narrowed ?? v.type;
+    const u = unwrapBorrow(cur);
+    const expectedDisc = u.k === "result" ? "kind" : u.k === "taggedUnion" ? u.discriminant : undefined;
+    if (expectedDisc === undefined || pa.name.text !== expectedDisc) return undefined;
     const split = narrowTaggedByKind(cur, tag);
     if (!split) return undefined;
     return single(name, isEq ? split.matched : split.rest, isEq ? split.rest : split.matched);
   };
-  return checkKind(L, R) ?? checkKind(R, L);
+  return checkDisc(L, R) ?? checkDisc(R, L);
 }
 
 export function stmtAlwaysTerminates(env: BodyCheckEnv, s: ts.Statement): boolean {
