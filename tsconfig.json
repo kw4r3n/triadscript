@@ -12,6 +12,6 @@
     "noEmit": true,
     "types": ["node"]
   },
-  "include": ["packages/**/*.ts"],
+  "include": ["packages/**/*.ts", "bench/workloads/run.ts"],
   "exclude": ["packages/*/test/fixtures", "node_modules", "dist"]
 }

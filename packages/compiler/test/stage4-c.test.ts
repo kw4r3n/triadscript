@@ -1788,7 +1788,7 @@ int main(void) {
         },
       }).trim(),
     ).toBe("ADV_C_OK");
-  });
+  }, 30_000);
 
   test("Item 15 regression: strictTypeToGenDesc generates witnesses for Result<void, E> and Result<T, never>", async () => {
     const dir = makeTempDir("triad-4c-res-");

@@ -715,10 +715,26 @@ export const toneKernel = rtAudioKernel(renderTone);
       const audioRes = sdl.openAudio(48000, 2, box, box.boxPtr, box.renderCAddr, 16);
       const handle: SdlAudioHandle = mustOk(audioRes, "openAudio");
 
+      const waitForDiskLevel = async (target: number): Promise<void> => {
+        for (let i = 0; i < 400; i += 1) {
+          if (existsSync(diskOut)) {
+            const raw = readFileSync(diskOut);
+            const limit = raw.length - (raw.length % 8);
+            for (let off = 0; off < limit; off += 8) {
+              if (Math.abs(raw.readFloatLE(off) - target) < 1e-5) {
+                return;
+              }
+            }
+          }
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        throw new Error(`diskOut did not flush frame with level ${target} within 4s`);
+      };
+
       expect(sdl.resumeAudio(handle)).toEqual({ ok: true, value: undefined });
-      await new Promise((r) => setTimeout(r, 80));
+      await waitForDiskLevel(0.25);
       expect(tx.push(0.5)).toBe(true);
-      await new Promise((r) => setTimeout(r, 120));
+      await waitForDiskLevel(0.5);
 
       // Pause then dispose box BEFORE closing audio: SDL thread must safely render silence with zero UAF
       expect(sdl.pauseAudio(handle)).toEqual({ ok: true, value: undefined });
