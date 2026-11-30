@@ -1,5 +1,5 @@
 // TypeNode, interface/alias hierarchy, module constant, signature resolution, and instantiated type validation for strict/rt.
-import { isAsyncFn, unwrapConstExpr, unwrapParens } from "./ast-utils.ts";
+import { getSourceFileOf, isAsyncFn, unwrapConstExpr, unwrapParens } from "./ast-utils.ts";
 import {
   bindEagerTypeParams,
   checkTypeExpansionCycle,
@@ -20,7 +20,6 @@ import {
   RESERVED_OWNED_STRUCT_PROPS,
   getFunctionDeclLayer,
   getFunctionDeclUnsafe,
-  getSourceFileOf,
   getStaticPropName,
   isResultLikeRecord,
   isSimpleLiteralExpr,

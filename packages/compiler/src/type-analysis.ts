@@ -3,7 +3,6 @@
 import { CORE_PRIMITIVE_NAMES, isTopLevelCoreExport, unwrapParens } from "./ast-utils.ts";
 import {
   ElementFlags,
-  NodeBuilderFlags,
   NodeFlags,
   ObjectFlags,
   SignatureKind,
@@ -63,7 +62,7 @@ interface ObjectChildTraversalOptions {
   readonly visitPropertyType?: (propType: Type, prop: TsSymbol) => boolean;
 }
 
-const DEFAULT_LIB_MAPPED_UTILITY_NAMES = new Set([
+export const DEFAULT_LIB_MAPPED_UTILITY_NAMES = new Set([
   "Readonly", "Partial", "Required", "Pick", "Omit", "Record",
 ]);
 
@@ -192,7 +191,6 @@ const SAME_PRIMITIVE_MASKS = [
 function createTypeAnalyzer(host: TsProjectHost) {
   const {
     checker,
-    emitter,
     isFromDefaultLibrary,
     isPureDefaultLibrarySymbol,
     hasDefaultLibraryDeclaration,
@@ -200,6 +198,8 @@ function createTypeAnalyzer(host: TsProjectHost) {
     isAnyType,
     getTupleTarget,
     getNonNullableType,
+    getPropertyOfType,
+    getSymbolAtLocation,
     getDeclaredSymbolType: safeGetTypeOfSymbol,
     getTypeArguments: safeGetTypeArguments,
     getTypeAtLocation: safeGetTypeAtLocation,
@@ -208,6 +208,41 @@ function createTypeAnalyzer(host: TsProjectHost) {
     makeCachedTypePredicate,
     resolveAliased,
   } = host;
+
+  const triadMarkersByTypeId = new Map<number, ReadonlyMap<string, TsSymbol> | null>();
+
+  const isPureDefaultLibNonMapped = (type: Type): boolean => {
+    if (type.isIntersectionType()) return false;
+    if (type.isObjectType() && (type.objectFlags & ObjectFlags.Mapped) !== 0) return false;
+    if (!type.isTypeReference() && !type.isClassOrInterface()) return false;
+    const ownerSym = getOwnerSymbol(type);
+    return ownerSym !== undefined && isPureDefaultLibrarySymbol(ownerSym);
+  };
+
+  /** Cached `__triad*` property map per type.id via memoized `getPropertiesOfType` (0 IPC for pure default-lib types). */
+  const getTriadMarkersOfType = (type: Type): ReadonlyMap<string, TsSymbol> | null => {
+    const hit = triadMarkersByTypeId.get(type.id);
+    if (hit !== undefined) return hit;
+    if (isPureDefaultLibNonMapped(type)) {
+      triadMarkersByTypeId.set(type.id, null);
+      return null;
+    }
+    let map: Map<string, TsSymbol> | null = null;
+    for (const p of checker.getPropertiesOfType(type)) {
+      if (p.name.startsWith("__triad")) {
+        if (!map) map = new Map();
+        map.set(p.name, p);
+      }
+    }
+    triadMarkersByTypeId.set(type.id, map);
+    return map;
+  };
+
+  const hasTriadMarker = (type: Type, name: string, requireCore = false): boolean => {
+    const prop = getTriadMarkersOfType(type)?.get(name);
+    if (!prop) return false;
+    return !requireCore || prop.declarations.some((d) => isTriadCorePath(d.path));
+  };
 
   const getBaseTypesOf = (type: Type): readonly Type[] => {
     if (type.isClassOrInterface()) return checker.getBaseTypes(type);
@@ -377,9 +412,12 @@ function createTypeAnalyzer(host: TsProjectHost) {
       readonly walkDefaultLibNonRef: boolean;
       readonly walkOwnIndexInfos: boolean;
     },
+    seen: Set<number>,
+    cache: Map<number, boolean>,
   ): boolean => {
-    const seen = new Set<number>();
     const visit = (type: Type): boolean => {
+      const hit = cache.get(type.id);
+      if (hit !== undefined) return hit;
       if (seen.has(type.id)) return false;
       seen.add(type.id);
       if (matchLeaf(type)) return true;
@@ -402,7 +440,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
           return type.getAliasTypeArguments().some(visit);
         }
       }
-      if (checker.isTupleType(type) || checker.isArrayType(type)) {
+      if (getTupleTarget(type) !== undefined || checker.isArrayType(type)) {
         return type.isTypeReference()
           ? safeGetTypeArguments(type).some((a) => a !== undefined && visit(a))
           : false;
@@ -491,12 +529,12 @@ function createTypeAnalyzer(host: TsProjectHost) {
         return t.getAliasTypeArguments().some(check);
       }
       if ((t.flags & TypeFlags.Object) !== 0) {
-        const kindProp = checker.getPropertyOfType(t, "kind");
+        const kindProp = getPropertyOfType(t, "kind");
         if (kindProp) {
           const kindTy = safeGetTypeOfSymbol(kindProp);
           if (kindTy?.isStringLiteralType() && (kindTy.value === "ok" || kindTy.value === "err")) {
             const payloadName = kindTy.value === "ok" ? "value" : "error";
-            const payloadProp = checker.getPropertyOfType(t, payloadName);
+            const payloadProp = getPropertyOfType(t, payloadName);
             if (payloadProp) {
               const payloadTy = safeGetTypeOfSymbol(payloadProp);
               if (payloadTy && check(payloadTy)) return true;
@@ -509,33 +547,41 @@ function createTypeAnalyzer(host: TsProjectHost) {
     return check(root);
   });
 
-  const containsBareSliceType = (type: Type): boolean =>
-    containsDataReachableType(type, isDirectSliceType, {
-      walkTypeParamBase: true,
-      walkResultAliasArgs: true,
-      walkDefaultLibNonRef: true,
-      walkOwnIndexInfos: true,
-    });
+  const containsBareSliceType = makeCachedTypePredicate((type, seen, cache) =>
+    containsDataReachableType(
+      type,
+      isDirectSliceType,
+      {
+        walkTypeParamBase: true,
+        walkResultAliasArgs: true,
+        walkDefaultLibNonRef: true,
+        walkOwnIndexInfos: true,
+      },
+      seen,
+      cache,
+    ),
+  );
 
-  const containsManagedOwnedPayload = (type: Type): boolean =>
-    containsDataReachableType(type, isManagedOwnedType, {
-      walkTypeParamBase: false,
-      walkResultAliasArgs: false,
-      walkDefaultLibNonRef: false,
-      walkOwnIndexInfos: false,
-    });
+  const containsManagedOwnedPayload = makeCachedTypePredicate((type, seen, cache) =>
+    containsDataReachableType(
+      type,
+      isManagedOwnedType,
+      {
+        walkTypeParamBase: false,
+        walkResultAliasArgs: false,
+        walkDefaultLibNonRef: false,
+        walkOwnIndexInfos: false,
+      },
+      seen,
+      cache,
+    ),
+  );
 
   const isClassMethodOrSetterSymbol = (sym: TsSymbol): boolean =>
     sym.declarations.length > 0 &&
     sym.declarations.every(
       (d) => d.kind === SyntaxKind.MethodDeclaration || d.kind === SyntaxKind.SetAccessor,
     );
-
-  const isBaseCapabilityMarkerType = (type: Type): boolean => {
-    if (type.getAliasSymbol()) return false;
-    const sym = getOwnerSymbol(type);
-    return sym?.name === "Capability" && sym.declarations.some((d) => isTriadCorePath(d.path));
-  };
 
   const getClassImplementsTypes = (sym: TsSymbol | undefined): readonly Type[] => {
     if (!sym || (sym.flags & SymbolFlags.Class) === 0) return [];
@@ -614,7 +660,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
           return false;
         }
         if ((type.flags & TypeFlags.Object) !== 0) {
-          if (checker.getPropertyOfType(type, "__triadCapability") !== undefined) return true;
+          if (hasTriadMarker(type, "__triadCapability", false)) return true;
           return someObjectChildType(
             type,
             heldOnly
@@ -674,15 +720,15 @@ function createTypeAnalyzer(host: TsProjectHost) {
     if ((type.flags & TypeFlags.Object) === 0) return false;
     const ownerSym = getOwnerSymbol(type);
     if (!ownerSym || !ownerSym.declarations.some((d) => isTriadCorePath(d.path))) return false;
-    const kindProp = checker.getPropertyOfType(type, "kind");
+    const kindProp = getPropertyOfType(type, "kind");
     if (!kindProp) return false;
     const kindTy = safeGetTypeOfSymbol(kindProp);
     if (!kindTy?.isStringLiteralType()) return false;
     if (kindTy.value === "ok") {
-      return checker.getPropertyOfType(type, "value") !== undefined;
+      return getPropertyOfType(type, "value") !== undefined;
     }
     if (kindTy.value === "err") {
-      return checker.getPropertyOfType(type, "error") !== undefined;
+      return getPropertyOfType(type, "error") !== undefined;
     }
     return false;
   };
@@ -976,7 +1022,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
       return expectedOwner;
     }
     if ((type.flags & TypeFlags.Object) !== 0) {
-      const prop = checker.getPropertyOfType(type, memberName);
+      const prop = getPropertyOfType(type, memberName);
       if (prop && hasDefaultLibraryDeclaration(prop) && prop.getParent()?.name === expectedOwner) {
         return expectedOwner;
       }
@@ -989,7 +1035,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
     return (
       sym !== undefined &&
       (sym.flags & (SymbolFlags.ValueModule | SymbolFlags.NamespaceModule)) !== 0 &&
-      checker.getPropertyOfType(type, "__triadCapability") === undefined
+      getPropertyOfType(type, "__triadCapability") === undefined
     );
   };
 
@@ -997,7 +1043,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
     const sym =
       node.kind === SyntaxKind.ShorthandPropertyAssignment
         ? checker.getShorthandAssignmentValueSymbol(node)
-        : checker.getSymbolAtLocation(
+        : getSymbolAtLocation(
             node.kind === SyntaxKind.PropertyAccessExpression
               ? (node as ast.PropertyAccessExpression).name
               : node,
@@ -1038,7 +1084,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
       }
       return undefined;
     }
-    const prop = checker.getPropertyOfType(nn, memberName);
+    const prop = getPropertyOfType(nn, memberName);
     if (!prop) return undefined;
     const resolved = resolveAliased(prop);
     if (!CORE_PRIMITIVE_NAMES.has(resolved.name)) return undefined;
@@ -1120,7 +1166,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
     if (sym?.name === "Reflect" && hasDefaultLibraryDeclaration(sym)) return true;
     const sigDecl = checker.getResolvedSignature(callNode)?.declaration;
     if (sigDecl && isFromDefaultLibrary(sigDecl)) {
-      const calleeSym = checker.getSymbolAtLocation(callee);
+      const calleeSym = getSymbolAtLocation(callee);
       if (calleeSym?.getParent()?.name === "Reflect") return true;
     }
     return false;
@@ -1351,125 +1397,6 @@ function createTypeAnalyzer(host: TsProjectHost) {
     return { expected: formatExpected(), actual: checker.typeToString(predType) };
   };
 
-  const capabilityNamesCache = new Map<number, readonly string[]>();
-
-  const collectCapabilityNamesInto = (
-    type: Type,
-    out: Set<string>,
-    seen: Set<number>,
-    inCapBase: boolean,
-    dataOnly = false,
-  ): void => {
-    // Exclude the root `Capability` marker when reached via inheritance (`FakeFs extends Fs extends Capability`),
-    // while preserving it when `Capability` itself is used directly.
-    if (inCapBase && isBaseCapabilityMarkerType(type)) return;
-    if (seen.has(type.id)) return;
-    if (!inCapBase && !dataOnly) {
-      const cached = capabilityNamesCache.get(type.id);
-      if (cached !== undefined) {
-        seen.add(type.id);
-        for (const name of cached) out.add(name);
-        return;
-      }
-    }
-    seen.add(type.id);
-    if (type.isUnionType() || type.isIntersectionType()) {
-      for (const m of type.getTypes() ?? []) {
-        collectCapabilityNamesInto(m, out, seen, inCapBase, dataOnly);
-      }
-      return;
-    }
-    if (isWrapperType(type)) {
-      const base = checker.getBaseConstraintOfType(type);
-      if (base) {
-        collectCapabilityNamesInto(base, out, seen, inCapBase, dataOnly);
-        return;
-      }
-      if (type.isConditionalType()) {
-        collectCapabilityNamesInto(type.getTrueType(), out, seen, inCapBase, dataOnly);
-        collectCapabilityNamesInto(type.getFalseType(), out, seen, inCapBase, dataOnly);
-      }
-      return;
-    }
-    if ((type.flags & TypeFlags.Object) !== 0) {
-      const isDirectCap = checker.getPropertyOfType(type, "__triadCapability") !== undefined;
-      const ownerSym = getOwnerSymbol(type);
-      const isClassType = ownerSym !== undefined && (ownerSym.flags & SymbolFlags.Class) !== 0;
-
-      if (isDirectCap) {
-        const aliasSym = type.getAliasSymbol();
-        if (
-          aliasSym &&
-          isPureDefaultLibrarySymbol(aliasSym) &&
-          DEFAULT_LIB_MAPPED_UTILITY_NAMES.has(aliasSym.name)
-        ) {
-          const aliasArgs = type.getAliasTypeArguments();
-          const inner = aliasSym.name === "Record" ? aliasArgs[1] : aliasArgs[0];
-          if (inner) {
-            collectCapabilityNamesInto(inner, out, seen, inCapBase, dataOnly);
-            return;
-          }
-        }
-        const pickName = (nm: string | undefined): string | undefined =>
-          nm && nm !== "__type" && nm !== "__object" && nm !== "__class" ? nm : undefined;
-        const pickedAlias = pickName(aliasSym?.name);
-        const pickedSym = pickName(ownerSym?.name);
-        out.add(pickedAlias ?? pickedSym ?? "Capability");
-        if (pickedAlias && pickedSym && pickedAlias !== pickedSym) {
-          out.add(pickedSym);
-        }
-
-        // Walk the full named Capability inheritance chain (extends + class implements), excluding base `Capability`.
-        for (const b of getBaseTypesOf(type)) {
-          collectCapabilityNamesInto(b, out, seen, true, dataOnly);
-        }
-        if (isClassType) {
-          for (const impl of getClassImplementsTypes(ownerSym)) {
-            collectCapabilityNamesInto(impl, out, seen, true, dataOnly);
-          }
-        }
-      }
-
-      someObjectChildType(
-        type,
-        {
-          includeBaseTypes: !isDirectCap,
-          includeSignatures: dataOnly ? "return-only" : "full-with-predicate",
-          skipProperty: (prop) =>
-            prop.name === "__triadCapability" || (isClassType && isClassMethodOrSetterSymbol(prop)),
-          ...(isClassType
-            ? {
-                visitPropertyType(pt) {
-                  collectCapabilityNamesInto(pt, out, seen, false, true);
-                  return false;
-                },
-              }
-            : {}),
-        },
-        (child) => {
-          collectCapabilityNamesInto(child, out, seen, false, dataOnly);
-          return false;
-        },
-      );
-    }
-  };
-
-  const collectCapabilityNames = (type: Type): readonly string[] => {
-    const cached = capabilityNamesCache.get(type.id);
-    if (cached !== undefined) return cached;
-    const out = new Set<string>();
-    collectCapabilityNamesInto(type, out, new Set<number>(), false, false);
-    const res = [...out].sort();
-    capabilityNamesCache.set(type.id, res);
-    return res;
-  };
-
-  const collectHeldCapabilityNames = (type: Type): readonly string[] => {
-    const out = new Set<string>();
-    collectCapabilityNamesInto(type, out, new Set<number>(), false, true);
-    return [...out].sort();
-  };
-
   const getAllFunctionSignatures = (fnDecl: Node): readonly Signature[] => {
     const sigs: Signature[] = [];
     const seenIds = new Set<number>();
@@ -1485,7 +1412,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
       fnDecl.kind !== SyntaxKind.SetAccessor &&
       named.name
     ) {
-      const sym = checker.getSymbolAtLocation(named.name);
+      const sym = getSymbolAtLocation(named.name);
       const symType = sym ? safeGetTypeOfSymbol(sym) : undefined;
       if (symType) {
         for (const s of checker.getSignaturesOfType(symType, SignatureKind.Call)) {
@@ -1533,10 +1460,13 @@ function createTypeAnalyzer(host: TsProjectHost) {
       ) {
         return true;
       }
-      for (const marker of NON_DETERMINISTIC_CORE_MARKERS) {
-        const prop = checker.getPropertyOfType(t, marker);
-        if (prop && prop.declarations.some((d) => isTriadCorePath(d.path))) {
-          return true;
+      const markers = getTriadMarkersOfType(t);
+      if (markers) {
+        for (const marker of NON_DETERMINISTIC_CORE_MARKERS) {
+          const prop = markers.get(marker);
+          if (prop && prop.declarations.some((d) => isTriadCorePath(d.path))) {
+            return true;
+          }
         }
       }
       return someObjectChildType(t, { includeBaseTypes: true, includeSignatures: "full-with-predicate" }, next);
@@ -1594,20 +1524,17 @@ function createTypeAnalyzer(host: TsProjectHost) {
     return false;
   };
 
-
-  const isOwnedStructType = (ty: Type): boolean => {
+  const isOwnedStructType = makeCachedTypePredicate((ty) => {
     if (ty.isUnionType()) return false;
     const aSym = ty.getAliasSymbol();
     if (aSym?.name === "OwnedStruct" && aSym.declarations.some((d) => isTriadCorePath(d.path))) {
       return true;
     }
     if ((ty.flags & (TypeFlags.Object | TypeFlags.Intersection)) !== 0) {
-      const m = checker.getPropertyOfType(ty, "__triadOwnedStruct");
-      return m !== undefined && m.declarations.some((d) => isTriadCorePath(d.path));
+      return hasTriadMarker(ty, "__triadOwnedStruct", true);
     }
     return false;
-  };
-
+  });
 
   const isOwnedStructMetaProp = (prop: TsSymbol): boolean =>
     prop.name === "__triadOwnedStruct" ||
@@ -1652,10 +1579,13 @@ function createTypeAnalyzer(host: TsProjectHost) {
       }
 
       if ((t.flags & (TypeFlags.Object | TypeFlags.Intersection)) !== 0) {
-        for (const marker of NON_SEND_CORE_MARKERS) {
-          const prop = checker.getPropertyOfType(t, marker);
-          if (prop && (marker === "__triadCapability" || prop.declarations.some((d) => isTriadCorePath(d.path)))) {
-            return false;
+        const markers = getTriadMarkersOfType(t);
+        if (markers) {
+          for (const marker of NON_SEND_CORE_MARKERS) {
+            const prop = markers.get(marker);
+            if (prop && (marker === "__triadCapability" || prop.declarations.some((d) => isTriadCorePath(d.path)))) {
+              return false;
+            }
           }
         }
       }
@@ -1715,7 +1645,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
         return false;
       }
 
-      if (checker.isTupleType(t) || checker.isArrayType(t)) {
+      if (getTupleTarget(t) !== undefined || checker.isArrayType(t)) {
         const targs = t.isTypeReference() ? safeGetTypeArguments(t) : [];
         return targs.every((ta) => ta === undefined || check(ta));
       }
@@ -1771,98 +1701,22 @@ function createTypeAnalyzer(host: TsProjectHost) {
     return false;
   };
 
-
+  // Lightweight presence check for mutate.ts; full sorted capability names live in query.ts.
   const collectFunctionCapabilities = (fnDecl: Node): readonly string[] => {
-    const out = new Set<string>();
-    const seen = new Set<number>();
     for (const sig of getAllFunctionSignatures(fnDecl)) {
-      someSignatureType(sig, "full-with-predicate", (child) => {
-        collectCapabilityNamesInto(child, out, seen, false, false);
-        return false;
-      });
+      if (someSignatureType(sig, "full-with-predicate", hasCapabilityMarker)) return ["Capability"];
     }
-    return [...out].sort();
-  };
-
-  const getTypeAliasString = (decl: ast.TypeAliasDeclaration): string => {
-    const sym = checker.getSymbolAtLocation(decl.name);
-    if (sym) {
-      const declT = checker.getDeclaredTypeOfSymbol(sym);
-      if (!isErrorType(declT)) {
-        return checker.typeToString(
-          declT,
-          decl,
-          NodeBuilderFlags.NoTruncation | NodeBuilderFlags.InTypeAlias,
-        );
-      }
-    }
-    const fromNode = safeGetTypeFromTypeNode(decl.type);
-    return fromNode
-      ? checker.typeToString(
-          fromNode,
-          decl,
-          NodeBuilderFlags.NoTruncation | NodeBuilderFlags.InTypeAlias,
-        )
-      : "unknown";
-  };
-
-  const getSourceFileOfNode = (node: Node): SourceFile | undefined => {
-    let cur: Node | undefined = node;
-    while (cur && cur.kind !== SyntaxKind.SourceFile) cur = cur.parent;
-    return cur as SourceFile | undefined;
-  };
-
-  const getClassConstructorType = (classDecl: ast.ClassDeclaration): Type | undefined => {
-    const sym = classDecl.name
-      ? checker.getSymbolAtLocation(classDecl.name)
-      : checker.getSymbolAtLocation(classDecl);
-    let ctorType = sym ? safeGetTypeOfSymbol(sym) : undefined;
-    if (!ctorType && !classDecl.name) {
-      const sf = getSourceFileOfNode(classDecl);
-      const modSym = sf ? checker.getSymbolAtLocation(sf) : undefined;
-      const defExp = modSym
-        ? checker.getExportsOfModule(modSym).find((s) => s.name === "default")
-        : undefined;
-      if (defExp) ctorType = safeGetTypeOfSymbol(defExp);
-    }
-    return ctorType ?? safeGetTypeAtLocation(classDecl);
-  };
-
-  const collectConstructorCapabilities = (classDecl: ast.ClassDeclaration): readonly string[] => {
-    const ctorType = getClassConstructorType(classDecl);
-    if (!ctorType) return [];
-    const out = new Set<string>();
-    const seen = new Set<number>();
-    for (const sig of checker.getSignaturesOfType(ctorType, SignatureKind.Construct)) {
-      someSignatureType(sig, "full-with-predicate", (child) => {
-        collectCapabilityNamesInto(child, out, seen, false, false);
-        return false;
-      });
-    }
-    return [...out].sort();
-  };
-
-  const getConstructorSignatureString = (classDecl: ast.ClassDeclaration): string | undefined => {
-    const ctorType = getClassConstructorType(classDecl);
-    if (!ctorType) return undefined;
-    const csigs = checker.getSignaturesOfType(ctorType, SignatureKind.Construct);
-    if (csigs.length === 0) return undefined;
-    const parts: string[] = [];
-    for (const sig of csigs) {
-      const fnNode = checker.signatureToSignatureDeclaration(
-        sig,
-        SyntaxKind.FunctionType,
-        classDecl,
-        NodeBuilderFlags.NoTruncation,
-      );
-      if (fnNode) parts.push(emitter.printNode(fnNode));
-    }
-    return parts.length > 0 ? parts.join(" | ") : undefined;
+    return [];
   };
 
   return {
     getOwnerSymbol,
     getBaseTypesOf,
+    getClassImplementsTypes,
+    isClassMethodOrSetterSymbol,
+    hasTriadMarker,
+    someSignatureType,
+    getAllFunctionSignatures,
     filterOwnOrUserProperties,
     someObjectChildType,
     containsAnyValue,
@@ -1893,9 +1747,6 @@ function createTypeAnalyzer(host: TsProjectHost) {
     unwrapAwaitedTypes,
     getAsyncIterableElementTypes,
     checkEnsuresPredicateType,
-    collectCapabilityNames,
-    collectHeldCapabilityNames,
-    collectConstructorCapabilities,
     collectFunctionCapabilities,
     hasNonDeterministicSignature,
     isOwnedStructType,
@@ -1909,8 +1760,6 @@ function createTypeAnalyzer(host: TsProjectHost) {
     containsManagedOwnedPayload,
     isSendType,
     typeIncludesUndefined,
-    getTypeAliasString,
-    getConstructorSignatureString,
   };
 }
 

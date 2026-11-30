@@ -188,6 +188,12 @@ export const TYPE_ONLY_NODE_KINDS = new Set<SyntaxKind>([
 
 export type Layer = "managed" | "strict" | "rt";
 
+export function getSourceFileOf(node: Node): SourceFile | undefined {
+  let cur: Node | undefined = node;
+  while (cur && cur.kind !== SyntaxKind.SourceFile) cur = cur.parent;
+  return cur as SourceFile | undefined;
+}
+
 export function posOf(sf: SourceFile, offset: number): { line: number; col: number } {
   const lc = sf.getLineAndCharacterOfPosition(offset);
   return { line: lc.line + 1, col: lc.character + 1 };

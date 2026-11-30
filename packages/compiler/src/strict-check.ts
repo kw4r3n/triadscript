@@ -2,6 +2,8 @@
 // Public entry point orchestrating type/signature resolution, body checking, monomorphization, managed-boundary checks, and RT recursion detection.
 import {
   TYPE_ONLY_NODE_KINDS,
+  collectValueImports,
+  getSourceFileOf,
   getStaticObjectLitPropKey,
   getStaticStringLiteral,
   isDeclarationOrMemberName,
@@ -20,9 +22,9 @@ import {
   formatMonoKey,
   getFnLocationKey,
   getFunctionDeclLayer,
-  getSourceFileOf,
   getStaticPropName,
   isSimpleLiteralExpr,
+  prewarmStrictSymbols,
   resolveFnDeclFromSymbol,
   resolveModuleFnDecl,
   unifyTParams,
@@ -361,6 +363,33 @@ function isDirectCallCallee(node: Node): boolean {
 }
 
 const STRICT_ONLY_CTOR_METHOD_NAMES = new Set(["create", "filled", "box", "null", "sizeOf"]);
+const STRICT_ONLY_CORE_NAMES = new Set([
+  ...STRICT_ONLY_ARITH_FNS,
+  ...STRICT_ONLY_FFI_FNS,
+  ...STRICT_ONLY_CTORS.keys(),
+]);
+const MANAGED_CHECKED_MEMBER_NAMES = new Set([
+  "alloc",
+  "view",
+  "mark",
+  "rewind",
+  "pop",
+  "get",
+  "isNull",
+  "read",
+  "write",
+  "offset",
+  "slice",
+  "borrow",
+  "cast",
+  "unbox",
+  "__triadPtr",
+  "__triadConstPtr",
+  "own",
+  "ownWith",
+  ...STRICT_ONLY_CTOR_METHOD_NAMES,
+  ...STRICT_ONLY_CORE_NAMES,
+]);
 
 function resolveStrictFnFromSymbol(sym: TsSymbol | undefined): ts.FunctionDeclaration | undefined {
   const fn = resolveFnDeclFromSymbol(sym, true);
@@ -580,9 +609,43 @@ function inferManagedArgStrictType(
   return ERR_T;
 }
 
+function fileHasNamespaceBinding(ctx: StrictCheckContext): boolean {
+  if (
+    collectValueImports(ctx.sf).namespaceNames.size > 0 ||
+    ctx.sf.text.includes("import(") ||
+    ctx.sf.statements.some((s) => s.kind === SyntaxKind.ModuleDeclaration)
+  ) {
+    return true;
+  }
+  const bindingNodes: Node[] = [];
+  for (const stmt of ctx.sf.statements) {
+    if (stmt.kind !== SyntaxKind.ImportDeclaration) continue;
+    const imp = stmt as ts.ImportDeclaration;
+    if (
+      imp.moduleSpecifier.kind === SyntaxKind.StringLiteral &&
+      (imp.moduleSpecifier as ts.StringLiteral).text === "@triad/core"
+    ) {
+      continue;
+    }
+    const ic = imp.importClause;
+    if (!ic || ic.phaseModifier === SyntaxKind.TypeKeyword) continue;
+    if (ic.name) bindingNodes.push(ic.name);
+    const nb = ic.namedBindings;
+    if (nb?.kind === SyntaxKind.NamedImports) {
+      for (const el of (nb as ts.NamedImports).elements) {
+        if (!el.isTypeOnly) bindingNodes.push(el.name);
+      }
+    }
+  }
+  if (bindingNodes.length === 0) return false;
+  const { types } = ctx.host.batchGetTypes(bindingNodes);
+  return types.some((t) => t !== undefined && ctx.ta.isModuleNamespaceType(t));
+}
+
 /** Phase 4: Check managed-layer call/value sites (E4001 strict-only primitives/Arena.alloc+view, E4002 Vec<Option>.pop & uninferrable generics, E4003 generic value refs, and record managedCallTargets). */
 function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts.FunctionDeclaration[]): void {
   const strictTopSet = new Set<Node>(strictTopFns);
+  const hasNamespaceInFile = fileHasNamespaceBinding(ctx);
 
   const checkStrictOnlyCoreRef = (
     coreName: string | undefined,
@@ -909,7 +972,10 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
               }
             }
           }
-          if (checkMemberOnType(getRecvTy(recv), memberName, call, "called")) {
+          if (
+            (MANAGED_CHECKED_MEMBER_NAMES.has(memberName) || hasNamespaceInFile) &&
+            checkMemberOnType(getRecvTy(recv), memberName, call, "called")
+          ) {
             walkManaged(recv);
             for (const arg of call.arguments) walkManaged(arg);
             return;
@@ -918,7 +984,10 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
       }
 
       // Record managedCallTargets and trigger monomorphization on managed calls to strict/rt functions (direct or module-namespace).
-      const targetFn = resolveManagedStrictFnCall(ctx, callee, getRecvTy);
+      const targetFn =
+        callee.kind === SyntaxKind.Identifier || hasNamespaceInFile
+          ? resolveManagedStrictFnCall(ctx, callee, getRecvTy)
+          : undefined;
       if (targetFn) {
         const { sig, hasRawSig } = checkManagedStrictFnRef(targetFn, call, "called");
         const calleeSig = sig!;
@@ -1019,23 +1088,30 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
 
     if (node.kind === SyntaxKind.PropertyAccessExpression) {
       const pa = node as ts.PropertyAccessExpression;
-      if (checkStrictOnlyCoreRef(ctx.resolveCoreName(pa), pa, "referenced")) return;
+      const mName = pa.name.text;
+      if (!MANAGED_CHECKED_MEMBER_NAMES.has(mName) && !hasNamespaceInFile) {
+        node.forEachChild(walkManaged);
+        return;
+      }
+      if (STRICT_ONLY_CORE_NAMES.has(mName) && checkStrictOnlyCoreRef(ctx.resolveCoreName(pa), pa, "referenced")) {
+        return;
+      }
       const recv = unwrapParens(pa.expression);
-      if (checkStrictOnlyCoreCtor(recv, pa.name.text, pa, false)) return;
+      if (checkStrictOnlyCoreCtor(recv, mName, pa, false)) return;
       const recvTy = ctx.host.getTypeAtLocation(recv);
       if (
         recvTy &&
         !(ctx.ta.isModuleNamespaceType(recvTy) && isDirectCallCallee(pa)) &&
-        (pa.name.text === "alloc" ||
-          pa.name.text === "view" ||
-          pa.name.text === "mark" ||
-          pa.name.text === "rewind" ||
-          pa.name.text === "pop" ||
-          pa.name.text === "get" ||
+        (mName === "alloc" ||
+          mName === "view" ||
+          mName === "mark" ||
+          mName === "rewind" ||
+          mName === "pop" ||
+          mName === "get" ||
           isCoreTypeNamed(ctx, recvTy, CORE_PTR_NAMES) ||
           ctx.ta.isModuleNamespaceType(recvTy))
       ) {
-        if (checkMemberOnType(recvTy, pa.name.text, pa, "referenced")) {
+        if (checkMemberOnType(recvTy, mName, pa, "referenced")) {
           walkManaged(recv);
           return;
         }
@@ -1060,8 +1136,16 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
     if (node.kind === SyntaxKind.Identifier) {
       const id = node as ts.Identifier;
       if (!isDeclarationOrMemberName(id, false)) {
-        if (checkStrictOnlyCoreRef(ctx.resolveCoreName(id), id, "referenced")) return;
-        const cdecl = ctx.resolveCDecl(id);
+        const sym = ctx.resolveSymbol(id);
+        if (!sym) return;
+        if (
+          STRICT_ONLY_CORE_NAMES.has(sym.name) &&
+          ctx.isTopLevelCoreExport(sym) &&
+          checkStrictOnlyCoreRef(sym.name, id, "referenced")
+        ) {
+          return;
+        }
+        const cdecl = ctx.resolveCDeclFromSymbol(sym);
         if (cdecl && (cdecl.k === "cfn" || cdecl.k === "cconst")) {
           ctx.noteUnsafeOp(id);
           ctx.emitStrict(
@@ -1073,7 +1157,6 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
           return;
         }
         if (!isDirectCallCallee(id)) {
-          const sym = ctx.resolveSymbol(id);
           const targetFn = resolveStrictFnFromSymbol(sym);
           if (targetFn && checkManagedStrictFnRef(targetFn, id, "referenced").blocked) {
             return;
@@ -1151,6 +1234,7 @@ function checkRtRecursion(ctx: StrictCheckContext): void {
 /** Runs strict/rt type, numeric width, layer, syntax, and finite monomorphization checks on `sf`. */
 export function runStrictChecks(params: StrictCheckParams): StrictCheckResult {
   const ctx = createStrictCheckContext(params, { checkFnBody, instantiateGenericFn });
+  prewarmStrictSymbols(ctx.host, ctx.sf);
 
   // Phase 1: Collect top-level strict/rt functions & detect overloads in `sf`.
   const strictTopFns = collectTopLevelStrictFns(ctx);

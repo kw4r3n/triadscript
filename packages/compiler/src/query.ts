@@ -3,6 +3,7 @@
 import { resolve } from "node:path";
 import {
   forEachBoundIdentifier,
+  getSourceFileOf,
   isParameterProperty,
   rangeOfNode,
   scanLeadingLayerDirective,
@@ -13,15 +14,26 @@ import { dedupeDiagnostics, type Diagnostic, type Range } from "./diagnostics.ts
 import { checkLoadedSourceFileWithStrict } from "./overlay.ts";
 import { getFunctionDeclUnsafe } from "./strict-context.ts";
 import {
+  NodeBuilderFlags,
+  SignatureKind,
+  SymbolFlags,
   SyntaxKind,
+  TypeFlags,
   createTsSession,
+  getOwnerSymbol,
+  isErrorType,
   type Node,
   type SourceFile,
   type TsHostSession,
   type TsProjectHost,
+  type Type,
   type ts,
 } from "./ts-host.ts";
-import { getTypeAnalyzer } from "./type-analysis.ts";
+import {
+  DEFAULT_LIB_MAPPED_UTILITY_NAMES,
+  getTypeAnalyzer,
+  isWrapperType,
+} from "./type-analysis.ts";
 
 export interface QueryField {
   readonly name: string;
@@ -146,6 +158,295 @@ function mergeCaps(...lists: readonly (readonly string[] | undefined)[]): string
   return [...set].sort();
 }
 
+function createQueryTypeHelper(host: TsProjectHost) {
+  const ta = getTypeAnalyzer(host);
+  const {
+    checker,
+    emitter,
+    isPureDefaultLibrarySymbol,
+    isTriadCorePath,
+    getSymbolAtLocation,
+    getDeclaredSymbolType: safeGetTypeOfSymbol,
+    getTypeAtLocation: safeGetTypeAtLocation,
+    getTypeFromTypeNode: safeGetTypeFromTypeNode,
+  } = host;
+
+  const isBaseCapabilityMarkerType = (type: Type): boolean => {
+    if (type.getAliasSymbol()) return false;
+    const sym = getOwnerSymbol(type);
+    return sym?.name === "Capability" && sym.declarations.some((d) => isTriadCorePath(d.path));
+  };
+
+  const capabilityNamesCache = new Map<number, readonly string[]>();
+
+  const collectCapabilityNamesInto = (
+    type: Type,
+    out: Set<string>,
+    seen: Set<number>,
+    inCapBase: boolean,
+    dataOnly = false,
+  ): void => {
+    // Exclude the root `Capability` marker when reached via inheritance (`FakeFs extends Fs extends Capability`),
+    // while preserving it when `Capability` itself is used directly.
+    if (inCapBase && isBaseCapabilityMarkerType(type)) return;
+    if (seen.has(type.id)) return;
+    if (!inCapBase && !dataOnly) {
+      const cached = capabilityNamesCache.get(type.id);
+      if (cached !== undefined) {
+        seen.add(type.id);
+        for (const name of cached) out.add(name);
+        return;
+      }
+    }
+    seen.add(type.id);
+    if (type.isUnionType() || type.isIntersectionType()) {
+      for (const m of type.getTypes() ?? []) {
+        collectCapabilityNamesInto(m, out, seen, inCapBase, dataOnly);
+      }
+      return;
+    }
+    if (isWrapperType(type)) {
+      const base = checker.getBaseConstraintOfType(type);
+      if (base) {
+        collectCapabilityNamesInto(base, out, seen, inCapBase, dataOnly);
+        return;
+      }
+      if (type.isConditionalType()) {
+        collectCapabilityNamesInto(type.getTrueType(), out, seen, inCapBase, dataOnly);
+        collectCapabilityNamesInto(type.getFalseType(), out, seen, inCapBase, dataOnly);
+      }
+      return;
+    }
+    if ((type.flags & TypeFlags.Object) !== 0) {
+      const isDirectCap = ta.hasTriadMarker(type, "__triadCapability", false);
+      const ownerSym = getOwnerSymbol(type);
+      const isClassType = ownerSym !== undefined && (ownerSym.flags & SymbolFlags.Class) !== 0;
+
+      if (isDirectCap) {
+        const aliasSym = type.getAliasSymbol();
+        if (
+          aliasSym &&
+          isPureDefaultLibrarySymbol(aliasSym) &&
+          DEFAULT_LIB_MAPPED_UTILITY_NAMES.has(aliasSym.name)
+        ) {
+          const aliasArgs = type.getAliasTypeArguments();
+          const inner = aliasSym.name === "Record" ? aliasArgs[1] : aliasArgs[0];
+          if (inner) {
+            collectCapabilityNamesInto(inner, out, seen, inCapBase, dataOnly);
+            return;
+          }
+        }
+        const pickName = (nm: string | undefined): string | undefined =>
+          nm && nm !== "__type" && nm !== "__object" && nm !== "__class" ? nm : undefined;
+        const pickedAlias = pickName(aliasSym?.name);
+        const pickedSym = pickName(ownerSym?.name);
+        out.add(pickedAlias ?? pickedSym ?? "Capability");
+        if (pickedAlias && pickedSym && pickedAlias !== pickedSym) {
+          out.add(pickedSym);
+        }
+
+        // Walk the full named Capability inheritance chain (extends + class implements), excluding base `Capability`.
+        for (const b of ta.getBaseTypesOf(type)) {
+          collectCapabilityNamesInto(b, out, seen, true, dataOnly);
+        }
+        if (isClassType) {
+          for (const impl of ta.getClassImplementsTypes(ownerSym)) {
+            collectCapabilityNamesInto(impl, out, seen, true, dataOnly);
+          }
+        }
+      }
+
+      ta.someObjectChildType(
+        type,
+        {
+          includeBaseTypes: !isDirectCap,
+          includeSignatures: dataOnly ? "return-only" : "full-with-predicate",
+          skipProperty: (prop) =>
+            prop.name === "__triadCapability" || (isClassType && ta.isClassMethodOrSetterSymbol(prop)),
+          ...(isClassType
+            ? {
+                visitPropertyType(pt) {
+                  collectCapabilityNamesInto(pt, out, seen, false, true);
+                  return false;
+                },
+              }
+            : {}),
+        },
+        (child) => {
+          collectCapabilityNamesInto(child, out, seen, false, dataOnly);
+          return false;
+        },
+      );
+    }
+  };
+
+  const collectCapabilityNames = (type: Type): readonly string[] => {
+    const cached = capabilityNamesCache.get(type.id);
+    if (cached !== undefined) return cached;
+    const out = new Set<string>();
+    collectCapabilityNamesInto(type, out, new Set<number>(), false, false);
+    const res = [...out].sort();
+    capabilityNamesCache.set(type.id, res);
+    return res;
+  };
+
+  const collectHeldCapabilityNames = (type: Type): readonly string[] => {
+    const out = new Set<string>();
+    collectCapabilityNamesInto(type, out, new Set<number>(), false, true);
+    return [...out].sort();
+  };
+
+  const collectFunctionCapabilities = (fnDecl: Node): readonly string[] => {
+    const out = new Set<string>();
+    const seen = new Set<number>();
+    for (const sig of ta.getAllFunctionSignatures(fnDecl)) {
+      ta.someSignatureType(sig, "full-with-predicate", (child) => {
+        collectCapabilityNamesInto(child, out, seen, false, false);
+        return false;
+      });
+    }
+    return [...out].sort();
+  };
+
+  const getTypeAliasString = (decl: ts.TypeAliasDeclaration): string => {
+    const sym = getSymbolAtLocation(decl.name);
+    if (sym) {
+      const declT = checker.getDeclaredTypeOfSymbol(sym);
+      if (!isErrorType(declT)) {
+        return checker.typeToString(
+          declT,
+          decl,
+          NodeBuilderFlags.NoTruncation | NodeBuilderFlags.InTypeAlias,
+        );
+      }
+    }
+    const fromNode = safeGetTypeFromTypeNode(decl.type);
+    return fromNode
+      ? checker.typeToString(
+          fromNode,
+          decl,
+          NodeBuilderFlags.NoTruncation | NodeBuilderFlags.InTypeAlias,
+        )
+      : "unknown";
+  };
+
+  const getClassConstructorType = (classDecl: ts.ClassDeclaration): Type | undefined => {
+    const sym = classDecl.name
+      ? getSymbolAtLocation(classDecl.name)
+      : getSymbolAtLocation(classDecl);
+    let ctorType = sym ? safeGetTypeOfSymbol(sym) : undefined;
+    if (!ctorType && !classDecl.name) {
+      const sf = getSourceFileOf(classDecl);
+      const modSym = sf ? getSymbolAtLocation(sf) : undefined;
+      const defExp = modSym
+        ? checker.getExportsOfModule(modSym).find((s) => s.name === "default")
+        : undefined;
+      if (defExp) ctorType = safeGetTypeOfSymbol(defExp);
+    }
+    return ctorType ?? safeGetTypeAtLocation(classDecl);
+  };
+
+  const collectConstructorCapabilities = (classDecl: ts.ClassDeclaration): readonly string[] => {
+    const ctorType = getClassConstructorType(classDecl);
+    if (!ctorType) return [];
+    const out = new Set<string>();
+    const seen = new Set<number>();
+    for (const sig of checker.getSignaturesOfType(ctorType, SignatureKind.Construct)) {
+      ta.someSignatureType(sig, "full-with-predicate", (child) => {
+        collectCapabilityNamesInto(child, out, seen, false, false);
+        return false;
+      });
+    }
+    return [...out].sort();
+  };
+
+  const getConstructorSignatureString = (classDecl: ts.ClassDeclaration): string | undefined => {
+    const ctorType = getClassConstructorType(classDecl);
+    if (!ctorType) return undefined;
+    const csigs = checker.getSignaturesOfType(ctorType, SignatureKind.Construct);
+    if (csigs.length === 0) return undefined;
+    const parts: string[] = [];
+    for (const sig of csigs) {
+      const fnNode = checker.signatureToSignatureDeclaration(
+        sig,
+        SyntaxKind.FunctionType,
+        classDecl,
+        NodeBuilderFlags.NoTruncation,
+      );
+      if (fnNode) parts.push(emitter.printNode(fnNode));
+    }
+    return parts.length > 0 ? parts.join(" | ") : undefined;
+  };
+
+  return {
+    collectCapabilityNames,
+    collectHeldCapabilityNames,
+    collectFunctionCapabilities,
+    collectConstructorCapabilities,
+    getTypeAliasString,
+    getConstructorSignatureString,
+  };
+}
+
+type QueryTypeHelper = ReturnType<typeof createQueryTypeHelper>;
+const queryHelperByHost = new WeakMap<TsProjectHost, QueryTypeHelper>();
+
+function getQueryTypeHelper(host: TsProjectHost): QueryTypeHelper {
+  let helper = queryHelperByHost.get(host);
+  if (!helper) {
+    helper = createQueryTypeHelper(host);
+    queryHelperByHost.set(host, helper);
+  }
+  return helper;
+}
+
+function prewarmQueryDeclarations(host: TsProjectHost, sf: SourceFile): void {
+  const typeNodes: Node[] = [];
+  const symNodes: Node[] = [];
+  for (const stmt of sf.statements) {
+    if (stmt.kind === SyntaxKind.FunctionDeclaration) {
+      const fn = stmt as ts.FunctionDeclaration;
+      typeNodes.push(fn.name ?? fn);
+      if (fn.name) symNodes.push(fn.name);
+    } else if (stmt.kind === SyntaxKind.VariableStatement) {
+      for (const vd of (stmt as ts.VariableStatement).declarationList.declarations) {
+        forEachBoundIdentifier(vd.name, (id) => typeNodes.push(id));
+      }
+    } else if (stmt.kind === SyntaxKind.TypeAliasDeclaration) {
+      symNodes.push((stmt as ts.TypeAliasDeclaration).name);
+    } else if (stmt.kind === SyntaxKind.InterfaceDeclaration) {
+      symNodes.push((stmt as ts.InterfaceDeclaration).name);
+    } else if (stmt.kind === SyntaxKind.ClassDeclaration) {
+      const cls = stmt as ts.ClassDeclaration;
+      symNodes.push(cls.name ?? cls);
+      for (const member of cls.members) {
+        if (member.kind === SyntaxKind.Constructor) {
+          for (const p of (member as ts.ConstructorDeclaration).parameters) {
+            if (isParameterProperty(p) && p.name.kind === SyntaxKind.Identifier) {
+              typeNodes.push(p);
+            }
+          }
+        } else if (member.kind === SyntaxKind.PropertyDeclaration) {
+          typeNodes.push(member);
+        } else if (
+          member.kind === SyntaxKind.MethodDeclaration ||
+          member.kind === SyntaxKind.GetAccessor ||
+          member.kind === SyntaxKind.SetAccessor
+        ) {
+          typeNodes.push(member);
+          if (member.kind === SyntaxKind.MethodDeclaration) {
+            symNodes.push((member as ts.MethodDeclaration).name);
+          }
+        }
+      }
+    } else if (stmt.kind === SyntaxKind.EnumDeclaration) {
+      symNodes.push((stmt as ts.EnumDeclaration).name);
+    }
+  }
+  if (typeNodes.length > 0) host.batchGetTypes(typeNodes);
+  if (symNodes.length > 0) host.batchGetSymbols(symNodes);
+}
+
 function queryLoadedSourceFile(
   host: TsProjectHost,
   absFile: string,
@@ -156,8 +457,10 @@ function queryLoadedSourceFile(
     throw new Error(`query: source file not found in project: ${absFile}`);
   }
   const ta = getTypeAnalyzer(host);
+  const qh = getQueryTypeHelper(host);
   const { result: checked, strict } = checkLoadedSourceFileWithStrict(host, absFile);
   const diagnostics = dedupeDiagnostics([...configDiagnostics, ...checked.diagnostics]);
+  prewarmQueryDeclarations(host, sf);
 
   const fileDir = scanLeadingLayerDirective(sf.statements);
   const fileLayer: Layer = fileDir?.layer ?? "managed";
@@ -209,7 +512,7 @@ function queryLoadedSourceFile(
     const fnType =
       (entry.decl.name ? host.getTypeAtLocation(entry.decl.name) : undefined) ??
       host.getTypeAtLocation(entry.decl);
-    const capabilities = ta.collectFunctionCapabilities(entry.decl);
+    const capabilities = qh.collectFunctionCapabilities(entry.decl);
     const isUnsafe =
       (entry.layer === "strict" || entry.layer === "rt") && getFunctionDeclUnsafe(entry.decl);
     // `deterministic` is emitted exclusively for strict/rt functions (undefined for managed).
@@ -247,7 +550,7 @@ function queryLoadedSourceFile(
           kind: "const",
           exported: stmtExported || exportedLocals.has(id.text),
           type: t ? host.typeToString(t, vd) : "unknown",
-          capabilities: t ? ta.collectCapabilityNames(t) : [],
+          capabilities: t ? qh.collectCapabilityNames(t) : [],
           range: rangeOfNode(sf, vd.name.kind === SyntaxKind.Identifier ? vd : id),
         });
       });
@@ -263,8 +566,8 @@ function queryLoadedSourceFile(
       name: taDecl.name.text,
       kind: "type",
       exported: hasModifier(taDecl, SyntaxKind.ExportKeyword) || exportedLocals.has(taDecl.name.text),
-      type: ta.getTypeAliasString(taDecl),
-      capabilities: declType ? ta.collectCapabilityNames(declType) : [],
+      type: qh.getTypeAliasString(taDecl),
+      capabilities: declType ? qh.collectCapabilityNames(declType) : [],
       range: rangeOfNode(sf, taDecl),
     });
   }
@@ -274,6 +577,7 @@ function queryLoadedSourceFile(
     string,
     {
       decl: ts.InterfaceDeclaration;
+      ifaceType: Type | undefined;
       exported: boolean;
       extendsList: string[];
       fields: QueryField[];
@@ -291,6 +595,7 @@ function queryLoadedSourceFile(
     if (!rec) {
       rec = {
         decl: iface,
+        ifaceType: host.getDeclaredTypeOfNode(iface.name),
         exported: isExp,
         extendsList: [],
         fields: [],
@@ -305,7 +610,7 @@ function queryLoadedSourceFile(
     for (const ext of collectHeritageNames(sf, iface.heritageClauses, SyntaxKind.ExtendsKeyword)) {
       if (!rec.extendsList.includes(ext)) rec.extendsList.push(ext);
     }
-    const ifaceType = host.getDeclaredTypeOfNode(iface.name);
+    const ifaceType = rec.ifaceType;
     for (const m of iface.members) {
       if (m.kind === SyntaxKind.PropertySignature) {
         const ps = m as ts.PropertySignatureDeclaration;
@@ -340,13 +645,13 @@ function queryLoadedSourceFile(
     }
   }
   for (const [name, rec] of seenIfaces) {
-    const ifaceType = host.getDeclaredTypeOfNode(rec.decl.name);
+    const ifaceType = rec.ifaceType;
     symbols.push({
       name,
       kind: "interface",
       exported: rec.exported,
       type: ifaceType ? host.typeToString(ifaceType, rec.decl) : name,
-      capabilities: ifaceType ? ta.collectCapabilityNames(ifaceType) : [],
+      capabilities: ifaceType ? qh.collectCapabilityNames(ifaceType) : [],
       ...(rec.extendsList.length > 0 ? { extends: rec.extendsList } : {}),
       ...(rec.fields.length > 0 ? { fields: rec.fields } : {}),
       ...(rec.methods.length > 0 ? { methods: rec.methods } : {}),
@@ -365,7 +670,7 @@ function queryLoadedSourceFile(
     const clsType = cls.name
       ? host.getDeclaredTypeOfNode(cls.name)
       : host.getDeclaredTypeOfNode(cls);
-    const clsInstanceCaps = clsType ? ta.collectCapabilityNames(clsType) : [];
+    const clsInstanceCaps = clsType ? qh.collectCapabilityNames(clsType) : [];
     const extendsList = collectHeritageNames(sf, cls.heritageClauses, SyntaxKind.ExtendsKeyword);
     const implementsList = collectHeritageNames(sf, cls.heritageClauses, SyntaxKind.ImplementsKeyword);
     const fields: QueryField[] = [];
@@ -386,7 +691,7 @@ function queryLoadedSourceFile(
         for (const p of ctor.parameters) {
           if (!isParameterProperty(p) || p.name.kind !== SyntaxKind.Identifier) continue;
           const pt = host.getTypeAtLocation(p);
-          if (pt) fieldCaps.push(...ta.collectHeldCapabilityNames(pt));
+          if (pt) fieldCaps.push(...qh.collectHeldCapabilityNames(pt));
           fields.push({
             name: (p.name as ts.Identifier).text,
             type: pt ? host.typeToString(pt, cls) : "unknown",
@@ -398,7 +703,7 @@ function queryLoadedSourceFile(
       } else if (member.kind === SyntaxKind.PropertyDeclaration) {
         const pd = member as ts.PropertyDeclaration;
         const pt = host.getTypeAtLocation(pd);
-        if (pt) fieldCaps.push(...ta.collectHeldCapabilityNames(pt));
+        if (pt) fieldCaps.push(...qh.collectHeldCapabilityNames(pt));
         fields.push({
           name: propertyNameText(sf, pd.name),
           type: pt ? host.typeToString(pt, cls) : "unknown",
@@ -443,10 +748,10 @@ function queryLoadedSourceFile(
       }
     }
 
-    const ctorSig = ta.getConstructorSignatureString(cls);
+    const ctorSig = qh.getConstructorSignatureString(cls);
     const clsCaps = mergeCaps(
       clsInstanceCaps,
-      ta.collectConstructorCapabilities(cls),
+      qh.collectConstructorCapabilities(cls),
       fieldCaps,
     );
 
@@ -465,7 +770,7 @@ function queryLoadedSourceFile(
 
     for (const m of methodsByKey.values()) {
       const mType = host.getTypeAtLocation(m.decl);
-      const sigCaps = m.decls.flatMap((d) => ta.collectFunctionCapabilities(d));
+      const sigCaps = m.decls.flatMap((d) => qh.collectFunctionCapabilities(d));
       const capabilities = mergeCaps(sigCaps, m.isStatic ? [] : clsInstanceCaps);
       symbols.push({
         name: `${clsName}.${m.memberName}`,

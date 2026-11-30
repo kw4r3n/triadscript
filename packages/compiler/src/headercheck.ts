@@ -38,11 +38,15 @@ interface ProbeRes {
   readonly stderr: string;
 }
 
+interface PkgCflagsEntry {
+  readonly exists: boolean;
+  readonly cflags: readonly string[];
+}
+
 const I64_MIN = -9223372036854775808n;
 const MAX_PKG_CACHE = 256;
 const MAX_PROBE_CACHE = 512;
-const pkgKnown = new Map<string, boolean>();
-const pkgFlags = new Map<string, readonly string[]>();
+const pkgCflagsCache = new Map<string, PkgCflagsEntry>();
 const probeCache = new Map<string, ProbeRes>();
 
 function cacheTouch<V>(cache: Map<string, V>, key: string): V | undefined {
@@ -80,16 +84,26 @@ export function cachedPkgConfigQuery<T>(
   return val;
 }
 
+const MISSING_PKG_ENTRY: PkgCflagsEntry = { exists: false, cflags: [] };
+
+function queryPkgCflags(pkg: string): PkgCflagsEntry {
+  return cachedPkgConfigQuery(
+    pkgCflagsCache,
+    pkg,
+    MISSING_PKG_ENTRY,
+    ["--cflags"],
+    (out) => ({ exists: true, cflags: sanitizeCflags(splitShellFlags(out)) }),
+  );
+}
+
 /** Checks if `pkg-config` knows package `pkg` (cached with `PKG_CONFIG_*` env vars in the key). */
 export function pkgConfigExists(pkg: string): boolean {
-  return cachedPkgConfigQuery(pkgKnown, pkg, false, ["--exists"], () => true);
+  return queryPkgCflags(pkg).exists;
 }
 
 /** Fetches sanitized `--cflags` for `pkg-config` package `pkg` (cached with `PKG_CONFIG_*` env vars). */
 export function pkgConfigCflags(pkg: string): readonly string[] {
-  return cachedPkgConfigQuery(pkgFlags, pkg, [], ["--cflags"], (out) =>
-    sanitizeCflags(splitShellFlags(out)),
-  );
+  return queryPkgCflags(pkg).cflags;
 }
 
 const cacheClearers: (() => void)[] = [];
@@ -101,17 +115,20 @@ export function registerHeaderCheckCacheClearer(fn: () => void): void {
 
 /** Clears process-local pkg-config and cc probe caches (primarily for deterministic tests). */
 export function clearHeaderCheckCache(): void {
-  pkgKnown.clear();
-  pkgFlags.clear();
+  pkgCflagsCache.clear();
   probeCache.clear();
   clearToolVersionCache();
   for (const fn of cacheClearers) fn();
 }
 
-function probeC(source: string, cflags: readonly string[]): ProbeRes {
+function probeC(
+  source: string,
+  cflags: readonly string[],
+  precomputedHdrFp?: string,
+): ProbeRes {
   const [cc, ccArgs] = ccCommand();
   const toolVer = getToolVersionFingerprint(cc, ccArgs);
-  const hdrFp = fingerprintCIncludes(source, cflags);
+  const hdrFp = precomputedHdrFp ?? fingerprintCIncludes(source, cflags);
   const key = `${cc}\0${ccArgs.join("\0")}\0${toolVer}\0${cflags.join("\0")}\0${hdrFp}\0${source}`;
   let res = cacheTouch(probeCache, key);
   if (res === undefined) {
@@ -189,13 +206,14 @@ function bisectProbes(
   lo: number,
   hi: number,
   knownRes?: ProbeRes,
+  hdrFp = fingerprintCIncludes(prelude, cflags),
 ): void {
   if (lo >= hi) return;
   let res = knownRes;
   if (!res) {
     let body = "";
     for (let i = lo; i < hi; i++) body += items[i]!.code;
-    res = probeC(prelude + body, cflags);
+    res = probeC(prelude + body, cflags, hdrFp);
   }
   if (res.ok) return;
   if (hi - lo === 1) {
@@ -203,8 +221,8 @@ function bisectProbes(
     return;
   }
   const mid = (lo + hi) >> 1;
-  bisectProbes(prelude, cflags, items, lo, mid);
-  bisectProbes(prelude, cflags, items, mid, hi);
+  bisectProbes(prelude, cflags, items, lo, mid, undefined, hdrFp);
+  bisectProbes(prelude, cflags, items, mid, hi, undefined, hdrFp);
 }
 
 function emitHeaderIncludeError(
@@ -356,35 +374,31 @@ function buildSpecProbes(merged: MergedCSpec, out: Diagnostic[]): ProbeItem[] {
   return probes;
 }
 
-function checkMergedSpec(
+function makeSpecPrelude(header: string): string {
+  return `#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <float.h>\n#include <${header}>\n${TRIAD_TYPE_MACROS}struct triad_probe { int x; };\n`;
+}
+
+function makeSizeOfProbeCode(cname: string, solo: boolean): string {
+  const sfx = solo ? "" : `_${cname}`;
+  return (
+    `typedef ${cname} __triad_hc_t${sfx};\n` +
+    `struct __triad_hc_chk${sfx} { __triad_hc_t${sfx} _f; };\n` +
+    `_Static_assert(sizeof(__triad_hc_t${sfx}) > 0 && sizeof(__triad_hc_t${sfx}) <= 4294967295ULL, "${cname}");\n`
+  );
+}
+
+function checkMergedSpecFallback(
   merged: MergedCSpec,
+  cflags: readonly string[],
+  prelude: string,
+  hdrFp: string,
+  probes: readonly ProbeItem[],
   out: Diagnostic[],
+  knownBatchRes?: ProbeRes,
 ): { readonly ok: boolean; readonly header: string; readonly cflags: readonly string[] } {
-  if (!merged.validSpec || !isValidCHeader(merged.header)) {
-    return { ok: false, header: merged.header, cflags: [] };
-  }
   const anchor0 = merged.anchors[0];
-  if (!pkgConfigExists(merged.pkg)) {
-    if (anchor0) {
-      out.push(
-        e2009(
-          anchor0.sf,
-          anchor0.file,
-          anchor0.node,
-          `pkg-config does not know the package '${merged.pkg}'`,
-          { pkg: merged.pkg, header: merged.header },
-        ),
-      );
-    }
-    return { ok: false, header: merged.header, cflags: [] };
-  }
-
-  const cflags = pkgConfigCflags(merged.pkg);
-  const prelude = `#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <float.h>\n#include <${merged.header}>\n${TRIAD_TYPE_MACROS}struct triad_probe { int x; };\n`;
-  const probes = buildSpecProbes(merged, out);
-
   if (probes.length === 0) {
-    const inc = probeC(prelude, cflags);
+    const inc = knownBatchRes ?? probeC(prelude, cflags, hdrFp);
     if (!inc.ok) {
       emitHeaderIncludeError(anchor0, merged, inc, out);
       return { ok: false, header: merged.header, cflags };
@@ -392,17 +406,15 @@ function checkMergedSpec(
     return { ok: true, header: merged.header, cflags };
   }
 
-  // Batch all static probes into 1 compilation; only isolate via header-check + binary search on failure.
-  const batchRes = probeC(prelude + probes.map((p) => p.code).join(""), cflags);
+  const batchRes = knownBatchRes ?? probeC(prelude + probes.map((p) => p.code).join(""), cflags, hdrFp);
   if (!batchRes.ok) {
-    const inc = probeC(prelude, cflags);
+    const inc = probeC(prelude, cflags, hdrFp);
     if (!inc.ok) {
       emitHeaderIncludeError(anchor0, merged, inc, out);
       return { ok: false, header: merged.header, cflags };
     }
-    bisectProbes(prelude, cflags, probes, 0, probes.length, batchRes);
+    bisectProbes(prelude, cflags, probes, 0, probes.length, batchRes, hdrFp);
   }
-
   return { ok: true, header: merged.header, cflags };
 }
 
@@ -421,29 +433,87 @@ export function runHeaderCheck(
     { readonly ok: boolean; readonly header: string; readonly cflags: readonly string[] }
   >();
 
-  // Run spec-level merged verification once per referenced spec.
-  for (const spec of referencedSpecs) {
+  interface ValidSpecEntry {
+    readonly spec: string;
+    readonly merged: MergedCSpec;
+    readonly header: string;
+    readonly cflags: readonly string[];
+    readonly sharedKey: string;
+  }
+  const validSpecsByKey = new Map<string, ValidSpecEntry[]>();
+  const validSpecByName = new Map<string, ValidSpecEntry>();
+
+  const validateSpecMeta = (spec: string): ValidSpecEntry | undefined => {
+    const existingValid = validSpecByName.get(spec);
+    if (existingValid) return existingValid;
+    if (headerInfoBySpec.has(spec)) return undefined;
     const merged = registry.specs.get(spec);
-    if (!merged) continue;
-    headerInfoBySpec.set(spec, checkMergedSpec(merged, out));
+    if (!merged) return undefined;
+    if (!merged.validSpec || !isValidCHeader(merged.header)) {
+      headerInfoBySpec.set(spec, { ok: false, header: merged.header, cflags: [] });
+      return undefined;
+    }
+    const pkgInfo = queryPkgCflags(merged.pkg);
+    if (!pkgInfo.exists) {
+      const anchor0 = merged.anchors[0];
+      if (anchor0) {
+        out.push(
+          e2009(
+            anchor0.sf,
+            anchor0.file,
+            anchor0.node,
+            `pkg-config does not know the package '${merged.pkg}'`,
+            { pkg: merged.pkg, header: merged.header },
+          ),
+        );
+      }
+      headerInfoBySpec.set(spec, { ok: false, header: merged.header, cflags: [] });
+      return undefined;
+    }
+    const sharedKey = `${merged.header}\0${pkgInfo.cflags.join("\0")}`;
+    const entry: ValidSpecEntry = {
+      spec,
+      merged,
+      header: merged.header,
+      cflags: pkgInfo.cflags,
+      sharedKey,
+    };
+    validSpecByName.set(spec, entry);
+    let list = validSpecsByKey.get(sharedKey);
+    if (!list) {
+      list = [];
+      validSpecsByKey.set(sharedKey, list);
+    }
+    list.push(entry);
+    return entry;
+  };
+
+  // 1. Validate metadata & pkg-config for all referenced specs (1 pkg-config --cflags call per pkg).
+  for (const spec of referencedSpecs) {
+    validateSpecMeta(spec);
   }
 
-  // Probe each `Ptr.sizeOf<CType<"...">>()` using ONLY the caller file's imported `"c:..."` headers,
-  // batching distinct type probes that share the same header prelude and cflags.
+  // 2. Collect Ptr.sizeOf sites and group probes sharing identical header prelude and cflags.
   type PendingSizeOf =
     | { readonly k: "diag"; readonly diag: Diagnostic }
-    | { readonly k: "probe"; readonly site: PtrSizeOfSite; readonly failKey: string };
+    | {
+        readonly k: "probe";
+        readonly site: PtrSizeOfSite;
+        readonly failKey: string;
+        readonly specs: readonly string[];
+      };
   const pendingSizeOfs: PendingSizeOf[] = [];
-  const sizeOfGroups = new Map<
-    string,
-    {
-      readonly prelude: string;
-      readonly cflags: readonly string[];
-      readonly cnames: string[];
-      readonly seen: Set<string>;
-      readonly solo: boolean;
-    }
-  >();
+  interface SizeOfGroup {
+    readonly prelude: string;
+    readonly cflags: readonly string[];
+    readonly singleHeaderKey?: string;
+    readonly cnames: string[];
+    readonly seen: Set<string>;
+    readonly cnameSpecs: Map<string, readonly string[][]>;
+    readonly solo: boolean;
+  }
+  const sizeOfGroups = new Map<string, SizeOfGroup>();
+  const sizeOfGroupBySingleHeaderKey = new Map<string, { readonly groupKey: string; readonly grp: SizeOfGroup }>();
 
   for (const site of sizeOfSites) {
     if (!C_IDENT.test(site.cname)) continue;
@@ -465,24 +535,15 @@ export function runHeaderCheck(
     const seenFlags = new Set<string>();
     const combinedFlags: string[] = [];
     for (const spec of site.importedCSpecs) {
-      let info = headerInfoBySpec.get(spec);
-      if (!info) {
-        const merged = registry.specs.get(spec);
-        if (!merged) {
-          anyFailed = true;
-          continue;
-        }
-        info = checkMergedSpec(merged, out);
-        headerInfoBySpec.set(spec, info);
-      }
-      if (!info.ok) {
+      const valid = validateSpecMeta(spec);
+      if (!valid) {
         anyFailed = true;
       } else {
-        headers.push(info.header);
-        for (let i = 0; i < info.cflags.length; i++) {
-          const f = info.cflags[i]!;
-          if (TWO_TOKEN_CFLAGS.has(f) && i + 1 < info.cflags.length) {
-            const next = info.cflags[++i]!;
+        headers.push(valid.header);
+        for (let i = 0; i < valid.cflags.length; i++) {
+          const f = valid.cflags[i]!;
+          if (TWO_TOKEN_CFLAGS.has(f) && i + 1 < valid.cflags.length) {
+            const next = valid.cflags[++i]!;
             const key = `${f}\0${next}`;
             if (!seenFlags.has(key)) {
               seenFlags.add(key);
@@ -496,38 +557,115 @@ export function runHeaderCheck(
       }
     }
     if (anyFailed || headers.length === 0) continue;
-    const hdrLines = [...new Set(headers)].map((h) => `#include <${h}>`).join("\n");
+    const uniqueHeaders = [...new Set(headers)];
+    const hdrLines = uniqueHeaders.map((h) => `#include <${h}>`).join("\n");
     const combPrelude = `#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n${hdrLines}\n`;
     const solo = site.cname.startsWith("__triad_hc_");
     const baseKey = `${combPrelude}\0${combinedFlags.join("\0")}`;
     const groupKey = solo ? `solo\0${baseKey}\0${site.cname}` : baseKey;
+    const singleHeaderKey =
+      !solo && uniqueHeaders.length === 1 ? `${uniqueHeaders[0]!}\0${combinedFlags.join("\0")}` : undefined;
     let grp = sizeOfGroups.get(groupKey);
     if (!grp) {
-      grp = { prelude: combPrelude, cflags: combinedFlags, cnames: [], seen: new Set(), solo };
+      grp = {
+        prelude: combPrelude,
+        cflags: combinedFlags,
+        ...(singleHeaderKey !== undefined ? { singleHeaderKey } : {}),
+        cnames: [],
+        seen: new Set(),
+        cnameSpecs: new Map(),
+        solo,
+      };
       sizeOfGroups.set(groupKey, grp);
+      if (singleHeaderKey !== undefined) {
+        sizeOfGroupBySingleHeaderKey.set(singleHeaderKey, { groupKey, grp });
+      }
     }
     if (!grp.seen.has(site.cname)) {
       grp.seen.add(site.cname);
       grp.cnames.push(site.cname);
     }
-    pendingSizeOfs.push({ k: "probe", site, failKey: `${groupKey}\0${site.cname}` });
+    let specLists = grp.cnameSpecs.get(site.cname) as string[][] | undefined;
+    if (!specLists) {
+      specLists = [];
+      grp.cnameSpecs.set(site.cname, specLists);
+    }
+    specLists.push([...site.importedCSpecs]);
+    pendingSizeOfs.push({
+      k: "probe",
+      site,
+      failKey: `${groupKey}\0${site.cname}`,
+      specs: site.importedCSpecs,
+    });
   }
 
+  // 3. Optimistically combine valid specs + Ptr.sizeOf probes sharing the exact same (header, cflags)
+  //    into 1 cc invocation; fall back to per-spec + bisect only on failure.
+  const verifiedSizeOfGroups = new Set<string>();
+  const hoistedHdrFpByKey = new Map<string, string>();
+  for (const [sharedKey, entries] of validSpecsByKey) {
+    const { header, cflags } = entries[0]!;
+    const prelude = makeSpecPrelude(header);
+    const hdrFp = fingerprintCIncludes(prelude, cflags);
+    hoistedHdrFpByKey.set(sharedKey, hdrFp);
+    const specProbesList = entries.map((e) => buildSpecProbes(e.merged, out));
+    const matchingSizeOf = sizeOfGroupBySingleHeaderKey.get(sharedKey);
+
+    let combinedBody = "";
+    for (const probes of specProbesList) {
+      for (const p of probes) combinedBody += p.code;
+    }
+    if (matchingSizeOf) {
+      for (const cname of matchingSizeOf.grp.cnames) {
+        combinedBody += makeSizeOfProbeCode(cname, false);
+      }
+    }
+
+    const combinedRes = probeC(prelude + combinedBody, cflags, hdrFp);
+    if (combinedRes.ok) {
+      for (const e of entries) {
+        headerInfoBySpec.set(e.spec, { ok: true, header: e.header, cflags: e.cflags });
+      }
+      if (matchingSizeOf) verifiedSizeOfGroups.add(matchingSizeOf.groupKey);
+    } else {
+      const singleSpecOnly = entries.length === 1 && !matchingSizeOf;
+      for (let i = 0; i < entries.length; i++) {
+        const e = entries[i]!;
+        headerInfoBySpec.set(
+          e.spec,
+          checkMergedSpecFallback(
+            e.merged,
+            e.cflags,
+            prelude,
+            hdrFp,
+            specProbesList[i]!,
+            out,
+            singleSpecOnly ? combinedRes : undefined,
+          ),
+        );
+      }
+    }
+  }
+
+  // 4. Probe remaining Ptr.sizeOf groups (multi-header, solo, or groups whose optimistic batch failed).
   const failedSizeOfs = new Map<string, ProbeRes>();
   for (const [groupKey, grp] of sizeOfGroups) {
-    const items: ProbeItem[] = grp.cnames.map((cname) => {
-      const sfx = grp.solo ? "" : `_${cname}`;
-      return {
-        code:
-          `typedef ${cname} __triad_hc_t${sfx};\n` +
-          `struct __triad_hc_chk${sfx} { __triad_hc_t${sfx} _f; };\n` +
-          `_Static_assert(sizeof(__triad_hc_t${sfx}) > 0 && sizeof(__triad_hc_t${sfx}) <= 4294967295ULL, "${cname}");\n`,
-        onFail: (res) => {
-          failedSizeOfs.set(`${groupKey}\0${cname}`, res);
-        },
-      };
+    if (verifiedSizeOfGroups.has(groupKey)) continue;
+    const activeCnames = grp.cnames.filter((cname) => {
+      const specLists = grp.cnameSpecs.get(cname) ?? [];
+      return specLists.some((specs) => specs.every((s) => headerInfoBySpec.get(s)?.ok === true));
     });
-    bisectProbes(grp.prelude, grp.cflags, items, 0, items.length);
+    if (activeCnames.length === 0) continue;
+    const hdrFp =
+      (grp.singleHeaderKey !== undefined ? hoistedHdrFpByKey.get(grp.singleHeaderKey) : undefined) ??
+      fingerprintCIncludes(grp.prelude, grp.cflags);
+    const items: ProbeItem[] = activeCnames.map((cname) => ({
+      code: makeSizeOfProbeCode(cname, grp.solo),
+      onFail: (res) => {
+        failedSizeOfs.set(`${groupKey}\0${cname}`, res);
+      },
+    }));
+    bisectProbes(grp.prelude, grp.cflags, items, 0, items.length, undefined, hdrFp);
   }
 
   for (const entry of pendingSizeOfs) {
@@ -535,6 +673,7 @@ export function runHeaderCheck(
       out.push(entry.diag);
       continue;
     }
+    if (!entry.specs.every((s) => headerInfoBySpec.get(s)?.ok === true)) continue;
     const res = failedSizeOfs.get(entry.failKey);
     if (!res) continue;
     const hint = firstErrLine(res.stderr);

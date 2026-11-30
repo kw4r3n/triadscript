@@ -2,13 +2,12 @@
 // Covers E3001 (use after move), E3002 (move inside loop), E3003 (partial move),
 // E3004 (borrow escape), E3005 (exclusive Mut aliasing), E3006 (Ref->Mut escalation),
 // E3008 (invalid borrow place), and T013 runtime overlap groups.
-import { rangeOfOffsets, unwrapParens } from "./ast-utils.ts";
-import {
-  getSourceFileOf,
-  type CheckedFnBody,
-  type SliceOverlapArg,
-  type SliceOverlapGroup,
-  type StrictCheckContext,
+import { getSourceFileOf, rangeOfOffsets, unwrapParens } from "./ast-utils.ts";
+import type {
+  CheckedFnBody,
+  SliceOverlapArg,
+  SliceOverlapGroup,
+  StrictCheckContext,
 } from "./strict-context.ts";
 import {
   ERR_T,
@@ -86,6 +85,18 @@ const REF_CONTAINER_METHODS: ReadonlyMap<string, ReadonlySet<string>> = new Map(
   ["pool", new Set(["get", "has", "firstHandle", "nextHandle"])],
   ["arena", new Set([])],
   ["chandle", new Set(["get"])],
+]);
+
+const STATIC_CTOR_METHOD_NAMES = new Set([
+  "create",
+  "filled",
+  "ok",
+  "err",
+  "box",
+  "null",
+  "sizeOf",
+  "own",
+  "ownWith",
 ]);
 
 const REF_ARG0_CONTAINER_METHODS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
@@ -1030,66 +1041,90 @@ class StrictOwnershipChecker {
       return;
     }
 
-    // 2. `@triad/core` functions: `requires`, `invariant`, `ensures`, `panic`, casts, arith primitives.
-    const coreName =
-      callee.kind === SyntaxKind.Identifier || callee.kind === SyntaxKind.PropertyAccessExpression
-        ? this.ctx.resolveCoreName(callee)
-        : undefined;
-    if (coreName) {
-      if (coreName === "ensures") {
-        // Ensures predicate runs read-only on return value; do not mutate outer move state.
-        const saved = copyState(this.state);
-        const pred = call.arguments[0];
-        if (pred) this.walkEnsuresPred(pred);
-        this.state = saved;
-        return;
-      }
-      if (coreName === "requires" || coreName === "invariant") {
-        const saved = copyState(this.state);
-        const prevContractScope = this.contractScopeStart;
-        this.contractScopeStart = this.scopes.length;
-        try {
-          for (const a of call.arguments) this.walkExpr(a, "read");
-        } finally {
-          this.contractScopeStart = prevContractScope;
-          this.state = saved;
-        }
-        return;
-      }
-      for (const a of call.arguments) this.walkExpr(a, "read");
-      if (coreName === "panic") this.state = null;
-      return;
-    }
+    // 2 & 3. `@triad/core` functions and static constructors (short-circuited when already a resolved user call or local variable/receiver).
+    const resolvedTarget = this.body.callTargets.get(call);
+    if (!resolvedTarget) {
+      const isLocalCallee =
+        callee.kind === SyntaxKind.Identifier &&
+        this.lookupLocal((callee as ts.Identifier).text) !== undefined;
+      const isLocalRecv =
+        callee.kind === SyntaxKind.PropertyAccessExpression &&
+        (() => {
+          const r = unwrapParens((callee as ts.PropertyAccessExpression).expression);
+          return r.kind === SyntaxKind.Identifier && this.lookupLocal((r as ts.Identifier).text) !== undefined;
+        })();
 
-    // 3. `@triad/core` static constructors: `OwnedStruct.create`, `Result.ok`, `Result.err`, `Vec.create/filled`, `Pool.create`, `Arena.create`.
-    if (callee.kind === SyntaxKind.PropertyAccessExpression) {
-      const pa = callee as ts.PropertyAccessExpression;
-      const recv = unwrapParens(pa.expression);
-      const coreRecv =
-        recv.kind === SyntaxKind.Identifier || recv.kind === SyntaxKind.PropertyAccessExpression
-          ? this.ctx.resolveCoreName(recv)
-          : undefined;
-      if (coreRecv === "OwnedStruct" && pa.name.text === "create") {
-        for (const a of call.arguments) this.walkExpr(a, "move");
-        return;
-      }
-      if (coreRecv === "Result" && (pa.name.text === "ok" || pa.name.text === "err")) {
-        for (const a of call.arguments) this.walkExpr(a, "move");
-        return;
-      }
-      if (coreRecv === "Ptr" && pa.name.text === "box") {
-        if (call.arguments[0]) this.walkExpr(call.arguments[0], "read");
-        if (call.arguments[1]) this.walkExpr(call.arguments[1], "move");
-        return;
-      }
-      if (coreRecv === "Resource" && (pa.name.text === "own" || pa.name.text === "ownWith")) {
-        if (call.arguments[0]) this.walkExpr(call.arguments[0], "move");
-        if (pa.name.text === "ownWith" && call.arguments[1]) this.walkExpr(call.arguments[1], "read");
-        return;
-      }
-      if (coreRecv === "Vec" || coreRecv === "Pool" || coreRecv === "Arena" || coreRecv === "Ptr" || coreRecv === "CHandle") {
-        for (const a of call.arguments) this.walkExpr(a, "read");
-        return;
+      if (!isLocalCallee && !isLocalRecv) {
+        const coreName =
+          callee.kind === SyntaxKind.Identifier || callee.kind === SyntaxKind.PropertyAccessExpression
+            ? this.ctx.resolveCoreName(callee)
+            : undefined;
+        if (coreName) {
+          if (coreName === "ensures") {
+            // Ensures predicate runs read-only on return value; do not mutate outer move state.
+            const saved = copyState(this.state);
+            const pred = call.arguments[0];
+            if (pred) this.walkEnsuresPred(pred);
+            this.state = saved;
+            return;
+          }
+          if (coreName === "requires" || coreName === "invariant") {
+            const saved = copyState(this.state);
+            const prevContractScope = this.contractScopeStart;
+            this.contractScopeStart = this.scopes.length;
+            try {
+              for (const a of call.arguments) this.walkExpr(a, "read");
+            } finally {
+              this.contractScopeStart = prevContractScope;
+              this.state = saved;
+            }
+            return;
+          }
+          for (const a of call.arguments) this.walkExpr(a, "read");
+          if (coreName === "panic") this.state = null;
+          return;
+        }
+
+        // 3. `@triad/core` static constructors: `OwnedStruct.create`, `Result.ok`, `Result.err`, `Vec.create/filled`, `Pool.create`, `Arena.create`.
+        if (
+          callee.kind === SyntaxKind.PropertyAccessExpression &&
+          STATIC_CTOR_METHOD_NAMES.has((callee as ts.PropertyAccessExpression).name.text)
+        ) {
+          const pa = callee as ts.PropertyAccessExpression;
+          const recv = unwrapParens(pa.expression);
+          const coreRecv =
+            recv.kind === SyntaxKind.Identifier || recv.kind === SyntaxKind.PropertyAccessExpression
+              ? this.ctx.resolveCoreName(recv)
+              : undefined;
+          if (coreRecv === "OwnedStruct" && pa.name.text === "create") {
+            for (const a of call.arguments) this.walkExpr(a, "move");
+            return;
+          }
+          if (coreRecv === "Result" && (pa.name.text === "ok" || pa.name.text === "err")) {
+            for (const a of call.arguments) this.walkExpr(a, "move");
+            return;
+          }
+          if (coreRecv === "Ptr" && pa.name.text === "box") {
+            if (call.arguments[0]) this.walkExpr(call.arguments[0], "read");
+            if (call.arguments[1]) this.walkExpr(call.arguments[1], "move");
+            return;
+          }
+          if (coreRecv === "Resource" && (pa.name.text === "own" || pa.name.text === "ownWith")) {
+            if (call.arguments[0]) this.walkExpr(call.arguments[0], "move");
+            if (pa.name.text === "ownWith" && call.arguments[1]) this.walkExpr(call.arguments[1], "read");
+            return;
+          }
+          if (
+            coreRecv === "Vec" ||
+            coreRecv === "Pool" ||
+            coreRecv === "Arena" ||
+            coreRecv === "Ptr" ||
+            coreRecv === "CHandle"
+          ) {
+            for (const a of call.arguments) this.walkExpr(a, "read");
+            return;
+          }
+        }
       }
     }
 
@@ -1099,7 +1134,7 @@ class StrictOwnershipChecker {
     this.callMark = mark;
 
     try {
-      const target = this.body.callTargets.get(call);
+      const target = resolvedTarget;
       if (target) {
         // User strict/rt function call
         for (let i = 0; i < call.arguments.length; i++) {

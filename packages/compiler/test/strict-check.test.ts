@@ -2070,4 +2070,66 @@ export function okWideRecord(r: { readonly x: I32; readonly extra: F64 }): { rea
       clearHeaderCheckCache();
     }
   });
+
+  test("regression: barrel-reexported namespace imported via named import still enforces managed strict-call monomorphization and E4001/E4003", () => {
+    const dir = makeTempDir("triad-2a1-barrel-ns-");
+    const strictMod = join(dir, "strict.ts");
+    const barrelMod = join(dir, "barrel.ts");
+    const mainMod = join(dir, "main.ts");
+    writeFileSync(
+      strictMod,
+      `
+import type { f32, i32 } from "@triad/core";
+
+export function strictAdd(a: i32, b: i32): i32 {
+  "use rt";
+  return a + b;
+}
+
+export function badCast<T extends number>(x: T): f32 {
+  "use rt";
+  return x;
+}
+
+export function rtUnsafe(x: i32): i32 {
+  "use rt";
+  "use unsafe";
+  return x;
+}
+`,
+    );
+    writeFileSync(barrelMod, `export * as math from "./strict.ts";\n`);
+    writeFileSync(
+      mainMod,
+      `
+import type { f32, i32 } from "@triad/core";
+import { math } from "./barrel.ts";
+
+export function okCall(a: i32, b: i32): i32 {
+  return math.strictAdd(a, b);
+}
+
+export function badGeneric(n: i32): f32 {
+  return math.badCast(n);
+}
+
+export function badUnsafe(n: i32): i32 {
+  return math.rtUnsafe(n);
+}
+
+export function badGenericVal() {
+  return math.badCast;
+}
+`,
+    );
+
+    const res = checkFile(mainMod);
+    expect(res.diagnostics.filter((d) => d.code.startsWith("TS"))).toEqual([]);
+    // math.badCast(n) triggers monomorphization and detects E2003 (i32 vs f32).
+    expect(res.diagnostics.filter((d) => d.code === "E2003").length).toBe(1);
+    // math.rtUnsafe(n) triggers E4001 (managed calling rt+unsafe).
+    expect(res.diagnostics.filter((d) => d.code === "E4001").length).toBe(1);
+    // math.badCast as first-class value triggers E4003.
+    expect(res.diagnostics.filter((d) => d.code === "E4003").length).toBe(1);
+  });
 });

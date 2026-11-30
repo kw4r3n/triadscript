@@ -1,9 +1,13 @@
 // Shared context, constants, and pure AST/StrictType helpers for Stage 2A-1 strict/rt checking.
 export { MAX_MONO_DEPTH, getStaticPropName } from "./ast-type-resolve.ts";
+export { getSourceFileOf } from "./ast-utils.ts";
 import {
   TYPE_ONLY_NODE_KINDS,
+  collectValueImports,
+  getSourceFileOf,
   getStaticStringLiteral,
   isCDeclFile,
+  isDeclarationOrMemberName,
   isTopLevelCoreExport,
   scanLeadingDirectives,
   scanLeadingLayerDirective,
@@ -349,6 +353,7 @@ export interface StrictCheckContext {
   ): typeof ERR_T;
   noteUnsafeOp(node: Node): void;
   resolveCDecl(node: Node): CFnDecl | CConstDecl | CStructDecl | undefined;
+  resolveCDeclFromSymbol(sym: TsSymbol): CFnDecl | CConstDecl | CStructDecl | undefined;
   resolveSymbol(node: Node): TsSymbol | undefined;
   isTopLevelCoreExport(sym: TsSymbol): boolean;
   resolveCoreName(node: Node): string | undefined;
@@ -361,12 +366,6 @@ export interface StrictCheckContext {
     argTypes: readonly StrictType[],
     callNode: Node,
   ): void;
-}
-
-export function getSourceFileOf(node: Node): SourceFile | undefined {
-  let cur: Node | undefined = node;
-  while (cur && cur.kind !== SyntaxKind.SourceFile) cur = cur.parent;
-  return cur as SourceFile | undefined;
 }
 
 function getFileLayer(sf: SourceFile): Layer {
@@ -776,9 +775,8 @@ export function createStrictCheckContext(
       ctx.unsafeOps.push({ node });
     },
 
-    resolveCDecl(node) {
-      const sym = ctx.resolveSymbol(node);
-      if (!sym) return undefined;
+    resolveCDeclFromSymbol(sym) {
+      if (cDecls.specs.size === 0) return undefined;
       for (const d of sym.declarations) {
         const resolved = d.resolve();
         if (!resolved) continue;
@@ -825,6 +823,12 @@ export function createStrictCheckContext(
         }
       }
       return undefined;
+    },
+
+    resolveCDecl(node) {
+      if (cDecls.specs.size === 0) return undefined;
+      const sym = ctx.resolveSymbol(node);
+      return sym ? ctx.resolveCDeclFromSymbol(sym) : undefined;
     },
 
     resolveSymbol(node) {
@@ -932,9 +936,68 @@ export function resolveModuleFnDecl(
   return resolveFnDeclFromSymbol(sym, opts?.requireBody);
 }
 
+/** Pre-warms `host.batchGetSymbols` for identifier, type-ref, and namespace-member lookups in `sf`. */
+export function prewarmStrictSymbols(host: TsProjectHost, sf: SourceFile): void {
+  const { namespaceNames } = collectValueImports(sf);
+  const nodes: Node[] = [];
+  const collect = (node: Node): void => {
+    if (
+      node.kind === SyntaxKind.ImportDeclaration ||
+      node.kind === SyntaxKind.ExportDeclaration ||
+      node.kind === SyntaxKind.ImportEqualsDeclaration
+    ) {
+      return;
+    }
+    if (node.kind === SyntaxKind.TypeReference) {
+      const tn = (node as ts.TypeReferenceNode).typeName;
+      nodes.push(tn.kind === SyntaxKind.QualifiedName ? (tn as ts.QualifiedName).right : tn);
+    } else if (node.kind === SyntaxKind.Identifier) {
+      const id = node as ts.Identifier;
+      if (id.text !== "undefined" && !isDeclarationOrMemberName(id, false)) {
+        nodes.push(id);
+      }
+    } else if (node.kind === SyntaxKind.PropertyAccessExpression && namespaceNames.size > 0) {
+      const pa = node as ts.PropertyAccessExpression;
+      const base = unwrapParens(pa.expression);
+      if (base.kind === SyntaxKind.Identifier && namespaceNames.has((base as ts.Identifier).text)) {
+        nodes.push(pa.name);
+      }
+    }
+    node.forEachChild(collect);
+  };
+  collect(sf);
+  if (nodes.length > 0) host.batchGetSymbols(nodes);
+}
+
 function scanExternalRtBody(ctx: StrictCheckContext, fn: ts.FunctionDeclaration): void {
   if (!fn.body || ctx.scannedExternalRtFns.has(fn) || getSourceFileOf(fn) === ctx.sf) return;
   ctx.scannedExternalRtFns.add(fn);
+  const symNodes: Node[] = [];
+  const collectCallSyms = (n: Node): void => {
+    if (TYPE_ONLY_NODE_KINDS.has(n.kind)) return;
+    if (n.kind === SyntaxKind.CallExpression) {
+      const call = n as ts.CallExpression;
+      const callee = unwrapParens(call.expression);
+      if (callee.kind === SyntaxKind.Identifier) {
+        symNodes.push(callee);
+      } else if (callee.kind === SyntaxKind.PropertyAccessExpression) {
+        const pa = callee as ts.PropertyAccessExpression;
+        symNodes.push(pa.name);
+        const recv = unwrapParens(pa.expression);
+        if (recv.kind === SyntaxKind.Identifier) symNodes.push(recv);
+      }
+      for (const arg of call.arguments) {
+        const inner = unwrapParens(arg);
+        if (inner.kind === SyntaxKind.Identifier) symNodes.push(inner);
+        else if (inner.kind === SyntaxKind.PropertyAccessExpression) {
+          symNodes.push((inner as ts.PropertyAccessExpression).name);
+        }
+      }
+    }
+    n.forEachChild(collectCallSyms);
+  };
+  collectCallSyms(fn.body);
+  if (symNodes.length > 0) ctx.host.batchGetSymbols(symNodes);
   const resolveExternalRtFn = (expr: Node): ts.FunctionDeclaration | undefined => {
     const targetFn = resolveModuleFnDecl(ctx, expr);
     return targetFn && getFunctionDeclLayer(targetFn) === "rt" ? targetFn : undefined;
