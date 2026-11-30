@@ -212,3 +212,26 @@ Microdaw の双方向ワークフロー（テキスト記述 `.microdaw` のコ�
   1. **UI イベントループでの `RingTx` 再利用とクロージャ捕捉 (`E3007`)**: `applySeekAtX` のようなループ内ローカルヘルパーが所有変数 `activeTx` を捕捉すると `E3007` でコンパイルエラーになる。計算だけを行う純ヘルパー `computeSeekFrame` を返し、`activeTx.push(...)` はループ直下に残す設計にすると所有検査と素直に噛み合う。
   2. **前節までのコンパイラ改善効果**: Slice 2 で報告・修正された `= new Map()`（`E1004`）解消後、Slice 4〜6 を通じて `managed` 層の型・所有検査で理不尽な詰まりは発生せず、`DisplayEvent.button` / `ctrl` / `shift` や `AudioWorklet` 再オープンを含めて外部パッケージ（`@kw4r3n/triad-*@0.20261201.2`）のみで実用 DAW を組み上げられた。一方で 9 節で記録した `triad mutate --all` の `node_modules`（`detmath.ts`）混入バグのみがコンパイラ側の残課題として特定された。
 
+---
+
+## 11. Slice 7 追記（Linux ネイティブデスクトップ DAW アプリ化: `SDL3` + Web 共通コア + 保存・ホットリロード）
+
+WebView 版のインタラクティブ DAW UI をプラットフォーム中立な capability 注入コア [daw-ui.ts](../../microdaw-ts/daw-ui.ts) へ抽出し、Linux ネイティブデスクトップバックエンド（`@kw4r3n/triad-display/sdl` + `@kw4r3n/triad-audio/sdl` + `@kw4r3n/triad-std/node`）によるスタンドアロンデスクトップアプリ化（`dist-desktop/`・ランチャ・`.desktop`・CLI `--gui`）とディスク保存／外部変更ホットリロードを実装した結果をまとめる。
+
+- **実装と検証結果**:
+  - **UI コア共有 ([daw-ui.ts](../../microdaw-ts/daw-ui.ts) / [web-main.ts](../../microdaw-ts/web-main.ts) / [desktop-main.ts](../../microdaw-ts/desktop-main.ts))**: UI 側を `Display` / `Audio` / `Clock` / `Log` / `Alloc` ＋任意の `SongFileAdapter` のみに依存させ、`web-main.ts`（Browser Canvas2D + `AudioWorklet`）と `desktop-main.ts`（Linux ネイティブ `SDL3` ウィンドウ + SDL3 オーディオスレッド）が完全に同一の DAW UI・ピアノロール・Undo/Redo・ライブ再構築コードを実行する構成にした。
+  - **ディスク原子的保存 & 外部ホットリロード ([daw-ui.ts](../../microdaw-ts/daw-ui.ts))**: `fs.writeTextAtomic` による保存（`SAVE` ボタン / `Ctrl+S`、未保存時 `SAVE*`・`*` 表示、内蔵プリセット切替時は誤上書き防止で `editingDiskFile=false`）と、500ms 間隔の `fs.stat` (`mtimeMs`) 監視による外部変更自動リロード（未保存編集あり時は自動上書きせず警告バナー表示＋`Ctrl+R` 手動リロード）、`Ctrl+Q` 終了、`--gui`（[main.ts](../../microdaw-ts/main.ts)）を実装した。
+  - **スタンドアロンデスクトップビルドと配布形態 ([package.json](../../microdaw-ts/package.json) / [microdaw-desktop](../../microdaw-ts/microdaw-desktop) / [microdaw-ts.desktop](../../microdaw-ts/microdaw-ts.desktop))**: `triad build --target=node --mode=app --release --strict -o dist-desktop desktop-main.ts` でビルドし、FreeDesktop `.desktop` エントリも検証済み（`desktop-file-validate` 通過）。`@kw4r3n/triad-sdl` が内部 C ソース（[addon-c.ts](../packages/sdl/src/addon-c.ts)）を埋め込み済みかつ初回 `~/.cache/triad-sdl/` でキャッシュ構築済みのため、追加ネイティブビルド設定なしで動作した。
+  - **全体検証**:
+    - `pnpm run typecheck` (`tsc --noEmit`): 0 エラー
+    - `pnpm run check` (16 ファイル): 0 エラー
+    - `pnpm run test` (`triad test --backend=both --all test.ts`): **20 passed, 0 failed**（`FakeDisplay` + `FakeAudio` + `FakeFs` による編集・原子的保存・`pollExternalChange`・終了の決定論テストを含む）
+    - `pnpm run prove` (`pitch.ts`, `fx.ts`, `auto.ts`, `dsp.ts`): **74 関数・527 VC (`proved=527 failed=0 unknown=0 timeout=0`)**
+    - `pnpm run mutate` (`--all --fail-on-survived mutate.test.ts`): **`killed=177 survived=0 timeout=4 total=181 score=100%`**
+    - `pnpm run build:node` / `pnpm run build:web` / `pnpm run build:desktop` (`--release --strict`): 3 ターゲットすべて **467 checks eliminated**
+    - **SDL3 ネイティブスモークテスト**: `SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy ./microdaw-desktop examples/prism.microdaw --max-frames=5`、`./microdaw-desktop --max-frames=3`、および `./dist-node/app.js --gui examples/prism.microdaw --max-frames=3` がすべて終了コード `0` で通過した。
+- **新たに観察した設計知見**:
+  1. **プラットフォーム中立モジュール境界と `triad test --backend=both`**: `FakeFs` を使うテスト (`test.ts`) は Wasm テストターゲットにもコンパイルされるため、`loadSongBundleFromFs` / `createDiskSongFileAdapter` を `desktop-main.ts`（`/sdl`・`/node` 依存）ではなくプラットフォーム中立な `daw-ui.ts` へ置くことで、Web ビルド隔離と `--backend=both` の両方を壊さずにテストできた。
+  2. **`@kw4r3n/triad-display` / `@kw4r3n/triad-audio` 抽象の完成度**: `createWebDisplay` + `createWebAudio` から `createSdlDisplay` + `createSdlAudio` への差し替えだけで、`desktop-main.ts` 側はわずか百行程度の接続コードで Linux ネイティブアプリとしてそのまま起動でき、TriadScript の capability 抽象が外部プロジェクトでも意図通り機能することを確認できた。
+
+
