@@ -1,13 +1,10 @@
-import { Result, isTrap, trap, type Js, type JsError } from "@triad/core";
+import { Result, isTrap, type Js, type JsError } from "@triad/core";
 import type { IoError } from "@triad/std";
 import {
   assertValidDisplayHost,
+  createValidatedDisplaySurface,
   errorToIoError,
-  isFinitePoint,
-  isFinitePositiveSize,
-  normalizeDisplayColor,
   normalizeDisplayConfig,
-  validateBlitRgba,
   type Display,
   type DisplayColor,
   type DisplayConfig,
@@ -408,161 +405,112 @@ export function createWebDisplay(
         tmpImageData = undefined;
       };
 
-      return Result.ok({
-        width,
-        height,
-
-        clear(color: DisplayColor): void {
-          const c = normalizeDisplayColor(color, "DisplaySurface.clear");
-          if (closed) return;
-          ctx.clearRect(0, 0, width, height);
-          if (c.a > 0) {
+      return Result.ok(
+        createValidatedDisplaySurface({
+          width,
+          height,
+          isClosed: () => closed,
+          clear(c) {
+            ctx.clearRect(0, 0, width, height);
+            if (c.a > 0) {
+              ctx.fillStyle = rgbaCss(c);
+              ctx.fillRect(0, 0, width, height);
+            }
+          },
+          fillRect(x, y, w, h, c) {
             ctx.fillStyle = rgbaCss(c);
-            ctx.fillRect(0, 0, width, height);
-          }
-        },
-
-        fillRect(x: number, y: number, w: number, h: number, color: DisplayColor): void {
-          const c = normalizeDisplayColor(color, "DisplaySurface.fillRect");
-          if (closed || !isFinitePoint(x, y) || !isFinitePositiveSize(w, h)) return;
-          ctx.fillStyle = rgbaCss(c);
-          ctx.fillRect(x, y, w, h);
-        },
-
-        strokeRect(x: number, y: number, w: number, h: number, color: DisplayColor): void {
-          const c = normalizeDisplayColor(color, "DisplaySurface.strokeRect");
-          if (closed || !isFinitePoint(x, y) || !isFinitePositiveSize(w, h)) return;
-          ctx.strokeStyle = rgbaCss(c);
-          ctx.lineWidth = 1;
-          ctx.strokeRect(x + 0.5, y + 0.5, Math.max(0, w - 1), Math.max(0, h - 1));
-        },
-
-        drawLine(x1: number, y1: number, x2: number, y2: number, color: DisplayColor): void {
-          const c = normalizeDisplayColor(color, "DisplaySurface.drawLine");
-          if (closed || !isFinitePoint(x1, y1) || !isFinitePoint(x2, y2)) return;
-          ctx.strokeStyle = rgbaCss(c);
-          ctx.lineWidth = 1;
-          ctx.beginPath();
-          ctx.moveTo(x1 + 0.5, y1 + 0.5);
-          ctx.lineTo(x2 + 0.5, y2 + 0.5);
-          ctx.stroke();
-        },
-
-        drawText(x: number, y: number, text: string, color: DisplayColor): void {
-          const c = normalizeDisplayColor(color, "DisplaySurface.drawText");
-          if (typeof text !== "string") {
-            trap("T003", "DisplaySurface.drawText: text must be a string");
-          }
-          if (closed || !isFinitePoint(x, y)) return;
-          ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
-          ctx.textBaseline = "top";
-          ctx.textAlign = "left";
-          ctx.fillStyle = rgbaCss(c);
-          ctx.fillText(text, x, y);
-        },
-
-        blitRgba(
-          pixels: Uint8Array,
-          srcWidth: number,
-          srcHeight: number,
-          dstX: number,
-          dstY: number,
-          dstW: number,
-          dstH: number,
-        ): void {
-          const shouldDraw = validateBlitRgba(
-            pixels,
-            srcWidth,
-            srcHeight,
-            dstW,
-            dstH,
-            "DisplaySurface.blitRgba",
-          );
-          if (closed || !shouldDraw || !isFinitePoint(dstX, dstY)) return;
-
-          if (!tmpCanvas) {
-            const doc = canvas.ownerDocument ?? getWebGlobal().document;
-            if (!doc || typeof doc.createElement !== "function") return;
-            tmpCanvas = doc.createElement("canvas");
-            tmpCtx = tmpCanvas?.getContext("2d") ?? null;
-          }
-          if (!tmpCanvas || !tmpCtx) return;
-
-          if (tmpCanvas.width !== srcWidth || tmpCanvas.height !== srcHeight) {
-            tmpCanvas.width = srcWidth;
-            tmpCanvas.height = srcHeight;
-            tmpImageData = undefined;
-          }
-
-          const needed = srcWidth * srcHeight * 4;
-          if (!tmpImageData || tmpImageData.width !== srcWidth || tmpImageData.height !== srcHeight) {
-            if (typeof tmpCtx.createImageData === "function") {
-              tmpImageData = tmpCtx.createImageData(srcWidth, srcHeight);
-            } else {
-              const imgCtor = getWebGlobal().ImageData;
-              tmpImageData =
-                typeof imgCtor === "function"
-                  ? new imgCtor(srcWidth, srcHeight)
-                  : { width: srcWidth, height: srcHeight, data: new Uint8ClampedArray(needed) };
+            ctx.fillRect(x, y, w, h);
+          },
+          strokeRect(x, y, w, h, c) {
+            ctx.strokeStyle = rgbaCss(c);
+            ctx.lineWidth = 1;
+            ctx.strokeRect(x + 0.5, y + 0.5, Math.max(0, w - 1), Math.max(0, h - 1));
+          },
+          drawLine(x1, y1, x2, y2, c) {
+            ctx.strokeStyle = rgbaCss(c);
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(x1 + 0.5, y1 + 0.5);
+            ctx.lineTo(x2 + 0.5, y2 + 0.5);
+            ctx.stroke();
+          },
+          drawText(x, y, text, c) {
+            ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
+            ctx.textBaseline = "top";
+            ctx.textAlign = "left";
+            ctx.fillStyle = rgbaCss(c);
+            ctx.fillText(text, x, y);
+          },
+          blitRgba(pixels, srcWidth, srcHeight, dstX, dstY, dstW, dstH) {
+            if (!tmpCanvas) {
+              const doc = canvas.ownerDocument ?? getWebGlobal().document;
+              if (!doc || typeof doc.createElement !== "function") return;
+              tmpCanvas = doc.createElement("canvas");
+              tmpCtx = tmpCanvas?.getContext("2d") ?? null;
             }
-          }
+            if (!tmpCanvas || !tmpCtx) return;
 
-          tmpImageData.data.set(pixels.subarray(0, needed));
-          tmpCtx.putImageData(tmpImageData, 0, 0);
-          const prevSmoothing = ctx.imageSmoothingEnabled;
-          ctx.imageSmoothingEnabled = false;
-          ctx.drawImage(tmpCanvas, dstX, dstY, dstW, dstH);
-          if (typeof prevSmoothing === "boolean") {
-            ctx.imageSmoothingEnabled = prevSmoothing;
-          }
-        },
-
-        present(): Promise<void> {
-          if (closed) return Promise.resolve();
-          return new Promise<void>((resolve) => {
-            const curGlobal = getWebGlobal();
-            let done = false;
-            let timer: unknown;
-            const finish = (): void => {
-              if (done) return;
-              done = true;
-              if (finishPendingPresent === finish) {
-                finishPendingPresent = undefined;
-              }
-              if (timer !== undefined && typeof curGlobal.clearTimeout === "function") {
-                curGlobal.clearTimeout(timer);
-              }
-              resolve();
-            };
-            finishPendingPresent = finish;
-            if (typeof curGlobal.requestAnimationFrame === "function") {
-              if (typeof curGlobal.setTimeout === "function") {
-                timer = curGlobal.setTimeout(finish, 50);
-              }
-              curGlobal.requestAnimationFrame(finish);
-            } else if (typeof curGlobal.queueMicrotask === "function") {
-              curGlobal.queueMicrotask(finish);
-            } else {
-              Promise.resolve().then(finish);
+            if (tmpCanvas.width !== srcWidth || tmpCanvas.height !== srcHeight) {
+              tmpCanvas.width = srcWidth;
+              tmpCanvas.height = srcHeight;
+              tmpImageData = undefined;
             }
-          });
-        },
 
-        pollEvents(): DisplayEvent[] {
-          if (closed) return [];
-          return queue.splice(0);
-        },
+            const needed = srcWidth * srcHeight * 4;
+            if (!tmpImageData || tmpImageData.width !== srcWidth || tmpImageData.height !== srcHeight) {
+              if (typeof tmpCtx.createImageData === "function") {
+                tmpImageData = tmpCtx.createImageData(srcWidth, srcHeight);
+              } else {
+                const imgCtor = getWebGlobal().ImageData;
+                tmpImageData =
+                  typeof imgCtor === "function"
+                    ? new imgCtor(srcWidth, srcHeight)
+                    : { width: srcWidth, height: srcHeight, data: new Uint8ClampedArray(needed) };
+              }
+            }
 
-        isOpen(): boolean {
-          return !closed;
-        },
-
-        close,
-
-        async [Symbol.asyncDispose](): Promise<void> {
-          await close();
-        },
-      });
+            tmpImageData.data.set(pixels.subarray(0, needed));
+            tmpCtx.putImageData(tmpImageData, 0, 0);
+            const prevSmoothing = ctx.imageSmoothingEnabled;
+            ctx.imageSmoothingEnabled = false;
+            ctx.drawImage(tmpCanvas, dstX, dstY, dstW, dstH);
+            if (typeof prevSmoothing === "boolean") {
+              ctx.imageSmoothingEnabled = prevSmoothing;
+            }
+          },
+          present() {
+            return new Promise<void>((resolve) => {
+              const curGlobal = getWebGlobal();
+              let done = false;
+              let timer: unknown;
+              const finish = (): void => {
+                if (done) return;
+                done = true;
+                if (finishPendingPresent === finish) {
+                  finishPendingPresent = undefined;
+                }
+                if (timer !== undefined && typeof curGlobal.clearTimeout === "function") {
+                  curGlobal.clearTimeout(timer);
+                }
+                resolve();
+              };
+              finishPendingPresent = finish;
+              if (typeof curGlobal.requestAnimationFrame === "function") {
+                if (typeof curGlobal.setTimeout === "function") {
+                  timer = curGlobal.setTimeout(finish, 50);
+                }
+                curGlobal.requestAnimationFrame(finish);
+              } else if (typeof curGlobal.queueMicrotask === "function") {
+                curGlobal.queueMicrotask(finish);
+              } else {
+                Promise.resolve().then(finish);
+              }
+            });
+          },
+          pollEvents: () => queue.splice(0),
+          close,
+        }),
+      );
     },
   };
 }

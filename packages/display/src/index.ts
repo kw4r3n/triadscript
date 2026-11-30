@@ -1,5 +1,6 @@
 import { Result, trap, type Capability, type Js } from "@triad/core";
-import type { IoError } from "@triad/std";
+import { assertValidJsHost, errorToIoError, type IoError } from "@triad/std";
+export { errorToIoError };
 
 const DEFAULT_DISPLAY_TITLE = "TriadScript";
 const MAX_DISPLAY_DIM = 16384;
@@ -137,31 +138,6 @@ export interface FakeDisplaySurface extends DisplaySurface {
   pushEvent(ev: DisplayEvent): void;
 }
 
-/** Converts an unknown thrown value into an `IoError` without swallowing Triad `Trap` errors. */
-export function errorToIoError(e: unknown): IoError {
-  if (typeof e === "object" && e !== null) {
-    const rec = e as {
-      readonly code?: unknown;
-      readonly name?: unknown;
-      readonly message?: unknown;
-      readonly cause?: unknown;
-    };
-    let code = typeof rec.code === "string" && rec.code.length > 0 ? rec.code : undefined;
-    if (code === undefined && typeof rec.cause === "object" && rec.cause !== null) {
-      const causeRec = rec.cause as { readonly code?: unknown };
-      if (typeof causeRec.code === "string" && causeRec.code.length > 0) {
-        code = causeRec.code;
-      }
-    }
-    if (code === undefined && typeof rec.name === "string" && rec.name.length > 0 && rec.name !== "Error") {
-      code = rec.name;
-    }
-    const message = typeof rec.message === "string" ? rec.message : String(e);
-    return { code: code ?? "EIO", message };
-  }
-  return { code: "EIO", message: String(e) };
-}
-
 /** Validates a `DisplayConfig` and resolves default `title` (`"TriadScript"`). */
 export function normalizeDisplayConfig(
   config: DisplayConfig,
@@ -268,29 +244,8 @@ export function validateBlitRgba(
 }
 
 /** Shared host `{ js }` validation matching `@triad/audio/web` (`T003` on invalid host). */
-export function assertValidDisplayHost(
-  host: { readonly js: Js },
-  caller: string,
-): Js {
-  if (!host || typeof host !== "object") {
-    trap("T003", `${caller}: expected host object with valid Js capability`);
-  }
-  const js = host.js;
-  const rec = js as {
-    readonly __triadJs?: unknown;
-    readonly try?: unknown;
-    readonly tryAsync?: unknown;
-  };
-  if (
-    !js ||
-    typeof js !== "object" ||
-    rec.__triadJs !== true ||
-    typeof rec.try !== "function" ||
-    typeof rec.tryAsync !== "function"
-  ) {
-    trap("T003", `${caller}: expected valid Js capability`);
-  }
-  return js;
+export function assertValidDisplayHost(host: { readonly js: Js }, caller: string): Js {
+  return assertValidJsHost(host, caller);
 }
 
 /** True when both coordinates are finite numbers. */
@@ -310,91 +265,18 @@ export function isFinitePositiveSize(w: number, h: number): boolean {
   );
 }
 
-function cloneFakeDrawCommand(cmd: FakeDrawCommand): FakeDrawCommand {
-  if (cmd.kind === "blitRgba") {
-    return { ...cmd, pixels: cmd.pixels.slice() };
-  }
-  return { ...cmd, color: { ...cmd.color } };
-}
-
-class FakeDisplaySurfaceImpl implements FakeDisplaySurface {
-  readonly title: string;
+/** Backend hooks passed to `createValidatedDisplaySurface`. */
+export interface ValidatedDisplaySurfaceBackend {
   readonly width: number;
   readonly height: number;
-  readonly #commands: FakeDrawCommand[] = [];
-  readonly #events: DisplayEvent[] = [];
-  #lastBlit: FakeBlitRecord | undefined;
-  #presentCount = 0;
-  #closed = false;
-
-  constructor(title: string, width: number, height: number, initialEvents: readonly DisplayEvent[]) {
-    this.title = title;
-    this.width = width;
-    this.height = height;
-    for (const ev of initialEvents) {
-      this.#events.push({ ...ev });
-    }
-  }
-
-  get closed(): boolean {
-    return this.#closed;
-  }
-
-  get presentCount(): number {
-    return this.#presentCount;
-  }
-
-  get commands(): readonly FakeDrawCommand[] {
-    return this.#commands.map(cloneFakeDrawCommand);
-  }
-
-  get lastBlit(): FakeBlitRecord | undefined {
-    if (this.#lastBlit === undefined) return undefined;
-    return {
-      ...this.#lastBlit,
-      pixels: this.#lastBlit.pixels.slice(),
-    };
-  }
-
-  pushEvent(ev: DisplayEvent): void {
-    if (this.#closed) return;
-    this.#events.push({ ...ev });
-  }
-
-  clear(color: DisplayColor): void {
-    const c = normalizeDisplayColor(color, "FakeDisplaySurface.clear");
-    if (this.#closed) return;
-    this.#commands.push({ kind: "clear", color: c });
-  }
-
-  fillRect(x: number, y: number, w: number, h: number, color: DisplayColor): void {
-    const c = normalizeDisplayColor(color, "FakeDisplaySurface.fillRect");
-    if (this.#closed || !isFinitePoint(x, y) || !isFinitePositiveSize(w, h)) return;
-    this.#commands.push({ kind: "fillRect", x, y, w, h, color: c });
-  }
-
-  strokeRect(x: number, y: number, w: number, h: number, color: DisplayColor): void {
-    const c = normalizeDisplayColor(color, "FakeDisplaySurface.strokeRect");
-    if (this.#closed || !isFinitePoint(x, y) || !isFinitePositiveSize(w, h)) return;
-    this.#commands.push({ kind: "strokeRect", x, y, w, h, color: c });
-  }
-
-  drawLine(x1: number, y1: number, x2: number, y2: number, color: DisplayColor): void {
-    const c = normalizeDisplayColor(color, "FakeDisplaySurface.drawLine");
-    if (this.#closed || !isFinitePoint(x1, y1) || !isFinitePoint(x2, y2)) return;
-    this.#commands.push({ kind: "drawLine", x1, y1, x2, y2, color: c });
-  }
-
-  drawText(x: number, y: number, text: string, color: DisplayColor): void {
-    const c = normalizeDisplayColor(color, "FakeDisplaySurface.drawText");
-    if (typeof text !== "string") {
-      trap("T003", "FakeDisplaySurface.drawText: text must be a string");
-    }
-    if (this.#closed || !isFinitePoint(x, y)) return;
-    this.#commands.push({ kind: "drawText", x, y, text, color: c });
-  }
-
-  blitRgba(
+  readonly callerPrefix?: string;
+  readonly isClosed: () => boolean;
+  readonly clear: (color: DisplayColor) => void;
+  readonly fillRect: (x: number, y: number, w: number, h: number, color: DisplayColor) => void;
+  readonly strokeRect: (x: number, y: number, w: number, h: number, color: DisplayColor) => void;
+  readonly drawLine: (x1: number, y1: number, x2: number, y2: number, color: DisplayColor) => void;
+  readonly drawText: (x: number, y: number, text: string, color: DisplayColor) => void;
+  readonly blitRgba: (
     pixels: Uint8Array,
     srcWidth: number,
     srcHeight: number,
@@ -402,54 +284,170 @@ class FakeDisplaySurfaceImpl implements FakeDisplaySurface {
     dstY: number,
     dstW: number,
     dstH: number,
-  ): void {
-    const shouldDraw = validateBlitRgba(
-      pixels,
-      srcWidth,
-      srcHeight,
-      dstW,
-      dstH,
-      "FakeDisplaySurface.blitRgba",
-    );
-    if (this.#closed || !shouldDraw || !isFinitePoint(dstX, dstY)) return;
-    const needed = srcWidth * srcHeight * 4;
-    const copy = pixels.slice(0, needed);
-    const record: FakeBlitRecord = {
-      pixels: copy,
-      srcWidth,
-      srcHeight,
-      dstX,
-      dstY,
-      dstW,
-      dstH,
-    };
-    this.#lastBlit = record;
-    this.#commands.push({ kind: "blitRgba", ...record });
-  }
+  ) => void;
+  readonly present: () => Promise<void>;
+  readonly pollEvents: () => DisplayEvent[];
+  readonly close: () => Promise<void>;
+}
 
-  async present(): Promise<void> {
-    if (this.#closed) return;
-    this.#presentCount += 1;
-  }
+/** Wraps a backend with shared DisplaySurface draw-guard validation, closed checks, and async disposal. */
+export function createValidatedDisplaySurface(
+  backend: ValidatedDisplaySurfaceBackend,
+): DisplaySurface {
+  const prefix = backend.callerPrefix ?? "DisplaySurface";
+  const close = backend.close;
+  return {
+    width: backend.width,
+    height: backend.height,
+    clear(color: DisplayColor): void {
+      const c = normalizeDisplayColor(color, `${prefix}.clear`);
+      if (backend.isClosed()) return;
+      backend.clear(c);
+    },
+    fillRect(x: number, y: number, w: number, h: number, color: DisplayColor): void {
+      const c = normalizeDisplayColor(color, `${prefix}.fillRect`);
+      if (backend.isClosed() || !isFinitePoint(x, y) || !isFinitePositiveSize(w, h)) return;
+      backend.fillRect(x, y, w, h, c);
+    },
+    strokeRect(x: number, y: number, w: number, h: number, color: DisplayColor): void {
+      const c = normalizeDisplayColor(color, `${prefix}.strokeRect`);
+      if (backend.isClosed() || !isFinitePoint(x, y) || !isFinitePositiveSize(w, h)) return;
+      backend.strokeRect(x, y, w, h, c);
+    },
+    drawLine(x1: number, y1: number, x2: number, y2: number, color: DisplayColor): void {
+      const c = normalizeDisplayColor(color, `${prefix}.drawLine`);
+      if (backend.isClosed() || !isFinitePoint(x1, y1) || !isFinitePoint(x2, y2)) return;
+      backend.drawLine(x1, y1, x2, y2, c);
+    },
+    drawText(x: number, y: number, text: string, color: DisplayColor): void {
+      const c = normalizeDisplayColor(color, `${prefix}.drawText`);
+      if (typeof text !== "string") {
+        trap("T003", `${prefix}.drawText: text must be a string`);
+      }
+      if (backend.isClosed() || !isFinitePoint(x, y)) return;
+      backend.drawText(x, y, text, c);
+    },
+    blitRgba(
+      pixels: Uint8Array,
+      srcWidth: number,
+      srcHeight: number,
+      dstX: number,
+      dstY: number,
+      dstW: number,
+      dstH: number,
+    ): void {
+      const shouldDraw = validateBlitRgba(
+        pixels,
+        srcWidth,
+        srcHeight,
+        dstW,
+        dstH,
+        `${prefix}.blitRgba`,
+      );
+      if (backend.isClosed() || !shouldDraw || !isFinitePoint(dstX, dstY)) return;
+      backend.blitRgba(pixels, srcWidth, srcHeight, dstX, dstY, dstW, dstH);
+    },
+    present(): Promise<void> {
+      if (backend.isClosed()) return Promise.resolve();
+      return backend.present();
+    },
+    pollEvents(): DisplayEvent[] {
+      if (backend.isClosed()) return [];
+      return backend.pollEvents();
+    },
+    isOpen(): boolean {
+      return !backend.isClosed();
+    },
+    close,
+    async [Symbol.asyncDispose](): Promise<void> {
+      await close();
+    },
+  };
+}
 
-  pollEvents(): DisplayEvent[] {
-    if (this.#closed) return [];
-    return this.#events.splice(0);
+function cloneFakeDrawCommand(cmd: FakeDrawCommand): FakeDrawCommand {
+  if (cmd.kind === "blitRgba") {
+    return { ...cmd, pixels: cmd.pixels.slice() };
   }
+  return { ...cmd, color: { ...cmd.color } };
+}
 
-  isOpen(): boolean {
-    return !this.#closed;
-  }
+function createFakeDisplaySurface(
+  title: string,
+  width: number,
+  height: number,
+  initialEvents: readonly DisplayEvent[],
+): FakeDisplaySurface {
+  const commands: FakeDrawCommand[] = [];
+  const events: DisplayEvent[] = initialEvents.map((ev) => ({ ...ev }));
+  let lastBlit: FakeBlitRecord | undefined;
+  let presentCount = 0;
+  let closed = false;
 
-  async close(): Promise<void> {
-    if (this.#closed) return;
-    this.#closed = true;
-    this.#events.length = 0;
-  }
+  const base = createValidatedDisplaySurface({
+    width,
+    height,
+    callerPrefix: "FakeDisplaySurface",
+    isClosed: () => closed,
+    clear: (color) => {
+      commands.push({ kind: "clear", color });
+    },
+    fillRect: (x, y, w, h, color) => {
+      commands.push({ kind: "fillRect", x, y, w, h, color });
+    },
+    strokeRect: (x, y, w, h, color) => {
+      commands.push({ kind: "strokeRect", x, y, w, h, color });
+    },
+    drawLine: (x1, y1, x2, y2, color) => {
+      commands.push({ kind: "drawLine", x1, y1, x2, y2, color });
+    },
+    drawText: (x, y, text, color) => {
+      commands.push({ kind: "drawText", x, y, text, color });
+    },
+    blitRgba: (pixels, srcWidth, srcHeight, dstX, dstY, dstW, dstH) => {
+      const record: FakeBlitRecord = {
+        pixels: pixels.slice(0, srcWidth * srcHeight * 4),
+        srcWidth,
+        srcHeight,
+        dstX,
+        dstY,
+        dstW,
+        dstH,
+      };
+      lastBlit = record;
+      commands.push({ kind: "blitRgba", ...record });
+    },
+    async present() {
+      presentCount += 1;
+    },
+    pollEvents: () => events.splice(0),
+    async close() {
+      if (closed) return;
+      closed = true;
+      events.length = 0;
+    },
+  });
 
-  async [Symbol.asyncDispose](): Promise<void> {
-    await this.close();
-  }
+  return {
+    ...base,
+    title,
+    get closed(): boolean {
+      return closed;
+    },
+    get presentCount(): number {
+      return presentCount;
+    },
+    get commands(): readonly FakeDrawCommand[] {
+      return commands.map(cloneFakeDrawCommand);
+    },
+    get lastBlit(): FakeBlitRecord | undefined {
+      return lastBlit === undefined ? undefined : { ...lastBlit, pixels: lastBlit.pixels.slice() };
+    },
+    pushEvent(ev: DisplayEvent): void {
+      if (closed) return;
+      events.push({ ...ev });
+    },
+  };
 }
 
 /** Deterministic headless test double for `Display` without OS or browser dependencies. */
@@ -502,7 +500,7 @@ export class FakeDisplay implements Display {
     const cfgRes = normalizeDisplayConfig(config, "FakeDisplay.open");
     if (cfgRes.kind === "err") return cfgRes;
     const { title, width, height } = cfgRes.value;
-    const surface = new FakeDisplaySurfaceImpl(title, width, height, this.#pendingEvents.splice(0));
+    const surface = createFakeDisplaySurface(title, width, height, this.#pendingEvents.splice(0));
     this.#surfaces.push(surface);
     return Result.ok(surface);
   }

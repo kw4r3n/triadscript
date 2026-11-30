@@ -8,7 +8,14 @@ import type {
   Log,
   Random,
 } from "./types.ts";
-import { decodeUtf8, errorToIoError, normalizeHttpRequest, setSafeRecordProp } from "./url.ts";
+import {
+  assertValidJs,
+  assertValidJsHost,
+  decodeUtf8,
+  errorToIoError,
+  normalizeHttpRequest,
+  setSafeRecordProp,
+} from "./url.ts";
 
 export interface BrowserStdCaps {
   readonly clock: Clock;
@@ -75,25 +82,6 @@ const CRYPTO_CHUNK_BYTES = 65_536;
 function getBrowserGlobal(): BrowserGlobalLike {
   return globalThis as unknown as BrowserGlobalLike;
 }
-
-function assertValidJs(js: Js, caller: string): void {
-  const rec = js as {
-    readonly __triadJs?: unknown;
-    readonly try?: unknown;
-    readonly tryAsync?: unknown;
-  };
-  if (
-    !js ||
-    typeof js !== "object" ||
-    rec.__triadJs !== true ||
-    typeof rec.try !== "function" ||
-    typeof rec.tryAsync !== "function"
-  ) {
-    trap("T003", `${caller}: expected valid Js capability`);
-  }
-}
-
-const toIoError = errorToIoError;
 
 function readU32LE(buf: Uint8Array, offset: number): number {
   return (
@@ -203,8 +191,8 @@ export function createBrowserLog(js: Js): Log {
   };
 }
 
-export function createBrowserHttpClient(js: Js): HttpClient {
-  assertValidJs(js, "createBrowserHttpClient");
+export function createFetchHttpClient(js: Js, caller: string): HttpClient {
+  assertValidJs(js, caller);
   return {
     __triadCapability: true,
     __triadHttpClient: true,
@@ -267,7 +255,7 @@ export function createBrowserHttpClient(js: Js): HttpClient {
             message: `HttpClient.fetch: timed out after ${r.timeoutMs}ms`,
           });
         }
-        return Result.err(toIoError(e));
+        return Result.err(errorToIoError(e));
       } finally {
         if (timer !== undefined && typeof g.clearTimeout === "function") {
           g.clearTimeout(timer);
@@ -277,15 +265,16 @@ export function createBrowserHttpClient(js: Js): HttpClient {
   };
 }
 
+export function createBrowserHttpClient(js: Js): HttpClient {
+  return createFetchHttpClient(js, "createBrowserHttpClient");
+}
+
 export function createBrowserStd(host: { readonly js: Js }): BrowserStdCaps {
-  if (!host || typeof host !== "object") {
-    trap("T003", "createBrowserStd: expected host object with valid Js capability");
-  }
-  assertValidJs(host.js, "createBrowserStd");
+  const js = assertValidJsHost(host, "createBrowserStd");
   return {
-    clock: createBrowserClock(host.js),
-    random: createBrowserRandom(host.js),
-    log: createBrowserLog(host.js),
-    http: createBrowserHttpClient(host.js),
+    clock: createBrowserClock(js),
+    random: createBrowserRandom(js),
+    log: createBrowserLog(js),
+    http: createBrowserHttpClient(js),
   };
 }

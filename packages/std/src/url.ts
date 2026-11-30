@@ -1,4 +1,4 @@
-import { Result } from "@triad/core";
+import { Result, trap, type Js } from "@triad/core";
 import type { HttpHeaders, HttpMethod, HttpRequest, IoError, UrlError, UrlParts } from "./types.ts";
 
 // Pure ES2024 UTF-8 codec so @triad/std stays free of DOM (`TextEncoder`) and Node (`Buffer`) globals.
@@ -162,12 +162,38 @@ export function normalizeHttpRequest(
   return Result.ok({ req, method });
 }
 
+export function assertValidJs(js: Js, caller: string): void {
+  const raw: unknown = js;
+  if (
+    typeof raw !== "object" ||
+    raw === null ||
+    !("__triadJs" in raw) ||
+    raw.__triadJs !== true ||
+    !("try" in raw) ||
+    typeof raw.try !== "function" ||
+    !("tryAsync" in raw) ||
+    typeof raw.tryAsync !== "function"
+  ) {
+    trap("T003", `${caller}: expected valid Js capability`);
+  }
+}
+
+export function assertValidJsHost(host: { readonly js: Js }, caller: string): Js {
+  const raw: unknown = host;
+  if (typeof raw !== "object" || raw === null) {
+    trap("T003", `${caller}: expected host object with valid Js capability`);
+  }
+  assertValidJs(host.js, caller);
+  return host.js;
+}
+
 export function errorToIoError(e: unknown): IoError {
   if (typeof e === "object" && e !== null) {
-    let code = "code" in e && typeof e.code === "string" ? e.code : undefined;
+    let code =
+      "code" in e && typeof e.code === "string" && e.code.length > 0 ? e.code : undefined;
     if (code === undefined && "cause" in e && typeof e.cause === "object" && e.cause !== null) {
       const cause = e.cause;
-      if ("code" in cause && typeof cause.code === "string") {
+      if ("code" in cause && typeof cause.code === "string" && cause.code.length > 0) {
         code = cause.code;
       } else if ("errors" in cause && Array.isArray(cause.errors) && cause.errors.length > 0) {
         const first: unknown = cause.errors[0];
@@ -175,11 +201,21 @@ export function errorToIoError(e: unknown): IoError {
           typeof first === "object" &&
           first !== null &&
           "code" in first &&
-          typeof first.code === "string"
+          typeof first.code === "string" &&
+          first.code.length > 0
         ) {
           code = first.code;
         }
       }
+    }
+    if (
+      code === undefined &&
+      "name" in e &&
+      typeof e.name === "string" &&
+      e.name.length > 0 &&
+      e.name !== "Error"
+    ) {
+      code = e.name;
     }
     const message = "message" in e && typeof e.message === "string" ? e.message : String(e);
     return { code: code ?? "EIO", message };

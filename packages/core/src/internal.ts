@@ -295,7 +295,7 @@ export function getIsolateEntryById(id: string): ((...args: unknown[]) => unknow
   return getGlobalTransferState().isolateById.get(id);
 }
 
-export function getIsolateEntryMeta(fn: unknown): IsolateEntryMeta | undefined {
+function getIsolateEntryMeta(fn: unknown): IsolateEntryMeta | undefined {
   if (typeof fn !== "function") return undefined;
   return (fn as unknown as Record<symbol, IsolateEntryMeta | undefined>)[ISOLATE_ENTRY_SYMBOL];
 }
@@ -343,15 +343,15 @@ function recordPackedTokenOrigin(tok: unknown, owner: TransferNativeInstance): v
   }
 }
 
-export function isPackedHandleToken(v: unknown): v is PackedHandleToken {
+function isPackedHandleToken(v: unknown): v is PackedHandleToken {
   return typeof v === "object" && v !== null && (v as { readonly __triadPackedHandle?: unknown }).__triadPackedHandle === true;
 }
 
-export function isPackedPortToken(v: unknown): v is PackedPortToken {
+function isPackedPortToken(v: unknown): v is PackedPortToken {
   return typeof v === "object" && v !== null && (v as { readonly __triadPackedPort?: unknown }).__triadPackedPort === true;
 }
 
-export function isPlainRecord(v: object): boolean {
+function isPlainRecord(v: object): boolean {
   const proto = Object.getPrototypeOf(v);
   return proto === Object.prototype || proto === null;
 }
@@ -414,31 +414,20 @@ function packNativeHandleWithRegistry(
   trap("T003", "Cannot transfer native handle without an active Triad native instance");
 }
 
-/** Recursively packs a `Send` message graph, moving native handles into transferable tokens. */
-export function packTransferMessage(
+const MAP_GRAPH_UNHANDLED = Symbol("triad.mapGraphUnhandled");
+
+function mapTransferGraph(
   value: unknown,
-  transferList: unknown[],
-  inst?: TransferNativeInstance,
+  onSpecial: (v: object) => unknown,
+  cycleMsg: string,
 ): unknown {
-  const packed: unknown[] = [];
   const visiting = new Set<object>();
   const walk = (v: unknown): unknown => {
-    if (v === null || v === undefined || typeof v !== "object") {
-      return v;
-    }
-    if (NATIVE_HANDLE_SYMBOL in v) {
-      const tok = packNativeHandleWithRegistry(v, transferList, inst);
-      packed.push(tok);
-      return tok;
-    }
-    if (PACK_PORT_SYMBOL in v) {
-      const fn = (v as Record<symbol, (tl: unknown[]) => unknown>)[PACK_PORT_SYMBOL]!;
-      const tok = fn(transferList);
-      packed.push(tok);
-      return tok;
-    }
+    if (v === null || v === undefined || typeof v !== "object") return v;
+    const special = onSpecial(v);
+    if (special !== MAP_GRAPH_UNHANDLED) return special;
     if (Array.isArray(v)) {
-      if (visiting.has(v)) trap("T003", "Cannot transfer cyclic object graph");
+      if (visiting.has(v)) trap("T003", cycleMsg);
       visiting.add(v);
       try {
         return v.map(walk);
@@ -446,25 +435,23 @@ export function packTransferMessage(
         visiting.delete(v);
       }
     }
-    if (
-      v instanceof ArrayBuffer ||
-      (typeof SharedArrayBuffer !== "undefined" && v instanceof SharedArrayBuffer) ||
-      ArrayBuffer.isView(v)
-    ) {
-      return v;
-    }
     if (isPlainRecord(v)) {
-      if (visiting.has(v)) trap("T003", "Cannot transfer cyclic object graph");
+      if (visiting.has(v)) trap("T003", cycleMsg);
       visiting.add(v);
       try {
         const out: Record<string, unknown> = Object.getPrototypeOf(v) === null ? Object.create(null) : {};
         for (const k of Object.keys(v)) {
-          Object.defineProperty(out, k, {
-            value: walk((v as Record<string, unknown>)[k]),
-            enumerable: true,
-            writable: true,
-            configurable: true,
-          });
+          const mapped = walk((v as Record<string, unknown>)[k]);
+          if (k === "__proto__") {
+            Object.defineProperty(out, k, {
+              value: mapped,
+              enumerable: true,
+              writable: true,
+              configurable: true,
+            });
+          } else {
+            out[k] = mapped;
+          }
         }
         return out;
       } finally {
@@ -473,8 +460,51 @@ export function packTransferMessage(
     }
     return v;
   };
+  return walk(value);
+}
+
+/** Recursively packs a `Send` message graph, moving native handles into transferable tokens. */
+export function packTransferMessage(
+  value: unknown,
+  transferList: unknown[],
+  inst?: TransferNativeInstance,
+  cloneBuffers?: boolean,
+): unknown {
+  const packed: unknown[] = [];
   try {
-    return walk(value);
+    return mapTransferGraph(
+      value,
+      (v) => {
+        if (NATIVE_HANDLE_SYMBOL in v) {
+          const tok = packNativeHandleWithRegistry(v, transferList, inst);
+          packed.push(tok);
+          return tok;
+        }
+        if (PACK_PORT_SYMBOL in v) {
+          const fn = (v as Record<symbol, (tl: unknown[]) => unknown>)[PACK_PORT_SYMBOL]!;
+          const tok = fn(transferList);
+          packed.push(tok);
+          return tok;
+        }
+        if (cloneBuffers) {
+          if (v instanceof ArrayBuffer) return v.slice(0);
+          if (typeof SharedArrayBuffer !== "undefined" && v instanceof SharedArrayBuffer) return v;
+          if (ArrayBuffer.isView(v)) {
+            const Ctor = (
+              v as unknown as { constructor: new (buf: ArrayBufferLike, off?: number, len?: number) => unknown }
+            ).constructor;
+            if (typeof SharedArrayBuffer !== "undefined" && v.buffer instanceof SharedArrayBuffer) {
+              return v instanceof DataView
+                ? new DataView(v.buffer, v.byteOffset, v.byteLength)
+                : new Ctor(v.buffer, v.byteOffset, (v as unknown as { readonly length: number }).length);
+            }
+            return new Ctor(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength));
+          }
+        }
+        return MAP_GRAPH_UNHANDLED;
+      },
+      "Cannot transfer cyclic object graph",
+    );
   } catch (err) {
     for (const tok of packed) {
       reclaimTransferTokens(tok, inst);
@@ -532,66 +562,33 @@ export function unpackTransferMessage(
 ): unknown {
   const fallbackTarget = inst ?? getActiveNativeInstance();
   const unpackedResources: unknown[] = [];
-  const visiting = new Set<object>();
-  const walk = (v: unknown): unknown => {
-    if (v === null || v === undefined || typeof v !== "object") return v;
-    if (isPackedHandleToken(v)) {
-      const target = inst ?? packedTokenOrigin.get(v) ?? fallbackTarget;
-      if (!target || typeof target[UNPACK_HANDLE_SYMBOL] !== "function") {
-        trap("T003", "Cannot unpack native handle without an active Triad native instance");
-      }
-      const handle = target[UNPACK_HANDLE_SYMBOL]!(v);
-      consumedTransferTokens.add(v);
-      unpackedResources.push(handle);
-      return handle;
-    }
-    if (isPackedPortToken(v)) {
-      if (unpackPort) {
-        const port = unpackPort(v);
-        consumedTransferTokens.add(v);
-        unpackedResources.push(port);
-        return port;
-      }
-      trap("T003", "Cannot unpack transferred Port in this runtime");
-    }
-    if (Array.isArray(v)) {
-      if (visiting.has(v)) trap("T003", "Cannot unpack cyclic transfer message");
-      visiting.add(v);
-      try {
-        return v.map(walk);
-      } finally {
-        visiting.delete(v);
-      }
-    }
-    if (
-      v instanceof ArrayBuffer ||
-      (typeof SharedArrayBuffer !== "undefined" && v instanceof SharedArrayBuffer) ||
-      ArrayBuffer.isView(v)
-    ) {
-      return v;
-    }
-    if (isPlainRecord(v)) {
-      if (visiting.has(v)) trap("T003", "Cannot unpack cyclic transfer message");
-      visiting.add(v);
-      try {
-        const out: Record<string, unknown> = Object.getPrototypeOf(v) === null ? Object.create(null) : {};
-        for (const k of Object.keys(v)) {
-          Object.defineProperty(out, k, {
-            value: walk((v as Record<string, unknown>)[k]),
-            enumerable: true,
-            writable: true,
-            configurable: true,
-          });
-        }
-        return out;
-      } finally {
-        visiting.delete(v);
-      }
-    }
-    return v;
-  };
   try {
-    return walk(value);
+    return mapTransferGraph(
+      value,
+      (v) => {
+        if (isPackedHandleToken(v)) {
+          const target = inst ?? packedTokenOrigin.get(v) ?? fallbackTarget;
+          if (!target || typeof target[UNPACK_HANDLE_SYMBOL] !== "function") {
+            trap("T003", "Cannot unpack native handle without an active Triad native instance");
+          }
+          const handle = target[UNPACK_HANDLE_SYMBOL]!(v);
+          consumedTransferTokens.add(v);
+          unpackedResources.push(handle);
+          return handle;
+        }
+        if (isPackedPortToken(v)) {
+          if (unpackPort) {
+            const port = unpackPort(v);
+            consumedTransferTokens.add(v);
+            unpackedResources.push(port);
+            return port;
+          }
+          trap("T003", "Cannot unpack transferred Port in this runtime");
+        }
+        return MAP_GRAPH_UNHANDLED;
+      },
+      "Cannot unpack cyclic transfer message",
+    );
   } catch (err) {
     for (let i = unpackedResources.length - 1; i >= 0; i--) {
       disposeUnpackedResource(unpackedResources[i]);
@@ -1995,63 +1992,7 @@ export function createFakeSpawnImpl(): FakeSpawn {
     scheduleTurn(checkDeadlock);
   };
 
-  const clonePlainOrPack = (v: unknown): unknown => {
-    const tl: unknown[] = [];
-    const packed = packTransferMessage(v, tl);
-    // Deep-copy plain JS data so sender mutations cannot observe receiver objects.
-    const visiting = new Set<object>();
-    const clone = (x: unknown): unknown => {
-      if (x === null || x === undefined || typeof x !== "object") return x;
-      if (isPackedHandleToken(x) || isPackedPortToken(x)) return x;
-      if (x instanceof ArrayBuffer) return x.slice(0);
-      if (typeof SharedArrayBuffer !== "undefined" && x instanceof SharedArrayBuffer) return x;
-      if (ArrayBuffer.isView(x)) {
-        const Ctor = (x as unknown as { constructor: new (buf: ArrayBufferLike, off?: number, len?: number) => unknown }).constructor;
-        if (typeof SharedArrayBuffer !== "undefined" && x.buffer instanceof SharedArrayBuffer) {
-          if (x instanceof DataView) {
-            return new DataView(x.buffer, x.byteOffset, x.byteLength);
-          }
-          return new Ctor(x.buffer, x.byteOffset, (x as unknown as { readonly length: number }).length);
-        }
-        const copyBuf = x.buffer.slice(x.byteOffset, x.byteOffset + x.byteLength);
-        return new Ctor(copyBuf);
-      }
-      if (Array.isArray(x)) {
-        if (visiting.has(x)) trap("T003", "Cannot transfer cyclic object graph");
-        visiting.add(x);
-        try {
-          return x.map(clone);
-        } finally {
-          visiting.delete(x);
-        }
-      }
-      if (isPlainRecord(x)) {
-        if (visiting.has(x)) trap("T003", "Cannot transfer cyclic object graph");
-        visiting.add(x);
-        try {
-          const out: Record<string, unknown> = Object.getPrototypeOf(x) === null ? Object.create(null) : {};
-          for (const k of Object.keys(x)) {
-            Object.defineProperty(out, k, {
-              value: clone((x as Record<string, unknown>)[k]),
-              enumerable: true,
-              writable: true,
-              configurable: true,
-            });
-          }
-          return out;
-        } finally {
-          visiting.delete(x);
-        }
-      }
-      return x;
-    };
-    try {
-      return clone(packed);
-    } catch (err) {
-      reclaimTransferTokens(packed);
-      throw err;
-    }
-  };
+  const clonePlainOrPack = (v: unknown): unknown => packTransferMessage(v, [], undefined, true);
 
   const makePortHandle = <S, R>(st: FakePortState, trackIsolateSuspend = false): Port<S, R> => {
     let movedOut = false;

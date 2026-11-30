@@ -16,7 +16,7 @@ import {
 } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { basename, dirname, join } from "node:path";
-import { Result, isTrap, trap, type Js } from "@triad/core";
+import { Result, isTrap, type Js } from "@triad/core";
 import type {
   Clock,
   DirEntry,
@@ -24,8 +24,6 @@ import type {
   FsEntryKind,
   HttpClient,
   HttpHandler,
-  HttpRequest,
-  HttpResponse,
   HttpServer,
   IncomingHttpRequest,
   IoError,
@@ -37,7 +35,14 @@ import type {
   Random,
   ServeOptions,
 } from "./types.ts";
-import { decodeUtf8, errorToIoError, normalizeHttpRequest, setSafeRecordProp } from "./url.ts";
+import {
+  assertValidJs,
+  assertValidJsHost,
+  decodeUtf8,
+  errorToIoError,
+  setSafeRecordProp,
+} from "./url.ts";
+import { createFetchHttpClient } from "./browser.ts";
 
 export interface NodeStdCaps {
   readonly fs: Fs;
@@ -53,23 +58,6 @@ const MAX_PROC_OUTPUT_BYTES = 16 * 1024 * 1024;
 const MAX_HTTP_BODY_BYTES = 64 * 1024 * 1024;
 const MAX_TIMEOUT_MS = 2_147_483_647;
 let atomicTempSeq = 0;
-
-function assertValidJs(js: Js, caller: string): void {
-  const rec = js as {
-    readonly __triadJs?: unknown;
-    readonly try?: unknown;
-    readonly tryAsync?: unknown;
-  };
-  if (
-    !js ||
-    typeof js !== "object" ||
-    rec.__triadJs !== true ||
-    typeof rec.try !== "function" ||
-    typeof rec.tryAsync !== "function"
-  ) {
-    trap("T003", `${caller}: expected valid Js capability`);
-  }
-}
 
 const toIoError = errorToIoError;
 
@@ -451,79 +439,8 @@ function readNodeRequestBody(req: IncomingMessage): Promise<Uint8Array> {
   });
 }
 
-function normalizeFetchHeaders(headers: Headers): Record<string, string> {
-  const out: Record<string, string> = {};
-  headers.forEach((value, key) => {
-    setSafeRecordProp(out, key.toLowerCase(), value);
-  });
-  return out;
-}
-
 export function createNodeHttpClient(js: Js): HttpClient {
-  assertValidJs(js, "createNodeHttpClient");
-  return {
-    __triadCapability: true,
-    __triadHttpClient: true,
-    async fetch(req: string | HttpRequest): Promise<Result<HttpResponse, IoError>> {
-      const norm = normalizeHttpRequest(req);
-      if (norm.kind === "err") return norm;
-      const { req: r, method } = norm.value;
-      if (typeof globalThis.fetch !== "function") {
-        return Result.err({
-          code: "ENOTSUP",
-          message: "HttpClient.fetch: global fetch is unavailable",
-        });
-      }
-
-      let timedOut = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const controller = new AbortController();
-      if (r.timeoutMs !== undefined) {
-        const delay = Math.min(MAX_TIMEOUT_MS, Math.trunc(r.timeoutMs));
-        timer = setTimeout(() => {
-          timer = undefined;
-          timedOut = true;
-          controller.abort();
-        }, delay);
-      }
-
-      const init: RequestInit = {
-        method,
-        signal: controller.signal,
-        ...(r.headers !== undefined ? { headers: { ...r.headers } } : {}),
-        ...(r.body !== undefined
-          ? { body: typeof r.body === "string" ? r.body : new Uint8Array(r.body) }
-          : {}),
-      };
-
-      try {
-        const resp = await globalThis.fetch(r.url, init);
-        const bytes = new Uint8Array(await resp.arrayBuffer());
-        const headers = normalizeFetchHeaders(resp.headers);
-        return Result.ok({
-          status: resp.status,
-          headers,
-          body: bytes,
-          text(): string {
-            return decodeUtf8(bytes);
-          },
-        });
-      } catch (e) {
-        if (isTrap(e)) throw e;
-        if (timedOut) {
-          return Result.err({
-            code: "ETIMEDOUT",
-            message: `HttpClient.fetch: timed out after ${r.timeoutMs}ms`,
-          });
-        }
-        return Result.err(toIoError(e));
-      } finally {
-        if (timer !== undefined) {
-          clearTimeout(timer);
-        }
-      }
-    },
-  };
+  return createFetchHttpClient(js, "createNodeHttpClient");
 }
 
 export function createNodeNet(js: Js): Net {
@@ -680,17 +597,14 @@ export function createNodeStd(host: {
   readonly js: Js;
   readonly args?: readonly string[];
 }): NodeStdCaps {
-  if (!host || typeof host !== "object") {
-    trap("T003", "createNodeStd: expected host object with valid Js capability");
-  }
-  assertValidJs(host.js, "createNodeStd");
-  const net = createNodeNet(host.js);
+  const js = assertValidJsHost(host, "createNodeStd");
+  const net = createNodeNet(js);
   return {
-    fs: createNodeFs(host.js),
-    proc: createNodeProc(host.js, host.args),
-    clock: createNodeClock(host.js),
-    random: createNodeRandom(host.js),
-    log: createNodeLog(host.js),
+    fs: createNodeFs(js),
+    proc: createNodeProc(js, host.args),
+    clock: createNodeClock(js),
+    random: createNodeRandom(js),
+    log: createNodeLog(js),
     http: net,
     net,
   };

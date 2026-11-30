@@ -7,7 +7,8 @@ import {
   type RtAudioBox,
   type RtAudioKernel,
 } from "@triad/core";
-import type { IoError } from "@triad/std";
+import { errorToIoError, type IoError } from "@triad/std";
+export { errorToIoError };
 
 const DEFAULT_SAMPLE_RATE = 48000;
 const DEFAULT_CHANNELS = 1;
@@ -53,31 +54,6 @@ export interface FakeAudioStream extends AudioStream {
   renderFrames(frames: number): Float32Array;
   readonly running: boolean;
   readonly closed: boolean;
-}
-
-/** Converts an unknown thrown value into an `IoError` without swallowing Triad `Trap` errors. */
-export function errorToIoError(e: unknown): IoError {
-  if (typeof e === "object" && e !== null) {
-    const rec = e as {
-      readonly code?: unknown;
-      readonly name?: unknown;
-      readonly message?: unknown;
-      readonly cause?: unknown;
-    };
-    let code = typeof rec.code === "string" && rec.code.length > 0 ? rec.code : undefined;
-    if (code === undefined && typeof rec.cause === "object" && rec.cause !== null) {
-      const causeRec = rec.cause as { readonly code?: unknown };
-      if (typeof causeRec.code === "string" && causeRec.code.length > 0) {
-        code = causeRec.code;
-      }
-    }
-    if (code === undefined && typeof rec.name === "string" && rec.name.length > 0 && rec.name !== "Error") {
-      code = rec.name;
-    }
-    const message = typeof rec.message === "string" ? rec.message : String(e);
-    return { code: code ?? "EIO", message };
-  }
-  return { code: "EIO", message: String(e) };
 }
 
 /** Validates an `AudioConfig` and resolves defaults (`sampleRate = 48000`, `channels = 1`). */

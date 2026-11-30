@@ -1,7 +1,6 @@
 import {
   Result,
   isTrap,
-  trap,
   type Js,
   type JsError,
   type RtAudioKernel,
@@ -9,9 +8,8 @@ import {
   type RtAudioWorkletNodeHandle,
   type RtAudioWorkletOptions,
 } from "@triad/core";
-import type { IoError } from "@triad/std";
+import { assertValidJsHost, errorToIoError, type IoError } from "@triad/std";
 import {
-  errorToIoError,
   normalizeAudioConfig,
   type Audio,
   type AudioConfig,
@@ -36,23 +34,6 @@ interface WebAudioContextLike {
 interface WebAudioGlobalLike {
   readonly AudioContext?: new (opts?: { readonly sampleRate?: number }) => WebAudioContextLike;
   readonly OfflineAudioContext?: abstract new (...args: never[]) => unknown;
-}
-
-function assertValidJs(js: Js, caller: string): void {
-  const rec = js as {
-    readonly __triadJs?: unknown;
-    readonly try?: unknown;
-    readonly tryAsync?: unknown;
-  };
-  if (
-    !js ||
-    typeof js !== "object" ||
-    rec.__triadJs !== true ||
-    typeof rec.try !== "function" ||
-    typeof rec.tryAsync !== "function"
-  ) {
-    trap("T003", `${caller}: expected valid Js capability`);
-  }
 }
 
 function isOfflineContext(ctx: unknown): boolean {
@@ -96,12 +77,7 @@ export function createWebAudio(
   },
   opts?: WebAudioOptions,
 ): Audio {
-  if (!host || typeof host !== "object") {
-    trap("T003", "createWebAudio: expected host object with valid Js capability");
-  }
-  assertValidJs(host.js, "createWebAudio");
-
-  const js = host.js;
+  const js = assertValidJsHost(host, "createWebAudio");
   const workletHost = host.audioWorklet;
   const connectDestination = opts?.connectDestination !== false;
 

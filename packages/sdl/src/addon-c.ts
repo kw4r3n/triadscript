@@ -64,35 +64,26 @@ static uint32_t g_video_refs = 0u;
 static TriadSdlAudio *g_audio_head = NULL;
 static TriadSdlWindow *g_win_head = NULL;
 
-static bool init_audio_subsys_locked(void) {
-  if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) return false;
-  g_audio_refs++;
-  return true;
+static const char *sdl_err_str(const char *fallback) {
+  const char *e = SDL_GetError();
+  return (e && *e) ? e : fallback;
 }
 
-static void quit_audio_if_zero_locked(void) {
-  if (g_audio_refs > 0u) {
-    g_audio_refs--;
-    SDL_QuitSubSystem(SDL_INIT_AUDIO);
-    if (g_audio_refs == 0u && g_video_refs == 0u) {
-      SDL_Quit();
-    }
+static bool subsys_init_locked(SDL_InitFlags flag, uint32_t *refs, const char *fallback, char *msg, size_t msg_cap) {
+  if (!SDL_InitSubSystem(flag)) {
+    snprintf(msg, msg_cap, "%s", sdl_err_str(fallback));
+    if (g_audio_refs == 0u && g_video_refs == 0u) SDL_Quit();
+    return false;
   }
-}
-
-static bool init_video_subsys_locked(void) {
-  if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) return false;
-  g_video_refs++;
+  (*refs)++;
   return true;
 }
 
-static void quit_video_if_zero_locked(void) {
-  if (g_video_refs > 0u) {
-    g_video_refs--;
-    SDL_QuitSubSystem(SDL_INIT_VIDEO);
-    if (g_audio_refs == 0u && g_video_refs == 0u) {
-      SDL_Quit();
-    }
+static void subsys_quit_locked(SDL_InitFlags flag, uint32_t *refs) {
+  if (*refs > 0u) {
+    (*refs)--;
+    SDL_QuitSubSystem(flag);
+    if (g_audio_refs == 0u && g_video_refs == 0u) SDL_Quit();
   }
 }
 
@@ -151,13 +142,47 @@ static bool get_finite_double(napi_env env, napi_value v, double *out) {
 }
 
 static bool get_u8_byte(napi_env env, napi_value v, Uint8 *out) {
-  napi_valuetype vt;
-  if (napi_typeof(env, v, &vt) != napi_ok || vt != napi_number) return false;
   double d = 0.0;
-  if (napi_get_value_double(env, v, &d) != napi_ok || !isfinite(d)) return false;
-  if (d < -2147483648.0 || d > 2147483647.0) return false;
+  if (!get_finite_double(env, v, &d) || d < -2147483648.0 || d > 2147483647.0) return false;
   *out = (Uint8)((uint32_t)(int64_t)d & 0xffu);
   return true;
+}
+
+static bool get_rgba(napi_env env, const napi_value *argv, Uint8 out[4]) {
+  for (int i = 0; i < 4; i++) {
+    if (!get_u8_byte(env, argv[i], &out[i])) return false;
+  }
+  return true;
+}
+
+static bool get_doubles(napi_env env, const napi_value *argv, double *out, int count) {
+  for (int i = 0; i < count; i++) {
+    if (!get_finite_double(env, argv[i], &out[i])) return false;
+  }
+  return true;
+}
+
+static bool get_ptr_bigint(napi_env env, napi_value v, uintptr_t *out) {
+  napi_valuetype vt;
+  uint64_t u = 0ULL;
+  bool lossless = false;
+  if (napi_typeof(env, v, &vt) != napi_ok || vt != napi_bigint ||
+      napi_get_value_bigint_uint64(env, v, &u, &lossless) != napi_ok ||
+      !lossless || u == 0ULL || u != (uint64_t)(uintptr_t)u) {
+    return false;
+  }
+  *out = (uintptr_t)u;
+  return true;
+}
+
+static void *unwrap_magic(napi_env env, napi_value v, uint64_t expected) {
+  napi_valuetype vt;
+  if (napi_typeof(env, v, &vt) != napi_ok || vt != napi_external) return NULL;
+  void *p = NULL;
+  if (napi_get_value_external(env, v, &p) != napi_ok || !p) return NULL;
+  uint64_t magic = 0ULL;
+  memcpy(&magic, p, sizeof(magic));
+  return magic == expected ? p : NULL;
 }
 
 static void SDLCALL triad_audio_cb(void *userdata, SDL_AudioStream *stream, int additional_amount, int total_amount) {
@@ -221,7 +246,7 @@ static void close_audio_internal(napi_env env, TriadSdlAudio *a) {
   a->scratch = NULL;
 
   pthread_mutex_lock(&g_sdl_mu);
-  quit_audio_if_zero_locked();
+  subsys_quit_locked(SDL_INIT_AUDIO, &g_audio_refs);
   pthread_mutex_unlock(&g_sdl_mu);
 }
 
@@ -233,13 +258,7 @@ static void fin_audio(napi_env env, void *data, void *hint) {
 }
 
 static TriadSdlAudio *unwrap_audio(napi_env env, napi_value v) {
-  napi_valuetype vt;
-  if (napi_typeof(env, v, &vt) != napi_ok || vt != napi_external) return NULL;
-  void *p = NULL;
-  if (napi_get_value_external(env, v, &p) != napi_ok || !p) return NULL;
-  TriadSdlAudio *a = (TriadSdlAudio *)p;
-  if (a->magic != TRIAD_SDL_AUDIO_MAGIC) return NULL;
-  return a;
+  return (TriadSdlAudio *)unwrap_magic(env, v, TRIAD_SDL_AUDIO_MAGIC);
 }
 
 static void close_window_internal(TriadSdlWindow *w) {
@@ -271,7 +290,7 @@ static void close_window_internal(TriadSdlWindow *w) {
   if (win) SDL_DestroyWindow(win);
 
   pthread_mutex_lock(&g_sdl_mu);
-  quit_video_if_zero_locked();
+  subsys_quit_locked(SDL_INIT_VIDEO, &g_video_refs);
   pthread_mutex_unlock(&g_sdl_mu);
 }
 
@@ -284,13 +303,7 @@ static void fin_window(napi_env env, void *data, void *hint) {
 }
 
 static TriadSdlWindow *unwrap_window(napi_env env, napi_value v) {
-  napi_valuetype vt;
-  if (napi_typeof(env, v, &vt) != napi_ok || vt != napi_external) return NULL;
-  void *p = NULL;
-  if (napi_get_value_external(env, v, &p) != napi_ok || !p) return NULL;
-  TriadSdlWindow *w = (TriadSdlWindow *)p;
-  if (w->magic != TRIAD_SDL_WIN_MAGIC) return NULL;
-  return w;
+  return (TriadSdlWindow *)unwrap_magic(env, v, TRIAD_SDL_WIN_MAGIC);
 }
 
 static TriadSdlWindow *get_open_window(napi_env env, napi_value v) {
@@ -387,17 +400,11 @@ static napi_value n_open_audio(napi_env env, napi_callback_info info) {
     return make_err_result(env, "EINVAL", "expected valid boxObj");
   }
 
-  napi_valuetype ptr_vt, fn_vt;
-  uint64_t box_u64 = 0ULL, fn_u64 = 0ULL;
-  bool lossless_ptr = false, lossless_fn = false;
-  if (napi_typeof(env, argv[3], &ptr_vt) != napi_ok || ptr_vt != napi_bigint ||
-      napi_get_value_bigint_uint64(env, argv[3], &box_u64, &lossless_ptr) != napi_ok ||
-      !lossless_ptr || box_u64 == 0ULL || box_u64 != (uint64_t)(uintptr_t)box_u64) {
+  uintptr_t box_addr = 0u, fn_addr = 0u;
+  if (!get_ptr_bigint(env, argv[3], &box_addr)) {
     return make_err_result(env, "EINVAL", "invalid boxPtr BigInt");
   }
-  if (napi_typeof(env, argv[4], &fn_vt) != napi_ok || fn_vt != napi_bigint ||
-      napi_get_value_bigint_uint64(env, argv[4], &fn_u64, &lossless_fn) != napi_ok ||
-      !lossless_fn || fn_u64 == 0ULL || fn_u64 != (uint64_t)(uintptr_t)fn_u64) {
+  if (!get_ptr_bigint(env, argv[4], &fn_addr)) {
     return make_err_result(env, "EINVAL", "invalid renderCAddr BigInt");
   }
 
@@ -426,8 +433,8 @@ static napi_value n_open_audio(napi_env env, napi_callback_info info) {
     return make_err_result(env, "ENOMEM", "out of memory allocating audio handle");
   }
   a->magic = TRIAD_SDL_AUDIO_MAGIC;
-  a->box_ptr = (void *)(uintptr_t)box_u64;
-  a->render_fn = (triad_rt_render_fn)(uintptr_t)fn_u64;
+  a->box_ptr = (void *)box_addr;
+  a->render_fn = (triad_rt_render_fn)fn_addr;
   a->env = env;
   a->channels = channels;
   a->scratch_frames = scratch_frames;
@@ -447,22 +454,18 @@ static napi_value n_open_audio(napi_env env, napi_callback_info info) {
     return make_err_result(env, "EIO", "failed to retain boxObj reference");
   }
 
+  char err_msg[256];
   pthread_mutex_lock(&g_sdl_mu);
-  bool audio_ok = init_audio_subsys_locked();
+  bool audio_ok = subsys_init_locked(
+    SDL_INIT_AUDIO, &g_audio_refs, "SDL_InitSubSystem(SDL_INIT_AUDIO) failed", err_msg, sizeof(err_msg)
+  );
+  pthread_mutex_unlock(&g_sdl_mu);
   if (!audio_ok) {
-    const char *sdl_err = SDL_GetError();
-    char msg[256];
-    snprintf(msg, sizeof(msg), "%s", (sdl_err && *sdl_err) ? sdl_err : "SDL_InitSubSystem(SDL_INIT_AUDIO) failed");
-    if (g_audio_refs == 0u && g_video_refs == 0u) {
-      SDL_Quit();
-    }
-    pthread_mutex_unlock(&g_sdl_mu);
     napi_delete_reference(env, a->box_ref);
     free(a->scratch);
     free(a);
-    return make_err_result(env, "EIO", msg);
+    return make_err_result(env, "EIO", err_msg);
   }
-  pthread_mutex_unlock(&g_sdl_mu);
 
   SDL_AudioSpec spec;
   spec.format = SDL_AUDIO_F32;
@@ -476,16 +479,8 @@ static napi_value n_open_audio(napi_env env, napi_callback_info info) {
     a
   );
   if (!stream) {
-    const char *sdl_err = SDL_GetError();
-    char msg[256];
-    snprintf(msg, sizeof(msg), "%s", (sdl_err && *sdl_err) ? sdl_err : "SDL_OpenAudioDeviceStream failed");
-    pthread_mutex_lock(&g_sdl_mu);
-    quit_audio_if_zero_locked();
-    pthread_mutex_unlock(&g_sdl_mu);
-    napi_delete_reference(env, a->box_ref);
-    free(a->scratch);
-    free(a);
-    return make_err_result(env, "EIO", msg);
+    snprintf(err_msg, sizeof(err_msg), "%s", sdl_err_str("SDL_OpenAudioDeviceStream failed"));
+    goto fail_audio_subsys;
   }
 
   a->stream = stream;
@@ -493,13 +488,8 @@ static napi_value n_open_audio(napi_env env, napi_callback_info info) {
   napi_value ext = NULL;
   if (napi_create_external(env, a, fin_audio, NULL, &ext) != napi_ok || !ext) {
     SDL_DestroyAudioStream(stream);
-    pthread_mutex_lock(&g_sdl_mu);
-    quit_audio_if_zero_locked();
-    pthread_mutex_unlock(&g_sdl_mu);
-    napi_delete_reference(env, a->box_ref);
-    free(a->scratch);
-    free(a);
-    return make_err_result(env, "EIO", "failed to wrap audio external");
+    snprintf(err_msg, sizeof(err_msg), "%s", "failed to wrap audio external");
+    goto fail_audio_subsys;
   }
 
   pthread_mutex_lock(&g_sdl_mu);
@@ -508,42 +498,44 @@ static napi_value n_open_audio(napi_env env, napi_callback_info info) {
   pthread_mutex_unlock(&g_sdl_mu);
 
   return make_ok_result(env, ext);
+
+fail_audio_subsys:
+  pthread_mutex_lock(&g_sdl_mu);
+  subsys_quit_locked(SDL_INIT_AUDIO, &g_audio_refs);
+  pthread_mutex_unlock(&g_sdl_mu);
+  napi_delete_reference(env, a->box_ref);
+  free(a->scratch);
+  free(a);
+  return make_err_result(env, "EIO", err_msg);
+}
+
+static napi_value audio_set_paused(napi_env env, napi_callback_info info, bool pause) {
+  size_t argc = 1u;
+  napi_value argv[1];
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1u) {
+    return make_err_result(env, "EINVAL", "invalid audio handle");
+  }
+  TriadSdlAudio *a = unwrap_audio(env, argv[0]);
+  if (!a) return make_err_result(env, "EINVAL", "invalid audio handle");
+  if (atomic_load_explicit(&a->closed, memory_order_acquire) != 0 || !a->stream) {
+    return make_err_result(env, "EINVAL", "audio stream is closed");
+  }
+  bool ok = pause ? SDL_PauseAudioStreamDevice(a->stream) : SDL_ResumeAudioStreamDevice(a->stream);
+  if (!ok) {
+    return make_err_result(
+      env, "EIO",
+      sdl_err_str(pause ? "SDL_PauseAudioStreamDevice failed" : "SDL_ResumeAudioStreamDevice failed")
+    );
+  }
+  return make_ok_result(env, NULL);
 }
 
 static napi_value n_resume_audio(napi_env env, napi_callback_info info) {
-  size_t argc = 1u;
-  napi_value argv[1];
-  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1u) {
-    return make_err_result(env, "EINVAL", "invalid audio handle");
-  }
-  TriadSdlAudio *a = unwrap_audio(env, argv[0]);
-  if (!a) return make_err_result(env, "EINVAL", "invalid audio handle");
-  if (atomic_load_explicit(&a->closed, memory_order_acquire) != 0 || !a->stream) {
-    return make_err_result(env, "EINVAL", "audio stream is closed");
-  }
-  if (!SDL_ResumeAudioStreamDevice(a->stream)) {
-    const char *sdl_err = SDL_GetError();
-    return make_err_result(env, "EIO", (sdl_err && *sdl_err) ? sdl_err : "SDL_ResumeAudioStreamDevice failed");
-  }
-  return make_ok_result(env, NULL);
+  return audio_set_paused(env, info, false);
 }
 
 static napi_value n_pause_audio(napi_env env, napi_callback_info info) {
-  size_t argc = 1u;
-  napi_value argv[1];
-  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1u) {
-    return make_err_result(env, "EINVAL", "invalid audio handle");
-  }
-  TriadSdlAudio *a = unwrap_audio(env, argv[0]);
-  if (!a) return make_err_result(env, "EINVAL", "invalid audio handle");
-  if (atomic_load_explicit(&a->closed, memory_order_acquire) != 0 || !a->stream) {
-    return make_err_result(env, "EINVAL", "audio stream is closed");
-  }
-  if (!SDL_PauseAudioStreamDevice(a->stream)) {
-    const char *sdl_err = SDL_GetError();
-    return make_err_result(env, "EIO", (sdl_err && *sdl_err) ? sdl_err : "SDL_PauseAudioStreamDevice failed");
-  }
-  return make_ok_result(env, NULL);
+  return audio_set_paused(env, info, true);
 }
 
 static napi_value n_close_audio(napi_env env, napi_callback_info info) {
@@ -587,48 +579,36 @@ static napi_value n_open_window(napi_env env, napi_callback_info info) {
     return make_err_result(env, "EINVAL", "failed to decode window title");
   }
 
+  char err_msg[256];
   pthread_mutex_lock(&g_sdl_mu);
-  bool video_ok = init_video_subsys_locked();
-  if (!video_ok) {
-    const char *sdl_err = SDL_GetError();
-    char msg[256];
-    snprintf(msg, sizeof(msg), "%s", (sdl_err && *sdl_err) ? sdl_err : "SDL_InitSubSystem(SDL_INIT_VIDEO) failed");
-    if (g_audio_refs == 0u && g_video_refs == 0u) {
-      SDL_Quit();
-    }
-    pthread_mutex_unlock(&g_sdl_mu);
-    free(title);
-    return make_err_result(env, "EIO", msg);
-  }
+  bool video_ok = subsys_init_locked(
+    SDL_INIT_VIDEO, &g_video_refs, "SDL_InitSubSystem(SDL_INIT_VIDEO) failed", err_msg, sizeof(err_msg)
+  );
   pthread_mutex_unlock(&g_sdl_mu);
+  if (!video_ok) {
+    free(title);
+    return make_err_result(env, "EIO", err_msg);
+  }
 
   SDL_Window *win = NULL;
   SDL_Renderer *ren = NULL;
+  TriadSdlWindow *ws = NULL;
+  const char *err_code = "EIO";
   bool created = SDL_CreateWindowAndRenderer(title, (int)w_i64, (int)h_i64, 0u, &win, &ren);
   free(title);
   if (!created || !win || !ren) {
-    const char *sdl_err = SDL_GetError();
-    char msg[256];
-    snprintf(msg, sizeof(msg), "%s", (sdl_err && *sdl_err) ? sdl_err : "SDL_CreateWindowAndRenderer failed");
-    if (ren) SDL_DestroyRenderer(ren);
-    if (win) SDL_DestroyWindow(win);
-    pthread_mutex_lock(&g_sdl_mu);
-    quit_video_if_zero_locked();
-    pthread_mutex_unlock(&g_sdl_mu);
-    return make_err_result(env, "EIO", msg);
+    snprintf(err_msg, sizeof(err_msg), "%s", sdl_err_str("SDL_CreateWindowAndRenderer failed"));
+    goto fail_video_subsys;
   }
 
   (void)SDL_SetRenderVSync(ren, 1);
   (void)SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
 
-  TriadSdlWindow *ws = (TriadSdlWindow *)calloc(1u, sizeof(TriadSdlWindow));
+  ws = (TriadSdlWindow *)calloc(1u, sizeof(TriadSdlWindow));
   if (!ws) {
-    SDL_DestroyRenderer(ren);
-    SDL_DestroyWindow(win);
-    pthread_mutex_lock(&g_sdl_mu);
-    quit_video_if_zero_locked();
-    pthread_mutex_unlock(&g_sdl_mu);
-    return make_err_result(env, "ENOMEM", "out of memory allocating window handle");
+    err_code = "ENOMEM";
+    snprintf(err_msg, sizeof(err_msg), "%s", "out of memory allocating window handle");
+    goto fail_video_subsys;
   }
   ws->magic = TRIAD_SDL_WIN_MAGIC;
   ws->win = win;
@@ -639,13 +619,8 @@ static napi_value n_open_window(napi_env env, napi_callback_info info) {
 
   napi_value ext = NULL;
   if (napi_create_external(env, ws, fin_window, NULL, &ext) != napi_ok || !ext) {
-    SDL_DestroyRenderer(ren);
-    SDL_DestroyWindow(win);
-    pthread_mutex_lock(&g_sdl_mu);
-    quit_video_if_zero_locked();
-    pthread_mutex_unlock(&g_sdl_mu);
-    free(ws);
-    return make_err_result(env, "EIO", "failed to wrap window external");
+    snprintf(err_msg, sizeof(err_msg), "%s", "failed to wrap window external");
+    goto fail_video_subsys;
   }
 
   pthread_mutex_lock(&g_sdl_mu);
@@ -654,6 +629,15 @@ static napi_value n_open_window(napi_env env, napi_callback_info info) {
   pthread_mutex_unlock(&g_sdl_mu);
 
   return make_ok_result(env, ext);
+
+fail_video_subsys:
+  if (ren) SDL_DestroyRenderer(ren);
+  if (win) SDL_DestroyWindow(win);
+  pthread_mutex_lock(&g_sdl_mu);
+  subsys_quit_locked(SDL_INIT_VIDEO, &g_video_refs);
+  pthread_mutex_unlock(&g_sdl_mu);
+  free(ws);
+  return make_err_result(env, err_code, err_msg);
 }
 
 static napi_value n_clear(napi_env env, napi_callback_info info) {
@@ -661,14 +645,10 @@ static napi_value n_clear(napi_env env, napi_callback_info info) {
   napi_value argv[5];
   if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 5u) return make_undef(env);
   TriadSdlWindow *w = get_open_window(env, argv[0]);
-  if (!w) return make_undef(env);
-  Uint8 r = 0, g = 0, b = 0, a = 0;
-  if (!get_u8_byte(env, argv[1], &r) || !get_u8_byte(env, argv[2], &g) ||
-      !get_u8_byte(env, argv[3], &b) || !get_u8_byte(env, argv[4], &a)) {
-    return make_undef(env);
-  }
+  Uint8 c[4];
+  if (!w || !get_rgba(env, &argv[1], c)) return make_undef(env);
   SDL_SetRenderDrawBlendMode(w->ren, SDL_BLENDMODE_NONE);
-  SDL_SetRenderDrawColor(w->ren, r, g, b, a);
+  SDL_SetRenderDrawColor(w->ren, c[0], c[1], c[2], c[3]);
   SDL_RenderClear(w->ren);
   SDL_SetRenderDrawBlendMode(w->ren, SDL_BLENDMODE_BLEND);
   return make_undef(env);
@@ -679,18 +659,13 @@ static napi_value n_rect_common(napi_env env, napi_callback_info info, bool fill
   napi_value argv[9];
   if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 9u) return make_undef(env);
   TriadSdlWindow *w = get_open_window(env, argv[0]);
-  if (!w) return make_undef(env);
-  double x = 0.0, y = 0.0, rw = 0.0, rh = 0.0;
-  Uint8 r = 0, g = 0, b = 0, a = 0;
-  if (!get_finite_double(env, argv[1], &x) || !get_finite_double(env, argv[2], &y) ||
-      !get_finite_double(env, argv[3], &rw) || !get_finite_double(env, argv[4], &rh) ||
-      !get_u8_byte(env, argv[5], &r) || !get_u8_byte(env, argv[6], &g) ||
-      !get_u8_byte(env, argv[7], &b) || !get_u8_byte(env, argv[8], &a)) {
+  double d[4];
+  Uint8 c[4];
+  if (!w || !get_doubles(env, &argv[1], d, 4) || !get_rgba(env, &argv[5], c) || d[2] <= 0.0 || d[3] <= 0.0) {
     return make_undef(env);
   }
-  if (rw <= 0.0 || rh <= 0.0) return make_undef(env);
-  SDL_FRect rc = { (float)x, (float)y, (float)rw, (float)rh };
-  SDL_SetRenderDrawColor(w->ren, r, g, b, a);
+  SDL_FRect rc = { (float)d[0], (float)d[1], (float)d[2], (float)d[3] };
+  SDL_SetRenderDrawColor(w->ren, c[0], c[1], c[2], c[3]);
   if (fill) SDL_RenderFillRect(w->ren, &rc);
   else SDL_RenderRect(w->ren, &rc);
   return make_undef(env);
@@ -709,17 +684,11 @@ static napi_value n_draw_line(napi_env env, napi_callback_info info) {
   napi_value argv[9];
   if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 9u) return make_undef(env);
   TriadSdlWindow *w = get_open_window(env, argv[0]);
-  if (!w) return make_undef(env);
-  double x1 = 0.0, y1 = 0.0, x2 = 0.0, y2 = 0.0;
-  Uint8 r = 0, g = 0, b = 0, a = 0;
-  if (!get_finite_double(env, argv[1], &x1) || !get_finite_double(env, argv[2], &y1) ||
-      !get_finite_double(env, argv[3], &x2) || !get_finite_double(env, argv[4], &y2) ||
-      !get_u8_byte(env, argv[5], &r) || !get_u8_byte(env, argv[6], &g) ||
-      !get_u8_byte(env, argv[7], &b) || !get_u8_byte(env, argv[8], &a)) {
-    return make_undef(env);
-  }
-  SDL_SetRenderDrawColor(w->ren, r, g, b, a);
-  SDL_RenderLine(w->ren, (float)x1, (float)y1, (float)x2, (float)y2);
+  double d[4];
+  Uint8 c[4];
+  if (!w || !get_doubles(env, &argv[1], d, 4) || !get_rgba(env, &argv[5], c)) return make_undef(env);
+  SDL_SetRenderDrawColor(w->ren, c[0], c[1], c[2], c[3]);
+  SDL_RenderLine(w->ren, (float)d[0], (float)d[1], (float)d[2], (float)d[3]);
   return make_undef(env);
 }
 
@@ -728,14 +697,12 @@ static napi_value n_draw_text(napi_env env, napi_callback_info info) {
   napi_value argv[8];
   if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 8u) return make_undef(env);
   TriadSdlWindow *w = get_open_window(env, argv[0]);
-  if (!w) return make_undef(env);
-  double x = 0.0, y = 0.0;
-  Uint8 r = 0, g = 0, b = 0, a = 0;
+  double d[2];
+  Uint8 c[4];
   napi_valuetype tvt;
-  if (!get_finite_double(env, argv[1], &x) || !get_finite_double(env, argv[2], &y) ||
+  if (!w || !get_doubles(env, &argv[1], d, 2) ||
       napi_typeof(env, argv[3], &tvt) != napi_ok || tvt != napi_string ||
-      !get_u8_byte(env, argv[4], &r) || !get_u8_byte(env, argv[5], &g) ||
-      !get_u8_byte(env, argv[6], &b) || !get_u8_byte(env, argv[7], &a)) {
+      !get_rgba(env, &argv[4], c)) {
     return make_undef(env);
   }
   size_t slen = 0u;
@@ -743,8 +710,8 @@ static napi_value n_draw_text(napi_env env, napi_callback_info info) {
   char *txt = (char *)malloc(slen + 1u);
   if (!txt) return make_undef(env);
   if (napi_get_value_string_utf8(env, argv[3], txt, slen + 1u, &slen) == napi_ok) {
-    SDL_SetRenderDrawColor(w->ren, r, g, b, a);
-    SDL_RenderDebugText(w->ren, (float)x, (float)y, txt);
+    SDL_SetRenderDrawColor(w->ren, c[0], c[1], c[2], c[3]);
+    SDL_RenderDebugText(w->ren, (float)d[0], (float)d[1], txt);
   }
   free(txt);
   return make_undef(env);
@@ -769,14 +736,12 @@ static napi_value n_blit_rgba(napi_env env, napi_callback_info info) {
   if (tt != napi_uint8_array && tt != napi_uint8_clamped_array) return make_undef(env);
 
   int64_t sw_i64 = 0, sh_i64 = 0;
-  double dx = 0.0, dy = 0.0, dw = 0.0, dh = 0.0;
+  double d[4];
   if (!get_strict_int(env, argv[2], &sw_i64) || sw_i64 < 1 || sw_i64 > 16384 ||
       !get_strict_int(env, argv[3], &sh_i64) || sh_i64 < 1 || sh_i64 > 16384 ||
-      !get_finite_double(env, argv[4], &dx) || !get_finite_double(env, argv[5], &dy) ||
-      !get_finite_double(env, argv[6], &dw) || !get_finite_double(env, argv[7], &dh)) {
+      !get_doubles(env, &argv[4], d, 4) || d[2] <= 0.0 || d[3] <= 0.0) {
     return make_undef(env);
   }
-  if (dw <= 0.0 || dh <= 0.0) return make_undef(env);
 
   size_t sw = (size_t)sw_i64;
   size_t sh = (size_t)sh_i64;
@@ -798,7 +763,7 @@ static napi_value n_blit_rgba(napi_env env, napi_callback_info info) {
     SDL_SetTextureScaleMode(w->tex, SDL_SCALEMODE_NEAREST);
   }
   if (SDL_UpdateTexture(w->tex, NULL, data, (int)pitch)) {
-    SDL_FRect dst = { (float)dx, (float)dy, (float)dw, (float)dh };
+    SDL_FRect dst = { (float)d[0], (float)d[1], (float)d[2], (float)d[3] };
     SDL_RenderTexture(w->ren, w->tex, NULL, &dst);
   }
   return make_undef(env);

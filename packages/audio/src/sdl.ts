@@ -1,15 +1,13 @@
 import {
   Result,
   isTrap,
-  trap,
   type Js,
   type RtAudioBox,
   type RtAudioKernel,
 } from "@triad/core";
 import { loadSdl, type SdlLoadOptions } from "@triad/sdl";
-import type { IoError } from "@triad/std";
+import { assertValidJsHost, errorToIoError, type IoError } from "@triad/std";
 import {
-  errorToIoError,
   normalizeAudioConfig,
   type Audio,
   type AudioConfig,
@@ -20,46 +18,7 @@ const MAX_SDL_INT32 = 0x7fffffff;
 const MAX_SDL_CHANNELS = 32;
 
 /** Options for creating an SDL3 audio backend via `createSdlAudio`. */
-export interface SdlAudioOptions {
-  readonly addonPath?: string;
-  readonly cacheDir?: string;
-  readonly cc?: string;
-  readonly pkgConfig?: string;
-  readonly nodeIncludeDir?: string;
-}
-
-function assertValidJs(js: Js, caller: string): void {
-  const rec = js as {
-    readonly __triadJs?: unknown;
-    readonly try?: unknown;
-    readonly tryAsync?: unknown;
-  };
-  if (
-    !js ||
-    typeof js !== "object" ||
-    rec.__triadJs !== true ||
-    typeof rec.try !== "function" ||
-    typeof rec.tryAsync !== "function"
-  ) {
-    trap("T003", `${caller}: expected valid Js capability`);
-  }
-}
-
-function buildSdlLoadOptions(opts: SdlAudioOptions | undefined): SdlLoadOptions {
-  const out: {
-    addonPath?: string;
-    cacheDir?: string;
-    cc?: string;
-    pkgConfig?: string;
-    nodeIncludeDir?: string;
-  } = {};
-  if (opts?.addonPath !== undefined) out.addonPath = opts.addonPath;
-  if (opts?.cacheDir !== undefined) out.cacheDir = opts.cacheDir;
-  if (opts?.cc !== undefined) out.cc = opts.cc;
-  if (opts?.pkgConfig !== undefined) out.pkgConfig = opts.pkgConfig;
-  if (opts?.nodeIncludeDir !== undefined) out.nodeIncludeDir = opts.nodeIncludeDir;
-  return out;
-}
+export type SdlAudioOptions = SdlLoadOptions;
 
 function disposeBoxSafely<S>(box: RtAudioBox<S>): void {
   try {
@@ -71,10 +30,8 @@ function disposeBoxSafely<S>(box: RtAudioBox<S>): void {
 
 /** Creates an `Audio` capability backed by `@triad/sdl` (Linux SDL3 real-time audio output). */
 export function createSdlAudio(host: { readonly js: Js }, opts?: SdlAudioOptions): Audio {
-  if (!host || typeof host !== "object") {
-    trap("T003", "createSdlAudio: expected host object with valid Js capability");
-  }
-  assertValidJs(host.js, "createSdlAudio");
+  assertValidJsHost(host, "createSdlAudio");
+  const loadOpts = opts ? { ...opts } : undefined;
 
   return {
     __triadCapability: true,
@@ -121,7 +78,7 @@ export function createSdlAudio(host: { readonly js: Js }, opts?: SdlAudioOptions
         });
       }
 
-      const sdlRes = loadSdl(buildSdlLoadOptions(opts));
+      const sdlRes = loadSdl(loadOpts);
       if (!sdlRes.ok) {
         return Result.err(sdlRes.error);
       }

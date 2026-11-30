@@ -138,77 +138,15 @@ export interface SdlAddon {
   yieldTick(): Promise<void>;
 }
 
-interface RawNativeAddon {
-  openAudio(
-    sampleRate: number,
-    channels: number,
-    boxObj: object,
-    boxPtr: bigint,
-    renderCAddr: bigint,
-    bufferFrames?: number,
-  ): unknown;
-  resumeAudio(handle: SdlAudioHandle): unknown;
-  pauseAudio(handle: SdlAudioHandle): unknown;
-  closeAudio(handle: SdlAudioHandle): void;
-  openWindow(title: string, width: number, height: number): unknown;
-  clear(handle: SdlWindowHandle, r: number, g: number, b: number, a: number): void;
-  fillRect(
-    handle: SdlWindowHandle,
-    x: number,
-    y: number,
-    w: number,
-    h: number,
-    r: number,
-    g: number,
-    b: number,
-    a: number,
-  ): void;
-  strokeRect(
-    handle: SdlWindowHandle,
-    x: number,
-    y: number,
-    w: number,
-    h: number,
-    r: number,
-    g: number,
-    b: number,
-    a: number,
-  ): void;
-  drawLine(
-    handle: SdlWindowHandle,
-    x1: number,
-    y1: number,
-    x2: number,
-    y2: number,
-    r: number,
-    g: number,
-    b: number,
-    a: number,
-  ): void;
-  drawText(
-    handle: SdlWindowHandle,
-    x: number,
-    y: number,
-    text: string,
-    r: number,
-    g: number,
-    b: number,
-    a: number,
-  ): void;
-  blitRgba(
-    handle: SdlWindowHandle,
-    pixels: Uint8Array,
-    srcW: number,
-    srcH: number,
-    dx: number,
-    dy: number,
-    dw: number,
-    dh: number,
-  ): void;
-  present(handle: SdlWindowHandle): void;
-  pollEvents(handle: SdlWindowHandle): SdlRawEvent[];
-  closeWindow(handle: SdlWindowHandle): void;
-}
+type RawNativeAddon = Omit<
+  SdlAddon,
+  "openAudio" | "resumeAudio" | "pauseAudio" | "openWindow" | "yieldTick"
+> & {
+  openAudio(...args: Parameters<SdlAddon["openAudio"]>): unknown;
+  resumeAudio(...args: Parameters<SdlAddon["resumeAudio"]>): unknown;
+  pauseAudio(...args: Parameters<SdlAddon["pauseAudio"]>): unknown;
+  openWindow(...args: Parameters<SdlAddon["openWindow"]>): unknown;
+};
 
 const REQUIRED_NATIVE_METHODS: readonly (keyof RawNativeAddon)[] = [
   "openAudio",
@@ -333,46 +271,28 @@ function resolveToolCommand(raw: string): { readonly bin: string; readonly args:
   return { bin: parts[0]!, args: parts.slice(1) };
 }
 
-function sanitizeCflags(tokens: readonly string[]): string[] {
-  const out: string[] = [];
+function sanitizePkgFlags(tokens: readonly string[]): {
+  readonly cflags: string[];
+  readonly ldflags: string[];
+} {
+  const cflags: string[] = [];
+  const ldflags: string[] = [];
   for (let i = 0; i < tokens.length; i++) {
     const f = tokens[i]!;
-    if (TWO_TOKEN_LDFLAGS.has(f)) {
-      if (i + 1 < tokens.length) i++;
-      continue;
-    }
-    if (f === "-Xlinker") {
-      if (i + 1 < tokens.length) {
-        const next = tokens[i + 1]!;
-        if ((next === "-rpath" || next === "-rpath-link") && tokens[i + 2] === "-Xlinker" && i + 3 < tokens.length) {
-          i += 3;
-        } else {
-          i += 1;
-        }
-      }
-      continue;
-    }
     if (TWO_TOKEN_CFLAGS.has(f)) {
       const next = tokens[i + 1];
       if (next !== undefined) {
-        if (!next.startsWith("@")) out.push(f, next);
+        if (!next.startsWith("@")) cflags.push(f, next);
         i++;
       }
       continue;
     }
-    if (f === "-pthread" || f === "-w" || SAFE_CFLAG_PREFIX.test(f) || SAFE_FFLAG.test(f)) {
-      out.push(f);
-    }
-  }
-  return out;
-}
-
-function sanitizeLdflags(tokens: readonly string[]): string[] {
-  const out: string[] = [];
-  for (let i = 0; i < tokens.length; i++) {
-    const f = tokens[i]!;
-    if (TWO_TOKEN_CFLAGS.has(f)) {
-      if (i + 1 < tokens.length) i++;
+    if (TWO_TOKEN_LDFLAGS.has(f)) {
+      const next = tokens[i + 1];
+      if (next !== undefined) {
+        if (!next.startsWith("@") && !next.startsWith("-")) ldflags.push(f, next);
+        i++;
+      }
       continue;
     }
     if (f === "-Xlinker") {
@@ -381,28 +301,23 @@ function sanitizeLdflags(tokens: readonly string[]): string[] {
       if ((next === "-rpath" || next === "-rpath-link") && tokens[i + 2] === "-Xlinker") {
         const pathArg = tokens[i + 3];
         if (pathArg !== undefined && SAFE_XLINKER_PATH.test(pathArg)) {
-          out.push(f, next, "-Xlinker", pathArg);
+          ldflags.push(f, next, "-Xlinker", pathArg);
         }
         i += pathArg !== undefined ? 3 : 2;
       } else {
-        if (SAFE_XLINKER_ARG.test(next)) out.push(f, next);
+        if (SAFE_XLINKER_ARG.test(next)) ldflags.push(f, next);
         i += 1;
       }
       continue;
     }
-    if (TWO_TOKEN_LDFLAGS.has(f)) {
-      const next = tokens[i + 1];
-      if (next !== undefined) {
-        if (!next.startsWith("@") && !next.startsWith("-")) out.push(f, next);
-        i++;
-      }
-      continue;
+    if (f === "-pthread" || f === "-w" || SAFE_CFLAG_PREFIX.test(f) || SAFE_FFLAG.test(f)) {
+      cflags.push(f);
     }
     if (SAFE_LDFLAG.test(f)) {
-      out.push(f);
+      ldflags.push(f);
     }
   }
-  return out;
+  return { cflags, ldflags };
 }
 
 function parseNativeResult<T>(raw: unknown): SdlResult<T> {
@@ -414,13 +329,6 @@ function parseNativeResult<T>(raw: unknown): SdlResult<T> {
     };
     if (rec.ok === true) {
       return sdlOk(rec.value as T);
-    }
-    if (rec.ok === false && rec.error !== null && typeof rec.error === "object") {
-      const er = rec.error as { readonly code?: unknown; readonly message?: unknown };
-      return sdlErr(
-        typeof er.code === "string" && er.code.length > 0 ? er.code : "EIO",
-        typeof er.message === "string" ? er.message : "SDL operation failed",
-      );
     }
     if (rec.error !== null && typeof rec.error === "object") {
       const er = rec.error as { readonly code?: unknown; readonly message?: unknown };
@@ -625,9 +533,7 @@ export function loadSdl(opts?: SdlLoadOptions): SdlResult<SdlAddon> {
       : (pkgRes.stderr || pkgRes.stdout || `exit code ${String(pkgRes.status)}`).trim();
     return sdlErr("ENOENT", `@triad/sdl: sdl3 development package not found via '${pkgTool.bin}': ${detail}`);
   }
-  const pkgTokens = splitShellFlags(pkgRes.stdout ?? "");
-  const cflags = sanitizeCflags(pkgTokens);
-  const ldflags = sanitizeLdflags(pkgTokens);
+  const { cflags, ldflags } = sanitizePkgFlags(splitShellFlags(pkgRes.stdout ?? ""));
 
   let nodeInc: string | undefined;
   if (opts?.nodeIncludeDir !== undefined) {
