@@ -92,6 +92,84 @@ interface SpawnHostLike {
   readonly stop: () => Promise<void>;
 }
 
+const ZERO_ALLOC_STATS: AllocStats = {
+  liveAllocs: 0,
+  liveBytes: 0,
+  peakBytes: 0,
+  totalAllocs: 0,
+  totalAllocBytes: 0,
+  totalReallocs: 0,
+};
+
+type ModuleLoadResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly trapped: Trap; readonly suffix: string }
+  | { readonly ok: false; readonly trapped: undefined; readonly error: unknown };
+
+export async function loadModulesCapturing(
+  capturing: (fn: () => Promise<void> | void) => Promise<unknown[]>,
+  asTrap: (x: unknown) => Trap | undefined,
+  load: () => Promise<void>,
+): Promise<ModuleLoadResult> {
+  try {
+    const rejected = await capturing(load);
+    if (rejected.length > 0) {
+      const nonTrap = rejected.find((r) => asTrap(r) === undefined);
+      if (nonTrap !== undefined) return { ok: false, trapped: undefined, error: nonTrap };
+      const firstTrap = asTrap(rejected[0])!;
+      if (rejected.length === 1) return { ok: false, trapped: firstTrap, suffix: "" };
+      const extra = rejected.length - 1;
+      return {
+        ok: false,
+        trapped: firstTrap,
+        suffix: ` (+${extra} more unhandled rejection${extra === 1 ? "" : "s"})`,
+      };
+    }
+    return { ok: true };
+  } catch (error) {
+    const trapped = asTrap(error);
+    return trapped
+      ? { ok: false, trapped, suffix: "" }
+      : { ok: false, trapped: undefined, error };
+  }
+}
+
+export function createWorkerAllocHooks(opts: {
+  readonly createAllocBudgetController: (
+    readStats: () => AllocStats,
+    setBudget: (liveLim: number, totalLim: number, forbidAny: boolean) => AllocBudgetPrev,
+  ) => { readonly withAllocBudget: TestAllocHooks["withAllocBudget"] };
+  readonly native?: {
+    readonly allocStats?: () => AllocStats;
+    readonly setAllocBudget?: (liveLim: number, totalLim: number, forbidAny: boolean) => AllocBudgetPrev;
+    readonly materializeNative?: TestAllocHooks["materializeNative"];
+    readonly disposeIfOwned?: TestAllocHooks["disposeIfOwned"];
+  };
+  readonly ffi?: TestAllocHooks["ffi"];
+  readonly spawn: TestAllocHooks["spawn"];
+  readonly stopIsolates?: TestAllocHooks["stopIsolates"];
+  readonly checkTrapBus: () => void;
+}): TestAllocHooks {
+  const { native } = opts;
+  const hasNativeBudget = Boolean(native?.allocStats && native?.setAllocBudget);
+  const budgetCtrl = hasNativeBudget
+    ? opts.createAllocBudgetController(
+        () => native!.allocStats!(),
+        (liveLim, totalLim, forbidAny) => native!.setAllocBudget!(liveLim, totalLim, forbidAny),
+      )
+    : undefined;
+  return {
+    allocStats: hasNativeBudget ? () => native!.allocStats!() : () => ({ ...ZERO_ALLOC_STATS }),
+    withAllocBudget: budgetCtrl ? budgetCtrl.withAllocBudget : (_o, fn) => fn(),
+    ...(opts.ffi ? { ffi: opts.ffi } : {}),
+    spawn: opts.spawn,
+    ...(opts.stopIsolates ? { stopIsolates: opts.stopIsolates } : {}),
+    checkTrapBus: opts.checkTrapBus,
+    ...(hasNativeBudget && native?.materializeNative ? { materializeNative: native.materializeNative } : {}),
+    ...(hasNativeBudget && native?.disposeIfOwned ? { disposeIfOwned: native.disposeIfOwned } : {}),
+  } as TestAllocHooks;
+}
+
 class TaggedWorkerError extends Error {
   readonly payload: SerializedWorkerError;
   constructor(payload: SerializedWorkerError) {
@@ -332,41 +410,16 @@ async function executeTestWorker(input: TestExecWorkerInput): Promise<BackendTes
       };
     };
 
-    const budgetCtrl =
-      hasNativeRuntime && nativeMod?.allocStats && nativeMod?.setAllocBudget
-        ? coreInternalMod.createAllocBudgetController(
-            () => nativeMod!.allocStats!(),
-            (liveLim, totalLim, forbidAny) => nativeMod!.setAllocBudget!(liveLim, totalLim, forbidAny),
-          )
-        : undefined;
     const makeFfiCap = () => coreInternalMod.createHostFfi();
-    const allocHooks: TestAllocHooks =
-      hasNativeRuntime && nativeMod && budgetCtrl
-        ? ({
-            allocStats: () => nativeMod!.allocStats!(),
-            withAllocBudget: budgetCtrl.withAllocBudget,
-            ...(mode === "c" ? { ffi: makeFfiCap as TestAllocHooks["ffi"] } : {}),
-            spawn: (() => getSpawnHost().spawn) as TestAllocHooks["spawn"],
-            stopIsolates: stopIsolatesHook,
-            checkTrapBus: () => spawnHost!.checkTrap(),
-            ...(nativeMod.materializeNative ? { materializeNative: nativeMod.materializeNative } : {}),
-            ...(nativeMod.disposeIfOwned ? { disposeIfOwned: nativeMod.disposeIfOwned } : {}),
-          } as TestAllocHooks)
-        : ({
-            allocStats: () => ({
-              liveAllocs: 0,
-              liveBytes: 0,
-              peakBytes: 0,
-              totalAllocs: 0,
-              totalAllocBytes: 0,
-              totalReallocs: 0,
-            }),
-            withAllocBudget: (_opts, fn) => fn(),
-            ...(backend === "c" ? { ffi: makeFfiCap as TestAllocHooks["ffi"] } : {}),
-            spawn: (() => getSpawnHost().spawn) as TestAllocHooks["spawn"],
-            stopIsolates: stopIsolatesHook,
-            checkTrapBus: () => spawnHost!.checkTrap(),
-          } as TestAllocHooks);
+    const allowFfi = hasNativeRuntime ? mode === "c" : backend === "c";
+    const allocHooks = createWorkerAllocHooks({
+      createAllocBudgetController: coreInternalMod.createAllocBudgetController,
+      ...(hasNativeRuntime && nativeMod ? { native: nativeMod } : {}),
+      ...(allowFfi ? { ffi: makeFfiCap as TestAllocHooks["ffi"] } : {}),
+      spawn: (() => getSpawnHost().spawn) as TestAllocHooks["spawn"],
+      stopIsolates: stopIsolatesHook,
+      checkTrapBus: () => spawnHost!.checkTrap(),
+    });
 
     const buildModuleTrapSnap = (trapped: Trap, suffix = ""): BackendTestRun => {
       const modFailure: TestResult = {
@@ -382,29 +435,17 @@ async function executeTestWorker(input: TestExecWorkerInput): Promise<BackendTes
 
     coreInternalMod.clearTests();
     try {
-      try {
-        const rejected = await coreInternalMod.capturing(async () => {
-          await import(outUrlByFile.get(absEntry)!);
-          if (all) {
-            for (const f of graphFiles) {
-              if (f !== absEntry) await import(outUrlByFile.get(f)!);
-            }
+      const loaded = await loadModulesCapturing(coreInternalMod.capturing, coreMod.asTrap, async () => {
+        await import(outUrlByFile.get(absEntry)!);
+        if (all) {
+          for (const f of graphFiles) {
+            if (f !== absEntry) await import(outUrlByFile.get(f)!);
           }
-        });
-        if (rejected.length > 0) {
-          const nonTrap = rejected.find((r) => coreMod.asTrap(r) === undefined);
-          if (nonTrap !== undefined) throw nonTrap;
-          if (rejected.length === 1) throw rejected[0];
-          const extra = rejected.length - 1;
-          return buildModuleTrapSnap(
-            coreMod.asTrap(rejected[0])!,
-            ` (+${extra} more unhandled rejection${extra === 1 ? "" : "s"})`,
-          );
         }
-      } catch (x) {
-        const trapped = coreMod.asTrap(x);
-        if (!trapped) throw x;
-        return buildModuleTrapSnap(trapped);
+      });
+      if (!loaded.ok) {
+        if (!loaded.trapped) throw loaded.error;
+        return buildModuleTrapSnap(loaded.trapped, loaded.suffix);
       }
       const total = coreInternalMod.registeredTestCount();
       const snapshots: BackendTestSnapshot[] = [];
@@ -436,7 +477,7 @@ async function executeTestWorker(input: TestExecWorkerInput): Promise<BackendTes
   }
 }
 
-if (parentPort) {
+if (parentPort && workerData && typeof workerData === "object" && "outUrlByFileEntries" in workerData) {
   void (async () => {
     let reply: TestExecWorkerReply;
     try {

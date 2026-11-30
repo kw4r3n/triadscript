@@ -23,6 +23,7 @@ import {
   canonicalStrictTypeKey,
   findUniqueTaggedDiscriminant,
   isCopyStrictType,
+  isMaterializableHandleType,
   isOwnedStrictType,
   optionT,
   recordT,
@@ -43,7 +44,13 @@ import {
 } from "./ts-host.ts";
 
 export type GenDescResolveResult =
-  | { readonly ok: true; readonly desc: GenDesc; readonly nativeTypes: readonly StrictType[] }
+  | {
+      readonly ok: true;
+      readonly desc: GenDesc;
+      readonly nativeTypes: readonly StrictType[];
+      readonly borrowMode?: "ref" | "mut";
+      readonly topReadonly?: boolean;
+    }
   | { readonly ok: false; readonly reason: string };
 
 type ResolveMode = "managed" | "native" | "ownedStructBody" | "ownedStructField" | "borrowTarget";
@@ -53,6 +60,7 @@ interface ResolveState {
   readonly allowBorrow: boolean;
   readonly allowVoid: boolean;
   readonly allowNever: boolean;
+  readonly topLevel: boolean;
   readonly allowEmptyRecord?: boolean;
   readonly tparams: ReadonlyMap<string, BoundTypeNodeArg>;
   readonly expansionStack: readonly number[];
@@ -62,7 +70,7 @@ interface ResolveState {
 type InternalResult =
   | {
       readonly ok: true;
-      readonly desc: GenDesc;
+      readonly desc?: GenDesc;
       readonly strictTy?: StrictType;
       readonly isNever?: true;
     }
@@ -75,6 +83,100 @@ function isResultLikeStrictRecord(t: StrictType): t is Extract<StrictType, { rea
 /** Emits a `GenDesc` as a compact JS literal expression. */
 export const emitGenDesc = (d: GenDesc): string => JSON.stringify(d);
 
+/** Converts a native `StrictType` into a runtime `GenDesc` and registers required native handle types. */
+export function strictTypeToGenDesc(
+  ty: StrictType,
+  nativeTypes: Map<string, StrictType>,
+  allowBorrow = true,
+): GenDesc | undefined {
+  switch (ty.k) {
+    case "num":
+      return { k: "num", t: ty.name as GenNumType };
+    case "bool":
+      return { k: "bool" };
+    case "undefined":
+    case "void":
+      return { k: "undef" };
+    case "strLit":
+      return { k: "lit", v: [ty.value] };
+    case "strLitUnion":
+      return { k: "lit", v: [...ty.values] };
+    case "option": {
+      const inner = strictTypeToGenDesc(ty.inner, nativeTypes, false);
+      return inner ? { k: "opt", nullish: "undefined", of: inner } : undefined;
+    }
+    case "result": {
+      const branches: GenDesc[] = [];
+      if (ty.ok.k !== "never") {
+        const ok = strictTypeToGenDesc(ty.ok, nativeTypes, false);
+        if (!ok) return undefined;
+        branches.push({ k: "rec", f: [{ n: "kind", d: { k: "lit", v: ["ok"] } }, { n: "value", d: ok }] });
+      }
+      if (ty.err.k !== "never") {
+        const err = strictTypeToGenDesc(ty.err, nativeTypes, false);
+        if (!err) return undefined;
+        branches.push({ k: "rec", f: [{ n: "kind", d: { k: "lit", v: ["err"] } }, { n: "error", d: err }] });
+      }
+      return branches.length === 0
+        ? undefined
+        : branches.length === 1
+          ? branches[0]!
+          : { k: "union", m: branches };
+    }
+    case "taggedUnion": {
+      const variants: GenDesc[] = [];
+      for (const v of ty.variants) {
+        const fields: GenRecField[] = [];
+        for (const f of v.fields) {
+          const fd =
+            f.name === ty.discriminant
+              ? ({ k: "lit", v: [v.tag] } as const)
+              : strictTypeToGenDesc(f.type, nativeTypes, false);
+          if (!fd) return undefined;
+          fields.push({ n: f.name, d: fd });
+        }
+        variants.push({ k: "rec", f: fields });
+      }
+      return variants.length > 0 ? { k: "union", m: variants } : undefined;
+    }
+    case "record": {
+      if (ty.ownedStruct && !isMaterializableHandleType(ty)) return undefined;
+      const fields: GenRecField[] = [];
+      for (const f of ty.fields) {
+        const fd = strictTypeToGenDesc(f.type, nativeTypes, false);
+        if (!fd) return undefined;
+        fields.push({ n: f.name, d: fd });
+      }
+      if (ty.ownedStruct) {
+        const key = canonicalStrictTypeKey(ty);
+        if (!nativeTypes.has(key)) nativeTypes.set(key, ty);
+        return { k: "ownedStruct", f: fields, nativeKey: key };
+      }
+      return { k: "rec", f: fields };
+    }
+    case "vec": {
+      if (!isCopyStrictType(ty.elem)) return undefined;
+      const elem = strictTypeToGenDesc(ty.elem, nativeTypes, false);
+      if (!elem) return undefined;
+      const key = canonicalStrictTypeKey(ty);
+      if (!nativeTypes.has(key)) nativeTypes.set(key, ty);
+      return { k: "vec", of: elem, nativeKey: key };
+    }
+    case "ref":
+    case "mut": {
+      if (!allowBorrow) return undefined;
+      if (ty.inner.k === "slice") {
+        const sKey = canonicalStrictTypeKey(ty.inner);
+        if (!nativeTypes.has(sKey)) nativeTypes.set(sKey, ty.inner);
+        return strictTypeToGenDesc(vecT(ty.inner.elem), nativeTypes, false);
+      }
+      return strictTypeToGenDesc(ty.inner, nativeTypes, false);
+    }
+    default:
+      return undefined;
+  }
+}
+
 /**
  * Resolves a TypeScript AST `TypeNode` (including user type aliases and interfaces) into a
  * `GenDesc` for `t.forAll` and collects every required native `Vec<T>` / `OwnedStruct<T>` handle type.
@@ -85,12 +187,15 @@ export function resolveGenDescFromTypeNode(
   opts?: { readonly allowBorrow?: boolean },
 ): GenDescResolveResult {
   const nativeTypesByKey = new Map<string, StrictType>();
-  const registerNative = (t: StrictType): void => {
-    const key = canonicalStrictTypeKey(t);
-    if (!nativeTypesByKey.has(key)) nativeTypesByKey.set(key, t);
-  };
+  let borrowMode: "ref" | "mut" | undefined;
+  let topReadonly = false;
 
   const fail = (reason: string): InternalResult => ({ ok: false, reason });
+  const finishNative = (ty: StrictType, st: ResolveState): InternalResult => {
+    if (st.mode !== "managed") return { ok: true, strictTy: ty };
+    const desc = strictTypeToGenDesc(ty, nativeTypesByKey, false);
+    return desc ? { ok: true, desc } : fail("native type cannot be generated by 't.forAll'");
+  };
 
   const resolveMembers = (
     members: readonly ts.TypeElement[],
@@ -140,6 +245,7 @@ export function resolveGenDescFromTypeNode(
         allowBorrow: false,
         allowVoid: false,
         allowNever: false,
+        topLevel: false,
         tparams: st.tparams,
         expansionStack: st.expansionStack,
         depth: st.depth,
@@ -163,8 +269,9 @@ export function resolveGenDescFromTypeNode(
           };
         }
         outStrict.set(name, { name, type: ft.strictTy, readonly: isReadonly });
+      } else {
+        outGen.set(name, isOptional ? { n: name, d: ft.desc!, opt: true } : { n: name, d: ft.desc! });
       }
-      outGen.set(name, isOptional ? { n: name, d: ft.desc, opt: true } : { n: name, d: ft.desc });
     }
     return { ok: true };
   };
@@ -200,8 +307,9 @@ export function resolveGenDescFromTypeNode(
     outStrict: Map<string, StrictField>,
   ): { readonly ok: true } | { readonly ok: false; readonly reason: string } => {
     let failReason: string | undefined;
-    const stack: TypeExpansionEntry[] = st.expansionStack.map((symId) => ({ symId, argsKey: "" }));
-    const ok = walkInterfaceHierarchyAst(curSym, curDecls, st, stack, {
+    const ifaceSt: ResolveState = { ...st, topLevel: false };
+    const stack: TypeExpansionEntry[] = ifaceSt.expansionStack.map((symId) => ({ symId, argsKey: "" }));
+    const ok = walkInterfaceHierarchyAst(curSym, curDecls, ifaceSt, stack, {
       host,
       onUnresolvedBase(cs) {
         failReason = `unresolved base interface in '${cs.name}'`;
@@ -223,12 +331,12 @@ export function resolveGenDescFromTypeNode(
           failReason = "'Readonly' requires a type argument";
           return "abort";
         }
-        const sub = resolveNode(arg0, { ...curSt, allowBorrow: false, depth: curSt.depth + 1 });
+        const sub = resolveNode(arg0, { ...curSt, allowBorrow: false, topLevel: false, depth: curSt.depth + 1 });
         if (!sub.ok) {
           failReason = sub.reason;
           return "abort";
         }
-        if (sub.desc.k !== "rec") {
+        if (sub.desc?.k !== "rec") {
           failReason = `interface '${cs.name}' extends non-record alias '${baseSym.name}'`;
           return "abort";
         }
@@ -271,17 +379,22 @@ export function resolveGenDescFromTypeNode(
           failReason = sub.reason;
           return false;
         }
+        if (baseSt.mode === "managed") {
+          if (sub.desc?.k !== "rec") {
+            failReason = `interface '${cs.name}' extends non-record alias '${baseSym.name}'`;
+            return false;
+          }
+          for (const f of sub.desc.f) outGen.set(f.n, f);
+          return true;
+        }
         if (
-          (sub.desc.k !== "rec" && sub.desc.k !== "ownedStruct") ||
-          (sub.desc.k === "ownedStruct") !== (baseSt.mode === "ownedStructBody")
+          sub.strictTy?.k !== "record" ||
+          sub.strictTy.ownedStruct !== (baseSt.mode === "ownedStructBody")
         ) {
           failReason = `interface '${cs.name}' extends non-record alias '${baseSym.name}'`;
           return false;
         }
-        for (const f of sub.desc.f) outGen.set(f.n, f);
-        if (sub.strictTy?.k === "record") {
-          for (const sf of sub.strictTy.fields) outStrict.set(sf.name, sf);
-        }
+        for (const sf of sub.strictTy.fields) outStrict.set(sf.name, sf);
         return true;
       },
       onMembers(members, _cs, memSt) {
@@ -301,64 +414,30 @@ export function resolveGenDescFromTypeNode(
     genMap: Map<string, GenRecField>,
     strictMap: Map<string, StrictField>,
   ): InternalResult => {
-    if (st.mode === "ownedStructBody") {
-      if (strictMap.size === 0) {
-        if (st.allowEmptyRecord) {
-          return { ok: true, desc: { k: "ownedStruct", f: [], nativeKey: "" }, strictTy: recordT([], true) };
-        }
-        return fail("empty OwnedStruct '{}' is not allowed");
-      }
-      const osTy = recordT([...strictMap.values()], true);
-      if (osTy.k !== "record") return fail("invalid OwnedStruct layout");
-      const sortedGen: GenRecField[] = osTy.fields.map((sf) => genMap.get(sf.name)!);
-      return {
-        ok: true,
-        desc: { k: "ownedStruct", f: sortedGen, nativeKey: canonicalStrictTypeKey(osTy) },
-        strictTy: osTy,
-      };
+    if (st.mode === "managed") {
+      return { ok: true, desc: { k: "rec", f: [...genMap.values()] } };
     }
-    if (st.mode === "native" || st.mode === "ownedStructField") {
-      if (strictMap.size === 0) {
-        if (st.allowEmptyRecord) {
-          return { ok: true, desc: { k: "rec", f: [] }, strictTy: recordT([], false) };
-        }
-        return fail("empty native record '{}' is not allowed");
-      }
-      const recTy = recordT([...strictMap.values()], false);
-      if (recTy.k !== "record") return fail("invalid native record layout");
-      const sortedGen: GenRecField[] = recTy.fields.map((sf) => genMap.get(sf.name)!);
-      return {
-        ok: true,
-        desc: { k: "rec", f: sortedGen },
-        strictTy: recTy,
-      };
+    const isOs = st.mode === "ownedStructBody";
+    if (strictMap.size === 0 && !st.allowEmptyRecord) {
+      return fail(isOs ? "empty OwnedStruct '{}' is not allowed" : "empty native record '{}' is not allowed");
     }
-    return {
-      ok: true,
-      desc: { k: "rec", f: [...genMap.values()] },
-    };
+    return { ok: true, strictTy: recordT([...strictMap.values()], isOs) };
   };
 
-  const combineNativeNonNullish = (
-    items: readonly { readonly desc: GenDesc; readonly strictTy: StrictType }[],
-  ): InternalResult => {
+  const combineNativeNonNullish = (items: readonly StrictType[]): InternalResult => {
     if (items.length === 1) {
-      return { ok: true, desc: items[0]!.desc, strictTy: items[0]!.strictTy };
+      return { ok: true, strictTy: items[0]! };
     }
-    if (items.every((it) => it.strictTy.k === "strLit")) {
-      const vals = [
-        ...new Set(
-          items.map((it) => (it.strictTy as Extract<StrictType, { readonly k: "strLit" }>).value),
-        ),
-      ].sort();
+    if (items.every((it) => it.k === "strLit")) {
       return {
         ok: true,
-        desc: { k: "lit", v: vals },
-        strictTy: strLitUnionT(vals),
+        strictTy: strLitUnionT(
+          items.map((it) => (it as Extract<StrictType, { readonly k: "strLit" }>).value),
+        ),
       };
     }
-    if (items.every((it) => isResultLikeStrictRecord(it.strictTy))) {
-      const recs = items.map((it) => it.strictTy as Extract<StrictType, { readonly k: "record" }>);
+    if (items.every(isResultLikeStrictRecord)) {
+      const recs = items as readonly Extract<StrictType, { readonly k: "record" }>[];
       const disc = findUniqueTaggedDiscriminant(recs);
       if (disc.kind === "none") {
         return fail("native tagged union variants must share a unique 'readonly' string literal discriminant property");
@@ -371,23 +450,14 @@ export function resolveGenDescFromTypeNode(
           `ambiguous tagged union discriminants (${disc.candidates.map((c) => `'${c}'`).join(", ")}); variants must have a single unique 'readonly' string literal discriminant`,
         );
       }
-      const variants: TaggedVariant[] = [];
-      const descByTag = new Map<string, GenDesc>();
-      for (let i = 0; i < recs.length; i++) {
-        const rec = recs[i]!;
+      const variants: TaggedVariant[] = recs.map((rec) => {
         const df = rec.fields.find((f) => f.name === disc.discriminant)!;
-        const tag = (df.type as Extract<StrictType, { readonly k: "strLit" }>).value;
-        variants.push({ tag, fields: rec.fields });
-        descByTag.set(tag, items[i]!.desc);
-      }
-      const tu = taggedUnionT(variants, disc.discriminant);
-      const sortedDescs =
-        tu.k === "taggedUnion" ? tu.variants.map((v) => descByTag.get(v.tag)!) : items.map((i) => i.desc);
-      return {
-        ok: true,
-        desc: { k: "union", m: sortedDescs },
-        strictTy: tu,
-      };
+        return {
+          tag: (df.type as Extract<StrictType, { readonly k: "strLit" }>).value,
+          fields: rec.fields,
+        };
+      });
+      return { ok: true, strictTy: taggedUnionT(variants, disc.discriminant) };
     }
     return fail("unsupported union in native type position");
   };
@@ -411,7 +481,9 @@ export function resolveGenDescFromTypeNode(
       if (tr.typeArguments && tr.typeArguments.length > 0) {
         return fail(`numeric type '${name}' takes no type arguments`);
       }
-      return { ok: true, desc: { k: "num", t: name as GenNumType }, strictTy: numTy };
+      return st.mode === "managed"
+        ? { ok: true, desc: { k: "num", t: name as GenNumType } }
+        : { ok: true, strictTy: numTy };
     }
 
     if (name === "Ref" || name === "Mut") {
@@ -420,71 +492,45 @@ export function resolveGenDescFromTypeNode(
       }
       const arg0 = argAt(0);
       if (!arg0) return fail(`'${name}' requires a type argument`);
-      return resolveNode(arg0, {
+      if (st.topLevel) borrowMode = name === "Mut" ? "mut" : "ref";
+      const res = resolveNode(arg0, {
         mode: "borrowTarget",
         allowBorrow: false,
         allowVoid: false,
         allowNever: false,
+        topLevel: false,
         tparams: st.tparams,
         expansionStack: st.expansionStack,
         depth: st.depth,
       });
+      return res.ok ? finishNative(res.strictTy!, st) : res;
     }
 
-    if (name === "Slice") {
-      if (st.mode !== "borrowTarget") {
-        return fail("bare 'Slice<T>' cannot be generated; use 'Ref<Slice<T>>' or 'Mut<Slice<T>>'");
-      }
-      const arg0 = argAt(0);
-      if (!arg0) return fail("'Slice' requires an element type argument");
-      const elemRes = resolveNode(arg0, {
-        mode: "native",
-        allowBorrow: false,
-        allowVoid: false,
-        allowNever: false,
-        tparams: st.tparams,
-        expansionStack: st.expansionStack,
-        depth: st.depth,
-      });
-      if (!elemRes.ok) return elemRes;
-      if (!elemRes.strictTy || !isCopyStrictType(elemRes.strictTy)) {
-        return fail("'Slice<T>' element type must be Copy & Native");
-      }
-      const vTy = vecT(elemRes.strictTy);
-      registerNative(vTy);
-      return {
-        ok: true,
-        desc: { k: "vec", of: elemRes.desc, nativeKey: canonicalStrictTypeKey(vTy) },
-        strictTy: vTy,
-      };
-    }
-
-    if (name === "Vec") {
-      if (st.mode === "native" || st.mode === "ownedStructBody") {
+    if (name === "Slice" || name === "Vec") {
+      if (name === "Slice") {
+        if (st.mode !== "borrowTarget") {
+          return fail("bare 'Slice<T>' cannot be generated; use 'Ref<Slice<T>>' or 'Mut<Slice<T>>'");
+        }
+      } else if (st.mode === "native" || st.mode === "ownedStructBody") {
         return fail("'Vec<T>' is not Copy and cannot appear in a Copy native position");
       }
       const arg0 = argAt(0);
-      if (!arg0) return fail("'Vec' requires an element type argument");
+      if (!arg0) return fail(`'${name}' requires an element type argument`);
       const elemRes = resolveNode(arg0, {
         mode: "native",
         allowBorrow: false,
         allowVoid: false,
         allowNever: false,
+        topLevel: false,
         tparams: st.tparams,
         expansionStack: st.expansionStack,
         depth: st.depth,
       });
       if (!elemRes.ok) return elemRes;
       if (!elemRes.strictTy || !isCopyStrictType(elemRes.strictTy)) {
-        return fail("'Vec<T>' element type must be Copy & Native");
+        return fail(`'${name}<T>' element type must be Copy & Native`);
       }
-      const vTy = vecT(elemRes.strictTy);
-      registerNative(vTy);
-      return {
-        ok: true,
-        desc: { k: "vec", of: elemRes.desc, nativeKey: canonicalStrictTypeKey(vTy) },
-        strictTy: vTy,
-      };
+      return finishNative(vecT(elemRes.strictTy), st);
     }
 
     if (name === "OwnedStruct") {
@@ -498,12 +544,12 @@ export function resolveGenDescFromTypeNode(
         allowBorrow: false,
         allowVoid: false,
         allowNever: false,
+        topLevel: false,
         tparams: st.tparams,
         expansionStack: st.expansionStack,
         depth: st.depth,
       });
-      if (res.ok && res.strictTy) registerNative(res.strictTy);
-      return res;
+      return res.ok ? finishNative(res.strictTy!, st) : res;
     }
 
     if (name === "Result") {
@@ -514,26 +560,19 @@ export function resolveGenDescFromTypeNode(
       const arg1 = argAt(1);
       if (!arg0 || !arg1) return fail("'Result' requires 2 type arguments");
       const isNative = st.mode === "native" || st.mode === "ownedStructField";
-      const childMode: ResolveMode = isNative ? "native" : "managed";
-      const okRes = resolveNode(arg0, {
-        mode: childMode,
+      const childSt: ResolveState = {
+        mode: isNative ? "native" : "managed",
         allowBorrow: false,
         allowVoid: true,
         allowNever: true,
+        topLevel: false,
         tparams: st.tparams,
         expansionStack: st.expansionStack,
         depth: st.depth,
-      });
+      };
+      const okRes = resolveNode(arg0, childSt);
       if (!okRes.ok) return okRes;
-      const errRes = resolveNode(arg1, {
-        mode: childMode,
-        allowBorrow: false,
-        allowVoid: true,
-        allowNever: true,
-        tparams: st.tparams,
-        expansionStack: st.expansionStack,
-        depth: st.depth,
-      });
+      const errRes = resolveNode(arg1, childSt);
       if (!errRes.ok) return errRes;
       if (isNative) {
         if (
@@ -544,6 +583,10 @@ export function resolveGenDescFromTypeNode(
         ) {
           return fail("native 'Result<T, E>' payloads must be Copy & Native");
         }
+        if (okRes.isNever && errRes.isNever) {
+          return fail("uninhabited 'Result<never, never>' cannot be generated");
+        }
+        return { ok: true, strictTy: resultT(okRes.strictTy, errRes.strictTy) };
       }
       const branches: GenDesc[] = [];
       if (!okRes.isNever) {
@@ -551,7 +594,7 @@ export function resolveGenDescFromTypeNode(
           k: "rec",
           f: [
             { n: "kind", d: { k: "lit", v: ["ok"] } },
-            { n: "value", d: okRes.desc },
+            { n: "value", d: okRes.desc! },
           ],
         });
       }
@@ -560,18 +603,16 @@ export function resolveGenDescFromTypeNode(
           k: "rec",
           f: [
             { n: "kind", d: { k: "lit", v: ["err"] } },
-            { n: "error", d: errRes.desc },
+            { n: "error", d: errRes.desc! },
           ],
         });
       }
       if (branches.length === 0) {
         return fail("uninhabited 'Result<never, never>' cannot be generated");
       }
-      const desc: GenDesc = branches.length === 1 ? branches[0]! : { k: "union", m: branches };
       return {
         ok: true,
-        desc,
-        ...(isNative ? { strictTy: resultT(okRes.strictTy!, errRes.strictTy!) } : {}),
+        desc: branches.length === 1 ? branches[0]! : { k: "union", m: branches },
       };
     }
 
@@ -609,29 +650,31 @@ export function resolveGenDescFromTypeNode(
       }
       const arg0 = tr.typeArguments?.[0];
       const arg1 = tr.typeArguments?.[1];
+      const childSt: ResolveState = { ...st, allowBorrow: false, allowVoid: false, allowNever: false, topLevel: false };
       if (sym.name === "Array" || sym.name === "ReadonlyArray") {
+        if (st.topLevel && sym.name === "ReadonlyArray") topReadonly = true;
         if (!arg0) return fail(`'${sym.name}' requires an element type argument`);
-        const el = resolveNode(arg0, { ...st, allowBorrow: false, allowVoid: false, allowNever: false });
-        if (!el.ok) return el;
-        return { ok: true, desc: { k: "arr", of: el.desc } };
+        const el = resolveNode(arg0, childSt);
+        return el.ok ? { ok: true, desc: { k: "arr", of: el.desc! } } : el;
       }
       if (sym.name === "Set" || sym.name === "ReadonlySet") {
+        if (st.topLevel && sym.name === "ReadonlySet") topReadonly = true;
         if (!arg0) return fail(`'${sym.name}' requires an element type argument`);
-        const el = resolveNode(arg0, { ...st, allowBorrow: false, allowVoid: false, allowNever: false });
-        if (!el.ok) return el;
-        return { ok: true, desc: { k: "set", of: el.desc } };
+        const el = resolveNode(arg0, childSt);
+        return el.ok ? { ok: true, desc: { k: "set", of: el.desc! } } : el;
       }
       if (sym.name === "Map" || sym.name === "ReadonlyMap") {
+        if (st.topLevel && sym.name === "ReadonlyMap") topReadonly = true;
         if (!arg0 || !arg1) return fail(`'${sym.name}' requires key and value type arguments`);
-        const k = resolveNode(arg0, { ...st, allowBorrow: false, allowVoid: false, allowNever: false });
+        const k = resolveNode(arg0, childSt);
         if (!k.ok) return k;
-        const v = resolveNode(arg1, { ...st, allowBorrow: false, allowVoid: false, allowNever: false });
-        if (!v.ok) return v;
-        return { ok: true, desc: { k: "map", key: k.desc, val: v.desc } };
+        const v = resolveNode(arg1, childSt);
+        return v.ok ? { ok: true, desc: { k: "map", key: k.desc!, val: v.desc! } } : v;
       }
       if (sym.name === "Readonly") {
+        if (st.topLevel) topReadonly = true;
         if (!arg0) return fail("'Readonly' requires a type argument");
-        return resolveNode(arg0, { ...st, allowBorrow: false });
+        return resolveNode(arg0, { ...st, allowBorrow: false, topLevel: false });
       }
       return fail(`built-in type '${sym.name}' is not supported by 't.forAll'`);
     }
@@ -721,16 +764,7 @@ export function resolveGenDescFromTypeNode(
           }
           return fail("only string literal types are supported by 't.forAll'");
         }
-        const ty = basic.ty;
-        const desc: GenDesc =
-          ty.k === "num"
-            ? { k: "num", t: ty.name as GenNumType }
-            : ty.k === "bool"
-              ? { k: "bool" }
-              : ty.k === "undefined"
-                ? { k: "undef" }
-                : { k: "lit", v: [(ty as Extract<StrictType, { readonly k: "strLit" }>).value] };
-        return { ok: true, desc, strictTy: ty };
+        return finishNative(basic.ty, st);
       }
 
       case SyntaxKind.StringKeyword:
@@ -741,13 +775,17 @@ export function resolveGenDescFromTypeNode(
 
       case SyntaxKind.VoidKeyword:
         if (st.allowVoid && st.mode !== "borrowTarget" && st.mode !== "ownedStructBody") {
-          return { ok: true, desc: { k: "undef" }, strictTy: VOID_T };
+          return st.mode === "managed"
+            ? { ok: true, desc: { k: "undef" } }
+            : { ok: true, strictTy: VOID_T };
         }
         return fail("'void' cannot be generated as a parameter type");
 
       case SyntaxKind.NeverKeyword:
         if (st.allowNever && st.mode !== "borrowTarget" && st.mode !== "ownedStructBody") {
-          return { ok: true, desc: { k: "undef" }, strictTy: NEVER_T, isNever: true };
+          return st.mode === "managed"
+            ? { ok: true, desc: { k: "undef" }, isNever: true }
+            : { ok: true, strictTy: NEVER_T, isNever: true };
         }
         return fail("'never' is uninhabited and cannot be generated");
 
@@ -759,7 +797,8 @@ export function resolveGenDescFromTypeNode(
         if (to.operator === SyntaxKind.ReadonlyKeyword) {
           const inner = unwrapParenTypeNode(to.type);
           if (inner.kind === SyntaxKind.ArrayType || inner.kind === SyntaxKind.TupleType) {
-            return resolveNode(inner, { ...st, allowBorrow: false });
+            if (st.topLevel) topReadonly = true;
+            return resolveNode(inner, { ...st, allowBorrow: false, topLevel: false });
           }
         }
         return fail("type operator is not supported by 't.forAll'");
@@ -775,9 +814,9 @@ export function resolveGenDescFromTypeNode(
           allowBorrow: false,
           allowVoid: false,
           allowNever: false,
+          topLevel: false,
         });
-        if (!el.ok) return el;
-        return { ok: true, desc: { k: "arr", of: el.desc } };
+        return el.ok ? { ok: true, desc: { k: "arr", of: el.desc! } } : el;
       }
 
       case SyntaxKind.TupleType: {
@@ -803,9 +842,10 @@ export function resolveGenDescFromTypeNode(
             allowBorrow: false,
             allowVoid: false,
             allowNever: false,
+            topLevel: false,
           });
           if (!r.ok) return r;
-          elems.push(r.desc);
+          elems.push(r.desc!);
         }
         return { ok: true, desc: { k: "tup", e: elems } };
       }
@@ -816,19 +856,14 @@ export function resolveGenDescFromTypeNode(
         }
         const ut = node as ts.UnionTypeNode;
         if (isNativeLike) {
-          const items: { readonly desc: GenDesc; readonly strictTy: StrictType }[] = [];
-          const pushNative = (desc: GenDesc, strictTy: StrictType): void => {
+          const items: StrictType[] = [];
+          const pushNative = (strictTy: StrictType): void => {
             if (strictTy.k === "strLitUnion") {
-              for (const v of strictTy.values) {
-                items.push({ desc: { k: "lit", v: [v] }, strictTy: strLitT(v) });
-              }
-            } else if (strictTy.k === "taggedUnion" && desc.k === "union") {
-              for (let i = 0; i < strictTy.variants.length; i++) {
-                const v = strictTy.variants[i]!;
-                items.push({ desc: desc.m[i]!, strictTy: recordT(v.fields, false) });
-              }
+              for (const v of strictTy.values) items.push(strLitT(v));
+            } else if (strictTy.k === "taggedUnion") {
+              for (const v of strictTy.variants) items.push(recordT(v.fields, false));
             } else {
-              items.push({ desc, strictTy });
+              items.push(strictTy);
             }
           };
           for (const m of ut.types) {
@@ -837,6 +872,7 @@ export function resolveGenDescFromTypeNode(
               allowBorrow: false,
               allowVoid: false,
               allowNever: true,
+              topLevel: false,
               tparams: st.tparams,
               expansionStack: st.expansionStack,
               depth: st.depth,
@@ -844,25 +880,19 @@ export function resolveGenDescFromTypeNode(
             if (!mr.ok) return mr;
             if (mr.isNever) continue;
             if (!mr.strictTy) return fail("non-native union member in native position");
-            pushNative(mr.desc, mr.strictTy);
+            pushNative(mr.strictTy);
           }
           if (items.length === 0) return fail("uninhabited union cannot be generated");
-          const hasUndef = items.some((x) => x.strictTy.k === "undefined");
-          const nonUndef = items.filter((x) => x.strictTy.k !== "undefined");
+          const hasUndef = items.some((x) => x.k === "undefined");
+          const nonUndef = items.filter((x) => x.k !== "undefined");
           if (hasUndef) {
-            if (nonUndef.length === 0) {
-              return { ok: true, desc: { k: "undef" }, strictTy: UNDEF_T };
-            }
+            if (nonUndef.length === 0) return { ok: true, strictTy: UNDEF_T };
             const inner = combineNativeNonNullish(nonUndef);
             if (!inner.ok) return inner;
             if (!inner.strictTy || !isValidNativeCopyOptionInner(inner.strictTy)) {
               return fail("invalid native option union inner type");
             }
-            return {
-              ok: true,
-              desc: { k: "opt", nullish: "undefined", of: inner.desc },
-              strictTy: optionT(inner.strictTy),
-            };
+            return { ok: true, strictTy: optionT(inner.strictTy) };
           }
           return combineNativeNonNullish(nonUndef);
         }
@@ -885,13 +915,14 @@ export function resolveGenDescFromTypeNode(
             allowBorrow: false,
             allowVoid: false,
             allowNever: true,
+            topLevel: false,
             tparams: st.tparams,
             expansionStack: st.expansionStack,
             depth: st.depth,
           });
           if (!mr.ok) return mr;
           if (mr.isNever) continue;
-          pushManaged(mr.desc);
+          pushManaged(mr.desc!);
         }
         if (rawDescs.length === 0) return fail("uninhabited union cannot be generated");
 
@@ -950,10 +981,17 @@ export function resolveGenDescFromTypeNode(
     allowBorrow: opts?.allowBorrow ?? true,
     allowVoid: false,
     allowNever: false,
+    topLevel: true,
     tparams: new Map(),
     expansionStack: [],
     depth: 0,
   });
   if (!res.ok) return res;
-  return { ok: true, desc: res.desc, nativeTypes: [...nativeTypesByKey.values()] };
+  return {
+    ok: true,
+    desc: res.desc!,
+    nativeTypes: [...nativeTypesByKey.values()],
+    ...(borrowMode ? { borrowMode } : {}),
+    ...(topReadonly ? { topReadonly: true } : {}),
+  };
 }

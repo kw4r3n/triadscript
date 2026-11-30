@@ -67,12 +67,7 @@ import {
 import { getTypeAnalyzer } from "./type-analysis.ts";
 import { WasmBuildError, buildWasmBinary, type BuildWasmOptions } from "./wasm-build.ts";
 
-export {
-  bundleTempCoreSibling,
-  prepareTempCoreModules,
-  resolveCompilerSiblingEntry,
-  transpileIfNodeModulesTs,
-};
+export { prepareTempCoreModules };
 export type { BackendTestRun, BackendTestSnapshot, TestBackend };
 
 export interface RunTestFileOptions {
@@ -140,26 +135,15 @@ export function resolveLocalSpecifier(
   return undefined;
 }
 
-export function resolveBareSpecifierFrom(spec: string, fromFile: string): string | undefined {
-  if (
-    spec === "." ||
-    spec === ".." ||
-    spec.startsWith("node:") ||
-    spec.startsWith("./") ||
-    spec.startsWith("../") ||
-    spec.startsWith("/")
-  ) {
-    return undefined;
-  }
+function resolveBareSpecifierFrom(spec: string, fromFile: string): string | undefined {
+  const parsed = parseBarePackageSpecifier(spec);
+  if (!parsed) return undefined;
   // Try walking node_modules for ESM exports/module/main first, then Node's CJS resolver as fallback.
-  const parts = spec.startsWith("@") ? spec.split("/").slice(0, 2) : spec.split("/").slice(0, 1);
-  const pkgName = parts.join("/");
-  const subPath = spec.length > pkgName.length ? `.${spec.slice(pkgName.length)}` : ".";
   let cur = dirname(resolve(fromFile));
   while (true) {
-    const pkgDir = join(cur, "node_modules", pkgName);
+    const pkgDir = join(cur, "node_modules", parsed.pkgName);
     if (existsSync(join(pkgDir, "package.json"))) {
-      const hit = resolvePackageEntryFile(pkgDir, subPath);
+      const hit = resolvePackageEntryFile(pkgDir, parsed.subPath);
       if (hit) return pathToFileURL(hit).href;
       break;
     }
@@ -624,7 +608,32 @@ export function collectIsolateEntryNamesByFile(
   return out;
 }
 
-export interface TempManagedGraphEmitOptions {
+export function collectForAllNativeTypes(
+  graphFiles: readonly string[],
+  forAllCallsByFile: ReadonlyMap<string, ReadonlyMap<ts.CallExpression, { readonly inTopLevelTest: boolean; readonly nativeTypes: readonly StrictType[] }>>,
+  all: boolean,
+  absEntry: string,
+  canonicalSkip: ReadonlySet<string>,
+): Map<string, StrictType> {
+  const byKey = new Map<string, StrictType>();
+  for (const f of graphFiles) {
+    const absF = resolve(f);
+    const realF = safeRealpath(absF);
+    const includeFileTests = all ? !canonicalSkip.has(realF) : f === absEntry;
+    const calls = forAllCallsByFile.get(absF);
+    if (!calls) continue;
+    for (const info of calls.values()) {
+      if (!includeFileTests && info.inTopLevelTest) continue;
+      for (const nt of info.nativeTypes) {
+        const k = canonicalStrictTypeKey(nt);
+        if (!byKey.has(k)) byKey.set(k, nt);
+      }
+    }
+  }
+  return byKey;
+}
+
+interface TempManagedGraphEmitOptions {
   readonly tmpDir: string;
   readonly graphFiles: readonly string[];
   readonly session: TsHostSession;
@@ -798,22 +807,15 @@ async function runTestFileNow(
     const isolateEntryNamesByFile = collectIsolateEntryNamesByFile(graphFiles, checked.strictByFile);
     const hasIsolates = isolateEntryNamesByFile.size > 0;
 
-    const forAllNativeByKey = new Map<string, StrictType>();
-    for (const f of graphFiles) {
-      const absF = resolve(f);
-      const realF = safeRealpath(absF);
-      const includeFileTests = all ? !canonicalSkip.has(realF) : f === absEntry;
-      const calls = checked.forAllCallsByFile.get(absF);
-      if (!calls) continue;
-      for (const info of calls.values()) {
-        if (!includeFileTests && info.inTopLevelTest) continue;
-        for (const nt of info.nativeTypes) {
-          const k = canonicalStrictTypeKey(nt);
-          if (!forAllNativeByKey.has(k)) forAllNativeByKey.set(k, nt);
-        }
-      }
-    }
-    const forAllNativeTypes = [...forAllNativeByKey.values()];
+    const forAllNativeTypes = [
+      ...collectForAllNativeTypes(
+        graphFiles,
+        checked.forAllCallsByFile,
+        all,
+        absEntry,
+        canonicalSkip,
+      ).values(),
+    ];
 
     const runSingleBackend = async (mode: "js" | "c" | "wasm"): Promise<BackendTestRun> => {
       const tmpDir = mkdtempSync(join(tmpdir(), `triad-test-${mode}-`));

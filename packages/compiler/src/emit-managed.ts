@@ -15,11 +15,11 @@ import {
   LOOP_KINDS,
   collectManagedMutationPlan,
   hasSpreadArg,
+  skipLeadingDirectives,
   type EmitManagedMutateOptions,
   type EmitManagedMutateTarget,
   type MutBinRewrite,
 } from "./emit-managed-mutate.ts";
-import { emitGenDesc } from "./gendesc.ts";
 import type { IrModule } from "./ir.ts";
 import {
   getFunctionDeclLayer,
@@ -545,16 +545,8 @@ function findRuntimeInsertOffset(sf: SourceFile): number {
     const nl = text.indexOf("\n");
     offset = nl < 0 ? text.length : nl + 1;
   }
-  for (const stmt of sf.statements) {
-    if (
-      stmt.kind === SyntaxKind.ExpressionStatement &&
-      (stmt as ts.ExpressionStatement).expression.kind === SyntaxKind.StringLiteral
-    ) {
-      offset = stmt.getEnd();
-    } else {
-      break;
-    }
-  }
+  const dirEnd = skipLeadingDirectives(sf.statements);
+  if (dirEnd > 0) offset = sf.statements[dirEnd - 1]!.getEnd();
   return offset;
 }
 
@@ -1017,14 +1009,7 @@ export function emitManagedJs(
         if (!isGen && fn.body?.kind === SyntaxKind.Block) {
           const body = fn.body as ts.Block;
           const stmts = body.statements;
-          let i = 0;
-          while (
-            i < stmts.length &&
-            stmts[i]!.kind === SyntaxKind.ExpressionStatement &&
-            (stmts[i] as ts.ExpressionStatement).expression.kind === SyntaxKind.StringLiteral
-          ) {
-            i++;
-          }
+          let i = skipLeadingDirectives(stmts);
           while (i < stmts.length) {
             const hit = directCoreStmt(stmts[i]!);
             if (hit?.kind === "requires") i++;
@@ -1141,7 +1126,7 @@ export function emitManagedJs(
                 arity !== undefined &&
                 call.arguments.length >= arity[0] &&
                 call.arguments.length <= arity[1] &&
-                !call.arguments.some((a) => a.kind === SyntaxKind.SpreadElement)
+                !hasSpreadArg(call)
               ) {
                 testMethodCandidates.push({ call, recvExpr: pa.expression, methodName: pa.name.text });
               }
@@ -1643,7 +1628,7 @@ export function emitManagedJs(
         const fnStr = renderNode(call.arguments[0]!);
         const optsStr = call.arguments.length >= 2 ? renderNode(call.arguments[1]!) : "undefined";
         const qdot = call.questionDotToken ? "?." : "";
-        const descsLit = `[${forAllPlan.descs.map(emitGenDesc).join(",")}]`;
+        const descsLit = JSON.stringify(forAllPlan.descs);
         let prePart = "";
         if (forAllPlan.leadingRequires.length > 0) {
           const paramList = forAllPlan.fnExpr.parameters.map((p) => renderNode(p.name)).join(", ");

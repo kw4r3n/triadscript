@@ -12,16 +12,20 @@ import {
   LIVE_MANAGED_HANDLES_SYMBOL,
   MATERIALIZE_NATIVE_SYMBOL,
   SET_ALLOC_BUDGET_SYMBOL,
+  SyntaxKind,
   buildAndLoadNativeAddon,
   buildWasmBinary,
   checkFile,
+  createTsSession,
   emitNodeAddonC,
   emitWasmBundle,
   explainCode,
   loadWasmModule,
   lowerFileToIr,
+  resolveGenDescFromTypeNode,
   runTestFile,
   type IrModule,
+  type ts,
 } from "../src/index.ts";
 import { numT, recordT, vecT } from "../src/strict-types.ts";
 
@@ -1552,5 +1556,64 @@ test("fails with non-cloneable detail", () => {
       ok: false,
       failure: "bad detail",
     });
+  });
+
+  test("12. resolveGenDescFromTypeNode reports borrowMode & topReadonly accurately across aliases, Readonly wrappers, and interfaces", () => {
+    const dir = makeTempDir("triad-4a-gendesc-meta-");
+    const file = join(dir, "meta.ts");
+    writeFileSync(
+      file,
+      `import type { Mut, Ref, Slice, Vec, i32 } from "@triad/core";
+
+type AliasMut<T> = Mut<T>;
+type AliasRef = Ref<Slice<i32>>;
+type AliasRo<T> = Readonly<T>;
+type AliasRoArr = readonly i32[];
+interface SubOfRo extends Readonly<{ a: i32 }> {
+  b: i32;
+}
+
+export function sig(
+  p0: AliasMut<Vec<i32>>,
+  p1: AliasRef,
+  p2: AliasRo<{ a: i32 }>,
+  p3: AliasRoArr,
+  p4: ReadonlyMap<string, i32>,
+  p5: SubOfRo,
+  p6: Readonly<{ a: i32 }> | undefined,
+  p7: Vec<i32>,
+): void {
+  void p0; void p1; void p2; void p3; void p4; void p5; void p6; void p7;
+}
+`,
+      "utf8",
+    );
+    const cfg = writeTsConfig(dir, ["meta.ts"]);
+    const session = createTsSession();
+    try {
+      const opened = session.openForFiles([file], cfg);
+      const host = opened.hostsByFile.get(file)!;
+      const sf = host.getSourceFile(file)!;
+      const fn = sf.statements.find(
+        (s) => s.kind === SyntaxKind.FunctionDeclaration,
+      ) as ts.FunctionDeclaration;
+      const metas = fn.parameters.map((p) => {
+        const r = resolveGenDescFromTypeNode(host, p.type!, { allowBorrow: true });
+        expect(r.ok).toBe(true);
+        return r.ok ? { borrowMode: r.borrowMode, topReadonly: r.topReadonly } : undefined;
+      });
+      expect(metas).toEqual([
+        { borrowMode: "mut", topReadonly: undefined },
+        { borrowMode: "ref", topReadonly: undefined },
+        { borrowMode: undefined, topReadonly: true },
+        { borrowMode: undefined, topReadonly: true },
+        { borrowMode: undefined, topReadonly: true },
+        { borrowMode: undefined, topReadonly: undefined },
+        { borrowMode: undefined, topReadonly: undefined },
+        { borrowMode: undefined, topReadonly: undefined },
+      ]);
+    } finally {
+      session.close();
+    }
   });
 });

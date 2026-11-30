@@ -2,11 +2,13 @@
 // Module boundary: must never import test-runner|emit-c-|native|wasm|overlay|ir-lower|node:fs|node:module|node:os.
 import {
   FUNCTION_LIKE_SCOPE_KINDS,
+  TYPE_ONLY_NODE_KINDS,
   borrowModeFromTypeNode,
   isTopLevelCoreExport,
   nonThisParams,
   rangeOfNode,
   unwrapParens,
+  unwrapTransparentExpr,
 } from "./ast-utils.ts";
 import type { IrMutantSpec, IrRange } from "./ir.ts";
 import {
@@ -51,7 +53,7 @@ export type MutBinRewrite =
       readonly directBranch: boolean;
     };
 
-export interface ManagedMutationPlan {
+interface ManagedMutationPlan {
   readonly needsMut: boolean;
   readonly mutTargetBlocks: ReadonlyMap<ts.Block, { readonly id: number; readonly watchRequires: boolean }>;
   readonly mutStepBlocks: ReadonlySet<ts.Block>;
@@ -73,38 +75,9 @@ export const LOOP_KINDS = new Set<SyntaxKind>([
 ]);
 
 export const JS_TYPE_ONLY_KINDS = new Set<SyntaxKind>([
-  SyntaxKind.TypeReference,
-  SyntaxKind.FunctionType,
-  SyntaxKind.ConstructorType,
-  SyntaxKind.TypeQuery,
-  SyntaxKind.TypeLiteral,
-  SyntaxKind.ArrayType,
-  SyntaxKind.TupleType,
-  SyntaxKind.OptionalType,
-  SyntaxKind.RestType,
-  SyntaxKind.UnionType,
-  SyntaxKind.IntersectionType,
-  SyntaxKind.ConditionalType,
-  SyntaxKind.InferType,
-  SyntaxKind.ParenthesizedType,
+  ...TYPE_ONLY_NODE_KINDS,
   SyntaxKind.ThisType,
-  SyntaxKind.TypeOperator,
-  SyntaxKind.IndexedAccessType,
-  SyntaxKind.MappedType,
-  SyntaxKind.LiteralType,
-  SyntaxKind.NamedTupleMember,
-  SyntaxKind.TemplateLiteralType,
-  SyntaxKind.ImportType,
-  SyntaxKind.TypePredicate,
   SyntaxKind.ExpressionWithTypeArguments,
-  SyntaxKind.TypeParameter,
-  SyntaxKind.PropertySignature,
-  SyntaxKind.MethodSignature,
-  SyntaxKind.CallSignature,
-  SyntaxKind.ConstructSignature,
-  SyntaxKind.IndexSignature,
-  SyntaxKind.TypeAliasDeclaration,
-  SyntaxKind.InterfaceDeclaration,
   SyntaxKind.Decorator,
 ]);
 
@@ -112,10 +85,28 @@ export function hasSpreadArg(call: ts.CallExpression): boolean {
   return call.arguments.some((a) => a.kind === SyntaxKind.SpreadElement);
 }
 
+export function skipLeadingDirectives(stmts: readonly ts.Statement[]): number {
+  let i = 0;
+  while (
+    i < stmts.length &&
+    stmts[i]!.kind === SyntaxKind.ExpressionStatement &&
+    (stmts[i] as ts.ExpressionStatement).expression.kind === SyntaxKind.StringLiteral
+  ) {
+    i++;
+  }
+  return i;
+}
+
 const JS_ARITH_BIN_OPS = new Map<SyntaxKind, { readonly op: string; readonly helper: string }>([
   [SyntaxKind.PlusToken, { op: "+ -> -", helper: "add" }],
   [SyntaxKind.MinusToken, { op: "- -> +", helper: "sub" }],
   [SyntaxKind.AsteriskToken, { op: "* -> +", helper: "mul" }],
+]);
+
+const JS_COMPOUND_ARITH_OPS = new Map<SyntaxKind, { readonly op: string; readonly helper: string }>([
+  [SyntaxKind.PlusEqualsToken, { op: "+ -> -", helper: "add" }],
+  [SyntaxKind.MinusEqualsToken, { op: "- -> +", helper: "sub" }],
+  [SyntaxKind.AsteriskEqualsToken, { op: "* -> +", helper: "mul" }],
 ]);
 
 const JS_CMP_BIN_OPS = new Map<SyntaxKind, { readonly op: string; readonly helper: string }>([
@@ -127,22 +118,12 @@ const JS_CMP_BIN_OPS = new Map<SyntaxKind, { readonly op: string; readonly helpe
   [SyntaxKind.ExclamationEqualsEqualsToken, { op: "!== -> ===", helper: "ne" }],
 ]);
 
-function isPureNumericJsType(t: Type | undefined): boolean {
+function isPureFlagJsType(t: Type | undefined, flag: TypeFlags): boolean {
   if (!t) return false;
-  if ((t.flags & TypeFlags.NumberLike) !== 0) return true;
+  if ((t.flags & flag) !== 0) return true;
   if (t.isUnionType()) {
     const parts = t.getTypes() ?? [];
-    return parts.length > 0 && parts.every((p) => isPureNumericJsType(p));
-  }
-  return false;
-}
-
-function isPureBigIntJsType(t: Type | undefined): boolean {
-  if (!t) return false;
-  if ((t.flags & TypeFlags.BigIntLike) !== 0) return true;
-  if (t.isUnionType()) {
-    const parts = t.getTypes() ?? [];
-    return parts.length > 0 && parts.every((p) => isPureBigIntJsType(p));
+    return parts.length > 0 && parts.every((p) => isPureFlagJsType(p, flag));
   }
   return false;
 }
@@ -267,19 +248,6 @@ function containsAwaitYieldSuperOrArgs(node: Node): boolean {
   };
   walk(node);
   return found;
-}
-
-function unwrapDirectLitTarget(node: Node): Node {
-  let cur = unwrapParens(node);
-  while (
-    cur.kind === SyntaxKind.AsExpression ||
-    cur.kind === SyntaxKind.SatisfiesExpression ||
-    cur.kind === SyntaxKind.TypeAssertionExpression ||
-    cur.kind === SyntaxKind.NonNullExpression
-  ) {
-    cur = unwrapParens((cur as ts.AsExpression).expression);
-  }
-  return cur;
 }
 
 // shortcut: non-recursive direct tag check (`s.kind === "a"` / `!(s.kind === "a")`); alias consts and nested compound guards rely on expression-level type checks rather than alias/recursive tracking.
@@ -435,15 +403,7 @@ export function collectManagedMutationPlan(params: {
         let hasLeadReq = false;
         if (target.watchRequires) {
           const stmts = body.statements;
-          let k = 0;
-          while (
-            k < stmts.length &&
-            stmts[k]!.kind === SyntaxKind.ExpressionStatement &&
-            (stmts[k] as ts.ExpressionStatement).expression.kind === SyntaxKind.StringLiteral
-          ) {
-            k++;
-          }
-          for (; k < stmts.length; k++) {
+          for (let k = skipLeadingDirectives(stmts); k < stmts.length; k++) {
             const hit = getDirectCoreStmt(stmts[k]!);
             if (hit?.kind === "requires" && hit.call.arguments.length === 1 && !hasSpreadArg(hit.call)) {
               watchedRequiresCalls.set(hit.call, target.id);
@@ -570,7 +530,7 @@ export function collectManagedMutationPlan(params: {
 
       if (n.kind === SyntaxKind.CaseClause) {
         const cc = n as ts.CaseClause;
-        skippedLitNodes.add(unwrapDirectLitTarget(cc.expression));
+        skippedLitNodes.add(unwrapTransparentExpr(cc.expression));
         for (const st of cc.statements) visit(st);
         return;
       }
@@ -620,7 +580,7 @@ export function collectManagedMutationPlan(params: {
                     ? (recv as ts.PropertyAccessExpression).name.text
                     : "";
               if (recvName === "Vec" || recvName === "Pool" || recvName === "Ring") {
-                skippedLitNodes.add(unwrapDirectLitTarget(call.arguments[0]!));
+                skippedLitNodes.add(unwrapTransparentExpr(call.arguments[0]!));
               }
             }
           }
@@ -632,7 +592,7 @@ export function collectManagedMutationPlan(params: {
 
       if (n.kind === SyntaxKind.WhileStatement || n.kind === SyntaxKind.DoStatement) {
         const lp = n as ts.WhileStatement | ts.DoStatement;
-        const unwrapped = unwrapDirectLitTarget(lp.expression);
+        const unwrapped = unwrapTransparentExpr(lp.expression);
         if (unwrapped.kind === SyntaxKind.TrueKeyword) {
           skippedLitNodes.add(unwrapped);
         }
@@ -782,56 +742,26 @@ export function collectManagedMutationPlan(params: {
         const bin = n as ts.BinaryExpression;
         const op = bin.operatorToken.kind;
         const arith = JS_ARITH_BIN_OPS.get(op);
-        if (arith) {
-          if (op === SyntaxKind.PlusToken) {
+        const compoundArith =
+          !arith && unwrapParens(bin.left).kind === SyntaxKind.Identifier
+            ? JS_COMPOUND_ARITH_OPS.get(op)
+            : undefined;
+        const arithInfo = arith ?? compoundArith;
+        if (arithInfo) {
+          const isPlus = op === SyntaxKind.PlusToken || op === SyntaxKind.PlusEqualsToken;
+          if (isPlus) {
             qType(bin.left);
             qType(bin.right);
-            rawCands.push({
-              kind: "arith",
-              target,
-              bin,
-              op: arith.op,
-              helper: arith.helper,
-              checkNumPair: [bin.left, bin.right],
-            });
-          } else {
-            rawCands.push({ kind: "arith", target, bin, op: arith.op, helper: arith.helper });
           }
-        } else if (
-          (op === SyntaxKind.PlusEqualsToken ||
-            op === SyntaxKind.MinusEqualsToken ||
-            op === SyntaxKind.AsteriskEqualsToken) &&
-          unwrapParens(bin.left).kind === SyntaxKind.Identifier
-        ) {
-          const ident = (unwrapParens(bin.left) as ts.Identifier).text;
-          const info =
-            op === SyntaxKind.PlusEqualsToken
-              ? { op: "+ -> -", helper: "add" }
-              : op === SyntaxKind.MinusEqualsToken
-                ? { op: "- -> +", helper: "sub" }
-                : { op: "* -> +", helper: "mul" };
-          if (op === SyntaxKind.PlusEqualsToken) {
-            qType(bin.left);
-            qType(bin.right);
-            rawCands.push({
-              kind: "arith",
-              target,
-              bin,
-              op: info.op,
-              helper: info.helper,
-              assignIdent: ident,
-              checkNumPair: [bin.left, bin.right],
-            });
-          } else {
-            rawCands.push({
-              kind: "arith",
-              target,
-              bin,
-              op: info.op,
-              helper: info.helper,
-              assignIdent: ident,
-            });
-          }
+          rawCands.push({
+            kind: "arith",
+            target,
+            bin,
+            op: arithInfo.op,
+            helper: arithInfo.helper,
+            ...(compoundArith ? { assignIdent: (unwrapParens(bin.left) as ts.Identifier).text } : {}),
+            ...(isPlus ? { checkNumPair: [bin.left, bin.right] as const } : {}),
+          });
         } else {
           const cmp = JS_CMP_BIN_OPS.get(op);
           if (cmp) {
@@ -877,6 +807,22 @@ export function collectManagedMutationPlan(params: {
         return;
       }
 
+      const tryPushNumLit = (mutNode: Node, litNode: ts.NumericLiteral | ts.BigIntLiteral): void => {
+        const isBig = litNode.kind === SyntaxKind.BigIntLiteral;
+        const rawStr = litNode.text.replace(/_/g, "");
+        if (!isBig && !Number.isFinite(Number(rawStr))) return;
+        const isZero = isBig ? BigInt(rawStr.slice(0, -1)) === 0n : Number(rawStr) === 0;
+        if (isZero || inForStepDepth === 0) {
+          rawCands.push({
+            kind: "lit",
+            target,
+            node: mutNode,
+            op: isZero ? "0 -> 1" : "num -> 0",
+            alt: isBig ? (isZero ? "1n" : "0n") : isZero ? "1" : "0",
+          });
+        }
+      };
+
       if (n.kind === SyntaxKind.PrefixUnaryExpression) {
         const pu = n as ts.PrefixUnaryExpression;
         if (
@@ -884,20 +830,7 @@ export function collectManagedMutationPlan(params: {
           (pu.operand.kind === SyntaxKind.NumericLiteral || pu.operand.kind === SyntaxKind.BigIntLiteral)
         ) {
           if (!skippedLitNodes.has(pu) && !skippedLitNodes.has(pu.operand)) {
-            const isBig = pu.operand.kind === SyntaxKind.BigIntLiteral;
-            const rawStr = (pu.operand as ts.NumericLiteral | ts.BigIntLiteral).text.replace(/_/g, "");
-            const isZero = isBig ? BigInt(rawStr.slice(0, -1)) === 0n : Number(rawStr) === 0;
-            if (isZero || inForStepDepth === 0) {
-              handledNegOperands.add(pu.operand);
-              rawCands.push({
-                kind: "lit",
-                target,
-                node: pu,
-                op: isZero ? "0 -> 1" : "num -> 0",
-                alt: isBig ? (isZero ? "1n" : "0n") : isZero ? "1" : "0",
-              });
-              return;
-            }
+            tryPushNumLit(pu, pu.operand as ts.NumericLiteral | ts.BigIntLiteral);
           }
           handledNegOperands.add(pu.operand);
           return;
@@ -909,21 +842,7 @@ export function collectManagedMutationPlan(params: {
         !handledNegOperands.has(n) &&
         !skippedLitNodes.has(n)
       ) {
-        const isBig = n.kind === SyntaxKind.BigIntLiteral;
-        const rawStr = (n as ts.NumericLiteral | ts.BigIntLiteral).text.replace(/_/g, "");
-        const isFiniteVal = isBig ? true : Number.isFinite(Number(rawStr));
-        if (isFiniteVal) {
-          const isZero = isBig ? BigInt(rawStr.slice(0, -1)) === 0n : Number(rawStr) === 0;
-          if (isZero || inForStepDepth === 0) {
-            rawCands.push({
-              kind: "lit",
-              target,
-              node: n,
-              op: isZero ? "0 -> 1" : "num -> 0",
-              alt: isBig ? (isZero ? "1n" : "0n") : isZero ? "1" : "0",
-            });
-          }
-        }
+        tryPushNumLit(n, n as ts.NumericLiteral | ts.BigIntLiteral);
         return;
       }
 
@@ -1003,8 +922,8 @@ export function collectManagedMutationPlan(params: {
           const lt = typeByNode.get(c.checkNumPair[0]);
           const rt = typeByNode.get(c.checkNumPair[1]);
           const ok =
-            (isPureNumericJsType(lt) && isPureNumericJsType(rt)) ||
-            (isPureBigIntJsType(lt) && isPureBigIntJsType(rt));
+            (isPureFlagJsType(lt, TypeFlags.NumberLike) && isPureFlagJsType(rt, TypeFlags.NumberLike)) ||
+            (isPureFlagJsType(lt, TypeFlags.BigIntLike) && isPureFlagJsType(rt, TypeFlags.BigIntLike));
           if (!ok) break;
         }
         const id = addManagedMutant(c.target, c.op, rangeOfNode(sf, c.bin));

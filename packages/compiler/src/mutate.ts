@@ -6,20 +6,13 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import type { GenDesc, GenNumType, GenRecField } from "@triad/core/internal";
+import type { GenDesc } from "@triad/core/internal";
 import { unwrapParens, isAsyncFn } from "./ast-utils.ts";
-import {
-  bindLazyTypeParams,
-  extractTypeAliasOrInterfaces,
-  resolveTypeRefTargetSymbol,
-  unwrapParenTypeNode,
-  type BoundTypeNodeArg,
-} from "./ast-type-resolve.ts";
 import { fingerprintCIncludes, mergeWriteJsonCacheAtomic, readJsonCache } from "./build-cache.ts";
 import { sanitizeCflags } from "./cdecl.ts";
 import { dedupeDiagnostics, type Diagnostic, type Range } from "./diagnostics.ts";
 import type { IrMutantSpec } from "./emit-c-core.ts";
-import { isMaterializableHandleType } from "./emit-c-handles.ts";
+import { isManagedCallableFn } from "./emit-c-handles.ts";
 import { emitNodeAddonC } from "./emit-c-napi.ts";
 import { type EmitManagedMutateTarget } from "./emit-managed.ts";
 import {
@@ -30,7 +23,7 @@ import {
   resolveCompilerSiblingEntry,
   transpileIfNodeModulesTs,
 } from "./exec-bridge.ts";
-import { resolveGenDescFromTypeNode } from "./gendesc.ts";
+import { resolveGenDescFromTypeNode, strictTypeToGenDesc } from "./gendesc.ts";
 import { pkgConfigCflags } from "./headercheck.ts";
 import type { IrFn, IrRange } from "./ir.ts";
 import { collectDirectCalledFnNames } from "./ir-walk.ts";
@@ -51,13 +44,11 @@ import {
 } from "./strict-context.ts";
 import {
   canonicalStrictTypeKey,
-  hasRawPtrStrictType,
-  isCopyStrictType,
   isOwnedStrictType,
-  vecT,
   type StrictType,
 } from "./strict-types.ts";
 import {
+  collectForAllNativeTypes,
   collectLocalTsGraph,
   emitTempManagedGraph,
   resolveLocalSpecifier,
@@ -247,114 +238,6 @@ interface MutateCacheEntry {
 
 type MutateCacheStore = Record<string, MutateCacheEntry>;
 
-// ---- StrictType -> GenDesc conversion for `strict`/`rt` witness search ----
-
-function strictTypeToGenDesc(
-  ty: StrictType,
-  nativeTypes: Map<string, StrictType>,
-  allowBorrow = true,
-): GenDesc | undefined {
-  switch (ty.k) {
-    case "num":
-      return { k: "num", t: ty.name as GenNumType };
-    case "bool":
-      return { k: "bool" };
-    case "undefined":
-    case "void":
-      return { k: "undef" };
-    case "strLit":
-      return { k: "lit", v: [ty.value] };
-    case "strLitUnion":
-      return { k: "lit", v: [...ty.values] };
-    case "option": {
-      const inner = strictTypeToGenDesc(ty.inner, nativeTypes, false);
-      if (!inner) return undefined;
-      return { k: "opt", nullish: "undefined", of: inner };
-    }
-    case "result": {
-      const branches: GenDesc[] = [];
-      if (ty.ok.k !== "never") {
-        const ok = strictTypeToGenDesc(ty.ok, nativeTypes, false);
-        if (!ok) return undefined;
-        branches.push({ k: "rec", f: [{ n: "kind", d: { k: "lit", v: ["ok"] } }, { n: "value", d: ok }] });
-      }
-      if (ty.err.k !== "never") {
-        const err = strictTypeToGenDesc(ty.err, nativeTypes, false);
-        if (!err) return undefined;
-        branches.push({ k: "rec", f: [{ n: "kind", d: { k: "lit", v: ["err"] } }, { n: "error", d: err }] });
-      }
-      if (branches.length === 0) return undefined;
-      return branches.length === 1 ? branches[0]! : { k: "union", m: branches };
-    }
-    case "taggedUnion": {
-      const variants: GenDesc[] = [];
-      for (const v of ty.variants) {
-        const fields: GenRecField[] = [];
-        for (const f of v.fields) {
-          const fd =
-            f.name === ty.discriminant
-              ? ({ k: "lit", v: [v.tag] } as const)
-              : strictTypeToGenDesc(f.type, nativeTypes, false);
-          if (!fd) return undefined;
-          fields.push({ n: f.name, d: fd });
-        }
-        variants.push({ k: "rec", f: fields });
-      }
-      return variants.length > 0 ? { k: "union", m: variants } : undefined;
-    }
-    case "record": {
-      if (ty.ownedStruct) {
-        if (!isMaterializableHandleType(ty)) return undefined;
-        const fields: GenRecField[] = [];
-        for (const f of ty.fields) {
-          const fd = strictTypeToGenDesc(f.type, nativeTypes, false);
-          if (!fd) return undefined;
-          fields.push({ n: f.name, d: fd });
-        }
-        const key = canonicalStrictTypeKey(ty);
-        if (!nativeTypes.has(key)) nativeTypes.set(key, ty);
-        return { k: "ownedStruct", f: fields, nativeKey: key };
-      }
-      const fields: GenRecField[] = [];
-      for (const f of ty.fields) {
-        const fd = strictTypeToGenDesc(f.type, nativeTypes, false);
-        if (!fd) return undefined;
-        fields.push({ n: f.name, d: fd });
-      }
-      return { k: "rec", f: fields };
-    }
-    case "vec": {
-      if (!isCopyStrictType(ty.elem)) return undefined;
-      const elem = strictTypeToGenDesc(ty.elem, nativeTypes, false);
-      if (!elem) return undefined;
-      const key = canonicalStrictTypeKey(ty);
-      if (!nativeTypes.has(key)) nativeTypes.set(key, ty);
-      return { k: "vec", of: elem, nativeKey: key };
-    }
-    case "ref":
-    case "mut": {
-      if (!allowBorrow) return undefined;
-      if (ty.inner.k === "slice") {
-        const vt = vecT(ty.inner.elem);
-        const sKey = canonicalStrictTypeKey(ty.inner);
-        if (!nativeTypes.has(sKey)) nativeTypes.set(sKey, ty.inner);
-        return strictTypeToGenDesc(vt, nativeTypes, false);
-      }
-      return strictTypeToGenDesc(ty.inner, nativeTypes, false);
-    }
-    default:
-      return undefined;
-  }
-}
-
-function isManagedCallableIrFn(fn: IrFn): boolean {
-  return (
-    !(fn.layer === "rt" && fn.unsafe) &&
-    !hasRawPtrStrictType(fn.ret) &&
-    fn.params.every((p) => !hasRawPtrStrictType(p.ty))
-  );
-}
-
 // ---- Managed Parameter Mutability / Ownership Inspection ----
 
 function descContainsNativeHandle(d: GenDesc): boolean {
@@ -394,70 +277,6 @@ function descHasMutableContainer(d: GenDesc): boolean {
     default:
       return false;
   }
-}
-
-function inspectManagedParamWriteback(
-  host: TsProjectHost,
-  typeNode: ts.TypeNode,
-  desc: GenDesc,
-  seen = new Set<ts.TypeNode>(),
-  tparams: ReadonlyMap<string, BoundTypeNodeArg> = new Map(),
-): {
-  readonly isMutWriteback: boolean;
-  readonly isMovedByValue: boolean;
-} {
-  const cur = unwrapParenTypeNode(typeNode);
-  if (seen.has(cur)) {
-    return { isMutWriteback: false, isMovedByValue: false };
-  }
-  seen.add(cur);
-  const hasNative = descContainsNativeHandle(desc);
-  if (cur.kind === SyntaxKind.TypeOperator && (cur as ts.TypeOperatorNode).operator === SyntaxKind.ReadonlyKeyword) {
-    return { isMutWriteback: false, isMovedByValue: hasNative };
-  }
-  if (cur.kind === SyntaxKind.TypeReference) {
-    const tr = cur as ts.TypeReferenceNode;
-    if (tr.typeName.kind === SyntaxKind.Identifier) {
-      const bound = tparams.get((tr.typeName as ts.Identifier).text);
-      if (bound) {
-        return inspectManagedParamWriteback(host, bound.node, desc, seen, bound.tparams);
-      }
-    }
-    const sym = resolveTypeRefTargetSymbol(host, tr.typeName);
-    const name =
-      sym?.name ??
-      (tr.typeName.kind === SyntaxKind.Identifier
-        ? (tr.typeName as ts.Identifier).text
-        : tr.typeName.kind === SyntaxKind.QualifiedName
-          ? (tr.typeName as ts.QualifiedName).right.text
-          : "");
-    const isCoreSym = sym?.declarations.some((d) => host.isTriadCorePath(d.path)) ?? false;
-    const isStdSym = sym ? host.isPureDefaultLibrarySymbol(sym) : false;
-    if (name === "Mut" && (isCoreSym || !sym)) return { isMutWriteback: true, isMovedByValue: false };
-    if (name === "Ref" && (isCoreSym || !sym)) return { isMutWriteback: false, isMovedByValue: false };
-    if (
-      (name === "ReadonlyArray" || name === "ReadonlyMap" || name === "ReadonlySet" || name === "Readonly") &&
-      (isStdSym || !sym)
-    ) {
-      return { isMutWriteback: false, isMovedByValue: hasNative };
-    }
-    if (sym) {
-      const { aliasDecl } = extractTypeAliasOrInterfaces(sym);
-      if (aliasDecl?.type) {
-        const bound = bindLazyTypeParams(sym.id, aliasDecl.typeParameters ?? [], tr.typeArguments, tparams, []);
-        if (bound.ok) {
-          return inspectManagedParamWriteback(host, aliasDecl.type, desc, seen, bound.bound);
-        }
-      }
-    }
-  }
-  if (hasNative) {
-    return { isMutWriteback: false, isMovedByValue: true };
-  }
-  if (descHasMutableContainer(desc)) {
-    return { isMutWriteback: true, isMovedByValue: false };
-  }
-  return { isMutWriteback: false, isMovedByValue: false };
 }
 
 // ---- Transitive Call Graph & Cache Key Helpers ----
@@ -567,22 +386,13 @@ function discoverMutateTargets(params: {
   const targetIrFnIds = new Map<string, number>();
   const managedTargetsByFile = new Map<string, Map<Node, EmitManagedMutateTarget>>();
   const witnessExportsByFile = new Map<string, Map<string, string>>();
-  const extraNativeByKey = new Map<string, StrictType>();
-
-  for (const f of graphFiles) {
-    const absF = resolve(f);
-    const realF = safeRealpath(absF);
-    const includeFileTests = all ? !canonicalSkip.has(realF) : f === absEntry;
-    const calls = checked.forAllCallsByFile.get(absF);
-    if (!calls) continue;
-    for (const info of calls.values()) {
-      if (!includeFileTests && info.inTopLevelTest) continue;
-      for (const nt of info.nativeTypes) {
-        const k = canonicalStrictTypeKey(nt);
-        if (!extraNativeByKey.has(k)) extraNativeByKey.set(k, nt);
-      }
-    }
-  }
+  const extraNativeByKey = collectForAllNativeTypes(
+    graphFiles,
+    checked.forAllCallsByFile,
+    all,
+    absEntry,
+    canonicalSkip,
+  );
 
   const strictDeclByKey = new Map<string, StrictDeclEntry>();
   const instantiatedIrNames = new Set<string>(ir.fns.map((fn) => `${fn.file}::${fn.sourceName}`));
@@ -664,9 +474,15 @@ function discoverMutateTargets(params: {
               }
               descs.push(res.desc);
               localNatives.push(...res.nativeTypes);
-              const info = inspectManagedParamWriteback(host, p.type, res.desc);
-              isMutWb.push(info.isMutWriteback);
-              isMoved.push(info.isMovedByValue);
+              const hasNative = descContainsNativeHandle(res.desc);
+              isMutWb.push(
+                res.borrowMode === "mut"
+                  ? true
+                  : res.borrowMode === "ref" || res.topReadonly || hasNative
+                    ? false
+                    : descHasMutableContainer(res.desc),
+              );
+              isMoved.push(res.borrowMode === undefined && hasNative);
             }
             if (allOk) {
               for (const nt of localNatives) {
@@ -768,7 +584,7 @@ function discoverMutateTargets(params: {
     targetIrFnIds.set(irFn.name, id);
     const declEntry = strictDeclByKey.get(`${irFn.file}::${irFn.sourceName}`);
     let witness: WitnessPlan | undefined;
-    if (declEntry?.deterministic && isManagedCallableIrFn(irFn)) {
+    if (declEntry?.deterministic && isManagedCallableFn(irFn)) {
       const descs: GenDesc[] = [];
       const isMutWb: boolean[] = [];
       const isMoved: boolean[] = [];
@@ -1628,49 +1444,35 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
           reachedMutants: new Set<number>(t.reachedMutants),
         }));
 
+        const pushList = <K, V>(map: Map<K, V[]>, key: K, val: V): void => {
+          let list = map.get(key);
+          if (!list) {
+            list = [];
+            map.set(key, list);
+          }
+          list.push(val);
+        };
         const mutantsByFnId = new Map<number, IrMutantSpec[]>();
         const fnIdByMutantId = new Map<number, number>();
         for (const m of allMutants) {
           fnIdByMutantId.set(m.id, m.fnId);
-          let list = mutantsByFnId.get(m.fnId);
-          if (!list) {
-            list = [];
-            mutantsByFnId.set(m.fnId, list);
-          }
-          list.push(m);
+          pushList(mutantsByFnId, m.fnId, m);
         }
 
         const testsByFnId = new Map<number, BaselineTest[]>();
         const testsByMutantId = new Map<number, BaselineTest[]>();
         const sortedBaselineTests = [...baselineTests].sort((a, b) => a.durationMs - b.durationMs);
         for (const bt of sortedBaselineTests) {
-          for (const fnId of bt.reachedFns) {
-            let list = testsByFnId.get(fnId);
-            if (!list) {
-              list = [];
-              testsByFnId.set(fnId, list);
-            }
-            list.push(bt);
-          }
+          for (const fnId of bt.reachedFns) pushList(testsByFnId, fnId, bt);
           let extraFnIds: Set<number> | undefined;
           for (const mid of bt.reachedMutants) {
-            let mList = testsByMutantId.get(mid);
-            if (!mList) {
-              mList = [];
-              testsByMutantId.set(mid, mList);
-            }
-            mList.push(bt);
+            pushList(testsByMutantId, mid, bt);
             const mFnId = fnIdByMutantId.get(mid);
             if (mFnId !== undefined && !bt.reachedFns.has(mFnId)) {
               if (!extraFnIds) extraFnIds = new Set<number>();
               if (!extraFnIds.has(mFnId)) {
                 extraFnIds.add(mFnId);
-                let list = testsByFnId.get(mFnId);
-                if (!list) {
-                  list = [];
-                  testsByFnId.set(mFnId, list);
-                }
-                list.push(bt);
+                pushList(testsByFnId, mFnId, bt);
               }
             }
           }

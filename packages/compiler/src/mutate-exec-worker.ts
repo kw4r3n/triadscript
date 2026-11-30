@@ -10,16 +10,17 @@ import type {
 } from "@triad/core/internal";
 import type { AllocBudgetPrev, MutReachedSnapshot } from "./native.ts";
 import type { StrictType } from "./strict-types.ts";
+import { createWorkerAllocHooks, loadModulesCapturing } from "./test-exec-worker.ts";
 
-export type MutateWorkerStatus = "killed" | "survived" | "timeout";
+type MutateWorkerStatus = "killed" | "survived" | "timeout";
 
-export interface MutateWorkerWitness {
+interface MutateWorkerWitness {
   readonly args: unknown[];
   readonly base: string;
   readonly mutant: string;
 }
 
-export interface MutateWorkerBaselineFailure {
+interface MutateWorkerBaselineFailure {
   readonly test: string;
   readonly file?: string;
   readonly message: string;
@@ -56,7 +57,7 @@ export interface MutateWorkerInit {
   readonly timeoutMs?: number;
 }
 
-export interface MutateWorkerBaselineTest {
+interface MutateWorkerBaselineTest {
   readonly index: number;
   readonly name: string;
   readonly file?: string;
@@ -67,13 +68,13 @@ export interface MutateWorkerBaselineTest {
   readonly reachedMutants: readonly number[];
 }
 
-export interface MutateWorkerReachingTest {
+interface MutateWorkerReachingTest {
   readonly index: number;
   readonly durationMs: number;
   readonly steps: number;
 }
 
-export interface MutateWorkerMutantTask {
+interface MutateWorkerMutantTask {
   readonly id: number;
   readonly isDeleteStmt: boolean;
   readonly reaching: readonly MutateWorkerReachingTest[];
@@ -86,7 +87,7 @@ export interface MutateWorkerTargetTask {
   readonly mutants: readonly MutateWorkerMutantTask[];
 }
 
-export interface MutateWorkerMutantEntry {
+interface MutateWorkerMutantEntry {
   readonly status: MutateWorkerStatus;
   readonly killedBy?: string;
   readonly deadCode?: true;
@@ -385,44 +386,29 @@ async function executeMutateWorker(
     coreInternalMod.clearTests();
     mutMod.arm(0, 0, false, -1);
     nativeMod?.mutArm(0, 0, false, -1);
-    try {
-      const rejected = await coreInternalMod.capturing(async () => {
-        const entryMod = (await import(init.entryUrl)) as Record<string, unknown>;
-        importedModByCanon.set(init.entryReal, entryMod);
-        for (const gm of init.graphModules) {
-          if (importedModByCanon.has(gm.canon)) continue;
-          if (init.all || witnessExportFiles.has(gm.canon)) {
-            importedModByCanon.set(gm.canon, (await import(gm.url)) as Record<string, unknown>);
-          }
+    const loaded = await loadModulesCapturing(coreInternalMod.capturing, coreMod.asTrap, async () => {
+      const entryMod = (await import(init.entryUrl)) as Record<string, unknown>;
+      importedModByCanon.set(init.entryReal, entryMod);
+      for (const gm of init.graphModules) {
+        if (importedModByCanon.has(gm.canon)) continue;
+        if (init.all || witnessExportFiles.has(gm.canon)) {
+          importedModByCanon.set(gm.canon, (await import(gm.url)) as Record<string, unknown>);
         }
-      });
-      if (rejected.length > 0) {
-        const nonTrap = rejected.find((r) => coreMod.asTrap(r) === undefined);
-        if (nonTrap !== undefined) throw nonTrap;
-        if (rejected.length === 1) throw rejected[0];
-        const firstTrap = coreMod.asTrap(rejected[0])!;
-        const extra = rejected.length - 1;
-        return {
-          kind: "baseline-failure",
-          baselineFailure: {
-            test: "<module>",
-            file: init.entryFile,
-            message: `${firstTrap.message} (+${extra} more unhandled rejection${extra === 1 ? "" : "s"})`,
-            trap: firstTrap.code,
-          },
-          skippedTests: [],
-        };
       }
-    } catch (x) {
-      const tr = coreMod.asTrap(x);
-      const msg = tr ? tr.message : x instanceof Error ? x.message : String(x);
+    });
+    if (!loaded.ok) {
+      const msg = loaded.trapped
+        ? `${loaded.trapped.message}${loaded.suffix}`
+        : loaded.error instanceof Error
+          ? loaded.error.message
+          : String(loaded.error);
       return {
         kind: "baseline-failure",
         baselineFailure: {
           test: "<module>",
           file: init.entryFile,
           message: msg,
-          ...(tr ? { trap: tr.code } : {}),
+          ...(loaded.trapped ? { trap: loaded.trapped.code } : {}),
         },
         skippedTests: [],
       };
@@ -430,25 +416,10 @@ async function executeMutateWorker(
 
     const registeredTests: readonly RegisteredTest[] = coreInternalMod.getRegisteredTests();
 
-    const makeTestAllocHooks = (): TestAllocHooks => {
-      const budgetCtrl = nativeMod
-        ? coreInternalMod.createAllocBudgetController(
-            () => nativeMod.allocStats(),
-            (live, total, forbid) => nativeMod.setAllocBudget(live, total, forbid),
-          )
-        : undefined;
-      return {
-        allocStats: nativeMod
-          ? () => nativeMod.allocStats()
-          : () => ({
-              liveAllocs: 0,
-              liveBytes: 0,
-              peakBytes: 0,
-              totalAllocs: 0,
-              totalAllocBytes: 0,
-              totalReallocs: 0,
-            }),
-        withAllocBudget: budgetCtrl ? budgetCtrl.withAllocBudget : (_o, fn) => fn(),
+    const makeTestAllocHooks = (): TestAllocHooks =>
+      createWorkerAllocHooks({
+        createAllocBudgetController: coreInternalMod.createAllocBudgetController,
+        ...(nativeMod ? { native: nativeMod } : {}),
         ffi: (): Ffi => {
           throw new MutateSkippedTest("ffi");
         },
@@ -456,10 +427,7 @@ async function executeMutateWorker(
           throw new MutateSkippedTest("spawn");
         },
         checkTrapBus: () => nativeMod?.checkTrapBus(),
-        ...(nativeMod ? { materializeNative: nativeMod.materializeNative } : {}),
-        ...(nativeMod ? { disposeIfOwned: nativeMod.disposeIfOwned } : {}),
-      };
-    };
+      });
 
     // ---- Phase 1: Baseline ----
     const baselineTests: MutateWorkerBaselineTest[] = [];

@@ -16,35 +16,27 @@ import {
   safeRealpath,
 } from "./ts-host.ts";
 
-const TEST_BRIDGE_EXPORTS: readonly [string, string][] = [
-  ["checkSliceOverlap", "triad.checkSliceOverlap"],
-  ["liveAllocs", "triad.liveAllocs"],
-  ["liveManagedHandles", "triad.liveManagedHandles"],
-  ["allocStats", "triad.allocStats"],
-  ["allocLeakSites", "triad.allocLeakSites"],
-  ["setAllocBudget", "triad.setAllocBudget"],
-  ["consumeOwnedStruct", "triad.consumeOwnedStruct"],
-  ["packHandle", "triad.packHandle"],
-  ["unpackHandle", "triad.unpackHandle"],
-  ["reclaimRingToken", "triad.reclaimRingToken"],
-  ["rtKernel", "triad.rtKernel"],
-  ["materializeNative", "triad.materializeNative"],
-  ["disposeIfOwned", "triad.disposeIfOwned"],
+const SHARED_BRIDGE_EXPORTS: readonly string[] = [
+  "checkSliceOverlap",
+  "liveAllocs",
+  "liveManagedHandles",
+  "allocStats",
+  "setAllocBudget",
+  "consumeOwnedStruct",
+  "rtKernel",
+  "materializeNative",
+  "disposeIfOwned",
 ];
 
-const MUTATE_BRIDGE_EXPORTS: readonly [string, string][] = [
-  ["checkSliceOverlap", "triad.checkSliceOverlap"],
-  ["liveAllocs", "triad.liveAllocs"],
-  ["liveManagedHandles", "triad.liveManagedHandles"],
-  ["allocStats", "triad.allocStats"],
-  ["setAllocBudget", "triad.setAllocBudget"],
-  ["consumeOwnedStruct", "triad.consumeOwnedStruct"],
-  ["rtKernel", "triad.rtKernel"],
-  ["materializeNative", "triad.materializeNative"],
-  ["disposeIfOwned", "triad.disposeIfOwned"],
+const TEST_BRIDGE_EXPORTS: readonly string[] = [
+  ...SHARED_BRIDGE_EXPORTS,
+  "allocLeakSites",
+  "packHandle",
+  "unpackHandle",
+  "reclaimRingToken",
 ];
 
-export type TempNativeBridgeOptions =
+type TempNativeBridgeOptions =
   | {
       readonly kind: "c";
       readonly coreUrl: string;
@@ -69,6 +61,14 @@ export type TempNativeBridgeOptions =
       readonly addonPath: string;
     };
 
+const HOST_ONLY_TRAP_BUS_LINES: readonly string[] = [
+  "export const checkNativeTrapBus = () => {};",
+  "export const checkTrapBus = () => { if (__hostTrapChecker) __hostTrapChecker(); };",
+  "export const trapBusPtr = 0n;",
+  "export const retainTrapBus = () => 0n;",
+  "export const releaseTrapBus = () => {};",
+];
+
 /** Renders the per-temp-run `__triad_native.mjs` bridge for `test-runner` (C/Wasm/JS-host) or `mutate` (C). */
 export function renderTempNativeBridgeModule(opts: TempNativeBridgeOptions): string {
   if (opts.kind === "js-host") {
@@ -76,11 +76,7 @@ export function renderTempNativeBridgeModule(opts: TempNativeBridgeOptions): str
       "export const inst = undefined;",
       "let __hostTrapChecker = null;",
       "export const setHostTrapChecker = (fn) => { __hostTrapChecker = fn; };",
-      "export const checkNativeTrapBus = () => {};",
-      "export const checkTrapBus = () => { if (__hostTrapChecker) __hostTrapChecker(); };",
-      "export const trapBusPtr = 0n;",
-      "export const retainTrapBus = () => 0n;",
-      "export const releaseTrapBus = () => {};",
+      ...HOST_ONLY_TRAP_BUS_LINES,
       "export const afterAwait = (v) => { checkTrapBus(); return v; };",
       "",
     ].join("\n");
@@ -114,8 +110,8 @@ export function renderTempNativeBridgeModule(opts: TempNativeBridgeOptions): str
       "export const inst = new Proxy({}, {",
       "  get(_t, prop) { return __cur[prop]; },",
       "});",
-      ...MUTATE_BRIDGE_EXPORTS.map(
-        ([name, sym]) => `export const ${name} = (...a) => __cur[Symbol.for(${JSON.stringify(sym)})](...a);`,
+      ...SHARED_BRIDGE_EXPORTS.map(
+        (name) => `export const ${name} = (...a) => __cur[Symbol.for(${JSON.stringify(`triad.${name}`)})](...a);`,
       ),
       "export const run = (fn, ...args) => fn(...args);",
       'const checkNativeTrapBus = () => __cur[Symbol.for("triad.checkTrapBus")]?.();',
@@ -159,19 +155,13 @@ export function renderTempNativeBridgeModule(opts: TempNativeBridgeOptions): str
           'export const retainTrapBus = inst[Symbol.for("triad.retainTrapBus")];',
           'export const releaseTrapBus = inst[Symbol.for("triad.releaseTrapBus")];',
         ]
-      : [
-          "export const checkNativeTrapBus = () => {};",
-          "export const checkTrapBus = () => { if (__hostTrapChecker) __hostTrapChecker(); };",
-          "export const trapBusPtr = 0n;",
-          "export const retainTrapBus = () => 0n;",
-          "export const releaseTrapBus = () => {};",
-        ];
+      : HOST_ONLY_TRAP_BUS_LINES;
 
   return [
     ...headLines,
     "registerActiveNativeInstance(inst);",
     ...TEST_BRIDGE_EXPORTS.map(
-      ([name, sym]) => `export const ${name} = inst[Symbol.for(${JSON.stringify(sym)})];`,
+      (name) => `export const ${name} = inst[Symbol.for(${JSON.stringify(`triad.${name}`)})];`,
     ),
     "export const run = (fn, ...args) => fn(...args);",
     "let __hostTrapChecker = null;",
@@ -295,34 +285,21 @@ export function transpileIfNodeModulesTs(
   outFileName: string,
   platform: "node" | "neutral",
   tmpDir: string,
-  externalPaths?: Readonly<Record<string, string>>,
 ): string {
   if (!isTriadTsFile(entryPath) || !isInsideNodeModules(entryPath)) {
     return pathToFileURL(entryPath).href;
   }
-  const extKeys = externalPaths ? Object.keys(externalPaths) : [];
   const built = buildSync({
     entryPoints: [entryPath],
     bundle: true,
     format: "esm",
     target: "es2024",
     platform,
-    ...(extKeys.length > 0 ? { external: ["node:*", ...extKeys] } : {}),
     write: false,
     logLevel: "silent",
   });
-  let code = built.outputFiles[0]!.text;
-  if (externalPaths && extKeys.length > 0) {
-    code = code.replace(
-      /^((?:import|export)\b[^;"']*?\bfrom\s*|import\s*)(["'])([^"']+)\2/gm,
-      (full, prefix: string, quote: string, spec: string) => {
-        const mapped = externalPaths[spec];
-        return mapped !== undefined ? `${prefix}${quote}${mapped}${quote}` : full;
-      },
-    );
-  }
   const outPath = join(tmpDir, outFileName);
-  writeFileSync(outPath, code, "utf8");
+  writeFileSync(outPath, built.outputFiles[0]!.text, "utf8");
   return pathToFileURL(outPath).href;
 }
 
@@ -382,13 +359,12 @@ export async function bundleTempCoreSibling(
   return outPath;
 }
 
-export interface TempTriadModuleResolver {
+interface TempTriadModuleResolver {
   readonly coreUrl: string;
   readonly coreInternalUrl: string;
   readonly stdUrl: string;
   readonly stdNodeUrl: string;
   readonly resolveEntryUrl: (entryPath: string, hintName?: string, explicitOutName?: string) => string;
-  readonly resolveSpecifierUrl: (spec: string, fromDir: string) => string | undefined;
 }
 
 /**
@@ -524,24 +500,12 @@ export function createTempTriadModuleResolver(params: {
       : pathToFileURL(stdNodeEntry).href);
   cache.set(stdNodeEntry, stdNodeUrl);
 
-  const resolveSpecifierUrl = (spec: string, fromDir: string): string | undefined => {
-    if (spec === "@triad/core") return coreUrl;
-    if (spec === "@triad/core/internal") return coreInternalUrl;
-    if (spec === "@triad/std") return stdUrl;
-    if (spec === "@triad/std/node") return stdNodeUrl;
-    if (!spec.startsWith("@triad/")) return undefined;
-    const entryPath = resolveExternalPackageEntry(spec, fromDir, "runtime");
-    if (!entryPath || !existsSync(entryPath)) return undefined;
-    return resolveEntryUrl(entryPath, spec);
-  };
-
   return {
     coreUrl,
     coreInternalUrl,
     stdUrl,
     stdNodeUrl,
     resolveEntryUrl,
-    resolveSpecifierUrl,
   };
 }
 
@@ -564,7 +528,7 @@ export function prepareTempCoreModules(
   };
 }
 
-export interface WorkerChannel<TReply, TCmd = never> {
+interface WorkerChannel<TReply, TCmd = never> {
   readonly post: (cmd: TCmd) => void;
   readonly recv: () => Promise<TReply>;
   readonly close: () => Promise<void>;
