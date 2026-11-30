@@ -1039,7 +1039,10 @@ export async function main(
     }
 
     if (cmd === "mutate") {
-      const [{ mutateFile }, tsSession] = await Promise.all([import("./mutate.ts"), getSession()]);
+      const [{ mutateFile, mutateFiles }, tsSession] = await Promise.all([
+        import("./mutate.ts"),
+        getSession(),
+      ]);
       let total = 0;
       let killed = 0;
       let survived = 0;
@@ -1050,25 +1053,25 @@ export async function main(
       let baselineFailed = false;
       const skipped: MutateSkippedTarget[] = [];
       const skippedTests: string[] = [];
-      const seenFiles = new Set<string>();
 
-      for (const f of targets) {
-        const res = await mutateFile(f, {
-          session: tsSession,
-          all,
-          cache: !noCache,
-          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-          ...(all ? { skipFiles: seenFiles } : {}),
-        });
+      const mutateOpts = {
+        session: tsSession,
+        all,
+        cache: !noCache,
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      };
+      const mutateResults =
+        targets.length > 1
+          ? await mutateFiles(targets, mutateOpts)
+          : [await mutateFile(targets[0]!, mutateOpts)];
+
+      for (const res of mutateResults) {
         if (res.diagnostics.length > 0) {
           emitNovelDiags(res.diagnostics);
           if (res.diagnostics.some((d) => d.severity === "error")) {
             bad = true;
             continue;
           }
-        }
-        if (all && res.files) {
-          for (const pf of res.files) seenFiles.add(pf);
         }
         skipped.push(...res.summary.skipped);
         skippedTests.push(...res.summary.skippedTests);
@@ -1174,7 +1177,7 @@ export async function main(
     }
 
     if (cmd === "test") {
-      const [{ runTestFile }, tsSession] = await Promise.all([
+      const [{ runTestFile, runTestFiles }, tsSession] = await Promise.all([
         import("./test-runner.ts"),
         getSession(),
       ]);
@@ -1182,24 +1185,27 @@ export async function main(
       let failed = 0;
       let skipped = 0;
       let bad = false;
-      const seenTestFiles = new Set<string>();
 
-      for (const f of targets) {
-        const res = await runTestFile(f, {
-          session: tsSession,
-          backend,
-          ...(all ? { all: true, skipTestFiles: seenTestFiles } : {}),
-          ...(filter !== undefined ? { filter } : {}),
-        });
+      const testOpts = {
+        session: tsSession,
+        backend,
+        ...(all ? { all: true } : {}),
+        ...(filter !== undefined ? { filter } : {}),
+      };
+      const testResults =
+        targets.length > 1
+          ? await runTestFiles(targets, testOpts)
+          : [await runTestFile(targets[0]!, testOpts)];
+
+      for (let idx = 0; idx < targets.length; idx++) {
+        const f = targets[idx]!;
+        const res = testResults[idx]!;
         if (res.diagnostics.length > 0) {
           emitNovelDiags(res.diagnostics);
           if (res.diagnostics.some((d) => d.severity === "error")) {
             bad = true;
             continue;
           }
-        }
-        if (all) {
-          for (const pf of res.files) seenTestFiles.add(pf);
         }
         skipped += res.skipped;
         const entryReal = safeRealpath(f);

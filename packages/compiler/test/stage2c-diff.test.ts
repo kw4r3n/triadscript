@@ -447,21 +447,17 @@ test("pure managed once", (t: Test) => {
     });
     expect(handleDiff.results[0]!.failure).toContain("live_managed_handles");
 
-    // 6. Real E2E CLI `--backend=both --json` detecting a backend divergence via a stateful local helper
+    // 6. Real E2E CLI `--backend=both --json` detecting a backend divergence via a backend-aware helper
     const dir = makeTempDir("triad-diff-e2e-mismatch-");
-    const stateFile = join(dir, "run_idx.txt");
     const flipMjs = join(dir, "flip.mjs");
     const flipDts = join(dir, "flip.d.mts");
     const mismatchTs = join(dir, "mismatch.ts");
 
-    writeFileSync(stateFile, "0");
     writeFileSync(
       flipMjs,
-      `import { readFileSync, writeFileSync } from "node:fs";
+      `import { workerData } from "node:worker_threads";
 export function nextRun() {
-  const n = Number(readFileSync(${JSON.stringify(stateFile)}, "utf8")) + 1;
-  writeFileSync(${JSON.stringify(stateFile)}, String(n));
-  return n;
+  return workerData?.mode === "wasm" ? 2 : 1;
 }
 `,
     );

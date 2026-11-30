@@ -758,4 +758,151 @@ process.stdout.write(JSON.stringify({ code, stdout, stderr, loaded: [...loaded] 
     expect(expRes.loaded.some((u) => u.endsWith("/explain.ts"))).toBe(true);
     expect(expRes.loaded.filter((u) => heavyPattern.test(u))).toEqual([]);
   });
+
+  test("B10 multi-target shared-graph execution produces identical results for test and mutate (default, --all, --backend=both)", async () => {
+    const dir = makeTempDir("triad-cli-b10-multi-");
+    const shared = join(dir, "shared.ts");
+    const a = join(dir, "a.ts");
+    const b = join(dir, "b.ts");
+
+    writeFileSync(
+      shared,
+      `import { i32, test, type Test, type i32 as I32 } from "@triad/core";
+
+export function scale(x: I32): I32 {
+  "use rt";
+  return x * i32(2);
+}
+
+export function bump(n: number): number {
+  return n + 1;
+}
+
+test("shared rt+managed", (t: Test) => {
+  t.eq(scale(i32(4)), i32(8));
+  t.eq(bump(3), 4);
+});
+`,
+      "utf8",
+    );
+    writeFileSync(
+      a,
+      `import { i32, test, type Test, type i32 as I32 } from "@triad/core";
+import { scale, bump } from "./shared.ts";
+
+export function calcA(x: I32): I32 {
+  "use rt";
+  return scale(x) + i32(1);
+}
+
+export function managedA(x: number): number {
+  return bump(x) + 10;
+}
+
+test("entry a", (t: Test) => {
+  t.eq(calcA(i32(3)), i32(7));
+  t.eq(managedA(2), 13);
+});
+`,
+      "utf8",
+    );
+    writeFileSync(
+      b,
+      `import { i32, test, type Test, type i32 as I32 } from "@triad/core";
+import { scale, bump } from "./shared.ts";
+
+export function calcB(x: I32): I32 {
+  "use rt";
+  return scale(x) + i32(5);
+}
+
+export function managedB(x: number): number {
+  return bump(x) + 20;
+}
+
+test("entry b", (t: Test) => {
+  t.eq(calcB(i32(3)), i32(11));
+  t.eq(managedB(2), 23);
+});
+`,
+      "utf8",
+    );
+
+    // 1. `triad test --backend=both` without --all: multi-target matches concatenated single-target runs
+    const singleA = await runCli(["test", "--backend=both", "--json", a]);
+    const singleB = await runCli(["test", "--backend=both", "--json", b]);
+    const multiBoth = await runCli(["test", "--backend=both", "--json", a, b]);
+    expect(singleA.code).toBe(0);
+    expect(singleB.code).toBe(0);
+    expect(multiBoth.code).toBe(0);
+    expect(multiBoth.stderr).toBe("");
+    const testItemsSingle = [
+      ...parseNdjson(singleA.stdout).filter((x) => x.kind === "test"),
+      ...parseNdjson(singleB.stdout).filter((x) => x.kind === "test"),
+    ];
+    const multiBothLines = parseNdjson(multiBoth.stdout);
+    expect(multiBothLines.filter((x) => x.kind === "test")).toEqual(testItemsSingle);
+    expect(multiBothLines.at(-1)).toEqual({ kind: "summary", passed: 2, failed: 0 });
+
+    // 2. `triad test --backend=both --all`: shared test runs once before entry a, entry b runs once
+    const multiAll = await runCli(["test", "--backend=both", "--all", "--json", a, b]);
+    expect(multiAll.code).toBe(0);
+    expect(parseNdjson(multiAll.stdout)).toEqual([
+      { kind: "test", file: shared, name: "shared rt+managed", ok: true },
+      { kind: "test", file: a, name: "entry a", ok: true },
+      { kind: "test", file: b, name: "entry b", ok: true },
+      { kind: "summary", passed: 3, failed: 0 },
+    ]);
+
+    // 3. `triad mutate --no-cache` without --all: multi-target matches single-target runs
+    const mutSingleA = await runCli(["mutate", "--no-cache", "--json", a]);
+    const mutSingleB = await runCli(["mutate", "--no-cache", "--json", b]);
+    const mutMulti = await runCli(["mutate", "--no-cache", "--json", a, b]);
+    expect(mutSingleA.code).toBe(0);
+    expect(mutSingleB.code).toBe(0);
+    expect(mutMulti.code).toBe(0);
+    const normMutant = (m: Record<string, unknown>) => ({
+      file: m.file,
+      fn: m.fn,
+      layer: m.layer,
+      op: m.op,
+      range: m.range,
+      status: m.status,
+      killedBy: m.killedBy,
+    });
+    const expectedMutants = [
+      ...parseNdjson(mutSingleA.stdout)
+        .filter((x) => x.kind === "mutant")
+        .map(normMutant),
+      ...parseNdjson(mutSingleB.stdout)
+        .filter((x) => x.kind === "mutant")
+        .map(normMutant),
+    ];
+    const actualMutMulti = parseNdjson(mutMulti.stdout);
+    expect(actualMutMulti.filter((x) => x.kind === "mutant").map(normMutant)).toEqual(expectedMutants);
+    const sumA = parseNdjson(mutSingleA.stdout).at(-1)!;
+    const sumB = parseNdjson(mutSingleB.stdout).at(-1)!;
+    expect(actualMutMulti.at(-1)).toMatchObject({
+      kind: "mutate-summary",
+      total: Number(sumA.total) + Number(sumB.total),
+      killed: Number(sumA.killed) + Number(sumB.killed),
+      survived: Number(sumA.survived) + Number(sumB.survived),
+    });
+
+    // 4. `triad mutate --all --no-cache`: shared functions are mutated exactly once
+    const mutMultiAll = await runCli(["mutate", "--all", "--no-cache", "--json", a, b]);
+    expect(mutMultiAll.code).toBe(0);
+    const allMutLines = parseNdjson(mutMultiAll.stdout).filter((x) => x.kind === "mutant");
+    const singleAllA = parseNdjson((await runCli(["mutate", "--all", "--no-cache", "--json", a])).stdout).filter(
+      (x) => x.kind === "mutant",
+    );
+    const singleOnlyB = parseNdjson(mutSingleB.stdout).filter((x) => x.kind === "mutant");
+    expect(allMutLines.filter((m) => m.fn === "scale").length).toBe(
+      singleAllA.filter((m) => m.fn === "scale").length,
+    );
+    expect(allMutLines.filter((m) => m.fn === "bump").length).toBe(
+      singleAllA.filter((m) => m.fn === "bump").length,
+    );
+    expect(allMutLines.length).toBe(singleAllA.length + singleOnlyB.length);
+  }, 30_000);
 });

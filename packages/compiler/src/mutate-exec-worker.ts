@@ -53,6 +53,7 @@ export interface MutateWorkerInit {
   readonly all: boolean;
   readonly graphModules: readonly { readonly canon: string; readonly url: string }[];
   readonly witnessExportFiles: readonly string[];
+  readonly allowedTestFiles?: readonly string[];
   readonly baselineTimeoutMs: number;
   readonly timeoutMs?: number;
 }
@@ -414,20 +415,39 @@ async function executeMutateWorker(
       };
     }
 
-    const registeredTests: readonly RegisteredTest[] = coreInternalMod.getRegisteredTests();
+    const allowedTestSet = init.allowedTestFiles ? new Set(init.allowedTestFiles) : undefined;
+    const registeredTests: readonly RegisteredTest[] = allowedTestSet
+      ? coreInternalMod
+          .getRegisteredTests()
+          .filter((t) => t.file === undefined || allowedTestSet.has(t.file))
+      : coreInternalMod.getRegisteredTests();
 
-    const makeTestAllocHooks = (): TestAllocHooks =>
-      createWorkerAllocHooks({
-        createAllocBudgetController: coreInternalMod.createAllocBudgetController,
-        ...(nativeMod ? { native: nativeMod } : {}),
-        ffi: (): Ffi => {
-          throw new MutateSkippedTest("ffi");
-        },
-        spawn: (): Spawn => {
-          throw new MutateSkippedTest("spawn");
-        },
-        checkTrapBus: () => nativeMod?.checkTrapBus(),
-      });
+    const testAllocHooks: TestAllocHooks = createWorkerAllocHooks({
+      createAllocBudgetController: coreInternalMod.createAllocBudgetController,
+      ...(nativeMod ? { native: nativeMod } : {}),
+      ffi: (): Ffi => {
+        throw new MutateSkippedTest("ffi");
+      },
+      spawn: (): Spawn => {
+        throw new MutateSkippedTest("spawn");
+      },
+      checkTrapBus: () => nativeMod?.checkTrapBus(),
+    });
+    const materializeHooks: NativeMaterializeHooks | undefined = nativeMod
+      ? {
+          materializeNative: nativeMod.materializeNative,
+          disposeIfOwned: nativeMod.disposeIfOwned,
+        }
+      : undefined;
+
+    let instanceDirty = false;
+    const ensureCleanInstance = (): void => {
+      if (!nativeMod) return;
+      if (instanceDirty || nativeMod.liveAllocs() !== 0 || nativeMod.liveManagedHandles() !== 0) {
+        nativeMod.resetInstance();
+        instanceDirty = false;
+      }
+    };
 
     // ---- Phase 1: Baseline ----
     const baselineTests: MutateWorkerBaselineTest[] = [];
@@ -435,20 +455,21 @@ async function executeMutateWorker(
 
     for (let ti = 0; ti < registeredTests.length; ti++) {
       const entry = registeredTests[ti]!;
-      nativeMod?.resetInstance();
+      ensureCleanInstance();
       const runTok = mutMod.arm(0, 0, true, -1);
       nativeMod?.mutArm(0, 0, true, -1);
       const t0 = performance.now();
       let res: Awaited<ReturnType<typeof coreInternalMod.runSingleTest>>;
       try {
         res = await mutMod.runWith(runTok, () =>
-          coreInternalMod.runSingleTest(entry, makeTestAllocHooks(), {
+          coreInternalMod.runSingleTest(entry, testAllocHooks, {
             ms: init.baselineTimeoutMs,
             onTimeout: () => mutMod.abort(runTok),
             createError: () => new mutMod.StepLimitReached("baseline test timed out"),
           }),
         );
       } catch (x) {
+        instanceDirty = true;
         if (x instanceof MutateSkippedTest) {
           skippedTests.push(entry.name);
           continue;
@@ -543,20 +564,15 @@ async function executeMutateWorker(
       };
 
       const evalOnce = (mId: number, raw: readonly unknown[]): WitnessOutcome => {
-        nativeMod?.resetInstance();
+        ensureCleanInstance();
         mutMod.arm(mId, WITNESS_STEP_LIMIT, false, plan.isManaged ? task.fnId : -1);
         nativeMod?.mutArm(mId, WITNESS_STEP_LIMIT, false, plan.isManaged ? -1 : task.fnId);
-        const hooks: NativeMaterializeHooks | undefined = nativeMod
-          ? {
-              materializeNative: nativeMod.materializeNative,
-              disposeIfOwned: nativeMod.disposeIfOwned,
-            }
-          : undefined;
         const ownedHandles: unknown[] = [];
         let retVal: unknown;
         let hasRet = false;
+        let evalFailed = true;
         try {
-          const args = coreInternalMod.materializeArgs(plan.descs, raw, hooks, ownedHandles);
+          const args = coreInternalMod.materializeArgs(plan.descs, raw, materializeHooks, ownedHandles);
           try {
             retVal = callTarget(args);
             hasRet = true;
@@ -570,6 +586,7 @@ async function executeMutateWorker(
               if (plan.isMovedByValue[i] || !plan.isMutWriteback[i]) continue;
               writebacks.push([i, snapshotDynamic(args[i])]);
             }
+            evalFailed = false;
             return { kind: "ok", ret: retSnap, writebacks };
           } catch (x) {
             if (x instanceof mutMod.OwnRequiresError) return { kind: "own-req" };
@@ -579,10 +596,11 @@ async function executeMutateWorker(
             return { kind: "throw", message: x instanceof Error ? `${x.name}: ${x.message}` : String(x) };
           }
         } finally {
-          if (hooks) {
-            if (hasRet) disposeHandlesInValue(retVal, hooks.disposeIfOwned);
+          if (evalFailed) instanceDirty = true;
+          if (materializeHooks) {
+            if (hasRet) disposeHandlesInValue(retVal, materializeHooks.disposeIfOwned);
             for (let i = ownedHandles.length - 1; i >= 0; i--) {
-              hooks.disposeIfOwned(ownedHandles[i]);
+              materializeHooks.disposeIfOwned(ownedHandles[i]);
             }
           }
         }
@@ -676,18 +694,19 @@ async function executeMutateWorker(
               init.timeoutMs !== undefined
                 ? init.timeoutMs
                 : Math.max(2000, Math.ceil(bt.durationMs * 10 + 500));
-            nativeMod?.resetInstance();
+            ensureCleanInstance();
             const runTok = mutMod.arm(m.id, stepLimit, false, -1);
             nativeMod?.mutArm(m.id, stepLimit, false, -1);
             try {
               const res = await mutMod.runWith(runTok, () =>
-                coreInternalMod.runSingleTest(entry, makeTestAllocHooks(), {
+                coreInternalMod.runSingleTest(entry, testAllocHooks, {
                   ms: wallTimeoutMs,
                   onTimeout: () => mutMod.abort(runTok),
                   createError: () => new mutMod.StepLimitReached("mutation wall-clock timeout"),
                 }),
               );
               if (!res.ok) {
+                instanceDirty = true;
                 status = "killed";
                 killedBy = entry.name;
                 break;
@@ -696,11 +715,13 @@ async function executeMutateWorker(
                 ? nativeMod.liveAllocs() - nativeMod.liveManagedHandles()
                 : 0;
               if (strictInternalLive !== 0) {
+                instanceDirty = true;
                 status = "killed";
                 killedBy = entry.name;
                 break;
               }
             } catch (x) {
+              instanceDirty = true;
               if (x instanceof MutateSkippedTest) {
                 continue;
               }

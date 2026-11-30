@@ -49,10 +49,10 @@ import {
 } from "./strict-types.ts";
 import {
   collectForAllNativeTypes,
-  collectLocalTsGraph,
+  collectLocalTsGraphs,
   emitTempManagedGraph,
+  partitionDiagnosticsByEntry,
   resolveLocalSpecifier,
-  runExclusive,
 } from "./test-runner.ts";
 import {
   SyntaxKind,
@@ -368,17 +368,22 @@ function discoverMutateTargets(params: {
   readonly targetFiles: ReadonlySet<string>;
   readonly canonicalSkip: ReadonlySet<string>;
   readonly all: boolean;
-  readonly absEntry: string;
+  readonly absEntry: string | ReadonlySet<string>;
   readonly dispFile: (canonPath: string) => string;
 }) {
   const { graphFiles, checked, ir, targetFiles, canonicalSkip, all, absEntry, dispFile } = params;
-  const skipped: MutateSkippedTarget[] = [];
+  const skippedEntries: { readonly canon: string; readonly item: MutateSkippedTarget }[] = [];
   const seenSkipped = new Set<string>();
-  const addSkipped = (file: string, fn: string, reason: MutateSkippedTarget["reason"]): void => {
+  const addSkipped = (
+    canon: string,
+    file: string,
+    fn: string,
+    reason: MutateSkippedTarget["reason"],
+  ): void => {
     const k = `${file}::${fn}::${reason}`;
     if (seenSkipped.has(k)) return;
     seenSkipped.add(k);
-    skipped.push({ file, fn, reason });
+    skippedEntries.push({ canon, item: { file, fn, reason } });
   };
 
   let nextFnId = 0;
@@ -429,7 +434,7 @@ function discoverMutateTargets(params: {
               (fn.typeParameters?.length ?? 0) > 0 &&
               !instantiatedIrNames.has(`${canon}::${strictName}`)
             ) {
-              addSkipped(dispFile(canon), strictName, "uninstantiated-generic");
+              addSkipped(canon, dispFile(canon), strictName, "uninstantiated-generic");
             }
           }
         } else if (isTargetFile && !fn.asteriskToken) {
@@ -439,7 +444,7 @@ function discoverMutateTargets(params: {
             return pt !== undefined && ta.isTriadTestType(pt);
           });
           if (isTestHelper) {
-            addSkipped(dispFile(canon), label, "test-helper");
+            addSkipped(canon, dispFile(canon), label, "test-helper");
             continue;
           }
           const id = nextFnId++;
@@ -548,7 +553,7 @@ function discoverMutateTargets(params: {
             return pt !== undefined && ta.isTriadTestType(pt);
           });
           if (isTestHelper) {
-            addSkipped(dispFile(canon), label, "test-helper");
+            addSkipped(canon, dispFile(canon), label, "test-helper");
             continue;
           }
           const id = nextFnId++;
@@ -577,7 +582,7 @@ function discoverMutateTargets(params: {
   for (const irFn of ir.fns) {
     if (!targetFiles.has(irFn.file)) continue;
     if (irFn.unsafe) {
-      addSkipped(dispFile(irFn.file), irFn.sourceName, "unsafe");
+      addSkipped(irFn.file, dispFile(irFn.file), irFn.sourceName, "unsafe");
       continue;
     }
     const id = nextFnId++;
@@ -628,7 +633,7 @@ function discoverMutateTargets(params: {
   }
 
   return {
-    skipped,
+    skippedEntries,
     targetsById,
     targetIrFnIds,
     managedTargetsByFile,
@@ -640,11 +645,10 @@ function discoverMutateTargets(params: {
 
 function stageMutateBuild(params: {
   readonly tmpDir: string;
-  readonly absEntry: string;
-  readonly entryFile: string;
-  readonly entryReal: string;
+  readonly baseDir: string;
   readonly all: boolean;
   readonly graphFiles: readonly string[];
+  readonly activeEntryReals: ReadonlySet<string>;
   readonly session: TsHostSession;
   readonly checked: ReturnType<typeof checkFilesWithStrict>;
   readonly ir: ReturnType<typeof lowerCheckedProgramToIr>;
@@ -659,11 +663,10 @@ function stageMutateBuild(params: {
 }) {
   const {
     tmpDir,
-    absEntry,
-    entryFile,
-    entryReal,
+    baseDir,
     all,
     graphFiles,
+    activeEntryReals,
     session,
     checked,
     ir,
@@ -676,7 +679,8 @@ function stageMutateBuild(params: {
     opts,
     dispFile,
   } = params;
-  const { coreUrl, coreInternalUrl } = prepareTempCoreModules(dirname(absEntry), tmpDir);
+  const coreMods = prepareTempCoreModules(baseDir, tmpDir);
+  const { coreUrl, coreInternalUrl } = coreMods;
   const mutPath = join(tmpDir, "__triad_mut.mjs");
   writeFileSync(mutPath, renderMutControllerModule(coreUrl), "utf8");
   const mutUrl = pathToFileURL(mutPath).href;
@@ -722,9 +726,12 @@ function stageMutateBuild(params: {
     ir,
     coreUrl,
     coreInternalUrl,
-    nativeUrl,
+    stdUrl: () => coreMods.stdUrl,
+    stdNodeUrl: () => coreMods.stdNodeUrl,
+    nativeUrl: nativeUrl !== undefined ? "./__triad_native.mjs" : undefined,
     sourcemap: false,
-    shouldIncludeTests: (f, realF) => (all ? !canonicalSkip.has(realF) : f === absEntry),
+    shouldIncludeTests: (_f, realF) =>
+      all ? !canonicalSkip.has(realF) : activeEntryReals.has(realF),
     getDisplayFile: (_f, realF) => dispFile(realF),
     getExtraEmitOptions: (absF, realF) => {
       const fileForAllCalls = checked.forAllCallsByFile.get(absF);
@@ -752,22 +759,19 @@ function stageMutateBuild(params: {
     tmpDir,
   );
   const baselineTimeoutMs = opts?.timeoutMs !== undefined ? Math.max(opts.timeoutMs, 1000) : 10_000;
-  const workerInit: MutateWorkerInit = {
+
+  return {
     coreUrl,
     coreInternalUrl,
     mutUrl,
-    ...(nativeUrl !== undefined ? { nativeUrl } : {}),
-    entryUrl: outUrlByFile.get(absEntry)!,
-    entryFile,
-    entryReal,
-    all,
-    graphModules: graphFiles.map((f) => ({ canon: safeRealpath(f), url: outUrlByFile.get(f)! })),
-    witnessExportFiles: [...witnessExportsByFile.keys()],
+    nativeUrl,
+    outUrlByFile,
+    execWorkerUrl,
     baselineTimeoutMs,
-    ...(opts?.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+    allMutants,
+    cHeaderFingerprint,
+    mergedPkgs,
   };
-
-  return { execWorkerUrl, workerInit, allMutants, cHeaderFingerprint, mergedPkgs };
 }
 
 function createTargetCacheHasher(params: {
@@ -781,7 +785,6 @@ function createTargetCacheHasher(params: {
   readonly session: TsHostSession;
   readonly dispFile: (canonPath: string) => string;
   readonly strictDeclByKey: ReadonlyMap<string, StrictDeclEntry>;
-  readonly testsByMutantId: ReadonlyMap<number, readonly BaselineTest[]>;
 }) {
   const {
     opts,
@@ -794,7 +797,6 @@ function createTargetCacheHasher(params: {
     session,
     dispFile,
     strictDeclByKey,
-    testsByMutantId,
   } = params;
   const irFnByName = new Map<string, IrFn>(ir.fns.map((f) => [f.name, f]));
   const irCallsByName = new Map<string, Set<string>>();
@@ -1110,6 +1112,7 @@ function createTargetCacheHasher(params: {
     target: TargetInfo,
     fnMutants: readonly IrMutantSpec[],
     reachingTestsForFn: readonly BaselineTest[],
+    testsByMutantId: ReadonlyMap<number, readonly BaselineTest[]>,
   ): string => {
     const h = createHash("sha256");
     h.update(nonFnContextHash).update("\0TARGET\0").update(target.file).update("\0").update(target.name);
@@ -1316,41 +1319,107 @@ function collectMutateReports(params: {
   };
 }
 
-async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<MutateResult> {
-  const absEntry = resolve(entryFile);
-  const entryReal = safeRealpath(absEntry);
+/**
+ * Runs single-build C (`strict`/`rt`) + JS (`managed`) mutation testing with witness search
+ * across one or more TriadScript `.ts` entry files, sharing the union local TS graph,
+ * `checkFilesWithStrict`, IR lowering, and staged native/JS artifacts.
+ */
+export async function mutateFiles(
+  entryFiles: readonly string[],
+  opts?: MutateOptions,
+): Promise<MutateResult[]> {
+  if (entryFiles.length === 0) return [];
+  const absEntries = entryFiles.map((f) => resolve(f));
+  const realEntries = absEntries.map((f) => safeRealpath(f));
   const ownSession = opts?.session === undefined;
   const session = opts?.session ?? createTsSession();
   const all = opts?.all ?? false;
 
+  let tmpDir: string | undefined;
+
   try {
-    const graphFiles = collectLocalTsGraph(absEntry, session, opts?.tsconfigPath);
-    const checked = checkFilesWithStrict(graphFiles, {
+    // Keep all synchronous `session` access before the first `await`.
+    const { unionFiles, entryGraphs } = collectLocalTsGraphs(
+      entryFiles,
+      session,
+      opts?.tsconfigPath,
+    );
+    const checked = checkFilesWithStrict(unionFiles, {
       session,
       ...(opts?.tsconfigPath ? { tsconfigPath: opts.tsconfigPath } : {}),
     });
-    const diagnostics = dedupeDiagnostics(checked.diagnostics);
-    if (diagnostics.some((d) => d.severity === "error")) {
-      return { diagnostics, mutants: [], summary: emptySummary(), files: graphFiles };
-    }
+    const allDiagnostics = dedupeDiagnostics(checked.diagnostics);
+    const entryDiags = partitionDiagnosticsByEntry(allDiagnostics, unionFiles, entryGraphs);
+
+    const resultsByIndex: (MutateResult | undefined)[] = entryFiles.map((_, idx) => {
+      const diags = entryDiags[idx]!;
+      if (diags.some((d) => d.severity === "error")) {
+        return { diagnostics: diags, mutants: [], summary: emptySummary(), files: entryGraphs[idx]! };
+      }
+      return undefined;
+    });
 
     const canonicalSkip = new Set<string>();
     for (const s of opts?.skipFiles ?? []) canonicalSkip.add(safeRealpath(s));
-    const targetFiles = new Set<string>();
-    if (all) {
-      for (const f of graphFiles) {
-        const real = safeRealpath(f);
-        if (!canonicalSkip.has(real)) targetFiles.add(real);
+    const seenReal = new Set<string>(canonicalSkip);
+
+    const entryTargetFiles = new Map<number, Set<string>>();
+    const activeIndices: number[] = [];
+
+    for (let idx = 0; idx < entryFiles.length; idx++) {
+      if (resultsByIndex[idx] !== undefined) continue;
+      const eGraph = entryGraphs[idx]!;
+      const tFiles = new Set<string>();
+      if (all) {
+        for (const f of eGraph) {
+          const real = safeRealpath(f);
+          if (!seenReal.has(real)) {
+            tFiles.add(real);
+            seenReal.add(real);
+          }
+        }
+      } else if (!canonicalSkip.has(realEntries[idx]!)) {
+        tFiles.add(realEntries[idx]!);
       }
-    } else if (!canonicalSkip.has(entryReal)) {
-      targetFiles.add(entryReal);
-    }
-    if (targetFiles.size === 0) {
-      return { diagnostics, mutants: [], summary: emptySummary(), files: graphFiles };
+      if (tFiles.size === 0) {
+        resultsByIndex[idx] = {
+          diagnostics: entryDiags[idx]!,
+          mutants: [],
+          summary: emptySummary(),
+          files: eGraph,
+        };
+        continue;
+      }
+      entryTargetFiles.set(idx, tFiles);
+      activeIndices.push(idx);
     }
 
-    const dispFile = (canonPath: string): string => (!all && canonPath === entryReal ? entryFile : canonPath);
-    const irEntries = graphFiles.map((f) => {
+    if (activeIndices.length === 0) {
+      return resultsByIndex as MutateResult[];
+    }
+
+    const cleanUnionSeen = new Set<string>();
+    const cleanUnionFiles: string[] = [];
+    const unionTargetFiles = new Set<string>();
+    const activeEntryReals = new Set<string>();
+    const entryFileByReal = new Map<string, string>();
+    for (const idx of activeIndices) {
+      const er = realEntries[idx]!;
+      activeEntryReals.add(er);
+      if (!entryFileByReal.has(er)) entryFileByReal.set(er, entryFiles[idx]!);
+      for (const t of entryTargetFiles.get(idx)!) unionTargetFiles.add(t);
+      for (const f of entryGraphs[idx]!) {
+        const rf = safeRealpath(f);
+        if (cleanUnionSeen.has(rf)) continue;
+        cleanUnionSeen.add(rf);
+        cleanUnionFiles.push(f);
+      }
+    }
+
+    const dispFile = (canonPath: string): string =>
+      !all ? (entryFileByReal.get(canonPath) ?? canonPath) : canonPath;
+
+    const irEntries = cleanUnionFiles.map((f) => {
       const absF = resolve(f);
       return { host: checked.hostsByFile.get(absF)!, strict: checked.strictByFile.get(absF)! };
     });
@@ -1358,13 +1427,15 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
 
     const suppressionsByFile = new Map<string, Map<number, Set<string> | "*">>();
     const sfByCanon = new Map<string, { readonly host: TsProjectHost; readonly sf: SourceFile }>();
-    for (const f of graphFiles) {
+    for (const f of cleanUnionFiles) {
       const absF = resolve(f);
       const host = checked.hostsByFile.get(absF)!;
       const sf = host.getSourceFile(absF)!;
       const canon = safeRealpath(sf.fileName);
       sfByCanon.set(canon, { host, sf });
-      suppressionsByFile.set(canon, parseSuppressions(sf));
+      if (unionTargetFiles.has(canon) && sf.text.includes("triad-equivalent")) {
+        suppressionsByFile.set(canon, parseSuppressions(sf));
+      }
     }
     const isSuppressed = (canonFile: string, line: number, op: string): boolean => {
       const entry = suppressionsByFile.get(canonFile)?.get(line);
@@ -1372,7 +1443,7 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
     };
 
     const {
-      skipped,
+      skippedEntries,
       targetsById,
       targetIrFnIds,
       managedTargetsByFile,
@@ -1380,37 +1451,141 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
       extraNativeByKey,
       strictDeclByKey,
     } = discoverMutateTargets({
-      graphFiles,
+      graphFiles: cleanUnionFiles,
       checked,
       ir,
-      targetFiles,
+      targetFiles: unionTargetFiles,
       canonicalSkip,
       all,
-      absEntry,
+      absEntry: activeIndices.length === 1 ? absEntries[activeIndices[0]!]! : activeEntryReals,
       dispFile,
     });
 
-    const tmpDir = mkdtempSync(join(tmpdir(), "triad-mutate-"));
-    try {
-      const { execWorkerUrl, workerInit, allMutants, cHeaderFingerprint, mergedPkgs } = stageMutateBuild({
-        tmpDir,
-        absEntry,
-        entryFile,
-        entryReal,
+    tmpDir = mkdtempSync(join(tmpdir(), "triad-mutate-"));
+    const firstAbsEntry = absEntries[activeIndices[0]!]!;
+    const {
+      coreUrl,
+      coreInternalUrl,
+      mutUrl,
+      nativeUrl,
+      outUrlByFile,
+      execWorkerUrl,
+      baselineTimeoutMs,
+      allMutants,
+      cHeaderFingerprint,
+      mergedPkgs,
+    } = stageMutateBuild({
+      tmpDir,
+      baseDir: dirname(firstAbsEntry),
+      all,
+      graphFiles: cleanUnionFiles,
+      activeEntryReals,
+      session,
+      checked,
+      ir,
+      canonicalSkip,
+      targetIrFnIds,
+      isSuppressed,
+      extraNativeByKey,
+      managedTargetsByFile,
+      witnessExportsByFile,
+      opts,
+      dispFile,
+    });
+
+    const useCache = opts?.cache !== false;
+    const cacheFile = opts?.cacheFile ?? resolve(DEFAULT_CACHE_DIR, "mutate.json");
+    const cacheStore: MutateCacheStore = useCache ? readJsonCache<MutateCacheEntry>(cacheFile) : {};
+
+    // Build per-entry cache hashers synchronously before the first `await` so `session` is never touched across awaits.
+    const cacheHasherByIdx = new Map<
+      number,
+      ReturnType<typeof createTargetCacheHasher>
+    >();
+    if (useCache) {
+      for (const idx of activeIndices) {
+        cacheHasherByIdx.set(
+          idx,
+          createTargetCacheHasher({
+            opts,
+            graphFiles: entryGraphs[idx]!,
+            checked,
+            ir,
+            sfByCanon,
+            cHeaderFingerprint,
+            mergedPkgs,
+            session,
+            dispFile,
+            strictDeclByKey,
+          }),
+        );
+      }
+    }
+
+    const urlByCanon = new Map<string, string>();
+    for (const [f, url] of outUrlByFile) {
+      urlByCanon.set(safeRealpath(f), url);
+    }
+    const pushList = <K, V>(map: Map<K, V[]>, key: K, val: V): void => {
+      let list = map.get(key);
+      if (!list) {
+        list = [];
+        map.set(key, list);
+      }
+      list.push(val);
+    };
+    const allMutantsByFnId = new Map<number, IrMutantSpec[]>();
+    const fnIdByMutantId = new Map<number, number>();
+    for (const m of allMutants) {
+      fnIdByMutantId.set(m.id, m.fnId);
+      pushList(allMutantsByFnId, m.fnId, m);
+    }
+
+    const multiActive = activeIndices.length > 1;
+    const seenTestReals = new Set<string>(canonicalSkip);
+
+    for (const idx of activeIndices) {
+      const eGraph = entryGraphs[idx]!;
+      const tFiles = entryTargetFiles.get(idx)!;
+      const entrySkipped = skippedEntries
+        .filter((s) => tFiles.has(s.canon))
+        .map((s) => s.item);
+
+      let allowedTestFiles: readonly string[] | undefined;
+      if (multiActive) {
+        if (all) {
+          const allowed: string[] = [];
+          for (const f of eGraph) {
+            const rf = safeRealpath(f);
+            if (seenTestReals.has(rf)) continue;
+            seenTestReals.add(rf);
+            allowed.push(dispFile(rf));
+          }
+          allowedTestFiles = allowed;
+        } else {
+          allowedTestFiles = [dispFile(realEntries[idx]!)];
+        }
+      }
+
+      const entryWitnessFiles = [...witnessExportsByFile.keys()].filter((k) => tFiles.has(k));
+      const workerInit: MutateWorkerInit = {
+        coreUrl,
+        coreInternalUrl,
+        mutUrl,
+        ...(nativeUrl !== undefined ? { nativeUrl } : {}),
+        entryUrl: urlByCanon.get(realEntries[idx]!)!,
+        entryFile: entryFiles[idx]!,
+        entryReal: realEntries[idx]!,
         all,
-        graphFiles,
-        session,
-        checked,
-        ir,
-        canonicalSkip,
-        targetIrFnIds,
-        isSuppressed,
-        extraNativeByKey,
-        managedTargetsByFile,
-        witnessExportsByFile,
-        opts,
-        dispFile,
-      });
+        graphModules: eGraph.map((f) => {
+          const canon = safeRealpath(f);
+          return { canon, url: urlByCanon.get(canon)! };
+        }),
+        witnessExportFiles: entryWitnessFiles,
+        ...(allowedTestFiles !== undefined ? { allowedTestFiles } : {}),
+        baselineTimeoutMs,
+        ...(opts?.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+      };
 
       const ch = openWorkerChannel<MutateWorkerInit, MutateWorkerReply, MutateWorkerCommand>(
         new URL(execWorkerUrl),
@@ -1421,13 +1596,14 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
         const firstReply = await ch.recv();
         if (firstReply.kind === "error") throwWorkerReplyErr(firstReply);
         if (firstReply.kind === "baseline-failure") {
-          return {
-            diagnostics,
+          resultsByIndex[idx] = {
+            diagnostics: entryDiags[idx]!,
             baselineFailure: firstReply.baselineFailure,
             mutants: [],
-            summary: emptySummary(skipped, firstReply.skippedTests),
-            files: graphFiles,
+            summary: emptySummary(entrySkipped, firstReply.skippedTests),
+            files: eGraph,
           };
+          continue;
         }
         if (firstReply.kind !== "baseline") {
           throw new Error(`unexpected mutate worker baseline reply: ${firstReply.kind}`);
@@ -1444,19 +1620,12 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
           reachedMutants: new Set<number>(t.reachedMutants),
         }));
 
-        const pushList = <K, V>(map: Map<K, V[]>, key: K, val: V): void => {
-          let list = map.get(key);
-          if (!list) {
-            list = [];
-            map.set(key, list);
-          }
-          list.push(val);
-        };
         const mutantsByFnId = new Map<number, IrMutantSpec[]>();
-        const fnIdByMutantId = new Map<number, number>();
-        for (const m of allMutants) {
-          fnIdByMutantId.set(m.id, m.fnId);
-          pushList(mutantsByFnId, m.fnId, m);
+        for (const [fnId, fnMutants] of allMutantsByFnId) {
+          const target = targetsById.get(fnId);
+          if (target && tFiles.has(target.file)) {
+            mutantsByFnId.set(fnId, fnMutants);
+          }
         }
 
         const testsByFnId = new Map<number, BaselineTest[]>();
@@ -1478,23 +1647,7 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
           }
         }
 
-        const useCache = opts?.cache !== false;
-        const cacheFile = opts?.cacheFile ?? resolve(DEFAULT_CACHE_DIR, "mutate.json");
-        const cacheStore: MutateCacheStore = useCache ? readJsonCache<MutateCacheEntry>(cacheFile) : {};
-        const computeTargetCacheKey = createTargetCacheHasher({
-          opts,
-          graphFiles,
-          checked,
-          ir,
-          sfByCanon,
-          cHeaderFingerprint,
-          mergedPkgs,
-          session,
-          dispFile,
-          strictDeclByKey,
-          testsByMutantId,
-        });
-
+        const computeTargetCacheKey = cacheHasherByIdx.get(idx);
         const cachedByFnId = new Map<number, readonly CachedMutantEntry[]>();
         const cacheKeyByFnId = new Map<number, string>();
         const uncachedTasks: MutateWorkerTargetTask[] = [];
@@ -1503,7 +1656,10 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
           if (!target) continue;
           const reachingFnTests = testsByFnId.get(fnId) ?? [];
           const cacheId = `${target.file}::${target.name}`;
-          const cacheKey = useCache ? computeTargetCacheKey(target, fnMutants, reachingFnTests) : "";
+          const cacheKey =
+            useCache && computeTargetCacheKey
+              ? computeTargetCacheKey(target, fnMutants, reachingFnTests, testsByMutantId)
+              : "";
           cacheKeyByFnId.set(fnId, cacheKey);
           const cachedEntry =
             useCache && Object.hasOwn(cacheStore, cacheId) ? cacheStore[cacheId] : undefined;
@@ -1555,10 +1711,10 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
           if (doneReply.kind === "error") throwWorkerReplyErr(doneReply);
         }
 
-        return collectMutateReports({
-          diagnostics,
-          graphFiles,
-          skipped,
+        resultsByIndex[idx] = collectMutateReports({
+          diagnostics: entryDiags[idx]!,
+          graphFiles: eGraph,
+          skipped: entrySkipped,
           skippedTests,
           mutantsByFnId,
           targetsById,
@@ -1573,15 +1729,19 @@ async function mutateFileNow(entryFile: string, opts?: MutateOptions): Promise<M
       } finally {
         await ch.close();
       }
-    } finally {
+    }
+
+    return resultsByIndex as MutateResult[];
+  } finally {
+    if (tmpDir !== undefined) {
       rmSync(tmpDir, { recursive: true, force: true });
     }
-  } finally {
     if (ownSession) session.close();
   }
 }
 
 /** Runs single-build C (`strict`/`rt`) + JS (`managed`) mutation testing with witness search on `entryFile`. */
-export function mutateFile(entryFile: string, opts?: MutateOptions): Promise<MutateResult> {
-  return runExclusive(() => mutateFileNow(entryFile, opts));
+export async function mutateFile(entryFile: string, opts?: MutateOptions): Promise<MutateResult> {
+  const results = await mutateFiles([entryFile], opts);
+  return results[0]!;
 }

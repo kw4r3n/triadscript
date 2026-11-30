@@ -2,7 +2,7 @@
 // of compiled test modules and native/Wasm addons never leaks across in-process runs.
 import { parentPort, workerData } from "node:worker_threads";
 import type { AllocStats, TestResult, Trap } from "@triad/core";
-import type { TestAllocHooks } from "@triad/core/internal";
+import type { RegisteredTest, TestAllocHooks } from "@triad/core/internal";
 import type { NativeBuildErrorKind } from "./build-cache.ts";
 import type { AllocBudgetPrev, AllocLeakSite } from "./native.ts";
 
@@ -36,12 +36,13 @@ export interface TestExecWorkerInput {
   readonly outUrlByFileEntries: readonly (readonly [string, string])[];
   readonly coreUrl: string;
   readonly coreInternalUrl: string;
-  readonly workerUrl: string;
+  readonly workerUrl?: string;
   readonly spawnHostUrl?: string;
   readonly nativeUrl?: string;
   readonly hasNativeRuntime: boolean;
   readonly forceMessagePortRing: boolean;
   readonly filter?: string;
+  readonly allowedTestFiles?: readonly string[];
 }
 
 export type TestExecWorkerReply =
@@ -62,6 +63,8 @@ interface CoreInternalMod {
   readonly clearTests: () => void;
   readonly capturing: (fn: () => Promise<void> | void) => Promise<unknown[]>;
   readonly registeredTestCount: () => number;
+  readonly getRegisteredTests: () => readonly RegisteredTest[];
+  readonly runSingleTest: (entry: RegisteredTest, allocHooks?: TestAllocHooks) => Promise<TestResult>;
   readonly runTests: (
     filter: string | undefined,
     onResult: (r: TestResult) => void,
@@ -284,6 +287,7 @@ async function executeTestWorker(input: TestExecWorkerInput): Promise<BackendTes
     hasNativeRuntime,
     forceMessagePortRing,
     filter,
+    allowedTestFiles,
   } = input;
   const outUrlByFile = new Map(outUrlByFileEntries);
   const coreMod = (await import(coreUrl)) as CoreMod;
@@ -326,7 +330,7 @@ async function executeTestWorker(input: TestExecWorkerInput): Promise<BackendTes
     }
 
     let makeSpawnHost: () => SpawnHostLike;
-    if (spawnHostUrl) {
+    if (spawnHostUrl && workerUrl) {
       const { createNodeSpawnHost } = (await import(spawnHostUrl)) as {
         readonly createNodeSpawnHost: (opts: {
           readonly workerUrl: string;
@@ -447,6 +451,20 @@ async function executeTestWorker(input: TestExecWorkerInput): Promise<BackendTes
         if (!loaded.trapped) throw loaded.error;
         return buildModuleTrapSnap(loaded.trapped, loaded.suffix);
       }
+      if (allowedTestFiles !== undefined) {
+        const allowedSet = new Set(allowedTestFiles);
+        const eligible = coreInternalMod
+          .getRegisteredTests()
+          .filter((t) => t.file === undefined || allowedSet.has(t.file));
+        const needle = filter?.toLowerCase();
+        const snapshots: BackendTestSnapshot[] = [];
+        for (const entry of eligible) {
+          if (needle !== undefined && !entry.name.toLowerCase().includes(needle)) continue;
+          const r = await coreInternalMod.runSingleTest(entry, allocHooks);
+          snapshots.push(captureSnap(normalizeResult(r)));
+        }
+        return { snapshots, skipped: eligible.length - snapshots.length };
+      }
       const total = coreInternalMod.registeredTestCount();
       const snapshots: BackendTestSnapshot[] = [];
       await coreInternalMod.runTests(
@@ -486,21 +504,25 @@ if (parentPort && workerData && typeof workerData === "object" && "outUrlByFileE
       reply = { ok: false, err: serializeWorkerError(e) };
     }
     try {
-      parentPort!.postMessage(sanitizeCloneable(reply));
-    } catch (cloneErr) {
-      parentPort!.postMessage({
-        ok: false,
-        err: {
-          errorKind: "error",
-          name: "Error",
-          message:
-            !reply.ok && reply.err.errorKind === "raw"
-              ? String(reply.err.value)
-              : cloneErr instanceof Error
-                ? cloneErr.message
-                : String(cloneErr),
-        },
-      } satisfies TestExecWorkerReply);
+      parentPort!.postMessage(reply);
+    } catch {
+      try {
+        parentPort!.postMessage(sanitizeCloneable(reply));
+      } catch (cloneErr) {
+        parentPort!.postMessage({
+          ok: false,
+          err: {
+            errorKind: "error",
+            name: "Error",
+            message:
+              !reply.ok && reply.err.errorKind === "raw"
+                ? String(reply.err.value)
+                : cloneErr instanceof Error
+                  ? cloneErr.message
+                  : String(cloneErr),
+          },
+        } satisfies TestExecWorkerReply);
+      }
     }
   })();
 }

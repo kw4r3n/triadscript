@@ -1,7 +1,7 @@
 // Multi-file TriadScript test runner: local TS import graph collection, overlay+strict checking,
 // 1-TU IR lowering, C (Node-API) and freestanding Wasm backend compilation, and `--backend=both`
 // differential verification.
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
@@ -82,6 +82,8 @@ export interface RunTestFileOptions {
   /** Forces Wasm `Ring<T>` to use non-COI credit-based `MessagePort` fallback (for testing non-SAB paths). */
   readonly forceMessagePortRing?: boolean;
 }
+
+export type RunTestOptions = RunTestFileOptions;
 
 export interface RunTestFileResult {
   readonly diagnostics: Diagnostic[];
@@ -305,23 +307,40 @@ function externalEntryNeedsTuInclusion(resolvedPath: string, session?: TsHostSes
   return false;
 }
 
-export function collectLocalTsGraph(
-  entryFile: string,
+export function collectLocalTsGraphs(
+  entryFiles: readonly string[],
   session: TsHostSession,
   tsconfigPath?: string,
-): string[] {
-  const absEntry = resolve(entryFile);
-  const visitedReal = new Set<string>([safeRealpath(absEntry)]);
+): { readonly unionFiles: string[]; readonly entryGraphs: string[][] } {
+  if (entryFiles.length === 0) return { unionFiles: [], entryGraphs: [] };
+  const absEntries = entryFiles.map((f) => resolve(f));
+  const visitedReal = new Set<string>();
   const extNeedsTuCache = new Map<string, boolean>();
-  const ordered: string[] = [absEntry];
-  let frontier: string[] = [absEntry];
+  const depsByReal = new Map<string, string[]>();
+  const unionFiles: string[] = [];
+  let frontier: string[] = [];
 
-  const addDep = (spec: string, fromFile: string, nextFrontier: string[]): void => {
+  for (const absEntry of absEntries) {
+    const realEntry = safeRealpath(absEntry);
+    if (visitedReal.has(realEntry)) continue;
+    visitedReal.add(realEntry);
+    unionFiles.push(absEntry);
+    frontier.push(absEntry);
+  }
+
+  const addDep = (
+    spec: string,
+    fromFile: string,
+    deps: string[],
+    nextFrontier: string[],
+  ): void => {
     const local = resolveLocalSpecifier(spec, fromFile, session);
     if (local) {
-      if (local.kind !== "local-ts" || visitedReal.has(local.path)) return;
+      if (local.kind !== "local-ts") return;
+      deps.push(local.path);
+      if (visitedReal.has(local.path)) return;
       visitedReal.add(local.path);
-      ordered.push(local.path);
+      unionFiles.push(local.path);
       nextFrontier.push(local.path);
       return;
     }
@@ -329,15 +348,17 @@ export function collectLocalTsGraph(
     const parsedBare = parseBarePackageSpecifier(spec);
     if (!parsedBare || parsedBare.pkgName === "@triad/core") return;
     const extResolved = resolveExternalPackageEntry(spec, dirname(resolve(fromFile)), "runtime");
-    if (!extResolved || !isTriadTsFile(extResolved) || visitedReal.has(extResolved)) return;
+    if (!extResolved || !isTriadTsFile(extResolved)) return;
     let needsTu = extNeedsTuCache.get(extResolved);
     if (needsTu === undefined) {
       needsTu = externalEntryNeedsTuInclusion(extResolved, session);
       extNeedsTuCache.set(extResolved, needsTu);
     }
     if (!needsTu) return;
+    deps.push(extResolved);
+    if (visitedReal.has(extResolved)) return;
     visitedReal.add(extResolved);
-    ordered.push(extResolved);
+    unionFiles.push(extResolved);
     nextFrontier.push(extResolved);
   };
 
@@ -345,11 +366,14 @@ export function collectLocalTsGraph(
     const opened = session.openForFiles(frontier, tsconfigPath);
     const nextFrontier: string[] = [];
     for (const file of frontier) {
+      const realFile = safeRealpath(file);
+      const deps: string[] = [];
+      depsByReal.set(realFile, deps);
       const host = opened.hostsByFile.get(file);
       const sf = host?.getSourceFile(file);
       if (!sf) continue;
       for (const lit of collectModuleSpecifiers(sf)) {
-        addDep(lit.text, file, nextFrontier);
+        addDep(lit.text, file, deps, nextFrontier);
       }
       // Also discover static dynamic `import("./local.ts")` or external package calls.
       const scanDyn = (n: Node): void => {
@@ -359,7 +383,7 @@ export function collectLocalTsGraph(
           (n as ts.CallExpression).arguments[0]?.kind === SyntaxKind.StringLiteral
         ) {
           const lit = (n as ts.CallExpression).arguments[0] as ts.StringLiteral;
-          addDep(lit.text, file, nextFrontier);
+          addDep(lit.text, file, deps, nextFrontier);
         }
         n.forEachChild(scanDyn);
       };
@@ -368,23 +392,67 @@ export function collectLocalTsGraph(
     frontier = nextFrontier;
   }
 
-  return ordered;
+  if (absEntries.length === 1) {
+    return { unionFiles, entryGraphs: [unionFiles] };
+  }
+
+  const entryGraphs: string[][] = absEntries.map((absEntry) => {
+    const seen = new Set<string>([safeRealpath(absEntry)]);
+    const ordered: string[] = [absEntry];
+    let qIdx = 0;
+    while (qIdx < ordered.length) {
+      const cur = ordered[qIdx++]!;
+      const deps = depsByReal.get(safeRealpath(cur));
+      if (!deps) continue;
+      for (const dep of deps) {
+        if (seen.has(dep)) continue;
+        seen.add(dep);
+        ordered.push(dep);
+      }
+    }
+    return ordered;
+  });
+
+  return { unionFiles, entryGraphs };
 }
 
-// Serialize in-process test runs so shared `@triad/core` test registry and unhandledRejection hooks never interleave.
-let testRunQueue: Promise<unknown> = Promise.resolve();
-export function runExclusive<T>(fn: () => Promise<T>): Promise<T> {
-  const next = testRunQueue.then(fn);
-  testRunQueue = next.catch(() => undefined);
-  return next;
+export function collectLocalTsGraph(
+  entryFile: string,
+  session: TsHostSession,
+  tsconfigPath?: string,
+): string[] {
+  return collectLocalTsGraphs([entryFile], session, tsconfigPath).unionFiles;
+}
+
+export function partitionDiagnosticsByEntry(
+  allDiagnostics: readonly Diagnostic[],
+  unionFiles: readonly string[],
+  entryGraphs: readonly (readonly string[])[],
+): Diagnostic[][] {
+  if (allDiagnostics.length === 0) return entryGraphs.map(() => []);
+  if (entryGraphs.length === 1) return [[...allDiagnostics]];
+  const unionRealSet = new Set(unionFiles.map((f) => safeRealpath(f)));
+  const diagReals = allDiagnostics.map((d) => safeRealpath(d.file));
+  return entryGraphs.map((graph) => {
+    const graphReal = new Set(graph.map((f) => safeRealpath(f)));
+    const out: Diagnostic[] = [];
+    for (let i = 0; i < allDiagnostics.length; i++) {
+      const dr = diagReals[i]!;
+      if (graphReal.has(dr) || !unionRealSet.has(dr)) {
+        out.push(allDiagnostics[i]!);
+      }
+    }
+    return out;
+  });
 }
 
 /** Checks, compiles (`esbuild.transformSync`), and executes `test(...)` cases for a TriadScript `.ts` entry file. */
-export function runTestFile(
+export async function runTestFile(
   entryFile: string,
   opts?: RunTestFileOptions,
 ): Promise<RunTestFileResult> {
-  return runExclusive(() => runTestFileNow(entryFile, opts));
+  const results = await runTestFiles([entryFile], opts);
+  return results[0]!;
 }
 
 function samePos(a?: Pos, b?: Pos): boolean {
@@ -612,14 +680,18 @@ export function collectForAllNativeTypes(
   graphFiles: readonly string[],
   forAllCallsByFile: ReadonlyMap<string, ReadonlyMap<ts.CallExpression, { readonly inTopLevelTest: boolean; readonly nativeTypes: readonly StrictType[] }>>,
   all: boolean,
-  absEntry: string,
+  absEntry: string | ReadonlySet<string>,
   canonicalSkip: ReadonlySet<string>,
 ): Map<string, StrictType> {
   const byKey = new Map<string, StrictType>();
   for (const f of graphFiles) {
     const absF = resolve(f);
     const realF = safeRealpath(absF);
-    const includeFileTests = all ? !canonicalSkip.has(realF) : f === absEntry;
+    const includeFileTests = all
+      ? !canonicalSkip.has(realF)
+      : typeof absEntry === "string"
+        ? f === absEntry
+        : absEntry.has(realF);
     const calls = forAllCallsByFile.get(absF);
     if (!calls) continue;
     for (const info of calls.values()) {
@@ -635,14 +707,15 @@ export function collectForAllNativeTypes(
 
 interface TempManagedGraphEmitOptions {
   readonly tmpDir: string;
+  readonly outDirs?: readonly string[];
   readonly graphFiles: readonly string[];
   readonly session: TsHostSession;
   readonly checked: ReturnType<typeof checkFilesWithStrict>;
   readonly ir: ReturnType<typeof lowerCheckedProgramToIr>;
   readonly coreUrl: string;
   readonly coreInternalUrl: string;
-  readonly stdUrl?: string;
-  readonly stdNodeUrl?: string;
+  readonly stdUrl?: string | (() => string);
+  readonly stdNodeUrl?: string | (() => string);
   readonly nativeUrl: string | undefined;
   readonly sourcemap: "inline" | false;
   readonly shouldIncludeTests: (absF: string, realF: string) => boolean;
@@ -657,6 +730,7 @@ interface TempManagedGraphEmitOptions {
 export function emitTempManagedGraph(opts: TempManagedGraphEmitOptions): {
   readonly outUrlByFile: Map<string, string>;
   readonly outPathByFile: Map<string, string>;
+  readonly outUrlByDir: Map<string, Map<string, string>>;
 } {
   const {
     tmpDir,
@@ -674,6 +748,7 @@ export function emitTempManagedGraph(opts: TempManagedGraphEmitOptions): {
     getDisplayFile,
     getExtraEmitOptions,
   } = opts;
+  const outDirs = opts.outDirs && opts.outDirs.length > 0 ? opts.outDirs : [tmpDir];
   const fallbackBaseDir = graphFiles.length > 0 ? dirname(resolve(graphFiles[0]!)) : tmpDir;
   const tempPkgResolver = createTempTriadModuleResolver({
     tmpDir,
@@ -683,17 +758,24 @@ export function emitTempManagedGraph(opts: TempManagedGraphEmitOptions): {
     ...(stdUrl !== undefined ? { stdUrl } : {}),
     ...(stdNodeUrl !== undefined ? { stdNodeUrl } : {}),
   });
-  const resolvedStdUrl = tempPkgResolver.stdUrl;
-  const resolvedStdNodeUrl = tempPkgResolver.stdNodeUrl;
-  const outUrlByFile = new Map<string, string>();
+  const outUrlByDir = new Map<string, Map<string, string>>();
+  for (const dir of outDirs) {
+    outUrlByDir.set(dir, new Map<string, string>());
+  }
+  const primaryDir = outDirs[0]!;
+  const outUrlByFile = outUrlByDir.get(primaryDir)!;
   const outPathByFile = new Map<string, string>();
+  const outFileNameByFile = new Map<string, string>();
   const canonicalToGraph = new Map<string, string>();
   for (let i = 0; i < graphFiles.length; i++) {
     const f = graphFiles[i]!;
     const stem = basename(f, ".ts").replace(/[^a-zA-Z0-9._-]/g, "_");
-    const outPath = join(tmpDir, `m${i}_${stem}.mjs`);
-    outPathByFile.set(f, outPath);
-    outUrlByFile.set(f, pathToFileURL(outPath).href);
+    const fileName = `m${i}_${stem}.mjs`;
+    outFileNameByFile.set(f, fileName);
+    outPathByFile.set(f, join(primaryDir, fileName));
+    for (const dir of outDirs) {
+      outUrlByDir.get(dir)!.set(f, pathToFileURL(join(dir, fileName)).href);
+    }
     canonicalToGraph.set(safeRealpath(f), f);
   }
   for (let fi = 0; fi < graphFiles.length; fi++) {
@@ -708,8 +790,9 @@ export function emitTempManagedGraph(opts: TempManagedGraphEmitOptions): {
       displayFile: getDisplayFile(f, realF),
       coreSpecifier: coreUrl,
       coreInternalSpecifier: coreInternalUrl,
-      stdSpecifier: resolvedStdUrl,
-      stdNodeSpecifier: resolvedStdNodeUrl,
+      // `@triad/std*` imports are intercepted lazily in `resolveImport` below; avoid eager FS resolution in `emitManagedJs`.
+      stdSpecifier: "",
+      stdNodeSpecifier: "",
       sourcemap,
       ...(nativeUrl
         ? {
@@ -728,7 +811,8 @@ export function emitTempManagedGraph(opts: TempManagedGraphEmitOptions): {
         if (local) {
           if (local.kind === "local-ts") {
             const targetGraphFile = canonicalToGraph.get(local.path) ?? resolve(local.path);
-            return outUrlByFile.get(targetGraphFile);
+            const relFileName = outFileNameByFile.get(targetGraphFile);
+            return relFileName !== undefined ? `./${relFileName}` : undefined;
           }
           return pathToFileURL(local.path).href;
         }
@@ -736,11 +820,12 @@ export function emitTempManagedGraph(opts: TempManagedGraphEmitOptions): {
         if (extResolved) {
           const targetGraphFile = canonicalToGraph.get(extResolved);
           if (targetGraphFile) {
-            return outUrlByFile.get(targetGraphFile);
+            const relFileName = outFileNameByFile.get(targetGraphFile);
+            if (relFileName !== undefined) return `./${relFileName}`;
           }
         }
-        if (spec === "@triad/std") return resolvedStdUrl;
-        if (spec === "@triad/std/node") return resolvedStdNodeUrl;
+        if (spec === "@triad/std") return tempPkgResolver.stdUrl;
+        if (spec === "@triad/std/node") return tempPkgResolver.stdNodeUrl;
         if (spec.startsWith("@triad/") && extResolved && isTriadTsFile(extResolved) && existsSync(extResolved)) {
           return tempPkgResolver.resolveEntryUrl(extResolved, spec);
         }
@@ -748,50 +833,138 @@ export function emitTempManagedGraph(opts: TempManagedGraphEmitOptions): {
       },
       ...extra,
     });
-    writeFileSync(outPathByFile.get(f)!, emitted.code, "utf8");
+    const fileName = outFileNameByFile.get(f)!;
+    for (const dir of outDirs) {
+      writeFileSync(join(dir, fileName), emitted.code, "utf8");
+    }
   }
-  return { outUrlByFile, outPathByFile };
+  return { outUrlByFile, outPathByFile, outUrlByDir };
 }
 
-async function runTestFileNow(
-  entryFile: string,
+function formatSingleBackendResults(
+  backend: "c" | "wasm",
+  run: BackendTestRun,
+): TestResult[] {
+  return run.snapshots.map((s) => {
+    if (s.strictInternalLive === 0 || !s.result.ok) return s.result;
+    return {
+      ...(s.result.file !== undefined ? { file: s.result.file } : {}),
+      name: s.result.name,
+      ok: false,
+      failure: `native internal allocation leak (${backend}): strictInternalLive=${s.strictInternalLive}`,
+      detail: {
+        kind: "alloc-leak",
+        backend,
+        liveAllocs: s.liveAllocs,
+        liveManagedHandles: s.liveManagedHandles,
+        strictInternalLive: s.strictInternalLive,
+        ...(s.leakSites && s.leakSites.length > 0 ? { leakSites: s.leakSites } : {}),
+      },
+    };
+  });
+}
+
+/**
+ * Checks, compiles, and executes `test(...)` cases across one or more TriadScript `.ts` entry files,
+ * sharing the union local TS graph, `checkFilesWithStrict`, IR lowering, and staged backend artifacts.
+ */
+export async function runTestFiles(
+  entryFiles: readonly string[],
   opts?: RunTestFileOptions,
-): Promise<RunTestFileResult> {
-  const absEntry = resolve(entryFile);
+): Promise<RunTestFileResult[]> {
+  if (entryFiles.length === 0) return [];
+  const absEntries = entryFiles.map((f) => resolve(f));
+  const realEntries = absEntries.map((f) => safeRealpath(f));
   const ownSession = opts?.session === undefined;
   const session = opts?.session ?? createTsSession();
   const all = opts?.all ?? false;
   const backend: TestBackend = opts?.backend ?? "c";
 
+  let tmpDir: string | undefined;
+  const activeChannels: ReturnType<
+    typeof openWorkerChannel<TestExecWorkerInput, TestExecWorkerReply>
+  >[] = [];
+
   try {
-    const graphFiles = collectLocalTsGraph(absEntry, session, opts?.tsconfigPath);
-    const checked = checkFilesWithStrict(graphFiles, {
+    // Keep all synchronous `session` access before the first `await`.
+    const { unionFiles, entryGraphs } = collectLocalTsGraphs(
+      entryFiles,
+      session,
+      opts?.tsconfigPath,
+    );
+    const checked = checkFilesWithStrict(unionFiles, {
       session,
       ...(opts?.tsconfigPath ? { tsconfigPath: opts.tsconfigPath } : {}),
     });
-    const diagnostics = dedupeDiagnostics(checked.diagnostics);
-    if (diagnostics.some((d) => d.severity === "error")) {
-      return { diagnostics, results: [], skipped: 0, files: graphFiles };
+    const allDiagnostics = dedupeDiagnostics(checked.diagnostics);
+    const entryDiags = partitionDiagnosticsByEntry(allDiagnostics, unionFiles, entryGraphs);
+
+    const resultsByIndex: (RunTestFileResult | undefined)[] = entryFiles.map((_, idx) => {
+      const diags = entryDiags[idx]!;
+      if (diags.some((d) => d.severity === "error")) {
+        return { diagnostics: diags, results: [], skipped: 0, files: entryGraphs[idx]! };
+      }
+      return undefined;
+    });
+
+    let cleanIndices = entryFiles
+      .map((_, idx) => idx)
+      .filter((idx) => resultsByIndex[idx] === undefined);
+
+    if (cleanIndices.length === 0) {
+      return resultsByIndex as RunTestFileResult[];
     }
+
+    const collectCleanUnion = (indices: readonly number[]): string[] => {
+      const seen = new Set<string>();
+      const out: string[] = [];
+      for (const idx of indices) {
+        for (const f of entryGraphs[idx]!) {
+          const rf = safeRealpath(f);
+          if (seen.has(rf)) continue;
+          seen.add(rf);
+          out.push(f);
+        }
+      }
+      return out;
+    };
+
+    let cleanUnionFiles = collectCleanUnion(cleanIndices);
 
     if (backend === "wasm" || backend === "both") {
       const e4009 = collectE4009Diagnostics(
-        graphFiles,
+        cleanUnionFiles,
         checked.hostsByFile,
         checked.strictByFile,
         `--backend=${backend}`,
       );
       if (e4009.length > 0) {
-        return {
-          diagnostics: dedupeDiagnostics([...diagnostics, ...e4009]),
-          results: [],
-          skipped: 0,
-          files: graphFiles,
-        };
+        const e4009ByEntry = partitionDiagnosticsByEntry(
+          e4009,
+          cleanUnionFiles,
+          cleanIndices.map((idx) => entryGraphs[idx]!),
+        );
+        for (let ci = 0; ci < cleanIndices.length; ci++) {
+          const idx = cleanIndices[ci]!;
+          const entryE4009 = e4009ByEntry[ci]!;
+          if (entryE4009.length > 0) {
+            resultsByIndex[idx] = {
+              diagnostics: dedupeDiagnostics([...entryDiags[idx]!, ...entryE4009]),
+              results: [],
+              skipped: 0,
+              files: entryGraphs[idx]!,
+            };
+          }
+        }
+        cleanIndices = cleanIndices.filter((idx) => resultsByIndex[idx] === undefined);
+        if (cleanIndices.length === 0) {
+          return resultsByIndex as RunTestFileResult[];
+        }
+        cleanUnionFiles = collectCleanUnion(cleanIndices);
       }
     }
 
-    const irEntries = graphFiles.map((f) => {
+    const irEntries = cleanUnionFiles.map((f) => {
       const absF = resolve(f);
       return {
         host: checked.hostsByFile.get(absF)!,
@@ -804,209 +977,282 @@ async function runTestFileNow(
       canonicalSkip.add(safeRealpath(s));
     }
 
-    const isolateEntryNamesByFile = collectIsolateEntryNamesByFile(graphFiles, checked.strictByFile);
+    const cleanEntryRealSet = new Set<string>(cleanIndices.map((idx) => realEntries[idx]!));
+    const displayFileByReal = new Map<string, string>();
+    for (const idx of cleanIndices) {
+      const r = realEntries[idx]!;
+      if (!displayFileByReal.has(r)) displayFileByReal.set(r, entryFiles[idx]!);
+    }
+
+    const isolateEntryNamesByFile = collectIsolateEntryNamesByFile(
+      cleanUnionFiles,
+      checked.strictByFile,
+    );
     const hasIsolates = isolateEntryNamesByFile.size > 0;
 
     const forAllNativeTypes = [
       ...collectForAllNativeTypes(
-        graphFiles,
+        cleanUnionFiles,
         checked.forAllCallsByFile,
         all,
-        absEntry,
+        cleanIndices.length === 1 ? absEntries[cleanIndices[0]!]! : cleanEntryRealSet,
         canonicalSkip,
       ).values(),
     ];
 
-    const runSingleBackend = async (mode: "js" | "c" | "wasm"): Promise<BackendTestRun> => {
-      const tmpDir = mkdtempSync(join(tmpdir(), `triad-test-${mode}-`));
-      try {
-        const { coreUrl, coreInternalUrl, stdUrl, stdNodeUrl } = prepareTempCoreModules(
-          dirname(absEntry),
-          tmpDir,
-        );
-        const workerPath = join(tmpDir, "__triad_worker.mjs");
-        writeFileSync(workerPath, renderNodeWorkerBootstrapModule(coreUrl, coreInternalUrl), "utf8");
-        const workerUrl = pathToFileURL(workerPath).href;
+    // Pure-managed programs (`ir.fns.length === 0 && forAllNativeTypes.length === 0`) skip native/wasm compilation and run once as JS.
+    const needsNative = ir.fns.length > 0 || forAllNativeTypes.length > 0;
+    const tmpPrefix = !needsNative ? "triad-test-js-" : `triad-test-${backend}-`;
+    tmpDir = mkdtempSync(join(tmpdir(), tmpPrefix));
 
-        const hasNativeRuntime = mode === "c" || mode === "wasm";
-        let nativeUrl: string | undefined;
-        if (mode === "c") {
-          const cSource = emitNodeAddonC(
-            ir,
-            forAllNativeTypes.length > 0 ? { extraNativeTypes: forAllNativeTypes } : undefined,
-          );
-          const irPkgs = [...new Set((ir.cSpecs ?? []).map((s) => s.pkg))];
-          const mergedPkgs = [...new Set([...(opts?.nativeOptions?.cPackages ?? []), ...irPkgs])];
-          const built = buildNativeAddon(cSource, {
-            ...opts?.nativeOptions,
-            ...(mergedPkgs.length > 0 ? { cPackages: mergedPkgs } : {}),
-          });
-          const nativePath = join(tmpDir, "__triad_native.mjs");
-          writeFileSync(
-            nativePath,
-            renderTempNativeBridgeModule({ kind: "c", coreUrl, coreInternalUrl, addonPath: built.path }),
-            "utf8",
-          );
-          nativeUrl = pathToFileURL(nativePath).href;
-        } else if (mode === "wasm") {
-          const wasmBundle = emitWasmBundle(
-            ir,
-            forAllNativeTypes.length > 0 ? { extraNativeTypes: forAllNativeTypes } : undefined,
-          );
-          const built = buildWasmBinary(wasmBundle.code, opts?.wasmOptions);
-          const schemaPath = join(tmpDir, "__triad_wasm_schema.json");
-          writeFileSync(schemaPath, JSON.stringify(wasmBundle.schema), "utf8");
+    const firstAbsEntry = absEntries[cleanIndices[0]!]!;
+    const coreMods = prepareTempCoreModules(dirname(firstAbsEntry), tmpDir);
+    const { coreUrl, coreInternalUrl } = coreMods;
 
-          const wasmRtPath = resolveWasmRuntimeEntry();
-          const wasmRuntimeUrl = transpileIfNodeModulesTs(
-            wasmRtPath,
-            "__triad_wasm_rt.mjs",
-            "neutral",
-            tmpDir,
-          );
+    let workerUrl: string | undefined;
+    if (hasIsolates) {
+      const workerPath = join(tmpDir, "__triad_worker.mjs");
+      writeFileSync(workerPath, renderNodeWorkerBootstrapModule(coreUrl, coreInternalUrl), "utf8");
+      workerUrl = pathToFileURL(workerPath).href;
+    }
 
-          const nativePath = join(tmpDir, "__triad_native.mjs");
-          writeFileSync(
-            nativePath,
-            renderTempNativeBridgeModule({
-              kind: "wasm",
-              coreUrl,
-              coreInternalUrl,
-              wasmRuntimeUrl,
-              wasmPath: built.path,
-              schemaPath,
-              forceMessagePortRing: Boolean(opts?.forceMessagePortRing),
-            }),
-            "utf8",
-          );
-          nativeUrl = pathToFileURL(nativePath).href;
-        } else if (hasIsolates) {
-          const nativePath = join(tmpDir, "__triad_native.mjs");
-          writeFileSync(nativePath, renderTempNativeBridgeModule({ kind: "js-host" }), "utf8");
-          nativeUrl = pathToFileURL(nativePath).href;
-        }
+    const isBoth = needsNative && backend === "both";
+    const cDir = isBoth ? join(tmpDir, "c") : tmpDir;
+    const wasmDir = isBoth ? join(tmpDir, "wasm") : tmpDir;
+    if (isBoth) {
+      mkdirSync(cDir);
+      mkdirSync(wasmDir);
+    }
+    const outDirs = isBoth ? [cDir, wasmDir] : [tmpDir];
+    const nativeSpecifier = needsNative || hasIsolates ? "./__triad_native.mjs" : undefined;
 
-        const { outUrlByFile } = emitTempManagedGraph({
-          tmpDir,
-          graphFiles,
-          session,
-          checked,
-          ir,
-          coreUrl,
-          coreInternalUrl,
-          stdUrl,
-          stdNodeUrl,
-          nativeUrl,
-          sourcemap: "inline",
-          shouldIncludeTests: (f, realF) => (all ? !canonicalSkip.has(realF) : f === absEntry),
-          getDisplayFile: (f) => (f === absEntry ? entryFile : f),
-          getExtraEmitOptions: (_f, realF, fi) => {
-            const fileIsoNames = isolateEntryNamesByFile.get(realF);
-            const fileForAllCalls = checked.forAllCallsByFile.get(resolve(graphFiles[fi]!));
-            return {
-              ...(fileIsoNames && fileIsoNames.size > 0
-                ? { isolateEntryNames: fileIsoNames, isolatePrefix: `m${fi}_` }
-                : {}),
-              ...(fileForAllCalls && fileForAllCalls.size > 0 ? { forAllCalls: fileForAllCalls } : {}),
-            };
-          },
-        });
+    const getDisplayFile = (f: string, realF: string): string => displayFileByReal.get(realF) ?? f;
 
-        const spawnHostUrl = hasIsolates
-          ? pathToFileURL(
-              await bundleTempCoreSibling(
-                "spawn-node",
-                "__triad_spawn_host.mjs",
-                coreUrl,
-                coreInternalUrl,
-                tmpDir,
-              ),
-            ).href
-          : undefined;
-        const execWorkerUrl = transpileIfNodeModulesTs(
-          resolveCompilerSiblingEntry("test-exec-worker"),
-          "__triad_test_exec.mjs",
-          "node",
-          tmpDir,
-        );
-        const input: TestExecWorkerInput = {
-          mode,
-          backend,
-          all,
-          entryFile,
-          absEntry,
-          graphFiles,
-          outUrlByFileEntries: [...outUrlByFile.entries()],
-          coreUrl,
-          coreInternalUrl,
-          workerUrl,
-          ...(spawnHostUrl !== undefined ? { spawnHostUrl } : {}),
-          ...(nativeUrl !== undefined ? { nativeUrl } : {}),
-          hasNativeRuntime,
-          forceMessagePortRing: Boolean(opts?.forceMessagePortRing),
-          ...(opts?.filter !== undefined ? { filter: opts.filter } : {}),
+    // Emit managed JS once before any `await` so all `session` access stays synchronous.
+    const { outUrlByDir } = emitTempManagedGraph({
+      tmpDir,
+      outDirs,
+      graphFiles: cleanUnionFiles,
+      session,
+      checked,
+      ir,
+      coreUrl,
+      coreInternalUrl,
+      stdUrl: () => coreMods.stdUrl,
+      stdNodeUrl: () => coreMods.stdNodeUrl,
+      nativeUrl: nativeSpecifier,
+      sourcemap: "inline",
+      shouldIncludeTests: (_f, realF) =>
+        all ? !canonicalSkip.has(realF) : cleanEntryRealSet.has(realF),
+      getDisplayFile,
+      getExtraEmitOptions: (absF, realF, fi) => {
+        const fileIsoNames = isolateEntryNamesByFile.get(realF);
+        const fileForAllCalls = checked.forAllCallsByFile.get(absF);
+        return {
+          ...(fileIsoNames && fileIsoNames.size > 0
+            ? { isolateEntryNames: fileIsoNames, isolatePrefix: `m${fi}_` }
+            : {}),
+          ...(fileForAllCalls && fileForAllCalls.size > 0 ? { forAllCalls: fileForAllCalls } : {}),
         };
-        const ch = openWorkerChannel<TestExecWorkerInput, TestExecWorkerReply>(
-          new URL(execWorkerUrl),
-          input,
-          "test worker",
+      },
+    });
+
+    let cNativeUrl: string | undefined;
+    let wasmNativeUrl: string | undefined;
+    let jsNativeUrl: string | undefined;
+
+    if (!needsNative) {
+      if (hasIsolates) {
+        const nativePath = join(tmpDir, "__triad_native.mjs");
+        writeFileSync(nativePath, renderTempNativeBridgeModule({ kind: "js-host" }), "utf8");
+        jsNativeUrl = pathToFileURL(nativePath).href;
+      }
+    } else {
+      if (backend === "c" || backend === "both") {
+        const cSource = emitNodeAddonC(
+          ir,
+          forAllNativeTypes.length > 0 ? { extraNativeTypes: forAllNativeTypes } : undefined,
         );
-        try {
-          const reply = await ch.recv();
-          if (!reply.ok) {
-            throw rehydrateWorkerError(reply.err);
-          }
-          return reply.run;
-        } finally {
-          await ch.close();
+        const irPkgs = [...new Set((ir.cSpecs ?? []).map((s) => s.pkg))];
+        const mergedPkgs = [...new Set([...(opts?.nativeOptions?.cPackages ?? []), ...irPkgs])];
+        const built = buildNativeAddon(cSource, {
+          ...opts?.nativeOptions,
+          optimize: opts?.nativeOptions?.optimize ?? "O1",
+          ...(mergedPkgs.length > 0 ? { cPackages: mergedPkgs } : {}),
+        });
+        const nativePath = join(cDir, "__triad_native.mjs");
+        writeFileSync(
+          nativePath,
+          renderTempNativeBridgeModule({ kind: "c", coreUrl, coreInternalUrl, addonPath: built.path }),
+          "utf8",
+        );
+        cNativeUrl = pathToFileURL(nativePath).href;
+      }
+      if (backend === "wasm" || backend === "both") {
+        const wasmBundle = emitWasmBundle(
+          ir,
+          forAllNativeTypes.length > 0 ? { extraNativeTypes: forAllNativeTypes } : undefined,
+        );
+        const built = buildWasmBinary(wasmBundle.code, opts?.wasmOptions);
+        const schemaPath = join(wasmDir, "__triad_wasm_schema.json");
+        writeFileSync(schemaPath, JSON.stringify(wasmBundle.schema), "utf8");
+
+        const wasmRtPath = resolveWasmRuntimeEntry();
+        const wasmRuntimeUrl = transpileIfNodeModulesTs(
+          wasmRtPath,
+          "__triad_wasm_rt.mjs",
+          "neutral",
+          wasmDir,
+        );
+
+        const nativePath = join(wasmDir, "__triad_native.mjs");
+        writeFileSync(
+          nativePath,
+          renderTempNativeBridgeModule({
+            kind: "wasm",
+            coreUrl,
+            coreInternalUrl,
+            wasmRuntimeUrl,
+            wasmPath: built.path,
+            schemaPath,
+            forceMessagePortRing: Boolean(opts?.forceMessagePortRing),
+          }),
+          "utf8",
+        );
+        wasmNativeUrl = pathToFileURL(nativePath).href;
+      }
+    }
+
+    const execWorkerUrl = transpileIfNodeModulesTs(
+      resolveCompilerSiblingEntry("test-exec-worker"),
+      "__triad_test_exec.mjs",
+      "node",
+      tmpDir,
+    );
+    const spawnHostUrl = hasIsolates
+      ? pathToFileURL(
+          await bundleTempCoreSibling(
+            "spawn-node",
+            "__triad_spawn_host.mjs",
+            coreUrl,
+            coreInternalUrl,
+            tmpDir,
+          ),
+        ).href
+      : undefined;
+
+    const runWorker = async (input: TestExecWorkerInput): Promise<BackendTestRun> => {
+      const ch = openWorkerChannel<TestExecWorkerInput, TestExecWorkerReply>(
+        new URL(execWorkerUrl),
+        input,
+        "test worker",
+      );
+      activeChannels.push(ch);
+      try {
+        const reply = await ch.recv();
+        if (!reply.ok) {
+          throw rehydrateWorkerError(reply.err);
         }
+        return reply.run;
       } finally {
-        rmSync(tmpDir, { recursive: true, force: true });
+        await ch.close();
       }
     };
 
-    // Pure-managed programs (`ir.fns.length === 0 && forAllNativeTypes.length === 0`) skip native/wasm compilation and run once as JS.
-    if (ir.fns.length === 0 && forAllNativeTypes.length === 0) {
-      const jsRun = await runSingleBackend("js");
+    const cleanGraphByReal = new Map<string, string>(
+      cleanUnionFiles.map((f) => [safeRealpath(f), f]),
+    );
+    const makeWorkerInput = (
+      mode: "js" | "c" | "wasm",
+      entryIdx: number,
+      allowedTestFiles?: readonly string[],
+    ): TestExecWorkerInput => {
+      const dir = mode === "c" ? cDir : mode === "wasm" ? wasmDir : tmpDir!;
+      const outUrls = outUrlByDir.get(dir)!;
+      const eGraph = entryGraphs[entryIdx]!;
+      const nativeUrl = mode === "c" ? cNativeUrl : mode === "wasm" ? wasmNativeUrl : jsNativeUrl;
       return {
-        diagnostics,
-        results: jsRun.snapshots.map((s) => s.result),
-        skipped: jsRun.skipped,
-        files: graphFiles,
+        mode,
+        backend,
+        all,
+        entryFile: entryFiles[entryIdx]!,
+        absEntry: absEntries[entryIdx]!,
+        graphFiles: eGraph,
+        outUrlByFileEntries: eGraph.map(
+          (f) => [f, outUrls.get(f) ?? outUrls.get(cleanGraphByReal.get(safeRealpath(f))!)!] as const,
+        ),
+        coreUrl,
+        coreInternalUrl,
+        ...(workerUrl !== undefined ? { workerUrl } : {}),
+        ...(spawnHostUrl !== undefined ? { spawnHostUrl } : {}),
+        ...(nativeUrl !== undefined ? { nativeUrl } : {}),
+        hasNativeRuntime: mode === "c" || mode === "wasm",
+        forceMessagePortRing: Boolean(opts?.forceMessagePortRing),
+        ...(opts?.filter !== undefined ? { filter: opts.filter } : {}),
+        ...(allowedTestFiles !== undefined ? { allowedTestFiles } : {}),
       };
+    };
+
+    const seenRealFiles = new Set<string>(canonicalSkip);
+    const multiClean = cleanIndices.length > 1;
+
+    for (const idx of cleanIndices) {
+      const eGraph = entryGraphs[idx]!;
+      let allowedTestFiles: readonly string[] | undefined;
+      if (multiClean) {
+        if (all) {
+          const allowed: string[] = [];
+          for (const f of eGraph) {
+            const rf = safeRealpath(f);
+            if (seenRealFiles.has(rf)) continue;
+            seenRealFiles.add(rf);
+            allowed.push(getDisplayFile(f, rf));
+          }
+          allowedTestFiles = allowed;
+        } else {
+          allowedTestFiles = [getDisplayFile(absEntries[idx]!, realEntries[idx]!)];
+        }
+      }
+
+      if (!needsNative) {
+        const jsRun = await runWorker(makeWorkerInput("js", idx, allowedTestFiles));
+        resultsByIndex[idx] = {
+          diagnostics: entryDiags[idx]!,
+          results: jsRun.snapshots.map((s) => s.result),
+          skipped: jsRun.skipped,
+          files: eGraph,
+        };
+      } else if (backend === "c" || backend === "wasm") {
+        const run = await runWorker(makeWorkerInput(backend, idx, allowedTestFiles));
+        resultsByIndex[idx] = {
+          diagnostics: entryDiags[idx]!,
+          results: formatSingleBackendResults(backend, run),
+          skipped: run.skipped,
+          files: eGraph,
+        };
+      } else {
+        const [cRun, wRun] = await Promise.all([
+          runWorker(makeWorkerInput("c", idx, allowedTestFiles)),
+          runWorker(makeWorkerInput("wasm", idx, allowedTestFiles)),
+        ]);
+        const diff = compareDifferentialBackendRuns(cRun, wRun);
+        resultsByIndex[idx] = {
+          diagnostics: entryDiags[idx]!,
+          results: diff.results,
+          skipped: diff.skipped,
+          files: eGraph,
+        };
+      }
     }
 
-    if (backend === "c" || backend === "wasm") {
-      const run = await runSingleBackend(backend);
-      return {
-        diagnostics,
-        results: run.snapshots.map((s) => {
-          if (s.strictInternalLive === 0 || !s.result.ok) return s.result;
-          return {
-            ...(s.result.file !== undefined ? { file: s.result.file } : {}),
-            name: s.result.name,
-            ok: false,
-            failure: `native internal allocation leak (${backend}): strictInternalLive=${s.strictInternalLive}`,
-            detail: {
-              kind: "alloc-leak",
-              backend,
-              liveAllocs: s.liveAllocs,
-              liveManagedHandles: s.liveManagedHandles,
-              strictInternalLive: s.strictInternalLive,
-              ...(s.leakSites && s.leakSites.length > 0 ? { leakSites: s.leakSites } : {}),
-            },
-          };
-        }),
-        skipped: run.skipped,
-        files: graphFiles,
-      };
-    }
-
-    const cRun = await runSingleBackend("c");
-    const wRun = await runSingleBackend("wasm");
-    const diff = compareDifferentialBackendRuns(cRun, wRun);
-    return { diagnostics, results: diff.results, skipped: diff.skipped, files: graphFiles };
+    return resultsByIndex as RunTestFileResult[];
   } finally {
+    if (activeChannels.length > 0) {
+      await Promise.allSettled(activeChannels.map((c) => c.close()));
+    }
+    if (tmpDir !== undefined) {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
     if (ownSession) session.close();
   }
 }
