@@ -79,3 +79,79 @@ export interface Log extends Capability {
   warn(msg: string): void;
   error(msg: string): void;
 }
+
+export type HttpMethod = "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD" | "OPTIONS";
+
+export type HttpBody = string | Uint8Array;
+
+export type HttpHeaders = Readonly<Record<string, string>>;
+
+export interface HttpRequest {
+  readonly url: string;
+  readonly method?: HttpMethod;
+  readonly headers?: HttpHeaders;
+  readonly body?: HttpBody;
+  readonly timeoutMs?: number;
+}
+
+export interface HttpResponse {
+  readonly status: number;
+  readonly headers: HttpHeaders;
+  readonly body: Uint8Array;
+  text(): string;
+}
+
+export interface IncomingHttpRequest {
+  readonly method: string;
+  readonly url: string;
+  readonly path: string;
+  readonly query: string;
+  readonly headers: HttpHeaders;
+  readonly body: Uint8Array;
+  text(): string;
+}
+
+export interface HttpResponseInit {
+  readonly status?: number;
+  readonly headers?: HttpHeaders;
+  readonly body?: HttpBody;
+}
+
+export type HttpHandler = (req: IncomingHttpRequest) => HttpResponseInit | Promise<HttpResponseInit>;
+
+export interface ServeOptions {
+  readonly host?: string;
+  readonly port?: number;
+}
+
+export interface HttpServer extends AsyncDisposable {
+  readonly host: string;
+  readonly port: number;
+  readonly url: string;
+  close(): Promise<void>;
+  [Symbol.asyncDispose](): Promise<void>;
+}
+
+export interface HttpClient extends Capability {
+  readonly __triadHttpClient: true;
+  fetch(req: string | HttpRequest): Promise<Result<HttpResponse, IoError>>;
+}
+
+export interface Net extends HttpClient {
+  readonly __triadNet: true;
+  serve(opts: ServeOptions, handler: HttpHandler): Promise<Result<HttpServer, IoError>>;
+}
+
+export interface UrlParts {
+  readonly scheme: string;
+  readonly host: string;
+  readonly port?: number;
+  readonly path: string;
+  readonly query?: string;
+  readonly fragment?: string;
+}
+
+export interface UrlError {
+  readonly message: string;
+  readonly input: string;
+}

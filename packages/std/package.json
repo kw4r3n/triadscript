@@ -11,6 +11,16 @@
     "./node": {
       "types": "./src/node.d.ts",
       "default": "./src/node.ts"
+    },
+    "./browser": {
+      "types": "./src/browser.d.ts",
+      "import": "./src/browser.ts",
+      "default": "./src/browser.ts"
+    },
+    "./detmath": {
+      "types": "./src/detmath.ts",
+      "import": "./src/detmath.ts",
+      "default": "./src/detmath.ts"
     }
   }
 }

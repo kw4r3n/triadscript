@@ -1,131 +1,29 @@
-import { Result } from "@triad/core";
+import { Result, isTrap } from "@triad/core";
 import type {
   Clock,
   DirEntry,
   FileStat,
   Fs,
+  HttpBody,
+  HttpClient,
+  HttpHandler,
+  HttpHeaders,
+  HttpMethod,
+  HttpRequest,
+  HttpResponse,
+  HttpResponseInit,
+  HttpServer,
+  IncomingHttpRequest,
   IoError,
   Log,
+  Net,
   Proc,
   ProcOptions,
   ProcOutput,
   Random,
+  ServeOptions,
 } from "./types.ts";
-
-// Pure ES2024 UTF-8 codec so @triad/std stays free of DOM (`TextEncoder`) and Node (`Buffer`) globals.
-function encodeUtf8(text: string): Uint8Array {
-  const out: number[] = [];
-  for (let i = 0; i < text.length; i += 1) {
-    const c1 = text.charCodeAt(i);
-    if (c1 < 0x80) {
-      out.push(c1);
-    } else if (c1 < 0x800) {
-      out.push(0xc0 | (c1 >> 6), 0x80 | (c1 & 0x3f));
-    } else if (c1 >= 0xd800 && c1 <= 0xdbff) {
-      const c2 = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
-      if (c2 >= 0xdc00 && c2 <= 0xdfff) {
-        const cp = 0x10000 + ((c1 - 0xd800) << 10) + (c2 - 0xdc00);
-        out.push(
-          0xf0 | (cp >> 18),
-          0x80 | ((cp >> 12) & 0x3f),
-          0x80 | ((cp >> 6) & 0x3f),
-          0x80 | (cp & 0x3f),
-        );
-        i += 1;
-      } else {
-        out.push(0xef, 0xbf, 0xbd);
-      }
-    } else if (c1 >= 0xdc00 && c1 <= 0xdfff) {
-      out.push(0xef, 0xbf, 0xbd);
-    } else {
-      out.push(0xe0 | (c1 >> 12), 0x80 | ((c1 >> 6) & 0x3f), 0x80 | (c1 & 0x3f));
-    }
-  }
-  return new Uint8Array(out);
-}
-
-function decodeUtf8(bytes: Uint8Array): string {
-  const chunks: string[] = [];
-  let units: number[] = [];
-  const flushUnits = (): void => {
-    if (units.length > 0) {
-      chunks.push(String.fromCharCode(...units));
-      units = [];
-    }
-  };
-  const pushCodePoint = (cp: number): void => {
-    if (cp <= 0xffff) {
-      units.push(cp);
-    } else {
-      const adj = cp - 0x10000;
-      units.push(0xd800 + (adj >> 10), 0xdc00 + (adj & 0x3ff));
-    }
-    if (units.length >= 4096) flushUnits();
-  };
-
-  let i = 0;
-  while (i < bytes.length) {
-    const b0 = bytes[i]!;
-    if (b0 < 0x80) {
-      pushCodePoint(b0);
-      i += 1;
-    } else if (b0 >= 0xc2 && b0 <= 0xdf) {
-      const b1 = i + 1 < bytes.length ? bytes[i + 1]! : -1;
-      if (b1 >= 0x80 && b1 <= 0xbf) {
-        pushCodePoint(((b0 & 0x1f) << 6) | (b1 & 0x3f));
-        i += 2;
-      } else {
-        pushCodePoint(0xfffd);
-        i += 1;
-      }
-    } else if (b0 >= 0xe0 && b0 <= 0xef) {
-      const b1 = i + 1 < bytes.length ? bytes[i + 1]! : -1;
-      const b1Min = b0 === 0xe0 ? 0xa0 : 0x80;
-      const b1Max = b0 === 0xed ? 0x9f : 0xbf;
-      if (b1 < b1Min || b1 > b1Max) {
-        pushCodePoint(0xfffd);
-        i += 1;
-        continue;
-      }
-      const b2 = i + 2 < bytes.length ? bytes[i + 2]! : -1;
-      if (b2 < 0x80 || b2 > 0xbf) {
-        pushCodePoint(0xfffd);
-        i += 2;
-        continue;
-      }
-      pushCodePoint(((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f));
-      i += 3;
-    } else if (b0 >= 0xf0 && b0 <= 0xf4) {
-      const b1 = i + 1 < bytes.length ? bytes[i + 1]! : -1;
-      const b1Min = b0 === 0xf0 ? 0x90 : 0x80;
-      const b1Max = b0 === 0xf4 ? 0x8f : 0xbf;
-      if (b1 < b1Min || b1 > b1Max) {
-        pushCodePoint(0xfffd);
-        i += 1;
-        continue;
-      }
-      const b2 = i + 2 < bytes.length ? bytes[i + 2]! : -1;
-      if (b2 < 0x80 || b2 > 0xbf) {
-        pushCodePoint(0xfffd);
-        i += 2;
-        continue;
-      }
-      const b3 = i + 3 < bytes.length ? bytes[i + 3]! : -1;
-      if (b3 < 0x80 || b3 > 0xbf) {
-        pushCodePoint(0xfffd);
-        i += 3;
-        continue;
-      }
-      pushCodePoint(((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f));
-      i += 4;
-    } else {
-      pushCodePoint(0xfffd);
-      i += 1;
-    }
-  }
-  flushUnits();
-  return chunks.join("");
-}
+import { Url, decodeUtf8, encodeUtf8, normalizeHttpHeaders, normalizeHttpRequest } from "./url.ts";
 
 interface FakeFileNode {
   readonly kind: "file";
@@ -700,17 +598,303 @@ export class MemoryLog implements Log {
   }
 }
 
+export interface FakeHttpCall {
+  readonly method: HttpMethod;
+  readonly url: string;
+  readonly headers: HttpHeaders;
+  readonly body: Uint8Array;
+}
+
+export type FakeFetchHandler = HttpHandler;
+
+export interface FakeNetOptions {
+  readonly onFetch?: FakeFetchHandler;
+  readonly routes?: Readonly<Record<string, HttpResponseInit | FakeFetchHandler>>;
+}
+
+interface FakeServerRecord {
+  readonly host: string;
+  readonly port: number;
+  readonly url: string;
+  readonly handler: HttpHandler;
+}
+
+function bodyToBytes(body: HttpBody | undefined): Uint8Array {
+  if (body === undefined) return new Uint8Array(0);
+  return typeof body === "string" ? encodeUtf8(body) : new Uint8Array(body);
+}
+
+function normalizeHttpResponseInit(init: HttpResponseInit): HttpResponse {
+  const bytes = bodyToBytes(init.body);
+  return {
+    status: init.status ?? 200,
+    headers: normalizeHttpHeaders(init.headers),
+    body: bytes,
+    text(): string {
+      return decodeUtf8(bytes);
+    },
+  };
+}
+
+function splitRelativeTarget(rawUrl: string): {
+  readonly url: string;
+  readonly path: string;
+  readonly query: string;
+} {
+  const hashIdx = rawUrl.indexOf("#");
+  const withoutHash = hashIdx >= 0 ? rawUrl.slice(0, hashIdx) : rawUrl;
+  const qIdx = withoutHash.indexOf("?");
+  const rawPath = qIdx >= 0 ? withoutHash.slice(0, qIdx) : withoutHash;
+  const path = rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
+  const query = qIdx >= 0 ? withoutHash.slice(qIdx + 1) : "";
+  const url = query.length > 0 ? `${path}?${query}` : path;
+  return { url, path, query };
+}
+
+export class FakeNet implements Net, HttpClient {
+  readonly __triadCapability = true as const;
+  readonly __triadHttpClient = true as const;
+  readonly __triadNet = true as const;
+  readonly requests: FakeHttpCall[] = [];
+  readonly #routes = new Map<string, HttpResponseInit | FakeFetchHandler>();
+  readonly #servers = new Map<string, FakeServerRecord>();
+  #onFetch: FakeFetchHandler | undefined;
+  #nextPort = 10000;
+
+  constructor(opts?: FakeNetOptions) {
+    this.#onFetch = opts?.onFetch;
+    if (opts?.routes) {
+      for (const [pattern, target] of Object.entries(opts.routes)) {
+        this.#routes.set(pattern, target);
+      }
+    }
+  }
+
+  setHandler(handler: FakeFetchHandler | undefined): void {
+    this.#onFetch = handler;
+  }
+
+  route(pattern: string, target: HttpResponseInit | FakeFetchHandler): void {
+    this.#routes.set(pattern, target);
+  }
+
+  clearRoutes(): void {
+    this.#routes.clear();
+  }
+
+  clearRequests(): void {
+    this.requests.length = 0;
+  }
+
+  activeServers(): readonly { readonly host: string; readonly port: number; readonly url: string }[] {
+    const out: { readonly host: string; readonly port: number; readonly url: string }[] = [];
+    for (const s of this.#servers.values()) {
+      out.push({ host: s.host, port: s.port, url: s.url });
+    }
+    return out;
+  }
+
+  #isPortInUse(host: string, port: number): boolean {
+    const normHost = host.toLowerCase();
+    for (const s of this.#servers.values()) {
+      if (s.port !== port) continue;
+      if (
+        s.host === normHost ||
+        s.host === "0.0.0.0" ||
+        s.host === "::" ||
+        normHost === "0.0.0.0" ||
+        normHost === "::"
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  #findServer(host: string, port: number): FakeServerRecord | undefined {
+    const normHost = host.toLowerCase();
+    const exact = this.#servers.get(`${normHost}:${port}`);
+    if (exact) return exact;
+    for (const s of this.#servers.values()) {
+      if (s.port !== port) continue;
+      if (s.host === "0.0.0.0" || s.host === "::") return s;
+    }
+    return undefined;
+  }
+
+  #findRoute(
+    method: string,
+    fullUrl: string,
+    requestTarget: string,
+    path: string,
+  ): HttpResponseInit | FakeFetchHandler | undefined {
+    const candidates = [
+      `${method} ${fullUrl}`,
+      `${method} ${requestTarget}`,
+      `${method} ${path}`,
+      fullUrl,
+      requestTarget,
+      path,
+    ];
+    for (let i = 0; i < candidates.length; i += 1) {
+      const hit = this.#routes.get(candidates[i]!);
+      if (hit !== undefined) return hit;
+    }
+    return undefined;
+  }
+
+  async serve(opts: ServeOptions, handler: HttpHandler): Promise<Result<HttpServer, IoError>> {
+    const rawHost = opts.host ?? "127.0.0.1";
+    const host = rawHost.toLowerCase();
+    if (host.length === 0) {
+      return Result.err({ code: "EINVAL", message: "Net.serve: empty host" });
+    }
+    const reqPort = opts.port ?? 0;
+    if (!Number.isInteger(reqPort) || reqPort < 0 || reqPort > 65535) {
+      return Result.err({ code: "EINVAL", message: `Net.serve: invalid port ${reqPort}` });
+    }
+
+    let boundPort = reqPort;
+    if (boundPort === 0) {
+      while (this.#isPortInUse(host, this.#nextPort) && this.#nextPort < 65535) {
+        this.#nextPort += 1;
+      }
+      if (this.#isPortInUse(host, this.#nextPort)) {
+        return Result.err({ code: "EADDRINUSE", message: "Net.serve: no ephemeral port available" });
+      }
+      boundPort = this.#nextPort;
+      this.#nextPort += 1;
+    } else if (this.#isPortInUse(host, boundPort)) {
+      return Result.err({
+        code: "EADDRINUSE",
+        message: `EADDRINUSE: address already in use ${rawHost}:${boundPort}`,
+      });
+    }
+
+    const urlHost = rawHost.includes(":") && !rawHost.startsWith("[") ? `[${rawHost}]` : rawHost;
+    const serverUrl = `http://${urlHost}:${boundPort}`;
+    const key = `${host}:${boundPort}`;
+    const record: FakeServerRecord = { host, port: boundPort, url: serverUrl, handler };
+    this.#servers.set(key, record);
+
+    let closed = false;
+    const close = async (): Promise<void> => {
+      if (closed) return;
+      closed = true;
+      if (this.#servers.get(key) === record) {
+        this.#servers.delete(key);
+      }
+    };
+
+    return Result.ok({
+      host: rawHost,
+      port: boundPort,
+      url: serverUrl,
+      close,
+      async [Symbol.asyncDispose](): Promise<void> {
+        await close();
+      },
+    });
+  }
+
+  async dispatch(req: string | HttpRequest): Promise<Result<HttpResponse, IoError>> {
+    const norm = normalizeHttpRequest(req);
+    if (norm.kind === "err") return norm;
+    const { req: r, method } = norm.value;
+
+    const reqHeaders = normalizeHttpHeaders(r.headers);
+    const reqBody = bodyToBytes(r.body);
+    this.requests.push({
+      method,
+      url: r.url,
+      headers: reqHeaders,
+      body: new Uint8Array(reqBody),
+    });
+
+    let targetPath: string;
+    let targetQuery: string;
+    let requestTarget: string;
+    let matchedServer: FakeServerRecord | undefined;
+
+    if (r.url.includes("://")) {
+      const parsed = Url.parse(r.url);
+      if (parsed.kind === "err") {
+        return Result.err({ code: "EINVAL", message: parsed.error.message });
+      }
+      const p = parsed.value;
+      const effectivePort = p.port ?? (p.scheme === "https" ? 443 : 80);
+      targetPath = p.path;
+      targetQuery = p.query ?? "";
+      requestTarget = targetQuery.length > 0 ? `${targetPath}?${targetQuery}` : targetPath;
+      matchedServer = this.#findServer(p.host, effectivePort);
+    } else {
+      const rel = splitRelativeTarget(r.url);
+      targetPath = rel.path;
+      targetQuery = rel.query;
+      requestTarget = rel.url;
+    }
+
+    const incoming: IncomingHttpRequest = {
+      method,
+      url: requestTarget,
+      path: targetPath,
+      query: targetQuery,
+      headers: reqHeaders,
+      body: new Uint8Array(reqBody),
+      text(): string {
+        return decodeUtf8(reqBody);
+      },
+    };
+
+    try {
+      if (matchedServer !== undefined) {
+        const init = await matchedServer.handler(incoming);
+        return Result.ok(normalizeHttpResponseInit(init));
+      }
+
+      const routeTarget = this.#findRoute(method, r.url, requestTarget, targetPath);
+      if (routeTarget !== undefined) {
+        const init = typeof routeTarget === "function" ? await routeTarget(incoming) : routeTarget;
+        return Result.ok(normalizeHttpResponseInit(init));
+      }
+
+      if (this.#onFetch !== undefined) {
+        const init = await this.#onFetch(incoming);
+        return Result.ok(normalizeHttpResponseInit(init));
+      }
+
+      return Result.err({
+        code: "ECONNREFUSED",
+        message: `FakeNet: connection refused for '${r.url}'`,
+      });
+    } catch (e) {
+      if (isTrap(e)) throw e;
+      return Result.err({
+        code: "ECONNRESET",
+        message: e instanceof Error ? e.message : String(e),
+      });
+    }
+  }
+
+  fetch(req: string | HttpRequest): Promise<Result<HttpResponse, IoError>> {
+    return this.dispatch(req);
+  }
+}
+
 export interface FakeStdCaps {
   readonly fs: FakeFs;
   readonly proc: FakeProc;
   readonly clock: FakeClock;
   readonly random: SeededRandom;
   readonly log: MemoryLog;
+  readonly http: HttpClient;
+  readonly net: FakeNet;
 }
 
 export interface FakeStdOptions {
   readonly fs?: FakeFsOptions;
   readonly proc?: FakeProcOptions;
+  readonly net?: FakeNetOptions;
   readonly startMs?: number;
   readonly seed?: number;
 }
@@ -721,5 +905,6 @@ export function createFakeStd(opts?: FakeStdOptions): FakeStdCaps {
   const proc = new FakeProc(opts?.proc);
   const random = new SeededRandom(opts?.seed);
   const log = new MemoryLog();
-  return { fs, proc, clock, random, log };
+  const net = new FakeNet(opts?.net);
+  return { fs, proc, clock, random, log, http: net, net };
 }
