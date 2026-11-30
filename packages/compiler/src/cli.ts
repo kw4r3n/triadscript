@@ -27,7 +27,6 @@ import {
 import type { BuildBackend, BuildMode, BuildTarget } from "./build-node.ts";
 import { dedupeDiagnostics, diagnosticKey, type Diagnostic } from "./diagnostics.ts";
 import type { MutateSkippedTarget } from "./mutate.ts";
-import type { ProveSkippedFn } from "./prove.ts";
 import type { TestBackend } from "./test-runner.ts";
 import type { TsHostSession } from "./ts-host.ts";
 
@@ -960,66 +959,50 @@ export async function main(
 
     if (cmd === "prove") {
       mayUseSmt = true;
-      const [{ proveFile }, tsSession] = await Promise.all([import("./prove.ts"), getSession()]);
-      let solver = "";
-      let fnCount = 0;
-      let proved = 0;
-      let failed = 0;
-      let unknown = 0;
-      let timeout = 0;
-      let cached = 0;
-      let bad = false;
-      const skipped: ProveSkippedFn[] = [];
-      const seenFiles = new Set<string>();
+      const [{ proveFile, proveFiles }, tsSession] = await Promise.all([
+        import("./prove.ts"),
+        getSession(),
+      ]);
+      const proveOpts = {
+        session: tsSession,
+        all,
+        cache: !noCache,
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      };
+      const res =
+        targets.length > 1
+          ? await proveFiles(targets, proveOpts)
+          : await proveFile(targets[0]!, proveOpts);
 
-      for (const f of targets) {
-        const res = await proveFile(f, {
-          session: tsSession,
-          all,
-          cache: !noCache,
-          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-          ...(all ? { skipFiles: seenFiles } : {}),
-        });
-        if (res.diagnostics.length > 0) {
-          emitNovelDiags(res.diagnostics);
-          if (res.diagnostics.some((d) => d.severity === "error")) {
-            bad = true;
-            continue;
-          }
+      if (res.diagnostics.length > 0) {
+        emitNovelDiags(res.diagnostics);
+        if (res.diagnostics.some((d) => d.severity === "error")) {
+          return 1;
         }
-        if (all && res.files) {
-          for (const pf of res.files) seenFiles.add(pf);
-        }
-        if (res.solver) solver = res.solver;
-        fnCount += res.summary.functions;
-        proved += res.summary.proved;
-        failed += res.summary.failed;
-        unknown += res.summary.unknown;
-        timeout += res.summary.timeout;
-        cached += res.summary.cached;
-        skipped.push(...res.summary.skipped);
+      }
 
-        for (const fn of res.functions) {
-          if (json) {
-            out(line({ kind: "prove-fn", ...fn }));
-          } else {
-            const s = fn.summary;
-            out(
-              `FN ${fn.file} ${fn.fn} [${fn.layer}] proved=${s.proved} failed=${s.failed} unknown=${s.unknown} timeout=${s.timeout}${fn.cached ? " cached" : ""}\n`,
-            );
-            for (const o of fn.obligations) {
-              if (o.status !== "proved") {
-                const cx = o.counterexample ? ` model=${JSON.stringify(o.counterexample)}` : "";
-                out(
-                  `  ${o.status.toUpperCase()} ${fn.file}:${o.range.start.line}:${o.range.start.col} ${o.kind} (${o.label})${cx}\n`,
-                );
-              }
+      const solver = res.solver;
+      const { functions: fnCount, proved, failed, unknown, timeout, cached, skipped } = res.summary;
+
+      for (const fn of res.functions) {
+        if (json) {
+          out(line({ kind: "prove-fn", ...fn }));
+        } else {
+          const s = fn.summary;
+          out(
+            `FN ${fn.file} ${fn.fn} [${fn.layer}] proved=${s.proved} failed=${s.failed} unknown=${s.unknown} timeout=${s.timeout}${fn.cached ? " cached" : ""}\n`,
+          );
+          for (const o of fn.obligations) {
+            if (o.status !== "proved") {
+              const cx = o.counterexample ? ` model=${JSON.stringify(o.counterexample)}` : "";
+              out(
+                `  ${o.status.toUpperCase()} ${fn.file}:${o.range.start.line}:${o.range.start.col} ${o.kind} (${o.label})${cx}\n`,
+              );
             }
           }
         }
       }
 
-      if (bad) return 1;
       out(
         json
           ? line({
