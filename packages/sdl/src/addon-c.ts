@@ -1,4 +1,4 @@
-// Embedded C source for the `@triad/sdl` Node-API SDL3 addon so single-file `esbuild` bundles need no external `.c` assets.
+// Embedded C source for the `@kw4r3n/triad-sdl` Node-API SDL3 addon so single-file `esbuild` bundles need no external `.c` assets.
 export const SDL_ADDON_C_SOURCE = String.raw`#if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif

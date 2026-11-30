@@ -1,4 +1,4 @@
-import { Result, isTrap, trap, type Js } from "@triad/core";
+import { Result, isTrap, trap, type Js } from "@kw4r3n/triad-core";
 import type {
   Clock,
   HttpClient,

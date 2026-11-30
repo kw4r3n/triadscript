@@ -14,8 +14,8 @@ import {
   type Mut,
   type Ref,
   type Slice,
-} from "@triad/core";
-import { createNodeStd } from "@triad/std/node";
+} from "@kw4r3n/triad-core";
+import { createNodeStd } from "@kw4r3n/triad-std/node";
 
 // t4 grouping: counting layout (count per key, prefix offsets, one flat array).
 const N_DEFAULT: usize = usize(8000000);

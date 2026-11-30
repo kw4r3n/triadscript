@@ -1,13 +1,13 @@
 // Ephemeral `node:worker_threads` executor for `triad mutate` (Phase 1 baseline + Phase 2 uncached mutants/witnesses)
 // so dynamic `import()` of mutated JS/`.node` artifacts never leaks in long-lived processes such as `triad mcp`.
 import { parentPort, workerData } from "node:worker_threads";
-import type { AllocStats, Ffi, Spawn } from "@triad/core";
+import type { AllocStats, Ffi, Spawn } from "@kw4r3n/triad-core";
 import type {
   GenDesc,
   NativeMaterializeHooks,
   RegisteredTest,
   TestAllocHooks,
-} from "@triad/core/internal";
+} from "@kw4r3n/triad-core/internal";
 import type { AllocBudgetPrev, MutReachedSnapshot } from "./native.ts";
 import type { StrictType } from "./strict-types.ts";
 import { createWorkerAllocHooks, loadModulesCapturing } from "./test-exec-worker.ts";
@@ -251,8 +251,8 @@ async function executeMutateWorker(
   post: (msg: MutateWorkerReply) => void,
   nextCommand: () => Promise<MutateWorkerCommand>,
 ): Promise<MutateWorkerReply> {
-  const coreMod = (await import(init.coreUrl)) as typeof import("@triad/core");
-  const coreInternalMod = (await import(init.coreInternalUrl)) as typeof import("@triad/core/internal");
+  const coreMod = (await import(init.coreUrl)) as typeof import("@kw4r3n/triad-core");
+  const coreInternalMod = (await import(init.coreInternalUrl)) as typeof import("@kw4r3n/triad-core/internal");
   const mutMod = (await import(init.mutUrl)) as MutControllerMod;
   const nativeMod = init.nativeUrl ? ((await import(init.nativeUrl)) as MutNativeBridgeMod) : undefined;
   const witnessExportFiles = new Set<string>(init.witnessExportFiles);

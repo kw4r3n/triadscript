@@ -1,4 +1,4 @@
-import { type Capability } from "@triad/core";
+import { type Capability } from "@kw4r3n/triad-core";
 
 export let topCounter = 0;
 

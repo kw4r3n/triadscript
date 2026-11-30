@@ -9,8 +9,8 @@ import {
   type OwnedStruct,
   type Slice,
   type Vec,
-} from "@triad/core";
-import { createHostAlloc, createHostJs } from "@triad/core/internal";
+} from "@kw4r3n/triad-core";
+import { createHostAlloc, createHostJs } from "@kw4r3n/triad-core/internal";
 import {
   ALLOC_STATS_SYMBOL,
   BUNDLED_CORE_ENTRY,
@@ -110,12 +110,12 @@ function compileWasmBytesAddon(dir: string, name: string, file: string) {
   return { addon: loadWasmModule(wasmPath, bundle.schema) };
 }
 
-describe("Stage 5A Slice 5A-1: @triad/core HostCaps/Js, u8 bulk bytes (C & Wasm parity), and static checks", () => {
+describe("Stage 5A Slice 5A-1: @kw4r3n/triad-core HostCaps/Js, u8 bulk bytes (C & Wasm parity), and static checks", () => {
   test("stock tsc --noEmit (types: []) accepts HostCaps, JsError, Js.try/tryAsync, Test.js(), and u8 byte methods while rejecting non-number element types", () => {
     const dir = makeTempDir("triad-5a-tsc-");
     const okFile = join(dir, "ok.ts");
     writeStrictConfig(dir, {
-      paths: { "@triad/core": [BUNDLED_CORE_ENTRY] },
+      paths: { "@kw4r3n/triad-core": [BUNDLED_CORE_ENTRY] },
     });
     writeFileSync(
       okFile,
@@ -123,7 +123,7 @@ describe("Stage 5A Slice 5A-1: @triad/core HostCaps/Js, u8 bulk bytes (C & Wasm 
 import {
   Result, Vec, panic, test,
   type HostCaps, type Js, type JsError, type Mut, type Ref, type Slice, type Test, type u8,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 export async function main(host: HostCaps): Promise<number> {
   const r1: Result<number, JsError> = host.js.try(() => host.args.length);
@@ -159,7 +159,7 @@ test("t.js() available", async (t: Test) => {
     writeFileSync(
       badFile,
       `
-import type { Slice, Vec } from "@triad/core";
+import type { Slice, Vec } from "@kw4r3n/triad-core";
 export function badSlice(s: Slice<string>, v: Vec<bigint>): void {
   s.toBytes();
   s.copyFromBytes(new Uint8Array(0));
@@ -275,7 +275,7 @@ export function badSlice(s: Slice<string>, v: Vec<bigint>): void {
     writeFileSync(
       testFile,
       `
-import { Result, panic, requires, test, type Test } from "@triad/core";
+import { Result, panic, requires, test, type Test } from "@kw4r3n/triad-core";
 
 function mustPos(n: number): number {
   requires(n > 0);
@@ -321,21 +321,21 @@ test("traps no trap detail", (t: Test) => {
   test("static overlay/strict/ownership/contracts: E5003 (createHostJs), E3007 (Js.try/tryAsync capture), E3006 (Ref<Slice/Vec>), E4001 (strict/rt), E6002 (contracts)", () => {
     const dir = makeTempDir("triad-5a-diag-");
 
-    // 1. E5003: createHostJs & @triad/core/internal import
+    // 1. E5003: createHostJs & @kw4r3n/triad-core/internal import
     const minterDir = join(dir, "minter-proj");
     mkdirSync(minterDir, { recursive: true });
     const minterCfg = writeStrictConfig(minterDir, {
       paths: {
-        "@triad/core": [BUNDLED_CORE_ENTRY],
-        "@triad/core/internal": [BUNDLED_CORE_INTERNAL_ENTRY],
+        "@kw4r3n/triad-core": [BUNDLED_CORE_ENTRY],
+        "@kw4r3n/triad-core/internal": [BUNDLED_CORE_INTERNAL_ENTRY],
       },
     });
     const minterFile = join(minterDir, "minter.ts");
     writeFileSync(
       minterFile,
       `
-import type { Js } from "@triad/core";
-import { createHostJs } from "@triad/core/internal";
+import type { Js } from "@kw4r3n/triad-core";
+import { createHostJs } from "@kw4r3n/triad-core/internal";
 
 export function mintJs(): Js {
   return createHostJs();
@@ -352,7 +352,7 @@ export function mintJs(): Js {
     writeFileSync(
       e3007File,
       `
-import { OwnedStruct, Vec, type Alloc, type Js, type u8, type usize } from "@triad/core";
+import { OwnedStruct, Vec, type Alloc, type Js, type u8, type usize } from "@kw4r3n/triad-core";
 
 function makeBuf(alloc: Alloc): Vec<u8> {
   "use owned";
@@ -377,7 +377,7 @@ export async function badCapture(alloc: Alloc, js: Js): Promise<number> {
     writeFileSync(
       refAndContractFile,
       `
-import { ensures, invariant, requires, type Js, type Mut, type Ref, type Slice, type Vec, type u8 } from "@triad/core";
+import { ensures, invariant, requires, type Js, type Mut, type Ref, type Slice, type Vec, type u8 } from "@kw4r3n/triad-core";
 
 export function okRefRead(s: Ref<Slice<u8>>, v: Ref<Vec<u8>>): Uint8Array {
   const a = s.toBytes();
@@ -438,7 +438,7 @@ export function badContracts(
     writeFileSync(
       strictFile,
       `
-import { type Mut, type Ref, type Slice, type Vec, type u8 } from "@triad/core";
+import { type Mut, type Ref, type Slice, type Vec, type u8 } from "@kw4r3n/triad-core";
 
 export function badOwned(v: Mut<Vec<u8>>, s: Ref<Slice<u8>>, ms: Mut<Slice<u8>>): void {
   "use owned";
@@ -471,7 +471,7 @@ export function badRt(s: Ref<Slice<u8>>, ms: Mut<Slice<u8>>, v: Mut<Vec<u8>>): v
 import {
   OwnedStruct, Vec, test, u8, usize,
   type Alloc, type Mut, type Ref, type Slice, type Test, type f32, type i32, type u8 as U8,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 export function makeU8Vec(alloc: Alloc, n: usize, fillVal: U8): Vec<U8> {
   "use owned";
@@ -773,7 +773,7 @@ test("T002 mismatch, T008 disposed, and OwnedStruct view in managed tests", (t: 
     writeFileSync(
       pureSliceFile,
       `
-import { u8, type Ref, type Slice, type u8 as U8 } from "@triad/core";
+import { u8, type Ref, type Slice, type u8 as U8 } from "@kw4r3n/triad-core";
 export function headByte(s: Ref<Slice<U8>>): U8 {
   "use rt";
   return s.length > 0 ? s.get(0) : u8(0);
@@ -809,13 +809,13 @@ export function headByte(s: Ref<Slice<U8>>): U8 {
     );
     writeFileSync(
       join(dir, "hc.c.d.ts"),
-      `declare module "c:triad_hc_5a:hc_probe.h" {\n  import type { CStruct, u32 } from "@triad/core";\n  export type __triad_hc_probe = CStruct<{ a: u32; b: u32 }>;\n}\n`,
+      `declare module "c:triad_hc_5a:hc_probe.h" {\n  import type { CStruct, u32 } from "@kw4r3n/triad-core";\n  export type __triad_hc_probe = CStruct<{ a: u32; b: u32 }>;\n}\n`,
     );
     const tsFile = join(dir, "use_hc.ts");
     writeFileSync(
       tsFile,
       `
-import { Ptr, type CType, type usize } from "@triad/core";
+import { Ptr, type CType, type usize } from "@kw4r3n/triad-core";
 import "c:triad_hc_5a:hc_probe.h";
 
 export function sizes(): usize {

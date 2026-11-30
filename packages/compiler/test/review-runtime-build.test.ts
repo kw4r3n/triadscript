@@ -14,7 +14,7 @@ import { PassThrough } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { MessageChannel } from "node:worker_threads";
 import { describe, expect, test } from "vitest";
-import { Resource, Trap, createFakeSpawn, f32, i64, i8, u32, u8 } from "@triad/core";
+import { Resource, Trap, createFakeSpawn, f32, i64, i8, u32, u8 } from "@kw4r3n/triad-core";
 import {
   NATIVE_HANDLE_SYMBOL,
   OWNS_HANDLE_SYMBOL,
@@ -31,7 +31,7 @@ import {
   shrinkRaw,
   unregisterActiveNativeInstance,
   type MessagePortLike,
-} from "@triad/core/internal";
+} from "@kw4r3n/triad-core/internal";
 import {
   fingerprintCIncludes,
   mergeWriteJsonCacheAtomic,
@@ -162,7 +162,7 @@ describe("Review Regressions: Core Runtime, GenDesc, Mutate, MCP, Emit, Builds, 
     const file = join(dir, "types.ts");
     writeFileSync(
       file,
-      `import type { OwnedStruct, i32 } from "@triad/core";
+      `import type { OwnedStruct, i32 } from "@kw4r3n/triad-core";
 
 interface Base {
   a: number;
@@ -260,8 +260,8 @@ export { helperAdd as aliasedAdd } from "./dep.ts";
   type f32,
   type Slice,
   type Test,
-} from "@triad/core";
-import * as core from "@triad/core";
+} from "@kw4r3n/triad-core";
+import * as core from "@kw4r3n/triad-core";
 import defMul, { aliasedAdd, helperAdd } from "./barrel.ts";
 
 type VecAlias = Vec<i32>;
@@ -515,7 +515,7 @@ export function helperAdd(x: number): number {
     const emitFile = join(dir, "emit_cases.ts");
     writeFileSync(
       emitFile,
-      `import { invariant, test, type Test } from "@triad/core";
+      `import { invariant, test, type Test } from "@kw4r3n/triad-core";
 
 export async function semicolonFreeAsi(cb: () => boolean, p: Promise<number>): Promise<number> {
   cb()
@@ -608,7 +608,7 @@ test("cases", async (t: Test) => {
     const sliceOptBadFile = join(dir, "slice_opt_bad.ts");
     writeFileSync(
       sliceOptBadFile,
-      `import { i32, usize, Vec, type Mut, type Ref, type Slice } from "@triad/core";
+      `import { i32, usize, Vec, type Mut, type Ref, type Slice } from "@kw4r3n/triad-core";
 
 function bumpTwo(a: Mut<Slice<i32>>, b: Ref<Slice<i32>>): void {
   "use rt";
@@ -638,7 +638,7 @@ export function callOptBad(
     const sliceOptFile = join(dir, "slice_opt.ts");
     writeFileSync(
       sliceOptFile,
-      `import { i32, test, usize, Vec, type Alloc, type Mut, type Ref, type Slice, type Test } from "@triad/core";
+      `import { i32, test, usize, Vec, type Alloc, type Mut, type Ref, type Slice, type Test } from "@kw4r3n/triad-core";
 
 function bumpTwo(a: Mut<Slice<i32>>, b: Ref<Slice<i32>>): void {
   "use rt";
@@ -695,7 +695,7 @@ test("optional chain slice", (t: Test) => {
     const entry = join(dir, "iso_eof.ts");
     writeFileSync(
       entry,
-      `import { i32, test, type Alloc, type Port, type Test } from "@triad/core";
+      `import { i32, test, type Alloc, type Port, type Test } from "@kw4r3n/triad-core";
 import { delay } from "./delay.mjs";
 
 function pingStrict(n: i32): i32 {
@@ -769,7 +769,7 @@ test("clean exit delivers queued messages and forwarded port", async (t: Test) =
     const badOut = join(dir, "bad-dist");
     writeFileSync(
       badEntry,
-      `import { i32 } from "@triad/core";
+      `import { i32 } from "@kw4r3n/triad-core";
 import { readTxt } from "bad-node-pkg";
 
 export function addStrict(a: i32): i32 {
@@ -807,7 +807,7 @@ export function readCfg(p: string): string {
     mkdirSync(join(realWs, "sub"), { recursive: true });
     writeFileSync(
       join(realWs, "sub", "helper.ts"),
-      `import { i32, requires } from "@triad/core";
+      `import { i32, requires } from "@kw4r3n/triad-core";
 export function inc(x: i32): i32 {
   "use owned";
   requires(x >= 0);
@@ -822,7 +822,7 @@ export function checkVal(x: number): number {
     );
     writeFileSync(
       join(realWs, "main.ts"),
-      `import { i32 } from "@triad/core";
+      `import { i32 } from "@kw4r3n/triad-core";
 import { checkVal, inc } from "./sub/helper.ts";
 export function run(x: i32): i32 {
   return inc(i32(checkVal(x)));
@@ -944,7 +944,7 @@ export function run(x: i32): i32 {
     const mutAsyncEntry = join(dir, "mut_async.ts");
     writeFileSync(
       mutAsyncEntry,
-      `import { test, type Test } from "@triad/core";
+      `import { test, type Test } from "@kw4r3n/triad-core";
 import { delay, spawnBackground } from "./async_helpers.mjs";
 
 export function addOne(x: number): number {
@@ -993,7 +993,7 @@ test("second test stays clean", async (t: Test) => {
     const asiEntry = join(dir, "asi_wrap.ts");
     writeFileSync(
       asiEntry,
-      `import { test, type Test } from "@triad/core";
+      `import { test, type Test } from "@kw4r3n/triad-core";
 
 export function asiWrapped(cb: () => boolean, b: boolean, x: number | null): number {
   let n = 1
@@ -1050,7 +1050,7 @@ test("asi & suppression", (t: Test) => {
     // 3: anonymous export default function in "use rt"
     const defFile = join(dir, "anon_default.ts");
     const mkDef = (c: number): string => `"use rt";
-import { i32, type i32 as I32 } from "@triad/core";
+import { i32, type i32 as I32 } from "@kw4r3n/triad-core";
 
 export default function (x: I32): I32 {
   return x + i32(${c});
@@ -1059,7 +1059,7 @@ export default function (x: I32): I32 {
     const defTestFile = join(dir, "anon_default_test.ts");
     writeFileSync(
       defTestFile,
-      `import { i32, test, type Test } from "@triad/core";
+      `import { i32, test, type Test } from "@kw4r3n/triad-core";
 import defFn from "./anon_default.ts";
 
 test("default", (t: Test) => {
@@ -1125,7 +1125,7 @@ export default function <T>(x: T): T {
             exactOptionalPropertyTypes: true,
             allowImportingTsExtensions: true,
             types: [],
-            paths: { "@triad/core": [BUNDLED_CORE_ENTRY] },
+            paths: { "@kw4r3n/triad-core": [BUNDLED_CORE_ENTRY] },
           },
           include: ["*.ts", "*.c.d.ts"],
         },
@@ -1139,7 +1139,7 @@ export default function <T>(x: T): T {
     writeFileSync(
       cDeclFile,
       `declare module "c:r2pkg:r2_c.h" {
-  import type { Ffi, i32 } from "@triad/core";
+  import type { Ffi, i32 } from "@kw4r3n/triad-core";
   export function r2_add(ffi: Ffi, x: i32): i32;
 }
 `,
@@ -1149,7 +1149,7 @@ export default function <T>(x: T): T {
     const cAppFile = join(cDir, "c_app.ts");
     writeFileSync(
       cAppFile,
-      `import { cCallRt, i32, test, type i32 as I32, type Test } from "@triad/core";
+      `import { cCallRt, i32, test, type i32 as I32, type Test } from "@kw4r3n/triad-core";
 import { r2_add } from "c:r2pkg:r2_c.h";
 
 export function addViaC(x: I32): I32 {
@@ -1204,7 +1204,7 @@ test("c app", (t: Test) => {
       writeFileSync(
         cDeclFile,
         `declare module "c:r2pkg:r2_c.h" {
-  import type { Ffi, i32 } from "@triad/core";
+  import type { Ffi, i32 } from "@kw4r3n/triad-core";
   export function r2_add(ffi: Ffi, x: i32): i32;
   export const R2_VAL: i32;
 }
@@ -1331,7 +1331,7 @@ test("c app", (t: Test) => {
     mkdirSync(appDir, { recursive: true });
     writeFileSync(
       join(appDir, "a.ts"),
-      `import { type Port } from "@triad/core";
+      `import { type Port } from "@kw4r3n/triad-core";
 export async function workerA(port: Port<string, string>): Promise<void> {
   port.send("fromA");
 }
@@ -1340,7 +1340,7 @@ export async function workerA(port: Port<string, string>): Promise<void> {
     );
     writeFileSync(
       join(appDir, "b.ts"),
-      `import { type Port } from "@triad/core";
+      `import { type Port } from "@kw4r3n/triad-core";
 export async function workerB(port: Port<string, string>): Promise<void> {
   port.send("fromB");
 }
@@ -1350,7 +1350,7 @@ export async function workerB(port: Port<string, string>): Promise<void> {
     const entry = join(appDir, "entry.ts");
     writeFileSync(
       entry,
-      `import { f32, rtAudioKernel, type Mut, type Slice, type Spawn, type usize } from "@triad/core";
+      `import { f32, rtAudioKernel, type Mut, type Slice, type Spawn, type usize } from "@kw4r3n/triad-core";
 import { workerA } from "./a.ts";
 import { workerB } from "./b.ts";
 export * from "./a.ts";
@@ -1708,7 +1708,7 @@ export function checkTrapBus() { trapChecks.push("checkTrapBus"); }
           allowImportingTsExtensions: true,
           noEmit: true,
           types: [],
-          paths: { "@triad/core": [BUNDLED_CORE_ENTRY] },
+          paths: { "@kw4r3n/triad-core": [BUNDLED_CORE_ENTRY] },
         },
         include: ["./**/*.ts"],
       }),
@@ -1718,7 +1718,7 @@ export function checkTrapBus() { trapChecks.push("checkTrapBus"); }
     const flatFile = join(dir, "flat_cases.ts");
     writeFileSync(
       flatFile,
-      `import { invariant } from "@triad/core";
+      `import { invariant } from "@kw4r3n/triad-core";
 
 class BaseChecker {
   protected ok(v: number): boolean { return v >= 0; }
@@ -1924,7 +1924,7 @@ export function area3(s: Shape): number {
     const diskFile = join(dir, "sample.ts");
     writeFileSync(
       diskFile,
-      `import type { i32 } from "@triad/core";\nexport function id(x: i32): i32 { return x; }\n`,
+      `import type { i32 } from "@kw4r3n/triad-core";\nexport function id(x: i32): i32 { return x; }\n`,
       "utf8",
     );
 
@@ -2070,7 +2070,7 @@ export function area3(s: Shape): number {
           allowImportingTsExtensions: true,
           noEmit: true,
           types: [],
-          paths: { "@triad/core": [BUNDLED_CORE_ENTRY] },
+          paths: { "@kw4r3n/triad-core": [BUNDLED_CORE_ENTRY] },
         },
         include: ["./**/*.ts"],
       }),
@@ -2148,7 +2148,7 @@ registerIsolateEntry("trap1", trapWorker, import.meta.url, "trapWorker");
           allowImportingTsExtensions: true,
           noEmit: true,
           types: [],
-          paths: { "@triad/core": [BUNDLED_CORE_ENTRY] },
+          paths: { "@kw4r3n/triad-core": [BUNDLED_CORE_ENTRY] },
         },
         include: ["./**/*.ts"],
       }),
@@ -2156,7 +2156,7 @@ registerIsolateEntry("trap1", trapWorker, import.meta.url, "trapWorker");
     const appTs = join(dir, "spawn_app.ts");
     writeFileSync(
       appTs,
-      `import type { Port, Spawn } from "@triad/core";
+      `import type { Port, Spawn } from "@kw4r3n/triad-core";
 export function workerMain(port: Port<number, number>, mult: number): void {
   port.send(mult * 3);
 }

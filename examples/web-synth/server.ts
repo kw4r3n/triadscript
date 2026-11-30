@@ -1,5 +1,5 @@
-import { Result, type HostCaps } from "@triad/core";
-import { createNodeStd } from "@triad/std/node";
+import { Result, type HostCaps } from "@kw4r3n/triad-core";
+import { createNodeStd } from "@kw4r3n/triad-std/node";
 import { createSynthAppHandler } from "./shared.ts";
 
 interface ServerCliArgs {

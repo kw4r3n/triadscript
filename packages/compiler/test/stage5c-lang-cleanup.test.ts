@@ -1,7 +1,7 @@
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { afterAll, describe, expect, test } from "vitest";
-import { trap } from "@triad/core";
+import { trap } from "@kw4r3n/triad-core";
 import {
   buildAndLoadNativeAddon,
   buildAndLoadWasmModule,
@@ -40,7 +40,7 @@ function writeStrictProject(dir: string): string {
   return writeStrictConfig(dir, {
     module: "ESNext",
     moduleResolution: "Bundler",
-    paths: { "@triad/core": [CORE_ENTRY] },
+    paths: { "@kw4r3n/triad-core": [CORE_ENTRY] },
   });
 }
 
@@ -59,7 +59,7 @@ describe("Stage 5C-1b: arbitrary readonly string-literal taggedUnion discriminan
 import {
   OwnedStruct, Result, i32, test,
   type Mut, type Ref, type i32 as I32,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 type TypeEv =
   | { readonly type: "a"; readonly seq: I32; readonly val: I32 }
@@ -235,7 +235,7 @@ test("arbitrary discriminants C/Wasm parity", (t) => {
     writeFileSync(
       file,
       `
-import { Result, type i32 } from "@triad/core";
+import { Result, type i32 } from "@kw4r3n/triad-core";
 
 export type TypeEv =
   | { readonly type: "a"; readonly v: i32 }
@@ -358,7 +358,7 @@ export function echoResult(r: Result<i32, i32>): Result<i32, i32> {
     writeFileSync(
       forAllFile,
       `
-import { i32, test, type Vec, type i32 as I32 } from "@triad/core";
+import { i32, test, type Vec, type i32 as I32 } from "@kw4r3n/triad-core";
 
 type Shape =
   | { readonly type: "dot"; readonly r: I32 }
@@ -400,7 +400,7 @@ test("shrink type-discriminated union", (t) => {
     writeFileSync(
       proveFile,
       `
-import { ensures, i32, requires, type i32 as I32 } from "@triad/core";
+import { ensures, i32, requires, type i32 as I32 } from "@kw4r3n/triad-core";
 
 type Status =
   | { readonly status: "idle" }
@@ -439,7 +439,7 @@ export function statusProgress(s: Status): I32 {
     writeFileSync(
       mutFile,
       `
-import { i32, test, type i32 as I32 } from "@triad/core";
+import { i32, test, type i32 as I32 } from "@kw4r3n/triad-core";
 
 type TagOp =
   | { readonly tag: "inc"; readonly step: I32 }
@@ -481,7 +481,7 @@ test("applyTagOp kills mutants", (t) => {
     writeFileSync(
       badFile,
       `
-import type { i32 } from "@triad/core";
+import type { i32 } from "@kw4r3n/triad-core";
 
 type NonReadonly =
   | { type: "a"; readonly x: i32 }
@@ -550,7 +550,7 @@ export function mismatchDisc(u: UnionType): UnionTag {
     writeFileSync(
       badForAll,
       `
-import { test, type Vec, type i32 } from "@triad/core";
+import { test, type Vec, type i32 } from "@kw4r3n/triad-core";
 
 type Ambiguous =
   | { readonly type: "a"; readonly kind: "x"; readonly v: i32 }

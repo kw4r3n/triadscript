@@ -43,7 +43,7 @@ describe("Stage 3C: Ring<T>, Send (E2010/E2011), OwnedStruct destructuring, Spaw
   type RingRx,
   type RingTx,
   type Test,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 type Sample = { readonly id: i32; readonly val: f32 };
 type Boxed = { readonly tag: i32; readonly vec: Vec<i32>; readonly rx: RingRx<i32> };
@@ -224,7 +224,7 @@ test("managed Ring & consuming OwnedStruct destructuring + T008 on consumed pare
   type RingRx,
   type RingTx,
   type Test,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 import { yieldTurn } from "./yield.mjs";
 
 function makeRing(alloc: Alloc, cap: usize): RingPair<i32> {
@@ -347,7 +347,7 @@ test("2-worker SPSC stress (cap=16, N=600)", async (t: Test) => {
   type RingPair,
   type RingTx,
   type Test,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 import { sleepMs } from "./sleep.mjs";
 
 type Sub = { readonly scale: f32; readonly nums: Vec<i32> };
@@ -584,7 +584,7 @@ test("unread RingTx in closed Port is reclaimed with 0 leaks", async (t: Test) =
   type Alloc,
   type Port,
   type Test,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 function overflowI32(x: i32): i32 {
   "use owned";
@@ -715,7 +715,7 @@ test("FakeSpawn deterministic Vec move (T008) + 2-party & 3-party deadlock (T006
   type Spawn,
   type f32,
   type i32,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 class WithMethod {
   x = 1;
@@ -871,7 +871,7 @@ function okWorkerNonSend4(_p: Port<i32, i32>, _cb: () => number): void { void _p
   type RingPair,
   type RingRx,
   type RingTx,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 export function makeRing(alloc: Alloc, cap: usize): RingPair<i32> {
   "use owned";

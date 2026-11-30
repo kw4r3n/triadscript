@@ -1,4 +1,4 @@
-// Shared Trap types, error normalization, and host global references for @triad/core and @triad/core/internal.
+// Shared Trap types, error normalization, and host global references for @kw4r3n/triad-core and @kw4r3n/triad-core/internal.
 
 export interface Pos {
   readonly file: string;

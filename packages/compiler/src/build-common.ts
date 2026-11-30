@@ -310,8 +310,8 @@ export function emitBuildManagedGraph(params: {
     const emitted = emitManagedJs(host, absF, {
       includeTests: false,
       displayFile: toPosixRelPath(rootDir, absF),
-      coreSpecifier: "@triad/core",
-      coreInternalSpecifier: "@triad/core/internal",
+      coreSpecifier: "@kw4r3n/triad-core",
+      coreInternalSpecifier: "@kw4r3n/triad-core/internal",
       sourcemap: false,
       ...(fileIsoNames && fileIsoNames.size > 0
         ? { isolateEntryNames: fileIsoNames, isolatePrefix: `m${fi}_` }
@@ -325,8 +325,8 @@ export function emitBuildManagedGraph(params: {
         hasSpawn,
       },
       resolveImport(spec, fromFile) {
-        if (spec === "@triad/core") return "@triad/core";
-        if (spec === "@triad/core/internal") return "@triad/core/internal";
+        if (spec === "@kw4r3n/triad-core") return "@kw4r3n/triad-core";
+        if (spec === "@kw4r3n/triad-core/internal") return "@kw4r3n/triad-core/internal";
         const local = resolveLocalSpecifier(spec, fromFile);
         if (local) {
           if (local.kind === "local-ts") {

@@ -5,7 +5,7 @@ Practical reference for **AI agents writing and verifying TriadScript applicatio
 ## 0. Live Sources of Truth (Query Instead of Guessing)
 
 - **MCP Resources** (when connected to `triad mcp`):
-  - `triad://core-types` — normative `@triad/core` TypeScript definitions (`packages/core/src/index.ts`)
+  - `triad://core-types` — normative `@kw4r3n/triad-core` TypeScript definitions (`packages/core/src/index.ts`)
   - `triad://diagnostics` — complete JSON catalog of diagnostics (`E1001`–`E7003`) and runtime traps (`T001`–`T015`)
 - **CLI Inspection**:
   - `pnpm run triad -- explain <CODE>` — exact cause and remediation for any `E*` / `T*` code
@@ -67,9 +67,9 @@ TriadScript uses **`.ts` files everywhere** (only C FFI ambient declarations use
 | Non-boolean condition (implicit truthiness) | `E2004` | Explicit `boolean` check (`x !== 0`, `s.length > 0`, `v !== undefined`) |
 | Covariant mutable array/tuple or stripping `OwnedStruct` `readonly` | `E2005` | `readonly T[]` / `readonly [...]`, copy with `[...arr]`, preserve `readonly` |
 | **Unused `Result<T, E>` value** | `E2015` | Inspect `res.kind`, `return` it, or explicitly discard with `void expr` (no auto-fix) |
-| Ambient / non-deterministic globals | `E5001` | Pass explicit `Capability` parameters or `@triad/std` APIs |
+| Ambient / non-deterministic globals | `E5001` | Pass explicit `Capability` parameters or `@kw4r3n/triad-std` APIs |
 | Top-level `let`/`var`/`using`/Capability bindings | `E5002` | Immutable non-Capability `const` only; pass state and capabilities as parameters |
-| Minting/forging Capabilities or importing `@triad/core/internal` | `E5003` | Accept injected capabilities (in `test(...)`, use `t.alloc()`, `t.js()`, `t.ffi()`, `t.spawn()`, `createFakeSpawn()`) |
+| Minting/forging Capabilities or importing `@kw4r3n/triad-core/internal` | `E5003` | Accept injected capabilities (in `test(...)`, use `t.alloc()`, `t.js()`, `t.ffi()`, `t.spawn()`, `createFakeSpawn()`) |
 
 - **Banned Ambient Globals (`E5001`)**: `console`, `process`, `fetch`, `globalThis`, `window`, `document`, `setTimeout`, `setInterval`, `setImmediate`, `queueMicrotask`, `Date`, `performance`, `crypto`, `eval`, `Function`, `require`, `XMLHttpRequest`, `WebSocket`, `localStorage`, `sessionStorage`, `Math.random`, `JSON.parse`.
 - **`Result<T, E>` Shape**: `{ readonly kind: "ok"; readonly value: T } | { readonly kind: "err"; readonly error: E }` (no `.unwrap()`; branch on `res.kind === "err"`).
@@ -111,14 +111,14 @@ TriadScript uses **`.ts` files everywhere** (only C FFI ambient declarations use
 - **Built-in Deterministic Subset**:
   - `Math`: `abs`, `sqrt`, `floor`, `ceil`, `trunc`, `round`, `sign`, `min`, `max`, `PI`, `E`
   - `Number`: `isFinite`, `isNaN`, `isInteger`, `MAX_SAFE_INTEGER`, `MIN_SAFE_INTEGER`, `EPSILON`, `POSITIVE_INFINITY`, `NEGATIVE_INFINITY`, `NaN`, `MAX_VALUE`, `MIN_VALUE`
-- **Transcendental Functions** (`sin`, `cos`, `tan`, `atan`, `atan2`, `exp`, `log`, `log10`, `pow`, `tanh`): import from `@triad/std/detmath` (`"use rt"`).
+- **Transcendental Functions** (`sin`, `cos`, `tan`, `atan`, `atan2`, `exp`, `log`, `log10`, `pow`, `tanh`): import from `@kw4r3n/triad-std/detmath` (`"use rt"`).
 - **Additional `rt` Rules**:
   - No allocation, growth, or heap drops (`E4004`); operate on pre-allocated `Mut<Slice<T>>`, `RingRx<T>`, etc.
   - No direct or mutual recursion (`E4005`). No `Capability` parameters or values (`E4006`).
   - Audio kernels: pass a top-level non-generic safe `"use rt"` function `(state: Mut<S> | S, out: Mut<Slice<f32>>, frames: usize) => void` to `rtAudioKernel(render)` (`S` must be `Native & Send` without raw pointers/`CHandle`/`ArenaBuf`/owned `Result`, `E2013`).
 
 ### 4.5 C FFI & `"use unsafe"` (`--backend=c` Only)
-- **Declarations**: Put `declare module "c:<pkg>:<header>" { import type { ... } from "@triad/core"; ... }` in `*.c.d.ts` (no top-level `import`/`export`, `E7002`). Verified against real system headers at compile time via `pkg-config` + `cc` (`headercheck`, `E2009`). Named imports only; no re-exports, `import * as`, or default imports.
+- **Declarations**: Put `declare module "c:<pkg>:<header>" { import type { ... } from "@kw4r3n/triad-core"; ... }` in `*.c.d.ts` (no top-level `import`/`export`, `E7002`). Verified against real system headers at compile time via `pkg-config` + `cc` (`headercheck`, `E2009`). Named imports only; no re-exports, `import * as`, or default imports.
 - **Primitives**: `CType<Name>`, `CStruct<T>`, `Ptr<T>`, `ConstPtr<T>` (`Ptr.box`, `Ptr.null`, `Ptr.sizeOf`), `CHandle<T>` (`CHandle.create`, `.get()`, `.dispose()`), `cfn(rtFn)`, `cCallRt(cFn, ...args)`.
 - **Scoped Cleanup**: `using r = Resource.own(val, cleanupFn)` or `Resource.ownWith(val, ctx, cleanupFn)` (`Resource<T>` is restricted to `using` local bindings, `E3004`).
 
@@ -133,13 +133,13 @@ TriadScript uses **`.ts` files everywhere** (only C FFI ambient declarations use
   `HostCaps`: `{ readonly alloc: Alloc; readonly spawn: Spawn; readonly js: Js; readonly ffi?: Ffi; readonly audioWorklet?: RtAudioWorkletHost; readonly args: readonly string[] }`.
 - **Parallel Isolates (`Spawn`)**: `host.spawn.isolate(workerFn, ...args)` / `isolateWithAlloc(alloc, workerFn, ...args)` returns `Port<S, R>` (`send`, `recv`, `close`, `dispose`). `workerFn` must be a direct reference to a non-generic top-level `managed` function (`E2011`). Crossing types must satisfy `Send`, and `Port<S, R>` message types cannot include `undefined` (`E2010`).
 - **Package Exports**:
-  - `@triad/core`: numeric types/casts, `Result`, `OwnedStruct`, `Vec`, `Pool`, `Arena`, `Ring`, `Ptr`, `ConstPtr`, `CHandle`, `Resource`, `cfn`, `cCallRt`, `rtAudioKernel`, `requires`, `ensures`, `invariant`, `panic`, `test`, `createFakeSpawn`, `Alloc`/`Ffi`/`Js`/`Spawn`/`Port`/`HostCaps`.
-  - `@triad/std`: types `Fs`, `Proc`, `Clock`, `Random`, `Log`, `HttpClient`, `Net`; pure helpers `Json.parse`/`stringify`, `Url.parse`/`format`; test doubles `FakeFs`, `FakeProc`, `FakeClock`, `SeededRandom`, `MemoryLog`, `FakeNet`, `createFakeStd`.
-  - `@triad/std/node`: `createNodeStd(host)`, `createNodeFs`, `createNodeProc`, `createNodeClock`, `createNodeRandom`, `createNodeLog`, `createNodeHttpClient`, `createNodeNet`.
-  - `@triad/std/browser`: `createBrowserStd(host)`, `createBrowserClock`, `createBrowserRandom`, `createBrowserLog`, `createBrowserHttpClient`.
-  - `@triad/std/detmath`: `sin`, `cos`, `tan`, `atan`, `atan2`, `exp`, `log`, `log10`, `pow`, `tanh` (`"use rt"`).
-  - `@triad/audio` / `/web` / `/sdl`: `Audio`, `AudioStream`, `FakeAudio`, `createWebAudio`, `createSdlAudio`.
-  - `@triad/display` / `/web` / `/sdl`: `Display`, `DisplaySurface`, `FakeDisplay`, `createWebDisplay`, `createSdlDisplay`.
+  - `@kw4r3n/triad-core`: numeric types/casts, `Result`, `OwnedStruct`, `Vec`, `Pool`, `Arena`, `Ring`, `Ptr`, `ConstPtr`, `CHandle`, `Resource`, `cfn`, `cCallRt`, `rtAudioKernel`, `requires`, `ensures`, `invariant`, `panic`, `test`, `createFakeSpawn`, `Alloc`/`Ffi`/`Js`/`Spawn`/`Port`/`HostCaps`.
+  - `@kw4r3n/triad-std`: types `Fs`, `Proc`, `Clock`, `Random`, `Log`, `HttpClient`, `Net`; pure helpers `Json.parse`/`stringify`, `Url.parse`/`format`; test doubles `FakeFs`, `FakeProc`, `FakeClock`, `SeededRandom`, `MemoryLog`, `FakeNet`, `createFakeStd`.
+  - `@kw4r3n/triad-std/node`: `createNodeStd(host)`, `createNodeFs`, `createNodeProc`, `createNodeClock`, `createNodeRandom`, `createNodeLog`, `createNodeHttpClient`, `createNodeNet`.
+  - `@kw4r3n/triad-std/browser`: `createBrowserStd(host)`, `createBrowserClock`, `createBrowserRandom`, `createBrowserLog`, `createBrowserHttpClient`.
+  - `@kw4r3n/triad-std/detmath`: `sin`, `cos`, `tan`, `atan`, `atan2`, `exp`, `log`, `log10`, `pow`, `tanh` (`"use rt"`).
+  - `@kw4r3n/triad-audio` / `/web` / `/sdl`: `Audio`, `AudioStream`, `FakeAudio`, `createWebAudio`, `createSdlAudio`.
+  - `@kw4r3n/triad-display` / `/web` / `/sdl`: `Display`, `DisplaySurface`, `FakeDisplay`, `createWebDisplay`, `createSdlDisplay`.
 
 ---
 

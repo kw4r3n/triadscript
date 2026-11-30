@@ -1,4 +1,4 @@
-import type { Js } from "@triad/core";
+import type { Js } from "@kw4r3n/triad-core";
 import type { Clock, HttpClient, Log, Random } from "./types.ts";
 
 export interface BrowserStdCaps {

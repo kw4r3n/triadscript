@@ -14,8 +14,8 @@ import {
   type RingTx,
   type Slice,
   type usize as Usize,
-} from "@triad/core";
-import { sin, tanh } from "@triad/std/detmath";
+} from "@kw4r3n/triad-core";
+import { sin, tanh } from "@kw4r3n/triad-std/detmath";
 import type { SynthPreset, SynthWaveform } from "./shared.ts";
 
 export const WAVE_SINE: i32 = i32(0);

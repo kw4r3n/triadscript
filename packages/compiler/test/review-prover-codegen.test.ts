@@ -3,8 +3,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, describe, expect, test } from "vitest";
-import { trap, type Arena, type Pool, type Vec } from "@triad/core";
-import { RT_KERNEL_SYMBOL, createHostAlloc, reclaimTransferTokens } from "@triad/core/internal";
+import { trap, type Arena, type Pool, type Vec } from "@kw4r3n/triad-core";
+import { RT_KERNEL_SYMBOL, createHostAlloc, reclaimTransferTokens } from "@kw4r3n/triad-core/internal";
 import {
   BUNDLED_CORE_ENTRY,
   CONSUME_OWNED_STRUCT_SYMBOL,
@@ -87,7 +87,7 @@ function writeTsconfig(dir: string): void {
           exactOptionalPropertyTypes: true,
           allowImportingTsExtensions: true,
           types: [],
-          paths: { "@triad/core": [BUNDLED_CORE_ENTRY] },
+          paths: { "@kw4r3n/triad-core": [BUNDLED_CORE_ENTRY] },
         },
         include: ["*.ts", "*.c.d.ts"],
       },
@@ -158,7 +158,7 @@ describe("Codegen & Prover review regressions", () => {
     const file = join(dir, "mut_param.ts");
     writeFileSync(
       file,
-      `import { divTrunc, ensures, i32, type i32 as I32 } from "@triad/core";
+      `import { divTrunc, ensures, i32, type i32 as I32 } from "@kw4r3n/triad-core";
 
 function mutateParam(x: I32): I32 {
   "use rt";
@@ -196,7 +196,7 @@ export function caller(): I32 {
     const file = join(dir, "dead_bit.ts");
     writeFileSync(
       file,
-      `import { divTrunc, ensures, i32, u32, type i32 as I32, type u32 as U32 } from "@triad/core";
+      `import { divTrunc, ensures, i32, u32, type i32 as I32, type u32 as U32 } from "@kw4r3n/triad-core";
 
 function deadBitwiseCallee(x: U32, y: U32): U32 {
   "use rt";
@@ -248,7 +248,7 @@ export function deadArmInBody(x: U32, y: U32): I32 {
   type Pool,
   type Ref,
   type i32 as I32,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 export function poolGetInContracts(p: Ref<Pool<I32>>, h: Handle<I32>, n: I32): I32 {
   "use rt";
@@ -368,7 +368,7 @@ export function callerOfTrapping(x: I32): I32 {
     const file = join(dir, "inexact_contract.ts");
     writeFileSync(
       file,
-      `import { divTrunc, ensures, i32, type i32 as I32 } from "@triad/core";
+      `import { divTrunc, ensures, i32, type i32 as I32 } from "@kw4r3n/triad-core";
 
 function helperMut(x: I32): I32 {
   "use rt";
@@ -417,7 +417,7 @@ extern const uint8_t EXT_U8;
     writeFileSync(
       join(okDir, "ok.c.d.ts"),
       `declare module "c:triad_hdr_rev:hdr_rev.h" {
-  import type { u8 } from "@triad/core";
+  import type { u8 } from "@kw4r3n/triad-core";
   export const EXT_U8: u8;
 }
 `,
@@ -426,7 +426,7 @@ extern const uint8_t EXT_U8;
     writeFileSync(
       okApp,
       `import { EXT_U8 } from "c:triad_hdr_rev:hdr_rev.h";
-import type { u8 } from "@triad/core";
+import type { u8 } from "@kw4r3n/triad-core";
 export function getExt(): u8 { "use owned"; "use unsafe"; return EXT_U8; }
 `,
     );
@@ -435,7 +435,7 @@ export function getExt(): u8 { "use owned"; "use unsafe"; return EXT_U8; }
     const szApp = join(okDir, "bad_sizeof.ts");
     writeFileSync(
       szApp,
-      `import { Ptr, type CType, type u8, type usize } from "@triad/core";
+      `import { Ptr, type CType, type u8, type usize } from "@kw4r3n/triad-core";
 import { EXT_U8 } from "c:triad_hdr_rev:hdr_rev.h";
 export function getExt(): u8 { "use owned"; "use unsafe"; return EXT_U8; }
 export function szVoid(): usize { "use owned"; return Ptr.sizeOf<CType<"void">>(); }
@@ -455,7 +455,7 @@ export function szSeek(): usize { "use owned"; return Ptr.sizeOf<CType<"SEEK_SET
     writeFileSync(
       join(badDir, "bad.c.d.ts"),
       `declare module "c:triad_hdr_rev:hdr_rev.h" {
-  import type { i8 } from "@triad/core";
+  import type { i8 } from "@kw4r3n/triad-core";
   export const EXT_U8: i8;
 }
 `,
@@ -463,7 +463,7 @@ export function szSeek(): usize { "use owned"; return Ptr.sizeOf<CType<"SEEK_SET
     const badApp = join(badDir, "app.ts");
     writeFileSync(
       badApp,
-      `import type { i8 } from "@triad/core";
+      `import type { i8 } from "@kw4r3n/triad-core";
 import { EXT_U8 } from "c:triad_hdr_rev:hdr_rev.h";
 export function badConst(): i8 { "use owned"; "use unsafe"; return EXT_U8; }
 `,
@@ -494,7 +494,7 @@ export function badConst(): i8 { "use owned"; "use unsafe"; return EXT_U8; }
   type Pool as PoolT,
   type RingPair,
   type Slice,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 export function makeVec(alloc: Alloc): Vec<i32> {
   "use owned";
@@ -658,7 +658,7 @@ export const k = rtAudioKernel(renderFn);
     const tsFile = join(dir, "napi_hard.ts");
     writeFileSync(
       tsFile,
-      `import { OwnedStruct, Ring, i32, rtAudioKernel, usize, type Alloc, type Mut, type RingPair, type Slice, type f32 } from "@triad/core";
+      `import { OwnedStruct, Ring, i32, rtAudioKernel, usize, type Alloc, type Mut, type RingPair, type Slice, type f32 } from "@kw4r3n/triad-core";
 
 export function makeBox(): OwnedStruct<{ x: i32 }> {
   "use owned";
@@ -739,7 +739,7 @@ export const k = rtAudioKernel(napiKern);
     const file = join(dir, "res_trap.ts");
     writeFileSync(
       file,
-      `import { OwnedStruct, Resource, ensures, i32, panic, type i32 as I32 } from "@triad/core";
+      `import { OwnedStruct, Resource, ensures, i32, panic, type i32 as I32 } from "@kw4r3n/triad-core";
 
 function trapCleanup(s: OwnedStruct<{ v: I32 }>): void {
   "use owned";
@@ -1000,7 +1000,7 @@ for (const m of input.matchAll(/\\(echo "(__TRIAD_Q_\\d+__)"\\)/g)) {
   type RingPair,
   type RingTx,
   type Slice,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 export function makeVec(alloc: Alloc): Vec<i32> {
   "use owned";
@@ -1280,7 +1280,7 @@ extern const long double EXT_LDBL;
     writeFileSync(
       join(okDir, "t1.c.d.ts"),
       `declare module "c:triad_t1_hc:t1_hc.h" {
-  import type { CStruct, Ffi, Ptr, f32, i32 } from "@triad/core";
+  import type { CStruct, Ffi, Ptr, f32, i32 } from "@kw4r3n/triad-core";
   export type Align32Box = CStruct<{ tag: i32; val: i32 }>;
   export const OK_F32: f32;
   export function t1_call_cb(ffi: Ffi, cb: Ptr<(x: i32) => i32>, x: i32): i32;
@@ -1290,7 +1290,7 @@ extern const long double EXT_LDBL;
     const okApp = join(okDir, "app.ts");
     writeFileSync(
       okApp,
-      `import { cfn, f32, i32, type Ffi, type f32 as F32, type i32 as I32 } from "@triad/core";
+      `import { cfn, f32, i32, type Ffi, type f32 as F32, type i32 as I32 } from "@kw4r3n/triad-core";
 import { OK_F32, t1_call_cb, type Align32Box } from "c:triad_t1_hc:t1_hc.h";
 
 function addOne(x: I32): I32 {
@@ -1384,7 +1384,7 @@ int main(void) {
     writeFileSync(
       join(badDir, "bad_hc.c.d.ts"),
       `declare module "c:triad_t1_hc:t1_hc.h" {
-  import type { f32, f64 } from "@triad/core";
+  import type { f32, f64 } from "@kw4r3n/triad-core";
   export const HUGE_F32: f32;
   export const EXT_DBL: f32;
   export const EXT_LDBL: f64;
@@ -1443,7 +1443,7 @@ typedef struct __attribute__((aligned(32))) Align32Box {
     writeFileSync(
       join(dir, "align32.c.d.ts"),
       `declare module "c:triad_align32_box:align32_box.h" {
-  import type { CStruct, i32 } from "@triad/core";
+  import type { CStruct, i32 } from "@kw4r3n/triad-core";
   export type Align32Box = CStruct<{ tag: i32; val: i32 }>;
 }
 `,
@@ -1451,7 +1451,7 @@ typedef struct __attribute__((aligned(32))) Align32Box {
     const app = join(dir, "app.ts");
     writeFileSync(
       app,
-      `import { Ptr, type Alloc, type i32 } from "@triad/core";
+      `import { Ptr, type Alloc, type i32 } from "@kw4r3n/triad-core";
 import type { Align32Box } from "c:triad_align32_box:align32_box.h";
 
 export function boxRoundtrip(alloc: Alloc, tag: i32, val: i32): i32 {

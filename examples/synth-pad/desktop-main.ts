@@ -1,7 +1,7 @@
-import { createSdlAudio } from "@triad/audio/sdl";
-import { Result, type HostCaps } from "@triad/core";
-import { createSdlDisplay } from "@triad/display/sdl";
-import { createNodeStd } from "@triad/std/node";
+import { createSdlAudio } from "@kw4r3n/triad-audio/sdl";
+import { Result, type HostCaps } from "@kw4r3n/triad-core";
+import { createSdlDisplay } from "@kw4r3n/triad-display/sdl";
+import { createNodeStd } from "@kw4r3n/triad-std/node";
 import { runSynthPad, type SynthPadOptions } from "./core.ts";
 
 function parsePositiveInt(raw: string, flag: string): Result<number, string> {

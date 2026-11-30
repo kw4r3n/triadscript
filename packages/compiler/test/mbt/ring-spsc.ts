@@ -1,6 +1,6 @@
 // Suite 7: Ring<i32> Non-COI Credit-Based MessagePort SPSC & C/Wasm Differential Parity State Machine
-import { trap, type RingPair, type RingRx, type RingTx } from "@triad/core";
-import { createHostAlloc } from "@triad/core/internal";
+import { trap, type RingPair, type RingRx, type RingTx } from "@kw4r3n/triad-core";
+import { createHostAlloc } from "@kw4r3n/triad-core/internal";
 import {
   CONSUME_OWNED_STRUCT_SYMBOL,
   PACK_HANDLE_SYMBOL,

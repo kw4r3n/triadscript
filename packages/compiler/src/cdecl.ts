@@ -596,7 +596,7 @@ export function collectCDecls(host: TsProjectHost): CDeclRegistry {
             file,
             "E7002",
             stmt,
-            "Top-level import/export is forbidden in '*.c.d.ts'; put 'import type { ... } from \"@triad/core\"' inside 'declare module \"c:...\"'",
+            "Top-level import/export is forbidden in '*.c.d.ts'; put 'import type { ... } from \"@kw4r3n/triad-core\"' inside 'declare module \"c:...\"'",
             { kind: "cdecl-top-level-module-syntax" },
           ),
         );
@@ -690,7 +690,7 @@ export function collectCDecls(host: TsProjectHost): CDeclRegistry {
         continue;
       }
 
-      // Collect `@triad/core` type imports inside this `declare module "c:..."` block.
+      // Collect `@kw4r3n/triad-core` type imports inside this `declare module "c:..."` block.
       const coreMap = new Map<string, string>();
       const block = md.body as ts.ModuleBlock;
       for (const st of block.statements) {
@@ -703,14 +703,14 @@ export function collectCDecls(host: TsProjectHost): CDeclRegistry {
           continue;
         }
         const fromSpec = (imp.moduleSpecifier as ts.StringLiteral).text;
-        if (fromSpec !== "@triad/core") {
+        if (fromSpec !== "@kw4r3n/triad-core") {
           pending.merged.diagnostics.push(
             diagAt(
               sf,
               file,
               "E7002",
               imp.moduleSpecifier,
-              `Only 'import type { ... } from "@triad/core"' is allowed inside 'declare module "c:..."' (got '${fromSpec}')`,
+              `Only 'import type { ... } from "@kw4r3n/triad-core"' is allowed inside 'declare module "c:..."' (got '${fromSpec}')`,
               { kind: "cdecl-invalid-import", specifier: fromSpec },
             ),
           );
@@ -724,7 +724,7 @@ export function collectCDecls(host: TsProjectHost): CDeclRegistry {
               file,
               "E7002",
               imp,
-              "Use named imports 'import type { ... } from \"@triad/core\"' inside 'declare module \"c:...\"'",
+              "Use named imports 'import type { ... } from \"@kw4r3n/triad-core\"' inside 'declare module \"c:...\"'",
             ),
           );
           continue;
@@ -837,7 +837,7 @@ export function collectCDecls(host: TsProjectHost): CDeclRegistry {
               file,
               "E7002",
               st,
-              "Only 'import type ... from \"@triad/core\"', 'export function', 'export const', and 'export type S = CStruct<{...}>' are allowed in 'declare module \"c:...\"'",
+              "Only 'import type ... from \"@kw4r3n/triad-core\"', 'export function', 'export const', and 'export type S = CStruct<{...}>' are allowed in 'declare module \"c:...\"'",
             ),
           );
         }

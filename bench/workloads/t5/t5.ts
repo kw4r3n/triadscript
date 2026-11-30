@@ -15,8 +15,8 @@ import {
   type HostCaps,
   type Ref,
   type Slice,
-} from "@triad/core";
-import { createNodeStd } from "@triad/std/node";
+} from "@kw4r3n/triad-core";
+import { createNodeStd } from "@kw4r3n/triad-std/node";
 
 type Ev = { readonly time: u32; readonly kind: u8; readonly value: i32 };
 

@@ -1,7 +1,7 @@
 // Zero-Node-dependency (`node:*`-free, compiler/tsgo-free, Browser/AudioWorklet-ready) Wasm JS host runtime.
 // Provides full Node-API parity: unforgeable WeakMap handle identity, parent-bound views, FinalizationRegistry
 // cleanup, 2-phase getter-reentrancy-safe wrappers, T003/T008/T013 checks, and live_allocs instrumentation.
-import type { AllocStats, Pos, TrapCode, trap } from "@triad/core";
+import type { AllocStats, Pos, TrapCode, trap } from "@kw4r3n/triad-core";
 import {
   RING_HDR_BYTES,
   TRIAD_ARENA_HEADER_SIZE,

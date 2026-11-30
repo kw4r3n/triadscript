@@ -13,6 +13,7 @@ import {
   resolvePackageEntryFile,
   resolveTriadCoreEntry,
   resolveTriadCoreInternalEntry,
+  resolveTriadCoreTypesEntry,
   resolveTriadStdEntry,
   resolveTriadStdNodeEntry,
 } from "./pkg-resolve.ts";
@@ -110,6 +111,7 @@ export {
   resolvePackageEntryFile,
   resolveTriadCoreEntry,
   resolveTriadCoreInternalEntry,
+  resolveTriadCoreTypesEntry,
   resolveTriadStdEntry,
   resolveTriadStdNodeEntry,
 };
@@ -307,7 +309,7 @@ const directiveResultCache = new Map<
 >();
 
 /**
- * Returns true iff `absPath` is a non-`.d.ts` `.ts` file (excluding `@triad/core*`) containing
+ * Returns true iff `absPath` is a non-`.d.ts` `.ts` file (excluding `@kw4r3n/triad-core*`) containing
  * a top-level or function/method-body `"use rt"` or `"use owned"` directive statement.
  * Cached by `(realpath, mtimeMs, size)`.
  */

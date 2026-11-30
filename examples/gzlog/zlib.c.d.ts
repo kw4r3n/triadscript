@@ -1,12 +1,12 @@
 declare module "c:zlib:stdlib.h" {
-  import type { Ffi, Ptr, usize } from "@triad/core";
+  import type { Ffi, Ptr, usize } from "@kw4r3n/triad-core";
 
   export function malloc(ffi: Ffi, size: usize): Ptr<void>;
   export function free(ffi: Ffi, ptr: Ptr<void>): void;
 }
 
 declare module "c:zlib:zlib.h" {
-  import type { CStruct, CType, ConstPtr, Ffi, Ptr, i32, u32, u64, u8 } from "@triad/core";
+  import type { CStruct, CType, ConstPtr, Ffi, Ptr, i32, u32, u64, u8 } from "@kw4r3n/triad-core";
 
   export type z_stream = CStruct<{
     next_in: Ptr<u8>;

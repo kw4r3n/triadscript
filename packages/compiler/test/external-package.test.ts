@@ -1,0 +1,254 @@
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import { REPO_ROOT } from "./helpers.ts";
+
+const PKG_DIRS = ["core", "sdl", "std", "audio", "display", "compiler"] as const;
+
+function execChecked(cmd: string, args: readonly string[], cwd: string): string {
+  try {
+    return execFileSync(cmd, [...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  } catch (e: unknown) {
+    const err = e as { status?: number; stdout?: string; stderr?: string; message?: string };
+    throw new Error(
+      `${cmd} ${args.join(" ")} failed (status=${err.status}):\nstdout:\n${err.stdout ?? ""}\nstderr:\n${err.stderr ?? err.message ?? ""}`,
+    );
+  }
+}
+
+function readPackedPackageJson(tgzPath: string): Record<string, unknown> {
+  const raw = execFileSync("tar", ["-xOf", tgzPath, "package/package.json"], {
+    encoding: "utf8",
+  });
+  return JSON.parse(raw) as Record<string, unknown>;
+}
+
+async function queryMcpCoreTypes(triadBin: string, cwd: string): Promise<string> {
+  return await new Promise<string>((resolvePromise, reject) => {
+    const child = spawn(triadBin, ["mcp"], {
+      cwd,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stdoutBuf = "";
+    let stderrBuf = "";
+    let settled = false;
+    const done = (err?: Error, text?: string): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.kill();
+      if (err) reject(err);
+      else resolvePromise(text ?? "");
+    };
+    const timer = setTimeout(() => {
+      done(new Error(`triad mcp timed out; stdout=${stdoutBuf} stderr=${stderrBuf}`));
+    }, 15_000);
+
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderrBuf += chunk.toString("utf8");
+    });
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdoutBuf += chunk.toString("utf8");
+      const lines = stdoutBuf.split("\n");
+      stdoutBuf = lines.pop() ?? "";
+      for (const l of lines) {
+        if (!l.trim()) continue;
+        let msg: { id?: number; result?: { contents?: Array<{ text?: string }> }; error?: unknown };
+        try {
+          msg = JSON.parse(l) as typeof msg;
+        } catch {
+          continue;
+        }
+        if (msg.id === 1) {
+          child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
+          child.stdin.write(
+            `${JSON.stringify({
+              jsonrpc: "2.0",
+              id: 2,
+              method: "resources/read",
+              params: { uri: "triad://core-types" },
+            })}\n`,
+          );
+        } else if (msg.id === 2) {
+          if (msg.error) {
+            done(new Error(`resources/read failed: ${JSON.stringify(msg.error)}`));
+          } else {
+            done(undefined, msg.result?.contents?.[0]?.text ?? "");
+          }
+        }
+      }
+    });
+    child.on("error", (err) => done(err));
+    child.on("exit", (code) => {
+      if (!settled) done(new Error(`triad mcp exited early (${code}): ${stderrBuf}`));
+    });
+
+    child.stdin.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2024-11-05",
+          capabilities: {},
+          clientInfo: { name: "triad-e2e-test", version: "0.0.1" },
+        },
+      })}\n`,
+    );
+  });
+}
+
+describe("external npm/GitHub Packages consumption via pnpm pack", () => {
+  let packDir = "";
+  let extDir = "";
+  const tgzByPkg = new Map<string, string>();
+
+  beforeAll(() => {
+    execFileSync(process.execPath, [join(REPO_ROOT, "scripts/build-packages.mjs")], {
+      cwd: REPO_ROOT,
+      stdio: "pipe",
+    });
+    packDir = mkdtempSync(join(tmpdir(), "triad-packs-"));
+    for (const dir of PKG_DIRS) {
+      execFileSync("pnpm", ["pack", "--pack-destination", packDir], {
+        cwd: join(REPO_ROOT, "packages", dir),
+        encoding: "utf8",
+        stdio: "pipe",
+      });
+    }
+    for (const file of readdirSync(packDir)) {
+      if (!file.endsWith(".tgz")) continue;
+      for (const dir of PKG_DIRS) {
+        if (file.startsWith(`kw4r3n-triad-${dir}-`)) {
+          tgzByPkg.set(`@kw4r3n/triad-${dir}`, join(packDir, file));
+        }
+      }
+    }
+  }, 120_000);
+
+  afterAll(() => {
+    if (packDir) rmSync(packDir, { recursive: true, force: true });
+    if (extDir) rmSync(extDir, { recursive: true, force: true });
+  });
+
+  test("packed tarballs promote dist exports/bin and work end-to-end in an isolated external project", async () => {
+    const coreTgz = tgzByPkg.get("@kw4r3n/triad-core")!;
+    const stdTgz = tgzByPkg.get("@kw4r3n/triad-std")!;
+    const compilerTgz = tgzByPkg.get("@kw4r3n/triad-compiler")!;
+    expect(existsSync(coreTgz)).toBe(true);
+    expect(existsSync(stdTgz)).toBe(true);
+    expect(existsSync(compilerTgz)).toBe(true);
+
+    const compilerPkg = readPackedPackageJson(compilerTgz);
+    expect(compilerPkg.bin).toEqual({ triad: "./dist/cli.js" });
+    expect(JSON.stringify(compilerPkg)).not.toContain("workspace:");
+
+    const corePkg = readPackedPackageJson(coreTgz);
+    expect((corePkg.exports as Record<string, unknown>)["./tsconfig.json"]).toBe("./tsconfig.base.json");
+    expect((corePkg.exports as Record<string, { import?: string }>)["."]?.import).toBe("./dist/index.js");
+
+    const stdPkg = readPackedPackageJson(stdTgz);
+    expect((stdPkg.exports as Record<string, { import?: string }>)["./detmath"]?.import).toBe("./src/detmath.ts");
+
+    extDir = mkdtempSync(join(tmpdir(), "triad-ext-"));
+    const overrideLines = [...tgzByPkg.entries()]
+      .map(([pkgName, tgzPath]) => `  "${pkgName}": "file:${tgzPath}"`)
+      .join("\n");
+    writeFileSync(
+      join(extDir, "pnpm-workspace.yaml"),
+      `overrides:\n${overrideLines}\nallowBuilds:\n  esbuild: true\n`,
+      "utf8",
+    );
+    writeFileSync(
+      join(extDir, "package.json"),
+      JSON.stringify(
+        {
+          name: "triad-external-smoke",
+          private: true,
+          type: "module",
+          dependencies: {
+            "@kw4r3n/triad-core": `file:${coreTgz}`,
+            "@kw4r3n/triad-std": `file:${stdTgz}`,
+          },
+          devDependencies: {
+            "@kw4r3n/triad-compiler": `file:${compilerTgz}`,
+            typescript: "7.0.2",
+          },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    execChecked("pnpm", ["install", "--prefer-offline"], extDir);
+
+    const triadBin = join(extDir, "node_modules/.bin/triad");
+    const tscBin = join(extDir, "node_modules/.bin/tsc");
+    expect(existsSync(triadBin)).toBe(true);
+    expect(existsSync(tscBin)).toBe(true);
+
+    // 1. triad init --mcp scaffolds config & main.ts while skipping existing package.json
+    const initOut = execChecked(triadBin, ["init", "--mcp", "--json"], extDir);
+    expect(JSON.parse(initOut.trim())).toEqual({
+      kind: "init",
+      dir: extDir,
+      created: ["tsconfig.json", "main.ts", ".npmrc", ".mcp.json"],
+      skipped: ["package.json"],
+    });
+
+    // 2. Standard tsc --noEmit using extended @kw4r3n/triad-core/tsconfig.json
+    execChecked(tscBin, ["--noEmit"], extDir);
+
+    // 3. triad check, test --backend=both, run, and build --release --strict
+    execChecked(triadBin, ["check", "main.ts"], extDir);
+
+    const testOut = execChecked(triadBin, ["test", "--backend=both", "main.ts"], extDir);
+    expect(testOut).toContain("ok computeTotal sums 1..10");
+    expect(testOut).toContain("1 passed, 0 failed");
+
+    const runOut = execChecked(triadBin, ["run", "main.ts"], extDir);
+    expect(runOut).toContain("total=55");
+
+    execChecked(
+      triadBin,
+      ["build", "--target=node", "--mode=app", "--release", "--strict", "-o", "dist", "main.ts"],
+      extDir,
+    );
+    const builtRunOut = execChecked(process.execPath, [join(extDir, "dist/app.js")], extDir);
+    expect(builtRunOut).toContain("total=55");
+
+    // 4. detmath 1-TU inclusion and FakeFs (#private .d.ts class) from installed @kw4r3n/triad-std
+    writeFileSync(
+      join(extDir, "math_test.ts"),
+      `import { test, type Test, type f64 } from "@kw4r3n/triad-core";
+import { FakeFs } from "@kw4r3n/triad-std";
+import { sin } from "@kw4r3n/triad-std/detmath";
+
+function rtSin(x: f64): f64 {
+  "use rt";
+  return sin(x);
+}
+
+test("detmath 1-TU and FakeFs work from installed package", (t: Test) => {
+  t.ok(Math.abs(rtSin(0.5) - Math.sin(0.5)) < 1e-12);
+  const fs = new FakeFs();
+  const res = fs.readText("/missing.txt");
+  t.eq(res.kind, "err");
+});
+`,
+      "utf8",
+    );
+    execChecked(tscBin, ["--noEmit"], extDir);
+    execChecked(triadBin, ["check", "math_test.ts"], extDir);
+    const mathTestOut = execChecked(triadBin, ["test", "--backend=both", "math_test.ts"], extDir);
+    expect(mathTestOut).toContain("1 passed, 0 failed");
+
+    // 5. triad mcp serves triad://core-types from installed dist/index.d.ts
+    const coreTypesText = await queryMcpCoreTypes(triadBin, extDir);
+    expect(coreTypesText).toContain("export type f32 = number;");
+    expect(coreTypesText).toContain("export interface Vec");
+  }, 180_000);
+});

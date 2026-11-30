@@ -7,8 +7,8 @@ import {
   type RtAudioWorkletHost,
   type RtAudioWorkletNodeHandle,
   type RtAudioWorkletOptions,
-} from "@triad/core";
-import { assertValidJsHost, errorToIoError, type IoError } from "@triad/std";
+} from "@kw4r3n/triad-core";
+import { assertValidJsHost, errorToIoError, type IoError } from "@kw4r3n/triad-std";
 import {
   normalizeAudioConfig,
   type Audio,

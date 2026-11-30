@@ -1,13 +1,33 @@
 {
-  "name": "@triad/sdl",
-  "version": "0.0.0",
-  "private": true,
+  "name": "@kw4r3n/triad-sdl",
+  "version": "0.1.0",
   "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kw4r3n/triadscript.git",
+    "directory": "packages/sdl"
+  },
+  "files": [
+    "dist"
+  ],
   "exports": {
     ".": {
       "types": "./src/index.d.ts",
       "import": "./src/index.ts",
       "default": "./src/index.ts"
+    }
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "import": "./dist/index.js",
+        "default": "./dist/index.js"
+      }
     }
   }
 }

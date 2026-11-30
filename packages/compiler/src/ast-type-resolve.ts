@@ -81,7 +81,7 @@ export function extractTypeAliasOrInterfaces(sym: TsSymbol): {
   return { aliasDecl, ifaceDecls };
 }
 
-/** True iff `sym` refers to `@triad/core`'s `Capability` marker interface. */
+/** True iff `sym` refers to `@kw4r3n/triad-core`'s `Capability` marker interface. */
 function isCapabilityBaseSymbol(host: TsProjectHost, sym: TsSymbol): boolean {
   return sym.name === "Capability" && sym.declarations.some((d) => host.isTriadCorePath(d.path));
 }
@@ -201,7 +201,7 @@ export function resolveBasicScalarOrLiteralTypeNode(
   }
 }
 
-/** Resolves a `@triad/core` numeric primitive name (`i8..u64`, `f32`, `f64`, `usize`) if applicable. */
+/** Resolves a `@kw4r3n/triad-core` numeric primitive name (`i8..u64`, `f32`, `f64`, `usize`) if applicable. */
 export function resolveCoreNumTypeName(name: string): StrictType | undefined {
   return NUM_TYPE_SET.has(name) ? numT(name as NumType) : undefined;
 }

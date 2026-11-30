@@ -138,7 +138,7 @@ import {
   divTrunc, f32, f64, i32, requires, usize,
   type Mut, type Ref, type Slice, type Vec,
   type f32 as F32, type f64 as F64, type i32 as I32, type usize as Usize,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 type Particle = { readonly x: F32; readonly y: F32; readonly vx: F32; readonly vy: F32 };
 
@@ -265,7 +265,7 @@ import {
   Vec, divTrunc, ensures, i8, i32, invariant, rem, requires, u8, u32, usize,
   type Alloc, type Mut, type Ref, type Slice,
   type f64 as F64, type i8 as I8, type i32 as I32, type u8 as U8, type u32 as U32, type usize as Usize,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 function privHelper(x: I32): I32 {
   "use rt";
@@ -413,7 +413,7 @@ import {
   Arena, OwnedStruct, Result, Vec, ensures, i32, requires, usize,
   type Alloc, type Ref, type Slice,
   type i32 as I32, type usize as Usize,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 type Shape =
   | { readonly kind: "dot"; readonly v: I32 }
@@ -503,7 +503,7 @@ import {
   divTrunc, ensures, i8, i32, invariant, requires, u8, usize,
   type Ref, type Slice,
   type i8 as I8, type i32 as I32, type u8 as U8, type usize as Usize,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 export function divMinBad(a: I32): I32 {
   "use rt";
@@ -687,7 +687,7 @@ import {
   divTrunc, i32, rem, requires, usize,
   type Mut, type Ref, type Slice,
   type i32 as I32, type usize as Usize,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 export function remSafeMin(a: I32, b: I32): I32 {
   "use rt";
@@ -798,7 +798,7 @@ import {
   i32, rem, requires, usize,
   type Ref, type Slice,
   type f64 as F64, type i32 as I32, type usize as Usize,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 function addBounded(x: I32, y: I32): I32 {
   "use rt";
@@ -914,7 +914,7 @@ export function sumSlice(s: Ref<Slice<I32>>): I32 {
     writeFileSync(
       badFile,
       `
-import { divTrunc, i32, type i32 as I32 } from "@triad/core";
+import { divTrunc, i32, type i32 as I32 } from "@kw4r3n/triad-core";
 export function badDiv(a: I32, b: I32): I32 {
   "use rt";
   return divTrunc(a, b);
@@ -942,7 +942,7 @@ export function badDiv(a: I32, b: I32): I32 {
     writeFileSync(
       helperFile,
       `
-import { ensures, i32, requires, type i32 as I32 } from "@triad/core";
+import { ensures, i32, requires, type i32 as I32 } from "@kw4r3n/triad-core";
 export function incPos(x: I32): I32 {
   "use rt";
   requires(x >= 0 && x <= 100);
@@ -954,7 +954,7 @@ export function incPos(x: I32): I32 {
     writeFileSync(
       entryFile,
       `
-import { i32, requires, type i32 as I32 } from "@triad/core";
+import { i32, requires, type i32 as I32 } from "@kw4r3n/triad-core";
 import { incPos } from "./helper.ts";
 export function useHelper(n: I32): I32 {
   "use rt";
@@ -1023,7 +1023,7 @@ import {
   cfn, i32, invariant, requires, u8, usize,
   type Ptr, type Ref, type Slice,
   type f64 as F64, type i32 as I32, type u8 as U8, type usize as Usize,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 export function castExactLit(): Usize {
   "use rt";
@@ -1165,7 +1165,7 @@ export function exposeCfn(): Ptr<(x: I32) => I32> {
     writeFileSync(
       cCallee,
       `
-import { ensures, type i32 as I32 } from "@triad/core";
+import { ensures, type i32 as I32 } from "@kw4r3n/triad-core";
 export function getVal(): I32 {
   "use rt";
   ensures((r: I32) => r > 0);
@@ -1176,7 +1176,7 @@ export function getVal(): I32 {
     writeFileSync(
       cCaller,
       `
-import { divTrunc, i32, type i32 as I32 } from "@triad/core";
+import { divTrunc, i32, type i32 as I32 } from "@kw4r3n/triad-core";
 import { getVal } from "./callee.ts";
 export function divByVal(): I32 {
   "use rt";
@@ -1192,7 +1192,7 @@ export function divByVal(): I32 {
     writeFileSync(
       cCallee,
       `
-import { ensures, type i32 as I32 } from "@triad/core";
+import { ensures, type i32 as I32 } from "@kw4r3n/triad-core";
 export function getVal(): I32 {
   "use rt";
   ensures((r: I32) => r >= 0);
@@ -1237,7 +1237,7 @@ export function getVal(): I32 {
     writeFileSync(
       okFile,
       `
-import { requires, type i32 as I32 } from "@triad/core";
+import { requires, type i32 as I32 } from "@kw4r3n/triad-core";
 export function safeInc(x: I32): I32 {
   "use rt";
   requires(x >= 0 && x < 100);
@@ -1248,7 +1248,7 @@ export function safeInc(x: I32): I32 {
     writeFileSync(
       unkFile,
       `
-import { i32, type f64 as F64, type i32 as I32 } from "@triad/core";
+import { i32, type f64 as F64, type i32 as I32 } from "@kw4r3n/triad-core";
 export function castF(f: F64): I32 {
   "use rt";
   return i32(f);
@@ -1258,7 +1258,7 @@ export function castF(f: F64): I32 {
     writeFileSync(
       badFile,
       `
-import { divTrunc, type i32 as I32 } from "@triad/core";
+import { divTrunc, type i32 as I32 } from "@kw4r3n/triad-core";
 export function badDiv(a: I32, b: I32): I32 {
   "use rt";
   return divTrunc(a, b);
@@ -1341,7 +1341,7 @@ import {
   OwnedStruct, Vec, divTrunc, ensures, f64, i32, invariant, requires, usize,
   type Alloc, type Mut, type Ref, type Slice,
   type f64 as F64, type i32 as I32, type usize as Usize,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 export function whilePopNoFalseProve(alloc: Alloc): I32 {
   "use owned";
@@ -1597,7 +1597,7 @@ import {
   OwnedStruct, Resource, Vec, divTrunc, f32, i32, requires, rtAudioKernel, usize,
   type Alloc, type Mut, type Slice,
   type f32 as F32, type i32 as I32, type usize as Usize,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 type KState = { gain: F32 };
 
@@ -1744,7 +1744,7 @@ for (const m of input.matchAll(/\\(echo "(__TRIAD_Q_\\d+__)"\\)/g)) {
     writeFileSync(
       srcFile,
       `
-import { divTrunc, i32, requires, type i32 as I32 } from "@triad/core";
+import { divTrunc, i32, requires, type i32 as I32 } from "@kw4r3n/triad-core";
 export function f1(a: I32): I32 { "use rt"; requires(a >= 0 && a < 10); return a + 1; }
 export function f2(a: I32): I32 { "use rt"; requires(a >= 0 && a < 10); return a + 2; }
 export function f3(a: I32): I32 { "use rt"; requires(a >= 0 && a < 10); return a + 3; }
@@ -1811,7 +1811,7 @@ export function f5(a: I32, b: I32): I32 { "use rt"; return divTrunc(a, b); }
     writeFileSync(
       loopFile,
       `
-import { divTrunc, f64, i32, requires, type f64 as F64, type i32 as I32 } from "@triad/core";
+import { divTrunc, f64, i32, requires, type f64 as F64, type i32 as I32 } from "@kw4r3n/triad-core";
 
 export function floatBreakAfterLoop(y: I32, flt: F64): I32 {
   "use rt";
@@ -1851,7 +1851,7 @@ export function floatDoWhileCondBreak(b: boolean, flt: F64): I32 {
     const cCallee = join(dir, "callee.ts");
     const cCaller = join(dir, "caller.ts");
     const cCache = join(dir, ".triad-cache", "line-shift.json");
-    const calleeBody = `import { ensures, type i32 as I32 } from "@triad/core";
+    const calleeBody = `import { ensures, type i32 as I32 } from "@kw4r3n/triad-core";
 export function getPos(): I32 {
   "use rt";
   ensures((r: I32) => r > 0);
@@ -1861,7 +1861,7 @@ export function getPos(): I32 {
     writeFileSync(cCallee, calleeBody);
     writeFileSync(
       cCaller,
-      `import { divTrunc, i32, type i32 as I32 } from "@triad/core";
+      `import { divTrunc, i32, type i32 as I32 } from "@kw4r3n/triad-core";
 import { getPos } from "./callee.ts";
 export function divByPos(): I32 {
   "use rt";
@@ -1950,7 +1950,7 @@ if (mode === "err-isolation") {
     const forLoopFile = join(dir, "auto-inv-timeout.ts");
     writeFileSync(
       forLoopFile,
-      `import { type Ref, type Slice, type i32 as I32, type usize as Usize } from "@triad/core";
+      `import { type Ref, type Slice, type i32 as I32, type usize as Usize } from "@kw4r3n/triad-core";
 export function sumLoop(s: Ref<Slice<I32>>): I32 {
   "use rt";
   let acc: I32 = 0;
@@ -2025,7 +2025,7 @@ console.log("LateZ3 1.0");
     const syncAutoFile = join(dir, "sync-auto-inv.ts");
     writeFileSync(
       syncAutoFile,
-      `import { i32, type Ref, type Slice, type i32 as I32, type usize as Usize } from "@triad/core";
+      `import { i32, type Ref, type Slice, type i32 as I32, type usize as Usize } from "@kw4r3n/triad-core";
 export function sumMaskLoop(s: Ref<Slice<I32>>): I32 {
   "use rt";
   let last: I32 = i32(0);
@@ -2062,7 +2062,7 @@ export function unprovedId(x: I32): I32 {
 import {
   OwnedStruct, Result, Vec, divTrunc, ensures, i32, usize,
   type Alloc, type i32 as I32, type usize as Usize,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 function mutateOptStruct(x: OwnedStruct<{ a: I32 }> | undefined): I32 {
   "use owned";
@@ -2163,7 +2163,7 @@ export function callResErrVec(alloc: Alloc): Usize {
     writeFileSync(
       cCallee,
       `
-import { OwnedStruct, ensures, type i32 as I32 } from "@triad/core";
+import { OwnedStruct, ensures, type i32 as I32 } from "@kw4r3n/triad-core";
 export function readOptStruct(x: OwnedStruct<{ a: I32 }> | undefined): I32 {
   "use owned";
   ensures((r: I32) => (x !== undefined ? r === x.a : r === 0));
@@ -2175,7 +2175,7 @@ export function readOptStruct(x: OwnedStruct<{ a: I32 }> | undefined): I32 {
     writeFileSync(
       cCaller,
       `
-import { OwnedStruct, divTrunc, i32, type i32 as I32 } from "@triad/core";
+import { OwnedStruct, divTrunc, i32, type i32 as I32 } from "@kw4r3n/triad-core";
 import { readOptStruct } from "./callee.ts";
 export function divAfterOpt(): I32 {
   "use owned";
@@ -2192,7 +2192,7 @@ export function divAfterOpt(): I32 {
     writeFileSync(
       cCallee,
       `
-import { OwnedStruct, ensures, type i32 as I32 } from "@triad/core";
+import { OwnedStruct, ensures, type i32 as I32 } from "@kw4r3n/triad-core";
 export function readOptStruct(x: OwnedStruct<{ a: I32 }> | undefined): I32 {
   "use owned";
   ensures((r: I32) => (x !== undefined ? r === x.a : r === 0));
@@ -2216,7 +2216,7 @@ export function readOptStruct(x: OwnedStruct<{ a: I32 }> | undefined): I32 {
     writeFileSync(
       file,
       `
-import { divTrunc, i32, panic, type i32 as I32 } from "@triad/core";
+import { divTrunc, i32, panic, type i32 as I32 } from "@kw4r3n/triad-core";
 
 export function guardAndPanicVal(x: I32): I32 {
   "use rt";
@@ -2266,7 +2266,7 @@ export function guardOrPanicIf(x: I32): I32 {
     writeFileSync(
       loopFile,
       `
-import { i32, i64, u32, usize, type Ref, type Slice, type i32 as I32, type i64 as I64, type u32 as U32, type usize as Usize } from "@triad/core";
+import { i32, i64, u32, usize, type Ref, type Slice, type i32 as I32, type i64 as I64, type u32 as U32, type usize as Usize } from "@kw4r3n/triad-core";
 
 export function sumWithCtors(s: Ref<Slice<I32>>): I32 {
   "use rt";
@@ -2339,7 +2339,7 @@ for (const m of input.matchAll(/\\(echo "(__TRIAD_[QM]_\\d+__)"\\)/g)) {
     writeFileSync(
       floatVarFile,
       `
-import { i32, type f64 as F64, type i32 as I32 } from "@triad/core";
+import { i32, type f64 as F64, type i32 as I32 } from "@kw4r3n/triad-core";
 export function castVar(f: F64): I32 {
   "use rt";
   return i32(f);
@@ -2420,7 +2420,7 @@ export function castVar(f: F64): I32 {
     writeFileSync(
       file,
       `
-import { Vec, divTrunc, i32, usize, type Alloc, type i32 as I32, type usize as Usize } from "@triad/core";
+import { Vec, divTrunc, i32, usize, type Alloc, type i32 as I32, type usize as Usize } from "@kw4r3n/triad-core";
 
 export function reserveInLoopPreservesLen(alloc: Alloc, n: Usize): I32 {
   "use owned";
@@ -2479,7 +2479,7 @@ export function switchEmptyCaseBeforeDefaultBug(x: I32): I32 {
     writeFileSync(
       file,
       `
-import { ensures, i32, requires, u32, type i32 as I32, type u32 as U32 } from "@triad/core";
+import { ensures, i32, requires, u32, type i32 as I32, type u32 as U32 } from "@kw4r3n/triad-core";
 
 export function u32UshrAddSafe(s: U32): U32 {
   "use rt";
@@ -2556,7 +2556,7 @@ export function signedUshrStaysUnmodeled(x: I32): I32 {
     writeFileSync(
       shared,
       `
-import { ensures, i32, requires, type i32 as I32 } from "@triad/core";
+import { ensures, i32, requires, type i32 as I32 } from "@kw4r3n/triad-core";
 
 export function incBounded(x: I32): I32 {
   "use rt";
@@ -2569,7 +2569,7 @@ export function incBounded(x: I32): I32 {
     writeFileSync(
       entryA,
       `
-import { i32, type i32 as I32 } from "@triad/core";
+import { i32, type i32 as I32 } from "@kw4r3n/triad-core";
 import { incBounded } from "./shared.ts";
 
 export function callFromA(): I32 {
@@ -2581,7 +2581,7 @@ export function callFromA(): I32 {
     writeFileSync(
       entryB,
       `
-import { i32, requires, type i32 as I32 } from "@triad/core";
+import { i32, requires, type i32 as I32 } from "@kw4r3n/triad-core";
 import { incBounded } from "./shared.ts";
 
 export function callFromB(): I32 {

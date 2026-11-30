@@ -19,7 +19,7 @@ describe("Stage 2A-2: strict/rt ownership & linear move checks (E3001, E3002, E3
     writeFileSync(
       okFile,
       `
-import { OwnedStruct, Result, Vec, usize, type Alloc, type Ref, type Slice, type f32, type i32 } from "@triad/core";
+import { OwnedStruct, Result, Vec, usize, type Alloc, type Ref, type Slice, type f32, type i32 } from "@kw4r3n/triad-core";
 
 function consume(v: Vec<f32>): usize {
   "use owned";
@@ -75,7 +75,7 @@ export function okMoves(alloc: Alloc, flag: boolean, n: i32): usize {
     writeFileSync(
       badFile,
       `
-import { OwnedStruct, Result, Vec, type Alloc, type f32, type i32, type usize } from "@triad/core";
+import { OwnedStruct, Result, Vec, type Alloc, type f32, type i32, type usize } from "@kw4r3n/triad-core";
 
 function consume(v: Vec<f32>): usize {
   "use owned";
@@ -133,7 +133,7 @@ export function badAfterOwnedStructAndResult(alloc: Alloc): usize {
     writeFileSync(
       okFile,
       `
-import { Vec, type Alloc, type f32, type i32, type usize } from "@triad/core";
+import { Vec, type Alloc, type f32, type i32, type usize } from "@kw4r3n/triad-core";
 
 function consume(v: Vec<f32>): usize {
   "use owned";
@@ -182,7 +182,7 @@ export function okLoopPatterns(alloc: Alloc, n: i32): usize {
     writeFileSync(
       badFile,
       `
-import { Vec, type Alloc, type f32, type i32, type usize } from "@triad/core";
+import { Vec, type Alloc, type f32, type i32, type usize } from "@kw4r3n/triad-core";
 
 function consume(v: Vec<f32>): usize {
   "use owned";
@@ -251,7 +251,7 @@ export function badUseAfterBreakMove(alloc: Alloc, n: i32): usize {
     writeFileSync(
       file,
       `
-import { OwnedStruct, Vec, usize, type Alloc, type Mut, type Ref, type Slice, type f32, type i32 } from "@triad/core";
+import { OwnedStruct, Vec, usize, type Alloc, type Mut, type Ref, type Slice, type f32, type i32 } from "@kw4r3n/triad-core";
 
 interface Pair {
   count: i32;
@@ -317,7 +317,7 @@ describe("Stage 2A-2: second-class borrows, aliasing, Ref->Mut, invalid places, 
     writeFileSync(
       file,
       `
-import { Result, Vec, type Alloc, type Arena, type ArenaBuf, type Mut, type OwnedStruct, type Ref, type Slice, type f32, type i32 } from "@triad/core";
+import { Result, Vec, type Alloc, type Arena, type ArenaBuf, type Mut, type OwnedStruct, type Ref, type Slice, type f32, type i32 } from "@kw4r3n/triad-core";
 
 function takeOwned(v: Vec<f32>): void {
   "use owned";
@@ -372,7 +372,7 @@ export function badMoveOutOfBorrow(
     writeFileSync(
       file,
       `
-import { OwnedStruct, Vec, type Alloc, type Arena, type ArenaBuf, type Mut, type Ref, type Slice, type f32, type i32 } from "@triad/core";
+import { OwnedStruct, Vec, type Alloc, type Arena, type ArenaBuf, type Mut, type Ref, type Slice, type f32, type i32 } from "@kw4r3n/triad-core";
 
 interface Box2 {
   count: i32;
@@ -480,13 +480,13 @@ export function badE3008(alloc: Alloc, flag: boolean): void {
   test("T013: records same-root borrowSlice and arena.view overlap groups when >= 1 arg is Mut; skips Ref/Ref and disjoint fields", () => {
     const dir = makeTempDir("triad-t013-");
     const cfg = writeStrictConfig(dir, {
-      paths: { "@triad/core": [join(REPO_ROOT, "packages/core/src/index.ts")] },
+      paths: { "@kw4r3n/triad-core": [join(REPO_ROOT, "packages/core/src/index.ts")] },
     });
     const file = join(dir, "t013.ts");
     writeFileSync(
       file,
       `
-import { OwnedStruct, Vec, type Alloc, type Arena, type ArenaBuf, type Mut, type Ref, type Slice, type f32 } from "@triad/core";
+import { OwnedStruct, Vec, type Alloc, type Arena, type ArenaBuf, type Mut, type Ref, type Slice, type f32 } from "@kw4r3n/triad-core";
 
 interface Pair {
   a: Vec<f32>;
@@ -578,7 +578,7 @@ export function managedT013(alloc: Alloc): void {
     writeFileSync(
       file,
       `
-import { Vec, type Alloc, type f32, type i32 } from "@triad/core";
+import { Vec, type Alloc, type f32, type i32 } from "@kw4r3n/triad-core";
 
 function useTwice<T>(x: T): T {
   "use owned";
@@ -613,7 +613,7 @@ describe("Stage 2A-2: managed local boundary checks (E3007 + strict/rt call site
     writeFileSync(
       okFile,
       `
-import { OwnedStruct, Result, Vec, ensures, test, type Alloc, type OwnedStruct as OS, type f32, type i32 } from "@triad/core";
+import { OwnedStruct, Result, Vec, ensures, test, type Alloc, type OwnedStruct as OS, type f32, type i32 } from "@kw4r3n/triad-core";
 
 export function makeVec(alloc: Alloc): Vec<f32> {
   "use owned";
@@ -662,7 +662,7 @@ test("t.traps synchronous closure may reference owned handle for T008 testing", 
     writeFileSync(
       badFile,
       `
-import { OwnedStruct, Vec, type Alloc, type OwnedStruct as OS, type f32, type i32 } from "@triad/core";
+import { OwnedStruct, Vec, type Alloc, type OwnedStruct as OS, type f32, type i32 } from "@kw4r3n/triad-core";
 
 function makeVec(alloc: Alloc): Vec<f32> {
   "use owned";
@@ -709,7 +709,7 @@ export function badContainersAndClosures(alloc: Alloc): void {
     writeFileSync(
       file,
       `
-import { Vec, type Alloc, type Mut, type Ref, type Slice, type f32 } from "@triad/core";
+import { Vec, type Alloc, type Mut, type Ref, type Slice, type f32 } from "@kw4r3n/triad-core";
 
 function makeVec(alloc: Alloc): Vec<f32> {
   "use owned";
@@ -764,7 +764,7 @@ export function badManagedBoundary(alloc: Alloc, r: Ref<Vec<f32>>): void {
     writeFileSync(
       file,
       `
-import { Vec, test, type Alloc, type Mut, type Slice, type f32, type usize } from "@triad/core";
+import { Vec, test, type Alloc, type Mut, type Slice, type f32, type usize } from "@kw4r3n/triad-core";
 declare function hostAlloc(): Alloc;
 
 function makeVec(alloc: Alloc): Vec<f32> {
@@ -837,7 +837,7 @@ test("nested closure inside t.traps still rejects E3007", (t) => {
     writeFileSync(
       strictFile,
       `
-import { OwnedStruct, Vec, type Alloc, type f32, type usize } from "@triad/core";
+import { OwnedStruct, Vec, type Alloc, type f32, type usize } from "@kw4r3n/triad-core";
 
 function consume(v: Vec<f32>): usize {
   "use owned";
@@ -891,7 +891,7 @@ export function badBorrowSlicePropMove(alloc: Alloc): usize {
     writeFileSync(
       managedFile,
       `
-import { OwnedStruct, Vec, type Alloc, type Mut, type Ref, type Slice, type f32 } from "@triad/core";
+import { OwnedStruct, Vec, type Alloc, type Mut, type Ref, type Slice, type f32 } from "@kw4r3n/triad-core";
 
 function makeVec(alloc: Alloc): Vec<f32> {
   "use owned";
@@ -970,7 +970,7 @@ export function badManagedPatterns(
     writeFileSync(
       cFile,
       `
-import { Vec, ensures, requires, type Alloc, type Mut, type Ref, type i32, type usize } from "@triad/core";
+import { Vec, ensures, requires, type Alloc, type Mut, type Ref, type i32, type usize } from "@kw4r3n/triad-core";
 
 function consumeVec(v: Vec<i32>): usize {
   "use owned";
@@ -1069,7 +1069,7 @@ export function badManagedRequiresMut(v: Mut<Vec<i32>>): number {
     writeFileSync(
       bFile,
       `
-import { OwnedStruct, Vec, type Alloc, type Ref, type i32 } from "@triad/core";
+import { OwnedStruct, Vec, type Alloc, type Ref, type i32 } from "@kw4r3n/triad-core";
 
 function makeVec(alloc: Alloc): Vec<i32> {
   "use owned";
@@ -1137,7 +1137,7 @@ export function badBrackets(
     writeFileSync(
       cFile,
       `
-import { Vec, ensures, requires, type Mut, type i32 } from "@triad/core";
+import { Vec, ensures, requires, type Mut, type i32 } from "@kw4r3n/triad-core";
 
 function mutNormal(a: i32, v: Mut<Vec<i32>>): boolean {
   v.push(a);
@@ -1184,7 +1184,7 @@ export function badContractBypasses(v: Mut<Vec<i32>>, arr: number[], cond: boole
     writeFileSync(
       mFile,
       `
-import { OwnedStruct, Vec, type Alloc, type Ref, type i32 } from "@triad/core";
+import { OwnedStruct, Vec, type Alloc, type Ref, type i32 } from "@kw4r3n/triad-core";
 
 function makeVec(alloc: Alloc): Vec<i32> {
   "use owned";
@@ -1237,7 +1237,7 @@ export function badManagedUnionAndOptionalBypasses(
     writeFileSync(
       badOwnedFile,
       `
-import { Vec, type Alloc, type i32 } from "@triad/core";
+import { Vec, type Alloc, type i32 } from "@kw4r3n/triad-core";
 declare function hostAlloc(): Alloc;
 
 function makeVec(alloc: Alloc): Vec<i32> {
@@ -1256,7 +1256,7 @@ export default makeVec(hostAlloc());
     writeFileSync(
       badBorrowFile,
       `
-import { Vec, type Alloc, type i32 } from "@triad/core";
+import { Vec, type Alloc, type i32 } from "@kw4r3n/triad-core";
 declare function hostAlloc(): Alloc;
 
 function makeVec(alloc: Alloc): Vec<i32> {
@@ -1289,7 +1289,7 @@ export default 42;
     writeFileSync(
       compFile,
       `
-import { OwnedStruct, Vec, type Alloc, type Mut, type Ref, type i32 } from "@triad/core";
+import { OwnedStruct, Vec, type Alloc, type Mut, type Ref, type i32 } from "@kw4r3n/triad-core";
 
 function makeVec(alloc: Alloc): Vec<i32> {
   "use owned";
@@ -1336,7 +1336,7 @@ export function badComputedWithOwned(alloc: Alloc, k: "v" | "n"): void {
     writeFileSync(
       symFile,
       `
-import type { OwnedStruct, Ref, Vec, i32 } from "@triad/core";
+import type { OwnedStruct, Ref, Vec, i32 } from "@kw4r3n/triad-core";
 
 const MY_TAG = Symbol("myTag");
 type Tagged = OwnedStruct<{ x: i32 }> & { readonly [MY_TAG]: () => number };
@@ -1360,7 +1360,7 @@ export function badDisposeSymbolCall(r: Ref<Vec<i32>>): void {
     writeFileSync(
       unionWriteFile,
       `
-import { OwnedStruct, Vec, type Alloc, type i32 } from "@triad/core";
+import { OwnedStruct, Vec, type Alloc, type i32 } from "@kw4r3n/triad-core";
 
 function makeVec(alloc: Alloc): Vec<i32> {
   "use owned";

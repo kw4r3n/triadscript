@@ -100,7 +100,7 @@ int32_t reg_add(int32_t a, int32_t b) { return a + b; }
   test,
   type Alloc,
   type Test,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 export function destrVecTrap(a: Alloc): i32 {
   "use owned";
@@ -192,7 +192,7 @@ int main(void) {
   type RingRx,
   type RingTx,
   type Test,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 type AlignedEvent = { readonly tag: i32; readonly ts: i64; readonly nested: { readonly x: f64; readonly y: i32 } };
 type Huge = { ${hugeFields} };
@@ -298,7 +298,7 @@ test("multi-RingTx/RingRx move args, aligned i64/nested Ring<T>, and >512B class
   type Pool as PoolT,
   type Port,
   type Test,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 function mkPool(a: Alloc): PoolT<i32> { "use owned"; return Pool.create<i32>(a, 4); }
 function mkArena(a: Alloc): Arena { "use owned"; return Arena.create(a, 256); }
@@ -401,7 +401,7 @@ test("cross-worker Pool & Arena container IDs never collide in either direction"
       const file = join(dir, "port_forwarding.ts");
       writeFileSync(
         file,
-        `import { createFakeSpawn, i32, panic, test, type Port, type Test } from "@triad/core";
+        `import { createFakeSpawn, i32, panic, test, type Port, type Test } from "@kw4r3n/triad-core";
 import { delay } from "./delay.mjs";
 
 async function echoWorker(p: Port<i32, i32>): Promise<void> {
@@ -520,7 +520,7 @@ test("FakeSpawn transferred Port to main avoids false deadlock and reclaims unre
 
       writeFileSync(
         join(dir, "k1.ts"),
-        `import { f32, type Mut, type Slice, type usize } from "@triad/core";
+        `import { f32, type Mut, type Slice, type usize } from "@kw4r3n/triad-core";
 export function render(g: f32, out: Mut<Slice<f32>>, frames: usize): void {
   "use rt";
   for (let i: usize = 0; i < frames; i += 1) out.set(i, g);
@@ -530,7 +530,7 @@ export function render(g: f32, out: Mut<Slice<f32>>, frames: usize): void {
       );
       writeFileSync(
         join(dir, "k2.ts"),
-        `import { f32, type Mut, type Slice, type usize } from "@triad/core";
+        `import { f32, type Mut, type Slice, type usize } from "@kw4r3n/triad-core";
 export function render(g: f32, out: Mut<Slice<f32>>, frames: usize): void {
   "use rt";
   for (let i: usize = 0; i < frames; i += 1) out.set(i, g * f32(2.0));
@@ -557,7 +557,7 @@ export function render(g: f32, out: Mut<Slice<f32>>, frames: usize): void {
   type RingRx,
   type Spawn,
   type Vec as VecT,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 import { delay } from "./delay.mjs";
 import * as k1 from "./k1.ts";
 import * as k2 from "./k2.ts";
@@ -702,7 +702,7 @@ export async function testCredit(
       writeFileSync(
         join(dir, "reglib.c.d.ts"),
         `declare module "c:reglib:reglib.h" {
-  import type { Ffi, Ptr, i32 } from "@triad/core";
+  import type { Ffi, Ptr, i32 } from "@kw4r3n/triad-core";
   export function reg_get_inner_fn(ffi: Ffi): Ptr<(x: i32) => i32>;
   export function reg_add(ffi: Ffi, a: i32, b: i32): i32;
 }
@@ -712,7 +712,7 @@ export async function testCredit(
       const entryFfi = join(dir, "ffi_build_app.ts");
       writeFileSync(
         entryFfi,
-        `import { type Ffi, type i32 } from "@triad/core";
+        `import { type Ffi, type i32 } from "@kw4r3n/triad-core";
 import { reg_add, reg_get_inner_fn } from "c:reglib:reglib.h";
 export function callReg(ffi: Ffi, a: i32, b: i32): i32 {
   "use owned";
@@ -756,7 +756,7 @@ export function callReg(ffi: Ffi, a: i32, b: i32): i32 {
       const fPtr = join(dir, "ptr_chain.ts");
       writeFileSync(
         fPtr,
-        `import { f32, type ConstPtr, type Mut, type Ptr, type Ref, type Slice } from "@triad/core";
+        `import { f32, type ConstPtr, type Mut, type Ptr, type Ref, type Slice } from "@kw4r3n/triad-core";
 function takeRef(s: Ref<Slice<f32>>): f32 { "use owned"; return s.get(0); }
 function takeMut(s: Mut<Slice<f32>>): void { "use owned"; s.set(0, f32(1)); }
 export function okChain(p: Ptr<f32>): f32 {
@@ -779,7 +779,7 @@ export function badChain(cp: ConstPtr<f32>): void {
       const fSend = join(dir, "owned_cap_send.ts");
       writeFileSync(
         fSend,
-        `import { type Alloc, type OwnedStruct, type Port, type i32 } from "@triad/core";
+        `import { type Alloc, type OwnedStruct, type Port, type i32 } from "@kw4r3n/triad-core";
 export type BadPort = Port<OwnedStruct<{ readonly x: i32 }> & Alloc, i32>;
 `,
         "utf8",
@@ -790,7 +790,7 @@ export type BadPort = Port<OwnedStruct<{ readonly x: i32 }> & Alloc, i32>;
       const fQuery = join(dir, "clean_unsafe.ts");
       writeFileSync(
         fQuery,
-        `import { type i32 } from "@triad/core";
+        `import { type i32 } from "@kw4r3n/triad-core";
 export function okUnsafe(x: i32): i32 {
   "use owned";
   "use unsafe";
@@ -815,7 +815,7 @@ export function okUnsafe(x: i32): i32 {
       const f = join(dir, "tiny.ts");
       writeFileSync(
         f,
-        `import { type i32 } from "@triad/core";
+        `import { type i32 } from "@kw4r3n/triad-core";
 export function inc(x: i32): i32 {
   "use owned";
   return x + 1;
@@ -974,7 +974,7 @@ int main(void) {
       writeFileSync(
         cdeclPath,
         `declare module "c:zlib:zlib.h" {
-  import type { ConstPtr, Ffi, Ptr, i32, u32, u64, u8 } from "@triad/core";
+  import type { ConstPtr, Ffi, Ptr, i32, u32, u64, u8 } from "@kw4r3n/triad-core";
   export const Z_OK: i32;
   export const Z_BUF_ERROR: i32;
   export const Z_BEST_COMPRESSION: i32;
@@ -1003,7 +1003,7 @@ int main(void) {
   type CType,
   type Ffi,
   type Test,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 import {
   Z_BEST_COMPRESSION,
   Z_BUF_ERROR,
@@ -1206,7 +1206,7 @@ test("system zlib FFI checksums, compress/uncompress round-trip, and constants",
       writeFileSync(
         join(dir, "bad_zlib_check.c.d.ts"),
         `declare module "c:zlib:zlib.h" {
-  import type { Ffi, f64 } from "@triad/core";
+  import type { Ffi, f64 } from "@kw4r3n/triad-core";
   export function zlibCompileFlags(ffi: Ffi, wrongArg: f64): f64;
 }
 `,
@@ -1215,7 +1215,7 @@ test("system zlib FFI checksums, compress/uncompress round-trip, and constants",
       const badMain = join(dir, "bad_zlib_main.ts");
       writeFileSync(
         badMain,
-        `import { f64, type Ffi } from "@triad/core";
+        `import { f64, type Ffi } from "@kw4r3n/triad-core";
 import { zlibCompileFlags } from "c:zlib:zlib.h";
 export function bad(ffi: Ffi): f64 {
   "use owned";
@@ -1237,7 +1237,7 @@ export function bad(ffi: Ffi): f64 {
   }, 60_000);
 
   test("9. Transfer token reclamation idempotency, inst=undefined SAB fallback, and partial unpackTransferMessage safety (JS + real C TriadRing*)", async () => {
-    const core = { ...(await import("@triad/core")), ...(await import("@triad/core/internal")) };
+    const core = { ...(await import("@kw4r3n/triad-core")), ...(await import("@kw4r3n/triad-core/internal")) };
 
     // 1. inst === undefined COI SharedArrayBuffer fallback decrements ctrl[32] exactly once (idempotent on repeat calls).
     const sab = new SharedArrayBuffer(256);
@@ -1282,7 +1282,7 @@ export function bad(ffi: Ffi): f64 {
       const f = join(dir, "ring_reclaim.ts");
       writeFileSync(
         f,
-        `import { Ring, i32, usize, type Alloc, type RingPair } from "@triad/core";
+        `import { Ring, i32, usize, type Alloc, type RingPair } from "@kw4r3n/triad-core";
 export function makePair(alloc: Alloc): RingPair<i32> {
   "use owned";
   return Ring.create<i32>(alloc, usize(4));
@@ -1419,7 +1419,7 @@ int32_t rec_sum_mut(MutA *a) {
       writeFileSync(
         join(dir, "reclib.c.d.ts"),
         `declare module "c:reclib:reclib.h" {
-  import type { Ffi, Ptr, CStruct, i32 } from "@triad/core";
+  import type { Ffi, Ptr, CStruct, i32 } from "@kw4r3n/triad-core";
   export type RecNode = CStruct<{ next: Ptr<RecNode>; val: i32 }>;
   export type MutA = CStruct<{ b: Ptr<MutB>; x: i32 }>;
   export type MutB = CStruct<{ a: Ptr<MutA>; y: i32 }>;
@@ -1433,7 +1433,7 @@ int32_t rec_sum_mut(MutA *a) {
       const entry = join(dir, "rec_app.ts");
       writeFileSync(
         entry,
-        `import { Ptr, Resource, i32, test, type Alloc, type Ffi, type Test } from "@triad/core";
+        `import { Ptr, Resource, i32, test, type Alloc, type Ffi, type Test } from "@kw4r3n/triad-core";
 import { rec_free_list, rec_make_list, rec_sum_mut, type MutA, type MutB, type RecNode } from "c:reclib:reclib.h";
 
 function freeList(ffi: Ffi, p: Ptr<RecNode>): void {
@@ -1501,7 +1501,7 @@ test("self-referential and mutually recursive Ptr<CStruct>", (t: Test) => {
       const file = join(dir, "res_get.ts");
       writeFileSync(
         file,
-        `import { Resource, Vec, i32, type Alloc } from "@triad/core";
+        `import { Resource, Vec, i32, type Alloc } from "@kw4r3n/triad-core";
 
 function mkVec(alloc: Alloc): Vec<i32> {
   "use owned";
@@ -1539,8 +1539,8 @@ export function okManagedResource(alloc: Alloc): number {
         expect(d.range.start.line).toBeLessThanOrEqual(16);
       }
 
-      // Runtime defense-in-depth in @triad/core makeManagedResource
-      const core = { ...(await import("@triad/core")), ...(await import("@triad/core/internal")) };
+      // Runtime defense-in-depth in @kw4r3n/triad-core makeManagedResource
+      const core = { ...(await import("@kw4r3n/triad-core")), ...(await import("@kw4r3n/triad-core/internal")) };
       const fakeHandle = { [core.NATIVE_HANDLE_SYMBOL]: true, tag: 1 };
       let cleaned = 0;
       const rOwned = core.Resource.own(fakeHandle, () => { cleaned++; });
@@ -1599,7 +1599,7 @@ int32_t cb1_invoke_nested(int32_t (*cb)(int32_t), int32_t x) { return cb(x); }
       writeFileSync(
         join(dir, "cbopt1.c.d.ts"),
         `declare module "c:cbopt1:cbopt1.h" {
-  import type { Ffi, Ptr, i32 } from "@triad/core";
+  import type { Ffi, Ptr, i32 } from "@kw4r3n/triad-core";
   export function cb1_invoke(ffi: Ffi, cb: Ptr<(x: i32) => i32>, x: i32): i32;
   export function cb1_invoke_nested(ffi: Ffi, cb: Ptr<(x: i32) => i32>, x: i32): i32;
 }
@@ -1609,7 +1609,7 @@ int32_t cb1_invoke_nested(int32_t (*cb)(int32_t), int32_t x) { return cb(x); }
       const entry = join(dir, "opt1_app.ts");
       writeFileSync(
         entry,
-        `import { Ptr, Resource, Vec, cCallRt, cfn, i32, panic, test, type Alloc, type Ffi, type Mut, type Test } from "@triad/core";
+        `import { Ptr, Resource, Vec, cCallRt, cfn, i32, panic, test, type Alloc, type Ffi, type Mut, type Test } from "@kw4r3n/triad-core";
 import { cb1_invoke, cb1_invoke_nested } from "c:cbopt1:cbopt1.h";
 
 function mkVec(alloc: Alloc): Vec<i32> {
@@ -1710,7 +1710,7 @@ test("cCall immediately unwinds on synchronous cfn trap, leaves Mut untouched, a
       const file = join(dir, "rtbox_idem.ts");
       writeFileSync(
         file,
-        `import { Vec, f32, i32, rtAudioKernel, test, usize, type Alloc, type Mut, type Slice, type Test } from "@triad/core";
+        `import { Vec, f32, i32, rtAudioKernel, test, usize, type Alloc, type Mut, type Slice, type Test } from "@kw4r3n/triad-core";
 
 function mkState(alloc: Alloc): Vec<f32> {
   "use owned";
@@ -1962,7 +1962,7 @@ int main(void) {
   }, 45_000);
 
   test("14. SuppressedError recursive unwrapping in asTrap()/isTrap() + await using & for (await using ...) trap hooks", async () => {
-    const core = { ...(await import("@triad/core")), ...(await import("@triad/core/internal")) };
+    const core = { ...(await import("@kw4r3n/triad-core")), ...(await import("@kw4r3n/triad-core/internal")) };
     const t1 = new core.Trap("T001", "first trap");
     const t2 = new core.Trap("T002", "second trap");
     const t3 = new core.Trap("T006", "third trap");
@@ -2053,7 +2053,7 @@ void dtrap_wait(void) {
       writeFileSync(
         join(dir, "dtrap.c.d.ts"),
         `declare module "c:dtrap:dtrap.h" {
-  import type { Ffi, Ptr, i32 } from "@triad/core";
+  import type { Ffi, Ptr, i32 } from "@kw4r3n/triad-core";
   export function dtrap_start_delayed(ffi: Ffi, cb: Ptr<(x: i32) => i32>, x: i32, ms: i32): void;
   export function dtrap_wait(ffi: Ffi): void;
 }
@@ -2065,7 +2065,7 @@ void dtrap_wait(void) {
       const entry = join(dir, "for_await_using.ts");
       writeFileSync(
         entry,
-        `import { cfn, i32, panic, test, type Ffi, type Test } from "@triad/core";
+        `import { cfn, i32, panic, test, type Ffi, type Test } from "@kw4r3n/triad-core";
 import { dtrap_start_delayed, dtrap_wait } from "c:dtrap:dtrap.h";
 import { sleep } from "./sleep.mjs";
 
@@ -2140,7 +2140,7 @@ test("nested await using SuppressedError unwraps to first trap AND for (await us
       const file = join(dir, "class_send.ts");
       writeFileSync(
         file,
-        `import { type Port, type Spawn, type i32 } from "@triad/core";
+        `import { type Port, type Spawn, type i32 } from "@kw4r3n/triad-core";
 
 class DataOnly {
   x = 1;
@@ -2186,7 +2186,7 @@ export function trySpawn(sp: Spawn, p: Port<i32, i32>): void {
   }, 20_000);
 
   test("16. load()/stop() nativeInstances cleanup, multi-instance FakeSpawn, mid-pack failure rollback (C & Wasm), Port.recv() queued trap cleanup, cycle detection, and pre-unpack worker reclaim", async () => {
-    const core = { ...(await import("@triad/core")), ...(await import("@triad/core/internal")) };
+    const core = { ...(await import("@kw4r3n/triad-core")), ...(await import("@kw4r3n/triad-core/internal")) };
     const getGlobalState = () =>
       (globalThis as unknown as Record<symbol, { nativeInstances: Set<unknown> } | undefined>)[
         Symbol.for("triad.globalTransferState")
@@ -2197,7 +2197,7 @@ export function trySpawn(sp: Spawn, p: Port<i32, i32>): void {
       const f = join(dir, "app.ts");
       writeFileSync(
         f,
-        `import { OwnedStruct, Ring, Vec, i32, usize, type Alloc, type Mut, type Ref, type RingTx } from "@triad/core";
+        `import { OwnedStruct, Ring, Vec, i32, usize, type Alloc, type Mut, type Ref, type RingTx } from "@kw4r3n/triad-core";
 
 export function makeVec(alloc: Alloc, n: i32): Vec<i32> {
   "use owned";
@@ -2582,11 +2582,11 @@ export function pushOne(v: Mut<Vec<i32>>, x: i32): void {
       writeFileSync(
         join(dir, "both.c.d.ts"),
         `declare module "c:pkgone:h1.h" {
-  import type { Ffi, i32 } from "@triad/core";
+  import type { Ffi, i32 } from "@kw4r3n/triad-core";
   export function h1_fn(ffi: Ffi): i32;
 }
 declare module "c:pkgtwo:h2.h" {
-  import type { Ffi, i32 } from "@triad/core";
+  import type { Ffi, i32 } from "@kw4r3n/triad-core";
   export function h2_fn(ffi: Ffi): i32;
 }
 `,
@@ -2595,7 +2595,7 @@ declare module "c:pkgtwo:h2.h" {
       const entry = join(dir, "use_both.ts");
       writeFileSync(
         entry,
-        `import { Ptr, type CType, type Ffi, type usize } from "@triad/core";
+        `import { Ptr, type CType, type Ffi, type usize } from "@kw4r3n/triad-core";
 import { h1_fn } from "c:pkgone:h1.h";
 import { h2_fn } from "c:pkgtwo:h2.h";
 
@@ -2620,7 +2620,7 @@ export function sizes(ffi: Ffi): usize {
   }, 20_000);
 
   test("18. Review hardening: Option 1 cleanup cCall/clobber/pthread-unwind, tight-stack cfn T006, Wasm txPort/rxPort rollback, C packHandle JS reentrancy, worker pre-unpack C Ring reclaim, -Wl comma injection, Resource({get}=r)/nested-handle, registry preferred routing, and --expose-gc RtAudioBox survival", async () => {
-    const core = { ...(await import("@triad/core")), ...(await import("@triad/core/internal")) };
+    const core = { ...(await import("@kw4r3n/triad-core")), ...(await import("@kw4r3n/triad-core/internal")) };
 
     // 1. P2 #14: sanitizeLdflags blocks -Wl comma injection and leading-dash args
     expect(
@@ -2690,7 +2690,7 @@ export function sizes(ffi: Ffi): usize {
       const resStaticFile = join(dir, "res_static.ts");
       writeFileSync(
         resStaticFile,
-        `import { Resource, Vec, i32, type Alloc } from "@triad/core";
+        `import { Resource, Vec, i32, type Alloc } from "@kw4r3n/triad-core";
 function mkVec(alloc: Alloc): Vec<i32> { "use owned"; return Vec.create<i32>(alloc, 4); }
 export function testDestructAndNested(alloc: Alloc, box: { readonly v: Vec<i32> }): void {
   using r1 = Resource.own(mkVec(alloc), (v) => v.dispose());
@@ -2783,7 +2783,7 @@ void h18_reset_steps(void) { atomic_store(&g_steps, 0); }
       writeFileSync(
         join(dir, "h18.c.d.ts"),
         `declare module "c:h18:h18.h" {
-  import type { Ffi, Ptr, i32 } from "@triad/core";
+  import type { Ffi, Ptr, i32 } from "@kw4r3n/triad-core";
   export function h18_call(ffi: Ffi, cb: Ptr<(x: i32) => i32>, x: i32): i32;
   export function h18_call_pthread(ffi: Ffi, cb: Ptr<(x: i32) => i32>, x: i32): i32;
   export function h18_run_small_stack(ffi: Ffi, cb: Ptr<() => void>): void;
@@ -2804,7 +2804,7 @@ void h18_reset_steps(void) { atomic_store(&g_steps, 0); }
       const h18Entry = join(dir, "h18_app.ts");
       writeFileSync(
         h18Entry,
-        `import { Resource, cCallRt, cfn, i32, panic, test, type Ffi, type Ptr, type Test } from "@triad/core";
+        `import { Resource, cCallRt, cfn, i32, panic, test, type Ffi, type Ptr, type Test } from "@kw4r3n/triad-core";
 import { h18_call, h18_call_pthread, h18_dummy_ptr, h18_get_steps, h18_log_step, h18_reset_steps, h18_run_small_stack } from "c:h18:h18.h";
 import { catchMsg } from "./catch.mjs";
 
@@ -2877,7 +2877,7 @@ test("nested cfn cleanup runs all cCalls, main cleanup never clobbers first trap
       const rtAppFile = join(dir, "rt_pack_app.ts");
       writeFileSync(
         rtAppFile,
-        `import { OwnedStruct, Ring, Vec, f32, i32, rtAudioKernel, usize, type Alloc, type Mut, type RingPair, type Slice } from "@triad/core";
+        `import { OwnedStruct, Ring, Vec, f32, i32, rtAudioKernel, usize, type Alloc, type Mut, type RingPair, type Slice } from "@kw4r3n/triad-core";
 export function makePair(alloc: Alloc): RingPair<i32> { "use owned"; return Ring.create<i32>(alloc, usize(4)); }
 export function makeComp(alloc: Alloc): OwnedStruct<{ readonly v1: Vec<i32>; readonly v2: Vec<i32> }> {
   "use owned";
@@ -3086,8 +3086,8 @@ console.log("EXPOSE_GC_RTBOX_OK");
 
   test("FakeSpawn PACK_PORT_SYMBOL T008 parity and O(1) FifoQueue burst/compaction correctness on real & fake Ports", async () => {
     const { MessageChannel } = await import("node:worker_threads");
-    const core = await import("@triad/core");
-    const internal = await import("@triad/core/internal");
+    const core = await import("@kw4r3n/triad-core");
+    const internal = await import("@kw4r3n/triad-core/internal");
 
     // 1. FakeSpawn T008 parity: cannot transfer a Port with active recv() or unread queued messages
     {
@@ -3165,10 +3165,10 @@ console.log("EXPOSE_GC_RTBOX_OK");
     {
       const ch = new MessageChannel();
       const tx = internal.createMessagePortTriadPort<number, number>(
-        ch.port1 as unknown as import("@triad/core/internal").MessagePortLike,
+        ch.port1 as unknown as import("@kw4r3n/triad-core/internal").MessagePortLike,
       );
       const rx = internal.createMessagePortTriadPort<number, number>(
-        ch.port2 as unknown as import("@triad/core/internal").MessagePortLike,
+        ch.port2 as unknown as import("@kw4r3n/triad-core/internal").MessagePortLike,
       );
       try {
         const N = 1500;

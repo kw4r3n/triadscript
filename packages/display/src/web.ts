@@ -1,5 +1,5 @@
-import { Result, isTrap, type Js, type JsError } from "@triad/core";
-import type { IoError } from "@triad/std";
+import { Result, isTrap, type Js, type JsError } from "@kw4r3n/triad-core";
+import type { IoError } from "@kw4r3n/triad-std";
 import {
   assertValidDisplayHost,
   createValidatedDisplaySurface,

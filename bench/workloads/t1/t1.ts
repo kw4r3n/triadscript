@@ -13,8 +13,8 @@ import {
   type HostCaps,
   type Ref,
   type Slice,
-} from "@triad/core";
-import { createNodeStd } from "@triad/std/node";
+} from "@kw4r3n/triad-core";
+import { createNodeStd } from "@kw4r3n/triad-std/node";
 
 type Tok = { readonly kind: u8; readonly start: u32; readonly end: u32 };
 type Summ = { readonly idents: u32; readonly numbers: u32; readonly symbols: u32; readonly sum: u32 };

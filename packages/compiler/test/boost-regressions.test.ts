@@ -8,8 +8,8 @@ import {
   deepEq,
   test as triadTest,
   type Slice,
-} from "@triad/core";
-import { capturing, clearTests, runTests } from "@triad/core/internal";
+} from "@kw4r3n/triad-core";
+import { capturing, clearTests, runTests } from "@kw4r3n/triad-core/internal";
 import {
   checkFile,
   checkFilesWithStrict,
@@ -31,7 +31,7 @@ function writeStrictProject(dir: string): string {
   return writeStrictConfig(dir, {
     module: "ESNext",
     moduleResolution: "Bundler",
-    paths: { "@triad/core": [CORE_ENTRY] },
+    paths: { "@kw4r3n/triad-core": [CORE_ENTRY] },
   });
 }
 
@@ -52,7 +52,7 @@ import {
   type Vec,
   type i32,
   i32 as toI32,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 function wrapOpt<T>(x: T): T | undefined {
   "use rt";
@@ -129,7 +129,7 @@ export function plainVsOwned(s: { readonly x: i32 }): OS<{ readonly x: i32 }> {
     writeFileSync(
       badFile,
       `
-import { type i32, i32 as toI32 } from "@triad/core";
+import { type i32, i32 as toI32 } from "@kw4r3n/triad-core";
 
 function noop<T>(): i32 {
   "use rt";
@@ -157,7 +157,7 @@ import {
   type Test,
   type f32 as F32,
   type i32 as I32,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 function pair<T, U = T>(a: T, b: U): { readonly first: T; readonly second: U } {
   "use rt";
@@ -205,7 +205,7 @@ import {
   type Test,
   type f32,
   type i32 as I32,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 // Side-effectful condition mutates x so invariant fails after cond before second body iteration.
 export function condMutatesBeforeLoopBack(limit: I32): I32 {
@@ -272,7 +272,7 @@ test("do-while invariant C+Wasm parity", (t: Test) => {
     expect(run.results.every((r) => r.ok)).toBe(true);
   }, 30_000);
 
-  test("@triad/core: capturing/trapsAsync drain on throw, showVal/safeDetailVal null-proto & rich types, deepEq additions, runTests onAfterTest, eqSlice length cache", async () => {
+  test("@kw4r3n/triad-core: capturing/trapsAsync drain on throw, showVal/safeDetailVal null-proto & rich types, deepEq additions, runTests onAfterTest, eqSlice length cache", async () => {
     // 1. capturing() & trapsAsync() drain unhandled rejection even when f() throws, prioritizing non-Trap errors
     const bgErr = new Error("bg-non-trap");
     await expect(
@@ -484,7 +484,7 @@ describe("Phase 2 boost regressions", () => {
     const mainFile = join(dir, "main.ts");
     writeFileSync(
       badDep,
-      `import { type i32 } from "@triad/core";
+      `import { type i32 } from "@kw4r3n/triad-core";
 export function broken(x: i32): i32 {
   "use rt";
   var y: i32 = x;
@@ -494,7 +494,7 @@ export function broken(x: i32): i32 {
     );
     writeFileSync(
       mainFile,
-      `import { type i32 } from "@triad/core";
+      `import { type i32 } from "@kw4r3n/triad-core";
 import { broken } from "./bad-dep.ts";
 export function callBroken(x: i32): i32 {
   "use rt";
@@ -547,7 +547,7 @@ describe("Phase 3 boost regressions", () => {
     const file = join(dir, "destruct-own.ts");
     writeFileSync(
       file,
-      `import { OwnedStruct, Vec, type Alloc, type Mut, type Ref, type i32 } from "@triad/core";
+      `import { OwnedStruct, Vec, type Alloc, type Mut, type Ref, type i32 } from "@kw4r3n/triad-core";
 
 function makeSt(alloc: Alloc): OwnedStruct<{ count: i32; items: Vec<i32> }> {
   "use owned";
@@ -580,7 +580,7 @@ export function checkDestructRules(
   });
 
   test("review regressions: capturing fatal priority, Ref/E3007 destructuring targets, nested managed generic defaults, unbound param masking, ts-host deep symlink/re-promote/predicate invalidation, and E6002 resource kind", async () => {
-    // 1. @triad/core: runTests must not swallow fatal TypeError when a background TestFailure rejects,
+    // 1. @kw4r3n/triad-core: runTests must not swallow fatal TypeError when a background TestFailure rejects,
     //    and capturing() prioritizes direct non-Trap throws over subsequent background rejections.
     clearTests();
     const realCrash = new TypeError("fatal-test-crash");
@@ -606,7 +606,7 @@ export function checkDestructRules(
     const destructFile = join(dir, "destruct-targets.ts");
     writeFileSync(
       destructFile,
-      `import { OwnedStruct, Vec, i32, type Alloc, type Ref, type i32 as I32 } from "@triad/core";
+      `import { OwnedStruct, Vec, i32, type Alloc, type Ref, type i32 as I32 } from "@kw4r3n/triad-core";
 function makeVec(alloc: Alloc): Vec<I32> { "use owned"; return Vec.filled<I32>(alloc, 2, 0); }
 export function mutateRefViaDestruct(s: Ref<OwnedStruct<{ count: I32 }>>): void {
   const src = { count: i32(42) };
@@ -628,7 +628,7 @@ export function storeOwnedViaDestructDefault(alloc: Alloc): void {
     const maskFile = join(dir, "unbound-mask.ts");
     writeFileSync(
       maskFile,
-      `import { type Vec, type i32, i32 as toI32 } from "@triad/core";
+      `import { type Vec, type i32, i32 as toI32 } from "@kw4r3n/triad-core";
 type A = i32;
 function bad<A, B = Vec<A>>(): i32 { "use rt"; return toI32(1); }
 export function callBad(): i32 { "use rt"; return bad(); }
@@ -644,7 +644,7 @@ export const keepA: A = toI32(0);
     const nestedFile = join(dir, "nested-managed-defaults.ts");
     writeFileSync(
       nestedFile,
-      `import { f32, i32, test, type Test, type f32 as F32, type i32 as I32 } from "@triad/core";
+      `import { f32, i32, test, type Test, type f32 as F32, type i32 as I32 } from "@kw4r3n/triad-core";
 function id<T>(x: T): T { "use rt"; return x; }
 function withFloatDefault<T, U = F32>(a: T, b: U): { readonly a: T; readonly b: U } {
   "use rt";

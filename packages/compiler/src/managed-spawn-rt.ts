@@ -48,7 +48,7 @@ export function checkPortChannelType(
   }
 }
 
-/** Validates `@triad/core` `Port<S, R>` and `RingTx`/`RingRx`/`RingPair<T>` type references in managed code. Returns true if handled. */
+/** Validates `@kw4r3n/triad-core` `Port<S, R>` and `RingTx`/`RingRx`/`RingPair<T>` type references in managed code. Returns true if handled. */
 export function checkManagedSendTypeRef(
   ctx: StrictCheckContext,
   tr: ts.TypeReferenceNode,

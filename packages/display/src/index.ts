@@ -1,5 +1,5 @@
-import { Result, trap, type Capability, type Js } from "@triad/core";
-import { assertValidJsHost, errorToIoError, type IoError } from "@triad/std";
+import { Result, trap, type Capability, type Js } from "@kw4r3n/triad-core";
+import { assertValidJsHost, errorToIoError, type IoError } from "@kw4r3n/triad-std";
 export { errorToIoError };
 
 const DEFAULT_DISPLAY_TITLE = "TriadScript";
@@ -243,7 +243,7 @@ export function validateBlitRgba(
   return isFinitePositiveSize(dstW, dstH);
 }
 
-/** Shared host `{ js }` validation matching `@triad/audio/web` (`T003` on invalid host). */
+/** Shared host `{ js }` validation matching `@kw4r3n/triad-audio/web` (`T003` on invalid host). */
 export function assertValidDisplayHost(host: { readonly js: Js }, caller: string): Js {
   return assertValidJsHost(host, caller);
 }

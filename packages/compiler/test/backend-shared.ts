@@ -22,8 +22,8 @@ import {
   type Pool,
   type Slice,
   type Vec,
-} from "@triad/core";
-import { NATIVE_HANDLE_SYMBOL, createHostAlloc } from "@triad/core/internal";
+} from "@kw4r3n/triad-core";
+import { NATIVE_HANDLE_SYMBOL, createHostAlloc } from "@kw4r3n/triad-core/internal";
 import { NativeBuildError, pruneCacheDir, runAtomicCachedCompile } from "../src/build-cache.ts";
 import { expectBuildError, expectTrapCode } from "./helpers.ts";
 
@@ -35,7 +35,7 @@ export const HANDLES_PARITY_TS = `
 import {
   Arena, OwnedStruct, Pool, Result, Vec, i32,
   type Alloc, type Arena as ArenaT, type Mut, type Ref, type Slice, type f32, type usize,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 interface Inner {
   count: i32;

@@ -1,6 +1,6 @@
 // Suite 3: Arena Multi-Alignment Bump Allocator + 16-Level 64-bit Epoch Stack (mark/rewind) + Cross-Arena T012
-import { trap, type Arena, type ArenaBuf, type ArenaMark } from "@triad/core";
-import { createHostAlloc } from "@triad/core/internal";
+import { trap, type Arena, type ArenaBuf, type ArenaMark } from "@kw4r3n/triad-core";
+import { createHostAlloc } from "@kw4r3n/triad-core/internal";
 import { PACK_HANDLE_SYMBOL, UNPACK_HANDLE_SYMBOL, type NativeAddon } from "../../src/index.ts";
 import {
   captureOutcome,

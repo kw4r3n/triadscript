@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { describe, expect, test } from "vitest";
-import * as detmath from "@triad/std/detmath";
+import * as detmath from "@kw4r3n/triad-std/detmath";
 import { checkFiles } from "../src/index.ts";
 import { REPO_ROOT, parseNdjson, runCli, useSharedTsSession } from "./helpers.ts";
 

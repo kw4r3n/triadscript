@@ -11,8 +11,8 @@ import {
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, test } from "vitest";
-import { Trap, trap, type Capability } from "@triad/core";
-import { createHostJs } from "@triad/core/internal";
+import { Trap, trap, type Capability } from "@kw4r3n/triad-core";
+import { createHostJs } from "@kw4r3n/triad-core/internal";
 import {
   FakeDisplay,
   errorToIoError,
@@ -25,9 +25,9 @@ import {
   type DisplayEvent,
   type DisplaySurface,
   type FakeDisplaySurface,
-} from "@triad/display";
-import { createSdlDisplay, type SdlDisplayOptions } from "@triad/display/sdl";
-import { createWebDisplay, type WebDisplayOptions } from "@triad/display/web";
+} from "@kw4r3n/triad-display";
+import { createSdlDisplay, type SdlDisplayOptions } from "@kw4r3n/triad-display/sdl";
+import { createWebDisplay, type WebDisplayOptions } from "@kw4r3n/triad-display/web";
 import { resetSdlCacheForTest } from "../../sdl/src/index.ts";
 import {
   BUNDLED_CORE_ENTRY,
@@ -73,10 +73,10 @@ function makePrivateCache(parentDir: string, name = "sdl-cache"): string {
 }
 
 function linkAllTriadPackages(projDir: string): void {
-  const triadScope = join(projDir, "node_modules", "@triad");
+  const triadScope = join(projDir, "node_modules", "@kw4r3n");
   mkdirSync(triadScope, { recursive: true });
   for (const pkg of ["core", "std", "sdl", "display"] as const) {
-    symlinkSync(join(REPO_ROOT, "packages", pkg), join(triadScope, pkg), "dir");
+    symlinkSync(join(REPO_ROOT, "packages", pkg), join(triadScope, `triad-${pkg}`), "dir");
   }
 }
 
@@ -238,7 +238,7 @@ afterEach(() => {
   resetSdlCacheForTest();
 });
 
-describe("Stage 5B2-3: @triad/display core helpers, FakeDisplay, and FakeDisplaySurface", () => {
+describe("Stage 5B2-3: @kw4r3n/triad-display core helpers, FakeDisplay, and FakeDisplaySurface", () => {
   test("errorToIoError, normalizeDisplayConfig, normalizeDisplayColor, and validateBlitRgba enforce contracts", () => {
     expect(errorToIoError(Object.assign(new Error("boom"), { code: "EACCES" }))).toEqual({
       code: "EACCES",
@@ -424,8 +424,8 @@ describe("Stage 5B2-3: @triad/display core helpers, FakeDisplay, and FakeDisplay
     const entry = join(dir, "display_test.ts");
     writeFileSync(
       entry,
-      `import { FakeDisplay, type DisplayColor } from "@triad/display";
-import { test, type Test } from "@triad/core";
+      `import { FakeDisplay, type DisplayColor } from "@kw4r3n/triad-display";
+import { test, type Test } from "@kw4r3n/triad-core";
 
 test("FakeDisplay works in TriadScript test runner", async (t: Test) => {
   const disp = new FakeDisplay();
@@ -462,7 +462,7 @@ test("FakeDisplay works in TriadScript test runner", async (t: Test) => {
   }, 45_000);
 });
 
-describe("Stage 5B2-3: @triad/display/web createWebDisplay", () => {
+describe("Stage 5B2-3: @kw4r3n/triad-display/web createWebDisplay", () => {
   test("validates host.js (T003), handles missing document (ENOTSUP), invalid canvas/container (EINVAL), missing 2D context (EIO), and propagates Traps", async () => {
     expectTrapCode(
       () => createWebDisplay(null as unknown as { readonly js: ReturnType<typeof createHostJs> }),
@@ -872,7 +872,7 @@ describe("Stage 5B2-3: @triad/display/web createWebDisplay", () => {
   });
 });
 
-describe("Stage 5B2-3: @triad/display/sdl createSdlDisplay", () => {
+describe("Stage 5B2-3: @kw4r3n/triad-display/sdl createSdlDisplay", () => {
   test("validates host.js (T003), invalid config (EINVAL), missing SDL3 (ENOENT), and non-linux (ENOTSUP)", async () => {
     expectTrapCode(
       () => createSdlDisplay(null as unknown as { readonly js: ReturnType<typeof createHostJs> }),
@@ -990,13 +990,13 @@ describe("Stage 5B2-3: @triad/display/sdl createSdlDisplay", () => {
   );
 });
 
-describe("Stage 5B2-3: @triad/display types:[], Node 24 type-stripping, Browser E4009/bundle, and Capability invariants", () => {
+describe("Stage 5B2-3: @kw4r3n/triad-display types:[], Node 24 type-stripping, Browser E4009/bundle, and Capability invariants", () => {
   test("packages/display/tsconfig.json passes tsc, .d.ts files are pure, and Node 24 native type-stripping loads all entrypoints", () => {
     const pkgJson = JSON.parse(readFileSync(join(DISPLAY_PKG_DIR, "package.json"), "utf8")) as {
       readonly name: string;
       readonly exports: Record<string, unknown>;
     };
-    expect(pkgJson.name).toBe("@triad/display");
+    expect(pkgJson.name).toBe("@kw4r3n/triad-display");
     expect(pkgJson.exports).toEqual({
       ".": "./src/index.ts",
       "./web": {
@@ -1055,7 +1055,7 @@ console.log(typeof d.FakeDisplay, typeof d.normalizeDisplayColor, typeof w.creat
     expect(nodeRes.stdout.trim()).toBe("function function function function");
   });
 
-  test("consumer projects with types:[] and exactOptionalPropertyTypes:true typecheck @triad/display, @triad/display/web, and @triad/display/sdl under NodeNext and Bundler", () => {
+  test("consumer projects with types:[] and exactOptionalPropertyTypes:true typecheck @kw4r3n/triad-display, @kw4r3n/triad-display/web, and @kw4r3n/triad-display/sdl under NodeNext and Bundler", () => {
     const dir = makeTempDir("triad-5b2-display-tsc-");
     linkAllTriadPackages(dir);
 
@@ -1103,12 +1103,12 @@ console.log(typeof d.FakeDisplay, typeof d.normalizeDisplayColor, typeof w.creat
             module: "ESNext",
             moduleResolution: "Bundler",
             paths: {
-              "@triad/core": [BUNDLED_CORE_ENTRY],
-              "@triad/std": [join(REPO_ROOT, "packages", "std", "src", "index.ts")],
-              "@triad/sdl": [join(SDL_PKG_DIR, "src", "index.d.ts")],
-              "@triad/display": [join(DISPLAY_PKG_DIR, "src", "index.ts")],
-              "@triad/display/web": [join(DISPLAY_PKG_DIR, "src", "web.d.ts")],
-              "@triad/display/sdl": [join(DISPLAY_PKG_DIR, "src", "sdl.d.ts")],
+              "@kw4r3n/triad-core": [BUNDLED_CORE_ENTRY],
+              "@kw4r3n/triad-std": [join(REPO_ROOT, "packages", "std", "src", "index.ts")],
+              "@kw4r3n/triad-sdl": [join(SDL_PKG_DIR, "src", "index.d.ts")],
+              "@kw4r3n/triad-display": [join(DISPLAY_PKG_DIR, "src", "index.ts")],
+              "@kw4r3n/triad-display/web": [join(DISPLAY_PKG_DIR, "src", "web.d.ts")],
+              "@kw4r3n/triad-display/sdl": [join(DISPLAY_PKG_DIR, "src", "sdl.d.ts")],
             },
           },
           include: ["./consumer.ts"],
@@ -1129,11 +1129,11 @@ console.log(typeof d.FakeDisplay, typeof d.normalizeDisplayColor, typeof w.creat
   type DisplayEvent,
   type DisplaySurface,
   type FakeDisplaySurface,
-} from "@triad/display";
-import { createSdlDisplay, type SdlDisplayOptions } from "@triad/display/sdl";
-import { createWebDisplay, type WebDisplayOptions } from "@triad/display/web";
-import type { Capability, HostCaps, Result } from "@triad/core";
-import type { IoError } from "@triad/std";
+} from "@kw4r3n/triad-display";
+import { createSdlDisplay, type SdlDisplayOptions } from "@kw4r3n/triad-display/sdl";
+import { createWebDisplay, type WebDisplayOptions } from "@kw4r3n/triad-display/web";
+import type { Capability, HostCaps, Result } from "@kw4r3n/triad-core";
+import type { IoError } from "@kw4r3n/triad-std";
 
 export async function runDisplay(
   host: HostCaps,
@@ -1188,8 +1188,8 @@ export async function runFake(): Promise<number> {
     const capCheckFile = join(dir, "display_caps.ts");
     writeFileSync(
       capCheckFile,
-      `import { FakeDisplay, type Display } from "@triad/display";
-import { Result, requires } from "@triad/core";
+      `import { FakeDisplay, type Display } from "@kw4r3n/triad-display";
+import { Result, requires } from "@kw4r3n/triad-core";
 
 const TOP_DISPLAY: Display = new FakeDisplay();
 void TOP_DISPLAY;
@@ -1222,7 +1222,7 @@ export function badForge(): Display {
     expect(codes).toContain("E5003");
   });
 
-  test("Browser target rejects @triad/display/sdl with E4009 and bundles @triad/display + @triad/display/web cleanly", async () => {
+  test("Browser target rejects @kw4r3n/triad-display/sdl with E4009 and bundles @kw4r3n/triad-display + @kw4r3n/triad-display/web cleanly", async () => {
     const dir = makeTempDir("triad-5b2-display-browser-");
     linkAllTriadPackages(dir);
     writeStrictConfig(dir);
@@ -1230,8 +1230,8 @@ export function badForge(): Display {
     const sdlInBrowser = join(dir, "bad_sdl_browser.ts");
     writeFileSync(
       sdlInBrowser,
-      `import type { HostCaps } from "@triad/core";
-import { createSdlDisplay } from "@triad/display/sdl";
+      `import type { HostCaps } from "@kw4r3n/triad-core";
+import { createSdlDisplay } from "@kw4r3n/triad-display/sdl";
 export function main(host: HostCaps): void {
   const disp = createSdlDisplay(host);
   void disp;
@@ -1252,9 +1252,9 @@ export function main(host: HostCaps): void {
     const webBrowserApp = join(dir, "web_display_app.ts");
     writeFileSync(
       webBrowserApp,
-      `import type { HostCaps } from "@triad/core";
-import { FakeDisplay, type DisplayColor } from "@triad/display";
-import { createWebDisplay } from "@triad/display/web";
+      `import type { HostCaps } from "@kw4r3n/triad-core";
+import { FakeDisplay, type DisplayColor } from "@kw4r3n/triad-display";
+import { createWebDisplay } from "@kw4r3n/triad-display/web";
 
 export async function main(host: HostCaps): Promise<number> {
   const fake = new FakeDisplay();

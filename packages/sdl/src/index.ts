@@ -348,12 +348,12 @@ function parseVoidResult(raw: unknown): SdlResult<void> {
 
 function wrapNativeAddon(rawUnknown: unknown): SdlResult<SdlAddon> {
   if (rawUnknown === null || typeof rawUnknown !== "object") {
-    return sdlErr("EIO", "@triad/sdl: native addon did not export an object");
+    return sdlErr("EIO", "@kw4r3n/triad-sdl: native addon did not export an object");
   }
   const raw = rawUnknown as Record<string, unknown>;
   for (const name of REQUIRED_NATIVE_METHODS) {
     if (typeof raw[name] !== "function") {
-      return sdlErr("EIO", `@triad/sdl: native addon missing required export '${name}'`);
+      return sdlErr("EIO", `@kw4r3n/triad-sdl: native addon missing required export '${name}'`);
     }
   }
   const nat = rawUnknown as RawNativeAddon;
@@ -423,7 +423,7 @@ function loadAddonFromPath(filePath: string): SdlResult<SdlAddon> {
     const err = e as { readonly code?: unknown; readonly message?: unknown };
     const code = err.code === "ENOENT" ? "ENOENT" : "EIO";
     const msg = typeof err.message === "string" ? err.message : String(e);
-    return sdlErr(code, `@triad/sdl: failed to load addon '${canon}': ${msg}`);
+    return sdlErr(code, `@kw4r3n/triad-sdl: failed to load addon '${canon}': ${msg}`);
   }
 }
 
@@ -433,7 +433,7 @@ function ensurePrivateCacheDir(overrideDir?: string): SdlResult<string> {
       ? overrideDir
       : process.env.TRIAD_SDL_CACHE_DIR || join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "triad-sdl");
   if (raw.trim().length === 0) {
-    return sdlErr("EIO", "@triad/sdl: cache directory path is empty");
+    return sdlErr("EIO", "@kw4r3n/triad-sdl: cache directory path is empty");
   }
   const dir = resolve(raw);
   let st;
@@ -441,13 +441,13 @@ function ensurePrivateCacheDir(overrideDir?: string): SdlResult<string> {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     st = lstatSync(dir);
   } catch (e) {
-    return sdlErr("EIO", `@triad/sdl: cache directory '${dir}' is not usable: ${(e as Error).message}`);
+    return sdlErr("EIO", `@kw4r3n/triad-sdl: cache directory '${dir}' is not usable: ${(e as Error).message}`);
   }
   if (!st.isDirectory()) {
-    return sdlErr("EIO", `@triad/sdl: cache directory '${dir}' must be a real directory (not a file or symlink)`);
+    return sdlErr("EIO", `@kw4r3n/triad-sdl: cache directory '${dir}' must be a real directory (not a file or symlink)`);
   }
   if ((process.getuid && st.uid !== process.getuid()) || (st.mode & 0o777) !== 0o700) {
-    return sdlErr("EIO", `@triad/sdl: cache directory '${dir}' must be private (0700) and owned by current user`);
+    return sdlErr("EIO", `@kw4r3n/triad-sdl: cache directory '${dir}' must be private (0700) and owned by current user`);
   }
   return sdlOk(dir);
 }
@@ -472,7 +472,7 @@ export function loadSdl(opts?: SdlLoadOptions): SdlResult<SdlAddon> {
   if (process.platform !== "linux") {
     return sdlErr(
       "ENOTSUP",
-      `@triad/sdl: unsupported platform '${process.platform}'; native SDL3 addon requires Linux`,
+      `@kw4r3n/triad-sdl: unsupported platform '${process.platform}'; native SDL3 addon requires Linux`,
     );
   }
 
@@ -501,11 +501,11 @@ export function loadSdl(opts?: SdlLoadOptions): SdlResult<SdlAddon> {
         : undefined;
   if (explicitAddon !== undefined) {
     if (explicitAddon.trim().length === 0) {
-      return sdlErr("ENOENT", "@triad/sdl: addonPath is empty");
+      return sdlErr("ENOENT", "@kw4r3n/triad-sdl: addonPath is empty");
     }
     const target = resolve(explicitAddon);
     if (!existsSync(target)) {
-      return sdlErr("ENOENT", `@triad/sdl: SDL3 addon not found at '${target}'`);
+      return sdlErr("ENOENT", `@kw4r3n/triad-sdl: SDL3 addon not found at '${target}'`);
     }
     return finishDefault(loadAddonFromPath(target));
   }
@@ -520,7 +520,7 @@ export function loadSdl(opts?: SdlLoadOptions): SdlResult<SdlAddon> {
     opts?.pkgConfig !== undefined ? opts.pkgConfig : process.env.TRIAD_SDL_PKG_CONFIG || "pkg-config";
   const pkgTool = resolveToolCommand(pkgConfigRaw);
   if (!pkgTool) {
-    return sdlErr("ENOENT", "@triad/sdl: empty pkg-config command");
+    return sdlErr("ENOENT", "@kw4r3n/triad-sdl: empty pkg-config command");
   }
   const pkgRes = spawnSync(pkgTool.bin, [...pkgTool.args, "--cflags", "--libs", "sdl3"], {
     encoding: "utf8",
@@ -531,7 +531,7 @@ export function loadSdl(opts?: SdlLoadOptions): SdlResult<SdlAddon> {
     const detail = pkgRes.error
       ? pkgRes.error.message
       : (pkgRes.stderr || pkgRes.stdout || `exit code ${String(pkgRes.status)}`).trim();
-    return sdlErr("ENOENT", `@triad/sdl: sdl3 development package not found via '${pkgTool.bin}': ${detail}`);
+    return sdlErr("ENOENT", `@kw4r3n/triad-sdl: sdl3 development package not found via '${pkgTool.bin}': ${detail}`);
   }
   const { cflags, ldflags } = sanitizePkgFlags(splitShellFlags(pkgRes.stdout ?? ""));
 
@@ -544,7 +544,7 @@ export function loadSdl(opts?: SdlLoadOptions): SdlResult<SdlAddon> {
     if (!nodeInc) {
       return sdlErr(
         "ENOENT",
-        `@triad/sdl: Node-API headers (node_api.h) not found at '${opts.nodeIncludeDir}'`,
+        `@kw4r3n/triad-sdl: Node-API headers (node_api.h) not found at '${opts.nodeIncludeDir}'`,
       );
     }
   } else {
@@ -554,14 +554,14 @@ export function loadSdl(opts?: SdlLoadOptions): SdlResult<SdlAddon> {
     ];
     nodeInc = cands.find((c) => existsSync(join(c, "node_api.h")));
     if (!nodeInc) {
-      return sdlErr("ENOENT", `@triad/sdl: Node-API headers (node_api.h) not found at '${cands[0]}'`);
+      return sdlErr("ENOENT", `@kw4r3n/triad-sdl: Node-API headers (node_api.h) not found at '${cands[0]}'`);
     }
   }
 
   const rawCc = opts?.cc !== undefined ? opts.cc : process.env.CC || "cc";
   const ccTool = resolveToolCommand(rawCc);
   if (!ccTool) {
-    return sdlErr("ENOENT", "@triad/sdl: empty C compiler command");
+    return sdlErr("ENOENT", "@kw4r3n/triad-sdl: empty C compiler command");
   }
   const verRes = spawnSync(ccTool.bin, [...ccTool.args, "--version"], {
     encoding: "utf8",
@@ -571,7 +571,7 @@ export function loadSdl(opts?: SdlLoadOptions): SdlResult<SdlAddon> {
   if (verRes.error) {
     return sdlErr(
       "ENOENT",
-      `@triad/sdl: C compiler '${ccTool.bin}' is unavailable: ${verRes.error.message}`,
+      `@kw4r3n/triad-sdl: C compiler '${ccTool.bin}' is unavailable: ${verRes.error.message}`,
     );
   }
   let ccVersion = "";
@@ -626,7 +626,7 @@ export function loadSdl(opts?: SdlLoadOptions): SdlResult<SdlAddon> {
       } catch (e) {
         return sdlErr(
           "EIO",
-          `@triad/sdl: failed to write temporary C source '${tmpC}': ${(e as Error).message}`,
+          `@kw4r3n/triad-sdl: failed to write temporary C source '${tmpC}': ${(e as Error).message}`,
         );
       }
       const compRes = spawnSync(
@@ -656,14 +656,14 @@ export function loadSdl(opts?: SdlLoadOptions): SdlResult<SdlAddon> {
         const errno = (compRes.error as { readonly code?: string }).code;
         return sdlErr(
           errno && SPAWN_ERRNOS.has(errno) ? "ENOENT" : "EIO",
-          `@triad/sdl: failed to invoke C compiler '${ccTool.bin}': ${compRes.error.message}`,
+          `@kw4r3n/triad-sdl: failed to invoke C compiler '${ccTool.bin}': ${compRes.error.message}`,
         );
       }
       if (compRes.status !== 0) {
         const detail = `${compRes.stderr ?? ""}\n${compRes.stdout ?? ""}`.trim();
         return sdlErr(
           "EIO",
-          `@triad/sdl: failed to compile SDL3 addon with '${ccTool.bin}':\n${detail}`,
+          `@kw4r3n/triad-sdl: failed to compile SDL3 addon with '${ccTool.bin}':\n${detail}`,
         );
       }
       try {
@@ -672,7 +672,7 @@ export function loadSdl(opts?: SdlLoadOptions): SdlResult<SdlAddon> {
       } catch (e) {
         return sdlErr(
           "EIO",
-          `@triad/sdl: failed to install compiled SDL3 addon '${outPath}': ${(e as Error).message}`,
+          `@kw4r3n/triad-sdl: failed to install compiled SDL3 addon '${outPath}': ${(e as Error).message}`,
         );
       }
     } finally {

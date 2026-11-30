@@ -1,10 +1,38 @@
 {
-  "name": "@triad/core",
-  "version": "0.0.0",
-  "private": true,
+  "name": "@kw4r3n/triad-core",
+  "version": "0.1.0",
   "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kw4r3n/triadscript.git",
+    "directory": "packages/core"
+  },
+  "files": [
+    "dist",
+    "tsconfig.base.json"
+  ],
   "exports": {
     ".": "./src/index.ts",
-    "./internal": "./src/internal.ts"
+    "./internal": "./src/internal.ts",
+    "./tsconfig.json": "./tsconfig.base.json"
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "import": "./dist/index.js",
+        "default": "./dist/index.js"
+      },
+      "./internal": {
+        "types": "./dist/internal.d.ts",
+        "import": "./dist/internal.js",
+        "default": "./dist/internal.js"
+      },
+      "./tsconfig.json": "./tsconfig.base.json"
+    }
   }
 }

@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import type { GenDesc } from "@triad/core/internal";
+import type { GenDesc } from "@kw4r3n/triad-core/internal";
 import { unwrapParens, isAsyncFn } from "./ast-utils.ts";
 import { fingerprintCIncludes, mergeWriteJsonCacheAtomic, readJsonCache } from "./build-cache.ts";
 import { sanitizeCflags } from "./cdecl.ts";

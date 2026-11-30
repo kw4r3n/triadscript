@@ -4,8 +4,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, test } from "vitest";
-import * as triadCore from "@triad/core";
-import { shrinkRaw } from "@triad/core/internal";
+import * as triadCore from "@kw4r3n/triad-core";
+import { shrinkRaw } from "@kw4r3n/triad-core/internal";
 import {
   DISPOSE_IF_OWNED_SYMBOL,
   LIVE_ALLOCS_SYMBOL,
@@ -55,7 +55,7 @@ function writeTsConfig(dir: string, files: readonly string[]): string {
         noEmit: true,
         types: [],
         paths: {
-          "@triad/core": [join(ROOT, "packages/core/src/index.ts")],
+          "@kw4r3n/triad-core": [join(ROOT, "packages/core/src/index.ts")],
         },
       },
       include: files.map((f) => `./${f}`),
@@ -73,7 +73,7 @@ afterEach(() => {
 
 describe("Stage 4 Slice 4A: t.forAll, gendesc.ts, and C/Wasm native materializer", () => {
   test("1. unmodified tsc --noEmit zero errors, no free forAll/fuzzContracts, and explainCode('E6004')", () => {
-    // Public API guard: D1 forbids free functions `forAll` and `fuzzContracts` on `@triad/core`.
+    // Public API guard: D1 forbids free functions `forAll` and `fuzzContracts` on `@kw4r3n/triad-core`.
     expect("forAll" in triadCore).toBe(false);
     expect("fuzzContracts" in triadCore).toBe(false);
 
@@ -110,7 +110,7 @@ describe("Stage 4 Slice 4A: t.forAll, gendesc.ts, and C/Wasm native materializer
   type u32,
   type u64,
   type usize,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 type OptRec = { readonly a: i32; readonly b?: string; readonly c?: i32 | undefined };
 type Tag = { readonly kind: "a"; readonly x: i32 } | { readonly kind: "b"; readonly y: string };
@@ -184,7 +184,7 @@ test("tsc clean forAll surface", (t: Test) => {
     const badOutside = join(dir, "outside.ts");
     writeFileSync(
       badOutside,
-      `import { type i32 } from "@triad/core";
+      `import { type i32 } from "@kw4r3n/triad-core";
 t.forAll((x: i32) => x === x);
 `,
       "utf8",
@@ -211,7 +211,7 @@ t.forAll((x: i32) => x === x);
   type Slice,
   type Test,
   type i32,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 type Tree = { readonly val: i32; readonly next?: Tree };
 type Wrap<T> = { readonly v: T };
@@ -310,7 +310,7 @@ export { helperWithContract };
     const entry = join(dir, "opts.ts");
     writeFileSync(
       entry,
-      `import { requires, test, type Test, type i32 } from "@triad/core";
+      `import { requires, test, type Test, type i32 } from "@kw4r3n/triad-core";
 
 function calleePositive(x: i32): i32 {
   "use owned";
@@ -463,7 +463,7 @@ test("callee T004 inside requires fails as counterexample (not skipped)", (t: Te
   type u32,
   type u64,
   type usize,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 type OptRec = { readonly a: i32; readonly b?: string };
 type OptUndefRec = { readonly a: i32; readonly b?: i32 | undefined };
@@ -648,7 +648,7 @@ test("shrink Tuple", (t: Test) => {
   type i32,
   type u16,
   type usize,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 type Pair = { readonly a: i32; readonly b: boolean };
 type Inner = OwnedStruct<{ v: f32 }>;
@@ -793,7 +793,7 @@ test("shrink OwnedStruct counterexample with zero leaks", (t: Test) => {
   type Test,
   type Vec,
   type i32,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 type Bag = OwnedStruct<{ tag: i32; items: Vec<i32> }>;
 
@@ -937,7 +937,7 @@ test("pure managed Ref<Slice<i32>> counterexample shrinks identically on C and W
     const mainFile = join(dir, "main.ts");
     writeFileSync(
       helperFile,
-      `import { test, type Test, type Vec, type i32 } from "@triad/core";
+      `import { test, type Test, type Vec, type i32 } from "@kw4r3n/triad-core";
 
 export function verifyVecHelper(t: Test): void {
   t.forAll(
@@ -973,7 +973,7 @@ test("helper own test should be skipped when --all is false", (t: Test) => {
   type u8,
   type u32,
   type u64,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 import { verifyVecHelper } from "./helper.ts";
 
 type Wrapped<T> = { readonly tag: "w"; readonly inner: T };
@@ -1127,7 +1127,7 @@ test("withAllocBudget(0) inside t.forAll succeeds for rt fn, while outer budget(
     const poolFile = join(dir, "pool_os.ts");
     writeFileSync(
       poolFile,
-      `import { Pool, type Alloc, type OwnedStruct, type Pool as PoolT, type Vec, type i32, type usize } from "@triad/core";
+      `import { Pool, type Alloc, type OwnedStruct, type Pool as PoolT, type Vec, type i32, type usize } from "@kw4r3n/triad-core";
 type PoolBox = OwnedStruct<{ p: PoolT<i32> }>;
 type TwoVec = OwnedStruct<{ a: Vec<i32>; b: Vec<i32> }>;
 export function mkPool(alloc: Alloc): PoolT<i32> {
@@ -1287,7 +1287,7 @@ export function takeTwoVec(x: TwoVec): usize {
     const oomFile = join(dir, "partial_oom.ts");
     writeFileSync(
       oomFile,
-      `import { test, type OwnedStruct, type Test, type Vec, type i32 } from "@triad/core";
+      `import { test, type OwnedStruct, type Test, type Vec, type i32 } from "@kw4r3n/triad-core";
 type TwoVec = OwnedStruct<{ a: Vec<i32>; b: Vec<i32> }>;
 test("partial OOM rollback inside multi-Vec OwnedStruct leaves zero leaks", (t: Test) => {
   // First Vec<i32> allocates 16 bytes (init_cap=4 * 4B); second Vec<i32> exceeds 24-byte budget -> T006!
@@ -1320,7 +1320,7 @@ test("partial OOM rollback inside multi-Vec OwnedStruct leaves zero leaks", (t: 
     const badFile = join(dir, "bad_reg.ts");
     writeFileSync(
       badFile,
-      `import { test, type OwnedStruct, type Test, type i32 } from "@triad/core";
+      `import { test, type OwnedStruct, type Test, type i32 } from "@kw4r3n/triad-core";
 type Box = OwnedStruct<{ a: i32 }>;
 interface SubBox extends Box {
   b: i32;
@@ -1352,7 +1352,7 @@ test("regression diagnostics", (t: Test) => {
     const mainFile = join(dir, "main_reg.ts");
     writeFileSync(
       typesFile,
-      `import type { i16, i32 } from "@triad/core";
+      `import type { i16, i32 } from "@kw4r3n/triad-core";
 export type Small = i16;
 export type Pair<A, B = A> = { readonly first: A; readonly second: B };
 export interface Merged {
@@ -1371,7 +1371,7 @@ export interface Merged {
     );
     writeFileSync(
       mainFile,
-      `import * as core from "@triad/core";
+      `import * as core from "@kw4r3n/triad-core";
 import type { Merged, Pair } from "./barrel_reg.ts";
 
 type MyTest = core.Test;
@@ -1485,7 +1485,7 @@ core.test("__proto__ counterexample preserved in detail.counterexample", (t: MyT
     const cliFile = join(dir, "cli_forall.ts");
     writeFileSync(
       cliFile,
-      `import { test, type Ref, type Slice, type Test, type i32 } from "@triad/core";
+      `import { test, type Ref, type Slice, type Test, type i32 } from "@kw4r3n/triad-core";
 test("cli forAll native parity", (t: Test) => {
   t.forAll((s: Ref<Slice<i32>>) => s.length >= 0, { runs: 15 });
   t.eq(t.allocStats().liveAllocs, 0);
@@ -1529,7 +1529,7 @@ test("cli forAll native parity", (t: Test) => {
     const file = join(dir, "nonclone.ts");
     writeFileSync(
       file,
-      `import { TestFailure, test, type Test } from "@triad/core";
+      `import { TestFailure, test, type Test } from "@kw4r3n/triad-core";
 
 test("passes cleanly", (t: Test) => {
   t.eq(1 + 1, 2);
@@ -1563,7 +1563,7 @@ test("fails with non-cloneable detail", () => {
     const file = join(dir, "meta.ts");
     writeFileSync(
       file,
-      `import type { Mut, Ref, Slice, Vec, i32 } from "@triad/core";
+      `import type { Mut, Ref, Slice, Vec, i32 } from "@kw4r3n/triad-core";
 
 type AliasMut<T> = Mut<T>;
 type AliasRef = Ref<Slice<i32>>;

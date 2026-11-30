@@ -14,8 +14,8 @@ import {
   type HostCaps,
   type Ref,
   type Slice,
-} from "@triad/core";
-import { createNodeStd } from "@triad/std/node";
+} from "@kw4r3n/triad-core";
+import { createNodeStd } from "@kw4r3n/triad-std/node";
 
 const N_DEFAULT: usize = usize(800000);
 const RUNS: usize = usize(7);

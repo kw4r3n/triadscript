@@ -19,8 +19,8 @@ import {
   trap,
   type OwnedStruct,
   type Vec,
-} from "@triad/core";
-import { createHostAlloc } from "@triad/core/internal";
+} from "@kw4r3n/triad-core";
+import { createHostAlloc } from "@kw4r3n/triad-core/internal";
 import {
   NativeBuildError,
   RT_KERNEL_SYMBOL,
@@ -125,7 +125,7 @@ import {
   Result, divTrunc, f32, f64, requires, wrapMul,
   type f32 as F32, type f64 as F64, type i8, type i16, type i32, type i64,
   type u8, type u16, type u32, type u64, type usize,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 type Mode = "fast" | "safe";
 type Pt = { readonly x: i32; readonly y: F32 };
@@ -219,7 +219,7 @@ export function unwrapOrZero(r: Result<i32, Mode>): i32 {
     writeFileSync(
       file,
       `
-import { Arena, Pool, Vec, type Alloc, type Arena as ArenaT, type f64, type i32, type usize } from "@triad/core";
+import { Arena, Pool, Vec, type Alloc, type Arena as ArenaT, type f64, type i32, type usize } from "@kw4r3n/triad-core";
 
 export function stressCoalesce(alloc: Alloc, rounds: usize): i32 {
   "use owned";
@@ -297,7 +297,7 @@ export function oomPool(alloc: Alloc, cap: usize): Pool<i32> {
     writeFileSync(
       file,
       `
-import { OwnedStruct, Vec, type Alloc, type f32, type i32, type usize } from "@triad/core";
+import { OwnedStruct, Vec, type Alloc, type f32, type i32, type usize } from "@kw4r3n/triad-core";
 
 export function makeBox(alloc: Alloc, n: usize): OwnedStruct<{ tag: i32; items: Vec<f32> }> {
   "use owned";
@@ -394,7 +394,7 @@ export function makeBox(alloc: Alloc, n: usize): OwnedStruct<{ tag: i32; items: 
 import {
   Arena, OwnedStruct, Pool, Result, Vec, i32,
   type Alloc, type Arena as ArenaT, type ArenaBuf, type Handle, type Mut, type Pool as PoolT, type Ref, type Slice, type f32, type i32 as I32, type u32, type usize,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 interface Pt { readonly x: I32; }
 type Color = "red" | "green";
@@ -512,7 +512,7 @@ export function echoHandle(h: Handle<Pt>): Handle<Pt> { "use rt"; return h; }
     writeFileSync(
       fileB,
       `
-import { Vec, type Alloc, type Ref, type f32, type usize } from "@triad/core";
+import { Vec, type Alloc, type Ref, type f32, type usize } from "@kw4r3n/triad-core";
 export function makeVecB(alloc: Alloc): Vec<f32> { "use owned"; return Vec.filled<f32>(alloc, 4, 2); }
 export function readVecB(v: Ref<Vec<f32>>): usize { "use rt"; return v.length + 100; }
 `,
@@ -542,7 +542,7 @@ export function readVecB(v: Ref<Vec<f32>>): usize { "use rt"; return v.length + 
 
     // 8. Slice-only & empty IrModule compile cleanly under -Wall -Wextra -Werror
     const sliceOnlyFile = join(dir, "slice_only.ts");
-    writeFileSync(sliceOnlyFile, `import type { Ref, Slice, f32, usize } from "@triad/core";\nexport function sliceLen(s: Ref<Slice<f32>>): usize { "use rt"; return s.length; }\n`);
+    writeFileSync(sliceOnlyFile, `import type { Ref, Slice, f32, usize } from "@kw4r3n/triad-core";\nexport function sliceLen(s: Ref<Slice<f32>>): usize { "use rt"; return s.length; }\n`);
     compileStrictWasm(dir, "slice_only", lowerFileToIr(sliceOnlyFile).ir!);
 
     const emptyIr: IrModule = { fns: [], fileExports: new Map(), irNameByKey: new Map() };
@@ -583,7 +583,7 @@ export function readVecB(v: Ref<Vec<f32>>): usize { "use rt"; return v.length + 
     const tsFile = join(dir, "add.ts");
     writeFileSync(
       tsFile,
-      `import type { i32 } from "@triad/core";
+      `import type { i32 } from "@kw4r3n/triad-core";
 export function add(a: i32, b: i32): i32 {
   "use rt";
   return a + b;
@@ -668,7 +668,7 @@ export function add(a: i32, b: i32): i32 {
     const tsFile2 = join(dir, "add2.ts");
     writeFileSync(
       tsFile2,
-      `import type { i32 } from "@triad/core";\nexport function add(a: i32, b: i32): i32 { "use rt"; return a + b + 100; }\n`,
+      `import type { i32 } from "@kw4r3n/triad-core";\nexport function add(a: i32, b: i32): i32 { "use rt"; return a + b + 100; }\n`,
     );
     const bundle2 = emitWasmBundle(lowerFileToIr(tsFile2).ir!);
     const built2 = buildWasmBinary(bundle2.code, { cacheDir });
@@ -687,7 +687,7 @@ export function add(a: i32, b: i32): i32 {
     );
     expectWasmError(() => buildWasmBinary(bundle.code, { clang: fakeGcc, cacheDir }), "toolchain");
 
-    // esbuild bundling fallback for wasm.ts (used under node_modules/@triad/compiler) has zero typescript/unstable dependency and runs end-to-end
+    // esbuild bundling fallback for wasm.ts (used under node_modules/@kw4r3n/triad-compiler) has zero typescript/unstable dependency and runs end-to-end
     const bundledWasmRt = buildSync({
       entryPoints: [wasmModPath],
       bundle: true,
@@ -712,7 +712,7 @@ export function add(a: i32, b: i32): i32 {
     writeFileSync(
       tsFile,
       `
-import { Arena, OwnedStruct, Pool, Vec, type Alloc, type Arena as ArenaT, type Pool as PoolT, type i32, type usize } from "@triad/core";
+import { Arena, OwnedStruct, Pool, Vec, type Alloc, type Arena as ArenaT, type Pool as PoolT, type i32, type usize } from "@kw4r3n/triad-core";
 
 export function makeVec(alloc: Alloc, n: usize): Vec<i32> {
   "use owned";
@@ -1004,7 +1004,7 @@ export function makeDeepRo(): OwnedStruct<{ readonly a: OwnedStruct<{ inner: Own
     writeFileSync(
       tsFile,
       `
-import { Vec, panic, type Alloc, type i32, type usize } from "@triad/core";
+import { Vec, panic, type Alloc, type i32, type usize } from "@kw4r3n/triad-core";
 export function makeSum(alloc: Alloc, n: usize, v: i32): Vec<i32> {
   "use owned";
   return Vec.filled<i32>(alloc, n, v);
@@ -1161,7 +1161,7 @@ export function boomUtf8(): i32 {
     expect(workerRes.badMsg).toContain(badUtf8Expected);
 
     // 2b. Verify corrupt cached .wasm fails with WASM_COMPILE_ERROR (exit 70), not INTERNAL,
-    //     and verify test-runner.ts works from node_modules/@triad/compiler (.ts bundling + compiled .js/.mjs fallback).
+    //     and verify test-runner.ts works from node_modules/@kw4r3n/triad-compiler (.ts bundling + compiled .js/.mjs fallback).
     const corruptCacheHome = join(dir, "corrupt-xdg");
     const corruptWasmCache = join(corruptCacheHome, "triad-wasm");
     mkdirSync(corruptWasmCache, { recursive: true, mode: 0o700 });
@@ -1169,7 +1169,7 @@ export function boomUtf8(): i32 {
     writeFileSync(
       cliTestTs,
       `
-import { test, type i32 } from "@triad/core";
+import { test, type i32 } from "@kw4r3n/triad-core";
 export function add(a: i32, b: i32): i32 { "use rt"; return a + b; }
 test("add", (t) => { t.eq(add(2, 3), 5); });
 `,
@@ -1192,13 +1192,13 @@ test("add", (t) => { t.eq(add(2, 3), 5); });
     }
 
     const nmRoot = join(dir, "nm_app");
-    const nmTriad = join(nmRoot, "node_modules", "@triad");
+    const nmTriad = join(nmRoot, "node_modules", "@kw4r3n");
     mkdirSync(nmTriad, { recursive: true });
-    cpSync(join(ROOT, "packages/core"), join(nmTriad, "core"), { recursive: true });
-    cpSync(join(ROOT, "packages/compiler/src"), join(nmTriad, "compiler/src"), { recursive: true });
+    cpSync(join(ROOT, "packages/core"), join(nmTriad, "triad-core"), { recursive: true });
+    cpSync(join(ROOT, "packages/compiler/src"), join(nmTriad, "triad-compiler/src"), { recursive: true });
     writeFileSync(
-      join(nmTriad, "compiler/package.json"),
-      JSON.stringify({ name: "@triad/compiler", type: "module" }),
+      join(nmTriad, "triad-compiler/package.json"),
+      JSON.stringify({ name: "@kw4r3n/triad-compiler", type: "module" }),
     );
     symlinkSync(
       join(ROOT, "packages/compiler/node_modules/typescript"),
@@ -1212,7 +1212,7 @@ test("add", (t) => { t.eq(add(2, 3), 5); });
     writeFileSync(
       nmAppFile,
       `
-import { test, Vec, type Alloc, type i32, type usize } from "@triad/core";
+import { test, Vec, type Alloc, type i32, type usize } from "@kw4r3n/triad-core";
 export function sumVec(alloc: Alloc): i32 {
   "use owned";
   const v = Vec.filled<i32>(alloc, 3, 4);
@@ -1226,10 +1226,10 @@ test("nm-sum", (t) => { t.eq(sumVec(t.alloc()), 12); });
     const nmCacheDir = join(dir, "nm-cache");
     mkdirSync(nmCacheDir, { mode: 0o700 });
 
-    // (a) Compiled runner living inside node_modules/@triad/compiler/src/ next to wasm-runtime.ts -> triggers isInsideNodeModules(wasmRtPath) esbuild bundling.
-    const nmSrcRunner = join(nmTriad, "compiler/src/run_entry.mjs");
+    // (a) Compiled runner living inside node_modules/@kw4r3n/triad-compiler/src/ next to wasm-runtime.ts -> triggers isInsideNodeModules(wasmRtPath) esbuild bundling.
+    const nmSrcRunner = join(nmTriad, "triad-compiler/src/run_entry.mjs");
     buildSync({
-      entryPoints: [join(nmTriad, "compiler/src/test-runner.ts")],
+      entryPoints: [join(nmTriad, "triad-compiler/src/test-runner.ts")],
       bundle: true,
       format: "esm",
       platform: "node",
@@ -1237,28 +1237,28 @@ test("nm-sum", (t) => { t.eq(sumVec(t.alloc()), 12); });
       packages: "external",
       outfile: nmSrcRunner,
     });
-    // Build @triad/core dist/index.js & dist/internal.js so Node can import them from inside node_modules.
-    mkdirSync(join(nmTriad, "core/dist"), { recursive: true });
+    // Build @kw4r3n/triad-core dist/index.js & dist/internal.js so Node can import them from inside node_modules.
+    mkdirSync(join(nmTriad, "triad-core/dist"), { recursive: true });
     buildSync({
-      entryPoints: [join(nmTriad, "core/src/index.ts")],
+      entryPoints: [join(nmTriad, "triad-core/src/index.ts")],
       bundle: true,
       format: "esm",
       platform: "node",
       target: "es2024",
-      outfile: join(nmTriad, "core/dist/index.js"),
+      outfile: join(nmTriad, "triad-core/dist/index.js"),
     });
     buildSync({
-      entryPoints: [join(nmTriad, "core/src/internal.ts")],
+      entryPoints: [join(nmTriad, "triad-core/src/internal.ts")],
       bundle: true,
       format: "esm",
       platform: "node",
       target: "es2024",
-      outfile: join(nmTriad, "core/dist/internal.js"),
+      outfile: join(nmTriad, "triad-core/dist/internal.js"),
     });
     writeFileSync(
-      join(nmTriad, "core/package.json"),
+      join(nmTriad, "triad-core/package.json"),
       JSON.stringify({
-        name: "@triad/core",
+        name: "@kw4r3n/triad-core",
         type: "module",
         exports: {
           ".": { types: "./src/index.ts", import: "./dist/index.js", default: "./dist/index.js" },
@@ -1290,7 +1290,7 @@ test("nm-sum", (t) => { t.eq(sumVec(t.alloc()), 12); });
     expect(nmSrcOut.b.every((r) => r.ok) && nmSrcOut.b.length === 1).toBe(true);
 
     // (b) Compiled dist/ layout with test-runner.js + wasm-runtime.js and test-runner.mjs + wasm-runtime.mjs (no .ts wasm-runtime).
-    const nmDist = join(nmTriad, "compiler/dist");
+    const nmDist = join(nmTriad, "triad-compiler/dist");
     mkdirSync(nmDist, { recursive: true });
     buildSync({
       entryPoints: [join(srcDir, "test-runner.ts")],
@@ -1541,7 +1541,7 @@ import {
   type Mut,
   type Ref,
   type Slice,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 export function constU32Max(): u32 { "use rt"; return u32(0xFFFFFFFF); }
 export function constU64Max(): u64 { "use rt"; return u64(18446744073709551615n); }

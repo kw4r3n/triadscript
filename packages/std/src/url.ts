@@ -1,7 +1,7 @@
-import { Result, trap, type Js } from "@triad/core";
+import { Result, trap, type Js } from "@kw4r3n/triad-core";
 import type { HttpHeaders, HttpMethod, HttpRequest, IoError, UrlError, UrlParts } from "./types.ts";
 
-// Pure ES2024 UTF-8 codec so @triad/std stays free of DOM (`TextEncoder`) and Node (`Buffer`) globals.
+// Pure ES2024 UTF-8 codec so @kw4r3n/triad-std stays free of DOM (`TextEncoder`) and Node (`Buffer`) globals.
 export function encodeUtf8(text: string): Uint8Array<ArrayBuffer> {
   const len = text.length;
   if (len === 0) return new Uint8Array(0);

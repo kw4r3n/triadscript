@@ -197,7 +197,7 @@ function isSyncExemptCallback(ctx: StrictCheckContext, fnNode: Node): boolean {
   ) {
     return true;
   }
-  // 2. `t.traps(code, () => ...)`, `t.withAllocBudget(opts, () => ...)` (arg 1), and `t.forAll((...) => ...)` (arg 0) on `@triad/core` `Test` (synchronous callbacks)
+  // 2. `t.traps(code, () => ...)`, `t.withAllocBudget(opts, () => ...)` (arg 1), and `t.forAll((...) => ...)` (arg 0) on `@kw4r3n/triad-core` `Test` (synchronous callbacks)
   if (callee.kind === SyntaxKind.PropertyAccessExpression) {
     const mName = (callee as ts.PropertyAccessExpression).name.text;
     const isTestSyncCb =

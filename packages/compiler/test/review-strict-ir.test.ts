@@ -40,7 +40,7 @@ describe("Review regressions: strict-ir (H1-H5, M1-M7, L1-L4)", () => {
     writeFileSync(
       badFile,
       `
-import { Vec, type Alloc, type i32 } from "@triad/core";
+import { Vec, type Alloc, type i32 } from "@kw4r3n/triad-core";
 
 function take(v: Vec<i32>): i32 {
   "use owned";
@@ -83,7 +83,7 @@ export function moveInEarlierCaseExprUsedLater(alloc: Alloc, x: i32): i32 {
     writeFileSync(
       goodFile,
       `
-import { Vec, i32, type Alloc, type i32 as I32 } from "@triad/core";
+import { Vec, i32, type Alloc, type i32 as I32 } from "@kw4r3n/triad-core";
 
 function consume(v: Vec<I32>): I32 {
   "use owned";
@@ -136,7 +136,7 @@ export function constSwitchOwned(alloc: Alloc, x: I32): I32 {
     writeFileSync(
       file,
       `
-import { Vec, i32, type Alloc, type i32 as I32 } from "@triad/core";
+import { Vec, i32, type Alloc, type i32 as I32 } from "@kw4r3n/triad-core";
 
 function consume(v: Vec<I32>): I32 {
   "use owned";
@@ -262,7 +262,7 @@ export function forCondAndStepOverwrite(alloc: Alloc, n: I32): I32 {
     writeFileSync(
       file,
       `
-import { Vec, i32, type Alloc, type i32 as I32 } from "@triad/core";
+import { Vec, i32, type Alloc, type i32 as I32 } from "@kw4r3n/triad-core";
 
 type Boxed<T> = { readonly kind: "some"; readonly val: T } | { readonly kind: "none" };
 
@@ -294,7 +294,7 @@ export function okCopyInUnion(): I32 {
     writeFileSync(
       okFile,
       `
-import { i32, type i32 as I32 } from "@triad/core";
+import { i32, type i32 as I32 } from "@kw4r3n/triad-core";
 type Boxed<T> = { readonly kind: "some"; readonly val: T } | { readonly kind: "none" };
 function wrapNone<T>(_x: T): Boxed<T> { "use owned"; return { kind: "none" }; }
 export function okCopy(): I32 { "use owned"; const b = wrapNone(i32(42)); return b.kind === "none" ? 0 : 1; }
@@ -309,7 +309,7 @@ export function okCopy(): I32 { "use owned"; const b = wrapNone(i32(42)); return
     writeFileSync(
       file,
       `
-import { OwnedStruct, Ptr, Vec, i32, type Alloc, type Mut, type i32 as I32 } from "@triad/core";
+import { OwnedStruct, Ptr, Vec, i32, type Alloc, type Mut, type i32 as I32 } from "@kw4r3n/triad-core";
 
 interface Pair {
   x: I32;
@@ -371,7 +371,7 @@ export function testPtrBorrowSingleEval(alloc: Alloc): I32 {
     writeFileSync(
       file,
       `
-import { Pool, Vec, i32, type Alloc, type Handle, type i32 as I32 } from "@triad/core";
+import { Pool, Vec, i32, type Alloc, type Handle, type i32 as I32 } from "@kw4r3n/triad-core";
 
 function takeVec(v: Vec<I32>): I32 {
   "use owned";
@@ -449,7 +449,7 @@ export function m7SwitchTrailingEmpty(alloc: Alloc, x: I32): I32 {
     writeFileSync(
       m2Bad,
       `
-import type { i32 } from "@triad/core";
+import type { i32 } from "@kw4r3n/triad-core";
 export function badInc(): void {
   "use rt";
   let opt: i32 | undefined = 3;
@@ -468,7 +468,7 @@ export function badInc(): void {
     writeFileSync(
       m3File,
       `
-import { Pool, Ptr, Ring, Vec, type Alloc } from "@triad/core";
+import { Pool, Ptr, Ring, Vec, type Alloc } from "@kw4r3n/triad-core";
 export function badUnannotated(alloc: Alloc): void {
   "use owned";
   "use unsafe";
@@ -491,7 +491,7 @@ export function badUnannotated(alloc: Alloc): void {
     writeFileSync(
       m4File,
       `
-import type { Alloc, Ffi } from "@triad/core";
+import type { Alloc, Ffi } from "@kw4r3n/triad-core";
 function inferAlloc(a: Alloc) {
   "use owned";
   return a;
@@ -520,7 +520,7 @@ export function caller(a: Alloc, f: Ffi): void {
     writeFileSync(
       m5File,
       `
-import type { OwnedStruct, Vec, i32 } from "@triad/core";
+import type { OwnedStruct, Vec, i32 } from "@kw4r3n/triad-core";
 type Box = OwnedStruct<{ items: Vec<i32> }>;
 interface Bad extends Box {
   readonly tag: i32;
@@ -541,7 +541,7 @@ export function useBad(x: Bad): i32 {
     writeFileSync(
       libFile,
       `
-import { i32, type i32 as I32 } from "@triad/core";
+import { i32, type i32 as I32 } from "@kw4r3n/triad-core";
 export function get<T>(x: T): T { "use rt"; return x; }
 export function pop(): I32 { "use rt"; return i32(1); }
 export function alloc(): I32 { "use rt"; return i32(2); }
@@ -554,7 +554,7 @@ export function rewind(): I32 { "use rt"; return i32(5); }
     writeFileSync(
       goodMain,
       `
-import { i32 } from "@triad/core";
+import { i32 } from "@kw4r3n/triad-core";
 import * as lib from "./lib.ts";
 export function run(): number {
   return lib.get(i32(10)) + lib.pop() + lib.alloc() + lib.view() + lib.mark() + lib.rewind();
@@ -582,7 +582,7 @@ export function badRef(): unknown {
     writeFileSync(
       constMod,
       `
-import { i32, u64, type i32 as I32, type u64 as U64 } from "@triad/core";
+import { i32, u64, type i32 as I32, type u64 as U64 } from "@kw4r3n/triad-core";
 export const BIG_U64: U64 = u64(1000n);
 export const BASE_I32: I32 = i32(7);
 export function strictRefTarget(x: I32): I32 {
@@ -595,7 +595,7 @@ export function strictRefTarget(x: I32): I32 {
     writeFileSync(
       mainFile,
       `
-import { OwnedStruct, Ptr, i32, u64, type Alloc, type Mut, type Ref, type Slice, type i32 as I32, type u64 as U64 } from "@triad/core";
+import { OwnedStruct, Ptr, i32, u64, type Alloc, type Mut, type Ref, type Slice, type i32 as I32, type u64 as U64 } from "@kw4r3n/triad-core";
 import { BASE_I32, BIG_U64, strictRefTarget } from "./consts.ts";
 
 interface PtrBox {
@@ -664,7 +664,7 @@ export function passFnRef(): unknown {
     writeFileSync(
       file,
       `
-import { i32, type i32 as I32 } from "@triad/core";
+import { i32, type i32 as I32 } from "@kw4r3n/triad-core";
 
 function useI32(v: I32): I32 {
   "use rt";
@@ -747,7 +747,7 @@ export function returnBranchKeepsIncNarrow(flag: boolean): I32 {
     writeFileSync(
       badFile,
       `
-import { OwnedStruct, Result, Vec, i32, type Alloc, type Mut, type OwnedStruct as OS, type Ref, type i32 as I32 } from "@triad/core";
+import { OwnedStruct, Result, Vec, i32, type Alloc, type Mut, type OwnedStruct as OS, type Ref, type i32 as I32 } from "@kw4r3n/triad-core";
 
 type Wide = OS<{ x: I32; v: Vec<I32> }>;
 type Narrow = OS<{ x: I32 }>;
@@ -826,7 +826,7 @@ export function badMutNested(alloc: Alloc): I32 {
     writeFileSync(
       okFile,
       `
-import { type i32 as I32 } from "@triad/core";
+import { type i32 as I32 } from "@kw4r3n/triad-core";
 
 type Ev =
   | { readonly kind: "a"; readonly x: I32 }
@@ -853,7 +853,7 @@ export function okPromote(): I32 {
     writeFileSync(
       file,
       `
-import { i32, type i32 as I32 } from "@triad/core";
+import { i32, type i32 as I32 } from "@kw4r3n/triad-core";
 
 type SmallRec = { readonly a: I32 };
 type WideRec = { readonly a: I32; readonly extra: I32 };
@@ -916,7 +916,7 @@ export function testCoerceWideRecord(): I32 {
     writeFileSync(
       badFile,
       `
-import { i32 } from "@triad/core";
+import { i32 } from "@kw4r3n/triad-core";
 
 export function emptyThenVal(flag: boolean) {
   "use rt";
@@ -945,7 +945,7 @@ export function emptyThenUndefined(flag: boolean) {
     writeFileSync(
       okFile,
       `
-import { Vec, i32, type Alloc, type i32 as I32 } from "@triad/core";
+import { Vec, i32, type Alloc, type i32 as I32 } from "@kw4r3n/triad-core";
 
 export function onlyEmpty(flag: boolean) {
   "use rt";
@@ -983,7 +983,7 @@ export function voidExprAndEmpty(alloc: Alloc, flag: boolean) {
     writeFileSync(
       badFile,
       `
-import { Vec, i32, type Alloc, type i32 as I32 } from "@triad/core";
+import { Vec, i32, type Alloc, type i32 as I32 } from "@kw4r3n/triad-core";
 
 export function fallthroughScalar(c: boolean) {
   "use rt";
@@ -1033,7 +1033,7 @@ export function fallthroughSwitchCondBreak(x: I32, c: boolean) {
     writeFileSync(
       okFile,
       `
-import { i32, panic, type i32 as I32 } from "@triad/core";
+import { i32, panic, type i32 as I32 } from "@kw4r3n/triad-core";
 
 export function exhaustiveSwitch(x: I32) {
   "use rt";
@@ -1074,7 +1074,7 @@ export function voidImplicitFallthrough(c: boolean) {
     writeFileSync(
       libFile,
       `
-import { type i32 } from "@triad/core";
+import { type i32 } from "@kw4r3n/triad-core";
 
 export function addOne(x: i32): i32 {
   "use rt";
@@ -1096,7 +1096,7 @@ export function unsafeRt(): void {
     writeFileSync(
       mainOk,
       `
-import { i32 } from "@triad/core";
+import { i32 } from "@kw4r3n/triad-core";
 import * as lib from "./lib.ts";
 
 export function run(): number {
@@ -1151,7 +1151,7 @@ export function badBracketRef(): unknown {
     writeFileSync(
       libFile,
       `
-import { i32, type Alloc } from "@triad/core";
+import { i32, type Alloc } from "@kw4r3n/triad-core";
 export const CROSS_CAST: i32 = i32(7);
 export function addOne(x: i32): i32 {
   "use rt";
@@ -1163,8 +1163,8 @@ export function addOne(x: i32): i32 {
     writeFileSync(
       badFile,
       `
-import * as core from "@triad/core";
-import { OwnedStruct, Ring, Vec, i32, type Alloc, type Capability, type Mut, type Ref, type RingPair, type Slice, type i32 as I32 } from "@triad/core";
+import * as core from "@kw4r3n/triad-core";
+import { OwnedStruct, Ring, Vec, i32, type Alloc, type Capability, type Mut, type Ref, type RingPair, type Slice, type i32 as I32 } from "@kw4r3n/triad-core";
 import * as lib from "./lib.ts";
 
 interface CustomCap extends Capability { ping(): void; }
@@ -1230,7 +1230,7 @@ export function badCollectBranchPlacesNoSecondary(flag: boolean, m1: Mut<Vec<I32
     writeFileSync(
       goodFile,
       `
-import { i32, type i32 as I32 } from "@triad/core";
+import { i32, type i32 as I32 } from "@kw4r3n/triad-core";
 import { CROSS_CAST } from "./lib.ts";
 
 type EvA = { readonly kind: "a"; readonly v: I32 };
@@ -1270,7 +1270,7 @@ export function tier2LowerOk(x: I32, a: I32 | undefined, c: I32 | undefined, sub
     writeFileSync(
       file,
       `
-import { divTrunc, ensures, invariant, requires, type i32 } from "@triad/core";
+import { divTrunc, ensures, invariant, requires, type i32 } from "@kw4r3n/triad-core";
 
 function guardPositive(x: i32): boolean {
   "use rt";

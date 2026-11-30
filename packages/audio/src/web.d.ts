@@ -1,4 +1,4 @@
-import type { Js, RtAudioWorkletHost } from "@triad/core";
+import type { Js, RtAudioWorkletHost } from "@kw4r3n/triad-core";
 import type { Audio } from "./index.ts";
 
 export interface WebAudioOptions {

@@ -65,7 +65,7 @@ describe("Stage 2A-3: Production Typed IR & all-path flat drop lowering", () => 
     writeFileSync(
       file,
       `
-import { OwnedStruct, Vec, type Alloc, type f32, type i32, type usize } from "@triad/core";
+import { OwnedStruct, Vec, type Alloc, type f32, type i32, type usize } from "@kw4r3n/triad-core";
 
 function consume(v: Vec<f32>): usize {
   "use owned";
@@ -200,7 +200,7 @@ export function allDropPaths(alloc: Alloc, flag: boolean): Vec<f32> {
     writeFileSync(
       helper,
       `
-import type { i32 } from "@triad/core";
+import type { i32 } from "@kw4r3n/triad-core";
 
 export function extInc(x: i32): i32 {
   "use rt";
@@ -237,7 +237,7 @@ import {
   type Slice,
   type f32 as F32,
   type i32 as I32,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 import { extInc } from "./helper.ts";
 
 const K_BIAS: I32 = 7;
@@ -375,7 +375,7 @@ export function fullFeatures(
     writeFileSync(
       file,
       `
-import { Vec, type Alloc, type f32, type usize } from "@triad/core";
+import { Vec, type Alloc, type f32, type usize } from "@kw4r3n/triad-core";
 
 export function badMove(alloc: Alloc): usize {
   "use owned";
@@ -396,7 +396,7 @@ export function badMove(alloc: Alloc): usize {
     writeFileSync(
       file,
       `
-import { Vec, type Alloc, type f32, type usize } from "@triad/core";
+import { Vec, type Alloc, type f32, type usize } from "@kw4r3n/triad-core";
 
 export function tempOrderCheck(
   alloc: Alloc,
@@ -449,7 +449,7 @@ export function tempOrderCheck(
     writeFileSync(
       coreFile,
       `
-import { OwnedStruct, Result, Vec, i32, u64, type Alloc, type Ref, type Slice, type f32, type i32 as I32, type usize } from "@triad/core";
+import { OwnedStruct, Result, Vec, i32, u64, type Alloc, type Ref, type Slice, type f32, type i32 as I32, type usize } from "@kw4r3n/triad-core";
 
 function readS(s: Ref<Slice<f32>>): usize {
   "use rt";
@@ -567,15 +567,15 @@ export function loopOverwriteAndControlFlow(alloc: Alloc, x: I32): u64 {
     writeFileSync(cFile, `export function idGen<T>(x: T): T { "use rt"; return x; }\n`);
     writeFileSync(
       aFile,
-      `import type { i32 } from "@triad/core";\nimport { idGen } from "./c.ts";\nfunction sub(): i32 { "use rt"; return idGen<i32>(1); }\nexport function helper(): i32 { "use rt"; return sub(); }\n`,
+      `import type { i32 } from "@kw4r3n/triad-core";\nimport { idGen } from "./c.ts";\nfunction sub(): i32 { "use rt"; return idGen<i32>(1); }\nexport function helper(): i32 { "use rt"; return sub(); }\n`,
     );
     writeFileSync(
       bFile,
-      `import type { i32 } from "@triad/core";\nfunction sub(): i32 { "use rt"; return 2; }\nexport function helper(): i32 { "use rt"; return sub(); }\n`,
+      `import type { i32 } from "@kw4r3n/triad-core";\nfunction sub(): i32 { "use rt"; return 2; }\nexport function helper(): i32 { "use rt"; return sub(); }\n`,
     );
     writeFileSync(
       mainFile,
-      `import type { i32 } from "@triad/core";\nimport { helper as hA } from "./a.ts";\nimport { helper as hB } from "./b.ts";\nexport function run(): i32 { "use rt"; return hA() + hB(); }\n`,
+      `import type { i32 } from "@kw4r3n/triad-core";\nimport { helper as hA } from "./a.ts";\nimport { helper as hB } from "./b.ts";\nexport function run(): i32 { "use rt"; return hA() + hB(); }\n`,
     );
     const xRes = lowerFileToIr(mainFile);
     expect(xRes.diagnostics).toEqual([]);

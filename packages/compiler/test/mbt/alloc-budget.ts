@@ -1,6 +1,6 @@
 // Suite 6: Allocation Budget (`withAllocBudget` / `TriadCtx` budget limits) & OOM `T006` Unwind State Machine
-import { trap, type Arena, type Pool, type Vec } from "@triad/core";
-import { Test, createHostAlloc } from "@triad/core/internal";
+import { trap, type Arena, type Pool, type Vec } from "@kw4r3n/triad-core";
+import { Test, createHostAlloc } from "@kw4r3n/triad-core/internal";
 import {
   ALLOC_LEAK_SITES_SYMBOL,
   ALLOC_STATS_SYMBOL,
@@ -851,7 +851,7 @@ export function registerAllocBudgetSuite(getFixtures: () => CompiledMbtFixtures,
       expect(randW.exitRestoredAlloc).toBeGreaterThan(0);
       expect(randW.disposeRecoveredLiveDelta).toBeGreaterThan(0);
 
-      // Direct verification via real `@triad/core/internal` `Test.withAllocBudget` + `createAllocBudgetController`:
+      // Direct verification via real `@kw4r3n/triad-core/internal` `Test.withAllocBudget` + `createAllocBudgetController`:
       // covers T003 option validation, `{}`, `{ maxLiveDelta: 0 }` vs `0`, `Pool.create`, `Vec.filledZero` (`calloc`),
       // and managed `Vec.extendFromSlice` T006 preserving existing Vec & Slice on BOTH C and Wasm!
       for (const addon of [fixtures.cAddon, fixtures.wasmAddon]) {

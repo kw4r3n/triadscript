@@ -46,7 +46,7 @@ import {
   divTrunc, f32, f64, i8, i16, i32, i64, rem, u8, u16, u32, u64, usize, wrapAdd, wrapMul, wrapSub,
   type f32 as F32, type f64 as F64, type i8 as I8, type i16 as I16, type i32 as I32,
   type i64 as I64, type u8 as U8, type u16 as U16, type u32 as U32, type u64 as U64, type usize as Usize,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 export function addI8(a: I8, b: I8): I8 { "use rt"; return a + b; }
 export function subI16(a: I16, b: I16): I16 { "use rt"; return a - b; }
@@ -225,7 +225,7 @@ int main(void) {
 import {
   Arena, Pool, Vec, divTrunc, f32, i32, i64, panic, requires,
   type Alloc, type Mut, type Ref, type Slice, type u8, type usize,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 function copySlices(dst: Mut<Slice<f32>>, src: Ref<Slice<f32>>): f32 {
   "use rt";
@@ -392,7 +392,7 @@ int main(void) {
     writeFileSync(
       helperFile,
       `
-import type { i32 } from "@triad/core";
+import type { i32 } from "@kw4r3n/triad-core";
 export function idGen<T>(x: T): T { "use rt"; return x; }
 export function collide(x: i32): i32 { "use rt"; return x + 10; }
 `,
@@ -404,7 +404,7 @@ export function collide(x: i32): i32 { "use rt"; return x + 10; }
 import {
   Arena, OwnedStruct, Pool, Result, Vec, divTrunc, ensures, i32, invariant, panic,
   type Alloc, type f32, type usize,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 import { collide as extCollide, idGen } from "./helper.ts";
 
 export function collide(x: i32): i32 { "use rt"; return x + 100; }
@@ -672,7 +672,7 @@ int main(void) {
 import {
   OwnedStruct, Pool, Result, Vec, i32, invariant, usize,
   type Alloc, type f32, type i32 as I32, type i64, type usize as Usize,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 export function vecOfOptionAndResultBothOwned(alloc: Alloc, takeOk: boolean): I32 {
   "use owned";
@@ -799,7 +799,7 @@ int main(void) {
 import {
   Arena, OwnedStruct, Result, Vec, divTrunc, ensures, f32, i32, panic,
   type Alloc, type ArenaBuf, type Mut, type Ref, type f32 as F32, type i32 as I32, type usize,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 export function ensuresExprOwnedTemp(n: I32): I32 {
   "use owned";
@@ -965,7 +965,7 @@ int main(void) {
 import {
   OwnedStruct, Pool, Vec, divTrunc, i32, panic,
   type Alloc, type Ref, type Slice, type f32, type i32 as I32, type usize,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 export function nonOptionNullishCoalesce(hasOpt: boolean): I32 {
   "use owned";
@@ -1238,11 +1238,11 @@ int main(void) {
     writeFileSync(
       file,
       `
-import * as core from "@triad/core";
+import * as core from "@kw4r3n/triad-core";
 import {
   Arena, OwnedStruct, Pool, Result, Vec, divTrunc, i32, panic,
   type Alloc, type Arena as ArenaT, type Handle, type Mut, type Ref, type Slice, type i32 as I32, type usize,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 type InnerMut = OwnedStruct<{ v: Vec<I32>; tag: I32 }>;
 type OuterMut = OwnedStruct<{ inner: InnerMut; extra: Vec<I32> }>;
@@ -1505,7 +1505,7 @@ export function moveArgFourMix(alloc: Alloc, trapAt: I32): I32 {
   );
 }
 
-// Regression (Item 12c): non-namespace property accesses named like @triad/core exports
+// Regression (Item 12c): non-namespace property accesses named like @kw4r3n/triad-core exports
 export function nonNamespaceCoreLikeProps(): I32 {
   "use rt";
   const r: { readonly i32: I32; readonly panic: I32; readonly Vec: I32 } = { i32: 1, panic: 2, Vec: 3 };
@@ -1586,7 +1586,7 @@ int main(void) {
 import {
   Vec, i32, requires, usize,
   type Alloc, type Ffi, type Mut, type Ref, type Slice, type i32 as I32, type usize as Usize,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 export function expLeaf(x: I32): I32 {
   "use rt";

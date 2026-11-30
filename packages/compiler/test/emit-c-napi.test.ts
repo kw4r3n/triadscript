@@ -11,8 +11,8 @@ import {
   type OwnedStruct,
   type Pool,
   type Vec,
-} from "@triad/core";
-import { createHostAlloc } from "@triad/core/internal";
+} from "@kw4r3n/triad-core";
+import { createHostAlloc } from "@kw4r3n/triad-core/internal";
 import {
   emitNodeAddonC,
   lowerFileToIr,
@@ -85,7 +85,7 @@ describe("Stage 2B-1: Thin Node-API wrapper (createInstance, handles, views, T00
 import {
   Result, divTrunc, f64, i32, requires,
   type f32, type i8, type i16, type i32 as I32, type i64, type u8, type u16, type u32, type u64, type usize,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 type Mode = "fast" | "safe";
 type Pt = { readonly x: I32; readonly y: f32 };
@@ -146,7 +146,7 @@ export function unwrapOrZero(r: Result<I32, Mode>): I32 {
     writeFileSync(
       file,
       `
-import { OwnedStruct, Vec, type Alloc, type f32, type i32, type usize } from "@triad/core";
+import { OwnedStruct, Vec, type Alloc, type f32, type i32, type usize } from "@kw4r3n/triad-core";
 
 export function makeBox(alloc: Alloc, n: usize): OwnedStruct<{ tag: i32; items: Vec<f32> }> {
   "use owned";
@@ -229,7 +229,7 @@ import {
   Arena, OwnedStruct, Pool, Vec, i32,
   type Alloc, type Arena as ArenaT, type ArenaBuf, type Handle, type Mut, type Ref, type Result,
   type f32, type usize,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 type Pt = { readonly x: i32; readonly y: f32 };
 type Ev = { readonly kind: "a"; readonly n: i32 } | { readonly kind: "b"; readonly flag: boolean };
@@ -417,7 +417,7 @@ export function echoHandle(h: Handle<Ev>): Handle<Ev> {
     writeFileSync(
       sliceOnlyFile,
       `
-import type { Ref, Slice, f32, usize } from "@triad/core";
+import type { Ref, Slice, f32, usize } from "@kw4r3n/triad-core";
 export function sliceLen(s: Ref<Slice<f32>>): usize { "use rt"; return s.length; }
 `,
     );
@@ -444,7 +444,7 @@ export function sliceLen(s: Ref<Slice<f32>>): usize { "use rt"; return s.length;
 import {
   Arena, OwnedStruct, Result, Vec,
   type Alloc, type Arena as ArenaT, type ArenaBuf, type Mut, type Ref, type Slice, type f32, type i32, type usize,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 interface Leaf { a: Vec<f32>; b: Vec<f32>; }
 interface Mid { leaf: OwnedStruct<Leaf>; }
@@ -529,7 +529,7 @@ export function makeOptVec(alloc: Alloc): Vec<i32 | undefined> {
     writeFileSync(
       fileB,
       `
-import { Vec, type Alloc, type Ref, type f32, type usize } from "@triad/core";
+import { Vec, type Alloc, type Ref, type f32, type usize } from "@kw4r3n/triad-core";
 export function makeVecB(alloc: Alloc): Vec<f32> { "use owned"; return Vec.filled<f32>(alloc, 4, 2); }
 export function readVecB(v: Ref<Vec<f32>>): usize { "use rt"; return v.length + 100; }
 `,
@@ -580,7 +580,7 @@ export function readVecB(v: Ref<Vec<f32>>): usize { "use rt"; return v.length + 
 import {
   OwnedStruct, Pool, Vec, i32,
   type Alloc, type Handle, type Mut, type Pool as PoolT, type Ref, type Result, type Slice, type i32 as I32, type u32, type usize,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 interface Pt { readonly x: I32; }
 type Color = "red" | "green";
@@ -819,7 +819,7 @@ export function makeDeepRo(): OwnedStruct<{ readonly a: OwnedStruct<{ inner: Own
     writeFileSync(
       file,
       `
-import { i32, type i32 as I32 } from "@triad/core";
+import { i32, type i32 as I32 } from "@kw4r3n/triad-core";
 
 type Tag = "short" | "${longLit}";
 

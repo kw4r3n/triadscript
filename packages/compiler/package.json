@@ -1,16 +1,39 @@
 {
-  "name": "@triad/compiler",
-  "version": "0.0.0",
-  "private": true,
+  "name": "@kw4r3n/triad-compiler",
+  "version": "0.1.0",
   "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kw4r3n/triadscript.git",
+    "directory": "packages/compiler"
+  },
+  "files": [
+    "dist"
+  ],
   "bin": {
     "triad": "./src/cli.ts"
   },
   "exports": {
     ".": "./src/index.ts"
   },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com",
+    "bin": {
+      "triad": "./dist/cli.js"
+    },
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "import": "./dist/index.js",
+        "default": "./dist/index.js"
+      }
+    }
+  },
   "dependencies": {
-    "@triad/core": "workspace:*",
+    "@kw4r3n/triad-core": "workspace:*",
     "esbuild": "^0.28.2",
     "typescript": "7.0.2",
     "z3-solver": "5.4.1"

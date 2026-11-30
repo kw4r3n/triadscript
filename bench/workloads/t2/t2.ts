@@ -14,8 +14,8 @@ import {
   type Mut,
   type Ref,
   type Slice,
-} from "@triad/core";
-import { createNodeStd } from "@triad/std/node";
+} from "@kw4r3n/triad-core";
+import { createNodeStd } from "@kw4r3n/triad-std/node";
 
 // t2 word frequency: strict-layer FNV-1a open-addressing table. Optional first program arg overrides the word count.
 const CAP: usize = usize(524288);

@@ -1,8 +1,8 @@
-import { Result, f64, i32, panic, type HostCaps, type Port, type RingTx } from "@triad/core";
-import type { AudioStream } from "@triad/audio";
-import { createWebAudio, type WebAudioOptions } from "@triad/audio/web";
-import { Url, type HttpClient, type IoError } from "@triad/std";
-import { createBrowserStd } from "@triad/std/browser";
+import { Result, f64, i32, panic, type HostCaps, type Port, type RingTx } from "@kw4r3n/triad-core";
+import type { AudioStream } from "@kw4r3n/triad-audio";
+import { createWebAudio, type WebAudioOptions } from "@kw4r3n/triad-audio/web";
+import { Url, type HttpClient, type IoError } from "@kw4r3n/triad-std";
+import { createBrowserStd } from "@kw4r3n/triad-std/browser";
 import {
   formatPresetJson,
   parseSynthPreset,

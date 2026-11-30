@@ -668,7 +668,7 @@ function resolveTypeRef(
     });
   };
 
-  // 1. @triad/core built-in native types
+  // 1. @kw4r3n/triad-core built-in native types
   if (sym.declarations.some((d) => ctx.host.isTriadCorePath(d.path))) {
     return resolveCoreTypeRef(ctx, tr, sym, tctx, rNode, resolveArg);
   }

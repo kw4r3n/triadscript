@@ -14,9 +14,9 @@ describe("Stage 5C-2 Slice 5C2-1: E2015 unused Result<T, E> diagnostic", () => {
     const barrelFile = join(dir, "barrel.ts");
     const file = join(dir, "bad-results.ts");
 
-    writeFileSync(barrelFile, `export { Result } from "@triad/core";\n`);
+    writeFileSync(barrelFile, `export { Result } from "@kw4r3n/triad-core";\n`);
 
-    const src = `import { Result, type HostCaps } from "@triad/core";
+    const src = `import { Result, type HostCaps } from "@kw4r3n/triad-core";
 import { Result as BarrelResult } from "./barrel.ts";
 
 type MyRes = Result<number, string>;
@@ -93,7 +93,7 @@ export function badGeneric<T extends Result<number, string>>(x: T): void {
       `import {
   OwnedStruct, Result, Vec, i32,
   type Alloc, type OwnedStruct as OwnedStructT, type Vec as VecT, type i32 as I32,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 interface Box {
   count: I32;
@@ -142,7 +142,7 @@ export function badStrictCaller(alloc: Alloc, x: I32): I32 {
     const okFile = join(dir, "ok-controls.ts");
     writeFileSync(
       okFile,
-      `import { Arena, Result, i32, type Alloc, type i32 as I32 } from "@triad/core";
+      `import { Arena, Result, i32, type Alloc, type i32 as I32 } from "@kw4r3n/triad-core";
 
 type UserTagged =
   | { readonly kind: "ok"; readonly value: number }
@@ -204,7 +204,7 @@ export function allowedStrictArenaMark(alloc: Alloc): I32 {
     const promiseFile = join(dir, "promise-result.ts");
     writeFileSync(
       promiseFile,
-      `import { Result } from "@triad/core";
+      `import { Result } from "@kw4r3n/triad-core";
 
 declare function okFn(): Result<number, string>;
 declare function asyncResult(): Promise<Result<number, string>>;
@@ -231,7 +231,7 @@ export function unawaitedPromiseResult(cond: boolean): void {
       `import {
   OwnedStruct, Result, Vec, i32, test,
   type Alloc, type OwnedStruct as OwnedStructT, type Test, type Vec as VecT, type i32 as I32,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 interface Payload {
   count: I32;

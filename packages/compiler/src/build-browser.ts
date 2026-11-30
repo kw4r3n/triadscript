@@ -93,8 +93,8 @@ function renderBrowserSpawnHelper(): string {
 
 function renderBrowserWorkletEntry(wasmRtEntry: string, wasmSchemaJson: string): string {
   return [
-    'import { asTrap, trap } from "@triad/core";',
-    'import { disposeUnpackedGraph, reclaimTransferTokens, registerActiveNativeInstance, unregisterActiveNativeInstance, unpackTransferMessage } from "@triad/core/internal";',
+    'import { asTrap, trap } from "@kw4r3n/triad-core";',
+    'import { disposeUnpackedGraph, reclaimTransferTokens, registerActiveNativeInstance, unregisterActiveNativeInstance, unpackTransferMessage } from "@kw4r3n/triad-core/internal";',
     `import { RT_KERNEL_SYMBOL, instantiateWasmModuleAsync } from ${JSON.stringify(wasmRtEntry)};`,
     "",
     `const __TRIAD_WASM_SCHEMA = ${wasmSchemaJson};`,
@@ -409,8 +409,8 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
         ...(hasNative
           ? [`import { instantiateWasmModuleAsync } from ${JSON.stringify(wasmRtEntry)};`]
           : []),
-        `import { ${hasRtAudio ? "Trap, " : ""}trap } from "@triad/core";`,
-        `import { createHostAlloc, createHostJs, createHostSpawnController, getActiveNativeInstance, getIsolateEntryById, ${hasRtAudio ? "packTransferMessage, reclaimTransferTokens, " : ""}registerActiveNativeInstance, runWorkerIsolate, unregisterActiveNativeInstance } from "@triad/core/internal";`,
+        `import { ${hasRtAudio ? "Trap, " : ""}trap } from "@kw4r3n/triad-core";`,
+        `import { createHostAlloc, createHostJs, createHostSpawnController, getActiveNativeInstance, getIsolateEntryById, ${hasRtAudio ? "packTransferMessage, reclaimTransferTokens, " : ""}registerActiveNativeInstance, runWorkerIsolate, unregisterActiveNativeInstance } from "@kw4r3n/triad-core/internal";`,
         'import { __bindUserExports, __clearTriadLoadCtx, __createTriadLoadCtx } from "./__triad_native.mjs";',
         `import * as __userMod from ${JSON.stringify(entryRel)};`,
         "",
@@ -690,10 +690,10 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
       const browserCorePlugin: Plugin = {
         name: "triad-browser-resolve",
         setup(build) {
-          build.onResolve({ filter: /^@triad\/std\/node(?:\/|$)/ }, (args) => {
+          build.onResolve({ filter: /^@kw4r3n\/triad-std\/node(?:\/|$)/ }, (args) => {
             forbiddenNodeImports.push({ spec: args.path, importer: args.importer });
             return {
-              errors: [{ text: "Browser target forbids Node-only module '@triad/std/node'" }],
+              errors: [{ text: "Browser target forbids Node-only module '@kw4r3n/triad-std/node'" }],
             };
           });
           build.onResolve({ filter: /^node:/ }, (args) => {
@@ -702,13 +702,13 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
               errors: [{ text: `Browser target forbids Node built-in module '${args.path}'` }],
             };
           });
-          build.onResolve({ filter: /^@triad\// }, (args) => {
+          build.onResolve({ filter: /^@kw4r3n\/triad-/ }, (args) => {
             const resolved =
-              args.path === "@triad/core"
+              args.path === "@kw4r3n/triad-core"
                 ? coreEntry
-                : args.path === "@triad/core/internal"
+                : args.path === "@kw4r3n/triad-core/internal"
                   ? coreInternalEntry
-                  : args.path === "@triad/std"
+                  : args.path === "@kw4r3n/triad-std"
                     ? stdEntry
                     : resolveExternalPackageEntry(args.path, rootDir, "runtime");
             if (resolved && existsSync(resolved)) {

@@ -1,4 +1,4 @@
-// @triad/std/detmath: deterministic IEEE-754 f64 math library, written in "use rt" TriadScript.
+// @kw4r3n/triad-std/detmath: deterministic IEEE-754 f64 math library, written in "use rt" TriadScript.
 // Every function uses only f64 arithmetic, explicit comparisons, and the deterministic Math subset
 // (abs, floor, round, sqrt, trunc) — no integer arithmetic, no numeric conversions, no indexing,
 // no recursion. The JS, C, and Wasm backends produce deterministic IEEE-754 results following
@@ -23,7 +23,7 @@
 
 "use rt";
 
-import type { f64 } from "@triad/core";
+import type { f64 } from "@kw4r3n/triad-core";
 
 type Dd = { readonly hi: f64; readonly lo: f64 };
 type Fx = { readonly m: f64; readonly e: f64 };

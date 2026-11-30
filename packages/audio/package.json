@@ -1,12 +1,22 @@
 {
-  "name": "@triad/audio",
-  "version": "0.0.0",
-  "private": true,
+  "name": "@kw4r3n/triad-audio",
+  "version": "0.1.0",
   "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kw4r3n/triadscript.git",
+    "directory": "packages/audio"
+  },
+  "files": [
+    "dist"
+  ],
   "dependencies": {
-    "@triad/core": "workspace:*",
-    "@triad/sdl": "workspace:*",
-    "@triad/std": "workspace:*"
+    "@kw4r3n/triad-core": "workspace:*",
+    "@kw4r3n/triad-sdl": "workspace:*",
+    "@kw4r3n/triad-std": "workspace:*"
   },
   "exports": {
     ".": "./src/index.ts",
@@ -19,6 +29,26 @@
       "types": "./src/sdl.d.ts",
       "import": "./src/sdl.ts",
       "default": "./src/sdl.ts"
+    }
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "import": "./dist/index.js",
+        "default": "./dist/index.js"
+      },
+      "./web": {
+        "types": "./dist/web.d.ts",
+        "import": "./dist/web.js",
+        "default": "./dist/web.js"
+      },
+      "./sdl": {
+        "types": "./dist/sdl.d.ts",
+        "import": "./dist/sdl.js",
+        "default": "./dist/sdl.js"
+      }
     }
   }
 }

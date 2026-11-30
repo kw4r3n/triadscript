@@ -151,7 +151,7 @@ export function badAssign(n: number, b: boolean): number {
     writeFileSync(
       file,
       `
-import { type Alloc, type Capability } from "@triad/core";
+import { type Alloc, type Capability } from "@kw4r3n/triad-core";
 
 declare function hostAlloc(): Alloc;
 
@@ -231,7 +231,7 @@ export function nestedFnInheritsRt(): void {
     writeFileSync(
       badFile,
       `
-import { type Alloc, type Capability } from "@triad/core";
+import { type Alloc, type Capability } from "@kw4r3n/triad-core";
 
 declare function hostAlloc(): Alloc;
 
@@ -270,7 +270,7 @@ void [direct, exportedCap, boxed, arr, tup, destAlloc, destOk, arrCap, arrNum, s
     writeFileSync(
       okFile,
       `
-import { type Alloc, type Capability } from "@triad/core";
+import { type Alloc, type Capability } from "@kw4r3n/triad-core";
 
 export interface AppLog extends Capability {
   info(msg: string): void;
@@ -302,7 +302,7 @@ export function insideFn(alloc: Alloc): void {
     writeFileSync(
       edgeBad,
       `
-import { type Alloc, type Capability } from "@triad/core";
+import { type Alloc, type Capability } from "@kw4r3n/triad-core";
 declare function hostAlloc(): Alloc;
 export interface AppLog extends Capability { info(msg: string): void; }
 class PrivHolder {
@@ -335,7 +335,7 @@ export default hostAlloc();
     writeFileSync(
       edgeOk,
       `
-import { type Capability } from "@triad/core";
+import { type Capability } from "@kw4r3n/triad-core";
 export interface AppLog extends Capability { info(msg: string): void; }
 declare const env: { ok: number; log: AppLog };
 export const { ok }: { ok: number; log: AppLog } = env;
@@ -488,13 +488,13 @@ export function f(): void {
     );
   });
 
-  test("standalone file outside workspace resolves @triad/core via virtual tsconfig fallback", () => {
+  test("standalone file outside workspace resolves @kw4r3n/triad-core via virtual tsconfig fallback", () => {
     const dir = makeTempDir("triad-standalone-");
     const file = join(dir, "standalone.ts");
     writeFileSync(
       file,
       `
-import { Result, type Capability, requires } from "@triad/core";
+import { Result, type Capability, requires } from "@kw4r3n/triad-core";
 
 export interface Store extends Capability {
   read(id: string): string;
@@ -533,7 +533,7 @@ export function run(store: Store, id: string): Result<string, string> {
     writeFileSync(
       nsOk,
       `
-import * as core from "@triad/core";
+import * as core from "@kw4r3n/triad-core";
 
 export function okNs(x: number): core.f32 {
   "use rt";
@@ -555,7 +555,7 @@ export function okBuiltinMap(m: Map<string, number>): number {
     writeFileSync(
       nsBad,
       `
-import * as core from "@triad/core";
+import * as core from "@kw4r3n/triad-core";
 
 export function badNsCall(): void {
   "use rt";
@@ -577,7 +577,7 @@ export function badNsValue(): unknown {
     writeFileSync(
       bypasses,
       `
-import { type Alloc, type Capability } from "@triad/core";
+import { type Alloc, type Capability } from "@kw4r3n/triad-core";
 declare function hostAlloc(): Alloc;
 
 export interface AppLog extends Capability {
@@ -698,7 +698,7 @@ export function restCapFn(fn: (...logs: AppLog[]) => void): void {
     writeFileSync(
       closureRt,
       `
-import type { Alloc } from "@triad/core";
+import type { Alloc } from "@kw4r3n/triad-core";
 
 export function outerManaged(alloc: Alloc): () => void {
   const localAlloc = alloc;
@@ -718,7 +718,7 @@ export function outerManaged(alloc: Alloc): () => void {
     writeFileSync(
       ambientClosureRt,
       `
-import type { Alloc } from "@triad/core";
+import type { Alloc } from "@kw4r3n/triad-core";
 declare const ambAlloc: Alloc;
 export function rtCapturesAmbient(): void {
   "use rt";
@@ -736,7 +736,7 @@ export function rtCapturesAmbient(): void {
     writeFileSync(
       userMapFile,
       `
-import { type Capability } from "@triad/core";
+import { type Capability } from "@kw4r3n/triad-core";
 
 export interface AppLog extends Capability {
   info(msg: string): void;
@@ -761,7 +761,7 @@ export function badUserMap(m: Map<string, number>): void {
     writeFileSync(
       baseFile,
       `
-import { type Alloc } from "@triad/core";
+import { type Alloc } from "@kw4r3n/triad-core";
 declare function hostAlloc(): Alloc;
 export class BaseWithCap {
   protected readonly alloc: Alloc = hostAlloc();
@@ -773,7 +773,7 @@ export class BaseWithCap {
       fileTopRt,
       `
 "use rt";
-import { type Alloc } from "@triad/core";
+import { type Alloc } from "@kw4r3n/triad-core";
 import { BaseWithCap } from "./base-cap.ts";
 declare function hostAlloc(): Alloc;
 
@@ -1016,7 +1016,7 @@ export function badDeclareNs(): number {
     writeFileSync(
       okFile,
       `
-import { Json } from "@triad/std";
+import { Json } from "@kw4r3n/triad-std";
 
 export function okLocal(): unknown {
   const console = { log(_s: string): void {} };
@@ -1208,7 +1208,7 @@ export function okUserPromise(): void {
     writeFileSync(
       file,
       `
-import { type Capability } from "@triad/core";
+import { type Capability } from "@kw4r3n/triad-core";
 
 interface AppLog extends Capability { info(msg: string): void; }
 interface Ctx { readonly count: number; readonly log: AppLog; }
@@ -1256,7 +1256,7 @@ export function condCap<T>(x: CondCap<T>): void { "use rt"; void x; }
     writeFileSync(
       join(augDir, "aug.d.ts"),
       `
-import { type Alloc } from "@triad/core";
+import { type Alloc } from "@kw4r3n/triad-core";
 declare global {
   interface Map<K, V> {
     readonly __leakedAlloc: Alloc;

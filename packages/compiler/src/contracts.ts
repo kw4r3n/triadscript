@@ -1,5 +1,5 @@
 // Stage 1B contract (requires/ensures/invariant), test(...), and Stage 4A t.forAll(...) checks (E6001-E6004/E2006).
-import type { GenDesc } from "@triad/core/internal";
+import type { GenDesc } from "@kw4r3n/triad-core/internal";
 import {
   CORE_PRIMITIVE_NAMES,
   borrowModeFromTypeNode,
@@ -120,8 +120,8 @@ function extractLeadingRequiresCalls(
   return out;
 }
 
-/** Pre-scans `@triad/core` primitive imports in `sf` and returns a cached resolver for `@triad/core` primitive nodes. */
-// shortcut: cross-file renamed barrel exports of @triad/core primitives are only resolved when imported under a CORE_PRIMITIVE_NAMES name or directly aliased from @triad/core / a relative module.
+/** Pre-scans `@kw4r3n/triad-core` primitive imports in `sf` and returns a cached resolver for `@kw4r3n/triad-core` primitive nodes. */
+// shortcut: cross-file renamed barrel exports of @kw4r3n/triad-core primitives are only resolved when imported under a CORE_PRIMITIVE_NAMES name or directly aliased from @kw4r3n/triad-core / a relative module.
 export function createCorePrimitiveResolver(
   sf: SourceFile,
   ta: TypeAnalyzer,
@@ -139,7 +139,7 @@ export function createCorePrimitiveResolver(
       continue;
     }
     const spec = (imp.moduleSpecifier as ts.StringLiteral).text;
-    if (spec !== "@triad/core" && !spec.startsWith("./") && !spec.startsWith("../")) continue;
+    if (spec !== "@kw4r3n/triad-core" && !spec.startsWith("./") && !spec.startsWith("../")) continue;
     for (const el of (ic.namedBindings as ts.NamedImports).elements) {
       if (el.isTypeOnly) continue;
       const origName = (el.propertyName ?? el.name).text;
@@ -415,7 +415,7 @@ export function runContractChecks(
     }
   }
 
-  // E6001 / E6003: Direct destructuring from `@triad/core` namespace (`const { requires } = core`).
+  // E6001 / E6003: Direct destructuring from `@kw4r3n/triad-core` namespace (`const { requires } = core`).
   // shortcut: dynamic/computed destructuring keys (`const { [k]: r } = core`) are omitted.
   for (const item of coreMemberDestructChecks) {
     const containerType = typeOf(item.containerNode);
@@ -425,7 +425,7 @@ export function runContractChecks(
       emitCoreMemberValueRef(
         kind,
         item.targetNode,
-        "cannot be destructured from '@triad/core' as a first-class value",
+        "cannot be destructured from '@kw4r3n/triad-core' as a first-class value",
       );
     }
   }

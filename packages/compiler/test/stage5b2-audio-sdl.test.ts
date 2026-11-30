@@ -10,8 +10,8 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
-import type { Audio, AudioConfig, AudioStream } from "@triad/audio";
-import { createSdlAudio, type SdlAudioOptions } from "@triad/audio/sdl";
+import type { Audio, AudioConfig, AudioStream } from "@kw4r3n/triad-audio";
+import { createSdlAudio, type SdlAudioOptions } from "@kw4r3n/triad-audio/sdl";
 import {
   Trap,
   trap,
@@ -19,9 +19,9 @@ import {
   type OwnedStruct,
   type RtAudioBox,
   type RtAudioKernel,
-} from "@triad/core";
-import { createHostAlloc, createHostJs } from "@triad/core/internal";
-import { resetSdlCacheForTest } from "@triad/sdl";
+} from "@kw4r3n/triad-core";
+import { createHostAlloc, createHostJs } from "@kw4r3n/triad-core/internal";
+import { resetSdlCacheForTest } from "@kw4r3n/triad-sdl";
 import {
   ALLOC_STATS_SYMBOL,
   BUNDLED_CORE_ENTRY,
@@ -73,10 +73,10 @@ function makePrivateCache(parentDir: string, name = "sdl-cache"): string {
 }
 
 function linkWorkspaceTriadPackages(projDir: string): void {
-  const triadScope = join(projDir, "node_modules", "@triad");
+  const triadScope = join(projDir, "node_modules", "@kw4r3n");
   mkdirSync(triadScope, { recursive: true });
   for (const pkg of ["core", "std", "audio", "sdl"] as const) {
-    symlinkSync(join(REPO_ROOT, "packages", pkg), join(triadScope, pkg), "dir");
+    symlinkSync(join(REPO_ROOT, "packages", pkg), join(triadScope, `triad-${pkg}`), "dir");
   }
 }
 
@@ -186,7 +186,7 @@ afterEach(() => {
   resetSdlCacheForTest();
 });
 
-describe("Stage 5B2-2: @triad/audio/sdl validation, error paths, and Wasm ENOTSUP", () => {
+describe("Stage 5B2-2: @kw4r3n/triad-audio/sdl validation, error paths, and Wasm ENOTSUP", () => {
   test("validates host.js (T003), config (EINVAL), kernel/box contracts, and missing SDL3 (ENOENT)", async () => {
     expectTrapCode(
       () => createSdlAudio(null as unknown as { readonly js: ReturnType<typeof createHostJs> }),
@@ -311,7 +311,7 @@ describe("Stage 5B2-2: @triad/audio/sdl validation, error paths, and Wasm ENOTSU
   type Alloc,
   type Mut,
   type Slice,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 type ToneState = { readonly gains: Vec<f32> };
 
@@ -479,7 +479,7 @@ describe.skipIf(!hasSdl3())("Stage 5B2-2: real SDL3 audio output, GC/UAF safety,
     const dspFile = join(dir, "init_dsp.ts");
     writeFileSync(
       dspFile,
-      `import { OwnedStruct, Vec, f32, rtAudioKernel, usize, type Alloc, type Mut, type Slice } from "@triad/core";
+      `import { OwnedStruct, Vec, f32, rtAudioKernel, usize, type Alloc, type Mut, type Slice } from "@kw4r3n/triad-core";
 type S = { readonly v: Vec<f32> };
 export function makeS(alloc: Alloc): OwnedStruct<S> {
   "use owned";
@@ -568,7 +568,7 @@ export const k = rtAudioKernel(r);
     const entry = join(dir, "audio_app.ts");
     writeFileSync(
       entry,
-      `import { createSdlAudio } from "@triad/audio/sdl";
+      `import { createSdlAudio } from "@kw4r3n/triad-audio/sdl";
 import {
   OwnedStruct,
   Ring,
@@ -582,8 +582,8 @@ import {
   type RingRx,
   type RingTx,
   type Slice,
-} from "@triad/core";
-import { createNodeStd } from "@triad/std/node";
+} from "@kw4r3n/triad-core";
+import { createNodeStd } from "@kw4r3n/triad-std/node";
 
 type SynthState = {
   level: f32;
@@ -758,7 +758,7 @@ export async function main(host: HostCaps): Promise<number> {
     const dspFile = join(dir, "gc_dsp.ts");
     writeFileSync(
       dspFile,
-      `import { OwnedStruct, Vec, f32, rtAudioKernel, usize, type Alloc, type Mut, type Slice } from "@triad/core";
+      `import { OwnedStruct, Vec, f32, rtAudioKernel, usize, type Alloc, type Mut, type Slice } from "@kw4r3n/triad-core";
 
 type GainState = { readonly gains: Vec<f32> };
 
@@ -789,9 +789,9 @@ export const gainKernel = rtAudioKernel(renderGain);
 import assert from "node:assert/strict";
 import { readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
-import { createSdlAudio } from "@triad/audio/sdl";
-import { trap } from "@triad/core";
-import { createHostAlloc, createHostJs } from "@triad/core/internal";
+import { createSdlAudio } from "@kw4r3n/triad-audio/sdl";
+import { trap } from "@kw4r3n/triad-core";
+import { createHostAlloc, createHostJs } from "@kw4r3n/triad-core/internal";
 import { ALLOC_STATS_SYMBOL, RT_KERNEL_SYMBOL } from ${JSON.stringify(join(REPO_ROOT, "packages", "compiler", "src", "index.ts"))};
 
 const req = createRequire(import.meta.url);
@@ -882,7 +882,7 @@ console.log("audio-sdl-gc-stress-ok");
 });
 
 describe("Stage 5B2-2: Browser E4009 rejection, types:[] + exactOptionalPropertyTypes, and capability invariants", () => {
-  test("buildBrowserLibrary rejects @triad/audio/sdl with E4009", async () => {
+  test("buildBrowserLibrary rejects @kw4r3n/triad-audio/sdl with E4009", async () => {
     const dir = makeTempDir("triad-5b2-audio-browser-");
     const outDir = join(dir, "dist");
     writeStrictConfig(dir);
@@ -890,8 +890,8 @@ describe("Stage 5B2-2: Browser E4009 rejection, types:[] + exactOptionalProperty
     const entry = join(dir, "bad_browser.ts");
     writeFileSync(
       entry,
-      `import { createSdlAudio } from "@triad/audio/sdl";
-import type { HostCaps } from "@triad/core";
+      `import { createSdlAudio } from "@kw4r3n/triad-audio/sdl";
+import type { HostCaps } from "@kw4r3n/triad-core";
 
 export function init(host: HostCaps): unknown {
   return createSdlAudio(host);
@@ -948,14 +948,14 @@ console.log(typeof createSdlAudio);`,
     expect(nodeRes.stdout.trim()).toBe("function");
   });
 
-  test("external consumer with types:[] and exactOptionalPropertyTypes:true typechecks @triad/audio/sdl under NodeNext and Bundler, plus Triad capability invariants", () => {
+  test("external consumer with types:[] and exactOptionalPropertyTypes:true typechecks @kw4r3n/triad-audio/sdl under NodeNext and Bundler, plus Triad capability invariants", () => {
     const dir = makeTempDir("triad-5b2-audio-consumer-");
-    const triadScope = join(dir, "node_modules", "@triad");
+    const triadScope = join(dir, "node_modules", "@kw4r3n");
     mkdirSync(triadScope, { recursive: true });
-    symlinkSync(join(REPO_ROOT, "packages", "core"), join(triadScope, "core"), "dir");
-    symlinkSync(join(REPO_ROOT, "packages", "std"), join(triadScope, "std"), "dir");
-    symlinkSync(AUDIO_PKG_DIR, join(triadScope, "audio"), "dir");
-    symlinkSync(SDL_PKG_DIR, join(triadScope, "sdl"), "dir");
+    symlinkSync(join(REPO_ROOT, "packages", "core"), join(triadScope, "triad-core"), "dir");
+    symlinkSync(join(REPO_ROOT, "packages", "std"), join(triadScope, "triad-std"), "dir");
+    symlinkSync(AUDIO_PKG_DIR, join(triadScope, "triad-audio"), "dir");
+    symlinkSync(SDL_PKG_DIR, join(triadScope, "triad-sdl"), "dir");
 
     writeFileSync(
       join(dir, "package.json"),
@@ -1001,10 +1001,10 @@ console.log(typeof createSdlAudio);`,
             module: "ESNext",
             moduleResolution: "Bundler",
             paths: {
-              "@triad/core": [BUNDLED_CORE_ENTRY],
-              "@triad/std": [join(REPO_ROOT, "packages", "std", "src", "index.ts")],
-              "@triad/audio": [join(AUDIO_PKG_DIR, "src", "index.ts")],
-              "@triad/audio/sdl": [join(AUDIO_PKG_DIR, "src", "sdl.d.ts")],
+              "@kw4r3n/triad-core": [BUNDLED_CORE_ENTRY],
+              "@kw4r3n/triad-std": [join(REPO_ROOT, "packages", "std", "src", "index.ts")],
+              "@kw4r3n/triad-audio": [join(AUDIO_PKG_DIR, "src", "index.ts")],
+              "@kw4r3n/triad-audio/sdl": [join(AUDIO_PKG_DIR, "src", "sdl.d.ts")],
             },
           },
           include: ["./consumer.ts"],
@@ -1017,8 +1017,8 @@ console.log(typeof createSdlAudio);`,
 
     writeFileSync(
       join(dir, "consumer.ts"),
-      `import type { Audio, AudioConfig, AudioStream } from "@triad/audio";
-import { createSdlAudio, type SdlAudioOptions } from "@triad/audio/sdl";
+      `import type { Audio, AudioConfig, AudioStream } from "@kw4r3n/triad-audio";
+import { createSdlAudio, type SdlAudioOptions } from "@kw4r3n/triad-audio/sdl";
 import {
   f32,
   rtAudioKernel,
@@ -1028,8 +1028,8 @@ import {
   type Result,
   type Slice,
   type usize,
-} from "@triad/core";
-import type { IoError } from "@triad/std";
+} from "@kw4r3n/triad-core";
+import type { IoError } from "@kw4r3n/triad-std";
 
 function renderGain(gain: f32, out: Mut<Slice<f32>>, frames: usize): void {
   "use rt";
@@ -1069,8 +1069,8 @@ export async function runWithHost(host: HostCaps, cacheDir?: string): Promise<Re
     const okFile = join(dir, "audio_ok.ts");
     writeFileSync(
       okFile,
-      `import { createSdlAudio } from "@triad/audio/sdl";
-import { f32, rtAudioKernel, type HostCaps, type Mut, type Slice, type usize } from "@triad/core";
+      `import { createSdlAudio } from "@kw4r3n/triad-audio/sdl";
+import { f32, rtAudioKernel, type HostCaps, type Mut, type Slice, type usize } from "@kw4r3n/triad-core";
 
 function r(g: f32, out: Mut<Slice<f32>>, frames: usize): void {
   "use rt";
@@ -1094,9 +1094,9 @@ export async function main(host: HostCaps): Promise<number> {
     const capCheckFile = join(dir, "audio_caps.ts");
     writeFileSync(
       capCheckFile,
-      `import type { Audio } from "@triad/audio";
-import { createSdlAudio } from "@triad/audio/sdl";
-import { Result, type Js } from "@triad/core";
+      `import type { Audio } from "@kw4r3n/triad-audio";
+import { createSdlAudio } from "@kw4r3n/triad-audio/sdl";
+import { Result, type Js } from "@kw4r3n/triad-core";
 
 declare const BAD_JS: Js;
 const TOP_AUDIO: Audio = createSdlAudio({ js: BAD_JS });

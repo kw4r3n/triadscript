@@ -66,7 +66,7 @@ export const DEFAULT_LIB_MAPPED_UTILITY_NAMES = new Set([
   "Readonly", "Partial", "Required", "Pick", "Omit", "Record",
 ]);
 
-/** `@triad/core` generic data/FFI interfaces whose structural children are solely their type arguments (prevents polymorphic self-recursion through methods like `ConstPtr<T>.cast<U>()`). */
+/** `@kw4r3n/triad-core` generic data/FFI interfaces whose structural children are solely their type arguments (prevents polymorphic self-recursion through methods like `ConstPtr<T>.cast<U>()`). */
 const CORE_GENERIC_VALUE_TYPES = new Set([
   "Vec",
   "Slice",
@@ -110,7 +110,7 @@ const DATAVIEW_MUTATORS = new Set([
 const ARRAY_BUFFER_MUTATORS = new Set(["resize", "transfer", "transferToFixedLength"]);
 const SHARED_ARRAY_BUFFER_MUTATORS = new Set(["grow"]);
 
-/** Mutating methods on @triad/core native containers (single extensible table for contract purity). */
+/** Mutating methods on @kw4r3n/triad-core native containers (single extensible table for contract purity). */
 const CORE_CONTAINER_MUTATORS = new Map<string, ReadonlySet<string>>([
   ["Slice", new Set(["set", "fill", "copyFrom", "copyFromBytes"])],
   ["Vec", new Set(["set", "fill", "copyFrom", "copyFromBytes", "push", "tryPush", "reserve", "pop", "swapRemove", "extendFromSlice", "extendFromBytes", "clear", "dispose"])],
@@ -431,7 +431,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
       if ((type.flags & TypeFlags.Object) === 0) return false;
       const ownerSym = getOwnerSymbol(type);
       if (ownerSym && isTopLevelCoreExport(host, ownerSym)) {
-        // Vec extends Slice but is Owned, not a bare Slice borrow; @triad/core wrappers are opaque unless Result.
+        // Vec extends Slice but is Owned, not a bare Slice borrow; @kw4r3n/triad-core wrappers are opaque unless Result.
         return false;
       }
       if (opts.walkResultAliasArgs) {
@@ -604,6 +604,22 @@ function createTypeAnalyzer(host: TsProjectHost) {
 
   const MAX_TYPE_WALK_DEPTH = 48;
 
+  const isInaccessibleDtsPrivateProperty = (prop: TsSymbol): boolean => {
+    if (prop.name === "#private" || prop.name.endsWith("@#private")) return true;
+    const decls = prop.declarations;
+    if (decls.length === 0) return false;
+    return decls.every((d) => {
+      if (!/\.d\.[cm]?ts$/i.test(d.path)) return false;
+      const resolved = d.resolve() as {
+        readonly modifiers?: readonly Node[];
+        readonly name?: Node;
+      } | undefined;
+      if (!resolved) return false;
+      if (resolved.name?.kind === SyntaxKind.PrivateIdentifier) return true;
+      return !!resolved.modifiers?.some((m) => m.kind === SyntaxKind.PrivateKeyword);
+    });
+  };
+
   const containsAnyValue = makeCachedTypePredicate((root, seen, cache) => {
     const visit = (type: Type, depth = 0): boolean => {
       if (depth > MAX_TYPE_WALK_DEPTH) return false;
@@ -630,6 +646,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
             includeMapped: false,
             includeSignatures: "return-only",
             defaultLibTypeRefMode: "args-gen-first",
+            skipProperty: isInaccessibleDtsPrivateProperty,
           },
           next,
         );
@@ -733,7 +750,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
     return false;
   };
 
-  /** Cached per-host predicate: true iff `type` is (or contains) `@triad/core` `Result<T, E>`. */
+  /** Cached per-host predicate: true iff `type` is (or contains) `@kw4r3n/triad-core` `Result<T, E>`. */
   const isResultType = makeCachedTypePredicate((root, seen, cache) => {
     const visit = (type: Type, depth = 0): boolean => {
       if (depth > MAX_TYPE_WALK_DEPTH) return false;
@@ -1094,7 +1111,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
 
   const coreNamespacePrimitiveCache = new Map<number, Exclude<TriadCorePrimitive, "panic"> | null>();
 
-  /** Fast cached check for module namespace types exposing `@triad/core` contract/test primitives (0 IPC on non-namespaces). */
+  /** Fast cached check for module namespace types exposing `@kw4r3n/triad-core` contract/test primitives (0 IPC on non-namespaces). */
   const getCoreNamespacePrimitive = (
     type: Type,
   ): Exclude<TriadCorePrimitive, "panic"> | undefined => {

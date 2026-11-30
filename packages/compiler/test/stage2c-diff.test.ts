@@ -21,7 +21,7 @@ import {
   runTestFile,
   type BackendTestRun,
 } from "../src/index.ts";
-import { trap } from "@triad/core";
+import { trap } from "@kw4r3n/triad-core";
 import { safeRealpath } from "../src/ts-host.ts";
 import { CLI_PATH, createTempDirFactory, hasClang, parseNdjson, REPO_ROOT as ROOT, runCli } from "./helpers.ts";
 
@@ -42,7 +42,7 @@ describe("Stage 2C-2: C vs Wasm differential verification (--backend=wasm|both) 
 import {
   Arena, OwnedStruct, Pool, Result, Vec, divTrunc, ensures, f32, f64, i32, i64, invariant, panic, rem, requires, u64, wrapAdd, wrapMul,
   type Alloc, type Arena as ArenaT, type Mut, type Ref, type Slice, type f32 as F32, type f64 as F64, type i32 as I32, type i64 as I64, type u64 as U64, type usize,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 export function idGen<T>(x: T): T {
   "use rt";
@@ -151,7 +151,7 @@ export function arenaRoundTrip(alloc: Alloc, n: usize): I32 {
     writeFileSync(
       mainFile,
       `
-import { f32, i32, i64, test, u64, type Test, type i32 as I32 } from "@triad/core";
+import { f32, i32, i64, test, u64, type Test, type i32 as I32 } from "@kw4r3n/triad-core";
 import {
   addSlices, arenaRoundTrip, arithSuite, bigOps, divIntMin, floatOps, idGen, loopContract,
   makeGraph, panicHere, remIntMin, shiftLeft, sumSlice, tryLookup, ubigOps,
@@ -234,7 +234,7 @@ test("intentionally undisposed handle preserves strict_internal_live === 0 witho
     writeFileSync(
       trapFile,
       `
-import { i32, requires, test, type Test, type i32 as I32 } from "@triad/core";
+import { i32, requires, test, type Test, type i32 as I32 } from "@kw4r3n/triad-core";
 function mustPos(x: I32): I32 {
   "use rt";
   requires(x > 0);
@@ -262,7 +262,7 @@ test("matching uncaught trap", (t: Test) => {
     const topTrapFile = join(dir, "top_trap.ts");
     writeFileSync(
       topTrapFile,
-      `import { i32, requires, test, type Test, type i32 as I32 } from "@triad/core";
+      `import { i32, requires, test, type Test, type i32 as I32 } from "@kw4r3n/triad-core";
 function mustPos(x: I32): I32 {
   "use rt";
   requires(x > 0);
@@ -313,7 +313,7 @@ export function recordRun() { appendFileSync(${JSON.stringify(counterPath)}, "1\
     writeFileSync(join(dir, "bump.d.mts"), "export declare function recordRun(): void;\n");
     writeFileSync(
       managedFile,
-      `import { test, type Test } from "@triad/core";
+      `import { test, type Test } from "@kw4r3n/triad-core";
 import { recordRun } from "./bump.mjs";
 test("pure managed once", (t: Test) => {
   recordRun();
@@ -464,7 +464,7 @@ export function nextRun() {
     writeFileSync(flipDts, "export declare function nextRun(): number;\n");
     writeFileSync(
       mismatchTs,
-      `import { i32, test, type Test, type i32 as I32 } from "@triad/core";
+      `import { i32, test, type Test, type i32 as I32 } from "@kw4r3n/triad-core";
 import { nextRun } from "./flip.mjs";
 
 export function addOne(x: I32): I32 {
@@ -503,7 +503,7 @@ test("simulated divergence", (t: Test) => {
     const tsFile = join(dir, "app.ts");
     writeFileSync(
       tsFile,
-      `import { Vec, i32, test, type Alloc, type Test, type Vec as V, type i32 as I32 } from "@triad/core";
+      `import { Vec, i32, test, type Alloc, type Test, type Vec as V, type i32 as I32 } from "@kw4r3n/triad-core";
 export function make(alloc: Alloc): V<I32> {
   "use owned";
   return Vec.filled<I32>(alloc, 3, 14);
@@ -605,7 +605,7 @@ test("wasm cli ok", (t: Test) => {
     const relGood = relRaw.startsWith(".") ? relRaw : `./${relRaw}`;
     writeFileSync(
       driver,
-      `import { test, type Test } from "@triad/core";
+      `import { test, type Test } from "@kw4r3n/triad-core";
 import { dotWithScratch, formatTag, runWorkflow, type AppLog } from ${JSON.stringify(relGood)};
 
 test("relocated sample/good.ts passes C vs Wasm differential parity", (t: Test) => {
@@ -653,7 +653,7 @@ import {
   type Alloc, type Mut, type Pool as PoolT, type Test,
   type f32 as F32, type f64 as F64, type i8 as I8, type i16 as I16, type i32 as I32, type i64 as I64,
   type u8 as U8, type u16 as U16, type u64 as U64,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 type WeirdRec = {
   readonly a: I8;
@@ -796,21 +796,21 @@ test("Math/Number, i64/u64 sub/div/rem/casts, and i8/i16 shifts match C vs Wasm"
     const entry2 = join(multiDir, "entry2.ts");
     writeFileSync(
       shared,
-      `import { i32, test, type Test, type i32 as I32 } from "@triad/core";
+      `import { i32, test, type Test, type i32 as I32 } from "@kw4r3n/triad-core";
 export function dbl(x: I32): I32 { "use rt"; return x * 2; }
 test("shared strict test", (t: Test) => { t.eq(dbl(i32(5)), 10); });
 `,
     );
     writeFileSync(
       entry1,
-      `import { i32, test, type Test } from "@triad/core";
+      `import { i32, test, type Test } from "@kw4r3n/triad-core";
 import { dbl } from "./shared.ts";
 test("entry1 test", (t: Test) => { t.eq(dbl(i32(3)), 6); });
 `,
     );
     writeFileSync(
       entry2,
-      `import { i32, test, type Test } from "@triad/core";
+      `import { i32, test, type Test } from "@kw4r3n/triad-core";
 import { dbl } from "./shared.ts";
 test("entry2 test", (t: Test) => { t.eq(dbl(i32(4)), 8); });
 `,
@@ -840,7 +840,7 @@ test("entry2 test", (t: Test) => { t.eq(dbl(i32(4)), 8); });
 import {
   Arena, OwnedStruct, Pool, Result, Vec, divTrunc, i32, panic, test,
   type Alloc, type Arena as ArenaT, type Handle, type Mut, type Ref, type Slice, type Test, type i32 as I32, type usize,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 type InnerMut = OwnedStruct<{ v: Vec<I32>; tag: I32 }>;
 type OuterMut = OwnedStruct<{ inner: InnerMut; extra: Vec<I32> }>;
@@ -1206,7 +1206,7 @@ test("Item 11 & 12a: handle for..in enumerability matches C vs Wasm and Result<T
     writeFileSync(
       directFile,
       `
-import { Arena, OwnedStruct, Pool, Result, Vec, panic, type Alloc, type Arena as ArenaT, type i32 as I32 } from "@triad/core";
+import { Arena, OwnedStruct, Pool, Result, Vec, panic, type Alloc, type Arena as ArenaT, type i32 as I32 } from "@kw4r3n/triad-core";
 export function triad_live_allocs(): I32 { "use rt"; return 10; }
 export function triad_live_managed_handles(): I32 { "use rt"; return 20; }
 export function triad_check_slice_overlap(): I32 { "use rt"; return 30; }

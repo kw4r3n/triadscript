@@ -55,7 +55,7 @@ interface FileBoundaryPrologue {
 
 /**
  * Validates file-top directives, C FFI module declarations/imports/re-exports (E7002),
- * and `@triad/core/internal` import/re-export prohibitions (E5003).
+ * and `@kw4r3n/triad-core/internal` import/re-export prohibitions (E5003).
  */
 export function validateFileBoundaryDeclsAndImports(params: {
   readonly sf: SourceFile;
@@ -84,7 +84,7 @@ export function validateFileBoundaryDeclsAndImports(params: {
   const sfDir = dirname(canonFile);
   const installedCoreInternal = safeRealpath(resolveTriadCoreInternalEntry(sfDir));
   const isCoreInternalSpec = (spec: string): boolean => {
-    if (spec === "@triad/core/internal" || spec.startsWith("@triad/core/internal/")) return true;
+    if (spec === "@kw4r3n/triad-core/internal" || spec.startsWith("@kw4r3n/triad-core/internal/")) return true;
     if (spec.startsWith("./") || spec.startsWith("../") || spec.startsWith("/")) {
       const base = resolve(sfDir, spec);
       for (const cand of [...relativeImportCandidates(sfDir, spec), `${base}.js`, `${base}.mjs`]) {
@@ -804,7 +804,7 @@ export function createBoundaryChecker(params: {
       }
     }
 
-    // E5001 / E6001 / E6003 (A1): Forbid bare value references to ambient Math/JSON and @triad/core namespaces
+    // E5001 / E6001 / E6003 (A1): Forbid bare value references to ambient Math/JSON and @kw4r3n/triad-core namespaces
     // outside direct member access (`Math.floor`, `JSON.stringify`, `core.requires(...)`) or plain `const { ... } = ns`.
     const bareCoreErrorNodes = new Set<Node>();
     for (const item of bareNamespaceChecks) {
@@ -832,7 +832,7 @@ export function createBoundaryChecker(params: {
             emitCoreMemberValueRef(
               memberKind,
               item.staticElemParent.ea,
-              "cannot be accessed dynamically on '@triad/core'",
+              "cannot be accessed dynamically on '@kw4r3n/triad-core'",
             );
           }
         } else {
@@ -841,7 +841,7 @@ export function createBoundaryChecker(params: {
             corePrim,
             item.node,
             "cannot be used as a first-class value; access members directly",
-            "'@triad/core' namespace",
+            "'@kw4r3n/triad-core' namespace",
           );
         }
       }
@@ -876,7 +876,7 @@ export function createBoundaryChecker(params: {
     }
 
     // E5001 / E6001 / E6003: Flat destructuring assignments (`({ parse } = obj)`, `for await ({ parse } of asyncJson)`).
-    // shortcut: fn.constructor (Function via prototype property) is not tracked; bare `Math`/`JSON`/`@triad/core` inside nested destructuring is caught by A1.
+    // shortcut: fn.constructor (Function via prototype property) is not tracked; bare `Math`/`JSON`/`@kw4r3n/triad-core` inside nested destructuring is caught by A1.
     const checkDestructAssignAmbient = (lhsNode: Node, rhsType: Type | undefined): void => {
       if (!rhsType) return;
       const inner = unwrapParens(lhsNode);
@@ -896,7 +896,7 @@ export function createBoundaryChecker(params: {
           emitCoreMemberValueRef(
             coreKind,
             prop,
-            "cannot be destructured from '@triad/core' as a first-class value",
+            "cannot be destructured from '@kw4r3n/triad-core' as a first-class value",
           )
         ) {
           continue;

@@ -324,7 +324,7 @@ export function resolveCompilerSiblingEntry(baseName: string): string {
   );
 }
 
-/** Bundles a compiler sibling module (e.g. `spawn-node`) into `tmpDir` with `@triad/core` mapped externally. */
+/** Bundles a compiler sibling module (e.g. `spawn-node`) into `tmpDir` with `@kw4r3n/triad-core` mapped externally. */
 export async function bundleTempCoreSibling(
   siblingBaseName: string,
   outFileName: string,
@@ -345,8 +345,8 @@ export async function bundleTempCoreSibling(
       {
         name: "triad-temp-core-external",
         setup(pluginBuild) {
-          pluginBuild.onResolve({ filter: /^@triad\/core$/ }, () => ({ path: coreUrl, external: true }));
-          pluginBuild.onResolve({ filter: /^@triad\/core\/internal$/ }, () => ({
+          pluginBuild.onResolve({ filter: /^@kw4r3n\/triad-core$/ }, () => ({ path: coreUrl, external: true }));
+          pluginBuild.onResolve({ filter: /^@kw4r3n\/triad-core\/internal$/ }, () => ({
             path: coreInternalUrl,
             external: true,
           }));
@@ -368,8 +368,8 @@ export interface TempTriadModuleResolver {
 }
 
 /**
- * Creates a per-`tmpDir` cached transpiler/resolver for managed `@triad/*` `.ts` entries.
- * `@triad/std` and `@triad/std/node` are resolved and transpiled lazily on first access.
+ * Creates a per-`tmpDir` cached transpiler/resolver for managed `@kw4r3n/triad-*` `.ts` entries.
+ * `@kw4r3n/triad-std` and `@kw4r3n/triad-std/node` are resolved and transpiled lazily on first access.
  */
 export function createTempTriadModuleResolver(params: {
   readonly tmpDir: string;
@@ -410,7 +410,7 @@ export function createTempTriadModuleResolver(params: {
     }
     const stdEntry = safeRealpath(resolveTriadStdEntry(baseDir));
     resolvedStdUrl = existsSync(stdEntry)
-      ? resolveEntryUrl(stdEntry, "@triad/std", "__triad_std.mjs")
+      ? resolveEntryUrl(stdEntry, "@kw4r3n/triad-std", "__triad_std.mjs")
       : pathToFileURL(stdEntry).href;
     cache.set(stdEntry, resolvedStdUrl);
     return resolvedStdUrl;
@@ -424,7 +424,7 @@ export function createTempTriadModuleResolver(params: {
     }
     const stdNodeEntry = safeRealpath(resolveTriadStdNodeEntry(baseDir));
     resolvedStdNodeUrl = existsSync(stdNodeEntry)
-      ? resolveEntryUrl(stdNodeEntry, "@triad/std/node", "__triad_std_node.mjs")
+      ? resolveEntryUrl(stdNodeEntry, "@kw4r3n/triad-std/node", "__triad_std_node.mjs")
       : pathToFileURL(stdNodeEntry).href;
     cache.set(stdNodeEntry, resolvedStdNodeUrl);
     return resolvedStdNodeUrl;
@@ -472,16 +472,16 @@ export function createTempTriadModuleResolver(params: {
     const mappedTriadSpecs = new Map<string, string>();
     for (const outMeta of Object.values(built.metafile.outputs)) {
       for (const imp of outMeta.imports) {
-        if (!imp.external || !imp.path.startsWith("@triad/") || mappedTriadSpecs.has(imp.path)) {
+        if (!imp.external || !imp.path.startsWith("@kw4r3n/triad-") || mappedTriadSpecs.has(imp.path)) {
           continue;
         }
-        if (imp.path === "@triad/core") {
+        if (imp.path === "@kw4r3n/triad-core") {
           mappedTriadSpecs.set(imp.path, coreUrl);
-        } else if (imp.path === "@triad/core/internal") {
+        } else if (imp.path === "@kw4r3n/triad-core/internal") {
           mappedTriadSpecs.set(imp.path, coreInternalUrl);
-        } else if (imp.path === "@triad/std") {
+        } else if (imp.path === "@kw4r3n/triad-std") {
           mappedTriadSpecs.set(imp.path, getStdUrl());
-        } else if (imp.path === "@triad/std/node") {
+        } else if (imp.path === "@kw4r3n/triad-std/node") {
           mappedTriadSpecs.set(imp.path, getStdNodeUrl());
         } else {
           const depEntry = resolveExternalPackageEntry(imp.path, canonDir, "runtime");
@@ -531,7 +531,7 @@ export function createTempTriadModuleResolver(params: {
   };
 }
 
-/** Stages `@triad/core`, `@triad/core/internal`, and lazy `@triad/std*` entry URLs for temporary worker execution. */
+/** Stages `@kw4r3n/triad-core`, `@kw4r3n/triad-core/internal`, and lazy `@kw4r3n/triad-std*` entry URLs for temporary worker execution. */
 export function prepareTempCoreModules(
   baseDir: string,
   tmpDir: string,

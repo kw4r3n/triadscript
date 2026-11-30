@@ -8,7 +8,7 @@ import {
   asTrap,
   createFakeSpawn,
   trap,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 import {
   PACK_HANDLE_SYMBOL,
   RECLAIM_RING_TOKEN_SYMBOL,
@@ -19,7 +19,7 @@ import {
   registerIsolateEntry,
   unregisterActiveNativeInstance,
   type MessagePortLike,
-} from "@triad/core/internal";
+} from "@kw4r3n/triad-core/internal";
 import {
   LIVE_ALLOCS_SYMBOL,
   TRAP_BUS_PTR_SYMBOL,
@@ -61,14 +61,14 @@ function makeTempDir(prefix = "triad-boost-v2-"): string {
 function writeProjectConfig(dir: string): string {
   return writeStrictConfig(dir, {
     paths: {
-      "@triad/core": [CORE_INDEX],
-      "@triad/core/internal": [CORE_INTERNAL],
+      "@kw4r3n/triad-core": [CORE_INDEX],
+      "@kw4r3n/triad-core/internal": [CORE_INTERNAL],
     },
   });
 }
 
 describe("Boost v2 regressions (H1-H11, M1-M8, L1-L6)", () => {
-  test("H1: @triad/core/internal separation & E5003 capability minting/forgery + Spawn.isolateWithAlloc", async () => {
+  test("H1: @kw4r3n/triad-core/internal separation & E5003 capability minting/forgery + Spawn.isolateWithAlloc", async () => {
     const dir = makeTempDir("triad-h1-");
     try {
       const cfg = writeProjectConfig(dir);
@@ -76,8 +76,8 @@ describe("Boost v2 regressions (H1-H11, M1-M8, L1-L6)", () => {
       writeFileSync(
         badFile,
         `
-import { createFakeSpawn, test, type Alloc, type Capability, type Ffi, type Spawn } from "@triad/core";
-import { createHostAlloc } from "@triad/core/internal";
+import { createFakeSpawn, test, type Alloc, type Capability, type Ffi, type Spawn } from "@kw4r3n/triad-core";
+import { createHostAlloc } from "@kw4r3n/triad-core/internal";
 
 export interface MyLog extends Capability {
   readonly __myLog: true;
@@ -100,7 +100,7 @@ class ForgedAllocClass {
 void ForgedAllocClass;
 
 export function dynamicImportInternal(): Promise<unknown> {
-  return import("@triad/core/internal");
+  return import("@kw4r3n/triad-core/internal");
 }
 
 test("test block allows fake custom capability and createFakeSpawn but blocks host capability forgery", (t) => {
@@ -132,7 +132,7 @@ test("test block allows fake custom capability and createFakeSpawn but blocks ho
       writeFileSync(
         okFile,
         `
-import { Vec, i32, test, type Alloc, type Capability, type Port, type Test, type i32 as I32 } from "@triad/core";
+import { Vec, i32, test, type Alloc, type Capability, type Port, type Test, type i32 as I32 } from "@kw4r3n/triad-core";
 
 export interface AppLog extends Capability {
   readonly __appLog: true;
@@ -182,7 +182,7 @@ test("t.alloc(), custom fake capability, and isolateWithAlloc work cleanly", asy
       writeFileSync(
         h2File,
         `
-import { type Mut, type Ref, type RtAudioBox, type Vec, type i32 } from "@triad/core";
+import { type Mut, type Ref, type RtAudioBox, type Vec, type i32 } from "@kw4r3n/triad-core";
 
 function noop(): void {}
 
@@ -222,7 +222,7 @@ export function badH2(
       writeFileSync(
         h4File,
         `
-import { Resource, Vec, test, type Alloc, type Test, type i32 } from "@triad/core";
+import { Resource, Vec, test, type Alloc, type Test, type i32 } from "@kw4r3n/triad-core";
 
 function makeVec(alloc: Alloc): Vec<i32> {
   "use owned";
@@ -259,7 +259,7 @@ test("sync-exempt t.traps may use outer using Resource", (t: Test) => {
       writeFileSync(
         h8File,
         `
-import { Vec, type Alloc, type Mut, type Ref, type i32 } from "@triad/core";
+import { Vec, type Alloc, type Mut, type Ref, type i32 } from "@kw4r3n/triad-core";
 
 function makeVec(alloc: Alloc): Vec<i32> {
   "use owned";
@@ -290,7 +290,7 @@ export function* okGen(n: number): Generator<number> {
       writeFileSync(
         h9File,
         `
-import { type Mut, type Ref, type Slice, type i32 } from "@triad/core";
+import { type Mut, type Ref, type Slice, type i32 } from "@kw4r3n/triad-core";
 
 export function badBareSlice(s: Slice<i32>): i32 {
   return s.get(0);
@@ -314,7 +314,7 @@ export const okContextualMut: (s: Mut<Slice<i32>>) => void = (s) => { s.set(0, 1
       writeFileSync(
         h11File,
         `
-import { OwnedStruct, Resource, Vec, type Alloc, type Mut, type Ref, type i32 } from "@triad/core";
+import { OwnedStruct, Resource, Vec, type Alloc, type Mut, type Ref, type i32 } from "@kw4r3n/triad-core";
 
 type Inner = OwnedStruct<{ v1: Vec<i32>; v2: Vec<i32> }>;
 type Outer = OwnedStruct<{ inner: Inner }>;
@@ -381,7 +381,7 @@ export function badH11(alloc: Alloc, cond: boolean): void {
       writeFileSync(
         m3l2File,
         `
-import { type Port, type Spawn, type i32 } from "@triad/core";
+import { type Port, type Spawn, type i32 } from "@kw4r3n/triad-core";
 
 export default async function (port: Port<i32, i32>): Promise<void> {
   port.send(1 as i32);
@@ -428,7 +428,7 @@ export function badSpawnCalls(sp: Spawn, fns: (() => void)[]): void {
       writeFileSync(
         h3File,
         `
-import { type Mut, type OwnedStruct, type Ref, type Vec, type i32, type usize } from "@triad/core";
+import { type Mut, type OwnedStruct, type Ref, type Vec, type i32, type usize } from "@kw4r3n/triad-core";
 
 export function badStrictCondBorrow(
   cond: boolean,
@@ -504,7 +504,7 @@ export function badStrictCondBorrow(
       writeFileSync(
         defsFile,
         `
-import { type CHandle, type Ptr, type i32 } from "@triad/core";
+import { type CHandle, type Ptr, type i32 } from "@kw4r3n/triad-core";
 
 export function ignoreUnsafe<T>(_x: T | undefined): i32 {
   "use owned";
@@ -595,7 +595,7 @@ export function badNsRefs(): void {
       writeFileSync(
         rtB,
         `
-import { Resource, cfn, type Ptr, type i32 } from "@triad/core";
+import { Resource, cfn, type Ptr, type i32 } from "@kw4r3n/triad-core";
 import { entryRes, entryCfn } from "./rt-a.ts";
 
 export function extResHelper(p: Ptr<i32>): void {
@@ -618,7 +618,7 @@ export function extCfnHelper(x: i32): i32 {
       writeFileSync(
         rtA,
         `
-import { type Ptr, type i32 } from "@triad/core";
+import { type Ptr, type i32 } from "@kw4r3n/triad-core";
 import { extResHelper, extCfnHelper } from "./rt-b.ts";
 
 export function entryRes(p: Ptr<i32>): void {
@@ -645,7 +645,7 @@ export function entryCfn(x: i32): i32 {
         cdeclFile,
         `
 declare module "c:m5pkg:m5.h" {
-  import type { CStruct, Ffi, Ptr, i32 } from "@triad/core";
+  import type { CStruct, Ffi, Ptr, i32 } from "@kw4r3n/triad-core";
 
   // Forward-declared dependent structs before invalid target
   export type DepOnBad = CStruct<{ b: BadStruct }>;
@@ -704,7 +704,7 @@ declare module "c:m5pkg:m5.h" {
       writeFileSync(
         file,
         `
-import { type Port, type RingTx, type Spawn, type i32 } from "@triad/core";
+import { type Port, type RingTx, type Spawn, type i32 } from "@kw4r3n/triad-core";
 
 interface EmptyIface {}
 
@@ -770,7 +770,7 @@ export function detGeneric<T extends i32>(x: T): i32 {
       writeFileSync(
         file,
         `
-import { OwnedStruct, Vec, f64, i32, test, type Alloc, type OwnedStruct as OS, type Ref, type Test, type f64 as F64, type i32 as I32 } from "@triad/core";
+import { OwnedStruct, Vec, f64, i32, test, type Alloc, type OwnedStruct as OS, type Ref, type Test, type f64 as F64, type i32 as I32 } from "@kw4r3n/triad-core";
 
 type Chunk8 = {
   readonly a0: F64; readonly a1: F64; readonly a2: F64; readonly a3: F64;
@@ -841,7 +841,7 @@ test("Wasm shadow stack redzone traps T006 before call_depth limit, drops all ow
       writeFileSync(
         bothFile,
         `
-import { Vec, i32, test, type Alloc, type Test, type i32 as I32 } from "@triad/core";
+import { Vec, i32, test, type Alloc, type Test, type i32 as I32 } from "@kw4r3n/triad-core";
 
 export function deepOwned(alloc: Alloc, n: I32): I32 {
   "use owned";
@@ -882,7 +882,7 @@ test("deep recursion traps T006 with 0 leaks and recovery in both C and Wasm", (
       writeFileSync(
         file,
         `
-import { Pool, Ring, type Alloc, type Pool as PoolT, type RingPair, type RingTx, type i32 } from "@triad/core";
+import { Pool, Ring, type Alloc, type Pool as PoolT, type RingPair, type RingTx, type i32 } from "@kw4r3n/triad-core";
 
 export function makePool(alloc: Alloc): PoolT<i32> {
   "use owned";
@@ -1087,7 +1087,7 @@ export function delayReject(ms: number): Promise<void>;\n`,
       writeFileSync(
         entry,
         `
-import { Ring, Vec, i32, type Alloc, type Port, type RingPair, type RingRx, type RingTx, type Spawn, type i32 as I32 } from "@triad/core";
+import { Ring, Vec, i32, type Alloc, type Port, type RingPair, type RingRx, type RingTx, type Spawn, type i32 as I32 } from "@kw4r3n/triad-core";
 import { delay } from "./delay.mjs";
 
 function makeFilled(alloc: Alloc, val: I32): Vec<I32> {
@@ -1390,7 +1390,7 @@ export function makeTxAndSpawn(alloc: Alloc, sp: Spawn, onReady: (tx: RingTx<I32
       writeFileSync(
         ringFile,
         `
-import { Ring, type Alloc, type RingPair, type i32 } from "@triad/core";
+import { Ring, type Alloc, type RingPair, type i32 } from "@kw4r3n/triad-core";
 export function makeTinyRing(alloc: Alloc): RingPair<i32> {
   "use owned";
   return Ring.create<i32>(alloc, 1);
@@ -1455,8 +1455,8 @@ export function makeTinyRing(alloc: Alloc): RingPair<i32> {
 
     // L6: bounded showVal output for huge Uint8Array / ArrayBuffer + explain T015 + unsigned containerIdBase
     expect(explainCode("T015")?.code).toBe("T015");
-    const { runTests, clearTests } = await import("@triad/core/internal");
-    const { test: regTest } = await import("@triad/core");
+    const { runTests, clearTests } = await import("@kw4r3n/triad-core/internal");
+    const { test: regTest } = await import("@kw4r3n/triad-core");
     clearTests();
     regTest("huge buffer preview is bounded", (t) => {
       const huge = new Uint8Array(100_000);
@@ -1514,7 +1514,7 @@ export function makeTinyRing(alloc: Alloc): RingPair<i32> {
           join(dir, "m7.c.d.ts"),
           `
 declare module "c:m7pkg:m7hdr.h" {
-  import type { Ffi, i32 } from "@triad/core";
+  import type { Ffi, i32 } from "@kw4r3n/triad-core";
   export const M7_VAL: i32;
   export function m7_fn(ffi: Ffi, x: i32): i32;
 }
@@ -1526,7 +1526,7 @@ declare module "c:m7pkg:m7hdr.h" {
           srcFile,
           `
 import { M7_VAL, m7_fn } from "c:m7pkg:m7hdr.h";
-import { type Ffi, type i32 } from "@triad/core";
+import { type Ffi, type i32 } from "@kw4r3n/triad-core";
 export function callM7(ffi: Ffi, x: i32): i32 {
   "use owned";
   "use unsafe";
@@ -1570,7 +1570,7 @@ export function callM7(ffi: Ffi, x: i32): i32 {
       writeFileSync(
         m8File,
         `
-import { test, type Ffi, type Test } from "@triad/core";
+import { test, type Ffi, type Test } from "@kw4r3n/triad-core";
 
 test("bracket and destructured ffi accesses", (t: Test) => {
   const f1 = t["ffi"]();
@@ -1612,12 +1612,12 @@ test("param destructured ffi", ({ ffi }: Test) => {
       writeFileSync(
         h1DirectFile,
         `
-import * as core from "@triad/core";
+import * as core from "@kw4r3n/triad-core";
 
 export function badH1Direct(): unknown {
   const s1 = core.createFakeSpawn();
   const o = { ["__triadAlloc"]: true };
-  const modP: Promise<unknown> = import("@triad/core/internal");
+  const modP: Promise<unknown> = import("@kw4r3n/triad-core/internal");
   return [s1, o, modP];
 }
 `,
@@ -1635,7 +1635,7 @@ export function badH1Direct(): unknown {
       writeFileSync(
         mngFile,
         `
-import { Resource, Vec, i32, usize, type Alloc, type Mut, type Ref, type Slice, type Vec as V, type i32 as I32 } from "@triad/core";
+import { Resource, Vec, i32, usize, type Alloc, type Mut, type Ref, type Slice, type Vec as V, type i32 as I32 } from "@kw4r3n/triad-core";
 
 function mkVec(a: Alloc): V<I32> {
   "use owned";
@@ -1717,7 +1717,7 @@ export function badDotCallAliasing(a: Alloc): void {
       writeFileSync(
         h3SatFile,
         `
-import { type Mut, type Ref, type Slice, type Vec, type i32 } from "@triad/core";
+import { type Mut, type Ref, type Slice, type Vec, type i32 } from "@kw4r3n/triad-core";
 
 function take2(a: Mut<Slice<i32>>, b: Ref<Vec<i32>>): void {
   "use owned";
@@ -1750,7 +1750,7 @@ export function badH3Sat(
       writeFileSync(
         h7RtFile,
         `
-import { i32, type i32 as I32 } from "@triad/core";
+import { i32, type i32 as I32 } from "@kw4r3n/triad-core";
 export function secretRtUnsafe(x: I32): I32 {
   "use rt";
   "use unsafe";
@@ -1806,7 +1806,7 @@ export function failAfter(ms: number): Promise<void>;\n`,
       writeFileSync(
         brEntry,
         `
-import { Resource, Ring, Vec, i32, type Alloc, type Port, type RingPair, type RingRx, type RingTx, type Spawn, type Vec as V, type i32 as I32 } from "@triad/core";
+import { Resource, Ring, Vec, i32, type Alloc, type Port, type RingPair, type RingRx, type RingTx, type Spawn, type Vec as V, type i32 as I32 } from "@kw4r3n/triad-core";
 import { delay, failAfter } from "./ext.mjs";
 
 function makeV(alloc: Alloc, val: I32): V<I32> {

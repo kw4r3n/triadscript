@@ -1,5 +1,5 @@
-// Minimal @triad/core types and public runtime helpers for TriadScript v0.
-// Host/compiler/runtime internals live in `@triad/core/internal`.
+// Minimal @kw4r3n/triad-core types and public runtime helpers for TriadScript v0.
+// Host/compiler/runtime internals live in `@kw4r3n/triad-core/internal`.
 import {
   checkedBigInt,
   checkedInt,

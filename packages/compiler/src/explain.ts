@@ -50,7 +50,7 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     "P1",
     "Type assertion ('as' / '<T>') is not allowed",
     "Unchecked TypeScript type assertions ('as T' and '<T>expr') bypass static type soundness ('as const' is allowed).",
-    "Use type narrowing, validated parsers (e.g. Json.parse from @triad/std), numeric helpers (i32/f32/i64), or 'as const' for literal readonly inference.",
+    "Use type narrowing, validated parsers (e.g. Json.parse from @kw4r3n/triad-std), numeric helpers (i32/f32/i64), or 'as const' for literal readonly inference.",
     {
       as: "Remove 'as T' and narrow via control flow, type predicates, or validated constructors ('as const' is allowed).",
       "angle-bracket": "Remove '<T>expr' and use type narrowing or explicit type annotations.",
@@ -347,7 +347,7 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     "P2",
     "Ambient or non-deterministic global used",
     "Direct value-position access to ambient/non-deterministic globals (e.g. console, Date, Math.random, JSON.parse, fetch, process) bypasses explicit capability passing.",
-    "Pass explicit Capability parameters (or use validated APIs such as Json.parse from @triad/std).",
+    "Pass explicit Capability parameters (or use validated APIs such as Json.parse from @kw4r3n/triad-std).",
   ),
   e(
     "E5002",
@@ -365,10 +365,10 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     "E5003",
     "P2",
     "Unauthorized Capability forgery or internal runtime import",
-    "User code cannot mint host capabilities directly, forge internal '__triad*' capability/handle marker properties, or import '@triad/core/internal'.",
+    "User code cannot mint host capabilities directly, forge internal '__triad*' capability/handle marker properties, or import '@kw4r3n/triad-core/internal'.",
     "Receive capabilities explicitly as function parameters from the host, or use 't.alloc()' / 't.ffi()' / 't.spawn()' / 'createFakeSpawn()' inside top-level 'test(...)' blocks.",
     {
-      "internal-import": "Remove '@triad/core/internal' imports from user code; only host harnesses and compiler-generated glue may import internal runtime APIs.",
+      "internal-import": "Remove '@kw4r3n/triad-core/internal' imports from user code; only host harnesses and compiler-generated glue may import internal runtime APIs.",
       "capability-mint": "Do not call host capability minters ('createHostAlloc', 'createHostFfi') in user code, or 'createFakeSpawn' outside top-level 'test(...)'; accept capabilities as parameters or use 't.alloc()' / 't.spawn()' in tests.",
       "capability-forge": "Do not define '__triadCapability' (outside top-level 'test(...)') or built-in '__triad*' capability/handle marker properties on object literals, classes, or via property mutation.",
     },
@@ -441,7 +441,7 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     "P1",
     "Invalid 'c:' ambient module declaration or import/export",
     "Ambient 'declare module \"c:<pkg>:<header>\"' is only allowed in '*.c.d.ts' files without top-level import/export, cannot be placed in regular '.ts' files, cannot have duplicate symbol names within the same spec, and 'c:...' symbols cannot be re-exported or namespace/default-imported.",
-    "Define 'declare module \"c:<pkg>:<header>\"' in an ambient '*.c.d.ts' file (putting 'import type { ... } from \"@triad/core\"' inside the module block), and use named imports in '.ts' files without re-exporting them.",
+    "Define 'declare module \"c:<pkg>:<header>\"' in an ambient '*.c.d.ts' file (putting 'import type { ... } from \"@kw4r3n/triad-core\"' inside the module block), and use named imports in '.ts' files without re-exporting them.",
   ),
   e(
     "E7003",

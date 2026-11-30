@@ -2,8 +2,8 @@
 // 1. Safe C vs Wasm differential BFS + random MBT (proves LIFO order via tight alloc-budget probes,
 //    first-trap-wins, conditional take(), ensures T005, nested callee unwind, call_depth T006, 0 leaks).
 // 2. Exact ordered global LIFO trace log BFS + random MBT on C Node-API (+ exported model for ASan replay).
-import { trap, type RingPair, type RingRx, type RingTx, type TrapCode, type Vec } from "@triad/core";
-import { createHostAlloc } from "@triad/core/internal";
+import { trap, type RingPair, type RingRx, type RingTx, type TrapCode, type Vec } from "@kw4r3n/triad-core";
+import { createHostAlloc } from "@kw4r3n/triad-core/internal";
 import {
   ALLOC_STATS_SYMBOL,
   CONSUME_OWNED_STRUCT_SYMBOL,

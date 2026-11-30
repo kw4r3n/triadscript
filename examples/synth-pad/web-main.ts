@@ -1,8 +1,8 @@
-import { createWebAudio, type WebAudioOptions } from "@triad/audio/web";
-import type { HostCaps, Result } from "@triad/core";
-import { createWebDisplay, type WebDisplayOptions } from "@triad/display/web";
-import type { IoError } from "@triad/std";
-import { createBrowserStd } from "@triad/std/browser";
+import { createWebAudio, type WebAudioOptions } from "@kw4r3n/triad-audio/web";
+import type { HostCaps, Result } from "@kw4r3n/triad-core";
+import { createWebDisplay, type WebDisplayOptions } from "@kw4r3n/triad-display/web";
+import type { IoError } from "@kw4r3n/triad-std";
+import { createBrowserStd } from "@kw4r3n/triad-std/browser";
 import { runSynthPad, type SynthPadOptions, type SynthPadSummary } from "./core.ts";
 
 export interface StartSynthPadOptions {

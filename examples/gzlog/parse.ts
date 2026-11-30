@@ -6,7 +6,7 @@ import {
   usize,
   type Ref,
   type Slice,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 export type LogStats = {
   readonly totalBytes: usize;

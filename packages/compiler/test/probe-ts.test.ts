@@ -77,7 +77,7 @@ function adaptProbeTs(src: string): string {
     i = k;
   }
 
-  const header = `import { type Capability } from "@triad/core";\ninterface ProbeLog extends Capability {\n  info(msg: string): void;\n}\n`;
+  const header = `import { type Capability } from "@kw4r3n/triad-core";\ninterface ProbeLog extends Capability {\n  info(msg: string): void;\n}\n`;
   return (
     header +
     out

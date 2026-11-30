@@ -1,4 +1,4 @@
-import { Result } from "@triad/core";
+import { Result } from "@kw4r3n/triad-core";
 import {
   Json,
   Url,
@@ -7,7 +7,7 @@ import {
   type HttpHeaders,
   type HttpResponseInit,
   type IncomingHttpRequest,
-} from "@triad/std";
+} from "@kw4r3n/triad-std";
 
 export type SynthWaveform = "sine" | "triangle";
 

@@ -1,7 +1,7 @@
-import type { Audio } from "@triad/audio";
-import { Result, f64, usize, type Alloc } from "@triad/core";
-import type { Display } from "@triad/display";
-import type { IoError, Log } from "@triad/std";
+import type { Audio } from "@kw4r3n/triad-audio";
+import { Result, f64, usize, type Alloc } from "@kw4r3n/triad-core";
+import type { Display } from "@kw4r3n/triad-display";
+import type { IoError, Log } from "@kw4r3n/triad-std";
 import {
   allocRgbaBuffer,
   createSynthPadBundle,

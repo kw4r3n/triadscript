@@ -65,13 +65,13 @@ export interface EmitManagedOptions {
   readonly includeTests?: boolean;
   /** File path string embedded in runtime `Pos` and `test(..., file)` metadata. */
   readonly displayFile?: string;
-  /** Module specifier/URL for `@triad/core` (defaults to project `node_modules/@triad/core` or bundled fallback). */
+  /** Module specifier/URL for `@kw4r3n/triad-core` (defaults to project `node_modules/@kw4r3n/triad-core` or bundled fallback). */
   readonly coreSpecifier?: string;
-  /** Module specifier/URL for `@triad/core/internal` (defaults to project `node_modules/@triad/core/internal` or bundled fallback). */
+  /** Module specifier/URL for `@kw4r3n/triad-core/internal` (defaults to project `node_modules/@kw4r3n/triad-core/internal` or bundled fallback). */
   readonly coreInternalSpecifier?: string;
-  /** Module specifier/URL for `@triad/std` (defaults to project `node_modules/@triad/std` or bundled fallback). */
+  /** Module specifier/URL for `@kw4r3n/triad-std` (defaults to project `node_modules/@kw4r3n/triad-std` or bundled fallback). */
   readonly stdSpecifier?: string;
-  /** Module specifier/URL for `@triad/std/node` (defaults to project `node_modules/@triad/std/node` or bundled fallback). */
+  /** Module specifier/URL for `@kw4r3n/triad-std/node` (defaults to project `node_modules/@kw4r3n/triad-std/node` or bundled fallback). */
   readonly stdNodeSpecifier?: string;
   /** Optional hook to rewrite import/export module specifiers. */
   readonly resolveImport?: (specifier: string, fromFile: string) => string | undefined;
@@ -684,11 +684,11 @@ export function emitManagedJs(
       if (custom !== raw) specifierRewrites.set(lit, custom);
       return;
     }
-    if (raw === "@triad/core") {
+    if (raw === "@kw4r3n/triad-core") {
       specifierRewrites.set(lit, coreSpecifier);
-    } else if (raw === "@triad/std") {
+    } else if (raw === "@kw4r3n/triad-std") {
       specifierRewrites.set(lit, stdSpecifier);
-    } else if (raw === "@triad/std/node") {
+    } else if (raw === "@kw4r3n/triad-std/node") {
       specifierRewrites.set(lit, stdNodeSpecifier);
     }
   };
@@ -1178,7 +1178,7 @@ export function emitManagedJs(
     ts.CallExpression,
     {
       readonly fnExpr: ts.ArrowFunction | ts.FunctionExpression;
-      readonly descs: readonly import("@triad/core/internal").GenDesc[];
+      readonly descs: readonly import("@kw4r3n/triad-core/internal").GenDesc[];
       readonly leadingRequires: readonly ts.CallExpression[];
     }
   >();

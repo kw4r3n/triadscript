@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
-import { f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, usize } from "@triad/core";
+import { f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, usize } from "@kw4r3n/triad-core";
 import {
   checkFile as rawCheckFile,
   clearHeaderCheckCache,
@@ -18,7 +18,7 @@ const queryFile: typeof rawQueryFile = (file, opts) =>
   rawQueryFile(file, { session: getSession(), ...opts });
 const TSC_BIN = join(REPO_ROOT, "node_modules/.bin/tsc");
 
-describe("Stage 2A-1: @triad/core surface, E7003 Disposable, explain, and contract mutators", () => {
+describe("Stage 2A-1: @kw4r3n/triad-core surface, E7003 Disposable, explain, and contract mutators", () => {
   test("numeric conversion helpers check range & integrality (T003) for integers and round-to-nearest-even without trapping for floats", () => {
     const expectT003 = (fn: () => unknown): void => {
       expectTrapCode(fn, "T003");
@@ -159,7 +159,7 @@ describe("Stage 2A-1: @triad/core surface, E7003 Disposable, explain, and contra
     writeFileSync(
       file,
       `
-import { requires, type Mut, type Slice, type Vec, type f32 } from "@triad/core";
+import { requires, type Mut, type Slice, type Vec, type f32 } from "@kw4r3n/triad-core";
 
 export function badSliceFill(s: Mut<Slice<f32>>): void {
   requires((s.fill(0), true));
@@ -178,10 +178,10 @@ export function badVecDispose(v: Vec<f32>): void {
     expect(e6002.map((d) => d.data?.method)).toEqual(["fill", "fill", "dispose"]);
   });
 
-  test("stock tsc --noEmit accepts all Stage 2 @triad/core containers, OwnedStruct, Disposable/using, and numeric primitives with 0 errors", () => {
+  test("stock tsc --noEmit accepts all Stage 2 @kw4r3n/triad-core containers, OwnedStruct, Disposable/using, and numeric primitives with 0 errors", () => {
     const dir = makeTempDir("triad-tsc-compat-");
     const cfg = writeStrictConfig(dir, {
-      paths: { "@triad/core": [join(REPO_ROOT, "packages/core/src/index.ts")] },
+      paths: { "@kw4r3n/triad-core": [join(REPO_ROOT, "packages/core/src/index.ts")] },
     });
     const file = join(dir, "full-core.ts");
     writeFileSync(
@@ -218,7 +218,7 @@ import {
   type Mut,
   type Ref,
   type Slice,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 interface State {
   count: i32;
@@ -325,7 +325,7 @@ describe("Stage 2A-1: strict/rt numeric width, operators, literals, and Math/Num
     writeFileSync(
       file,
       `
-import { divTrunc, wrapAdd, type f32, type f64, type i8, type i32, type i64, type u8, type u32, type u64 } from "@triad/core";
+import { divTrunc, wrapAdd, type f32, type f64, type i8, type i32, type i64, type u8, type u32, type u64 } from "@kw4r3n/triad-core";
 
 export function mixedOps(a: i32, b: u32, c: f32, d: f64): f64 {
   "use rt";
@@ -403,7 +403,7 @@ export function badMathAndPow(x: f64): f64 {
     writeFileSync(
       file,
       `
-import { Arena, OwnedStruct, Pool, Vec, divTrunc, rem, wrapAdd, wrapMul, wrapSub, type Alloc, type f32 } from "@triad/core";
+import { Arena, OwnedStruct, Pool, Vec, divTrunc, rem, wrapAdd, wrapMul, wrapSub, type Alloc, type f32 } from "@kw4r3n/triad-core";
 
 export function badManaged(alloc: Alloc): void {
   void divTrunc(10, 3);
@@ -432,7 +432,7 @@ describe("Stage 2A-1: layer hierarchy, rt allocation/recursion, unions, OwnedStr
     writeFileSync(
       helper,
       `
-import type { i32 } from "@triad/core";
+import type { i32 } from "@kw4r3n/triad-core";
 
 export function managedHelper(x: i32): i32 {
   return x + 1;
@@ -451,7 +451,7 @@ export function rtHelper(x: i32): i32 {
     writeFileSync(
       main,
       `
-import { Arena, OwnedStruct, Pool, Vec, type Alloc, type Mut, type f32, type i32 } from "@triad/core";
+import { Arena, OwnedStruct, Pool, Vec, type Alloc, type Mut, type f32, type i32 } from "@kw4r3n/triad-core";
 import { managedHelper, rtHelper, strictHelper } from "./helper.ts";
 
 export function okStrict(x: i32): i32 {
@@ -524,7 +524,7 @@ export function rtMutB(n: i32): i32 {
     writeFileSync(
       file,
       `
-import { OwnedStruct, Vec, type Alloc, type OwnedStruct as OS, type Result, type Slice, type f32, type i32 } from "@triad/core";
+import { OwnedStruct, Vec, type Alloc, type OwnedStruct as OS, type Result, type Slice, type f32, type i32 } from "@kw4r3n/triad-core";
 
 export function badNesting(
   _a: Vec<Vec<f32>>,
@@ -568,7 +568,7 @@ export function badDisposeAndSyntax(alloc: Alloc, pt: { readonly x: i32; readonl
     writeFileSync(
       file,
       `
-import { Result, Vec, type Alloc, type f32, type i32, type usize } from "@triad/core";
+import { Result, Vec, type Alloc, type f32, type i32, type usize } from "@kw4r3n/triad-core";
 
 type Shape =
   | { readonly kind: "dot"; readonly v: f32 }
@@ -616,7 +616,7 @@ export function optOwned(alloc: Alloc, make: boolean): Vec<f32> | undefined {
     writeFileSync(
       okFile,
       `
-import { Ptr, type i32 } from "@triad/core";
+import { Ptr, type i32 } from "@kw4r3n/triad-core";
 
 export function okManagedNull(raw: string | null): boolean {
   const s: string | null = raw === null ? null : raw;
@@ -639,7 +639,7 @@ export function okPtrNull(): boolean {
     writeFileSync(
       badFile,
       `
-import type { i32 } from "@triad/core";
+import type { i32 } from "@kw4r3n/triad-core";
 
 function wrapOpt<T>(x: T): T | undefined {
   "use rt";
@@ -680,7 +680,7 @@ describe("Stage 2A-1: user-defined generics, finite monomorphization, and E4010 
     writeFileSync(
       file,
       `
-import { Vec, type Alloc, type Ref, type Slice, type f32, type i32, type usize } from "@triad/core";
+import { Vec, type Alloc, type Ref, type Slice, type f32, type i32, type usize } from "@kw4r3n/triad-core";
 
 type Pair<A, B> = { readonly first: A; readonly second: B };
 type Maybe<T> = T | undefined;
@@ -725,7 +725,7 @@ export function runAll(alloc: Alloc): f32 {
     writeFileSync(
       file,
       `
-import { Vec, type Alloc, type f32, type i32, type usize } from "@triad/core";
+import { Vec, type Alloc, type f32, type i32, type usize } from "@kw4r3n/triad-core";
 
 type Pair<A, B> = { readonly a: A; readonly b: B };
 type Box<T> = { readonly v: T };
@@ -814,7 +814,7 @@ export function triggerBadInstantiations(alloc: Alloc): f32 {
     writeFileSync(
       file,
       `
-import * as core from "@triad/core";
+import * as core from "@kw4r3n/triad-core";
 import {
   OwnedStruct,
   Result,
@@ -832,7 +832,7 @@ import {
   type f64,
   type i32,
   type u8,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 function takeF32Slice(s: Ref<Slice<f32>>): void {
   "use rt";
@@ -908,7 +908,7 @@ export function contractOwnedStructDispose(os: OS<{ x: i32 }>): void {
     writeFileSync(
       file,
       `
-import { f32, i32, type Capability, type f64, type i32 as I32 } from "@triad/core";
+import { f32, i32, type Capability, type f64, type i32 as I32 } from "@kw4r3n/triad-core";
 
 type Pair<A, B> = { readonly a: A; readonly b: B };
 type Box<T> = { readonly v: T };
@@ -1009,7 +1009,7 @@ export function callFiniteRec(): I32 {
     writeFileSync(
       modB,
       `
-import type { Vec, f32, i32 } from "@triad/core";
+import type { Vec, f32, i32 } from "@kw4r3n/triad-core";
 import { rtA } from "./a.ts";
 
 export function rtB(n: i32): i32 {
@@ -1038,7 +1038,7 @@ export function badCast<T extends number>(x: T): f32 {
       modA,
       `
 import * as b from "./b.ts";
-import { Vec, type Alloc, type f32, type i32 } from "@triad/core";
+import { Vec, type Alloc, type f32, type i32 } from "@kw4r3n/triad-core";
 
 export function rtA(n: i32): i32 {
   "use rt";
@@ -1086,7 +1086,7 @@ export function managedInferredGeneric(alloc: Alloc, n: i32): f32 {
     writeFileSync(
       modB,
       `
-import type { i32 } from "@triad/core";
+import type { i32 } from "@kw4r3n/triad-core";
 import { crossA } from "./a.ts";
 
 export function crossB(n: i32): i32 {
@@ -1099,7 +1099,7 @@ export function crossB(n: i32): i32 {
     writeFileSync(
       modA,
       `
-import type { Mut, Vec, f32, i32 } from "@triad/core";
+import type { Mut, Vec, f32, i32 } from "@kw4r3n/triad-core";
 import { crossB } from "./b.ts";
 
 export function pureRt(x: i32): i32 {
@@ -1170,7 +1170,7 @@ export function polyRecFn<T>(x: T, n: i32): i32 {
     writeFileSync(
       modB,
       [
-        `import type { i32 } from "@triad/core";`,
+        `import type { i32 } from "@kw4r3n/triad-core";`,
         `import { mid2 } from "./a.ts";`,
         ``,
         `export function mid1<U>(x: U, n: i32) {`,
@@ -1183,7 +1183,7 @@ export function polyRecFn<T>(x: T, n: i32): i32 {
     writeFileSync(
       modA,
       [
-        `import type { i32 } from "@triad/core";`,
+        `import type { i32 } from "@kw4r3n/triad-core";`,
         `import { mid1 } from "./b.ts";`,
         ``,
         `export function mid2<V>(x: V, n: i32): i32 {`,
@@ -1215,7 +1215,7 @@ export function polyRecFn<T>(x: T, n: i32): i32 {
     writeFileSync(
       file,
       `
-import type { i32 } from "@triad/core";
+import type { i32 } from "@kw4r3n/triad-core";
 
 export function validCaller(x: i32): i32 {
   "use rt";
@@ -1244,7 +1244,7 @@ export function invalidCallee(x: i32 = 1): i32 {
     writeFileSync(
       modB,
       `
-import type { i32 } from "@triad/core";
+import type { i32 } from "@kw4r3n/triad-core";
 type Box<T> = { readonly v: T };
 export function extPoly<U>(x: U, n: i32) {
   "use owned";
@@ -1256,7 +1256,7 @@ export function extPoly<U>(x: U, n: i32) {
     writeFileSync(
       modA,
       `
-import type { i32 } from "@triad/core";
+import type { i32 } from "@kw4r3n/triad-core";
 import { extPoly } from "./b.ts";
 
 export function localWrapper<T>(x: T, n: i32): i32 {
@@ -1280,7 +1280,7 @@ export function localWrapper<T>(x: T, n: i32): i32 {
     writeFileSync(
       okFile,
       `
-import type { f32, i32, i64 } from "@triad/core";
+import type { f32, i32, i64 } from "@kw4r3n/triad-core";
 
 type Ev =
   | { readonly kind: "a"; readonly x: i32 }
@@ -1327,7 +1327,7 @@ export function okEdgeCases(
     writeFileSync(
       badFile,
       `
-import type { f32, i32 } from "@triad/core";
+import type { f32, i32 } from "@kw4r3n/triad-core";
 
 export function badCoalesceChain(a: i32 | undefined, b: f32 | undefined): i32 | undefined {
   "use rt";
@@ -1365,7 +1365,7 @@ export function badCoalesceReturnLit(opt: i32 | undefined): f32 {
     writeFileSync(
       okFile,
       `
-import { OwnedStruct, type Mut, type Ref, type i32 } from "@triad/core";
+import { OwnedStruct, type Mut, type Ref, type i32 } from "@kw4r3n/triad-core";
 
 type Ev = { readonly kind: "a"; readonly v: i32 } | { readonly kind: "b"; readonly w: i32 };
 
@@ -1406,7 +1406,7 @@ export function okOwnedStructReadonlyWiden(): i32 {
     writeFileSync(
       badFile,
       `
-import { OwnedStruct, type Mut, type i32 } from "@triad/core";
+import { OwnedStruct, type Mut, type i32 } from "@kw4r3n/triad-core";
 
 export function badUnannotatedTernary(flag: boolean): void {
   "use rt";
@@ -1464,7 +1464,7 @@ export function badReadonlyStrip(): void {
     writeFileSync(
       okFile,
       `
-import { Arena, Pool, Vec, i32, panic, type i32 as I32 } from "@triad/core";
+import { Arena, Pool, Vec, i32, panic, type i32 as I32 } from "@kw4r3n/triad-core";
 
 type U =
   | { readonly kind: "a"; readonly a: I32 }
@@ -1513,7 +1513,7 @@ export function okPlainRecordReservedNames(
     writeFileSync(
       badNarrowFile,
       `
-import { type i32 as I32 } from "@triad/core";
+import { type i32 as I32 } from "@kw4r3n/triad-core";
 
 type U =
   | { readonly kind: "a"; readonly a: I32 }
@@ -1780,7 +1780,7 @@ export function badNestedSwitchFallthrough(u: U, v: U): I32 {
     writeFileSync(
       reservedFile,
       `
-import { Arena, OwnedStruct, Pool, i32, type i32 as I32 } from "@triad/core";
+import { Arena, OwnedStruct, Pool, i32, type i32 as I32 } from "@kw4r3n/triad-core";
 
 interface BadIface {
   dispose: I32;
@@ -1845,7 +1845,7 @@ export function badNonAllocPoolArena(x: I32): void {
     writeFileSync(
       file,
       `
-import { divTrunc, Vec, type Alloc, type Ref, type Slice, type i32 } from "@triad/core";
+import { divTrunc, Vec, type Alloc, type Ref, type Slice, type i32 } from "@kw4r3n/triad-core";
 
 export function genId<T>(x: T): T { "use rt"; return x; }
 export function makeV(alloc: Alloc): Vec<i32> { "use owned"; return Vec.create<i32>(alloc, 4); }
@@ -1916,7 +1916,7 @@ typedef struct RecF64 { struct RecF64 *next; double v; } RecF64;
     writeFileSync(
       join(dir, "nm.c.d.ts"),
       `declare module "c:triad_nm_test:nm_test.h" {
-  import type { CStruct, Ptr, f64, i32 } from "@triad/core";
+  import type { CStruct, Ptr, f64, i32 } from "@kw4r3n/triad-core";
   export type PtI32 = CStruct<{ x: i32; y: i32 }>;
   export type PtF64 = CStruct<{ x: f64; y: i32 }>;
   export type RecI32 = CStruct<{ next: Ptr<RecI32>; v: i32 }>;
@@ -1937,7 +1937,7 @@ import {
   type Ptr,
   type f64 as F64,
   type i32 as I32,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 import type { PtF64, PtI32, RecF64, RecI32 } from "c:triad_nm_test:nm_test.h";
 
 function freePtr(_p: Ptr<F64>): void {
@@ -2079,7 +2079,7 @@ export function okWideRecord(r: { readonly x: I32; readonly extra: F64 }): { rea
     writeFileSync(
       strictMod,
       `
-import type { f32, i32 } from "@triad/core";
+import type { f32, i32 } from "@kw4r3n/triad-core";
 
 export function strictAdd(a: i32, b: i32): i32 {
   "use rt";
@@ -2102,7 +2102,7 @@ export function rtUnsafe(x: i32): i32 {
     writeFileSync(
       mainMod,
       `
-import type { f32, i32 } from "@triad/core";
+import type { f32, i32 } from "@kw4r3n/triad-core";
 import { math } from "./barrel.ts";
 
 export function okCall(a: i32, b: i32): i32 {

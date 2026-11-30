@@ -1,6 +1,6 @@
-import { Result, type Js } from "@triad/core";
-import { loadSdl, type SdlLoadOptions } from "@triad/sdl";
-import type { IoError } from "@triad/std";
+import { Result, type Js } from "@kw4r3n/triad-core";
+import { loadSdl, type SdlLoadOptions } from "@kw4r3n/triad-sdl";
+import type { IoError } from "@kw4r3n/triad-std";
 import {
   assertValidDisplayHost,
   createValidatedDisplaySurface,
@@ -11,10 +11,10 @@ import {
   type DisplaySurface,
 } from "./index.ts";
 
-/** Optional native loader overrides forwarded to `@triad/sdl`'s `loadSdl()`. */
+/** Optional native loader overrides forwarded to `@kw4r3n/triad-sdl`'s `loadSdl()`. */
 export type SdlDisplayOptions = SdlLoadOptions;
 
-/** Creates a `Display` capability backed by `@triad/sdl` (native SDL3 on Linux). */
+/** Creates a `Display` capability backed by `@kw4r3n/triad-sdl` (native SDL3 on Linux). */
 export function createSdlDisplay(
   host: { readonly js: Js },
   opts?: SdlDisplayOptions,

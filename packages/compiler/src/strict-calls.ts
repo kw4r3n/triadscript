@@ -1,4 +1,4 @@
-// Call expression checking for strict/rt: @triad/core primitives, container constructors/methods, Math/Number subset, user functions, C FFI, Resource, and ensures predicates.
+// Call expression checking for strict/rt: @kw4r3n/triad-core primitives, container constructors/methods, Math/Number subset, user functions, C FFI, Resource, and ensures predicates.
 import {
   BANNED_AMBIENT_GLOBALS,
   BANNED_AMBIENT_MEMBERS,
@@ -402,11 +402,11 @@ function checkCoreFunctionCall(
     env.ctx.emitStrict("E4001", errSite(env, call), "'createHostAlloc' is managed-only and cannot be called in strict/rt");
     return ERR_T;
   }
-  // Other @triad/core exports (e.g. runTests, etc.)
+  // Other @kw4r3n/triad-core exports (e.g. runTests, etc.)
   env.ctx.emitStrict(
     "E4001",
     errSite(env, call),
-    `'@triad/core.${coreCalleeName}' is managed-only and cannot be called in strict/rt`,
+    `'@kw4r3n/triad-core.${coreCalleeName}' is managed-only and cannot be called in strict/rt`,
   );
   return ERR_T;
 }
@@ -1773,7 +1773,7 @@ export function checkCall(
 
   const callee = unwrapParens(call.expression);
 
-  // Fast-path: local variable / parameter callee cannot be @triad/core or a module function (indirect call -> E4003).
+  // Fast-path: local variable / parameter callee cannot be @kw4r3n/triad-core or a module function (indirect call -> E4003).
   if (callee.kind === SyntaxKind.Identifier && lookupVar(env, (callee as ts.Identifier).text)) {
     env.ctx.emitStrict(
       "E4003",
@@ -1783,7 +1783,7 @@ export function checkCall(
     return ERR_T;
   }
 
-  // Fast-path: method call on a local variable receiver (`v.get(i)`, `v.set(i, x)`, `v.push(x)`, ...) skips all @triad/core/Math/namespace IPC.
+  // Fast-path: method call on a local variable receiver (`v.get(i)`, `v.set(i, x)`, `v.push(x)`, ...) skips all @kw4r3n/triad-core/Math/namespace IPC.
   if (callee.kind === SyntaxKind.PropertyAccessExpression) {
     const pa = callee as ts.PropertyAccessExpression;
     if (pa.questionDotToken) {
@@ -1795,7 +1795,7 @@ export function checkCall(
     const recvIsLocal =
       recvNode.kind === SyntaxKind.Identifier && lookupVar(env, (recvNode as ts.Identifier).text) !== undefined;
     if (!recvIsLocal) {
-      // A. `@triad/core` namespace function calls (`core.f32(x)`, `core.divTrunc(...)`, etc.)
+      // A. `@kw4r3n/triad-core` namespace function calls (`core.f32(x)`, `core.divTrunc(...)`, etc.)
       if (
         recvNode.kind === SyntaxKind.Identifier ||
         recvNode.kind === SyntaxKind.PropertyAccessExpression
@@ -1804,7 +1804,7 @@ export function checkCall(
         if (coreCalleeName) {
           return checkCoreFunctionCall(env, call, coreCalleeName, want, ops);
         }
-        // B1. @triad/core static namespace methods: Vec.*, Pool.*, Arena.*, OwnedStruct.*, Result.*, Resource.*
+        // B1. @kw4r3n/triad-core static namespace methods: Vec.*, Pool.*, Arena.*, OwnedStruct.*, Result.*, Resource.*
         const coreRecv = env.ctx.resolveCoreName(recvNode);
         if (coreRecv) {
           const staticRes = checkCoreStaticMethodCall(env, call, coreRecv, methodName, want, ops);
@@ -1836,7 +1836,7 @@ export function checkCall(
     return checkContainerMethodCall(env, call, unwrapped, methodName, want, ops);
   }
 
-  // A & C. Direct `@triad/core` function call, C FFI call, or user function call (Identifier)
+  // A & C. Direct `@kw4r3n/triad-core` function call, C FFI call, or user function call (Identifier)
   if (callee.kind === SyntaxKind.Identifier) {
     const calleeId = callee as ts.Identifier;
     const coreCalleeName = env.ctx.resolveCoreName(calleeId);

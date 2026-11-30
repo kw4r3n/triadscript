@@ -1,7 +1,7 @@
 // Stage 3E + 5A: `triad build --target=node [--backend=c|wasm] [--mode=lib|app] [-o <dir>]`
 // Emits pure ESM `app.js` (`await load(opts?) -> { exports, createHostCaps, stop }`), static ESM `triad-worker.js`,
 // and `native.node` (C backend) or `module.wasm` (Wasm backend).
-// Bundles `@triad/core`, `@triad/std`, `@triad/std/node`, and local `.ts` files; leaves external `npm` packages as ESM external imports.
+// Bundles `@kw4r3n/triad-core`, `@kw4r3n/triad-std`, `@kw4r3n/triad-std/node`, and local `.ts` files; leaves external `npm` packages as ESM external imports.
 import { existsSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -133,8 +133,8 @@ export async function buildNodeLibrary(opts: BuildProjectOptions): Promise<Build
         ...(hasNative && backend === "wasm"
           ? [`import { instantiateWasmModuleAsync } from ${JSON.stringify(wasmRtEntry)};`]
           : []),
-        `import { ${isAppMode ? "asTrap, " : ""}trap } from "@triad/core";`,
-        'import { createHostAlloc, createHostFfi, createHostJs, getActiveNativeInstance, getIsolateEntryById, registerActiveNativeInstance, runWorkerIsolate, unregisterActiveNativeInstance } from "@triad/core/internal";',
+        `import { ${isAppMode ? "asTrap, " : ""}trap } from "@kw4r3n/triad-core";`,
+        'import { createHostAlloc, createHostFfi, createHostJs, getActiveNativeInstance, getIsolateEntryById, registerActiveNativeInstance, runWorkerIsolate, unregisterActiveNativeInstance } from "@kw4r3n/triad-core/internal";',
         `import { createNodeSpawnHost } from ${JSON.stringify(spawnNodeEntry)};`,
         'import { __bindUserExports, __clearTriadLoadCtx, __createTriadLoadCtx } from "./__triad_native.mjs";',
         `import * as __userMod from ${JSON.stringify(entryRel)};`,
@@ -230,10 +230,10 @@ export async function buildNodeLibrary(opts: BuildProjectOptions): Promise<Build
         name: "triad-node-externals",
         setup(build) {
           build.onResolve({ filter: /^[^./]/ }, (args) => {
-            if (args.path === "@triad/core") return { path: coreEntry };
-            if (args.path === "@triad/core/internal") return { path: coreInternalEntry };
+            if (args.path === "@kw4r3n/triad-core") return { path: coreEntry };
+            if (args.path === "@kw4r3n/triad-core/internal") return { path: coreInternalEntry };
             if (args.path.startsWith("node:")) return { path: args.path, external: true };
-            if (args.path.startsWith("@triad/")) {
+            if (args.path.startsWith("@kw4r3n/triad-")) {
               const resolved = resolveExternalPackageEntry(args.path, rootDir, "runtime");
               if (resolved && existsSync(resolved)) return { path: resolved };
             }

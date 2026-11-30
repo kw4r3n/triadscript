@@ -3,8 +3,8 @@ import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Trap, type Capability, type Js } from "@triad/core";
-import { createHostJs } from "@triad/core/internal";
+import { Trap, type Capability, type Js } from "@kw4r3n/triad-core";
+import { createHostJs } from "@kw4r3n/triad-core/internal";
 import {
   FakeClock,
   FakeFs,
@@ -18,7 +18,7 @@ import {
   type Log,
   type Proc,
   type Random,
-} from "@triad/std";
+} from "@kw4r3n/triad-std";
 import {
   createNodeClock,
   createNodeFs,
@@ -27,7 +27,7 @@ import {
   createNodeRandom,
   createNodeStd,
   type NodeStdCaps,
-} from "@triad/std/node";
+} from "@kw4r3n/triad-std/node";
 import { afterEach, describe, expect, test } from "vitest";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -405,7 +405,7 @@ describe("Fake* test doubles", () => {
   });
 });
 
-describe("@triad/std/node real adapters", () => {
+describe("@kw4r3n/triad-std/node real adapters", () => {
   test("all Node factories trap T003 on invalid Js capability", () => {
     const badValues: unknown[] = [
       null,
@@ -617,12 +617,12 @@ describe("@triad/std/node real adapters", () => {
 });
 
 describe("tsc --noEmit under types:[] and strict options without skipLibCheck", () => {
-  test("typechecks a standalone project importing @triad/std and @triad/std/node", () => {
+  test("typechecks a standalone project importing @kw4r3n/triad-std and @kw4r3n/triad-std/node", () => {
     const dir = makeTempDir("triad-std-tsc-");
-    const triadScopeDir = join(dir, "node_modules", "@triad");
+    const triadScopeDir = join(dir, "node_modules", "@kw4r3n");
     mkdirSync(triadScopeDir, { recursive: true });
-    symlinkSync(join(REPO_ROOT, "packages", "core"), join(triadScopeDir, "core"), "dir");
-    symlinkSync(join(REPO_ROOT, "packages", "std"), join(triadScopeDir, "std"), "dir");
+    symlinkSync(join(REPO_ROOT, "packages", "core"), join(triadScopeDir, "triad-core"), "dir");
+    symlinkSync(join(REPO_ROOT, "packages", "std"), join(triadScopeDir, "triad-std"), "dir");
 
     writeFileSync(
       join(dir, "package.json"),
@@ -672,9 +672,9 @@ describe("tsc --noEmit under types:[] and strict options without skipLibCheck", 
             noEmit: true,
             types: [],
             paths: {
-              "@triad/core": [join(REPO_ROOT, "packages", "core", "src", "index.ts")],
-              "@triad/std": [join(REPO_ROOT, "packages", "std", "src", "index.ts")],
-              "@triad/std/node": [join(REPO_ROOT, "packages", "std", "src", "node.d.ts")],
+              "@kw4r3n/triad-core": [join(REPO_ROOT, "packages", "core", "src", "index.ts")],
+              "@kw4r3n/triad-std": [join(REPO_ROOT, "packages", "std", "src", "index.ts")],
+              "@kw4r3n/triad-std/node": [join(REPO_ROOT, "packages", "std", "src", "node.d.ts")],
             },
           },
           include: ["./app.ts"],
@@ -687,7 +687,7 @@ describe("tsc --noEmit under types:[] and strict options without skipLibCheck", 
 
     writeFileSync(
       join(dir, "app.ts"),
-      `import { type Capability, type Js, Result } from "@triad/core";
+      `import { type Capability, type Js, Result } from "@kw4r3n/triad-core";
 import {
   FakeClock,
   FakeFs,
@@ -708,7 +708,7 @@ import {
   type ProcOptions,
   type ProcOutput,
   type Random,
-} from "@triad/std";
+} from "@kw4r3n/triad-std";
 import {
   createNodeClock,
   createNodeFs,
@@ -717,7 +717,7 @@ import {
   createNodeRandom,
   createNodeStd,
   type NodeStdCaps,
-} from "@triad/std/node";
+} from "@kw4r3n/triad-std/node";
 
 export function useStd(caps: NodeStdCaps, js: Js): Promise<Result<ProcOutput, IoError>> {
   const capCheck: Capability = caps.fs;

@@ -247,7 +247,7 @@ Libs: -L${baseDir} -ltriad3b -Wl,-rpath,${baseDir} -pthread
 
 const C_DECL_DTS = `
 declare module "c:triad3b:triad3b.h" {
-  import type { CStruct, CType, ConstPtr, Ffi, Ptr, f64, i32, usize } from "@triad/core";
+  import type { CStruct, CType, ConstPtr, Ffi, Ptr, f64, i32, usize } from "@kw4r3n/triad-core";
   export const T3B_MAGIC: i32;
   export const T3B_FLAG: boolean;
   export const T3B_OK_SIZE: usize;
@@ -329,7 +329,7 @@ export function callWithForged(fn, ffi) { return fn(ffi, {}); }
       );
       writeFileSync(
         join(dir, "helpers.d.mts"),
-        `import type { Ffi } from "@triad/core";
+        `import type { Ffi } from "@kw4r3n/triad-core";
 export function hasGetProp(x: unknown): string;
 export function callWithForged(fn: Function, ffi: Ffi): number;
 `,
@@ -354,7 +354,7 @@ export function callWithForged(fn: Function, ffi: Ffi): number;
   type Ffi,
   type Ref,
   type Slice,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 import {
   T3B_FLAG,
   T3B_MAGIC,
@@ -581,7 +581,7 @@ test("FFI primitives, cCallRt, CStruct, Ptr.*, and CHandle boundary", (t) => {
   type CType,
   type Ffi,
   type Ptr,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 import {
   t3b_log_at,
   t3b_log_len,
@@ -803,7 +803,7 @@ test("Resource LIFO cleanup on all paths", (t) => {
       const entry = join(dir, "cfn_pthread.ts");
       writeFileSync(
         entry,
-        `import { cfn, i32, test, usize, type Ffi } from "@triad/core";
+        `import { cfn, i32, test, usize, type Ffi } from "@kw4r3n/triad-core";
 import {
   t3b_call_cb,
   t3b_call_cb_pthread,
@@ -919,7 +919,7 @@ test("async await, for await, and await using surface external pthread traps via
       const ffiEntry = join(dir, "bounds_ffi.ts");
       writeFileSync(
         ffiEntry,
-        `import { cfn, i32, test, usize, type Ffi } from "@triad/core";
+        `import { cfn, i32, test, usize, type Ffi } from "@kw4r3n/triad-core";
 import {
   T3B_BIG_SIZE,
   t3b_call_cb_huge,
@@ -977,7 +977,7 @@ test("all 4 usize <-> size_t overflow boundaries trap T003", (t) => {
       const recEntry = join(dir, "recursion_depth.ts");
       writeFileSync(
         recEntry,
-        `import { Vec, i32, test, type Alloc } from "@triad/core";
+        `import { Vec, i32, test, type Alloc } from "@kw4r3n/triad-core";
 
 function deepRec(n: i32): i32 {
   "use owned";
@@ -1033,7 +1033,7 @@ test("deep recursion traps T006 cleanly without SIGSEGV or leaking owned params/
       const cImportFile = join(dir, "uses_c.ts");
       writeFileSync(
         cImportFile,
-        `import { i32, test, type Ffi } from "@triad/core";
+        `import { i32, test, type Ffi } from "@kw4r3n/triad-core";
 import { t3b_add } from "c:triad3b:triad3b.h";
 
 function f(ffi: Ffi): i32 {
@@ -1057,7 +1057,7 @@ test("c", (t) => {
       const pureFfiFile = join(dir, "pure_tffi.ts");
       writeFileSync(
         pureFfiFile,
-        `import { test } from "@triad/core";
+        `import { test } from "@kw4r3n/triad-core";
 
 test("only t.ffi", (t) => {
   const f = t.ffi();
@@ -1099,7 +1099,7 @@ test("only t.ffi", (t) => {
   type Alloc,
   type CType,
   type Ffi,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 import {
   t3b_call_cb,
   t3b_make_point,

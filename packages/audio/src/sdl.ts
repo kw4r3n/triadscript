@@ -4,9 +4,9 @@ import {
   type Js,
   type RtAudioBox,
   type RtAudioKernel,
-} from "@triad/core";
-import { loadSdl, type SdlLoadOptions } from "@triad/sdl";
-import { assertValidJsHost, errorToIoError, type IoError } from "@triad/std";
+} from "@kw4r3n/triad-core";
+import { loadSdl, type SdlLoadOptions } from "@kw4r3n/triad-sdl";
+import { assertValidJsHost, errorToIoError, type IoError } from "@kw4r3n/triad-std";
 import {
   normalizeAudioConfig,
   type Audio,
@@ -28,7 +28,7 @@ function disposeBoxSafely<S>(box: RtAudioBox<S>): void {
   }
 }
 
-/** Creates an `Audio` capability backed by `@triad/sdl` (Linux SDL3 real-time audio output). */
+/** Creates an `Audio` capability backed by `@kw4r3n/triad-sdl` (Linux SDL3 real-time audio output). */
 export function createSdlAudio(host: { readonly js: Js }, opts?: SdlAudioOptions): Audio {
   assertValidJsHost(host, "createSdlAudio");
   const loadOpts = opts ? { ...opts } : undefined;
@@ -74,7 +74,7 @@ export function createSdlAudio(host: { readonly js: Js }, opts?: SdlAudioOptions
       if (typeof kernel.renderCAddr !== "bigint" || kernel.renderCAddr === 0n) {
         return Result.err({
           code: "ENOTSUP",
-          message: "Audio.openOutput: @triad/audio/sdl requires C backend (renderCAddr is 0)",
+          message: "Audio.openOutput: @kw4r3n/triad-audio/sdl requires C backend (renderCAddr is 0)",
         });
       }
 
@@ -113,7 +113,7 @@ export function createSdlAudio(host: { readonly js: Js }, opts?: SdlAudioOptions
         disposeBoxSafely(box);
         return Result.err({
           code: "ENOTSUP",
-          message: "Audio.openOutput: @triad/audio/sdl requires C backend (boxPtr/renderCAddr is 0)",
+          message: "Audio.openOutput: @kw4r3n/triad-audio/sdl requires C backend (boxPtr/renderCAddr is 0)",
         });
       }
 

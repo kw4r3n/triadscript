@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, test } from "vitest";
-import { deepEq, Test, TestFailure } from "@triad/core";
+import { deepEq, Test, TestFailure } from "@kw4r3n/triad-core";
 import {
   BUNDLED_CORE_ENTRY,
   checkFile as rawCheckFile,
@@ -26,8 +26,8 @@ describe("Stage 1B overlay: contracts (E6001/E6002) and tests (E6003)", () => {
     writeFileSync(
       validFile,
       `
-import { requires, ensures, invariant, requires as req } from "@triad/core";
-import * as core from "@triad/core";
+import { requires, ensures, invariant, requires as req } from "@kw4r3n/triad-core";
+import * as core from "@kw4r3n/triad-core";
 
 export function clamp(x: number, lo: number, hi: number): number {
   requires(lo <= hi);
@@ -118,8 +118,8 @@ export function shadowed(): number {
     writeFileSync(
       badFile,
       `
-import { requires, ensures, invariant } from "@triad/core";
-import * as core from "@triad/core";
+import { requires, ensures, invariant } from "@kw4r3n/triad-core";
+import * as core from "@kw4r3n/triad-core";
 
 requires(true);
 
@@ -195,7 +195,7 @@ export function nestedInContract(x: number): number {
     writeFileSync(
       file,
       `
-import { ensures } from "@triad/core";
+import { ensures } from "@kw4r3n/triad-core";
 
 export function badSync(x: number): number {
   ensures((r: string) => r.length > 0);
@@ -227,8 +227,8 @@ export function okUnknown(x: number): number {
     writeFileSync(
       file,
       `
-import { type Capability, createFakeSpawn, ensures, invariant, panic, requires } from "@triad/core";
-import * as core from "@triad/core";
+import { type Capability, createFakeSpawn, ensures, invariant, panic, requires } from "@kw4r3n/triad-core";
+import * as core from "@kw4r3n/triad-core";
 
 interface AppLog extends Capability {
   info(msg: string): void;
@@ -313,8 +313,8 @@ export async function asyncAndPanic(n: number): Promise<number> {
     writeFileSync(
       file,
       `
-import { test, type Test, test as defineTest } from "@triad/core";
-import * as core from "@triad/core";
+import { test, type Test, test as defineTest } from "@kw4r3n/triad-core";
+import * as core from "@kw4r3n/triad-core";
 
 test("top level ok", (t: Test) => {
   t.ok(true);
@@ -362,7 +362,7 @@ describe("Stage 1B: esbuild managed JS emission, contracts runtime, and Test cla
     writeFileSync(
       file,
       `
-import { test, type Test, requires, ensures } from "@triad/core";
+import { test, type Test, requires, ensures } from "@kw4r3n/triad-core";
 
 export enum Color {
   Red = "red",
@@ -416,7 +416,7 @@ test("stripped in normal mode", (t: Test) => {
           allowImportingTsExtensions: true,
           noEmit: true,
           types: [],
-          paths: { "@triad/core": [BUNDLED_CORE_ENTRY] },
+          paths: { "@kw4r3n/triad-core": [BUNDLED_CORE_ENTRY] },
         },
         include: ["./features.ts"],
       }),
@@ -467,7 +467,7 @@ test("stripped in normal mode", (t: Test) => {
     writeFileSync(
       file,
       `
-import { ensures, invariant, panic, requires, test, type Test } from "@triad/core";
+import { ensures, invariant, panic, requires, test, type Test } from "@kw4r3n/triad-core";
 
 function earlyAndFallthrough(mode: number): number | undefined {
   requires(mode >= 0);
@@ -689,7 +689,7 @@ test("panic T006", (t: Test) => {
     writeFileSync(
       file,
       [
-        `import { requires, ensures, invariant, panic, test, type Test, type Ref, type Slice } from "@triad/core";`,
+        `import { requires, ensures, invariant, panic, test, type Test, type Ref, type Slice } from "@kw4r3n/triad-core";`,
         `function needPos(x: number): number {`,
         `  requires(x > 0);`, // line 3
         `  return x;`,
@@ -766,15 +766,15 @@ test("panic T006", (t: Test) => {
     });
   });
 
-  test("project node_modules/@triad/core takes priority over bundled @triad/core at runtime while standalone falls back to bundled", async () => {
-    // 1. Standalone outside workspace -> bundled @triad/core
+  test("project node_modules/@kw4r3n/triad-core takes priority over bundled @kw4r3n/triad-core at runtime while standalone falls back to bundled", async () => {
+    // 1. Standalone outside workspace -> bundled @kw4r3n/triad-core
     const standaloneDir = makeTempDir("triad-standalone-rt-");
     expect(resolveTriadCoreEntry(standaloneDir)).toBe(BUNDLED_CORE_ENTRY);
     const standaloneFile = join(standaloneDir, "solo.ts");
     writeFileSync(
       standaloneFile,
       `
-import { Result, requires, test, type Test } from "@triad/core";
+import { Result, requires, test, type Test } from "@kw4r3n/triad-core";
 
 export function double(n: number): Result<number, string> {
   requires(n >= 0);
@@ -790,15 +790,15 @@ test("standalone works", (t: Test) => {
     expect(soloRes.diagnostics).toEqual([]);
     expect(soloRes.results).toEqual([{ name: "standalone works", ok: true }]);
 
-    // 2. Project with its own node_modules/@triad/core -> project copy wins!
+    // 2. Project with its own node_modules/@kw4r3n/triad-core -> project copy wins!
     const projDir = makeTempDir("triad-proj-core-");
-    const installedCoreDir = join(projDir, "node_modules", "@triad", "core");
+    const installedCoreDir = join(projDir, "node_modules", "@kw4r3n", "triad-core");
     const coreSrcDir = join(BUNDLED_CORE_ENTRY, "..");
     mkdirSync(join(installedCoreDir, "src"), { recursive: true });
     writeFileSync(
       join(installedCoreDir, "package.json"),
       JSON.stringify({
-        name: "@triad/core",
+        name: "@kw4r3n/triad-core",
         version: "0.0.1-local",
         type: "module",
         exports: { ".": "./src/index.ts", "./internal": "./src/internal.ts" },
@@ -845,7 +845,7 @@ test("standalone works", (t: Test) => {
     writeFileSync(
       projTest,
       `
-import { CORE_ORIGIN, requires, test, type Test } from "@triad/core";
+import { CORE_ORIGIN, requires, test, type Test } from "@kw4r3n/triad-core";
 
 function checkPos(x: number): number {
   requires(x > 0);
@@ -896,7 +896,7 @@ test("uses project core", (t: Test) => {
       depA,
       `
 import { isOdd } from "./b.ts";
-import { requires, test, type Test } from "@triad/core";
+import { requires, test, type Test } from "@kw4r3n/triad-core";
 
 export function isEven(n: number): boolean {
   requires(n >= 0);
@@ -913,7 +913,7 @@ test("mutual recursion via circular .ts import", (t: Test) => {
       depB,
       `
 import { isEven } from "./a.ts";
-import { requires, test, type Test } from "@triad/core";
+import { requires, test, type Test } from "@kw4r3n/triad-core";
 
 export function isOdd(n: number): boolean {
   requires(n >= 0);
@@ -945,7 +945,7 @@ test("depB own test", (t: Test) => {
       caller,
       `
 import { f } from "./bad-dep.ts";
-import { test, type Test } from "@triad/core";
+import { test, type Test } from "@kw4r3n/triad-core";
 test("should not run", (t: Test) => { t.eq(f(), 1); });
 `,
     );
@@ -962,7 +962,7 @@ test("should not run", (t: Test) => { t.eq(f(), 1); });
 
     writeFileSync(
       barrel,
-      `export { requires, ensures, invariant, panic, test, type Test } from "@triad/core";\n`,
+      `export { requires, ensures, invariant, panic, test, type Test } from "@kw4r3n/triad-core";\n`,
     );
     writeFileSync(helper, `export function inc(n: number): number { return n + 1; }\n`);
     writeFileSync(
@@ -1007,7 +1007,7 @@ test("dup name", async (t: Test) => {
     writeFileSync(
       topTrap,
       `
-import { panic, test, type Test } from "@triad/core";
+import { panic, test, type Test } from "@kw4r3n/triad-core";
 const _boom: never = panic("top-level fail");
 test("unreachable", (t: Test) => { t.ok(_boom === _boom); });
 `,
@@ -1027,7 +1027,7 @@ test("unreachable", (t: Test) => { t.ok(_boom === _boom); });
     writeFileSync(
       edgeBad,
       `
-import { requires } from "@triad/core";
+import { requires } from "@kw4r3n/triad-core";
 export function f(xs: number[] | undefined): number {
   requires?.(true);
   return xs?.length ?? 0;
@@ -1052,7 +1052,7 @@ export function g(xs: number[] | undefined, k: number): number {
     writeFileSync(
       genEns,
       `
-import { ensures } from "@triad/core";
+import { ensures } from "@kw4r3n/triad-core";
 function isDefined<T>(x: T): boolean { return x !== undefined; }
 function isPosNum<T extends number>(x: T): boolean { return x > 0; }
 function nonEmpty<T>(xs: readonly T[]): boolean { return xs.length > 0; }
@@ -1075,13 +1075,13 @@ export function bad2(x: number): number { ensures((...args: string[]) => args.le
     const barrel = join(dir, "b-ns.ts");
     writeFileSync(
       barrel,
-      `export * as coreNs from "@triad/core";\nexport { requires as myReq } from "@triad/core";\n`,
+      `export * as coreNs from "@kw4r3n/triad-core";\nexport { requires as myReq } from "@kw4r3n/triad-core";\n`,
     );
     const bypass = join(dir, "bypass.ts");
     writeFileSync(
       bypass,
       `
-import * as core from "@triad/core";
+import * as core from "@kw4r3n/triad-core";
 import * as bMod from "./b-ns.ts";
 import { coreNs } from "./b-ns.ts";
 
@@ -1118,7 +1118,7 @@ export function mutCall(arr: number[]): number {
     writeFileSync(
       asiFile,
       [
-        `import { requires, ensures, panic, test, type Test } from "@triad/core";`, // 1
+        `import { requires, ensures, panic, test, type Test } from "@kw4r3n/triad-core";`, // 1
         `export const a = 1`, // 2
         `test("stripped", (t: Test) => {`, // 3
         `  t.traps("T006", () => { panic("only-in-test"); });`, // 4
@@ -1135,7 +1135,7 @@ export function mutCall(arr: number[]): number {
     const noRtFile = join(dir, "no-rt.ts");
     writeFileSync(
       noRtFile,
-      `import { panic, test, type Test } from "@triad/core";\nexport const v = 42;\ntest("only", (t: Test) => { t.traps("T006", () => { panic("x"); }); });\n`,
+      `import { panic, test, type Test } from "@kw4r3n/triad-core";\nexport const v = 42;\ntest("only", (t: Test) => { t.traps("T006", () => { panic("x"); }); });\n`,
     );
     const session = createTsSession(dir);
     try {
@@ -1172,7 +1172,7 @@ export function mutCall(arr: number[]): number {
     writeFileSync(
       rtExtra,
       `
-import { ensures, invariant, test, type Test } from "@triad/core";
+import { ensures, invariant, test, type Test } from "@kw4r3n/triad-core";
 
 function forInInv(obj: Record<string, number>): number {
   let acc = 0;
@@ -1236,16 +1236,16 @@ test("for-in, for-await, super ensures, getter ensures", async (t: Test) => {
     const allEntry = join(dir, "all-entry.ts");
     writeFileSync(
       typesDep,
-      `import { test, type Test } from "@triad/core";\nexport interface Foo { readonly x: number; }\ntest("from types-dep", (t: Test) => { t.ok(true); });\n`,
+      `import { test, type Test } from "@kw4r3n/triad-core";\nexport interface Foo { readonly x: number; }\ntest("from types-dep", (t: Test) => { t.ok(true); });\n`,
     );
     writeFileSync(
       reexpDep,
-      `import { test, type Test } from "@triad/core";\nexport const K = 7;\ntest("from reexp-dep", (t: Test) => { t.eq(K, 7); });\n`,
+      `import { test, type Test } from "@kw4r3n/triad-core";\nexport const K = 7;\ntest("from reexp-dep", (t: Test) => { t.eq(K, 7); });\n`,
     );
     writeFileSync(midDep, `export * from "./reexp-dep.ts";\n`);
     writeFileSync(
       allEntry,
-      `import type { Foo } from "./types-dep.ts";\nimport { K } from "./mid-dep.ts";\nimport { test, type Test } from "@triad/core";\nexport function useFoo(f: Foo): number { return f.x + K; }\ntest("from entry", (t: Test) => { t.eq(useFoo({ x: 3 }), 10); });\n`,
+      `import type { Foo } from "./types-dep.ts";\nimport { K } from "./mid-dep.ts";\nimport { test, type Test } from "@kw4r3n/triad-core";\nexport function useFoo(f: Foo): number { return f.x + K; }\ntest("from entry", (t: Test) => { t.eq(useFoo({ x: 3 }), 10); });\n`,
     );
     const allRes = await runTestFile(allEntry, { all: true });
     expect(allRes.diagnostics).toEqual([]);
@@ -1290,7 +1290,7 @@ test("for-in, for-await, super ensures, getter ensures", async (t: Test) => {
     const close = Array.from({ length: depth }, () => "});").join("\n");
     writeFileSync(
       deepFile,
-      `import { panic } from "@triad/core";
+      `import { panic } from "@kw4r3n/triad-core";
 function wrap(fn: () => void): void { fn(); }
 export function deepNested(trigger: boolean): number {
 ${open}

@@ -11,7 +11,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
-import { trap } from "@triad/core";
+import { trap } from "@kw4r3n/triad-core";
 import {
   BUNDLED_CORE_ENTRY,
   NativeBuildError,
@@ -51,7 +51,7 @@ describe("Stage 2B-2: native.ts cached Linux Node-API builder", () => {
     const tsFile = join(dir, "add.ts");
     writeFileSync(
       tsFile,
-      `import type { i32 } from "@triad/core";
+      `import type { i32 } from "@kw4r3n/triad-core";
 export function add(a: i32, b: i32): i32 {
   "use rt";
   return a + b;
@@ -143,7 +143,7 @@ describe("Stage 2B-2: emitManagedJs bridge, sourcemap preservation, scanNode ski
     writeFileSync(
       file,
       [
-        `import { requires, ensures, invariant, panic, i32, type i32 as I32 } from "@triad/core";`,
+        `import { requires, ensures, invariant, panic, i32, type i32 as I32 } from "@kw4r3n/triad-core";`,
         ``,
         `export function strictOnlyContracts(x: I32): I32 {`,
         `  "use rt";`,
@@ -182,7 +182,7 @@ describe("Stage 2B-2: emitManagedJs bridge, sourcemap preservation, scanNode ski
     writeFileSync(
       strictOnlyFile,
       [
-        `import { requires, type i32 } from "@triad/core";`,
+        `import { requires, type i32 } from "@kw4r3n/triad-core";`,
         `export function onlyStrict(x: i32): i32 {`,
         `  "use rt";`,
         `  requires(x > 0);`,
@@ -294,7 +294,7 @@ describe("Stage 2B-2: End-to-end multi-file managed <-> strict/rt execution via 
     writeFileSync(
       genFile,
       [
-        `import { requires, type Mut, type Ref, type Slice, type usize } from "@triad/core";`,
+        `import { requires, type Mut, type Ref, type Slice, type usize } from "@kw4r3n/triad-core";`,
         ``,
         `export function idGen<T>(x: T): T {`,
         `  "use rt";`,
@@ -319,7 +319,7 @@ describe("Stage 2B-2: End-to-end multi-file managed <-> strict/rt execution via 
     writeFileSync(
       modA,
       [
-        `import { divTrunc, requires, type i32 } from "@triad/core";`,
+        `import { divTrunc, requires, type i32 } from "@kw4r3n/triad-core";`,
         ``,
         `export function bump(x: i32): i32 {`,
         `  "use rt";`,
@@ -338,7 +338,7 @@ describe("Stage 2B-2: End-to-end multi-file managed <-> strict/rt execution via 
     writeFileSync(
       modB,
       [
-        `import { Arena, OwnedStruct, Pool, Vec, type Alloc, type Mut, type OwnedStruct as OS, type Pool as P, type Ref, type Slice, type Vec as V, type i32, type usize } from "@triad/core";`,
+        `import { Arena, OwnedStruct, Pool, Vec, type Alloc, type Mut, type OwnedStruct as OS, type Pool as P, type Ref, type Slice, type Vec as V, type i32, type usize } from "@kw4r3n/triad-core";`,
         ``,
         `export type Bag = OS<{ count: i32; items: V<i32> }>;`,
         ``,
@@ -388,7 +388,7 @@ describe("Stage 2B-2: End-to-end multi-file managed <-> strict/rt execution via 
     writeFileSync(
       managedHelper,
       [
-        `import { i32, type Mut, type Ref, type Slice, type Vec, type i32 as I32, type usize } from "@triad/core";`,
+        `import { i32, type Mut, type Ref, type Slice, type Vec, type i32 as I32, type usize } from "@kw4r3n/triad-core";`,
         ``,
         `export function managedAccum(dst: Mut<Slice<I32>>, src: Ref<Slice<I32>>): I32 {`,
         `  let sum = 0;`,
@@ -412,7 +412,7 @@ describe("Stage 2B-2: End-to-end multi-file managed <-> strict/rt execution via 
       ownedFile,
       [
         `"use owned";`,
-        `import { Vec, test, type Alloc, type Test, type i32, type usize } from "@triad/core";`,
+        `import { Vec, test, type Alloc, type Test, type i32, type usize } from "@kw4r3n/triad-core";`,
         ``,
         `export default function sumRange(alloc: Alloc, n: i32): i32 {`,
         `  const v = Vec.create<i32>(alloc, 8);`,
@@ -439,7 +439,7 @@ describe("Stage 2B-2: End-to-end multi-file managed <-> strict/rt execution via 
     writeFileSync(
       mainFile,
       [
-        `import { i32, test, usize, type Mut, type Ref, type Slice, type Test, type i32 as I32, type usize as Usize } from "@triad/core";`,
+        `import { i32, test, usize, type Mut, type Ref, type Slice, type Test, type i32 as I32, type usize as Usize } from "@kw4r3n/triad-core";`,
         `import { bump as bumpA, safeDiv } from "./modA.ts";`,
         `import * as b from "./modB.ts";`,
         `import { copySliceGen } from "./gen.ts";`,
@@ -672,7 +672,7 @@ describe("Stage 2B-2: End-to-end multi-file managed <-> strict/rt execution via 
     const pureFile = join(dir, "pure.ts");
     writeFileSync(
       pureFile,
-      `import { requires, test, type Test } from "@triad/core";
+      `import { requires, test, type Test } from "@kw4r3n/triad-core";
 export function add(a: number, b: number): number {
   requires(a >= 0);
   return a + b;
@@ -725,7 +725,7 @@ test("pure managed works without cc", (t: Test) => {
     writeFileSync(
       strictTestFile,
       [
-        `import { Vec, i32, test, type Alloc, type Mut, type Ref, type Slice, type Test, type Vec as V, type i32 as I32, type usize } from "@triad/core";`,
+        `import { Vec, i32, test, type Alloc, type Mut, type Ref, type Slice, type Test, type Vec as V, type i32 as I32, type usize } from "@kw4r3n/triad-core";`,
         ``,
         `export function make(alloc: Alloc): V<I32> {`,
         `  "use owned";`,
@@ -854,19 +854,19 @@ test("pure managed works without cc", (t: Test) => {
     expect(failObj.message).toContain("synthetic C compile error");
   }, 30_000);
 
-  test("edge cases: project-local node_modules/@triad/core Trap realm parity, colliding anonymous default strict/rt fns, super/computed T013, generic calls inside contracts, and compile errors short-circuit native build", async () => {
+  test("edge cases: project-local node_modules/@kw4r3n/triad-core Trap realm parity, colliding anonymous default strict/rt fns, super/computed T013, generic calls inside contracts, and compile errors short-circuit native build", async () => {
     const dir = makeTempDir("triad-2b2-edges-");
     const cacheDir = join(dir, "cache");
 
-    // 1. Project-local node_modules/@triad/core (.ts) must share Trap identity with __triad_native.mjs!
+    // 1. Project-local node_modules/@kw4r3n/triad-core (.ts) must share Trap identity with __triad_native.mjs!
     const projDir = join(dir, "proj");
-    const nmCore = join(projDir, "node_modules", "@triad", "core");
+    const nmCore = join(projDir, "node_modules", "@kw4r3n", "triad-core");
     const coreSrcDir = join(BUNDLED_CORE_ENTRY, "..");
     mkdirSync(join(nmCore, "src"), { recursive: true });
     writeFileSync(
       join(nmCore, "package.json"),
       JSON.stringify({
-        name: "@triad/core",
+        name: "@kw4r3n/triad-core",
         type: "module",
         exports: { ".": "./src/index.ts", "./internal": "./src/internal.ts" },
       }),
@@ -889,7 +889,7 @@ test("pure managed works without cc", (t: Test) => {
     writeFileSync(
       anon1,
       `"use rt";
-import { requires, type i32 } from "@triad/core";
+import { requires, type i32 } from "@kw4r3n/triad-core";
 export default function (x: i32): i32 {
   requires(x > 0);
   return x + 10;
@@ -899,7 +899,7 @@ export default function (x: i32): i32 {
     writeFileSync(
       anon2,
       `"use rt";
-import type { i32 } from "@triad/core";
+import type { i32 } from "@kw4r3n/triad-core";
 export default function (x: i32): i32 {
   return x + 20;
 }
@@ -907,7 +907,7 @@ export default function (x: i32): i32 {
     );
     writeFileSync(
       app,
-      `import { Vec, ensures, i32, invariant, requires, test, type Alloc, type Mut, type Ref, type Slice, type Test, type Vec as V, type i32 as I32, type usize } from "@triad/core";
+      `import { Vec, ensures, i32, invariant, requires, test, type Alloc, type Mut, type Ref, type Slice, type Test, type Vec as V, type i32 as I32, type usize } from "@kw4r3n/triad-core";
 import f1 from "./anon1.ts";
 import f2 from "./anon2.ts";
 
@@ -983,7 +983,7 @@ test("local core Trap realm + colliding anonymous defaults + super/computed T013
     const badStrict = join(dir, "bad-strict.ts");
     writeFileSync(
       badStrict,
-      `import type { i32 } from "@triad/core";
+      `import type { i32 } from "@kw4r3n/triad-core";
 export function okRt(x: i32): i32 { "use rt"; return x + 1; }
 export function badManaged(): number { var x = 1; return x; }
 `,
@@ -1000,7 +1000,7 @@ export function badManaged(): number { var x = 1; return x; }
     const monoTs = join(dir, "mono.ts");
     writeFileSync(
       monoTs,
-      `import { divTrunc, f32, i32, rem, type f32 as F32, type i32 as I32 } from "@triad/core";
+      `import { divTrunc, f32, i32, rem, type f32 as F32, type i32 as I32 } from "@kw4r3n/triad-core";
 export function calc(a: I32, b: I32, c: F32): I32 {
   "use rt";
   const q = divTrunc(a, b);
@@ -1063,7 +1063,7 @@ export function calc(a: I32, b: I32, c: F32): I32 {
     const onlyTestGen = join(dir, "only-test-gen.ts");
     writeFileSync(
       onlyTestGen,
-      `import { i32, test, type Test, type i32 as I32 } from "@triad/core";
+      `import { i32, test, type Test, type i32 as I32 } from "@kw4r3n/triad-core";
 export function genOnly<T>(x: T): T { "use rt"; return x; }
 export function plain(n: number): number { return n + 1; }
 test("only generic caller", (t: Test) => { t.eq(genOnly<I32>(i32(1)), 1); });
@@ -1106,7 +1106,7 @@ test("only generic caller", (t: Test) => { t.eq(genOnly<I32>(i32(1)), 1); });
     const strictMod = join(dir, "strict-mod.ts");
     writeFileSync(
       strictMod,
-      `import { Vec, type Alloc, type Mut, type Ref, type Slice, type Vec as V, type i32, type usize } from "@triad/core";
+      `import { Vec, type Alloc, type Mut, type Ref, type Slice, type Vec as V, type i32, type usize } from "@kw4r3n/triad-core";
 export function make(alloc: Alloc): V<i32> {
   "use owned";
   return Vec.filled<i32>(alloc, 6, 1);
@@ -1133,7 +1133,7 @@ export default function <T>(x: T): T {
     const badOptFile = join(dir, "bad-opt-slice.ts");
     writeFileSync(
       badOptFile,
-      `import { i32, type Mut, type Ref, type Slice, type Vec as V, type i32 as I32 } from "@triad/core";
+      `import { i32, type Mut, type Ref, type Slice, type Vec as V, type i32 as I32 } from "@kw4r3n/triad-core";
 
 class Base {
   merge(dst: Mut<Slice<I32>>, src: Ref<Slice<I32>>): I32 {
@@ -1171,7 +1171,7 @@ export function badOptionalSliceCalls(
     const optFile = join(dir, "opt-computed.ts");
     writeFileSync(
       optFile,
-      `import { i32, test, type Mut, type Ref, type Slice, type Test, type Vec as V, type i32 as I32, type usize as Usize } from "@triad/core";
+      `import { i32, test, type Mut, type Ref, type Slice, type Test, type Vec as V, type i32 as I32, type usize as Usize } from "@kw4r3n/triad-core";
 import * as sm from "./strict-mod.ts";
 import anonId from "./anon-gen.ts";
 
@@ -1274,7 +1274,7 @@ test("computed element access, super[k], namespace bracket strict, spread args, 
     const e2 = join(dir, "e2.ts");
     writeFileSync(
       shared,
-      `import { i32, test, type Test, type i32 as I32 } from "@triad/core";
+      `import { i32, test, type Test, type i32 as I32 } from "@kw4r3n/triad-core";
 export function dbl(x: I32): I32 { "use rt"; return x * 2; }
 export function echo<T>(x: T): T { "use rt"; return x; }
 test("shared strict test", (t: Test) => { t.eq(dbl(i32(3)), 6); t.eq(echo<I32>(i32(9)), 9); });
@@ -1282,14 +1282,14 @@ test("shared strict test", (t: Test) => { t.eq(dbl(i32(3)), 6); t.eq(echo<I32>(i
     );
     writeFileSync(
       e1,
-      `import { i32, test, type Test, type i32 as I32 } from "@triad/core";
+      `import { i32, test, type Test, type i32 as I32 } from "@kw4r3n/triad-core";
 import { dbl, echo } from "./shared-strict.ts";
 test("e1 test", (t: Test) => { t.eq(dbl(i32(4)), 8); t.eq(echo<I32>(i32(10)), 10); });
 `,
     );
     writeFileSync(
       e2,
-      `import { i32, test, type Test, type i32 as I32 } from "@triad/core";
+      `import { i32, test, type Test, type i32 as I32 } from "@kw4r3n/triad-core";
 import { dbl } from "./shared-strict.ts";
 test("e2 test", (t: Test) => { t.eq(dbl(i32(5)), 10); });
 `,
@@ -1312,7 +1312,7 @@ test("e2 test", (t: Test) => { t.eq(dbl(i32(5)), 10); });
     const topTrap = join(dir, "top-trap.ts");
     writeFileSync(
       topTrap,
-      `import { i32, requires, test, type Test, type i32 as I32 } from "@triad/core";
+      `import { i32, requires, test, type Test, type i32 as I32 } from "@kw4r3n/triad-core";
 function mustPos(x: I32): I32 {
   "use rt";
   requires(x > 0);

@@ -38,7 +38,7 @@ import {
   type Alloc, type Arena as ArenaT, type ArenaBuf, type ArenaMark, type Handle, type Mut,
   type Ref, type RingPair, type RingRx, type RingTx, type Slice,
   type i32, type i64, type u8, type usize,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 export type Boxed = OwnedStruct<{ tag: i32; a: Vec<i32>; b: Vec<i32> }>;
 export type Inner = OwnedStruct<{ leaf: Vec<i32>; n: i32 }>;
@@ -629,7 +629,7 @@ const MBT_C_RESOURCE_SOURCE = `
 import {
   OwnedStruct, Ptr, Resource, Ring, Vec, ensures, panic,
   type Alloc, type Ptr as PtrT, type RingPair, type RingTx, type i32, type usize,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 type ResTraceLog = {
   readonly len: i32;

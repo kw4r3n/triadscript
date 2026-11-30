@@ -3,7 +3,7 @@ import { mkdirSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, test } from "vitest";
-import * as detmath from "@triad/std/detmath";
+import * as detmath from "@kw4r3n/triad-std/detmath";
 import {
   BUNDLED_CORE_ENTRY,
   BUNDLED_CORE_INTERNAL_ENTRY,
@@ -38,9 +38,9 @@ describe("Stage 5B-1b: dynamic package resolution & directive scanner", () => {
       pkgName: "lodash",
       subPath: "./fp/map",
     });
-    expect(parseBarePackageSpecifier("@triad/std")).toEqual({ pkgName: "@triad/std", subPath: "." });
-    expect(parseBarePackageSpecifier("@triad/std/detmath")).toEqual({
-      pkgName: "@triad/std",
+    expect(parseBarePackageSpecifier("@kw4r3n/triad-std")).toEqual({ pkgName: "@kw4r3n/triad-std", subPath: "." });
+    expect(parseBarePackageSpecifier("@kw4r3n/triad-std/detmath")).toEqual({
+      pkgName: "@kw4r3n/triad-std",
       subPath: "./detmath",
     });
     expect(parseBarePackageSpecifier("@scope/pkg/a/b")).toEqual({
@@ -98,49 +98,49 @@ describe("Stage 5B-1b: dynamic package resolution & directive scanner", () => {
   test("listBundledTriadTypePaths and resolveExternalPackageEntry discover subpaths dynamically and respect node_modules", () => {
     const soloDir = makeTempDir("triad-bundled-paths-");
     const paths = listBundledTriadTypePaths(soloDir);
-    expect(paths["@triad/core"]).toEqual([BUNDLED_CORE_ENTRY]);
-    expect(paths["@triad/core/internal"]).toEqual([BUNDLED_CORE_INTERNAL_ENTRY]);
-    expect(paths["@triad/std"]).toEqual([BUNDLED_STD_ENTRY]);
-    expect(paths["@triad/std/node"]).toEqual([BUNDLED_STD_NODE_TYPES]);
-    expect(paths["@triad/std/browser"]).toEqual([
+    expect(paths["@kw4r3n/triad-core"]).toEqual([BUNDLED_CORE_ENTRY]);
+    expect(paths["@kw4r3n/triad-core/internal"]).toEqual([BUNDLED_CORE_INTERNAL_ENTRY]);
+    expect(paths["@kw4r3n/triad-std"]).toEqual([BUNDLED_STD_ENTRY]);
+    expect(paths["@kw4r3n/triad-std/node"]).toEqual([BUNDLED_STD_NODE_TYPES]);
+    expect(paths["@kw4r3n/triad-std/browser"]).toEqual([
       join(dirname(BUNDLED_STD_ENTRY), "browser.d.ts"),
     ]);
-    expect(paths["@triad/std/detmath"]).toEqual([
+    expect(paths["@kw4r3n/triad-std/detmath"]).toEqual([
       join(dirname(BUNDLED_STD_ENTRY), "detmath.ts"),
     ]);
-    expect(paths["@triad/compiler"]).toBeUndefined();
+    expect(paths["@kw4r3n/triad-compiler"]).toBeUndefined();
 
-    expect(resolveExternalPackageEntry("@triad/std/detmath", soloDir, "runtime")).toBe(
+    expect(resolveExternalPackageEntry("@kw4r3n/triad-std/detmath", soloDir, "runtime")).toBe(
       join(dirname(BUNDLED_STD_ENTRY), "detmath.ts"),
     );
-    expect(resolveExternalPackageEntry("@triad/std/node", soloDir, "runtime")).toBe(
+    expect(resolveExternalPackageEntry("@kw4r3n/triad-std/node", soloDir, "runtime")).toBe(
       BUNDLED_STD_NODE_ENTRY,
     );
-    expect(resolveExternalPackageEntry("@triad/std/node", soloDir, "types")).toBe(
+    expect(resolveExternalPackageEntry("@kw4r3n/triad-std/node", soloDir, "types")).toBe(
       BUNDLED_STD_NODE_TYPES,
     );
 
-    // Installing node_modules/@triad/std overrides bundled @triad/std* in both helpers
-    const localStdDir = join(soloDir, "node_modules/@triad/std");
+    // Installing node_modules/@kw4r3n/triad-std overrides bundled @kw4r3n/triad-std* in both helpers
+    const localStdDir = join(soloDir, "node_modules/@kw4r3n/triad-std");
     mkdirSync(join(localStdDir, "src"), { recursive: true });
     writeFileSync(join(localStdDir, "src/index.ts"), "export const localStd = true;\n");
     writeFileSync(
       join(localStdDir, "package.json"),
       JSON.stringify({
-        name: "@triad/std",
+        name: "@kw4r3n/triad-std",
         type: "module",
         exports: { ".": "./src/index.ts" },
       }),
     );
 
     const afterInstall = listBundledTriadTypePaths(soloDir);
-    expect(afterInstall["@triad/core"]).toEqual([BUNDLED_CORE_ENTRY]);
-    expect(afterInstall["@triad/std"]).toBeUndefined();
-    expect(afterInstall["@triad/std/detmath"]).toBeUndefined();
-    expect(resolveExternalPackageEntry("@triad/std", soloDir, "runtime")).toBe(
+    expect(afterInstall["@kw4r3n/triad-core"]).toEqual([BUNDLED_CORE_ENTRY]);
+    expect(afterInstall["@kw4r3n/triad-std"]).toBeUndefined();
+    expect(afterInstall["@kw4r3n/triad-std/detmath"]).toBeUndefined();
+    expect(resolveExternalPackageEntry("@kw4r3n/triad-std", soloDir, "runtime")).toBe(
       join(localStdDir, "src/index.ts"),
     );
-    expect(resolveExternalPackageEntry("@triad/std/detmath", soloDir, "runtime")).toBeUndefined();
+    expect(resolveExternalPackageEntry("@kw4r3n/triad-std/detmath", soloDir, "runtime")).toBeUndefined();
   });
 
   test("tsFileContainsStrictOrRtDirective distinguishes real directives from strings/comments and respects cache invalidation", () => {
@@ -158,7 +158,7 @@ describe("Stage 5B-1b: dynamic package resolution & directive scanner", () => {
     const fnBodyRt = join(dir, "fn_body_rt.ts");
     writeFileSync(
       fnBodyRt,
-      `import type { f64 } from "@triad/core";
+      `import type { f64 } from "@kw4r3n/triad-core";
 export function calc(x: f64): f64 {
   "use strict";
   "use rt";
@@ -222,7 +222,7 @@ export function later(): number {
   });
 });
 
-describe("Stage 5B-1b: @triad/std/detmath 1-TU differential & rtAudioKernel verification", () => {
+describe("Stage 5B-1b: @kw4r3n/triad-std/detmath 1-TU differential & rtAudioKernel verification", () => {
   test("all 10 detmath functions + IEEE-754 edge cases + rtAudioKernel pass triad test --backend=both with live_allocs=0 and zero E7003", async () => {
     const soloDir = makeTempDir("triad-detmath-standalone-");
     const appFile = join(soloDir, "detmath_tu.ts");
@@ -250,8 +250,8 @@ describe("Stage 5B-1b: @triad/std/detmath 1-TU differential & rtAudioKernel veri
 
     writeFileSync(
       appFile,
-      `import { OwnedStruct, f32, rtAudioKernel, test, usize, type Mut, type Slice, type Test, type f64, type usize as Usize } from "@triad/core";
-import { atan, atan2, cos, exp, log, log10, pow, sin, tan, tanh } from "@triad/std/detmath";
+      `import { OwnedStruct, f32, rtAudioKernel, test, usize, type Mut, type Slice, type Test, type f64, type usize as Usize } from "@kw4r3n/triad-core";
+import { atan, atan2, cos, exp, log, log10, pow, sin, tan, tanh } from "@kw4r3n/triad-std/detmath";
 
 type OscState = {
   phase: f64;
@@ -369,11 +369,11 @@ describe("Stage 5B-1b: generic third-party 1-TU external .ts package inclusion",
     const projDir = makeTempDir("triad-ext-rt-pkg-");
     writeStrictConfig(projDir);
 
-    // Link @triad/core and @triad/std into project node_modules so tsconfig with "types": [] resolves them cleanly
-    const triadScope = join(projDir, "node_modules/@triad");
+    // Link @kw4r3n/triad-core and @kw4r3n/triad-std into project node_modules so tsconfig with "types": [] resolves them cleanly
+    const triadScope = join(projDir, "node_modules/@kw4r3n");
     mkdirSync(triadScope, { recursive: true });
-    symlinkSync(join(REPO_ROOT, "packages/core"), join(triadScope, "core"), "dir");
-    symlinkSync(join(REPO_ROOT, "packages/std"), join(triadScope, "std"), "dir");
+    symlinkSync(join(REPO_ROOT, "packages/core"), join(triadScope, "triad-core"), "dir");
+    symlinkSync(join(REPO_ROOT, "packages/std"), join(triadScope, "triad-std"), "dir");
 
     // Third-party package in node_modules with both direct "use rt" entry and barrel re-export entry
     const extPkgDir = join(projDir, "node_modules/ext-rt-dsp");
@@ -392,8 +392,8 @@ describe("Stage 5B-1b: generic third-party 1-TU external .ts package inclusion",
     );
     writeFileSync(
       join(extPkgDir, "src/index.ts"),
-      `import type { f64 } from "@triad/core";
-import { tanh } from "@triad/std/detmath";
+      `import type { f64 } from "@kw4r3n/triad-core";
+import { tanh } from "@kw4r3n/triad-std/detmath";
 
 export function extWaveShape(x: f64, drive: f64): f64 {
   "use rt";
@@ -403,7 +403,7 @@ export function extWaveShape(x: f64, drive: f64): f64 {
     );
     writeFileSync(
       join(extPkgDir, "src/clip.ts"),
-      `import type { f64 } from "@triad/core";
+      `import type { f64 } from "@kw4r3n/triad-core";
 
 export function rtHardClip(x: f64, limit: f64): f64 {
   "use rt";
@@ -422,7 +422,7 @@ export function rtHardClip(x: f64, limit: f64): f64 {
     const expectedUnclipped = detmath.tanh(0.4 * 2.0);
     writeFileSync(
       userEntry,
-      `import { f32, rtAudioKernel, test, usize, type Mut, type Slice, type Test, type f64, type usize as Usize } from "@triad/core";
+      `import { f32, rtAudioKernel, test, usize, type Mut, type Slice, type Test, type f64, type usize as Usize } from "@kw4r3n/triad-core";
 import { extWaveShape } from "ext-rt-dsp";
 import { rtHardClip } from "ext-rt-dsp/barrel";
 
@@ -507,20 +507,20 @@ try {
     expect(parsedOut.clipped).toBe(0.9);
   }, 45_000);
 
-  test("managed @triad/std/browser outside TU and @triad/std/detmath 1-TU work together in node_modules project and triad run", async () => {
+  test("managed @kw4r3n/triad-std/browser outside TU and @kw4r3n/triad-std/detmath 1-TU work together in node_modules project and triad run", async () => {
     const dir = makeTempDir("triad-subpath-run-");
-    const triadScope = join(dir, "node_modules/@triad");
+    const triadScope = join(dir, "node_modules/@kw4r3n");
     mkdirSync(triadScope, { recursive: true });
-    symlinkSync(join(REPO_ROOT, "packages/core"), join(triadScope, "core"), "dir");
-    symlinkSync(join(REPO_ROOT, "packages/std"), join(triadScope, "std"), "dir");
+    symlinkSync(join(REPO_ROOT, "packages/core"), join(triadScope, "triad-core"), "dir");
+    symlinkSync(join(REPO_ROOT, "packages/std"), join(triadScope, "triad-std"), "dir");
 
     const appFile = join(dir, "app.ts");
     const expectedSin = detmath.sin(0.5);
     writeFileSync(
       appFile,
-      `import { test, type HostCaps, type Test } from "@triad/core";
-import { createBrowserStd } from "@triad/std/browser";
-import { sin } from "@triad/std/detmath";
+      `import { test, type HostCaps, type Test } from "@kw4r3n/triad-core";
+import { createBrowserStd } from "@kw4r3n/triad-std/browser";
+import { sin } from "@kw4r3n/triad-std/detmath";
 
 export function main(host: HostCaps): number {
   const b = createBrowserStd({ js: host.js });

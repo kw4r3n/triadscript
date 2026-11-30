@@ -175,22 +175,22 @@ importers:
 
   .:
     devDependencies:
-      '@triad/audio':
+      '@kw4r3n/triad-audio':
         specifier: workspace:*
         version: link:packages/audio
-      '@triad/compiler':
+      '@kw4r3n/triad-compiler':
         specifier: workspace:*
         version: link:packages/compiler
-      '@triad/core':
+      '@kw4r3n/triad-core':
         specifier: workspace:*
         version: link:packages/core
-      '@triad/display':
+      '@kw4r3n/triad-display':
         specifier: workspace:*
         version: link:packages/display
-      '@triad/sdl':
+      '@kw4r3n/triad-sdl':
         specifier: workspace:*
         version: link:packages/sdl
-      '@triad/std':
+      '@kw4r3n/triad-std':
         specifier: workspace:*
         version: link:packages/std
       '@types/node':
@@ -205,19 +205,19 @@ importers:
 
   packages/audio:
     dependencies:
-      '@triad/core':
+      '@kw4r3n/triad-core':
         specifier: workspace:*
         version: link:../core
-      '@triad/sdl':
+      '@kw4r3n/triad-sdl':
         specifier: workspace:*
         version: link:../sdl
-      '@triad/std':
+      '@kw4r3n/triad-std':
         specifier: workspace:*
         version: link:../std
 
   packages/compiler:
     dependencies:
-      '@triad/core':
+      '@kw4r3n/triad-core':
         specifier: workspace:*
         version: link:../core
       esbuild:
@@ -234,13 +234,13 @@ importers:
 
   packages/display:
     dependencies:
-      '@triad/core':
+      '@kw4r3n/triad-core':
         specifier: workspace:*
         version: link:../core
-      '@triad/sdl':
+      '@kw4r3n/triad-sdl':
         specifier: workspace:*
         version: link:../sdl
-      '@triad/std':
+      '@kw4r3n/triad-std':
         specifier: workspace:*
         version: link:../std
 
@@ -248,7 +248,7 @@ importers:
 
   packages/std:
     dependencies:
-      '@triad/core':
+      '@kw4r3n/triad-core':
         specifier: workspace:*
         version: link:../core
 

@@ -1041,7 +1041,7 @@ class StrictOwnershipChecker {
       return;
     }
 
-    // 2 & 3. `@triad/core` functions and static constructors (short-circuited when already a resolved user call or local variable/receiver).
+    // 2 & 3. `@kw4r3n/triad-core` functions and static constructors (short-circuited when already a resolved user call or local variable/receiver).
     const resolvedTarget = this.body.callTargets.get(call);
     if (!resolvedTarget) {
       const isLocalCallee =
@@ -1085,7 +1085,7 @@ class StrictOwnershipChecker {
           return;
         }
 
-        // 3. `@triad/core` static constructors: `OwnedStruct.create`, `Result.ok`, `Result.err`, `Vec.create/filled`, `Pool.create`, `Arena.create`.
+        // 3. `@kw4r3n/triad-core` static constructors: `OwnedStruct.create`, `Result.ok`, `Result.err`, `Vec.create/filled`, `Pool.create`, `Arena.create`.
         if (
           callee.kind === SyntaxKind.PropertyAccessExpression &&
           STATIC_CTOR_METHOD_NAMES.has((callee as ts.PropertyAccessExpression).name.text)

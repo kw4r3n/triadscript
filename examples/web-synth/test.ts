@@ -1,7 +1,7 @@
-import { FakeAudio } from "@triad/audio";
-import { f32, f64, i32, test, usize, type Test } from "@triad/core";
-import { FakeFs, FakeNet, Json, Url } from "@triad/std";
-import { sin, tanh } from "@triad/std/detmath";
+import { FakeAudio } from "@kw4r3n/triad-audio";
+import { f32, f64, i32, test, usize, type Test } from "@kw4r3n/triad-core";
+import { FakeFs, FakeNet, Json, Url } from "@kw4r3n/triad-std";
+import { sin, tanh } from "@kw4r3n/triad-std/detmath";
 import {
   DEFAULT_SYNTH_PRESET,
   contentTypeForPath,

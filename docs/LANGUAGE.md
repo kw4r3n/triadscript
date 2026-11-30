@@ -36,8 +36,8 @@ TriadScript（CLI: `triad` / 拡張子: `.ts`）は、TypeScript の表現力と
 アプリのエントリポイントは `main(host: HostCaps)` をエクスポートします。標準出力や乱数、ネイティブメモリ確保などの権限はすべて `host` から受け取ります。
 
 ```ts
-import { f32, requires, usize, Vec, type Alloc, type HostCaps, type Ref, type Slice } from "@triad/core";
-import { createNodeStd } from "@triad/std/node";
+import { f32, requires, usize, Vec, type Alloc, type HostCaps, type Ref, type Slice } from "@kw4r3n/triad-core";
+import { createNodeStd } from "@kw4r3n/triad-std/node";
 
 function sumSlice(xs: Ref<Slice<f32>>): f32 {
   "use rt";
@@ -102,8 +102,8 @@ TriadScript では 1 つのファイル・1 つの言語の中で、関数の先
 `managed` 層では `throw` と `try / catch` を禁止し、失敗し得る処理はすべて型付き直和型 `Result<T, E>` で返します。
 
 ```ts
-import { Result, type Js } from "@triad/core";
-import { Json } from "@triad/std";
+import { Result, type Js } from "@kw4r3n/triad-core";
+import { Json } from "@kw4r3n/triad-std";
 
 export function parsePort(rawJson: string): Result<number, string> {
   const parsed = Json.parse(rawJson);
@@ -170,7 +170,7 @@ export function readSafe(js: Js, fn: () => string): Result<string, string> {
 `Vec` や `OwnedStruct` などの所有値は単一の所有権を持ちます。値として別の関数に渡すと所有権がムーブし、ムーブ後の再利用はコンパイルエラーになります。所有権を渡さずに貸し出すには、関数の引数に **二級借用（Second-class Borrows）** `Ref<T>`（共有読み取り専用）または `Mut<T>`（排他的変更可能）を書きます。
 
 ```ts
-import { OwnedStruct, Vec, i32, usize, type Alloc, type Mut, type Ref, type Slice } from "@triad/core";
+import { OwnedStruct, Vec, i32, usize, type Alloc, type Mut, type Ref, type Slice } from "@kw4r3n/triad-core";
 
 type Accumulator = {
   total: i32;
@@ -237,8 +237,8 @@ import {
   type RingRx,
   type RingTx,
   type Slice,
-} from "@triad/core";
-import { sin, tanh } from "@triad/std/detmath";
+} from "@kw4r3n/triad-core";
+import { sin, tanh } from "@kw4r3n/triad-std/detmath";
 
 type SynthState = {
   phase: f64;
@@ -287,7 +287,7 @@ export function createToneRing(alloc: Alloc): OwnedStruct<ToneBundle> {
 }
 ```
 
-`@triad/std/detmath` は `sin` / `cos` / `tan` / `atan` / `atan2` / `exp` / `log` / `log10` / `pow` / `tanh` を `"use rt"` で提供しており、JS・C・Wasm の 3 環境すべてで決定論的な IEEE-754 結果を返します。`rtAudioKernel` で登録したカーネルは、同じコードのままブラウザの `AudioWorklet`（`@triad/audio/web`）でもデスクトップの SDL3 音声出力（`@triad/audio/sdl`）でも動作します。
+`@kw4r3n/triad-std/detmath` は `sin` / `cos` / `tan` / `atan` / `atan2` / `exp` / `log` / `log10` / `pow` / `tanh` を `"use rt"` で提供しており、JS・C・Wasm の 3 環境すべてで決定論的な IEEE-754 結果を返します。`rtAudioKernel` で登録したカーネルは、同じコードのままブラウザの `AudioWorklet`（`@kw4r3n/triad-audio/web`）でもデスクトップの SDL3 音声出力（`@kw4r3n/triad-audio/sdl`）でも動作します。
 
 ---
 
@@ -297,12 +297,12 @@ export function createToneRing(alloc: Alloc): OwnedStruct<ToneBundle> {
 
 コンパイラ組み込みの基本権限は `Alloc`（ネイティブメモリ確保）、`Ffi`（C FFI）、`Js`（JS 例外境界）、`Spawn`（並列アイソレート）の 4 つ＋汎用 `Capability` マーカーのみです。ファイルやネットワーク等の具体的な I/O はパッケージに分離されています。
 
-- **`@triad/std`**: `Fs`, `Proc`, `Clock`, `Random`, `Log`, `HttpClient`, `Net`, `Json`, `Url`
-  - 本番用生成: `@triad/std/node`（`createNodeStd`）、`@triad/std/browser`（`createBrowserStd`）
+- **`@kw4r3n/triad-std`**: `Fs`, `Proc`, `Clock`, `Random`, `Log`, `HttpClient`, `Net`, `Json`, `Url`
+  - 本番用生成: `@kw4r3n/triad-std/node`（`createNodeStd`）、`@kw4r3n/triad-std/browser`（`createBrowserStd`）
   - テスト用偽物（Fake）: `FakeFs`, `FakeProc`, `FakeClock`, `SeededRandom`, `MemoryLog`, `FakeNet`, `createFakeStd`
-- **`@triad/audio` / `@triad/display`**: クロスプラットフォームの音声・2D 描画権限
-  - ブラウザ向け: `@triad/audio/web`（AudioWorklet）、`@triad/display/web`（HTML Canvas）
-  - デスクトップ向け: `@triad/audio/sdl` / `@triad/display/sdl`（SDL3 ネイティブ）
+- **`@kw4r3n/triad-audio` / `@kw4r3n/triad-display`**: クロスプラットフォームの音声・2D 描画権限
+  - ブラウザ向け: `@kw4r3n/triad-audio/web`（AudioWorklet）、`@kw4r3n/triad-display/web`（HTML Canvas）
+  - デスクトップ向け: `@kw4r3n/triad-audio/sdl` / `@kw4r3n/triad-display/sdl`（SDL3 ネイティブ）
   - ヘッドレス検証用: `FakeAudio` / `FakeDisplay`（CI やユニットテストで OS デバイス不要・決定的検証）
 
 ### 並列アイソレート（`Spawn.isolate` & `Port<S, R>`）
@@ -318,7 +318,7 @@ TriadScript は「仕様の記述」「網羅テスト」「数学的証明」�
 ### 契約（`requires` / `ensures` / `invariant`）
 
 ```ts
-import { divTrunc, ensures, invariant, requires, usize, type Ref, type Slice } from "@triad/core";
+import { divTrunc, ensures, invariant, requires, usize, type Ref, type Slice } from "@kw4r3n/triad-core";
 
 export function binarySearchHit(xs: Ref<Slice<usize>>, target: usize): usize {
   "use rt";
@@ -351,7 +351,7 @@ export function binarySearchHit(xs: Ref<Slice<usize>>, target: usize): usize {
 - **リアルタイム確保ゼロ検証**: `t.withAllocBudget(0, () => ...)` により、対象処理中にネイティブ確保が 1 バイトも起きないことをテストで保証できます。
 
 ```ts
-import { test, type Ref, type Slice, type Test, type u8 } from "@triad/core";
+import { test, type Ref, type Slice, type Test, type u8 } from "@kw4r3n/triad-core";
 import { parseLogBuffer } from "./parse.ts";
 
 test("parseLogBuffer preserves total byte invariant", (t: Test) => {
@@ -414,7 +414,7 @@ test("parseLogBuffer preserves total byte invariant", (t: Test) => {
 ### サンプルアプリケーション
 
 - **[examples/gzlog](../examples/gzlog)**: `zlib` C FFI + `Resource` + `FakeFs`/`FakeClock`/`MemoryLog` + `t.forAll` による CLI gzip ログ解析ツール
-- **[examples/web-synth](../examples/web-synth)**: `rtAudioKernel` + `Ring` + `Spawn.isolate` + `@triad/std` HTTP サーバ＆ブラウザ `AudioWorklet` シンセサイザ
+- **[examples/web-synth](../examples/web-synth)**: `rtAudioKernel` + `Ring` + `Spawn.isolate` + `@kw4r3n/triad-std` HTTP サーバ＆ブラウザ `AudioWorklet` シンセサイザ
 - **[examples/synth-pad](../examples/synth-pad)**: 同じ `dsp.ts` / `core.ts` をブラウザ（Canvas + Web Audio）とデスクトップ（SDL3 ウィンドウ + SDL3 オーディオ）の双方で動かすクロスプラットフォームアプリ
 
 ### 実行性能

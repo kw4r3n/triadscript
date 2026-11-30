@@ -247,7 +247,7 @@ export class SubZoo extends BaseZoo {
     writeFileSync(
       file,
       `
-import { panic } from "@triad/core";
+import { panic } from "@kw4r3n/triad-core";
 
 class Base { readonly tag = "base"; }
 class Sub extends Base { readonly extra = 1; }
@@ -357,8 +357,8 @@ describe("Stage 1C: queryFile / queryFiles symbol, layer, Capability, and strict
     writeFileSync(
       file,
       `
-import * as core from "@triad/core";
-import { type Alloc, type Capability, type Ref, type Slice, type f32 } from "@triad/core";
+import * as core from "@kw4r3n/triad-core";
+import { type Alloc, type Capability, type Ref, type Slice, type f32 } from "@kw4r3n/triad-core";
 
 export interface AppLog extends Capability {
   info(msg: string): void;
@@ -867,14 +867,14 @@ export function okGenerics(): Sub[] {
     expect(res.diagnostics).toEqual([]);
   });
 
-  test("query does NOT crawl cross-file implementation bodies (Stage 5 @triad/std Json.parse isolation), preserves anonymous default class ctor, and checks strict/rt non-deterministic object/{}", () => {
+  test("query does NOT crawl cross-file implementation bodies (Stage 5 @kw4r3n/triad-std Json.parse isolation), preserves anonymous default class ctor, and checks strict/rt non-deterministic object/{}", () => {
     const dir = makeTempDir("triad-query-nocrawl-");
     const stdLib = join(dir, "std-json.ts");
     const app = join(dir, "app.ts");
     writeFileSync(
       stdLib,
       `
-// Simulates a @triad/std wrapper whose internal implementation uses JSON.parse or ambient APIs.
+// Simulates a @kw4r3n/triad-std wrapper whose internal implementation uses JSON.parse or ambient APIs.
 export function safeParse(raw: string): unknown {
   return JSON.parse(raw);
 }
@@ -941,7 +941,7 @@ export default class {
     writeFileSync(
       qFile,
       `
-import type { Alloc, Capability, Result, Slice, Vec, Ref, Mut, OwnedStruct, f32, i32, usize, Test } from "@triad/core";
+import type { Alloc, Capability, Result, Slice, Vec, Ref, Mut, OwnedStruct, f32, i32, usize, Test } from "@kw4r3n/triad-core";
 
 export interface AppLog extends Capability { info(msg: string): void; }
 export interface Fs extends Capability { read(path: string): string; }
@@ -1084,7 +1084,7 @@ export const nestedP: Promise<Base[]> = subPromise;
     writeFileSync(
       file,
       `
-import type { Mut, OwnedStruct, Ref, i32 } from "@triad/core";
+import type { Mut, OwnedStruct, Ref, i32 } from "@kw4r3n/triad-core";
 
 function readRo(b: Ref<OwnedStruct<{ readonly x: i32 }>>): i32 {
   return b.x;
@@ -1131,7 +1131,7 @@ export function badManagedStrip(
     writeFileSync(
       nestedFile,
       `
-import type { Mut, OwnedStruct, Ref, i32 } from "@triad/core";
+import type { Mut, OwnedStruct, Ref, i32 } from "@kw4r3n/triad-core";
 
 type RoBox = { readonly x: i32; readonly y: i32 };
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };

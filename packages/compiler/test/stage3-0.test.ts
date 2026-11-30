@@ -2,8 +2,8 @@ import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
-import { trap, type Vec } from "@triad/core";
-import { createHostAlloc } from "@triad/core/internal";
+import { trap, type Vec } from "@kw4r3n/triad-core";
+import { createHostAlloc } from "@kw4r3n/triad-core/internal";
 import {
   ALLOC_LEAK_SITES_SYMBOL,
   ALLOC_STATS_SYMBOL,
@@ -52,7 +52,7 @@ import {
   Arena, Pool, Result, Vec, i32,
   type Alloc, type Arena as ArenaT, type ArenaBuf, type ArenaMark, type Handle, type Mut, type Ref, type Slice,
   type f64 as F64, type i32 as I32, type i64 as I64, type usize as Usize,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 export function makeArena(alloc: Alloc, cap: Usize): ArenaT {
   "use owned";
@@ -270,7 +270,7 @@ export function poolIterAndClearRt(p: Mut<Pool<I32>>): I32 {
     writeFileSync(
       mainFile,
       `
-import { test, type Test } from "@triad/core";
+import { test, type Test } from "@kw4r3n/triad-core";
 import {
   arenaAllocI32, arenaEmptyCopyFromRt, arenaMarkApi, arenaMarkFlow, arenaMaxDepthTest,
   arenaOverlapCopyFromRt, arenaPropsRt, arenaReadI32, arenaRewindApi, budgetOomUnwind,
@@ -521,7 +521,7 @@ test("all-bits-zero optimization preserves -0.0, Option.Some(0), Result.ok(0), a
     writeFileSync(
       diagFile,
       `
-import { Arena, Vec, type Alloc, type Arena as ArenaT, type ArenaMark, type Mut, type Ref, type Slice, type i32 as I32 } from "@triad/core";
+import { Arena, Vec, type Alloc, type Arena as ArenaT, type ArenaMark, type Mut, type Ref, type Slice, type i32 as I32 } from "@kw4r3n/triad-core";
 
 export function badManagedArena(a: ArenaT, m: ArenaMark): void {
   const _m = a.mark();
@@ -557,7 +557,7 @@ export function badSelfAlias(alloc: Alloc): void {
 import {
   Arena, Pool, Result, Vec, type Alloc, type Arena as ArenaT, type Mut, type Ref, type Slice,
   type f64 as F64, type i32 as I32, type i64 as I64, type usize,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 type Mode = "idle" | "run";
 type Pair = { readonly a: I32; readonly b: boolean };
@@ -628,7 +628,7 @@ export function rtClean(v: Mut<Vec<I32>>, p: Mut<Pool<I32>>, a: Mut<ArenaT>): us
           allowImportingTsExtensions: true,
           noEmit: true,
           types: [],
-          paths: { "@triad/core": [join(ROOT, "packages/core/src/index.ts")] },
+          paths: { "@kw4r3n/triad-core": [join(ROOT, "packages/core/src/index.ts")] },
         },
         include: ["./clean_codegen.ts"],
       }),
@@ -702,7 +702,7 @@ export function rtClean(v: Mut<Vec<I32>>, p: Mut<Pool<I32>>, a: Mut<ArenaT>): us
       `
 import {
   Arena, Pool, Vec, type Alloc, type i32 as I32, type usize,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 export function runArenaMarkAsan(alloc: Alloc): I32 {
   "use owned";

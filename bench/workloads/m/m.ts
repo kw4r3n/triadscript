@@ -13,9 +13,9 @@ import {
   type HostCaps,
   type Ref,
   type Slice,
-} from "@triad/core";
-import type { Log } from "@triad/std";
-import { createNodeStd } from "@triad/std/node";
+} from "@kw4r3n/triad-core";
+import type { Log } from "@kw4r3n/triad-std";
+import { createNodeStd } from "@kw4r3n/triad-std/node";
 
 function allocSmall(alloc: Alloc, n: u32): u32 {
   "use owned";

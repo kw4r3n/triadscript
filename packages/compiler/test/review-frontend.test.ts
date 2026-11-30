@@ -77,7 +77,7 @@ export const callResult: unknown = localAny();
     writeFileSync(
       file,
       `
-import { OwnedStruct, Vec, type Alloc, type Ref, type Slice, type i32 } from "@triad/core";
+import { OwnedStruct, Vec, type Alloc, type Ref, type Slice, type i32 } from "@kw4r3n/triad-core";
 
 declare function makeTopVec(): Vec<i32>;
 
@@ -175,7 +175,7 @@ export function badForTargets(
     writeFileSync(
       okFile,
       `
-import { requires, Vec, type Alloc, type Ref, type usize, type i32 } from "@triad/core";
+import { requires, Vec, type Alloc, type Ref, type usize, type i32 } from "@kw4r3n/triad-core";
 
 class Helper {
   readLen(this: Helper, r: Ref<Vec<i32>>): usize {
@@ -209,7 +209,7 @@ export function validCalls(alloc: Alloc, r: Ref<Vec<i32>>): usize {
     writeFileSync(
       badFile,
       `
-import { requires, Vec, type Alloc, type Mut, type Ref, type i32 } from "@triad/core";
+import { requires, Vec, type Alloc, type Mut, type Ref, type i32 } from "@kw4r3n/triad-core";
 
 class Helper {
   alias(this: Helper, a: Mut<Vec<i32>>, b: Ref<Vec<i32>>): void {
@@ -292,7 +292,7 @@ export function badCalls(alloc: Alloc, r: Ref<Vec<i32>>): i32 {
     }
   });
 
-  test("H5: blocks relative extensionless/.js @triad/core/internal imports and scopes fallback probing", () => {
+  test("H5: blocks relative extensionless/.js @kw4r3n/triad-core/internal imports and scopes fallback probing", () => {
     const dir = makeTempDir("triad-h5-");
     const file = join(dir, "bypass.ts");
     const relNoExt = relative(dir, join(REPO_ROOT, "packages/core/src/internal")).replace(/\\/g, "/");
@@ -328,7 +328,7 @@ void i2;
     writeFileSync(
       file,
       `
-import { requires, Vec, type Alloc, type Mut, type i32 } from "@triad/core";
+import { requires, Vec, type Alloc, type Mut, type i32 } from "@kw4r3n/triad-core";
 
 function bump(v: Mut<Vec<i32>>): boolean {
   v.push(1 as i32);
@@ -357,7 +357,7 @@ export function badReflectAndBind(alloc: Alloc, xs: number[]): boolean {
     writeFileSync(
       file,
       `
-import { OwnedStruct, Vec, type Alloc, type i32 } from "@triad/core";
+import { OwnedStruct, Vec, type Alloc, type i32 } from "@kw4r3n/triad-core";
 
 declare function mkRes(): OwnedStruct<{ x: i32 }> & Disposable;
 declare const _unusedAlloc: Alloc;
@@ -402,7 +402,7 @@ void Vec;
     writeFileSync(
       file,
       `
-import { test as triadTest, type Test } from "@triad/core";
+import { test as triadTest, type Test } from "@kw4r3n/triad-core";
 
 triadTest("static forAll value refs", (t: Test) => {
   const { forAll: fa } = t;
@@ -424,7 +424,7 @@ triadTest("static forAll value refs", (t: Test) => {
     writeFileSync(
       file,
       `
-import { OwnedStruct, type i32 } from "@triad/core";
+import { OwnedStruct, type i32 } from "@kw4r3n/triad-core";
 
 class Base { readonly tag = 0; }
 class Sub extends Base { readonly extra = 1; }
@@ -453,7 +453,7 @@ export const basePromise: Promise<Base[]> = subPromise;
     writeFileSync(
       file,
       `
-import { Vec, type Alloc, type i32 } from "@triad/core";
+import { Vec, type Alloc, type i32 } from "@kw4r3n/triad-core";
 
 function makeVec(alloc: Alloc): Vec<i32> {
   "use owned";
@@ -763,7 +763,7 @@ export function explicitConstraint<T extends any>(x: T): T { return x; }
     writeFileSync(
       realApp,
       `
-import { Ptr, type CType, type usize } from "@triad/core";
+import { Ptr, type CType, type usize } from "@kw4r3n/triad-core";
 import { NATIVE_HANDLE_SYMBOL } from "${relInternal}";
 void NATIVE_HANDLE_SYMBOL;
 

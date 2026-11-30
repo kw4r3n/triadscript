@@ -44,7 +44,7 @@ describe("Stage 4 Slice 4C: Single C build + managed JS 1-build mutate + both-la
 import {
   test, i32, u32, usize, Vec, wrapAdd, wrapMul,
   type Alloc, type i32 as I32, type u32 as U32, type usize as Usize, type Mut,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 export function calc(a: I32, b: I32, flag: boolean): I32 {
   "use rt";
@@ -204,7 +204,7 @@ test("staticSkips", (t) => {
     writeFileSync(
       file,
       `
-import { test, panic, type Test } from "@triad/core";
+import { test, panic, type Test } from "@kw4r3n/triad-core";
 
 function assertClose(t: Test, a: number, b: number): void {
   t.eq(a, b);
@@ -317,7 +317,7 @@ test("Counter methods", async (t) => {
     writeFileSync(
       file,
       `
-import { test, createFakeSpawn, i32, type i32 as I32, type Port } from "@triad/core";
+import { test, createFakeSpawn, i32, type i32 as I32, type Port } from "@kw4r3n/triad-core";
 
 export function doubleIt(x: I32): I32 {
   "use rt";
@@ -367,7 +367,7 @@ test("uses FakeSpawn", async (t) => {
     writeFileSync(
       file,
       `
-import { test, i32, panic, type i32 as I32 } from "@triad/core";
+import { test, i32, panic, type i32 as I32 } from "@kw4r3n/triad-core";
 
 export function countAndTrap(n: I32): I32 {
   "use rt";
@@ -451,7 +451,7 @@ test("traps async loop", async (t) => {
 import {
   i32, usize, Vec, OwnedStruct, Resource, Result, requires, ensures,
   type Alloc, type i32 as I32,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 type Shape = { readonly kind: "dot"; readonly v: I32 } | { readonly kind: "box"; readonly w: I32; readonly h: I32 };
 type BoxedVec = OwnedStruct<{ readonly tag: I32; readonly data: Vec<I32> }>;
@@ -715,7 +715,7 @@ int main(void) {
     const cacheFile = join(dir, ".triad-cache", "mutate.json");
 
     const renderSrc = (bConst: number, extraTestA = false): string => `
-import { test, i32, type i32 as I32 } from "@triad/core";
+import { test, i32, type i32 as I32 } from "@kw4r3n/triad-core";
 
 export function fnA(x: I32): I32 {
   "use rt";
@@ -794,7 +794,7 @@ test("test B", (t) => {
     writeFileSync(
       file,
       `
-import { test, i32, type i32 as I32 } from "@triad/core";
+import { test, i32, type i32 as I32 } from "@kw4r3n/triad-core";
 
 export function strictEquiv(x: I32): I32 {
   "use rt";
@@ -847,7 +847,7 @@ test("equiv", (t) => {
 import {
   test, i32, usize, Vec, OwnedStruct, requires,
   type Alloc, type i32 as I32, type usize as Usize, type Mut, type Slice,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 type Pair = OwnedStruct<{ readonly sum: I32; readonly count: I32 }>;
 type TaggedVec = OwnedStruct<{ readonly tag: I32; readonly data: Vec<I32> }>;
@@ -1059,7 +1059,7 @@ test("weak tests", (t) => {
     writeFileSync(
       helperFile,
       `
-import { i32, type i32 as I32 } from "@triad/core";
+import { i32, type i32 as I32 } from "@kw4r3n/triad-core";
 export function inc(x: I32): I32 {
   "use rt";
   return x + i32(1);
@@ -1072,7 +1072,7 @@ export function inc(x: I32): I32 {
     writeFileSync(
       survivorFile,
       `
-import { test, i32, type i32 as I32 } from "@triad/core";
+import { test, i32, type i32 as I32 } from "@kw4r3n/triad-core";
 import { inc } from "./helper.ts";
 
 export function halfTested(x: I32): I32 {
@@ -1116,7 +1116,7 @@ test("only small x", (t) => {
     writeFileSync(
       badBase,
       `
-import { test } from "@triad/core";
+import { test } from "@kw4r3n/triad-core";
 export function f(x: number): number { return x + 1; }
 test("broken", (t) => { t.eq(f(1), 999); });
 `,
@@ -1143,7 +1143,7 @@ test("broken", (t) => { t.eq(f(1), 999); });
     writeFileSync(
       ownFile,
       `
-import { test, i32, usize, Vec, OwnedStruct, createFakeSpawn, type Alloc, type Spawn, type i32 as I32, type Mut, type Slice, type Port } from "@triad/core";
+import { test, i32, usize, Vec, OwnedStruct, createFakeSpawn, type Alloc, type Spawn, type i32 as I32, type Mut, type Slice, type Port } from "@kw4r3n/triad-core";
 
 type BoxRec = OwnedStruct<{ a: I32; b: I32 }>;
 
@@ -1251,7 +1251,7 @@ test("owned managed", async (t) => {
     writeFileSync(
       hangFile,
       `
-import { test } from "@triad/core";
+import { test } from "@kw4r3n/triad-core";
 
 export async function mayHang(fast: boolean): Promise<number> {
   if (fast) {
@@ -1290,7 +1290,7 @@ test("after hang", (t) => {
     writeFileSync(
       forAllFile,
       `
-import { test, i32, usize, wrapAdd, Vec, type i32 as I32, type usize as Usize, type Ref, type Slice } from "@triad/core";
+import { test, i32, usize, wrapAdd, Vec, type i32 as I32, type usize as Usize, type Ref, type Slice } from "@kw4r3n/triad-core";
 
 export function sumSliceWrap(s: Ref<Slice<I32>>): I32 {
   "use rt";
@@ -1331,7 +1331,7 @@ test("forAll sumSliceWrap", (t) => {
     // 1. Class field change invalidates method cache even when test reaches class through top-level `const`
     const clsFile = join(dir, "cls-cache.ts");
     const mkCls = (step: number): string => `
-import { test } from "@triad/core";
+import { test } from "@kw4r3n/triad-core";
 
 class Adder {
   step: number = ${step};
@@ -1370,7 +1370,7 @@ export function nsFn(x: number): number {
     writeFileSync(
       appFile,
       `
-import { test } from "@triad/core";
+import { test } from "@kw4r3n/triad-core";
 import { realFn as aliasedFn } from "./lib.ts";
 import * as Lib from "./lib.ts";
 
@@ -1406,7 +1406,7 @@ test("alias and ns", (t) => {
     writeFileSync(
       helper,
       `
-import { i32, type i32 as I32 } from "@triad/core";
+import { i32, type i32 as I32 } from "@kw4r3n/triad-core";
 
 export function strictAdd(x: I32): I32 {
   "use rt";
@@ -1429,7 +1429,7 @@ export function callHidden(x: number): number {
     writeFileSync(
       fileA,
       `
-import { test, i32, type i32 as I32 } from "@triad/core";
+import { test, i32, type i32 as I32 } from "@kw4r3n/triad-core";
 import { strictAdd, callHidden } from "./shared-helper.ts";
 
 export function useA(x: I32): I32 {
@@ -1447,7 +1447,7 @@ test("a", (t) => {
     writeFileSync(
       fileB,
       `
-import { test, i32, type i32 as I32 } from "@triad/core";
+import { test, i32, type i32 as I32 } from "@kw4r3n/triad-core";
 import { strictAdd } from "./shared-helper.ts";
 
 export function useB(x: I32): I32 {
@@ -1477,7 +1477,7 @@ test("b", (t) => {
     writeFileSync(
       jsFile,
       `
-import { test, invariant, requires, i32, usize, Vec, Result, type Alloc, type i32 as I32 } from "@triad/core";
+import { test, invariant, requires, i32, usize, Vec, Result, type Alloc, type i32 as I32 } from "@kw4r3n/triad-core";
 
 type RoNums = ReadonlyArray<number>;
 
@@ -1594,7 +1594,7 @@ import {
   test, i8, u8, i32, i64, u64, usize, Vec, Pool, Arena, Ring, OwnedStruct, Result,
   type Alloc, type i8 as I8, type u8 as U8, type i32 as I32, type i64 as I64, type u64 as U64,
   type Mut,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 type BoxRec = OwnedStruct<{ a: I32; b: I32 }>;
 
@@ -1700,7 +1700,7 @@ test("adv strict", (t) => {
     writeFileSync(
       cAdvFile,
       `
-import { cfn, i32, usize, Vec, Resource, requires, type Alloc, type Ptr, type i32 as I32 } from "@triad/core";
+import { cfn, i32, usize, Vec, Resource, requires, type Alloc, type Ptr, type i32 as I32 } from "@kw4r3n/triad-core";
 
 function makeOpt(v: I32): I32 | undefined {
   "use rt";
@@ -1830,7 +1830,7 @@ int main(void) {
     const file = join(dir, "res_witness_4c.ts");
     writeFileSync(
       file,
-      `import { Result, i32, test, type Result as ResT, type Test, type i32 as I32 } from "@triad/core";
+      `import { Result, i32, test, type Result as ResT, type Test, type i32 as I32 } from "@kw4r3n/triad-core";
 
 export function consumeVoidRes(r: ResT<void, I32>): I32 {
   "use owned";
@@ -1920,7 +1920,7 @@ test("weak Result coverage", (t: Test) => {
     writeFileSync(helperB, mkHelperB(10), "utf8");
     writeFileSync(
       appIso,
-      `import { test } from "@triad/core";
+      `import { test } from "@kw4r3n/triad-core";
 import { dup as dupA } from "./helper-a.ts";
 import { dup as dupB } from "./helper-b.ts";
 
@@ -1953,7 +1953,7 @@ test("iso", (t) => {
     const cflagsCache = join(dir, ".triad-cache", "cflags-mutate.json");
     writeFileSync(
       pureStrict,
-      `import { test, i32, type i32 as I32 } from "@triad/core";
+      `import { test, i32, type i32 as I32 } from "@kw4r3n/triad-core";
 export function incRt(x: I32): I32 {
   "use rt";
   return x + i32(1);
@@ -1981,7 +1981,7 @@ test("incRt", (t) => {
     const rejMod = join(dir, "top-rej.ts");
     writeFileSync(
       rejMod,
-      `import { test } from "@triad/core";
+      `import { test } from "@kw4r3n/triad-core";
 void Promise.reject(new Error("top-level-unhandled"));
 export function f(x: number): number { return x + 1; }
 test("ok", (t) => { t.eq(f(1), 2); });
@@ -1998,7 +1998,7 @@ test("ok", (t) => { t.eq(f(1), 2); });
     const stepFile = join(dir, "step-continue.ts");
     writeFileSync(
       stepFile,
-      `import { test } from "@triad/core";
+      `import { test } from "@kw4r3n/triad-core";
 export function stepKillTest(x: number): number {
   let i = x;
   while (i !== 0) {
@@ -2036,12 +2036,12 @@ test("slow-killer", (t) => {
     const dir = makeTempDir("triad-4c-reg7-");
 
     // 1. Same-name cross-file/cross-layer functions (`strict` borrow vs `managed` consume)
-    //    plus user-defined `class Pool` (must NOT be misclassified as `@triad/core` `Pool`).
+    //    plus user-defined `class Pool` (must NOT be misclassified as `@kw4r3n/triad-core` `Pool`).
     const strictLib = join(dir, "strict-borrow.ts");
     const appFile = join(dir, "cross-layer-same-name.ts");
     writeFileSync(
       strictLib,
-      `import { i32, usize, type i32 as I32, type Mut, type Slice } from "@triad/core";
+      `import { i32, usize, type i32 as I32, type Mut, type Slice } from "@kw4r3n/triad-core";
 
 export function touch(s: Mut<Slice<I32>>): void {
   "use rt";
@@ -2054,7 +2054,7 @@ export function touch(s: Mut<Slice<I32>>): void {
     );
     writeFileSync(
       appFile,
-      `import { test, i32, usize, Vec, type Alloc, type i32 as I32 } from "@triad/core";
+      `import { test, i32, usize, Vec, type Alloc, type i32 as I32 } from "@kw4r3n/triad-core";
 import { touch as strictTouch } from "./strict-borrow.ts";
 
 function makeV(alloc: Alloc): Vec<I32> {
@@ -2113,7 +2113,7 @@ test("cross-layer same-name and user Pool", (t) => {
         (m) => m.fn === "useBoth" && m.op === "delete-stmt" && m.range.start.line === appLineOf("strictTouch(v);"),
       ),
     ).toBe(true);
-    // User-defined `class Pool` is NOT a `@triad/core` owned handle, so `bumpUserPool(p);` gets `delete-stmt` and is killed.
+    // User-defined `class Pool` is NOT a `@kw4r3n/triad-core` owned handle, so `bumpUserPool(p);` gets `delete-stmt` and is killed.
     const userPoolDel = crossRes.mutants.find(
       (m) => m.fn === "useUserPool" && m.op === "delete-stmt" && m.range.start.line === appLineOf("bumpUserPool(p);"),
     );
@@ -2125,7 +2125,7 @@ test("cross-layer same-name and user Pool", (t) => {
     const dualCache = join(dir, ".triad-cache", "dual-mutate.json");
     writeFileSync(
       dualFile,
-      `import { test } from "@triad/core";
+      `import { test } from "@kw4r3n/triad-core";
 
 export class Dual {
   base = 10;

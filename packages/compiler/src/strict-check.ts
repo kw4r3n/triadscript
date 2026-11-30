@@ -623,7 +623,7 @@ function fileHasNamespaceBinding(ctx: StrictCheckContext): boolean {
     const imp = stmt as ts.ImportDeclaration;
     if (
       imp.moduleSpecifier.kind === SyntaxKind.StringLiteral &&
-      (imp.moduleSpecifier as ts.StringLiteral).text === "@triad/core"
+      (imp.moduleSpecifier as ts.StringLiteral).text === "@kw4r3n/triad-core"
     ) {
       continue;
     }
@@ -825,12 +825,12 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
     if (memberName !== undefined && checkMemberOnType(containerTy, memberName, reportNode, verb)) {
       return true;
     }
-    // shortcut: blanket-reject non-call bracket accesses and destructuring on @triad/core namespace & native containers instead of tracking dynamic/alias keys; keep OwnedStruct/RingPair destructuring intact.
+    // shortcut: blanket-reject non-call bracket accesses and destructuring on @kw4r3n/triad-core namespace & native containers instead of tracking dynamic/alias keys; keep OwnedStruct/RingPair destructuring intact.
     if (isCoreNamespaceType(ctx, containerTy)) {
       ctx.emitStrict(
         "E4001",
         reportNode,
-        `'@triad/core' namespace cannot be ${verb === "destructured" ? "destructured" : "bracket-accessed without a direct call"} in managed code`,
+        `'@kw4r3n/triad-core' namespace cannot be ${verb === "destructured" ? "destructured" : "bracket-accessed without a direct call"} in managed code`,
         { callerLayer: "managed" },
       );
       return true;

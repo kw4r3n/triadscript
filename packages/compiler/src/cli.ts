@@ -31,7 +31,7 @@ import type { TestBackend } from "./test-runner.ts";
 import type { TsHostSession } from "./ts-host.ts";
 
 const CLI_NAME = "triad";
-const USAGE = `usage: ${CLI_NAME} <check|test|build|run|prove|mutate|query|explain|mcp> [--json] [--fix] [--all] [--filter=<pat>] [--backend=c|wasm|both] [--target=node|browser] [--mode=lib|app] [--release] [--strict] [--no-cache] [--fail-on-survived] [--timeout=<ms>] [-o <dir>] <file...|code...> [-- app-args...]`;
+const USAGE = `usage: ${CLI_NAME} <init|check|test|build|run|prove|mutate|query|explain|mcp> [--json] [--fix] [--all] [--filter=<pat>] [--backend=c|wasm|both] [--target=node|browser] [--mode=lib|app] [--release] [--strict] [--no-cache] [--fail-on-survived] [--timeout=<ms>] [--mcp] [--force] [-o <dir>] <file...|code...|dir> [-- app-args...]`;
 const RUN_CACHE_VERSION = "triad-run-v2";
 const RUN_CACHE_MAX_ENTRIES = 64;
 let runTmpSeq = 0;
@@ -51,7 +51,163 @@ const CLI_PARSE_OPTIONS = {
   "no-cache": { type: "boolean" },
   "fail-on-survived": { type: "boolean" },
   timeout: { type: "string" },
+  mcp: { type: "boolean" },
+  force: { type: "boolean" },
 } as const;
+
+function readCompilerVersion(): string {
+  try {
+    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
+      version?: unknown;
+    };
+    if (typeof pkg.version === "string" && pkg.version.length > 0) return pkg.version;
+  } catch {
+    // ignore missing package.json
+  }
+  return "0.1.0";
+}
+
+function sanitizePackageName(raw: string): string {
+  const cleaned = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^[._-]+|-+$/g, "");
+  return cleaned || "triad-app";
+}
+
+function runInitCommand(opts: {
+  readonly targetDir: string;
+  readonly mcp: boolean;
+  readonly force: boolean;
+}): { readonly created: readonly string[]; readonly skipped: readonly string[] } {
+  const { targetDir, mcp, force } = opts;
+  mkdirSync(targetDir, { recursive: true });
+  const version = readCompilerVersion();
+  const pkgName = sanitizePackageName(basename(targetDir));
+  const files: ReadonlyArray<readonly [string, string]> = [
+    [
+      "tsconfig.json",
+      `${JSON.stringify(
+        {
+          extends: "@kw4r3n/triad-core/tsconfig.json",
+          include: ["./*.ts", "./*.c.d.ts"],
+        },
+        null,
+        2,
+      )}\n`,
+    ],
+    [
+      "main.ts",
+      `import {
+  f32,
+  invariant,
+  requires,
+  test,
+  usize,
+  Vec,
+  type Alloc,
+  type HostCaps,
+  type Ref,
+  type Slice,
+  type Test,
+} from "@kw4r3n/triad-core";
+import { createNodeStd } from "@kw4r3n/triad-std/node";
+
+function sumSlice(xs: Ref<Slice<f32>>): f32 {
+  "use rt";
+  let acc: f32 = 0;
+  for (let i: usize = 0; i < xs.length; i += 1) {
+    invariant(i <= xs.length);
+    acc = acc + xs.get(i);
+  }
+  return acc;
+}
+
+function computeTotal(alloc: Alloc, n: usize): f32 {
+  "use owned";
+  requires(n <= usize(10000));
+  const buf = Vec.create<f32>(alloc, n);
+  for (let i: usize = 0; i < n; i += 1) {
+    invariant(i <= n);
+    buf.push(f32(i + 1));
+  }
+  return sumSlice(buf);
+}
+
+export function main(host: HostCaps): number {
+  const std = createNodeStd(host);
+  const total = computeTotal(host.alloc, usize(10));
+  std.log.info(\`total=\${total}\`);
+  return 0;
+}
+
+test("computeTotal sums 1..10", (t: Test) => {
+  t.eq(computeTotal(t.alloc(), usize(10)), 55);
+});
+`,
+    ],
+    [
+      "package.json",
+      `${JSON.stringify(
+        {
+          name: pkgName,
+          private: true,
+          type: "module",
+          scripts: {
+            check: "triad check main.ts",
+            test: "triad test --backend=both main.ts",
+            run: "triad run main.ts",
+            build: "triad build --target=node --mode=app --release --strict -o dist main.ts",
+            typecheck: "tsc --noEmit",
+          },
+          dependencies: {
+            "@kw4r3n/triad-core": `^${version}`,
+            "@kw4r3n/triad-std": `^${version}`,
+          },
+          devDependencies: {
+            "@kw4r3n/triad-compiler": `^${version}`,
+            typescript: "7.0.2",
+          },
+        },
+        null,
+        2,
+      )}\n`,
+    ],
+    [".npmrc", "@kw4r3n:registry=https://npm.pkg.github.com\n"],
+    ...(mcp
+      ? [
+          [
+            ".mcp.json",
+            `${JSON.stringify(
+              {
+                mcpServers: {
+                  triad: {
+                    command: "pnpm",
+                    args: ["exec", "triad", "mcp"],
+                  },
+                },
+              },
+              null,
+              2,
+            )}\n`,
+          ] as const,
+        ]
+      : []),
+  ];
+
+  const created: string[] = [];
+  const skipped: string[] = [];
+  for (const [name, content] of files) {
+    const dest = join(targetDir, name);
+    if (!force && existsSync(dest)) {
+      skipped.push(name);
+      continue;
+    }
+    writeFileSync(dest, content, "utf8");
+    created.push(name);
+  }
+  return { created, skipped };
+}
 
 class CliError extends Error {
   constructor(message: string) {
@@ -338,7 +494,7 @@ async function computeRunCacheKey(params: {
   ]) {
     addFile(pkgPath, true, false);
   }
-  const stdNodeTypes = resolveExternalPackageEntry("@triad/std/node", rootDir, "types");
+  const stdNodeTypes = resolveExternalPackageEntry("@kw4r3n/triad-std/node", rootDir, "types");
   if (stdNodeTypes) addFile(stdNodeTypes, true, false);
 
   const resolvedTriadSpecs = new Set<string>();
@@ -359,7 +515,7 @@ async function computeRunCacheKey(params: {
         if (!local) continue;
         addFile(local.path, true, item.scanCDecls && local.isLocalTs);
         if (!local.isLocalTs) addSiblingDecl(local.path);
-      } else if (spec.startsWith("@triad/")) {
+      } else if (spec.startsWith("@kw4r3n/triad-")) {
         const cacheSpecKey = `${curDir}\0${spec}`;
         if (resolvedTriadSpecs.has(cacheSpecKey)) continue;
         resolvedTriadSpecs.add(cacheSpecKey);
@@ -600,6 +756,8 @@ export async function main(
   const noCache = !!args.values["no-cache"];
   const failOnSurvived = !!args.values["fail-on-survived"];
   const rawTimeout = args.values.timeout as string | undefined;
+  const initMcp = !!args.values.mcp;
+  const initForce = !!args.values.force;
   const line = (o: unknown): string => `${JSON.stringify(o)}\n`;
   const formatDiags = (ds: readonly Diagnostic[]): string =>
     ds
@@ -621,6 +779,7 @@ export async function main(
   };
   try {
     if (
+      cmd !== "init" &&
       cmd !== "check" &&
       cmd !== "test" &&
       cmd !== "build" &&
@@ -645,6 +804,33 @@ export async function main(
       mayUseSmt = true;
       const [{ serveMcp }, tsSession] = await Promise.all([import("./mcp.ts"), getSession()]);
       return await serveMcp({ session: tsSession });
+    }
+    if (cmd === "init") {
+      if (targets.length > 1) {
+        throw new CliError(`init: expected at most 1 directory argument\n${USAGE}`);
+      }
+      for (const [k, v] of Object.entries(args.values)) {
+        if (k !== "help" && k !== "json" && k !== "mcp" && k !== "force" && v !== undefined && v !== false) {
+          throw new CliError(`init: unexpected flag '--${k}'\n${USAGE}`);
+        }
+      }
+      const targetDir = resolve(targets[0] ?? ".");
+      const res = runInitCommand({ targetDir, mcp: initMcp, force: initForce });
+      if (json) {
+        out(line({ kind: "init", dir: targetDir, created: res.created, skipped: res.skipped }));
+      } else {
+        out(`initialized TriadScript project in ${targetDir}\n`);
+        for (const f of res.created) out(`  create ${f}\n`);
+        for (const f of res.skipped) out(`  skip   ${f} (exists)\n`);
+        out("next: pnpm install && pnpm run check && pnpm run test\n");
+      }
+      return 0;
+    }
+    if (initMcp) {
+      throw new CliError(`${cmd}: --mcp is only supported for init\n${USAGE}`);
+    }
+    if (initForce) {
+      throw new CliError(`${cmd}: --force is only supported for init\n${USAGE}`);
     }
     let timeoutMs: number | undefined;
     if (rawTimeout !== undefined) {

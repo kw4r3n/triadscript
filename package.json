@@ -7,6 +7,7 @@
   },
   "packageManager": "pnpm@12.21.0",
   "scripts": {
+    "build": "node scripts/build-packages.mjs",
     "typecheck": "tsc --noEmit",
     "typecheck:sample": "tsc -p packages/compiler/test/fixtures/sample/tsconfig.json --noEmit",
     "triad": "node packages/compiler/src/cli.ts",
@@ -14,12 +15,12 @@
     "bench:workloads": "node bench/workloads/run.ts"
   },
   "devDependencies": {
-    "@triad/audio": "workspace:*",
-    "@triad/compiler": "workspace:*",
-    "@triad/core": "workspace:*",
-    "@triad/display": "workspace:*",
-    "@triad/sdl": "workspace:*",
-    "@triad/std": "workspace:*",
+    "@kw4r3n/triad-audio": "workspace:*",
+    "@kw4r3n/triad-compiler": "workspace:*",
+    "@kw4r3n/triad-core": "workspace:*",
+    "@kw4r3n/triad-display": "workspace:*",
+    "@kw4r3n/triad-sdl": "workspace:*",
+    "@kw4r3n/triad-std": "workspace:*",
     "@types/node": "^24.0.0",
     "typescript": "7.0.2",
     "vitest": "^3.0.0"

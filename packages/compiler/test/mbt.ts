@@ -6,7 +6,7 @@
 //      one or more concrete runtime targets (e.g. C Node-API and freestanding Wasm simultaneously),
 //      with automatic counterexample trace shrinking on random-walk failures.
 import { inspect, isDeepStrictEqual } from "node:util";
-import { Trap, type TrapCode } from "@triad/core";
+import { Trap, type TrapCode } from "@kw4r3n/triad-core";
 
 export type Outcome<T = unknown> =
   | { readonly kind: "ok"; readonly value: T }

@@ -1,4 +1,4 @@
-// Internal host/compiler/runtime APIs for TriadScript (`@triad/core/internal`).
+// Internal host/compiler/runtime APIs for TriadScript (`@kw4r3n/triad-core/internal`).
 // User TriadScript code is statically forbidden from importing this module (E5003).
 import type { Alloc, FakeSpawn, Ffi, Js, JsError, Port, Ref, Resource, Result, Slice, Spawn } from "./index.ts";
 import {

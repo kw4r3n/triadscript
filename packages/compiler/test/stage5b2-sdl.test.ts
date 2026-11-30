@@ -14,8 +14,8 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
-import { trap, type OwnedStruct, type RtAudioKernel } from "@triad/core";
-import { createHostAlloc } from "@triad/core/internal";
+import { trap, type OwnedStruct, type RtAudioKernel } from "@kw4r3n/triad-core";
+import { createHostAlloc } from "@kw4r3n/triad-core/internal";
 import {
   loadSdl,
   resetSdlCacheForTest,
@@ -117,16 +117,16 @@ afterEach(() => {
   resetSdlCacheForTest();
 });
 
-describe("Stage 5B2-1: @triad/sdl package, type-stripping, and types:[] compatibility", () => {
+describe("Stage 5B2-1: @kw4r3n/triad-sdl package, type-stripping, and types:[] compatibility", () => {
   test("root package.json, packages/sdl/package.json, and Node 24 type-stripping invariants hold", () => {
     const rootPkg = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8")) as {
       readonly devDependencies: Record<string, string>;
     };
-    expect(rootPkg.devDependencies["@triad/sdl"]).toBe("workspace:*");
+    expect(rootPkg.devDependencies["@kw4r3n/triad-sdl"]).toBe("workspace:*");
     const devKeys = Object.keys(rootPkg.devDependencies);
-    const sdlIdx = devKeys.indexOf("@triad/sdl");
-    const coreIdx = devKeys.indexOf("@triad/core");
-    const stdIdx = devKeys.indexOf("@triad/std");
+    const sdlIdx = devKeys.indexOf("@kw4r3n/triad-sdl");
+    const coreIdx = devKeys.indexOf("@kw4r3n/triad-core");
+    const stdIdx = devKeys.indexOf("@kw4r3n/triad-std");
     expect(sdlIdx).toBeGreaterThan(coreIdx);
     expect(stdIdx).toBeGreaterThan(sdlIdx);
 
@@ -141,7 +141,7 @@ describe("Stage 5B2-1: @triad/sdl package, type-stripping, and types:[] compatib
         };
       };
     };
-    expect(sdlPkg.name).toBe("@triad/sdl");
+    expect(sdlPkg.name).toBe("@kw4r3n/triad-sdl");
     expect(sdlPkg.type).toBe("module");
     expect(sdlPkg.exports["."]).toEqual({
       types: "./src/index.d.ts",
@@ -175,11 +175,11 @@ console.log(typeof sdl.loadSdl, typeof sdl.resetSdlCacheForTest);`,
     expect(nodeRes.stdout.trim()).toBe("function function");
   });
 
-  test("consumer with types:[] and exactOptionalPropertyTypes:true typechecks @triad/sdl under NodeNext and Bundler", () => {
+  test("consumer with types:[] and exactOptionalPropertyTypes:true typechecks @kw4r3n/triad-sdl under NodeNext and Bundler", () => {
     const dir = makeTempDir("triad-5b2-sdl-tsc-");
-    const triadScope = join(dir, "node_modules", "@triad");
+    const triadScope = join(dir, "node_modules", "@kw4r3n");
     mkdirSync(triadScope, { recursive: true });
-    symlinkSync(SDL_PKG_DIR, join(triadScope, "sdl"), "dir");
+    symlinkSync(SDL_PKG_DIR, join(triadScope, "triad-sdl"), "dir");
 
     writeFileSync(
       join(dir, "package.json"),
@@ -225,7 +225,7 @@ console.log(typeof sdl.loadSdl, typeof sdl.resetSdlCacheForTest);`,
             module: "ESNext",
             moduleResolution: "Bundler",
             paths: {
-              "@triad/sdl": [join(SDL_PKG_DIR, "src", "index.d.ts")],
+              "@kw4r3n/triad-sdl": [join(SDL_PKG_DIR, "src", "index.d.ts")],
             },
           },
           include: ["./consumer.ts"],
@@ -248,7 +248,7 @@ console.log(typeof sdl.loadSdl, typeof sdl.resetSdlCacheForTest);`,
   type SdlRawEvent,
   type SdlResult,
   type SdlWindowHandle,
-} from "@triad/sdl";
+} from "@kw4r3n/triad-sdl";
 
 export async function exerciseTypes(boxObj: object, pixels: Uint8Array): Promise<SdlError | undefined> {
   const opts: SdlLoadOptions = { cacheDir: "/tmp/c" };
@@ -320,7 +320,7 @@ export async function exerciseTypes(boxObj: object, pixels: Uint8Array): Promise
       expect(res.status).toBe(0);
     }
 
-    // Also typecheck @triad/sdl source directly against root tsconfig.json
+    // Also typecheck @kw4r3n/triad-sdl source directly against root tsconfig.json
     const rootTsc = spawnSync(
       process.execPath,
       [TSC_BIN, "-p", join(REPO_ROOT, "tsconfig.json"), "--noEmit"],
@@ -615,7 +615,7 @@ describe.skipIf(!hasSdl3())("Stage 5B2-1: real SDL3 audio callback, UAF safety, 
   type RingRx,
   type RingTx,
   type Slice,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 type ToneState = {
   level: f32;
@@ -788,7 +788,7 @@ export const toneKernel = rtAudioKernel(renderTone);
     const dspFile = join(dir, "gc_dsp.ts");
     writeFileSync(
       dspFile,
-      `import { f32, rtAudioKernel, usize, type Mut, type Slice } from "@triad/core";
+      `import { f32, rtAudioKernel, usize, type Mut, type Slice } from "@kw4r3n/triad-core";
 function renderConst(level: f32, out: Mut<Slice<f32>>, frames: usize): void {
   "use rt";
   for (let i: usize = 0; i < frames; i += 1) {
@@ -1113,7 +1113,7 @@ NAPI_MODULE_INIT() {
       const dspFile = join(dir, "combo_dsp.ts");
       writeFileSync(
         dspFile,
-        `import { f32, rtAudioKernel, usize, type Mut, type Slice } from "@triad/core";
+        `import { f32, rtAudioKernel, usize, type Mut, type Slice } from "@kw4r3n/triad-core";
 function r(v: f32, out: Mut<Slice<f32>>, frames: usize): void {
   "use rt";
   for (let i: usize = 0; i < frames; i += 1) out.set(i, v);

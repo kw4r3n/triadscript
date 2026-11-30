@@ -6,8 +6,8 @@ import {
   type Capability,
   type RtAudioBox,
   type RtAudioKernel,
-} from "@triad/core";
-import { errorToIoError, type IoError } from "@triad/std";
+} from "@kw4r3n/triad-core";
+import { errorToIoError, type IoError } from "@kw4r3n/triad-std";
 export { errorToIoError };
 
 const DEFAULT_SAMPLE_RATE = 48000;

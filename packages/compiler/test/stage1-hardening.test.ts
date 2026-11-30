@@ -10,8 +10,8 @@ import {
   Test,
   test as triadTest,
   Trap,
-} from "@triad/core";
-import { clearTests, runTests } from "@triad/core/internal";
+} from "@kw4r3n/triad-core";
+import { clearTests, runTests } from "@kw4r3n/triad-core/internal";
 import {
   checkFile as rawCheckFile,
   createTsSession,
@@ -49,7 +49,7 @@ export declare const extB: ExtB;
     );
 
     const src = `
-import type { Capability } from "@triad/core";
+import type { Capability } from "@kw4r3n/triad-core";
 import { extA, extB } from "./ext.js";
 
 export interface AppLog extends Capability {
@@ -135,7 +135,7 @@ describe("P0.2: soundness bypasses and false positives", () => {
     writeFileSync(
       file,
       `
-import * as core from "@triad/core";
+import * as core from "@kw4r3n/triad-core";
 
 class Base { readonly b = 1; }
 class Sub extends Base { readonly s = 2; }
@@ -219,7 +219,7 @@ export async function safeLoops(): Promise<number> {
     writeFileSync(
       badFile,
       `
-import * as core from "@triad/core";
+import * as core from "@kw4r3n/triad-core";
 import { extObjs } from "./ext.js";
 
 declare const asyncJson: AsyncIterable<typeof JSON>;
@@ -314,7 +314,7 @@ export function safeProp(box: { val: unknown }): unknown {
     writeFileSync(
       file,
       `
-import * as core from "@triad/core";
+import * as core from "@kw4r3n/triad-core";
 
 type Flag<T> = T extends string ? boolean : false;
 type KeyOf<T> = T extends 1 ? "random" : "floor";
@@ -363,13 +363,13 @@ export function badIndexedCalls<T>(
     expect(res.diagnostics.filter((d) => d.code === "E6001").length).toBe(1);
   });
 
-  test("A1: bare value references to ambient Math, JSON, and @triad/core namespaces are rejected while direct member access and plain declaration destructuring pass", () => {
+  test("A1: bare value references to ambient Math, JSON, and @kw4r3n/triad-core namespaces are rejected while direct member access and plain declaration destructuring pass", () => {
     const dir = makeTempDir("triad-upcast-");
     const safeFile = join(dir, "safe.ts");
     writeFileSync(
       safeFile,
       `
-import * as core from "@triad/core";
+import * as core from "@kw4r3n/triad-core";
 
 export function safeUses(holder: { readonly m: typeof Math }): string {
   const { floor, max } = Math;
@@ -391,13 +391,13 @@ export function safeUses(holder: { readonly m: typeof Math }): string {
     );
     expect(checkFile(safeFile).diagnostics).toEqual([]);
 
-    writeFileSync(join(dir, "barrel.ts"), `export { requires as myReq } from "@triad/core";\n`);
+    writeFileSync(join(dir, "barrel.ts"), `export { requires as myReq } from "@kw4r3n/triad-core";\n`);
     const badFile = join(dir, "bad.ts");
     writeFileSync(
       badFile,
       `
-import * as core from "@triad/core";
-import type { Test } from "@triad/core";
+import * as core from "@kw4r3n/triad-core";
+import type { Test } from "@kw4r3n/triad-core";
 import * as barrel from "./barrel.ts";
 
 function takeRand(m: { random(): number }): number { return m.random(); }
@@ -460,13 +460,13 @@ export function spreadAndDestruct(): number {
     // Non-Identifier bare refs, subinterfaces, aliased element access, and dynamic computed-key destructuring are blocked too.
     writeFileSync(
       join(dir, "reexp.ts"),
-      `export * as coreNs from "@triad/core";\nexport { requires as myReq } from "@triad/core";\n`,
+      `export * as coreNs from "@kw4r3n/triad-core";\nexport { requires as myReq } from "@kw4r3n/triad-core";\n`,
     );
     const extraBadFile = join(dir, "extra-bad.ts");
     writeFileSync(
       extraBadFile,
       `
-import * as core from "@triad/core";
+import * as core from "@kw4r3n/triad-core";
 import * as reexp from "./reexp.ts";
 interface MyMath extends Math {}
 declare const holder: { readonly m: typeof Math; readonly j: typeof JSON };
@@ -748,7 +748,7 @@ export function badDirectCovariance(subs: Sub[]): Base[] {
     writeFileSync(
       file,
       `
-import type { Alloc } from "@triad/core";
+import type { Alloc } from "@kw4r3n/triad-core";
 class Base { readonly b = 1; }
 class Sub extends Base { readonly s = 2; }
 class Other extends Base { readonly o = 3; }
@@ -923,7 +923,7 @@ export function badClassFieldInLoop(): (() => number)[] {
     const dir = makeTempDir("triad-sm-lines-");
     const file = join(dir, "multiline.ts");
     const src = [
-      `import { ensures, invariant, panic } from "@triad/core";`, // line 1
+      `import { ensures, invariant, panic } from "@kw4r3n/triad-core";`, // line 1
       ``, // line 2
       `export function multiEnsures(x: number): number {`, // line 3
       `  ensures(`, // line 4
@@ -1179,7 +1179,7 @@ describe("P1.2 & P1.3: query hardening and TsHostSession newly created file refr
     writeFileSync(
       helperFile,
       `
-import type { Capability } from "@triad/core";
+import type { Capability } from "@kw4r3n/triad-core";
 
 export interface AppLog extends Capability {
   info(msg: string): void;
@@ -1203,7 +1203,7 @@ export class ExtWorker {
     writeFileSync(
       entryFile,
       `
-import type { Capability } from "@triad/core";
+import type { Capability } from "@kw4r3n/triad-core";
 import { defaultRandParam, extDestructRand, ExtWorker, type AppLog } from "./helper.js";
 
 export interface NetCap extends Capability {
@@ -1393,7 +1393,7 @@ export function callPure(x: number): number {
             noEmit: true,
             types: [],
             paths: {
-              "@triad/core": [resolve(ROOT, "packages/core/src/index.ts")],
+              "@kw4r3n/triad-core": [resolve(ROOT, "packages/core/src/index.ts")],
             },
           },
           include,

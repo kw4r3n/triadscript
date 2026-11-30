@@ -11,8 +11,8 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, extname, join } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
-import * as detmath from "@triad/std/detmath";
-import { resetSdlCacheForTest } from "@triad/sdl";
+import * as detmath from "@kw4r3n/triad-std/detmath";
+import { resetSdlCacheForTest } from "@kw4r3n/triad-sdl";
 import { checkFiles } from "../src/index.ts";
 import { REPO_ROOT, parseNdjson, runCli, useSharedTsSession } from "./helpers.ts";
 
@@ -267,7 +267,7 @@ describe("Stage 5B2-4: examples/synth-pad cross-platform Display+Audio reference
       expect(nonZero).toBeGreaterThan(256);
       expect(peak).toBeGreaterThan(0.2);
 
-      // Node --backend=wasm cleanly hits ENOTSUP on @triad/audio/sdl without crash or hang
+      // Node --backend=wasm cleanly hits ENOTSUP on @kw4r3n/triad-audio/sdl without crash or hang
       const buildWasmRes = await runCli([
         "build",
         desktopEntry,

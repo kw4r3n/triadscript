@@ -14,7 +14,7 @@ import {
   type Ffi,
   type Ref,
   type Slice,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 import { free, malloc } from "c:zlib:stdlib.h";
 import {
   Z_BUF_ERROR,

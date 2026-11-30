@@ -121,7 +121,7 @@ describe("Stage 4 Slice 4D: TsHostSession overlays & thin triad mcp stdio JSON-R
             allowImportingTsExtensions: true,
             noEmit: true,
             types: [],
-            paths: { "@triad/core": [BUNDLED_CORE_ENTRY] },
+            paths: { "@kw4r3n/triad-core": [BUNDLED_CORE_ENTRY] },
           },
           include: ["./**/*.ts", "./**/*.c.d.ts"],
         },
@@ -132,7 +132,7 @@ describe("Stage 4 Slice 4D: TsHostSession overlays & thin triad mcp stdio JSON-R
     const mainFile = join(realProj, "main.ts");
     writeFileSync(
       mainFile,
-      `import type { i32 } from "@triad/core";
+      `import type { i32 } from "@kw4r3n/triad-core";
 export function base(x: i32): i32 {
   "use rt";
   return x + 1;
@@ -150,7 +150,7 @@ export function base(x: i32): i32 {
         new Map([
           [
             mainFile,
-            `import type { i32 } from "@triad/core";
+            `import type { i32 } from "@kw4r3n/triad-core";
 export function base(x: i32): i32 {
   var bad = x;
   return bad;
@@ -177,7 +177,7 @@ export function base(x: i32): i32 {
           [
             newCDecl,
             `declare module "c:triad_4d_pkg:triad4d.h" {
-  import type { Ffi, i32 } from "@triad/core";
+  import type { Ffi, i32 } from "@kw4r3n/triad-core";
   export function triad4d_add(ffi: Ffi, a: i32, b: i32): i32;
 }
 `,
@@ -185,7 +185,7 @@ export function base(x: i32): i32 {
           [
             newSubFile,
             `import { triad4d_add } from "c:triad_4d_pkg:triad4d.h";
-import type { Ffi, i32 } from "@triad/core";
+import type { Ffi, i32 } from "@kw4r3n/triad-core";
 export function callC(ffi: Ffi, a: i32, b: i32): i32 {
   "use owned";
   "use unsafe";
@@ -196,7 +196,7 @@ export function callC(ffi: Ffi, a: i32, b: i32): i32 {
           [
             mainFile,
             `import { callC } from "./sub/helper.ts";
-import type { Ffi, i32 } from "@triad/core";
+import type { Ffi, i32 } from "@kw4r3n/triad-core";
 export function useHelper(ffi: Ffi, x: i32): i32 {
   "use owned";
   "use unsafe";
@@ -224,7 +224,7 @@ export function useHelper(x: number): number { return callC(x, 1); }
       // Restore clean mainFile
       writeFileSync(
         mainFile,
-        `import type { i32 } from "@triad/core";
+        `import type { i32 } from "@kw4r3n/triad-core";
 export function base(x: i32): i32 {
   "use rt";
   return x + 1;
@@ -247,7 +247,7 @@ export function base(x: i32): i32 {
                 noUncheckedIndexedAccess: true,
                 exactOptionalPropertyTypes: true,
                 types: [],
-                paths: { "@triad/core": [BUNDLED_CORE_ENTRY] },
+                paths: { "@kw4r3n/triad-core": [BUNDLED_CORE_ENTRY] },
               },
               include: ["./**/*.ts"],
             }),
@@ -270,7 +270,7 @@ export function base(x: i32): i32 {
           [
             virtCDecl,
             `declare module "c:triad_4d_pkg:triad4d.h" {
-  import type { Ffi, i32 } from "@triad/core";
+  import type { Ffi, i32 } from "@kw4r3n/triad-core";
   export function triad4d_add(ffi: Ffi, a: i32, b: i32): i32;
 }
 `,
@@ -278,7 +278,7 @@ export function base(x: i32): i32 {
           [
             virtSub,
             `import { triad4d_add } from "c:triad_4d_pkg:triad4d.h";
-import type { Ffi, i32 } from "@triad/core";
+import type { Ffi, i32 } from "@kw4r3n/triad-core";
 export function depAdd(ffi: Ffi, a: i32, b: i32): i32 {
   "use owned";
   "use unsafe";
@@ -289,7 +289,7 @@ export function depAdd(ffi: Ffi, a: i32, b: i32): i32 {
           [
             virtEntry,
             `import { depAdd } from "./nested/dep.ts";
-import type { Ffi, i32 } from "@triad/core";
+import type { Ffi, i32 } from "@kw4r3n/triad-core";
 export function run(ffi: Ffi, x: i32): i32 {
   "use owned";
   "use unsafe";
@@ -323,7 +323,7 @@ export function run(ffi: Ffi, x: i32): i32 {
     const linkDir = join(dir, "link");
     mkdirSync(realDir, { recursive: true });
     symlinkSync(realDir, linkDir);
-    writeStrictConfig(realDir, { paths: { "@triad/core": [BUNDLED_CORE_ENTRY] } });
+    writeStrictConfig(realDir, { paths: { "@kw4r3n/triad-core": [BUNDLED_CORE_ENTRY] } });
 
     const depReal = join(realDir, "dep.ts");
     const entryLink = join(linkDir, "entry.ts");
@@ -335,7 +335,7 @@ export function run(ffi: Ffi, x: i32): i32 {
         new Map([
           [
             depReal,
-            `import { requires, type i32 } from "@triad/core";
+            `import { requires, type i32 } from "@kw4r3n/triad-core";
 export function safeInc(x: i32): i32 {
   "use rt";
   requires(x >= 0 && x < 100);
@@ -346,7 +346,7 @@ export function safeInc(x: i32): i32 {
           [
             entryLink,
             `import { safeInc } from "./dep.ts";
-import { type i32 } from "@triad/core";
+import { type i32 } from "@kw4r3n/triad-core";
 export function okCaller(flag: boolean): i32 {
   "use rt";
   return safeInc(flag ? 10 : 20);
@@ -465,7 +465,7 @@ export function badCaller(n: i32): i32 {
             allowImportingTsExtensions: true,
             noEmit: true,
             types: [],
-            paths: { "@triad/core": [BUNDLED_CORE_ENTRY] },
+            paths: { "@kw4r3n/triad-core": [BUNDLED_CORE_ENTRY] },
           },
           include: ["./**/*.ts", "./**/*.c.d.ts"],
         },
@@ -478,7 +478,7 @@ export function badCaller(n: i32): i32 {
     const mathFile = join(dir, "math.ts");
     writeFileSync(
       mathFile,
-      `import { i32, requires, ensures, test, type i32 as I32, type Test } from "@triad/core";
+      `import { i32, requires, ensures, test, type i32 as I32, type Test } from "@kw4r3n/triad-core";
 
 export function addChecked(a: I32, b: I32): I32 {
   "use rt";
@@ -504,7 +504,7 @@ test("add works", (t: Test) => {
     writeFileSync(
       noisyCDecl,
       `declare module "c:triad_noisy_4d:noisy4d.h" {
-  import type { Ffi, i32 } from "@triad/core";
+  import type { Ffi, i32 } from "@kw4r3n/triad-core";
   export function noisy_emit(ffi: Ffi, x: i32): i32;
 }
 `,
@@ -512,7 +512,7 @@ test("add works", (t: Test) => {
     writeFileSync(
       noisyFile,
       `import { noisy_emit } from "c:triad_noisy_4d:noisy4d.h";
-import { i32, test, type Ffi, type i32 as I32, type Test } from "@triad/core";
+import { i32, test, type Ffi, type i32 as I32, type Test } from "@kw4r3n/triad-core";
 
 export function pokeC(ffi: Ffi, x: I32): I32 {
   "use owned";
@@ -529,7 +529,7 @@ test("native stdout isolated", (t: Test) => {
     const loopFile = join(dir, "inf-loop.ts");
     writeFileSync(
       loopFile,
-      `import { test, type i32, type Test } from "@triad/core";
+      `import { test, type i32, type Test } from "@kw4r3n/triad-core";
 
 export function spinForever(): i32 {
   "use rt";
@@ -545,7 +545,7 @@ test("infinite loop", (t: Test) => {
     const buildFile = join(dir, "lib-build.ts");
     writeFileSync(
       buildFile,
-      `import { requires, type i32 } from "@triad/core";
+      `import { requires, type i32 } from "@kw4r3n/triad-core";
 export function safeDouble(x: i32): i32 {
   "use rt";
   requires(x >= -1000 && x <= 1000);
@@ -697,8 +697,8 @@ export function safeDouble(x: i32): i32 {
           arguments: {
             file: unsavedMain,
             overlays: {
-              [unsavedMain]: `import { dbl } from "./dep.ts";\nimport type { i32 } from "@triad/core";\nexport function run(x: i32): i32 { "use rt"; return dbl(x); }\n`,
-              [unsavedDep]: `import type { i32 } from "@triad/core";\nexport function dbl(x: i32): i32 { "use rt"; return x + x; }\n`,
+              [unsavedMain]: `import { dbl } from "./dep.ts";\nimport type { i32 } from "@kw4r3n/triad-core";\nexport function run(x: i32): i32 { "use rt"; return dbl(x); }\n`,
+              [unsavedDep]: `import type { i32 } from "@kw4r3n/triad-core";\nexport function dbl(x: i32): i32 { "use rt"; return x + x; }\n`,
             },
           },
         },
@@ -731,7 +731,7 @@ export function safeDouble(x: i32): i32 {
 
       // Disk edit between sequential triad_check calls invalidates cached tsgo file
       const editedFile = join(dir, "edited.ts");
-      writeFileSync(editedFile, `import type { i32 } from "@triad/core";\nexport function f(x: i32): i32 { return x + 1; }\n`);
+      writeFileSync(editedFile, `import type { i32 } from "@kw4r3n/triad-core";\nexport function f(x: i32): i32 { return x + 1; }\n`);
       const editChk1 = await rpc({
         jsonrpc: "2.0",
         id: 14,
@@ -772,7 +772,7 @@ export function safeDouble(x: i32): i32 {
           name: "triad_query",
           arguments: {
             file: unsavedMain,
-            content: `import type { i32 } from "@triad/core";\nexport function virtSym(x: i32): i32 { "use rt"; return x + 1; }\n`,
+            content: `import type { i32 } from "@kw4r3n/triad-core";\nexport function virtSym(x: i32): i32 { "use rt"; return x + 1; }\n`,
           },
         },
       });
@@ -869,7 +869,7 @@ export function safeDouble(x: i32): i32 {
       const weakMutFile = join(dir, "weak-mut.ts");
       writeFileSync(
         weakMutFile,
-        `import { i32, test, type i32 as I32, type Test } from "@triad/core";
+        `import { i32, test, type i32 as I32, type Test } from "@kw4r3n/triad-core";
 export function combine(a: I32, b: I32): I32 {
   "use rt";
   return a + b;
@@ -952,7 +952,7 @@ test("weak", (t: Test) => {
             file: proveOverlayMain,
             all: true,
             overlays: {
-              [proveOverlayDep]: `import { requires, type i32 } from "@triad/core";
+              [proveOverlayDep]: `import { requires, type i32 } from "@kw4r3n/triad-core";
 export function boundedAdd(x: i32): i32 {
   "use rt";
   requires(x >= 0 && x <= 100);
@@ -960,7 +960,7 @@ export function boundedAdd(x: i32): i32 {
 }
 `,
               [proveOverlayMain]: `import { boundedAdd } from "./dep.ts";
-import { type i32 } from "@triad/core";
+import { type i32 } from "@kw4r3n/triad-core";
 export function safeCaller(flag: boolean): i32 {
   "use rt";
   return boundedAdd(flag ? 10 : 20);
@@ -995,11 +995,11 @@ export function uncheckedCaller(n: i32): i32 {
 
   test("triad mcp exits promptly on stdin EOF after Z3 Wasm triad_prove (TRIAD_SMT=wasm shutdownSmt check)", async () => {
     const dir = makeTempDir("triad-4d-z3-eof-");
-    writeStrictConfig(dir, { paths: { "@triad/core": [BUNDLED_CORE_ENTRY] } });
+    writeStrictConfig(dir, { paths: { "@kw4r3n/triad-core": [BUNDLED_CORE_ENTRY] } });
     const f = join(dir, "proved.ts");
     writeFileSync(
       f,
-      `import { requires, type i32 } from "@triad/core";
+      `import { requires, type i32 } from "@kw4r3n/triad-core";
 export function inc(x: i32): i32 {
   "use rt";
   requires(x >= 0 && x < 1000);
@@ -1077,11 +1077,11 @@ export function inc(x: i32): i32 {
 
     // 2. SIGTERM while worker is mid-execution on an infinite loop aborts worker group promptly
     const dir = makeTempDir("triad-4d-sigterm-worker-");
-    writeStrictConfig(dir, { paths: { "@triad/core": [BUNDLED_CORE_ENTRY] } });
+    writeStrictConfig(dir, { paths: { "@kw4r3n/triad-core": [BUNDLED_CORE_ENTRY] } });
     const loopFile = join(dir, "loop.ts");
     writeFileSync(
       loopFile,
-      `import { test, type i32, type Test } from "@triad/core";
+      `import { test, type i32, type Test } from "@kw4r3n/triad-core";
 export function spin(): i32 {
   "use rt";
   while (true) {}
@@ -1151,7 +1151,7 @@ test("spin", (t: Test) => {
             allowImportingTsExtensions: true,
             noEmit: true,
             types: [],
-            paths: { "@triad/core": [BUNDLED_CORE_ENTRY] },
+            paths: { "@kw4r3n/triad-core": [BUNDLED_CORE_ENTRY] },
           },
           include: ["./**/*.ts"],
         },
@@ -1163,7 +1163,7 @@ test("spin", (t: Test) => {
     const fileB = join(subDir, "b.ts");
     writeFileSync(
       fileA,
-      `import type { i32 } from "@triad/core";
+      `import type { i32 } from "@kw4r3n/triad-core";
 export function fnA(x: i32): i32 {
   "use rt";
   return x + 1;
@@ -1172,7 +1172,7 @@ export function fnA(x: i32): i32 {
     );
     writeFileSync(
       fileB,
-      `import type { i32 } from "@triad/core";
+      `import type { i32 } from "@kw4r3n/triad-core";
 export function fnB(x: i32): i32 {
   "use rt";
   return x + 2;
@@ -1185,7 +1185,7 @@ export function fnB(x: i32): i32 {
     writeFileSync(
       missingDepMain,
       `import { helper } from "./new-sub/dep.ts";
-import type { i32 } from "@triad/core";
+import type { i32 } from "@kw4r3n/triad-core";
 export function caller(x: i32): i32 {
   "use rt";
   return helper(x);
@@ -1195,12 +1195,12 @@ export function caller(x: i32): i32 {
 
     const proveDir = join(dir, "prove-deps");
     mkdirSync(proveDir, { recursive: true });
-    writeStrictConfig(proveDir, { paths: { "@triad/core": [BUNDLED_CORE_ENTRY] } });
+    writeStrictConfig(proveDir, { paths: { "@kw4r3n/triad-core": [BUNDLED_CORE_ENTRY] } });
     const proveDep = join(proveDir, "dep.ts");
     const proveMain = join(proveDir, "main.ts");
     writeFileSync(
       proveDep,
-      `import { requires, type i32 } from "@triad/core";
+      `import { requires, type i32 } from "@kw4r3n/triad-core";
 export function bounded(x: i32): i32 {
   "use rt";
   requires(x >= 0 && x <= 100);
@@ -1211,7 +1211,7 @@ export function bounded(x: i32): i32 {
     writeFileSync(
       proveMain,
       `import { bounded } from "./dep.ts";
-import type { i32 } from "@triad/core";
+import type { i32 } from "@kw4r3n/triad-core";
 export function runBounded(): i32 {
   "use rt";
   return bounded(5);
@@ -1254,7 +1254,7 @@ export function runBounded(): i32 {
       expect(chkA.result.structuredContent.ok).toBe(true);
       writeFileSync(
         fileB,
-        `import type { i32 } from "@triad/core";
+        `import type { i32 } from "@kw4r3n/triad-core";
 export function fnB(x: i32): i32 {
   var bad = x;
   return bad;
@@ -1287,7 +1287,7 @@ export function fnB(x: i32): i32 {
       mkdirSync(join(dir, "new-sub"), { recursive: true });
       writeFileSync(
         missingDep,
-        `import type { i32 } from "@triad/core";
+        `import type { i32 } from "@kw4r3n/triad-core";
 export function helper(x: i32): i32 {
   "use rt";
   return x + 1;
@@ -1308,7 +1308,7 @@ export function helper(x: i32): i32 {
       writeFileSync(
         afterClearMain,
         `import { val } from "./after-clear-sub/dep.ts";
-import type { i32 } from "@triad/core";
+import type { i32 } from "@kw4r3n/triad-core";
 export function useVal(x: i32): i32 {
   "use rt";
   return x + val();
@@ -1324,7 +1324,7 @@ export function useVal(x: i32): i32 {
           arguments: {
             file: afterClearMain,
             overlays: {
-              [afterClearDep]: `import type { i32 } from "@triad/core";\nexport function val(): i32 {\n  "use rt";\n  return 1;\n}\n`,
+              [afterClearDep]: `import type { i32 } from "@kw4r3n/triad-core";\nexport function val(): i32 {\n  "use rt";\n  return 1;\n}\n`,
             },
           },
         },
@@ -1344,7 +1344,7 @@ export function useVal(x: i32): i32 {
       mkdirSync(join(dir, "after-clear-sub"), { recursive: true });
       writeFileSync(
         afterClearDep,
-        `import type { i32 } from "@triad/core";
+        `import type { i32 } from "@kw4r3n/triad-core";
 export function val(): i32 {
   "use rt";
   return 2;
@@ -1373,7 +1373,7 @@ export function val(): i32 {
 
       writeFileSync(
         proveDep,
-        `import { requires, type i32 } from "@triad/core";
+        `import { requires, type i32 } from "@kw4r3n/triad-core";
 export function bounded(x: i32): i32 {
   "use rt";
   requires(x >= 10 && x <= 100);
@@ -1418,7 +1418,7 @@ Libs: -lnonexistent_4d_lib
     const workerProj = join(dir, "worker-proj");
     const workerSub = join(workerProj, "sub");
     mkdirSync(workerSub, { recursive: true });
-    writeStrictConfig(workerProj, { paths: { "@triad/core": [BUNDLED_CORE_ENTRY] } });
+    writeStrictConfig(workerProj, { paths: { "@kw4r3n/triad-core": [BUNDLED_CORE_ENTRY] } });
 
     const depFile = join(workerSub, "dep.ts");
     const cdeclFile = join(workerProj, "triad4d.c.d.ts");
@@ -1427,14 +1427,14 @@ Libs: -lnonexistent_4d_lib
     writeFileSync(
       cdeclFile,
       `declare module "c:triad_4d_pkg:triad4d.h" {
-  import type { Ffi, i32 } from "@triad/core";
+  import type { Ffi, i32 } from "@kw4r3n/triad-core";
   export function triad4d_add(ffi: Ffi, a: i32, b: i32): i32;
 }
 `,
     );
     writeFileSync(
       depFile,
-      `import type { i32 } from "@triad/core";
+      `import type { i32 } from "@kw4r3n/triad-core";
 export function helper(x: i32): i32 {
   "use rt";
   return x + 1;
@@ -1445,7 +1445,7 @@ export function helper(x: i32): i32 {
       mainFile,
       `import { helper } from "./sub/dep.ts";
 import { triad4d_add } from "c:triad_4d_pkg:triad4d.h";
-import { i32, test, type Ffi, type i32 as I32, type Test } from "@triad/core";
+import { i32, test, type Ffi, type i32 as I32, type Test } from "@kw4r3n/triad-core";
 
 export function useBoth(ffi: Ffi, x: I32): I32 {
   "use owned";
@@ -1499,7 +1499,7 @@ test("missing linker lib throws NativeBuildError", (t: Test) => {
       // Edit sub/dep.ts on disk to introduce E1001; same worker must see the edit on triad_prove
       writeFileSync(
         depFile,
-        `import type { i32 } from "@triad/core";
+        `import type { i32 } from "@kw4r3n/triad-core";
 export function helper(x: i32): i32 {
   var bad = x;
   return bad;
@@ -1533,12 +1533,12 @@ export function helper(x: i32): i32 {
     const parentProj = join(dir, "parent-proj");
     const parentSub = join(parentProj, "sub");
     mkdirSync(parentSub, { recursive: true });
-    writeStrictConfig(parentProj, { paths: { "@triad/core": [BUNDLED_CORE_ENTRY] } });
+    writeStrictConfig(parentProj, { paths: { "@kw4r3n/triad-core": [BUNDLED_CORE_ENTRY] } });
     const pDep = join(parentSub, "dep.ts");
     const pMain = join(parentProj, "main.ts");
     writeFileSync(
       pDep,
-      `import type { i32 } from "@triad/core";
+      `import type { i32 } from "@kw4r3n/triad-core";
 export function pHelper(x: i32): i32 {
   "use rt";
   return x + 1;
@@ -1548,7 +1548,7 @@ export function pHelper(x: i32): i32 {
     writeFileSync(
       pMain,
       `import { pHelper } from "./sub/dep.ts";
-import type { i32 } from "@triad/core";
+import type { i32 } from "@kw4r3n/triad-core";
 export function pMain(x: i32): i32 {
   "use rt";
   return pHelper(x);
@@ -1633,8 +1633,8 @@ export function pMain(x: i32): i32 {
     mkdirSync(projA, { recursive: true });
     mkdirSync(projB, { recursive: true });
     mkdirSync(virtDir, { recursive: true });
-    writeStrictConfig(projA, { paths: { "@triad/core": [BUNDLED_CORE_ENTRY] } });
-    writeStrictConfig(projB, { paths: { "@triad/core": [BUNDLED_CORE_ENTRY] } });
+    writeStrictConfig(projA, { paths: { "@kw4r3n/triad-core": [BUNDLED_CORE_ENTRY] } });
+    writeStrictConfig(projB, { paths: { "@kw4r3n/triad-core": [BUNDLED_CORE_ENTRY] } });
 
     const fileA = join(projA, "a.ts");
     const sharedA = join(projA, "shared.ts");
@@ -1642,19 +1642,19 @@ export function pMain(x: i32): i32 {
     const virtFile = join(virtDir, "v.ts");
     writeFileSync(
       sharedA,
-      `import type { i32 } from "@triad/core";\nexport function sharedFn(x: i32): i32 { "use rt"; return x + 10; }\n`,
+      `import type { i32 } from "@kw4r3n/triad-core";\nexport function sharedFn(x: i32): i32 { "use rt"; return x + 10; }\n`,
     );
     writeFileSync(
       fileA,
-      `import type { i32 } from "@triad/core";\nexport function fa(x: i32): i32 { "use rt"; return x + 1; }\n`,
+      `import type { i32 } from "@kw4r3n/triad-core";\nexport function fa(x: i32): i32 { "use rt"; return x + 1; }\n`,
     );
     writeFileSync(
       fileB,
-      `import { sharedFn } from "../projA/shared.ts";\nimport type { i32 } from "@triad/core";\nexport function fb(x: i32): i32 { "use rt"; return sharedFn(x) + 2; }\n`,
+      `import { sharedFn } from "../projA/shared.ts";\nimport type { i32 } from "@kw4r3n/triad-core";\nexport function fb(x: i32): i32 { "use rt"; return sharedFn(x) + 2; }\n`,
     );
     writeFileSync(
       virtFile,
-      `import type { i32 } from "@triad/core";\nexport function fv(x: i32): i32 { "use rt"; return x + 3; }\n`,
+      `import type { i32 } from "@kw4r3n/triad-core";\nexport function fv(x: i32): i32 { "use rt"; return x + 3; }\n`,
     );
 
     // 1. Lazy fs upgrade: real project first (no fs callbacks) -> virtual project upgrades API while preserving real project

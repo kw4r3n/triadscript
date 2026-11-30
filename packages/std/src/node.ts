@@ -16,7 +16,7 @@ import {
 } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { basename, dirname, join } from "node:path";
-import { Result, isTrap, type Js } from "@triad/core";
+import { Result, isTrap, type Js } from "@kw4r3n/triad-core";
 import type {
   Clock,
   DirEntry,

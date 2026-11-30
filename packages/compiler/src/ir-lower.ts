@@ -2800,7 +2800,7 @@ class FnLowerer {
     const ty = this.exprTy(call);
     const pos = this.pos(call);
 
-    // 1. `@triad/core` functions: numeric casts, divTrunc/rem/wrap*, cfn, cCallRt
+    // 1. `@kw4r3n/triad-core` functions: numeric casts, divTrunc/rem/wrap*, cfn, cCallRt
     const coreName =
       callee.kind === SyntaxKind.Identifier || callee.kind === SyntaxKind.PropertyAccessExpression
         ? this.resolveCoreName(callee)
@@ -2939,7 +2939,7 @@ class FnLowerer {
       const recvNode = unwrapParens(pa.expression);
       const method = pa.name.text;
 
-      // 2a. `@triad/core` static constructors
+      // 2a. `@kw4r3n/triad-core` static constructors
       const coreRecv =
         recvNode.kind === SyntaxKind.Identifier || recvNode.kind === SyntaxKind.PropertyAccessExpression
           ? this.resolveCoreName(recvNode)

@@ -20,6 +20,7 @@ import {
   REL_IMPORT_RE,
   createTsSession,
   relativeImportCandidates,
+  resolveTriadCoreTypesEntry,
   safeRealpath,
   type TsHostSession,
 } from "./ts-host.ts";
@@ -58,7 +59,7 @@ export const MCP_RESOURCES = [
     uri: "triad://core-types",
     name: "TriadScript Core Types & Primitives",
     description:
-      "Normative @triad/core TypeScript definitions (layers, numeric types, ownership, containers, contracts, capabilities, test API).",
+      "Normative @kw4r3n/triad-core TypeScript definitions (layers, numeric types, ownership, containers, contracts, capabilities, test API).",
     mimeType: "text/typescript",
   },
   {
@@ -314,7 +315,10 @@ const BUNDLED_TRIAD_PKG_DIRS = [
   join(BUNDLED_PACKAGES_DIR, "display", "src"),
   join(BUNDLED_PACKAGES_DIR, "audio", "src"),
   join(BUNDLED_PACKAGES_DIR, "sdl", "src"),
-] as const;
+  join(BUNDLED_PACKAGES_DIR, "triad-display", "dist"),
+  join(BUNDLED_PACKAGES_DIR, "triad-audio", "dist"),
+  join(BUNDLED_PACKAGES_DIR, "triad-sdl", "dist"),
+].filter((d) => existsSync(d));
 
 /** Tracks non-overlaid disk mtimes so resident `tsgo` sessions invalidate edits between sequential MCP calls. */
 class DiskCacheTracker {
@@ -1102,7 +1106,7 @@ function readResource(uri: unknown) {
     throw new RpcError(-32602, "resources/read requires non-empty string 'uri'");
   }
   if (uri === "triad://core-types") {
-    const text = readFileSync(BUNDLED_CORE_ENTRY, "utf8");
+    const text = readFileSync(resolveTriadCoreTypesEntry(process.cwd()), "utf8");
     return { contents: [{ uri, mimeType: "text/typescript", text }] };
   }
   if (uri === "triad://diagnostics") {

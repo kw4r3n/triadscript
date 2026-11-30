@@ -8,8 +8,8 @@ import {
   type AudioConfig,
   type AudioStream,
   type FakeAudioStream,
-} from "@triad/audio";
-import { createWebAudio, type WebAudioOptions } from "@triad/audio/web";
+} from "@kw4r3n/triad-audio";
+import { createWebAudio, type WebAudioOptions } from "@kw4r3n/triad-audio/web";
 import {
   Trap,
   trap,
@@ -20,8 +20,8 @@ import {
   type RtAudioWorkletHost,
   type RtAudioWorkletNodeHandle,
   type RtAudioWorkletOptions,
-} from "@triad/core";
-import { createHostAlloc, createHostJs } from "@triad/core/internal";
+} from "@kw4r3n/triad-core";
+import { createHostAlloc, createHostJs } from "@kw4r3n/triad-core/internal";
 import {
   ALLOC_STATS_SYMBOL,
   BUNDLED_CORE_ENTRY,
@@ -158,7 +158,7 @@ function compileWasmAudioAddon(dir: string, name: string, file: string) {
   return { addon: loadWasmModule(wasmPath, bundle.schema), ir: ir! };
 }
 
-describe("Stage 5B-1c: @triad/audio FakeAudio & AudioStream lifecycle", () => {
+describe("Stage 5B-1c: @kw4r3n/triad-audio FakeAudio & AudioStream lifecycle", () => {
   test("FakeAudio validates config, propagates Trap, tracks lifecycle, and disposes idempotently via await using", async () => {
     const audio = new FakeAudio();
     const asCap: Capability = audio;
@@ -303,7 +303,7 @@ describe("Stage 5B-1c: @triad/audio FakeAudio & AudioStream lifecycle", () => {
   type Alloc,
   type Mut,
   type Slice,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 type SynthState = {
   readonly gains: Vec<f32>;
@@ -402,17 +402,17 @@ export const trapKernel = rtAudioKernel(renderOob);
 
   test("FakeAudio runs inside TriadScript test runner across C and Wasm with t.allocStats().liveAllocs === 0", async () => {
     const dir = makeTempDir("triad-5b-audio-runner-");
-    const triadScope = join(dir, "node_modules", "@triad");
+    const triadScope = join(dir, "node_modules", "@kw4r3n");
     mkdirSync(triadScope, { recursive: true });
-    symlinkSync(join(REPO_ROOT, "packages", "core"), join(triadScope, "core"), "dir");
-    symlinkSync(join(REPO_ROOT, "packages", "std"), join(triadScope, "std"), "dir");
-    symlinkSync(AUDIO_PKG_DIR, join(triadScope, "audio"), "dir");
+    symlinkSync(join(REPO_ROOT, "packages", "core"), join(triadScope, "triad-core"), "dir");
+    symlinkSync(join(REPO_ROOT, "packages", "std"), join(triadScope, "triad-std"), "dir");
+    symlinkSync(AUDIO_PKG_DIR, join(triadScope, "triad-audio"), "dir");
 
     writeStrictConfig(dir);
     const entry = join(dir, "audio_test.ts");
     writeFileSync(
       entry,
-      `import { FakeAudio } from "@triad/audio";
+      `import { FakeAudio } from "@kw4r3n/triad-audio";
 import {
   OwnedStruct,
   Ring,
@@ -426,7 +426,7 @@ import {
   type RingTx,
   type Slice,
   type Test,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 type ToneState = { level: f32; readonly rx: RingRx<f32> };
 type ToneBundle = { readonly tx: RingTx<f32>; readonly st: OwnedStruct<ToneState> };
@@ -488,7 +488,7 @@ test("FakeAudio + rtAudioKernel in TriadScript test runner", async (t: Test) => 
   }, 45_000);
 });
 
-describe("Stage 5B-1c: @triad/audio/web createWebAudio", () => {
+describe("Stage 5B-1c: @kw4r3n/triad-audio/web createWebAudio", () => {
   test("validates host.js (T003), handles missing audioWorklet (ENOTSUP), bad config (EINVAL), and missing AudioContext", async () => {
     expectTrapCode(
       () => createWebAudio(null as unknown as { readonly js: ReturnType<typeof createHostJs> }),
@@ -921,7 +921,7 @@ describe("Stage 5B-1c: @triad/audio/web createWebAudio", () => {
   });
 });
 
-describe("Stage 5B-1c: @triad/audio types:[] + exactOptionalPropertyTypes + Triad capability invariants", () => {
+describe("Stage 5B-1c: @kw4r3n/triad-audio types:[] + exactOptionalPropertyTypes + Triad capability invariants", () => {
   test("packages/audio/tsconfig.json passes tsc --noEmit and web.d.ts is DOM-free", () => {
     const webDts = readFileSync(join(AUDIO_PKG_DIR, "src", "web.d.ts"), "utf8");
     expect(webDts).not.toMatch(/\b(AudioContext|OfflineAudioContext|AudioWorkletNode|BaseAudioContext|Window)\b/);
@@ -937,13 +937,13 @@ describe("Stage 5B-1c: @triad/audio types:[] + exactOptionalPropertyTypes + Tria
     expect(res.status).toBe(0);
   });
 
-  test("consumer projects with types:[] and exactOptionalPropertyTypes:true typecheck @triad/audio and @triad/audio/web cleanly under NodeNext and Bundler", () => {
+  test("consumer projects with types:[] and exactOptionalPropertyTypes:true typecheck @kw4r3n/triad-audio and @kw4r3n/triad-audio/web cleanly under NodeNext and Bundler", () => {
     const dir = makeTempDir("triad-5b-audio-tsc-");
-    const triadScope = join(dir, "node_modules", "@triad");
+    const triadScope = join(dir, "node_modules", "@kw4r3n");
     mkdirSync(triadScope, { recursive: true });
-    symlinkSync(join(REPO_ROOT, "packages", "core"), join(triadScope, "core"), "dir");
-    symlinkSync(join(REPO_ROOT, "packages", "std"), join(triadScope, "std"), "dir");
-    symlinkSync(AUDIO_PKG_DIR, join(triadScope, "audio"), "dir");
+    symlinkSync(join(REPO_ROOT, "packages", "core"), join(triadScope, "triad-core"), "dir");
+    symlinkSync(join(REPO_ROOT, "packages", "std"), join(triadScope, "triad-std"), "dir");
+    symlinkSync(AUDIO_PKG_DIR, join(triadScope, "triad-audio"), "dir");
 
     writeFileSync(
       join(dir, "package.json"),
@@ -993,10 +993,10 @@ describe("Stage 5B-1c: @triad/audio types:[] + exactOptionalPropertyTypes + Tria
             noEmit: true,
             types: [],
             paths: {
-              "@triad/core": [BUNDLED_CORE_ENTRY],
-              "@triad/std": [join(REPO_ROOT, "packages", "std", "src", "index.ts")],
-              "@triad/audio": [join(AUDIO_PKG_DIR, "src", "index.ts")],
-              "@triad/audio/web": [join(AUDIO_PKG_DIR, "src", "web.d.ts")],
+              "@kw4r3n/triad-core": [BUNDLED_CORE_ENTRY],
+              "@kw4r3n/triad-std": [join(REPO_ROOT, "packages", "std", "src", "index.ts")],
+              "@kw4r3n/triad-audio": [join(AUDIO_PKG_DIR, "src", "index.ts")],
+              "@kw4r3n/triad-audio/web": [join(AUDIO_PKG_DIR, "src", "web.d.ts")],
             },
           },
           include: ["./consumer.ts"],
@@ -1015,8 +1015,8 @@ describe("Stage 5B-1c: @triad/audio types:[] + exactOptionalPropertyTypes + Tria
   type AudioConfig,
   type AudioStream,
   type FakeAudioStream,
-} from "@triad/audio";
-import { createWebAudio, type WebAudioOptions } from "@triad/audio/web";
+} from "@kw4r3n/triad-audio";
+import { createWebAudio, type WebAudioOptions } from "@kw4r3n/triad-audio/web";
 import {
   f32,
   rtAudioKernel,
@@ -1026,8 +1026,8 @@ import {
   type Result,
   type Slice,
   type usize,
-} from "@triad/core";
-import type { IoError } from "@triad/std";
+} from "@kw4r3n/triad-core";
+import type { IoError } from "@kw4r3n/triad-std";
 
 function renderGain(gain: f32, out: Mut<Slice<f32>>, frames: usize): void {
   "use rt";
@@ -1075,8 +1075,8 @@ export async function runFake(): Promise<Float32Array> {
     const capCheckFile = join(dir, "audio_caps.ts");
     writeFileSync(
       capCheckFile,
-      `import { FakeAudio, type Audio } from "@triad/audio";
-import { Result, requires } from "@triad/core";
+      `import { FakeAudio, type Audio } from "@kw4r3n/triad-audio";
+import { Result, requires } from "@kw4r3n/triad-core";
 
 const TOP_AUDIO: Audio = new FakeAudio();
 void TOP_AUDIO;

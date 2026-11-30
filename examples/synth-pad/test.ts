@@ -1,8 +1,8 @@
-import { FakeAudio } from "@triad/audio";
-import { f32, f64, i32, test, usize, type Test } from "@triad/core";
-import { FakeDisplay } from "@triad/display";
-import { MemoryLog } from "@triad/std";
-import { sin, tanh } from "@triad/std/detmath";
+import { FakeAudio } from "@kw4r3n/triad-audio";
+import { f32, f64, i32, test, usize, type Test } from "@kw4r3n/triad-core";
+import { FakeDisplay } from "@kw4r3n/triad-display";
+import { MemoryLog } from "@kw4r3n/triad-std";
+import { sin, tanh } from "@kw4r3n/triad-std/detmath";
 import { runSynthPad } from "./core.ts";
 import {
   WAVE_SINE,

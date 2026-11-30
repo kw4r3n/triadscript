@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { transformSync } from "esbuild";
 import { describe, expect, test } from "vitest";
@@ -140,7 +140,7 @@ describe("triad CLI (Stage 1B: test runner)", () => {
     writeFileSync(
       passFile,
       `
-import { requires, ensures, test, type Test } from "@triad/core";
+import { requires, ensures, test, type Test } from "@kw4r3n/triad-core";
 
 export function addPos(a: number, b: number): number {
   requires(a >= 0 && b >= 0);
@@ -161,7 +161,7 @@ test("traps negative", (t: Test) => {
     writeFileSync(
       failFile,
       `
-import { test, type Test } from "@triad/core";
+import { test, type Test } from "@kw4r3n/triad-core";
 
 test("will pass", (t: Test) => {
   t.ok(true);
@@ -218,7 +218,7 @@ test("will fail", (t: Test) => {
     writeFileSync(
       shared,
       `
-import { test, type Test } from "@triad/core";
+import { test, type Test } from "@kw4r3n/triad-core";
 export function mul(a: number, b: number): number { return a * b; }
 test("shared multiply", (t: Test) => { t.eq(mul(3, 4), 12); });
 `,
@@ -227,7 +227,7 @@ test("shared multiply", (t: Test) => { t.eq(mul(3, 4), 12); });
       entry1,
       `
 import { mul } from "./shared.ts";
-import { test, type Test } from "@triad/core";
+import { test, type Test } from "@kw4r3n/triad-core";
 test("entry1 alpha", (t: Test) => { t.eq(mul(2, 5), 10); });
 test("entry1 beta", (t: Test) => { t.eq(mul(1, 1), 1); });
 `,
@@ -236,7 +236,7 @@ test("entry1 beta", (t: Test) => { t.eq(mul(1, 1), 1); });
       entry2,
       `
 import { mul } from "./shared.ts";
-import { test, type Test } from "@triad/core";
+import { test, type Test } from "@kw4r3n/triad-core";
 test("entry2 gamma", (t: Test) => { t.eq(mul(6, 7), 42); });
 `,
     );
@@ -291,7 +291,7 @@ test("entry2 gamma", (t: Test) => { t.eq(mul(6, 7), 42); });
 
     // Invalid flag combinations -> exit 2
     const goodTmp = join(dir, "ok.ts");
-    writeFileSync(goodTmp, `import { test, type Test } from "@triad/core"; test("ok", (t: Test) => { t.ok(true); });\n`);
+    writeFileSync(goodTmp, `import { test, type Test } from "@kw4r3n/triad-core"; test("ok", (t: Test) => { t.ok(true); });\n`);
     expect((await runCli(["test"])).code).toBe(2);
     expect((await runCli(["test", "--fix", goodTmp])).code).toBe(2);
     expect((await runCli(["test", "--filter=", goodTmp])).code).toBe(2);
@@ -304,7 +304,7 @@ test("entry2 gamma", (t: Test) => { t.eq(mul(6, 7), 42); });
     const badCompile = join(dir, "bad.ts");
     writeFileSync(
       badCompile,
-      `import { test, type Test } from "@triad/core"; export function f(): void { test("nested", (t: Test) => { t.ok(true); }); }\n`,
+      `import { test, type Test } from "@kw4r3n/triad-core"; export function f(): void { test("nested", (t: Test) => { t.ok(true); }); }\n`,
     );
     const compileRes = await runCli(["test", "--json", badCompile]);
     expect(compileRes.code).toBe(1);
@@ -316,7 +316,7 @@ test("entry2 gamma", (t: Test) => { t.eq(mul(6, 7), 42); });
     writeFileSync(
       internalErr,
       `
-import { test } from "@triad/core";
+import { test } from "@kw4r3n/triad-core";
 test("boom non-trap", () => {
   const fn = (): void => { decodeURIComponent("%"); };
   fn();
@@ -336,7 +336,7 @@ test("boom non-trap", () => {
     writeFileSync(
       file,
       `
-import { requires, ensures, invariant, test, type Test } from "@triad/core";
+import { requires, ensures, invariant, test, type Test } from "@kw4r3n/triad-core";
 
 enum Mode { Fast = "fast", Safe = "safe" }
 
@@ -378,16 +378,16 @@ test("subprocess clean", (t: Test) => {
     expect(res.stdout).toContain("1 passed, 0 failed");
   });
 
-  test("triad test real Node subprocess supports node_modules/@triad/core (.ts and compiled .js+.d.ts), wildcard ESM npm exports, and multi-file diagnostic dedup", async () => {
-    // 1. Project-local node_modules/@triad/core with .ts entry in REAL Node subprocess (no ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING)
+  test("triad test real Node subprocess supports node_modules/@kw4r3n/triad-core (.ts and compiled .js+.d.ts), wildcard ESM npm exports, and multi-file diagnostic dedup", async () => {
+    // 1. Project-local node_modules/@kw4r3n/triad-core with .ts entry in REAL Node subprocess (no ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING)
     const nmTsDir = makeTempDir("triad-cli-nm-ts-");
-    const nmTsCore = join(nmTsDir, "node_modules", "@triad", "core");
+    const nmTsCore = join(nmTsDir, "node_modules", "@kw4r3n", "triad-core");
     const coreSrcDir = join(BUNDLED_CORE_ENTRY, "..");
     mkdirSync(join(nmTsCore, "src"), { recursive: true });
     writeFileSync(
       join(nmTsCore, "package.json"),
       JSON.stringify({
-        name: "@triad/core",
+        name: "@kw4r3n/triad-core",
         type: "module",
         exports: { ".": "./src/index.ts", "./internal": "./src/internal.ts" },
       }),
@@ -408,7 +408,7 @@ test("subprocess clean", (t: Test) => {
     const nmTsApp = join(nmTsDir, "app.ts");
     writeFileSync(
       nmTsApp,
-      `import { NM_TAG, requires, test, type Test } from "@triad/core";\nfunction f(x: number): number { requires(x > 0); return x; }\ntest("nm ts core", (t: Test) => { t.eq(NM_TAG, "ts-core"); t.traps("T004", () => { f(0); }); });\n`,
+      `import { NM_TAG, requires, test, type Test } from "@kw4r3n/triad-core";\nfunction f(x: number): number { requires(x > 0); return x; }\ntest("nm ts core", (t: Test) => { t.eq(NM_TAG, "ts-core"); t.traps("T004", () => { f(0); }); });\n`,
     );
     const nmTsRun = spawnSync(process.execPath, [CLI_PATH, "test", nmTsApp], {
       encoding: "utf8",
@@ -418,14 +418,14 @@ test("subprocess clean", (t: Test) => {
     expect(nmTsRun.stderr).toBe("");
     expect(nmTsRun.stdout).toContain("ok nm ts core");
 
-    // 2. Compiled .js + .d.ts node_modules/@triad/core AND wildcard/conditional ESM npm package in REAL Node subprocess
+    // 2. Compiled .js + .d.ts node_modules/@kw4r3n/triad-core AND wildcard/conditional ESM npm package in REAL Node subprocess
     const projDir = makeTempDir("triad-cli-esm-pkg-");
-    const builtCore = join(projDir, "node_modules", "@triad", "core");
+    const builtCore = join(projDir, "node_modules", "@kw4r3n", "triad-core");
     mkdirSync(join(builtCore, "dist"), { recursive: true });
     writeFileSync(
       join(builtCore, "package.json"),
       JSON.stringify({
-        name: "@triad/core",
+        name: "@kw4r3n/triad-core",
         type: "module",
         exports: {
           ".": { types: "./dist/index.d.ts", import: "./dist/index.js" },
@@ -505,7 +505,7 @@ export declare const CORE_KIND: string;
     const esmApp = join(projDir, "app.ts");
     writeFileSync(
       esmApp,
-      `import { CORE_KIND, requires, test, type Test } from "@triad/core";
+      `import { CORE_KIND, requires, test, type Test } from "@kw4r3n/triad-core";
 import { TARGET } from "wild-esm";
 import { triple } from "wild-esm/ops";
 function checkN(n: number): number { requires(n > 0); return triple(n); }
@@ -767,7 +767,7 @@ process.stdout.write(JSON.stringify({ code, stdout, stderr, loaded: [...loaded] 
 
     writeFileSync(
       shared,
-      `import { i32, test, type Test, type i32 as I32 } from "@triad/core";
+      `import { i32, test, type Test, type i32 as I32 } from "@kw4r3n/triad-core";
 
 export function scale(x: I32): I32 {
   "use rt";
@@ -787,7 +787,7 @@ test("shared rt+managed", (t: Test) => {
     );
     writeFileSync(
       a,
-      `import { i32, test, type Test, type i32 as I32 } from "@triad/core";
+      `import { i32, test, type Test, type i32 as I32 } from "@kw4r3n/triad-core";
 import { scale, bump } from "./shared.ts";
 
 export function calcA(x: I32): I32 {
@@ -808,7 +808,7 @@ test("entry a", (t: Test) => {
     );
     writeFileSync(
       b,
-      `import { i32, test, type Test, type i32 as I32 } from "@triad/core";
+      `import { i32, test, type Test, type i32 as I32 } from "@kw4r3n/triad-core";
 import { scale, bump } from "./shared.ts";
 
 export function calcB(x: I32): I32 {
@@ -905,4 +905,70 @@ test("entry b", (t: Test) => {
     );
     expect(allMutLines.length).toBe(singleAllA.length + singleOnlyB.length);
   }, 30_000);
+
+  test("triad init scaffolds tsconfig, main.ts, package.json, .npmrc, respects existing files, and supports --mcp/--force/--json", async () => {
+    const dir = makeTempDir("triad-cli-init-");
+    const targetDir = join(dir, "My App");
+
+    // 1. Fresh initialization without --mcp
+    const first = await runCli(["init", targetDir]);
+    expect(first.code).toBe(0);
+    expect(first.stderr).toBe("");
+    expect(first.stdout).toContain("create tsconfig.json");
+    expect(first.stdout).toContain("create main.ts");
+    expect(first.stdout).toContain("create package.json");
+    expect(first.stdout).toContain("create .npmrc");
+    expect(existsSync(join(targetDir, ".mcp.json"))).toBe(false);
+
+    const pkgJson = JSON.parse(readFileSync(join(targetDir, "package.json"), "utf8")) as {
+      name: string;
+      dependencies: Record<string, string>;
+      devDependencies: Record<string, string>;
+    };
+    expect(pkgJson.name).toBe("my-app");
+    expect(pkgJson.dependencies["@kw4r3n/triad-core"]).toMatch(/^\^/);
+    expect(pkgJson.dependencies["@kw4r3n/triad-std"]).toMatch(/^\^/);
+    expect(pkgJson.devDependencies["@kw4r3n/triad-compiler"]).toMatch(/^\^/);
+    expect(readFileSync(join(targetDir, ".npmrc"), "utf8")).toContain(
+      "@kw4r3n:registry=https://npm.pkg.github.com",
+    );
+    const tsconfig = JSON.parse(readFileSync(join(targetDir, "tsconfig.json"), "utf8")) as {
+      extends: string;
+    };
+    expect(tsconfig.extends).toBe("@kw4r3n/triad-core/tsconfig.json");
+
+    // 2. Existing files are preserved unless --force is passed
+    writeFileSync(join(targetDir, "main.ts"), "// custom\n", "utf8");
+    const second = await runCli(["init", "--json", "--mcp", targetDir]);
+    expect(second.code).toBe(0);
+    expect(parseNdjson(second.stdout)).toEqual([
+      {
+        kind: "init",
+        dir: targetDir,
+        created: [".mcp.json"],
+        skipped: ["tsconfig.json", "main.ts", "package.json", ".npmrc"],
+      },
+    ]);
+    expect(readFileSync(join(targetDir, "main.ts"), "utf8")).toBe("// custom\n");
+    expect(existsSync(join(targetDir, ".mcp.json"))).toBe(true);
+
+    // 3. --force overwrites existing files
+    const forced = await runCli(["init", "--force", "--mcp", "--json", targetDir]);
+    expect(forced.code).toBe(0);
+    expect(parseNdjson(forced.stdout)).toEqual([
+      {
+        kind: "init",
+        dir: targetDir,
+        created: ["tsconfig.json", "main.ts", "package.json", ".npmrc", ".mcp.json"],
+        skipped: [],
+      },
+    ]);
+    expect(readFileSync(join(targetDir, "main.ts"), "utf8")).toContain("export function main(host: HostCaps)");
+
+    // 4. Rejects unexpected flags and positional counts
+    const badFlag = await runCli(["init", "--fix", targetDir]);
+    expect(badFlag.code).toBe(2);
+    const badCheckFlag = await runCli(["check", "--mcp", join(targetDir, "main.ts")]);
+    expect(badCheckFlag.code).toBe(2);
+  });
 });

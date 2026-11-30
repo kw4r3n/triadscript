@@ -1,4 +1,4 @@
-import type { Capability, Result } from "@triad/core";
+import type { Capability, Result } from "@kw4r3n/triad-core";
 
 export interface IoError {
   readonly code: string;

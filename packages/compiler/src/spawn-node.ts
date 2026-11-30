@@ -1,13 +1,13 @@
 // Node.js `worker_threads` host for TriadScript `Spawn` / `Port<S, R>` isolates.
 // Uses static ESM worker bootstrap (no `new Function` / eval) compatible with both `triad test` and `triad build --target=node`.
 import { MessageChannel, Worker, type TransferListItem } from "node:worker_threads";
-import type { Spawn } from "@triad/core";
+import type { Spawn } from "@kw4r3n/triad-core";
 import {
   createHostSpawnController,
   type HostWorkerControlMsg,
   type MessagePortLike,
   type TransferNativeInstance,
-} from "@triad/core/internal";
+} from "@kw4r3n/triad-core/internal";
 
 export interface NodeSpawnHostOptions {
   /** `file://` URL to the generated static ESM worker bootstrap script (`__triad_worker.mjs` or `triad-worker.js`). */

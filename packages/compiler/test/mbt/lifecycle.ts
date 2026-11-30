@@ -1,6 +1,6 @@
 // Suite 2: Vec + Slice + OwnedStruct Handle Lifecycle, Views, Epochs, Overwrite, Move & T013
-import { trap, type OwnedStruct, type Slice, type Vec } from "@triad/core";
-import { createHostAlloc } from "@triad/core/internal";
+import { trap, type OwnedStruct, type Slice, type Vec } from "@kw4r3n/triad-core";
+import { createHostAlloc } from "@kw4r3n/triad-core/internal";
 import { CHECK_SLICE_OVERLAP_SYMBOL, type NativeAddon } from "../../src/index.ts";
 import {
   captureOutcome,

@@ -9,7 +9,7 @@ import {
   type Slice,
   type Test,
   type u8,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 import {
   FakeClock,
   FakeFs,
@@ -18,7 +18,7 @@ import {
   type Clock,
   type Fs,
   type Log,
-} from "@triad/std";
+} from "@kw4r3n/triad-std";
 import { parseLogBuffer, type LogStats } from "./parse.ts";
 import {
   ZlibCodec,

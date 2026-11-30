@@ -1,5 +1,6 @@
-// Node ESM package.json exports resolution and bundled @triad/* workspace discovery.
+// Node ESM package.json exports resolution and bundled @kw4r3n/triad-* workspace discovery.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { cacheSet, safeRealpath } from "./build-cache.ts";
@@ -10,26 +11,8 @@ const BUNDLED_PACKAGES_DIR = safeRealpath(
 const SELF_PKG_DIR = safeRealpath(
   resolve(fileURLToPath(new URL("../", import.meta.url))),
 );
-
-export const BUNDLED_CORE_ENTRY = safeRealpath(
-  resolve(fileURLToPath(new URL("../../core/src/index.ts", import.meta.url))),
-);
-
-export const BUNDLED_CORE_INTERNAL_ENTRY = safeRealpath(
-  resolve(fileURLToPath(new URL("../../core/src/internal.ts", import.meta.url))),
-);
-
-export const BUNDLED_STD_ENTRY = safeRealpath(
-  resolve(fileURLToPath(new URL("../../std/src/index.ts", import.meta.url))),
-);
-
-export const BUNDLED_STD_NODE_ENTRY = safeRealpath(
-  resolve(fileURLToPath(new URL("../../std/src/node.ts", import.meta.url))),
-);
-
-export const BUNDLED_STD_NODE_TYPES = safeRealpath(
-  resolve(fileURLToPath(new URL("../../std/src/node.d.ts", import.meta.url))),
-);
+const selfRequire = createRequire(import.meta.url);
+let cachedBundledTriadPackages: readonly BundledPackageInfo[] | undefined;
 
 const MAX_CORE_PATH_CACHE = 4096;
 
@@ -69,7 +52,7 @@ function readPackageJson(pkgDir: string): ParsedPackageJson | undefined {
   }
 }
 
-/** Checks whether `filePath` belongs to bundled or installed `@triad/core`, caching raw and canonical paths. */
+/** Checks whether `filePath` belongs to bundled or installed `@kw4r3n/triad-core`, caching raw and canonical paths. */
 export function checkIsTriadCorePath(filePath: string, cache: Map<string, boolean>): boolean {
   const rawCached = cache.get(filePath);
   if (rawCached !== undefined) return rawCached;
@@ -82,14 +65,14 @@ export function checkIsTriadCorePath(filePath: string, cache: Map<string, boolea
     }
   }
   let found = false;
-  if (real === BUNDLED_CORE_ENTRY || real === BUNDLED_CORE_INTERNAL_ENTRY) {
+  if (real === BUNDLED_CORE_ENTRY || real === BUNDLED_CORE_INTERNAL_ENTRY || real === BUNDLED_CORE_TYPES) {
     found = true;
   } else {
     let cur = dirname(real);
     while (true) {
       const pkg = readPackageJson(cur);
       if (pkg !== undefined) {
-        found = pkg.name === "@triad/core";
+        found = pkg.name === "@kw4r3n/triad-core";
         break;
       }
       if (existsSync(join(cur, "package.json"))) {
@@ -350,31 +333,39 @@ export function resolvePackageTypesEntryFile(pkgDir: string, subPath = "."): str
   return undefined;
 }
 
-let cachedBundledTriadPackages: readonly BundledPackageInfo[] | undefined;
-
 function discoverBundledTriadPackages(): readonly BundledPackageInfo[] {
   if (cachedBundledTriadPackages !== undefined) return cachedBundledTriadPackages;
   const discovered: BundledPackageInfo[] = [];
-  let entries: import("node:fs").Dirent[];
-  try {
-    entries = readdirSync(BUNDLED_PACKAGES_DIR, { withFileTypes: true });
-  } catch {
-    return discovered;
-  }
-  for (const ent of entries) {
-    if (!ent.isDirectory() && !ent.isSymbolicLink()) continue;
-    const rawDir = join(BUNDLED_PACKAGES_DIR, ent.name);
-    try {
-      if (!statSync(rawDir).isDirectory()) continue;
-    } catch {
-      continue;
-    }
-    const pkgDir = safeRealpath(rawDir);
-    if (pkgDir === SELF_PKG_DIR) continue;
+  const seenDirs = new Set<string>();
+  const addPkgDir = (pkgDir: string): void => {
+    if (pkgDir === SELF_PKG_DIR || seenDirs.has(pkgDir)) return;
     const pkg = readPackageJson(pkgDir);
-    if (!pkg || typeof pkg.name !== "string") continue;
-    if (pkg.name === "@triad/compiler" || !pkg.name.startsWith("@triad/")) continue;
+    if (!pkg || typeof pkg.name !== "string") return;
+    if (pkg.name === "@kw4r3n/triad-compiler" || !pkg.name.startsWith("@kw4r3n/triad-")) return;
+    seenDirs.add(pkgDir);
     discovered.push({ pkgName: pkg.name, pkgDir, pkg });
+  };
+  try {
+    const entries = readdirSync(BUNDLED_PACKAGES_DIR, { withFileTypes: true });
+    for (const ent of entries) {
+      if (!ent.isDirectory() && !ent.isSymbolicLink()) continue;
+      const rawDir = join(BUNDLED_PACKAGES_DIR, ent.name);
+      try {
+        if (!statSync(rawDir).isDirectory()) continue;
+      } catch {
+        continue;
+      }
+      addPkgDir(safeRealpath(rawDir));
+    }
+  } catch {
+    // ignore missing sibling packages directory in isolated installations
+  }
+  if (!discovered.some((b) => b.pkgName === "@kw4r3n/triad-core")) {
+    try {
+      addPkgDir(safeRealpath(dirname(selfRequire.resolve("@kw4r3n/triad-core/package.json"))));
+    } catch {
+      // ignore if @kw4r3n/triad-core is not resolvable from compiler
+    }
   }
   discovered.sort((a, b) => a.pkgName.localeCompare(b.pkgName));
   cachedBundledTriadPackages = discovered;
@@ -422,7 +413,7 @@ function hasInstalledPackage(startDir: string, pkgName: string): boolean {
 
 /**
  * Resolves an external bare package specifier (`spec`) from `fromDir`.
- * Walks up `node_modules/<pkgName>` first, then falls back to bundled sibling `@triad/*` packages.
+ * Walks up `node_modules/<pkgName>` first, then falls back to bundled sibling `@kw4r3n/triad-*` packages.
  */
 export function resolveExternalPackageEntry(
   spec: string,
@@ -453,7 +444,7 @@ export function resolveExternalPackageEntry(
 }
 
 /**
- * Dynamically maps every exported subpath of each bundled `@triad/*` sibling package
+ * Dynamically maps every exported subpath of each bundled `@kw4r3n/triad-*` sibling package
  * not installed in `node_modules` above `fromDir` to `[typesEntry]`.
  */
 export function listBundledTriadTypePaths(fromDir: string): Record<string, string[]> {
@@ -485,7 +476,7 @@ const STD_NODE_FALLBACKS = makeEntryFallbacks("node");
 
 function findInstalledTriadSubpathEntry(
   startDir: string,
-  pkgName: "@triad/core" | "@triad/std",
+  pkgName: "@kw4r3n/triad-core" | "@kw4r3n/triad-std",
   subpath: string,
   fallbacks: readonly string[],
 ): string | undefined {
@@ -494,33 +485,118 @@ function findInstalledTriadSubpathEntry(
   );
 }
 
-/** Resolves project-installed `node_modules/@triad/core` first, falling back to compiler-bundled `@triad/core`. */
-export function resolveTriadCoreEntry(fromDir: string): string {
-  return findInstalledTriadSubpathEntry(fromDir, "@triad/core", ".", ROOT_FALLBACKS) ?? BUNDLED_CORE_ENTRY;
+function resolveBundledPkgDir(monorepoSubdir: string, pkgName: string): string | undefined {
+  const monoDir = safeRealpath(join(BUNDLED_PACKAGES_DIR, monorepoSubdir));
+  if (readPackageJson(monoDir)?.name === pkgName) return monoDir;
+  try {
+    return safeRealpath(dirname(selfRequire.resolve(`${pkgName}/package.json`)));
+  } catch {
+    return discoverBundledTriadPackages().find((b) => b.pkgName === pkgName)?.pkgDir;
+  }
 }
 
-/** Resolves project-installed `node_modules/@triad/core/internal` first, falling back to compiler-bundled `@triad/core/internal`. */
+function resolveBundledEntry(
+  monorepoSubdir: string,
+  pkgName: string,
+  subPath: string,
+  kind: "runtime" | "types",
+  monoFallbackRel: string,
+): string {
+  const pkgDir = resolveBundledPkgDir(monorepoSubdir, pkgName);
+  if (pkgDir) {
+    const hit =
+      kind === "types"
+        ? resolvePackageTypesEntryFile(pkgDir, subPath)
+        : resolvePackageEntryFile(pkgDir, subPath);
+    if (hit) return hit;
+  }
+  return safeRealpath(resolve(fileURLToPath(new URL(monoFallbackRel, import.meta.url))));
+}
+
+export const BUNDLED_CORE_ENTRY = resolveBundledEntry(
+  "core",
+  "@kw4r3n/triad-core",
+  ".",
+  "runtime",
+  "../../core/src/index.ts",
+);
+
+export const BUNDLED_CORE_TYPES = resolveBundledEntry(
+  "core",
+  "@kw4r3n/triad-core",
+  ".",
+  "types",
+  "../../core/src/index.ts",
+);
+
+export const BUNDLED_CORE_INTERNAL_ENTRY = resolveBundledEntry(
+  "core",
+  "@kw4r3n/triad-core",
+  "./internal",
+  "runtime",
+  "../../core/src/internal.ts",
+);
+
+export const BUNDLED_STD_ENTRY = resolveBundledEntry(
+  "std",
+  "@kw4r3n/triad-std",
+  ".",
+  "runtime",
+  "../../std/src/index.ts",
+);
+
+export const BUNDLED_STD_NODE_ENTRY = resolveBundledEntry(
+  "std",
+  "@kw4r3n/triad-std",
+  "./node",
+  "runtime",
+  "../../std/src/node.ts",
+);
+
+export const BUNDLED_STD_NODE_TYPES = resolveBundledEntry(
+  "std",
+  "@kw4r3n/triad-std",
+  "./node",
+  "types",
+  "../../std/src/node.d.ts",
+);
+
+/** Resolves project-installed `node_modules/@kw4r3n/triad-core` first, falling back to compiler-bundled `@kw4r3n/triad-core`. */
+export function resolveTriadCoreEntry(fromDir: string): string {
+  return findInstalledTriadSubpathEntry(fromDir, "@kw4r3n/triad-core", ".", ROOT_FALLBACKS) ?? BUNDLED_CORE_ENTRY;
+}
+
+/** Resolves project-installed `node_modules/@kw4r3n/triad-core` TypeScript types entry (`.ts` or `.d.ts`) first, falling back to bundled `@kw4r3n/triad-core` types. */
+export function resolveTriadCoreTypesEntry(fromDir: string): string {
+  return (
+    walkAncestorNodeModules(fromDir, "@kw4r3n/triad-core", (pkgDir) =>
+      resolvePackageTypesEntryFile(pkgDir, "."),
+    ) ?? BUNDLED_CORE_TYPES
+  );
+}
+
+/** Resolves project-installed `node_modules/@kw4r3n/triad-core/internal` first, falling back to compiler-bundled `@kw4r3n/triad-core/internal`. */
 export function resolveTriadCoreInternalEntry(fromDir: string): string {
   return (
-    findInstalledTriadSubpathEntry(fromDir, "@triad/core", "./internal", CORE_INTERNAL_FALLBACKS) ??
+    findInstalledTriadSubpathEntry(fromDir, "@kw4r3n/triad-core", "./internal", CORE_INTERNAL_FALLBACKS) ??
     BUNDLED_CORE_INTERNAL_ENTRY
   );
 }
 
-/** Returns true iff `node_modules/@triad/std` is installed above `startDir`. */
+/** Returns true iff `node_modules/@kw4r3n/triad-std` is installed above `startDir`. */
 export function hasInstalledTriadStd(startDir: string): boolean {
-  return findInstalledTriadSubpathEntry(startDir, "@triad/std", ".", ROOT_FALLBACKS) !== undefined;
+  return findInstalledTriadSubpathEntry(startDir, "@kw4r3n/triad-std", ".", ROOT_FALLBACKS) !== undefined;
 }
 
-/** Resolves project-installed `node_modules/@triad/std` first, falling back to compiler-bundled `@triad/std`. */
+/** Resolves project-installed `node_modules/@kw4r3n/triad-std` first, falling back to compiler-bundled `@kw4r3n/triad-std`. */
 export function resolveTriadStdEntry(fromDir: string): string {
-  return findInstalledTriadSubpathEntry(fromDir, "@triad/std", ".", ROOT_FALLBACKS) ?? BUNDLED_STD_ENTRY;
+  return findInstalledTriadSubpathEntry(fromDir, "@kw4r3n/triad-std", ".", ROOT_FALLBACKS) ?? BUNDLED_STD_ENTRY;
 }
 
-/** Resolves project-installed `node_modules/@triad/std/node` first, falling back to compiler-bundled `@triad/std/node`. */
+/** Resolves project-installed `node_modules/@kw4r3n/triad-std/node` first, falling back to compiler-bundled `@kw4r3n/triad-std/node`. */
 export function resolveTriadStdNodeEntry(fromDir: string): string {
   return (
-    findInstalledTriadSubpathEntry(fromDir, "@triad/std", "./node", STD_NODE_FALLBACKS) ??
+    findInstalledTriadSubpathEntry(fromDir, "@kw4r3n/triad-std", "./node", STD_NODE_FALLBACKS) ??
     BUNDLED_STD_NODE_ENTRY
   );
 }

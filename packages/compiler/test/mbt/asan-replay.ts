@@ -2,7 +2,7 @@
 // Reuses the Stage 2 & Stage 3 reference models (`makePoolModel`, `makeArenaModel`, `makeArenaMarkStackModel`,
 // `makeNestedModel`, `makeAllocBudgetModel`, `makeRingCoreModel`, `makeResourceOrderedModel`) directly to emit
 // exact C assertions calling compiled TriadScript functions under ASan+UBSan+LSan.
-import type { TrapCode } from "@triad/core";
+import type { TrapCode } from "@kw4r3n/triad-core";
 import { cFnName, emitCCoreBundle } from "../../src/index.ts";
 import { compileAndRunAsanC } from "../helpers.ts";
 import { createPrng, type StateMachineModel } from "../mbt.ts";

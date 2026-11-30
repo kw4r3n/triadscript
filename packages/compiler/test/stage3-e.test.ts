@@ -83,7 +83,7 @@ const MIME_BY_EXT: Readonly<Record<string, string>> = {
 };
 
 describe("Stage 3E: triad build --target=node|browser (--mode=lib) + Playwright AudioWorklet E2E", () => {
-  test("1. CLI triad build --target=node (--backend=c and --backend=wasm): external npm stays external, @triad/core bundled, load() + Worker + rtAudioKernel + stop()", async () => {
+  test("1. CLI triad build --target=node (--backend=c and --backend=wasm): external npm stays external, @kw4r3n/triad-core bundled, load() + Worker + rtAudioKernel + stop()", async () => {
     const projDir = mkdtempSync(join(tmpdir(), "triad-3e-node-"));
     try {
       writeFakeExtPkg(projDir);
@@ -101,7 +101,7 @@ describe("Stage 3E: triad build --target=node|browser (--mode=lib) + Playwright 
   type RingRx,
   type RingTx,
   type Slice,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 export type SynthState = { gain: f32; readonly rx: RingRx<f32> };
 export type SynthBundle = { readonly tx: RingTx<f32>; readonly st: OwnedStruct<SynthState> };
@@ -150,7 +150,7 @@ export function renderSynth(st: Mut<OwnedStruct<SynthState>>, out: Mut<Slice<f32
   type Port,
   type RingRx,
   type Spawn,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 import { extTag } from "fake-ext-pkg";
 import { addStrict, makeI32Ring, makeSynthBundle, renderSynth } from "./dsp.ts";
 
@@ -218,10 +218,10 @@ export async function runDemo(alloc: Alloc, spawn: Spawn): Promise<{
         expect(existsSync(join(outDir, "triad-worker.js"))).toBe(true);
         expect(existsSync(join(outDir, backend === "c" ? "native.node" : "module.wasm"))).toBe(true);
 
-        // Verify Decision 12: external npm package stays external; @triad/core is bundled!
+        // Verify Decision 12: external npm package stays external; @kw4r3n/triad-core is bundled!
         const appJs = readFileSync(join(outDir, "app.js"), "utf8");
         expect(appJs).toContain('"fake-ext-pkg"');
-        expect(appJs).not.toContain('"@triad/core"');
+        expect(appJs).not.toContain('"@kw4r3n/triad-core"');
 
         // Execute built Node ESM library via load() -> exports / createHostCaps / stop!
         const mod = (await import(pathToFileURL(join(outDir, "app.js")).href)) as {
@@ -251,7 +251,7 @@ export async function runDemo(alloc: Alloc, spawn: Spawn): Promise<{
       const entry = join(projDir, "app.ts");
       writeFileSync(
         entry,
-        `import { f32, i32, requires, rtAudioKernel, type Mut, type Slice, type usize } from "@triad/core";
+        `import { f32, i32, requires, rtAudioKernel, type Mut, type Slice, type usize } from "@kw4r3n/triad-core";
 import { extTag } from "fake-ext-pkg";
 
 export function checkedAdd(a: i32, b: i32): i32 {
@@ -321,7 +321,7 @@ export function label(n: i32): string {
       const unsafeEntry = join(projDir, "unsafe_app.ts");
       writeFileSync(
         unsafeEntry,
-        `import { type i32 } from "@triad/core";
+        `import { type i32 } from "@kw4r3n/triad-core";
 export function badUnsafe(x: i32): i32 {
   "use owned";
   "use unsafe";
@@ -391,7 +391,7 @@ export function badUnsafe(x: i32): i32 {
   type RingTx,
   type Slice,
   type Spawn,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 import { yieldTurn } from "./yield.mjs";
 
 type SynthState = {
@@ -711,7 +711,7 @@ export async function runSynthWithHost(
   type RingTx,
   type Slice,
   type Spawn,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 import { yieldTurn } from "./yield.mjs";
 
 type SynthState = {

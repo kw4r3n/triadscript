@@ -3,8 +3,8 @@ import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, test } from "vitest";
-import { asTrap, createFakeSpawn, trap } from "@triad/core";
-import { createHostAlloc, registerIsolateEntry } from "@triad/core/internal";
+import { asTrap, createFakeSpawn, trap } from "@kw4r3n/triad-core";
+import { createHostAlloc, registerIsolateEntry } from "@kw4r3n/triad-core/internal";
 import {
   LIVE_ALLOCS_SYMBOL,
   LIVE_MANAGED_HANDLES_SYMBOL,
@@ -43,8 +43,8 @@ const CORE_INTERNAL = join(REPO_ROOT, "packages/core/src/internal.ts");
 function writeProjectConfig(dir: string): string {
   return writeStrictConfig(dir, {
     paths: {
-      "@triad/core": [CORE_INDEX],
-      "@triad/core/internal": [CORE_INTERNAL],
+      "@kw4r3n/triad-core": [CORE_INDEX],
+      "@kw4r3n/triad-core/internal": [CORE_INTERNAL],
     },
   });
 }
@@ -70,7 +70,7 @@ describe("Audit regressions (Items 1-20)", () => {
     const file = join(dir, "worker_iso.ts");
     writeFileSync(
       file,
-      `import { i32, test, type Test, type i32 as I32 } from "@triad/core";
+      `import { i32, test, type Test, type i32 as I32 } from "@kw4r3n/triad-core";
 import { markProbe } from "./probe.mjs";
 
 markProbe();
@@ -111,7 +111,7 @@ test("inc works", (t: Test) => {
       writeFileSync(
         file,
         `// iter=${n}
-import { i32, test, type Test, type i32 as I32 } from "@triad/core";
+import { i32, test, type Test, type i32 as I32 } from "@kw4r3n/triad-core";
 
 export function stepCalc(x: I32): I32 {
   "use rt";
@@ -256,7 +256,7 @@ test("step works", (t: Test) => {
   type Mut,
   type OwnedStruct,
   type Slice,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 export type BoxState = OwnedStruct<{ readonly vec: Vec<i32>; readonly gain: f32 }>;
 
@@ -480,7 +480,7 @@ export const kMix = rtAudioKernel(mixVecRender);
     const brEntry = join(brSrcDir, "index.ts");
     writeFileSync(
       brEntry,
-      `import { i32, type Port, type Spawn } from "@triad/core";
+      `import { i32, type Port, type Spawn } from "@kw4r3n/triad-core";
 
 export function wasmAnchor(x: i32): i32 {
   "use rt";
@@ -586,7 +586,7 @@ export async function drive(spawn: Spawn): Promise<void> {
     const file = join(dir, "complex_req.ts");
     writeFileSync(
       file,
-      `import { i32, requires, type i32 as I32 } from "@triad/core";
+      `import { i32, requires, type i32 as I32 } from "@kw4r3n/triad-core";
 
 function checkPre(x: I32 | undefined, r: { readonly a: I32 }): I32 {
   "use owned";
@@ -673,7 +673,7 @@ export function badCaller(n: I32): I32 {
     const file = join(dir, "managed_checks.ts");
     writeFileSync(
       file,
-      `import { Vec, i32, type Alloc, type Mut, type Ref } from "@triad/core";
+      `import { Vec, i32, type Alloc, type Mut, type Ref } from "@kw4r3n/triad-core";
 import type { ExtObj } from "./ext.js";
 
 function mkV(alloc: Alloc): Vec<i32> {
@@ -851,7 +851,7 @@ export interface BadIndexOverlay {
     const badFile = join(dir, "strict_bad.ts");
     writeFileSync(
       badFile,
-      `import { Vec, f64, i32, invariant, Result, type Alloc, type OwnedStruct, type Result as ResT, type i32 as I32, type f64 as F64 } from "@triad/core";
+      `import { Vec, f64, i32, invariant, Result, type Alloc, type OwnedStruct, type Result as ResT, type i32 as I32, type f64 as F64 } from "@kw4r3n/triad-core";
 
 export function compoundOpt(cond: boolean): I32 | undefined {
   "use owned";
@@ -909,7 +909,7 @@ export function useBadOwn(_b: BadOwnChild): void {
     const okFile = join(dir, "strict_ok.ts");
     writeFileSync(
       okFile,
-      `import { i32, invariant, test, type Test, type i32 as I32 } from "@triad/core";
+      `import { i32, invariant, test, type Test, type i32 as I32 } from "@kw4r3n/triad-core";
 
 export function nullishRead(cond: boolean): I32 {
   "use owned";
@@ -949,7 +949,7 @@ test("nullish & invariant", (t: Test) => {
     const file = join(dir, "res_witness.ts");
     writeFileSync(
       file,
-      `import { Result, i32, test, type Result as ResT, type Test, type i32 as I32 } from "@triad/core";
+      `import { Result, i32, test, type Result as ResT, type Test, type i32 as I32 } from "@kw4r3n/triad-core";
 
 export function consumeVoidRes(r: ResT<void, I32>): I32 {
   "use owned";

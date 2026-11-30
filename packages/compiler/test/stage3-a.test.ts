@@ -115,7 +115,7 @@ describe("Stage 3A: C FFI frontend, *.c.d.ts, headercheck, unsafe, cCallRt, Reso
             allowImportingTsExtensions: true,
             types: [],
             paths: {
-              "@triad/core": [BUNDLED_CORE_ENTRY],
+              "@kw4r3n/triad-core": [BUNDLED_CORE_ENTRY],
             },
           },
           include: ["*.ts", "*.c.d.ts"],
@@ -128,7 +128,7 @@ describe("Stage 3A: C FFI frontend, *.c.d.ts, headercheck, unsafe, cCallRt, Reso
     writeFileSync(
       join(dir, "fake3a.c.d.ts"),
       `declare module "c:triad_fake_3a:fake3a.h" {
-  import type { CStruct, CType, ConstPtr, Ffi, Ptr, f64, i32, usize } from "@triad/core";
+  import type { CStruct, CType, ConstPtr, Ffi, Ptr, f64, i32, usize } from "@kw4r3n/triad-core";
 
   export type FakePoint = CStruct<{
     x: i32;
@@ -171,7 +171,7 @@ describe("Stage 3A: C FFI frontend, *.c.d.ts, headercheck, unsafe, cCallRt, Reso
   type Ffi,
   type Ref,
   type Test,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 import {
   FAKE_FLAG,
   FAKE_MAX,
@@ -316,7 +316,7 @@ test("ffi capability available in Test", (t: Test) => {
     const badConstPtr = join(dir, "bad-constptr.ts");
     writeFileSync(
       badConstPtr,
-      `import type { ConstPtr, Ptr, i32 } from "@triad/core";
+      `import type { ConstPtr, Ptr, i32 } from "@kw4r3n/triad-core";
 export function bad(cp: ConstPtr<i32>): Ptr<i32> {
   return cp;
 }
@@ -339,7 +339,7 @@ export function bad(cp: ConstPtr<i32>): Ptr<i32> {
     writeFileSync(
       cdeclPath,
       `declare module "c:triad_fake_3a:fake3a.h" {
-  import type { CStruct, Ffi, f32, i32, u8 } from "@triad/core";
+  import type { CStruct, Ffi, f32, i32, u8 } from "@kw4r3n/triad-core";
 
   export type FakePoint = CStruct<{
     x: i32;
@@ -356,7 +356,7 @@ export function bad(cp: ConstPtr<i32>): Ptr<i32> {
     const appPath = join(dir, "app.ts");
     writeFileSync(
       appPath,
-      `import { Ptr, f32, type CType, type Ffi, type usize } from "@triad/core";
+      `import { Ptr, f32, type CType, type Ffi, type usize } from "@kw4r3n/triad-core";
 import { FAKE_BIG, fake_add, type FakePoint } from "c:triad_fake_3a:fake3a.h";
 
 export function run(ffi: Ffi, p: FakePoint): usize {
@@ -396,7 +396,7 @@ export function run(ffi: Ffi, p: FakePoint): usize {
     writeFileSync(
       join(dir2, "env.c.d.ts"),
       `declare module "c:triad_env_pkg:envhdr.h" {
-  import type { Ffi, i32 } from "@triad/core";
+  import type { Ffi, i32 } from "@kw4r3n/triad-core";
   export function env_ok(ffi: Ffi, x: i32): i32;
 }
 `,
@@ -404,7 +404,7 @@ export function run(ffi: Ffi, p: FakePoint): usize {
     const envApp = join(dir2, "main.ts");
     writeFileSync(
       envApp,
-      `import { i32, type Ffi } from "@triad/core";
+      `import { i32, type Ffi } from "@kw4r3n/triad-core";
 import { env_ok } from "c:triad_env_pkg:envhdr.h";
 export function f(ffi: Ffi): i32 {
   "use owned";
@@ -435,7 +435,7 @@ export function f(ffi: Ffi): i32 {
     writeFileSync(
       part1,
       `declare module "c:triad_fake_3a:fake3a.h" {
-  import type { CStruct, Ffi, f64, i32 } from "@triad/core";
+  import type { CStruct, Ffi, f64, i32 } from "@kw4r3n/triad-core";
   export type FakePoint = CStruct<{ x: i32; y: i32; weight: f64 }>;
   export function fake_add(ffi: Ffi, a: i32, b: i32): i32;
 }
@@ -444,7 +444,7 @@ export function f(ffi: Ffi): i32 {
     writeFileSync(
       part2,
       `declare module "c:triad_fake_3a:fake3a.h" {
-  import type { Ffi, f64, i32 } from "@triad/core";
+  import type { Ffi, f64, i32 } from "@kw4r3n/triad-core";
   export const FAKE_MAX: i32;
   export function fake_make_point(ffi: Ffi, x: i32, y: i32, weight: f64): FakePoint;
 }
@@ -453,7 +453,7 @@ export function f(ffi: Ffi): i32 {
     const appPath = join(dir, "main.ts");
     writeFileSync(
       appPath,
-      `import { i32, type Ffi } from "@triad/core";
+      `import { i32, type Ffi } from "@kw4r3n/triad-core";
 import { FAKE_MAX, fake_add, fake_make_point } from "c:triad_fake_3a:fake3a.h";
 export function run(ffi: Ffi): i32 {
   "use owned";
@@ -471,7 +471,7 @@ export function run(ffi: Ffi): i32 {
     writeFileSync(
       part2,
       `declare module "c:triad_fake_3a:fake3a.h" {
-  import type { Ffi, i32 } from "@triad/core";
+  import type { Ffi, i32 } from "@kw4r3n/triad-core";
   export const FAKE_MAX: i32;
   export function fake_add(ffi: Ffi, a: i32, b: i32): i32;
 }
@@ -480,7 +480,7 @@ export function run(ffi: Ffi): i32 {
     const dupApp = join(dir, "dup.ts");
     writeFileSync(
       dupApp,
-      `import { i32, type Ffi } from "@triad/core";
+      `import { i32, type Ffi } from "@kw4r3n/triad-core";
 import { FAKE_MAX, fake_add } from "c:triad_fake_3a:fake3a.h";
 export function run(ffi: Ffi): i32 {
   "use owned";
@@ -507,7 +507,7 @@ export function run(ffi: Ffi): i32 {
     writeFileSync(
       cdeclPath,
       `declare module "c:triad_fake_3a:fake3a.h" {
-  import type { Ffi, i32 } from "@triad/core";
+  import type { Ffi, i32 } from "@kw4r3n/triad-core";
   export function fake_add(ffi: Ffi, a: i32, b: i32): i32;
 }
 `,
@@ -515,7 +515,7 @@ export function run(ffi: Ffi): i32 {
     const wrapPath = join(subDir, "wrap.ts");
     writeFileSync(
       wrapPath,
-      `import type { Ffi, i32 } from "@triad/core";
+      `import type { Ffi, i32 } from "@kw4r3n/triad-core";
 import { fake_add } from "c:triad_fake_3a:fake3a.h";
 export function safeAdd(ffi: Ffi, a: i32, b: i32): i32 {
   "use owned";
@@ -527,7 +527,7 @@ export function safeAdd(ffi: Ffi, a: i32, b: i32): i32 {
     const entryPath = join(dir, "entry.ts");
     writeFileSync(
       entryPath,
-      `import { i32, type Ffi } from "@triad/core";
+      `import { i32, type Ffi } from "@kw4r3n/triad-core";
 import { safeAdd } from "./ffi/wrap.ts";
 export function main(ffi: Ffi): i32 {
   "use owned";
@@ -546,7 +546,7 @@ export function main(ffi: Ffi): i32 {
       writeFileSync(
         cdeclPath,
         `declare module "c:triad_fake_3a:fake3a.h" {
-  import type { Ffi, f64, i32 } from "@triad/core";
+  import type { Ffi, f64, i32 } from "@kw4r3n/triad-core";
   export function fake_add(ffi: Ffi, a: f64, b: i32): i32;
 }
 `,
@@ -573,7 +573,7 @@ export function main(ffi: Ffi): i32 {
     writeFileSync(
       join(dir, "fake.c.d.ts"),
       `declare module "c:triad_fake_3a:fake3a.h" {
-  import type { CStruct, CType, ConstPtr, Ffi, Ptr, i32, f64 } from "@triad/core";
+  import type { CStruct, CType, ConstPtr, Ffi, Ptr, i32, f64 } from "@kw4r3n/triad-core";
   export type FakePoint = CStruct<{ x: i32; y: i32; weight: f64 }>;
   export const FAKE_MAX: i32;
   export function fake_add(ffi: Ffi, a: i32, b: i32): i32;
@@ -622,7 +622,7 @@ export { FAKE_MAX } from "c:triad_fake_3a:fake3a.h";
     const badCdecl = join(dirBadCdecl, "bad.c.d.ts");
     writeFileSync(
       badCdecl,
-      `import type { i32, Ffi, Ptr, usize } from "@triad/core";
+      `import type { i32, Ffi, Ptr, usize } from "@kw4r3n/triad-core";
 declare module "c:triad_fake_3a:fake3a.h" {
   export function bad_no_ffi(a: i32): i32;
   export function bad_ptr_usize(ffi: Ffi, p: Ptr<usize>): void;
@@ -632,7 +632,7 @@ declare module "c:triad_fake_3a:fake3a.h" {
     const badCdeclUser = join(dirBadCdecl, "user.ts");
     writeFileSync(
       badCdeclUser,
-      `import { i32 } from "@triad/core";
+      `import { i32 } from "@kw4r3n/triad-core";
 import { bad_no_ffi } from "c:triad_fake_3a:fake3a.h";
 export function f(): i32 {
   "use owned";
@@ -649,7 +649,7 @@ export function f(): i32 {
     const e4008File = join(dir, "e4008.ts");
     writeFileSync(
       e4008File,
-      `import { CHandle, Ptr, cCallRt, i32, type CType, type Ffi, type Ref } from "@triad/core";
+      `import { CHandle, Ptr, cCallRt, i32, type CType, type Ffi, type Ref } from "@kw4r3n/triad-core";
 import { FAKE_MAX, fake_add } from "c:triad_fake_3a:fake3a.h";
 
 export function noUnsafeCall(ffi: Ffi): i32 {
@@ -680,7 +680,7 @@ export function noUnsafeHandle(h: Ref<CHandle<CType<"FakeOpaque">>>): boolean {
     const e4001File = join(dir, "e4001.ts");
     writeFileSync(
       e4001File,
-      `import { cCallRt, i32 } from "@triad/core";
+      `import { cCallRt, i32 } from "@kw4r3n/triad-core";
 import { fake_add } from "c:triad_fake_3a:fake3a.h";
 
 function rtUnsafe(a: i32): i32 {
@@ -707,7 +707,7 @@ export function managedCallsRtUnsafe(): i32 {
     const boxFile = join(dir, "box-neg.ts");
     writeFileSync(
       boxFile,
-      `import { Ptr, Resource, Vec, i32, usize, type Alloc, type Ref, type Slice } from "@triad/core";
+      `import { Ptr, Resource, Vec, i32, usize, type Alloc, type Ref, type Slice } from "@kw4r3n/triad-core";
 function dropV(v: Vec<i32>): void { "use owned"; void v.length; }
 export function badBox(alloc: Alloc, r: Ref<Vec<i32>>, s: Ref<Slice<i32>>): usize {
   "use owned";
@@ -734,7 +734,7 @@ export function badBox(alloc: Alloc, r: Ref<Vec<i32>>, s: Ref<Slice<i32>>): usiz
     const resFile = join(dir, "resource-neg.ts");
     writeFileSync(
       resFile,
-      `import { Ptr, Resource, Vec, i32, requires, usize, type Alloc, type CType } from "@triad/core";
+      `import { Ptr, Resource, Vec, i32, requires, usize, type Alloc, type CType } from "@kw4r3n/triad-core";
 
 function dropVec(v: Vec<i32>): void { "use owned"; void v.length; }
 
@@ -802,7 +802,7 @@ export function badContract(x: i32): i32 {
     writeFileSync(
       join(dir, "fake.c.d.ts"),
       `declare module "c:triad_fake_3a:fake3a.h" {
-  import type { CType, Ffi, Ptr, i32 } from "@triad/core";
+  import type { CType, Ffi, Ptr, i32 } from "@kw4r3n/triad-core";
   export function fake_add(ffi: Ffi, a: i32, b: i32): i32;
   export function fake_open(ffi: Ffi, mode: i32): Ptr<CType<"FakeOpaque">>;
 }
@@ -812,7 +812,7 @@ export function badContract(x: i32): i32 {
     const file = join(dir, "q.ts");
     writeFileSync(
       file,
-      `import { CHandle, cCallRt, i32, type CType, type Ffi, type Ref } from "@triad/core";
+      `import { CHandle, cCallRt, i32, type CType, type Ffi, type Ref } from "@kw4r3n/triad-core";
 import { fake_add, fake_open } from "c:triad_fake_3a:fake3a.h";
 
 export function pureStrict(a: i32, b: i32): i32 {

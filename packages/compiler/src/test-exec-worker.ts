@@ -1,8 +1,8 @@
 // Ephemeral `node:worker_threads` executor for `runTestFile` so dynamic `import()`
 // of compiled test modules and native/Wasm addons never leaks across in-process runs.
 import { parentPort, workerData } from "node:worker_threads";
-import type { AllocStats, TestResult, Trap } from "@triad/core";
-import type { RegisteredTest, TestAllocHooks } from "@triad/core/internal";
+import type { AllocStats, TestResult, Trap } from "@kw4r3n/triad-core";
+import type { RegisteredTest, TestAllocHooks } from "@kw4r3n/triad-core/internal";
 import type { NativeBuildErrorKind } from "./build-cache.ts";
 import type { AllocBudgetPrev, AllocLeakSite } from "./native.ts";
 

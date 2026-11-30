@@ -6,8 +6,8 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { deepEq, type Pos, type TestResult } from "@triad/core";
-export { createAllocBudgetController, type AllocBudgetController } from "@triad/core/internal";
+import { deepEq, type Pos, type TestResult } from "@kw4r3n/triad-core";
+export { createAllocBudgetController, type AllocBudgetController } from "@kw4r3n/triad-core/internal";
 import {
   TYPE_ONLY_NODE_KINDS,
   getStaticStringLiteral,
@@ -346,7 +346,7 @@ export function collectLocalTsGraphs(
     }
     if (spec.startsWith("c:") || spec.startsWith("node:")) return;
     const parsedBare = parseBarePackageSpecifier(spec);
-    if (!parsedBare || parsedBare.pkgName === "@triad/core") return;
+    if (!parsedBare || parsedBare.pkgName === "@kw4r3n/triad-core") return;
     const extResolved = resolveExternalPackageEntry(spec, dirname(resolve(fromFile)), "runtime");
     if (!extResolved || !isTriadTsFile(extResolved)) return;
     let needsTu = extNeedsTuCache.get(extResolved);
@@ -790,7 +790,7 @@ export function emitTempManagedGraph(opts: TempManagedGraphEmitOptions): {
       displayFile: getDisplayFile(f, realF),
       coreSpecifier: coreUrl,
       coreInternalSpecifier: coreInternalUrl,
-      // `@triad/std*` imports are intercepted lazily in `resolveImport` below; avoid eager FS resolution in `emitManagedJs`.
+      // `@kw4r3n/triad-std*` imports are intercepted lazily in `resolveImport` below; avoid eager FS resolution in `emitManagedJs`.
       stdSpecifier: "",
       stdNodeSpecifier: "",
       sourcemap,
@@ -805,8 +805,8 @@ export function emitTempManagedGraph(opts: TempManagedGraphEmitOptions): {
           }
         : {}),
       resolveImport(spec, fromFile) {
-        if (spec === "@triad/core") return coreUrl;
-        if (spec === "@triad/core/internal") return coreInternalUrl;
+        if (spec === "@kw4r3n/triad-core") return coreUrl;
+        if (spec === "@kw4r3n/triad-core/internal") return coreInternalUrl;
         const local = resolveLocalSpecifier(spec, fromFile, session);
         if (local) {
           if (local.kind === "local-ts") {
@@ -824,9 +824,9 @@ export function emitTempManagedGraph(opts: TempManagedGraphEmitOptions): {
             if (relFileName !== undefined) return `./${relFileName}`;
           }
         }
-        if (spec === "@triad/std") return tempPkgResolver.stdUrl;
-        if (spec === "@triad/std/node") return tempPkgResolver.stdNodeUrl;
-        if (spec.startsWith("@triad/") && extResolved && isTriadTsFile(extResolved) && existsSync(extResolved)) {
+        if (spec === "@kw4r3n/triad-std") return tempPkgResolver.stdUrl;
+        if (spec === "@kw4r3n/triad-std/node") return tempPkgResolver.stdNodeUrl;
+        if (spec.startsWith("@kw4r3n/triad-") && extResolved && isTriadTsFile(extResolved) && existsSync(extResolved)) {
           return tempPkgResolver.resolveEntryUrl(extResolved, spec);
         }
         return resolveBareSpecifierFrom(spec, fromFile);

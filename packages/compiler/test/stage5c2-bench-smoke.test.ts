@@ -2,7 +2,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, describe, expect, test } from "vitest";
-import { createHostAlloc } from "@triad/core/internal";
+import { createHostAlloc } from "@kw4r3n/triad-core/internal";
 import {
   WASM_CFLAGS,
   WASM_LDFLAGS,
@@ -263,7 +263,7 @@ describe("Stage 5C-2-2: bench/workloads port, tsc, checkFiles, and C dev / C --r
           noEmit: true,
           types: [],
           paths: {
-            "@triad/core": [join(REPO_ROOT, "packages", "core", "src", "index.ts")],
+            "@kw4r3n/triad-core": [join(REPO_ROOT, "packages", "core", "src", "index.ts")],
           },
         },
         include: ["./*.ts"],
@@ -273,7 +273,7 @@ describe("Stage 5C-2-2: bench/workloads port, tsc, checkFiles, and C dev / C --r
     writeFileSync(
       srcPath,
       [
-        'import { Vec, u32, usize, wrapAdd, wrapMul, type Alloc } from "@triad/core";',
+        'import { Vec, u32, usize, wrapAdd, wrapMul, type Alloc } from "@kw4r3n/triad-core";',
         "",
         "function leafStep(x: u32): u32 {",
         '  "use rt";',

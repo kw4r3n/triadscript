@@ -63,7 +63,7 @@ void t3d_run_rt_pthread(uint64_t render_addr, uint64_t box_ptr, T3dAudioOut *out
 `;
 
 const C_DECL_DTS_CLEAN = `declare module "c:triad3d:triad3d.h" {
-  import type { CStruct, Ffi, Ptr, f32, u32, u64 } from "@triad/core";
+  import type { CStruct, Ffi, Ptr, f32, u32, u64 } from "@kw4r3n/triad-core";
   export type T3dAudioOut = CStruct<{
     s0: f32;
     s1: f32;
@@ -125,7 +125,7 @@ describe("Stage 3D: RT Audio callback primitive rtAudioKernel<S>(render)", () =>
       const dspFile = join(dir, "dsp.ts");
       writeFileSync(
         dspFile,
-        `import { f32, type Mut, type Slice, type usize } from "@triad/core";
+        `import { f32, type Mut, type Slice, type usize } from "@kw4r3n/triad-core";
 
 export type GainCfg = { readonly gain: f32 };
 
@@ -170,7 +170,7 @@ export function hasLegacyProp(obj: unknown, key: string): boolean;
   type RingTx,
   type Slice,
   type Test,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 import { renderGain, type GainCfg } from "./dsp.ts";
 import { callWrongRender, hasLegacyProp } from "./wrong_box.mjs";
 
@@ -317,7 +317,7 @@ test("RT trap zero-fills output buffer (silence) and latches silence on subseque
   type RingTx,
   type Slice,
   type Test,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 import { t3d_run_rt_pthread, type T3dAudioOut } from "c:triad3d:triad3d.h";
 
 type OscState = {
@@ -446,7 +446,7 @@ test("C pthread RT trap silences buffer and propagates T002 via TriadTrapBus", (
   type f32,
   type i32,
   type usize,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 function managedRender(_s: f32, _o: Mut<Slice<f32>>, _f: usize): void {}
 
@@ -553,7 +553,7 @@ export function checkAll(): void {
     try {
       const tscBin = join(REPO_ROOT, "node_modules/.bin/tsc");
       const cfg = writeStrictConfig(dir, {
-        paths: { "@triad/core": [BUNDLED_CORE_ENTRY] },
+        paths: { "@kw4r3n/triad-core": [BUNDLED_CORE_ENTRY] },
       });
 
       const okFile = join(dir, "ok.ts");
@@ -572,7 +572,7 @@ export function checkAll(): void {
   type RtAudioWorkletNodeHandle,
   type RtAudioWorkletOptions,
   type Slice,
-} from "@triad/core";
+} from "@kw4r3n/triad-core";
 
 function renderTone(st: f32, out: Mut<Slice<f32>>, frames: usize): void {
   "use rt";
@@ -619,7 +619,7 @@ export async function runHost(host: HostCaps, audioCtx: unknown, dest: unknown):
       const badFile = join(dir, "bad.ts");
       writeFileSync(
         badFile,
-        `import { Resource, type RtAudioBox, type RtAudioKernel } from "@triad/core";
+        `import { Resource, type RtAudioBox, type RtAudioKernel } from "@kw4r3n/triad-core";
 
 export function badLegacy(k: RtAudioKernel<number>, box: RtAudioBox<number>, r: Resource<number>): void {
   box.free();

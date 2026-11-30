@@ -961,7 +961,7 @@ export function checkLoadedSourceFileWithStrict(
             inTopLevelTest: inTestBlock,
           });
         }
-        // Forbid literal dynamic `import("@triad/core/internal")` (E5003).
+        // Forbid literal dynamic `import("@kw4r3n/triad-core/internal")` (E5003).
         if (call.expression.kind === SyntaxKind.ImportKeyword && call.arguments[0]) {
           const dynSpec = getStaticStringLiteral(call.arguments[0]);
           if (dynSpec !== undefined && isCoreInternalSpec(dynSpec)) {

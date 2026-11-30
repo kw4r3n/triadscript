@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { basename, extname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, test } from "vitest";
-import * as detmath from "@triad/std/detmath";
+import * as detmath from "@kw4r3n/triad-std/detmath";
 import { buildBrowserLibrary, buildProject, explainCode } from "../src/index.ts";
 import { REPO_ROOT, parseNdjson, runCli, useSharedTsSession, writeStrictConfig } from "./helpers.ts";
 
@@ -69,15 +69,15 @@ function findPlaywrightAndChromium(): { readonly playwrightDir: string; readonly
 }
 
 function linkWorkspaceTriadPackages(projDir: string): void {
-  const triadScope = join(projDir, "node_modules", "@triad");
+  const triadScope = join(projDir, "node_modules", "@kw4r3n");
   mkdirSync(triadScope, { recursive: true });
   for (const pkg of ["core", "std", "audio"] as const) {
-    symlinkSync(join(REPO_ROOT, "packages", pkg), join(triadScope, pkg), "dir");
+    symlinkSync(join(REPO_ROOT, "packages", pkg), join(triadScope, `triad-${pkg}`), "dir");
   }
 }
 
 describe("Stage 5B-1c: Browser --mode=app build, E2014/E4009 validation, cleanliness, and --release --strict", () => {
-  test("validates main (E2014), rejects @triad/std/node & node:* & --backend=c (E4009), and omits HostCaps.audioWorklet when !hasNative", async () => {
+  test("validates main (E2014), rejects @kw4r3n/triad-std/node & node:* & --backend=c (E4009), and omits HostCaps.audioWorklet when !hasNative", async () => {
     const dir = makeTempDir("triad-5b-br-validate-");
 
     // 1. Missing main -> E2014 (buildProject + CLI exit 1)
@@ -128,12 +128,12 @@ describe("Stage 5B-1c: Browser --mode=app build, E2014/E4009 validation, cleanli
       expect(res.diagnostics.some((d) => d.code === "E2014"), name).toBe(true);
     }
 
-    // 3. E4009 on @triad/std/node, node:fs, and --backend=c in browser app
+    // 3. E4009 on @kw4r3n/triad-std/node, node:fs, and --backend=c in browser app
     const nodeStdApp = join(dir, "node_std_app.ts");
     writeFileSync(
       nodeStdApp,
-      `import type { HostCaps } from "@triad/core";
-import { createNodeStd } from "@triad/std/node";
+      `import type { HostCaps } from "@kw4r3n/triad-core";
+import { createNodeStd } from "@kw4r3n/triad-std/node";
 export function main(host: HostCaps): void {
   const std = createNodeStd(host);
   std.log.info("hi");
@@ -177,9 +177,9 @@ export function main(): void {
     const pureManagedApp = join(dir, "pure_managed.ts");
     writeFileSync(
       pureManagedApp,
-      `import { panic, type HostCaps, type RtAudioKernel } from "@triad/core";
-import { createWebAudio } from "@triad/audio/web";
-import { createBrowserStd } from "@triad/std/browser";
+      `import { panic, type HostCaps, type RtAudioKernel } from "@kw4r3n/triad-core";
+import { createWebAudio } from "@kw4r3n/triad-audio/web";
+import { createBrowserStd } from "@kw4r3n/triad-std/browser";
 
 export async function checkAudio(host: HostCaps): Promise<string> {
   const std = createBrowserStd(host);
@@ -257,7 +257,7 @@ export async function main(host: HostCaps): Promise<number> {
     const pureMathApp = join(dir, "pure_math.ts");
     writeFileSync(
       pureMathApp,
-      `import { i32, type HostCaps } from "@triad/core";
+      `import { i32, type HostCaps } from "@kw4r3n/triad-core";
 export function addPair(a: i32, b: i32): i32 {
   "use rt";
   return i32(a + b);
@@ -314,7 +314,7 @@ export function main(_host: HostCaps): number {
     const restMainApp = join(dir, "rest_main.ts");
     writeFileSync(
       restMainApp,
-      `import type { HostCaps } from "@triad/core";
+      `import type { HostCaps } from "@kw4r3n/triad-core";
 export function main(...args: [HostCaps]): number {
   const host = args[0];
   return host.js.try(() => 42).kind === "ok" && Array.isArray(host.args) ? 42 : 99;
@@ -344,7 +344,7 @@ export function main(...args: [HostCaps]): number {
     const defaultMainApp = join(dir, "default_main.ts");
     writeFileSync(
       defaultMainApp,
-      `import type { HostCaps } from "@triad/core";
+      `import type { HostCaps } from "@kw4r3n/triad-core";
 export function main(host: HostCaps | undefined = undefined): number {
   if (host === undefined) return 99;
   return host.js.try(() => 7).kind === "ok" ? 7 : 98;
@@ -397,10 +397,10 @@ export function main(host: HostCaps | undefined = undefined): number {
   type RingRx,
   type Slice,
   type usize as Usize,
-} from "@triad/core";
-import { createWebAudio } from "@triad/audio/web";
-import { createBrowserStd } from "@triad/std/browser";
-import { sin, tanh } from "@triad/std/detmath";
+} from "@kw4r3n/triad-core";
+import { createWebAudio } from "@kw4r3n/triad-audio/web";
+import { createBrowserStd } from "@kw4r3n/triad-std/browser";
+import { sin, tanh } from "@kw4r3n/triad-std/detmath";
 
 type OscState = {
   phase: f64;
@@ -677,8 +677,8 @@ export function yieldTurn(): Promise<void>;
   type Port,
   type RingRx,
   type RingTx,
-} from "@triad/core";
-import { createBrowserStd } from "@triad/std/browser";
+} from "@kw4r3n/triad-core";
+import { createBrowserStd } from "@kw4r3n/triad-std/browser";
 import { recordMainEntry, setAppStatus, yieldTurn } from "./probe.mjs";
 
 export function makeRing(alloc: Alloc, cap: usize) {
@@ -744,7 +744,7 @@ export async function main(host: HostCaps): Promise<void> {
       const trapTs = join(dir, "trap_app.ts");
       writeFileSync(
         trapTs,
-        `import { trap, type HostCaps } from "@triad/core";
+        `import { trap, type HostCaps } from "@kw4r3n/triad-core";
 export async function main(_host: HostCaps): Promise<void> {
   trap("T006", "boot trap failed");
 }
@@ -916,7 +916,7 @@ export async function main(_host: HostCaps): Promise<void> {
     }
   }, 60_000);
 
-  test("Web AudioWorklet + detmath + Ring + @triad/std/browser + @triad/audio/web + OfflineAudioContext in BOTH COI and non-COI", async () => {
+  test("Web AudioWorklet + detmath + Ring + @kw4r3n/triad-std/browser + @kw4r3n/triad-audio/web + OfflineAudioContext in BOTH COI and non-COI", async () => {
     const { playwrightDir, executablePath } = findPlaywrightAndChromium();
     const dir = makeTempDir("triad-5b-pw-audio-");
     let server: http.Server | undefined;
@@ -965,10 +965,10 @@ export function renderOfflineAudioCtx(ctx: unknown): Promise<Float32Array>;
   type RingTx,
   type Slice,
   type usize as Usize,
-} from "@triad/core";
-import { createWebAudio } from "@triad/audio/web";
-import { createBrowserStd } from "@triad/std/browser";
-import { sin, tanh } from "@triad/std/detmath";
+} from "@kw4r3n/triad-core";
+import { createWebAudio } from "@kw4r3n/triad-audio/web";
+import { createBrowserStd } from "@kw4r3n/triad-std/browser";
+import { sin, tanh } from "@kw4r3n/triad-std/detmath";
 import { createOfflineAudioCtx, renderOfflineAudioCtx } from "./offline_bridge.mjs";
 
 type OscState = {

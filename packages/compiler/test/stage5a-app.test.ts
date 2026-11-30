@@ -58,37 +58,37 @@ function runSubprocessCli(
   };
 }
 
-describe("Stage 5A Slice 5A-2b: @triad/std resolution, standalone types:[], Json move, and capability invariants", () => {
-  test("Json moved out of @triad/core, explainCode updated, and standalone types:[] @triad/std + @triad/std/node work in check, test, and build", async () => {
-    expect(explainCode("E1005")?.remediation).toContain("@triad/std");
-    expect(explainCode("E5001")?.remediation).toContain("@triad/std");
+describe("Stage 5A Slice 5A-2b: @kw4r3n/triad-std resolution, standalone types:[], Json move, and capability invariants", () => {
+  test("Json moved out of @kw4r3n/triad-core, explainCode updated, and standalone types:[] @kw4r3n/triad-std + @kw4r3n/triad-std/node work in check, test, and build", async () => {
+    expect(explainCode("E1005")?.remediation).toContain("@kw4r3n/triad-std");
+    expect(explainCode("E5001")?.remediation).toContain("@kw4r3n/triad-std");
     expect(explainCode("E2014")?.title).toContain("--mode=app");
 
-    // Standalone outside workspace (no tsconfig.json, no node_modules) falls back to bundled @triad/std
+    // Standalone outside workspace (no tsconfig.json, no node_modules) falls back to bundled @kw4r3n/triad-std
     const soloDir = makeTempDir("triad-std-solo-");
     expect(hasInstalledTriadStd(soloDir)).toBe(false);
     expect(resolveTriadStdEntry(soloDir)).toBe(BUNDLED_STD_ENTRY);
     expect(resolveTriadStdNodeEntry(soloDir)).toBe(BUNDLED_STD_NODE_ENTRY);
     expect(existsSync(BUNDLED_STD_NODE_TYPES)).toBe(true);
 
-    // Importing Json from @triad/core is rejected by tsgo (moved to @triad/std)
+    // Importing Json from @kw4r3n/triad-core is rejected by tsgo (moved to @kw4r3n/triad-std)
     const badJsonCore = join(soloDir, "bad_json_core.ts");
     writeFileSync(
       badJsonCore,
-      `import { Json } from "@triad/core";\nexport const x = Json.parse("{}");\n`,
+      `import { Json } from "@kw4r3n/triad-core";\nexport const x = Json.parse("{}");\n`,
       "utf8",
     );
     const badJsonRes = checkFile(badJsonCore);
     expect(badJsonRes.diagnostics.some((d) => d.code.startsWith("TS"))).toBe(true);
 
-    // Standalone file importing @triad/core, @triad/std, and @triad/std/node passes check, test (--backend=both), and build
+    // Standalone file importing @kw4r3n/triad-core, @kw4r3n/triad-std, and @kw4r3n/triad-std/node passes check, test (--backend=both), and build
     const soloFile = join(soloDir, "solo_std.ts");
     const realFile = join(soloDir, "real-out.txt");
     writeFileSync(
       soloFile,
-      `import { Result, test, type Js, type Test } from "@triad/core";
-import { FakeClock, FakeFs, Json, MemoryLog, createFakeStd, type Fs } from "@triad/std";
-import { createNodeStd } from "@triad/std/node";
+      `import { Result, test, type Js, type Test } from "@kw4r3n/triad-core";
+import { FakeClock, FakeFs, Json, MemoryLog, createFakeStd, type Fs } from "@kw4r3n/triad-std";
+import { createNodeStd } from "@kw4r3n/triad-std/node";
 
 export function writeReport(fs: Fs, path: string, label: string): Result<string, string> {
   const jsonRes = Json.stringify({ label, ok: true });
@@ -130,12 +130,12 @@ test("standalone FakeFs + Json + createNodeStd", (t: Test) => {
     expect(testRes.results).toEqual([{ name: "standalone FakeFs + Json + createNodeStd", ok: true }]);
     expect(readFileSync(realFile, "utf8")).toBe('{"label":"node","ok":true}');
 
-    // Capability invariants on @triad/std types (E4006, E5002, E6002, E5003)
+    // Capability invariants on @kw4r3n/triad-std types (E4006, E5002, E6002, E5003)
     const capCheckFile = join(soloDir, "cap_invariants.ts");
     writeFileSync(
       capCheckFile,
-      `import { requires } from "@triad/core";
-import { FakeFs, type Fs } from "@triad/std";
+      `import { requires } from "@kw4r3n/triad-core";
+import { FakeFs, type Fs } from "@kw4r3n/triad-std";
 
 const TOP_FS: Fs = new FakeFs();
 void TOP_FS;
@@ -177,10 +177,10 @@ export function badForge(): Fs {
     expect(invCodes).toContain("E5003");
   }, 30_000);
 
-  test("project node_modules/@triad/std (.ts and compiled .js) takes priority over bundled @triad/std", async () => {
+  test("project node_modules/@kw4r3n/triad-std (.ts and compiled .js) takes priority over bundled @kw4r3n/triad-std", async () => {
     const projDir = makeTempDir("triad-proj-std-");
-    const stdDir = join(projDir, "node_modules", "@triad", "std");
-    const coreDir = join(projDir, "node_modules", "@triad", "core");
+    const stdDir = join(projDir, "node_modules", "@kw4r3n", "triad-std");
+    const coreDir = join(projDir, "node_modules", "@kw4r3n", "triad-core");
     const coreSrcDir = dirname(BUNDLED_CORE_ENTRY);
     const stdSrcDir = dirname(BUNDLED_STD_ENTRY);
 
@@ -188,7 +188,7 @@ export function badForge(): Fs {
     writeFileSync(
       join(coreDir, "package.json"),
       JSON.stringify({
-        name: "@triad/core",
+        name: "@kw4r3n/triad-core",
         type: "module",
         exports: { ".": "./src/index.ts", "./internal": "./src/internal.ts" },
       }),
@@ -201,7 +201,7 @@ export function badForge(): Fs {
     writeFileSync(
       join(stdDir, "package.json"),
       JSON.stringify({
-        name: "@triad/std",
+        name: "@kw4r3n/triad-std",
         type: "module",
         exports: {
           ".": "./src/index.ts",
@@ -225,11 +225,11 @@ export function badForge(): Fs {
     const appFile = join(projDir, "app.ts");
     writeFileSync(
       appFile,
-      `import { test, type Test } from "@triad/core";
-import { STD_ORIGIN } from "@triad/std";
-import { createNodeStd } from "@triad/std/node";
+      `import { test, type Test } from "@kw4r3n/triad-core";
+import { STD_ORIGIN } from "@kw4r3n/triad-std";
+import { createNodeStd } from "@kw4r3n/triad-std/node";
 
-test("uses project-local @triad/std", (t: Test) => {
+test("uses project-local @kw4r3n/triad-std", (t: Test) => {
   t.eq(STD_ORIGIN, "project-local-std");
   const std = createNodeStd({ js: t.js(), args: ["ok"] });
   t.eq(std.proc.args(), ["ok"]);
@@ -240,26 +240,26 @@ test("uses project-local @triad/std", (t: Test) => {
 
     const res = await runTestFile(appFile, { session: getSession(), backend: "c" });
     expect(res.diagnostics).toEqual([]);
-    expect(res.results).toEqual([{ name: "uses project-local @triad/std", ok: true }]);
+    expect(res.results).toEqual([{ name: "uses project-local @kw4r3n/triad-std", ok: true }]);
 
     // Also run via real Node CLI subprocess to confirm no ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING
     const sub = runSubprocessCli(["test", appFile], projDir);
     expect(sub.status).toBe(0);
     expect(sub.stderr).toBe("");
-    expect(sub.stdout).toContain("ok uses project-local @triad/std");
+    expect(sub.stdout).toContain("ok uses project-local @kw4r3n/triad-std");
 
-    // Compiled .js + .d.ts node_modules/@triad/std layout also takes priority over bundled @triad/std
+    // Compiled .js + .d.ts node_modules/@kw4r3n/triad-std layout also takes priority over bundled @kw4r3n/triad-std
     const compiledProj = makeTempDir("triad-stage5a-std-compiled-");
-    const compiledCoreDir = join(compiledProj, "node_modules", "@triad", "core");
+    const compiledCoreDir = join(compiledProj, "node_modules", "@kw4r3n", "triad-core");
     mkdirSync(dirname(compiledCoreDir), { recursive: true });
     symlinkSync(dirname(dirname(BUNDLED_CORE_ENTRY)), compiledCoreDir, "dir");
 
-    const compiledStdDir = join(compiledProj, "node_modules", "@triad", "std");
+    const compiledStdDir = join(compiledProj, "node_modules", "@kw4r3n", "triad-std");
     mkdirSync(join(compiledStdDir, "dist"), { recursive: true });
     writeFileSync(
       join(compiledStdDir, "package.json"),
       JSON.stringify({
-        name: "@triad/std",
+        name: "@kw4r3n/triad-std",
         type: "module",
         exports: {
           ".": { types: "./dist/index.d.ts", default: "./dist/index.js" },
@@ -273,7 +273,7 @@ test("uses project-local @triad/std", (t: Test) => {
       format: "esm",
       platform: "node",
       bundle: true,
-      external: ["@triad/core", "@triad/core/*", "node:*"],
+      external: ["@kw4r3n/triad-core", "@kw4r3n/triad-core/*", "node:*"],
       write: true,
     });
     expect(stdBundle.errors).toEqual([]);
@@ -284,7 +284,7 @@ test("uses project-local @triad/std", (t: Test) => {
     );
     writeFileSync(
       join(compiledStdDir, "dist", "index.d.ts"),
-      `export const STD_ORIGIN: "project-local-std";\nexport declare const Json: { parse<T = unknown>(raw: string): import("@triad/core").Result<T, { readonly kind: string; readonly message: string }> };\n`,
+      `export const STD_ORIGIN: "project-local-std";\nexport declare const Json: { parse<T = unknown>(raw: string): import("@kw4r3n/triad-core").Result<T, { readonly kind: string; readonly message: string }> };\n`,
       "utf8",
     );
     writeFileSync(
@@ -301,9 +301,9 @@ test("uses project-local @triad/std", (t: Test) => {
     const compiledApp = join(compiledProj, "compiled_app.ts");
     writeFileSync(
       compiledApp,
-      `import { i32, requires, test, type i32 as I32, type Test } from "@triad/core";
-import { Json, STD_ORIGIN } from "@triad/std";
-import { createNodeStd } from "@triad/std/node";
+      `import { i32, requires, test, type i32 as I32, type Test } from "@kw4r3n/triad-core";
+import { Json, STD_ORIGIN } from "@kw4r3n/triad-std";
+import { createNodeStd } from "@kw4r3n/triad-std/node";
 
 export function inc(x: I32): I32 {
   "use rt";
@@ -341,9 +341,9 @@ describe("Stage 5A Slice 5A-3: HostCaps, Node --mode=app, Browser --mode=app rej
     const dir = makeTempDir("triad-app-validate-");
     writeStrictConfig(dir, {
       paths: {
-        "@triad/core": [BUNDLED_CORE_ENTRY],
-        "@triad/std": [BUNDLED_STD_ENTRY],
-        "@triad/std/node": [BUNDLED_STD_NODE_TYPES],
+        "@kw4r3n/triad-core": [BUNDLED_CORE_ENTRY],
+        "@kw4r3n/triad-std": [BUNDLED_STD_ENTRY],
+        "@kw4r3n/triad-std/node": [BUNDLED_STD_NODE_TYPES],
       },
     });
 
@@ -370,11 +370,11 @@ describe("Stage 5A Slice 5A-3: HostCaps, Node --mode=app, Browser --mode=app rej
       },
       {
         name: "required_ffi_param.ts",
-        code: `import type { Ffi } from "@triad/core";\nexport function main(host: { readonly ffi: Ffi }): void { void host; }\n`,
+        code: `import type { Ffi } from "@kw4r3n/triad-core";\nexport function main(host: { readonly ffi: Ffi }): void { void host; }\n`,
       },
       {
         name: "two_params.ts",
-        code: `import type { HostCaps } from "@triad/core";\nexport function main(a: HostCaps, b: number): void { void a; void b; }\n`,
+        code: `import type { HostCaps } from "@kw4r3n/triad-core";\nexport function main(a: HostCaps, b: number): void { void a; void b; }\n`,
       },
       {
         name: "wrong_return_string.ts",
@@ -417,7 +417,7 @@ describe("Stage 5A Slice 5A-3: HostCaps, Node --mode=app, Browser --mode=app rej
       expect(existsSync(join(outDir, "app.js"))).toBe(false);
     }
 
-    // Valid main signatures without importing @triad/core
+    // Valid main signatures without importing @kw4r3n/triad-core
     const validCases = [
       {
         name: "args_only.ts",
@@ -433,7 +433,7 @@ describe("Stage 5A Slice 5A-3: HostCaps, Node --mode=app, Browser --mode=app rej
       },
       {
         name: "arrow_js_args.ts",
-        code: `import type { Js } from "@triad/core";\nexport const main = (host: { readonly js: Js; readonly args: readonly string[] }): number => { return host.js.try(() => host.args.length).kind === "ok" ? 0 : 1; };\n`,
+        code: `import type { Js } from "@kw4r3n/triad-core";\nexport const main = (host: { readonly js: Js; readonly args: readonly string[] }): number => { return host.js.try(() => host.args.length).kind === "ok" ? 0 : 1; };\n`,
       },
     ];
     for (const vc of validCases) {
@@ -467,9 +467,9 @@ describe("Stage 5A Slice 5A-3: HostCaps, Node --mode=app, Browser --mode=app rej
   type Port,
   type i32 as I32,
   type u8 as U8,
-} from "@triad/core";
-import { Json } from "@triad/std";
-import { createNodeStd } from "@triad/std/node";
+} from "@kw4r3n/triad-core";
+import { Json } from "@kw4r3n/triad-std";
+import { createNodeStd } from "@kw4r3n/triad-std/node";
 
 export function doubleStrict(alloc: Alloc, n: I32): I32 {
   "use owned";
@@ -621,7 +621,7 @@ export async function main(host: HostCaps): Promise<number> {
     const voidApp = join(dir, "void_app.ts");
     writeFileSync(
       voidApp,
-      `import { trap, type HostCaps, type Port } from "@triad/core";
+      `import { trap, type HostCaps, type Port } from "@kw4r3n/triad-core";
 export async function failingWorker(_p: Port<number, number>): Promise<void> {
   trap("T006", "unawaited worker boom");
 }
@@ -656,13 +656,13 @@ export async function main(host: HostCaps): Promise<void> {
     expect(stopTrapRun.stderr).toContain("T006: unawaited worker boom");
   }, 45_000);
 
-  test("Browser createHostCaps includes js + frozen args, bundles @triad/std, and rejects --mode=app and @triad/std/node", async () => {
+  test("Browser createHostCaps includes js + frozen args, bundles @kw4r3n/triad-std, and rejects --mode=app and @kw4r3n/triad-std/node", async () => {
     const dir = makeTempDir("triad-browser-5a-");
     const okEntry = join(dir, "ok_browser.ts");
     writeFileSync(
       okEntry,
-      `import { i32, type i32 as I32 } from "@triad/core";
-import { Json } from "@triad/std";
+      `import { i32, type i32 as I32 } from "@kw4r3n/triad-core";
+import { Json } from "@kw4r3n/triad-std";
 
 export function inc(x: I32): I32 {
   "use rt";
@@ -709,7 +709,7 @@ export function formatJson(n: I32): string {
     expect(cliReject.code).toBe(1);
     expect(cliReject.stdout).toContain("E2014");
 
-    // Browser --mode=lib bundles @triad/std cleanly and provides js + frozen args on createHostCaps()
+    // Browser --mode=lib bundles @kw4r3n/triad-std cleanly and provides js + frozen args on createHostCaps()
     const okOut = join(dir, "dist-browser");
     const okBuilt = await buildProject({
       entryFile: okEntry,
@@ -721,7 +721,7 @@ export function formatJson(n: I32): string {
     });
     expect(okBuilt.diagnostics).toEqual([]);
     const appText = readFileSync(join(okOut, "app.js"), "utf8");
-    expect(appText).not.toContain('"@triad/std"');
+    expect(appText).not.toContain('"@kw4r3n/triad-std"');
     expect(appText).not.toMatch(/["']node:/);
 
     const mod = (await import(pathToFileURL(join(okOut, "app.js")).href)) as {
@@ -748,12 +748,12 @@ export function formatJson(n: I32): string {
       await loaded.stop();
     }
 
-    // Importing @triad/std/node in browser build fails with E4009
+    // Importing @kw4r3n/triad-std/node in browser build fails with E4009
     const badNodeStd = join(dir, "bad_node_std.ts");
     writeFileSync(
       badNodeStd,
-      `import type { HostCaps } from "@triad/core";
-import { createNodeStd } from "@triad/std/node";
+      `import type { HostCaps } from "@kw4r3n/triad-core";
+import { createNodeStd } from "@kw4r3n/triad-std/node";
 export function useNode(h: HostCaps): string {
   return createNodeStd(h).proc.cwd();
 }
@@ -777,7 +777,7 @@ export function useNode(h: HostCaps): string {
     const appFile = join(workDir, "cli_app.ts");
     writeFileSync(
       helperFile,
-      `import { i32, requires, type i32 as I32 } from "@triad/core";
+      `import { i32, requires, type i32 as I32 } from "@kw4r3n/triad-core";
 export function safeAdd(a: I32, b: I32): I32 {
   "use rt";
   requires(a >= 0 && a <= 1000 && b >= 0 && b <= 1000);
@@ -788,9 +788,9 @@ export function safeAdd(a: I32, b: I32): I32 {
     );
     writeFileSync(
       appFile,
-      `import { i32, trap, type HostCaps } from "@triad/core";
-import { Json } from "@triad/std";
-import { createNodeStd } from "@triad/std/node";
+      `import { i32, trap, type HostCaps } from "@kw4r3n/triad-core";
+import { Json } from "@kw4r3n/triad-std";
+import { createNodeStd } from "@kw4r3n/triad-std/node";
 import { safeAdd } from "./math_helper.ts";
 
 export async function main(host: HostCaps): Promise<number> {
@@ -910,7 +910,7 @@ export async function main(host: HostCaps): Promise<number> {
     const prevHashCount = readdirSync(runCacheDir).filter((d) => !d.startsWith(".")).length;
     writeFileSync(
       helperFile,
-      `import { i32, requires, type i32 as I32 } from "@triad/core";
+      `import { i32, requires, type i32 as I32 } from "@kw4r3n/triad-core";
 export function safeAdd(a: I32, b: I32): I32 {
   "use rt";
   requires(a >= 0 && a <= 1000 && b >= 0 && b <= 1000);
@@ -934,9 +934,9 @@ export function safeAdd(a: I32, b: I32): I32 {
     const tsconfigPath = join(workDir, "tsconfig.json");
     writeStrictConfig(workDir, {
       paths: {
-        "@triad/core": [BUNDLED_CORE_ENTRY],
-        "@triad/std": [BUNDLED_STD_ENTRY],
-        "@triad/std/node": [BUNDLED_STD_NODE_TYPES],
+        "@kw4r3n/triad-core": [BUNDLED_CORE_ENTRY],
+        "@kw4r3n/triad-std": [BUNDLED_STD_ENTRY],
+        "@kw4r3n/triad-std/node": [BUNDLED_STD_NODE_TYPES],
       },
     });
     const tsRun1 = runSubprocessCli(["run", "--json", appFile, "--", "ts1"], workDir);
@@ -982,10 +982,10 @@ export function safeAdd(a: I32, b: I32): I32 {
     expect(badRun.stdout).toContain('"E2014"');
   }, 60_000);
 
-  test("triad run cache invalidates on transitive @triad/* & local-other edits, prunes .triad-cache/run, and avoids loading ts-host/esbuild on warm hit", async () => {
+  test("triad run cache invalidates on transitive @kw4r3n/triad-* & local-other edits, prunes .triad-cache/run, and avoids loading ts-host/esbuild on warm hit", async () => {
     const workDir = makeTempDir("triad-run-cache-trans-");
-    const coreDir = join(workDir, "node_modules", "@triad", "core");
-    const stdDir = join(workDir, "node_modules", "@triad", "std");
+    const coreDir = join(workDir, "node_modules", "@kw4r3n", "triad-core");
+    const stdDir = join(workDir, "node_modules", "@kw4r3n", "triad-std");
     const coreSrcDir = dirname(BUNDLED_CORE_ENTRY);
     const stdSrcDir = dirname(BUNDLED_STD_ENTRY);
 
@@ -993,7 +993,7 @@ export function safeAdd(a: I32, b: I32): I32 {
     writeFileSync(
       join(coreDir, "package.json"),
       JSON.stringify({
-        name: "@triad/core",
+        name: "@kw4r3n/triad-core",
         type: "module",
         exports: { ".": "./src/index.ts", "./internal": "./src/internal.ts" },
       }),
@@ -1007,7 +1007,7 @@ export function safeAdd(a: I32, b: I32): I32 {
     writeFileSync(
       join(stdDir, "package.json"),
       JSON.stringify({
-        name: "@triad/std",
+        name: "@kw4r3n/triad-std",
         type: "module",
         exports: {
           ".": "./src/index.ts",
@@ -1031,9 +1031,9 @@ export function safeAdd(a: I32, b: I32): I32 {
     const writeApp = (ver: string): void => {
       writeFileSync(
         appFile,
-        `import type { HostCaps } from "@triad/core";
-import { Json } from "@triad/std";
-import { createNodeStd } from "@triad/std/node";
+        `import type { HostCaps } from "@kw4r3n/triad-core";
+import { Json } from "@kw4r3n/triad-std";
+import { createNodeStd } from "@kw4r3n/triad-std/node";
 import { getTag } from "./helper_a.mjs";
 
 export function main(host: HostCaps): number {
@@ -1094,7 +1094,7 @@ process.stdout.write(JSON.stringify({ code, stdout, stderr, loaded: [...loaded] 
       /(?:ts-host|overlay|prove|mutate|smt|build-browser|build-node|test-runner|query|mcp|native|wasm-build)\.ts$|esbuild|z3-solver|typescript\/unstable/;
     expect(warmParsed.loaded.filter((u) => heavyPattern.test(u))).toEqual([]);
 
-    // 3. Edit ONLY transitive `@triad/std/src/json.ts` (NOT `index.ts`) -> cache MUST invalidate
+    // 3. Edit ONLY transitive `@kw4r3n/triad-std/src/json.ts` (NOT `index.ts`) -> cache MUST invalidate
     const stdJsonPath = join(stdDir, "src", "json.ts");
     const origJsonSrc = readFileSync(stdJsonPath, "utf8");
     const patchedJsonSrc = origJsonSrc.replace(

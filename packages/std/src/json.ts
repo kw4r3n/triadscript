@@ -1,4 +1,4 @@
-import { Result, isTrap } from "@triad/core";
+import { Result, isTrap } from "@kw4r3n/triad-core";
 import type { JsonError } from "./types.ts";
 
 export const Json = {

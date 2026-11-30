@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, expect } from "vitest";
-import { Trap } from "@triad/core";
+import { Trap } from "@kw4r3n/triad-core";
 import { main } from "../src/cli.ts";
 import { createTsSession, type TsHostSession } from "../src/index.ts";
 

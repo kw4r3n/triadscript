@@ -1,10 +1,21 @@
 {
-  "name": "@triad/std",
-  "version": "0.0.0",
-  "private": true,
+  "name": "@kw4r3n/triad-std",
+  "version": "0.1.0",
   "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kw4r3n/triadscript.git",
+    "directory": "packages/std"
+  },
+  "files": [
+    "dist",
+    "src/detmath.ts"
+  ],
   "dependencies": {
-    "@triad/core": "workspace:*"
+    "@kw4r3n/triad-core": "workspace:*"
   },
   "exports": {
     ".": "./src/index.ts",
@@ -21,6 +32,31 @@
       "types": "./src/detmath.ts",
       "import": "./src/detmath.ts",
       "default": "./src/detmath.ts"
+    }
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "import": "./dist/index.js",
+        "default": "./dist/index.js"
+      },
+      "./node": {
+        "types": "./dist/node.d.ts",
+        "import": "./dist/node.js",
+        "default": "./dist/node.js"
+      },
+      "./browser": {
+        "types": "./dist/browser.d.ts",
+        "import": "./dist/browser.js",
+        "default": "./dist/browser.js"
+      },
+      "./detmath": {
+        "types": "./src/detmath.ts",
+        "import": "./src/detmath.ts",
+        "default": "./src/detmath.ts"
+      }
     }
   }
 }

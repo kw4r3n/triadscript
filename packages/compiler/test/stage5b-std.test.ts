@@ -3,8 +3,8 @@ import { Agent as HttpAgent } from "node:http";
 import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { describe, expect, test } from "vitest";
-import { Trap, type Capability, type Js } from "@triad/core";
-import { createHostJs } from "@triad/core/internal";
+import { Trap, type Capability, type Js } from "@kw4r3n/triad-core";
+import { createHostJs } from "@kw4r3n/triad-core/internal";
 import {
   FakeNet,
   Json,
@@ -18,13 +18,13 @@ import {
   type Net,
   type UrlError,
   type UrlParts,
-} from "@triad/std";
+} from "@kw4r3n/triad-std";
 import {
   createNodeHttpClient,
   createNodeNet,
   createNodeStd,
   type NodeStdCaps,
-} from "@triad/std/node";
+} from "@kw4r3n/triad-std/node";
 import {
   createBrowserClock,
   createBrowserHttpClient,
@@ -32,8 +32,8 @@ import {
   createBrowserRandom,
   createBrowserStd,
   type BrowserStdCaps,
-} from "@triad/std/browser";
-import * as detmath from "@triad/std/detmath";
+} from "@kw4r3n/triad-std/browser";
+import * as detmath from "@kw4r3n/triad-std/detmath";
 import {
   BUNDLED_CORE_ENTRY,
   checkFile as rawCheckFile,
@@ -436,7 +436,7 @@ describe("Stage 5B-1b: FakeNet and createFakeStd", () => {
   });
 });
 
-describe("Stage 5B-1b: @triad/std/node HttpClient and Net", () => {
+describe("Stage 5B-1b: @kw4r3n/triad-std/node HttpClient and Net", () => {
   test("createNodeHttpClient and createNodeNet validate Js capability with T003", () => {
     const badJs = { __triadCapability: true, __triadJs: false } as unknown as Js;
     expectTrapCode(() => createNodeHttpClient(badJs), "T003");
@@ -647,7 +647,7 @@ try {
   });
 });
 
-describe("Stage 5B-1b: @triad/std/browser with mocked globalThis", () => {
+describe("Stage 5B-1b: @kw4r3n/triad-std/browser with mocked globalThis", () => {
   test("createBrowserStd wires clock, random, log, http (without fs/proc/net), validates Js, and rethrows Traps", async () => {
     const badJs = { __triadCapability: true, __triadJs: false } as unknown as Js;
     expectTrapCode(() => createBrowserClock(badJs), "T003");
@@ -811,7 +811,7 @@ describe("Stage 5B-1b: @triad/std/browser with mocked globalThis", () => {
   });
 });
 
-describe("Stage 5B-1b: @triad/std/detmath JS + TriadScript C/Wasm parity", () => {
+describe("Stage 5B-1b: @kw4r3n/triad-std/detmath JS + TriadScript C/Wasm parity", () => {
   test("detmath functions match IEEE-754 special values and precision in JS", () => {
     expect(Number.isNaN(detmath.sin(Number.NaN))).toBe(true);
     expect(Number.isNaN(detmath.sin(Number.POSITIVE_INFINITY))).toBe(true);
@@ -897,7 +897,7 @@ describe("Stage 5B-1b: @triad/std/detmath JS + TriadScript C/Wasm parity", () =>
     const dir = makeTempDir("triad-detmath-rt-");
     writeStrictConfig(dir, {
       paths: {
-        "@triad/core": [BUNDLED_CORE_ENTRY],
+        "@kw4r3n/triad-core": [BUNDLED_CORE_ENTRY],
       },
     });
     const localDetmath = join(dir, "detmath.ts");
@@ -909,7 +909,7 @@ describe("Stage 5B-1b: @triad/std/detmath JS + TriadScript C/Wasm parity", () =>
     const testEntry = join(dir, "detmath_parity.ts");
     writeFileSync(
       testEntry,
-      `import { test, type f64, type Test } from "@triad/core";
+      `import { test, type f64, type Test } from "@kw4r3n/triad-core";
 import { atan, atan2, cos, exp, log, log10, pow, sin, tanh, tan } from "./detmath.ts";
 
 function rtMix(x: f64, y: f64): f64 {
@@ -964,8 +964,8 @@ test("detmath C/Wasm parity and IEEE-754 edge cases", (t: Test) => {
     const dir = makeTempDir("triad-5b-cap-");
     writeStrictConfig(dir, {
       paths: {
-        "@triad/core": [BUNDLED_CORE_ENTRY],
-        "@triad/std": [join(STD_SRC_DIR, "index.ts")],
+        "@kw4r3n/triad-core": [BUNDLED_CORE_ENTRY],
+        "@kw4r3n/triad-std": [join(STD_SRC_DIR, "index.ts")],
       },
     });
     const localTypes = join(dir, "types.ts");
@@ -977,8 +977,8 @@ test("detmath C/Wasm parity and IEEE-754 edge cases", (t: Test) => {
     const capFile = join(dir, "net_caps.ts");
     writeFileSync(
       capFile,
-      `import { Result, requires } from "@triad/core";
-import { FakeNet, type HttpClient, type Net } from "@triad/std";
+      `import { Result, requires } from "@kw4r3n/triad-core";
+import { FakeNet, type HttpClient, type Net } from "@kw4r3n/triad-std";
 
 const TOP_NET: Net = new FakeNet();
 void TOP_NET;
@@ -1013,12 +1013,12 @@ export function badForge(): HttpClient {
 });
 
 describe("Stage 5B-1b: tsc --noEmit with types:[] and exactOptionalPropertyTypes:true", () => {
-  test("typechecks standalone NodeNext and Bundler projects importing @triad/std, @triad/std/node, @triad/std/browser, and @triad/std/detmath", () => {
+  test("typechecks standalone NodeNext and Bundler projects importing @kw4r3n/triad-std, @kw4r3n/triad-std/node, @kw4r3n/triad-std/browser, and @kw4r3n/triad-std/detmath", () => {
     const dir = makeTempDir("triad-5b-tsc-");
-    const triadScope = join(dir, "node_modules", "@triad");
+    const triadScope = join(dir, "node_modules", "@kw4r3n");
     mkdirSync(triadScope, { recursive: true });
-    symlinkSync(join(REPO_ROOT, "packages", "core"), join(triadScope, "core"), "dir");
-    symlinkSync(join(REPO_ROOT, "packages", "std"), join(triadScope, "std"), "dir");
+    symlinkSync(join(REPO_ROOT, "packages", "core"), join(triadScope, "triad-core"), "dir");
+    symlinkSync(join(REPO_ROOT, "packages", "std"), join(triadScope, "triad-std"), "dir");
 
     writeFileSync(
       join(dir, "package.json"),
@@ -1068,11 +1068,11 @@ describe("Stage 5B-1b: tsc --noEmit with types:[] and exactOptionalPropertyTypes
             noEmit: true,
             types: [],
             paths: {
-              "@triad/core": [join(REPO_ROOT, "packages", "core", "src", "index.ts")],
-              "@triad/std": [join(STD_SRC_DIR, "index.ts")],
-              "@triad/std/node": [join(STD_SRC_DIR, "node.d.ts")],
-              "@triad/std/browser": [join(STD_SRC_DIR, "browser.d.ts")],
-              "@triad/std/detmath": [join(STD_SRC_DIR, "detmath.ts")],
+              "@kw4r3n/triad-core": [join(REPO_ROOT, "packages", "core", "src", "index.ts")],
+              "@kw4r3n/triad-std": [join(STD_SRC_DIR, "index.ts")],
+              "@kw4r3n/triad-std/node": [join(STD_SRC_DIR, "node.d.ts")],
+              "@kw4r3n/triad-std/browser": [join(STD_SRC_DIR, "browser.d.ts")],
+              "@kw4r3n/triad-std/detmath": [join(STD_SRC_DIR, "detmath.ts")],
             },
           },
           include: ["./app.ts"],
@@ -1085,7 +1085,7 @@ describe("Stage 5B-1b: tsc --noEmit with types:[] and exactOptionalPropertyTypes
 
     writeFileSync(
       join(dir, "app.ts"),
-      `import { type Capability, type Js, type Result, type f64 } from "@triad/core";
+      `import { type Capability, type Js, type Result, type f64 } from "@kw4r3n/triad-core";
 import {
   FakeNet,
   Url,
@@ -1106,13 +1106,13 @@ import {
   type ServeOptions,
   type UrlError,
   type UrlParts,
-} from "@triad/std";
+} from "@kw4r3n/triad-std";
 import {
   createNodeHttpClient,
   createNodeNet,
   createNodeStd,
   type NodeStdCaps,
-} from "@triad/std/node";
+} from "@kw4r3n/triad-std/node";
 import {
   createBrowserClock,
   createBrowserHttpClient,
@@ -1120,7 +1120,7 @@ import {
   createBrowserRandom,
   createBrowserStd,
   type BrowserStdCaps,
-} from "@triad/std/browser";
+} from "@kw4r3n/triad-std/browser";
 import {
   atan,
   atan2,
@@ -1132,7 +1132,7 @@ import {
   sin,
   tan,
   tanh,
-} from "@triad/std/detmath";
+} from "@kw4r3n/triad-std/detmath";
 
 export function useAll(js: Js): void {
   const stdNode: NodeStdCaps = createNodeStd({ js });
@@ -1206,7 +1206,7 @@ export function useAll(js: Js): void {
     const badBrowserFile = join(dir, "bad_browser.ts");
     writeFileSync(
       badBrowserFile,
-      `import type { BrowserStdCaps } from "@triad/std/browser";
+      `import type { BrowserStdCaps } from "@kw4r3n/triad-std/browser";
 export function bad(b: BrowserStdCaps): void {
   // @ts-expect-error BrowserStdCaps has no fs
   void b.fs;

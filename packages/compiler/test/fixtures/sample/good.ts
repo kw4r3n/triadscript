@@ -9,8 +9,8 @@ import {
   type i64,
   requires,
   type usize,
-} from "@triad/core";
-import { Json } from "@triad/std";
+} from "@kw4r3n/triad-core";
+import { Json } from "@kw4r3n/triad-std";
 
 export interface AppLog extends Capability {
   info(msg: string): void;
