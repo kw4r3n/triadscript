@@ -27,7 +27,7 @@ import {
   type ObligationStatus,
   type PendingObligation,
 } from "./prove-smt.ts";
-import { detectSolver, runSmtBatch, type SmtQuery, type SmtValue } from "./smt.ts";
+import { detectSolver, runSmtBatch, type SmtQuery, type SmtSolverInfo, type SmtValue } from "./smt.ts";
 import { getFunctionDeclLayer, type StrictCheckResult } from "./strict-context.ts";
 import { collectLocalTsGraph } from "./test-runner.ts";
 import {
@@ -51,7 +51,7 @@ export {
   type TrapSite,
 };
 
-const PROVE_VERSION = "triad-ir-v3";
+const PROVE_VERSION = "triad-ir-v4";
 const DEFAULT_CACHE_DIR = ".triad-cache";
 
 export interface ProveSkippedFn {
@@ -96,6 +96,8 @@ export interface ProveIrOptions {
   readonly timeoutMs?: number;
   /** Optional display formatter for file paths. */
   readonly displayPath?: (canonicalPath: string) => string;
+  /** Optional pre-resolved SMT solver to avoid re-probing `detectSolver()` per call. */
+  readonly solver?: SmtSolverInfo;
 }
 
 export interface ProveOptions {
@@ -388,7 +390,7 @@ export async function proveIrModule(
   ir: IrModule,
   opts: ProveIrOptions = {},
 ): Promise<ProveResult> {
-  const solver = detectSolver();
+  const solver = opts.solver ?? detectSolver();
   const disp = opts.displayPath ?? ((p: string) => p);
   const fnByName = new Map<string, IrFn>(ir.fns.map((f) => [f.name, f]));
 
@@ -497,7 +499,10 @@ export async function proveIrModule(
 
     const userQueries: SmtQuery[] = prover.obligations.map((o) => {
       const ctx = o.assumptions.length ? `(and ${o.assumptions.join(" ")})` : "true";
-      return { assertion: `(and ${ctx} (not ${o.goal}))`, modelVars: o.modelVars };
+      return {
+        assertion: `(and ${ctx} (not ${o.goal}))`,
+        ...(o.exact ? { modelVars: o.modelVars } : {}),
+      };
     });
     const internalQueries: SmtQuery[] = prover.internalNoMinDivQueries.map((iq) => {
       const ctx = iq.assumptions.length ? `(and ${iq.assumptions.join(" ")})` : "true";
@@ -507,6 +512,7 @@ export async function proveIrModule(
     const allRes = await runSmtBatch(prover.preamble.join("\n"), [...userQueries, ...internalQueries], {
       timeoutMs,
       logic: prover.nonLinear ? "QF_NIA" : "QF_LIA",
+      solver,
     });
 
     const raw = prover.obligations.map((obl, i) => {
@@ -869,6 +875,7 @@ export async function proveFile(entryFile: string, opts: ProveOptions = {}): Pro
       ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
       ...(opts.cacheFile !== undefined ? { cacheFile: opts.cacheFile } : {}),
       ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+      solver,
     });
     return {
       ...res,

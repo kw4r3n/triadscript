@@ -2910,6 +2910,39 @@ class FnLowerer {
         const to = coreName as NumType;
         const arg = call.arguments[0]!;
         const argLit = isSimpleLiteralExpr(arg);
+        if (argLit && !isFloatNum(to) && !(argLit.isBigInt && isBigIntNum(to))) {
+          const rawVal = parseLitValue(argLit.raw, argLit.negated, argLit.isBigInt);
+          const inRangeExact =
+            (!argLit.isBigInt &&
+              typeof rawVal === "number" &&
+              Number.isSafeInteger(rawVal) &&
+              (isBigIntNum(to)
+                ? checkNumericLiteralRange(
+                    to,
+                    rawVal < 0 ? `${-BigInt(rawVal)}n` : `${BigInt(rawVal)}n`,
+                    rawVal < 0,
+                    true,
+                  ) === undefined
+                : checkNumericLiteralRange(to, argLit.raw, argLit.negated, false) === undefined)) ||
+            (argLit.isBigInt &&
+              typeof rawVal === "bigint" &&
+              checkNumericLiteralRange(
+                to,
+                rawVal < 0n ? `${-rawVal}` : `${rawVal}`,
+                rawVal < 0n,
+                false,
+              ) === undefined);
+          if (inRangeExact) {
+            const value = isBigIntNum(to)
+              ? typeof rawVal === "bigint"
+                ? rawVal
+                : BigInt(rawVal)
+              : Number(rawVal) === 0
+                ? 0
+                : Number(rawVal);
+            return { k: "lit", ty: numT(to), value, range: this.range(call) };
+          }
+        }
         const litWant =
           argLit?.isBigInt &&
           (to === "i64" || to === "u64") &&
@@ -3607,6 +3640,19 @@ function lowerCheckedProgramToIrInner(
     queue.push(body);
   };
 
+  const checkedBodyMapByStrict = new Map<StrictCheckResult, Map<string, CheckedFnBody>>();
+  const lookupCheckedBody = (strict: StrictCheckResult, monoKey: string): CheckedFnBody | undefined => {
+    let byKey = checkedBodyMapByStrict.get(strict);
+    if (!byKey) {
+      byKey = new Map<string, CheckedFnBody>();
+      for (const b of strict.checkedBodies) {
+        if (!byKey.has(b.key)) byKey.set(b.key, b);
+      }
+      checkedBodyMapByStrict.set(strict, byKey);
+    }
+    return byKey.get(monoKey);
+  };
+
   const discoverBody = (
     monoKey: string,
     fnDecl: ts.FunctionDeclaration,
@@ -3615,7 +3661,7 @@ function lowerCheckedProgramToIrInner(
   ): void => {
     if (bodiesByKey.has(monoKey)) return;
     // Check caller's own StrictCheckResult first (cross-file generic monomorphizations live there!).
-    const localMatch = callerEntry.strict.checkedBodies.find((b) => b.key === monoKey);
+    const localMatch = lookupCheckedBody(callerEntry.strict, monoKey);
     if (localMatch) {
       enqueue(localMatch, callerEntry, preferredIrName ?? localMatch.irName);
       return;
@@ -3632,7 +3678,7 @@ function lowerCheckedProgramToIrInner(
       extEntry = { host: callerEntry.host, strict: extChecked.strict };
       externalCache.set(realTarget, extEntry);
     }
-    const match = extEntry.strict.checkedBodies.find((b) => b.key === monoKey);
+    const match = lookupCheckedBody(extEntry.strict, monoKey);
     if (match) enqueue(match, extEntry, preferredIrName ?? match.irName);
   };
 

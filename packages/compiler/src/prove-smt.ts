@@ -1008,6 +1008,10 @@ export class IrFnProver {
           fSt.pathExact &&= l.exact;
           fSt.pathHavoced ||= Boolean(l.havoced);
           this.joinInto(st, rSt, fSt, l.smt, baseLen, l.exact, Boolean(l.havoced));
+          if (rSt.terminated && !st.terminated) {
+            return { smt: "false", exact: l.exact, havoced: Boolean(l.havoced) };
+          }
+          if (st.terminated) return { smt: "false", exact: false };
           return {
             smt: `(and ${l.smt} ${r.smt})`,
             exact: l.exact && r.exact,
@@ -1028,6 +1032,10 @@ export class IrFnProver {
           rSt.pathHavoced ||= Boolean(l.havoced);
           const r = this.checkExpr(e.right, `${p}.r`, rSt);
           this.joinInto(st, tSt, rSt, l.smt, baseLen, l.exact, Boolean(l.havoced));
+          if (rSt.terminated && !st.terminated) {
+            return { smt: "true", exact: l.exact, havoced: Boolean(l.havoced) };
+          }
+          if (st.terminated) return { smt: "false", exact: false };
           return {
             smt: `(or ${l.smt} ${r.smt})`,
             exact: l.exact && r.exact,
@@ -1895,7 +1903,7 @@ export class IrFnProver {
     for (const p of sorted) {
       let covered = false;
       for (const d of done) {
-        if (p.startsWith(`${d}.`) || p.startsWith(`${d}@`) || p.includes(`(${d})`)) {
+        if (pathIsInside(p, d)) {
           covered = true;
           break;
         }

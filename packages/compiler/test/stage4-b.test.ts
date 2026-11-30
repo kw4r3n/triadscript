@@ -1118,14 +1118,16 @@ export function exposeCfn(): Ptr<(x: I32) => I32> {
     expect(res.diagnostics).toEqual([]);
     const byFn = new Map(res.functions.map((f) => [f.fn, f]));
 
-    // 1. Float literal casts vs float variable cast
-    expect(byFn.get("castExactLit")!.summary).toMatchObject({ proved: 1, failed: 0, unknown: 0 });
+    // 1. Exact integer literal constructor folds in IR (0 T003 obligations) while invalid/var casts keep checked T003
+    expect(byFn.get("castExactLit")!.summary).toMatchObject({ proved: 0, failed: 0, unknown: 0 });
     expect(byFn.get("castOutOfRangeLit")!.obligations[0]).toMatchObject({ kind: "T003", status: "failed" });
     expect(byFn.get("castFractionalLit")!.obligations[0]).toMatchObject({ kind: "T003", status: "failed" });
     expect(byFn.get("castFloatVar")!.obligations[0]).toMatchObject({ kind: "T003", status: "unknown" });
 
-    // Check emitted release C for exact float literal vs variable float cast
+    // Check emitted C for folded literal constructor vs variable/fractional float cast
     const lowered = lowerFileToIr(file);
+    const devC = emitCCore(lowered.ir!);
+    expect(extractCFnBody(devC, "castExactLit")).not.toContain("triad_cast_f64_to_u32");
     const applied = applyProvedChecksToIr(lowered.ir!, res.proved);
     const relC = emitCCore(applied.ir);
     expect(extractCFnBody(relC, "castExactLit")).not.toContain("triad_cast_f64_to_u32");
@@ -2047,5 +2049,366 @@ export function unprovedId(x: I32): I32 {
     expect(appliedIr.fns.find((f) => f.name === "unprovedId")).toBe(
       lowered.ir!.fns.find((f) => f.name === "unprovedId"),
     );
+  });
+
+  test("Phase 1 #1: Option/Result-wrapped mutated callee params must not falsely prove T007 div-by-zero", async () => {
+    const dir = makeTempDir("opt-res-mut-");
+    const file = join(dir, "opt-res-mut.ts");
+    writeFileSync(
+      file,
+      `
+import {
+  OwnedStruct, Result, Vec, divTrunc, ensures, i32, usize,
+  type Alloc, type i32 as I32, type usize as Usize,
+} from "@triad/core";
+
+function mutateOptStruct(x: OwnedStruct<{ a: I32 }> | undefined): I32 {
+  "use owned";
+  ensures((r: I32) => (x !== undefined ? r === x.a : r === 0));
+  if (x !== undefined) {
+    x.a = 99;
+    return x.a;
+  }
+  return 0;
+}
+
+export function callOptStruct(): I32 {
+  "use owned";
+  const s = OwnedStruct.create({ a: i32(0) });
+  const r = mutateOptStruct(s);
+  return divTrunc(i32(10), r - 99);
+}
+
+function mutateOptVec(v: Vec<I32> | undefined): Usize {
+  "use owned";
+  ensures((r: Usize) => (v !== undefined ? r === v.length : r === 0));
+  if (v !== undefined) {
+    v.clear();
+    return v.length;
+  }
+  return 0;
+}
+
+export function callOptVec(alloc: Alloc): Usize {
+  "use owned";
+  const v = Vec.filled(alloc, usize(1), i32(0));
+  const r = mutateOptVec(v);
+  return divTrunc(usize(10), r);
+}
+
+function mutateResVec(res: Result<Vec<I32>, I32>): Usize {
+  "use owned";
+  ensures((r: Usize) => (res.kind === "ok" ? r === res.value.length : r === 1));
+  if (res.kind === "ok") {
+    res.value.clear();
+    return res.value.length;
+  }
+  return 1;
+}
+
+export function callResVec(alloc: Alloc): Usize {
+  "use owned";
+  const res: Result<Vec<I32>, I32> = Result.ok(Vec.filled(alloc, usize(1), i32(0)));
+  const r = mutateResVec(res);
+  return divTrunc(usize(10), r);
+}
+
+function mutateResErrVec(res: Result<I32, Vec<I32>>): Usize {
+  "use owned";
+  ensures((r: Usize) => (res.kind === "err" ? r === res.error.length : r === 1));
+  if (res.kind === "err") {
+    res.error.clear();
+    return res.error.length;
+  }
+  return 1;
+}
+
+export function callResErrVec(alloc: Alloc): Usize {
+  "use owned";
+  const res: Result<I32, Vec<I32>> = Result.err(Vec.filled(alloc, usize(1), i32(0)));
+  const r = mutateResErrVec(res);
+  return divTrunc(usize(10), r);
+}
+`,
+    );
+
+    const res = await proveFile(file, { cache: false });
+    expect(res.diagnostics).toEqual([]);
+    const byFn = new Map(res.functions.map((f) => [f.fn, f]));
+
+    for (const fnName of ["callOptStruct", "callOptVec", "callResVec", "callResErrVec"]) {
+      const fnRes = byFn.get(fnName)!;
+      const t007 = fnRes.obligations.find((o) => o.kind === "T007");
+      expect(t007, `${fnName} must have a T007 obligation`).toBeDefined();
+      expect(t007!.status, `${fnName} T007 must NOT be falsely proved`).not.toBe("proved");
+      expect(t007!.status).toBe("unknown");
+    }
+
+    // `--release --strict` must reject all callers with T007 errors.
+    const strictDiags = collectReleaseProveDiagnostics(res, true);
+    for (const fnName of ["callOptStruct", "callOptVec", "callResVec", "callResErrVec"]) {
+      expect(
+        strictDiags.some((d) => d.code === "T007" && d.message.includes(`'${fnName}'`)),
+        `${fnName} must be rejected under --release --strict`,
+      ).toBe(true);
+    }
+
+    // Cache invalidation: mutating an Option<OwnedStruct> param must invalidate caller's prove cache.
+    const invDir = makeTempDir("opt-mut-cache-");
+    const cCallee = join(invDir, "callee.ts");
+    const cCaller = join(invDir, "caller.ts");
+    const cCache = join(invDir, ".triad-cache", "prove.json");
+    writeFileSync(
+      cCallee,
+      `
+import { OwnedStruct, ensures, type i32 as I32 } from "@triad/core";
+export function readOptStruct(x: OwnedStruct<{ a: I32 }> | undefined): I32 {
+  "use owned";
+  ensures((r: I32) => (x !== undefined ? r === x.a : r === 0));
+  if (x !== undefined) return x.a;
+  return 0;
+}
+`,
+    );
+    writeFileSync(
+      cCaller,
+      `
+import { OwnedStruct, divTrunc, i32, type i32 as I32 } from "@triad/core";
+import { readOptStruct } from "./callee.ts";
+export function divAfterOpt(): I32 {
+  "use owned";
+  const s = OwnedStruct.create({ a: i32(5) });
+  const r = readOptStruct(s);
+  return divTrunc(i32(10), r);
+}
+`,
+    );
+    const inv1 = await proveFile(cCaller, { cacheFile: cCache });
+    expect(inv1.diagnostics).toEqual([]);
+    expect(inv1.functions[0]!.obligations.find((o) => o.kind === "T007")?.status).toBe("proved");
+    // Now edit callee to mutate `x.a = 0` inside `Option<OwnedStruct>` -> cache must invalidate & T007 becomes unknown!
+    writeFileSync(
+      cCallee,
+      `
+import { OwnedStruct, ensures, type i32 as I32 } from "@triad/core";
+export function readOptStruct(x: OwnedStruct<{ a: I32 }> | undefined): I32 {
+  "use owned";
+  ensures((r: I32) => (x !== undefined ? r === x.a : r === 0));
+  if (x !== undefined) {
+    x.a = 0;
+    return x.a;
+  }
+  return 0;
+}
+`,
+    );
+    const inv2 = await proveFile(cCaller, { cacheFile: cCache });
+    expect(inv2.diagnostics).toEqual([]);
+    expect(inv2.functions[0]!.cached).toBe(false);
+    expect(inv2.functions[0]!.obligations.find((o) => o.kind === "T007")?.status).toBe("unknown");
+  });
+
+  test("Phase 1 #8: short-circuit `a && panic(...)` and `a || panic(...)` do not cause SMT sort mismatch", async () => {
+    const dir = makeTempDir("panic-logic-");
+    const file = join(dir, "panic-logic.ts");
+    writeFileSync(
+      file,
+      `
+import { divTrunc, i32, panic, type i32 as I32 } from "@triad/core";
+
+export function guardAndPanicVal(x: I32): I32 {
+  "use rt";
+  const tripped: boolean = x === 0 && panic("zero");
+  return tripped ? 0 : divTrunc(i32(10), x);
+}
+
+export function guardOrPanicVal(x: I32): I32 {
+  "use rt";
+  const ok: boolean = x !== 0 || panic("zero");
+  return ok ? divTrunc(i32(10), x) : 0;
+}
+
+export function guardAndPanicIf(x: I32): I32 {
+  "use rt";
+  if (x === 0 && panic("zero")) return 0;
+  return divTrunc(i32(10), x);
+}
+
+export function guardOrPanicIf(x: I32): I32 {
+  "use rt";
+  if (!(x !== 0 || panic("zero"))) return 0;
+  return divTrunc(i32(10), x);
+}
+`,
+    );
+
+    const res = await proveFile(file, { cache: false });
+    expect(res.diagnostics).toEqual([]);
+    for (const fnName of ["guardAndPanicVal", "guardOrPanicVal", "guardAndPanicIf", "guardOrPanicIf"]) {
+      const fnRes = res.functions.find((f) => f.fn === fnName)!;
+      expect(fnRes.summary, `${fnName} should prove cleanly without sort mismatch`).toMatchObject({
+        failed: 0,
+        unknown: 0,
+        timeout: 0,
+      });
+      expect(fnRes.obligations.find((o) => o.kind === "T007")?.status).toBe("proved");
+    }
+  });
+
+  test("Phase 1 #12: literal-cast folding in loops, Phase 1 omits reason-unknown, Phase 2 skips inexact sat, and z3-wasm reset reuse", async () => {
+    const dir = makeTempDir("perf-12-");
+    const origEnv = process.env.TRIAD_SMT;
+
+    // 1. Counting loop using integer literal constructors (`usize(0)`, `usize(1)`) folds to literals and proves cleanly
+    const loopFile = join(dir, "ctor-loop.ts");
+    writeFileSync(
+      loopFile,
+      `
+import { i32, i64, u32, usize, type Ref, type Slice, type i32 as I32, type i64 as I64, type u32 as U32, type usize as Usize } from "@triad/core";
+
+export function sumWithCtors(s: Ref<Slice<I32>>): I32 {
+  "use rt";
+  let last: I32 = i32(0);
+  for (let i: Usize = usize(0); i < s.length; i = i + usize(1)) {
+    last = s.get(i);
+  }
+  return last;
+}
+
+export function bigIntCtors(): I64 {
+  "use rt";
+  const a: I64 = i64(42);
+  const b: I32 = i32(7n);
+  const c: U32 = u32(0);
+  return a + i64(b) + i64(c);
+}
+`,
+    );
+    const lowered = lowerFileToIr(loopFile);
+    expect(lowered.diagnostics).toEqual([]);
+    const sumIr = lowered.ir!.fns.find((f) => f.name === "sumWithCtors")!;
+    // All `i32(0)`, `usize(0)`, `usize(1)` folded directly to `lit` (zero `cast` nodes in IR)
+    expect(JSON.stringify(sumIr.body)).not.toContain('"k":"cast"');
+
+    const loopRes = await proveIrModule(lowered.ir!, { cache: false });
+    const sumFnRes = loopRes.functions.find((f) => f.fn === "sumWithCtors")!;
+    expect(sumFnRes.summary).toMatchObject({ failed: 0, unknown: 0, timeout: 0 });
+    expect(sumFnRes.summary.proved).toBeGreaterThanOrEqual(2);
+
+    // 2. Fake Z3 shim verifying:
+    //    (a) Phase 1 omits `(get-info :reason-unknown)`
+    //    (b) Follow-up `(get-info :reason-unknown)` only runs on bare `unknown` and resolves `timeout` vs `unknown`
+    //    (c) Phase 2 (`__TRIAD_M_`) is skipped when obligations are `exact === false`
+    const logFile = join(dir, "shim.log");
+    const spyShim = join(dir, "z3-spy-shim");
+    writeFileSync(
+      spyShim,
+      `#!${process.execPath}
+import { appendFileSync, readFileSync } from "node:fs";
+if (process.argv.includes("--version")) {
+  console.log("SpyZ3 1.0");
+  process.exit(0);
+}
+const input = readFileSync(0, "utf8");
+const hasReason = input.includes("(get-info :reason-unknown)");
+const hasModel = input.includes("__TRIAD_M_");
+appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ hasReason, hasModel }) + "\\n");
+const mode = process.env.SPY_MODE || "unsat";
+for (const m of input.matchAll(/\\(echo "(__TRIAD_[QM]_\\d+__)"\\)/g)) {
+  const tag = m[1];
+  console.log('"' + tag + '"');
+  if (mode === "unknown-timeout") {
+    console.log("unknown");
+    if (hasReason) console.log('(:reason-unknown "timeout")');
+  } else if (mode === "unknown-incomplete") {
+    console.log("unknown");
+    if (hasReason) console.log('(:reason-unknown "(incomplete (theory arithmetic))")');
+  } else if (mode === "sat") {
+    console.log("sat");
+  } else {
+    console.log("unsat");
+  }
+}
+`,
+      { mode: 0o755 },
+    );
+
+    const floatVarFile = join(dir, "inexact-sat.ts");
+    writeFileSync(
+      floatVarFile,
+      `
+import { i32, type f64 as F64, type i32 as I32 } from "@triad/core";
+export function castVar(f: F64): I32 {
+  "use rt";
+  return i32(f);
+}
+`,
+    );
+
+    try {
+      process.env.TRIAD_SMT = spyShim;
+
+      // (a) `unsat` batch sends NO `(get-info :reason-unknown)` and runs 1 call
+      process.env.SPY_MODE = "unsat";
+      const rUnsat = await runSmtBatch("(declare-const x Int)", [{ assertion: "false" }]);
+      expect(rUnsat[0]!.status).toBe("unsat");
+
+      // (b) bare `unknown` triggers targeted follow-up with `(get-info :reason-unknown)` -> `timeout`
+      process.env.SPY_MODE = "unknown-timeout";
+      const rTout = await runSmtBatch("(declare-const x Int)", [{ assertion: "(> x 0)" }]);
+      expect(rTout[0]!.status).toBe("timeout");
+
+      // (b2) genuine incomplete `unknown` stays `unknown`
+      process.env.SPY_MODE = "unknown-incomplete";
+      const rInc = await runSmtBatch("(declare-const x Int)", [{ assertion: "(> x 0)" }]);
+      expect(rInc[0]!.status).toBe("unknown");
+
+      // (c) Inexact `sat` obligation (`i32(f)`) skips Phase 2 model extraction completely!
+      process.env.SPY_MODE = "sat";
+      const inexactProve = await proveFile(floatVarFile, { cache: false });
+      expect(inexactProve.functions[0]!.obligations[0]).toMatchObject({ kind: "T003", status: "unknown" });
+
+      const calls = readFileSync(logFile, "utf8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l) as { hasReason: boolean; hasModel: boolean });
+      // Call 0: rUnsat Phase 1 -> no reason-unknown, no model
+      expect(calls[0]).toEqual({ hasReason: false, hasModel: false });
+      // Call 1+2: rTout Phase 1 (no reason) + follow-up (hasReason: true)
+      expect(calls[1]).toEqual({ hasReason: false, hasModel: false });
+      expect(calls[2]).toEqual({ hasReason: true, hasModel: false });
+      // Call 3+4: rInc Phase 1 (no reason) + follow-up (hasReason: true)
+      expect(calls[3]).toEqual({ hasReason: false, hasModel: false });
+      expect(calls[4]).toEqual({ hasReason: true, hasModel: false });
+      // Call 5: inexactProve Phase 1 ONLY (no Phase 2 model call!)
+      expect(calls).toHaveLength(6);
+      expect(calls[5]).toEqual({ hasReason: false, hasModel: false });
+
+      // 3. Explicit `z3-wasm` context reuse via `(reset)` across QF_LIA -> QF_NIA -> models -> SMT error -> QF_LIA
+      process.env.TRIAD_SMT = "wasm";
+      const w1 = await runSmtBatch("(declare-const x Int)", [{ assertion: "(and (> x 0) (< x 0))" }], {
+        logic: "QF_LIA",
+      });
+      expect(w1[0]!.status).toBe("unsat");
+      const w2 = await runSmtBatch(
+        "(declare-const a Int)\n(declare-const b Int)",
+        [{ assertion: "(= (* a b) 6)", modelVars: new Map([["a", "a"], ["b", "b"]]) }],
+        { logic: "QF_NIA" },
+      );
+      expect(w2[0]!.status).toBe("sat");
+      expect(Number(w2[0]!.model!.a) * Number(w2[0]!.model!.b)).toBe(6);
+      const wErr = await runSmtBatch("(declare-const bad Int)", [{ assertion: "(and bad true)" }], {
+        logic: "QF_LIA",
+      });
+      expect(wErr[0]!.status).toBe("error");
+      const w3 = await runSmtBatch("(declare-const x Int)", [{ assertion: "(and (>= x 5) (< x 5))" }], {
+        logic: "QF_LIA",
+      });
+      expect(w3[0]!.status).toBe("unsat");
+    } finally {
+      delete process.env.SPY_MODE;
+      if (origEnv === undefined) delete process.env.TRIAD_SMT;
+      else process.env.TRIAD_SMT = origEnv;
+    }
   });
 });

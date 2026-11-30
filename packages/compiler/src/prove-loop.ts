@@ -1,8 +1,8 @@
 // IR loop modification-path analysis, early-exit detection, and synchronous
 // algebraic counting-loop auto-invariant synthesis.
-import type { IrExpr, IrFn, IrSlotId, IrStmt } from "./ir.ts";
+import { extractExactFloatLit, type IrExpr, type IrFn, type IrSlotId, type IrStmt } from "./ir.ts";
 import { forEachIrStmtChild, someIrExpr, walkIrExpr, walkIrStmts } from "./ir-walk.ts";
-import { smtInt, type IntBound } from "./ir-rt-traps.ts";
+import { INT_BOUNDS, isIntType, smtInt, type IntBound } from "./ir-rt-traps.ts";
 import { unwrapBorrow } from "./strict-types.ts";
 
 export function placePathOf(e: IrExpr): string | undefined {
@@ -46,7 +46,14 @@ export function isMutatingSliceArg(arg: {
 }
 
 export function pathIsInside(p: string, m: string): boolean {
-  return p === m || p.startsWith(`${m}.`) || p.startsWith(`${m}@`);
+  return (
+    p === m ||
+    p.startsWith(`${m}.`) ||
+    p.startsWith(`${m}@`) ||
+    p.includes(`(${m})`) ||
+    p.includes(`(${m}.`) ||
+    p.includes(`(${m}@`)
+  );
 }
 
 export function envKeyMatchesPath(k: string, path: string): boolean {
@@ -180,9 +187,20 @@ export function exprMentionsAnyModPath(e: IrExpr, modPaths: ReadonlySet<string>)
 }
 
 function intLiteralBigInt(e: IrExpr): bigint | undefined {
+  if (e.k === "cast") {
+    const toB = INT_BOUNDS[e.to];
+    if (!toB) return undefined;
+    const inner = isIntType(e.from)
+      ? intLiteralBigInt(e.expr)
+      : (() => {
+          const fl = extractExactFloatLit(e.expr, e.from);
+          return fl?.kind === "int" ? fl.value : undefined;
+        })();
+    return inner !== undefined && inner >= toB.lo && inner <= toB.hi ? inner : undefined;
+  }
   if (e.k !== "lit") return undefined;
   if (typeof e.value === "bigint") return e.value;
-  if (typeof e.value === "number" && Number.isInteger(e.value)) return BigInt(e.value);
+  if (typeof e.value === "number" && Number.isSafeInteger(e.value)) return BigInt(e.value);
   return undefined;
 }
 

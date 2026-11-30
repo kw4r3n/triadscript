@@ -28,6 +28,7 @@ export interface SmtSolverInfo {
 export interface SmtBatchOptions {
   readonly timeoutMs?: number;
   readonly logic?: "QF_LIA" | "QF_NIA";
+  readonly solver?: SmtSolverInfo;
 }
 
 const binProbeCache = new Map<string, { readonly ok: true; readonly id: string }>();
@@ -91,8 +92,11 @@ export function detectSolver(): SmtSolverInfo {
 }
 
 type Z3WasmModule = Awaited<ReturnType<(typeof import("z3-solver"))["init"]>>;
+type Z3WasmContext = ReturnType<Z3WasmModule["Z3"]["mk_context"]>;
 let wasmPromise: Promise<Z3WasmModule> | undefined;
 let wasmApi: Z3WasmModule | undefined;
+let wasmCtx: Z3WasmContext | undefined;
+let wasmCtxDirty = false;
 let wasmQueue: Promise<unknown> = Promise.resolve();
 const activeChildren = new Set<ChildProcess>();
 
@@ -134,12 +138,22 @@ export async function shutdownSmt(): Promise<void> {
   }
   const p = wasmPromise;
   const api = wasmApi;
+  const ctx = wasmCtx;
   wasmPromise = undefined;
   wasmApi = undefined;
+  wasmCtx = undefined;
+  wasmCtxDirty = false;
   wasmQueue = Promise.resolve();
   try {
     const resolved = api ?? (p ? await p : undefined);
     if (resolved) {
+      if (ctx) {
+        try {
+          resolved.Z3.del_context(ctx);
+        } catch {
+          // Ignore context teardown errors on shutdown.
+        }
+      }
       const m = await import("z3-solver");
       await m.killThreads(resolved.em);
     }
@@ -245,23 +259,44 @@ async function evalWasmSmtLib2(wasm: Z3WasmModule, ctx: unknown, script: string)
 function runWasm(script: string): Promise<SmtRunResult> {
   const task = wasmQueue.then(async (): Promise<SmtRunResult> => {
     const startMs = Date.now();
+    let wasm: Z3WasmModule | undefined;
     try {
-      const wasm = await getWasm();
+      wasm = await getWasm();
       const { Z3 } = wasm;
-      const cfg = Z3.mk_config();
-      let ctx: ReturnType<typeof Z3.mk_context>;
-      try {
-        ctx = Z3.mk_context(cfg);
-      } finally {
-        Z3.del_config(cfg);
+      if (!wasmCtx) {
+        const cfg = Z3.mk_config();
+        try {
+          wasmCtx = Z3.mk_context(cfg);
+          wasmCtxDirty = false;
+        } finally {
+          Z3.del_config(cfg);
+        }
       }
-      try {
-        const stdout = await evalWasmSmtLib2(wasm, ctx, script);
-        return { stdout, stderr: "", timedOut: false, elapsedMs: Date.now() - startMs };
-      } finally {
-        Z3.del_context(ctx);
+      const ctx = wasmCtx;
+      const fullScript = wasmCtxDirty ? `(reset)\n${script}` : script;
+      wasmCtxDirty = true;
+      const stdout = await evalWasmSmtLib2(wasm, ctx, fullScript);
+      if (stdout.includes("(error")) {
+        wasmCtx = undefined;
+        wasmCtxDirty = false;
+        try {
+          Z3.del_context(ctx);
+        } catch {
+          // Ignore cleanup errors after SMT syntax/sort error.
+        }
       }
+      return { stdout, stderr: "", timedOut: false, elapsedMs: Date.now() - startMs };
     } catch (e) {
+      if (wasm && wasmCtx) {
+        const dead = wasmCtx;
+        wasmCtx = undefined;
+        wasmCtxDirty = false;
+        try {
+          wasm.Z3.del_context(dead);
+        } catch {
+          // Ignore cleanup errors.
+        }
+      }
       return {
         stdout: "",
         stderr: e instanceof Error ? e.message : String(e),
@@ -502,7 +537,7 @@ export async function runSmtBatch(
   opts: SmtBatchOptions = {},
 ): Promise<SmtCheckResult[]> {
   if (!queries.length) return [];
-  const solver = detectSolver();
+  const solver = opts.solver ?? detectSolver();
   const timeoutMs = opts.timeoutMs ?? 2000;
   const logic = opts.logic ?? "QF_LIA";
   const isZ3 = solver.kind === "z3" || solver.kind === "z3-wasm";
@@ -513,14 +548,42 @@ export async function runSmtBatch(
     ...buildHeader(solver, logic, timeoutMs, false),
     preamble,
     ...queries.map(
-      (q, i) =>
-        `(echo "__TRIAD_Q_${i}__")\n(push 1)\n(assert ${q.assertion})\n(check-sat)${isZ3 ? "\n(get-info :reason-unknown)" : ""}\n(pop 1)`,
+      (q, i) => `(echo "__TRIAD_Q_${i}__")\n(push 1)\n(assert ${q.assertion})\n(check-sat)\n(pop 1)`,
     ),
     "",
   ].join("\n");
 
   const r1 = await run(phase1, queries.length);
   const { statuses, errors } = parseBatchStatuses(r1.stdout, queries.length, r1.timedOut);
+
+  if (isZ3) {
+    const unknownQueries = queries
+      .map((q, i) => ({ q, i }))
+      .filter(({ i }) => statuses[i] === "unknown");
+    if (unknownQueries.length > 0) {
+      const reasonScript = [
+        ...buildHeader(solver, logic, timeoutMs, false),
+        preamble,
+        ...unknownQueries.map(
+          ({ q }, j) =>
+            `(echo "__TRIAD_Q_${j}__")\n(push 1)\n(assert ${q.assertion})\n(check-sat)\n(get-info :reason-unknown)\n(pop 1)`,
+        ),
+        "",
+      ].join("\n");
+      const rReason = await run(reasonScript, unknownQueries.length);
+      const parsedReason = parseBatchStatuses(rReason.stdout, unknownQueries.length, rReason.timedOut);
+      const rReasonStderr = rReason.stderr.trim() || undefined;
+      for (let j = 0; j < unknownQueries.length; j++) {
+        const idx = unknownQueries[j]!.i;
+        const st = parsedReason.statuses[j]!;
+        if (st === "timeout" || st === "unsat" || st === "sat" || st === "error") {
+          statuses[idx] = st;
+          const reasonErr = parsedReason.errors[j] ?? (st === "error" ? rReasonStderr : undefined);
+          if (reasonErr !== undefined) errors[idx] = reasonErr;
+        }
+      }
+    }
+  }
   const cvc5TimedOut =
     solver.kind === "cvc5" &&
     (r1.timedOut ||
