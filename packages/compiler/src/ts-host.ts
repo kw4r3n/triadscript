@@ -1,6 +1,6 @@
 // The ONLY module importing typescript/unstable/*. Thin, cached tsgo adapter with zero domain dependencies.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { safeRealpath } from "./build-cache.ts";
 import {
   BUNDLED_CORE_ENTRY,
@@ -9,13 +9,16 @@ import {
   BUNDLED_STD_NODE_ENTRY,
   BUNDLED_STD_NODE_TYPES,
   checkIsTriadCorePath,
-  hasInstalledTriadCore,
-  hasInstalledTriadStd,
+  listBundledTriadTypePaths,
+  parseBarePackageSpecifier,
+  resolveExternalPackageEntry,
   resolvePackageEntryFile,
+  resolvePackageTypesEntryFile,
   resolveTriadCoreEntry,
   resolveTriadCoreInternalEntry,
   resolveTriadStdEntry,
   resolveTriadStdNodeEntry,
+  tsFileContainsStrictOrRtDirective,
 } from "./pkg-resolve.ts";
 import {
   API,
@@ -107,11 +110,16 @@ export {
   BUNDLED_STD_ENTRY,
   BUNDLED_STD_NODE_ENTRY,
   BUNDLED_STD_NODE_TYPES,
+  listBundledTriadTypePaths,
+  parseBarePackageSpecifier,
+  resolveExternalPackageEntry,
   resolvePackageEntryFile,
+  resolvePackageTypesEntryFile,
   resolveTriadCoreEntry,
   resolveTriadCoreInternalEntry,
   resolveTriadStdEntry,
   resolveTriadStdNodeEntry,
+  tsFileContainsStrictOrRtDirective,
 };
 
 export interface TsDiag {
@@ -192,6 +200,30 @@ export interface TsHostSession {
   readOverlay(filePath: string): string | undefined;
   getLoadedFiles(): readonly string[];
   close(): void;
+}
+
+function isPathInsideDir(filePath: string, dirPath: string): boolean {
+  const rel = relative(dirPath, filePath);
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+function findCloserTsconfigUnder(
+  startDir: string,
+  stopAncestorDir: string,
+  fileExistsFn: (p: string) => boolean,
+): string | undefined {
+  let cur = safeRealpath(startDir);
+  const stop = safeRealpath(stopAncestorDir);
+  if (!isPathInsideDir(cur, stop) && cur !== stop) return undefined;
+  while (cur !== stop) {
+    if (isInsideNodeModules(cur)) return undefined;
+    const candidate = join(cur, "tsconfig.json");
+    if (fileExistsFn(candidate)) return safeRealpath(candidate);
+    const parent = dirname(cur);
+    if (parent === cur) return undefined;
+    cur = parent;
+  }
+  return undefined;
 }
 
 function findNearestTsconfig(
@@ -688,14 +720,7 @@ function buildProjectHost(
 }
 
 function makeVirtualConfigJson(dir: string, files: ReadonlySet<string>): string {
-  const fallbackPaths: Record<string, string[]> = {};
-  if (!hasInstalledTriadCore(dir)) {
-    fallbackPaths["@triad/core"] = [BUNDLED_CORE_ENTRY];
-  }
-  if (!hasInstalledTriadStd(dir)) {
-    fallbackPaths["@triad/std"] = [BUNDLED_STD_ENTRY];
-    fallbackPaths["@triad/std/node"] = [BUNDLED_STD_NODE_TYPES];
-  }
+  const fallbackPaths = listBundledTriadTypePaths(dir);
   const compilerOptions: Record<string, unknown> = {
     target: "ES2024",
     lib: ["ES2024", "ESNext.Disposable"],
@@ -943,6 +968,59 @@ export function createTsSession(cwd?: string): TsHostSession {
     string,
     { configPath: string; files: Set<string>; cdecls: Set<string> }
   >();
+  const recentConfigs: string[] = [];
+
+  const touchRecentConfig = (cfgPath: string): void => {
+    const idx = recentConfigs.indexOf(cfgPath);
+    if (idx >= 0) recentConfigs.splice(idx, 1);
+    recentConfigs.push(cfgPath);
+  };
+
+  const removeRecentConfig = (cfgPath: string): void => {
+    const idx = recentConfigs.indexOf(cfgPath);
+    if (idx >= 0) recentConfigs.splice(idx, 1);
+  };
+
+  const findReusableProjectConfig = (
+    realFile: string,
+    preferredConfigs: Iterable<string>,
+  ): string | undefined => {
+    if (!snap) return undefined;
+    const seen = new Set<string>();
+    const checkCandidate = (cfg: string): string | undefined => {
+      if (seen.has(cfg)) return undefined;
+      seen.add(cfg);
+      const project = snap?.getProject(cfg);
+      if (!project?.program.getSourceFile(realFile)) return undefined;
+      if (virtualFiles.has(cfg)) {
+        const realDir = dirname(realFile);
+        const vEntry = virtualByDir.get(realDir);
+        if (vEntry && vEntry.configPath === cfg && vEntry.files.has(realFile)) {
+          if (findNearestTsconfig(realDir, overlayFileExists) !== undefined) {
+            return undefined;
+          }
+        }
+      } else {
+        const cfgDir = dirname(cfg);
+        if (
+          isPathInsideDir(realFile, cfgDir) &&
+          findCloserTsconfigUnder(dirname(realFile), cfgDir, overlayFileExists) !== undefined
+        ) {
+          return undefined;
+        }
+      }
+      return cfg;
+    };
+    for (const cfg of preferredConfigs) {
+      const hit = checkCandidate(cfg);
+      if (hit) return hit;
+    }
+    for (let i = recentConfigs.length - 1; i >= 0; i--) {
+      const hit = checkCandidate(recentConfigs[i]!);
+      if (hit) return hit;
+    }
+    return undefined;
+  };
 
   const invalidateCurrentSnapshotHosts = (): void => {
     snapshotState.active = false;
@@ -1103,6 +1181,9 @@ export function createTsSession(cwd?: string): TsHostSession {
         : {}),
     });
 
+    for (const cfg of closeProjects) {
+      removeRecentConfig(cfg);
+    }
     for (const cfg of closedRealConfigs) {
       openedRealProjects.delete(cfg);
       excludedFromRealProject.delete(cfg);
@@ -1128,161 +1209,214 @@ export function createTsSession(cwd?: string): TsHostSession {
       const absExplicit = explicitTsconfig ? safeRealpath(explicitTsconfig) : undefined;
       let snapshotMs = 0;
 
-      const candidateConfigByReal = new Map<string, string | undefined>();
-      const neededRealConfigs = new Set<string>();
-      for (const { realFile } of normalized) {
-        const cfg = absExplicit ?? findNearestTsconfig(dirname(realFile), overlayFileExists);
-        candidateConfigByReal.set(realFile, cfg);
-        if (cfg && !openedRealProjects.has(cfg)) {
-          neededRealConfigs.add(cfg);
-        }
-      }
-
-      if (neededRealConfigs.size > 0 || !snap) {
-        snapshotMs += applySnapshotUpdate(
-          neededRealConfigs.size > 0 ? { openProjects: [...neededRealConfigs] } : {},
-        ).elapsedMs;
-        for (const cfg of neededRealConfigs) {
-          openedRealProjects.add(cfg);
-        }
-      }
-
-      // If an already-opened real project does not yet contain a newly created file on disk or in overlays,
-      // refresh once with `fileChanges.created` unless this file was already recorded as excluded.
-      const newlyCreatedForRealProjects = new Set<string>();
-      for (const { realFile } of normalized) {
-        const realCfg = candidateConfigByReal.get(realFile);
-        if (!realCfg || neededRealConfigs.has(realCfg)) continue;
-        if (excludedFromRealProject.get(realCfg)?.has(realFile)) continue;
-        const project = snap?.getProject(realCfg);
-        if (!project?.program.getSourceFile(realFile) && overlayFileExists(realFile)) {
-          newlyCreatedForRealProjects.add(realFile);
-        }
-      }
-      if (newlyCreatedForRealProjects.size > 0) {
-        api?.clearSourceFileCache();
-        snapshotMs += applySnapshotUpdate({
-          fileChanges: { created: [...newlyCreatedForRealProjects] },
-        }).elapsedMs;
-      }
-
       const assignedConfigByReal = new Map<string, string>();
-      const neededVirtualByDir = new Map<string, Set<string>>();
-      const promotedFromVirtualByDir = new Map<string, Set<string>>();
+      const matchedConfigs: string[] = [];
 
-      for (const { realFile } of normalized) {
-        const realCfg = candidateConfigByReal.get(realFile);
-        if (realCfg) {
+      const openBatch = (
+        batch: readonly { readonly absFile: string; readonly realFile: string }[],
+      ): void => {
+        const candidateConfigByReal = new Map<string, string | undefined>();
+        const neededRealConfigs = new Set<string>();
+        for (const { realFile } of batch) {
+          if (assignedConfigByReal.has(realFile)) continue;
+          if (!absExplicit) {
+            const reused = findReusableProjectConfig(realFile, matchedConfigs);
+            if (reused) {
+              assignedConfigByReal.set(realFile, reused);
+              matchedConfigs.push(reused);
+              continue;
+            }
+          }
+          const cfg = absExplicit ?? findNearestTsconfig(dirname(realFile), overlayFileExists);
+          candidateConfigByReal.set(realFile, cfg);
+          if (cfg && !openedRealProjects.has(cfg)) {
+            neededRealConfigs.add(cfg);
+          }
+        }
+
+        if ((neededRealConfigs.size > 0 || !snap) && (candidateConfigByReal.size > 0 || !snap)) {
+          snapshotMs += applySnapshotUpdate(
+            neededRealConfigs.size > 0 ? { openProjects: [...neededRealConfigs] } : {},
+          ).elapsedMs;
+          for (const cfg of neededRealConfigs) {
+            openedRealProjects.add(cfg);
+          }
+        }
+
+        // If an already-opened real project does not yet contain a newly created file on disk or in overlays,
+        // refresh once with `fileChanges.created` unless this file was already recorded as excluded.
+        const newlyCreatedForRealProjects = new Set<string>();
+        for (const { realFile } of batch) {
+          const realCfg = candidateConfigByReal.get(realFile);
+          if (!realCfg || neededRealConfigs.has(realCfg)) continue;
+          if (excludedFromRealProject.get(realCfg)?.has(realFile)) continue;
           const project = snap?.getProject(realCfg);
-          if (project?.program.getSourceFile(realFile)) {
-            excludedFromRealProject.get(realCfg)?.delete(realFile);
-            assignedConfigByReal.set(realFile, realCfg);
-            const vDir = dirname(realFile);
-            if (virtualByDir.get(vDir)?.files.has(realFile)) {
-              let set = promotedFromVirtualByDir.get(vDir);
-              if (!set) {
-                set = new Set<string>();
-                promotedFromVirtualByDir.set(vDir, set);
+          if (!project?.program.getSourceFile(realFile) && overlayFileExists(realFile)) {
+            newlyCreatedForRealProjects.add(realFile);
+          }
+        }
+        if (newlyCreatedForRealProjects.size > 0) {
+          api?.clearSourceFileCache();
+          snapshotMs += applySnapshotUpdate({
+            fileChanges: { created: [...newlyCreatedForRealProjects] },
+          }).elapsedMs;
+        }
+
+        const neededVirtualByDir = new Map<string, Set<string>>();
+        const promotedFromVirtualByDir = new Map<string, Set<string>>();
+
+        for (const { realFile } of batch) {
+          if (assignedConfigByReal.has(realFile)) continue;
+          const realCfg = candidateConfigByReal.get(realFile);
+          if (realCfg) {
+            const project = snap?.getProject(realCfg);
+            if (project?.program.getSourceFile(realFile)) {
+              excludedFromRealProject.get(realCfg)?.delete(realFile);
+              assignedConfigByReal.set(realFile, realCfg);
+              matchedConfigs.push(realCfg);
+              const vDir = dirname(realFile);
+              if (virtualByDir.get(vDir)?.files.has(realFile)) {
+                let set = promotedFromVirtualByDir.get(vDir);
+                if (!set) {
+                  set = new Set<string>();
+                  promotedFromVirtualByDir.set(vDir, set);
+                }
+                set.add(realFile);
               }
-              set.add(realFile);
+              continue;
             }
-            continue;
+            if (absExplicit) {
+              throw new Error(`ts-host: source file not found in project: ${realFile}`);
+            }
+            markExcluded(realCfg, realFile);
           }
-          if (absExplicit) {
-            throw new Error(`ts-host: source file not found in project: ${realFile}`);
+          const dir = dirname(realFile);
+          let dirSet = neededVirtualByDir.get(dir);
+          if (!dirSet) {
+            dirSet = new Set<string>();
+            neededVirtualByDir.set(dir, dirSet);
           }
-          markExcluded(realCfg, realFile);
+          dirSet.add(realFile);
         }
-        const dir = dirname(realFile);
-        let dirSet = neededVirtualByDir.get(dir);
-        if (!dirSet) {
-          dirSet = new Set<string>();
-          neededVirtualByDir.set(dir, dirSet);
-        }
-        dirSet.add(realFile);
-      }
 
-      // Compute pending virtual project updates without mutating `virtualByDir` until snapshot succeeds.
-      const openVirtual: string[] = [];
-      const changedVirtual: string[] = [];
-      const closeVirtual: string[] = [];
-      const createdCDecls: string[] = [];
-      const virtualFsUpdates = new Map<string, string | undefined>();
-      const nextVirtualEntries = new Map<
-        string,
-        { configPath: string; files: Set<string>; cdecls: Set<string> } | undefined
-      >();
+        // Compute pending virtual project updates without mutating `virtualByDir` until snapshot succeeds.
+        const openVirtual: string[] = [];
+        const changedVirtual: string[] = [];
+        const closeVirtual: string[] = [];
+        const createdCDecls: string[] = [];
+        const virtualFsUpdates = new Map<string, string | undefined>();
+        const nextVirtualEntries = new Map<
+          string,
+          { configPath: string; files: Set<string>; cdecls: Set<string> } | undefined
+        >();
 
-      const affectedDirs = new Set<string>([
-        ...neededVirtualByDir.keys(),
-        ...promotedFromVirtualByDir.keys(),
-      ]);
+        const affectedDirs = new Set<string>([
+          ...neededVirtualByDir.keys(),
+          ...promotedFromVirtualByDir.keys(),
+        ]);
 
-      for (const dir of affectedDirs) {
-        const existing = virtualByDir.get(dir);
-        const added = neededVirtualByDir.get(dir);
-        const removed = promotedFromVirtualByDir.get(dir);
-        const nextFiles = new Set<string>(existing?.files ?? []);
-        let modified = !existing && (added?.size ?? 0) > 0;
-        if (removed) {
-          for (const f of removed) {
-            if (nextFiles.delete(f)) modified = true;
-          }
-        }
-        if (added) {
-          for (const f of added) {
-            if (!nextFiles.has(f)) {
-              nextFiles.add(f);
-              modified = true;
+        for (const dir of affectedDirs) {
+          const existing = virtualByDir.get(dir);
+          const added = neededVirtualByDir.get(dir);
+          const removed = promotedFromVirtualByDir.get(dir);
+          const nextFiles = new Set<string>(existing?.files ?? []);
+          let modified = !existing && (added?.size ?? 0) > 0;
+          if (removed) {
+            for (const f of removed) {
+              if (nextFiles.delete(f)) modified = true;
             }
           }
-        }
-        const configPath = existing?.configPath ?? join(dir, ".triad.virtual.tsconfig.json");
-        if (added) {
-          for (const f of added) {
-            assignedConfigByReal.set(f, configPath);
+          if (added) {
+            for (const f of added) {
+              if (!nextFiles.has(f)) {
+                nextFiles.add(f);
+                modified = true;
+              }
+            }
+          }
+          const configPath = existing?.configPath ?? join(dir, ".triad.virtual.tsconfig.json");
+          if (added) {
+            for (const f of added) {
+              assignedConfigByReal.set(f, configPath);
+              matchedConfigs.push(configPath);
+            }
+          }
+          const nextCDecls =
+            nextFiles.size > 0 ? discoverVirtualCDeclFiles(nextFiles, virtualFsOps) : new Set<string>();
+          if (!sameStringSet(existing?.cdecls ?? new Set(), nextCDecls)) {
+            modified = true;
+            for (const c of nextCDecls) {
+              if (!existing?.cdecls.has(c)) createdCDecls.push(c);
+            }
+          }
+          if (!modified) continue;
+          if (nextFiles.size === 0) {
+            if (existing) {
+              closeVirtual.push(configPath);
+              virtualFsUpdates.set(configPath, undefined);
+              nextVirtualEntries.set(dir, undefined);
+            }
+          } else {
+            const allFiles = new Set<string>([...nextFiles, ...nextCDecls]);
+            virtualFsUpdates.set(configPath, makeVirtualConfigJson(dir, allFiles));
+            nextVirtualEntries.set(dir, { configPath, files: nextFiles, cdecls: nextCDecls });
+            if (!existing) openVirtual.push(configPath);
+            else changedVirtual.push(configPath);
           }
         }
-        const nextCDecls =
-          nextFiles.size > 0 ? discoverVirtualCDeclFiles(nextFiles, virtualFsOps) : new Set<string>();
-        if (!sameStringSet(existing?.cdecls ?? new Set(), nextCDecls)) {
-          modified = true;
-          for (const c of nextCDecls) {
-            if (!existing?.cdecls.has(c)) createdCDecls.push(c);
+
+        if (openVirtual.length > 0 || changedVirtual.length > 0 || closeVirtual.length > 0) {
+          api?.clearSourceFileCache();
+          const fileChanges: { created?: string[]; changed?: string[]; deleted?: string[] } = {};
+          const created = [...openVirtual, ...createdCDecls];
+          if (created.length > 0) fileChanges.created = created;
+          if (changedVirtual.length > 0) fileChanges.changed = changedVirtual;
+          if (closeVirtual.length > 0) fileChanges.deleted = closeVirtual;
+          snapshotMs += applyVirtualFsUpdate(virtualFsUpdates, {
+            ...(openVirtual.length > 0 ? { openProjects: openVirtual } : {}),
+            ...(closeVirtual.length > 0 ? { closeProjects: closeVirtual } : {}),
+            fileChanges,
+          });
+          for (const cfg of closeVirtual) {
+            removeRecentConfig(cfg);
+          }
+          for (const [dir, nextEntry] of nextVirtualEntries) {
+            if (nextEntry === undefined) virtualByDir.delete(dir);
+            else virtualByDir.set(dir, nextEntry);
           }
         }
-        if (!modified) continue;
-        if (nextFiles.size === 0) {
-          if (existing) {
-            closeVirtual.push(configPath);
-            virtualFsUpdates.set(configPath, undefined);
-            nextVirtualEntries.set(dir, undefined);
+      };
+
+      if (!absExplicit && normalized.length > 1) {
+        const unmatched: { readonly absFile: string; readonly realFile: string }[] = [];
+        for (const item of normalized) {
+          const reused = findReusableProjectConfig(item.realFile, matchedConfigs);
+          if (reused) {
+            assignedConfigByReal.set(item.realFile, reused);
+            matchedConfigs.push(reused);
+          } else {
+            unmatched.push(item);
           }
-        } else {
-          const allFiles = new Set<string>([...nextFiles, ...nextCDecls]);
-          virtualFsUpdates.set(configPath, makeVirtualConfigJson(dir, allFiles));
-          nextVirtualEntries.set(dir, { configPath, files: nextFiles, cdecls: nextCDecls });
-          if (!existing) openVirtual.push(configPath);
-          else changedVirtual.push(configPath);
         }
+        if (unmatched.length > 1) {
+          const primaryDir = dirname(unmatched[0]!.realFile);
+          const primaryGroup = unmatched.filter((u) => dirname(u.realFile) === primaryDir);
+          const secondaryGroup = unmatched.filter((u) => dirname(u.realFile) !== primaryDir);
+          if (secondaryGroup.length > 0) {
+            openBatch(primaryGroup);
+            openBatch(secondaryGroup);
+          } else {
+            openBatch(unmatched);
+          }
+        } else if (unmatched.length === 1 || !snap) {
+          openBatch(unmatched);
+        }
+      } else {
+        openBatch(normalized);
       }
 
-      if (openVirtual.length > 0 || changedVirtual.length > 0 || closeVirtual.length > 0) {
-        api?.clearSourceFileCache();
-        const fileChanges: { created?: string[]; changed?: string[]; deleted?: string[] } = {};
-        const created = [...openVirtual, ...createdCDecls];
-        if (created.length > 0) fileChanges.created = created;
-        if (changedVirtual.length > 0) fileChanges.changed = changedVirtual;
-        if (closeVirtual.length > 0) fileChanges.deleted = closeVirtual;
-        snapshotMs += applyVirtualFsUpdate(virtualFsUpdates, {
-          ...(openVirtual.length > 0 ? { openProjects: openVirtual } : {}),
-          ...(closeVirtual.length > 0 ? { closeProjects: closeVirtual } : {}),
-          fileChanges,
-        });
-        for (const [dir, nextEntry] of nextVirtualEntries) {
-          if (nextEntry === undefined) virtualByDir.delete(dir);
-          else virtualByDir.set(dir, nextEntry);
-        }
+      for (const cfgPath of matchedConfigs) {
+        touchRecentConfig(cfgPath);
       }
 
       const currentSnap = snap!;
@@ -1418,6 +1552,7 @@ export function createTsSession(cwd?: string): TsHostSession {
       openedRealProjects.clear();
       excludedFromRealProject.clear();
       virtualByDir.clear();
+      recentConfigs.length = 0;
       virtualFiles.clear();
       userOverlays.clear();
       corePathCache.clear();

@@ -1,7 +1,7 @@
 // Multi-file TriadScript test runner: local TS import graph collection, overlay+strict checking,
 // 1-TU IR lowering, C (Node-API) and freestanding Wasm backend compilation, and `--backend=both`
 // differential verification.
-import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
@@ -21,6 +21,7 @@ import { emitWasmBundle } from "./emit-c-wasm.ts";
 import { collectModuleSpecifiers, emitManagedJs } from "./emit-managed.ts";
 import {
   bundleTempCoreSibling,
+  createTempTriadModuleResolver,
   openWorkerChannel,
   prepareTempCoreModules,
   renderTempNativeBridgeModule,
@@ -49,12 +50,14 @@ import type {
   TestExecWorkerReply,
 } from "./test-exec-worker.ts";
 import {
+  REL_IMPORT_RE,
   SyntaxKind,
   createTsSession,
+  parseBarePackageSpecifier,
+  resolveExternalPackageEntry,
   resolvePackageEntryFile,
-  resolveTriadStdEntry,
-  resolveTriadStdNodeEntry,
   safeRealpath,
+  tsFileContainsStrictOrRtDirective,
   type Node,
   type SourceFile,
   type TsHostSession,
@@ -258,6 +261,66 @@ function findTestFfiCalls(host: TsProjectHost, sf: SourceFile): Node[] {
   return cands.filter((_, i) => types[i] !== undefined && ta.isTriadTestType(types[i]!)).map((c) => c.node);
 }
 
+const MAX_REL_SPEC_CACHE = 4096;
+const localRelSpecCache = new Map<
+  string,
+  { readonly mtimeMs: number; readonly size: number; readonly specs: readonly string[] }
+>();
+
+function readCachedLocalRelSpecifiers(absTsPath: string): readonly string[] {
+  const real = safeRealpath(absTsPath);
+  let st: import("node:fs").Stats;
+  try {
+    st = statSync(real);
+  } catch {
+    return [];
+  }
+  if (!st.isFile()) return [];
+  const cached = localRelSpecCache.get(real);
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    return cached.specs;
+  }
+  let text: string;
+  try {
+    text = readFileSync(real, "utf8");
+  } catch {
+    return [];
+  }
+  const specs: string[] = [];
+  REL_IMPORT_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = REL_IMPORT_RE.exec(text)) !== null) {
+    const spec = m[1] ?? m[2];
+    if (spec) specs.push(spec);
+  }
+  if (localRelSpecCache.size >= MAX_REL_SPEC_CACHE) {
+    const oldest = localRelSpecCache.keys().next().value;
+    if (oldest !== undefined) localRelSpecCache.delete(oldest);
+  }
+  localRelSpecCache.set(real, { mtimeMs: st.mtimeMs, size: st.size, specs });
+  return specs;
+}
+
+function externalEntryNeedsTuInclusion(resolvedPath: string, session?: TsHostSession): boolean {
+  if (!isTriadTsFile(resolvedPath)) return false;
+  if (tsFileContainsStrictOrRtDirective(resolvedPath)) return true;
+  const realRoot = safeRealpath(resolvedPath);
+  const seen = new Set<string>([realRoot]);
+  const queue: string[] = [realRoot];
+  while (queue.length > 0) {
+    const cur = queue.pop()!;
+    for (const relSpec of readCachedLocalRelSpecifiers(cur)) {
+      const local = resolveLocalSpecifier(relSpec, cur, session);
+      if (local?.kind !== "local-ts") continue;
+      if (seen.has(local.path)) continue;
+      seen.add(local.path);
+      if (tsFileContainsStrictOrRtDirective(local.path)) return true;
+      queue.push(local.path);
+    }
+  }
+  return false;
+}
+
 export function collectLocalTsGraph(
   entryFile: string,
   session: TsHostSession,
@@ -265,16 +328,33 @@ export function collectLocalTsGraph(
 ): string[] {
   const absEntry = resolve(entryFile);
   const visitedReal = new Set<string>([safeRealpath(absEntry)]);
+  const extNeedsTuCache = new Map<string, boolean>();
   const ordered: string[] = [absEntry];
   let frontier: string[] = [absEntry];
 
-  const addLocalDep = (spec: string, fromFile: string, nextFrontier: string[]): void => {
+  const addDep = (spec: string, fromFile: string, nextFrontier: string[]): void => {
     const local = resolveLocalSpecifier(spec, fromFile, session);
-    if (local?.kind !== "local-ts") return;
-    if (visitedReal.has(local.path)) return;
-    visitedReal.add(local.path);
-    ordered.push(local.path);
-    nextFrontier.push(local.path);
+    if (local) {
+      if (local.kind !== "local-ts" || visitedReal.has(local.path)) return;
+      visitedReal.add(local.path);
+      ordered.push(local.path);
+      nextFrontier.push(local.path);
+      return;
+    }
+    if (spec.startsWith("c:") || spec.startsWith("node:")) return;
+    const parsedBare = parseBarePackageSpecifier(spec);
+    if (!parsedBare || parsedBare.pkgName === "@triad/core") return;
+    const extResolved = resolveExternalPackageEntry(spec, dirname(resolve(fromFile)), "runtime");
+    if (!extResolved || !isTriadTsFile(extResolved) || visitedReal.has(extResolved)) return;
+    let needsTu = extNeedsTuCache.get(extResolved);
+    if (needsTu === undefined) {
+      needsTu = externalEntryNeedsTuInclusion(extResolved, session);
+      extNeedsTuCache.set(extResolved, needsTu);
+    }
+    if (!needsTu) return;
+    visitedReal.add(extResolved);
+    ordered.push(extResolved);
+    nextFrontier.push(extResolved);
   };
 
   while (frontier.length > 0) {
@@ -285,9 +365,9 @@ export function collectLocalTsGraph(
       const sf = host?.getSourceFile(file);
       if (!sf) continue;
       for (const lit of collectModuleSpecifiers(sf)) {
-        addLocalDep(lit.text, file, nextFrontier);
+        addDep(lit.text, file, nextFrontier);
       }
-      // Also discover static dynamic `import("./local.ts")` calls.
+      // Also discover static dynamic `import("./local.ts")` or external package calls.
       const scanDyn = (n: Node): void => {
         if (
           n.kind === SyntaxKind.CallExpression &&
@@ -295,7 +375,7 @@ export function collectLocalTsGraph(
           (n as ts.CallExpression).arguments[0]?.kind === SyntaxKind.StringLiteral
         ) {
           const lit = (n as ts.CallExpression).arguments[0] as ts.StringLiteral;
-          addLocalDep(lit.text, file, nextFrontier);
+          addDep(lit.text, file, nextFrontier);
         }
         n.forEachChild(scanDyn);
       };
@@ -586,23 +666,16 @@ export function emitTempManagedGraph(opts: TempManagedGraphEmitOptions): {
     getExtraEmitOptions,
   } = opts;
   const fallbackBaseDir = graphFiles.length > 0 ? dirname(resolve(graphFiles[0]!)) : tmpDir;
-  const fallbackStdEntry = resolveTriadStdEntry(fallbackBaseDir);
-  const fallbackStdNodeEntry = resolveTriadStdNodeEntry(fallbackBaseDir);
-  const resolvedStdUrl =
-    stdUrl ??
-    (existsSync(fallbackStdEntry)
-      ? transpileIfNodeModulesTs(fallbackStdEntry, "__triad_std.mjs", "node", tmpDir, {
-          "@triad/core": coreUrl,
-        })
-      : pathToFileURL(fallbackStdEntry).href);
-  const resolvedStdNodeUrl =
-    stdNodeUrl ??
-    (existsSync(fallbackStdNodeEntry)
-      ? transpileIfNodeModulesTs(fallbackStdNodeEntry, "__triad_std_node.mjs", "node", tmpDir, {
-          "@triad/core": coreUrl,
-          "@triad/std": resolvedStdUrl,
-        })
-      : pathToFileURL(fallbackStdNodeEntry).href);
+  const tempPkgResolver = createTempTriadModuleResolver({
+    tmpDir,
+    baseDir: fallbackBaseDir,
+    coreUrl,
+    coreInternalUrl,
+    ...(stdUrl !== undefined ? { stdUrl } : {}),
+    ...(stdNodeUrl !== undefined ? { stdNodeUrl } : {}),
+  });
+  const resolvedStdUrl = tempPkgResolver.stdUrl;
+  const resolvedStdNodeUrl = tempPkgResolver.stdNodeUrl;
   const outUrlByFile = new Map<string, string>();
   const outPathByFile = new Map<string, string>();
   const canonicalToGraph = new Map<string, string>();
@@ -642,8 +715,6 @@ export function emitTempManagedGraph(opts: TempManagedGraphEmitOptions): {
       resolveImport(spec, fromFile) {
         if (spec === "@triad/core") return coreUrl;
         if (spec === "@triad/core/internal") return coreInternalUrl;
-        if (spec === "@triad/std") return resolvedStdUrl;
-        if (spec === "@triad/std/node") return resolvedStdNodeUrl;
         const local = resolveLocalSpecifier(spec, fromFile, session);
         if (local) {
           if (local.kind === "local-ts") {
@@ -651,6 +722,18 @@ export function emitTempManagedGraph(opts: TempManagedGraphEmitOptions): {
             return outUrlByFile.get(targetGraphFile);
           }
           return pathToFileURL(local.path).href;
+        }
+        const extResolved = resolveExternalPackageEntry(spec, dirname(resolve(fromFile)), "runtime");
+        if (extResolved) {
+          const targetGraphFile = canonicalToGraph.get(extResolved);
+          if (targetGraphFile) {
+            return outUrlByFile.get(targetGraphFile);
+          }
+        }
+        if (spec === "@triad/std") return resolvedStdUrl;
+        if (spec === "@triad/std/node") return resolvedStdNodeUrl;
+        if (spec.startsWith("@triad/") && extResolved && isTriadTsFile(extResolved) && existsSync(extResolved)) {
+          return tempPkgResolver.resolveEntryUrl(extResolved, spec);
         }
         return resolveBareSpecifierFrom(spec, fromFile);
       },

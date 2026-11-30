@@ -2,7 +2,7 @@
 // Emits pure ESM `app.js` (`await load(opts?) -> { exports, createHostCaps, stop }`), static ESM `triad-worker.js`,
 // and `native.node` (C backend) or `module.wasm` (Wasm backend).
 // Bundles `@triad/core`, `@triad/std`, `@triad/std/node`, and local `.ts` files; leaves external `npm` packages as ESM external imports.
-import { writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build, type Plugin } from "esbuild";
@@ -27,6 +27,7 @@ import {
 import { dedupeDiagnostics, type Diagnostic } from "./diagnostics.ts";
 import { emitNodeAddonC } from "./emit-c-napi.ts";
 import { buildNativeAddon } from "./native.ts";
+import { resolveExternalPackageEntry } from "./ts-host.ts";
 
 export {
   emitBuildManagedGraph,
@@ -68,8 +69,6 @@ export async function buildNodeLibrary(opts: BuildProjectOptions): Promise<Build
         isolateEntryNamesByFile,
         coreEntry,
         coreInternalEntry,
-        stdEntry,
-        stdNodeEntry,
         wasmRtEntry,
       } = prep;
 
@@ -256,9 +255,11 @@ export async function buildNodeLibrary(opts: BuildProjectOptions): Promise<Build
           build.onResolve({ filter: /^[^./]/ }, (args) => {
             if (args.path === "@triad/core") return { path: coreEntry };
             if (args.path === "@triad/core/internal") return { path: coreInternalEntry };
-            if (args.path === "@triad/std") return { path: stdEntry };
-            if (args.path === "@triad/std/node") return { path: stdNodeEntry };
             if (args.path.startsWith("node:")) return { path: args.path, external: true };
+            if (args.path.startsWith("@triad/")) {
+              const resolved = resolveExternalPackageEntry(args.path, rootDir, "runtime");
+              if (resolved && existsSync(resolved)) return { path: resolved };
+            }
             // External npm packages stay external per Decision 12.
             return { path: args.path, external: true };
           });

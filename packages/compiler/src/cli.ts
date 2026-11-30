@@ -36,14 +36,18 @@ import {
   type TestBackend,
 } from "./test-runner.ts";
 import {
+  SyntaxKind,
   createTsSession,
   isInsideNodeModules,
+  resolveExternalPackageEntry,
   resolveTriadCoreEntry,
   resolveTriadCoreInternalEntry,
   resolveTriadStdEntry,
   resolveTriadStdNodeEntry,
   safeRealpath,
+  type Node,
   type TsHostSession,
+  type ts,
 } from "./ts-host.ts";
 import { WasmBuildError } from "./wasm-build.ts";
 
@@ -268,6 +272,37 @@ function collectRunInputFiles(
     resolveTriadStdNodeEntry(rootDir),
   ]) {
     extraSet.add(safeRealpath(pkgPath));
+  }
+  for (const f of graphFiles) {
+    const absF = resolve(f);
+    const sf = opened.hostsByFile.get(absF)?.getSourceFile(absF);
+    if (!sf) continue;
+    const fDir = dirname(absF);
+    const addTriadSpec = (spec: string): void => {
+      if (!spec.startsWith("@triad/")) return;
+      const resolved = resolveExternalPackageEntry(spec, fDir, "runtime");
+      if (resolved) extraSet.add(safeRealpath(resolved));
+    };
+    for (const stmt of sf.statements) {
+      const specNode =
+        "moduleSpecifier" in stmt
+          ? (stmt as { readonly moduleSpecifier?: { readonly text?: unknown } }).moduleSpecifier
+          : undefined;
+      if (specNode && typeof specNode.text === "string") {
+        addTriadSpec(specNode.text);
+      }
+    }
+    const scanDyn = (n: Node): void => {
+      if (
+        n.kind === SyntaxKind.CallExpression &&
+        (n as ts.CallExpression).expression.kind === SyntaxKind.ImportKeyword &&
+        (n as ts.CallExpression).arguments[0]?.kind === SyntaxKind.StringLiteral
+      ) {
+        addTriadSpec(((n as ts.CallExpression).arguments[0] as ts.StringLiteral).text);
+      }
+      n.forEachChild(scanDyn);
+    };
+    scanDyn(sf);
   }
 
   return { graphFiles, extraInputFiles: [...extraSet].sort() };

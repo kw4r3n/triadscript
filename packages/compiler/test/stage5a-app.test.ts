@@ -208,7 +208,7 @@ export function badForge(): Fs {
         },
       }),
     );
-    for (const f of ["types.ts", "json.ts", "fake.ts", "node.d.ts", "node.ts"]) {
+    for (const f of readdirSync(stdSrcDir).filter((f) => f.endsWith(".ts"))) {
       writeFileSync(join(stdDir, "src", f), readFileSync(join(stdSrcDir, f), "utf8"));
     }
     const customStdIndex = join(stdDir, "src", "index.ts");
