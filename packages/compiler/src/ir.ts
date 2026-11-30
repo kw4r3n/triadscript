@@ -383,7 +383,6 @@ export type IrDropStmt =
 export interface IrSwitchCase {
   readonly values: readonly IrExpr[];
   readonly body: readonly IrStmt[];
-  readonly fallthrough?: boolean;
   readonly isDefault?: boolean;
 }
 
