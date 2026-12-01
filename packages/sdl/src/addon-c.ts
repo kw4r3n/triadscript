@@ -111,9 +111,12 @@ static void sync_sdl_env_locked(SDL_InitFlags flag) {
     v = triad_getenv("SDL_AUDIO_DRIVER", buf, sizeof(buf));
     if (v) SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, v, SDL_HINT_OVERRIDE);
     else SDL_ResetHint(SDL_HINT_AUDIO_DRIVER);
-    v = triad_getenv("SDL_AUDIO_DISK_OUTPUT_FILE", buf, sizeof(buf));
-    if (v) SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "SDL_AUDIO_DISK_OUTPUT_FILE", v, true);
-    else SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), "SDL_AUDIO_DISK_OUTPUT_FILE");
+    static const char *const disk_vars[] = { "SDL_AUDIO_DISK_OUTPUT_FILE", "SDL_AUDIO_DISK_TIMESCALE" };
+    for (size_t i = 0; i < sizeof(disk_vars) / sizeof(disk_vars[0]); i++) {
+      v = triad_getenv(disk_vars[i], buf, sizeof(buf));
+      if (v) SDL_SetEnvironmentVariable(SDL_GetEnvironment(), disk_vars[i], v, true);
+      else SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), disk_vars[i]);
+    }
   }
 }
 

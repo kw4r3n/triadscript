@@ -699,20 +699,27 @@ export const toneKernel = rtAudioKernel(renderTone);
     const diskOut = join(dir, "disk-audio.raw");
     const prevDriver = process.env.SDL_AUDIO_DRIVER;
     const prevFile = process.env.SDL_AUDIO_DISK_OUTPUT_FILE;
+    const prevScale = process.env.SDL_AUDIO_DISK_TIMESCALE;
     process.env.SDL_AUDIO_DRIVER = "disk";
     process.env.SDL_AUDIO_DISK_OUTPUT_FILE = diskOut;
+    process.env.SDL_AUDIO_DISK_TIMESCALE = "0.05";
 
+    let handle: SdlAudioHandle | undefined;
+    let box: ReturnType<typeof kernel.init> | undefined;
     try {
       const bundle = inst.makeTone(alloc);
       const { tx, st } = inst[CONSUME_OWNED_STRUCT_SYMBOL](bundle);
-      const box = kernel.init(st);
+      box = kernel.init(st);
       expect(box.boxPtr).not.toBe(0n);
       expect(box.renderCAddr).not.toBe(0n);
       expect(inst[ALLOC_STATS_SYMBOL]().liveAllocs).toBeGreaterThan(0);
 
       // Small bufferFrames (16) clamps safely to 64 and renders real audio frames
       const audioRes = sdl.openAudio(48000, 2, box, box.boxPtr, box.renderCAddr, 16);
-      const handle: SdlAudioHandle = mustOk(audioRes, "openAudio");
+      const audioHandle: SdlAudioHandle = mustOk(audioRes, "openAudio");
+      handle = audioHandle;
+      const openBox = box;
+      const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
       const waitForDiskLevel = async (target: number): Promise<void> => {
         for (let i = 0; i < 400; i += 1) {
@@ -738,26 +745,33 @@ export const toneKernel = rtAudioKernel(renderTone);
         throw new Error(`diskOut did not flush frame with level ${target} within 4s`);
       };
 
-      expect(sdl.resumeAudio(handle)).toEqual({ ok: true, value: undefined });
-      await waitForDiskLevel(0.25);
-      expect(tx.push(0.5)).toBe(true);
-      await waitForDiskLevel(0.5);
+      expect(sdl.resumeAudio(audioHandle)).toEqual({ ok: true, value: undefined });
+      if (process.platform === "win32") {
+        // Win32 SDL3 disk driver holds diskOut exclusively until closeAudio: verify PCM after close instead.
+        await sleep(150);
+        expect(tx.push(0.5)).toBe(true);
+        await sleep(150);
+      } else {
+        await waitForDiskLevel(0.25);
+        expect(tx.push(0.5)).toBe(true);
+        await waitForDiskLevel(0.5);
+      }
 
       // Pause then dispose box BEFORE closing audio: SDL thread must safely render silence with zero UAF
-      expect(sdl.pauseAudio(handle)).toEqual({ ok: true, value: undefined });
-      expect(sdl.resumeAudio(handle)).toEqual({ ok: true, value: undefined });
-      await new Promise((r) => setTimeout(r, 40));
-      box.dispose();
-      await new Promise((r) => setTimeout(r, 40));
+      expect(sdl.pauseAudio(audioHandle)).toEqual({ ok: true, value: undefined });
+      expect(sdl.resumeAudio(audioHandle)).toEqual({ ok: true, value: undefined });
+      await sleep(40);
+      openBox.dispose();
+      await sleep(40);
 
-      sdl.closeAudio(handle);
-      sdl.closeAudio(handle); // idempotent
+      sdl.closeAudio(audioHandle);
+      sdl.closeAudio(audioHandle); // idempotent
 
       // Post-close resume/pause return EINVAL
-      const postRes = sdl.resumeAudio(handle);
+      const postRes = sdl.resumeAudio(audioHandle);
       expect(postRes.ok).toBe(false);
       if (!postRes.ok) expect(postRes.error.code).toBe("EINVAL");
-      const postPause = sdl.pauseAudio(handle);
+      const postPause = sdl.pauseAudio(audioHandle);
       expect(postPause.ok).toBe(false);
       if (!postPause.ok) expect(postPause.error.code).toBe("EINVAL");
 
@@ -766,7 +780,7 @@ export const toneKernel = rtAudioKernel(renderTone);
       expect(inst[ALLOC_STATS_SYMBOL]().liveBytes).toBe(0);
 
       const raw = readFileSync(diskOut);
-      expect(raw.length).toBeGreaterThan(0);
+      expect(raw.length).toBeGreaterThan(1024);
       expect(raw.length % 8).toBe(0);
       const frameCount = raw.length / 8;
       let sawFirstLevel = false;
@@ -779,14 +793,21 @@ export const toneKernel = rtAudioKernel(renderTone);
         expect(Math.abs(l + r)).toBeLessThan(1e-6);
         if (Math.abs(l - 0.25) < 1e-5) sawFirstLevel = true;
         if (Math.abs(l - 0.5) < 1e-5) sawSecondLevel = true;
+        // 0.5 must only appear after the 0.25 level has been seen
+        if (sawSecondLevel) expect(sawFirstLevel).toBe(true);
       }
       expect(sawFirstLevel).toBe(true);
       expect(sawSecondLevel).toBe(true);
     } finally {
+      // Never leak SDL audio refs / the kernel box into later tests, even when an assertion above threw.
+      if (handle) sdl.closeAudio(handle);
+      box?.dispose();
       if (prevDriver === undefined) delete process.env.SDL_AUDIO_DRIVER;
       else process.env.SDL_AUDIO_DRIVER = prevDriver;
       if (prevFile === undefined) delete process.env.SDL_AUDIO_DISK_OUTPUT_FILE;
       else process.env.SDL_AUDIO_DISK_OUTPUT_FILE = prevFile;
+      if (prevScale === undefined) delete process.env.SDL_AUDIO_DISK_TIMESCALE;
+      else process.env.SDL_AUDIO_DISK_TIMESCALE = prevScale;
     }
   }, 30_000);
 

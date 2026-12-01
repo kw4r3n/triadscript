@@ -630,59 +630,69 @@ export async function main(host: HostCaps): Promise<number> {
     return 1;
   }
 
-  let sawInitialChunk = false;
-  for (let i = 0; i < 400; i += 1) {
-    const rawRes = std.fs.readBytes(outPath);
-    if (rawRes.kind === "ok" && rawRes.value.byteLength >= 8) {
-      const bytes = rawRes.value;
-      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-      const limit = bytes.byteLength - (bytes.byteLength % 8);
-      for (let off = 0; off < limit; off += 8) {
-        const l = view.getFloat32(off, true);
-        if (Math.abs(l - 0.25) < 1e-4) {
-          sawInitialChunk = true;
+  if (std.proc.env("TRIAD_AUDIO_DISK_WAIT_CLOSE") === "1") {
+    // Win32 SDL3 disk driver holds the file exclusively until close; the test verifies PCM after exit.
+    await std.clock.sleep(150);
+    if (!_tx.push(f32(0.5))) {
+      std.log.error("ring push failed");
+      return 1;
+    }
+    await std.clock.sleep(150);
+  } else {
+    let sawInitialChunk = false;
+    for (let i = 0; i < 400; i += 1) {
+      const rawRes = std.fs.readBytes(outPath);
+      if (rawRes.kind === "ok" && rawRes.value.byteLength >= 8) {
+        const bytes = rawRes.value;
+        const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        const limit = bytes.byteLength - (bytes.byteLength % 8);
+        for (let off = 0; off < limit; off += 8) {
+          const l = view.getFloat32(off, true);
+          if (Math.abs(l - 0.25) < 1e-4) {
+            sawInitialChunk = true;
+            break;
+          }
+        }
+        if (sawInitialChunk) {
           break;
         }
       }
-      if (sawInitialChunk) {
-        break;
-      }
+      await std.clock.sleep(10);
     }
-    await std.clock.sleep(10);
-  }
-  if (!sawInitialChunk) {
-    std.log.error("disk output did not reflect initial amplitude (0.25)");
-    return 1;
-  }
+    if (!sawInitialChunk) {
+      std.log.error("disk output did not reflect initial amplitude (0.25)");
+      return 1;
+    }
 
-  if (!_tx.push(f32(0.5))) {
-    std.log.error("ring push failed");
-    return 1;
-  }
+    if (!_tx.push(f32(0.5))) {
+      std.log.error("ring push failed");
+      return 1;
+    }
 
-  let sawUpdatedChunk = false;
-  for (let i = 0; i < 400; i += 1) {
-    const rawRes = std.fs.readBytes(outPath);
-    if (rawRes.kind === "ok" && rawRes.value.byteLength >= 8) {
-      const bytes = rawRes.value;
-      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-      const limit = bytes.byteLength - (bytes.byteLength % 8);
-      for (let off = 0; off < limit; off += 8) {
-        const l = view.getFloat32(off, true);
-        if (Math.abs(l - 0.5) < 1e-4) {
-          sawUpdatedChunk = true;
+    let sawUpdatedChunk = false;
+    for (let i = 0; i < 400; i += 1) {
+      const rawRes = std.fs.readBytes(outPath);
+      if (rawRes.kind === "ok" && rawRes.value.byteLength >= 8) {
+        const bytes = rawRes.value;
+        const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        const limit = bytes.byteLength - (bytes.byteLength % 8);
+        for (let off = 0; off < limit; off += 8) {
+          const l = view.getFloat32(off, true);
+          if (Math.abs(l - 0.5) < 1e-4) {
+            sawUpdatedChunk = true;
+            break;
+          }
+        }
+        if (sawUpdatedChunk) {
           break;
         }
       }
-      if (sawUpdatedChunk) {
-        break;
-      }
+      await std.clock.sleep(10);
     }
-    await std.clock.sleep(10);
-  }
-  if (!sawUpdatedChunk) {
-    std.log.error("disk output did not reflect ring update (0.5)");
-    return 1;
+    if (!sawUpdatedChunk) {
+      std.log.error("disk output did not reflect ring update (0.5)");
+      return 1;
+    }
   }
 
   const stopRes = await stream.stop();
@@ -719,6 +729,7 @@ export async function main(host: HostCaps): Promise<number> {
         SDL_AUDIO_DISK_OUTPUT_FILE: diskOut,
         SDL_AUDIO_DISK_TIMESCALE: "0.05",
         TRIAD_AUDIO_DISK_PATH: diskOut,
+        TRIAD_AUDIO_DISK_WAIT_CLOSE: process.platform === "win32" ? "1" : "0",
         TRIAD_SDL_CACHE_DIR: cacheDir,
       },
     });
