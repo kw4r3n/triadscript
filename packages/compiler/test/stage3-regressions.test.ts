@@ -2720,6 +2720,9 @@ export function testDestructAndNested(alloc: Alloc, box: { readonly v: Vec<i32> 
 int32_t h18_call(int32_t (*cb)(int32_t), int32_t x);
 int32_t h18_call_pthread(int32_t (*cb)(int32_t), int32_t x);
 void h18_run_small_stack(void (*cb)(void));
+int32_t h18_small_rc(void);
+int32_t h18_small_size(void);
+int32_t h18_small_sp_off(void);
 int32_t *h18_dummy_ptr(void);
 void h18_log_step(int32_t step);
 int32_t h18_get_steps(void);
@@ -2730,10 +2733,15 @@ void h18_reset_steps(void);
       );
       writeFileSync(
         join(dir, "h18.c"),
-        `#include "h18.h"
+        `#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+#include "h18.h"
 #include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdint.h>
+#include <unistd.h>
 static _Atomic int32_t g_steps = 0;
 static int32_t g_dummy = 0;
 int32_t *h18_dummy_ptr(void) { return &g_dummy; }
@@ -2746,27 +2754,84 @@ int32_t h18_call_pthread(int32_t (*cb)(int32_t), int32_t x) {
   if (pthread_create(&t, NULL, th_call, &a) == 0) pthread_join(t, NULL);
   return a.ret;
 }
+static uintptr_t g_small_base = 0;
+static size_t g_small_size = 0;
+static uintptr_t g_small_sp = 0;
+static int32_t g_small_rc = 0;
 static void *volatile g_stack_sink = NULL;
+static __attribute__((noinline)) void th_descend(void (*cb)(void), uintptr_t base, uintptr_t target_sp, int depth) {
+  char chunk[4096];
+  chunk[0] = 1;
+  chunk[sizeof(chunk) - 1] = 2;
+  g_stack_sink = chunk;
+  uintptr_t cur = (uintptr_t)chunk;
+  if (depth < 256 && cur > target_sp && cur > base + 8192u) {
+    th_descend(cb, base, target_sp, depth + 1);
+  } else {
+    g_small_sp = cur;
+    cb();
+  }
+  g_stack_sink = NULL;
+}
 static void *th_small(void *p) {
   void (*cb)(void) = (void (*)(void))p;
-  char pad[52 * 1024];
-  pad[0] = 1;
-  pad[sizeof(pad) - 1] = 2;
-  g_stack_sink = pad;
-  cb();
-  g_stack_sink = NULL;
+  uintptr_t base = 0;
+  size_t stack_size = 0;
+#if defined(__APPLE__)
+  pthread_t self = pthread_self();
+  void *top = pthread_get_stackaddr_np(self);
+  stack_size = pthread_get_stacksize_np(self);
+  if (top != NULL && stack_size > 0u) base = (uintptr_t)top - (uintptr_t)stack_size;
+#elif defined(__linux__)
+  pthread_attr_t attr;
+  if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+    void *addr = NULL;
+    if (pthread_attr_getstack(&attr, &addr, &stack_size) == 0 && addr != NULL) {
+      base = (uintptr_t)addr;
+    }
+    pthread_attr_destroy(&attr);
+  }
+#endif
+  g_small_base = base;
+  g_small_size = stack_size;
+  if (base != 0 && stack_size > 0u) {
+    size_t redzone = stack_size > (256u * 1024u) ? (128u * 1024u) : (stack_size / 4u);
+    size_t margin = redzone > 8192u ? 4096u : (redzone / 4u);
+    th_descend(cb, base, base + (uintptr_t)(redzone - margin), 0);
+  } else {
+    cb();
+  }
   return NULL;
 }
 void h18_run_small_stack(void (*cb)(void)) {
+  g_small_base = 0;
+  g_small_size = 0;
+  g_small_sp = 0;
+  g_small_rc = 0;
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   size_t sz = 64 * 1024;
   if (sz < (size_t)PTHREAD_STACK_MIN) sz = (size_t)PTHREAD_STACK_MIN;
-  pthread_attr_setstacksize(&attr, sz);
+  long pg = sysconf(_SC_PAGESIZE);
+  if (pg > 0) {
+    size_t p = (size_t)pg;
+    sz = (sz + p - 1u) & ~(p - 1u);
+  }
+  int rc = pthread_attr_setstacksize(&attr, sz);
+  if (rc != 0) {
+    g_small_rc = rc;
+    pthread_attr_destroy(&attr);
+    return;
+  }
   pthread_t t;
-  if (pthread_create(&t, &attr, th_small, (void *)cb) == 0) pthread_join(t, NULL);
+  rc = pthread_create(&t, &attr, th_small, (void *)cb);
+  if (rc == 0) pthread_join(t, NULL);
+  else g_small_rc = rc;
   pthread_attr_destroy(&attr);
 }
+int32_t h18_small_rc(void) { return g_small_rc; }
+int32_t h18_small_size(void) { return (int32_t)g_small_size; }
+int32_t h18_small_sp_off(void) { return (int32_t)(g_small_sp - g_small_base); }
 void h18_log_step(int32_t step) { atomic_fetch_or(&g_steps, step); }
 int32_t h18_get_steps(void) { return atomic_load(&g_steps); }
 void h18_reset_steps(void) { atomic_store(&g_steps, 0); }
@@ -2793,6 +2858,9 @@ void h18_reset_steps(void) { atomic_store(&g_steps, 0); }
   export function h18_call(ffi: Ffi, cb: Ptr<(x: i32) => i32>, x: i32): i32;
   export function h18_call_pthread(ffi: Ffi, cb: Ptr<(x: i32) => i32>, x: i32): i32;
   export function h18_run_small_stack(ffi: Ffi, cb: Ptr<() => void>): void;
+  export function h18_small_rc(ffi: Ffi): i32;
+  export function h18_small_size(ffi: Ffi): i32;
+  export function h18_small_sp_off(ffi: Ffi): i32;
   export function h18_dummy_ptr(ffi: Ffi): Ptr<i32>;
   export function h18_log_step(ffi: Ffi, step: i32): void;
   export function h18_get_steps(ffi: Ffi): i32;
@@ -2811,7 +2879,7 @@ void h18_reset_steps(void) { atomic_store(&g_steps, 0); }
       writeFileSync(
         h18Entry,
         `import { Resource, cCallRt, cfn, i32, panic, test, type Ffi, type Ptr, type Test } from "@kw4r3n/triad-core";
-import { h18_call, h18_call_pthread, h18_dummy_ptr, h18_get_steps, h18_log_step, h18_reset_steps, h18_run_small_stack } from "c:h18:h18.h";
+import { h18_call, h18_call_pthread, h18_dummy_ptr, h18_get_steps, h18_log_step, h18_reset_steps, h18_run_small_stack, h18_small_rc, h18_small_size, h18_small_sp_off } from "c:h18:h18.h";
 import { catchMsg } from "./catch.mjs";
 
 function rtBoom(x: i32): i32 { "use rt"; return x + i32(1); }
@@ -2851,6 +2919,9 @@ function callMainClobber(ffi: Ffi, x: i32): i32 {
 }
 function callPthread(ffi: Ffi, x: i32): i32 { "use owned"; "use unsafe"; return h18_call_pthread(ffi, cfn(rtOuterNestedCleanup), x); }
 function callSmallStack(ffi: Ffi): void { "use owned"; "use unsafe"; h18_run_small_stack(ffi, cfn(rtStackCheck)); }
+function smallRc(ffi: Ffi): i32 { "use owned"; "use unsafe"; return h18_small_rc(ffi); }
+function smallSize(ffi: Ffi): i32 { "use owned"; "use unsafe"; return h18_small_size(ffi); }
+function smallSpOff(ffi: Ffi): i32 { "use owned"; "use unsafe"; return h18_small_sp_off(ffi); }
 function reset(ffi: Ffi): void { "use owned"; "use unsafe"; h18_reset_steps(ffi); }
 function steps(ffi: Ffi): i32 { "use owned"; "use unsafe"; return h18_get_steps(ffi); }
 
@@ -2869,7 +2940,13 @@ test("nested cfn cleanup runs all cCalls, main cleanup never clobbers first trap
   t.traps("T001", () => { void callPthread(ffi, i32(2147483647)); });
   t.eq(steps(ffi), 3);
 
-  t.traps("T006", () => { callSmallStack(ffi); });
+  const smallMsg = catchMsg(() => { callSmallStack(ffi); });
+  if (!smallMsg.startsWith("T006:")) {
+    t.eq(
+      smallMsg + " (rc=" + String(smallRc(ffi)) + " size=" + String(smallSize(ffi)) + " spOff=" + String(smallSpOff(ffi)) + ")",
+      "T006:...",
+    );
+  }
 });
 `,
         "utf8",
