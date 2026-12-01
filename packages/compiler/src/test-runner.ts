@@ -311,10 +311,17 @@ export function collectLocalTsGraphs(
   entryFiles: readonly string[],
   session: TsHostSession,
   tsconfigPath?: string,
-): { readonly unionFiles: string[]; readonly entryGraphs: string[][] } {
-  if (entryFiles.length === 0) return { unionFiles: [], entryGraphs: [] };
+): {
+  readonly unionFiles: string[];
+  readonly entryGraphs: string[][];
+  readonly externalFiles: ReadonlySet<string>;
+} {
+  if (entryFiles.length === 0) {
+    return { unionFiles: [], entryGraphs: [], externalFiles: new Set<string>() };
+  }
   const absEntries = entryFiles.map((f) => resolve(f));
   const visitedReal = new Set<string>();
+  const externalReals = new Set<string>();
   const extNeedsTuCache = new Map<string, boolean>();
   const depsByReal = new Map<string, string[]>();
   const unionFiles: string[] = [];
@@ -334,10 +341,14 @@ export function collectLocalTsGraphs(
     deps: string[],
     nextFrontier: string[],
   ): void => {
+    const fromIsExternal = externalReals.has(safeRealpath(fromFile));
     const local = resolveLocalSpecifier(spec, fromFile, session);
     if (local) {
       if (local.kind !== "local-ts") return;
       deps.push(local.path);
+      if (fromIsExternal) {
+        externalReals.add(safeRealpath(local.path));
+      }
       if (visitedReal.has(local.path)) return;
       visitedReal.add(local.path);
       unionFiles.push(local.path);
@@ -356,6 +367,7 @@ export function collectLocalTsGraphs(
     }
     if (!needsTu) return;
     deps.push(extResolved);
+    externalReals.add(safeRealpath(extResolved));
     if (visitedReal.has(extResolved)) return;
     visitedReal.add(extResolved);
     unionFiles.push(extResolved);
@@ -393,7 +405,7 @@ export function collectLocalTsGraphs(
   }
 
   if (absEntries.length === 1) {
-    return { unionFiles, entryGraphs: [unionFiles] };
+    return { unionFiles, entryGraphs: [unionFiles], externalFiles: externalReals };
   }
 
   const entryGraphs: string[][] = absEntries.map((absEntry) => {
@@ -413,7 +425,7 @@ export function collectLocalTsGraphs(
     return ordered;
   });
 
-  return { unionFiles, entryGraphs };
+  return { unionFiles, entryGraphs, externalFiles: externalReals };
 }
 
 export function collectLocalTsGraph(

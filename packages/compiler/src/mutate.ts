@@ -1339,7 +1339,7 @@ export async function mutateFiles(
 
   try {
     // Keep all synchronous `session` access before the first `await`.
-    const { unionFiles, entryGraphs } = collectLocalTsGraphs(
+    const { unionFiles, entryGraphs, externalFiles } = collectLocalTsGraphs(
       entryFiles,
       session,
       opts?.tsconfigPath,
@@ -1362,6 +1362,7 @@ export async function mutateFiles(
     const canonicalSkip = new Set<string>();
     for (const s of opts?.skipFiles ?? []) canonicalSkip.add(safeRealpath(s));
     const seenReal = new Set<string>(canonicalSkip);
+    const realEntrySet = new Set<string>(realEntries);
 
     const entryTargetFiles = new Map<number, Set<string>>();
     const activeIndices: number[] = [];
@@ -1373,6 +1374,7 @@ export async function mutateFiles(
       if (all) {
         for (const f of eGraph) {
           const real = safeRealpath(f);
+          if (externalFiles.has(real) && !realEntrySet.has(real)) continue;
           if (!seenReal.has(real)) {
             tFiles.add(real);
             seenReal.add(real);

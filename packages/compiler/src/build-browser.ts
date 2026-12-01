@@ -751,6 +751,9 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
       };
 
       const nodePaths = collectAncestorNodeModules(rootDir);
+      // WebKit2GTK / Safari (JSC) lack Symbol.dispose / Symbol.asyncDispose; define them before any `using` runs.
+      const BROWSER_DISPOSE_POLYFILL =
+        'if(typeof Symbol.dispose!=="symbol")Object.defineProperty(Symbol,"dispose",{value:Symbol.for("Symbol.dispose"),configurable:true});if(typeof Symbol.asyncDispose!=="symbol")Object.defineProperty(Symbol,"asyncDispose",{value:Symbol.for("Symbol.asyncDispose"),configurable:true});';
       const runBrowserBundle = async (entryPoint: string, outfile: string): Promise<BuildProjectResult | undefined> => {
         try {
           await build({
@@ -759,6 +762,7 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
             format: "esm",
             platform: "browser",
             target: "es2022",
+            banner: { js: BROWSER_DISPOSE_POLYFILL },
             minifyWhitespace: true,
             legalComments: "none",
             logLevel: "silent",

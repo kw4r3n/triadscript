@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, extname, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import vm from "node:vm";
 import { describe, expect, test } from "vitest";
 import * as detmath from "@kw4r3n/triad-std/detmath";
 import { buildBrowserLibrary, buildProject, explainCode } from "../src/index.ts";
@@ -1298,4 +1299,59 @@ export async function runAudioSession(host: HostCaps): Promise<AppEvalResult> {
       if (server) server.close();
     }
   }, 60_000);
+
+  test("polyfills Symbol.dispose and Symbol.asyncDispose in browser app and worklet bundles (WebKit/Safari compat)", async () => {
+    const dir = makeTempDir("triad-5b-br-dispose-");
+    linkWorkspaceTriadPackages(dir);
+    writeStrictConfig(dir);
+
+    const entry = join(dir, "dispose_app.ts");
+    writeFileSync(
+      entry,
+      [
+        `import { OwnedStruct, f32, rtAudioKernel, type HostCaps, type Mut, type Slice, type usize as Usize } from "@kw4r3n/triad-core";`,
+        `type S = { v: f32 };`,
+        `function render(st: Mut<OwnedStruct<S>>, out: Mut<Slice<f32>>, frames: Usize): void {`,
+        `  "use rt";`,
+        `  void st;`,
+        `  void out;`,
+        `  void frames;`,
+        `}`,
+        `export const k = rtAudioKernel(render);`,
+        `export async function main(_host: HostCaps): Promise<number> {`,
+        `  await using _guard = { [Symbol.asyncDispose]: async (): Promise<void> => {} };`,
+        `  return 0;`,
+        `}`,
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const outDir = join(dir, "out");
+    const res = await buildBrowserLibrary({
+      entryFile: entry,
+      outDir,
+      target: "browser",
+      mode: "app",
+      release: true,
+      session: getSession(),
+    });
+    expect(res.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+    const appJs = readFileSync(join(outDir, "app.js"), "utf8");
+    expect(appJs.startsWith('if(typeof Symbol.dispose!=="symbol")')).toBe(true);
+    const workletJs = readFileSync(join(outDir, "triad-worklet.js"), "utf8");
+    expect(workletJs.startsWith('if(typeof Symbol.dispose!=="symbol")')).toBe(true);
+
+    // Verify the banner defines Symbol.dispose / Symbol.asyncDispose in a WebKit/Safari-like Symbol without them.
+    const bannerOnly = appJs.split("\n", 1)[0]!;
+    const FakeSymbol = Object.assign(
+      (desc?: string) => Symbol(desc),
+      { for: (k: string) => Symbol.for(k) },
+    );
+    const ctx = vm.createContext({ Symbol: FakeSymbol });
+    vm.runInContext(bannerOnly, ctx);
+    const shim = FakeSymbol as unknown as { dispose?: symbol; asyncDispose?: symbol };
+    expect(shim.dispose).toBe(Symbol.for("Symbol.dispose"));
+    expect(shim.asyncDispose).toBe(Symbol.for("Symbol.asyncDispose"));
+  }, 30_000);
 });

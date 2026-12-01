@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, test } from "vitest";
@@ -1085,4 +1085,55 @@ test("weak tests allow mutants to survive with witnesses", (t: Test) => {
     expect(finalCache.k3).toEqual({ val: 3 });
     expect(finalCache.k4).toEqual({ val: 4 });
   });
+
+  test("Item 20: mutate --all excludes external node_modules TU dependencies such as detmath", async () => {
+    const dir = makeTempDir();
+    writeStrictConfig(dir);
+    const triadScope = join(dir, "node_modules", "@kw4r3n");
+    mkdirSync(triadScope, { recursive: true });
+    symlinkSync(join(REPO_ROOT, "packages", "core"), join(triadScope, "triad-core"), "dir");
+    symlinkSync(join(REPO_ROOT, "packages", "std"), join(triadScope, "triad-std"), "dir");
+
+    const modFile = join(dir, "math_user.ts");
+    writeFileSync(
+      modFile,
+      [
+        `"use rt";`,
+        `import { f64 } from "@kw4r3n/triad-core";`,
+        `import { sin } from "@kw4r3n/triad-std/detmath";`,
+        `export function scaledSin(x: f64): f64 {`,
+        `  if (x === f64(0)) return f64(0);`,
+        `  return sin(x) * f64(2);`,
+        `}`,
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const testFile = join(dir, "math_user.test.ts");
+    writeFileSync(
+      testFile,
+      [
+        `import { f64, test, type Test } from "@kw4r3n/triad-core";`,
+        `import { scaledSin } from "./math_user.ts";`,
+        `test("scaledSin", (t: Test) => {`,
+        `  t.eq(scaledSin(f64(0)), 0);`,
+        `  t.ok(scaledSin(f64(1)) > 1.5);`,
+        `});`,
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const res = await mutateFile(testFile, {
+      all: true,
+      session: getSession(),
+      tsconfigPath: join(dir, "tsconfig.json"),
+    });
+    expect(res.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+    expect(res.mutants.length).toBeGreaterThan(0);
+    expect(res.mutants.some((m) => m.file.includes("math_user.ts"))).toBe(true);
+    expect(res.mutants.some((m) => m.file.includes("detmath"))).toBe(false);
+    expect(res.mutants.some((m) => m.file.includes("node_modules"))).toBe(false);
+  }, 45_000);
 });
