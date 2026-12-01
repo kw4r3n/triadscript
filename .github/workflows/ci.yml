@@ -71,6 +71,8 @@ jobs:
 
   windows:
     runs-on: windows-latest
+    env:
+      CC: clang
     steps:
       - uses: actions/checkout@v4
 
@@ -81,19 +83,26 @@ jobs:
           node-version: 24
           cache: pnpm
 
-      - name: Ensure Clang and wasm-ld
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-clang
+            mingw-w64-ucrt-x86_64-lld
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-sdl3
+            mingw-w64-ucrt-x86_64-zlib
+
+      - name: Configure MSYS2 UCRT64 toolchain on PATH
         shell: pwsh
         run: |
-          if (Test-Path "C:\Program Files\LLVM\bin") {
-            "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-            $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
-          }
-          if (-not (Get-Command wasm-ld -ErrorAction SilentlyContinue)) {
-            choco install llvm --no-progress
-            if (Test-Path "C:\Program Files\LLVM\bin") {
-              "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-            }
-          }
+          "C:\msys64\ucrt64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
+          clang --version
+          wasm-ld --version
+          llvm-dlltool --version
+          pkg-config --cflags --libs sdl3
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -104,7 +113,7 @@ jobs:
           pnpm run typecheck
           pnpm run typecheck:sample
 
-      - name: Run Phase 1 Windows tests (managed + wasm + std)
+      - name: Run Phase 2 Windows tests (managed + wasm + C + SDL3 + std)
         run: >
           pnpm exec vitest run
           packages/std/test/std.test.ts
@@ -113,9 +122,28 @@ jobs:
           packages/compiler/test/stage1-hardening.test.ts
           packages/compiler/test/variance-and-query.test.ts
           packages/compiler/test/probe-ts.test.ts
+          packages/compiler/test/strict-check.test.ts
           packages/compiler/test/ownership.test.ts
           packages/compiler/test/ir-lower.test.ts
+          packages/compiler/test/stage2b0.test.ts
           packages/compiler/test/review-frontend.test.ts
+          packages/compiler/test/emit-c-napi.test.ts
           packages/compiler/test/emit-c-wasm.test.ts
+          packages/compiler/test/stage2b2.test.ts
+          packages/compiler/test/stage2c-diff.test.ts
+          packages/compiler/test/stage4-a.test.ts
+          packages/compiler/test/stage5a-core.test.ts
+          packages/compiler/test/stage5a-app.test.ts
           packages/compiler/test/stage5b-std.test.ts
           packages/compiler/test/stage5b-audio.test.ts
+          packages/compiler/test/stage5b-browser-app.test.ts
+          packages/compiler/test/stage5b-detmath-tu.test.ts
+          packages/compiler/test/stage5b-websynth.test.ts
+          packages/compiler/test/stage5b2-sdl.test.ts
+          packages/compiler/test/stage5b2-audio-sdl.test.ts
+          packages/compiler/test/stage5b2-display.test.ts
+          packages/compiler/test/stage5b2-synth-pad.test.ts
+          packages/compiler/test/stage5c-lang-cleanup.test.ts
+          packages/compiler/test/stage5c2-unused-result.test.ts
+          packages/compiler/test/stage5c2-bench-smoke.test.ts
+          packages/compiler/test/cli.test.ts

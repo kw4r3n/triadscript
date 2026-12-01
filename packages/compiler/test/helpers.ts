@@ -7,6 +7,11 @@ import { afterAll, afterEach, beforeAll, expect } from "vitest";
 import { Trap } from "@kw4r3n/triad-core";
 import { main } from "../src/cli.ts";
 import { createTsSession, type TsHostSession } from "../src/index.ts";
+import {
+  ensurePrivateCacheDir,
+  ensureWindowsNodeImportLib,
+  resolveNodeIncludeDir,
+} from "../src/native.ts";
 
 export const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 export const CLI_PATH = join(REPO_ROOT, "packages/compiler/src/cli.ts");
@@ -92,13 +97,64 @@ export function findPlaywrightAndChromium():
   return { playwrightDir, executablePath };
 }
 
+export const TEST_DEFAULT_CC: string =
+  process.env.CC || (process.platform === "win32" ? "clang" : "cc");
+
 export const NAPI_SHARED_FLAGS: readonly string[] =
   process.platform === "darwin"
     ? ["-dynamiclib", "-undefined", "dynamic_lookup", "-fPIC"]
-    : ["-shared", "-fPIC"];
+    : process.platform === "win32"
+      ? ["-shared", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX"]
+      : ["-shared", "-fPIC"];
 
 export const NAPI_LINK_LIBS: readonly string[] =
-  process.platform === "darwin" ? ["-lm"] : ["-lm", "-pthread"];
+  process.platform === "darwin" ? ["-lm"] : process.platform === "win32" ? [] : ["-lm", "-pthread"];
+
+export function getTestNodeIncludeDir(): string {
+  const found = resolveNodeIncludeDir();
+  if (!found) {
+    throw new Error(`Node-API headers not found at ${resolve(process.execPath, "../../include/node")}`);
+  }
+  return found;
+}
+
+export function compileTestNodeAddon(opts: {
+  readonly srcPath: string;
+  readonly outPath: string;
+  readonly cc?: string;
+  readonly extraCflags?: readonly string[];
+  readonly extraLdflags?: readonly string[];
+  readonly cacheDir?: string;
+}): void {
+  const cc = opts.cc ?? TEST_DEFAULT_CC;
+  const winImportLibs =
+    process.platform === "win32"
+      ? [ensureWindowsNodeImportLib(opts.cacheDir ?? ensurePrivateCacheDir(), cc)]
+      : [];
+  execFileSync(
+    cc,
+    [
+      "-std=gnu11",
+      "-O2",
+      "-ffp-contract=off",
+      "-fno-fast-math",
+      ...(process.platform === "linux" ? ["-fexcess-precision=standard"] : []),
+      ...NAPI_SHARED_FLAGS,
+      "-Wall",
+      "-Wextra",
+      "-Werror",
+      `-I${getTestNodeIncludeDir()}`,
+      ...(opts.extraCflags ?? []),
+      opts.srcPath,
+      "-o",
+      opts.outPath,
+      ...(opts.extraLdflags ?? []),
+      ...winImportLibs,
+      ...NAPI_LINK_LIBS,
+    ],
+    { stdio: ["ignore", "pipe", "pipe"] },
+  );
+}
 
 export const TEST_ASAN_OPTIONS: string =
   process.platform === "darwin" ? "abort_on_error=1" : "detect_leaks=1:abort_on_error=1";
@@ -162,7 +218,12 @@ export function createTempDirFactory(defaultPrefix: string): (prefix?: string) =
   const dirs: string[] = [];
   afterEach(() => {
     while (dirs.length > 0) {
-      rmSync(dirs.pop()!, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      try {
+        rmSync(dirs.pop()!, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      } catch (e) {
+        // Loaded .node DLLs remain locked in-process on Windows until exit.
+        if (process.platform !== "win32") throw e;
+      }
     }
   });
   return (prefix = defaultPrefix) => {
@@ -190,7 +251,12 @@ export function useSharedTsSession(defaultPrefix: string): {
     session?.close();
     session = undefined;
     while (dirs.length > 0) {
-      rmSync(dirs.pop()!, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      try {
+        rmSync(dirs.pop()!, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      } catch (e) {
+        // Loaded .node DLLs remain locked in-process on Windows until exit.
+        if (process.platform !== "win32") throw e;
+      }
     }
   });
   return {

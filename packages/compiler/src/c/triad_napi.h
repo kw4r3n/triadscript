@@ -58,7 +58,7 @@ typedef struct TriadTrapBus {
 } TriadTrapBus;
 
 struct TriadNapiCtx;
-static pthread_mutex_t triad_bus_reg_mu = PTHREAD_MUTEX_INITIALIZER;
+static TriadMutex triad_bus_reg_mu = TRIAD_MUTEX_INIT;
 static TriadTrapBus *triad_active_buses = NULL;
 static _Atomic(TriadTrapBus *) triad_active_head = NULL;
 static _Thread_local TriadTrapBus *triad_tls_trap_bus = NULL;
@@ -91,20 +91,20 @@ static inline TRIAD_UNUSED TriadTrapBus *triad_trap_bus_create(void) {
   if (!bus) return NULL;
   atomic_init(&bus->refcount, 1u);
   atomic_init(&bus->state, 0u);
-  pthread_mutex_lock(&triad_bus_reg_mu);
+  triad_mutex_lock(&triad_bus_reg_mu);
   triad_bus_link_head_locked(bus);
-  pthread_mutex_unlock(&triad_bus_reg_mu);
+  triad_mutex_unlock(&triad_bus_reg_mu);
   return bus;
 }
 
 static inline TRIAD_UNUSED void triad_trap_bus_promote(TriadTrapBus *bus) {
   if (!bus) return;
-  pthread_mutex_lock(&triad_bus_reg_mu);
+  triad_mutex_lock(&triad_bus_reg_mu);
   if (bus->reg_linked && triad_active_buses != bus) {
     triad_bus_unlink_locked(bus);
     triad_bus_link_head_locked(bus);
   }
-  pthread_mutex_unlock(&triad_bus_reg_mu);
+  triad_mutex_unlock(&triad_bus_reg_mu);
 }
 
 static inline TRIAD_UNUSED void triad_trap_bus_retain(TriadTrapBus *bus) {
@@ -114,7 +114,7 @@ static inline TRIAD_UNUSED void triad_trap_bus_retain(TriadTrapBus *bus) {
 static inline TRIAD_UNUSED TriadTrapBus *triad_trap_bus_try_retain_raw(uint64_t addr) {
   if (addr == 0ULL || addr != (uint64_t)(uintptr_t)addr) return NULL;
   TriadTrapBus *target = (TriadTrapBus *)(uintptr_t)addr;
-  pthread_mutex_lock(&triad_bus_reg_mu);
+  triad_mutex_lock(&triad_bus_reg_mu);
   TriadTrapBus *found = NULL;
   for (TriadTrapBus *cur = triad_active_buses; cur != NULL; cur = cur->reg_next) {
     if (cur == target) {
@@ -128,16 +128,16 @@ static inline TRIAD_UNUSED TriadTrapBus *triad_trap_bus_try_retain_raw(uint64_t 
       break;
     }
   }
-  pthread_mutex_unlock(&triad_bus_reg_mu);
+  triad_mutex_unlock(&triad_bus_reg_mu);
   return found;
 }
 
 static inline TRIAD_UNUSED void triad_trap_bus_release(TriadTrapBus *bus) {
   if (!bus) return;
   if (atomic_fetch_sub_explicit(&bus->refcount, 1u, memory_order_acq_rel) == 1u) {
-    pthread_mutex_lock(&triad_bus_reg_mu);
+    triad_mutex_lock(&triad_bus_reg_mu);
     triad_bus_unlink_locked(bus);
-    pthread_mutex_unlock(&triad_bus_reg_mu);
+    triad_mutex_unlock(&triad_bus_reg_mu);
     if (triad_tls_trap_bus == bus) triad_tls_trap_bus = NULL;
     free(bus);
   }
@@ -166,14 +166,14 @@ static TRIAD_UNUSED void triad_publish_external_trap_ctx(const struct TriadCtx *
     triad_trap_bus_publish(bus, ctx);
     return;
   }
-  pthread_mutex_lock(&triad_bus_reg_mu);
+  triad_mutex_lock(&triad_bus_reg_mu);
   for (TriadTrapBus *cur = triad_active_buses; cur != NULL; cur = cur->reg_next) {
     if (atomic_load_explicit(&cur->refcount, memory_order_acquire) > 0u) {
       triad_trap_bus_publish(cur, ctx);
       break;
     }
   }
-  pthread_mutex_unlock(&triad_bus_reg_mu);
+  triad_mutex_unlock(&triad_bus_reg_mu);
 }
 
 #ifndef TRIAD_NUM_HANDLE_CLASSES
@@ -1025,6 +1025,8 @@ static TRIAD_UNUSED void triad_rt_box_release_state(TriadRtBoxBase *box) {
   while ((atomic_load_explicit(&box->rt_state, memory_order_acquire) & 2u) != 0u) {
 #if defined(__linux__) || defined(__APPLE__)
     sched_yield();
+#elif defined(_WIN32)
+    SwitchToThread();
 #endif
   }
   if (box->owned_allocs != 0) {
@@ -1726,11 +1728,10 @@ static napi_value triad_napi_create_instance(napi_env env, napi_callback_info in
   return inst;
 }
 
-static napi_value triad_napi_init(napi_env env, napi_value exports) {
+NAPI_MODULE_INIT() {
   napi_property_descriptor desc[] = {
     { "createInstance", NULL, triad_napi_create_instance, NULL, NULL, NULL, napi_default, NULL },
   };
   napi_define_properties(env, exports, 1u, desc);
   return exports;
 }
-NAPI_MODULE(NODE_GYP_MODULE_NAME, triad_napi_init)

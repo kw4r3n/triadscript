@@ -221,12 +221,13 @@ export function loadCachedByPath<T>(params: {
   }
 }
 
-/** `$CC` (default `cc`) as a command and its leading arguments, so `CC="ccache cc"`, `CC="cc -m64"`, and paths with spaces work. */
+/** `$CC` (default `cc`, or `clang` on Windows) as a command and its leading arguments, so `CC="ccache cc"`, `CC="cc -m64"`, and paths with spaces work. */
 export function ccCommand(): readonly [string, readonly string[]] {
+  const defaultCc = process.platform === "win32" ? "clang" : "cc";
   const res = resolveToolCommand(
-    process.env.CC || "cc",
+    process.env.CC || defaultCc,
     false,
-    "cc",
+    defaultCc,
     "",
     (kind, msg) => new NativeBuildError(kind, msg),
   );

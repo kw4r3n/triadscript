@@ -543,7 +543,9 @@ export async function main(host: HostCaps): Promise<number> {
     expect(built.diagnostics).toEqual([]);
     const appPath = join(outDir, "app.js");
     expect(readFileSync(appPath, "utf8").startsWith("#!/usr/bin/env node\n")).toBe(true);
-    expect((statSync(appPath).mode & 0o111) !== 0).toBe(true);
+    if (process.platform !== "win32") {
+      expect((statSync(appPath).mode & 0o111) !== 0).toBe(true);
+    }
 
     // Copy dist-c to a completely isolated directory with NO ancestor node_modules to verify zero node_modules dependency!
     const isolatedRoot = makeTempDir("triad-no-nm-");
@@ -551,22 +553,38 @@ export async function main(host: HostCaps): Promise<number> {
     cpSync(outDir, isoDist, { recursive: true });
     const isoApp = join(isoDist, "app.js");
 
-    // 1. Direct shebang execution via symlink & args
-    const symApp = join(isolatedRoot, "cli-link");
-    symlinkSync(isoApp, symApp);
-    const okExec = spawnSync(symApp, ["hello", "--flag"], {
-      cwd: isolatedRoot,
-      encoding: "utf8",
-    });
-    expect(okExec.status).toBe(0);
-    expect(okExec.stderr).toBe("");
-    expect(JSON.parse(okExec.stdout.trim())).toEqual({
-      args: ["hello", "--flag"],
-      doubled: 22,
-      bytes: [1, 2, 3],
-      got: 42,
-      hasFfi: true,
-    });
+    // 1. Direct shebang execution via symlink & args (POSIX) / node invocation (cross-platform)
+    if (process.platform !== "win32") {
+      const symApp = join(isolatedRoot, "cli-link");
+      symlinkSync(isoApp, symApp);
+      const okExec = spawnSync(symApp, ["hello", "--flag"], {
+        cwd: isolatedRoot,
+        encoding: "utf8",
+      });
+      expect(okExec.status).toBe(0);
+      expect(okExec.stderr).toBe("");
+      expect(JSON.parse(okExec.stdout.trim())).toEqual({
+        args: ["hello", "--flag"],
+        doubled: 22,
+        bytes: [1, 2, 3],
+        got: 42,
+        hasFfi: true,
+      });
+    } else {
+      const okExec = spawnSync(process.execPath, [isoApp, "hello", "--flag"], {
+        cwd: isolatedRoot,
+        encoding: "utf8",
+      });
+      expect(okExec.status).toBe(0);
+      expect(okExec.stderr).toBe("");
+      expect(JSON.parse(okExec.stdout.trim())).toEqual({
+        args: ["hello", "--flag"],
+        doubled: 22,
+        bytes: [1, 2, 3],
+        got: 42,
+        hasFfi: true,
+      });
+    }
 
     // 2. Numeric exitCode return
     const code7Exec = spawnSync(process.execPath, [isoApp, "code7"], {

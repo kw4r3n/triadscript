@@ -849,6 +849,10 @@ export function inc(x: i32): i32 {
 #include <string.h>
 
 #define TRIAD_UNUSED __attribute__((unused))
+typedef pthread_mutex_t TriadMutex;
+#define TRIAD_MUTEX_INIT PTHREAD_MUTEX_INITIALIZER
+#define triad_mutex_lock(m) pthread_mutex_lock((m))
+#define triad_mutex_unlock(m) pthread_mutex_unlock((m))
 typedef void *napi_env;
 typedef void *napi_ref;
 typedef struct TriadCtx {
@@ -1825,6 +1829,10 @@ test("dispose and Symbol.dispose idempotency match across C and Wasm, render aft
 #include <string.h>
 
 #define TRIAD_UNUSED __attribute__((unused))
+typedef pthread_mutex_t TriadMutex;
+#define TRIAD_MUTEX_INIT PTHREAD_MUTEX_INITIALIZER
+#define triad_mutex_lock(m) pthread_mutex_lock((m))
+#define triad_mutex_unlock(m) pthread_mutex_unlock((m))
 typedef void *napi_env;
 typedef void *napi_ref;
 typedef struct TriadCtx {
@@ -3294,6 +3302,8 @@ console.log("EXPOSE_GC_RTBOX_OK");
         "-Wl,-framework,Cocoa",
         "-Wl,-weak_framework,AudioToolbox",
         "/opt/homebrew/lib/libSDL3.dylib",
+        "C:/msys64/ucrt64/lib/libSDL3.dll.a",
+        "C:\\libs\\foo.lib",
         "-Wl,-rpath,@loader_path/../lib",
         "-Xlinker",
         "-rpath",
@@ -3313,6 +3323,7 @@ console.log("EXPOSE_GC_RTBOX_OK");
         "-F",
         "@/tmp/resp",
         "-Wl,-framework,Bad,--plugin,x",
+        "-Wl,-T,evil.lds",
         "-Xlinker",
         "-rpath",
         "-Xlinker",
@@ -3329,6 +3340,8 @@ console.log("EXPOSE_GC_RTBOX_OK");
       "-Wl,-framework,Cocoa",
       "-Wl,-weak_framework,AudioToolbox",
       "/opt/homebrew/lib/libSDL3.dylib",
+      "C:/msys64/ucrt64/lib/libSDL3.dll.a",
+      "C:\\libs\\foo.lib",
       "-Wl,-rpath,@loader_path/../lib",
       "-Xlinker",
       "-rpath",

@@ -25,8 +25,9 @@ import {
   runTestFile,
 } from "../src/index.ts";
 import {
-  NAPI_SHARED_FLAGS,
   REPO_ROOT as ROOT,
+  TEST_DEFAULT_CC,
+  compileTestNodeAddon,
   expectTrapCode,
   hasClang,
   resolveTestWasmTools,
@@ -40,37 +41,14 @@ const checkFile: typeof rawCheckFile = (file, opts) =>
 
 const TSC_BIN = join(ROOT, "node_modules/typescript/bin/tsc");
 
-function compileNapiBytesAddon(dir: string, name: string, file: string, compiler = process.env.CC || "cc") {
+function compileNapiBytesAddon(dir: string, name: string, file: string, compiler = TEST_DEFAULT_CC) {
   const { diagnostics, ir } = lowerFileToIr(file);
   expect(diagnostics).toEqual([]);
-  const inc = resolve(process.execPath, "../../include/node");
-  if (!existsSync(join(inc, "node_api.h"))) {
-    throw new Error(`Node-API headers not found at ${inc}`);
-  }
   const cSrc = emitNodeAddonC(ir!);
   const srcPath = join(dir, `${name}.c`);
   const outPath = join(dir, `${name}.node`);
   writeFileSync(srcPath, cSrc);
-  execFileSync(
-    compiler,
-    [
-      "-std=gnu11",
-      "-O2",
-      "-ffp-contract=off",
-      "-fno-fast-math",
-      ...(process.platform === "darwin" ? [] : ["-fexcess-precision=standard"]),
-      ...NAPI_SHARED_FLAGS,
-      "-Wall",
-      "-Wextra",
-      "-Werror",
-      `-I${inc}`,
-      srcPath,
-      "-o",
-      outPath,
-      "-lm",
-    ],
-    { stdio: ["ignore", "pipe", "pipe"] },
-  );
+  compileTestNodeAddon({ srcPath, outPath, cc: compiler });
   const mod = { exports: {} as { createInstance(opts?: { trap?: typeof trap }): Record<string, (...args: unknown[]) => unknown> } };
   process.dlopen(mod, outPath);
   return { cSrc, addon: mod.exports };

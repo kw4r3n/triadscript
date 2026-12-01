@@ -13,8 +13,8 @@ TriadScript の OS 対応は、既存の Linux 向け健全性・非サンドボ
   - **macOS (`darwin`, arm64 / x64) フル対応**: Node-API C バックエンド、`wasm32` ビルド（Homebrew LLVM 自動探索）、`headercheck`（LP64 の `long`/`unsigned long` 互換）、`@kw4r3n/triad-sdl`（`-dynamiclib -undefined dynamic_lookup` と `-framework`/`-F`/`.dylib` リンカフラグ許可）、`triad_core.h`/`triad_napi.h` の `__APPLE__` 分岐。
   - **Windows (`win32`, x64) 基盤対応**: `managed` 層・`wasm` バックエンド・`scripts/build-packages.mjs`・キャッシュディレクトリ（`%LOCALAPPDATA%` + POSIX `0o700`/`getuid` 検査の OS ガード）・`splitShellFlags`（Windows `\` パス保持）・POSIX 絶対パス判定の `isAbsolute` 化。
   - **GitHub Actions CI (`.github/workflows/ci.yml`)**: `ubuntu-latest` / `macos-latest` / `windows-latest` の 3 OS マトリクスを構築し、実機を持たない環境でも回帰を継続検証する。
-- **Phase 2（Windows ネイティブ C / SDL3 対応）**:
-  - **Plan B（採用予定）**: **Clang/LLVM（MSYS2 UCRT64 または llvm-mingw）必須・MSVC 非対応**。
+- **Phase 2（Windows ネイティブ C / SDL3 対応 — 実装済み）**:
+  - **Plan B（採用・実装済み）**: **Clang/LLVM（MSYS2 UCRT64 または llvm-mingw）必須・MSVC 非対応**。`node-api-headers` + `llvm-dlltool` による PE インポートライブラリ生成と `_WIN32` シムを実装。
   - **Plan C（MSVC `cl.exe` 対応）**: 将来選択肢として設計は用意するが **非推奨** とする。
 
 ---
@@ -45,16 +45,16 @@ TriadScript の OS 対応は、既存の Linux 向け健全性・非サンドボ
 
 ## 3. Phase 2: Windows ネイティブ C / SDL3 対応（Plan B vs Plan C）
 
-### 3.1 Plan B（採用予定: Clang/LLVM + `node-api-headers` + `_WIN32` シム）
+### 3.1 Plan B（実装済み: Clang/LLVM + `node-api-headers` + `_WIN32` シム）
 1. **コンパイラ要件**:
-   - **Clang/LLVM（MSYS2 UCRT64 または llvm-mingw）必須**。`headercheck.ts` が使う `__builtin_types_compatible_p` / `__typeof__` / `__builtin_constant_p` と `emit-c-types.ts` が使う `__builtin_*_overflow`、さらに `--target=wasm32` を単一の LLVM ツールチェーンで満たせる。
+   - **Clang/LLVM（MSYS2 UCRT64 または llvm-mingw）必須**（Windows 上の既定 C コンパイラは `clang`）。`headercheck.ts` が使う `__builtin_types_compatible_p` / `__typeof__` / `__builtin_constant_p` と `emit-c-types.ts` が使う `__builtin_*_overflow`、さらに `--target=wasm32` を単一の LLVM ツールチェーンで満たす。
 2. **Node-API ヘッダ＆インポートライブラリ**:
-   - Windows 公式 Node.js 配布物には `node_api.h` や `node.lib` が同梱されず、PE `.node`（DLL）は macOS の `-undefined dynamic_lookup` のような未解決シンボル遅延解決もできない。
-   - `node-api-headers`（`node_api.h` + `def/node_api.def` 同梱）から `llvm-dlltool` 等でキャッシュ内に `libnode.a` を生成してリンクする構成をとる。
+   - `@kw4r3n/triad-compiler` に `node-api-headers` を同梱し（`@kw4r3n/triad-sdl` は `node-api-embed.ts` をフォールバック内蔵して無依存を維持）、`llvm-dlltool`（または `dlltool`）でキャッシュ内に `node-api-<arch>-<hash>.a` を生成・キャッシュして `node.exe` へリンクする。
 3. **`_WIN32` C ランタイム最小シム**:
-   - `triad_core.h` / `triad_napi.h` / `packages/sdl/src/addon-c.ts` の `pthread_mutex_t`・`sched_yield`・スタック上限取得に `#ifdef _WIN32` 分岐（`SRWLOCK` / `SwitchToThread()` / `GetCurrentThreadStackLimits()`、または winpthreads）を追加する。
-4. **Windows LLP64 ABI の注意**:
-   - Windows 64-bit（LLP64）では `sizeof(long) == 4` となるため、`zlib.h` の `uLong` のような `long` 依存の `*.c.d.ts` は `u32` と `u64` で Linux/macOS（LP64）と ABI が異なる。`sizeof(long) == 8` ガードにより誤って `u64` として通ることは Phase 1 時点で防がれる。
+   - `triad_core.h` / `triad_napi.h` / `packages/sdl/src/addon-c.ts` に `SRWLOCK`、`SwitchToThread()`、`GetCurrentThreadStackLimits()`、`NAPI_MODULE_INIT()` による `#ifdef _WIN32` 分岐を実装済み。
+4. **Windows LLP64 ABI とテスト範囲**:
+   - Windows 64-bit（LLP64）では `sizeof(long) == 4` となるため、`zlib.h` の `uLong` のような `long` 依存の `*.c.d.ts` は `u32` と `u64` で Linux/macOS（LP64）と ABI が異なる。`sizeof(long) == 8` ガードにより誤って `u64` として通ることを防ぐ。
+   - Windows CI（`msys2/setup-msys2@v2` UCRT64: `clang` / `lld` / `pkgconf` / `SDL3` / `zlib`）で `managed` / `wasm` / ネイティブ `c` / SDL3 / Audio / Display / `synth-pad` / CLI の 31 テストファイルを継続検証する。
 
 ### 3.2 Plan C（MSVC `cl.exe` 対応 — 用意するが非推奨）
 将来どうしても MSVC 環境が必要になった場合の設計方針（現状は実装しない）：

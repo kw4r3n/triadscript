@@ -8,7 +8,25 @@ export const SDL_ADDON_C_SOURCE = String.raw`#if defined(__linux__) && !defined(
 #include <node_api.h>
 #include <SDL3/SDL.h>
 #include <math.h>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+typedef SRWLOCK TriadSdlMutex;
+#define TRIAD_SDL_MUTEX_INIT SRWLOCK_INIT
+#define triad_sdl_lock(m) AcquireSRWLockExclusive((m))
+#define triad_sdl_unlock(m) ReleaseSRWLockExclusive((m))
+#else
 #include <pthread.h>
+typedef pthread_mutex_t TriadSdlMutex;
+#define TRIAD_SDL_MUTEX_INIT PTHREAD_MUTEX_INITIALIZER
+#define triad_sdl_lock(m) pthread_mutex_lock((m))
+#define triad_sdl_unlock(m) pthread_mutex_unlock((m))
+#endif
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -58,7 +76,7 @@ typedef struct TriadSdlWindow {
   uint32_t ev_len;
 } TriadSdlWindow;
 
-static pthread_mutex_t g_sdl_mu = PTHREAD_MUTEX_INITIALIZER;
+static TriadSdlMutex g_sdl_mu = TRIAD_SDL_MUTEX_INIT;
 static uint32_t g_audio_refs = 0u;
 static uint32_t g_video_refs = 0u;
 static TriadSdlAudio *g_audio_head = NULL;
@@ -217,7 +235,7 @@ static void close_audio_internal(napi_env env, TriadSdlAudio *a) {
     return;
   }
 
-  pthread_mutex_lock(&g_sdl_mu);
+  triad_sdl_lock(&g_sdl_mu);
   TriadSdlAudio **cur = &g_audio_head;
   while (*cur) {
     if (*cur == a) {
@@ -229,7 +247,7 @@ static void close_audio_internal(napi_env env, TriadSdlAudio *a) {
   }
   SDL_AudioStream *stream = a->stream;
   a->stream = NULL;
-  pthread_mutex_unlock(&g_sdl_mu);
+  triad_sdl_unlock(&g_sdl_mu);
 
   /* Join the SDL audio callback thread synchronously BEFORE releasing box_ref. */
   if (stream) {
@@ -245,9 +263,9 @@ static void close_audio_internal(napi_env env, TriadSdlAudio *a) {
   free(a->scratch);
   a->scratch = NULL;
 
-  pthread_mutex_lock(&g_sdl_mu);
+  triad_sdl_lock(&g_sdl_mu);
   subsys_quit_locked(SDL_INIT_AUDIO, &g_audio_refs);
-  pthread_mutex_unlock(&g_sdl_mu);
+  triad_sdl_unlock(&g_sdl_mu);
 }
 
 static void fin_audio(napi_env env, void *data, void *hint) {
@@ -267,7 +285,7 @@ static void close_window_internal(TriadSdlWindow *w) {
     return;
   }
 
-  pthread_mutex_lock(&g_sdl_mu);
+  triad_sdl_lock(&g_sdl_mu);
   TriadSdlWindow **cur = &g_win_head;
   while (*cur) {
     if (*cur == w) {
@@ -283,15 +301,15 @@ static void close_window_internal(TriadSdlWindow *w) {
   w->tex = NULL;
   w->ren = NULL;
   w->win = NULL;
-  pthread_mutex_unlock(&g_sdl_mu);
+  triad_sdl_unlock(&g_sdl_mu);
 
   if (tex) SDL_DestroyTexture(tex);
   if (ren) SDL_DestroyRenderer(ren);
   if (win) SDL_DestroyWindow(win);
 
-  pthread_mutex_lock(&g_sdl_mu);
+  triad_sdl_lock(&g_sdl_mu);
   subsys_quit_locked(SDL_INIT_VIDEO, &g_video_refs);
-  pthread_mutex_unlock(&g_sdl_mu);
+  triad_sdl_unlock(&g_sdl_mu);
 }
 
 static void fin_window(napi_env env, void *data, void *hint) {
@@ -321,27 +339,27 @@ static void sdl_env_cleanup(void *arg) {
   napi_env env = st->env;
   for (;;) {
     TriadSdlAudio *target = NULL;
-    pthread_mutex_lock(&g_sdl_mu);
+    triad_sdl_lock(&g_sdl_mu);
     for (TriadSdlAudio *p = g_audio_head; p; p = p->next) {
       if (p->env == env) {
         target = p;
         break;
       }
     }
-    pthread_mutex_unlock(&g_sdl_mu);
+    triad_sdl_unlock(&g_sdl_mu);
     if (!target) break;
     close_audio_internal(env, target);
   }
   for (;;) {
     TriadSdlWindow *target = NULL;
-    pthread_mutex_lock(&g_sdl_mu);
+    triad_sdl_lock(&g_sdl_mu);
     for (TriadSdlWindow *p = g_win_head; p; p = p->next) {
       if (p->env == env) {
         target = p;
         break;
       }
     }
-    pthread_mutex_unlock(&g_sdl_mu);
+    triad_sdl_unlock(&g_sdl_mu);
     if (!target) break;
     close_window_internal(target);
   }
@@ -455,11 +473,11 @@ static napi_value n_open_audio(napi_env env, napi_callback_info info) {
   }
 
   char err_msg[256];
-  pthread_mutex_lock(&g_sdl_mu);
+  triad_sdl_lock(&g_sdl_mu);
   bool audio_ok = subsys_init_locked(
     SDL_INIT_AUDIO, &g_audio_refs, "SDL_InitSubSystem(SDL_INIT_AUDIO) failed", err_msg, sizeof(err_msg)
   );
-  pthread_mutex_unlock(&g_sdl_mu);
+  triad_sdl_unlock(&g_sdl_mu);
   if (!audio_ok) {
     napi_delete_reference(env, a->box_ref);
     free(a->scratch);
@@ -492,17 +510,17 @@ static napi_value n_open_audio(napi_env env, napi_callback_info info) {
     goto fail_audio_subsys;
   }
 
-  pthread_mutex_lock(&g_sdl_mu);
+  triad_sdl_lock(&g_sdl_mu);
   a->next = g_audio_head;
   g_audio_head = a;
-  pthread_mutex_unlock(&g_sdl_mu);
+  triad_sdl_unlock(&g_sdl_mu);
 
   return make_ok_result(env, ext);
 
 fail_audio_subsys:
-  pthread_mutex_lock(&g_sdl_mu);
+  triad_sdl_lock(&g_sdl_mu);
   subsys_quit_locked(SDL_INIT_AUDIO, &g_audio_refs);
-  pthread_mutex_unlock(&g_sdl_mu);
+  triad_sdl_unlock(&g_sdl_mu);
   napi_delete_reference(env, a->box_ref);
   free(a->scratch);
   free(a);
@@ -580,11 +598,11 @@ static napi_value n_open_window(napi_env env, napi_callback_info info) {
   }
 
   char err_msg[256];
-  pthread_mutex_lock(&g_sdl_mu);
+  triad_sdl_lock(&g_sdl_mu);
   bool video_ok = subsys_init_locked(
     SDL_INIT_VIDEO, &g_video_refs, "SDL_InitSubSystem(SDL_INIT_VIDEO) failed", err_msg, sizeof(err_msg)
   );
-  pthread_mutex_unlock(&g_sdl_mu);
+  triad_sdl_unlock(&g_sdl_mu);
   if (!video_ok) {
     free(title);
     return make_err_result(env, "EIO", err_msg);
@@ -623,19 +641,19 @@ static napi_value n_open_window(napi_env env, napi_callback_info info) {
     goto fail_video_subsys;
   }
 
-  pthread_mutex_lock(&g_sdl_mu);
+  triad_sdl_lock(&g_sdl_mu);
   ws->next = g_win_head;
   g_win_head = ws;
-  pthread_mutex_unlock(&g_sdl_mu);
+  triad_sdl_unlock(&g_sdl_mu);
 
   return make_ok_result(env, ext);
 
 fail_video_subsys:
   if (ren) SDL_DestroyRenderer(ren);
   if (win) SDL_DestroyWindow(win);
-  pthread_mutex_lock(&g_sdl_mu);
+  triad_sdl_lock(&g_sdl_mu);
   subsys_quit_locked(SDL_INIT_VIDEO, &g_video_refs);
-  pthread_mutex_unlock(&g_sdl_mu);
+  triad_sdl_unlock(&g_sdl_mu);
   free(ws);
   return make_err_result(env, err_code, err_msg);
 }
@@ -921,7 +939,7 @@ static napi_value n_poll_events(napi_env env, napi_callback_info info) {
   uint32_t drained_len = 0u;
   SDL_WindowID target_win_id = 0u;
 
-  pthread_mutex_lock(&g_sdl_mu);
+  triad_sdl_lock(&g_sdl_mu);
   if (atomic_load_explicit(&w->closed, memory_order_acquire) == 0 && w->ren != NULL) {
     target_win_id = w->win_id;
     pump_events_locked();
@@ -931,7 +949,7 @@ static napi_value n_poll_events(napi_env env, napi_callback_info info) {
       w->ev_len--;
     }
   }
-  pthread_mutex_unlock(&g_sdl_mu);
+  triad_sdl_unlock(&g_sdl_mu);
 
   uint32_t out_idx = 0u;
   for (uint32_t i = 0u; i < drained_len; i++) {

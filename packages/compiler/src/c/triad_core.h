@@ -11,8 +11,24 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
-#if defined(__linux__) || defined(__unix__) || defined(__APPLE__)
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+typedef SRWLOCK TriadMutex;
+#define TRIAD_MUTEX_INIT SRWLOCK_INIT
+#define triad_mutex_lock(m) AcquireSRWLockExclusive((m))
+#define triad_mutex_unlock(m) ReleaseSRWLockExclusive((m))
+#elif defined(__linux__) || defined(__unix__) || defined(__APPLE__)
 #include <pthread.h>
+typedef pthread_mutex_t TriadMutex;
+#define TRIAD_MUTEX_INIT PTHREAD_MUTEX_INITIALIZER
+#define triad_mutex_lock(m) pthread_mutex_lock((m))
+#define triad_mutex_unlock(m) pthread_mutex_unlock((m))
 #endif
 /* @TRIAD_C_INCLUDES@ */
 #ifndef triad_malloc
@@ -168,7 +184,7 @@ static inline TRIAD_UNUSED void triad_ctx_init(TriadCtx *ctx) {
 #endif
 }
 
-#if (defined(__linux__) || defined(__APPLE__)) && !defined(TRIAD_FREESTANDING)
+#if (defined(__linux__) || defined(__APPLE__) || defined(_WIN32)) && !defined(TRIAD_FREESTANDING)
 static _Thread_local bool triad_tls_stack_inited = false;
 static _Thread_local uintptr_t triad_tls_stack_base = 0u;
 static _Thread_local uintptr_t triad_tls_stack_limit = 0u;
@@ -212,6 +228,21 @@ static inline TRIAD_UNUSED void triad_ctx_init_stack_limit(TriadCtx *ctx) {
       size_t redzone = stack_size > (256u * 1024u) ? (128u * 1024u) : (stack_size / 4u);
       triad_tls_stack_base = base;
       triad_tls_stack_limit = base + (uintptr_t)redzone;
+    }
+    triad_tls_stack_inited = true;
+  }
+  ctx->stack_base = triad_tls_stack_base;
+  ctx->stack_limit = triad_tls_stack_limit;
+#elif defined(_WIN32) && !defined(TRIAD_FREESTANDING)
+  if (!triad_tls_stack_inited) {
+    ULONG_PTR low = 0u;
+    ULONG_PTR high = 0u;
+    GetCurrentThreadStackLimits(&low, &high);
+    if (high > low) {
+      size_t stack_size = (size_t)(high - low);
+      size_t redzone = stack_size > (256u * 1024u) ? (128u * 1024u) : (stack_size / 4u);
+      triad_tls_stack_base = (uintptr_t)low;
+      triad_tls_stack_limit = (uintptr_t)low + (uintptr_t)redzone;
     }
     triad_tls_stack_inited = true;
   }
@@ -467,7 +498,7 @@ typedef struct TriadRing {
   struct TriadRing *reg_next;
   bool reg_linked;
 } TriadRing;
-static pthread_mutex_t triad_ring_reg_mu = PTHREAD_MUTEX_INITIALIZER;
+static TriadMutex triad_ring_reg_mu = TRIAD_MUTEX_INIT;
 static TriadRing *triad_active_rings = NULL;
 static inline void triad_ring_link_locked(TriadRing *r) {
   if (r->reg_linked) return;
@@ -523,17 +554,17 @@ static TRIAD_UNUSED TriadRing *triad_ring_create_raw(TriadCtx *ctx, uint32_t cap
   r->reg_prev = NULL;
   r->reg_next = NULL;
   r->reg_linked = false;
-  pthread_mutex_lock(&triad_ring_reg_mu);
+  triad_mutex_lock(&triad_ring_reg_mu);
   triad_ring_link_locked(r);
-  pthread_mutex_unlock(&triad_ring_reg_mu);
+  triad_mutex_unlock(&triad_ring_reg_mu);
   triad_ctx_on_alloc(ctx, triad_ring_tag(r, true), triad_ring_half_bytes(body, true), file, line, col);
   triad_ctx_on_alloc(ctx, triad_ring_tag(r, false), triad_ring_half_bytes(body, false), file, line, col);
   return r;
 }
 static TRIAD_UNUSED void triad_ring_free_final(TriadRing *r) {
-  pthread_mutex_lock(&triad_ring_reg_mu);
+  triad_mutex_lock(&triad_ring_reg_mu);
   triad_ring_unlink_locked(r);
-  pthread_mutex_unlock(&triad_ring_reg_mu);
+  triad_mutex_unlock(&triad_ring_reg_mu);
   triad_free(r->raw_base);
 }
 static TRIAD_UNUSED void triad_ring_drop_raw(TriadCtx *ctx, TriadRing *r, bool is_tx) {
@@ -558,7 +589,7 @@ static TRIAD_UNUSED TriadRing *triad_ring_take_packed_bit(uint64_t addr, bool is
   if (addr == 0ULL || addr != (uint64_t)(uintptr_t)addr) return NULL;
   TriadRing *target = (TriadRing *)(uintptr_t)addr;
   uint32_t bit = is_tx ? 1u : 2u;
-  pthread_mutex_lock(&triad_ring_reg_mu);
+  triad_mutex_lock(&triad_ring_reg_mu);
   TriadRing *found = NULL;
   for (TriadRing *cur = triad_active_rings; cur != NULL; cur = cur->reg_next) {
     if (cur == target) {
@@ -574,7 +605,7 @@ static TRIAD_UNUSED TriadRing *triad_ring_take_packed_bit(uint64_t addr, bool is
       break;
     }
   }
-  pthread_mutex_unlock(&triad_ring_reg_mu);
+  triad_mutex_unlock(&triad_ring_reg_mu);
   return found;
 }
 static TRIAD_UNUSED TriadRing *triad_ring_claim_packed_raw(uint64_t addr, bool is_tx, uint32_t expected_elem_size) {

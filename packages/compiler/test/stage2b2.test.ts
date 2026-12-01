@@ -10,6 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { describe, expect, test } from "vitest";
 import { trap } from "@kw4r3n/triad-core";
 import {
@@ -31,6 +32,7 @@ import { safeRealpath } from "../src/ts-host.ts";
 import { assertCachedBuilderContract } from "./backend-shared.ts";
 import {
   CLI_PATH,
+  TEST_DEFAULT_CC,
   createTempDirFactory,
   expectBuildError,
   hasClang,
@@ -76,7 +78,7 @@ export function add(a: i32, b: i32): i32 {
       },
       workerCode: `
         import { parentPort, workerData } from "node:worker_threads";
-        import { buildAndLoadNativeAddon } from ${JSON.stringify(nativeModPath)};
+        import { buildAndLoadNativeAddon } from ${JSON.stringify(pathToFileURL(nativeModPath).href)};
         const res = buildAndLoadNativeAddon(workerData.cSrc, { cacheDir: workerData.cacheDir });
         const inst = res.addon.createInstance();
         parentPort.postMessage({ val: inst.add(19, 23), hash: res.hash });
@@ -85,8 +87,8 @@ export function add(a: i32, b: i32): i32 {
       expectedWorkerVal: 42,
     });
 
-    // Multi-token CC string (e.g. `cc -O1`) splits cleanly and uses a distinct cache key.
-    const altCc = buildNativeAddon(cSrc, { cacheDir, cc: "cc -O1" });
+    // Multi-token CC string (e.g. `cc -O1` / `clang -O1`) splits cleanly and uses a distinct cache key.
+    const altCc = buildNativeAddon(cSrc, { cacheDir, cc: `${TEST_DEFAULT_CC} -O1` });
     expect(altCc.cached).toBe(false);
     expect(altCc.hash).not.toBe(firstHash);
   }, 30_000);
@@ -95,9 +97,9 @@ export function add(a: i32, b: i32): i32 {
     const dir = makeTempDir("triad-native-err-");
     const cacheDir = join(dir, "cache");
 
-    // 1. Unsupported platform (Windows Phase 1) -> toolchain (exit 2)
+    // 1. Unsupported platform -> toolchain (exit 2)
     expectNativeError(
-      () => buildNativeAddon("int x;", { platform: "win32", cacheDir }),
+      () => buildNativeAddon("int x;", { platform: "freebsd", cacheDir }),
       "toolchain",
     );
 
@@ -112,9 +114,11 @@ export function add(a: i32, b: i32): i32 {
       () => buildNativeAddon("int x;", { cc: join(dir, "missing-cc"), cacheDir }),
       "toolchain",
     );
-    const nonExec = join(dir, "not-exec-cc");
-    writeFileSync(nonExec, "#!/bin/sh\nexit 0\n", { mode: 0o600 });
-    expectNativeError(() => buildNativeAddon("int x;", { cc: nonExec, cacheDir }), "toolchain");
+    if (process.platform !== "win32") {
+      const nonExec = join(dir, "not-exec-cc");
+      writeFileSync(nonExec, "#!/bin/sh\nexit 0\n", { mode: 0o600 });
+      expectNativeError(() => buildNativeAddon("int x;", { cc: nonExec, cacheDir }), "toolchain");
+    }
     expectNativeError(() => buildNativeAddon("int x;", { cc: "   ", cacheDir }), "toolchain");
 
     // 4. Real compiler failing on broken generated C -> compile (exit 70), leaving no `.tmp*` files
@@ -239,7 +243,7 @@ describe("Stage 2B-2: emitManagedJs bridge, sourcemap preservation, scanNode ski
         join(dir, "__triad_native.mjs"),
         [
           'import { createRequire } from "node:module";',
-          `import { trap } from ${JSON.stringify(join(ROOT, "packages/core/src/index.ts"))};`,
+          `import { trap } from ${JSON.stringify(pathToFileURL(join(ROOT, "packages/core/src/index.ts")).href)};`,
           `const __addon = createRequire(import.meta.url)(${JSON.stringify(built.path)});`,
           "export const inst = __addon.createInstance({ trap });",
           "export const checkSliceOverlap = inst.triad_check_slice_overlap;",
@@ -680,13 +684,13 @@ test("pure managed works without cc", (t: Test) => {
 `,
     );
 
-    // 1. Direct runTestFile with invalid CC, non-Linux platform, and missing headers -> succeeds!
+    // 1. Direct runTestFile with invalid CC, unsupported platform, and missing headers -> succeeds!
     const res = await runTestFile(pureFile, {
       backend: "c",
       nativeOptions: {
         cc: join(dir, "no-such-compiler"),
         nodeIncludeDir: join(dir, "no-such-headers"),
-        platform: "win32",
+        platform: "freebsd",
         cacheDir: join(dir, "never-created-cache"),
       },
     });
@@ -769,7 +773,9 @@ test("pure managed works without cc", (t: Test) => {
     ]);
     const nativeCacheDir = join(xdgCache, "triad-native");
     expect(existsSync(nativeCacheDir)).toBe(true);
-    expect(statSync(nativeCacheDir).mode & 0o777).toBe(0o700);
+    if (process.platform !== "win32") {
+      expect(statSync(nativeCacheDir).mode & 0o777).toBe(0o700);
+    }
     const cachedNodes = readdirSync(nativeCacheDir).filter((n) => n.endsWith(".node"));
     expect(cachedNodes.length).toBe(1);
 
@@ -808,46 +814,48 @@ test("pure managed works without cc", (t: Test) => {
       code: "TOOLCHAIN_ERROR",
     });
 
-    // 5. Insecure cache dir permissions -> exit 2 + TOOLCHAIN_ERROR
-    const badXdg = join(dir, "bad-xdg");
-    const badNativeDir = join(badXdg, "triad-native");
-    mkdirSync(badNativeDir, { recursive: true, mode: 0o755 });
-    chmodSync(badNativeDir, 0o755);
-    const badCacheRun = spawnSync(process.execPath, [CLI_PATH, "test", "--json", strictTestFile], {
-      env: { ...process.env, XDG_CACHE_HOME: badXdg },
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    expect(badCacheRun.status).toBe(2);
-    expect(JSON.parse(badCacheRun.stderr.trim())).toMatchObject({
-      kind: "error",
-      code: "TOOLCHAIN_ERROR",
-    });
+    if (process.platform !== "win32") {
+      // 5. Insecure cache dir permissions -> exit 2 + TOOLCHAIN_ERROR
+      const badXdg = join(dir, "bad-xdg");
+      const badNativeDir = join(badXdg, "triad-native");
+      mkdirSync(badNativeDir, { recursive: true, mode: 0o755 });
+      chmodSync(badNativeDir, 0o755);
+      const badCacheRun = spawnSync(process.execPath, [CLI_PATH, "test", "--json", strictTestFile], {
+        env: { ...process.env, XDG_CACHE_HOME: badXdg },
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      expect(badCacheRun.status).toBe(2);
+      expect(JSON.parse(badCacheRun.stderr.trim())).toMatchObject({
+        kind: "error",
+        code: "TOOLCHAIN_ERROR",
+      });
 
-    // 6. Generated C compilation failure (compiler exits non-zero) -> exit 70 + NATIVE_COMPILE_ERROR
-    const fakeFailCc = join(dir, "fail-cc.sh");
-    writeFileSync(fakeFailCc, "#!/bin/sh\necho 'synthetic C compile error' >&2\nexit 1\n", {
-      mode: 0o700,
-    });
-    const compileFail = spawnSync(process.execPath, [CLI_PATH, "test", "--json", strictTestFile], {
-      env: {
-        ...process.env,
-        CC: fakeFailCc,
-        XDG_CACHE_HOME: join(dir, "xdg-fail"),
-      },
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    expect(compileFail.status).toBe(70);
-    expect(compileFail.stdout).toBe("");
-    const failObj = JSON.parse(compileFail.stderr.trim()) as {
-      kind: string;
-      code: string;
-      message: string;
-    };
-    expect(failObj.kind).toBe("error");
-    expect(failObj.code).toBe("NATIVE_COMPILE_ERROR");
-    expect(failObj.message).toContain("synthetic C compile error");
+      // 6. Generated C compilation failure (compiler exits non-zero) -> exit 70 + NATIVE_COMPILE_ERROR
+      const fakeFailCc = join(dir, "fail-cc.sh");
+      writeFileSync(fakeFailCc, "#!/bin/sh\necho 'synthetic C compile error' >&2\nexit 1\n", {
+        mode: 0o700,
+      });
+      const compileFail = spawnSync(process.execPath, [CLI_PATH, "test", "--json", strictTestFile], {
+        env: {
+          ...process.env,
+          CC: fakeFailCc,
+          XDG_CACHE_HOME: join(dir, "xdg-fail"),
+        },
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      expect(compileFail.status).toBe(70);
+      expect(compileFail.stdout).toBe("");
+      const failObj = JSON.parse(compileFail.stderr.trim()) as {
+        kind: string;
+        code: string;
+        message: string;
+      };
+      expect(failObj.kind).toBe("error");
+      expect(failObj.code).toBe("NATIVE_COMPILE_ERROR");
+      expect(failObj.message).toContain("synthetic C compile error");
+    }
   }, 30_000);
 
   test("edge cases: project-local node_modules/@kw4r3n/triad-core Trap realm parity, colliding anonymous default strict/rt fns, super/computed T013, generic calls inside contracts, and compile errors short-circuit native build", async () => {
@@ -1011,19 +1019,21 @@ export function calc(a: I32, b: I32, c: F32): I32 {
     const cSrc = emitNodeAddonC(ir!);
 
     // 1. Unquoted and quoted CC paths containing spaces both build cleanly
-    const spDir = join(dir, "cc with spaces");
-    mkdirSync(spDir);
-    const spCc = join(spDir, "wrap cc.sh");
-    writeFileSync(spCc, '#!/bin/sh\nexec cc "$@"\n', { mode: 0o700 });
-    const unquoted = buildAndLoadNativeAddon(cSrc, { cc: spCc, cacheDir: join(dir, "cache-sp1") });
-    expect(unquoted.addon.createInstance({ trap }).calc!(10, 3, 1.5)).toBe(5);
-    const quoted = buildAndLoadNativeAddon(cSrc, {
-      cc: `${JSON.stringify(spCc)} -O1`,
-      cacheDir: join(dir, "cache-sp2"),
-    });
-    expect(quoted.addon.createInstance({ trap }).calc!(10, 3, 1.5)).toBe(5);
+    if (process.platform !== "win32") {
+      const spDir = join(dir, "cc with spaces");
+      mkdirSync(spDir);
+      const spCc = join(spDir, "wrap cc.sh");
+      writeFileSync(spCc, '#!/bin/sh\nexec cc "$@"\n', { mode: 0o700 });
+      const unquoted = buildAndLoadNativeAddon(cSrc, { cc: spCc, cacheDir: join(dir, "cache-sp1") });
+      expect(unquoted.addon.createInstance({ trap }).calc!(10, 3, 1.5)).toBe(5);
+      const quoted = buildAndLoadNativeAddon(cSrc, {
+        cc: `${JSON.stringify(spCc)} -O1`,
+        cacheDir: join(dir, "cache-sp2"),
+      });
+      expect(quoted.addon.createInstance({ trap }).calc!(10, 3, 1.5)).toBe(5);
+    }
 
-    // 2. CC=clang compatibility with NATIVE_CFLAGS (including -fexcess-precision=standard)
+    // 2. CC=clang compatibility with NATIVE_CFLAGS
     if (hasClang()) {
       const clangBuilt = buildAndLoadNativeAddon(cSrc, {
         cc: "clang",
@@ -1033,26 +1043,28 @@ export function calc(a: I32, b: I32, c: F32): I32 {
     }
 
     // 3. Symlinked node binary resolves Node-API headers via safeRealpath(process.execPath)
-    const nativeModPath = join(ROOT, "packages/compiler/src/native.ts");
-    const symBinDir = join(dir, "sym-bin");
-    mkdirSync(symBinDir);
-    const symNode = join(symBinDir, "node");
-    symlinkSync(process.execPath, symNode);
-    const symCSrcPath = join(dir, "sym_addon.c");
-    writeFileSync(symCSrcPath, cSrc, "utf8");
-    const symOut = execFileSync(
-      symNode,
-      [
-        "-e",
-        `import { readFileSync } from "node:fs";
-         import { buildAndLoadNativeAddon } from ${JSON.stringify(nativeModPath)};
-         const cSrc = readFileSync(${JSON.stringify(symCSrcPath)}, "utf8");
-         const built = buildAndLoadNativeAddon(cSrc, { cacheDir: ${JSON.stringify(join(dir, "cache-sym"))} });
-         console.log(built.addon.createInstance().calc(10, 3, 1.5));`,
-      ],
-      { encoding: "utf8" },
-    );
-    expect(symOut.trim()).toBe("5");
+    if (process.platform !== "win32") {
+      const nativeModPath = join(ROOT, "packages/compiler/src/native.ts");
+      const symBinDir = join(dir, "sym-bin");
+      mkdirSync(symBinDir);
+      const symNode = join(symBinDir, "node");
+      symlinkSync(process.execPath, symNode);
+      const symCSrcPath = join(dir, "sym_addon.c");
+      writeFileSync(symCSrcPath, cSrc, "utf8");
+      const symOut = execFileSync(
+        symNode,
+        [
+          "-e",
+          `import { readFileSync } from "node:fs";
+           import { buildAndLoadNativeAddon } from ${JSON.stringify(pathToFileURL(nativeModPath).href)};
+           const cSrc = readFileSync(${JSON.stringify(symCSrcPath)}, "utf8");
+           const built = buildAndLoadNativeAddon(cSrc, { cacheDir: ${JSON.stringify(join(dir, "cache-sym"))} });
+           console.log(built.addon.createInstance().calc(10, 3, 1.5));`,
+        ],
+        { encoding: "utf8" },
+      );
+      expect(symOut.trim()).toBe("5");
+    }
 
     // 4. Direct emitManagedJs without opts.native refuses silent JS emulation of monomorphic strict/rt fns,
     //    and includeTests: false stripping the only generic strict/rt caller does not inject __triad_nat.

@@ -54,7 +54,7 @@ export class NativeBuildError extends Error {
   }
 }
 
-type BuildErrorFactory = (kind: NativeBuildErrorKind, message: string) => NativeBuildError;
+export type BuildErrorFactory = (kind: NativeBuildErrorKind, message: string) => NativeBuildError;
 
 /** Symlink-resolving canonical path that still resolves ancestor symlinks even when the leaf or parent dirs do not exist on disk. */
 export function safeRealpath(p: string): string {
@@ -261,6 +261,47 @@ export function pruneCacheDir(
 
 let tmpSeq = 0;
 
+const WIN_RENAME_RACE_CODES: ReadonlySet<string> = new Set(["EPERM", "EACCES", "EEXIST", "EBUSY"]);
+
+/**
+ * Atomically installs `tmpPath` at `outPath` via `renameSync`, tolerating concurrent Windows worker
+ * contention when `outPath` already exists as a non-empty file. Returns `true` if this caller renamed `tmpPath`.
+ */
+export function installTempFileAtomic(params: {
+  readonly tmpPath: string;
+  readonly outPath: string;
+  readonly backendLabel: string;
+  readonly artifactLabel: string;
+  readonly makeError: BuildErrorFactory;
+}): boolean {
+  const { tmpPath, outPath, backendLabel, artifactLabel, makeError } = params;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      renameSync(tmpPath, outPath);
+      return true;
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (process.platform === "win32" && code && WIN_RENAME_RACE_CODES.has(code)) {
+        // Concurrent Windows workers hit MoveFileExW EPERM/EACCES once outPath is installed or open.
+        try {
+          const st = statSync(outPath);
+          if (st.isFile() && st.size > 0) return false;
+        } catch {
+          // outPath does not exist yet; retry in case AV/indexer briefly locked tmpPath.
+        }
+        if (attempt < 5) {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25 * (attempt + 1));
+          continue;
+        }
+      }
+      throw makeError(
+        "toolchain",
+        `${backendLabel}: failed to install ${artifactLabel} '${outPath}': ${(e as Error).message}`,
+      );
+    }
+  }
+}
+
 /**
  * Atomically writes `cSource` (`0o600`), runs `compile`, and renames the built artifact to `outPath`,
  * guaranteeing temp cleanup on both success and failure.
@@ -303,33 +344,13 @@ export function runAtomicCachedCompile(params: {
       );
     }
     compile({ srcPath, tmpOut, tmpBase });
-    const winRenameRaceCodes = new Set(["EPERM", "EACCES", "EEXIST", "EBUSY"]);
-    for (let attempt = 0; ; attempt += 1) {
-      try {
-        renameSync(tmpOut, outPath);
-        renamed = true;
-        break;
-      } catch (e) {
-        const code = (e as NodeJS.ErrnoException).code;
-        if (process.platform === "win32" && code && winRenameRaceCodes.has(code)) {
-          // Concurrent Windows workers hit MoveFileExW EPERM/EACCES once outPath is installed or open.
-          try {
-            const st = statSync(outPath);
-            if (st.isFile() && st.size > 0) break;
-          } catch {
-            // outPath does not exist yet; retry in case AV/indexer briefly locked tmpOut.
-          }
-          if (attempt < 5) {
-            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25 * (attempt + 1));
-            continue;
-          }
-        }
-        throw makeError(
-          "toolchain",
-          `${backendLabel}: failed to install ${artifactLabel} '${outPath}': ${(e as Error).message}`,
-        );
-      }
-    }
+    renamed = installTempFileAtomic({
+      tmpPath: tmpOut,
+      outPath,
+      backendLabel,
+      artifactLabel,
+      makeError,
+    });
   } finally {
     rmSync(srcPath, { force: true });
     for (const ext of extraTmpExts) {

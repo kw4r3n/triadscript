@@ -1,20 +1,28 @@
-// Stage 2B-2: Cached Linux Node-API `.node` addon builder for TriadScript C backend.
-// Maintains a private (`0o700`, uid-verified) cache with atomic temp+rename and age-based pruning,
+// Stage 2B-2: Cached Node-API `.node` addon builder for TriadScript C backend (Linux, macOS, Windows Clang/LLVM).
+// Maintains a private cache with atomic temp+rename and age-based pruning,
 // distinguishing toolchain/environment failures (CLI exit 2) from generated C compilation failures (CLI exit 70).
-import { existsSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, join, resolve } from "node:path";
+import { threadId } from "node:worker_threads";
 import {
   DEFAULT_PRUNE_MAX_AGE_MS,
   DEFAULT_PRUNE_MAX_ENTRIES,
   NativeBuildError,
+  TOOLCHAIN_SPAWN_ERRNOS,
   ensurePrivateCacheDirWith,
+  errorDetail,
   fingerprintCIncludes,
   getToolVersionFingerprint,
+  installTempFileAtomic,
   pruneCacheDir,
   resolveToolCommand,
   runAtomicCachedCompile,
   safeRealpath,
   splitShellFlags,
+  touchCacheEntry,
+  type BuildErrorFactory,
   type NativeBuildErrorKind,
 } from "./build-cache.ts";
 import {
@@ -94,7 +102,7 @@ export {
 const TWO_TOKEN_LDFLAGS = new Set(["-L", "-l", "-F"]);
 const SAFE_FRAMEWORK_NAME = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
 const SAFE_LDFLAG =
-  /^(?:-[LlF][^\s@-][^\s@]*|-pthread|-Wl,-rpath(?:,|=)(?:[^\s@,-][^\s@,]*|@(?:loader_path|executable_path|rpath)(?:\/[^\s@,]*)?)|-Wl,-rpath-link(?:,|=)[^\s@,-][^\s@,]*|-Wl,-(?:weak_)?framework,[A-Za-z_][A-Za-z0-9_.-]*|-Wl,--(?:as-needed|no-as-needed|enable-new-dtags|disable-new-dtags|Bdynamic|Bstatic|whole-archive|no-whole-archive)|\/[^\s@]+(?:\.so(?:\.[0-9]+)*|\.dylib|\.a))$/;
+  /^(?:-[LlF][^\s@-][^\s@]*|-pthread|-Wl,-rpath(?:,|=)(?:[^\s@,-][^\s@,]*|@(?:loader_path|executable_path|rpath)(?:\/[^\s@,]*)?)|-Wl,-rpath-link(?:,|=)[^\s@,-][^\s@,]*|-Wl,-(?:weak_)?framework,[A-Za-z_][A-Za-z0-9_.-]*|-Wl,--(?:as-needed|no-as-needed|enable-new-dtags|disable-new-dtags|Bdynamic|Bstatic|whole-archive|no-whole-archive)|(?:\/|[A-Za-z]:[\\/])[^\s@]+(?:\.so(?:\.[0-9]+)*|\.dylib|\.dll\.a|\.a|\.lib))$/;
 const SAFE_XLINKER_ARG = /^(?:--(?:as-needed|no-as-needed|enable-new-dtags|disable-new-dtags|Bdynamic|Bstatic|whole-archive|no-whole-archive|export-dynamic)|-export-dynamic|-rpath=[^\s@-][^\s@]*|-rpath-link=[^\s@-][^\s@]*)$/;
 const SAFE_XLINKER_PATH = /^(?:[^\s@-][^\s@]*|@(?:loader_path|executable_path|rpath)(?:\/[^\s@]*)?)$/;
 
@@ -140,7 +148,6 @@ export function pkgConfigLibs(pkg: string): readonly string[] {
   );
 }
 
-// shortcut: Linux (`-shared`) and macOS (`-dynamiclib`) Node-API builds supported; Windows native C deferred to Phase 2 (Clang/LLVM + node-api-headers).
 export const NATIVE_CFLAGS: readonly string[] = [
   "-std=gnu11",
   "-O2",
@@ -163,6 +170,146 @@ export const DARWIN_NATIVE_CFLAGS: readonly string[] = [
   "-fPIC",
   "-w",
 ];
+
+export const WIN32_NATIVE_CFLAGS: readonly string[] = [
+  "-std=gnu11",
+  "-O2",
+  "-ffp-contract=off",
+  "-fno-fast-math",
+  "-shared",
+  "-DWIN32_LEAN_AND_MEAN",
+  "-DNOMINMAX",
+  "-w",
+];
+
+interface NodeApiHeadersPkg {
+  readonly include_dir?: string;
+  readonly def_paths?: { readonly node_api_def?: string };
+}
+
+const nativeRequire = createRequire(import.meta.url);
+let importLibTmpSeq = 0;
+
+function loadNodeApiHeadersPkg(): NodeApiHeadersPkg | undefined {
+  try {
+    return nativeRequire("node-api-headers") as NodeApiHeadersPkg;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Resolves a directory containing `node_api.h` (`TRIAD_NODE_INCLUDE_DIR`, Node installation, or `node-api-headers`). */
+export function resolveNodeIncludeDir(overrideDir?: string): string | undefined {
+  if (overrideDir !== undefined) {
+    if (overrideDir.trim().length === 0) return undefined;
+    const cand = resolve(overrideDir);
+    return existsSync(join(cand, "node_api.h")) ? cand : undefined;
+  }
+  const envInc = process.env.TRIAD_NODE_INCLUDE_DIR?.trim();
+  const cands = [
+    ...(envInc ? [resolve(envInc)] : []),
+    resolve(process.execPath, "../../include/node"),
+    resolve(safeRealpath(process.execPath), "../../include/node"),
+    ...(loadNodeApiHeadersPkg()?.include_dir ? [resolve(loadNodeApiHeadersPkg()!.include_dir!)] : []),
+  ];
+  return cands.find((c) => existsSync(join(c, "node_api.h")));
+}
+
+/**
+ * Generates (and caches in `cacheDir`) a MinGW/Clang GNU import library (`node-api-*.a`) from
+ * `node-api-headers` `node_api.def` via `llvm-dlltool` or `dlltool` so Windows PE `.node` addons link against `node.exe`.
+ */
+export function ensureWindowsNodeImportLib(
+  cacheDir: string,
+  ccBin: string,
+  makeError: BuildErrorFactory = makeNativeError,
+): string {
+  mkdirSync(cacheDir, { recursive: true });
+  const defPath = loadNodeApiHeadersPkg()?.def_paths?.node_api_def;
+  if (!defPath || !existsSync(defPath)) {
+    throw makeError(
+      "toolchain",
+      "C backend: node-api-headers (def/node_api.def) not found for Windows native linking",
+    );
+  }
+  const defHash = hashCacheKey([process.arch, readFileSync(defPath, "utf8")]).slice(0, 16);
+  const libPath = join(cacheDir, `node-api-${process.arch}-${defHash}.a`);
+  if (existsSync(libPath)) {
+    try {
+      if (statSync(libPath).size > 0) {
+        touchCacheEntry(libPath);
+        return libPath;
+      }
+    } catch {
+      // Regenerate below if stat fails.
+    }
+  }
+
+  const machine = process.arch === "arm64" ? "arm64" : process.arch === "ia32" ? "i386" : "i386:x86-64";
+  const toolCands: { readonly bin: string; readonly args: readonly string[] }[] = [];
+  if (process.env.TRIAD_DLLTOOL !== undefined) {
+    toolCands.push(
+      resolveToolCommand(
+        process.env.TRIAD_DLLTOOL,
+        true,
+        "llvm-dlltool",
+        "C backend: empty TRIAD_DLLTOOL command",
+        makeError,
+      ),
+    );
+  } else {
+    if (ccBin.includes("/") || ccBin.includes("\\")) {
+      const ccDir = dirname(ccBin);
+      for (const name of ["llvm-dlltool.exe", "llvm-dlltool", "dlltool.exe", "dlltool"]) {
+        const sibling = join(ccDir, name);
+        if (existsSync(sibling)) toolCands.push({ bin: sibling, args: [] });
+      }
+    }
+    toolCands.push({ bin: "llvm-dlltool", args: [] }, { bin: "dlltool", args: [] });
+  }
+
+  const tmpLib = `${libPath}.${process.pid}.${threadId}.${++importLibTmpSeq}.tmp.a`;
+  let renamed = false;
+  try {
+    let built = false;
+    for (const cand of toolCands) {
+      try {
+        execFileSync(
+          cand.bin,
+          [...cand.args, "-m", machine, "-d", defPath, "-D", "node.exe", "-l", tmpLib],
+          { stdio: ["ignore", "pipe", "pipe"], timeout: 30_000 },
+        );
+        built = true;
+        break;
+      } catch (e) {
+        const code = (e as { code?: string }).code;
+        if (code && TOOLCHAIN_SPAWN_ERRNOS.has(code)) {
+          continue;
+        }
+        throw makeError(
+          "toolchain",
+          `C backend: failed to generate Windows Node-API import library with '${cand.bin}':\n${errorDetail(e).trim()}`,
+        );
+      }
+    }
+    if (!built) {
+      throw makeError(
+        "toolchain",
+        "C backend: Windows native C builds require llvm-dlltool (from LLVM or MSYS2 UCRT64) to generate the Node-API import library",
+      );
+    }
+    renamed = installTempFileAtomic({
+      tmpPath: tmpLib,
+      outPath: libPath,
+      backendLabel: "C backend",
+      artifactLabel: "Node-API import library",
+      makeError,
+    });
+  } finally {
+    if (!renamed) rmSync(tmpLib, { force: true });
+  }
+  return libPath;
+}
 
 export interface BuildNativeOptions {
   readonly cc?: string;
@@ -197,42 +344,31 @@ const makeNativeError = (kind: NativeBuildErrorKind, message: string): NativeBui
 
 function resolveToolchain(opts?: BuildNativeOptions): ResolvedToolchain {
   const platform = opts?.platform ?? process.platform;
-  if (platform !== "linux" && platform !== "darwin") {
+  if (platform !== "linux" && platform !== "darwin" && platform !== "win32") {
     throw new NativeBuildError(
       "toolchain",
-      `C backend: unsupported platform '${platform}'; native C builds require Linux or macOS (on Windows, use --backend=wasm)`,
+      `C backend: unsupported platform '${platform}'; native C builds require Linux, macOS, or Windows`,
     );
   }
 
-  let inc: string | undefined;
-  if (opts?.nodeIncludeDir !== undefined) {
-    const cand = resolve(opts.nodeIncludeDir);
-    if (existsSync(join(cand, "node_api.h"))) inc = cand;
-    else {
-      throw new NativeBuildError(
-        "toolchain",
-        `C backend: Node-API headers (node_api.h) not found at ${cand}`,
-      );
-    }
-  } else {
-    const cands = [
-      resolve(process.execPath, "../../include/node"),
-      resolve(safeRealpath(process.execPath), "../../include/node"),
-    ];
-    inc = cands.find((c) => existsSync(join(c, "node_api.h")));
-    if (!inc) {
-      throw new NativeBuildError(
-        "toolchain",
-        `C backend: Node-API headers (node_api.h) not found at ${cands[0]}`,
-      );
-    }
+  const inc = resolveNodeIncludeDir(opts?.nodeIncludeDir);
+  if (!inc) {
+    const missingTarget =
+      opts?.nodeIncludeDir !== undefined
+        ? resolve(opts.nodeIncludeDir)
+        : resolve(process.execPath, "../../include/node");
+    throw new NativeBuildError(
+      "toolchain",
+      `C backend: Node-API headers (node_api.h) not found at ${missingTarget}`,
+    );
   }
 
-  const rawCc = opts?.cc !== undefined ? opts.cc : (process.env.CC || "cc");
+  const defaultCc = platform === "win32" ? "clang" : "cc";
+  const rawCc = opts?.cc !== undefined ? opts.cc : (process.env.CC || defaultCc);
   const tool = resolveToolCommand(
     rawCc,
     opts?.cc !== undefined,
-    "cc",
+    defaultCc,
     "C backend: empty C compiler command",
     makeNativeError,
   );
@@ -266,7 +402,12 @@ function resolveBaseCflags(
   optimize?: "O1" | "O2" | "O3",
   platform: NodeJS.Platform = process.platform,
 ): readonly string[] {
-  const base = platform === "darwin" ? DARWIN_NATIVE_CFLAGS : NATIVE_CFLAGS;
+  const base =
+    platform === "darwin"
+      ? DARWIN_NATIVE_CFLAGS
+      : platform === "win32"
+        ? WIN32_NATIVE_CFLAGS
+        : NATIVE_CFLAGS;
   if (optimize === "O1" || optimize === "O3") {
     return base.map((f) => (f === "-O2" ? `-${optimize}` : f));
   }
@@ -307,6 +448,10 @@ function compileToPath(
   cflags: readonly string[],
   ldflags: readonly string[],
 ): void {
+  const winImportArgs =
+    tc.platform === "win32" ? [ensureWindowsNodeImportLib(dirname(outPath), tc.cc, makeNativeError)] : [];
+  const trailingLibs =
+    tc.platform === "darwin" ? ["-lm"] : tc.platform === "win32" ? winImportArgs : ["-lm", "-pthread"];
   runAtomicCachedCompile({
     cSource,
     outPath,
@@ -326,7 +471,7 @@ function compileToPath(
           "-o",
           tmpOut,
           ...ldflags,
-          ...(tc.platform === "darwin" ? ["-lm"] : ["-lm", "-pthread"]),
+          ...trailingLibs,
         ],
         backendLabel: "C backend",
         toolRole: "C compiler",

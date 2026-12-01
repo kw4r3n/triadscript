@@ -951,7 +951,7 @@ test("detmath C/Wasm parity and IEEE-754 edge cases", (t: Test) => {
     expect(checkFile(testEntry).diagnostics).toEqual([]);
     const runRes = await runTestFile(testEntry, {
       session: getSession(),
-      backend: process.platform === "win32" ? "wasm" : "both",
+      backend: "both",
       nativeOptions: { cacheDir: join(dir, "c-cache") },
       wasmOptions: { cacheDir: join(dir, "w-cache") },
     });

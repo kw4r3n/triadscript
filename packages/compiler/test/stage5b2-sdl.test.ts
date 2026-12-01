@@ -12,7 +12,8 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, test } from "vitest";
 import { trap, type OwnedStruct, type RtAudioKernel } from "@kw4r3n/triad-core";
 import { createHostAlloc } from "@kw4r3n/triad-core/internal";
@@ -34,8 +35,15 @@ import {
   RT_KERNEL_SYMBOL,
   emitNodeAddonC,
   lowerFileToIr,
+  pkgConfigCflags,
+  pkgConfigLibs,
 } from "../src/index.ts";
-import { NAPI_SHARED_FLAGS, REPO_ROOT, useSharedTsSession } from "./helpers.ts";
+import {
+  REPO_ROOT,
+  compileTestNodeAddon,
+  getTestNodeIncludeDir,
+  useSharedTsSession,
+} from "./helpers.ts";
 
 const { getSession, makeTempDir } = useSharedTsSession("triad-5b2-sdl-");
 
@@ -51,15 +59,7 @@ function hasSdl3(): boolean {
 }
 
 function getNodeIncludeDir(): string {
-  const cands = [
-    resolve(process.execPath, "../../include/node"),
-    resolve(realpathSync(process.execPath), "../../include/node"),
-  ];
-  const found = cands.find((c) => existsSync(join(c, "node_api.h")));
-  if (!found) {
-    throw new Error(`Node-API headers not found at ${cands[0]}`);
-  }
-  return found;
+  return getTestNodeIncludeDir();
 }
 
 function compileTriadNapiAddon(dir: string, name: string, tsFile: string) {
@@ -69,26 +69,7 @@ function compileTriadNapiAddon(dir: string, name: string, tsFile: string) {
   const srcPath = join(dir, `${name}.c`);
   const outPath = join(dir, `${name}.node`);
   writeFileSync(srcPath, cSrc, "utf8");
-  execFileSync(
-    process.env.CC || "cc",
-    [
-      "-std=gnu11",
-      "-O2",
-      "-ffp-contract=off",
-      "-fno-fast-math",
-      ...(process.platform === "darwin" ? [] : ["-fexcess-precision=standard"]),
-      ...NAPI_SHARED_FLAGS,
-      "-Wall",
-      "-Wextra",
-      "-Werror",
-      `-I${getNodeIncludeDir()}`,
-      srcPath,
-      "-o",
-      outPath,
-      "-lm",
-    ],
-    { stdio: ["ignore", "pipe", "pipe"] },
-  );
+  compileTestNodeAddon({ srcPath, outPath });
   const mod = {
     exports: {} as {
       createInstance(opts?: { trap?: typeof trap }): Record<string, unknown>;
@@ -165,7 +146,7 @@ describe("Stage 5B2-1: @kw4r3n/triad-sdl package, type-stripping, and types:[] c
       [
         "--input-type=module",
         "-e",
-        `import * as sdl from ${JSON.stringify(join(SDL_PKG_DIR, "src", "index.ts"))};
+        `import * as sdl from ${JSON.stringify(pathToFileURL(join(SDL_PKG_DIR, "src", "index.ts")).href)};
 console.log(typeof sdl.loadSdl, typeof sdl.resetSdlCacheForTest);`,
       ],
       { encoding: "utf8" },
@@ -339,7 +320,7 @@ export async function exerciseTypes(boxObj: object, pixels: Uint8Array): Promise
 describe("Stage 5B2-1: loadSdl resolution, caching, sanitization, and failure modes", () => {
   test("returns ENOTSUP on unsupported platforms", () => {
     const origDesc = Object.getOwnPropertyDescriptor(process, "platform");
-    Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+    Object.defineProperty(process, "platform", { value: "freebsd", configurable: true });
     try {
       const res = loadSdl();
       expect(res.ok).toBe(false);
@@ -395,76 +376,94 @@ describe("Stage 5B2-1: loadSdl resolution, caching, sanitization, and failure mo
     expect(missingPkgCfg.ok).toBe(false);
     if (!missingPkgCfg.ok) expect(missingPkgCfg.error.code).toBe("ENOENT");
 
-    const failingPkgCfg = join(dir, "fail-pkg-config.sh");
-    writeFileSync(failingPkgCfg, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
-    const failingPkgRes = loadSdl({
-      pkgConfig: failingPkgCfg,
-      cacheDir: makePrivateCache(dir, "c2"),
-    });
-    expect(failingPkgRes.ok).toBe(false);
-    if (!failingPkgRes.ok) expect(failingPkgRes.error.code).toBe("ENOENT");
+    if (process.platform !== "win32") {
+      const failingPkgCfg = join(dir, "fail-pkg-config.sh");
+      writeFileSync(failingPkgCfg, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+      const failingPkgRes = loadSdl({
+        pkgConfig: failingPkgCfg,
+        cacheDir: makePrivateCache(dir, "c2"),
+      });
+      expect(failingPkgRes.ok).toBe(false);
+      if (!failingPkgRes.ok) expect(failingPkgRes.error.code).toBe("ENOENT");
 
-    // Create a minimal passing pkg-config script for subsequent toolchain failure checks
-    const okPkgCfg = join(dir, "ok-pkg-config.sh");
-    writeFileSync(okPkgCfg, "#!/bin/sh\necho '-I/usr/include -lSDL3'\n", { mode: 0o755 });
+      // Create a minimal passing pkg-config script for subsequent toolchain failure checks
+      const okPkgCfg = join(dir, "ok-pkg-config.sh");
+      writeFileSync(okPkgCfg, "#!/bin/sh\necho '-I/usr/include -lSDL3'\n", { mode: 0o755 });
 
-    // 4. Missing nodeIncludeDir
-    const emptyIncDir = join(dir, "empty-inc");
-    mkdirSync(emptyIncDir);
-    const badIncRes = loadSdl({
-      pkgConfig: okPkgCfg,
-      nodeIncludeDir: emptyIncDir,
-      cacheDir: makePrivateCache(dir, "c3"),
-    });
-    expect(badIncRes.ok).toBe(false);
-    if (!badIncRes.ok) expect(badIncRes.error.code).toBe("ENOENT");
+      // 4. Missing nodeIncludeDir
+      const emptyIncDir = join(dir, "empty-inc");
+      mkdirSync(emptyIncDir);
+      const badIncRes = loadSdl({
+        pkgConfig: okPkgCfg,
+        nodeIncludeDir: emptyIncDir,
+        cacheDir: makePrivateCache(dir, "c3"),
+      });
+      expect(badIncRes.ok).toBe(false);
+      if (!badIncRes.ok) expect(badIncRes.error.code).toBe("ENOENT");
 
-    // 5. Missing cc and failing cc
-    const missingCcRes = loadSdl({
-      pkgConfig: okPkgCfg,
-      cc: join(dir, "no-such-cc"),
-      cacheDir: makePrivateCache(dir, "c4"),
-    });
-    expect(missingCcRes.ok).toBe(false);
-    if (!missingCcRes.ok) expect(missingCcRes.error.code).toBe("ENOENT");
+      // 5. Missing cc and failing cc
+      const missingCcRes = loadSdl({
+        pkgConfig: okPkgCfg,
+        cc: join(dir, "no-such-cc"),
+        cacheDir: makePrivateCache(dir, "c4"),
+      });
+      expect(missingCcRes.ok).toBe(false);
+      if (!missingCcRes.ok) expect(missingCcRes.error.code).toBe("ENOENT");
 
-    const failingCc = join(dir, "fail-cc.sh");
-    writeFileSync(
-      failingCc,
-      "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'fake-cc 1.0'; exit 0; fi\necho 'forced compile error' >&2\nexit 1\n",
-      { mode: 0o755 },
-    );
-    const failingCcRes = loadSdl({
-      pkgConfig: okPkgCfg,
-      cc: failingCc,
-      cacheDir: makePrivateCache(dir, "c5"),
-    });
-    expect(failingCcRes.ok).toBe(false);
-    if (!failingCcRes.ok) {
-      expect(failingCcRes.error.code).toBe("EIO");
-      expect(failingCcRes.error.message).toContain("forced compile error");
+      const failingCc = join(dir, "fail-cc.sh");
+      writeFileSync(
+        failingCc,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'fake-cc 1.0'; exit 0; fi\necho 'forced compile error' >&2\nexit 1\n",
+        { mode: 0o755 },
+      );
+      const failingCcRes = loadSdl({
+        pkgConfig: okPkgCfg,
+        cc: failingCc,
+        cacheDir: makePrivateCache(dir, "c5"),
+      });
+      expect(failingCcRes.ok).toBe(false);
+      if (!failingCcRes.ok) {
+        expect(failingCcRes.error.code).toBe("EIO");
+        expect(failingCcRes.error.message).toContain("forced compile error");
+      }
+
+      // 6. Unusable cacheDir: file, symlink, and non-0700 directory
+      const fileCache = join(dir, "file-cache");
+      writeFileSync(fileCache, "not a dir", "utf8");
+      const fileCacheRes = loadSdl({ pkgConfig: okPkgCfg, cacheDir: fileCache });
+      expect(fileCacheRes.ok).toBe(false);
+      if (!fileCacheRes.ok) expect(fileCacheRes.error.code).toBe("EIO");
+
+      const symTarget = makePrivateCache(dir, "sym-target");
+      const symCache = join(dir, "sym-cache");
+      symlinkSync(symTarget, symCache);
+      const symCacheRes = loadSdl({ pkgConfig: okPkgCfg, cacheDir: symCache });
+      expect(symCacheRes.ok).toBe(false);
+      if (!symCacheRes.ok) expect(symCacheRes.error.code).toBe("EIO");
+
+      const worldDir = join(dir, "world-dir");
+      mkdirSync(worldDir, { mode: 0o755 });
+      chmodSync(worldDir, 0o755);
+      const worldDirRes = loadSdl({ pkgConfig: okPkgCfg, cacheDir: worldDir });
+      expect(worldDirRes.ok).toBe(false);
+      if (!worldDirRes.ok) expect(worldDirRes.error.code).toBe("EIO");
+    } else if (hasSdl3()) {
+      const emptyIncDir = join(dir, "empty-inc");
+      mkdirSync(emptyIncDir);
+      const badIncRes = loadSdl({ nodeIncludeDir: emptyIncDir, cacheDir: makePrivateCache(dir, "c3") });
+      expect(badIncRes.ok).toBe(false);
+      if (!badIncRes.ok) expect(badIncRes.error.code).toBe("ENOENT");
+
+      const missingCcRes = loadSdl({ cc: join(dir, "no-such-cc"), cacheDir: makePrivateCache(dir, "c4") });
+      expect(missingCcRes.ok).toBe(false);
+      if (!missingCcRes.ok) expect(missingCcRes.error.code).toBe("ENOENT");
+
+      const fileCache = join(dir, "file-cache");
+      writeFileSync(fileCache, "not a dir", "utf8");
+      const fileCacheRes = loadSdl({ cacheDir: fileCache });
+      expect(fileCacheRes.ok).toBe(false);
+      if (!fileCacheRes.ok) expect(fileCacheRes.error.code).toBe("EIO");
     }
-
-    // 6. Unusable cacheDir: file, symlink, and non-0700 directory
-    const fileCache = join(dir, "file-cache");
-    writeFileSync(fileCache, "not a dir", "utf8");
-    const fileCacheRes = loadSdl({ pkgConfig: okPkgCfg, cacheDir: fileCache });
-    expect(fileCacheRes.ok).toBe(false);
-    if (!fileCacheRes.ok) expect(fileCacheRes.error.code).toBe("EIO");
-
-    const symTarget = makePrivateCache(dir, "sym-target");
-    const symCache = join(dir, "sym-cache");
-    symlinkSync(symTarget, symCache);
-    const symCacheRes = loadSdl({ pkgConfig: okPkgCfg, cacheDir: symCache });
-    expect(symCacheRes.ok).toBe(false);
-    if (!symCacheRes.ok) expect(symCacheRes.error.code).toBe("EIO");
-
-    const worldDir = join(dir, "world-dir");
-    mkdirSync(worldDir, { mode: 0o755 });
-    chmodSync(worldDir, 0o755);
-    const worldDirRes = loadSdl({ pkgConfig: okPkgCfg, cacheDir: worldDir });
-    expect(worldDirRes.ok).toBe(false);
-    if (!worldDirRes.ok) expect(worldDirRes.error.code).toBe("EIO");
   });
 
   test.skipIf(!hasSdl3())(
@@ -473,47 +472,37 @@ describe("Stage 5B2-1: loadSdl resolution, caching, sanitization, and failure mo
       const dir = makeTempDir("triad-5b2-sdl-build-");
 
       // Strict -Wall -Wextra -Werror check on embedded C source
-      const cflags = execFileSync("pkg-config", ["--cflags", "sdl3"], { encoding: "utf8" })
-        .trim()
-        .split(/\s+/)
-        .filter(Boolean);
-      execFileSync(
-        process.env.CC || "cc",
-        [
-          "-std=gnu11",
-          "-O2",
-          "-Wall",
-          "-Wextra",
-          "-Werror",
-          ...NAPI_SHARED_FLAGS,
-          `-I${getNodeIncludeDir()}`,
-          ...cflags,
-          "-x",
-          "c",
-          "-",
-          "-o",
-          join(dir, "werror-check.so"),
-        ],
-        { input: SDL_ADDON_C_SOURCE, encoding: "utf8" },
-      );
+      const cflags = [...pkgConfigCflags("sdl3")];
+      const ldflags = [...pkgConfigLibs("sdl3")];
+      const werrorC = join(dir, "werror-check.c");
+      writeFileSync(werrorC, SDL_ADDON_C_SOURCE, "utf8");
+      compileTestNodeAddon({
+        srcPath: werrorC,
+        outPath: join(dir, "werror-check.node"),
+        extraCflags: cflags,
+        extraLdflags: ldflags,
+      });
 
-      // Malicious flags from pkg-config are stripped while real sdl3 flags pass through
-      const evilPkgCfg = join(dir, "evil-pkg-config.sh");
-      writeFileSync(
-        evilPkgCfg,
-        `#!/bin/sh
+      const cacheDir = makePrivateCache(dir, "build-cache");
+      let cachedNodePath: string;
+      if (process.platform !== "win32") {
+        // Malicious flags from pkg-config are stripped while real sdl3 flags pass through
+        const evilPkgCfg = join(dir, "evil-pkg-config.sh");
+        writeFileSync(
+          evilPkgCfg,
+          `#!/bin/sh
 real_flags=$(pkg-config --cflags --libs sdl3)
 echo "$real_flags -fplugin=/tmp/evil.so @/tmp/resp.txt -Wl,-plugin,/tmp/evil.so -o /tmp/hijack -Xlinker -plugin"
 `,
-        { mode: 0o755 },
-      );
-      const argsLog = join(dir, "cc-args.log");
-      const compileCountFile = join(dir, "cc-count.txt");
-      writeFileSync(compileCountFile, "0", "utf8");
-      const wrapperCc = join(dir, "wrap-cc.sh");
-      writeFileSync(
-        wrapperCc,
-        `#!/bin/sh
+          { mode: 0o755 },
+        );
+        const argsLog = join(dir, "cc-args.log");
+        const compileCountFile = join(dir, "cc-count.txt");
+        writeFileSync(compileCountFile, "0", "utf8");
+        const wrapperCc = join(dir, "wrap-cc.sh");
+        writeFileSync(
+          wrapperCc,
+          `#!/bin/sh
 if [ "$1" != "--version" ]; then
   n=$(cat ${JSON.stringify(compileCountFile)})
   echo $((n + 1)) > ${JSON.stringify(compileCountFile)}
@@ -521,37 +510,49 @@ if [ "$1" != "--version" ]; then
 fi
 exec cc "$@"
 `,
-        { mode: 0o755 },
-      );
+          { mode: 0o755 },
+        );
 
-      const cacheDir = makePrivateCache(dir, "build-cache");
-      const res1 = loadSdl({ pkgConfig: evilPkgCfg, cc: wrapperCc, cacheDir });
-      const addon1 = mustOk(res1, "loadSdl first build");
-      expect(typeof addon1.openAudio).toBe("function");
-      expect(typeof addon1.openWindow).toBe("function");
-      expect(typeof addon1.yieldTick).toBe("function");
+        const res1 = loadSdl({ pkgConfig: evilPkgCfg, cc: wrapperCc, cacheDir });
+        const addon1 = mustOk(res1, "loadSdl first build");
+        expect(typeof addon1.openAudio).toBe("function");
+        expect(typeof addon1.openWindow).toBe("function");
+        expect(typeof addon1.yieldTick).toBe("function");
 
-      const recordedArgs = readFileSync(argsLog, "utf8");
-      expect(recordedArgs).not.toContain("-fplugin=/tmp/evil.so");
-      expect(recordedArgs).not.toContain("@/tmp/resp.txt");
-      expect(recordedArgs).not.toContain("-Wl,-plugin,/tmp/evil.so");
-      expect(recordedArgs).not.toContain("/tmp/hijack");
-      expect(readFileSync(compileCountFile, "utf8").trim()).toBe("1");
+        const recordedArgs = readFileSync(argsLog, "utf8");
+        expect(recordedArgs).not.toContain("-fplugin=/tmp/evil.so");
+        expect(recordedArgs).not.toContain("@/tmp/resp.txt");
+        expect(recordedArgs).not.toContain("-Wl,-plugin,/tmp/evil.so");
+        expect(recordedArgs).not.toContain("/tmp/hijack");
+        expect(readFileSync(compileCountFile, "utf8").trim()).toBe("1");
 
-      // Only one .node cache file and zero lingering .tmp-* files
-      const entries = readdirSync(cacheDir);
-      expect(entries.length).toBe(1);
-      expect(entries[0]).toMatch(/^triad-sdl-[0-9a-f]{32}\.node$/);
-      const cachedNodePath = join(cacheDir, entries[0]!);
-      expect(lstatSync(cacheDir).mode & 0o777).toBe(0o700);
-      const mtime1 = statSync(cachedNodePath).mtimeMs;
+        const entries = readdirSync(cacheDir);
+        const nodeEntries = entries.filter((n) => n.endsWith(".node"));
+        expect(nodeEntries).toHaveLength(1);
+        expect(entries.filter((n) => n.startsWith(".tmp-"))).toEqual([]);
+        expect(nodeEntries[0]).toMatch(/^triad-sdl-[0-9a-f]{32}\.node$/);
+        cachedNodePath = join(cacheDir, nodeEntries[0]!);
+        expect(lstatSync(cacheDir).mode & 0o777).toBe(0o700);
+        const mtime1 = statSync(cachedNodePath).mtimeMs;
 
-      // Disk cache hit after in-memory cache reset: compile wrapper is NOT invoked to recompile
-      resetSdlCacheForTest();
-      const res2 = loadSdl({ pkgConfig: evilPkgCfg, cc: wrapperCc, cacheDir });
-      mustOk(res2, "loadSdl disk cache hit");
-      expect(readFileSync(compileCountFile, "utf8").trim()).toBe("1");
-      expect(statSync(cachedNodePath).mtimeMs).toBe(mtime1);
+        // Disk cache hit after in-memory cache reset: compile wrapper is NOT invoked to recompile
+        resetSdlCacheForTest();
+        const res2 = loadSdl({ pkgConfig: evilPkgCfg, cc: wrapperCc, cacheDir });
+        mustOk(res2, "loadSdl disk cache hit");
+        expect(readFileSync(compileCountFile, "utf8").trim()).toBe("1");
+        expect(statSync(cachedNodePath).mtimeMs).toBe(mtime1);
+      } else {
+        const res1 = loadSdl({ cacheDir });
+        const addon1 = mustOk(res1, "loadSdl first build");
+        expect(typeof addon1.openAudio).toBe("function");
+        expect(typeof addon1.openWindow).toBe("function");
+        expect(typeof addon1.yieldTick).toBe("function");
+        const entries = readdirSync(cacheDir);
+        const nodeEntries = entries.filter((n) => n.endsWith(".node"));
+        expect(nodeEntries).toHaveLength(1);
+        expect(entries.filter((n) => n.startsWith(".tmp-"))).toEqual([]);
+        cachedNodePath = join(cacheDir, nodeEntries[0]!);
+      }
 
       // Default loadSdl() in-memory caching + resetSdlCacheForTest()
       resetSdlCacheForTest();
@@ -565,7 +566,7 @@ exec cc "$@"
       // Sibling ./triad-sdl.node resolution works without pkg-config or cc
       const siblingDir = join(dir, "relocated-sdl");
       mkdirSync(siblingDir);
-      for (const f of ["index.ts", "addon-c.ts", "index.d.ts"]) {
+      for (const f of ["index.ts", "addon-c.ts", "node-api-embed.ts", "index.d.ts"]) {
         copyFileSync(join(SDL_PKG_DIR, "src", f), join(siblingDir, f));
       }
       copyFileSync(cachedNodePath, join(siblingDir, "triad-sdl.node"));
@@ -574,7 +575,7 @@ exec cc "$@"
         [
           "--input-type=module",
           "-e",
-          `import { loadSdl } from ${JSON.stringify(join(siblingDir, "index.ts"))};
+          `import { loadSdl } from ${JSON.stringify(pathToFileURL(join(siblingDir, "index.ts")).href)};
 const r = loadSdl();
 if (!r.ok) { console.error(r.error); process.exit(1); }
 console.log("sibling-ok", typeof r.value.openAudio, typeof r.value.openWindow);`,
@@ -804,8 +805,8 @@ export const k = rtAudioKernel(renderConst);
 
     const script = `
 import { createRequire } from "node:module";
-import { loadSdl } from ${JSON.stringify(join(SDL_PKG_DIR, "src", "index.ts"))};
-import { RT_KERNEL_SYMBOL } from ${JSON.stringify(join(REPO_ROOT, "packages", "compiler", "src", "index.ts"))};
+import { loadSdl } from ${JSON.stringify(pathToFileURL(join(SDL_PKG_DIR, "src", "index.ts")).href)};
+import { RT_KERNEL_SYMBOL } from ${JSON.stringify(pathToFileURL(join(REPO_ROOT, "packages", "compiler", "src", "index.ts")).href)};
 
 const req = createRequire(import.meta.url);
 const dspAddon = req(${JSON.stringify(addonPath)});
@@ -971,32 +972,14 @@ NAPI_MODULE_INIT() {
 `,
       "utf8",
     );
-    const sdlCflags = execFileSync("pkg-config", ["--cflags", "sdl3"], { encoding: "utf8" })
-      .trim()
-      .split(/\s+/)
-      .filter(Boolean);
-    const sdlLibs = execFileSync("pkg-config", ["--libs", "sdl3"], { encoding: "utf8" })
-      .trim()
-      .split(/\s+/)
-      .filter(Boolean);
-    execFileSync(
-      process.env.CC || "cc",
-      [
-        "-std=gnu11",
-        "-O2",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        ...NAPI_SHARED_FLAGS,
-        `-I${getNodeIncludeDir()}`,
-        ...sdlCflags,
-        helperC,
-        "-o",
-        helperNode,
-        ...sdlLibs,
-      ],
-      { stdio: ["ignore", "pipe", "pipe"] },
-    );
+    const sdlCflags = [...pkgConfigCflags("sdl3")];
+    const sdlLibs = [...pkgConfigLibs("sdl3")];
+    compileTestNodeAddon({
+      srcPath: helperC,
+      outPath: helperNode,
+      extraCflags: sdlCflags,
+      extraLdflags: sdlLibs,
+    });
     const helperMod = {
       exports: {} as {
         windowIds(): Record<string, number>;

@@ -25,7 +25,8 @@ import { trap } from "@kw4r3n/triad-core";
 import { safeRealpath } from "../src/ts-host.ts";
 import {
   CLI_PATH,
-  NAPI_SHARED_FLAGS,
+  TEST_DEFAULT_CC,
+  compileTestNodeAddon,
   createTempDirFactory,
   hasClang,
   parseNdjson,
@@ -541,7 +542,9 @@ test("wasm cli ok", (t: Test) => {
     ]);
     const wasmCache = join(xdg, "triad-wasm");
     expect(existsSync(wasmCache)).toBe(true);
-    expect(statSync(wasmCache).mode & 0o777).toBe(0o700);
+    if (process.platform !== "win32") {
+      expect(statSync(wasmCache).mode & 0o777).toBe(0o700);
+    }
     const cachedWasms = readdirSync(wasmCache).filter((n) => n.endsWith(".wasm"));
     expect(cachedWasms.length).toBe(1);
 
@@ -579,20 +582,22 @@ test("wasm cli ok", (t: Test) => {
     }
 
     // 4. Failing clang / wasm-ld -> exit 70 + WASM_COMPILE_ERROR
-    const fakeFail = join(dir, "fail-wasm.sh");
-    writeFileSync(fakeFail, "#!/bin/sh\necho 'synthetic wasm failure' >&2\nexit 1\n", { mode: 0o700 });
-    for (const envKey of ["TRIAD_WASM_CC", "TRIAD_WASM_LD"] as const) {
-      const fail = spawnSync(process.execPath, [CLI_PATH, "test", "--backend=wasm", "--json", tsFile], {
-        env: { ...process.env, [envKey]: fakeFail, XDG_CACHE_HOME: join(dir, `xdg-fail-${envKey}`) },
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      expect(fail.status).toBe(70);
-      expect(fail.stdout).toBe("");
-      const obj = JSON.parse(fail.stderr.trim()) as { kind: string; code: string; message: string };
-      expect(obj.kind).toBe("error");
-      expect(obj.code).toBe("WASM_COMPILE_ERROR");
-      expect(obj.message).toContain("synthetic wasm failure");
+    if (process.platform !== "win32") {
+      const fakeFail = join(dir, "fail-wasm.sh");
+      writeFileSync(fakeFail, "#!/bin/sh\necho 'synthetic wasm failure' >&2\nexit 1\n", { mode: 0o700 });
+      for (const envKey of ["TRIAD_WASM_CC", "TRIAD_WASM_LD"] as const) {
+        const fail = spawnSync(process.execPath, [CLI_PATH, "test", "--backend=wasm", "--json", tsFile], {
+          env: { ...process.env, [envKey]: fakeFail, XDG_CACHE_HOME: join(dir, `xdg-fail-${envKey}`) },
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        expect(fail.status).toBe(70);
+        expect(fail.stdout).toBe("");
+        const obj = JSON.parse(fail.stderr.trim()) as { kind: string; code: string; message: string };
+        expect(obj.kind).toBe("error");
+        expect(obj.code).toBe("WASM_COMPILE_ERROR");
+        expect(obj.message).toContain("synthetic wasm failure");
+      }
     }
   }, 30_000);
 
@@ -1243,29 +1248,14 @@ export function neverOnly(): Result<never, never> { "use rt"; return panic("neve
 
     // Compile the emitted Node-API C source under strict -Wall -Wextra -Werror (catches unused params on Result<never, never> & shadowed hooks!)
     const strictCPath = join(dir, "direct_hooks_werror.c");
-    const nodeInc = join(process.execPath, "..", "..", "include", "node");
     writeFileSync(strictCPath, cSrc);
-    if (existsSync(join(nodeInc, "node_api.h"))) {
-      const compilers = [process.env.CC || "cc", ...(hasClang() ? ["clang"] : [])];
-      for (let i = 0; i < compilers.length; i++) {
-        execFileSync(
-          compilers[i]!,
-          [
-            "-std=gnu11",
-            "-O2",
-            ...NAPI_SHARED_FLAGS,
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            `-I${nodeInc}`,
-            strictCPath,
-            "-o",
-            join(dir, `direct_hooks_werror_${i}.node`),
-            "-lm",
-          ],
-          { stdio: "pipe" },
-        );
-      }
+    const compilers = [TEST_DEFAULT_CC, ...(hasClang() && TEST_DEFAULT_CC !== "clang" ? ["clang"] : [])];
+    for (let i = 0; i < compilers.length; i++) {
+      compileTestNodeAddon({
+        srcPath: strictCPath,
+        outPath: join(dir, `direct_hooks_werror_${i}.node`),
+        cc: compilers[i]!,
+      });
     }
 
     const cBuilt = buildAndLoadNativeAddon(cSrc, { cacheDir: cCache });

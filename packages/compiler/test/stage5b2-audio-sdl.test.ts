@@ -8,7 +8,8 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, test } from "vitest";
 import type { Audio, AudioConfig, AudioStream } from "@kw4r3n/triad-audio";
 import { createSdlAudio, type SdlAudioOptions } from "@kw4r3n/triad-audio/sdl";
@@ -36,9 +37,10 @@ import {
   lowerFileToIr,
 } from "../src/index.ts";
 import {
-  NAPI_SHARED_FLAGS,
   REPO_ROOT,
+  compileTestNodeAddon,
   expectTrapCode,
+  getTestNodeIncludeDir,
   resolveTestWasmTools,
   useSharedTsSession,
   writeStrictConfig,
@@ -61,15 +63,7 @@ function hasSdl3(): boolean {
 }
 
 function getNodeIncludeDir(): string {
-  const cands = [
-    resolve(process.execPath, "../../include/node"),
-    resolve(realpathSync(process.execPath), "../../include/node"),
-  ];
-  const found = cands.find((c) => existsSync(join(c, "node_api.h")));
-  if (!found) {
-    throw new Error(`Node-API headers not found at ${cands[0]}`);
-  }
-  return found;
+  return getTestNodeIncludeDir();
 }
 
 function makePrivateCache(parentDir: string, name = "sdl-cache"): string {
@@ -94,26 +88,7 @@ function compileNapiAudioAddon(dir: string, name: string, file: string) {
   const srcPath = join(dir, `${name}.c`);
   const outPath = join(dir, `${name}.node`);
   writeFileSync(srcPath, cSrc, "utf8");
-  execFileSync(
-    process.env.CC || "cc",
-    [
-      "-std=gnu11",
-      "-O2",
-      "-ffp-contract=off",
-      "-fno-fast-math",
-      ...(process.platform === "darwin" ? [] : ["-fexcess-precision=standard"]),
-      ...NAPI_SHARED_FLAGS,
-      "-Wall",
-      "-Wextra",
-      "-Werror",
-      `-I${getNodeIncludeDir()}`,
-      srcPath,
-      "-o",
-      outPath,
-      "-lm",
-    ],
-    { stdio: ["ignore", "pipe", "pipe"] },
-  );
+  compileTestNodeAddon({ srcPath, outPath });
   const mod = {
     exports: {} as {
       createInstance(opts?: { trap?: typeof trap }): Record<string, unknown>;
@@ -458,7 +433,7 @@ module.exports = {
 
     // Unsupported platform returns ENOTSUP from loadSdl without calling kernel.init
     const origDesc = Object.getOwnPropertyDescriptor(process, "platform");
-    Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+    Object.defineProperty(process, "platform", { value: "freebsd", configurable: true });
     let initCalled = false;
     try {
       const platRes = await createSdlAudio({ js: createHostJs() }).openOutput(
@@ -810,7 +785,7 @@ import { createRequire } from "node:module";
 import { createSdlAudio } from "@kw4r3n/triad-audio/sdl";
 import { trap } from "@kw4r3n/triad-core";
 import { createHostAlloc, createHostJs } from "@kw4r3n/triad-core/internal";
-import { ALLOC_STATS_SYMBOL, RT_KERNEL_SYMBOL } from ${JSON.stringify(join(REPO_ROOT, "packages", "compiler", "src", "index.ts"))};
+import { ALLOC_STATS_SYMBOL, RT_KERNEL_SYMBOL } from ${JSON.stringify(pathToFileURL(join(REPO_ROOT, "packages", "compiler", "src", "index.ts")).href)};
 
 const req = createRequire(import.meta.url);
 const addon = req(${JSON.stringify(addonPath)});
@@ -957,7 +932,7 @@ export function init(host: HostCaps): unknown {
       [
         "--input-type=module",
         "-e",
-        `import { createSdlAudio } from ${JSON.stringify(join(AUDIO_PKG_DIR, "src", "sdl.ts"))};
+        `import { createSdlAudio } from ${JSON.stringify(pathToFileURL(join(AUDIO_PKG_DIR, "src", "sdl.ts")).href)};
 console.log(typeof createSdlAudio);`,
       ],
       { encoding: "utf8" },

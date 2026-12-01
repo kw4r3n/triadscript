@@ -35,8 +35,9 @@ import {
   runTestFile,
 } from "../src/index.ts";
 import {
-  NAPI_SHARED_FLAGS,
   REPO_ROOT,
+  TEST_DEFAULT_CC,
+  compileTestNodeAddon,
   expectTrapCode,
   resolveTestWasmTools,
   useSharedTsSession,
@@ -88,38 +89,15 @@ function compileNapiAudioAddon(
   dir: string,
   name: string,
   file: string,
-  compiler = process.env.CC || "cc",
+  compiler = TEST_DEFAULT_CC,
 ) {
   const { diagnostics, ir } = lowerFileToIr(file, { session: getSession() });
   expect(diagnostics).toEqual([]);
-  const inc = resolve(process.execPath, "../../include/node");
-  if (!existsSync(join(inc, "node_api.h"))) {
-    throw new Error(`Node-API headers not found at ${inc}`);
-  }
   const cSrc = emitNodeAddonC(ir!);
   const srcPath = join(dir, `${name}.c`);
   const outPath = join(dir, `${name}.node`);
   writeFileSync(srcPath, cSrc, "utf8");
-  execFileSync(
-    compiler,
-    [
-      "-std=gnu11",
-      "-O2",
-      "-ffp-contract=off",
-      "-fno-fast-math",
-      ...(process.platform === "darwin" ? [] : ["-fexcess-precision=standard"]),
-      ...NAPI_SHARED_FLAGS,
-      "-Wall",
-      "-Wextra",
-      "-Werror",
-      `-I${inc}`,
-      srcPath,
-      "-o",
-      outPath,
-      "-lm",
-    ],
-    { stdio: ["ignore", "pipe", "pipe"] },
-  );
+  compileTestNodeAddon({ srcPath, outPath, cc: compiler });
   const mod = {
     exports: {} as {
       createInstance(opts?: { trap?: typeof trap }): Record<string, unknown>;
@@ -347,13 +325,10 @@ export const trapKernel = rtAudioKernel(renderOob);
       "utf8",
     );
 
-    const compiledTargets =
-      process.platform === "win32"
-        ? [compileWasmAudioAddon(dir, "synth_w", dspFile)]
-        : [
-            compileNapiAudioAddon(dir, "synth_c", dspFile),
-            compileWasmAudioAddon(dir, "synth_w", dspFile),
-          ];
+    const compiledTargets = [
+      compileNapiAudioAddon(dir, "synth_c", dspFile),
+      compileWasmAudioAddon(dir, "synth_w", dspFile),
+    ];
 
     for (const compiled of compiledTargets) {
       const inst = compiled.addon.createInstance({ trap }) as Record<string, unknown> & {
@@ -489,7 +464,7 @@ test("FakeAudio + rtAudioKernel in TriadScript test runner", async (t: Test) => 
     expect(checkFile(entry).diagnostics).toEqual([]);
     const runRes = await runTestFile(entry, {
       session: getSession(),
-      backend: process.platform === "win32" ? "wasm" : "both",
+      backend: "both",
       nativeOptions: { cacheDir: join(dir, "c-cache") },
       wasmOptions: { cacheDir: join(dir, "w-cache") },
     });

@@ -35,7 +35,13 @@ import {
   checkFile as rawCheckFile,
   runTestFile,
 } from "../src/index.ts";
-import { REPO_ROOT, expectTrapCode, useSharedTsSession, writeStrictConfig } from "./helpers.ts";
+import {
+  REPO_ROOT,
+  expectTrapCode,
+  getTestNodeIncludeDir,
+  useSharedTsSession,
+  writeStrictConfig,
+} from "./helpers.ts";
 
 const { getSession, makeTempDir } = useSharedTsSession("triad-5b2-display-");
 const checkFile: typeof rawCheckFile = (file, opts) =>
@@ -54,15 +60,7 @@ function hasSdl3(): boolean {
 }
 
 function getNodeIncludeDir(): string {
-  const cands = [
-    resolve(process.execPath, "../../include/node"),
-    resolve(realpathSync(process.execPath), "../../include/node"),
-  ];
-  const found = cands.find((c) => existsSync(join(c, "node_api.h")));
-  if (!found) {
-    throw new Error(`Node-API headers not found at ${cands[0]}`);
-  }
-  return found;
+  return getTestNodeIncludeDir();
 }
 
 function makePrivateCache(parentDir: string, name = "sdl-cache"): string {
@@ -906,7 +904,7 @@ describe("Stage 5B2-3: @kw4r3n/triad-display/sdl createSdlDisplay", () => {
     if (missingSdl.kind === "err") expect(missingSdl.error.code).toBe("ENOENT");
 
     const origPlat = Object.getOwnPropertyDescriptor(process, "platform");
-    Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+    Object.defineProperty(process, "platform", { value: "freebsd", configurable: true });
     try {
       const unsupported = await createSdlDisplay({ js }).open({ width: 100, height: 100 });
       expect(unsupported.kind).toBe("err");
@@ -1044,9 +1042,9 @@ describe("Stage 5B2-3: @kw4r3n/triad-display types:[], Node 24 type-stripping, B
       [
         "--input-type=module",
         "-e",
-        `import * as d from ${JSON.stringify(join(DISPLAY_PKG_DIR, "src", "index.ts"))};
-import * as w from ${JSON.stringify(join(DISPLAY_PKG_DIR, "src", "web.ts"))};
-import * as s from ${JSON.stringify(join(DISPLAY_PKG_DIR, "src", "sdl.ts"))};
+        `import * as d from ${JSON.stringify(pathToFileURL(join(DISPLAY_PKG_DIR, "src", "index.ts")).href)};
+import * as w from ${JSON.stringify(pathToFileURL(join(DISPLAY_PKG_DIR, "src", "web.ts")).href)};
+import * as s from ${JSON.stringify(pathToFileURL(join(DISPLAY_PKG_DIR, "src", "sdl.ts")).href)};
 console.log(typeof d.FakeDisplay, typeof d.normalizeDisplayColor, typeof w.createWebDisplay, typeof s.createSdlDisplay);`,
       ],
       { encoding: "utf8" },

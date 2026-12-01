@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 import { describe, expect, test } from "vitest";
 import {
@@ -26,35 +27,28 @@ import {
   assertSecurityHardeningCore,
   type TriadBackendAddon,
 } from "./backend-shared.ts";
-import { NAPI_SHARED_FLAGS, createTempDirFactory, expectTrapCode, hasClang } from "./helpers.ts";
+import {
+  TEST_DEFAULT_CC,
+  compileTestNodeAddon,
+  createTempDirFactory,
+  expectTrapCode,
+  hasClang,
+} from "./helpers.ts";
 
 const makeTempDir = createTempDirFactory("triad-2b1-napi-");
 
-const NAPI_CFLAGS = [
-  "-std=gnu11",
-  "-O2",
-  "-ffp-contract=off",
-  "-fno-fast-math",
-  ...(process.platform === "darwin" ? [] : ["-fexcess-precision=standard"]),
-  ...NAPI_SHARED_FLAGS,
-  "-Wall",
-  "-Wextra",
-  "-Werror",
-];
-
-function compileNodeAddonPath(dir: string, name: string, ir: IrModule, compiler = process.env.CC || "cc"): string {
-  const inc = resolve(process.execPath, "../../include/node");
-  if (!existsSync(join(inc, "node_api.h"))) {
-    throw new Error(`Node-API headers not found at ${inc}`);
-  }
+function compileNodeAddonPath(
+  dir: string,
+  name: string,
+  ir: IrModule,
+  compiler = TEST_DEFAULT_CC,
+): string {
   const cSrc = emitNodeAddonC(ir);
   const srcPath = join(dir, `${name}.c`);
   const outPath = join(dir, `${name}.node`);
   writeFileSync(srcPath, cSrc);
   try {
-    execFileSync(compiler, [...NAPI_CFLAGS, `-I${inc}`, srcPath, "-o", outPath, "-lm"], {
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    compileTestNodeAddon({ srcPath, outPath, cc: compiler });
   } catch (e: unknown) {
     const err = e as { stderr?: Buffer; message?: string };
     throw new Error(
@@ -64,7 +58,7 @@ function compileNodeAddonPath(dir: string, name: string, ir: IrModule, compiler 
   return outPath;
 }
 
-function compileAndLoadAddon(dir: string, name: string, ir: IrModule, compiler = process.env.CC || "cc"): {
+function compileAndLoadAddon(dir: string, name: string, ir: IrModule, compiler = TEST_DEFAULT_CC): {
   readonly path: string;
   readonly addon: TriadBackendAddon;
 } {
@@ -421,7 +415,7 @@ export function sliceLen(s: Ref<Slice<f32>>): usize { "use rt"; return s.length;
 `,
     );
     const sliceIr = lowerFileToIr(sliceOnlyFile).ir!;
-    compileNodeAddonPath(dir, "slice_only_gcc", sliceIr, process.env.CC || "cc");
+    compileNodeAddonPath(dir, "slice_only_gcc", sliceIr, TEST_DEFAULT_CC);
     if (hasClang()) compileNodeAddonPath(dir, "slice_only_clang", sliceIr, "clang");
 
     const emptyIr: IrModule = { fns: [], fileExports: new Map(), irNameByKey: new Map() };
