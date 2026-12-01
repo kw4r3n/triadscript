@@ -67,7 +67,12 @@ function writeTsConfig(dir: string, files: readonly string[]): string {
 
 afterEach(() => {
   while (tempDirs.length > 0) {
-    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    try {
+      rmSync(tempDirs.pop()!, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    } catch (e) {
+      // Loaded .node DLLs remain locked in-process on Windows until exit.
+      if (process.platform !== "win32") throw e;
+    }
   }
 });
 

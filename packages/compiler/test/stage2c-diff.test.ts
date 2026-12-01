@@ -7,7 +7,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { join, relative } from "node:path";
+import { isAbsolute, join, relative } from "node:path";
 import { describe, expect, test } from "vitest";
 import {
   CHECK_SLICE_OVERLAP_SYMBOL,
@@ -617,7 +617,8 @@ test("wasm cli ok", (t: Test) => {
     const dir = makeTempDir("triad-good-diff-");
     const driver = join(dir, "good_driver.ts");
     const relRaw = relative(dir, join(SAMPLE_DIR, "good.ts"));
-    const relGood = relRaw.startsWith(".") ? relRaw : `./${relRaw}`;
+    const relPosix = relRaw.replaceAll("\\", "/");
+    const relGood = relPosix.startsWith(".") || isAbsolute(relRaw) ? relPosix : `./${relPosix}`;
     writeFileSync(
       driver,
       `import { test, type Test } from "@kw4r3n/triad-core";

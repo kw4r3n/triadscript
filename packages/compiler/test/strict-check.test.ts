@@ -1914,7 +1914,7 @@ typedef struct RecF64 { struct RecF64 *next; double v; } RecF64;
     );
     writeFileSync(
       join(pcDir, "triad_nm_test.pc"),
-      `Name: triad_nm_test\nDescription: test\nVersion: 1.0.0\nCflags: -I${incDir}\nLibs:\n`,
+      `Name: triad_nm_test\nDescription: test\nVersion: 1.0.0\nCflags: -I${incDir.replaceAll("\\", "/")}\nLibs:\n`,
     );
     writeFileSync(
       join(dir, "nm.c.d.ts"),

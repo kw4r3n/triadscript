@@ -43,6 +43,12 @@ import {
 
 const makeTempDir = createTempDirFactory("triad-2b2-");
 
+/** First stderr line that is a JSON object (tsgo teardown may append `context canceled`). */
+function parseStderrJson(stderr: string): unknown {
+  const line = stderr.split(/\r?\n/).find((l) => l.startsWith("{"));
+  return JSON.parse(line ?? stderr.trim());
+}
+
 function expectNativeError(fn: () => unknown, kind: "toolchain" | "compile"): NativeBuildError {
   return expectBuildError(fn, NativeBuildError, kind);
 }
@@ -809,7 +815,7 @@ test("pure managed works without cc", (t: Test) => {
     });
     expect(missingCc.status).toBe(2);
     expect(missingCc.stdout).toBe("");
-    expect(JSON.parse(missingCc.stderr.trim())).toMatchObject({
+    expect(parseStderrJson(missingCc.stderr)).toMatchObject({
       kind: "error",
       code: "TOOLCHAIN_ERROR",
     });
@@ -826,7 +832,7 @@ test("pure managed works without cc", (t: Test) => {
         stdio: ["ignore", "pipe", "pipe"],
       });
       expect(badCacheRun.status).toBe(2);
-      expect(JSON.parse(badCacheRun.stderr.trim())).toMatchObject({
+      expect(parseStderrJson(badCacheRun.stderr)).toMatchObject({
         kind: "error",
         code: "TOOLCHAIN_ERROR",
       });
@@ -847,7 +853,7 @@ test("pure managed works without cc", (t: Test) => {
       });
       expect(compileFail.status).toBe(70);
       expect(compileFail.stdout).toBe("");
-      const failObj = JSON.parse(compileFail.stderr.trim()) as {
+      const failObj = parseStderrJson(compileFail.stderr) as {
         kind: string;
         code: string;
         message: string;

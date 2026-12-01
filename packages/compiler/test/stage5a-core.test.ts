@@ -789,7 +789,7 @@ export function headByte(s: Ref<Slice<U8>>): U8 {
     );
     writeFileSync(
       join(pcDir, "triad_hc_5a.pc"),
-      `Name: triad_hc_5a\nDescription: HC probe test\nVersion: 1.0.0\nCflags: -I${incDir}\nLibs:\n`,
+      `Name: triad_hc_5a\nDescription: HC probe test\nVersion: 1.0.0\nCflags: -I${incDir.replaceAll("\\", "/")}\nLibs:\n`,
     );
     writeFileSync(
       join(dir, "hc.c.d.ts"),
