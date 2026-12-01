@@ -1,5 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import {
+  copyFileSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -7,7 +8,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { isAbsolute, join, relative } from "node:path";
+import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import {
   CHECK_SLICE_OVERLAP_SYMBOL,
@@ -616,13 +617,12 @@ test("wasm cli ok", (t: Test) => {
     // Run relocated good.ts through full managed <-> strict/rt differential test on C and Wasm
     const dir = makeTempDir("triad-good-diff-");
     const driver = join(dir, "good_driver.ts");
-    const relRaw = relative(dir, join(SAMPLE_DIR, "good.ts"));
-    const relPosix = relRaw.replaceAll("\\", "/");
-    const relGood = relPosix.startsWith(".") || isAbsolute(relRaw) ? relPosix : `./${relPosix}`;
+    // Copy next to the driver: sample/good.ts has only package imports, and a cross-drive relative path is not a valid ESM specifier on Windows.
+    copyFileSync(join(SAMPLE_DIR, "good.ts"), join(dir, "good.ts"));
     writeFileSync(
       driver,
       `import { test, type Test } from "@kw4r3n/triad-core";
-import { dotWithScratch, formatTag, runWorkflow, type AppLog } from ${JSON.stringify(relGood)};
+import { dotWithScratch, formatTag, runWorkflow, type AppLog } from "./good.ts";
 
 test("relocated sample/good.ts passes C vs Wasm differential parity", (t: Test) => {
   t.eq(formatTag({}, [], "{}"), { kind: "err", error: "empty" });

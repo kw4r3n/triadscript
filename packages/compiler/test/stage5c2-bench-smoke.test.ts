@@ -189,7 +189,7 @@ describe("Stage 5C-2-2: bench/workloads port, tsc, checkFiles, and C dev / C --r
         smokeChks.add(parsed.checksum);
       }
       if (task.id === "t2" && hasRustc()) {
-        const rustBin = join(tmp, "t2-rust-same");
+        const rustBin = join(tmp, process.platform === "win32" ? "t2-rust-same.exe" : "t2-rust-same");
         const compile = spawnSync(
           "rustc",
           ["--edition", "2021", "-C", "opt-level=3", "-o", rustBin, join(WORKLOADS_DIR, "t2", "t2_same.rs")],
