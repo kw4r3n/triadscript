@@ -701,7 +701,7 @@ describe("triad CLI (Stage 1C: query & variance explain)", () => {
     expect(sub.stdout).not.toContain("deterministic=");
   });
 
-  test("cli.ts lazy subcommand imports avoid loading ts-host/tsgo/esbuild/prover/mutator on --help, usage errors, and explain", () => {
+  test("cli.ts lazy subcommand imports avoid loading ts-host/tsgo/esbuild/prover/mutator on --help, usage errors, and explain", async () => {
     const probeScript = `
 import { registerHooks } from "node:module";
 import { pathToFileURL } from "node:url";
@@ -743,8 +743,28 @@ process.stdout.write(JSON.stringify({ code, stdout, stderr, loaded: [...loaded] 
     const helpRes = runProbe(["--help"]);
     expect(helpRes.code).toBe(0);
     expect(helpRes.stdout).toContain("usage: triad");
+    expect(helpRes.stdout).toContain("[--version|-V]");
     expect(helpRes.loaded.filter((u) => heavyPattern.test(u))).toEqual([]);
     expect(helpRes.loaded.some((u) => u.endsWith("/explain.ts"))).toBe(false);
+
+    const verRes = runProbe(["--version"]);
+    const expectedVersion = (
+      JSON.parse(readFileSync(join(ROOT, "packages/compiler/package.json"), "utf8")) as {
+        version: string;
+      }
+    ).version;
+    expect(verRes.code).toBe(0);
+    expect(verRes.stdout.trim()).toBe(expectedVersion);
+    expect(verRes.loaded.filter((u) => heavyPattern.test(u))).toEqual([]);
+    expect(verRes.loaded.some((u) => u.endsWith("/explain.ts"))).toBe(false);
+
+    const verShort = await runCli(["-V"]);
+    expect(verShort.code).toBe(0);
+    expect(verShort.stdout.trim()).toBe(expectedVersion);
+
+    const verJson = await runCli(["--version", "--json"]);
+    expect(verJson.code).toBe(0);
+    expect(parseNdjson(verJson.stdout)).toEqual([{ kind: "version", version: expectedVersion }]);
 
     const errRes = runProbe(["no-such-cmd"]);
     expect(errRes.code).toBe(2);
@@ -757,6 +777,11 @@ process.stdout.write(JSON.stringify({ code, stdout, stderr, loaded: [...loaded] 
     expect(expRes.stdout).toContain("--target=browser");
     expect(expRes.loaded.some((u) => u.endsWith("/explain.ts"))).toBe(true);
     expect(expRes.loaded.filter((u) => heavyPattern.test(u))).toEqual([]);
+
+    const exp3004 = await runCli(["explain", "E3004"]);
+    expect(exp3004.code).toBe(0);
+    expect(exp3004.stdout).toContain("ptr.slice");
+    expect(exp3004.stdout).toContain("ptr.borrow");
   });
 
   test("B10 multi-target shared-graph execution produces identical results for test and mutate (default, --all, --backend=both)", async () => {

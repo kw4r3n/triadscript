@@ -167,7 +167,7 @@ function resolveMembers(
       ctx.emitStrict(
         "E4002",
         typeSite,
-        `Plain strict/rt record field '${name}' must be Copy (got '${formatStrictType(ft)}'); use OwnedStruct<T> for owned fields`,
+        `Plain strict/rt record field '${name}' must be Copy (got '${formatStrictType(ft)}'); use 'OwnedStruct.create<T>({ ... })' for owned fields or return owned values separately with 'using'`,
       );
       return false;
     }

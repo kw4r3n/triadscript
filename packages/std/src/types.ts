@@ -27,7 +27,7 @@ export interface Fs extends Capability {
   readText(path: string): Result<string, IoError>;
   writeText(path: string, text: string): Result<void, IoError>;
   writeTextAtomic(path: string, text: string): Result<void, IoError>;
-  readBytes(path: string): Result<Uint8Array, IoError>;
+  readBytes(path: string): Result<Uint8Array<ArrayBuffer>, IoError>;
   writeBytes(path: string, data: Uint8Array): Result<void, IoError>;
   writeBytesAtomic(path: string, data: Uint8Array): Result<void, IoError>;
   exists(path: string): boolean;
@@ -97,7 +97,7 @@ export interface HttpRequest {
 export interface HttpResponse {
   readonly status: number;
   readonly headers: HttpHeaders;
-  readonly body: Uint8Array;
+  readonly body: Uint8Array<ArrayBuffer>;
   text(): string;
 }
 
@@ -107,7 +107,7 @@ export interface IncomingHttpRequest {
   readonly path: string;
   readonly query: string;
   readonly headers: HttpHeaders;
-  readonly body: Uint8Array;
+  readonly body: Uint8Array<ArrayBuffer>;
   text(): string;
 }
 

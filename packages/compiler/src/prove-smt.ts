@@ -33,6 +33,7 @@ import {
   isMutatingNonSliceArg,
   pathIsInside,
   placePathOf,
+  stmtsContainContinue,
   stmtsContainEarlyExit,
   synthesizeCountingAutoInvariants,
 } from "./prove-loop.ts";
@@ -1908,6 +1909,15 @@ export class IrFnProver {
           }
         }
       }
+    } else if (s.k === "while" && s.body.length > 0) {
+      const last = s.body[s.body.length - 1]!;
+      if (last.k === "assign") {
+        const v = st.env.get(`val:s${last.slot}`);
+        if (intBoundOf(last.ty) && v !== undefined && !st.inexact.has(`val:s${last.slot}`) && !st.havoced.has(`val:s${last.slot}`)) {
+          initSlot = last.slot;
+          initTerm = v;
+        }
+      }
     }
 
     for (let ii = 0; ii < invs.length; ii++) {
@@ -1931,7 +1941,7 @@ export class IrFnProver {
 
     let autoTemplates: string[] = [];
     let keepCounterExact = false;
-    if (isFor && initSlot !== undefined && initTerm) {
+    if ((isFor || s.k === "while") && initSlot !== undefined && initTerm) {
       const synth = synthesizeCountingAutoInvariants(
         s,
         initSlot,
@@ -1940,7 +1950,11 @@ export class IrFnProver {
         (boundExpr) => this.withSuppressedObligations(() => this.checkExpr(boundExpr, `${p}.c.r`, cloneState(st))),
       );
       autoTemplates = synth.templates;
-      keepCounterExact = synth.unitStep && autoTemplates.length > 0 && !stmtsContainEarlyExit(s.body);
+      keepCounterExact =
+        synth.unitStep &&
+        autoTemplates.length > 0 &&
+        !stmtsContainEarlyExit(s.body) &&
+        (isFor || !stmtsContainContinue(s.body));
     }
 
     const loopSt = cloneState(st);

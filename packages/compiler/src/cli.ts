@@ -31,13 +31,14 @@ import type { TestBackend } from "./test-runner.ts";
 import type { TsHostSession } from "./ts-host.ts";
 
 const CLI_NAME = "triad";
-const USAGE = `usage: ${CLI_NAME} <init|check|test|build|run|prove|mutate|query|explain|mcp> [--json] [--fix] [--all] [--filter=<pat>] [--backend=c|wasm|both] [--target=node|browser] [--mode=lib|app] [--release] [--strict] [--no-cache] [--fail-on-survived] [--timeout=<ms>] [--mcp] [--force] [-o <dir>] <file...|code...|dir> [-- app-args...]`;
+const USAGE = `usage: ${CLI_NAME} <init|check|test|build|run|prove|mutate|query|explain|mcp> [--version|-V] [--json] [--fix] [--all] [--filter=<pat>] [--backend=c|wasm|both] [--target=node|browser] [--mode=lib|app] [--release] [--strict] [--no-cache] [--fail-on-survived] [--timeout=<ms>] [--mcp] [--force] [-o <dir>] <file...|code...|dir> [-- app-args...]`;
 const RUN_CACHE_VERSION = "triad-run-v2";
 const RUN_CACHE_MAX_ENTRIES = 64;
 let runTmpSeq = 0;
 
 const CLI_PARSE_OPTIONS = {
   help: { type: "boolean", short: "h" },
+  version: { type: "boolean", short: "V" },
   json: { type: "boolean" },
   fix: { type: "boolean" },
   all: { type: "boolean" },
@@ -738,6 +739,12 @@ export async function main(
 
   if (args.values.help) {
     out(`${USAGE}\n`);
+    return 0;
+  }
+
+  if (args.values.version) {
+    const version = readCompilerVersion();
+    out(args.values.json ? `${JSON.stringify({ kind: "version", version })}\n` : `${version}\n`);
     return 0;
   }
 

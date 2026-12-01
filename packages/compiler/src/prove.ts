@@ -964,6 +964,25 @@ export async function proveFile(entryFile: string, opts: ProveOptions = {}): Pro
   return proveFiles([entryFile], opts);
 }
 
+function releaseProveHint(obl: ProveObligation): string {
+  if (obl.status === "timeout") {
+    return " (hint: simplify loop/branch arithmetic or increase --timeout)";
+  }
+  if (obl.status !== "unknown") return "";
+  switch (obl.kind) {
+    case "T001":
+      return " (hint: add requires(...)/invariant(...) bounding operands, or use wrapAdd/wrapSub/wrapMul)";
+    case "T002":
+      return " (hint: add requires(...)/invariant(...) or an explicit length guard before indexing)";
+    case "T003":
+      return " (hint: add requires(...)/invariant(...) bounding the cast input, or convert before entering strict/rt)";
+    case "T007":
+      return " (hint: add requires(...)/invariant(...) proving the divisor is non-zero)";
+    default:
+      return " (hint: add requires(...)/invariant(...) or an explicit guard)";
+  }
+}
+
 /** Converts failed (and under `--strict`, unknown/timeout) prove obligations into release build error diagnostics. */
 export function collectReleaseProveDiagnostics(
   proveResult: ProveResult,
@@ -983,7 +1002,7 @@ export function collectReleaseProveDiagnostics(
       out.push({
         code: obl.kind,
         severity: "error",
-        message: `release prove ${obl.status} in '${fn.fn}': ${obl.label}${cx}`,
+        message: `release prove ${obl.status} in '${fn.fn}': ${obl.label}${cx}${releaseProveHint(obl)}`,
         file: fn.file,
         range: obl.range,
         data: {

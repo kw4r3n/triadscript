@@ -430,8 +430,9 @@ type DspState = { readonly drive: f64; readonly limit: f64 };
 
 function rtProcess(state: DspState, out: Mut<Slice<f32>>, frames: Usize): void {
   "use rt";
+  const n: Usize = frames < out.length ? frames : out.length;
   let i: Usize = usize(0);
-  while (i < frames) {
+  while (i < n) {
     const shaped = extWaveShape(0.4, state.drive);
     out.set(i, f32(rtHardClip(shaped, state.limit)));
     i += usize(1);

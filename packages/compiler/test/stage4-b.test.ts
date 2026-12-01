@@ -1226,6 +1226,32 @@ export function getVal(): I32 {
     const strictTimeoutDiags = collectReleaseProveDiagnostics(synthTimeoutRes, true);
     expect(strictTimeoutDiags).toHaveLength(1);
     expect(strictTimeoutDiags[0]).toMatchObject({ severity: "error", code: "T001" });
+    expect(strictTimeoutDiags[0]!.message).toContain("(hint:");
+
+    const synthUnknownRes = {
+      ...inv3,
+      functions: [
+        {
+          ...inv3.functions[0]!,
+          obligations: (["T001", "T002", "T003", "T007"] as const).map((kind, i) => ({
+            kind,
+            label: `unknown ${kind}`,
+            range: { start: { line: i + 1, col: 1 }, end: { line: i + 1, col: 2 } },
+            status: "unknown" as const,
+          })),
+          summary: { proved: 0, failed: 0, unknown: 4, timeout: 0 },
+        },
+      ],
+    };
+    const strictUnknownDiags = collectReleaseProveDiagnostics(synthUnknownRes, true);
+    expect(strictUnknownDiags).toHaveLength(4);
+    for (const d of strictUnknownDiags) {
+      expect(d.message).toContain("(hint:");
+    }
+    expect(strictUnknownDiags.find((d) => d.code === "T001")!.message).toContain("wrapAdd");
+    expect(strictUnknownDiags.find((d) => d.code === "T002")!.message).toContain("length guard");
+    expect(strictUnknownDiags.find((d) => d.code === "T003")!.message).toContain("strict/rt");
+    expect(strictUnknownDiags.find((d) => d.code === "T007")!.message).toContain("divisor");
   });
 
   test("CLI `build --release` / `build --release --strict` and `prove` human failure output return proper exit codes", async () => {
@@ -2638,5 +2664,92 @@ export function managedWithContract(x: number): number {
     });
     expect(rSkipped.diagnostics).toEqual([]);
     expect(rSkipped.functions.map((f) => f.fn).sort()).toEqual(["callFromA", "callFromB"]);
+  });
+
+  test("SMT prover synthesizes counting auto-invariants for canonical while loops (step 1, step 2, downward) without false proofs", async () => {
+    const dir = makeTempDir("p3-while-synth-");
+    const file = join(dir, "while_loops.ts");
+    writeFileSync(
+      file,
+      `
+import { f32, requires, usize, type Ref, type Slice, type usize as Usize } from "@kw4r3n/triad-core";
+
+export function sumWhileUnit(xs: Ref<Slice<f32>>): f32 {
+  "use rt";
+  let acc: f32 = 0;
+  let i: Usize = 0;
+  while (i < xs.length) {
+    acc = acc + xs.get(i);
+    i += usize(1);
+  }
+  return acc;
+}
+
+export function sumWhilePairs(xs: Ref<Slice<f32>>): f32 {
+  "use rt";
+  requires(xs.length < usize(4294967295));
+  let acc: f32 = 0;
+  let idx: Usize = 0;
+  while (idx + usize(1) < xs.length) {
+    acc = acc + xs.get(idx) + xs.get(idx + usize(1));
+    idx += usize(2);
+  }
+  return acc;
+}
+
+export function sumWhileDown(xs: Ref<Slice<f32>>): f32 {
+  "use rt";
+  let acc: f32 = 0;
+  let i: Usize = xs.length;
+  while (i > usize(0)) {
+    i -= usize(1);
+    acc = acc + xs.get(i);
+  }
+  return acc;
+}
+
+export function sumWhileDownCanonical(xs: Ref<Slice<f32>>): f32 {
+  "use rt";
+  requires(xs.length > usize(0));
+  let acc: f32 = 0;
+  let i: Usize = xs.length - usize(1);
+  while (i > usize(0)) {
+    acc = acc + xs.get(i);
+    i -= usize(1);
+  }
+  return acc;
+}
+
+export function badWhileInnerAssign(xs: Ref<Slice<f32>>): f32 {
+  "use rt";
+  let i: Usize = 0;
+  while (i < xs.length) {
+    i = xs.length;
+    const v = xs.get(i);
+    i += usize(1);
+    return v;
+  }
+  return f32(0);
+}
+`,
+      "utf8",
+    );
+
+    const res = await proveFile(file, { cache: false, solver: detectSolver() });
+    expect(res.diagnostics).toEqual([]);
+    const byFn = new Map(res.functions.map((f) => [f.fn, f]));
+    for (const fnName of ["sumWhileUnit", "sumWhilePairs", "sumWhileDownCanonical"]) {
+      const fn = byFn.get(fnName);
+      expect(fn, `${fnName} missing`).toBeDefined();
+      expect(fn!.summary.failed, `${fnName} failed`).toBe(0);
+      expect(fn!.summary.unknown, `${fnName} unknown`).toBe(0);
+      expect(fn!.summary.timeout, `${fnName} timeout`).toBe(0);
+    }
+    // Descending `i -= 1; xs.get(i);` does not match trailing-step form and must not false-prove anything unsafe;
+    // `badWhileInnerAssign` mutates `i` before `xs.get(i)` and MUST fail `T002` / `T001`.
+    const bad = byFn.get("badWhileInnerAssign");
+    expect(bad).toBeDefined();
+    expect(bad!.summary.failed + bad!.summary.unknown).toBeGreaterThan(0);
+    expect(byFn.get("sumWhileDown")).toBeDefined();
   });
 });

@@ -51,7 +51,7 @@ export interface Audio extends Capability {
 
 /** Deterministic in-memory audio stream created by `FakeAudio`. */
 export interface FakeAudioStream extends AudioStream {
-  renderFrames(frames: number): Float32Array;
+  renderFrames(frames: number): Float32Array<ArrayBuffer>;
   readonly running: boolean;
   readonly closed: boolean;
 }
@@ -132,7 +132,7 @@ class FakeAudioStreamImpl<S> implements FakeAudioStream {
     return Result.ok(undefined);
   }
 
-  renderFrames(frames: number): Float32Array {
+  renderFrames(frames: number): Float32Array<ArrayBuffer> {
     if (this.#closed) {
       trap("T008", "FakeAudioStream.renderFrames: stream is closed");
     }
@@ -205,7 +205,7 @@ export class FakeAudio implements Audio {
   }
 
   /** Renders `frames` from the most recently opened stream (trapping `T008` if none or closed). */
-  renderLatest(frames: number): Float32Array {
+  renderLatest(frames: number): Float32Array<ArrayBuffer> {
     const latest = this.#streams[this.#streams.length - 1];
     if (latest === undefined) {
       trap("T008", "FakeAudio.renderLatest: no audio stream has been opened");

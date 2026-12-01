@@ -84,7 +84,7 @@ TriadScript uses **`.ts` files everywhere** (only C FFI ambient declarations use
 - **Integer Division (`E2007`)**: `/` is forbidden on integer types; use `divTrunc(a, b)` and `rem(a, b)` (div/rem by 0 traps `T007`). Standard `+`/`-`/`*` check for overflow (`T001`); use `wrapAdd`/`wrapSub`/`wrapMul` when wrapping is intended.
 
 ### 4.2 Native Types, Containers & `u8` Bulk Byte Transfers
-- **Allowed Types (`E4002`)**: Numeric types, `boolean`, `undefined`, string literals / literal unions, Copy records, `Result<T, E>`, `OwnedStruct<T>`, `Vec<T>`, `Slice<T>`, `Pool<T>` / `Handle<T>`, `Arena` / `ArenaBuf<T>` / `ArenaMark`, `RingTx<T>` / `RingRx<T>`, `CHandle<T>`.
+- **Allowed Types (`E4002`)**: Numeric types, `boolean`, `undefined`, string literals / literal unions, Copy records (plain `strict`/`rt` record fields must be `Copy`; use `OwnedStruct.create<T>({ ... })` for owned aggregates or separate `using` bindings), `Result<T, E>`, `OwnedStruct<T>`, `Vec<T>`, `Slice<T>`, `Pool<T>` / `Handle<T>`, `Arena` / `ArenaBuf<T>` / `ArenaMark`, `RingTx<T>` / `RingRx<T>`, `CHandle<T>`.
 - **Option & Tagged Unions**:
   - Option is **unified on `T | undefined`** (no wrapper type; narrow with `x !== undefined`).
   - Tagged unions support **any `readonly` string literal discriminant** (e.g., `kind`, `op`, `tag`, `type`).
@@ -96,14 +96,15 @@ TriadScript uses **`.ts` files everywhere** (only C FFI ambient declarations use
   - `Arena.create(alloc, bytes)` — `alloc<T>(len, init)` (`ArenaBuf<T> | undefined`), `view(buf)` (`Slice<T>`), `mark()` (`ArenaMark | undefined`), `rewind(mark)`, `reset()` (stale use traps `T012`).
   - `Ring.create<T>(alloc, cap)` — lock-free SPSC queue. `cap` must be a power of 2 in `1..2^31` (`T014`). Destructure `const { tx, rx } = Ring.create<Cmd>(alloc, usize(16))`; both `RingTx<T>` and `RingRx<T>` are `Send`.
 - **`u8` Bulk Transfers (`managed` <-> `strict`)**:
-  - `Slice<u8>.toBytes(): Uint8Array` / `Slice<u8>.copyFromBytes(src: Uint8Array): void`
+  - `Slice<u8>.toBytes(): Uint8Array<ArrayBuffer>` / `Slice<u8>.copyFromBytes(src: Uint8Array): void`
   - `Vec<u8>.extendFromBytes(src: Uint8Array): void`
+  - **TS 7 TypedArray note**: TS 7 distinguishes `Float32Array<ArrayBuffer>` / `Uint8Array<ArrayBuffer>` from `ArrayBufferLike`; annotate freshly-allocated TypedArray return types with `<ArrayBuffer>` when callers pass them to browser APIs such as `AudioBuffer.copyToChannel` or `Blob`.
 
 ### 4.3 Ownership & Second-Class Borrows (`E3001`–`E3008`)
 - **Move Semantics**: Passing or assigning owned values (`Vec`, `Pool`, `Arena`, `OwnedStruct`, `RingTx`/`RingRx`, `CHandle`, or structs containing them) moves ownership; reuse triggers `E3001`. Moving an outer owned variable inside a loop is `E3002`; partial moves are `E3003`; storing owned values in managed arrays/Map/Set/objects/classes or capturing in closures is `E3007`.
 - **Second-Class Borrows (`Ref<T>` / `Mut<T>`)**:
   - Valid **only as top-level parameter types of non-`async`, non-generator functions** (cannot be returned, stored in locals/fields, defaulted, or captured by closures, `E3004`).
-  - `Slice<T>` parameters must be written as `Ref<Slice<T>>` or `Mut<Slice<T>>`. Temporary borrows from `borrowSlice` / `arena.view` / `Resource.borrow` can only be passed directly as borrow arguments or method receivers.
+  - `Slice<T>` parameters must be written as `Ref<Slice<T>>` or `Mut<Slice<T>>`. Temporary borrows from `borrowSlice` / `arena.view` / `ptr.slice` / `ptr.borrow` / `Resource.borrow` cannot be bound to locals; pass them directly to a helper taking `Ref<...>` / `Mut<...>` or use as a method receiver.
   - Overlapping `Mut<T>` with another `Ref<T>` or `Mut<T>` on the same root is `E3005` (runtime overlapping slices trap `T013`). Mutating or passing `Ref<T>` as `Mut<T>` is `E3006`.
 - **Managed Cleanup**: Dispose returned native handles via `using` / `await using` or `.dispose()`; using a moved or disposed handle in `managed` traps `T008`.
 

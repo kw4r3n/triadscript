@@ -1026,7 +1026,7 @@ class StrictOwnershipChecker {
       this.emit(
         "E3004",
         tb.pa.name,
-        `'${tb.method}' produces a temporary borrow and can only be used as a borrowed argument or method receiver`,
+        `'${tb.method}' produces a temporary borrow and can only be used as a borrowed argument or method receiver; pass it directly to a helper taking 'Ref<...>'/'Mut<...>'`,
         { kind: "borrow-temp-position" },
       );
       this.walkPlace(tb.pa.expression);

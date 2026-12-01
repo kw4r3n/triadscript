@@ -189,7 +189,7 @@ export interface Slice<T> {
   fill(value: T): void;
   copyFrom(src: Ref<Slice<T>>): void;
   borrowSlice(start: usize, end: usize): Slice<T>;
-  toBytes(this: Slice<u8>): Uint8Array;
+  toBytes(this: Slice<u8>): Uint8Array<ArrayBuffer>;
   copyFromBytes(this: Slice<u8>, src: Uint8Array): void;
 }
 

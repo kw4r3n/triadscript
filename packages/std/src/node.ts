@@ -405,7 +405,7 @@ export function createNodeLog(js: Js): Log {
   };
 }
 
-function readNodeRequestBody(req: IncomingMessage): Promise<Uint8Array> {
+function readNodeRequestBody(req: IncomingMessage): Promise<Uint8Array<ArrayBuffer>> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let totalBytes = 0;
@@ -463,7 +463,7 @@ export function createNodeNet(js: Js): Net {
       }
 
       const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-        let bodyBytes: Uint8Array;
+        let bodyBytes: Uint8Array<ArrayBuffer>;
         try {
           bodyBytes = await readNodeRequestBody(req);
         } catch (e) {

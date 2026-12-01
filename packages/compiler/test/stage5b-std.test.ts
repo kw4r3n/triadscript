@@ -1171,12 +1171,21 @@ export function useAll(js: Js): void {
   const req: HttpRequest = { url: "https://example.com/p", method, headers, body, timeoutMs: 100 };
   const pResp: Promise<Result<HttpResponse, IoError>> = stdBrowser.http.fetch(req);
   void pResp;
+  const fsBytes = stdFake.fs.readBytes("/missing");
+  if (fsBytes.kind === "ok") {
+    const ab: Uint8Array<ArrayBuffer> = fsBytes.value;
+    void ab;
+  }
 
-  const handler: HttpHandler = (inc: IncomingHttpRequest): HttpResponseInit => ({
-    status: 200,
-    headers: inc.headers,
-    body: inc.text(),
-  });
+  const handler: HttpHandler = (inc: IncomingHttpRequest): HttpResponseInit => {
+    const reqBody: Uint8Array<ArrayBuffer> = inc.body;
+    void reqBody;
+    return {
+      status: 200,
+      headers: inc.headers,
+      body: inc.text(),
+    };
+  };
   const serveOpts: ServeOptions = { host: "127.0.0.1", port: 0 };
   const pSrv: Promise<Result<HttpServer, IoError>> = stdNode.net.serve(serveOpts, handler);
   void pSrv;

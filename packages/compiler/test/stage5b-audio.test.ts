@@ -1050,12 +1050,15 @@ export async function runWithHost(host: HostCaps, ctx?: unknown): Promise<Result
   return await stream.start();
 }
 
-export async function runFake(): Promise<Float32Array> {
+export async function runFake(): Promise<Float32Array<ArrayBuffer>> {
   const fake = new FakeAudio();
   const res: Result<FakeAudioStream, IoError> = await fake.openOutput({}, gainKernel, f32(0.25));
   if (res.kind === "err") return new Float32Array(0);
   await using stream = res.value;
-  return stream.renderFrames(4);
+  const rendered: Float32Array<ArrayBuffer> = stream.renderFrames(4);
+  const latest: Float32Array<ArrayBuffer> = fake.renderLatest(2);
+  void latest;
+  return rendered;
 }
 `,
       "utf8",

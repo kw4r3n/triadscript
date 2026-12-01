@@ -185,6 +185,28 @@ function exprMentionsAnyModPath(e: IrExpr, modPaths: ReadonlySet<string>): boole
   });
 }
 
+/**
+ * Returns true when `stmts` contains a `continue` targeting the enclosing loop
+ * (ignoring nested loops, but descending into `switch` since `continue` targets the loop).
+ */
+export function stmtsContainContinue(stmts: readonly IrStmt[]): boolean {
+  for (const s of stmts) {
+    if (s.k === "continue") return true;
+    if (s.k === "while" || s.k === "doWhile" || s.k === "for") continue;
+    let found = false;
+    forEachIrStmtChild(
+      s,
+      () => {},
+      (sub) => {
+        if (!found && stmtsContainContinue(sub)) found = true;
+      },
+      false,
+    );
+    if (found) return true;
+  }
+  return false;
+}
+
 function intLiteralBigInt(e: IrExpr): bigint | undefined {
   if (e.k === "cast") {
     const toB = INT_BOUNDS[e.to];
@@ -205,23 +227,35 @@ function intLiteralBigInt(e: IrExpr): bigint | undefined {
 
 /**
  * Synchronously synthesizes provably-sound algebraic range invariants for canonical counting
- * `for` loops (`i = i +/- k` with checked step, unmodified index `i`, invariant `exact` bound).
+ * `for` / `while` loops (`i = i +/- k` with checked step, unmodified index `i`, invariant `exact` bound).
  */
 export function synthesizeCountingAutoInvariants(
-  s: Extract<IrStmt, { readonly k: "for" }>,
+  s: Extract<IrStmt, { readonly k: "for" | "while" }>,
   initSlot: IrSlotId,
   initTerm: string,
   modPaths: ReadonlySet<string>,
   evalBoundExpr: (expr: IrExpr) => { readonly smt: string; readonly exact: boolean },
 ): { readonly templates: string[]; readonly unitStep: boolean } {
-  if (!s.cond || !s.step || s.step.length !== 1) return { templates: [], unitStep: false };
+  if (!s.cond) return { templates: [], unitStep: false };
 
-  // Loop index must not be modified inside loop body.
-  const bodyMods = collectModPathsFrom(s.body);
+  let stepStmt: IrStmt | undefined;
+  let bodyToCheck: readonly IrStmt[];
+  if (s.k === "for") {
+    if (!s.step || s.step.length !== 1) return { templates: [], unitStep: false };
+    stepStmt = s.step[0]!;
+    bodyToCheck = s.body;
+  } else {
+    if (s.body.length === 0) return { templates: [], unitStep: false };
+    stepStmt = s.body[s.body.length - 1]!;
+    bodyToCheck = s.body.slice(0, -1);
+  }
+
+  // Loop index must not be modified outside its canonical step.
+  const bodyMods = collectModPathsFrom(bodyToCheck);
   if (bodyMods.has(`s${initSlot}`)) return { templates: [], unitStep: false };
 
   // Match canonical checked step: `i = i + k` or `i = i - k` with integer literal k > 0.
-  const st0 = s.step[0]!;
+  const st0 = stepStmt;
   if (st0.k !== "assign" || st0.slot !== initSlot || st0.value.k !== "bin") {
     return { templates: [], unitStep: false };
   }

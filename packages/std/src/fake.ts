@@ -187,7 +187,7 @@ export class FakeFs implements Fs {
     return this.#writeRaw(path, encodeUtf8(text));
   }
 
-  readBytes(path: string): Result<Uint8Array, IoError> {
+  readBytes(path: string): Result<Uint8Array<ArrayBuffer>, IoError> {
     const segs = parsePathSegments(path);
     if (!segs) {
       return Result.err({ code: "ENOENT", message: "ENOENT: no such file or directory, ''" });
@@ -602,7 +602,7 @@ export interface FakeHttpCall {
   readonly method: HttpMethod;
   readonly url: string;
   readonly headers: HttpHeaders;
-  readonly body: Uint8Array;
+  readonly body: Uint8Array<ArrayBuffer>;
 }
 
 export type FakeFetchHandler = HttpHandler;
@@ -619,7 +619,7 @@ interface FakeServerRecord {
   readonly handler: HttpHandler;
 }
 
-function bodyToBytes(body: HttpBody | undefined): Uint8Array {
+function bodyToBytes(body: HttpBody | undefined): Uint8Array<ArrayBuffer> {
   if (body === undefined) return new Uint8Array(0);
   return typeof body === "string" ? encodeUtf8(body) : new Uint8Array(body);
 }
