@@ -3,7 +3,7 @@
 // and `native.node` (C backend) or `module.wasm` (Wasm backend).
 // Bundles `@kw4r3n/triad-core`, `@kw4r3n/triad-std`, `@kw4r3n/triad-std/node`, and local `.ts` files; leaves external `npm` packages as ESM external imports.
 import { existsSync, writeFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build, type Plugin } from "esbuild";
 import {
@@ -230,6 +230,14 @@ export async function buildNodeLibrary(opts: BuildProjectOptions): Promise<Build
         name: "triad-node-externals",
         setup(build) {
           build.onResolve({ filter: /^[^./]/ }, (args) => {
+            if (
+              args.kind === "entry-point" ||
+              isAbsolute(args.path) ||
+              /^[A-Za-z]:[\\/]/.test(args.path) ||
+              args.path.startsWith("\\\\")
+            ) {
+              return undefined;
+            }
             if (args.path === "@kw4r3n/triad-core") return { path: coreEntry };
             if (args.path === "@kw4r3n/triad-core/internal") return { path: coreInternalEntry };
             if (args.path.startsWith("node:")) return { path: args.path, external: true };
