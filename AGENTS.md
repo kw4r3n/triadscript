@@ -1,5 +1,9 @@
 # TriadScript 開発ガードレール（AGENTS.md）
 
+> **どちらの作業かで読むファイルが違う:**
+> - **コンパイラ・標準ライブラリ自身の開発**: 本ファイル（`AGENTS.md`）と [docs/DESIGN-v0.md](docs/DESIGN-v0.md) / [docs/REFACTOR-PLAN.md](docs/REFACTOR-PLAN.md) に従う。
+> - **TriadScript（`.ts`）でアプリ・ライブラリを書く／検証する**: 本ファイルは不要。[docs/AI-GUIDE.md](docs/AI-GUIDE.md) を参照（人間向け解説は [docs/LANGUAGE.md](docs/LANGUAGE.md)）。
+
 TriadScript（CLI `triad` / 拡張子 `.ts`）は、前身 `szigyr`（v1）の棚卸しから導かれた設計軸を守るために、以下の原則と境界を不変条件として開発する。詳細は [docs/DESIGN-v0.md](docs/DESIGN-v0.md) を参照。
 
 ## 1. 最上位の判断基準

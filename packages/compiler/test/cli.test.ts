@@ -121,6 +121,29 @@ export function unsafeFixes(x: string | null | undefined, u: unknown): boolean {
     expect(missingFile.code).toBe(2);
   });
 
+  test("explain includes bad/good examples for common codes and omits them elsewhere", async () => {
+    const e1007 = await runCli(["explain", "--json", "E1007"]);
+    expect(e1007.code).toBe(0);
+    const o1007 = JSON.parse(e1007.stdout.trim()) as { examples?: { bad: string; good: string }[] };
+    expect(o1007.examples?.length).toBeGreaterThan(0);
+    for (const ex of o1007.examples ?? []) {
+      expect(ex.bad.length).toBeGreaterThan(0);
+      expect(ex.good.length).toBeGreaterThan(0);
+    }
+
+    const e5001 = await runCli(["explain", "--json", "E5001"]);
+    const o5001 = JSON.parse(e5001.stdout.trim()) as { examples?: { bad: string; good: string }[] };
+    expect(o5001.examples?.[0]?.bad).toContain("console.log");
+
+    const text = await runCli(["explain", "E1007"]);
+    expect(text.stdout).toContain("examples:");
+    expect(text.stdout).toContain("bad:");
+    expect(text.stdout).toContain("good:");
+
+    const t004 = await runCli(["explain", "--json", "T004"]);
+    expect(Object.hasOwn(JSON.parse(t004.stdout.trim()) as object, "examples")).toBe(false);
+  });
+
   test("CLI subprocess runs cleanly with zero stderr noise", () => {
     const out = execFileSync(process.execPath, [CLI_PATH, "check", GOOD_FILE], {
       cwd: ROOT,

@@ -1,7 +1,9 @@
 import { Result, isTrap } from "@kw4r3n/triad-core";
 import type { JsonError } from "./types.ts";
 
+/** `[managed]` Pure validated JSON helpers; use instead of banned `JSON.parse` (`E5001`) and `as` casts (`E1005`). */
 export const Json = {
+  /** Parses JSON text to `unknown` (narrow it afterwards); returns `Result.err` instead of throwing. */
   parse(s: string): Result<unknown, JsonError> {
     try {
       return Result.ok(JSON.parse(s));
@@ -13,6 +15,7 @@ export const Json = {
     }
   },
 
+  /** Serializes to JSON text; returns `Result.err` for non-serializable values. */
   stringify(value: unknown, space?: number): Result<string, JsonError> {
     try {
       const text = JSON.stringify(value, undefined, space);

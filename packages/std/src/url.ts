@@ -435,7 +435,9 @@ function buildUrlParts(
   return out;
 }
 
+/** `[managed]` Pure URL helpers (no ambient `URL` global); `parse` returns `Result<UrlParts, UrlError>`. */
 export const Url = {
+  /** Parses an absolute `scheme://...` URL; rejects whitespace/control characters. */
   parse(raw: string): Result<UrlParts, UrlError> {
     if (raw.length === 0 || hasControlOrSpace(raw)) {
       return urlErr(raw, "Url.parse: URL must be non-empty without whitespace or control characters");
@@ -472,6 +474,7 @@ export const Url = {
     );
   },
 
+  /** Serializes `UrlParts` back to a URL string. */
   format(parts: UrlParts): string {
     const scheme = parts.scheme.toLowerCase();
     const host =
@@ -496,6 +499,7 @@ export const Url = {
     return `${scheme}://${host}${portPart}${path}${queryPart}${fragPart}`;
   },
 
+  /** Parses a query string into a key/value record. */
   parseQuery(query: string): Record<string, string> {
     const out: Record<string, string> = {};
     const trimmed = query.startsWith("?") ? query.slice(1) : query;
@@ -516,6 +520,7 @@ export const Url = {
     return out;
   },
 
+  /** Serializes a key/value record into a query string. */
   formatQuery(params: Readonly<Record<string, string>>): string {
     const entries = Object.entries(params);
     if (entries.length === 0) return "";

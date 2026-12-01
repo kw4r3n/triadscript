@@ -164,10 +164,35 @@ pnpm run triad -- build --target=node --mode=app --release --strict -o dist <ent
 pnpm run triad -- run [--backend=c|wasm] [--release] [--strict] <entry.ts> -- <app-args...>
 ```
 
+### 6.2.1 JSON Output Schemas (`prove` & `mutate`) and Fix Loops
+
+With `--json` each line is one JSON object (NDJSON) discriminated by `kind`. Diagnostics (`kind: "diagnostic"`) are emitted first.
+
+**`prove`**
+- `{ kind: "prove-fn", file, fn, layer, solver, cached, obligations: [{ kind, label, range, status, counterexample? }], summary: { proved, failed, unknown, timeout }, remainingRtTrapSites? }` — `status` is `proved | failed | unknown | timeout`.
+- `{ kind: "prove-summary", solver, functions, proved, failed, unknown, timeout, cached, skipped? }` — exit `1` when `failed > 0` (or `unknown`/`timeout` with `--strict`).
+- MCP `triad_prove` returns one object: `{ ok, file, diagnostics, solver, functions, summary, durationMs }`.
+- **Fix loop**: for a `failed` obligation, `counterexample` maps variable names to concrete values. Write a `test(...)` that calls the function with those values (expect `t.traps("T00x", ...)` for trap obligations), then fix the code or add/tighten `requires` / `invariant`.
+
+**`mutate`**
+- `{ kind: "mutant", id, file, fn, layer, op, range, status, killedBy?, deadCode?, witness?: { args, base, mutant }, cached? }` — `status` is `killed | survived | timeout`.
+- `{ kind: "baseline-failure", test, file?, message, trap? }` — the unmutated tests already fail; fix them first.
+- `{ kind: "mutate-summary", total, killed, survived, timeout, unreached, score, cached, skipped?, skippedTests? }` — `--fail-on-survived` exits `1` if any mutant survives.
+- MCP `triad_mutate` returns one object: `{ ok, file, diagnostics, baselineFailure?, mutants, summary, durationMs }`.
+- **Fix loop**: for a `survived` mutant, `witness.args` is an input where the original (`base`) and mutated (`mutant`) results differ. Add `test(...)` asserting `t.eq(fn(...witness.args), <base>)`. `deadCode: true` means the mutated code is unreachable (remove it). If the mutant is genuinely equivalent, suppress it with a trailing `// triad-equivalent[op]: reason` comment.
+
 ### 6.3 `triad mcp` Rules
 - **Tools (7)**: `triad_check`, `triad_query`, `triad_explain`, `triad_test`, `triad_mutate`, `triad_prove`, `triad_build`.
 - **In-memory `content` / `overlays` are supported only by `triad_check`, `triad_query`, and `triad_prove`**. `triad_test`, `triad_mutate`, and `triad_build` require saved files on disk.
 - `triad_check` has **no** `fix` option, and there is **no** `triad_run` MCP tool (use `triad_test` or CLI `triad run`).
+
+### 6.4 Toolchain-Free / Sandbox Execution Scope
+
+What works with only Node.js >= 24 + TypeScript 7 (no `cc` / `clang --target=wasm32` / `wasm-ld` / `z3`):
+- `triad check` (without `*.c.d.ts` C FFI), `triad query`, `triad explain`.
+- `triad prove` — falls back to the bundled `z3-solver` Wasm when no native `z3` / `cvc5` is on `PATH` (force with `TRIAD_SMT=wasm`; use `TRIAD_SMT=<cmd>` for a custom solver).
+- `triad test` / `triad mutate` on **pure `managed`** modules (no `strict`/`rt` functions and no native `t.forAll` types) skip native builds. `strict`/`rt` code needs a C compiler (`--backend=c`) and/or `clang` + `wasm-ld` (`--backend=wasm`).
+- A missing C/Wasm toolchain exits with code `2` (`{"kind":"error","code":"TOOLCHAIN_ERROR",...}` with `--json`); generated C/Wasm compile failures exit `70` (`NATIVE_COMPILE_ERROR` / `WASM_COMPILE_ERROR`).
 
 ---
 

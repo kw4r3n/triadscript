@@ -1,3 +1,8 @@
+export interface ExplainExample {
+  readonly bad: string;
+  readonly good: string;
+}
+
 export interface ExplainEntry {
   readonly code: string;
   readonly phase: "P1" | "P2" | "P3" | "P4" | "runtime";
@@ -5,6 +10,7 @@ export interface ExplainEntry {
   readonly description: string;
   readonly remediation: string;
   readonly kinds?: Readonly<Record<string, string>>;
+  readonly examples?: readonly ExplainExample[];
 }
 
 const e = (
@@ -15,6 +21,59 @@ const e = (
   remediation: string,
   kinds?: Readonly<Record<string, string>>,
 ): [string, ExplainEntry] => [code, { code, phase, title, description, remediation, ...(kinds ? { kinds } : {}) }];
+
+const EXAMPLES: Readonly<Record<string, readonly ExplainExample[]>> = {
+  E1001: [{ bad: "var n = 0;", good: "let n = 0;" }],
+  E1002: [{ bad: "if (a == b) {}", good: "if (a === b) {}" }],
+  E1004: [
+    {
+      bad: "function f(x: any) { return x.id; }",
+      good: 'function f(x: unknown): number | undefined {\n  if (typeof x === "object" && x !== null && "id" in x && typeof x.id === "number") return x.id;\n  return undefined;\n}',
+    },
+  ],
+  E1005: [
+    { bad: "const cfg = JSON.parse(text) as Config;", good: "const r = Json.parse(text); // Result<unknown, JsonError>; narrow r.value, then build a Config" },
+    { bad: "const n = x as i32;", good: "const n = i32(x); // range-checked, traps T003" },
+  ],
+  E1006: [{ bad: "const v = xs[0]!;", good: "const v = xs[0] ?? 0;" }],
+  E1007: [
+    {
+      bad: 'function parse(s: string): number {\n  if (s === "") throw new Error("empty");\n  return Number(s);\n}',
+      good: 'function parse(s: string): Result<number, string> {\n  if (s === "") return Result.err("empty");\n  return Result.ok(Number(s));\n}',
+    },
+    { bad: "try { risky(); } catch (e) { /* ... */ }", good: "const r = js.try(() => risky()); // Result<T, JsError>" },
+  ],
+  E2002: [{ bad: "async function f() { work(); }", good: "async function f() { await work(); }" }],
+  E2003: [{ bad: "const c = a + b; // a: i32, b: u32", good: "const c = a + i32(b);" }],
+  E2004: [{ bad: "if (s) { /* ... */ }", good: "if (s.length > 0) { /* ... */ }" }],
+  E2005: [{ bad: "const xs: (string | number)[] = strs; // strs: string[]", good: "const xs: readonly (string | number)[] = strs;" }],
+  E2007: [{ bad: "const q = a / b; // i32", good: "const q = divTrunc(a, b);" }],
+  E2015: [
+    {
+      bad: 'fs.writeText(path, text);',
+      good: 'const r = fs.writeText(path, text);\nif (r.kind === "err") return r;',
+    },
+  ],
+  E3001: [
+    {
+      bad: "consume(buf);\nconsume(buf); // buf was moved",
+      good: "function sum(xs: Ref<Slice<i32>>): i32 { /* ... */ }\nsum(buf);\nsum(buf);",
+    },
+  ],
+  E3004: [{ bad: "function f(s: Slice<f32>): void {}", good: "function f(s: Ref<Slice<f32>>): void {}" }],
+  E4002: [{ bad: "const s = { buf: Vec.create<u8>(alloc, n) };", good: "using s = OwnedStruct.create({ buf: Vec.create<u8>(alloc, n) });" }],
+  E4004: [
+    {
+      bad: 'function fill(alloc: Alloc, n: usize) {\n  "use rt";\n  const v = Vec.create<f32>(alloc, n);\n}',
+      good: 'function fill(out: Mut<Slice<f32>>): void {\n  "use rt";\n  out.fill(0);\n} // allocate the buffer in managed/strict code and pass it in',
+    },
+  ],
+  E5001: [
+    { bad: "console.log(msg);", good: "log.info(msg); // log: Log from @kw4r3n/triad-std, passed as a parameter" },
+    { bad: "const v = JSON.parse(text);", good: "const r = Json.parse(text); // Result<unknown, JsonError>" },
+  ],
+  E5002: [{ bad: "let count = 0;", good: "function next(count: number): number { return count + 1; } // pass state as a parameter" }],
+};
 
 const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
   // P1 Soundness & Directives
@@ -483,6 +542,11 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
   e("T014", "runtime", "Invalid Ring buffer capacity", "'Ring.create' was called with a capacity that is not a power of two in '1..2^31'.", "Pass a power-of-two capacity in '1..2^31' (e.g. 16, 64, 1024)."),
   e("T015", "runtime", "Null pointer dereference", "Called 'read', 'write', 'offset', 'slice', 'borrow', or 'unbox' on a null Ptr<T> or ConstPtr<T>.", "Check 'ptr.isNull()' before dereferencing or offsetting raw pointers."),
 ]);
+
+for (const [code, examples] of Object.entries(EXAMPLES)) {
+  const entry = ENTRIES[code];
+  if (entry) ENTRIES[code] = { ...entry, examples };
+}
 
 export const DIAGNOSTIC_CATALOG: Readonly<Record<string, ExplainEntry>> = ENTRIES;
 

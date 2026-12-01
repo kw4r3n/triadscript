@@ -74,6 +74,7 @@ export interface FakeFsOptions {
   readonly clock?: Clock;
 }
 
+/** `[managed]` In-memory deterministic `Fs` test double for `test(...)`. */
 export class FakeFs implements Fs {
   readonly __triadCapability = true as const;
   readonly #root: FakeDirNode;
@@ -422,6 +423,7 @@ export interface FakeProcOptions {
   readonly onRun?: FakeProcHandler;
 }
 
+/** `[managed]` Scriptable deterministic `Proc` test double that records calls. */
 export class FakeProc implements Proc {
   readonly __triadCapability = true as const;
   readonly calls: FakeProcCall[] = [];
@@ -502,6 +504,7 @@ export class FakeProc implements Proc {
   }
 }
 
+/** `[managed]` Manually advanced deterministic `Clock` test double. */
 export class FakeClock implements Clock {
   readonly __triadCapability = true as const;
   #nowMs: number;
@@ -527,6 +530,7 @@ export class FakeClock implements Clock {
   }
 }
 
+/** `[managed]` Seeded deterministic `Random` test double. */
 export class SeededRandom implements Random {
   readonly __triadCapability = true as const;
   #state: number;
@@ -573,6 +577,7 @@ export interface LogEntry {
   readonly message: string;
 }
 
+/** `[managed]` In-memory `Log` test double that records entries. */
 export class MemoryLog implements Log {
   readonly __triadCapability = true as const;
   readonly #entries: LogEntry[] = [];
@@ -656,6 +661,7 @@ function normalizeFakeHost(host: string): string {
   return stripped.toLowerCase();
 }
 
+/** `[managed]` Deterministic `Net`/`HttpClient` test double with scripted handlers (no real sockets). */
 export class FakeNet implements Net, HttpClient {
   readonly __triadCapability = true as const;
   readonly __triadHttpClient = true as const;
@@ -904,6 +910,7 @@ export interface FakeStdOptions {
   readonly seed?: number;
 }
 
+/** `[managed]` Builds a full set of fake std capabilities (`fs`, `proc`, `clock`, `random`, `log`, `http`, `net`) for tests. */
 export function createFakeStd(opts?: FakeStdOptions): FakeStdCaps {
   const clock = new FakeClock(opts?.startMs);
   const fs = new FakeFs(opts?.fs ? { clock, ...opts.fs } : { clock });

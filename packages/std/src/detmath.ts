@@ -473,6 +473,7 @@ function roundHalfAway(v: f64): f64 {
 }
 
 // ---- exp (fdlibm s_exp) ----
+/** `[rt]` Deterministic IEEE-754 `e^x` (fdlibm port; zero-allocation, safe in `"use rt"`, same result on JS/C/Wasm). */
 export function exp(x0: f64): f64 {
   "use rt";
   const inf: f64 = 1 / 0;
@@ -592,6 +593,7 @@ function logReduce(x: f64): Lg {
   return { mm: mm, kk: kk };
 }
 
+/** `[rt]` Deterministic IEEE-754 natural logarithm (fdlibm port; zero-allocation, safe in `"use rt"`, same result on JS/C/Wasm). */
 export function log(x: f64): f64 {
   "use rt";
   const inf: f64 = 1 / 0;
@@ -616,6 +618,7 @@ export function log(x: f64): f64 {
   return kk * LN2_HI_L - ((p.hfsq - (p.s * (p.hfsq + p.r) + kk * LN2_LO_L)) - p.f);
 }
 
+/** `[rt]` Deterministic IEEE-754 base-10 logarithm (fdlibm port; zero-allocation, safe in `"use rt"`, same result on JS/C/Wasm). */
 export function log10(x: f64): f64 {
   "use rt";
   const inf: f64 = 1 / 0;
@@ -633,6 +636,7 @@ export function log10(x: f64): f64 {
 }
 
 // ---- atan (fdlibm s_atan) ----
+/** `[rt]` Deterministic IEEE-754 arctangent (fdlibm port; zero-allocation, safe in `"use rt"`, same result on JS/C/Wasm). */
 export function atan(x: f64): f64 {
   "use rt";
   if (x !== x) return x + x;
@@ -663,6 +667,7 @@ export function atan(x: f64): f64 {
   return x < 0 ? -zz : zz;
 }
 
+/** `[rt]` Deterministic IEEE-754 two-argument arctangent `atan2(y, x)` (fdlibm port; zero-allocation, safe in `"use rt"`, same result on JS/C/Wasm). */
 export function atan2(y: f64, x: f64): f64 {
   "use rt";
   const inf: f64 = 1 / 0;
@@ -709,6 +714,7 @@ function expKernelDD(r: Dd): Dd {
   return ddAdd(ddAdd(ddFrom(1), r), q);
 }
 
+/** `[rt]` Deterministic IEEE-754 hyperbolic tangent (fdlibm port; zero-allocation, safe in `"use rt"`, same result on JS/C/Wasm). */
 export function tanh(x: f64): f64 {
   "use rt";
   const inf: f64 = 1 / 0;
@@ -1001,6 +1007,7 @@ function reduceTrig(x: f64): Rm {
   return r;
 }
 
+/** `[rt]` Deterministic IEEE-754 sine (radians) (fdlibm port; zero-allocation, safe in `"use rt"`, same result on JS/C/Wasm). */
 export function sin(x: f64): f64 {
   "use rt";
   const inf: f64 = 1 / 0;
@@ -1013,6 +1020,7 @@ export function sin(x: f64): f64 {
   return -kernelCos(r.y0, r.y1);
 }
 
+/** `[rt]` Deterministic IEEE-754 cosine (radians) (fdlibm port; zero-allocation, safe in `"use rt"`, same result on JS/C/Wasm). */
 export function cos(x: f64): f64 {
   "use rt";
   const inf: f64 = 1 / 0;
@@ -1025,6 +1033,7 @@ export function cos(x: f64): f64 {
   return kernelSin(r.y0, r.y1, true);
 }
 
+/** `[rt]` Deterministic IEEE-754 tangent (radians) (fdlibm port; zero-allocation, safe in `"use rt"`, same result on JS/C/Wasm). */
 export function tan(x: f64): f64 {
   "use rt";
   const inf: f64 = 1 / 0;
@@ -1064,6 +1073,7 @@ function intKind(y: f64): f64 {
   return ay * 0.5 === Math.floor(ay * 0.5) ? 2 : 1;
 }
 
+/** `[rt]` Deterministic IEEE-754 power `x ** y` (fdlibm port; zero-allocation, safe in `"use rt"`, same result on JS/C/Wasm). */
 export function pow(x: f64, y: f64): f64 {
   "use rt";
   const inf: f64 = 1 / 0;

@@ -23,54 +23,81 @@ export {
   type TestResult,
 } from "./internal.ts";
 
+/** Signed 8-bit integer (`-128..127`); `number` in TS. In `strict`/`rt`, operators need identical width/sign (`E2003`); convert with `i8(x)`. */
 export type i8 = number;
+/** Signed 16-bit integer (`-32768..32767`); `number` in TS. Exact-width arithmetic in `strict`/`rt` (`E2003`). */
 export type i16 = number;
+/** Signed 32-bit integer; `number` in TS. Exact-width arithmetic in `strict`/`rt` (`E2003`); `/` is forbidden, use `divTrunc` (`E2007`). */
 export type i32 = number;
+/** Unsigned 8-bit integer (`0..255`); `number` in TS. Exact-width arithmetic in `strict`/`rt` (`E2003`). */
 export type u8 = number;
+/** Unsigned 16-bit integer (`0..65535`); `number` in TS. Exact-width arithmetic in `strict`/`rt` (`E2003`). */
 export type u16 = number;
+/** Unsigned 32-bit integer; `number` in TS. Exact-width arithmetic in `strict`/`rt` (`E2003`). */
 export type u32 = number;
+/** Index/length type (32-bit in v0, `0..2^32-1`); `number` in TS. Used for `Slice`/`Vec` indices and lengths. */
 export type usize = number;
+/** 32-bit float; `number` in TS. Exact-width arithmetic in `strict`/`rt` (`E2003`); convert with `f32(x)`. */
 export type f32 = number;
+/** 64-bit float; `number` in TS. Exact-width arithmetic in `strict`/`rt` (`E2003`). */
 export type f64 = number;
+/** Signed 64-bit integer; `bigint` in TS (literals `1n`). Exact-width arithmetic in `strict`/`rt` (`E2003`). */
 export type i64 = bigint;
+/** Unsigned 64-bit integer; `bigint` in TS (literals `1n`). Exact-width arithmetic in `strict`/`rt` (`E2003`). */
 export type u64 = bigint;
 
+/** Range-checked conversion to `i8`; traps `T003` on NaN/Inf/out-of-range (all layers). */
 export function i8(x: number | bigint): i8 { return checkedInt("i8", x, -128, 127); }
+/** Range-checked conversion to `i16`; traps `T003` on NaN/Inf/out-of-range (all layers). */
 export function i16(x: number | bigint): i16 { return checkedInt("i16", x, -32768, 32767); }
+/** Range-checked conversion to `i32`; traps `T003` on NaN/Inf/out-of-range (all layers). */
 export function i32(x: number | bigint): i32 { return checkedInt("i32", x, -2147483648, 2147483647); }
+/** Range-checked conversion to `u8`; traps `T003` on NaN/Inf/out-of-range (all layers). */
 export function u8(x: number | bigint): u8 { return checkedInt("u8", x, 0, 255); }
+/** Range-checked conversion to `u16`; traps `T003` on NaN/Inf/out-of-range (all layers). */
 export function u16(x: number | bigint): u16 { return checkedInt("u16", x, 0, 65535); }
+/** Range-checked conversion to `u32`; traps `T003` on NaN/Inf/out-of-range (all layers). */
 export function u32(x: number | bigint): u32 { return checkedInt("u32", x, 0, 4294967295); }
+/** Range-checked conversion to `usize`; traps `T003` on NaN/Inf/out-of-range (all layers). */
 export function usize(x: number | bigint): usize { return checkedInt("usize", x, 0, 4294967295); }
+/** Converts to `f32` (single-precision rounding); traps `T003` on out-of-range bigint (all layers). */
 export function f32(x: number | bigint): f32 { return convF32(x); }
+/** Converts `number | bigint` to `f64` (all layers). */
 export function f64(x: number | bigint): f64 { return typeof x === "bigint" ? Number(x) : x; }
+/** Range-checked conversion to `i64` (`bigint`); traps `T003` when out of range (all layers). */
 export function i64(x: number | bigint): i64 { return checkedBigInt("i64", x, -9223372036854775808n, 9223372036854775807n); }
+/** Range-checked conversion to `u64` (`bigint`); traps `T003` when out of range (all layers). */
 export function u64(x: number | bigint): u64 { return checkedBigInt("u64", x, 0n, 18446744073709551615n); }
 
+/** `[strict/rt]` Integer truncating division; required instead of `/` on integers (`E2007`). Traps `T007` on zero divisor, `T001` on `MIN / -1`. */
 export function divTrunc(a: number, b: number): number;
 export function divTrunc(a: bigint, b: bigint): bigint;
 export function divTrunc(_a: number | bigint, _b: number | bigint): number | bigint {
   throw new Error("divTrunc is a strict/rt-only native primitive compiled to C/Wasm");
 }
 
+/** `[strict/rt]` Integer remainder (sign of dividend). Traps `T007` on zero divisor. */
 export function rem(a: number, b: number): number;
 export function rem(a: bigint, b: bigint): bigint;
 export function rem(_a: number | bigint, _b: number | bigint): number | bigint {
   throw new Error("rem is a strict/rt-only native primitive compiled to C/Wasm");
 }
 
+/** `[strict/rt]` Wrapping integer add (no `T001` overflow trap); both operands must have the same exact type. */
 export function wrapAdd(a: number, b: number): number;
 export function wrapAdd(a: bigint, b: bigint): bigint;
 export function wrapAdd(_a: number | bigint, _b: number | bigint): number | bigint {
   throw new Error("wrapAdd is a strict/rt-only native primitive compiled to C/Wasm");
 }
 
+/** `[strict/rt]` Wrapping integer subtract (no `T001` overflow trap); both operands must have the same exact type. */
 export function wrapSub(a: number, b: number): number;
 export function wrapSub(a: bigint, b: bigint): bigint;
 export function wrapSub(_a: number | bigint, _b: number | bigint): number | bigint {
   throw new Error("wrapSub is a strict/rt-only native primitive compiled to C/Wasm");
 }
 
+/** `[strict/rt]` Wrapping integer multiply (no `T001` overflow trap); both operands must have the same exact type. */
 export function wrapMul(a: number, b: number): number;
 export function wrapMul(a: bigint, b: bigint): bigint;
 export function wrapMul(_a: number | bigint, _b: number | bigint): number | bigint {
@@ -78,24 +105,29 @@ export function wrapMul(_a: number | bigint, _b: number | bigint): number | bigi
 }
 
 // shortcut: string-keyed marker for simple tsgo IPC inspection in v0 spike; upgrade to unique symbol if namespace collision becomes a concern.
+/** Marker for explicit authority; must be passed as a parameter. Forbidden in `"use rt"` (`E4006`), at module top level (`E5002`), and cannot be forged (`E5003`). */
 export interface Capability {
   readonly __triadCapability: true;
 }
 
+/** Native heap allocation capability required by `Vec.create` / `Pool.create` / `Arena.create` / `Ring.create` / `Ptr.box`. */
 export interface Alloc extends Capability {
   readonly __triadAlloc: true;
 }
 
+/** `[strict]` C FFI capability for calling `declare module "c:..."` functions; C backend only (`E4009`). */
 export interface Ffi extends Capability {
   readonly __triadFfi: true;
 }
 
+/** Error value produced by `Js.try` / `Js.tryAsync` when the wrapped JS code throws. */
 export interface JsError {
   readonly name: string;
   readonly message: string;
   readonly cause?: unknown;
 }
 
+/** `[managed]` JS interop capability; `try`/`tryAsync` turn thrown JS exceptions into `Result<T, JsError>` (`throw`/`try` are banned, `E1007`). */
 export interface Js extends Capability {
   readonly __triadJs: true;
   try<T>(fn: () => T): Result<T, JsError>;
@@ -111,6 +143,7 @@ export interface Port<S, R> extends Disposable {
   dispose(): void;
 }
 
+/** `[managed]` Parallel isolate capability; entry must be a top-level non-generic managed function (`E2011`) and crossing types must be `Send` (`E2010`). */
 export interface Spawn extends Capability {
   readonly __triadSpawn: true;
   isolate<S, R, Args extends readonly unknown[]>(
@@ -172,16 +205,21 @@ export interface HostCaps {
   readonly args: readonly string[];
 }
 
+/** Second-class shared (read-only) borrow; valid only as a top-level parameter type (`E3004`) and cannot be mutated or passed as `Mut` (`E3006`). */
 export type Ref<T> = T;
+/** Second-class exclusive mutable borrow; valid only as a top-level parameter type (`E3004`); overlapping borrows are `E3005` (`T013` at runtime). */
 export type Mut<T> = T;
+/** `[strict]` Owned mutable native record; moved on pass/assign (`E3001`), cleaned up via `using` or `.dispose()`. */
 export type OwnedStruct<T> = T & Disposable & { dispose(): void; readonly __triadOwnedStruct: true };
 
+/** `[strict]` Factory: `OwnedStruct.create<T>({ ... })` allocates an owned native record. */
 export const OwnedStruct = {
   create<T extends object>(_init: T): OwnedStruct<T> {
     throw new Error("OwnedStruct.create is a strict-layer native primitive compiled to C/Wasm");
   },
 };
 
+/** Borrowed native view over contiguous elements; parameters must be `Ref<Slice<T>>` / `Mut<Slice<T>>` (`E3004`); out-of-bounds traps `T002`. */
 export interface Slice<T> {
   readonly length: usize;
   get(i: usize): T;
@@ -193,6 +231,7 @@ export interface Slice<T> {
   copyFromBytes(this: Slice<u8>, src: Uint8Array): void;
 }
 
+/** `[strict]` Owned growable native buffer; move-only; allocation/growth/drop are forbidden in `"use rt"` (`E4004`). */
 export interface Vec<T> extends Slice<T>, Disposable {
   readonly capacity: usize;
   push(x: T): void;
@@ -206,6 +245,7 @@ export interface Vec<T> extends Slice<T>, Disposable {
   dispose(): void;
 }
 
+/** `[strict]` Factories `Vec.create<T>(alloc, cap)` / `Vec.filled<T>(alloc, len, value)`. */
 export const Vec = {
   create<T>(_alloc: Alloc, _cap: usize): Vec<T> {
     throw new Error("Vec.create is a strict-layer native primitive compiled to C/Wasm");
@@ -215,11 +255,13 @@ export const Vec = {
   },
 };
 
+/** Generation-tagged `Pool<T>` slot reference; stale or foreign handles trap `T011`. */
 export interface Handle<T> {
   readonly __triadHandle: true;
   readonly __triadElem: T;
 }
 
+/** `[strict]` Owned fixed-capacity slot pool; `insert` returns `Handle<T> | undefined` when full. */
 export interface Pool<T> extends Disposable {
   readonly length: usize;
   readonly capacity: usize;
@@ -234,22 +276,26 @@ export interface Pool<T> extends Disposable {
   dispose(): void;
 }
 
+/** `[strict]` Factory `Pool.create<T>(alloc, cap)`. */
 export const Pool = {
   create<T>(_alloc: Alloc, _cap: usize): Pool<T> {
     throw new Error("Pool.create is a strict-layer native primitive compiled to C/Wasm");
   },
 };
 
+/** Arena-allocated buffer handle; use via `arena.view(buf)`; invalid after `reset`/`rewind` (`T012`). */
 export interface ArenaBuf<T> {
   readonly length: usize;
   readonly __triadArenaBuf: true;
   readonly __triadElem: T;
 }
 
+/** Arena position captured by `mark()` for `rewind(mark)`; stale or foreign marks trap `T012`. */
 export interface ArenaMark {
   readonly __triadArenaMark: true;
 }
 
+/** `[strict]` Owned bump allocator; `alloc`/`mark` return `undefined` when exhausted. */
 export interface Arena extends Disposable {
   readonly capacity: usize;
   readonly used: usize;
@@ -262,6 +308,7 @@ export interface Arena extends Disposable {
   dispose(): void;
 }
 
+/** `[strict]` Factory `Arena.create(alloc, bytes)`. */
 export const Arena = {
   create(_alloc: Alloc, _bytes: usize): Arena {
     throw new Error("Arena.create is a strict-layer native primitive compiled to C/Wasm");
@@ -290,6 +337,7 @@ export type RingPair<T> = OwnedStruct<{
   readonly rx: RingRx<T>;
 }>;
 
+/** `[strict]` Factory `Ring.create<T>(alloc, cap)`; `cap` must be a power of 2 in `1..2^31` (`T014`). */
 export const Ring = {
   create<T>(_alloc: Alloc, _cap: usize): RingPair<T> {
     throw new Error("Ring.create is a strict-layer native primitive compiled to C/Wasm");
@@ -424,10 +472,12 @@ export function rtAudioKernel<S>(
   trap("T006", "rtAudioKernel() requires compiled TriadScript native or Wasm backend");
 }
 
+/** Typed error union; branch on `res.kind === "ok" | "err"` (no `.unwrap()`); an ignored value is `E2015`. */
 export type Result<T, E> =
   | { readonly kind: "ok"; readonly value: T }
   | { readonly kind: "err"; readonly error: E };
 
+/** Constructors `Result.ok(value)` / `Result.err(error)`. */
 export const Result = {
   ok<T>(value: T): Result<T, never> {
     return { kind: "ok", value };
@@ -437,12 +487,14 @@ export const Result = {
   },
 };
 
+/** Leading function precondition (`E6001`/`E6002`); violation traps `T004`. */
 export function requires(cond: boolean, pos?: Pos): void {
   if (!cond) {
     trap("T004", "requires violated", pos);
   }
 }
 
+/** Leading postcondition `ensures((r: ReturnType) => ...)` (`E2006`/`E6001`/`E6002`); violation traps `T005`. */
 export function ensures<R>(pred: (r: R) => boolean): void;
 export function ensures<R>(pred: (r: R) => boolean, value: R, pos?: Pos): void;
 export function ensures<R>(pred: (r: R) => boolean, value?: R, pos?: Pos): void {
@@ -451,12 +503,14 @@ export function ensures<R>(pred: (r: R) => boolean, value?: R, pos?: Pos): void 
   }
 }
 
+/** Loop-body-leading invariant (`E6001`/`E6002`); violation traps `T010`. */
 export function invariant(cond: boolean, pos?: Pos): void {
   if (!cond) {
     trap("T010", "invariant violated", pos);
   }
 }
 
+/** Unrecoverable bug trap (`T006`); use `Result` for expected errors. */
 export function panic(msg: string, pos?: Pos): never {
   return trap("T006", msg, pos);
 }

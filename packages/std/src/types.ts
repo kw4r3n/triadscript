@@ -1,10 +1,12 @@
 import type { Capability, Result } from "@kw4r3n/triad-core";
 
+/** Error payload of fallible std operations (`Result<T, IoError>`); `code` is a stable string, `message` is for humans. */
 export interface IoError {
   readonly code: string;
   readonly message: string;
 }
 
+/** Error payload of `Json.parse` / `Json.stringify` (`Result<T, JsonError>`). */
 export interface JsonError {
   readonly code: string;
   readonly message: string;
@@ -23,6 +25,7 @@ export interface FileStat {
   readonly mtimeMs: number;
 }
 
+/** `[managed]` File-system capability (replaces ambient `node:fs`); all fallible calls return `Result<T, IoError>`. Use `FakeFs` in tests. */
 export interface Fs extends Capability {
   readText(path: string): Result<string, IoError>;
   writeText(path: string, text: string): Result<void, IoError>;
@@ -52,6 +55,7 @@ export interface ProcOutput {
   readonly timedOut: boolean;
 }
 
+/** `[managed]` Process capability (spawn programs, env, cwd, args); replaces ambient `process` (`E5001`). Use `FakeProc` in tests. */
 export interface Proc extends Capability {
   run(
     program: string,
@@ -63,17 +67,20 @@ export interface Proc extends Capability {
   args(): readonly string[];
 }
 
+/** `[managed]` Time capability (`nowMs`, `sleep`); replaces ambient `Date` / `setTimeout` (`E5001`). Use `FakeClock` in tests. */
 export interface Clock extends Capability {
   nowMs(): number;
   sleep(ms: number): Promise<void>;
 }
 
+/** `[managed]` Randomness capability; replaces ambient `Math.random` / `crypto` (`E5001`). Use `SeededRandom` in tests. */
 export interface Random extends Capability {
   nextF64(): number;
   nextU32(): number;
   fillBytes(dst: Uint8Array): void;
 }
 
+/** `[managed]` Logging capability; replaces ambient `console` (`E5001`). Use `MemoryLog` in tests. */
 export interface Log extends Capability {
   info(msg: string): void;
   warn(msg: string): void;
@@ -132,16 +139,19 @@ export interface HttpServer extends AsyncDisposable {
   [Symbol.asyncDispose](): Promise<void>;
 }
 
+/** `[managed]` HTTP client capability; replaces ambient `fetch` (`E5001`); returns `Result<HttpResponse, IoError>`. */
 export interface HttpClient extends Capability {
   readonly __triadHttpClient: true;
   fetch(req: string | HttpRequest): Promise<Result<HttpResponse, IoError>>;
 }
 
+/** `[managed]` HTTP client plus `serve(...)` server capability (Node only). Use `FakeNet` in tests. */
 export interface Net extends HttpClient {
   readonly __triadNet: true;
   serve(opts: ServeOptions, handler: HttpHandler): Promise<Result<HttpServer, IoError>>;
 }
 
+/** Parsed URL components returned by `Url.parse` and accepted by `Url.format`. */
 export interface UrlParts {
   readonly scheme: string;
   readonly host: string;
@@ -151,6 +161,7 @@ export interface UrlParts {
   readonly fragment?: string;
 }
 
+/** Error payload of `Url.parse` (`Result<UrlParts, UrlError>`). */
 export interface UrlError {
   readonly message: string;
   readonly input: string;

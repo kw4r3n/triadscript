@@ -955,10 +955,16 @@ export async function main(
               .map(([k, v]) => `  ${k}: ${v}\n`)
               .join("")}`
           : "";
+        const indent = (t: string): string => t.split("\n").join("\n      ");
+        const examplesText = entry.examples?.length
+          ? `examples:\n${entry.examples
+              .map((ex) => `  bad:  ${indent(ex.bad)}\n  good: ${indent(ex.good)}\n`)
+              .join("")}`
+          : "";
         out(
           json
             ? line({ kind: "explain", ...entry })
-            : `${i > 0 ? "\n" : ""}${entry.code} [${entry.phase}]: ${entry.title}\n${entry.description}\nfix: ${entry.remediation}\n${kindsText}`,
+            : `${i > 0 ? "\n" : ""}${entry.code} [${entry.phase}]: ${entry.title}\n${entry.description}\nfix: ${entry.remediation}\n${kindsText}${examplesText}`,
         );
       }
       return 0;
