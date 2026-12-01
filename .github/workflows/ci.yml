@@ -83,13 +83,15 @@ jobs:
           node-version: 24
           cache: pnpm
 
-      - uses: msys2/setup-msys2@v2
+      - id: msys2
+        uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
           update: true
           install: >-
             mingw-w64-ucrt-x86_64-clang
             mingw-w64-ucrt-x86_64-lld
+            mingw-w64-ucrt-x86_64-llvm
             mingw-w64-ucrt-x86_64-pkgconf
             mingw-w64-ucrt-x86_64-sdl3
             mingw-w64-ucrt-x86_64-zlib
@@ -97,12 +99,18 @@ jobs:
       - name: Configure MSYS2 UCRT64 toolchain on PATH
         shell: pwsh
         run: |
-          "C:\msys64\ucrt64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
+          $ucrtBin = Join-Path "${{ steps.msys2.outputs.msys2-location }}" "ucrt64\bin"
+          if (-not (Test-Path $ucrtBin)) { throw "MSYS2 UCRT64 bin not found: $ucrtBin" }
+          Add-Content -Path $env:GITHUB_PATH -Value $ucrtBin
+          $env:PATH = "$ucrtBin;$env:PATH"
+          (Get-Command clang).Source
+          (Get-Command wasm-ld).Source
+          (Get-Command llvm-dlltool).Source
+          (Get-Command pkg-config).Source
           clang --version
           wasm-ld --version
-          llvm-dlltool --version
           pkg-config --cflags --libs sdl3
+          pkg-config --cflags --libs zlib
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
