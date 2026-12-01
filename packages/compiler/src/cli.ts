@@ -65,7 +65,7 @@ function readCompilerVersion(): string {
   } catch {
     // ignore missing package.json
   }
-  return "0.20261201.3";
+  return "0.20261201.4";
 }
 
 function sanitizePackageName(raw: string): string {
