@@ -320,6 +320,56 @@ Node/C ターゲット向けに TriadScript の C FFI（`*.c.d.ts` + `pkg-config
     - ディスク曲 (`examples/prism.microdaw`): `WEBVIEW_STATE: {"title":"microdaw-ts — prism.microdaw","canvas":"1024x600","appText":"","sab":true,"dispose":"symbol","studio":true,"editorLen":21090}`
     - プリセットモード: `WEBVIEW_STATE: {"title":"microdaw-ts (WebView)","canvas":"1024x600","appText":"","sab":true,"dispose":"symbol","studio":true,"editorLen":2160}`
 
+---
+
+## 16. Phase 1 追記（CLAP `.clap-state` ＋ `fx clap` インサート ＋ 本家 `surge.microdaw` 実機検証）
+
+Node/C バックエンド側の CLAP ホストを拡張し、本家 Zig 版 `microdaw` と互換な `.clap-state` バイナリ状態復元と `fx clap` エフェクトインサート処理を実装・検証した。
+
+- **実装内容**:
+  - [microdaw_clap_shim.h](../../microdaw-ts/native/clap-shim/microdaw_clap_shim.h)・[microdaw_clap_shim.c](../../microdaw-ts/native/clap-shim/microdaw_clap_shim.c)・[test_synth.c](../../microdaw-ts/native/clap-shim/test_synth.c):
+    - ホスト拡張に `CLAP_EXT_STATE`（`clap_host_state_t`＋メモリ `clap_istream_t`）と `md_clap_load_state`（一時 `stop_processing` → `st->load` → `start_processing`）、およびステレオ入力付きブロック処理 `md_clap_process_fx` を追加。
+    - 自己完結テストバンドル `microdaw-test.clap` へ `"MDTS"` 状態保存・復元を追加し、第 2 プラグインとしてステレオゲイン＋`"MDFX"` 状態復元＋`param_id=1` オートメーション対応のエフェクト `microdaw.test-fx` を追加。
+  - [song.ts](../../microdaw-ts/song.ts)・[render.ts](../../microdaw-ts/render.ts)・[webview-api.ts](../../microdaw-ts/webview-api.ts): `ClapFxDef` と配下の数値 `auto <u32_id>` をパース済み AST (`FxDef`) に保持し、`renderPartDryStem` を抽出（`renderPartStemWorker` からも共通利用）。
+  - [clap.c.d.ts](../../microdaw-ts/clap.c.d.ts)・[clap-ffi.ts](../../microdaw-ts/clap-ffi.ts)・[main.ts](../../microdaw-ts/main.ts):
+    - `applyClapStateNative` / `copyStereoBlock`（事前境界チェック付き `"use owned"` ヘルパ）・`processClapFxOffline`・状態パス解決（`<song>.d/<part>.clap-state` / `<song>.d/<part>@<pluginId>@<n>.clap-state`）を追加（C FFI は引き続き `main.ts` / `clap.test.ts` に厳格隔離）。
+    - `main.ts --render` で `fx clap` を持つパートを `renderPartDryStem` → `processClapFxOffline` 連鎖で処理し、`clap` 楽器の `.clap-state`＋`fx clap` も合わせて合算後マスターリミッタを単回適用。
+  - [examples/surge.microdaw](../../microdaw-ts/examples/surge.microdaw)＋[examples/surge.microdaw.d](../../microdaw-ts/examples/surge.microdaw.d) を取り込み、[clap.test.ts](../../microdaw-ts/clap.test.ts) に `CLAP_EXT_STATE` と `processClapFxOffline` テスト 2 件を追加（[test.ts](../../microdaw-ts/test.ts) の `comma-drift` FX 総数アサーションを `7` へ更新）。
+- **検証結果**:
+  - `pnpm run build:clap-shim` / `pnpm run typecheck` / `pnpm run check`: エラー 0
+  - `pnpm run test`: `24 passed, 0 failed`（C/JS 両バックエンド）
+  - `pnpm run test:clap`: `6 passed, 0 failed`（C バックエンド）
+  - `pnpm run prove`: `proved=527 failed=0 unknown=0 timeout=0`
+  - `pnpm run mutate`: `killed=177 survived=0 timeout=4 total=181 score=100%`
+  - 全リリースビルド成功: `build:node`（**477** checks eliminated）・`build:desktop`（467）・`build:webview`（各 467 + `microdaw-webview-host`）
+  - 実プラグイン CLI `--render` 確認（`--clap-dir /usr/lib/clap`）:
+    - `examples/surge.microdaw`（`--from 0 --to 8`、Surge XT 3 パートすべて `.clap-state` 復元 + 内蔵ドラム合算）: `frames=230879 duration=4.81s bytes=923560 peak=-26.81dBFS`
+    - `examples/comma-drift.microdaw`（`--from 90 --to 104`、`lead` の `org.surge-synth-team.surge-xt-fx` 経由＋`glass` Surge XT＋内蔵シンセ）: `frames=1309268 duration=27.28s bytes=5237116 peak=-14.09dBFS`
+
+---
+
+## 17. Phase 2 追記（WebView Studio UI 双方向編集・サンプル切替・ズーム再生追従）
+
+WebView 版（`microdaw-webview`）の Studio パネルを閲覧専用から双方向編集へ拡張し、ピアノロールのズーム中プレイヘッド追従も実装した。
+
+- **実装内容**:
+  - [song-edit.ts](../../microdaw-ts/song-edit.ts): `formatParamNum` / `replaceOrAppendKvToken` 共通ヘルパを用いて、コメント・既存トークン順を保ったまま書き戻す `setPartParam`（`vol`/`pan`）・`setMasterParam`（`gain`/`ceiling`）・`setPartFxParam`（`eq`/`delay`/`reverb`）を追加（`auto` 定義済みパラメータとの競合時は `parseMicrodaw` エラーを返却）。
+  - [daw-ui.ts](../../microdaw-ts/daw-ui.ts): `zoomLevel > 1.01` で再生中にプレイヘッドが可視区間から外れた際、`viewStartTick` を自動追従スクロールする処理を追加。
+  - [webview-api.ts](../../microdaw-ts/webview-api.ts)・[webview-main.ts](../../microdaw-ts/webview-main.ts):
+    - `POST /api/edit`（`partFlag` / `partParam` / `masterParam` / `fxParam`）、`GET /api/examples`（組込 3 曲＋`examples/` 列挙）、`POST /api/examples/load`（`.scl` 動的登録・オープン中ファイル保護のため `detachedExample = true` 扱いでロード）を追加し、`POST /api/inspect` に各 `autoParams` と編集用数値 `params` を追加。
+    - `Inspector` タブに `Master`・`Part`（Mute/Solo、`vol`/`pan`）・`FX`（EQ/Delay/Reverb）のインタラクティブコントロールと上部 `Song:` サンプル切替バーを実装（`autoParams` 該当項目は無効化＋`(auto)` 表示）。
+  - [test.ts](../../microdaw-ts/test.ts) に 3 テスト追加（`song-edit` のパラメータ書き換え＋`auto` 競合拒否、`daw-ui` のズーム再生追従、`webview-api` の `/api/edit`・`/api/examples`・`/api/examples/load` 非破壊確認）。
+- **最終検証結果**:
+  - `pnpm run build:clap-shim` / `pnpm run typecheck` / `pnpm run check`: エラー 0
+  - `pnpm run test`: `27 passed, 0 failed`（C/JS 両バックエンド）
+  - `pnpm run test:clap`: `6 passed, 0 failed`（C バックエンド）
+  - `pnpm run prove`: `proved=527 failed=0 unknown=0 timeout=0`
+  - `pnpm run mutate`: `killed=177 survived=0 timeout=4 total=181 score=100%`
+  - 全リリースビルド成功: `build:node`（477 checks eliminated）・`build:desktop`（467）・`build:webview`（各 467 + `microdaw-webview-host`）
+  - WebKit2GTK 4.1 起動スモーク（`examples/prism.microdaw`）: `WEBVIEW_STATE: {"title":"microdaw-ts — prism.microdaw","canvas":"1024x600","appText":"","sab":true,"dispose":"symbol","studio":true,"editorLen":21090}`
+
+
+
 
 
 
