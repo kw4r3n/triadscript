@@ -942,7 +942,15 @@ export class CTypeRegistry {
         `static inline TRIAD_UNUSED void ${dropName}(TriadCtx *ctx, triad_arena *a) {`,
         "  if (a->buf) {",
         "    triad_ctx_on_free(ctx, a->buf, (uint64_t)a->cap);",
-        "    triad_free(a->buf);",
+        ...(this.arenaElemKeys.size > 0
+          ? [
+              "#ifndef TRIAD_FREESTANDING",
+              "    triad_aligned_free(a->buf);",
+              "#else",
+              "    triad_free(a->buf);",
+              "#endif",
+            ]
+          : ["    triad_free(a->buf);"]),
         "    *a = (triad_arena){0};",
         "  }",
         "}",
@@ -1441,7 +1449,7 @@ export class CTypeRegistry {
             "  if (a > _Alignof(max_align_t)) {",
             "    uint64_t rounded = (total + (uint64_t)a - 1ULL) & ~((uint64_t)a - 1ULL);",
             "    if (rounded < total || rounded >= 4294967296ULL) return NULL;",
-            "    return (uint8_t *)aligned_alloc(a, (size_t)rounded);",
+            "    return (uint8_t *)triad_aligned_alloc(a, (size_t)rounded);",
             "  }",
             "#endif",
           ]

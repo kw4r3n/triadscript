@@ -43,6 +43,14 @@ typedef pthread_mutex_t TriadMutex;
 #ifndef triad_free
 #define triad_free free
 #endif
+#if defined(_WIN32)
+#include <malloc.h>
+#define triad_aligned_alloc(align, bytes) _aligned_malloc((size_t)(bytes), (size_t)(align))
+#define triad_aligned_free(ptr) _aligned_free((ptr))
+#else
+#define triad_aligned_alloc(align, bytes) aligned_alloc((size_t)(align), (size_t)(bytes))
+#define triad_aligned_free(ptr) triad_free((ptr))
+#endif
 #define triad_memcpy(d, s, n) memcpy((d), (s), (n))
 #define triad_memmove(d, s, n) memmove((d), (s), (n))
 #define triad_memset(d, c, n) memset((d), (c), (n))

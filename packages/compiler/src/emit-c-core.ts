@@ -2112,7 +2112,7 @@ class FnEmitter {
         const tPtr = this.tmp("boxp");
         out.push("#ifndef TRIAD_FREESTANDING");
         out.push(
-          `${indent}${ptrC} ${tPtr} = (${ptrC})(_Alignof(${valC}) > _Alignof(max_align_t) ? aligned_alloc(_Alignof(${valC}), (sizeof(${valC}) + _Alignof(${valC}) - 1u) & ~(_Alignof(${valC}) - 1u)) : triad_malloc(sizeof(${valC})));`,
+          `${indent}${ptrC} ${tPtr} = (${ptrC})(_Alignof(${valC}) > _Alignof(max_align_t) ? triad_aligned_alloc(_Alignof(${valC}), (sizeof(${valC}) + _Alignof(${valC}) - 1u) & ~(_Alignof(${valC}) - 1u)) : triad_malloc(sizeof(${valC})));`,
         );
         out.push("#else");
         out.push(`${indent}${ptrC} ${tPtr} = (${ptrC})triad_malloc(sizeof(${valC}));`);
@@ -2209,7 +2209,13 @@ class FnEmitter {
         const tV = this.tmp("ubv");
         out.push(`${indent}${valC} ${tV} = *${tP};`);
         out.push(`${indent}triad_ctx_on_free(ctx, (void *)${tP}, (uint64_t)sizeof(${valC}));`);
-        out.push(`${indent}triad_free((void *)${tP});`);
+        out.push(
+          "#ifndef TRIAD_FREESTANDING",
+          `${indent}if (_Alignof(${valC}) > _Alignof(max_align_t)) triad_aligned_free((void *)${tP}); else triad_free((void *)${tP});`,
+          "#else",
+          `${indent}triad_free((void *)${tP});`,
+          "#endif",
+        );
         return tV;
       }
 
