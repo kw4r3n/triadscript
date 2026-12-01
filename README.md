@@ -1,67 +1,111 @@
 # TriadScript
 
-**TriadScript**（CLI: `triad` / 拡張子: `.ts`）は、TypeScript の事前学習資産とエコシステム（npm・C ライブラリ）に乗りつつ、**3 層構造（Triad: `managed` / `strict` / `rt`）**・**明示的権限渡し**・**契約と検証（`requires` / `ensures` / `forAll` / `mutate` / SMT `prove`）**・**ゼロ天井のネイティブ/Wasm 実行** を両立する AI ファースト言語プロジェクトです。
+English | [日本語](README.ja.md)
 
-前身プロトタイプ `szigyr`（v1）の棚卸しと技術的再検討を経て、**標準 `tsc` / VS Code で赤波線ゼロのまま動く `.ts` 統一アーキテクチャ**として v0 から再設計・構築しています。
+**TriadScript** (`triad` CLI, `.ts` files) is a TypeScript-compatible language and toolchain that combines a **3-layer execution model** (`managed` / `strict` / `rt`), **explicit capability passing**, **integrated verification** (contracts, property tests, Z3 SMT proofs, mutation testing), and **native C (Node-API) / freestanding WebAssembly compilation**—with zero red squiggles in unmodified `tsc` and VS Code.
 
-## 3 層構造（The Triad）
+## At a Glance
 
-1. **`managed`（既定）**: TS 意味論を原則変えない広域の健全サブセット。型検査は TypeScript 7（`tsgo`）`Checker` に委譲し、TriadScript オーバーレイが健全性（`any` / `as` / `!` / `throw` / 可変配列・タプル変性 `E2005` / 未 `await` `Promise` `E2002`）・暗黙効果（ambient global `E5001` / 大域可変状態・トップレベル `Capability` 束縛 `E5002`）・曖昧構文（`var` / `==` / 暗黙 truthiness）を検査します。
-2. **`strict`（`"use owned"`）**: 所有権・二級借用（`Ref<T>` / `Mut<T>`）・`Native & Copy` 要素による平坦レイアウトとスコープ終端の決定的 Drop を備えたネイティブ層。型付き IR を経由して **C（Node-API + C FFI）と Wasm のみ** にコンパイルします（JS エミュレーションなし）。
-3. **`rt`（`"use rt"`）**: `strict` から確保・解放・権限・再帰を除いたリアルタイム安全層。型付き IR 上の SMT 証明によりトラップゼロを静的に検証します。
+```ts
+import {
+  f32,
+  invariant,
+  requires,
+  test,
+  usize,
+  Vec,
+  type Alloc,
+  type HostCaps,
+  type Ref,
+  type Slice,
+  type Test,
+} from "@kw4r3n/triad-core";
+import { createNodeStd } from "@kw4r3n/triad-std/node";
 
-## 開発・CLI の実行（Stage 1–5 全完了／言語コア凍結）
+function sumSlice(xs: Ref<Slice<f32>>): f32 {
+  "use rt";
+  let acc: f32 = 0;
+  for (let i: usize = 0; i < xs.length; i += 1) {
+    invariant(i <= xs.length);
+    acc = acc + xs.get(i);
+  }
+  return acc;
+}
 
-現在、Stage 1（`managed` ハイブリッド検査器・可変配列/タプル変性検査・契約/テスト変換ランタイム・`triad` CLI）、Stage 2（`strict`/`rt` 型付き IR・所有権・二級借用・平坦 Drop・本番 C Node-API & フリースタンディング Wasm バックエンド・`--backend=c|wasm|both` 差動検証）、Stage 3（`Arena.mark`/`rewind`・メモリ計測/予算・C FFI `*.c.d.ts` / `headercheck` / `Resource` / `cfn` / `TriadTrapBus`・`Ring<T>` / `Spawn` / `Port<S, R>`・`rtAudioKernel`・`triad build --target=node|browser --mode=lib`）、Stage 4（`t.forAll` プロパティテスト・`triad prove` SMT 静的検証・`triad build --release [--strict] [--no-cache] [--timeout]` 検査削除・`triad mutate [--fail-on-survived]` 変異テスト＋反例探索・`triad mcp` stdio JSON-RPC 2.0 サーバー）、Stage 4.5（モジュール境界・非サンドボックス方針の剪定整理）、Stage 5A（`@kw4r3n/triad-std`・`@kw4r3n/triad-std/node`・`Fake*`・`Js.try`/`tryAsync`・`u8` 一括バイト転送・`triad build --target=node --mode=app` / `triad run`・`examples/gzlog`）、Stage 5B-1（`RtAudioBox` 解放統一・`HttpClient`/`Net`/`FakeNet`/`Url`・`@kw4r3n/triad-std/browser`・`@kw4r3n/triad-std/detmath` + 外部 `.ts` パッケージ汎用 1-TU 取込・`triad build --target=browser --mode=app`・`@kw4r3n/triad-audio` / `@kw4r3n/triad-audio/web`・`examples/web-synth`）、Stage 5C-1（`462aba9`: `strict`/`rt` `Option` の `T | undefined` 一本化・任意 `readonly` 文字列リテラル判別子の `taggedUnion`）、Stage 5B-2（`ccb3bd9`: 共有 SDL3 ネイティブ基盤 `@kw4r3n/triad-sdl`・`@kw4r3n/triad-audio/sdl`・`@kw4r3n/triad-display` [Web Canvas / SDL3 / `FakeDisplay`]・`examples/synth-pad`）、および Stage 5C-2（`5a0d6fc` / `76a28b4` / `27fb76e`: 未使用 `Result<T, E>` 診断 `E2015`、ホットパス最適化、`pnpm bench:workloads` で C `--release` `0.92x`–`1.43x`・Wasm `--release` `1.00x`–`1.24x` 対 `rust-same` / Wasm `alloc_small` `56.00 ns` 実測、および `FixedArray`/`SmallVec` 含む先送り機能群の公式見送り確定による言語コア凍結 — [bench/workloads/README.md](bench/workloads/README.md)）まで **Stage 1–5 がすべて完了** しています（詳細は [docs/STAGE5-DESIGN.md](docs/STAGE5-DESIGN.md)）。
+function computeTotal(alloc: Alloc, n: usize): f32 {
+  "use owned";
+  requires(n <= usize(10000));
+  const buf = Vec.create<f32>(alloc, n);
+  for (let i: usize = 0; i < n; i += 1) {
+    invariant(i <= n);
+    buf.push(f32(i + 1));
+  }
+  return sumSlice(buf);
+}
 
-```bash
-pnpm install
-pnpm run typecheck:sample   # 無改造の標準 tsc でサンプル .ts がエラー 0 で通ることを確認
-pnpm run typecheck          # ワークスペース全体の tsc 検査
-pnpm test                   # Vitest 検証スイート
-pnpm bench:workloads        # 非 CI 回帰ベンチマーク（C / Wasm / --release / Rust 比較、簡易版: node bench/workloads/run.ts --quick）
+export function main(host: HostCaps): number {
+  const std = createNodeStd(host);
+  const total = computeTotal(host.alloc, usize(10));
+  std.log.info(`total=${total}`);
+  return 0;
+}
 
-# triad CLI（init / check / test / build / run / prove / mutate / query / explain / mcp）
-pnpm run triad -- init my-app
-pnpm run triad -- check packages/compiler/test/fixtures/sample/good.ts
-pnpm run triad -- check --json --fix <file.ts>
-pnpm run triad -- test --backend=both --all --json <file.ts>
-pnpm run triad -- prove --strict --json <file.ts>
-pnpm run triad -- mutate --fail-on-survived --json <file.ts>
-pnpm run triad -- build --target=node --mode=lib --release --strict -o dist <file.ts>
-pnpm run triad -- build --target=node --mode=app --release --strict -o dist-app examples/gzlog/main.ts
-pnpm run triad -- build --target=browser --mode=app --release --strict -o dist-web examples/web-synth/web-main.ts
-pnpm run triad -- build --target=node --mode=app --release -o dist-synth-desktop examples/synth-pad/desktop-main.ts
-pnpm run triad -- build --target=browser --mode=app --release -o dist-synth-web examples/synth-pad/web-main.ts
-pnpm run triad -- prove --strict examples/synth-pad/dsp.ts
-pnpm run triad -- test --backend=both examples/synth-pad/test.ts
-pnpm run triad -- run examples/gzlog/main.ts -- <args...>
-pnpm run triad -- run examples/synth-pad/desktop-main.ts -- --frames=60
-pnpm run triad -- query --json packages/compiler/test/fixtures/sample/good.ts
-pnpm run triad -- explain E2002
-pnpm run triad -- explain E2015
-pnpm run triad -- mcp
+test("computeTotal sums 1..10", (t: Test) => {
+  t.eq(computeTotal(t.alloc(), usize(10)), 55);
+});
 ```
 
-## 外部プロジェクトからの利用 & パッケージ公開（GitHub Packages / npm）
+## The Triad (3-Layer Architecture)
 
-### 外部プロジェクトでのセットアップ
+| Layer | Directive | Target | Memory Model | Can Call | Typical Use Cases |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`managed`** (default) | *(none)* | JS (Node / Browser) | JS GC (`using` for external resources) | `managed`, `strict`, `rt` | App logic, CLI, HTTP, UI, tests, npm interop |
+| **`strict`** | `"use owned"` | C (Node-API) / Wasm | Native heap + ownership, second-class borrows (`Ref<T>`/`Mut<T>`), deterministic scope-end Drop | `strict`, `rt` | Hot paths, data structures, parsers, C FFI (`"use unsafe"`, C backend only) |
+| **`rt`** | `"use rt"` | C / Wasm (`AudioWorklet`, etc.) | Zero allocation / zero Drop (borrows & values only); no recursion, no capabilities | `rt` only | Real-time audio DSP, lock-free kernels (SMT-proved trap-free) |
 
-1. GitHub Packages は public パッケージの取得にも認証が必要なため、`~/.npmrc` に `read:packages` 権限付きの PAT とレジストリ設定を記載します（トークンをプロジェクトの `.npmrc` へコミットしないこと。将来 npmjs へ移行した後はこれらを削除するだけです）。
+## Key Features
+
+- **Standard `.ts` Compatibility**: Checked by TypeScript 7 (`tsc --noEmit` / VS Code clean); C FFI ambient declarations live in `*.c.d.ts`.
+- **Sound `managed` Subset**: Rejects `var`, `==`/`!=`, `any`, `as`/`<T>` casts (except `as const`), `!`, `throw`/`try`/`catch` (use `Result<T, E>`), implicit truthiness, unawaited `Promise` statements, covariant mutable array/tuple bugs, and unused `Result<T, E>` (`E2015`).
+- **Explicit Capabilities**: Bans ambient globals (`console`, `process`, `fetch`, `Date`, `Math.random`, etc., `E5001`) and top-level mutable state (`E5002`); inject `HostCaps` / `Capability` / `@kw4r3n/triad-std` adapters (with `Fake*` doubles for deterministic testing).
+- **Integrated Verification**: `requires`/`ensures`/`invariant` contracts, `t.forAll` property testing, differential C vs Wasm testing (`--backend=both`), Z3 SMT verification (`triad prove`) with `--release [--strict]` runtime-check elimination, mutation testing (`triad mutate`), and an MCP server (`triad mcp`) for AI agents.
+
+## Performance
+
+Measured on Linux x86_64 across 5 non-numeric workloads (`t1`–`t5`) and allocation micro-benchmarks against layout-matched Rust (`rust-same`) and idiomatic stdlib Rust (`rust-idiom`):
+
+- **`triad C --release`**: `0.92x–1.43x` vs `rust-same` (faster than `rust-idiom` on `t1`–`t4`)
+- **`triad Wasm --release`**: `1.00x–1.24x` vs `rust-same` (faster than `rust-idiom` on `t1`–`t4`)
+- **Micro-benchmarks**: `push_grow` `0.85 ns` (C `--release`, matching Rust `0.85 ns`), `alloc_small` `17.0 ns` (C `--release`) / `56.0 ns` (Wasm `--release`)
+
+See [bench/workloads/README.md](bench/workloads/README.md) for methodology, hardware details, and full results.
+
+## Getting Started
+
+### Prerequisites
+
+- **Node.js `>= 24`** (`pnpm` recommended)
+- **Native C backend & `@kw4r3n/triad-sdl`**: **Linux** with a C compiler (`cc`, e.g., GCC or Clang) and Node-API headers (`node_api.h`)
+- **Wasm backend**: `clang` (`--target=wasm32`) and `wasm-ld`
+- **Optional native libraries for examples**: `zlib` (`examples/gzlog`), `SDL3` (`examples/synth-pad` desktop)
+
+### Install from GitHub Packages
+
+GitHub Packages requires authentication even for public packages. Add your `read:packages` Personal Access Token to `~/.npmrc` (never commit tokens to a project `.npmrc`):
 
 ```ini
 @kw4r3n:registry=https://npm.pkg.github.com
-//npm.pkg.github.com/:_authToken=<GitHub PAT (read:packages)>
+//npm.pkg.github.com/:_authToken=<GitHub PAT with read:packages>
 ```
 
-2. パッケージをインストールし、`triad init` で `tsconfig.json` / `main.ts` / `package.json`（任意で `--mcp` で `.mcp.json`）を生成します。
+Install the packages and scaffold a project:
 
 ```bash
 pnpm add @kw4r3n/triad-core @kw4r3n/triad-std
 pnpm add -D @kw4r3n/triad-compiler typescript
-# pnpm v10+ で esbuild のビルドスクリプト確認が出た場合は `pnpm approve-builds`（または pnpm-workspace.yaml の allowBuilds.esbuild: true）
-# 注: `triad init` は既存の package.json / .npmrc をスキップします。`pnpm add` 後に scripts 等も初期化したい場合は `--force` を付けて実行してください
-pnpm exec triad init --mcp
+# On pnpm v10+, approve esbuild build scripts if prompted (`pnpm approve-builds`)
+# Pass --force if initializing package.json scripts after `pnpm add`
+pnpm exec triad init --mcp --force
 pnpm run typecheck
 pnpm run check
 pnpm run test
@@ -69,23 +113,79 @@ pnpm run run
 pnpm run build
 ```
 
-生成される `tsconfig.json` は `"extends": "@kw4r3n/triad-core/tsconfig.json"` のみを参照するため、ローカル固有の絶対パスに依存しません。
+The generated `tsconfig.json` extends `@kw4r3n/triad-core/tsconfig.json` with no local path dependencies.
 
-### このリポジトリからの公開手順
+## CLI Reference
+
+Run `triad --version` (`-V`) to print the compiler version, or use any of the subcommands below:
+
+| Command | Purpose | Representative Flags |
+| :--- | :--- | :--- |
+| `triad init [dir]` | Scaffold `tsconfig.json`, `main.ts`, `package.json`, `.npmrc` | `--mcp`, `--force` |
+| `triad check <files...>` | Run `tsgo` + TriadScript overlay + `strict`/`rt` checks | `--json`, `--fix` |
+| `triad test <files...>` | Run `test(...)` blocks and `t.forAll` property tests | `--backend=c\|wasm\|both`, `--all`, `--filter=<pat>`, `--json` |
+| `triad run <file.ts> [-- args...]` | Compile and execute a `main(host)` application | `-- <app-args...>` |
+| `triad build <file.ts>` | Build a library or app bundle | `--target=node\|browser`, `--mode=lib\|app`, `--release`, `--strict`, `--no-cache`, `-o <dir>` |
+| `triad prove <files...>` | Verify `requires`/`ensures`/`invariant` and trap-freedom via Z3 | `--strict`, `--timeout=<ms>`, `--json` |
+| `triad mutate <files...>` | Run mutation testing on `strict`/`rt` functions | `--all`, `--fail-on-survived`, `--json` |
+| `triad query <files...>` | Inspect symbol types, layers, capabilities, and determinism | `--json` |
+| `triad explain <CODE>` | Explain any `E*` diagnostic or `T*` runtime trap | — |
+| `triad mcp` | Start the stdio JSON-RPC 2.0 MCP server for AI agents | — |
+
+## Packages
+
+| Package | Directory | Role |
+| :--- | :--- | :--- |
+| `@kw4r3n/triad-core` | [`packages/core`](packages/core) | Core types (`Ref`, `Mut`, `Vec`, `Slice`, `Pool`, `Arena`, `Ring`, `Result`, `Capability`), numeric helpers, contracts, `tsconfig.base.json` |
+| `@kw4r3n/triad-compiler` | [`packages/compiler`](packages/compiler) | `triad` CLI, hybrid `tsgo` + `strict`/`rt` checker, typed IR, C/Wasm codegen, Z3 `prove`, `mutate`, `mcp` |
+| `@kw4r3n/triad-std` | [`packages/std`](packages/std) | Explicit-capability stdlib (`Fs`, `Net`/`HttpClient`, `Proc`, `Clock`, `Random`, `Log`, `Url`, `Json`), `node`/`browser`/`detmath` adapters, `Fake*` doubles |
+| `@kw4r3n/triad-audio` | [`packages/audio`](packages/audio) | Audio output capability & `AudioWorklet` (`/web`) / SDL3 (`/sdl`) adapters |
+| `@kw4r3n/triad-display` | [`packages/display`](packages/display) | 2D display capability & Web Canvas (`/web`) / SDL3 (`/sdl`) / `FakeDisplay` adapters |
+| `@kw4r3n/triad-sdl` | [`packages/sdl`](packages/sdl) | Shared native SDL3 Linux addon used by `@kw4r3n/triad-audio/sdl` and `@kw4r3n/triad-display/sdl` |
+
+## Examples
+
+- [`examples/gzlog`](examples/gzlog) — CLI log compressor using C FFI (`zlib.c.d.ts`) and `strict` native buffers:
+  ```bash
+  pnpm run triad -- run examples/gzlog/main.ts -- <args...>
+  ```
+- [`examples/web-synth`](examples/web-synth) — Browser real-time synthesizer running a `"use rt"` Wasm `AudioWorklet` DSP kernel:
+  ```bash
+  pnpm run triad -- build --target=browser --mode=app --release --strict -o dist-web examples/web-synth/web-main.ts
+  ```
+- [`examples/synth-pad`](examples/synth-pad) — Cross-target Linux SDL3 desktop & browser synth pad sharing one `"use rt"` DSP core:
+  ```bash
+  pnpm run triad -- prove --strict examples/synth-pad/dsp.ts
+  pnpm run triad -- test --backend=both examples/synth-pad/test.ts
+  pnpm run triad -- run examples/synth-pad/desktop-main.ts -- --frames=60
+  ```
+
+## Building from Source (Contributors)
 
 ```bash
-pnpm run build
-pnpm -r publish --access public   # publishConfig.registry=https://npm.pkg.github.com へ公開
+pnpm install
+pnpm run build            # Build all workspace packages
+pnpm run typecheck        # Workspace-wide tsc check
+pnpm run typecheck:sample # Verify unmodified tsc passes on sample .ts fixtures
+pnpm test                 # Run Vitest suite
+pnpm bench:workloads      # Run full C/Wasm/Rust benchmark (quick: node bench/workloads/run.ts --quick)
 ```
 
-将来 npmjs に公開先を切り替える場合は、各 `packages/*/package.json` の `publishConfig.registry` を `https://registry.npmjs.org` に変更（または削除）して同様に `pnpm run build && pnpm -r publish --access public` を実行します。
+Packages are published to GitHub Packages via [`.github/workflows/publish.yml`](.github/workflows/publish.yml) (or locally with `pnpm run build && pnpm -r publish --access public`).
 
-## ドキュメント
+## Documentation
 
-- [docs/LANGUAGE.md](docs/LANGUAGE.md) — **人間向け言語機能ガイド**（3 層構造・所有権・リアルタイム実行・権限・契約/証明/変異テスト・C FFI の概要と実例）
-- [docs/AI-GUIDE.md](docs/AI-GUIDE.md) — **AI エージェント向け記述・検証ガイド**（`tsconfig.json` 要件、禁止構文、型/API チートシート、`triad` CLI / `triad mcp` 検証フロー）
-- [docs/DESIGN-v0.md](docs/DESIGN-v0.md) — `szigyr` v1 の棚卸し総括、TriadScript v0 の設計方針・アーキテクチャ・資産移植台帳・ロードマップ
-- [docs/REFACTOR-PLAN.md](docs/REFACTOR-PLAN.md) — Stage 4.5 剪定・バグ修正・構造統合計画（完了済み）
-- [docs/STAGE5-DESIGN.md](docs/STAGE5-DESIGN.md) — Stage 5（`@kw4r3n/triad-std`・`triad run` / `--mode=app`・`@kw4r3n/triad-audio` / `@kw4r3n/triad-display` / `@kw4r3n/triad-sdl`・`szigyr` 遺産棚卸し）詳細設計
-- [docs/REALWORLD-REPORT-MICRODAW.md](docs/REALWORLD-REPORT-MICRODAW.md) — 実運用テスト報告（外部プロジェクトから Microdaw を書き直した際の導入・3 層・SMT・SDL3 GUI・CLAP の検証記録）
-- [AGENTS.md](AGENTS.md) — コンパイラ開発時の不変ガードレールと設計原則
+### Guides
+- [docs/LANGUAGE.md](docs/LANGUAGE.md) — Human-oriented language feature guide (Japanese)
+- [docs/AI-GUIDE.md](docs/AI-GUIDE.md) — AI agent coding & verification reference (English)
+- [bench/workloads/README.md](bench/workloads/README.md) — Workload & micro-benchmark methodology and baseline numbers (English)
+
+### Design & Architecture
+- [docs/DESIGN-v0.md](docs/DESIGN-v0.md) — Core v0 architecture and design principles (Japanese)
+- [docs/STAGE5-DESIGN.md](docs/STAGE5-DESIGN.md) — Stdlib, app builds, media packages, and core freeze design (Japanese)
+- [docs/REALWORLD-REPORT-MICRODAW.md](docs/REALWORLD-REPORT-MICRODAW.md) — Real-world Microdaw rewrite & verification report (Japanese)
+- [AGENTS.md](AGENTS.md) — Compiler development guardrails and invariants (Japanese)
+
+## License
+
+Apache License 2.0
