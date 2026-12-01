@@ -11,7 +11,7 @@ import {
   lowerFileToIr,
   runTestFile,
 } from "../src/index.ts";
-import { REPO_ROOT, writeStrictConfig } from "./helpers.ts";
+import { NAPI_LINK_LIBS, NAPI_SHARED_FLAGS, REPO_ROOT, writeStrictConfig } from "./helpers.ts";
 
 const C_LIB_HEADER_CLEAN = `#ifndef TRIAD3D_H
 #define TRIAD3D_H
@@ -654,7 +654,7 @@ export function badLegacy(k: RtAudioKernel<number>, box: RtAudioBox<number>, r: 
         expect(() =>
           execFileSync(
             process.env.CC || "cc",
-            ["-std=gnu11", "-O2", "-shared", "-fPIC", "-Wunused-function", "-Werror=unused-function", `-I${nodeInc}`, cPath, "-o", soPath, "-lm", "-pthread"],
+            ["-std=gnu11", "-O2", ...NAPI_SHARED_FLAGS, "-Wunused-function", "-Werror=unused-function", `-I${nodeInc}`, cPath, "-o", soPath, ...NAPI_LINK_LIBS],
             { stdio: "pipe" },
           ),
         ).not.toThrow();

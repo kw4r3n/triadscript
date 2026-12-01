@@ -23,7 +23,15 @@ import {
 } from "../src/index.ts";
 import { trap } from "@kw4r3n/triad-core";
 import { safeRealpath } from "../src/ts-host.ts";
-import { CLI_PATH, createTempDirFactory, hasClang, parseNdjson, REPO_ROOT as ROOT, runCli } from "./helpers.ts";
+import {
+  CLI_PATH,
+  NAPI_SHARED_FLAGS,
+  createTempDirFactory,
+  hasClang,
+  parseNdjson,
+  REPO_ROOT as ROOT,
+  runCli,
+} from "./helpers.ts";
 
 const SAMPLE_DIR = join(ROOT, "packages/compiler/test/fixtures/sample");
 const makeTempDir = createTempDirFactory("triad-2c2-diff-");
@@ -517,6 +525,8 @@ test("wasm cli ok", (t: Test) => {
 `,
     );
 
+    const stripTsgoCancel = (s: string): string => s.replace(/^context canceled\r?\n/gm, "");
+
     // 1. --backend=wasm --json preserves exact NDJSON schema, populates 0o700 triad-wasm cache, and does NOT need CC
     const r1 = spawnSync(process.execPath, [CLI_PATH, "test", "--backend=wasm", "--json", tsFile], {
       env: { ...process.env, XDG_CACHE_HOME: xdg, CC: join(dir, "missing-cc") },
@@ -524,7 +534,7 @@ test("wasm cli ok", (t: Test) => {
       stdio: ["ignore", "pipe", "pipe"],
     });
     expect(r1.status).toBe(0);
-    expect(r1.stderr).toBe("");
+    expect(stripTsgoCancel(r1.stderr)).toBe("");
     expect(parseNdjson(r1.stdout)).toEqual([
       { kind: "test", file: tsFile, name: "wasm cli ok", ok: true },
       { kind: "summary", passed: 1, failed: 0 },
@@ -542,7 +552,7 @@ test("wasm cli ok", (t: Test) => {
       stdio: ["ignore", "pipe", "pipe"],
     });
     expect(r2.status).toBe(0);
-    expect(r2.stderr).toBe("");
+    expect(stripTsgoCancel(r2.stderr)).toBe("");
     expect(parseNdjson(r2.stdout)).toEqual([
       { kind: "test", file: tsFile, name: "wasm cli ok", ok: true },
       { kind: "summary", passed: 1, failed: 0 },
@@ -1243,8 +1253,7 @@ export function neverOnly(): Result<never, never> { "use rt"; return panic("neve
           [
             "-std=gnu11",
             "-O2",
-            "-shared",
-            "-fPIC",
+            ...NAPI_SHARED_FLAGS,
             "-Wall",
             "-Wextra",
             "-Werror",

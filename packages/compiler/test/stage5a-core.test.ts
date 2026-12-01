@@ -25,9 +25,11 @@ import {
   runTestFile,
 } from "../src/index.ts";
 import {
+  NAPI_SHARED_FLAGS,
   REPO_ROOT as ROOT,
   expectTrapCode,
   hasClang,
+  resolveTestWasmTools,
   useSharedTsSession,
   writeStrictConfig,
 } from "./helpers.ts";
@@ -56,9 +58,8 @@ function compileNapiBytesAddon(dir: string, name: string, file: string, compiler
       "-O2",
       "-ffp-contract=off",
       "-fno-fast-math",
-      "-fexcess-precision=standard",
-      "-shared",
-      "-fPIC",
+      ...(process.platform === "darwin" ? [] : ["-fexcess-precision=standard"]),
+      ...NAPI_SHARED_FLAGS,
       "-Wall",
       "-Wextra",
       "-Werror",
@@ -83,8 +84,9 @@ function compileWasmBytesAddon(dir: string, name: string, file: string) {
   const objPath = join(dir, `${name}.o`);
   const wasmPath = join(dir, `${name}.wasm`);
   writeFileSync(srcPath, bundle.code);
+  const { clang: wasmClang, wasmLd } = resolveTestWasmTools();
   execFileSync(
-    "clang",
+    wasmClang,
     [
       "--target=wasm32",
       "-std=gnu11",
@@ -104,7 +106,7 @@ function compileWasmBytesAddon(dir: string, name: string, file: string) {
     ],
     { stdio: ["ignore", "pipe", "pipe"] },
   );
-  execFileSync("wasm-ld", [...WASM_LDFLAGS, objPath, "-o", wasmPath], {
+  execFileSync(wasmLd, [...WASM_LDFLAGS, objPath, "-o", wasmPath], {
     stdio: ["ignore", "pipe", "pipe"],
   });
   return { addon: loadWasmModule(wasmPath, bundle.schema) };

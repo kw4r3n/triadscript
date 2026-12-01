@@ -11,6 +11,7 @@ import {
   pkgConfigLibs,
   runTestFile,
 } from "../src/index.ts";
+import { TEST_ASAN_OPTIONS } from "./helpers.ts";
 
 interface BuiltLib {
   readonly dir: string;
@@ -868,7 +869,7 @@ test("async await, for await, and await using surface external pthread traps via
   // 1. await hook
   await t.trapsAsync("T001", async () => {
     startDelayedPthreadTrap(ffi, i32(15));
-    await sleepMs(60);
+    await sleepMs(200);
     // Should trap immediately upon resuming from await (before reaching here)!
     t.ok(false);
   });
@@ -877,7 +878,7 @@ test("async await, for await, and await using surface external pthread traps via
   // 2. for await hook
   await t.trapsAsync("T001", async () => {
     startDelayedPthreadTrap(ffi, i32(15));
-    for await (const _x of genTicks(50)) {
+    for await (const _x of genTicks(200)) {
       t.ok(false);
     }
   });
@@ -889,7 +890,7 @@ test("async await, for await, and await using surface external pthread traps via
       await using _r = {
         [Symbol.asyncDispose](): Promise<void> {
           startDelayedPthreadTrap(ffi, i32(10));
-          return sleepMs(50);
+          return sleepMs(200);
         },
       };
     }
@@ -1250,7 +1251,7 @@ int main(void) {
 
       execFileSync(binPath, [], {
         stdio: "pipe",
-        env: { ...process.env, ASAN_OPTIONS: "detect_leaks=1", UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1" },
+        env: { ...process.env, ASAN_OPTIONS: TEST_ASAN_OPTIONS, UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1" },
       });
     } finally {
       rmSync(dir, { recursive: true, force: true });

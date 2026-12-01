@@ -20,6 +20,7 @@ import {
 } from "../src/index.ts";
 import { createNodeSpawnHost, renderNodeWorkerBootstrapModule } from "../src/spawn-node.ts";
 import { cstructT, hasPtrStrictType, numT, ptrT, sameStrictType } from "../src/strict-types.ts";
+import { TEST_ASAN_OPTIONS } from "./helpers.ts";
 
 describe("Stage 3 Regressions & Hardening (review fixes + edge cases)", () => {
   let cLibDir = "";
@@ -164,7 +165,7 @@ int main(void) {
         ["-std=gnu11", "-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer", cPath, "-lm", "-pthread", "-o", binPath],
         { stdio: "pipe" },
       );
-      const asanOut = execFileSync(binPath, { encoding: "utf8", env: { ...process.env, ASAN_OPTIONS: "detect_leaks=1" } });
+      const asanOut = execFileSync(binPath, { encoding: "utf8", env: { ...process.env, ASAN_OPTIONS: TEST_ASAN_OPTIONS } });
       expect(asanOut.trim()).toBe("DESTR_ASAN_OK");
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -975,15 +976,15 @@ int main(void) {
       writeFileSync(
         cdeclPath,
         `declare module "c:zlib:zlib.h" {
-  import type { ConstPtr, Ffi, Ptr, i32, u32, u64, u8 } from "@kw4r3n/triad-core";
+  import type { CType, ConstPtr, Ffi, Ptr, i32, u32, u64, u8 } from "@kw4r3n/triad-core";
   export const Z_OK: i32;
   export const Z_BUF_ERROR: i32;
   export const Z_BEST_COMPRESSION: i32;
   export function adler32(ffi: Ffi, adler: u64, buf: ConstPtr<u8>, len: u32): u64;
   export function crc32(ffi: Ffi, crc: u64, buf: ConstPtr<u8>, len: u32): u64;
   export function compressBound(ffi: Ffi, sourceLen: u64): u64;
-  export function compress(ffi: Ffi, dest: Ptr<u8>, destLen: Ptr<u64>, source: ConstPtr<u8>, sourceLen: u64): i32;
-  export function uncompress(ffi: Ffi, dest: Ptr<u8>, destLen: Ptr<u64>, source: ConstPtr<u8>, sourceLen: u64): i32;
+  export function compress(ffi: Ffi, dest: Ptr<u8>, destLen: Ptr<CType<"uLongf">>, source: ConstPtr<u8>, sourceLen: u64): i32;
+  export function uncompress(ffi: Ffi, dest: Ptr<u8>, destLen: Ptr<CType<"uLongf">>, source: ConstPtr<u8>, sourceLen: u64): i32;
 }
 `,
         "utf8",
@@ -1097,15 +1098,15 @@ export function zlibRoundtrip(alloc: Alloc, ffi: Ffi): ZlibSummary {
   const bound = compressBound(ffi, u64(32n));
 
   const smallLenBox = Ptr.box<u64>(alloc, u64(2n));
-  const smallRc = compress(ffi, dstPtr, smallLenBox, srcPtr, u64(32n));
+  const smallRc = compress(ffi, dstPtr, smallLenBox.cast<CType<"uLongf">>(), srcPtr, u64(32n));
   void smallLenBox.unbox();
 
   const compLenBox = Ptr.box<u64>(alloc, u64(64n));
-  const compRc = compress(ffi, dstPtr, compLenBox, srcPtr, u64(32n));
+  const compRc = compress(ffi, dstPtr, compLenBox.cast<CType<"uLongf">>(), srcPtr, u64(32n));
   const compLen = compLenBox.unbox();
 
   const outLenBox = Ptr.box<u64>(alloc, u64(64n));
-  const uncompRc = uncompress(ffi, outPtr, outLenBox, dstPtr, compLen);
+  const uncompRc = uncompress(ffi, outPtr, outLenBox.cast<CType<"uLongf">>(), dstPtr, compLen);
   const outLen = outLenBox.unbox();
 
   let matched = outLen === u64(32n);
@@ -2747,7 +2748,7 @@ int32_t h18_call_pthread(int32_t (*cb)(int32_t), int32_t x) {
 }
 static void *th_small(void *p) {
   void (*cb)(void) = (void (*)(void))p;
-  volatile char pad[48 * 1024];
+  volatile char pad[52 * 1024];
   pad[0] = 1; pad[sizeof(pad) - 1] = 2;
   (void)pad;
   cb();

@@ -48,10 +48,13 @@ import {
 } from "../src/strict-types.ts";
 import {
   ASAN_CFLAGS,
+  NAPI_SHARED_FLAGS,
+  TEST_ASAN_OPTIONS,
   createTempDirFactory,
   expectBuildError,
   expectTrapCode,
   hasClang,
+  resolveTestWasmTools,
 } from "./helpers.ts";
 
 const makeTempDir = createTempDirFactory("triad-review-pc-");
@@ -124,8 +127,9 @@ function compileWasmAddon(dir: string, name: string, file: string) {
   const objPath = join(dir, `${name}.o`);
   const wasmPath = join(dir, `${name}.wasm`);
   writeFileSync(srcPath, bundle.code);
-  execFileSync("clang", [...WASM_CFLAGS, "-c", srcPath, "-o", objPath], { stdio: "pipe" });
-  execFileSync("wasm-ld", [...WASM_LDFLAGS, objPath, "-o", wasmPath], { stdio: "pipe" });
+  const { clang: wasmClang, wasmLd } = resolveTestWasmTools();
+  execFileSync(wasmClang, [...WASM_CFLAGS, "-c", srcPath, "-o", objPath], { stdio: "pipe" });
+  execFileSync(wasmLd, [...WASM_LDFLAGS, objPath, "-o", wasmPath], { stdio: "pipe" });
   return loadWasmModule(wasmPath, bundle.schema);
 }
 
@@ -143,7 +147,7 @@ function compileNapiAddon(dir: string, name: string, file: string) {
   const compiler = hasClang() ? "clang" : process.env.CC || "cc";
   execFileSync(
     compiler,
-    ["-std=gnu11", "-O2", "-shared", "-fPIC", `-I${inc}`, srcPath, "-o", outPath, "-lm"],
+    ["-std=gnu11", "-O2", ...NAPI_SHARED_FLAGS, `-I${inc}`, srcPath, "-o", outPath, "-lm"],
     { stdio: "pipe" },
   );
   return req(outPath) as {
@@ -1129,7 +1133,7 @@ export const kScalar = rtAudioKernel(renderScalar);
     const compiler = hasClang() ? "clang" : process.env.CC || "cc";
     execFileSync(
       compiler,
-      ["-std=gnu11", "-O2", "-shared", "-fPIC", `-I${inc}`, probeSrcPath, "-o", probeOutPath, "-lm"],
+      ["-std=gnu11", "-O2", ...NAPI_SHARED_FLAGS, `-I${inc}`, probeSrcPath, "-o", probeOutPath, "-lm"],
       { stdio: "pipe" },
     );
     const cAddon = req(probeOutPath) as {
@@ -1373,7 +1377,7 @@ int main(void) {
       stdio: "pipe",
     });
     execFileSync(asanBin, [], {
-      env: { ...process.env, ASAN_OPTIONS: "detect_leaks=1:abort_on_error=1" },
+      env: { ...process.env, ASAN_OPTIONS: TEST_ASAN_OPTIONS },
       stdio: "pipe",
     });
 
@@ -1534,7 +1538,7 @@ int main(void) {
       stdio: "pipe",
     });
     execFileSync(bin, [], {
-      env: { ...process.env, ASAN_OPTIONS: "detect_leaks=1:abort_on_error=1" },
+      env: { ...process.env, ASAN_OPTIONS: TEST_ASAN_OPTIONS },
       stdio: "pipe",
     });
   });

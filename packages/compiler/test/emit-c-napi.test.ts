@@ -26,7 +26,7 @@ import {
   assertSecurityHardeningCore,
   type TriadBackendAddon,
 } from "./backend-shared.ts";
-import { createTempDirFactory, expectTrapCode, hasClang } from "./helpers.ts";
+import { NAPI_SHARED_FLAGS, createTempDirFactory, expectTrapCode, hasClang } from "./helpers.ts";
 
 const makeTempDir = createTempDirFactory("triad-2b1-napi-");
 
@@ -35,9 +35,8 @@ const NAPI_CFLAGS = [
   "-O2",
   "-ffp-contract=off",
   "-fno-fast-math",
-  "-fexcess-precision=standard",
-  "-shared",
-  "-fPIC",
+  ...(process.platform === "darwin" ? [] : ["-fexcess-precision=standard"]),
+  ...NAPI_SHARED_FLAGS,
   "-Wall",
   "-Wextra",
   "-Werror",

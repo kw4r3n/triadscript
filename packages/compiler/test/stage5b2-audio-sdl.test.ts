@@ -35,7 +35,14 @@ import {
   loadWasmModule,
   lowerFileToIr,
 } from "../src/index.ts";
-import { REPO_ROOT, expectTrapCode, useSharedTsSession, writeStrictConfig } from "./helpers.ts";
+import {
+  NAPI_SHARED_FLAGS,
+  REPO_ROOT,
+  expectTrapCode,
+  resolveTestWasmTools,
+  useSharedTsSession,
+  writeStrictConfig,
+} from "./helpers.ts";
 
 const { getSession, makeTempDir } = useSharedTsSession("triad-5b2-audio-sdl-");
 const checkFile: typeof rawCheckFile = (file, opts) =>
@@ -94,9 +101,8 @@ function compileNapiAudioAddon(dir: string, name: string, file: string) {
       "-O2",
       "-ffp-contract=off",
       "-fno-fast-math",
-      "-fexcess-precision=standard",
-      "-shared",
-      "-fPIC",
+      ...(process.platform === "darwin" ? [] : ["-fexcess-precision=standard"]),
+      ...NAPI_SHARED_FLAGS,
       "-Wall",
       "-Wextra",
       "-Werror",
@@ -125,8 +131,9 @@ function compileWasmAudioAddon(dir: string, name: string, file: string) {
   const objPath = join(dir, `${name}.o`);
   const wasmPath = join(dir, `${name}.wasm`);
   writeFileSync(srcPath, bundle.code, "utf8");
+  const { clang: wasmClang, wasmLd } = resolveTestWasmTools();
   execFileSync(
-    "clang",
+    wasmClang,
     [
       "--target=wasm32",
       "-std=gnu11",
@@ -146,7 +153,7 @@ function compileWasmAudioAddon(dir: string, name: string, file: string) {
     ],
     { stdio: ["ignore", "pipe", "pipe"] },
   );
-  execFileSync("wasm-ld", [...WASM_LDFLAGS, objPath, "-o", wasmPath], {
+  execFileSync(wasmLd, [...WASM_LDFLAGS, objPath, "-o", wasmPath], {
     stdio: ["ignore", "pipe", "pipe"],
   });
   return { addon: loadWasmModule(wasmPath, bundle.schema), ir: ir! };

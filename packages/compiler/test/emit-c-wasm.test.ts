@@ -45,7 +45,14 @@ import {
   assertReentrancyAndCompatCore,
   assertSecurityHardeningCore,
 } from "./backend-shared.ts";
-import { createTempDirFactory, expectBuildError, expectTrapCode, REPO_ROOT as ROOT, runCli } from "./helpers.ts";
+import {
+  createTempDirFactory,
+  expectBuildError,
+  expectTrapCode,
+  REPO_ROOT as ROOT,
+  resolveTestWasmTools,
+  runCli,
+} from "./helpers.ts";
 
 const makeTempDir = createTempDirFactory("triad-2c1-wasm-");
 
@@ -70,10 +77,11 @@ function compileStrictWasm(dir: string, name: string, ir: IrModule) {
   const wasmPath = join(dir, `${name}.wasm`);
   writeFileSync(srcPath, bundle.code);
   try {
-    execFileSync("clang", [...STRICT_WASM_CFLAGS, "-c", srcPath, "-o", objPath], {
+    const { clang: wasmClang, wasmLd } = resolveTestWasmTools();
+    execFileSync(wasmClang, [...STRICT_WASM_CFLAGS, "-c", srcPath, "-o", objPath], {
       stdio: ["ignore", "pipe", "pipe"],
     });
-    execFileSync("wasm-ld", [...WASM_LDFLAGS, objPath, "-o", wasmPath], {
+    execFileSync(wasmLd, [...WASM_LDFLAGS, objPath, "-o", wasmPath], {
       stdio: ["ignore", "pipe", "pipe"],
     });
   } catch (e: unknown) {
@@ -315,7 +323,7 @@ export function makeBox(alloc: Alloc, n: usize): OwnedStruct<{ tag: i32; items: 
 
     const script = `
       import { readFileSync } from "node:fs";
-      import { loadWasmModule } from ${JSON.stringify(wasmModPath)};
+      import { loadWasmModule } from ${JSON.stringify(pathToFileURL(wasmModPath).href)};
       const schema = JSON.parse(readFileSync(${JSON.stringify(schemaPath)}, "utf8"));
       const addon = loadWasmModule(${JSON.stringify(wasmPath)}, schema);
 
@@ -557,7 +565,7 @@ export function readVecB(v: Ref<Vec<f32>>): usize { "use rt"; return v.length + 
       const w = new Worker(
         `
         import { workerData } from "node:worker_threads";
-        import { loadWasmModule } from ${JSON.stringify(wasmModPath)};
+        import { loadWasmModule } from ${JSON.stringify(pathToFileURL(wasmModPath).href)};
         const addon = loadWasmModule(workerData.path, workerData.schema);
         const inst = addon.createInstance();
         const top = inst.makeTop(null);
@@ -608,7 +616,7 @@ export function add(a: i32, b: i32): i32 {
       },
       workerCode: `
         import { parentPort, workerData } from "node:worker_threads";
-        import { buildWasmBinary, loadWasmModule } from ${JSON.stringify(wasmModPath)};
+        import { buildWasmBinary, loadWasmModule } from ${JSON.stringify(pathToFileURL(wasmModPath).href)};
         const built = buildWasmBinary(workerData.cSrc, { cacheDir: workerData.cacheDir });
         const addon = loadWasmModule(built.path, workerData.schema);
         const inst = addon.createInstance();
@@ -620,12 +628,13 @@ export function add(a: i32, b: i32): i32 {
 
     // Path with spaces for clang / wasm-ld wrapper scripts (POSIX shell wrappers)
     if (process.platform !== "win32") {
+      const { clang: wasmClang, wasmLd } = resolveTestWasmTools();
       const spDir = join(dir, "bin with spaces");
       mkdirSync(spDir);
       const spClang = join(spDir, "wrap clang.sh");
       const spLd = join(spDir, "wrap ld.sh");
-      writeFileSync(spClang, '#!/bin/sh\nexec clang "$@"\n', { mode: 0o700 });
-      writeFileSync(spLd, '#!/bin/sh\nexec wasm-ld "$@"\n', { mode: 0o700 });
+      writeFileSync(spClang, `#!/bin/sh\nexec ${JSON.stringify(wasmClang)} "$@"\n`, { mode: 0o700 });
+      writeFileSync(spLd, `#!/bin/sh\nexec ${JSON.stringify(wasmLd)} "$@"\n`, { mode: 0o700 });
       const spBuilt = buildAndLoadWasmModule(ir!, {
         clang: spClang,
         wasmLd: spLd,
@@ -765,9 +774,10 @@ export function makeDeepRo(): OwnedStruct<{ readonly a: OwnedStruct<{ inner: Own
     const objPath = join(dir, "maxmem.o");
     const wasmPath = join(dir, "maxmem.wasm");
     writeFileSync(srcPath, bundle.code);
-    execFileSync("clang", [...WASM_CFLAGS, "-c", srcPath, "-o", objPath], { stdio: "pipe" });
+    const { clang: wasmClang, wasmLd } = resolveTestWasmTools();
+    execFileSync(wasmClang, [...WASM_CFLAGS, "-c", srcPath, "-o", objPath], { stdio: "pipe" });
     // 2 MiB max linear memory (1 MiB stack + ~1 MiB heap) exercises genuine memory.grow() == -1!
-    execFileSync("wasm-ld", [...WASM_LDFLAGS, "--max-memory=2097152", objPath, "-o", wasmPath], {
+    execFileSync(wasmLd, [...WASM_LDFLAGS, "--max-memory=2097152", objPath, "-o", wasmPath], {
       stdio: "pipe",
     });
 
@@ -937,8 +947,8 @@ export function makeDeepRo(): OwnedStruct<{ readonly a: OwnedStruct<{ inner: Own
     const sObj = join(dir, "synth.o");
     const sWasm = join(dir, "synth.wasm");
     writeFileSync(sSrc, synthBundle.code);
-    execFileSync("clang", [...WASM_CFLAGS, "-c", sSrc, "-o", sObj], { stdio: "pipe" });
-    execFileSync("wasm-ld", [...WASM_LDFLAGS, "--max-memory=2097152", sObj, "-o", sWasm], {
+    execFileSync(wasmClang, [...WASM_CFLAGS, "-c", sSrc, "-o", sObj], { stdio: "pipe" });
+    execFileSync(wasmLd, [...WASM_LDFLAGS, "--max-memory=2097152", sObj, "-o", sWasm], {
       stdio: "pipe",
     });
     const sInst = loadWasmModule(sWasm, synthBundle.schema).createInstance({ trap });
@@ -1285,7 +1295,9 @@ test("nm-sum", (t) => { t.eq(sumVec(t.alloc()), 12); });
           `
           import { runTestFile } from ${JSON.stringify(pathToFileURL(nmSrcRunner).href)};
           const w = await runTestFile(${JSON.stringify(nmAppFile)}, { backend: "wasm", wasmOptions: { cacheDir: ${JSON.stringify(nmCacheDir)} } });
-          const b = await runTestFile(${JSON.stringify(nmAppFile)}, { backend: "both", wasmOptions: { cacheDir: ${JSON.stringify(nmCacheDir)} }, nativeOptions: { cacheDir: ${JSON.stringify(nmCacheDir)} } });
+          const b = process.platform === "win32"
+            ? w
+            : await runTestFile(${JSON.stringify(nmAppFile)}, { backend: "both", wasmOptions: { cacheDir: ${JSON.stringify(nmCacheDir)} }, nativeOptions: { cacheDir: ${JSON.stringify(nmCacheDir)} } });
           console.log(JSON.stringify({ w: w.results, b: b.results }));
           `,
         ],
@@ -1406,8 +1418,9 @@ TRIAD_EXP(t_memset) void t_memset(uint32_t d, int32_t c, uint32_t n) { (void)mem
     const memOPath = join(dir, "mem_ops.o");
     const memWPath = join(dir, "mem_ops.wasm");
     writeFileSync(memCPath, memTestC);
-    execFileSync("clang", [...STRICT_WASM_CFLAGS, "-c", memCPath, "-o", memOPath], { stdio: "pipe" });
-    execFileSync("wasm-ld", [...WASM_LDFLAGS, memOPath, "-o", memWPath], { stdio: "pipe" });
+    const { clang: wasmClang, wasmLd } = resolveTestWasmTools();
+    execFileSync(wasmClang, [...STRICT_WASM_CFLAGS, "-c", memCPath, "-o", memOPath], { stdio: "pipe" });
+    execFileSync(wasmLd, [...WASM_LDFLAGS, memOPath, "-o", memWPath], { stdio: "pipe" });
     const WasmNs = (
       globalThis as unknown as {
         WebAssembly: {

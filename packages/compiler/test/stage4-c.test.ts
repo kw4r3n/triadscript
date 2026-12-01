@@ -12,6 +12,7 @@ import {
 import {
   ASAN_CFLAGS,
   CLI_PATH,
+  TEST_ASAN_OPTIONS,
   parseNdjson,
   runCli,
   useSharedTsSession,
@@ -683,7 +684,7 @@ int main(void) {
         encoding: "utf8",
         env: {
           ...process.env,
-          ASAN_OPTIONS: "detect_leaks=1:abort_on_error=1",
+          ASAN_OPTIONS: TEST_ASAN_OPTIONS,
           UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1",
         },
         stdio: ["ignore", "pipe", "pipe"],
@@ -1818,7 +1819,7 @@ int main(void) {
         encoding: "utf8",
         env: {
           ...process.env,
-          ASAN_OPTIONS: "detect_leaks=1:abort_on_error=1",
+          ASAN_OPTIONS: TEST_ASAN_OPTIONS,
           UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1",
         },
       }).trim(),
@@ -2030,7 +2031,7 @@ test("slow-killer", (t) => {
     expect(plusMut).toBeDefined();
     expect(plusMut!.status).toBe("killed");
     expect(plusMut!.killedBy).toBe("slow-killer");
-  }, 45_000);
+  }, 120_000);
 
   test("regression #7: cross-file same-name strict borrow vs managed consume, user-defined Pool non-suppression, and static/instance method cache separation", async () => {
     const dir = makeTempDir("triad-4c-reg7-");

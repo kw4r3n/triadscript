@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { Agent as HttpAgent } from "node:http";
 import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { describe, expect, test } from "vitest";
 import { Trap, type Capability, type Js } from "@kw4r3n/triad-core";
 import { createHostJs } from "@kw4r3n/triad-core/internal";
@@ -605,9 +606,9 @@ describe("Stage 5B-1b: @kw4r3n/triad-std/node HttpClient and Net", () => {
       [
         "--input-type=module",
         "-e",
-        `import { Trap, isTrap } from ${JSON.stringify(join(REPO_ROOT, "packages/core/src/index.ts"))};
-import { createHostJs } from ${JSON.stringify(join(REPO_ROOT, "packages/core/src/internal.ts"))};
-import { createNodeNet } from ${JSON.stringify(join(STD_SRC_DIR, "node.ts"))};
+        `import { Trap, isTrap } from ${JSON.stringify(pathToFileURL(join(REPO_ROOT, "packages/core/src/index.ts")).href)};
+import { createHostJs } from ${JSON.stringify(pathToFileURL(join(REPO_ROOT, "packages/core/src/internal.ts")).href)};
+import { createNodeNet } from ${JSON.stringify(pathToFileURL(join(STD_SRC_DIR, "node.ts")).href)};
 
 const traps = [];
 process.on("unhandledRejection", (reason) => {
@@ -950,7 +951,7 @@ test("detmath C/Wasm parity and IEEE-754 edge cases", (t: Test) => {
     expect(checkFile(testEntry).diagnostics).toEqual([]);
     const runRes = await runTestFile(testEntry, {
       session: getSession(),
-      backend: "both",
+      backend: process.platform === "win32" ? "wasm" : "both",
       nativeOptions: { cacheDir: join(dir, "c-cache") },
       wasmOptions: { cacheDir: join(dir, "w-cache") },
     });

@@ -22,10 +22,13 @@ import {
   runTestFile,
 } from "../src/index.ts";
 import {
+  NAPI_LINK_LIBS,
+  NAPI_SHARED_FLAGS,
   compileAndRunAsanC,
   createTempDirFactory,
   hasClang,
   REPO_ROOT as ROOT,
+  resolveTestWasmTools,
 } from "./helpers.ts";
 
 const makeTempDir = createTempDirFactory("triad-3-0-");
@@ -842,8 +845,7 @@ int main(void) {
       process.env.CC || "cc",
       [
         "-std=gnu11",
-        "-shared",
-        "-fPIC",
+        ...NAPI_SHARED_FLAGS,
         `-I${nodeIncDir}`,
         "-Wall",
         "-Wextra",
@@ -853,8 +855,7 @@ int main(void) {
         napiCPath,
         "-o",
         napiNodePath,
-        "-lm",
-        "-pthread",
+        ...NAPI_LINK_LIBS,
       ],
       { stdio: "pipe" },
     );
@@ -866,8 +867,9 @@ int main(void) {
     const wasmOutPath = join(dir, "slice30_wasm_off.wasm");
     writeFileSync(wasmCPath, wBundle.code);
     const wasmStrictFlags = WASM_CFLAGS.filter((f) => f !== "-w");
+    const { clang: wasmClang, wasmLd } = resolveTestWasmTools();
     execFileSync(
-      process.env.TRIAD_WASM_CC || "clang",
+      wasmClang,
       [
         ...wasmStrictFlags,
         "-Wall",
@@ -883,7 +885,7 @@ int main(void) {
       { stdio: "pipe" },
     );
     execFileSync(
-      process.env.TRIAD_WASM_LD || "wasm-ld",
+      wasmLd,
       [...WASM_LDFLAGS, wasmObjPath, "-o", wasmOutPath],
       { stdio: "pipe" },
     );

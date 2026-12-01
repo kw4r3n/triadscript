@@ -18,7 +18,7 @@ import {
   shutdownSmt,
   type BuildBackend,
 } from "../src/index.ts";
-import { REPO_ROOT, useSharedTsSession } from "./helpers.ts";
+import { REPO_ROOT, resolveTestWasmTools, useSharedTsSession } from "./helpers.ts";
 
 const { getSession, makeTempDir } = useSharedTsSession("triad-5c2-bench-smoke-");
 const TSC_BIN = join(REPO_ROOT, "node_modules", "typescript", "bin", "tsc");
@@ -327,12 +327,13 @@ describe("Stage 5C-2-2: bench/workloads port, tsc, checkFiles, and C dev / C --r
     const strictObj = join(pkgDir, "strict.o");
     const strictWasm = join(pkgDir, "strict.wasm");
     writeFileSync(strictSrc, wasmBun.code);
+    const { clang: wasmClang, wasmLd } = resolveTestWasmTools();
     execFileSync(
-      "clang",
+      wasmClang,
       [...WASM_CFLAGS.filter((f) => f !== "-w"), "-O3", "-Wall", "-Wextra", "-Werror", "-c", strictSrc, "-o", strictObj],
       { stdio: ["ignore", "pipe", "pipe"] },
     );
-    execFileSync("wasm-ld", [...WASM_LDFLAGS, strictObj, "-o", strictWasm], {
+    execFileSync(wasmLd, [...WASM_LDFLAGS, strictObj, "-o", strictWasm], {
       stdio: ["ignore", "pipe", "pipe"],
     });
 

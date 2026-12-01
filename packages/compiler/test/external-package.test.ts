@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
@@ -110,7 +110,7 @@ describe("external npm/GitHub Packages consumption via pnpm pack", () => {
       cwd: REPO_ROOT,
       stdio: "pipe",
     });
-    packDir = mkdtempSync(join(tmpdir(), "triad-packs-"));
+    packDir = realpathSync(mkdtempSync(join(tmpdir(), "triad-packs-")));
     for (const dir of PKG_DIRS) {
       execFileSync("pnpm", ["pack", "--pack-destination", packDir], {
         cwd: join(REPO_ROOT, "packages", dir),
@@ -152,7 +152,7 @@ describe("external npm/GitHub Packages consumption via pnpm pack", () => {
     const stdPkg = readPackedPackageJson(stdTgz);
     expect((stdPkg.exports as Record<string, { import?: string }>)["./detmath"]?.import).toBe("./src/detmath.ts");
 
-    extDir = mkdtempSync(join(tmpdir(), "triad-ext-"));
+    extDir = realpathSync(mkdtempSync(join(tmpdir(), "triad-ext-")));
     const overrideLines = [...tgzByPkg.entries()]
       .map(([pkgName, tgzPath]) => `  "${pkgName}": "file:${tgzPath}"`)
       .join("\n");

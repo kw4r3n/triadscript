@@ -35,7 +35,7 @@ import {
   emitNodeAddonC,
   lowerFileToIr,
 } from "../src/index.ts";
-import { REPO_ROOT, useSharedTsSession } from "./helpers.ts";
+import { NAPI_SHARED_FLAGS, REPO_ROOT, useSharedTsSession } from "./helpers.ts";
 
 const { getSession, makeTempDir } = useSharedTsSession("triad-5b2-sdl-");
 
@@ -76,9 +76,8 @@ function compileTriadNapiAddon(dir: string, name: string, tsFile: string) {
       "-O2",
       "-ffp-contract=off",
       "-fno-fast-math",
-      "-fexcess-precision=standard",
-      "-shared",
-      "-fPIC",
+      ...(process.platform === "darwin" ? [] : ["-fexcess-precision=standard"]),
+      ...NAPI_SHARED_FLAGS,
       "-Wall",
       "-Wextra",
       "-Werror",
@@ -486,8 +485,7 @@ describe("Stage 5B2-1: loadSdl resolution, caching, sanitization, and failure mo
           "-Wall",
           "-Wextra",
           "-Werror",
-          "-shared",
-          "-fPIC",
+          ...NAPI_SHARED_FLAGS,
           `-I${getNodeIncludeDir()}`,
           ...cflags,
           "-x",
@@ -989,8 +987,7 @@ NAPI_MODULE_INIT() {
         "-Wall",
         "-Wextra",
         "-Werror",
-        "-shared",
-        "-fPIC",
+        ...NAPI_SHARED_FLAGS,
         `-I${getNodeIncludeDir()}`,
         ...sdlCflags,
         helperC,

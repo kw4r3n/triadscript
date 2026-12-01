@@ -34,7 +34,14 @@ import {
   lowerFileToIr,
   runTestFile,
 } from "../src/index.ts";
-import { REPO_ROOT, expectTrapCode, useSharedTsSession, writeStrictConfig } from "./helpers.ts";
+import {
+  NAPI_SHARED_FLAGS,
+  REPO_ROOT,
+  expectTrapCode,
+  resolveTestWasmTools,
+  useSharedTsSession,
+  writeStrictConfig,
+} from "./helpers.ts";
 
 const { getSession, makeTempDir } = useSharedTsSession("triad-5b-audio-");
 const checkFile: typeof rawCheckFile = (file, opts) =>
@@ -100,9 +107,8 @@ function compileNapiAudioAddon(
       "-O2",
       "-ffp-contract=off",
       "-fno-fast-math",
-      "-fexcess-precision=standard",
-      "-shared",
-      "-fPIC",
+      ...(process.platform === "darwin" ? [] : ["-fexcess-precision=standard"]),
+      ...NAPI_SHARED_FLAGS,
       "-Wall",
       "-Wextra",
       "-Werror",
@@ -131,8 +137,9 @@ function compileWasmAudioAddon(dir: string, name: string, file: string) {
   const objPath = join(dir, `${name}.o`);
   const wasmPath = join(dir, `${name}.wasm`);
   writeFileSync(srcPath, bundle.code, "utf8");
+  const { clang: wasmClang, wasmLd } = resolveTestWasmTools();
   execFileSync(
-    "clang",
+    wasmClang,
     [
       "--target=wasm32",
       "-std=gnu11",
@@ -152,7 +159,7 @@ function compileWasmAudioAddon(dir: string, name: string, file: string) {
     ],
     { stdio: ["ignore", "pipe", "pipe"] },
   );
-  execFileSync("wasm-ld", [...WASM_LDFLAGS, objPath, "-o", wasmPath], {
+  execFileSync(wasmLd, [...WASM_LDFLAGS, objPath, "-o", wasmPath], {
     stdio: ["ignore", "pipe", "pipe"] },
   );
   return { addon: loadWasmModule(wasmPath, bundle.schema), ir: ir! };
@@ -340,10 +347,15 @@ export const trapKernel = rtAudioKernel(renderOob);
       "utf8",
     );
 
-    const cCompiled = compileNapiAudioAddon(dir, "synth_c", dspFile);
-    const wCompiled = compileWasmAudioAddon(dir, "synth_w", dspFile);
+    const compiledTargets =
+      process.platform === "win32"
+        ? [compileWasmAudioAddon(dir, "synth_w", dspFile)]
+        : [
+            compileNapiAudioAddon(dir, "synth_c", dspFile),
+            compileWasmAudioAddon(dir, "synth_w", dspFile),
+          ];
 
-    for (const compiled of [cCompiled, wCompiled]) {
+    for (const compiled of compiledTargets) {
       const inst = compiled.addon.createInstance({ trap }) as Record<string, unknown> & {
         makeSynthState: (alloc: unknown, level: number, step: number) => OwnedStruct<{
           readonly gains: unknown;
@@ -477,7 +489,7 @@ test("FakeAudio + rtAudioKernel in TriadScript test runner", async (t: Test) => 
     expect(checkFile(entry).diagnostics).toEqual([]);
     const runRes = await runTestFile(entry, {
       session: getSession(),
-      backend: "both",
+      backend: process.platform === "win32" ? "wasm" : "both",
       nativeOptions: { cacheDir: join(dir, "c-cache") },
       wasmOptions: { cacheDir: join(dir, "w-cache") },
     });

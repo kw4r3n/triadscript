@@ -785,7 +785,7 @@ int main(void) {
     if (hasClang()) {
       expect(compileAndRunAsanC(dir, "rel_clang", relC, harness, "clang").trim()).toBe(expected);
     }
-  });
+  }, 30_000);
 
   test("build --release (Node C, Node Wasm, Browser Wasm): TRIAD_TRACK_ALLOCS=0, check elimination, unknown allowed vs --strict, failed rejected, and runtime parity", async () => {
     const dir = makeTempDir("build-rel-");

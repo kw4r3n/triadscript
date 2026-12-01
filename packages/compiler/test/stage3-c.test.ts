@@ -21,6 +21,7 @@ import {
   RECLAIM_RING_TOKEN_SYMBOL,
   UNPACK_HANDLE_SYMBOL,
 } from "../src/index.ts";
+import { TEST_ASAN_OPTIONS } from "./helpers.ts";
 
 describe("Stage 3C: Ring<T>, Send (E2010/E2011), OwnedStruct destructuring, Spawn/Port, FakeSpawn, async Wasm", () => {
   test("1. Ring<T> ops, T014 bounds, and full-consuming OwnedStruct destructuring across strict/rt/managed (--backend=both)", async () => {
@@ -1015,7 +1016,7 @@ int main(void) {
         stdio: "pipe",
         env: {
           ...process.env,
-          ASAN_OPTIONS: "detect_leaks=1",
+          ASAN_OPTIONS: TEST_ASAN_OPTIONS,
           UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1",
         },
       });

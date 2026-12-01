@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -92,6 +92,42 @@ export function findPlaywrightAndChromium():
   return { playwrightDir, executablePath };
 }
 
+export const NAPI_SHARED_FLAGS: readonly string[] =
+  process.platform === "darwin"
+    ? ["-dynamiclib", "-undefined", "dynamic_lookup", "-fPIC"]
+    : ["-shared", "-fPIC"];
+
+export const NAPI_LINK_LIBS: readonly string[] =
+  process.platform === "darwin" ? ["-lm"] : ["-lm", "-pthread"];
+
+export const TEST_ASAN_OPTIONS: string =
+  process.platform === "darwin" ? "abort_on_error=1" : "detect_leaks=1:abort_on_error=1";
+
+export function resolveTestWasmTools(): { readonly clang: string; readonly wasmLd: string } {
+  const envClang = process.env.TRIAD_WASM_CC;
+  const envLd = process.env.TRIAD_WASM_LD;
+  const clang =
+    envClang ||
+    (process.platform === "darwin"
+      ? ["/opt/homebrew/opt/llvm/bin/clang", "/usr/local/opt/llvm/bin/clang"].find((p) =>
+          existsSync(p),
+        )
+      : undefined) ||
+    "clang";
+  const wasmLd =
+    envLd ||
+    (process.platform === "darwin"
+      ? [
+          "/opt/homebrew/opt/llvm/bin/wasm-ld",
+          "/opt/homebrew/bin/wasm-ld",
+          "/usr/local/opt/llvm/bin/wasm-ld",
+          "/usr/local/bin/wasm-ld",
+        ].find((p) => existsSync(p))
+      : undefined) ||
+    "wasm-ld";
+  return { clang, wasmLd };
+}
+
 let cachedHasClang: boolean | undefined;
 export function hasClang(): boolean {
   if (cachedHasClang === undefined) {
@@ -130,7 +166,7 @@ export function createTempDirFactory(defaultPrefix: string): (prefix?: string) =
     }
   });
   return (prefix = defaultPrefix) => {
-    const dir = mkdtempSync(join(tmpdir(), prefix));
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
     dirs.push(dir);
     return dir;
   };
@@ -163,7 +199,7 @@ export function useSharedTsSession(defaultPrefix: string): {
       return session;
     },
     makeTempDir: (prefix = defaultPrefix) => {
-      const dir = mkdtempSync(join(tmpdir(), prefix));
+      const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
       dirs.push(dir);
       return dir;
     },
@@ -208,8 +244,7 @@ export function compileAndRunAsanC(
       encoding: "utf8",
       env: {
         ...process.env,
-        ASAN_OPTIONS:
-          process.platform === "darwin" ? "abort_on_error=1" : "detect_leaks=1:abort_on_error=1",
+        ASAN_OPTIONS: TEST_ASAN_OPTIONS,
         UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1",
       },
       stdio: ["ignore", "pipe", "pipe"],
