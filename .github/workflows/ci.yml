@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install system toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld pkg-config zlib1g-dev z3
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build and typecheck
+        run: |
+          pnpm run build
+          pnpm run typecheck
+          pnpm run typecheck:sample
+
+      - name: Run full test suite
+        run: pnpm test
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install system toolchain
+        run: |
+          brew install llvm lld pkg-config sdl3 zlib z3
+          {
+            echo "PKG_CONFIG_PATH=$(brew --prefix zlib)/lib/pkgconfig:$(brew --prefix sdl3)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+          } >> "$GITHUB_ENV"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build and typecheck
+        run: |
+          pnpm run build
+          pnpm run typecheck
+          pnpm run typecheck:sample
+
+      - name: Run full test suite
+        run: pnpm test
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Ensure Clang and wasm-ld
+        shell: pwsh
+        run: |
+          if (Test-Path "C:\Program Files\LLVM\bin") {
+            "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+          }
+          if (-not (Get-Command wasm-ld -ErrorAction SilentlyContinue)) {
+            choco install llvm --no-progress
+            if (Test-Path "C:\Program Files\LLVM\bin") {
+              "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build and typecheck
+        run: |
+          pnpm run build
+          pnpm run typecheck
+          pnpm run typecheck:sample
+
+      - name: Run Phase 1 Windows tests (managed + wasm + std)
+        run: >
+          pnpm exec vitest run
+          packages/std/test/std.test.ts
+          packages/compiler/test/overlay.test.ts
+          packages/compiler/test/contracts-and-emit.test.ts
+          packages/compiler/test/stage1-hardening.test.ts
+          packages/compiler/test/variance-and-query.test.ts
+          packages/compiler/test/probe-ts.test.ts
+          packages/compiler/test/ownership.test.ts
+          packages/compiler/test/ir-lower.test.ts
+          packages/compiler/test/review-frontend.test.ts
+          packages/compiler/test/emit-c-wasm.test.ts
+          packages/compiler/test/stage5b-std.test.ts
+          packages/compiler/test/stage5b-audio.test.ts

@@ -36,7 +36,7 @@ const { getSession, makeTempDir } = useSharedTsSession("triad-5a-core-");
 const checkFile: typeof rawCheckFile = (file, opts) =>
   rawCheckFile(file, { session: getSession(), ...opts });
 
-const TSC_BIN = join(ROOT, "node_modules/.bin/tsc");
+const TSC_BIN = join(ROOT, "node_modules/typescript/bin/tsc");
 
 function compileNapiBytesAddon(dir: string, name: string, file: string, compiler = process.env.CC || "cc") {
   const { diagnostics, ir } = lowerFileToIr(file);
@@ -151,7 +151,9 @@ test("t.js() available", async (t: Test) => {
 `,
     );
     expect(() =>
-      execFileSync(TSC_BIN, ["-p", join(dir, "tsconfig.json"), "--noEmit"], { stdio: "pipe" }),
+      execFileSync(process.execPath, [TSC_BIN, "-p", join(dir, "tsconfig.json"), "--noEmit"], {
+        stdio: "pipe",
+      }),
     ).not.toThrow();
 
     // Non-number element types (string, bigint) must be rejected by `this: Slice<u8>` / `this: Vec<u8>`.
@@ -169,7 +171,9 @@ export function badSlice(s: Slice<string>, v: Vec<bigint>): void {
     );
     let tscErr = "";
     try {
-      execFileSync(TSC_BIN, ["-p", join(dir, "tsconfig.json"), "--noEmit"], { stdio: "pipe" });
+      execFileSync(process.execPath, [TSC_BIN, "-p", join(dir, "tsconfig.json"), "--noEmit"], {
+        stdio: "pipe",
+      });
       expect.unreachable("expected tsc to reject Slice<string>.toBytes / Vec<bigint>.extendFromBytes");
     } catch (e) {
       tscErr = (e as { stdout?: Buffer; stderr?: Buffer }).stdout?.toString() ?? "";

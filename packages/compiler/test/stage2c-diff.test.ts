@@ -592,8 +592,8 @@ test("wasm cli ok", (t: Test) => {
     // Unmodified stock tsc --noEmit on relocated sample/tsconfig.json -> 0 errors
     expect(() =>
       execFileSync(
-        join(ROOT, "node_modules/.bin/tsc"),
-        ["-p", join(SAMPLE_DIR, "tsconfig.json"), "--noEmit"],
+        process.execPath,
+        [join(ROOT, "node_modules/typescript/bin/tsc"), "-p", join(SAMPLE_DIR, "tsconfig.json"), "--noEmit"],
         { cwd: ROOT, stdio: "pipe" },
       ),
     ).not.toThrow();

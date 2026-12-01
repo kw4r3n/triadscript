@@ -1,9 +1,10 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import { splitShellFlags } from "../src/build-cache.ts";
 import { main as cliMain } from "../src/cli.ts";
 import {
   buildProject,
@@ -2562,7 +2563,8 @@ export function pushOne(v: Mut<Vec<i32>>, x: i32): void {
     try {
       const inc1 = join(dir, "inc1");
       const inc2 = join(dir, "inc2");
-      execFileSync("mkdir", ["-p", inc1, inc2]);
+      mkdirSync(inc1, { recursive: true });
+      mkdirSync(inc2, { recursive: true });
       writeFileSync(join(inc1, "h1.h"), "#include <stdint.h>\ntypedef struct { int32_t a; } H1Struct;\nint32_t h1_fn(void);\n", "utf8");
       writeFileSync(join(inc2, "h2.h"), "#include <stdint.h>\ntypedef struct { int64_t b; int32_t c; } H2Struct;\nint32_t h2_fn(void);\n", "utf8");
       // Intentionally use TWO-TOKEN `-I <dir>` and `-D <macro>` in BOTH .pc files!
@@ -3196,4 +3198,165 @@ console.log("EXPOSE_GC_RTBOX_OK");
       }
     }
   }, 30_000);
+
+  test("19. Cross-platform Phase 1: macOS sanitizeLdflags allowlist, Windows splitShellFlags, and LP64 long/unsigned long headercheck", () => {
+    // 1. macOS linker flags allowed while injection vectors stay stripped
+    expect(
+      sanitizeLdflags([
+        "-F/opt/fw",
+        "-F",
+        "/Library/Frameworks",
+        "-framework",
+        "CoreAudio",
+        "-weak_framework",
+        "Metal",
+        "-Wl,-framework,Cocoa",
+        "-Wl,-weak_framework,AudioToolbox",
+        "/opt/homebrew/lib/libSDL3.dylib",
+        "-Wl,-rpath,@loader_path/../lib",
+        "-Xlinker",
+        "-rpath",
+        "-Xlinker",
+        "@loader_path/../lib",
+        // Unsafe payloads MUST be stripped (including their operands):
+        "-framework",
+        "-evil",
+        "-framework",
+        "@/tmp/resp",
+        "-framework",
+        "../bad",
+        "-weak_framework",
+        "-x",
+        "-F",
+        "-bad",
+        "-F",
+        "@/tmp/resp",
+        "-Wl,-framework,Bad,--plugin,x",
+        "-Xlinker",
+        "-rpath",
+        "-Xlinker",
+        "@/tmp/resp",
+      ]),
+    ).toEqual([
+      "-F/opt/fw",
+      "-F",
+      "/Library/Frameworks",
+      "-framework",
+      "CoreAudio",
+      "-weak_framework",
+      "Metal",
+      "-Wl,-framework,Cocoa",
+      "-Wl,-weak_framework,AudioToolbox",
+      "/opt/homebrew/lib/libSDL3.dylib",
+      "-Wl,-rpath,@loader_path/../lib",
+      "-Xlinker",
+      "-rpath",
+      "-Xlinker",
+      "@loader_path/../lib",
+    ]);
+
+    // 2. splitShellFlags preserves Windows backslash paths while keeping POSIX escapes when isWin=false
+    expect(splitShellFlags("C:\\LLVM\\bin\\clang.exe --version", true)).toEqual([
+      "C:\\LLVM\\bin\\clang.exe",
+      "--version",
+    ]);
+    expect(splitShellFlags('"C:\\Program Files\\LLVM\\bin\\clang.exe" --version', true)).toEqual([
+      "C:\\Program Files\\LLVM\\bin\\clang.exe",
+      "--version",
+    ]);
+    expect(splitShellFlags('"C:\\Program Files\\foo\\"bar" --x', true)).toEqual([
+      'C:\\Program Files\\foo"bar',
+      "--x",
+    ]);
+    expect(splitShellFlags('cc\\ 1 -D\\"x\\"', false)).toEqual(["cc 1", '-D"x"']);
+
+    // 3. headercheck accepts LP64 by-value `long`/`unsigned long` declared as `i64`/`u64`, while still rejecting width mismatches
+    const dir = mkdtempSync(join(tmpdir(), "triad-3reg-lp64-"));
+    const savedPkg = process.env.PKG_CONFIG_PATH;
+    try {
+      const incDir = join(dir, "inc");
+      mkdirSync(incDir, { recursive: true });
+      writeFileSync(
+        join(incDir, "lp64.h"),
+        `#ifndef LP64_H
+#define LP64_H
+#include <stdint.h>
+typedef unsigned long fake_ulong;
+typedef long fake_long;
+fake_ulong lp64_u64(fake_ulong x);
+fake_long lp64_i64(fake_long x);
+fake_ulong *lp64_ptr(fake_ulong *p);
+#endif
+`,
+        "utf8",
+      );
+      writeFileSync(
+        join(dir, "lp64pkg.pc"),
+        `Name: lp64pkg\nDescription: lp64 test\nVersion: 1.0\nCflags: -I${incDir}\nLibs:\n`,
+        "utf8",
+      );
+      process.env.PKG_CONFIG_PATH = savedPkg ? `${dir}:${savedPkg}` : dir;
+      clearHeaderCheckCache();
+
+      writeFileSync(
+        join(dir, "lp64.c.d.ts"),
+        `declare module "c:lp64pkg:lp64.h" {
+  import type { Ffi, i64, u64 } from "@kw4r3n/triad-core";
+  export function lp64_u64(ffi: Ffi, x: u64): u64;
+  export function lp64_i64(ffi: Ffi, x: i64): i64;
+}
+`,
+        "utf8",
+      );
+      const okEntry = join(dir, "ok_lp64.ts");
+      writeFileSync(
+        okEntry,
+        `import type { Ffi, i64, u64 } from "@kw4r3n/triad-core";
+import { lp64_i64, lp64_u64 } from "c:lp64pkg:lp64.h";
+export function run(ffi: Ffi, a: u64, b: i64): u64 {
+  "use owned";
+  "use unsafe";
+  void lp64_i64(ffi, b);
+  return lp64_u64(ffi, a);
+}
+`,
+        "utf8",
+      );
+      expect(checkFile(okEntry).diagnostics).toEqual([]);
+
+      const badDir = join(dir, "bad");
+      mkdirSync(badDir, { recursive: true });
+      writeFileSync(
+        join(badDir, "lp64_bad.c.d.ts"),
+        `declare module "c:lp64pkg:lp64.h" {
+  import type { Ffi, Ptr, u32 } from "@kw4r3n/triad-core";
+  export function lp64_u64(ffi: Ffi, x: u32): u32;
+  export function lp64_ptr(ffi: Ffi, p: Ptr<u32>): Ptr<u32>;
+}
+`,
+        "utf8",
+      );
+      const badEntry = join(badDir, "bad_lp64.ts");
+      writeFileSync(
+        badEntry,
+        `import type { Ffi, Ptr, u32 } from "@kw4r3n/triad-core";
+import { lp64_ptr, lp64_u64 } from "c:lp64pkg:lp64.h";
+export function runBad(ffi: Ffi, a: u32, p: Ptr<u32>): u32 {
+  "use owned";
+  "use unsafe";
+  void lp64_ptr(ffi, p);
+  return lp64_u64(ffi, a);
+}
+`,
+        "utf8",
+      );
+      const badDiags = checkFile(badEntry).diagnostics.filter((d) => d.code === "E2009");
+      expect(badDiags.length).toBeGreaterThanOrEqual(2);
+    } finally {
+      if (savedPkg === undefined) delete process.env.PKG_CONFIG_PATH;
+      else process.env.PKG_CONFIG_PATH = savedPkg;
+      clearHeaderCheckCache();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

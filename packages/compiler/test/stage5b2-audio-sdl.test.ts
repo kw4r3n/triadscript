@@ -449,9 +449,9 @@ module.exports = {
     expect(logged.filter((e) => e[0] === "closeAudio")).toHaveLength(1);
     expect(logged[0]).toEqual(["openAudio", 44100, 2, "456", "123", 256]);
 
-    // Non-Linux platform returns ENOTSUP from loadSdl without calling kernel.init
+    // Unsupported platform returns ENOTSUP from loadSdl without calling kernel.init
     const origDesc = Object.getOwnPropertyDescriptor(process, "platform");
-    Object.defineProperty(process, "platform", { value: "darwin", configurable: true });
+    Object.defineProperty(process, "platform", { value: "win32", configurable: true });
     let initCalled = false;
     try {
       const platRes = await createSdlAudio({ js: createHostJs() }).openOutput(

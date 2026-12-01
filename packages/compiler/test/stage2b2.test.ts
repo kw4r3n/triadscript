@@ -95,11 +95,7 @@ export function add(a: i32, b: i32): i32 {
     const dir = makeTempDir("triad-native-err-");
     const cacheDir = join(dir, "cache");
 
-    // 1. Non-Linux platform -> toolchain (exit 2)
-    expectNativeError(
-      () => buildNativeAddon("int x;", { platform: "darwin", cacheDir }),
-      "toolchain",
-    );
+    // 1. Unsupported platform (Windows Phase 1) -> toolchain (exit 2)
     expectNativeError(
       () => buildNativeAddon("int x;", { platform: "win32", cacheDir }),
       "toolchain",

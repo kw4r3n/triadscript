@@ -91,10 +91,12 @@ export {
   type NativeInstance,
 };
 
-const TWO_TOKEN_LDFLAGS = new Set(["-L", "-l"]);
-const SAFE_LDFLAG = /^(?:-[Ll][^\s@-][^\s@]*|-pthread|-Wl,-rpath(?:,|=)[^\s@,-][^\s@,]*|-Wl,-rpath-link(?:,|=)[^\s@,-][^\s@,]*|-Wl,--(?:as-needed|no-as-needed|enable-new-dtags|disable-new-dtags|Bdynamic|Bstatic|whole-archive|no-whole-archive)|\/[^\s@]+(?:\.so(?:\.[0-9]+)*|\.a))$/;
+const TWO_TOKEN_LDFLAGS = new Set(["-L", "-l", "-F"]);
+const SAFE_FRAMEWORK_NAME = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
+const SAFE_LDFLAG =
+  /^(?:-[LlF][^\s@-][^\s@]*|-pthread|-Wl,-rpath(?:,|=)(?:[^\s@,-][^\s@,]*|@(?:loader_path|executable_path|rpath)(?:\/[^\s@,]*)?)|-Wl,-rpath-link(?:,|=)[^\s@,-][^\s@,]*|-Wl,-(?:weak_)?framework,[A-Za-z_][A-Za-z0-9_.-]*|-Wl,--(?:as-needed|no-as-needed|enable-new-dtags|disable-new-dtags|Bdynamic|Bstatic|whole-archive|no-whole-archive)|\/[^\s@]+(?:\.so(?:\.[0-9]+)*|\.dylib|\.a))$/;
 const SAFE_XLINKER_ARG = /^(?:--(?:as-needed|no-as-needed|enable-new-dtags|disable-new-dtags|Bdynamic|Bstatic|whole-archive|no-whole-archive|export-dynamic)|-export-dynamic|-rpath=[^\s@-][^\s@]*|-rpath-link=[^\s@-][^\s@]*)$/;
-const SAFE_XLINKER_PATH = /^[^\s@-][^\s@]*$/;
+const SAFE_XLINKER_PATH = /^(?:[^\s@-][^\s@]*|@(?:loader_path|executable_path|rpath)(?:\/[^\s@]*)?)$/;
 
 /** Keeps only benign linker flags from `pkg-config --libs` (blocks compiler/linker plugins, scripts, output overrides, and `@file` response files). */
 export function sanitizeLdflags(flags: readonly string[]): string[] {
@@ -104,6 +106,12 @@ export function sanitizeLdflags(flags: readonly string[]): string[] {
     allowSingle: (f) => SAFE_LDFLAG.test(f),
     handleSpecial(tokens, idx, out) {
       const f = tokens[idx]!;
+      if (f === "-framework" || f === "-weak_framework") {
+        const next = tokens[idx + 1];
+        if (next === undefined) return idx;
+        if (SAFE_FRAMEWORK_NAME.test(next)) out.push(f, next);
+        return idx + 1;
+      }
       if (f !== "-Xlinker") return undefined;
       const next = tokens[idx + 1];
       if (next === undefined) return idx;
@@ -132,7 +140,7 @@ export function pkgConfigLibs(pkg: string): readonly string[] {
   );
 }
 
-// shortcut: Linux-only `-shared -fPIC` Node-API flags in Stage 2; extend for macOS (`-dynamiclib -undefined dynamic_lookup`) and Windows when cross-platform native builds are added.
+// shortcut: Linux (`-shared`) and macOS (`-dynamiclib`) Node-API builds supported; Windows native C deferred to Phase 2 (Clang/LLVM + node-api-headers).
 export const NATIVE_CFLAGS: readonly string[] = [
   "-std=gnu11",
   "-O2",
@@ -140,6 +148,18 @@ export const NATIVE_CFLAGS: readonly string[] = [
   "-fno-fast-math",
   "-fexcess-precision=standard",
   "-shared",
+  "-fPIC",
+  "-w",
+];
+
+export const DARWIN_NATIVE_CFLAGS: readonly string[] = [
+  "-std=gnu11",
+  "-O2",
+  "-ffp-contract=off",
+  "-fno-fast-math",
+  "-dynamiclib",
+  "-undefined",
+  "dynamic_lookup",
   "-fPIC",
   "-w",
 ];
@@ -165,6 +185,7 @@ export interface BuildNativeResult {
 }
 
 interface ResolvedToolchain {
+  readonly platform: NodeJS.Platform;
   readonly cc: string;
   readonly ccArgs: readonly string[];
   readonly inc: string;
@@ -176,10 +197,10 @@ const makeNativeError = (kind: NativeBuildErrorKind, message: string): NativeBui
 
 function resolveToolchain(opts?: BuildNativeOptions): ResolvedToolchain {
   const platform = opts?.platform ?? process.platform;
-  if (platform !== "linux") {
+  if (platform !== "linux" && platform !== "darwin") {
     throw new NativeBuildError(
       "toolchain",
-      `C backend: unsupported platform '${platform}'; Stage 2 native builds require Linux`,
+      `C backend: unsupported platform '${platform}'; native C builds require Linux or macOS (on Windows, use --backend=wasm)`,
     );
   }
 
@@ -215,7 +236,7 @@ function resolveToolchain(opts?: BuildNativeOptions): ResolvedToolchain {
     "C backend: empty C compiler command",
     makeNativeError,
   );
-  return { cc: tool.bin, ccArgs: tool.args, inc };
+  return { platform, cc: tool.bin, ccArgs: tool.args, inc };
 }
 
 /** Creates and verifies a private (`0o700`, owned by current uid, non-symlink) cache directory. */
@@ -241,11 +262,15 @@ function resolvePkgFlags(opts?: BuildNativeOptions): {
   return { cflags, ldflags };
 }
 
-function resolveBaseCflags(optimize?: "O1" | "O2" | "O3"): readonly string[] {
+function resolveBaseCflags(
+  optimize?: "O1" | "O2" | "O3",
+  platform: NodeJS.Platform = process.platform,
+): readonly string[] {
+  const base = platform === "darwin" ? DARWIN_NATIVE_CFLAGS : NATIVE_CFLAGS;
   if (optimize === "O1" || optimize === "O3") {
-    return NATIVE_CFLAGS.map((f) => (f === "-O2" ? `-${optimize}` : f));
+    return base.map((f) => (f === "-O2" ? `-${optimize}` : f));
   }
-  return NATIVE_CFLAGS;
+  return base;
 }
 
 function computeCacheHash(
@@ -266,7 +291,7 @@ function computeCacheHash(
     cflags.join("\0"),
     ldflags.join("\0"),
     hdrFp,
-    process.platform,
+    tc.platform,
     process.arch,
     process.version,
     process.versions.modules ?? "",
@@ -301,8 +326,7 @@ function compileToPath(
           "-o",
           tmpOut,
           ...ldflags,
-          "-lm",
-          "-pthread",
+          ...(tc.platform === "darwin" ? ["-lm"] : ["-lm", "-pthread"]),
         ],
         backendLabel: "C backend",
         toolRole: "C compiler",
@@ -316,7 +340,7 @@ function compileToPath(
 /** Compiles (or fetches from private `0o700` cache) a Node-API `.node` shared library for `cSource`. */
 export function buildNativeAddon(cSource: string, opts?: BuildNativeOptions): BuildNativeResult {
   const tc = resolveToolchain(opts);
-  const baseCflags = resolveBaseCflags(opts?.optimize);
+  const baseCflags = resolveBaseCflags(opts?.optimize, tc.platform);
   const { cflags, ldflags } = resolvePkgFlags(opts);
   const hash = computeCacheHash(cSource, tc, baseCflags, cflags, ldflags);
   return buildCachedArtifact({

@@ -16,7 +16,7 @@ const checkFile: typeof rawCheckFile = (file, opts) =>
   rawCheckFile(file, { session: getSession(), ...opts });
 const queryFile: typeof rawQueryFile = (file, opts) =>
   rawQueryFile(file, { session: getSession(), ...opts });
-const TSC_BIN = join(REPO_ROOT, "node_modules/.bin/tsc");
+const TSC_BIN = join(REPO_ROOT, "node_modules/typescript/bin/tsc");
 
 describe("Stage 2A-1: @kw4r3n/triad-core surface, E7003 Disposable, explain, and contract mutators", () => {
   test("numeric conversion helpers check range & integrality (T003) for integers and round-to-nearest-even without trapping for floats", () => {
@@ -310,7 +310,10 @@ export function managedDriver(alloc: Alloc): i32 {
     );
 
     expect(() =>
-      execFileSync(TSC_BIN, ["-p", cfg, "--noEmit"], { cwd: REPO_ROOT, stdio: "pipe" }),
+      execFileSync(process.execPath, [TSC_BIN, "-p", cfg, "--noEmit"], {
+        cwd: REPO_ROOT,
+        stdio: "pipe",
+      }),
     ).not.toThrow();
 
     const checkRes = checkFile(file, { tsconfigPath: cfg });

@@ -1414,11 +1414,13 @@ export function checkBad(): void {
     clearHeaderCheckCache();
     expectBuildError(() => checkFile(okApp), NativeBuildError, "toolchain");
 
-    // 4. Non-Linux flag pruning in sanitizeCflags / sanitizeLdflags
+    // 4. Flag allowlist pruning in sanitizeCflags / sanitizeLdflags (preserves macOS -framework while blocking unsafe flags)
     expect(
       sanitizeCflags(["-fobjc-arc", "-fms-extensions", "-fblocks", "-fshort-wchar", "-fPIC", "-Wall"]),
     ).toEqual(["-fPIC", "-Wall"]);
-    expect(sanitizeLdflags(["-framework", "CoreAudio", "-lz", "-pthread"])).toEqual(["-lz", "-pthread"]);
+    expect(
+      sanitizeLdflags(["-framework", "CoreAudio", "-framework", "-evil", "-framework", "@resp", "-lz", "-pthread"]),
+    ).toEqual(["-framework", "CoreAudio", "-lz", "-pthread"]);
   });
 
   test("Ptr.box<Align32Box> and triad_arena_restore preserve >16B alignment under ASan/UBSan", () => {

@@ -78,8 +78,8 @@ export function safeRealpath(p: string): string {
   }
 }
 
-/** Splits a shell-like compiler string (e.g. `CC="ccache gcc -m64"`) respecting quotes and backslash escapes. */
-export function splitShellFlags(s: string): string[] {
+/** Splits a shell-like compiler string (e.g. `CC="ccache gcc -m64"`) respecting quotes and POSIX backslash escapes (preserving `\` paths on Windows). */
+export function splitShellFlags(s: string, isWin: boolean = process.platform === "win32"): string[] {
   const out: string[] = [];
   let cur = "";
   let inArg = false;
@@ -93,8 +93,9 @@ export function splitShellFlags(s: string): string[] {
     }
     if (quote === '"') {
       if (ch === '"') quote = "";
-      else if (ch === "\\" && i + 1 < s.length && /["\\$`\n]/.test(s[i + 1]!)) cur += s[++i]!;
-      else cur += ch;
+      else if (ch === "\\" && i + 1 < s.length && (isWin ? s[i + 1] === '"' : /["\\$`\n]/.test(s[i + 1]!))) {
+        cur += s[++i]!;
+      } else cur += ch;
       continue;
     }
     if (/\s/.test(ch)) {
@@ -107,7 +108,7 @@ export function splitShellFlags(s: string): string[] {
     }
     inArg = true;
     if (ch === "'" || ch === '"') quote = ch;
-    else if (ch === "\\" && i + 1 < s.length) cur += s[++i]!;
+    else if (!isWin && ch === "\\" && i + 1 < s.length) cur += s[++i]!;
     else cur += ch;
   }
   if (inArg) out.push(cur);
@@ -155,9 +156,12 @@ export function ensurePrivateCacheDirWith(
   backendLabel: string,
   makeError: BuildErrorFactory,
 ): string {
-  const dir = resolve(
-    overrideDir ?? join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), defaultSubdir),
-  );
+  const defaultBase =
+    process.env.XDG_CACHE_HOME ||
+    (process.platform === "win32"
+      ? process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local")
+      : join(homedir(), ".cache"));
+  const dir = resolve(overrideDir ?? join(defaultBase, defaultSubdir));
   let st;
   try {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -174,11 +178,13 @@ export function ensurePrivateCacheDirWith(
       `${backendLabel}: cache directory ${dir} must be a real directory (not a file or symlink)`,
     );
   }
-  if ((process.getuid && st.uid !== process.getuid()) || (st.mode & 0o777) !== 0o700) {
-    throw makeError(
-      "toolchain",
-      `${backendLabel}: cache directory ${dir} must be private (0700) and owned by the current user`,
-    );
+  if (process.platform !== "win32") {
+    if ((process.getuid && st.uid !== process.getuid()) || (st.mode & 0o777) !== 0o700) {
+      throw makeError(
+        "toolchain",
+        `${backendLabel}: cache directory ${dir} must be private (0700) and owned by the current user`,
+      );
+    }
   }
   return dir;
 }

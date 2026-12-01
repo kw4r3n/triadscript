@@ -1,18 +1,25 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { createRequire } from "node:module";
-import { homedir } from "node:os";
 import { basename, extname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import vm from "node:vm";
 import { describe, expect, test } from "vitest";
 import * as detmath from "@kw4r3n/triad-std/detmath";
 import { buildBrowserLibrary, buildProject, explainCode } from "../src/index.ts";
-import { REPO_ROOT, parseNdjson, runCli, useSharedTsSession, writeStrictConfig } from "./helpers.ts";
+import {
+  REPO_ROOT,
+  findPlaywrightAndChromium,
+  parseNdjson,
+  runCli,
+  useSharedTsSession,
+  writeStrictConfig,
+} from "./helpers.ts";
 
 const { getSession, makeTempDir } = useSharedTsSession("triad-5b-browser-app-");
 const TSC_BIN = join(REPO_ROOT, "node_modules", "typescript", "bin", "tsc");
+const hasBrowserE2E = findPlaywrightAndChromium() !== undefined;
 
 const MIME_BY_EXT: Readonly<Record<string, string>> = {
   ".html": "text/html; charset=utf-8",
@@ -21,53 +28,6 @@ const MIME_BY_EXT: Readonly<Record<string, string>> = {
   ".wasm": "application/wasm",
   ".json": "application/json; charset=utf-8",
 };
-
-function findPlaywrightAndChromium(): { readonly playwrightDir: string; readonly executablePath: string } {
-  const home = homedir();
-  const pwCandidates: string[] = [];
-  if (process.env.PLAYWRIGHT_NODE_MODULES) pwCandidates.push(process.env.PLAYWRIGHT_NODE_MODULES);
-  const misePwBase = join(home, ".local/share/mise/installs/npm-playwright");
-  if (existsSync(misePwBase)) {
-    for (const ver of readdirSync(misePwBase).sort().reverse()) {
-      const nm = join(misePwBase, ver, "node_modules");
-      if (existsSync(join(nm, "playwright"))) pwCandidates.push(nm);
-    }
-  }
-  const playwrightDir = pwCandidates.find((d) => existsSync(join(d, "playwright")));
-  if (!playwrightDir) {
-    throw new Error("Playwright not found for Stage 5B Browser App E2E test");
-  }
-
-  const cacheDir = join(home, ".cache/ms-playwright");
-  let executablePath: string | undefined;
-  if (existsSync(cacheDir)) {
-    const dirs = readdirSync(cacheDir).sort().reverse();
-    for (const d of dirs) {
-      if (d.startsWith("chromium_headless_shell-")) {
-        const cand = join(cacheDir, d, "chrome-headless-shell-linux64/chrome-headless-shell");
-        if (existsSync(cand)) {
-          executablePath = cand;
-          break;
-        }
-      }
-    }
-    if (!executablePath) {
-      for (const d of dirs) {
-        if (d.startsWith("chromium-")) {
-          const cand = join(cacheDir, d, "chrome-linux64/chrome");
-          if (existsSync(cand)) {
-            executablePath = cand;
-            break;
-          }
-        }
-      }
-    }
-  }
-  if (!executablePath) {
-    throw new Error("Chromium headless shell binary not found under ~/.cache/ms-playwright");
-  }
-  return { playwrightDir, executablePath };
-}
 
 function linkWorkspaceTriadPackages(projDir: string): void {
   const triadScope = join(projDir, "node_modules", "@kw4r3n");
@@ -624,8 +584,8 @@ export async function main(host: HostCaps): Promise<void> {
 });
 
 describe("Stage 5B-1c: Playwright Chromium Browser --mode=app E2E (COI & non-COI)", () => {
-  test("boot.js + index.html Spawn worker runs main() ONCE (no worker double-execution), handles pagehide, and reports boot Traps safely", async () => {
-    const { playwrightDir, executablePath } = findPlaywrightAndChromium();
+  test.skipIf(!hasBrowserE2E)("boot.js + index.html Spawn worker runs main() ONCE (no worker double-execution), handles pagehide, and reports boot Traps safely", async () => {
+    const { playwrightDir, executablePath } = findPlaywrightAndChromium()!;
     const dir = makeTempDir("triad-5b-pw-spawn-");
     let server: http.Server | undefined;
     let browser: {
@@ -917,8 +877,8 @@ export async function main(_host: HostCaps): Promise<void> {
     }
   }, 60_000);
 
-  test("Web AudioWorklet + detmath + Ring + @kw4r3n/triad-std/browser + @kw4r3n/triad-audio/web + OfflineAudioContext in BOTH COI and non-COI", async () => {
-    const { playwrightDir, executablePath } = findPlaywrightAndChromium();
+  test.skipIf(!hasBrowserE2E)("Web AudioWorklet + detmath + Ring + @kw4r3n/triad-std/browser + @kw4r3n/triad-audio/web + OfflineAudioContext in BOTH COI and non-COI", async () => {
+    const { playwrightDir, executablePath } = findPlaywrightAndChromium()!;
     const dir = makeTempDir("triad-5b-pw-audio-");
     let server: http.Server | undefined;
     let browser: {

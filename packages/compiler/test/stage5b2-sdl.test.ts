@@ -338,9 +338,9 @@ export async function exerciseTypes(boxObj: object, pixels: Uint8Array): Promise
 });
 
 describe("Stage 5B2-1: loadSdl resolution, caching, sanitization, and failure modes", () => {
-  test("returns ENOTSUP on non-linux platforms", () => {
+  test("returns ENOTSUP on unsupported platforms", () => {
     const origDesc = Object.getOwnPropertyDescriptor(process, "platform");
-    Object.defineProperty(process, "platform", { value: "darwin", configurable: true });
+    Object.defineProperty(process, "platform", { value: "win32", configurable: true });
     try {
       const res = loadSdl();
       expect(res.ok).toBe(false);

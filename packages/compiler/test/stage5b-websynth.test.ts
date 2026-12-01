@@ -1,66 +1,22 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { describe, expect, test } from "vitest";
 import * as detmath from "@kw4r3n/triad-std/detmath";
 import { checkFiles } from "../src/index.ts";
-import { REPO_ROOT, parseNdjson, runCli, useSharedTsSession } from "./helpers.ts";
+import {
+  REPO_ROOT,
+  findPlaywrightAndChromium,
+  parseNdjson,
+  runCli,
+  useSharedTsSession,
+} from "./helpers.ts";
 
 const { getSession, makeTempDir } = useSharedTsSession("triad-5b-websynth-");
 const TSC_BIN = join(REPO_ROOT, "node_modules", "typescript", "bin", "tsc");
 const WEB_SYNTH_DIR = join(REPO_ROOT, "examples", "web-synth");
-
-function findPlaywrightAndChromium(): {
-  readonly playwrightDir: string;
-  readonly executablePath: string;
-} {
-  const home = homedir();
-  const pwCandidates: string[] = [];
-  if (process.env.PLAYWRIGHT_NODE_MODULES) pwCandidates.push(process.env.PLAYWRIGHT_NODE_MODULES);
-  const misePwBase = join(home, ".local/share/mise/installs/npm-playwright");
-  if (existsSync(misePwBase)) {
-    for (const ver of readdirSync(misePwBase).sort().reverse()) {
-      const nm = join(misePwBase, ver, "node_modules");
-      if (existsSync(join(nm, "playwright"))) pwCandidates.push(nm);
-    }
-  }
-  const playwrightDir = pwCandidates.find((d) => existsSync(join(d, "playwright")));
-  if (!playwrightDir) {
-    throw new Error("Playwright not found for Stage 5B web-synth E2E test");
-  }
-
-  const cacheDir = join(home, ".cache/ms-playwright");
-  let executablePath: string | undefined;
-  if (existsSync(cacheDir)) {
-    const dirs = readdirSync(cacheDir).sort().reverse();
-    for (const d of dirs) {
-      if (d.startsWith("chromium_headless_shell-")) {
-        const cand = join(cacheDir, d, "chrome-headless-shell-linux64/chrome-headless-shell");
-        if (existsSync(cand)) {
-          executablePath = cand;
-          break;
-        }
-      }
-    }
-    if (!executablePath) {
-      for (const d of dirs) {
-        if (d.startsWith("chromium-")) {
-          const cand = join(cacheDir, d, "chrome-linux64/chrome");
-          if (existsSync(cand)) {
-            executablePath = cand;
-            break;
-          }
-        }
-      }
-    }
-  }
-  if (!executablePath) {
-    throw new Error("Chromium headless shell binary not found under ~/.cache/ms-playwright");
-  }
-  return { playwrightDir, executablePath };
-}
+const hasBrowserE2E = findPlaywrightAndChromium() !== undefined;
 
 async function startBuiltServer(
   serverAppPath: string,
@@ -188,8 +144,8 @@ describe("Stage 5B-1d: examples/web-synth reference app & Playwright Chromium E2
     expect(summary).toEqual({ kind: "summary", passed: testRows.length, failed: 0 });
   }, 60_000);
 
-  test("builds browser & node apps (--release), serves via Node server, and runs Playwright Chromium E2E (COI & non-COI)", async () => {
-    const { playwrightDir, executablePath } = findPlaywrightAndChromium();
+  test.skipIf(!hasBrowserE2E)("builds browser & node apps (--release), serves via Node server, and runs Playwright Chromium E2E (COI & non-COI)", async () => {
+    const { playwrightDir, executablePath } = findPlaywrightAndChromium()!;
     const tmpRoot = makeTempDir("triad-5b-ws-e2e-");
     const tmpBrowserDir = join(tmpRoot, "browser-dist");
     const tmpServerDir = join(tmpRoot, "server-dist");

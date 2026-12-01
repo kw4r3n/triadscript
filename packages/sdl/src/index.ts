@@ -175,16 +175,17 @@ const TWO_TOKEN_CFLAGS: ReadonlySet<string> = new Set([
   "-D",
   "-U",
 ]);
-const TWO_TOKEN_LDFLAGS: ReadonlySet<string> = new Set(["-L", "-l"]);
+const TWO_TOKEN_LDFLAGS: ReadonlySet<string> = new Set(["-L", "-l", "-F"]);
+const SAFE_FRAMEWORK_NAME = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
 const SAFE_CFLAG_PREFIX =
   /^(?:-(?:[IDU]|isystem|idirafter|iquote).+|-std=[A-Za-z0-9+._-]+|-m[A-Za-z0-9._=-]+|-W[A-Za-z0-9_-]+(?:=[A-Za-z0-9_-]+)?|-O(?:[0-3sfgz]|fast)?|-g(?:[0-3]|gdb[0-3]?|dwarf-[2-5])?)$/;
 const SAFE_FFLAG =
   /^-f(?:PIC|pic|PIE|pie|(?:no-)?(?:exceptions|rtti|strict-aliasing|omit-frame-pointer|wrapv|common|math-errno|fast-math|short-enums|stack-protector)|stack-protector-(?:strong|all)|function-sections|data-sections|unsigned-char|signed-char|gnu89-inline|visibility=(?:default|hidden|internal|protected)|fp-contract=(?:off|on|fast)|excess-precision=(?:standard|fast))$/;
 const SAFE_LDFLAG =
-  /^(?:-[Ll][^\s@-][^\s@]*|-pthread|-Wl,-rpath(?:,|=)[^\s@,-][^\s@,]*|-Wl,-rpath-link(?:,|=)[^\s@,-][^\s@,]*|-Wl,--(?:as-needed|no-as-needed|enable-new-dtags|disable-new-dtags|Bdynamic|Bstatic|whole-archive|no-whole-archive)|\/[^\s@]+(?:\.so(?:\.[0-9]+)*|\.a))$/;
+  /^(?:-[LlF][^\s@-][^\s@]*|-pthread|-Wl,-rpath(?:,|=)(?:[^\s@,-][^\s@,]*|@(?:loader_path|executable_path|rpath)(?:\/[^\s@,]*)?)|-Wl,-rpath-link(?:,|=)[^\s@,-][^\s@,]*|-Wl,-(?:weak_)?framework,[A-Za-z_][A-Za-z0-9_.-]*|-Wl,--(?:as-needed|no-as-needed|enable-new-dtags|disable-new-dtags|Bdynamic|Bstatic|whole-archive|no-whole-archive)|\/[^\s@]+(?:\.so(?:\.[0-9]+)*|\.dylib|\.a))$/;
 const SAFE_XLINKER_ARG =
   /^(?:--(?:as-needed|no-as-needed|enable-new-dtags|disable-new-dtags|Bdynamic|Bstatic|whole-archive|no-whole-archive|export-dynamic)|-export-dynamic|-rpath=[^\s@-][^\s@]*|-rpath-link=[^\s@-][^\s@]*)$/;
-const SAFE_XLINKER_PATH = /^[^\s@-][^\s@]*$/;
+const SAFE_XLINKER_PATH = /^(?:[^\s@-][^\s@]*|@(?:loader_path|executable_path|rpath)(?:\/[^\s@]*)?)$/;
 
 const nodeRequire = createRequire(import.meta.url);
 const loadedByPath = new Map<string, SdlAddon>();
@@ -219,7 +220,7 @@ function safeRealpath(p: string): string {
   }
 }
 
-function splitShellFlags(s: string): string[] {
+function splitShellFlags(s: string, isWin: boolean = process.platform === "win32"): string[] {
   const out: string[] = [];
   let cur = "";
   let inArg = false;
@@ -233,8 +234,9 @@ function splitShellFlags(s: string): string[] {
     }
     if (quote === '"') {
       if (ch === '"') quote = "";
-      else if (ch === "\\" && i + 1 < s.length && /["\\$`\n]/.test(s[i + 1]!)) cur += s[++i]!;
-      else cur += ch;
+      else if (ch === "\\" && i + 1 < s.length && (isWin ? s[i + 1] === '"' : /["\\$`\n]/.test(s[i + 1]!))) {
+        cur += s[++i]!;
+      } else cur += ch;
       continue;
     }
     if (/\s/.test(ch)) {
@@ -247,7 +249,7 @@ function splitShellFlags(s: string): string[] {
     }
     inArg = true;
     if (ch === "'" || ch === '"') quote = ch;
-    else if (ch === "\\" && i + 1 < s.length) cur += s[++i]!;
+    else if (!isWin && ch === "\\" && i + 1 < s.length) cur += s[++i]!;
     else cur += ch;
   }
   if (inArg) out.push(cur);
@@ -291,6 +293,14 @@ function sanitizePkgFlags(tokens: readonly string[]): {
       const next = tokens[i + 1];
       if (next !== undefined) {
         if (!next.startsWith("@") && !next.startsWith("-")) ldflags.push(f, next);
+        i++;
+      }
+      continue;
+    }
+    if (f === "-framework" || f === "-weak_framework") {
+      const next = tokens[i + 1];
+      if (next !== undefined) {
+        if (SAFE_FRAMEWORK_NAME.test(next)) ldflags.push(f, next);
         i++;
       }
       continue;
@@ -428,10 +438,15 @@ function loadAddonFromPath(filePath: string): SdlResult<SdlAddon> {
 }
 
 function ensurePrivateCacheDir(overrideDir?: string): SdlResult<string> {
+  const defaultBase =
+    process.env.XDG_CACHE_HOME ||
+    (process.platform === "win32"
+      ? process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local")
+      : join(homedir(), ".cache"));
   const raw =
     overrideDir !== undefined
       ? overrideDir
-      : process.env.TRIAD_SDL_CACHE_DIR || join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "triad-sdl");
+      : process.env.TRIAD_SDL_CACHE_DIR || join(defaultBase, "triad-sdl");
   if (raw.trim().length === 0) {
     return sdlErr("EIO", "@kw4r3n/triad-sdl: cache directory path is empty");
   }
@@ -446,8 +461,10 @@ function ensurePrivateCacheDir(overrideDir?: string): SdlResult<string> {
   if (!st.isDirectory()) {
     return sdlErr("EIO", `@kw4r3n/triad-sdl: cache directory '${dir}' must be a real directory (not a file or symlink)`);
   }
-  if ((process.getuid && st.uid !== process.getuid()) || (st.mode & 0o777) !== 0o700) {
-    return sdlErr("EIO", `@kw4r3n/triad-sdl: cache directory '${dir}' must be private (0700) and owned by current user`);
+  if (process.platform !== "win32") {
+    if ((process.getuid && st.uid !== process.getuid()) || (st.mode & 0o777) !== 0o700) {
+      return sdlErr("EIO", `@kw4r3n/triad-sdl: cache directory '${dir}' must be private (0700) and owned by current user`);
+    }
   }
   return sdlOk(dir);
 }
@@ -469,10 +486,11 @@ export function resetSdlCacheForTest(): void {
 }
 
 export function loadSdl(opts?: SdlLoadOptions): SdlResult<SdlAddon> {
-  if (process.platform !== "linux") {
+  const platform = process.platform;
+  if (platform !== "linux" && platform !== "darwin") {
     return sdlErr(
       "ENOTSUP",
-      `@kw4r3n/triad-sdl: unsupported platform '${process.platform}'; native SDL3 addon requires Linux`,
+      `@kw4r3n/triad-sdl: unsupported platform '${platform}'; native SDL3 addon requires Linux or macOS`,
     );
   }
 
@@ -635,7 +653,7 @@ export function loadSdl(opts?: SdlLoadOptions): SdlResult<SdlAddon> {
           ...ccTool.args,
           "-std=gnu11",
           "-O2",
-          "-shared",
+          ...(platform === "darwin" ? ["-dynamiclib", "-undefined", "dynamic_lookup"] : ["-shared"]),
           "-fPIC",
           `-I${nodeInc}`,
           ...cflags,
@@ -643,8 +661,7 @@ export function loadSdl(opts?: SdlLoadOptions): SdlResult<SdlAddon> {
           "-o",
           tmpNode,
           ...ldflags,
-          "-lm",
-          "-pthread",
+          ...(platform === "darwin" ? ["-lm"] : ["-lm", "-pthread"]),
         ],
         {
           encoding: "utf8",

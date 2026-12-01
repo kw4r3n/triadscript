@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, expect } from "vitest";
@@ -10,6 +10,87 @@ import { createTsSession, type TsHostSession } from "../src/index.ts";
 
 export const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 export const CLI_PATH = join(REPO_ROOT, "packages/compiler/src/cli.ts");
+export const TSC_BIN = join(REPO_ROOT, "node_modules", "typescript", "bin", "tsc");
+
+/** Locates Playwright and a Chromium headless shell across Linux, macOS, and Windows. */
+export function findPlaywrightAndChromium():
+  | { readonly playwrightDir: string; readonly executablePath: string }
+  | undefined {
+  const home = homedir();
+  const pwCandidates: string[] = [];
+  if (process.env.PLAYWRIGHT_NODE_MODULES) pwCandidates.push(process.env.PLAYWRIGHT_NODE_MODULES);
+  const misePwBase = join(home, ".local/share/mise/installs/npm-playwright");
+  if (existsSync(misePwBase)) {
+    for (const ver of readdirSync(misePwBase).sort().reverse()) {
+      const nm = join(misePwBase, ver, "node_modules");
+      if (existsSync(join(nm, "playwright"))) pwCandidates.push(nm);
+    }
+  }
+  const repoNm = join(REPO_ROOT, "node_modules");
+  if (existsSync(join(repoNm, "playwright"))) pwCandidates.push(repoNm);
+  const playwrightDir = pwCandidates.find((d) => existsSync(join(d, "playwright")));
+
+  let executablePath: string | undefined;
+  if (process.env.PLAYWRIGHT_EXECUTABLE_PATH && existsSync(process.env.PLAYWRIGHT_EXECUTABLE_PATH)) {
+    executablePath = process.env.PLAYWRIGHT_EXECUTABLE_PATH;
+  } else {
+    const cacheDir =
+      process.platform === "darwin"
+        ? join(home, "Library", "Caches", "ms-playwright")
+        : process.platform === "win32"
+          ? join(process.env.LOCALAPPDATA || join(home, "AppData", "Local"), "ms-playwright")
+          : join(home, ".cache", "ms-playwright");
+    if (existsSync(cacheDir)) {
+      const dirs = readdirSync(cacheDir).sort().reverse();
+      const shellRelCands =
+        process.platform === "darwin"
+          ? [
+              "chrome-headless-shell-mac-arm64/chrome-headless-shell",
+              "chrome-headless-shell-mac-x64/chrome-headless-shell",
+            ]
+          : process.platform === "win32"
+            ? ["chrome-headless-shell-win64/chrome-headless-shell.exe"]
+            : ["chrome-headless-shell-linux64/chrome-headless-shell"];
+      const fullRelCands =
+        process.platform === "darwin"
+          ? [
+              "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+              "chrome-mac/Chromium.app/Contents/MacOS/Chromium",
+            ]
+          : process.platform === "win32"
+            ? ["chrome-win64/chrome.exe"]
+            : ["chrome-linux64/chrome"];
+      for (const d of dirs) {
+        if (d.startsWith("chromium_headless_shell-")) {
+          const hit = shellRelCands.map((rel) => join(cacheDir, d, rel)).find((p) => existsSync(p));
+          if (hit) {
+            executablePath = hit;
+            break;
+          }
+        }
+      }
+      if (!executablePath) {
+        for (const d of dirs) {
+          if (d.startsWith("chromium-")) {
+            const hit = fullRelCands.map((rel) => join(cacheDir, d, rel)).find((p) => existsSync(p));
+            if (hit) {
+              executablePath = hit;
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (!playwrightDir || !executablePath) {
+    if (process.env.TRIAD_REQUIRE_BROWSER_E2E === "1") {
+      throw new Error("Playwright or Chromium headless shell not found (TRIAD_REQUIRE_BROWSER_E2E=1)");
+    }
+    return undefined;
+  }
+  return { playwrightDir, executablePath };
+}
 
 let cachedHasClang: boolean | undefined;
 export function hasClang(): boolean {
@@ -127,7 +208,8 @@ export function compileAndRunAsanC(
       encoding: "utf8",
       env: {
         ...process.env,
-        ASAN_OPTIONS: "detect_leaks=1:abort_on_error=1",
+        ASAN_OPTIONS:
+          process.platform === "darwin" ? "abort_on_error=1" : "detect_leaks=1:abort_on_error=1",
         UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1",
       },
       stdio: ["ignore", "pipe", "pipe"],

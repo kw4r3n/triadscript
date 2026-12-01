@@ -3,22 +3,27 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
-  readdirSync,
   readFileSync,
 } from "node:fs";
 import http from "node:http";
 import { createRequire } from "node:module";
-import { homedir } from "node:os";
 import { basename, extname, join } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
 import * as detmath from "@kw4r3n/triad-std/detmath";
 import { resetSdlCacheForTest } from "@kw4r3n/triad-sdl";
 import { checkFiles } from "../src/index.ts";
-import { REPO_ROOT, parseNdjson, runCli, useSharedTsSession } from "./helpers.ts";
+import {
+  REPO_ROOT,
+  findPlaywrightAndChromium,
+  parseNdjson,
+  runCli,
+  useSharedTsSession,
+} from "./helpers.ts";
 
 const { getSession, makeTempDir } = useSharedTsSession("triad-5b2-synth-pad-");
 const TSC_BIN = join(REPO_ROOT, "node_modules", "typescript", "bin", "tsc");
 const SYNTH_PAD_DIR = join(REPO_ROOT, "examples", "synth-pad");
+const hasBrowserE2E = findPlaywrightAndChromium() !== undefined;
 
 const MIME_BY_EXT: Readonly<Record<string, string>> = {
   ".html": "text/html; charset=utf-8",
@@ -41,56 +46,6 @@ function makePrivateCache(parentDir: string, name = "sdl-cache"): string {
   mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
   chmodSync(cacheDir, 0o700);
   return cacheDir;
-}
-
-function findPlaywrightAndChromium(): {
-  readonly playwrightDir: string;
-  readonly executablePath: string;
-} {
-  const home = homedir();
-  const pwCandidates: string[] = [];
-  if (process.env.PLAYWRIGHT_NODE_MODULES) pwCandidates.push(process.env.PLAYWRIGHT_NODE_MODULES);
-  const misePwBase = join(home, ".local/share/mise/installs/npm-playwright");
-  if (existsSync(misePwBase)) {
-    for (const ver of readdirSync(misePwBase).sort().reverse()) {
-      const nm = join(misePwBase, ver, "node_modules");
-      if (existsSync(join(nm, "playwright"))) pwCandidates.push(nm);
-    }
-  }
-  const playwrightDir = pwCandidates.find((d) => existsSync(join(d, "playwright")));
-  if (!playwrightDir) {
-    throw new Error("Playwright not found for Stage 5B2 synth-pad E2E test");
-  }
-
-  const cacheDir = join(home, ".cache/ms-playwright");
-  let executablePath: string | undefined;
-  if (existsSync(cacheDir)) {
-    const dirs = readdirSync(cacheDir).sort().reverse();
-    for (const d of dirs) {
-      if (d.startsWith("chromium_headless_shell-")) {
-        const cand = join(cacheDir, d, "chrome-headless-shell-linux64/chrome-headless-shell");
-        if (existsSync(cand)) {
-          executablePath = cand;
-          break;
-        }
-      }
-    }
-    if (!executablePath) {
-      for (const d of dirs) {
-        if (d.startsWith("chromium-")) {
-          const cand = join(cacheDir, d, "chrome-linux64/chrome");
-          if (existsSync(cand)) {
-            executablePath = cand;
-            break;
-          }
-        }
-      }
-    }
-  }
-  if (!executablePath) {
-    throw new Error("Chromium headless shell binary not found under ~/.cache/ms-playwright");
-  }
-  return { playwrightDir, executablePath };
 }
 
 const INSPECT_CANVAS_FN = `function inspectTriadCanvas() {
@@ -300,8 +255,8 @@ describe("Stage 5B2-4: examples/synth-pad cross-platform Display+Audio reference
     60_000,
   );
 
-  test("builds web-main (--target=browser --mode=app --release) and runs Playwright Chromium E2E (Canvas 2D + Wasm AudioWorklet in COI & non-COI)", async () => {
-    const { playwrightDir, executablePath } = findPlaywrightAndChromium();
+  test.skipIf(!hasBrowserE2E)("builds web-main (--target=browser --mode=app --release) and runs Playwright Chromium E2E (Canvas 2D + Wasm AudioWorklet in COI & non-COI)", async () => {
+    const { playwrightDir, executablePath } = findPlaywrightAndChromium()!;
     const tmpRoot = makeTempDir("triad-5b2-sp-web-");
     const outDir = join(tmpRoot, "dist-web");
     const webEntry = join(SYNTH_PAD_DIR, "web-main.ts");

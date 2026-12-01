@@ -7,7 +7,7 @@
 #include <node_api.h>
 #include <stdatomic.h>
 #include <stdio.h>
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
 #include <sched.h>
 #endif
 
@@ -1023,7 +1023,7 @@ static TRIAD_UNUSED void triad_rt_box_release_state(TriadRtBoxBase *box) {
   uint32_t prev = atomic_fetch_and_explicit(&box->rt_state, ~1u, memory_order_acq_rel);
   if ((prev & 1u) == 0u) return;
   while ((atomic_load_explicit(&box->rt_state, memory_order_acquire) & 2u) != 0u) {
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
     sched_yield();
 #endif
   }

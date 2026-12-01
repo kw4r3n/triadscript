@@ -551,7 +551,7 @@ export function checkAll(): void {
   test("4. Unified RT disposal & HostCaps.audioWorklet type surface (types: [] + exactOptionalPropertyTypes) and zero -Wunused-function in C", () => {
     const dir = mkdtempSync(join(tmpdir(), "triad-5b1a-types-"));
     try {
-      const tscBin = join(REPO_ROOT, "node_modules/.bin/tsc");
+      const tscBin = join(REPO_ROOT, "node_modules/typescript/bin/tsc");
       const cfg = writeStrictConfig(dir, {
         paths: { "@kw4r3n/triad-core": [BUNDLED_CORE_ENTRY] },
       });
@@ -612,7 +612,7 @@ export async function runHost(host: HostCaps, audioCtx: unknown, dest: unknown):
         "utf8",
       );
       expect(() =>
-        execFileSync(tscBin, ["-p", cfg, "--noEmit"], { stdio: "pipe" }),
+        execFileSync(process.execPath, [tscBin, "-p", cfg, "--noEmit"], { stdio: "pipe" }),
       ).not.toThrow();
 
       // Verify legacy methods & Resource.dispose are rejected by tsc.

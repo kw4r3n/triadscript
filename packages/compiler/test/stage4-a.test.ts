@@ -172,9 +172,13 @@ test("tsc clean forAll surface", (t: Test) => {
     );
     const cfgOk = writeTsConfig(dir, ["ok.ts"]);
     expect(() =>
-      execFileSync(join(ROOT, "node_modules/.bin/tsc"), ["-p", cfgOk, "--noEmit"], {
-        stdio: "pipe",
-      }),
+      execFileSync(
+        process.execPath,
+        [join(ROOT, "node_modules/typescript/bin/tsc"), "-p", cfgOk, "--noEmit"],
+        {
+          stdio: "pipe",
+        },
+      ),
     ).not.toThrow();
 
     const chk = checkFile(okFile, { tsconfigPath: cfgOk });
@@ -191,9 +195,13 @@ t.forAll((x: i32) => x === x);
     );
     const cfgBad = writeTsConfig(dir, ["outside.ts"]);
     expect(() =>
-      execFileSync(join(ROOT, "node_modules/.bin/tsc"), ["-p", cfgBad, "--noEmit"], {
-        stdio: "pipe",
-      }),
+      execFileSync(
+        process.execPath,
+        [join(ROOT, "node_modules/typescript/bin/tsc"), "-p", cfgBad, "--noEmit"],
+        {
+          stdio: "pipe",
+        },
+      ),
     ).toThrow();
   });
 
@@ -825,9 +833,13 @@ test("pure managed Ref<Slice<i32>> counterexample shrinks identically on C and W
     const cfg = writeTsConfig(dir, ["pure_managed_native.ts"]);
     // Also verify unmodified tsc --noEmit on pure managed native t.forAll file!
     expect(() =>
-      execFileSync(join(ROOT, "node_modules/.bin/tsc"), ["-p", cfg, "--noEmit"], {
-        stdio: "pipe",
-      }),
+      execFileSync(
+        process.execPath,
+        [join(ROOT, "node_modules/typescript/bin/tsc"), "-p", cfg, "--noEmit"],
+        {
+          stdio: "pipe",
+        },
+      ),
     ).not.toThrow();
 
     const res = await runTestFile(entry, { backend: "both", tsconfigPath: cfg });
@@ -1096,9 +1108,13 @@ test("withAllocBudget(0) inside t.forAll succeeds for rt fn, while outer budget(
     );
     const cfg = writeTsConfig(dir, ["helper.ts", "main.ts"]);
     expect(() =>
-      execFileSync(join(ROOT, "node_modules/.bin/tsc"), ["-p", cfg, "--noEmit"], {
-        stdio: "pipe",
-      }),
+      execFileSync(
+        process.execPath,
+        [join(ROOT, "node_modules/typescript/bin/tsc"), "-p", cfg, "--noEmit"],
+        {
+          stdio: "pipe",
+        },
+      ),
     ).not.toThrow();
 
     const res = await runTestFile(mainFile, { backend: "both", tsconfigPath: cfg });
@@ -1451,9 +1467,13 @@ core.test("__proto__ counterexample preserved in detail.counterexample", (t: MyT
     );
     const mainCfg = writeTsConfig(dir, ["types_reg.ts", "barrel_reg.ts", "main_reg.ts"]);
     expect(() =>
-      execFileSync(join(ROOT, "node_modules/.bin/tsc"), ["-p", mainCfg, "--noEmit"], {
-        stdio: "pipe",
-      }),
+      execFileSync(
+        process.execPath,
+        [join(ROOT, "node_modules/typescript/bin/tsc"), "-p", mainCfg, "--noEmit"],
+        {
+          stdio: "pipe",
+        },
+      ),
     ).not.toThrow();
 
     const mainRes = await runTestFile(mainFile, { backend: "both", tsconfigPath: mainCfg });

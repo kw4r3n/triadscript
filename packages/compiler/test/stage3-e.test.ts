@@ -1,59 +1,15 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { createRequire } from "node:module";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { basename, extname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, test } from "vitest";
 import { main as cliMain } from "../src/cli.ts";
 import { buildProject } from "../src/index.ts";
+import { findPlaywrightAndChromium } from "./helpers.ts";
 
-function findPlaywrightAndChromium(): { readonly playwrightDir: string; readonly executablePath: string } {
-  const home = homedir();
-  const pwCandidates: string[] = [];
-  if (process.env.PLAYWRIGHT_NODE_MODULES) pwCandidates.push(process.env.PLAYWRIGHT_NODE_MODULES);
-  const misePwBase = join(home, ".local/share/mise/installs/npm-playwright");
-  if (existsSync(misePwBase)) {
-    for (const ver of readdirSync(misePwBase).sort().reverse()) {
-      const nm = join(misePwBase, ver, "node_modules");
-      if (existsSync(join(nm, "playwright"))) pwCandidates.push(nm);
-    }
-  }
-  const playwrightDir = pwCandidates.find((d) => existsSync(join(d, "playwright")));
-  if (!playwrightDir) {
-    throw new Error("Playwright not found for Stage 3E Browser E2E test");
-  }
-
-  const cacheDir = join(home, ".cache/ms-playwright");
-  let executablePath: string | undefined;
-  if (existsSync(cacheDir)) {
-    const dirs = readdirSync(cacheDir).sort().reverse();
-    for (const d of dirs) {
-      if (d.startsWith("chromium_headless_shell-")) {
-        const cand = join(cacheDir, d, "chrome-headless-shell-linux64/chrome-headless-shell");
-        if (existsSync(cand)) {
-          executablePath = cand;
-          break;
-        }
-      }
-    }
-    if (!executablePath) {
-      for (const d of dirs) {
-        if (d.startsWith("chromium-")) {
-          const cand = join(cacheDir, d, "chrome-linux64/chrome");
-          if (existsSync(cand)) {
-            executablePath = cand;
-            break;
-          }
-        }
-      }
-    }
-  }
-  if (!executablePath) {
-    throw new Error("Chromium headless shell binary not found under ~/.cache/ms-playwright");
-  }
-  return { playwrightDir, executablePath };
-}
+const hasBrowserE2E = findPlaywrightAndChromium() !== undefined;
 
 function writeFakeExtPkg(projDir: string): void {
   const pkgDir = join(projDir, "node_modules", "fake-ext-pkg");
@@ -356,8 +312,8 @@ export function badUnsafe(x: i32): i32 {
     }
   }, 30_000);
 
-  test("3. Real Playwright Chromium Browser E2E: COI (SharedArrayBuffer) AND non-COI (credit MessagePort) Web Worker + AudioWorklet + trap silence", async () => {
-    const { playwrightDir, executablePath } = findPlaywrightAndChromium();
+  test.skipIf(!hasBrowserE2E)("3. Real Playwright Chromium Browser E2E: COI (SharedArrayBuffer) AND non-COI (credit MessagePort) Web Worker + AudioWorklet + trap silence", async () => {
+    const { playwrightDir, executablePath } = findPlaywrightAndChromium()!;
     const projDir = mkdtempSync(join(tmpdir(), "triad-3e-pw-e2e-"));
     let server: http.Server | undefined;
     let browser: { close(): Promise<void>; newContext(): Promise<{ newPage(): Promise<unknown>; close(): Promise<void> }> } | undefined;
@@ -676,8 +632,8 @@ export async function runSynthWithHost(
     }
   }, 60_000);
 
-  test("4. Real Playwright Chromium fault-injection E2E: __triadWorkletInitError, worklet/worker postMessage failure cleanup & token reclamation, and clean recovery", async () => {
-    const { playwrightDir, executablePath } = findPlaywrightAndChromium();
+  test.skipIf(!hasBrowserE2E)("4. Real Playwright Chromium fault-injection E2E: __triadWorkletInitError, worklet/worker postMessage failure cleanup & token reclamation, and clean recovery", async () => {
+    const { playwrightDir, executablePath } = findPlaywrightAndChromium()!;
     const projDir = mkdtempSync(join(tmpdir(), "triad-3e-pw-fault-"));
     let server: http.Server | undefined;
     let browser: { close(): Promise<void>; newContext(): Promise<{ newPage(): Promise<unknown>; close(): Promise<void> }> } | undefined;

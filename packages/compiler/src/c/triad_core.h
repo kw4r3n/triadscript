@@ -168,7 +168,7 @@ static inline TRIAD_UNUSED void triad_ctx_init(TriadCtx *ctx) {
 #endif
 }
 
-#if defined(__linux__) && !defined(TRIAD_FREESTANDING)
+#if (defined(__linux__) || defined(__APPLE__)) && !defined(TRIAD_FREESTANDING)
 static _Thread_local bool triad_tls_stack_inited = false;
 static _Thread_local uintptr_t triad_tls_stack_base = 0u;
 static _Thread_local uintptr_t triad_tls_stack_limit = 0u;
@@ -197,6 +197,21 @@ static inline TRIAD_UNUSED void triad_ctx_init_stack_limit(TriadCtx *ctx) {
         triad_tls_stack_limit = base + (uintptr_t)redzone;
       }
       pthread_attr_destroy(&attr);
+    }
+    triad_tls_stack_inited = true;
+  }
+  ctx->stack_base = triad_tls_stack_base;
+  ctx->stack_limit = triad_tls_stack_limit;
+#elif defined(__APPLE__) && !defined(TRIAD_FREESTANDING)
+  if (!triad_tls_stack_inited) {
+    pthread_t self = pthread_self();
+    void *stack_top = pthread_get_stackaddr_np(self);
+    size_t stack_size = pthread_get_stacksize_np(self);
+    if (stack_top != NULL && stack_size > 0u) {
+      uintptr_t base = (uintptr_t)stack_top - (uintptr_t)stack_size;
+      size_t redzone = stack_size > (256u * 1024u) ? (128u * 1024u) : (stack_size / 4u);
+      triad_tls_stack_base = base;
+      triad_tls_stack_limit = base + (uintptr_t)redzone;
     }
     triad_tls_stack_inited = true;
   }

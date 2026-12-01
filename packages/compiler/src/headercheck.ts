@@ -30,7 +30,7 @@ import {
   type MergedCSpec,
 } from "./cdecl.ts";
 import type { Diagnostic } from "./diagnostics.ts";
-import { INT_RANGES } from "./strict-types.ts";
+import { INT_RANGES, ctypeT, type StrictType } from "./strict-types.ts";
 import type { Node, SourceFile } from "./ts-host.ts";
 
 interface ProbeRes {
@@ -244,6 +244,72 @@ function emitHeaderIncludeError(
   );
 }
 
+function isTopLevelLong64(t: StrictType): boolean {
+  return t.k === "num" && (t.name === "i64" || t.name === "u64");
+}
+
+function asTopLevelLong(t: StrictType): StrictType {
+  return t.k === "num" && t.name === "i64"
+    ? ctypeT("long")
+    : t.k === "num" && t.name === "u64"
+      ? ctypeT("unsigned long")
+      : t;
+}
+
+function buildFnSignatureCode(
+  name: string,
+  ret: StrictType,
+  cParams: readonly StrictType[],
+  want: string,
+  more: string,
+): string {
+  // On LP64 platforms (e.g. macOS arm64/x64), C headers such as zlib.h use `long`/`unsigned long`
+  // while `<stdint.h>` defines `int64_t`/`uint64_t` as `long long`/`unsigned long long`.
+  // Accept top-level by-value `long`/`unsigned long` only when `sizeof(long) == 8` (never on Windows LLP64)
+  // and keep pointer pointees (`Ptr<u64>`) strictly typed.
+  const longSlotIdxs: number[] = [];
+  if (isTopLevelLong64(ret)) longSlotIdxs.push(-1);
+  for (let i = 0; i < cParams.length; i++) {
+    if (isTopLevelLong64(cParams[i]!)) longSlotIdxs.push(i);
+  }
+  if (longSlotIdxs.length === 0) {
+    return (
+      `_Static_assert(__builtin_types_compatible_p(__typeof__(&${name}), ${want}), "${name}");\n` +
+      `_Static_assert(!__builtin_types_compatible_p(__typeof__(&${name}), ${more}), "${name}");\n`
+    );
+  }
+  const masks: number[] = [];
+  if (longSlotIdxs.length <= 4) {
+    const limit = 1 << longSlotIdxs.length;
+    for (let m = 1; m < limit; m++) masks.push(m);
+  } else {
+    masks.push((1 << longSlotIdxs.length) - 1);
+  }
+  const altChecks = masks.map((mask) => {
+    let altRet = ret;
+    const altParams = [...cParams];
+    for (let bit = 0; bit < longSlotIdxs.length; bit++) {
+      if ((mask & (1 << bit)) === 0) continue;
+      const idx = longSlotIdxs[bit]!;
+      if (idx === -1) altRet = asTopLevelLong(ret);
+      else altParams[idx] = asTopLevelLong(cParams[idx]!);
+    }
+    const altPs = altParams.map(cTypeOf);
+    const altWant = cDecl(altRet, `(*)(${altPs.join(", ") || "void"})`);
+    return `__builtin_types_compatible_p(__typeof__(&${name}), ${altWant})`;
+  });
+  let moreCheck = `!__builtin_types_compatible_p(__typeof__(&${name}), ${more})`;
+  if (isTopLevelLong64(ret)) {
+    const ps = cParams.map(cTypeOf);
+    const moreLong = cDecl(asTopLevelLong(ret), `(*)(${[...ps, "struct triad_probe"].join(", ")})`);
+    moreCheck += ` && !(sizeof(long) == 8 && __builtin_types_compatible_p(__typeof__(&${name}), ${moreLong}))`;
+  }
+  return (
+    `_Static_assert(__builtin_types_compatible_p(__typeof__(&${name}), ${want}) || (sizeof(long) == 8 && (${altChecks.join(" || ")})), "${name}");\n` +
+    `_Static_assert(${moreCheck}, "${name}");\n`
+  );
+}
+
 function buildSpecProbes(merged: MergedCSpec, out: Diagnostic[]): ProbeItem[] {
   const probes: ProbeItem[] = [];
   const pushMismatch = (
@@ -273,9 +339,7 @@ function buildSpecProbes(merged: MergedCSpec, out: Diagnostic[]): ProbeItem[] {
     const ps = cParams.map(cTypeOf);
     const want = cDecl(cf.ret, `(*)(${ps.join(", ") || "void"})`);
     const more = cDecl(cf.ret, `(*)(${[...ps, "struct triad_probe"].join(", ")})`);
-    const code =
-      `_Static_assert(__builtin_types_compatible_p(__typeof__(&${cf.name}), ${want}), "${cf.name}");\n` +
-      `_Static_assert(!__builtin_types_compatible_p(__typeof__(&${cf.name}), ${more}), "${cf.name}");\n`;
+    const code = buildFnSignatureCode(cf.name, cf.ret, cParams, want, more);
     probes.push({
       code,
       onFail: (res) =>

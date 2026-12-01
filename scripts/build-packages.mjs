@@ -10,11 +10,11 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const TSC_BIN = join(ROOT, "node_modules", ".bin", "tsc");
+const TSC_SCRIPT = join(ROOT, "node_modules", "typescript", "bin", "tsc");
 
 const PACKAGES = [
   {
@@ -95,12 +95,12 @@ for (const pkg of PACKAGES) {
       noEmit: false,
       types: ["node"],
     },
-    files: tsFiles.map((f) => `./src/${f.slice(srcDir.length + 1)}`),
+    files: tsFiles.map((f) => `./src/${basename(f)}`),
   };
 
   try {
     writeFileSync(tmpCfgPath, JSON.stringify(buildCfg, null, 2), "utf8");
-    execFileSync(TSC_BIN, ["-p", tmpCfgPath], {
+    execFileSync(process.execPath, [TSC_SCRIPT, "-p", tmpCfgPath], {
       cwd: pkgRoot,
       stdio: "inherit",
     });
@@ -138,7 +138,7 @@ for (const pkg of PACKAGES) {
     if (!cliText.startsWith("#!/usr/bin/env node")) {
       writeFileSync(cliDist, `#!/usr/bin/env node\n${cliText}`, "utf8");
     }
-    chmodSync(cliDist, 0o755);
+    if (process.platform !== "win32") chmodSync(cliDist, 0o755);
   }
 }
 

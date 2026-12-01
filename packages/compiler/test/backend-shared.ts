@@ -679,7 +679,9 @@ export async function assertCachedBuilderContract<E extends NativeBuildError>(op
   const first = buildOnce(cacheDir);
   expect(first.cached).toBe(false);
   expect(existsSync(first.path)).toBe(true);
-  expect(statSync(cacheDir).mode & 0o777).toBe(0o700);
+  if (process.platform !== "win32") {
+    expect(statSync(cacheDir).mode & 0o777).toBe(0o700);
+  }
   expect(readdirSync(cacheDir).filter((n) => n.includes(".tmp"))).toEqual([]);
 
   const oldTime = new Date(Date.now() - 60_000);
@@ -713,41 +715,43 @@ export async function assertCachedBuilderContract<E extends NativeBuildError>(op
   expect(existsSync(fresh)).toBe(true);
 
   // ensureDir rejects 0o755, 0o500 (mode violation), regular file, symlink -> toolchain (exit 2)
-  const badPerm = join(dir, "bad-perm-cache");
-  mkdirSync(badPerm, { mode: 0o755 });
-  chmodSync(badPerm, 0o755);
-  expectBuildError(() => ensureDir(badPerm), ErrorCtor, "toolchain");
+  if (process.platform !== "win32") {
+    const badPerm = join(dir, "bad-perm-cache");
+    mkdirSync(badPerm, { mode: 0o755 });
+    chmodSync(badPerm, 0o755);
+    expectBuildError(() => ensureDir(badPerm), ErrorCtor, "toolchain");
 
-  const roCache = join(dir, "ro-cache");
-  mkdirSync(roCache, { mode: 0o700 });
-  chmodSync(roCache, 0o500);
-  try {
-    const modeErr = expectBuildError(() => ensureDir(roCache), ErrorCtor, "toolchain");
-    expect(modeErr.message).toContain("0700");
+    const roCache = join(dir, "ro-cache");
+    mkdirSync(roCache, { mode: 0o700 });
+    chmodSync(roCache, 0o500);
+    try {
+      const modeErr = expectBuildError(() => ensureDir(roCache), ErrorCtor, "toolchain");
+      expect(modeErr.message).toContain("0700");
 
-    // Distinct check: direct `runAtomicCachedCompile` writeFileSync failure on read-only (or missing if root) dir -> toolchain (exit 2), zero .tmp leftovers!
-    const unwriteableOut =
-      process.getuid?.() === 0 ? join(dir, "nonexistent-sub", `x${ext}`) : join(roCache, `x${ext}`);
-    const writeErr = expectBuildError(
-      () =>
-        runAtomicCachedCompile({
-          cSource: "int x;",
-          outPath: unwriteableOut,
-          outExt: ext,
-          backendLabel: "triad test",
-          artifactLabel: "artifact",
-          makeError: (k, m) => new ErrorCtor(k, m),
-          compile: () => {
-            throw new Error("compile should not run after write failure");
-          },
-        }),
-      ErrorCtor,
-      "toolchain",
-    );
-    expect(writeErr.message).toContain("failed to write temporary C source");
-    expect(readdirSync(roCache).filter((n) => n.includes(".tmp"))).toEqual([]);
-  } finally {
-    chmodSync(roCache, 0o700);
+      // Distinct check: direct `runAtomicCachedCompile` writeFileSync failure on read-only (or missing if root) dir -> toolchain (exit 2), zero .tmp leftovers!
+      const unwriteableOut =
+        process.getuid?.() === 0 ? join(dir, "nonexistent-sub", `x${ext}`) : join(roCache, `x${ext}`);
+      const writeErr = expectBuildError(
+        () =>
+          runAtomicCachedCompile({
+            cSource: "int x;",
+            outPath: unwriteableOut,
+            outExt: ext,
+            backendLabel: "triad test",
+            artifactLabel: "artifact",
+            makeError: (k, m) => new ErrorCtor(k, m),
+            compile: () => {
+              throw new Error("compile should not run after write failure");
+            },
+          }),
+        ErrorCtor,
+        "toolchain",
+      );
+      expect(writeErr.message).toContain("failed to write temporary C source");
+      expect(readdirSync(roCache).filter((n) => n.includes(".tmp"))).toEqual([]);
+    } finally {
+      chmodSync(roCache, 0o700);
+    }
   }
 
   const fileCache = join(dir, "file-cache");
@@ -757,8 +761,18 @@ export async function assertCachedBuilderContract<E extends NativeBuildError>(op
   const symTarget = join(dir, "sym-target");
   mkdirSync(symTarget, { mode: 0o700 });
   const symCache = join(dir, "sym-cache");
-  symlinkSync(symTarget, symCache);
-  expectBuildError(() => ensureDir(symCache), ErrorCtor, "toolchain");
+  let symlinkCreated = false;
+  try {
+    symlinkSync(symTarget, symCache, process.platform === "win32" ? "junction" : undefined);
+    symlinkCreated = true;
+  } catch (e) {
+    if (process.platform !== "win32" || (e as NodeJS.ErrnoException).code !== "EPERM") {
+      throw e;
+    }
+  }
+  if (symlinkCreated) {
+    expectBuildError(() => ensureDir(symCache), ErrorCtor, "toolchain");
+  }
 
   // Concurrent multi-Worker cold-cache builds succeed atomically with zero .tmp leftovers
   const coldCache = join(dir, "cold-concurrent-cache");

@@ -2,7 +2,7 @@
 // Maintains a private (`0o700`, uid-verified) cache with atomic temp+rename and age-based pruning,
 // distinguishing toolchain/linker failures (CLI exit 2) from generated Wasm compile/link/load failures (CLI exit 70).
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import type { IrModule } from "./ir.ts";
 import { emitWasmBundle } from "./emit-c-wasm.ts";
 import {
@@ -94,9 +94,33 @@ interface WasmCompileApi {
 const WasmCompile = (globalThis as unknown as { readonly WebAssembly: WasmCompileApi }).WebAssembly;
 const loadedWasmModules = new Map<string, { readonly digest: Buffer; readonly mod: WasmModule }>();
 
+const DARWIN_CLANG_CANDIDATES = [
+  "/opt/homebrew/opt/llvm/bin/clang",
+  "/usr/local/opt/llvm/bin/clang",
+] as const;
+
+const DARWIN_WASM_LD_CANDIDATES = [
+  "/opt/homebrew/opt/llvm/bin/wasm-ld",
+  "/opt/homebrew/bin/wasm-ld",
+  "/usr/local/opt/llvm/bin/wasm-ld",
+  "/usr/local/bin/wasm-ld",
+] as const;
+
 function resolveWasmToolchain(opts?: BuildWasmOptions): ResolvedWasmToolchain {
-  const rawClang = opts?.clang !== undefined ? opts.clang : (process.env.TRIAD_WASM_CC || "clang");
-  const rawLd = opts?.wasmLd !== undefined ? opts.wasmLd : (process.env.TRIAD_WASM_LD || "wasm-ld");
+  const envClang = process.env.TRIAD_WASM_CC;
+  const envLd = process.env.TRIAD_WASM_LD;
+  const rawClang =
+    opts?.clang !== undefined
+      ? opts.clang
+      : envClang ||
+        (process.platform === "darwin" ? DARWIN_CLANG_CANDIDATES.find((p) => existsSync(p)) : undefined) ||
+        "clang";
+  const rawLd =
+    opts?.wasmLd !== undefined
+      ? opts.wasmLd
+      : envLd ||
+        (process.platform === "darwin" ? DARWIN_WASM_LD_CANDIDATES.find((p) => existsSync(p)) : undefined) ||
+        "wasm-ld";
   const cc = resolveToolCommand(
     rawClang,
     opts?.clang !== undefined,
@@ -178,7 +202,11 @@ function compileWasmToPath(
           UNSUPPORTED_WASM32_RE.test(detail)
             ? new WasmBuildError(
                 "toolchain",
-                `Wasm backend: clang '${tc.clang}' does not support --target=wasm32:\n${detail}`,
+                `Wasm backend: clang '${tc.clang}' does not support --target=wasm32:\n${detail}${
+                  process.platform === "darwin"
+                    ? "\nHint: on macOS, install Homebrew LLVM ('brew install llvm lld') or set TRIAD_WASM_CC / TRIAD_WASM_LD."
+                    : ""
+                }`,
               )
             : undefined,
       });

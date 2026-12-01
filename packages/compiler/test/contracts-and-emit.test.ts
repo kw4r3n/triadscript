@@ -422,9 +422,13 @@ test("stripped in normal mode", (t: Test) => {
       }),
     );
     expect(() =>
-      execFileSync(join(ROOT, "node_modules/.bin/tsc"), ["-p", join(dir, "tsconfig.json"), "--noEmit"], {
-        stdio: "pipe",
-      }),
+      execFileSync(
+        process.execPath,
+        [join(ROOT, "node_modules/typescript/bin/tsc"), "-p", join(dir, "tsconfig.json"), "--noEmit"],
+        {
+          stdio: "pipe",
+        },
+      ),
     ).not.toThrow();
 
     const session = createTsSession(dir);

@@ -1,5 +1,5 @@
 // Layer/module boundary, C FFI import/re-export, ambient global, and capability-forge overlay checks (E5001-E5003, E7002).
-import { dirname, resolve } from "node:path";
+import { dirname, isAbsolute, resolve } from "node:path";
 import {
   ALL_ASSIGNMENT_OPS,
   BANNED_AMBIENT_GLOBALS,
@@ -85,7 +85,7 @@ export function validateFileBoundaryDeclsAndImports(params: {
   const installedCoreInternal = safeRealpath(resolveTriadCoreInternalEntry(sfDir));
   const isCoreInternalSpec = (spec: string): boolean => {
     if (spec === "@kw4r3n/triad-core/internal" || spec.startsWith("@kw4r3n/triad-core/internal/")) return true;
-    if (spec.startsWith("./") || spec.startsWith("../") || spec.startsWith("/")) {
+    if (spec.startsWith("./") || spec.startsWith("../") || spec.startsWith("/") || isAbsolute(spec)) {
       const base = resolve(sfDir, spec);
       for (const cand of [...relativeImportCandidates(sfDir, spec), `${base}.js`, `${base}.mjs`]) {
         const target = safeRealpath(cand);

@@ -618,29 +618,33 @@ export function add(a: i32, b: i32): i32 {
       expectedWorkerVal: 42,
     });
 
-    // Path with spaces for clang / wasm-ld wrapper scripts
-    const spDir = join(dir, "bin with spaces");
-    mkdirSync(spDir);
-    const spClang = join(spDir, "wrap clang.sh");
-    const spLd = join(spDir, "wrap ld.sh");
-    writeFileSync(spClang, '#!/bin/sh\nexec clang "$@"\n', { mode: 0o700 });
-    writeFileSync(spLd, '#!/bin/sh\nexec wasm-ld "$@"\n', { mode: 0o700 });
-    const spBuilt = buildAndLoadWasmModule(ir!, {
-      clang: spClang,
-      wasmLd: spLd,
-      cacheDir: join(dir, "cache-sp"),
-    });
-    expect(spBuilt.addon.createInstance({ trap }).add!(10, 32)).toBe(42);
+    // Path with spaces for clang / wasm-ld wrapper scripts (POSIX shell wrappers)
+    if (process.platform !== "win32") {
+      const spDir = join(dir, "bin with spaces");
+      mkdirSync(spDir);
+      const spClang = join(spDir, "wrap clang.sh");
+      const spLd = join(spDir, "wrap ld.sh");
+      writeFileSync(spClang, '#!/bin/sh\nexec clang "$@"\n', { mode: 0o700 });
+      writeFileSync(spLd, '#!/bin/sh\nexec wasm-ld "$@"\n', { mode: 0o700 });
+      const spBuilt = buildAndLoadWasmModule(ir!, {
+        clang: spClang,
+        wasmLd: spLd,
+        cacheDir: join(dir, "cache-sp"),
+      });
+      expect(spBuilt.addon.createInstance({ trap }).add!(10, 32)).toBe(42);
+    }
 
     // Toolchain errors -> exit 2
     expectWasmError(() => buildWasmBinary("int x;", { clang: join(dir, "no-clang"), cacheDir }), "toolchain");
     expectWasmError(() => buildWasmBinary("int x;", { wasmLd: join(dir, "no-wasm-ld"), cacheDir }), "toolchain");
     expectWasmError(() => buildWasmBinary("int x;", { clang: "   ", cacheDir }), "toolchain");
     expectWasmError(() => buildWasmBinary("int x;", { wasmLd: "   ", cacheDir }), "toolchain");
-    const nonExec = join(dir, "non-exec");
-    writeFileSync(nonExec, "#!/bin/sh\nexit 0\n", { mode: 0o600 });
-    expectWasmError(() => buildWasmBinary("int x;", { clang: nonExec, cacheDir }), "toolchain");
-    expectWasmError(() => buildWasmBinary("int x;", { wasmLd: nonExec, cacheDir }), "toolchain");
+    if (process.platform !== "win32") {
+      const nonExec = join(dir, "non-exec");
+      writeFileSync(nonExec, "#!/bin/sh\nexit 0\n", { mode: 0o600 });
+      expectWasmError(() => buildWasmBinary("int x;", { clang: nonExec, cacheDir }), "toolchain");
+      expectWasmError(() => buildWasmBinary("int x;", { wasmLd: nonExec, cacheDir }), "toolchain");
+    }
 
     // Compile error (broken C) -> exit 70, zero .tmp leftovers
     const compileErr = expectWasmError(() => buildWasmBinary("int broken( { return ;", { cacheDir }), "compile");
@@ -679,13 +683,15 @@ export function add(a: i32, b: i32): i32 {
     expect(loadWasmModule(reusedPath, bundle2.schema).createInstance({ trap }).add!(1, 2)).toBe(103);
 
     // Non-wasm compiler (e.g. GCC rejecting --target=wasm32) classified as toolchain (exit 2)
-    const fakeGcc = join(dir, "fake-gcc.sh");
-    writeFileSync(
-      fakeGcc,
-      "#!/bin/sh\necho \"gcc: error: unrecognized command-line option '--target=wasm32'\" >&2\nexit 1\n",
-      { mode: 0o700 },
-    );
-    expectWasmError(() => buildWasmBinary(bundle.code, { clang: fakeGcc, cacheDir }), "toolchain");
+    if (process.platform !== "win32") {
+      const fakeGcc = join(dir, "fake-gcc.sh");
+      writeFileSync(
+        fakeGcc,
+        "#!/bin/sh\necho \"gcc: error: unrecognized command-line option '--target=wasm32'\" >&2\nexit 1\n",
+        { mode: 0o700 },
+      );
+      expectWasmError(() => buildWasmBinary(bundle.code, { clang: fakeGcc, cacheDir }), "toolchain");
+    }
 
     // esbuild bundling fallback for wasm.ts (used under node_modules/@kw4r3n/triad-compiler) has zero typescript/unstable dependency and runs end-to-end
     const bundledWasmRt = buildSync({
@@ -1087,7 +1093,7 @@ export function boomUtf8(): i32 {
         files: [wasmRtSrc],
       }),
     );
-    execFileSync(join(ROOT, "node_modules/.bin/tsc"), ["-p", rtTsconfig], {
+    execFileSync(process.execPath, [join(ROOT, "node_modules/typescript/bin/tsc"), "-p", rtTsconfig], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
     });

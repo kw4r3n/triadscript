@@ -2,7 +2,7 @@
 // managed graph emission, and staged output installation for Node & Browser targets.
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { rangeOfNode } from "./ast-utils.ts";
 import { dedupeDiagnostics, type Diagnostic, type Range } from "./diagnostics.ts";
 import { emitWasmBundle } from "./emit-c-wasm.ts";
@@ -100,7 +100,7 @@ type PreparedBuildResult =
 
 function toPosixRelPath(rootDir: string, filePath: string): string {
   const rel = relative(safeRealpath(rootDir), safeRealpath(filePath)).split(sep).join("/");
-  if (!rel || rel.startsWith("../") || rel.startsWith("/")) {
+  if (!rel || rel.startsWith("../") || rel.startsWith("/") || isAbsolute(rel) || /^[A-Za-z]:/.test(rel)) {
     return basename(filePath);
   }
   return rel;
@@ -110,7 +110,7 @@ function toPosixRelPath(rootDir: string, filePath: string): string {
 function relativizeIrPaths(ir: IrModule, rootDir: string): IrModule {
   const seen = new WeakMap<object, unknown>();
   const mapPath = (p: string): string =>
-    p && (p.startsWith("/") || p.includes(sep)) ? toPosixRelPath(rootDir, p) : p;
+    p && (isAbsolute(p) || p.startsWith("/") || p.includes(sep)) ? toPosixRelPath(rootDir, p) : p;
   const clone = (val: unknown): unknown => {
     if (val === null || val === undefined || typeof val !== "object") return val;
     if (val instanceof Map || val instanceof Set) return val;

@@ -906,11 +906,11 @@ describe("Stage 5B2-3: @kw4r3n/triad-display/sdl createSdlDisplay", () => {
     if (missingSdl.kind === "err") expect(missingSdl.error.code).toBe("ENOENT");
 
     const origPlat = Object.getOwnPropertyDescriptor(process, "platform");
-    Object.defineProperty(process, "platform", { value: "darwin", configurable: true });
+    Object.defineProperty(process, "platform", { value: "win32", configurable: true });
     try {
-      const nonLinux = await createSdlDisplay({ js }).open({ width: 100, height: 100 });
-      expect(nonLinux.kind).toBe("err");
-      if (nonLinux.kind === "err") expect(nonLinux.error.code).toBe("ENOTSUP");
+      const unsupported = await createSdlDisplay({ js }).open({ width: 100, height: 100 });
+      expect(unsupported.kind).toBe("err");
+      if (unsupported.kind === "err") expect(unsupported.error.code).toBe("ENOTSUP");
     } finally {
       if (origPlat) Object.defineProperty(process, "platform", origPlat);
     }

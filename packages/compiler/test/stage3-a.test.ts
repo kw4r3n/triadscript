@@ -16,7 +16,7 @@ import {
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, "../../..");
-const TSC_BIN = join(ROOT, "node_modules/.bin/tsc");
+const TSC_BIN = join(ROOT, "node_modules/typescript/bin/tsc");
 
 const tempDirs: string[] = [];
 const origPkgConfigPath = process.env.PKG_CONFIG_PATH;
@@ -300,7 +300,7 @@ test("ffi capability available in Test", (t: Test) => {
     );
 
     // 1. Unmodified stock tsc --noEmit: 0 red squiggles!
-    const tscRes = spawnSync(TSC_BIN, ["-p", join(dir, "tsconfig.json"), "--noEmit"], {
+    const tscRes = spawnSync(process.execPath, [TSC_BIN, "-p", join(dir, "tsconfig.json"), "--noEmit"], {
       cwd: dir,
       encoding: "utf8",
     });
@@ -322,7 +322,7 @@ export function bad(cp: ConstPtr<i32>): Ptr<i32> {
 }
 `,
     );
-    const badTsc = spawnSync(TSC_BIN, ["-p", join(dir, "tsconfig.json"), "--noEmit"], {
+    const badTsc = spawnSync(process.execPath, [TSC_BIN, "-p", join(dir, "tsconfig.json"), "--noEmit"], {
       cwd: dir,
       encoding: "utf8",
     });
