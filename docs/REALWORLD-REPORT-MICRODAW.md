@@ -251,11 +251,77 @@ SDL3 ネイティブ版に加え、ブラウザ向けビルド（`dist-web/` の
   - `pnpm run prove`: **74 関数・527 VC (`proved=527 failed=0 unknown=0 timeout=0`)**
   - `pnpm run mutate`: **`killed=177 survived=0 timeout=4 total=181 score=100%`**
   - `pnpm run build:node` / `pnpm run build:desktop` / `pnpm run build:web` / `pnpm run build:webview` (`--release --strict` + `webview-host.c` コンパイル): 全ターゲット **467 checks eliminated** で成功、`desktop-file-validate ./microdaw-ts-webview.desktop` 0 エラー。
-  - **実 WebKit2GTK 4.1 ウィンドウ実起動テスト**: `./microdaw-webview examples/prism.microdaw --auto-close-ms=2500` および `./dist-node/app.js --webview examples/prism.microdaw --auto-close-ms=2000` を実ディスプレイセッション上で実行し、双方とも `WEBVIEW_LOAD_FINISHED` および `WEBVIEW_TITLE: microdaw-ts — prism.microdaw` を出力して終了コード `0` で正常終了した（Wasm + Canvas2D + `/api/song` + `prism-11.scl` ロード完了を実ウィンドウ上で確認）。
-- **新たに観察した設計知見（SDL3 版との比較・`managed` 制約）**:
+  - **実 WebKit2GTK 4.1 ウィンドウ実起動テスト**: `./microdaw-webview examples/prism.microdaw --auto-close-ms=2500` および `./dist-node/app.js --webview examples/prism.microdaw --auto-close-ms=2000` を実ディスプレイセッション上で実行し、双方とも `WEBVIEW_LOAD_FINISHED`、`WEBVIEW_TITLE: microdaw-ts — prism.microdaw`、および JS DOM プローブ `WEBVIEW_STATE: {"title":"microdaw-ts — prism.microdaw","canvas":"1024x600","appText":"","sab":true,"dispose":"symbol"}` を出力して終了コード `0` で正常終了した。
+- **新たに観察した設計知見（SDL3 版との比較・`managed` 制約・ブラウザ互換バグ）**:
   1. **WebKit2GTK 4.1 での `SharedArrayBuffer` 有効化条件**: Linux の素の `webkit2gtk-4.1`（2.54.3）は COOP/COEP ヘッダだけでは `self.crossOriginIsolated === true` でも `SharedArrayBuffer` が `undefined` になり、起動環境に **`JSC_useSharedArrayBuffer=1`** を渡して `http://localhost:<port>/`（`127.0.0.1` ではなくセキュアコンテキスト扱いの `localhost`）から読み込むことで `SharedArrayBuffer` と共有 `WebAssembly.Memory` が同時に有効化された。
-  2. **`E5001` (`globalThis` 禁止) と `HttpOnly; SameSite=Strict` セッションクッキー**: 最初は `?token=...` を `web-main.ts` 側から `globalThis.location` で読む設計を試みたが TriadScript の `E5001` で抑止された。サーバー側で `GET /?token=...` を検証して `Set-Cookie: microdaw_tok=...; HttpOnly; SameSite=Strict; Path=/` を発行する設計へ切り替えた結果、`web-main.ts` 側の `globalThis` 参照自体が不要になり、よりクリーンで安全な実装になった。
-  3. **SDL3 版 (`microdaw-desktop`) と WebView 版 (`microdaw-webview`) の使い分け**: UI コード（[daw-ui.ts](../../microdaw-ts/daw-ui.ts)）は完全に共通のままで、高リアルタイム性・低レイテンシ音声を優先するなら SDL3 版、今後のリッチ DOM UI 拡張やブラウザ互換配布を重視するなら WebView 版を同一コードベースから選べる状態になった。
+  2. **WebKit2GTK / Safari（JavaScriptCore）での `TypeError: Object not disposable` 問題**: WebKit2GTK 4.1（Safari 605.1.15 系）では `Symbol.dispose` と `Symbol.asyncDispose` が未定義（`undefined`）であり、`await using` を含むコードおよび TriadScript コンパイラが生成する `__triad_nat_au0 = __using(..., { [Symbol.asyncDispose]() { ... } }, true)` がブラウザ実行時に `TypeError: Object not disposable` を投げて `#app` へ失敗表示する問題を確認した。`daw-ui.ts` から `await using _surfaceGuard` を除去しつつ [webview-api.ts](../../microdaw-ts/webview-api.ts) で `<head>` 先頭インラインスクリプトにより `Symbol.dispose` / `Symbol.asyncDispose` をポリフィルして解消した。根本対策としては TriadScript 側の `triad build --target=browser` が生成する `boot.js` / `index.html` で同ポリフィルを自動注入すべき。
+  3. **`E5001` (`globalThis` 禁止) と `HttpOnly; SameSite=Strict` セッションクッキー**: 最初は `?token=...` を `web-main.ts` 側から `globalThis.location` で読む設計を試みたが TriadScript の `E5001` で抑止された。サーバー側で `GET /?token=...` を検証して `Set-Cookie: microdaw_tok=...; HttpOnly; SameSite=Strict; Path=/` を発行する設計へ切り替えた結果、`web-main.ts` 側の `globalThis` 参照自体が不要になり、よりクリーンで安全な実装になった。
+  4. **SDL3 版 (`microdaw-desktop`) と WebView 版 (`microdaw-webview`) の使い分け**: UI コード（[daw-ui.ts](../../microdaw-ts/daw-ui.ts)）は完全に共通のままで、高リアルタイム性・低レイテンシ音声を優先するなら SDL3 版、今後のリッチ DOM UI 拡張やブラウザ互換配布を重視するなら WebView 版を同一コードベースから選べる状態になった。
+
+---
+
+## 13. Phase C 追記（コンパイラ側不具合 2 件の修正・回帰テスト・実アプリ再検証）
+
+Microdaw 実運用テストで顕在化した `@kw4r3n/triad-compiler` の不具合 2 件を TriadScript リポジトリ側へ修正し、回帰テスト追加と [microdaw-ts](../../microdaw-ts) 上でのライブ検証を完了した。
+
+1. **`triad mutate --all` による `node_modules` 除外 ([test-runner.ts](../packages/compiler/src/test-runner.ts#L310-L435) / [mutate.ts](../packages/compiler/src/mutate.ts#L1340-L1395))**
+   - `collectLocalTsGraphs` が TU コンパイル用に辿る外部パッケージ（`@kw4r3n/triad-std/detmath` 等）を `externalFiles: ReadonlySet<string>` として記録し、`mutateFiles` の `--all` ターゲット選択から除外した（コンパイル対象 `cleanUnionFiles` には従来通り含める）。
+   - [audit-regressions.test.ts](../packages/compiler/test/audit-regressions.test.ts) に Item 20 回帰テストを追加し、`detmath` 依存の [auto.ts](../../microdaw-ts/auto.ts) に対するローカル CLI 実行でも約 5 秒で終了し `detmath.ts` / `node_modules` が変異対象 0 件（`auto.ts` のみ 145 ミュータント）であることを確認した。
+2. **Browser バンドルへの `Symbol.dispose` / `Symbol.asyncDispose` ポリフィル注入 ([build-browser.ts](../packages/compiler/src/build-browser.ts#L753-L772))**
+   - `runBrowserBundle` の `esbuild` `banner.js` へ `Symbol.dispose` / `Symbol.asyncDispose` の安全な `Object.defineProperty` ポリフィルを追加し、`app.js` と `triad-worklet.js` の双方で Safari / WebKit2GTK（JSC）起動時の `TypeError: Object not disposable` を解消した。
+   - [stage5b-browser-app.test.ts](../packages/compiler/test/stage5b-browser-app.test.ts) に WebKit/Safari 互換 VM 回帰テストを追加し、さらに [microdaw-ts](../../microdaw-ts) の `web-main.ts` をローカルコンパイラでビルドした出力を HTML ポリフィルなしの素の HTTP サーバー経由で `microdaw-webview-host`（WebKit2GTK 4.1）へ読み込ませ、`WEBVIEW_STATE: {"title":"microdaw-ts (WebView)","canvas":"1024x600","appText":"","sab":true,"dispose":"symbol"}` を確認した。
+
+---
+
+## 14. Phase A 追記（最小 CLAP Plugin Host 垂直スライス — C FFI / `*.c.d.ts` / 実 Surge XT レンダリング検証）
+
+Node/C ターゲット向けに TriadScript の C FFI（`*.c.d.ts` + `pkg-config` + `"use unsafe"` / `"use owned"`）を使った最小のオフライン CLAP プラグインホスト垂直スライスを [microdaw-ts](../../microdaw-ts) に実装・検証した。
+
+- **実装構成（C FFI の厳格なターゲット隔離）**:
+  - [native/clap-shim](../../microdaw-ts/native/clap-shim/microdaw_clap_shim.h)（`microdaw_clap_shim.c` / `test_synth.c` / `microdaw-clap-shim.pc`）: CLAP 1.x の `dlopen` / `clap_entry` / `clap_plugin_factory` / `CLAP_NOTE_EXPRESSION_TUNING` / `CLAP_EVENT_PARAM_VALUE` / `clap_event_transport_t` を静的ライブラリ `libmicrodaw_clap_shim.a` とテスト楽器プラグイン `microdaw-test.clap` (`microdaw.test-synth`) として実装。
+  - [clap.c.d.ts](../../microdaw-ts/clap.c.d.ts)・[clap-ffi.ts](../../microdaw-ts/clap-ffi.ts): `c:microdaw-clap-shim:stdlib.h` と `c:microdaw-clap-shim:microdaw_clap_shim.h` 宣言、`CHandle` + `Resource.ownWith` + `Ptr.box` による RAII 管理、および `keyTuning` / `scanClapHasPlugin` / `findClapPluginFile` / `renderClapPartOffline` を実装。Browser ターゲットの `E4009`（C FFI 禁止）を踏まないよう、[main.ts](../../microdaw-ts/main.ts) と [clap.test.ts](../../microdaw-ts/clap.test.ts) のみに限定してインポートし、`desktop-main.ts` / `webview-main.ts` / `web-main.ts` のグラフには混ぜない境界を維持した。
+  - [song.ts](../../microdaw-ts/song.ts)・[render.ts](../../microdaw-ts/render.ts)・[main.ts](../../microdaw-ts/main.ts): `part ... clap` 配下の数値 `auto <u32_id>` カーブを `part.autos` に保持、`applySongMasterAndLimiter` を抽出して内蔵 DSP と CLAP ステム合算後にマスターリミッタを単回適用するよう統合、`--render` に `--clap-dir` フラグを追加。
+- **検証結果**:
+  - `pnpm run check` / `pnpm run typecheck`: エラー 0（`PKG_CONFIG_PATH="$PWD/native/clap-shim"` 付きで P4 `headercheck` 通過）。
+  - `pnpm run test`: `21 passed, 0 failed`（C/JS 両バックエンド）。
+  - `pnpm run test:clap`: `4 passed, 0 failed`（C バックエンド。`keyTuning`、`.clap` スキャン・異常パス耐性、`5/4` vs `81/64` の微分音ピッチ差、数値 `auto 1` オートメーション増幅）。
+  - `pnpm run prove`: `proved=527 failed=0 unknown=0 timeout=0`
+  - `pnpm run mutate`: `killed=177 survived=0 timeout=4 total=181 score=100%`
+  - 全リリースビルド成功: `build:node`（472 checks eliminated）・`build:desktop`（467 checks eliminated）・`build:webview`（`dist-web` browser/wasm + `dist-webview` node/c 各 467 checks eliminated + `microdaw-webview-host`）。
+  - CLI `--render` 実機確認:
+    - 内蔵シンセ＋`microdaw.test-synth` 混在曲を `--jobs=1` / `--jobs=2` でレンダリングし、双方 `frames=101039 duration=2.10s bytes=404200 peak=-19.60dBFS` で一致。
+    - システム実プラグイン `/usr/lib/clap/Surge XT.clap`（`org.surge-synth-team.surge-xt`）を `--render` からロードし、`frames=96479 duration=2.01s bytes=385960 peak=-18.67dBFS` のヘッドレス WAV 出力を確認。
+- **C FFI + `--release --strict` で観察したコンパイラ知見**:
+  1. **`E3004` (`ptr.slice(...)` 一時ボロー)**: `"use owned"` 内で `const s = ptr.slice(n)` とローカル変数へ受けると `E3004` になるため、借用先ヘルパ `appendScaledStereo(outVec, outReadPtr.slice(...), ...)` の引数へ直接渡す記述が必要だった。
+  2. **`E4002` (`Vec` フィールドを含むレコード戻り値)**: `"use owned"` から `{ notes: Vec<...>, ... }` のプレーンレコードを返すと非 `Copy` として `E4002` になるため、個別の `"use owned"` ファクトリ関数＋呼び出し側の個別 `using` へ分離した。
+  3. **`--release --strict` の C FFI 周り検査 (`T001`/`T002`/`T003`)**: 境界ループの `f * usize(2)` 乗算は `idx < src.length - usize(1)`（事前上限チェック付き）＋ `idx += usize(2)` に整理し、`encodeZeroBytes` の `usize(len)` 変換を `managed` 側へ移すことで `dist-node` の 472 チェック削除まで通過した。
+
+---
+
+## 15. Phase B 追記（WebView リッチ Studio UI・ズーム/ノート長ドラッグ・`/api/inspect` & `/api/export`）
+
+`microdaw-webview`（Browser/Wasm + Node/WebKit2GTK ハイブリッド構成）に、ピアノロールのズーム／パン・ノート長ドラッグ編集とサイドバイサイドの DOM Studio パネルを追加し、Canvas とテキストエディタ・インスペクタ・並列 WAV エクスポートを統合した。
+
+- **実装内容**:
+  - [song-edit.ts](../../microdaw-ts/song-edit.ts): コメント・トークン順を保持したまま `len=...` を更新しクリップ終端でクランプする `resizeNoteAtSongTick` を追加。
+  - [daw-ui.ts](../../microdaw-ts/daw-ui.ts): ホイール上下ズーム（1.0x〜8.0x、カーソル位置基準アンカー）・左右スクロール／`+` `-` `0` `[` `]` キーボード操作と、Edit モードでの既存ノートクリック＆ドラッグによるノート長リサイズ（プレビュー枠表示・4px 未満の単純クリック時は従来のノート削除を維持）を追加。
+  - [webview-api.ts](../../microdaw-ts/webview-api.ts)・[web-main.ts](../../microdaw-ts/web-main.ts)・[webview-main.ts](../../microdaw-ts/webview-main.ts)・[webview-host.c](../../microdaw-ts/webview-host.c):
+    - `POST /api/inspect`（ライブ構文・展開診断とパート／FX／Auto／セクション構造 JSON）と `POST /api/export`（`Spawn` 並列または `FakeAudio` 単発 WAV レンダリング＋`?toDisk=1` 原子保存）を追加。
+    - `GET /studio.css` / `GET /studio.js` を配信し、`1440×620` リサイズ可能ウィンドウ内の `#app`（1024×600 ピアノロール Canvas）横に `#studio-panel`（`Editor` / `Inspector` タブ・350ms デバウンス診断・`Apply & Save`・`Export WAV`・`version` 管理による Canvas ↔ Editor 双方向同期）をマウント。
+    - [test.ts](../../microdaw-ts/test.ts) に `song-edit`（コメント保持リサイズ）・`daw-ui`（ホイールズーム・ノート長ドラッグ）・`webview-api`（`/studio.*`・`/api/inspect`・`editor->canvas` 同期・`/api/export` バイナリ / `?toDisk=1`）の 3 件を追加。
+- **検証結果**:
+  - `pnpm run typecheck` / `pnpm run check`: エラー 0。
+  - `pnpm run test`: `24 passed, 0 failed`（C/JS 両バックエンド）。
+  - `pnpm run test:clap`: `4 passed, 0 failed`（C バックエンド）。
+  - `pnpm run prove`: `proved=527 failed=0 unknown=0 timeout=0`。
+  - `pnpm run mutate`: `killed=177 survived=0 timeout=4 total=181 score=100%`。
+  - `pnpm run build:node`（472 checks eliminated）・`pnpm run build:desktop`（467 checks eliminated）・`pnpm run build:webview`（`dist-web` + `dist-webview` 各 467 checks eliminated + `microdaw-webview-host`）すべて成功。
+  - WebKit2GTK 4.1 実ウィンドウ起動確認:
+    - ディスク曲 (`examples/prism.microdaw`): `WEBVIEW_STATE: {"title":"microdaw-ts — prism.microdaw","canvas":"1024x600","appText":"","sab":true,"dispose":"symbol","studio":true,"editorLen":21090}`
+    - プリセットモード: `WEBVIEW_STATE: {"title":"microdaw-ts (WebView)","canvas":"1024x600","appText":"","sab":true,"dispose":"symbol","studio":true,"editorLen":2160}`
+
+
+
 
 
 
