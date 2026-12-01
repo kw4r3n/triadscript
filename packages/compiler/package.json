@@ -1,6 +1,6 @@
 {
   "name": "@kw4r3n/triad-compiler",
-  "version": "0.20261201.2",
+  "version": "0.20261201.3",
   "type": "module",
   "engines": {
     "node": ">=24"
