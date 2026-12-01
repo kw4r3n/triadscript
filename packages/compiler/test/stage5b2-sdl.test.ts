@@ -717,11 +717,19 @@ export const toneKernel = rtAudioKernel(renderTone);
       const waitForDiskLevel = async (target: number): Promise<void> => {
         for (let i = 0; i < 400; i += 1) {
           if (existsSync(diskOut)) {
-            const raw = readFileSync(diskOut);
-            const limit = raw.length - (raw.length % 8);
-            for (let off = 0; off < limit; off += 8) {
-              if (Math.abs(raw.readFloatLE(off) - target) < 1e-5) {
-                return;
+            let raw: Buffer | undefined;
+            try {
+              raw = readFileSync(diskOut);
+            } catch (e) {
+              const code = (e as NodeJS.ErrnoException).code;
+              if (code !== "EBUSY" && code !== "EACCES" && code !== "ENOENT" && code !== "EPERM") throw e;
+            }
+            if (raw) {
+              const limit = raw.length - (raw.length % 8);
+              for (let off = 0; off < limit; off += 8) {
+                if (Math.abs(raw.readFloatLE(off) - target) < 1e-5) {
+                  return;
+                }
               }
             }
           }

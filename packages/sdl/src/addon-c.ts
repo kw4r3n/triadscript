@@ -87,7 +87,38 @@ static const char *sdl_err_str(const char *fallback) {
   return (e && *e) ? e : fallback;
 }
 
+static const char *triad_getenv(const char *name, char *buf, size_t cap) {
+#if defined(_WIN32)
+  DWORD n = GetEnvironmentVariableA(name, buf, (DWORD)cap);
+  return (n > 0u && n < (DWORD)cap) ? buf : NULL;
+#else
+  (void)buf; (void)cap;
+  const char *v = getenv(name);
+  return (v && *v) ? v : NULL;
+#endif
+}
+
+/* Node's process.env bypasses SDL's cached environment/hints; re-sync before first init of a subsystem. */
+static void sync_sdl_env_locked(SDL_InitFlags flag) {
+  char buf[512];
+  const char *v;
+  if (flag == SDL_INIT_VIDEO) {
+    v = triad_getenv("SDL_VIDEO_DRIVER", buf, sizeof(buf));
+    if (!v) v = triad_getenv("SDL_VIDEODRIVER", buf, sizeof(buf));
+    if (v) SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, v, SDL_HINT_OVERRIDE);
+    else SDL_ResetHint(SDL_HINT_VIDEO_DRIVER);
+  } else if (flag == SDL_INIT_AUDIO) {
+    v = triad_getenv("SDL_AUDIO_DRIVER", buf, sizeof(buf));
+    if (v) SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, v, SDL_HINT_OVERRIDE);
+    else SDL_ResetHint(SDL_HINT_AUDIO_DRIVER);
+    v = triad_getenv("SDL_AUDIO_DISK_OUTPUT_FILE", buf, sizeof(buf));
+    if (v) SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "SDL_AUDIO_DISK_OUTPUT_FILE", v, true);
+    else SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), "SDL_AUDIO_DISK_OUTPUT_FILE");
+  }
+}
+
 static bool subsys_init_locked(SDL_InitFlags flag, uint32_t *refs, const char *fallback, char *msg, size_t msg_cap) {
+  if (*refs == 0u) sync_sdl_env_locked(flag);
   if (!SDL_InitSubSystem(flag)) {
     snprintf(msg, msg_cap, "%s", sdl_err_str(fallback));
     if (g_audio_refs == 0u && g_video_refs == 0u) SDL_Quit();
