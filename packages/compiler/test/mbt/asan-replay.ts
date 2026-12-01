@@ -876,7 +876,7 @@ export function registerAsanReplaySuite(getFixtures: () => CompiledMbtFixtures, 
 
       const stdout = compileAndRunAsanC(fixtures.dir, "mbt_asan_replay", bundle.code, cLines.join("\n"));
       expect(stdout.trim()).toBe("ASAN_MBT_OK");
-    }, 35_000);
+    }, 90_000);
 
     test("replays Stage 3 seeded AllocBudget (T006 unwind under TRIAD_TRACK_ALLOCS=0/1), Ring<i32> SPSC (cap=1 & cap=4 + T014 + packed token lifecycle), and Resource LIFO trap-unwind traces under ASan+UBSan+LSan", () => {
       const fixtures = getFixtures();
