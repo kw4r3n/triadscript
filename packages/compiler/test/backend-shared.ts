@@ -776,15 +776,29 @@ export async function assertCachedBuilderContract<E extends NativeBuildError>(op
 
   // Concurrent multi-Worker cold-cache builds succeed atomically with zero .tmp leftovers
   const coldCache = join(dir, "cold-concurrent-cache");
-  const workerResults = await Promise.all(
+  const settled = await Promise.allSettled(
     Array.from({ length: 6 }, () =>
       new Promise<{ val: number; hash: string }>((resP, rejP) => {
         const w = new Worker(workerCode, { eval: true, workerData: workerData(coldCache) });
-        w.once("message", resP);
-        w.once("error", rejP);
+        let msg: { val: number; hash: string } | undefined;
+        let workerErr: unknown;
+        w.once("message", (v) => {
+          msg = v as { val: number; hash: string };
+        });
+        w.once("error", (err) => {
+          workerErr = err;
+        });
+        w.once("exit", (code) => {
+          if (workerErr !== undefined) rejP(workerErr);
+          else if (msg !== undefined) resP(msg);
+          else rejP(new Error(`Worker exited with code ${code} without posting result`));
+        });
       }),
     ),
   );
+  const firstRej = settled.find((r): r is PromiseRejectedResult => r.status === "rejected");
+  if (firstRej) throw firstRej.reason;
+  const workerResults = settled.map((r) => (r as PromiseFulfilledResult<{ val: number; hash: string }>).value);
   expect(new Set(workerResults.map((r) => r.hash)).size).toBe(1);
   expect(workerResults.every((r) => r.val === expectedWorkerVal)).toBe(true);
   expect(readdirSync(coldCache).filter((n) => n.includes(".tmp"))).toEqual([]);

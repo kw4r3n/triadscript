@@ -303,14 +303,32 @@ export function runAtomicCachedCompile(params: {
       );
     }
     compile({ srcPath, tmpOut, tmpBase });
-    try {
-      renameSync(tmpOut, outPath);
-      renamed = true;
-    } catch (e) {
-      throw makeError(
-        "toolchain",
-        `${backendLabel}: failed to install ${artifactLabel} '${outPath}': ${(e as Error).message}`,
-      );
+    const winRenameRaceCodes = new Set(["EPERM", "EACCES", "EEXIST", "EBUSY"]);
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        renameSync(tmpOut, outPath);
+        renamed = true;
+        break;
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException).code;
+        if (process.platform === "win32" && code && winRenameRaceCodes.has(code)) {
+          // Concurrent Windows workers hit MoveFileExW EPERM/EACCES once outPath is installed or open.
+          try {
+            const st = statSync(outPath);
+            if (st.isFile() && st.size > 0) break;
+          } catch {
+            // outPath does not exist yet; retry in case AV/indexer briefly locked tmpOut.
+          }
+          if (attempt < 5) {
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25 * (attempt + 1));
+            continue;
+          }
+        }
+        throw makeError(
+          "toolchain",
+          `${backendLabel}: failed to install ${artifactLabel} '${outPath}': ${(e as Error).message}`,
+        );
+      }
     }
   } finally {
     rmSync(srcPath, { force: true });

@@ -162,7 +162,7 @@ export function createTempDirFactory(defaultPrefix: string): (prefix?: string) =
   const dirs: string[] = [];
   afterEach(() => {
     while (dirs.length > 0) {
-      rmSync(dirs.pop()!, { recursive: true, force: true });
+      rmSync(dirs.pop()!, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
   return (prefix = defaultPrefix) => {
@@ -190,7 +190,7 @@ export function useSharedTsSession(defaultPrefix: string): {
     session?.close();
     session = undefined;
     while (dirs.length > 0) {
-      rmSync(dirs.pop()!, { recursive: true, force: true });
+      rmSync(dirs.pop()!, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
   return {

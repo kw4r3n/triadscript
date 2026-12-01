@@ -2746,12 +2746,15 @@ int32_t h18_call_pthread(int32_t (*cb)(int32_t), int32_t x) {
   if (pthread_create(&t, NULL, th_call, &a) == 0) pthread_join(t, NULL);
   return a.ret;
 }
+static void *volatile g_stack_sink = NULL;
 static void *th_small(void *p) {
   void (*cb)(void) = (void (*)(void))p;
-  volatile char pad[52 * 1024];
-  pad[0] = 1; pad[sizeof(pad) - 1] = 2;
-  (void)pad;
+  char pad[52 * 1024];
+  pad[0] = 1;
+  pad[sizeof(pad) - 1] = 2;
+  g_stack_sink = pad;
   cb();
+  g_stack_sink = NULL;
   return NULL;
 }
 void h18_run_small_stack(void (*cb)(void)) {

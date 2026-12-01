@@ -655,17 +655,28 @@ export async function main(host: HostCaps): Promise<number> {
     return 1;
   }
 
-  let initialBytes = 0n;
-  for (let i = 0; i < 200; i += 1) {
-    const stRes = std.fs.stat(outPath);
-    if (stRes.kind === "ok" && stRes.value.size >= 512n) {
-      initialBytes = stRes.value.size;
-      break;
+  let sawInitialChunk = false;
+  for (let i = 0; i < 400; i += 1) {
+    const rawRes = std.fs.readBytes(outPath);
+    if (rawRes.kind === "ok" && rawRes.value.byteLength >= 8) {
+      const bytes = rawRes.value;
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const limit = bytes.byteLength - (bytes.byteLength % 8);
+      for (let off = 0; off < limit; off += 8) {
+        const l = view.getFloat32(off, true);
+        if (Math.abs(l - 0.25) < 1e-4) {
+          sawInitialChunk = true;
+          break;
+        }
+      }
+      if (sawInitialChunk) {
+        break;
+      }
     }
     await std.clock.sleep(10);
   }
-  if (initialBytes < 512n) {
-    std.log.error("disk output did not grow initially");
+  if (!sawInitialChunk) {
+    std.log.error("disk output did not reflect initial amplitude (0.25)");
     return 1;
   }
 
