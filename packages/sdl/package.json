@@ -1,6 +1,6 @@
 {
   "name": "@kw4r3n/triad-sdl",
-  "version": "0.20261201.4",
+  "version": "0.20261202.1",
   "type": "module",
   "engines": {
     "node": ">=24"
