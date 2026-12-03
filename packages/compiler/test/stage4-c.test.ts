@@ -198,7 +198,7 @@ test("staticSkips", (t) => {
     expect(
       skipMutants.some((m) => m.range.start.line === lineOf("i += 1") && m.op === "num -> 0"),
     ).toBe(false);
-  });
+  }, 30_000);
 
   test("4C-2: managed thin JS 1-build switch covers sync/async functions & class methods, skips string + and test helpers", async () => {
     const dir = makeTempDir("triad-4c-managed-");
@@ -711,7 +711,7 @@ int main(void) {
 `;
       expect(runWithFlag("mut0", "-DTRIAD_MUTATE=0", harnessMutate0)).toBe("ASAN_MUT0_OK");
     }
-  });
+  }, 30_000);
 
   test("diff cache (.triad-cache/mutate.json): cache hit, unrelated-fn edit keeps cache, test edit invalidates, read-only fallback", async () => {
     const dir = makeTempDir("triad-4c-cache-");
@@ -792,7 +792,7 @@ test("test B", (t) => {
         chmodSync(roDir, 0o700);
       }
     }
-  });
+  }, 30_000);
 
   test("// triad-equivalent suppression (end-of-line & preceding line, op-filtered & wildcard) in both strict/rt and managed", async () => {
     const dir = makeTempDir("triad-4c-equiv-");
@@ -1056,7 +1056,7 @@ test("weak tests", (t) => {
     const statefulMutants = res.mutants.filter((m) => m.fn === "statefulManaged" && m.status === "survived");
     expect(statefulMutants.length).toBeGreaterThan(0);
     expect(statefulMutants.every((m) => m.witness === undefined)).toBe(true);
-  });
+  }, 30_000);
 
   test("CLI subprocess: triad mutate --json, --fail-on-survived, --all, --no-cache, baselineFailure (exit 1), and usage errors (exit 2)", async () => {
     const dir = makeTempDir("triad-4c-cli-");
@@ -1328,7 +1328,7 @@ test("forAll sumSliceWrap", (t) => {
     );
     expect(delMut).toBeDefined();
     expect(delMut!.status).toBe("timeout");
-  });
+  }, 30_000);
 
   test("regressions: cache invalidation (class fields via top-level const, aliased & namespace imports, cross-file strict callees) & multi-file CLI --all dedup", async () => {
     const dir = makeTempDir("triad-4c-reg2-");

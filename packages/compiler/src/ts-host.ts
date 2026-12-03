@@ -1547,6 +1547,22 @@ export function createTsSession(cwd?: string): TsHostSession {
       }
     }
 
+    if (isWin && openedRealProjects.size > 0 && (createdFiles.length > 0 || deletedFiles.length > 0)) {
+      invalidateCurrentSnapshotHosts();
+      snap?.dispose();
+      snap = undefined;
+      api.close();
+      api = undefined;
+      apiHasFs = false;
+      openedRealProjects.clear();
+      excludedFromRealProject.clear();
+      virtualByDir.clear();
+      virtualFiles.clear();
+      recentConfigs.length = 0;
+      corePathCache.clear();
+      return;
+    }
+
     const virtualFsUpdates = new Map<string, string | undefined>();
     const nextVirtualEntries = new Map<
       string,
