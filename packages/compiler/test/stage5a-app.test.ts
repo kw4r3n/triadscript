@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   cpSync,
   existsSync,
@@ -6,6 +6,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  rmSync,
   statSync,
   symlinkSync,
   utimesSync,
@@ -45,9 +46,11 @@ const checkFile: typeof rawCheckFile = (file, opts) =>
 function runSubprocessCli(
   argv: readonly string[],
   cwd: string,
+  env?: NodeJS.ProcessEnv,
 ): { readonly status: number; readonly stdout: string; readonly stderr: string } {
   const res = spawnSync(process.execPath, [CLI_PATH, ...argv], {
     cwd,
+    env: env ? { ...process.env, ...env } : process.env,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -56,6 +59,19 @@ function runSubprocessCli(
     stdout: res.stdout ?? "",
     stderr: res.stderr ?? "",
   };
+}
+
+function findCFfiTestToolchain(): { cc: string; ar: string } | undefined {
+  const pkg = spawnSync("pkg-config", ["--version"], { stdio: "ignore" });
+  if (pkg.status !== 0) return undefined;
+  const cc = process.env.CC || (process.platform === "win32" ? "clang" : "cc");
+  if (spawnSync(cc, ["--version"], { stdio: "ignore" }).status !== 0) return undefined;
+  for (const ar of ["ar", "llvm-ar"]) {
+    if (spawnSync(ar, ["--version"], { stdio: "ignore" }).status === 0) {
+      return { cc, ar };
+    }
+  }
+  return undefined;
 }
 
 describe("Stage 5A Slice 5A-2b: @kw4r3n/triad-std resolution, standalone types:[], Json move, and capability invariants", () => {
@@ -1160,4 +1176,133 @@ process.stdout.write(JSON.stringify({ code, stdout, stderr, loaded: [...loaded] 
     expect(existsSync(staleTmp)).toBe(false);
     expect(existsSync(recentTmp)).toBe(true);
   }, 60_000);
+
+  test.skipIf(!findCFfiTestToolchain())(
+    "Step 2: triad run cache invalidates on C FFI header edit, static library rebuild, and PKG_CONFIG_PATH switch",
+    () => {
+      const tc = findCFfiTestToolchain()!;
+      const workDir = makeTempDir("triad-run-cffi-cache-");
+      writeStrictConfig(workDir, {
+        paths: {
+          "@kw4r3n/triad-core": [BUNDLED_CORE_ENTRY],
+          "@kw4r3n/triad-std": [BUNDLED_STD_ENTRY],
+          "@kw4r3n/triad-std/node": [BUNDLED_STD_NODE_TYPES],
+        },
+      });
+
+      const buildShimPkg = (pkgDir: string, bias: number, fnVal: number): void => {
+        mkdirSync(pkgDir, { recursive: true });
+        const normDir = pkgDir.replace(/\\/g, "/");
+        writeFileSync(
+          join(pkgDir, "runcacheshim.h"),
+          `#ifndef RUN_CACHE_SHIM_H\n#define RUN_CACHE_SHIM_H\n#include <stdint.h>\n#define SHIM_BIAS ${bias}\nint32_t rc_shim_val(void);\n#endif\n`,
+          "utf8",
+        );
+        const cFile = join(pkgDir, "runcacheshim.c");
+        const objFile = join(pkgDir, "runcacheshim.o");
+        const libFile = join(pkgDir, "libruncacheshim.a");
+        writeFileSync(
+          cFile,
+          `#include "runcacheshim.h"\nint32_t rc_shim_val(void) { return ${fnVal}; }\n`,
+          "utf8",
+        );
+        execFileSync(tc.cc, ["-c", "-O2", "-fPIC", cFile, "-o", objFile], { stdio: "pipe" });
+        rmSync(libFile, { force: true });
+        execFileSync(tc.ar, ["rcs", libFile, objFile], { stdio: "pipe" });
+        writeFileSync(
+          join(pkgDir, "runcacheshim.pc"),
+          `Name: runcacheshim\nDescription: test\nVersion: 1.0.0\nCflags: -I${normDir}\nLibs: -L${normDir} -lruncacheshim\n`,
+          "utf8",
+        );
+      };
+
+      const pc1 = join(workDir, "pc1");
+      const pc2 = join(workDir, "pc2");
+      buildShimPkg(pc1, 10, 101);
+      buildShimPkg(pc2, 3, 300);
+
+      writeFileSync(
+        join(workDir, "shim.c.d.ts"),
+        `declare module "c:runcacheshim:runcacheshim.h" {
+  import type { Ffi, i32 } from "@kw4r3n/triad-core";
+  export const SHIM_BIAS: i32;
+  export function rc_shim_val(ffi: Ffi): i32;
+}
+`,
+        "utf8",
+      );
+      const appFile = join(workDir, "app.ts");
+      writeFileSync(
+        appFile,
+        `import { i32, type Ffi, type HostCaps, type i32 as I32 } from "@kw4r3n/triad-core";
+import { createNodeStd } from "@kw4r3n/triad-std/node";
+import { SHIM_BIAS, rc_shim_val } from "c:runcacheshim:runcacheshim.h";
+
+function readCombined(ffi: Ffi): I32 {
+  "use owned";
+  "use unsafe";
+  return rc_shim_val(ffi) + SHIM_BIAS;
+}
+
+export function main(host: HostCaps): number {
+  const std = createNodeStd(host);
+  if (host.ffi === undefined) return 1;
+  const v = readCombined(host.ffi);
+  std.log.info(\`val=\${v}\`);
+  return 0;
+}
+`,
+        "utf8",
+      );
+
+      // 1. Cold run with pc1 -> 101 + 10 = 111
+      const r1 = runSubprocessCli(["run", "--json", appFile], workDir, { PKG_CONFIG_PATH: pc1 });
+      expect(r1.status, `${r1.stdout}\n${r1.stderr}`).toBe(0);
+      expect((JSON.parse(r1.stdout.trim()) as { stdout: string }).stdout.trim()).toBe("val=111");
+
+      // 2. Warm hit with pc1 preserves cached app.js inode/mtime
+      const runCacheDir = join(workDir, ".triad-cache", "run");
+      const hashes1 = readdirSync(runCacheDir).filter((d) => !d.startsWith("."));
+      expect(hashes1).toHaveLength(1);
+      const appJs1 = join(runCacheDir, hashes1[0]!, "app.js");
+      const st1 = lstatSync(appJs1);
+      const r1Warm = runSubprocessCli(["run", "--json", appFile], workDir, { PKG_CONFIG_PATH: pc1 });
+      expect(r1Warm.status, r1Warm.stderr).toBe(0);
+      expect(lstatSync(appJs1).mtimeMs).toBe(st1.mtimeMs);
+
+      // 3. Edit ONLY pc1/runcacheshim.h -> cache invalidates -> 101 + 20 = 121
+      writeFileSync(
+        join(pc1, "runcacheshim.h"),
+        `#ifndef RUN_CACHE_SHIM_H\n#define RUN_CACHE_SHIM_H\n#include <stdint.h>\n#define SHIM_BIAS 20\nint32_t rc_shim_val(void);\n#endif\n`,
+        "utf8",
+      );
+      const r2 = runSubprocessCli(["run", "--json", appFile], workDir, { PKG_CONFIG_PATH: pc1 });
+      expect(r2.status, r2.stderr).toBe(0);
+      expect((JSON.parse(r2.stdout.trim()) as { stdout: string }).stdout.trim()).toBe("val=121");
+
+      // 4. Rebuild ONLY pc1/libruncacheshim.a (without touching header/.ts/.c.d.ts) -> cache invalidates -> 200 + 20 = 220
+      const cFile1 = join(pc1, "runcacheshim.c");
+      const objFile1 = join(pc1, "runcacheshim.o");
+      const libFile1 = join(pc1, "libruncacheshim.a");
+      writeFileSync(
+        cFile1,
+        `#include "runcacheshim.h"\nint32_t rc_shim_val(void) { return 200; }\n`,
+        "utf8",
+      );
+      execFileSync(tc.cc, ["-c", "-O2", "-fPIC", cFile1, "-o", objFile1], { stdio: "pipe" });
+      rmSync(libFile1, { force: true });
+      execFileSync(tc.ar, ["rcs", libFile1, objFile1], { stdio: "pipe" });
+      const futureTime = new Date(Date.now() + 2_000);
+      utimesSync(libFile1, futureTime, futureTime);
+      const r3 = runSubprocessCli(["run", "--json", appFile], workDir, { PKG_CONFIG_PATH: pc1 });
+      expect(r3.status, r3.stderr).toBe(0);
+      expect((JSON.parse(r3.stdout.trim()) as { stdout: string }).stdout.trim()).toBe("val=220");
+
+      // 5. Switch PKG_CONFIG_PATH to pc2 -> cache invalidates -> 300 + 3 = 303
+      const r4 = runSubprocessCli(["run", "--json", appFile], workDir, { PKG_CONFIG_PATH: pc2 });
+      expect(r4.status, r4.stderr).toBe(0);
+      expect((JSON.parse(r4.stdout.trim()) as { stdout: string }).stdout.trim()).toBe("val=303");
+    },
+    60_000,
+  );
 });

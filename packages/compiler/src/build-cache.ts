@@ -206,17 +206,22 @@ export function touchCacheEntry(filePath: string): void {
 export function pruneCacheDir(
   dir: string,
   keepName: string,
-  opts?: { readonly maxEntries?: number; readonly maxAgeMs?: number },
+  opts?: {
+    readonly maxEntries?: number;
+    readonly maxAgeMs?: number;
+    readonly includeDirs?: boolean;
+  },
 ): void {
   const maxEntries = opts?.maxEntries ?? DEFAULT_PRUNE_MAX_ENTRIES;
   const maxAgeMs = opts?.maxAgeMs ?? DEFAULT_PRUNE_MAX_AGE_MS;
+  const includeDirs = opts?.includeDirs ?? false;
   try {
     const now = Date.now();
     const names = readdirSync(dir);
     if (names.length <= maxEntries) return;
     const cutoff = now - maxAgeMs;
     const recentTmpCutoff = now - 60_000;
-    const survivors: { readonly path: string; readonly mtimeMs: number }[] = [];
+    const survivors: { readonly path: string; readonly mtimeMs: number; readonly isDir: boolean }[] = [];
     let fixedCount = 0;
     for (const name of names) {
       if (name === keepName) {
@@ -226,18 +231,24 @@ export function pruneCacheDir(
       const p = join(dir, name);
       try {
         const st = lstatSync(p);
-        if (!st.isFile()) {
+        const isDir = st.isDirectory();
+        if (!st.isFile() && !(includeDirs && isDir)) {
           fixedCount++;
           continue;
         }
-        if ((name.includes(".tmp.") || name.endsWith(".tmp")) && st.mtimeMs >= recentTmpCutoff) {
+        const isTmp =
+          name.includes(".tmp.") ||
+          name.endsWith(".tmp") ||
+          name.startsWith(".tmp-") ||
+          name.startsWith(".stale-");
+        if (isTmp && st.mtimeMs >= recentTmpCutoff) {
           fixedCount++;
           continue;
         }
         if (st.mtimeMs < cutoff) {
-          rmSync(p, { force: true });
+          rmSync(p, isDir ? { recursive: true, force: true } : { force: true });
         } else {
-          survivors.push({ path: p, mtimeMs: st.mtimeMs });
+          survivors.push({ path: p, mtimeMs: st.mtimeMs, isDir });
         }
       } catch {
         // Entry disappeared concurrently.
@@ -247,8 +258,9 @@ export function pruneCacheDir(
     if (excess > 0) {
       survivors.sort((a, b) => a.mtimeMs - b.mtimeMs);
       for (let i = 0; i < excess && i < survivors.length; i++) {
+        const target = survivors[i]!;
         try {
-          rmSync(survivors[i]!.path, { force: true });
+          rmSync(target.path, target.isDir ? { recursive: true, force: true } : { force: true });
         } catch {
           // Entry disappeared concurrently.
         }
@@ -753,4 +765,152 @@ export function fingerprintCIncludes(cSource: string, cflags: readonly string[])
     }
   }
   return count > 0 ? hash.digest("hex") : "";
+}
+
+const DIRECT_LIB_EXT_RE = /\.(?:a|lib|so(?:\.\d+)*|dylib|dll\.a)$/i;
+const SAFE_PKG_NAME_RE = /^[A-Za-z0-9_][A-Za-z0-9._+-]*$/;
+
+function isSafeRunPkgName(pkg: string): boolean {
+  return SAFE_PKG_NAME_RE.test(pkg) && !pkg.endsWith(".pc") && !pkg.includes("..");
+}
+
+function isSafeRunCHeader(header: string): boolean {
+  return (
+    header.length > 0 &&
+    !/[\s\x00-\x1f\x7f:<>"\\]/.test(header) &&
+    !header.startsWith("/") &&
+    !header.split("/").some((seg) => seg === "" || seg === "." || seg === "..")
+  );
+}
+
+/**
+ * Fingerprints static/shared library files referenced via `-L`/`-l` or direct archive/library paths
+ * in `ldflags` by `(canonicalPath, size, mtimeMs)` so local C library rebuilds invalidate run caches.
+ */
+export function fingerprintCLibs(ldflags: readonly string[]): string {
+  const libDirs: string[] = [];
+  const libNames: string[] = [];
+  const directFiles: string[] = [];
+  for (let i = 0; i < ldflags.length; i++) {
+    const f = ldflags[i]!;
+    if (f === "-L") {
+      const next = ldflags[++i];
+      if (next) libDirs.push(resolve(next));
+    } else if (f.startsWith("-L") && f.length > 2) {
+      libDirs.push(resolve(f.slice(2)));
+    } else if (f === "-l") {
+      const next = ldflags[++i];
+      if (next) libNames.push(next);
+    } else if (f.startsWith("-l") && f.length > 2) {
+      libNames.push(f.slice(2));
+    } else if (f === "-F" || f === "-Xlinker" || f === "-framework" || f === "-weak_framework") {
+      i++;
+    } else if (!f.startsWith("-") && DIRECT_LIB_EXT_RE.test(f)) {
+      directFiles.push(resolve(f));
+    }
+  }
+  if (directFiles.length === 0 && (libNames.length === 0 || libDirs.length === 0)) return "";
+
+  const hash = createHash("sha256");
+  const seen = new Set<string>();
+  let recorded = 0;
+
+  for (const file of directFiles) {
+    try {
+      const st = statSync(file);
+      if (st.isFile()) {
+        const real = safeRealpath(file);
+        if (!seen.has(real)) {
+          seen.add(real);
+          hash.update(`lib\0${real}\0${st.size}\0${st.mtimeMs}\0`);
+          recorded++;
+        }
+        continue;
+      }
+    } catch {
+      // fall through to missing marker
+    }
+    hash.update(`missing\0${file}\0`);
+    recorded++;
+  }
+
+  for (const name of libNames) {
+    const cands = name.startsWith(":")
+      ? [name.slice(1)]
+      : [`lib${name}.a`, `lib${name}.so`, `lib${name}.dylib`, `lib${name}.dll.a`, `${name}.lib`];
+    for (const dir of libDirs) {
+      for (const candName of cands) {
+        const cand = join(dir, candName);
+        try {
+          const st = statSync(cand);
+          if (!st.isFile()) continue;
+          const real = safeRealpath(cand);
+          if (seen.has(real)) continue;
+          seen.add(real);
+          hash.update(`lib\0${real}\0${st.size}\0${st.mtimeMs}\0`);
+          recorded++;
+        } catch {
+          // ignore non-existent candidate
+        }
+      }
+    }
+  }
+  return recorded > 0 ? hash.digest("hex") : "";
+}
+
+/**
+ * Computes a combined fingerprint for `c:<pkg>:<header>` FFI specs by querying `pkg-config`
+ * `--cflags`/`--libs` and fingerprinting transitive included C headers and linked libraries.
+ */
+export function fingerprintCFfiSpecs(
+  specs: readonly { readonly pkg: string; readonly header: string }[],
+): string {
+  if (specs.length === 0) return "";
+  const pkgs = new Set<string>();
+  const headers = new Set<string>();
+  for (const s of specs) {
+    if (isSafeRunPkgName(s.pkg)) pkgs.add(s.pkg);
+    if (isSafeRunCHeader(s.header)) headers.add(s.header);
+  }
+  if (pkgs.size === 0) return "";
+
+  const sortedPkgs = [...pkgs].sort();
+  const sortedHeaders = [...headers].sort();
+  const hash = createHash("sha256");
+  const allCflags: string[] = [];
+  const allLdflags: string[] = [];
+
+  for (const pkg of sortedPkgs) {
+    hash.update(`pkg\0${pkg}\0`);
+    let cflagsRaw = "";
+    try {
+      cflagsRaw = execFileSync("pkg-config", ["--cflags", pkg], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout: 10_000,
+      }).trim();
+      allCflags.push(...splitShellFlags(cflagsRaw));
+      hash.update(`cf\0${cflagsRaw}\0`);
+    } catch {
+      hash.update("cf\0ERR\0");
+    }
+    let ldflagsRaw = "";
+    try {
+      ldflagsRaw = execFileSync("pkg-config", ["--libs", pkg], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout: 10_000,
+      }).trim();
+      allLdflags.push(...splitShellFlags(ldflagsRaw));
+      hash.update(`lf\0${ldflagsRaw}\0`);
+    } catch {
+      hash.update("lf\0ERR\0");
+    }
+  }
+
+  const syntheticC = sortedHeaders.map((h) => `#include <${h}>`).join("\n");
+  const incFp = syntheticC.length > 0 ? fingerprintCIncludes(syntheticC, allCflags) : "";
+  const libsFp = fingerprintCLibs(allLdflags);
+  hash.update(`inc\0${incFp}\0libs\0${libsFp}\0`);
+  return hash.digest("hex");
 }

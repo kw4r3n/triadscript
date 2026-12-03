@@ -34,6 +34,7 @@ import {
 } from "@kw4r3n/triad-core/internal";
 import {
   fingerprintCIncludes,
+  fingerprintCLibs,
   mergeWriteJsonCacheAtomic,
   pruneCacheDir,
   readJsonCache,
@@ -2304,4 +2305,74 @@ export async function runHost(spawn: Spawn): Promise<number> {
     expect(br.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
     expect(readFileSync(join(outBrowser, "app.js"), "utf8")).not.toContain("@kw4r3n/triad-inner-test");
   }, 30_000);
+
+  test("Step 2: pruneCacheDir({ includeDirs: true }) prunes stale/excess dirs while protecting keepName, recent tmp/stale dirs, and symlinks; fingerprintCLibs tracks library changes", () => {
+    const dir = makeTempDir();
+
+    // 1. Default pruneCacheDir preserves directories
+    const defaultDir = join(dir, "default-prune");
+    mkdirSync(join(defaultDir, "dir-old"), { recursive: true });
+    mkdirSync(join(defaultDir, "dir-keep"), { recursive: true });
+    const oldDate = new Date(Date.now() - 20_000);
+    utimesSync(join(defaultDir, "dir-old"), oldDate, oldDate);
+    pruneCacheDir(defaultDir, "dir-keep", { maxEntries: 1, maxAgeMs: 5_000 });
+    expect(existsSync(join(defaultDir, "dir-old"))).toBe(true);
+
+    // 2. includeDirs: true prunes stale + excess dirs, protects keepName, recent .tmp-/.stale-, and symlinks
+    const runDir = join(dir, "run-prune");
+    const keepDir = join(runDir, "keep_hash");
+    const staleDir = join(runDir, "stale_hash");
+    const oldSurv1 = join(runDir, "old_surv_1");
+    const oldSurv2 = join(runDir, "old_surv_2");
+    const recentTmp = join(runDir, ".tmp-inflight");
+    const recentStale = join(runDir, ".stale-inflight");
+    const symTarget = join(dir, "external-target");
+    const symLink = join(runDir, "link_entry");
+    for (const d of [keepDir, staleDir, oldSurv1, oldSurv2, recentTmp, recentStale, symTarget]) {
+      mkdirSync(d, { recursive: true });
+    }
+    writeFileSync(join(staleDir, "app.js"), "stale\n");
+    if (process.platform !== "win32") {
+      symlinkSync(symTarget, symLink);
+    }
+    const now = Date.now();
+    utimesSync(keepDir, new Date(now - 50_000), new Date(now - 50_000));
+    utimesSync(staleDir, new Date(now - 20_000), new Date(now - 20_000));
+    utimesSync(oldSurv1, new Date(now - 3_000), new Date(now - 3_000));
+    utimesSync(oldSurv2, new Date(now - 1_000), new Date(now - 1_000));
+
+    pruneCacheDir(runDir, "keep_hash", {
+      maxEntries: 5,
+      maxAgeMs: 10_000,
+      includeDirs: true,
+    });
+    expect(existsSync(keepDir)).toBe(true);
+    expect(existsSync(staleDir)).toBe(false);
+    expect(existsSync(recentTmp)).toBe(true);
+    expect(existsSync(recentStale)).toBe(true);
+    expect(existsSync(oldSurv1)).toBe(false);
+    expect(existsSync(oldSurv2)).toBe(true);
+    if (process.platform !== "win32") {
+      expect(existsSync(symTarget)).toBe(true);
+    }
+
+    // 3. fingerprintCLibs detects -L/-l and direct .a library edits
+    const libDir = join(dir, "libs");
+    mkdirSync(libDir, { recursive: true });
+    const libA = join(libDir, "libdemo.a");
+    const directA = join(libDir, "direct.a");
+    writeFileSync(libA, "archive-v1");
+    writeFileSync(directA, "direct-v1");
+    const fp1 = fingerprintCLibs(["-L", libDir, "-ldemo", directA]);
+    expect(fp1).not.toBe("");
+
+    writeFileSync(libA, "archive-v2-longer");
+    const fp2 = fingerprintCLibs([`-L${libDir}`, "-ldemo", directA]);
+    expect(fp2).not.toBe("");
+    expect(fp2).not.toBe(fp1);
+
+    writeFileSync(directA, "direct-v2-longer");
+    const fp3 = fingerprintCLibs([`-L${libDir}`, "-ldemo", directA]);
+    expect(fp3).not.toBe(fp2);
+  });
 });

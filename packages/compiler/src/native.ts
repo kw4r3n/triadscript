@@ -14,6 +14,7 @@ import {
   ensurePrivateCacheDirWith,
   errorDetail,
   fingerprintCIncludes,
+  fingerprintCLibs,
   getToolVersionFingerprint,
   installTempFileAtomic,
   pruneCacheDir,
@@ -423,6 +424,7 @@ function computeCacheHash(
 ): string {
   const ccVer = getToolVersionFingerprint(tc.cc, tc.ccArgs);
   const hdrFp = fingerprintCIncludes(cSource, [...cflags, `-I${tc.inc}`]);
+  const libsFp = fingerprintCLibs(ldflags);
   return hashCacheKey([
     tc.cc,
     tc.ccArgs.join("\0"),
@@ -432,6 +434,7 @@ function computeCacheHash(
     cflags.join("\0"),
     ldflags.join("\0"),
     hdrFp,
+    libsFp,
     tc.platform,
     process.arch,
     process.version,

@@ -1,7 +1,7 @@
 # TriadScript 改善計画（Post-Stage 5 / Phase 3）
 
 作成日: 2026-12-03  
-ステータス: **Step 1 完了（Step 2〜6 未着手）**  
+ステータス: **Step 2 完了（Step 3〜6 未着手）**  
 親ドキュメント: [DESIGN-v0.md](DESIGN-v0.md) / [REFACTOR-PLAN.md](REFACTOR-PLAN.md) / [AUDIT-AND-PERF-PLAN.md](AUDIT-AND-PERF-PLAN.md) / [REALWORLD-REPORT-MICRODAW.md](REALWORLD-REPORT-MICRODAW.md) / [AGENTS.md](../AGENTS.md)
 
 ---
@@ -20,7 +20,7 @@ Stage 4.5 のリファクタリング、Ponytail 監査＆高速化（Phase 1–
 | Step | 内容 | 主な対象 | ステータス |
 | --- | --- | --- | --- |
 | **Step 1** | **SMT 証明器（`prove`）の実用性向上**（1-A: 引数のフィールド単位フレーム条件／部分 havoc、1-B: ループ `break` 時の脱出状態合流による不変条件保持） | `prove-loop.ts`, `prove-smt.ts`, `prove.ts`, `stage4-b.test.ts` | **完了** |
-| **Step 2** | **`triad run` キャッシュの正確性向上と重複整理**（C FFI 環境変数・C ヘッダ変更のキー反映、`pruneRunCacheDir` と `build-cache.ts` `pruneCacheDir` 統合） | `cli.ts`, `build-cache.ts`, `cli.test.ts` | 未着手 |
+| **Step 2** | **`triad run` キャッシュの正確性向上と重複整理**（C FFI 環境変数・C ヘッダ／ライブラリ変更のキー反映、`native.ts` ライブラリ指紋追加、`pruneRunCacheDir` と `build-cache.ts` `pruneCacheDir` 統合） | `cli.ts`, `build-cache.ts`, `native.ts`, `stage5a-app.test.ts`, `review-runtime-build.test.ts` | **完了** |
 | **Step 3** | **CI・リリース品質ゲートの強化**（Windows CI のホワイトリスト脱却と網羅拡大、Linux CI の SDL3 / Browser E2E 検証、`publish.yml` のテストゲート追加） | `.github/workflows/ci.yml`, `.github/workflows/publish.yml` | 未着手 |
 | **Step 4** | **DX・外部導入の摩擦低減**（Browser ビルド向け COOP/COEP プレビューコマンド `triad preview`、`triad init` テンプレートの `src/**` 対応と既存 `package.json` 案内改善） | `cli.ts`, `cli.test.ts`, `README.md`, `README.ja.md` | 未着手 |
 | **Step 5** | **`@kw4r3n/triad-sdl` / `@kw4r3n/triad-display` デスクトップ UI 基本機能拡張**（`SDL_WINDOW_RESIZABLE` + `resize` イベント、クリップボード、`textInput` 等） | `packages/sdl/`, `packages/display/`, `stage5b2-*.test.ts` | 未着手 |
@@ -57,11 +57,17 @@ Stage 4.5 のリファクタリング、Ponytail 監査＆高速化（Phase 1–
 ## Step 2: `triad run` キャッシュの正確性向上と重複整理
 
 - **課題**:
-  1. `cli.ts` の `computeRunCacheKey` が `.c.d.ts` 本体はハッシュするものの、`CC` / `PKG_CONFIG_PATH` / `TRIAD_C_FLAGS` / `TRIAD_C_LDFLAGS` / `TRIAD_WASM_CC` 等のツールチェーン環境変数や、C FFI が `#include` する外部 `.h`／ローカル静的ライブラリの変更を含めていない。
-  2. `cli.ts` の `pruneRunCacheDir` が `build-cache.ts` の `pruneCacheDir` と重複しており、`shortcut:` コメント通り未統合のまま残っている。
-- **方針**:
-  - `.c.d.ts` を検出した `run` キャッシュキーに、関連環境変数と `build-cache.ts` の C ヘッダ stat フィンガープリントを含める。
-  - `build-cache.ts` の `pruneCacheDir` に `includeDirs` オプションを追加し、`cli.ts` の `pruneRunCacheDir` を統合する。
+  1. `cli.ts` の `computeRunCacheKey` が `.c.d.ts` 本体はハッシュするものの、`CC` / `PKG_CONFIG_PATH` / `TRIAD_NODE_INCLUDE_DIR` / `TRIAD_DLLTOOL` / `TRIAD_WASM_CC` / `TRIAD_WASM_LD` 等のツールチェーン環境変数や、C FFI が `#include` する外部 `.h`／ローカル静的・共有ライブラリの変更を含めていない。
+  2. `native.ts` の `computeCacheHash` も `fingerprintCIncludes` のみをハッシュしており、リンクする静的・共有ライブラリ（`.a`/`.so`/`.dylib`/`.lib`）の再ビルドで古い `.node` キャッシュにヒットしていた。
+  3. `cli.ts` の `pruneRunCacheDir` が `build-cache.ts` の `pruneCacheDir` と重複しており、`shortcut:` コメント通り未統合のまま残っている。
+- **実施内容**:
+  - `build-cache.ts` の `pruneCacheDir` に `includeDirs?: boolean` オプション（`.tmp-`/`.stale-` 保護および `lstatSync` によるシンボリックリンク非削除維持）を追加し、`cli.ts` の `pruneRunCacheDir` を統合削除した。
+  - `build-cache.ts` に `fingerprintCLibs` と `fingerprintCFfiSpecs` を追加し、`cli.ts` の `computeRunCacheKey`（`RUN_CACHE_VERSION = "triad-run-v3"`）へバックエンド別ツールチェーン環境変数および C FFI スペック指紋（`c:` 検出時のみ）を組み込んだ。通常のウォームヒット経路で重いモジュールや外部プロセスを起動しない構造も維持した。
+  - `native.ts` の `computeCacheHash` へ `fingerprintCLibs(ldflags)` を組み込み、リンク先ライブラリの更新で `.node` キャッシュも確実に無効化されるようにした。
+- **検証済み範囲**:
+  - `pnpm run typecheck`・`pnpm run typecheck:sample`: 0 エラー
+  - `stage5a-app.test.ts`（C FFI `.h` 編集・`.a` 再ビルド・`PKG_CONFIG_PATH` 切替時の `triad run` キャッシュ無効化テスト含む）・`cli.test.ts`・`review-runtime-build.test.ts`（`pruneCacheDir({ includeDirs: true })`・`fingerprintCLibs` テスト含む）・`boost-regressions.test.ts`・`emit-c-wasm.test.ts`: 64/64 パス
+  - `pnpm test`: 50/50 files・532/532 tests 全件パス
 
 ---
 

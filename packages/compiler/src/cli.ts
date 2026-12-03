@@ -4,7 +4,6 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync,
-  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -19,8 +18,9 @@ import { basename, dirname, extname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import {
-  DEFAULT_PRUNE_MAX_AGE_MS,
   NativeBuildError,
+  fingerprintCFfiSpecs,
+  pruneCacheDir,
   safeRealpath,
   touchCacheEntry,
 } from "./build-cache.ts";
@@ -32,7 +32,7 @@ import type { TsHostSession } from "./ts-host.ts";
 
 const CLI_NAME = "triad";
 const USAGE = `usage: ${CLI_NAME} <init|check|test|build|run|prove|mutate|query|explain|mcp> [--version|-V] [--json] [--fix] [--all] [--filter=<pat>] [--backend=c|wasm|both] [--target=node|browser] [--mode=lib|app] [--release] [--strict] [--no-cache] [--fail-on-survived] [--timeout=<ms>] [--mcp] [--force] [-o <dir>] <file...|code...|dir> [-- app-args...]`;
-const RUN_CACHE_VERSION = "triad-run-v2";
+const RUN_CACHE_VERSION = "triad-run-v3";
 const RUN_CACHE_MAX_ENTRIES = 64;
 let runTmpSeq = 0;
 
@@ -336,6 +336,8 @@ const JS_TS_SCAN_EXTS = new Set([".ts", ".mts", ".cts", ".js", ".mjs", ".cjs"]);
 
 const MODULE_SPEC_RE =
   /(?:^|[^\w$])(?:(?:import|export)\b[^"'`;=]*?\bfrom\s*|import\s+)["']([^"'`]+)["']|\bimport\s*\(\s*["']([^"'`]+)["']\s*\)/g;
+const C_DECL_MOD_RE = /\bdeclare\s+module\s+["'](c:[^"'\s]+)["']/g;
+const C_SPEC_RE = /^c:([^:]+):(.+)$/;
 
 function findNearestTsconfigPath(startDir: string, rp: (p: string) => string): string | undefined {
   let cur = rp(startDir);
@@ -413,7 +415,13 @@ async function computeRunCacheKey(params: {
 
   const fileContents = new Map<string, Buffer | null>();
   const scannedCDeclDirs = new Set<string>();
+  const cSpecMap = new Map<string, { readonly pkg: string; readonly header: string }>();
   const queue: { readonly realPath: string; readonly scanCDecls: boolean }[] = [];
+
+  const addCSpec = (spec: string): void => {
+    const m = C_SPEC_RE.exec(spec);
+    if (m) cSpecMap.set(spec, { pkg: m[1]!, header: m[2]! });
+  };
 
   const scanDirCDecls = (dir: string): void => {
     if (scannedCDeclDirs.has(dir)) return;
@@ -440,6 +448,14 @@ async function computeRunCacheKey(params: {
       buf = null;
     }
     fileContents.set(real, buf);
+    if (buf !== null && real.toLowerCase().endsWith(".c.d.ts")) {
+      const declText = buf.toString("utf8");
+      C_DECL_MOD_RE.lastIndex = 0;
+      let dm: RegExpExecArray | null;
+      while ((dm = C_DECL_MOD_RE.exec(declText)) !== null) {
+        if (dm[1]) addCSpec(dm[1]);
+      }
+    }
     if (buf !== null && scanImports && JS_TS_SCAN_EXTS.has(extname(real).toLowerCase())) {
       queue.push({ realPath: real, scanCDecls });
     }
@@ -524,6 +540,8 @@ async function computeRunCacheKey(params: {
         if (runtimePath) addFile(runtimePath, true, false);
         const typesPath = resolveExternalPackageEntry(spec, curDir, "types");
         if (typesPath) addFile(typesPath, true, false);
+      } else if (spec.startsWith("c:")) {
+        addCSpec(spec);
       }
     }
   }
@@ -531,6 +549,24 @@ async function computeRunCacheKey(params: {
   const hash = createHash("sha256");
   hash.update(`${RUN_CACHE_VERSION}\0${process.platform}\0${process.arch}\0${process.version}\0`);
   hash.update(`${backend}\0${release ? "1" : "0"}\0${strict ? "1" : "0"}\0${entryReal}\0`);
+
+  const envVars =
+    backend === "c"
+      ? [
+          "CC",
+          "TRIAD_NODE_INCLUDE_DIR",
+          "TRIAD_DLLTOOL",
+          "PKG_CONFIG_PATH",
+          "PKG_CONFIG_LIBDIR",
+          "PKG_CONFIG_SYSROOT_DIR",
+        ]
+      : ["TRIAD_WASM_CC", "TRIAD_WASM_LD"];
+  for (const name of envVars) {
+    hash.update(`E:${name}=${process.env[name] ?? ""}\0`);
+  }
+  if (backend === "c" && cSpecMap.size > 0) {
+    hash.update(`CFFI:${fingerprintCFfiSpecs([...cSpecMap.values()])}\0`);
+  }
 
   const allFiles = [...fileContents.keys()].sort();
   for (const f of allFiles) {
@@ -545,63 +581,6 @@ async function computeRunCacheKey(params: {
     }
   }
   return hash.digest("hex").slice(0, 32);
-}
-
-// shortcut: `.triad-cache/run/<hash>` entries are directories, whereas `build-cache.ts` `pruneCacheDir` only prunes regular files; unify via an `includeDirs` option in Phase 2.
-function pruneRunCacheDir(
-  dir: string,
-  keepName: string,
-  opts?: { readonly maxEntries?: number; readonly maxAgeMs?: number },
-): void {
-  const maxEntries = opts?.maxEntries ?? RUN_CACHE_MAX_ENTRIES;
-  const maxAgeMs = opts?.maxAgeMs ?? DEFAULT_PRUNE_MAX_AGE_MS;
-  try {
-    const now = Date.now();
-    const names = readdirSync(dir);
-    if (names.length <= maxEntries) return;
-    const cutoff = now - maxAgeMs;
-    const recentTmpCutoff = now - 60_000;
-    const survivors: { readonly path: string; readonly mtimeMs: number }[] = [];
-    let fixedCount = 0;
-    for (const name of names) {
-      if (name === keepName) {
-        fixedCount++;
-        continue;
-      }
-      const p = join(dir, name);
-      try {
-        const st = lstatSync(p);
-        if (!st.isDirectory()) {
-          fixedCount++;
-          continue;
-        }
-        if ((name.startsWith(".tmp-") || name.startsWith(".stale-")) && st.mtimeMs >= recentTmpCutoff) {
-          fixedCount++;
-          continue;
-        }
-        if (st.mtimeMs < cutoff) {
-          rmSync(p, { recursive: true, force: true });
-        } else {
-          survivors.push({ path: p, mtimeMs: st.mtimeMs });
-        }
-      } catch {
-        // Entry disappeared concurrently.
-      }
-    }
-    const excess = fixedCount + survivors.length - maxEntries;
-    if (excess > 0) {
-      survivors.sort((a, b) => a.mtimeMs - b.mtimeMs);
-      for (let i = 0; i < excess && i < survivors.length; i++) {
-        try {
-          rmSync(survivors[i]!.path, { recursive: true, force: true });
-        } catch {
-          // Entry disappeared concurrently.
-        }
-      }
-    }
-  } catch {
-    // Cache pruning is purely an optimization.
-  }
 }
 
 const RUN_CACHE_MANIFEST = ".triad-run-cache.json";
@@ -1118,7 +1097,10 @@ export async function main(
             }
           }
           if (!ephemeralRoot) {
-            pruneRunCacheDir(runCacheRoot, cacheKey);
+            pruneCacheDir(runCacheRoot, cacheKey, {
+              maxEntries: RUN_CACHE_MAX_ENTRIES,
+              includeDirs: true,
+            });
           }
         }
 
