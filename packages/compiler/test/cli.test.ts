@@ -1,8 +1,9 @@
-import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { transformSync } from "esbuild";
 import { describe, expect, test } from "vitest";
+import { startPreviewServer } from "../src/cli.ts";
 import { BUNDLED_CORE_ENTRY } from "../src/index.ts";
 import { CLI_PATH, createTempDirFactory, parseNdjson, REPO_ROOT as ROOT, runCli } from "./helpers.ts";
 
@@ -982,11 +983,20 @@ test("entry b", (t: Test) => {
     );
     const tsconfig = JSON.parse(readFileSync(join(targetDir, "tsconfig.json"), "utf8")) as {
       extends: string;
+      include: string[];
+      exclude: string[];
     };
     expect(tsconfig.extends).toBe("@kw4r3n/triad-core/tsconfig.json");
+    expect(tsconfig.include).toEqual(["./**/*.ts", "./**/*.c.d.ts"]);
+    expect(tsconfig.exclude).toEqual(["node_modules", "dist", "dist-*", ".triad-cache"]);
 
     // 2. Existing files are preserved unless --force is passed
     writeFileSync(join(targetDir, "main.ts"), "// custom\n", "utf8");
+    const secondText = await runCli(["init", targetDir]);
+    expect(secondText.code).toBe(0);
+    expect(secondText.stdout).toContain("skip   package.json (exists)");
+    expect(secondText.stdout).toContain("existing package.json preserved");
+
     const second = await runCli(["init", "--json", "--mcp", targetDir]);
     expect(second.code).toBe(0);
     expect(parseNdjson(second.stdout)).toEqual([
@@ -1019,4 +1029,111 @@ test("entry b", (t: Test) => {
     const badCheckFlag = await runCli(["check", "--mcp", join(targetDir, "main.ts")]);
     expect(badCheckFlag.code).toBe(2);
   });
+
+  test("Step 4: triad preview serves static files with COOP/COEP headers, blocks path traversal/symlink escape, and handles CLI lifecycle", async () => {
+    const dir = makeTempDir("triad-cli-preview-");
+    const outsideDir = join(dir, "outside");
+    const siteDir = join(dir, "dist-web");
+    mkdirSync(outsideDir, { recursive: true });
+    mkdirSync(siteDir, { recursive: true });
+    const secretPath = join(outsideDir, "secret.txt");
+    writeFileSync(secretPath, "TOP_SECRET_DATA", "utf8");
+    writeFileSync(join(siteDir, "index.html"), "<!doctype html><html><body>preview ok</body></html>\n", "utf8");
+    writeFileSync(join(siteDir, "app.js"), "console.log('hi');\n", "utf8");
+    writeFileSync(join(siteDir, "module.wasm"), Buffer.from([0x00, 0x61, 0x73, 0x6d]));
+    if (process.platform !== "win32") {
+      symlinkSync(secretPath, join(siteDir, "escape.txt"));
+    }
+
+    const srv = await startPreviewServer({ dir: siteDir, port: 0 });
+    try {
+      const resRoot = await fetch(srv.url);
+      expect(resRoot.status).toBe(200);
+      expect(resRoot.headers.get("cross-origin-opener-policy")).toBe("same-origin");
+      expect(resRoot.headers.get("cross-origin-embedder-policy")).toBe("require-corp");
+      expect(resRoot.headers.get("cross-origin-resource-policy")).toBe("same-origin");
+      expect(resRoot.headers.get("content-type")).toContain("text/html");
+      expect(await resRoot.text()).toContain("preview ok");
+
+      const resWasm = await fetch(`${srv.url}module.wasm`);
+      expect(resWasm.status).toBe(200);
+      expect(resWasm.headers.get("content-type")).toBe("application/wasm");
+      expect(resWasm.headers.get("cross-origin-embedder-policy")).toBe("require-corp");
+
+      const resHead = await fetch(`${srv.url}app.js`, { method: "HEAD" });
+      expect(resHead.status).toBe(200);
+      expect(resHead.headers.get("content-type")).toContain("application/javascript");
+      expect(await resHead.text()).toBe("");
+
+      const resPost = await fetch(srv.url, { method: "POST" });
+      expect(resPost.status).toBe(405);
+
+      for (const badPath of ["../outside/secret.txt", "%2e%2e/outside/secret.txt"]) {
+        const resTrav = await fetch(`${srv.url}${badPath}`);
+        expect([403, 404]).toContain(resTrav.status);
+        expect(await resTrav.text()).not.toContain("TOP_SECRET_DATA");
+      }
+      if (process.platform !== "win32") {
+        const resSym = await fetch(`${srv.url}escape.txt`);
+        expect(resSym.status).toBe(403);
+        expect(await resSym.text()).not.toContain("TOP_SECRET_DATA");
+      }
+
+      const resMissing = await fetch(`${srv.url}missing.js`);
+      expect(resMissing.status).toBe(404);
+    } finally {
+      await srv.close();
+    }
+
+    // CLI subprocess: `triad preview --port=0 --json <dir>` emits JSON url, serves COOP/COEP, and exits cleanly on SIGTERM
+    const child = spawn(process.execPath, [CLI_PATH, "preview", "--port=0", "--json", siteDir], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const meta = await new Promise<{ kind: string; url: string; port: number }>((resolveMeta, rejectMeta) => {
+      let stdoutBuf = "";
+      let stderrBuf = "";
+      const timer = setTimeout(() => {
+        child.kill();
+        rejectMeta(new Error(`triad preview timed out; stdout=${stdoutBuf} stderr=${stderrBuf}`));
+      }, 15_000);
+      child.stderr.on("data", (chunk: Buffer) => {
+        stderrBuf += chunk.toString("utf8");
+      });
+      child.stdout.on("data", (chunk: Buffer) => {
+        stdoutBuf += chunk.toString("utf8");
+        const nl = stdoutBuf.indexOf("\n");
+        if (nl >= 0) {
+          clearTimeout(timer);
+          resolveMeta(JSON.parse(stdoutBuf.slice(0, nl)) as { kind: string; url: string; port: number });
+        }
+      });
+      child.on("error", (err) => {
+        clearTimeout(timer);
+        rejectMeta(err);
+      });
+    });
+    expect(meta.kind).toBe("preview");
+    expect(meta.port).toBeGreaterThan(0);
+    const subRes = await fetch(meta.url);
+    expect(subRes.status).toBe(200);
+    expect(subRes.headers.get("cross-origin-opener-policy")).toBe("same-origin");
+    expect(subRes.headers.get("cross-origin-embedder-policy")).toBe("require-corp");
+
+    const exitPromise = new Promise<{ code: number | null; signal: string | null }>((resExit) => {
+      child.once("exit", (code, signal) => resExit({ code, signal }));
+    });
+    child.kill("SIGTERM");
+    const exitInfo = await exitPromise;
+    if (process.platform !== "win32") {
+      expect(exitInfo.code).toBe(0);
+    }
+
+    // Usage & validation errors -> exit 2
+    expect((await runCli(["preview", join(dir, "missing-dir")])).code).toBe(2);
+    expect((await runCli(["preview", join(siteDir, "index.html")])).code).toBe(2);
+    expect((await runCli(["preview", "--port=abc", siteDir])).code).toBe(2);
+    expect((await runCli(["preview", "--port=70000", siteDir])).code).toBe(2);
+    expect((await runCli(["preview", "--fix", siteDir])).code).toBe(2);
+    expect((await runCli(["check", "--port=4173", GOOD_FILE])).code).toBe(2);
+  }, 30_000);
 });

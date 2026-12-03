@@ -1,7 +1,7 @@
 # TriadScript 改善計画（Post-Stage 5 / Phase 3）
 
 作成日: 2026-12-03  
-ステータス: **Step 3 完了（Step 4〜6 未着手）**  
+ステータス: **Step 4 完了（Step 5〜6 未着手）**  
 親ドキュメント: [DESIGN-v0.md](DESIGN-v0.md) / [REFACTOR-PLAN.md](REFACTOR-PLAN.md) / [AUDIT-AND-PERF-PLAN.md](AUDIT-AND-PERF-PLAN.md) / [REALWORLD-REPORT-MICRODAW.md](REALWORLD-REPORT-MICRODAW.md) / [AGENTS.md](../AGENTS.md)
 
 ---
@@ -22,7 +22,7 @@ Stage 4.5 のリファクタリング、Ponytail 監査＆高速化（Phase 1–
 | **Step 1** | **SMT 証明器（`prove`）の実用性向上**（1-A: 引数のフィールド単位フレーム条件／部分 havoc、1-B: ループ `break` 時の脱出状態合流による不変条件保持） | `prove-loop.ts`, `prove-smt.ts`, `prove.ts`, `stage4-b.test.ts` | **完了** |
 | **Step 2** | **`triad run` キャッシュの正確性向上と重複整理**（C FFI 環境変数・C ヘッダ／ライブラリ変更のキー反映、`native.ts` ライブラリ指紋追加、`pruneRunCacheDir` と `build-cache.ts` `pruneCacheDir` 統合） | `cli.ts`, `build-cache.ts`, `native.ts`, `stage5a-app.test.ts`, `review-runtime-build.test.ts` | **完了** |
 | **Step 3** | **CI・リリース品質ゲートの強化**（Windows CI の除外方式化と 39 ファイル網羅、Linux CI の SDL3 / Playwright Chromium E2E 組み込み、`publish.yml` の公開前テストゲート追加） | `.github/workflows/ci.yml`, `.github/workflows/publish.yml`, `packages/compiler/test/*.ts` | **完了** |
-| **Step 4** | **DX・外部導入の摩擦低減**（Browser ビルド向け COOP/COEP プレビューコマンド `triad preview`、`triad init` テンプレートの `src/**` 対応と既存 `package.json` 案内改善） | `cli.ts`, `cli.test.ts`, `README.md`, `README.ja.md` | 未着手 |
+| **Step 4** | **DX・外部導入の摩擦低減**（Browser ビルド向け COOP/COEP プレビューコマンド `triad preview`、`triad init` テンプレートの `src/**` 対応と既存 `package.json` 案内改善） | `cli.ts`, `cli.test.ts`, `README.md`, `README.ja.md` | **完了** |
 | **Step 5** | **`@kw4r3n/triad-sdl` / `@kw4r3n/triad-display` デスクトップ UI 基本機能拡張**（`SDL_WINDOW_RESIZABLE` + `resize` イベント、クリップボード、`textInput` 等） | `packages/sdl/`, `packages/display/`, `stage5b2-*.test.ts` | 未着手 |
 | **Step 6** | **長期保守性（巨大ファイルの段階的責務分割）**（`wasm-runtime.ts`, `ir-lower.ts`, `emit-c-core.ts`, `core/internal.ts`, `prove-smt.ts`, `emit-c-napi.ts`） | `packages/compiler/src/`, `packages/core/src/` | 未着手 |
 
@@ -94,9 +94,15 @@ Stage 4.5 のリファクタリング、Ponytail 監査＆高速化（Phase 1–
 - **課題**:
   1. `triad build --target=browser --mode=app` で生成される `SharedArrayBuffer` / `AudioWorklet` アプリは `COOP`/`COEP` ヘッダ付き HTTP サーバーが必須だが、CLI に簡易プレビュー手段がない。
   2. `triad init` が生成する `tsconfig.json` の `include` が `["./*.ts", "./*.c.d.ts"]` 固定で、`src/` サブディレクトリ構成時に `tsc` 対象から外れる。また既存 `package.json` がある場合は推奨 `scripts` の案内がない。
-- **方針**:
-  - `triad preview <dir>`（`Cross-Origin-Opener-Policy: same-origin` / `Cross-Origin-Embedder-Policy: require-corp` 付きローカル HTTP サーバー）を追加する。
-  - `triad init` の `include` を `["./**/*.ts", "./**/*.c.d.ts"]`＋適切な `exclude` に改善し、スキップ時の案内出力を充実させる。
+- **実施内容**:
+  - `cli.ts` の `triad init` が生成する `tsconfig.json` を `include: ["./**/*.ts", "./**/*.c.d.ts"]`・`exclude: ["node_modules", "dist", "dist-*", ".triad-cache"]` へ拡張し、既存 `package.json` スキップ時のテキスト出力に推奨 `scripts` / `--force` 案内を追記した（`--json` 互換維持）。
+  - `cli.ts` に `startPreviewServer` と `triad preview [dir]`（`--port`/`-p`, `--host`, `--json`）を追加し、`Cross-Origin-Opener-Policy: same-origin` / `Cross-Origin-Embedder-Policy: require-corp` / `Cross-Origin-Resource-Policy: same-origin` 付き静的 HTTP サーバーとディレクトリトラバーサル／シンボリックリンク脱出防御、`node:http` の動的 import による軽量起動を維持した。
+  - `README.md` / `README.ja.md` に `triad preview [dir]` の CLI リファレンスおよび `examples/web-synth` 起動例を追記した。
+  - `cli.test.ts` に `init` 拡張確認および `preview`（COOP/COEP ヘッダ、`HEAD`/`POST`、トラバーサル/symlink 防御、`SIGTERM` 終了、引数バリデーション）テストを追加した。
+- **検証済み範囲**:
+  - `pnpm run typecheck`・`pnpm run typecheck:sample`: 0 エラー
+  - `cli.test.ts`・`stage5a-app.test.ts`・`external-package.test.ts`・`emit-c-wasm.test.ts`: **35 passed, 0 failed**
+  - `pnpm test`: **50/50 files・533/533 tests** 全件パス
 
 ---
 

@@ -14,7 +14,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, extname, join, resolve } from "node:path";
+import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import {
@@ -31,7 +31,7 @@ import type { TestBackend } from "./test-runner.ts";
 import type { TsHostSession } from "./ts-host.ts";
 
 const CLI_NAME = "triad";
-const USAGE = `usage: ${CLI_NAME} <init|check|test|build|run|prove|mutate|query|explain|mcp> [--version|-V] [--json] [--fix] [--all] [--filter=<pat>] [--backend=c|wasm|both] [--target=node|browser] [--mode=lib|app] [--release] [--strict] [--no-cache] [--fail-on-survived] [--timeout=<ms>] [--mcp] [--force] [-o <dir>] <file...|code...|dir> [-- app-args...]`;
+const USAGE = `usage: ${CLI_NAME} <init|check|test|build|run|preview|prove|mutate|query|explain|mcp> [--version|-V] [--json] [--fix] [--all] [--filter=<pat>] [--backend=c|wasm|both] [--target=node|browser] [--mode=lib|app] [--release] [--strict] [--no-cache] [--fail-on-survived] [--timeout=<ms>] [--mcp] [--force] [--port=<n>] [--host=<addr>] [-o <dir>] <file...|code...|dir> [-- app-args...]`;
 const RUN_CACHE_VERSION = "triad-run-v3";
 const RUN_CACHE_MAX_ENTRIES = 64;
 let runTmpSeq = 0;
@@ -54,6 +54,8 @@ const CLI_PARSE_OPTIONS = {
   timeout: { type: "string" },
   mcp: { type: "boolean" },
   force: { type: "boolean" },
+  port: { type: "string", short: "p" },
+  host: { type: "string" },
 } as const;
 
 function readCompilerVersion(): string {
@@ -91,7 +93,8 @@ function runInitCommand(opts: {
       `${JSON.stringify(
         {
           extends: "@kw4r3n/triad-core/tsconfig.json",
-          include: ["./*.ts", "./*.c.d.ts"],
+          include: ["./**/*.ts", "./**/*.c.d.ts"],
+          exclude: ["node_modules", "dist", "dist-*", ".triad-cache"],
         },
         null,
         2,
@@ -215,6 +218,177 @@ class CliError extends Error {
     super(message);
     this.name = "CliError";
   }
+}
+
+const PREVIEW_MIME: Readonly<Record<string, string>> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".wasm": "application/wasm",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+  ".map": "application/json; charset=utf-8",
+  ".txt": "text/plain; charset=utf-8",
+};
+
+export interface PreviewServerHandle {
+  readonly url: string;
+  readonly host: string;
+  readonly port: number;
+  readonly dir: string;
+  readonly close: () => Promise<void>;
+}
+
+/**
+ * Starts a local HTTP static file server with COOP/COEP headers (`Cross-Origin-Opener-Policy: same-origin`
+ * and `Cross-Origin-Embedder-Policy: require-corp`) required by `SharedArrayBuffer` / `AudioWorklet` browser builds.
+ */
+export async function startPreviewServer(opts: {
+  readonly dir: string;
+  readonly host?: string;
+  readonly port?: number;
+}): Promise<PreviewServerHandle> {
+  const host = (opts.host ?? "127.0.0.1").trim();
+  if (!host) {
+    throw new CliError(`preview: --host requires a non-empty address\n${USAGE}`);
+  }
+  const port = opts.port ?? 4173;
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new CliError(`preview: --port must be an integer in 0..65535, got '${opts.port}'\n${USAGE}`);
+  }
+  let dirSt;
+  try {
+    dirSt = statSync(opts.dir);
+  } catch {
+    throw new CliError(`preview: directory not found '${opts.dir}'\n${USAGE}`);
+  }
+  if (!dirSt.isDirectory()) {
+    throw new CliError(`preview: path is not a directory '${opts.dir}'\n${USAGE}`);
+  }
+  const rootReal = safeRealpath(opts.dir);
+  const rootPrefix = rootReal.endsWith(sep) ? rootReal : rootReal + sep;
+  const isInsideRoot = (p: string): boolean => p === rootReal || p.startsWith(rootPrefix);
+
+  const http = await import("node:http");
+  const server = http.createServer((req, res) => {
+    res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
+    res.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
+    res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+    res.setHeader("Cache-Control", "no-cache");
+
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Method Not Allowed");
+      return;
+    }
+
+    const rawUrl = req.url || "/";
+    const qIdx = rawUrl.indexOf("?");
+    const rawPath = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(rawPath);
+    } catch {
+      res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Bad Request");
+      return;
+    }
+    if (decoded.includes("\0")) {
+      res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Bad Request");
+      return;
+    }
+    const normalized = decoded.replace(/\\/g, "/");
+    let rel = normalized.replace(/^\/+/, "");
+    if (rel === "" || rel.endsWith("/")) rel += "index.html";
+
+    let candidate = resolve(rootReal, rel);
+    if (!isInsideRoot(candidate)) {
+      res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Forbidden");
+      return;
+    }
+    try {
+      if (statSync(candidate).isDirectory()) {
+        candidate = join(candidate, "index.html");
+      }
+    } catch {
+      // Missing path handled below.
+    }
+    if (!isInsideRoot(candidate)) {
+      res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Forbidden");
+      return;
+    }
+
+    let fileSt;
+    try {
+      fileSt = statSync(candidate);
+    } catch {
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Not Found");
+      return;
+    }
+    if (!fileSt.isFile()) {
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Not Found");
+      return;
+    }
+    const realTarget = safeRealpath(candidate);
+    if (!isInsideRoot(realTarget)) {
+      res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Forbidden");
+      return;
+    }
+
+    let body: Buffer;
+    try {
+      body = readFileSync(realTarget);
+    } catch {
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Not Found");
+      return;
+    }
+    const mime = PREVIEW_MIME[extname(realTarget).toLowerCase()] ?? "application/octet-stream";
+    res.writeHead(200, {
+      "Content-Type": mime,
+      "Content-Length": String(body.byteLength),
+    });
+    if (req.method === "HEAD") res.end();
+    else res.end(body);
+  });
+
+  await new Promise<void>((resolveListen, rejectListen) => {
+    const onError = (e: Error): void => {
+      server.off("listening", onListening);
+      rejectListen(new CliError(`preview: failed to listen on ${host}:${port}: ${e.message}`));
+    };
+    const onListening = (): void => {
+      server.off("error", onError);
+      resolveListen();
+    };
+    server.once("error", onError);
+    server.once("listening", onListening);
+    server.listen(port, host);
+  });
+
+  const addr = server.address();
+  const actualPort = typeof addr === "object" && addr ? addr.port : port;
+  const urlHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  return {
+    url: `http://${urlHost}:${actualPort}/`,
+    host,
+    port: actualPort,
+    dir: rootReal,
+    close: () =>
+      new Promise<void>((resolveClose, rejectClose) => {
+        server.close((err) => (err ? rejectClose(err) : resolveClose()));
+        server.closeAllConnections?.();
+      }),
+  };
 }
 
 function lineStartsOf(text: string): number[] {
@@ -744,6 +918,8 @@ export async function main(
   const rawTimeout = args.values.timeout as string | undefined;
   const initMcp = !!args.values.mcp;
   const initForce = !!args.values.force;
+  const rawPort = args.values.port as string | undefined;
+  const rawHost = args.values.host as string | undefined;
   const line = (o: unknown): string => `${JSON.stringify(o)}\n`;
   const formatDiags = (ds: readonly Diagnostic[]): string =>
     ds
@@ -770,6 +946,7 @@ export async function main(
       cmd !== "test" &&
       cmd !== "build" &&
       cmd !== "run" &&
+      cmd !== "preview" &&
       cmd !== "prove" &&
       cmd !== "mutate" &&
       cmd !== "query" &&
@@ -791,6 +968,60 @@ export async function main(
       const [{ serveMcp }, tsSession] = await Promise.all([import("./mcp.ts"), getSession()]);
       return await serveMcp({ session: tsSession });
     }
+    if (cmd === "preview") {
+      if (targets.length > 1) {
+        throw new CliError(`preview: expected at most 1 directory argument\n${USAGE}`);
+      }
+      for (const [k, v] of Object.entries(args.values)) {
+        if (
+          k !== "help" &&
+          k !== "json" &&
+          k !== "port" &&
+          k !== "host" &&
+          v !== undefined &&
+          v !== false
+        ) {
+          throw new CliError(`preview: unexpected flag '--${k}'\n${USAGE}`);
+        }
+      }
+      let previewPort: number | undefined;
+      if (rawPort !== undefined) {
+        if (!/^\d+$/.test(rawPort) || Number(rawPort) > 65535) {
+          throw new CliError(
+            `preview: --port must be an integer in 0..65535, got '${rawPort}'\n${USAGE}`,
+          );
+        }
+        previewPort = Number(rawPort);
+      }
+      let previewHost: string | undefined;
+      if (rawHost !== undefined) {
+        previewHost = rawHost.trim();
+        if (!previewHost) {
+          throw new CliError(`preview: --host requires a non-empty address\n${USAGE}`);
+        }
+      }
+      const srv = await startPreviewServer({
+        dir: resolve(targets[0] ?? "."),
+        ...(previewHost !== undefined ? { host: previewHost } : {}),
+        ...(previewPort !== undefined ? { port: previewPort } : {}),
+      });
+      if (json) {
+        out(line({ kind: "preview", url: srv.url, host: srv.host, port: srv.port, dir: srv.dir }));
+      } else {
+        out(`previewing ${srv.dir} at ${srv.url} (COOP/COEP enabled; Ctrl+C to stop)\n`);
+      }
+      await new Promise<void>((resolveWait) => {
+        const onSignal = (): void => {
+          process.off("SIGINT", onSignal);
+          process.off("SIGTERM", onSignal);
+          resolveWait();
+        };
+        process.on("SIGINT", onSignal);
+        process.on("SIGTERM", onSignal);
+      });
+      await srv.close();
+      return 0;
+    }
     if (cmd === "init") {
       if (targets.length > 1) {
         throw new CliError(`init: expected at most 1 directory argument\n${USAGE}`);
@@ -808,6 +1039,11 @@ export async function main(
         out(`initialized TriadScript project in ${targetDir}\n`);
         for (const f of res.created) out(`  create ${f}\n`);
         for (const f of res.skipped) out(`  skip   ${f} (exists)\n`);
+        if (res.skipped.includes("package.json")) {
+          out(
+            'note: existing package.json preserved; add scripts ("check", "test", "run", "build", "typecheck") or re-run with --force to scaffold them\n',
+          );
+        }
         out("next: pnpm install && pnpm run check && pnpm run test\n");
       }
       return 0;
@@ -817,6 +1053,12 @@ export async function main(
     }
     if (initForce) {
       throw new CliError(`${cmd}: --force is only supported for init\n${USAGE}`);
+    }
+    if (rawPort !== undefined) {
+      throw new CliError(`${cmd}: --port is only supported for preview\n${USAGE}`);
+    }
+    if (rawHost !== undefined) {
+      throw new CliError(`${cmd}: --host is only supported for preview\n${USAGE}`);
     }
     let timeoutMs: number | undefined;
     if (rawTimeout !== undefined) {

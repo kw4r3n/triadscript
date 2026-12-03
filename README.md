@@ -126,6 +126,7 @@ Run `triad --version` (`-V`) to print the compiler version, or use any of the su
 | `triad test <files...>` | Run `test(...)` blocks and `t.forAll` property tests | `--backend=c\|wasm\|both`, `--all`, `--filter=<pat>`, `--json` |
 | `triad run <file.ts> [-- args...]` | Compile and execute a `main(host)` application | `-- <app-args...>` |
 | `triad build <file.ts>` | Build a library or app bundle | `--target=node\|browser`, `--mode=lib\|app`, `--release`, `--strict`, `--no-cache`, `-o <dir>` |
+| `triad preview [dir]` | Serve a browser build with COOP/COEP headers (`SharedArrayBuffer` / `AudioWorklet`) | `--port=<n>`, `--host=<addr>`, `--json` |
 | `triad prove <files...>` | Verify `requires`/`ensures`/`invariant` and trap-freedom via Z3 | `--strict`, `--timeout=<ms>`, `--json` |
 | `triad mutate <files...>` | Run mutation testing on `strict`/`rt` functions | `--all`, `--fail-on-survived`, `--json` |
 | `triad query <files...>` | Inspect symbol types, layers, capabilities, and determinism | `--json` |
@@ -152,6 +153,7 @@ Run `triad --version` (`-V`) to print the compiler version, or use any of the su
 - [`examples/web-synth`](examples/web-synth) — Browser real-time synthesizer running a `"use rt"` Wasm `AudioWorklet` DSP kernel:
   ```bash
   pnpm run triad -- build --target=browser --mode=app --release --strict -o dist-web examples/web-synth/web-main.ts
+  pnpm run triad -- preview dist-web
   ```
 - [`examples/synth-pad`](examples/synth-pad) — Cross-target Linux SDL3 desktop & browser synth pad sharing one `"use rt"` DSP core:
   ```bash

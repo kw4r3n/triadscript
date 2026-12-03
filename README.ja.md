@@ -126,6 +126,7 @@ pnpm run build
 | `triad test <files...>` | `test(...)` ブロックと `t.forAll` プロパティテストを実行 | `--backend=c\|wasm\|both`, `--all`, `--filter=<pat>`, `--json` |
 | `triad run <file.ts> [-- args...]` | `main(host)` アプリをコンパイルして即座に実行 | `-- <app-args...>` |
 | `triad build <file.ts>` | ライブラリまたはアプリバンドルをビルド | `--target=node\|browser`, `--mode=lib\|app`, `--release`, `--strict`, `--no-cache`, `-o <dir>` |
+| `triad preview [dir]` | `SharedArrayBuffer` / `AudioWorklet` 向けの COOP/COEP ヘッダ付き静的サーバーを起動 | `--port=<n>`, `--host=<addr>`, `--json` |
 | `triad prove <files...>` | Z3 により `requires`/`ensures`/`invariant` とトラップゼロを静的証明 | `--strict`, `--timeout=<ms>`, `--json` |
 | `triad mutate <files...>` | `strict`/`rt` 関数に対する変異テストと反例探索を実行 | `--all`, `--fail-on-survived`, `--json` |
 | `triad query <files...>` | シンボルの型・層・権限・決定性メタデータを照会 | `--json` |
@@ -152,6 +153,7 @@ pnpm run build
 - [`examples/web-synth`](examples/web-synth) — `"use rt"` Wasm `AudioWorklet` DSP カーネルを動かすブラウザ向けリアルタイムシンセサイザー:
   ```bash
   pnpm run triad -- build --target=browser --mode=app --release --strict -o dist-web examples/web-synth/web-main.ts
+  pnpm run triad -- preview dist-web
   ```
 - [`examples/synth-pad`](examples/synth-pad) — 単一の `"use rt"` DSP コアを共有する Linux SDL3 デスクトップ＆ブラウザ両対応シンセパッド:
   ```bash
