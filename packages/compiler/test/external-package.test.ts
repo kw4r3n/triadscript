@@ -29,7 +29,7 @@ function execChecked(
 
 function execPnpm(args: readonly string[], cwd: string): string {
   if (process.platform === "win32") {
-    const cmdline = `"${["pnpm.cmd", ...args].map((a) => `"${a.replace(/"/g, '""')}"`).join(" ")}"`;
+    const cmdline = `"pnpm ${args.map((a) => `"${a.replace(/"/g, '""')}"`).join(" ")}"`;
     return execChecked(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", cmdline], cwd, true);
   }
   return execChecked("pnpm", args, cwd);

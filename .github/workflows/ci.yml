@@ -75,13 +75,13 @@ jobs:
           path: |
             /tmp/triad-pw
             ~/.cache/ms-playwright
-          key: linux-pw-1.52.0-${{ runner.arch }}
+          key: linux-pw-1.65.2-${{ runner.arch }}
 
       - name: Install Playwright Chromium and OS deps
         run: |
           if [ ! -d /tmp/triad-pw/node_modules/playwright ]; then
             mkdir -p /tmp/triad-pw
-            npm --prefix /tmp/triad-pw install --no-save playwright@1.52.0
+            npm --prefix /tmp/triad-pw install --no-save playwright@1.65.2
             /tmp/triad-pw/node_modules/.bin/playwright install chromium-headless-shell
           fi
           sudo /tmp/triad-pw/node_modules/.bin/playwright install-deps chromium-headless-shell

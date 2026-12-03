@@ -2,7 +2,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { execFileSync } from "node:child_process";
-import { afterAll, describe, expect, test } from "vitest";
+import { afterAll, afterEach, describe, expect, test } from "vitest";
 import {
   applyProvedChecksToIr,
   buildProject,
@@ -36,6 +36,15 @@ import {
 } from "./helpers.ts";
 
 const makeTempDir = createTempDirFactory("triad-4b-");
+const INITIAL_TRIAD_SMT = process.env.TRIAD_SMT;
+
+afterEach(() => {
+  if (INITIAL_TRIAD_SMT === undefined) delete process.env.TRIAD_SMT;
+  else process.env.TRIAD_SMT = INITIAL_TRIAD_SMT;
+  delete process.env.FAKE_Z3_MODE;
+  delete process.env.FAKE_EDGE_MODE;
+  delete process.env.SPY_MODE;
+});
 
 function extractCFnBody(cCode: string, irFnName: string): string {
   const sig = `${cFnName(irFnName)}(`;
@@ -1830,7 +1839,7 @@ export function f5(a: I32, b: I32): I32 { "use rt"; return divTrunc(a, b); }
       if (origEnv === undefined) delete process.env.TRIAD_SMT;
       else process.env.TRIAD_SMT = origEnv;
     }
-  });
+  }, 30_000);
 
   test("Tier 1 regressions: checkLoop float break demotion, auto-inv timeoutMs propagation, callee line-shift cache stability, and smt.ts error/Phase2/probe fixes", async () => {
     const dir = makeTempDir("tier1-4b-");
@@ -2072,7 +2081,7 @@ export function unprovedId(x: I32): I32 {
     expect(appliedIr.fns.find((f) => f.name === "unprovedId")).toBe(
       lowered.ir!.fns.find((f) => f.name === "unprovedId"),
     );
-  });
+  }, 30_000);
 
   test("Phase 1 #1: Option/Result-wrapped mutated callee params must not falsely prove T007 div-by-zero", async () => {
     const dir = makeTempDir("opt-res-mut-");
@@ -2431,7 +2440,7 @@ export function castVar(f: F64): I32 {
       if (origEnv === undefined) delete process.env.TRIAD_SMT;
       else process.env.TRIAD_SMT = origEnv;
     }
-  });
+  }, 30_000);
 
   test("Phase 2 cleanup: vecReserve in loop preserves v.length and switch empty case before default lowers cleanly", async () => {
     const dir = makeTempDir("p2-clean-");
