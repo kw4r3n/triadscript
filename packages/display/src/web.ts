@@ -111,13 +111,50 @@ interface WebKeyboardEventLike {
   readonly shiftKey?: boolean;
   readonly ctrlKey?: boolean;
   readonly altKey?: boolean;
+  readonly metaKey?: boolean;
+  readonly isComposing?: boolean;
   readonly target?: unknown;
   preventDefault?(): void;
 }
 
+interface WebCompositionEventLike {
+  readonly data?: string;
+  readonly target?: unknown;
+}
+
+interface WebClipboardLike {
+  readText?(): Promise<string>;
+  writeText?(text: string): Promise<void>;
+}
+
+interface WebNavigatorLike {
+  readonly clipboard?: WebClipboardLike;
+}
+
+interface WebResizeObserverEntryLike {
+  readonly contentRect?: {
+    readonly width: number;
+    readonly height: number;
+  };
+}
+
+interface WebResizeObserverLike {
+  observe(target: unknown): void;
+  disconnect(): void;
+}
+
+interface WebWindowLike extends WebEventTargetLike {
+  readonly innerWidth?: number;
+  readonly innerHeight?: number;
+}
+
 interface WebDisplayGlobalLike {
   readonly document?: WebDocumentLike;
-  readonly window?: WebEventTargetLike;
+  readonly window?: WebWindowLike;
+  readonly navigator?: WebNavigatorLike;
+  readonly ResizeObserver?: new (
+    cb: (entries: readonly WebResizeObserverEntryLike[]) => void,
+  ) => WebResizeObserverLike;
   readonly ImageData?: new (width: number, height: number) => WebImageDataLike;
   readonly requestAnimationFrame?: (cb: (time: number) => void) => number;
   readonly setTimeout?: (cb: () => void, ms: number) => unknown;
@@ -137,6 +174,12 @@ function normalizeDomKey(k: string): string {
   if (k === " ") return "Space";
   if (k.length === 1 && k >= "A" && k <= "Z") return k.toLowerCase();
   return k;
+}
+
+function isPrintableTextKey(key: string): boolean {
+  if (key.length === 0 || Array.from(key).length !== 1) return false;
+  const cp = key.codePointAt(0);
+  return cp !== undefined && cp >= 0x20 && cp !== 0x7f;
 }
 
 function isFormTarget(target: unknown): boolean {
@@ -170,7 +213,7 @@ export function createWebDisplay(
     async open(config: DisplayConfig): Promise<Result<DisplaySurface, IoError>> {
       const cfgRes = normalizeDisplayConfig(config, "Display.open");
       if (cfgRes.kind === "err") return cfgRes;
-      const { title, width, height } = cfgRes.value;
+      const { title, width, height, resizable } = cfgRes.value;
 
       const hasCallerCanvas = opts !== undefined && opts.canvas !== undefined;
       let owned = false;
@@ -286,11 +329,14 @@ export function createWebDisplay(
 
       const queue: DisplayEvent[] = [];
       let closed = false;
+      let curWidth = width;
+      let curHeight = height;
       let pointerDownActive = false;
       let tmpCanvas: WebCanvasLike | null = null;
       let tmpCtx: WebCanvas2DContextLike | null = null;
       let tmpImageData: WebImageDataLike | undefined;
       let finishPendingPresent: (() => void) | undefined;
+      let resizeObserver: WebResizeObserverLike | undefined;
 
       const toCoords = (ev: { readonly clientX: number; readonly clientY: number }): {
         readonly x: number;
@@ -298,11 +344,11 @@ export function createWebDisplay(
       } => {
         if (typeof canvas.getBoundingClientRect === "function") {
           const rect = canvas.getBoundingClientRect();
-          const rw = rect.width > 0 ? rect.width : width;
-          const rh = rect.height > 0 ? rect.height : height;
+          const rw = rect.width > 0 ? rect.width : curWidth;
+          const rh = rect.height > 0 ? rect.height : curHeight;
           return {
-            x: ((ev.clientX - rect.left) / rw) * width,
-            y: ((ev.clientY - rect.top) / rh) * height,
+            x: ((ev.clientX - rect.left) / rw) * curWidth,
+            y: ((ev.clientY - rect.top) / rh) * curHeight,
           };
         }
         return { x: ev.clientX, y: ev.clientY };
@@ -362,6 +408,16 @@ export function createWebDisplay(
           ctrl: Boolean(ev.ctrlKey),
           alt: Boolean(ev.altKey),
         });
+        if (
+          !ev.ctrlKey &&
+          !ev.altKey &&
+          !ev.metaKey &&
+          !ev.isComposing &&
+          typeof ev.key === "string" &&
+          isPrintableTextKey(ev.key)
+        ) {
+          queue.push({ kind: "textInput", text: ev.key });
+        }
       };
 
       const onKeyUp = (ev: WebKeyboardEventLike): void => {
@@ -373,6 +429,40 @@ export function createWebDisplay(
           ctrl: Boolean(ev.ctrlKey),
           alt: Boolean(ev.altKey),
         });
+      };
+
+      const onCompositionEnd = (ev: WebCompositionEventLike): void => {
+        if (closed || isFormTarget(ev.target)) return;
+        if (typeof ev.data === "string" && ev.data.length > 0) {
+          queue.push({ kind: "textInput", text: ev.data });
+        }
+      };
+
+      const applyResize = (rawW: number, rawH: number): void => {
+        if (closed || !Number.isFinite(rawW) || !Number.isFinite(rawH) || rawW <= 0 || rawH <= 0) {
+          return;
+        }
+        const nextW = Math.max(1, Math.min(16384, Math.round(rawW)));
+        const nextH = Math.max(1, Math.min(16384, Math.round(rawH)));
+        if (nextW === curWidth && nextH === curHeight) return;
+        curWidth = nextW;
+        curHeight = nextH;
+        canvas.width = nextW;
+        canvas.height = nextH;
+        queue.push({ kind: "resize", width: nextW, height: nextH });
+      };
+
+      const onResize = (): void => {
+        if (closed) return;
+        const rect = typeof canvas.getBoundingClientRect === "function" ? canvas.getBoundingClientRect() : undefined;
+        if (rect && rect.width > 0 && rect.height > 0) {
+          applyResize(rect.width, rect.height);
+          return;
+        }
+        const curW = getWebGlobal().window;
+        if (curW && typeof curW.innerWidth === "number" && typeof curW.innerHeight === "number") {
+          applyResize(curW.innerWidth, curW.innerHeight);
+        }
       };
 
       const g = getWebGlobal();
@@ -387,6 +477,21 @@ export function createWebDisplay(
       winTarget.addEventListener?.("pointerup", onPointerUp as (ev: never) => void);
       winTarget.addEventListener?.("keydown", onKeyDown as (ev: never) => void);
       winTarget.addEventListener?.("keyup", onKeyUp as (ev: never) => void);
+      winTarget.addEventListener?.("compositionend", onCompositionEnd as (ev: never) => void);
+      if (resizable) {
+        winTarget.addEventListener?.("resize", onResize as (ev: never) => void);
+        if (typeof g.ResizeObserver === "function") {
+          resizeObserver = new g.ResizeObserver((entries) => {
+            if (closed) return;
+            const last = entries[entries.length - 1];
+            const rect = last?.contentRect;
+            if (rect) {
+              applyResize(rect.width, rect.height);
+            }
+          });
+          resizeObserver.observe(canvas);
+        }
+      }
 
       const close = async (): Promise<void> => {
         if (closed) return;
@@ -399,6 +504,12 @@ export function createWebDisplay(
         winTarget.removeEventListener?.("pointerup", onPointerUp as (ev: never) => void);
         winTarget.removeEventListener?.("keydown", onKeyDown as (ev: never) => void);
         winTarget.removeEventListener?.("keyup", onKeyUp as (ev: never) => void);
+        winTarget.removeEventListener?.("compositionend", onCompositionEnd as (ev: never) => void);
+        if (resizable) {
+          winTarget.removeEventListener?.("resize", onResize as (ev: never) => void);
+          resizeObserver?.disconnect();
+          resizeObserver = undefined;
+        }
         cleanupOwnedCanvas(canvas, owned);
         tmpCanvas = null;
         tmpCtx = null;
@@ -409,12 +520,14 @@ export function createWebDisplay(
         createValidatedDisplaySurface({
           width,
           height,
+          getWidth: () => curWidth,
+          getHeight: () => curHeight,
           isClosed: () => closed,
           clear(c) {
-            ctx.clearRect(0, 0, width, height);
+            ctx.clearRect(0, 0, curWidth, curHeight);
             if (c.a > 0) {
               ctx.fillStyle = rgbaCss(c);
-              ctx.fillRect(0, 0, width, height);
+              ctx.fillRect(0, 0, curWidth, curHeight);
             }
           },
           fillRect(x, y, w, h, c) {
@@ -508,6 +621,38 @@ export function createWebDisplay(
             });
           },
           pollEvents: () => queue.splice(0),
+          async getClipboardText() {
+            const clip = getWebGlobal().navigator?.clipboard;
+            if (!clip || typeof clip.readText !== "function") {
+              return Result.err({
+                code: "ENOTSUP",
+                message: "DisplaySurface.getClipboardText: navigator.clipboard.readText is unavailable",
+              });
+            }
+            try {
+              const text = await clip.readText();
+              return Result.ok(typeof text === "string" ? text : "");
+            } catch (e) {
+              if (isTrap(e)) throw e;
+              return Result.err(errorToIoError(e));
+            }
+          },
+          async setClipboardText(text: string) {
+            const clip = getWebGlobal().navigator?.clipboard;
+            if (!clip || typeof clip.writeText !== "function") {
+              return Result.err({
+                code: "ENOTSUP",
+                message: "DisplaySurface.setClipboardText: navigator.clipboard.writeText is unavailable",
+              });
+            }
+            try {
+              await clip.writeText(text);
+              return Result.ok(undefined);
+            } catch (e) {
+              if (isTrap(e)) throw e;
+              return Result.err(errorToIoError(e));
+            }
+          },
           close,
         }),
       );

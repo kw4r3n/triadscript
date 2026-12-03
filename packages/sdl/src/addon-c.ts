@@ -60,6 +60,11 @@ typedef struct TriadSdlAudio {
   struct TriadSdlAudio *next;
 } TriadSdlAudio;
 
+typedef struct TriadSdlQueuedEvent {
+  SDL_Event ev;
+  char *text;
+} TriadSdlQueuedEvent;
+
 typedef struct TriadSdlWindow {
   uint64_t magic;
   SDL_Window *win;
@@ -71,7 +76,7 @@ typedef struct TriadSdlWindow {
   napi_env env;
   _Atomic int closed;
   struct TriadSdlWindow *next;
-  SDL_Event evq[TRIAD_SDL_EVQ_CAP];
+  TriadSdlQueuedEvent evq[TRIAD_SDL_EVQ_CAP];
   uint32_t ev_head;
   uint32_t ev_len;
 } TriadSdlWindow;
@@ -335,11 +340,22 @@ static void close_window_internal(TriadSdlWindow *w) {
   w->tex = NULL;
   w->ren = NULL;
   w->win = NULL;
+  for (uint32_t i = 0u; i < TRIAD_SDL_EVQ_CAP; i++) {
+    if (w->evq[i].text) {
+      free(w->evq[i].text);
+      w->evq[i].text = NULL;
+    }
+  }
+  w->ev_head = 0u;
+  w->ev_len = 0u;
   triad_sdl_unlock(&g_sdl_mu);
 
   if (tex) SDL_DestroyTexture(tex);
   if (ren) SDL_DestroyRenderer(ren);
-  if (win) SDL_DestroyWindow(win);
+  if (win) {
+    (void)SDL_StopTextInput(win);
+    SDL_DestroyWindow(win);
+  }
 
   triad_sdl_lock(&g_sdl_mu);
   subsys_quit_locked(SDL_INIT_VIDEO, &g_video_refs);
@@ -604,10 +620,10 @@ static napi_value n_open_window(napi_env env, napi_callback_info info) {
   if (is_env_cleaning_up(env)) {
     return make_err_result(env, "EINVAL", "SDL environment is shutting down");
   }
-  size_t argc = 3u;
-  napi_value argv[3];
+  size_t argc = 4u;
+  napi_value argv[4];
   if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 3u) {
-    return make_err_result(env, "EINVAL", "openWindow expects (title, width, height)");
+    return make_err_result(env, "EINVAL", "openWindow expects (title, width, height, resizable?)");
   }
 
   napi_valuetype tvt;
@@ -618,6 +634,20 @@ static napi_value n_open_window(napi_env env, napi_callback_info info) {
   if (!get_strict_int(env, argv[1], &w_i64) || w_i64 < 1 || w_i64 > 16384 ||
       !get_strict_int(env, argv[2], &h_i64) || h_i64 < 1 || h_i64 > 16384) {
     return make_err_result(env, "EINVAL", "invalid window dimensions (expected integers 1..16384)");
+  }
+  bool resizable = false;
+  if (argc >= 4u) {
+    napi_valuetype rvt;
+    if (napi_typeof(env, argv[3], &rvt) != napi_ok) {
+      return make_err_result(env, "EINVAL", "openWindow resizable must be a boolean");
+    }
+    if (rvt == napi_boolean) {
+      if (napi_get_value_bool(env, argv[3], &resizable) != napi_ok) {
+        return make_err_result(env, "EINVAL", "openWindow resizable must be a boolean");
+      }
+    } else if (rvt != napi_undefined) {
+      return make_err_result(env, "EINVAL", "openWindow resizable must be a boolean");
+    }
   }
 
   size_t tlen = 0u;
@@ -646,7 +676,8 @@ static napi_value n_open_window(napi_env env, napi_callback_info info) {
   SDL_Renderer *ren = NULL;
   TriadSdlWindow *ws = NULL;
   const char *err_code = "EIO";
-  bool created = SDL_CreateWindowAndRenderer(title, (int)w_i64, (int)h_i64, 0u, &win, &ren);
+  SDL_WindowFlags win_flags = resizable ? SDL_WINDOW_RESIZABLE : 0u;
+  bool created = SDL_CreateWindowAndRenderer(title, (int)w_i64, (int)h_i64, win_flags, &win, &ren);
   free(title);
   if (!created || !win || !ren) {
     snprintf(err_msg, sizeof(err_msg), "%s", sdl_err_str("SDL_CreateWindowAndRenderer failed"));
@@ -674,6 +705,8 @@ static napi_value n_open_window(napi_env env, napi_callback_info info) {
     snprintf(err_msg, sizeof(err_msg), "%s", "failed to wrap window external");
     goto fail_video_subsys;
   }
+
+  (void)SDL_StartTextInput(win);
 
   triad_sdl_lock(&g_sdl_mu);
   ws->next = g_win_head;
@@ -744,6 +777,29 @@ static napi_value n_draw_line(napi_env env, napi_callback_info info) {
   return make_undef(env);
 }
 
+static int read_utf8_arg(napi_env env, napi_value v, char stack[256], char **heap_out, const char **ptr_out) {
+  *heap_out = NULL;
+  *ptr_out = NULL;
+  size_t slen = 0u;
+  if (napi_get_value_string_utf8(env, v, NULL, 0u, &slen) != napi_ok) return -1;
+  char *buf = stack;
+  if (slen >= 256u) {
+    char *heap = (char *)malloc(slen + 1u);
+    if (!heap) return -2;
+    *heap_out = heap;
+    buf = heap;
+  }
+  if (napi_get_value_string_utf8(env, v, buf, slen + 1u, &slen) != napi_ok) {
+    if (*heap_out) {
+      free(*heap_out);
+      *heap_out = NULL;
+    }
+    return -1;
+  }
+  *ptr_out = buf;
+  return 0;
+}
+
 static napi_value n_draw_text(napi_env env, napi_callback_info info) {
   size_t argc = 8u;
   napi_value argv[8];
@@ -757,17 +813,10 @@ static napi_value n_draw_text(napi_env env, napi_callback_info info) {
       !get_rgba(env, &argv[4], c)) {
     return make_undef(env);
   }
-  size_t slen = 0u;
-  if (napi_get_value_string_utf8(env, argv[3], NULL, 0u, &slen) != napi_ok) return make_undef(env);
   char stack[256];
   char *heap = NULL;
-  char *txt = stack;
-  if (slen >= sizeof(stack)) {
-    heap = (char *)malloc(slen + 1u);
-    if (!heap) return make_undef(env);
-    txt = heap;
-  }
-  if (napi_get_value_string_utf8(env, argv[3], txt, slen + 1u, &slen) == napi_ok) {
+  const char *txt = NULL;
+  if (read_utf8_arg(env, argv[3], stack, &heap, &txt) == 0 && txt) {
     SDL_SetRenderDrawColor(w->ren, c[0], c[1], c[2], c[3]);
     SDL_RenderDebugText(w->ren, (float)d[0], (float)d[1], txt);
   }
@@ -917,25 +966,45 @@ static const char *normalize_key_name(SDL_Keycode key, char buf[2]) {
 
 static SDL_WindowID event_window_id(const SDL_Event *ev) {
   switch (ev->type) {
-    case SDL_EVENT_WINDOW_CLOSE_REQUESTED: return ev->window.windowID;
+    case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+    case SDL_EVENT_WINDOW_RESIZED: return ev->window.windowID;
     case SDL_EVENT_MOUSE_MOTION: return ev->motion.windowID;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP: return ev->button.windowID;
     case SDL_EVENT_MOUSE_WHEEL: return ev->wheel.windowID;
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP: return ev->key.windowID;
+    case SDL_EVENT_TEXT_INPUT: return ev->text.windowID;
     default: return 0u;
   }
 }
 
 static void evq_push_locked(TriadSdlWindow *w, const SDL_Event *ev) {
+  uint32_t slot;
   if (w->ev_len == TRIAD_SDL_EVQ_CAP) {
+    slot = w->ev_head;
     w->ev_head = (w->ev_head + 1u) % TRIAD_SDL_EVQ_CAP;
-    w->ev_len--;
+  } else {
+    slot = (w->ev_head + w->ev_len) % TRIAD_SDL_EVQ_CAP;
+    w->ev_len++;
   }
-  uint32_t tail = (w->ev_head + w->ev_len) % TRIAD_SDL_EVQ_CAP;
-  w->evq[tail] = *ev;
-  w->ev_len++;
+  if (w->evq[slot].text) {
+    free(w->evq[slot].text);
+    w->evq[slot].text = NULL;
+  }
+  w->evq[slot].ev = *ev;
+  if (ev->type == SDL_EVENT_TEXT_INPUT) {
+    const char *src = ev->text.text;
+    w->evq[slot].ev.text.text = NULL;
+    if (src && src[0] != '\0') {
+      size_t len = strlen(src);
+      char *copy = (char *)malloc(len + 1u);
+      if (copy) {
+        memcpy(copy, src, len + 1u);
+        w->evq[slot].text = copy;
+      }
+    }
+  }
 }
 
 static void pump_events_locked(void) {
@@ -960,6 +1029,66 @@ static void pump_events_locked(void) {
   }
 }
 
+static napi_value sdl_event_to_js(napi_env env, SDL_WindowID target_win_id, const TriadSdlQueuedEvent *qe) {
+  const SDL_Event *ev = &qe->ev;
+  napi_value o = NULL;
+  if (ev->type == SDL_EVENT_QUIT ||
+      (ev->type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && ev->window.windowID == target_win_id)) {
+    if (napi_create_object(env, &o) == napi_ok) {
+      set_str(env, o, "kind", "close");
+    }
+  } else if (ev->type == SDL_EVENT_WINDOW_RESIZED && ev->window.windowID == target_win_id) {
+    if (ev->window.data1 > 0 && ev->window.data2 > 0 && napi_create_object(env, &o) == napi_ok) {
+      set_str(env, o, "kind", "resize");
+      set_num(env, o, "width", (double)ev->window.data1);
+      set_num(env, o, "height", (double)ev->window.data2);
+    }
+  } else if (ev->type == SDL_EVENT_TEXT_INPUT && ev->text.windowID == target_win_id) {
+    if (qe->text && qe->text[0] != '\0' && napi_create_object(env, &o) == napi_ok) {
+      set_str(env, o, "kind", "textInput");
+      set_str(env, o, "text", qe->text);
+    }
+  } else if (ev->type == SDL_EVENT_MOUSE_MOTION && ev->motion.windowID == target_win_id) {
+    if (napi_create_object(env, &o) == napi_ok) {
+      set_str(env, o, "kind", "pointerMove");
+      set_num(env, o, "x", (double)ev->motion.x);
+      set_num(env, o, "y", (double)ev->motion.y);
+      set_u32(env, o, "buttons", map_mouse_buttons_mask(ev->motion.state));
+    }
+  } else if ((ev->type == SDL_EVENT_MOUSE_BUTTON_DOWN || ev->type == SDL_EVENT_MOUSE_BUTTON_UP) &&
+             ev->button.windowID == target_win_id) {
+    if (napi_create_object(env, &o) == napi_ok) {
+      set_str(env, o, "kind", ev->type == SDL_EVENT_MOUSE_BUTTON_DOWN ? "pointerDown" : "pointerUp");
+      set_num(env, o, "x", (double)ev->button.x);
+      set_num(env, o, "y", (double)ev->button.y);
+      set_u32(env, o, "button", map_mouse_button(ev->button.button));
+    }
+  } else if (ev->type == SDL_EVENT_MOUSE_WHEEL && ev->wheel.windowID == target_win_id) {
+    double sign = (ev->wheel.direction == SDL_MOUSEWHEEL_FLIPPED) ? -1.0 : 1.0;
+    if (napi_create_object(env, &o) == napi_ok) {
+      set_str(env, o, "kind", "wheel");
+      set_num(env, o, "x", (double)ev->wheel.mouse_x);
+      set_num(env, o, "y", (double)ev->wheel.mouse_y);
+      set_num(env, o, "dx", (double)ev->wheel.x * sign);
+      set_num(env, o, "dy", -(double)ev->wheel.y * sign);
+    }
+  } else if ((ev->type == SDL_EVENT_KEY_DOWN || ev->type == SDL_EVENT_KEY_UP) &&
+             ev->key.windowID == target_win_id) {
+    bool down = (ev->type == SDL_EVENT_KEY_DOWN);
+    char kbuf[2] = { 0, 0 };
+    const char *kname = normalize_key_name(ev->key.key, kbuf);
+    if (napi_create_object(env, &o) == napi_ok) {
+      set_str(env, o, "kind", down ? "keyDown" : "keyUp");
+      set_str(env, o, "key", kname);
+      if (down) set_bool(env, o, "repeat", ev->key.repeat);
+      set_bool(env, o, "shift", (ev->key.mod & SDL_KMOD_SHIFT) != 0u);
+      set_bool(env, o, "ctrl", (ev->key.mod & SDL_KMOD_CTRL) != 0u);
+      set_bool(env, o, "alt", (ev->key.mod & SDL_KMOD_ALT) != 0u);
+    }
+  }
+  return o;
+}
+
 static napi_value n_poll_events(napi_env env, napi_callback_info info) {
   napi_value arr = NULL;
   if (napi_create_array(env, &arr) != napi_ok) return NULL;
@@ -969,7 +1098,7 @@ static napi_value n_poll_events(napi_env env, napi_callback_info info) {
   TriadSdlWindow *w = get_open_window(env, argv[0]);
   if (!w) return arr;
 
-  SDL_Event drained[TRIAD_SDL_EVQ_CAP];
+  TriadSdlQueuedEvent drained[TRIAD_SDL_EVQ_CAP];
   uint32_t drained_len = 0u;
   SDL_WindowID target_win_id = 0u;
 
@@ -979,6 +1108,7 @@ static napi_value n_poll_events(napi_env env, napi_callback_info info) {
     pump_events_locked();
     while (drained_len < TRIAD_SDL_EVQ_CAP && w->ev_len > 0u) {
       drained[drained_len++] = w->evq[w->ev_head];
+      w->evq[w->ev_head].text = NULL;
       w->ev_head = (w->ev_head + 1u) % TRIAD_SDL_EVQ_CAP;
       w->ev_len--;
     }
@@ -987,56 +1117,74 @@ static napi_value n_poll_events(napi_env env, napi_callback_info info) {
 
   uint32_t out_idx = 0u;
   for (uint32_t i = 0u; i < drained_len; i++) {
-    const SDL_Event *ev = &drained[i];
-    napi_value o = NULL;
-    if (ev->type == SDL_EVENT_QUIT ||
-        (ev->type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && ev->window.windowID == target_win_id)) {
-      if (napi_create_object(env, &o) == napi_ok) {
-        set_str(env, o, "kind", "close");
-      }
-    } else if (ev->type == SDL_EVENT_MOUSE_MOTION && ev->motion.windowID == target_win_id) {
-      if (napi_create_object(env, &o) == napi_ok) {
-        set_str(env, o, "kind", "pointerMove");
-        set_num(env, o, "x", (double)ev->motion.x);
-        set_num(env, o, "y", (double)ev->motion.y);
-        set_u32(env, o, "buttons", map_mouse_buttons_mask(ev->motion.state));
-      }
-    } else if ((ev->type == SDL_EVENT_MOUSE_BUTTON_DOWN || ev->type == SDL_EVENT_MOUSE_BUTTON_UP) &&
-               ev->button.windowID == target_win_id) {
-      if (napi_create_object(env, &o) == napi_ok) {
-        set_str(env, o, "kind", ev->type == SDL_EVENT_MOUSE_BUTTON_DOWN ? "pointerDown" : "pointerUp");
-        set_num(env, o, "x", (double)ev->button.x);
-        set_num(env, o, "y", (double)ev->button.y);
-        set_u32(env, o, "button", map_mouse_button(ev->button.button));
-      }
-    } else if (ev->type == SDL_EVENT_MOUSE_WHEEL && ev->wheel.windowID == target_win_id) {
-      double sign = (ev->wheel.direction == SDL_MOUSEWHEEL_FLIPPED) ? -1.0 : 1.0;
-      if (napi_create_object(env, &o) == napi_ok) {
-        set_str(env, o, "kind", "wheel");
-        set_num(env, o, "x", (double)ev->wheel.mouse_x);
-        set_num(env, o, "y", (double)ev->wheel.mouse_y);
-        set_num(env, o, "dx", (double)ev->wheel.x * sign);
-        set_num(env, o, "dy", -(double)ev->wheel.y * sign);
-      }
-    } else if ((ev->type == SDL_EVENT_KEY_DOWN || ev->type == SDL_EVENT_KEY_UP) &&
-               ev->key.windowID == target_win_id) {
-      bool down = (ev->type == SDL_EVENT_KEY_DOWN);
-      char kbuf[2] = { 0, 0 };
-      const char *kname = normalize_key_name(ev->key.key, kbuf);
-      if (napi_create_object(env, &o) == napi_ok) {
-        set_str(env, o, "kind", down ? "keyDown" : "keyUp");
-        set_str(env, o, "key", kname);
-        if (down) set_bool(env, o, "repeat", ev->key.repeat);
-        set_bool(env, o, "shift", (ev->key.mod & SDL_KMOD_SHIFT) != 0u);
-        set_bool(env, o, "ctrl", (ev->key.mod & SDL_KMOD_CTRL) != 0u);
-        set_bool(env, o, "alt", (ev->key.mod & SDL_KMOD_ALT) != 0u);
-      }
+    napi_value o = sdl_event_to_js(env, target_win_id, &drained[i]);
+    if (drained[i].text) {
+      free(drained[i].text);
+      drained[i].text = NULL;
     }
     if (o) {
       napi_set_element(env, arr, out_idx++, o);
     }
   }
   return arr;
+}
+
+static napi_value n_get_clipboard_text(napi_env env, napi_callback_info info) {
+  size_t argc = 1u;
+  napi_value argv[1];
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1u) {
+    return make_err_result(env, "EINVAL", "getClipboardText expects (handle)");
+  }
+  TriadSdlWindow *w = get_open_window(env, argv[0]);
+  if (!w) {
+    return make_err_result(env, "EINVAL", "window is closed");
+  }
+  (void)w;
+  char *txt = SDL_GetClipboardText();
+  if (!txt) {
+    return make_err_result(env, "EIO", sdl_err_str("SDL_GetClipboardText failed"));
+  }
+  napi_value str = NULL;
+  napi_status st = napi_create_string_utf8(env, txt, NAPI_AUTO_LENGTH, &str);
+  SDL_free(txt);
+  if (st != napi_ok || !str) {
+    return make_err_result(env, "EIO", "failed to create clipboard string");
+  }
+  return make_ok_result(env, str);
+}
+
+static napi_value n_set_clipboard_text(napi_env env, napi_callback_info info) {
+  size_t argc = 2u;
+  napi_value argv[2];
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 2u) {
+    return make_err_result(env, "EINVAL", "setClipboardText expects (handle, text)");
+  }
+  TriadSdlWindow *w = get_open_window(env, argv[0]);
+  if (!w) {
+    return make_err_result(env, "EINVAL", "window is closed");
+  }
+  (void)w;
+  napi_valuetype tvt;
+  if (napi_typeof(env, argv[1], &tvt) != napi_ok || tvt != napi_string) {
+    return make_err_result(env, "EINVAL", "setClipboardText text must be a string");
+  }
+  char stack[256];
+  char *heap = NULL;
+  const char *txt = NULL;
+  int rc = read_utf8_arg(env, argv[1], stack, &heap, &txt);
+  if (rc == -2) {
+    return make_err_result(env, "ENOMEM", "out of memory reading clipboard text");
+  }
+  if (rc != 0 || !txt) {
+    if (heap) free(heap);
+    return make_err_result(env, "EINVAL", "failed to decode clipboard text");
+  }
+  bool ok = SDL_SetClipboardText(txt);
+  if (heap) free(heap);
+  if (!ok) {
+    return make_err_result(env, "EIO", sdl_err_str("SDL_SetClipboardText failed"));
+  }
+  return make_ok_result(env, NULL);
 }
 
 static napi_value n_close_window(napi_env env, napi_callback_info info) {
@@ -1071,6 +1219,8 @@ NAPI_MODULE_INIT() {
   EXP_FN("blitRgba", n_blit_rgba);
   EXP_FN("present", n_present);
   EXP_FN("pollEvents", n_poll_events);
+  EXP_FN("getClipboardText", n_get_clipboard_text);
+  EXP_FN("setClipboardText", n_set_clipboard_text);
   EXP_FN("closeWindow", n_close_window);
   #undef EXP_FN
   return exports;

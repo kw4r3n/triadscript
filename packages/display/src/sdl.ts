@@ -29,7 +29,7 @@ export function createSdlDisplay(
     async open(config: DisplayConfig): Promise<Result<DisplaySurface, IoError>> {
       const cfgRes = normalizeDisplayConfig(config, "Display.open");
       if (cfgRes.kind === "err") return cfgRes;
-      const { title, width, height } = cfgRes.value;
+      const { title, width, height, resizable } = cfgRes.value;
 
       const loadRes = js.try(() => loadSdl(loadOpts));
       if (loadRes.kind === "err") {
@@ -43,7 +43,7 @@ export function createSdlDisplay(
       }
       const sdl = loadRes.value.value;
 
-      const winRes = js.try(() => sdl.openWindow(title, width, height));
+      const winRes = js.try(() => sdl.openWindow(title, width, height, resizable));
       if (winRes.kind === "err") {
         return Result.err(errorToIoError(winRes.error));
       }
@@ -55,11 +55,15 @@ export function createSdlDisplay(
       }
       const handle = winRes.value.value;
       let closed = false;
+      let curWidth = width;
+      let curHeight = height;
 
       return Result.ok(
         createValidatedDisplaySurface({
           width,
           height,
+          getWidth: () => curWidth,
+          getHeight: () => curHeight,
           isClosed: () => closed,
           clear: (c) => sdl.clear(handle, c.r, c.g, c.b, c.a),
           fillRect: (x, y, w, h, c) => sdl.fillRect(handle, x, y, w, h, c.r, c.g, c.b, c.a),
@@ -72,7 +76,42 @@ export function createSdlDisplay(
             sdl.present(handle);
             await sdl.yieldTick();
           },
-          pollEvents: () => sdl.pollEvents(handle),
+          pollEvents() {
+            const events = sdl.pollEvents(handle);
+            for (const ev of events) {
+              if (ev.kind === "resize" && ev.width > 0 && ev.height > 0) {
+                curWidth = ev.width;
+                curHeight = ev.height;
+              }
+            }
+            return events;
+          },
+          async getClipboardText() {
+            const res = js.try(() => sdl.getClipboardText(handle));
+            if (res.kind === "err") {
+              return Result.err(errorToIoError(res.error));
+            }
+            if (!res.value.ok) {
+              return Result.err({
+                code: res.value.error.code,
+                message: res.value.error.message,
+              });
+            }
+            return Result.ok(res.value.value);
+          },
+          async setClipboardText(text: string) {
+            const res = js.try(() => sdl.setClipboardText(handle, text));
+            if (res.kind === "err") {
+              return Result.err(errorToIoError(res.error));
+            }
+            if (!res.value.ok) {
+              return Result.err({
+                code: res.value.error.code,
+                message: res.value.error.message,
+              });
+            }
+            return Result.ok(undefined);
+          },
           async close() {
             if (closed) return;
             closed = true;

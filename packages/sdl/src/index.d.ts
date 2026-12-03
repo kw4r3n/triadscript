@@ -43,6 +43,8 @@ export type SdlRawEvent =
       readonly ctrl: boolean;
       readonly alt: boolean;
     }
+  | { readonly kind: "resize"; readonly width: number; readonly height: number }
+  | { readonly kind: "textInput"; readonly text: string }
   | { readonly kind: "close" };
 
 export interface SdlAddon {
@@ -58,7 +60,7 @@ export interface SdlAddon {
   pauseAudio(handle: SdlAudioHandle): SdlResult<void>;
   closeAudio(handle: SdlAudioHandle): void;
 
-  openWindow(title: string, width: number, height: number): SdlResult<SdlWindowHandle>;
+  openWindow(title: string, width: number, height: number, resizable?: boolean): SdlResult<SdlWindowHandle>;
   clear(handle: SdlWindowHandle, r: number, g: number, b: number, a: number): void;
   fillRect(
     handle: SdlWindowHandle,
@@ -115,6 +117,8 @@ export interface SdlAddon {
   ): void;
   present(handle: SdlWindowHandle): void;
   pollEvents(handle: SdlWindowHandle): SdlRawEvent[];
+  getClipboardText(handle: SdlWindowHandle): SdlResult<string>;
+  setClipboardText(handle: SdlWindowHandle, text: string): SdlResult<void>;
   closeWindow(handle: SdlWindowHandle): void;
 
   yieldTick(): Promise<void>;

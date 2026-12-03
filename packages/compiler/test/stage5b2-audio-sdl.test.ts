@@ -388,6 +388,8 @@ module.exports = {
   blitRgba() {},
   present() {},
   pollEvents() { return []; },
+  getClipboardText() { return { ok: false, error: { code: "ENOTSUP", message: "unused" } }; },
+  setClipboardText() { return { ok: false, error: { code: "ENOTSUP", message: "unused" } }; },
   closeWindow() {},
 };
 `,

@@ -10,13 +10,15 @@ export interface DisplayConfig {
   readonly title?: string;
   readonly width: number;
   readonly height: number;
+  readonly resizable?: boolean;
 }
 
-/** Validated display configuration with resolved default title. */
+/** Validated display configuration with resolved default title and flags. */
 export interface NormalizedDisplayConfig {
   readonly title: string;
   readonly width: number;
   readonly height: number;
+  readonly resizable: boolean;
 }
 
 /** 8-bit RGBA color value for 2D display drawing primitives. */
@@ -48,6 +50,8 @@ export type DisplayEvent =
       readonly ctrl: boolean;
       readonly alt: boolean;
     }
+  | { readonly kind: "resize"; readonly width: number; readonly height: number }
+  | { readonly kind: "textInput"; readonly text: string }
   | { readonly kind: "close" };
 
 /** Active 2D display window/canvas surface with async disposal. */
@@ -70,6 +74,8 @@ export interface DisplaySurface extends AsyncDisposable {
   ): void;
   present(): Promise<void>;
   pollEvents(): DisplayEvent[];
+  getClipboardText(): Promise<Result<string, IoError>>;
+  setClipboardText(text: string): Promise<Result<void, IoError>>;
   isOpen(): boolean;
   close(): Promise<void>;
   [Symbol.asyncDispose](): Promise<void>;
@@ -131,6 +137,7 @@ export type FakeDrawCommand =
 /** Deterministic in-memory display surface created by `FakeDisplay`. */
 export interface FakeDisplaySurface extends DisplaySurface {
   readonly title: string;
+  readonly resizable: boolean;
   readonly closed: boolean;
   readonly presentCount: number;
   readonly commands: readonly FakeDrawCommand[];
@@ -138,7 +145,7 @@ export interface FakeDisplaySurface extends DisplaySurface {
   pushEvent(ev: DisplayEvent): void;
 }
 
-/** Validates a `DisplayConfig` and resolves default `title` (`"TriadScript"`). */
+/** Validates a `DisplayConfig` and resolves default `title` (`"TriadScript"`) and `resizable` (`false`). */
 export function normalizeDisplayConfig(
   config: DisplayConfig,
   caller = "Display.open",
@@ -150,6 +157,12 @@ export function normalizeDisplayConfig(
     return Result.err({
       code: "EINVAL",
       message: `${caller}: invalid title (expected string)`,
+    });
+  }
+  if (config.resizable !== undefined && typeof config.resizable !== "boolean") {
+    return Result.err({
+      code: "EINVAL",
+      message: `${caller}: config.resizable must be a boolean`,
     });
   }
   const title = config.title === undefined ? DEFAULT_DISPLAY_TITLE : config.title;
@@ -176,7 +189,7 @@ export function normalizeDisplayConfig(
       message: `${caller}: invalid height ${String(height)} (expected integer 1..${MAX_DISPLAY_DIM})`,
     });
   }
-  return Result.ok({ title, width, height });
+  return Result.ok({ title, width, height, resizable: config.resizable ?? false });
 }
 
 function normalizeColorChannel(val: number, name: string, caller: string): number {
@@ -269,6 +282,8 @@ export function isFinitePositiveSize(w: number, h: number): boolean {
 export interface ValidatedDisplaySurfaceBackend {
   readonly width: number;
   readonly height: number;
+  readonly getWidth?: () => number;
+  readonly getHeight?: () => number;
   readonly callerPrefix?: string;
   readonly isClosed: () => boolean;
   readonly clear: (color: DisplayColor) => void;
@@ -287,6 +302,8 @@ export interface ValidatedDisplaySurfaceBackend {
   ) => void;
   readonly present: () => Promise<void>;
   readonly pollEvents: () => DisplayEvent[];
+  readonly getClipboardText?: () => Promise<Result<string, IoError>>;
+  readonly setClipboardText?: (text: string) => Promise<Result<void, IoError>>;
   readonly close: () => Promise<void>;
 }
 
@@ -297,8 +314,12 @@ export function createValidatedDisplaySurface(
   const prefix = backend.callerPrefix ?? "DisplaySurface";
   const close = backend.close;
   return {
-    width: backend.width,
-    height: backend.height,
+    get width(): number {
+      return backend.getWidth ? backend.getWidth() : backend.width;
+    },
+    get height(): number {
+      return backend.getHeight ? backend.getHeight() : backend.height;
+    },
     clear(color: DisplayColor): void {
       const c = normalizeDisplayColor(color, `${prefix}.clear`);
       if (backend.isClosed()) return;
@@ -355,6 +376,39 @@ export function createValidatedDisplaySurface(
       if (backend.isClosed()) return [];
       return backend.pollEvents();
     },
+    async getClipboardText(): Promise<Result<string, IoError>> {
+      if (backend.isClosed()) {
+        return Result.err({
+          code: "EINVAL",
+          message: `${prefix}.getClipboardText: surface is closed`,
+        });
+      }
+      if (!backend.getClipboardText) {
+        return Result.err({
+          code: "ENOTSUP",
+          message: `${prefix}.getClipboardText: clipboard is unavailable`,
+        });
+      }
+      return backend.getClipboardText();
+    },
+    async setClipboardText(text: string): Promise<Result<void, IoError>> {
+      if (typeof text !== "string") {
+        trap("T003", `${prefix}.setClipboardText: text must be a string`);
+      }
+      if (backend.isClosed()) {
+        return Result.err({
+          code: "EINVAL",
+          message: `${prefix}.setClipboardText: surface is closed`,
+        });
+      }
+      if (!backend.setClipboardText) {
+        return Result.err({
+          code: "ENOTSUP",
+          message: `${prefix}.setClipboardText: clipboard is unavailable`,
+        });
+      }
+      return backend.setClipboardText(text);
+    },
     isOpen(): boolean {
       return !backend.isClosed();
     },
@@ -376,10 +430,15 @@ function createFakeDisplaySurface(
   title: string,
   width: number,
   height: number,
+  resizable: boolean,
   initialEvents: readonly DisplayEvent[],
+  getClipboard: () => string,
+  setClipboard: (text: string) => void,
 ): FakeDisplaySurface {
   const commands: FakeDrawCommand[] = [];
   const events: DisplayEvent[] = initialEvents.map((ev) => ({ ...ev }));
+  let curWidth = width;
+  let curHeight = height;
   let lastBlit: FakeBlitRecord | undefined;
   let presentCount = 0;
   let closed = false;
@@ -387,6 +446,8 @@ function createFakeDisplaySurface(
   const base = createValidatedDisplaySurface({
     width,
     height,
+    getWidth: () => curWidth,
+    getHeight: () => curHeight,
     callerPrefix: "FakeDisplaySurface",
     isClosed: () => closed,
     clear: (color) => {
@@ -420,7 +481,27 @@ function createFakeDisplaySurface(
     async present() {
       presentCount += 1;
     },
-    pollEvents: () => events.splice(0),
+    pollEvents: () => {
+      const drained = events.splice(0);
+      for (const ev of drained) {
+        if (
+          ev.kind === "resize" &&
+          Number.isFinite(ev.width) &&
+          Number.isFinite(ev.height) &&
+          ev.width > 0 &&
+          ev.height > 0
+        ) {
+          curWidth = ev.width;
+          curHeight = ev.height;
+        }
+      }
+      return drained;
+    },
+    getClipboardText: () => Promise.resolve(Result.ok(getClipboard())),
+    setClipboardText: (text: string) => {
+      setClipboard(text);
+      return Promise.resolve(Result.ok(undefined));
+    },
     async close() {
       if (closed) return;
       closed = true;
@@ -430,7 +511,14 @@ function createFakeDisplaySurface(
 
   return {
     ...base,
+    get width(): number {
+      return curWidth;
+    },
+    get height(): number {
+      return curHeight;
+    },
     title,
+    resizable,
     get closed(): boolean {
       return closed;
     },
@@ -456,6 +544,7 @@ export class FakeDisplay implements Display {
   readonly __triadDisplay = true as const;
   readonly #surfaces: FakeDisplaySurface[] = [];
   readonly #pendingEvents: DisplayEvent[] = [];
+  #clipboard = "";
 
   get surfaces(): readonly FakeDisplaySurface[] {
     return [...this.#surfaces];
@@ -485,6 +574,17 @@ export class FakeDisplay implements Display {
     return this.latestSurface?.lastBlit;
   }
 
+  get clipboardText(): string {
+    return this.#clipboard;
+  }
+
+  setClipboardText(text: string): void {
+    if (typeof text !== "string") {
+      trap("T003", "FakeDisplay.setClipboardText: text must be a string");
+    }
+    this.#clipboard = text;
+  }
+
   pushEvent(ev: DisplayEvent): void {
     for (let i = this.#surfaces.length - 1; i >= 0; i -= 1) {
       const surface = this.#surfaces[i];
@@ -499,8 +599,18 @@ export class FakeDisplay implements Display {
   async open(config: DisplayConfig): Promise<Result<FakeDisplaySurface, IoError>> {
     const cfgRes = normalizeDisplayConfig(config, "FakeDisplay.open");
     if (cfgRes.kind === "err") return cfgRes;
-    const { title, width, height } = cfgRes.value;
-    const surface = createFakeDisplaySurface(title, width, height, this.#pendingEvents.splice(0));
+    const { title, width, height, resizable } = cfgRes.value;
+    const surface = createFakeDisplaySurface(
+      title,
+      width,
+      height,
+      resizable,
+      this.#pendingEvents.splice(0),
+      () => this.#clipboard,
+      (t) => {
+        this.#clipboard = t;
+      },
+    );
     this.#surfaces.push(surface);
     return Result.ok(surface);
   }

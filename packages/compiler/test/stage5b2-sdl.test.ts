@@ -246,7 +246,7 @@ export async function exerciseTypes(boxObj: object, pixels: Uint8Array): Promise
     sdl.closeAudio(ah);
   }
 
-  const wRes: SdlResult<SdlWindowHandle> = sdl.openWindow("Win", 320, 240);
+  const wRes: SdlResult<SdlWindowHandle> = sdl.openWindow("Win", 320, 240, true);
   if (wRes.ok) {
     const wh: SdlWindowHandle = wRes.value;
     sdl.clear(wh, 0, 0, 0, 255);
@@ -256,6 +256,11 @@ export async function exerciseTypes(boxObj: object, pixels: Uint8Array): Promise
     sdl.drawText(wh, 4, 4, "hi", 255, 255, 255, 255);
     sdl.blitRgba(wh, pixels, 1, 1, 0, 0, 1, 1);
     sdl.present(wh);
+    const setClipRes: SdlResult<void> = sdl.setClipboardText(wh, "hello");
+    const getClipRes: SdlResult<string> = sdl.getClipboardText(wh);
+    if (!setClipRes.ok) return setClipRes.error;
+    if (!getClipRes.ok) return getClipRes.error;
+    void getClipRes.value.length;
     const evs: SdlRawEvent[] = sdl.pollEvents(wh);
     for (const ev of evs) {
       switch (ev.kind) {
@@ -274,6 +279,12 @@ export async function exerciseTypes(boxObj: object, pixels: Uint8Array): Promise
           break;
         case "keyUp":
           void (ev.key + String(ev.ctrl) + String(ev.alt));
+          break;
+        case "resize":
+          void (ev.width + ev.height);
+          break;
+        case "textInput":
+          void ev.text.length;
           break;
         case "close":
           break;
@@ -906,6 +917,24 @@ static napi_value n_window_ids(napi_env env, napi_callback_info info) {
   return obj;
 }
 
+static napi_value n_window_resizable(napi_env env, napi_callback_info info) {
+  (void)info;
+  int count = 0;
+  SDL_Window **wins = SDL_GetWindows(&count);
+  napi_value obj;
+  napi_create_object(env, &obj);
+  for (int i = 0; i < count; i++) {
+    const char *title = SDL_GetWindowTitle(wins[i]);
+    if (title) {
+      napi_value v;
+      napi_get_boolean(env, (SDL_GetWindowFlags(wins[i]) & SDL_WINDOW_RESIZABLE) != 0, &v);
+      napi_set_named_property(env, obj, title, v);
+    }
+  }
+  if (wins) SDL_free(wins);
+  return obj;
+}
+
 static napi_value n_push_suite(napi_env env, napi_callback_info info) {
   size_t argc = 2; napi_value argv[2];
   napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
@@ -977,7 +1006,22 @@ static napi_value n_push_suite(napi_env env, napi_callback_info info) {
   ev.wheel.mouse_y = 61.0f;
   SDL_PushEvent(&ev);
 
-  // 6. Window close on w2 only + SDL_EVENT_QUIT broadcast to both
+  // 6. Window close on w2 only + resize on w2 + textInput on w1 + SDL_EVENT_QUIT broadcast to both
+  memset(&ev, 0, sizeof(ev));
+  ev.type = SDL_EVENT_WINDOW_RESIZED;
+  ev.window.windowID = w2;
+  ev.window.data1 = 320;
+  ev.window.data2 = 240;
+  SDL_PushEvent(&ev);
+
+  static char text_buf[64] = "Hello \\xE6\\x97\\xA5\\xE6\\x9C\\xAC\\xE8\\xAA\\x9E";
+  memcpy(text_buf, "Hello \\xE6\\x97\\xA5\\xE6\\x9C\\xAC\\xE8\\xAA\\x9E", sizeof("Hello \\xE6\\x97\\xA5\\xE6\\x9C\\xAC\\xE8\\xAA\\x9E"));
+  memset(&ev, 0, sizeof(ev));
+  ev.type = SDL_EVENT_TEXT_INPUT;
+  ev.text.windowID = w1;
+  ev.text.text = text_buf;
+  SDL_PushEvent(&ev);
+
   memset(&ev, 0, sizeof(ev));
   ev.type = SDL_EVENT_WINDOW_CLOSE_REQUESTED;
   ev.window.windowID = w2;
@@ -994,6 +1038,8 @@ NAPI_MODULE_INIT() {
   napi_value f;
   napi_create_function(env, "windowIds", NAPI_AUTO_LENGTH, n_window_ids, NULL, &f);
   napi_set_named_property(env, exports, "windowIds", f);
+  napi_create_function(env, "windowResizable", NAPI_AUTO_LENGTH, n_window_resizable, NULL, &f);
+  napi_set_named_property(env, exports, "windowResizable", f);
   napi_create_function(env, "pushSuite", NAPI_AUTO_LENGTH, n_push_suite, NULL, &f);
   napi_set_named_property(env, exports, "pushSuite", f);
   return exports;
@@ -1012,6 +1058,7 @@ NAPI_MODULE_INIT() {
     const helperMod = {
       exports: {} as {
         windowIds(): Record<string, number>;
+        windowResizable(): Record<string, boolean>;
         pushSuite(w1: number, w2: number): void;
       },
     };
@@ -1025,7 +1072,7 @@ NAPI_MODULE_INIT() {
     process.env.SDL_AUDIO_DISK_OUTPUT_FILE = join(dir, "combo.raw");
 
     try {
-      // Invalid dimensions -> EINVAL
+      // Invalid dimensions / non-boolean resizable -> EINVAL
       for (const [w, h] of [
         [0, 10],
         [10, 0],
@@ -1039,9 +1086,13 @@ NAPI_MODULE_INIT() {
         expect(bad.ok).toBe(false);
         if (!bad.ok) expect(bad.error.code).toBe("EINVAL");
       }
+      const badResizeFlag = sdl.openWindow("BadFlag", 64, 48, "yes" as unknown as boolean);
+      expect(badResizeFlag.ok).toBe(false);
+      if (!badResizeFlag.ok) expect(badResizeFlag.error.code).toBe("EINVAL");
 
       const w1: SdlWindowHandle = mustOk(sdl.openWindow("Win1", 64, 48), "openWindow w1");
-      const w2: SdlWindowHandle = mustOk(sdl.openWindow("Win2", 64, 48), "openWindow w2");
+      const w2: SdlWindowHandle = mustOk(sdl.openWindow("Win2", 64, 48, true), "openWindow w2");
+      expect(helperMod.exports.windowResizable()).toEqual({ Win1: false, Win2: true });
 
       // Draw ops + blitRgba with non-zero byteOffset subarray + undersized guard
       sdl.clear(w1, 10, 20, 30, 255);
@@ -1074,8 +1125,9 @@ NAPI_MODULE_INIT() {
       expect(ids["Win2"]).toBeGreaterThan(0);
       helperMod.exports.pushSuite(ids["Win1"]!, ids["Win2"]!);
 
-      const ev1 = sdl.pollEvents(w1);
+      // Poll w2 first so pump_events_locked() runs before w1 drains queued textInput (verifies UTF-8 copy lifetime).
       const ev2 = sdl.pollEvents(w2);
+      const ev1 = sdl.pollEvents(w1);
 
       const keyEvents1 = ev1.filter(
         (e): e is Extract<SdlRawEvent, { readonly kind: "keyDown" }> => e.kind === "keyDown",
@@ -1111,12 +1163,28 @@ NAPI_MODULE_INIT() {
         { kind: "wheel", x: 51, y: 61, dx: -1, dy: 2 },
       ]);
 
-      // SDL_EVENT_QUIT broadcast to w1 and w2; SDL_EVENT_WINDOW_CLOSE_REQUESTED only to w2
+      // SDL_EVENT_QUIT broadcast to w1 and w2; SDL_EVENT_WINDOW_CLOSE_REQUESTED + RESIZED on w2; TEXT_INPUT on w1
+      expect(ev1.filter((e) => e.kind === "textInput")).toEqual([
+        { kind: "textInput", text: "Hello 日本語" },
+      ]);
       expect(ev1.filter((e) => e.kind === "close")).toHaveLength(1);
+      expect(ev2.filter((e) => e.kind === "resize")).toEqual([
+        { kind: "resize", width: 320, height: 240 },
+      ]);
       expect(ev2.filter((e) => e.kind === "keyUp")).toEqual([
         { kind: "keyUp", key: "b", shift: false, ctrl: false, alt: false },
       ]);
       expect(ev2.filter((e) => e.kind === "close")).toHaveLength(2);
+
+      // Clipboard round-trip (short UTF-8 + heap fallback > 256 bytes + invalid arg)
+      expect(sdl.setClipboardText(w1, "Copy 日本語")).toEqual({ ok: true, value: undefined });
+      expect(sdl.getClipboardText(w1)).toEqual({ ok: true, value: "Copy 日本語" });
+      const longClip = "Z".repeat(320);
+      expect(sdl.setClipboardText(w1, longClip)).toEqual({ ok: true, value: undefined });
+      expect(sdl.getClipboardText(w1)).toEqual({ ok: true, value: longClip });
+      const badClip = sdl.setClipboardText(w1, 123 as unknown as string);
+      expect(badClip.ok).toBe(false);
+      if (!badClip.ok) expect(badClip.error.code).toBe("EINVAL");
 
       // Simultaneous audio + video refcounting: compile simple dsp, open audio alongside open windows
       const dspFile = join(dir, "combo_dsp.ts");
@@ -1150,6 +1218,12 @@ export const k = rtAudioKernel(r);
       sdl.closeWindow(w1);
       sdl.closeWindow(w1); // idempotent
       expect(sdl.pollEvents(w1)).toEqual([]);
+      const closedClipGet = sdl.getClipboardText(w1);
+      expect(closedClipGet.ok).toBe(false);
+      if (!closedClipGet.ok) expect(closedClipGet.error.code).toBe("EINVAL");
+      const closedClipSet = sdl.setClipboardText(w1, "after close");
+      expect(closedClipSet.ok).toBe(false);
+      if (!closedClipSet.ok) expect(closedClipSet.error.code).toBe("EINVAL");
       sdl.clear(w1, 0, 0, 0, 0); // post-close safe no-op
       sdl.closeWindow(w2);
 

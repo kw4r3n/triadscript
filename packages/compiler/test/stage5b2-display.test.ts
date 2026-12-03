@@ -255,15 +255,16 @@ describe("Stage 5B2-3: @kw4r3n/triad-display core helpers, FakeDisplay, and Fake
     // normalizeDisplayConfig
     expect(normalizeDisplayConfig({ width: 320, height: 240 })).toEqual({
       kind: "ok",
-      value: { title: "TriadScript", width: 320, height: 240 },
+      value: { title: "TriadScript", width: 320, height: 240, resizable: false },
     });
-    expect(normalizeDisplayConfig({ title: "Pad", width: 1, height: 16384 })).toEqual({
+    expect(normalizeDisplayConfig({ title: "Pad", width: 1, height: 16384, resizable: true })).toEqual({
       kind: "ok",
-      value: { title: "Pad", width: 1, height: 16384 },
+      value: { title: "Pad", width: 1, height: 16384, resizable: true },
     });
     const badConfigs: DisplayConfig[] = [
       null as unknown as DisplayConfig,
       { title: 123 as unknown as string, width: 10, height: 10 },
+      { width: 10, height: 10, resizable: "yes" as unknown as boolean },
       { width: 0, height: 10 },
       { width: 10, height: 0 },
       { width: -4, height: 10 },
@@ -333,7 +334,7 @@ describe("Stage 5B2-3: @kw4r3n/triad-display core helpers, FakeDisplay, and Fake
 
     let escaped: FakeDisplaySurface | undefined;
     {
-      const openRes = await fake.open({ width: 320, height: 240 });
+      const openRes = await fake.open({ width: 320, height: 240, resizable: true });
       expect(openRes.kind).toBe("ok");
       if (openRes.kind !== "ok") throw new Error(openRes.error.message);
       await using surface = openRes.value;
@@ -341,20 +342,36 @@ describe("Stage 5B2-3: @kw4r3n/triad-display core helpers, FakeDisplay, and Fake
 
       expect(surface.width).toBe(320);
       expect(surface.height).toBe(240);
+      expect(surface.resizable).toBe(true);
       expect(surface.title).toBe("TriadScript");
       expect(fake.title).toBe("TriadScript");
       expect(surface.isOpen()).toBe(true);
       expect(surface.closed).toBe(false);
       expect(fake.surfaces).toEqual([surface]);
 
+      // Clipboard round-trip and resize + textInput events
+      expect(await surface.getClipboardText()).toEqual({ kind: "ok", value: "" });
+      fake.setClipboardText("seeded");
+      expect(await surface.getClipboardText()).toEqual({ kind: "ok", value: "seeded" });
+      expect(await surface.setClipboardText("written")).toEqual({ kind: "ok", value: undefined });
+      expect(fake.clipboardText).toBe("written");
+      expectTrapCode(() => fake.setClipboardText(123 as unknown as string), "T003");
+      await expect(surface.setClipboardText(123 as unknown as string)).rejects.toThrow(Trap);
+
       // Post-open pushEvent routes to open surface
       fake.pushEvent({ kind: "pointerDown", x: 10, y: 20, button: 0 });
+      surface.pushEvent({ kind: "textInput", text: "Hello" });
+      surface.pushEvent({ kind: "resize", width: 640, height: 360 });
       surface.pushEvent({ kind: "close" });
       expect(surface.pollEvents()).toEqual([
         preEv,
         { kind: "pointerDown", x: 10, y: 20, button: 0 },
+        { kind: "textInput", text: "Hello" },
+        { kind: "resize", width: 640, height: 360 },
         { kind: "close" },
       ]);
+      expect(surface.width).toBe(640);
+      expect(surface.height).toBe(360);
       expect(surface.pollEvents()).toEqual([]);
 
       surface.clear({ r: 10, g: 20, b: 30, a: 255 });
@@ -408,6 +425,12 @@ describe("Stage 5B2-3: @kw4r3n/triad-display core helpers, FakeDisplay, and Fake
     expect(escaped!.isOpen()).toBe(false);
     expect(fake.closed).toBe(true);
     expect(escaped!.pollEvents()).toEqual([]);
+    const closedGetClip = await escaped!.getClipboardText();
+    expect(closedGetClip.kind).toBe("err");
+    if (closedGetClip.kind === "err") expect(closedGetClip.error.code).toBe("EINVAL");
+    const closedSetClip = await escaped!.setClipboardText("nope");
+    expect(closedSetClip.kind).toBe("err");
+    if (closedSetClip.kind === "err") expect(closedSetClip.error.code).toBe("EINVAL");
     await escaped!.present();
     expect(escaped!.presentCount).toBe(2);
     escaped!.clear({ r: 0, g: 0, b: 0, a: 255 });
@@ -868,6 +891,131 @@ describe("Stage 5B2-3: @kw4r3n/triad-display/web createWebDisplay", () => {
       else delete g["ImageData"];
     }
   });
+
+  test("handles resizable ResizeObserver/window resize, textInput (keydown + IME compositionend), and navigator.clipboard in WebDisplay", async () => {
+    const js = createHostJs();
+    const g = globalThis as Record<string, unknown>;
+    const origWinDesc = Object.getOwnPropertyDescriptor(g, "window");
+    const origNavDesc = Object.getOwnPropertyDescriptor(g, "navigator");
+    const origRoDesc = Object.getOwnPropertyDescriptor(g, "ResizeObserver");
+
+    const canvasMock = createMockCanvasAndCtx();
+    const mockWin = Object.assign(createMockEventTarget(), {
+      innerWidth: 400,
+      innerHeight: 300,
+    });
+    let observedTarget: unknown;
+    let observerDisconnected = false;
+    let observerCb: ((entries: readonly { readonly contentRect?: { readonly width: number; readonly height: number } }[]) => void) | undefined;
+    class MockResizeObserver {
+      constructor(
+        cb: (entries: readonly { readonly contentRect?: { readonly width: number; readonly height: number } }[]) => void,
+      ) {
+        observerCb = cb;
+      }
+      observe(target: unknown): void {
+        observedTarget = target;
+      }
+      disconnect(): void {
+        observerDisconnected = true;
+      }
+    }
+
+    let clipboardValue = "initial";
+    let failWrite = false;
+    const mockNavigator = {
+      clipboard: {
+        async readText(): Promise<string> {
+          return clipboardValue;
+        },
+        async writeText(text: string): Promise<void> {
+          if (failWrite) throw Object.assign(new Error("denied"), { name: "NotAllowedError" });
+          clipboardValue = text;
+        },
+      },
+    };
+
+    g["window"] = mockWin;
+    g["ResizeObserver"] = MockResizeObserver;
+    delete g["navigator"];
+
+    try {
+      const display = createWebDisplay({ js }, { canvas: canvasMock.canvas });
+      const openRes = await display.open({ width: 200, height: 100, resizable: true });
+      expect(openRes.kind).toBe("ok");
+      if (openRes.kind !== "ok") throw new Error(openRes.error.message);
+      const surface = openRes.value;
+
+      expect(observedTarget).toBe(canvasMock.canvas);
+
+      // Missing navigator.clipboard -> ENOTSUP
+      const noClipGet = await surface.getClipboardText();
+      expect(noClipGet.kind).toBe("err");
+      if (noClipGet.kind === "err") expect(noClipGet.error.code).toBe("ENOTSUP");
+      const noClipSet = await surface.setClipboardText("abc");
+      expect(noClipSet.kind).toBe("err");
+      if (noClipSet.kind === "err") expect(noClipSet.error.code).toBe("ENOTSUP");
+
+      // Available navigator.clipboard -> round-trip & error propagation
+      Object.defineProperty(g, "navigator", { value: mockNavigator, configurable: true });
+      expect(await surface.getClipboardText()).toEqual({ kind: "ok", value: "initial" });
+      expect(await surface.setClipboardText("copied")).toEqual({ kind: "ok", value: undefined });
+      expect(clipboardValue).toBe("copied");
+      failWrite = true;
+      expect(await surface.setClipboardText("blocked")).toEqual({
+        kind: "err",
+        error: { code: "NotAllowedError", message: "denied" },
+      });
+
+      // textInput via printable keydown + compositionend; non-printable / ctrl / composing / form ignored
+      mockWin.dispatch("keydown", { key: "A" });
+      mockWin.dispatch("keydown", { key: " " });
+      mockWin.dispatch("keydown", { key: "Enter" });
+      mockWin.dispatch("keydown", { key: "c", ctrlKey: true });
+      mockWin.dispatch("keydown", { key: "k", isComposing: true });
+      mockWin.dispatch("keydown", { key: "x", target: { tagName: "INPUT" } });
+      mockWin.dispatch("compositionend", { data: "日本語" });
+      mockWin.dispatch("compositionend", { data: "skip", target: { tagName: "TEXTAREA" } });
+
+      // ResizeObserver + window resize update surface width/height and canvas dimensions
+      observerCb?.([{ contentRect: { width: 500, height: 250 } }]);
+      expect(surface.width).toBe(500);
+      expect(surface.height).toBe(250);
+      expect(canvasMock.canvas.width).toBe(500);
+      expect(canvasMock.canvas.height).toBe(250);
+
+      // window resize (when getBoundingClientRect returns zero, falls back to window.innerWidth/innerHeight)
+      canvasMock.canvas.width = 0;
+      canvasMock.canvas.height = 0;
+      mockWin.dispatch("resize", {});
+      expect(surface.width).toBe(400);
+      expect(surface.height).toBe(300);
+
+      expect(surface.pollEvents()).toEqual([
+        { kind: "keyDown", key: "a", repeat: false, shift: false, ctrl: false, alt: false },
+        { kind: "textInput", text: "A" },
+        { kind: "keyDown", key: "Space", repeat: false, shift: false, ctrl: false, alt: false },
+        { kind: "textInput", text: " " },
+        { kind: "keyDown", key: "Enter", repeat: false, shift: false, ctrl: false, alt: false },
+        { kind: "keyDown", key: "c", repeat: false, shift: false, ctrl: true, alt: false },
+        { kind: "keyDown", key: "k", repeat: false, shift: false, ctrl: false, alt: false },
+        { kind: "textInput", text: "日本語" },
+        { kind: "resize", width: 500, height: 250 },
+        { kind: "resize", width: 400, height: 300 },
+      ]);
+
+      await surface.close();
+      expect(observerDisconnected).toBe(true);
+      expect(mockWin.listenerCount()).toBe(0);
+    } finally {
+      if (origWinDesc) Object.defineProperty(g, "window", origWinDesc);
+      else delete g["window"];
+      if (origNavDesc) Object.defineProperty(g, "navigator", origNavDesc);
+      else delete g["navigator"];
+      if (origRoDesc) Object.defineProperty(g, "ResizeObserver", origRoDesc);
+      else delete g["ResizeObserver"];
+    }
+  });
 });
 
 describe("Stage 5B2-3: @kw4r3n/triad-display/sdl createSdlDisplay", () => {
@@ -932,7 +1080,7 @@ describe("Stage 5B2-3: @kw4r3n/triad-display/sdl createSdlDisplay", () => {
         const display = createSdlDisplay({ js }, opts);
         let closedSurface: DisplaySurface | undefined;
         {
-          const openRes = await display.open({ title: "SDL Display", width: 120, height: 90 });
+          const openRes = await display.open({ title: "SDL Display", width: 120, height: 90, resizable: true });
           expect(openRes.kind).toBe("ok");
           if (openRes.kind !== "ok") throw new Error(openRes.error.message);
           await using surface = openRes.value;
@@ -941,6 +1089,10 @@ describe("Stage 5B2-3: @kw4r3n/triad-display/sdl createSdlDisplay", () => {
           expect(surface.width).toBe(120);
           expect(surface.height).toBe(90);
           expect(surface.isOpen()).toBe(true);
+
+          expect(await surface.setClipboardText("SDL Clip 日本語")).toEqual({ kind: "ok", value: undefined });
+          expect(await surface.getClipboardText()).toEqual({ kind: "ok", value: "SDL Clip 日本語" });
+          await expect(surface.setClipboardText(42 as unknown as string)).rejects.toThrow(Trap);
 
           surface.clear({ r: 10, g: 20, b: 30, a: 255 });
           surface.fillRect(4, 5, 20, 15, { r: 255, g: 0, b: 0, a: 255 });
@@ -975,6 +1127,12 @@ describe("Stage 5B2-3: @kw4r3n/triad-display/sdl createSdlDisplay", () => {
 
         expect(closedSurface!.isOpen()).toBe(false);
         expect(closedSurface!.pollEvents()).toEqual([]);
+        const closedGetClip = await closedSurface!.getClipboardText();
+        expect(closedGetClip.kind).toBe("err");
+        if (closedGetClip.kind === "err") expect(closedGetClip.error.code).toBe("EINVAL");
+        const closedSetClip = await closedSurface!.setClipboardText("after close");
+        expect(closedSetClip.kind).toBe("err");
+        if (closedSetClip.kind === "err") expect(closedSetClip.error.code).toBe("EINVAL");
         await closedSurface!.present();
         closedSurface!.clear({ r: 0, g: 0, b: 0, a: 255 });
       } finally {
@@ -1143,7 +1301,7 @@ export async function runDisplay(
   const disp: Display = useSdl ? createSdlDisplay(host, sdlOpts) : createWebDisplay(host, webOpts);
   const cap: Capability = disp;
   void cap;
-  const cfg: DisplayConfig = { title: "Demo", width: 320, height: 240 };
+  const cfg: DisplayConfig = { title: "Demo", width: 320, height: 240, resizable: true };
   const openRes: Result<DisplaySurface, IoError> = await disp.open(cfg);
   if (openRes.kind === "err") return openRes;
   await using surface = openRes.value;
@@ -1154,8 +1312,19 @@ export async function runDisplay(
   surface.drawLine(0, 0, 10, 10, white);
   surface.drawText(4, 4, "hi", white);
   surface.blitRgba(new Uint8Array(4), 1, 1, 0, 0, 4, 4);
+  const clipSet: Result<void, IoError> = await surface.setClipboardText("hi");
+  if (clipSet.kind === "err") return clipSet;
+  const clipGet: Result<string, IoError> = await surface.getClipboardText();
+  if (clipGet.kind === "err") return clipGet;
+  void clipGet.value.length;
   const evs: DisplayEvent[] = surface.pollEvents();
-  void evs.length;
+  for (const ev of evs) {
+    if (ev.kind === "resize") {
+      void (ev.width + ev.height);
+    } else if (ev.kind === "textInput") {
+      void ev.text.length;
+    }
+  }
   await surface.present();
   return { kind: "ok", value: undefined };
 }

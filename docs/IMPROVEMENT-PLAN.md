@@ -1,7 +1,7 @@
 # TriadScript 改善計画（Post-Stage 5 / Phase 3）
 
 作成日: 2026-12-03  
-ステータス: **Step 4 完了（Step 5〜6 未着手）**  
+ステータス: **Step 5 完了（Step 6 未着手）**  
 親ドキュメント: [DESIGN-v0.md](DESIGN-v0.md) / [REFACTOR-PLAN.md](REFACTOR-PLAN.md) / [AUDIT-AND-PERF-PLAN.md](AUDIT-AND-PERF-PLAN.md) / [REALWORLD-REPORT-MICRODAW.md](REALWORLD-REPORT-MICRODAW.md) / [AGENTS.md](../AGENTS.md)
 
 ---
@@ -23,7 +23,7 @@ Stage 4.5 のリファクタリング、Ponytail 監査＆高速化（Phase 1–
 | **Step 2** | **`triad run` キャッシュの正確性向上と重複整理**（C FFI 環境変数・C ヘッダ／ライブラリ変更のキー反映、`native.ts` ライブラリ指紋追加、`pruneRunCacheDir` と `build-cache.ts` `pruneCacheDir` 統合） | `cli.ts`, `build-cache.ts`, `native.ts`, `stage5a-app.test.ts`, `review-runtime-build.test.ts` | **完了** |
 | **Step 3** | **CI・リリース品質ゲートの強化**（Windows CI の除外方式化と 39 ファイル網羅、Linux CI の SDL3 / Playwright Chromium E2E 組み込み、`publish.yml` の公開前テストゲート追加） | `.github/workflows/ci.yml`, `.github/workflows/publish.yml`, `packages/compiler/test/*.ts` | **完了** |
 | **Step 4** | **DX・外部導入の摩擦低減**（Browser ビルド向け COOP/COEP プレビューコマンド `triad preview`、`triad init` テンプレートの `src/**` 対応と既存 `package.json` 案内改善） | `cli.ts`, `cli.test.ts`, `README.md`, `README.ja.md` | **完了** |
-| **Step 5** | **`@kw4r3n/triad-sdl` / `@kw4r3n/triad-display` デスクトップ UI 基本機能拡張**（`SDL_WINDOW_RESIZABLE` + `resize` イベント、クリップボード、`textInput` 等） | `packages/sdl/`, `packages/display/`, `stage5b2-*.test.ts` | 未着手 |
+| **Step 5** | **`@kw4r3n/triad-sdl` / `@kw4r3n/triad-display` デスクトップ UI 基本機能拡張**（`SDL_WINDOW_RESIZABLE` + `resize` イベント、クリップボード、`textInput` 等） | `packages/sdl/`, `packages/display/`, `stage5b2-*.test.ts` | **完了** |
 | **Step 6** | **長期保守性（巨大ファイルの段階的責務分割）**（`wasm-runtime.ts`, `ir-lower.ts`, `emit-c-core.ts`, `core/internal.ts`, `prove-smt.ts`, `emit-c-napi.ts`） | `packages/compiler/src/`, `packages/core/src/` | 未着手 |
 
 ---
@@ -109,8 +109,14 @@ Stage 4.5 のリファクタリング、Ponytail 監査＆高速化（Phase 1–
 ## Step 5: `@kw4r3n/triad-sdl` / `@kw4r3n/triad-display` デスクトップ UI 基本機能拡張
 
 - **課題**: 現行の `@kw4r3n/triad-sdl` は固定サイズウィンドウ（`SDL_CreateWindowAndRenderer(..., 0u, ...)`）、8×8 ASCII 固定デバッグテキスト、クリップボード・テキスト入力イベント未対応のため、本格的デスクトップ GUI には制約がある。
-- **方針**:
-  - 外部ライブラリ無依存ポリシーを保ったまま、`SDL_WINDOW_RESIZABLE`＋`resize` イベント、`SDL_GetClipboardText` / `SDL_SetClipboardText`、`SDL_EVENT_TEXT_INPUT`（`textInput` イベント）を追加し、Web バックエンドとのインターフェース整合を図る。
+- **実施内容**:
+  - **`@kw4r3n/triad-sdl`**（`addon-c.ts`, `index.ts`, `index.d.ts`）: 外部ライブラリ無依存のまま `openWindow(..., resizable?)` へ `SDL_WINDOW_RESIZABLE` フラグおよび `SDL_StartTextInput` / `SDL_StopTextInput` を導入し、`SDL_EVENT_WINDOW_RESIZED`（`{ kind: "resize", width, height }`）およびキュー内 UTF-8 ディープコピーで UAF を防いだ `SDL_EVENT_TEXT_INPUT`（`{ kind: "textInput", text }`）を追加した。さらに `SDL_GetClipboardText` / `SDL_SetClipboardText` による `getClipboardText` / `setClipboardText` を追加した。
+  - **`@kw4r3n/triad-display`**（`index.ts`, `sdl.ts`, `web.ts`）: `DisplayConfig.resizable`（デフォルト `false`）、`DisplayEvent`（`"resize"` / `"textInput"`）、`DisplaySurface` の動的 `width` / `height` ゲッターと `async getClipboardText` / `setClipboardText` を追加し、SDL・Web（`ResizeObserver` + `window` `resize`、印字可能 `keydown` + IME `compositionend`、`navigator.clipboard`）・`FakeDisplay` で共通仕様を統一した。
+  - **テスト整備**: `stage5b2-sdl.test.ts`（`resizable` フラグ、`resize` / `textInput` 実機イベントとポンプ跨ぎ文字列寿命、クリップボード UTF-8・長文・異常系）、`stage5b2-display.test.ts`（Fake/Web/SDL の `resize`・`textInput`・clipboard・型テスト）、`stage5b2-audio-sdl.test.ts` を拡張した。
+- **検証済み範囲**:
+  - `pnpm run build`・`pnpm run typecheck`・`pnpm run typecheck:sample`: 0 エラー
+  - `stage5b2-sdl.test.ts`・`stage5b2-audio-sdl.test.ts`・`stage5b2-display.test.ts`・`stage5b2-synth-pad.test.ts`・`emit-c-wasm.test.ts`: **41/41 tests パス**
+  - `pnpm test`: **50/50 files・534/534 tests** 全件パス
 
 ---
 

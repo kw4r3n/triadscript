@@ -67,6 +67,8 @@ export type SdlRawEvent =
       readonly ctrl: boolean;
       readonly alt: boolean;
     }
+  | { readonly kind: "resize"; readonly width: number; readonly height: number }
+  | { readonly kind: "textInput"; readonly text: string }
   | { readonly kind: "close" };
 
 export interface SdlAddon {
@@ -82,7 +84,7 @@ export interface SdlAddon {
   pauseAudio(handle: SdlAudioHandle): SdlResult<void>;
   closeAudio(handle: SdlAudioHandle): void;
 
-  openWindow(title: string, width: number, height: number): SdlResult<SdlWindowHandle>;
+  openWindow(title: string, width: number, height: number, resizable?: boolean): SdlResult<SdlWindowHandle>;
   clear(handle: SdlWindowHandle, r: number, g: number, b: number, a: number): void;
   fillRect(
     handle: SdlWindowHandle,
@@ -139,6 +141,8 @@ export interface SdlAddon {
   ): void;
   present(handle: SdlWindowHandle): void;
   pollEvents(handle: SdlWindowHandle): SdlRawEvent[];
+  getClipboardText(handle: SdlWindowHandle): SdlResult<string>;
+  setClipboardText(handle: SdlWindowHandle, text: string): SdlResult<void>;
   closeWindow(handle: SdlWindowHandle): void;
 
   yieldTick(): Promise<void>;
@@ -146,12 +150,14 @@ export interface SdlAddon {
 
 type RawNativeAddon = Omit<
   SdlAddon,
-  "openAudio" | "resumeAudio" | "pauseAudio" | "openWindow" | "yieldTick"
+  "openAudio" | "resumeAudio" | "pauseAudio" | "openWindow" | "getClipboardText" | "setClipboardText" | "yieldTick"
 > & {
   openAudio(...args: Parameters<SdlAddon["openAudio"]>): unknown;
   resumeAudio(...args: Parameters<SdlAddon["resumeAudio"]>): unknown;
   pauseAudio(...args: Parameters<SdlAddon["pauseAudio"]>): unknown;
   openWindow(...args: Parameters<SdlAddon["openWindow"]>): unknown;
+  getClipboardText(...args: Parameters<SdlAddon["getClipboardText"]>): unknown;
+  setClipboardText(...args: Parameters<SdlAddon["setClipboardText"]>): unknown;
 };
 
 const REQUIRED_NATIVE_METHODS: readonly (keyof RawNativeAddon)[] = [
@@ -168,6 +174,8 @@ const REQUIRED_NATIVE_METHODS: readonly (keyof RawNativeAddon)[] = [
   "blitRgba",
   "present",
   "pollEvents",
+  "getClipboardText",
+  "setClipboardText",
   "closeWindow",
 ];
 
@@ -388,8 +396,12 @@ function wrapNativeAddon(rawUnknown: unknown): SdlResult<SdlAddon> {
     closeAudio(handle) {
       nat.closeAudio(handle);
     },
-    openWindow(title, width, height) {
-      return parseNativeResult<SdlWindowHandle>(nat.openWindow(title, width, height));
+    openWindow(title, width, height, resizable) {
+      return parseNativeResult<SdlWindowHandle>(
+        resizable === undefined
+          ? nat.openWindow(title, width, height)
+          : nat.openWindow(title, width, height, resizable),
+      );
     },
     clear(handle, r, g, b, a) {
       nat.clear(handle, r & 255, g & 255, b & 255, a & 255);
@@ -414,6 +426,12 @@ function wrapNativeAddon(rawUnknown: unknown): SdlResult<SdlAddon> {
     },
     pollEvents(handle) {
       return nat.pollEvents(handle);
+    },
+    getClipboardText(handle) {
+      return parseNativeResult<string>(nat.getClipboardText(handle));
+    },
+    setClipboardText(handle, text) {
+      return parseVoidResult(nat.setClipboardText(handle, text));
     },
     closeWindow(handle) {
       nat.closeWindow(handle);
