@@ -2753,3 +2753,378 @@ export function badWhileInnerAssign(xs: Ref<Slice<f32>>): f32 {
     expect(byFn.get("sumWhileDown")).toBeDefined();
   });
 });
+
+describe("Step 1: Prover frame conditions (partial havoc) & loop break invariant preservation", () => {
+  test("1-A: partial havoc preserves unmodified OwnedStruct fields across direct, loop, and transitive calls", async () => {
+    const dir = makeTempDir("partial-havoc-pos-");
+    const file = join(dir, "partial_havoc_pos.ts");
+    writeFileSync(
+      file,
+      `
+import {
+  OwnedStruct, Vec, divTrunc, f32, invariant, requires, usize,
+  type Mut,
+  type f32 as F32, type usize as Usize,
+} from "@kw4r3n/triad-core";
+
+type Sub = { count: Usize; tag: Usize };
+type EngineState = {
+  voices: Vec<F32>;
+  limR: Vec<F32>;
+  voiceCount: Usize;
+  cursor: Usize;
+  sub: OwnedStruct<Sub>;
+};
+
+function updateVoiceCount(state: Mut<OwnedStruct<EngineState>>, idx: Usize): void {
+  "use rt";
+  requires(idx < state.voices.length);
+  state.voices.set(idx, f32(0.5));
+  state.voiceCount = idx + usize(1);
+}
+
+function bumpSubCount(sub: Mut<OwnedStruct<Sub>>): void {
+  "use rt";
+  sub.count = usize(7);
+}
+
+function midUpdate(state: Mut<OwnedStruct<EngineState>>, idx: Usize): void {
+  "use rt";
+  requires(idx < state.voices.length);
+  updateVoiceCount(state, idx);
+  bumpSubCount(state.sub);
+}
+
+export function directAndLoopPartialHavoc(state: Mut<OwnedStruct<EngineState>>): F32 {
+  "use rt";
+  requires(state.voices.length > usize(0));
+  requires(state.limR.length === usize(4));
+  requires(state.cursor === usize(2));
+  requires(state.sub.tag === usize(3));
+
+  updateVoiceCount(state, usize(0));
+  let acc: F32 = state.limR.get(state.cursor);
+
+  for (let i: Usize = 0; i < state.limR.length; i += usize(1)) {
+    invariant(i <= state.limR.length);
+    invariant(state.limR.length === usize(4));
+    invariant(state.voices.length > usize(0));
+    updateVoiceCount(state, usize(0));
+    acc = acc + state.limR.get(i);
+  }
+  const d = divTrunc(usize(12), state.cursor + state.sub.tag);
+  return acc + f32(d);
+}
+
+export function transitivePartialHavoc(state: Mut<OwnedStruct<EngineState>>): F32 {
+  "use rt";
+  requires(state.voices.length > usize(0));
+  requires(state.limR.length === usize(4));
+  requires(state.cursor === usize(2));
+  requires(state.sub.tag === usize(3));
+
+  midUpdate(state, usize(0));
+  const d = divTrunc(usize(12), state.cursor + state.sub.tag);
+  return state.limR.get(state.cursor) + f32(d);
+}
+`,
+      "utf8",
+    );
+
+    const res = await proveFile(file, { cache: false, solver: detectSolver() });
+    expect(res.diagnostics).toEqual([]);
+    const byFn = new Map(res.functions.map((f) => [f.fn, f]));
+    for (const fnName of ["directAndLoopPartialHavoc", "transitivePartialHavoc"]) {
+      const fn = byFn.get(fnName);
+      expect(fn, `${fnName} missing`).toBeDefined();
+      expect(fn!.summary.failed, `${fnName} failed`).toBe(0);
+      expect(fn!.summary.unknown, `${fnName} unknown`).toBe(0);
+      expect(fn!.summary.timeout, `${fnName} timeout`).toBe(0);
+    }
+  });
+
+  test("1-A: soundness — mutated subpaths, recursive calls, and cache invalidation never false-prove", async () => {
+    const dir = makeTempDir("partial-havoc-neg-");
+    const file = join(dir, "partial_havoc_neg.ts");
+    const cacheFile = join(dir, ".triad-cache", "prove.json");
+    writeFileSync(
+      file,
+      `
+import {
+  OwnedStruct, Vec, divTrunc, f32, i32, requires, usize,
+  type Alloc, type Mut,
+  type f32 as F32, type i32 as I32, type usize as Usize,
+} from "@kw4r3n/triad-core";
+
+type BoxState = {
+  voices: Vec<F32>;
+  voiceCount: Usize;
+  cursor: Usize;
+};
+
+type OptBox = { a: I32; b: I32 };
+type OptWrap = { sub: OwnedStruct<OptBox>; opt: I32 | undefined; keep: I32 };
+
+function mutateCountAndClear(state: Mut<OwnedStruct<BoxState>>): void {
+  "use owned";
+  state.voiceCount = usize(999);
+  state.voices.clear();
+}
+
+function mutateOptPayload(s: Mut<OwnedStruct<OptWrap>>): void {
+  "use rt";
+  s.sub.a = i32(99);
+  s.opt = i32(99);
+}
+
+function recMutate(state: Mut<OwnedStruct<BoxState>>, depth: Usize): void {
+  "use owned";
+  if (depth === usize(0)) {
+    state.cursor = usize(0);
+    return;
+  }
+  recMutate(state, depth - usize(1));
+}
+
+export function badUseMutatedCountAndVec(alloc: Alloc): F32 {
+  "use owned";
+  const v = Vec.create<F32>(alloc, usize(4));
+  v.push(f32(1));
+  const state = OwnedStruct.create({ voices: v, voiceCount: usize(1), cursor: usize(2) });
+  mutateCountAndClear(state);
+  const d = divTrunc(usize(10), state.voiceCount - usize(999));
+  return state.voices.get(usize(0)) + f32(d);
+}
+
+export function badUseMutatedOptField(): I32 {
+  "use owned";
+  const w = OwnedStruct.create<OptWrap>({
+    sub: OwnedStruct.create({ a: i32(5), b: i32(7) }),
+    opt: i32(5),
+    keep: i32(1),
+  });
+  mutateOptPayload(w);
+  const d1 = divTrunc(i32(10), w.sub.a - i32(99));
+  const ov = w.opt;
+  let d2: I32 = i32(0);
+  if (ov !== undefined) {
+    d2 = divTrunc(i32(10), ov - i32(99));
+  }
+  return d1 + d2;
+}
+
+export function badUseRecursiveMut(alloc: Alloc): Usize {
+  "use owned";
+  const v = Vec.create<F32>(alloc, usize(2));
+  const state = OwnedStruct.create({ voices: v, voiceCount: usize(1), cursor: usize(2) });
+  recMutate(state, usize(1));
+  return divTrunc(usize(10), state.cursor);
+}
+`,
+      "utf8",
+    );
+
+    const res = await proveFile(file, { cache: false, solver: detectSolver() });
+    expect(res.diagnostics).toEqual([]);
+    const byFn = new Map(res.functions.map((f) => [f.fn, f]));
+    for (const fnName of ["badUseMutatedCountAndVec", "badUseMutatedOptField", "badUseRecursiveMut"]) {
+      const fn = byFn.get(fnName);
+      expect(fn, `${fnName} missing`).toBeDefined();
+      expect(fn!.summary.failed + fn!.summary.unknown, `${fnName} must not prove`).toBeGreaterThan(0);
+    }
+
+    // Cache invalidation: callee starts leaving `cursor` untouched, then mutates `cursor` on edit.
+    const cacheTestFile = join(dir, "cache_inval.ts");
+    const renderCacheTest = (mutateCursor: boolean): string => `
+import {
+  OwnedStruct, divTrunc, requires, usize,
+  type Mut,
+  type usize as Usize,
+} from "@kw4r3n/triad-core";
+
+type Pair = { cursor: Usize; other: Usize };
+
+function helper(p: Mut<OwnedStruct<Pair>>): void {
+  "use rt";
+  p.other = usize(42);${mutateCursor ? "\n  p.cursor = usize(0);" : ""}
+}
+
+export function caller(p: Mut<OwnedStruct<Pair>>): Usize {
+  "use rt";
+  requires(p.cursor === usize(2));
+  helper(p);
+  return divTrunc(usize(10), p.cursor);
+}
+`;
+    writeFileSync(cacheTestFile, renderCacheTest(false), "utf8");
+    const first = await proveFile(cacheTestFile, { cache: true, cacheFile, solver: detectSolver() });
+    expect(first.diagnostics).toEqual([]);
+    const firstCaller = first.functions.find((f) => f.fn === "caller");
+    expect(firstCaller).toBeDefined();
+    expect(firstCaller!.summary.failed + firstCaller!.summary.unknown).toBe(0);
+
+    writeFileSync(cacheTestFile, renderCacheTest(true), "utf8");
+    const second = await proveFile(cacheTestFile, { cache: true, cacheFile, solver: detectSolver() });
+    expect(second.diagnostics).toEqual([]);
+    const secondCaller = second.functions.find((f) => f.fn === "caller");
+    expect(secondCaller).toBeDefined();
+    expect(secondCaller!.cached).toBe(false);
+    expect(secondCaller!.summary.failed + secondCaller!.summary.unknown).toBeGreaterThan(0);
+  });
+
+  test("1-B: loop break preserves invariants and exit conditions across single, multi-break, and sequential loops", async () => {
+    const dir = makeTempDir("break-inv-pos-");
+    const file = join(dir, "break_inv_pos.ts");
+    writeFileSync(
+      file,
+      `
+import {
+  OwnedStruct, Vec, divTrunc, f32, invariant, requires, usize,
+  type Mut, type Ref, type Slice,
+  type f32 as F32, type usize as Usize,
+} from "@kw4r3n/triad-core";
+
+type StreamState = { events: Vec<F32>; cursor: Usize };
+
+export function microdawBreakThenSecondLoop(
+  state: Mut<OwnedStruct<StreamState>>,
+  targetFrame: Usize,
+): F32 {
+  "use rt";
+  requires(state.cursor <= state.events.length);
+  let acc: F32 = f32(0);
+
+  while (state.cursor < state.events.length) {
+    invariant(state.cursor <= state.events.length);
+    const ev = state.events.get(state.cursor);
+    if (state.cursor >= targetFrame) {
+      break;
+    }
+    acc = acc + ev;
+    state.cursor += usize(1);
+  }
+
+  while (state.cursor < state.events.length) {
+    invariant(state.cursor <= state.events.length);
+    acc = acc + state.events.get(state.cursor);
+    state.cursor += usize(1);
+  }
+  return acc;
+}
+
+export function infiniteLoopSingleBreak(n: Usize): Usize {
+  "use rt";
+  requires(n > usize(0));
+  let i: Usize = usize(0);
+  while (true) {
+    invariant(i < n);
+    i += usize(1);
+    if (i === n) {
+      break;
+    }
+  }
+  return divTrunc(usize(10), i);
+}
+
+export function multiBreakPreservesBounds(xs: Ref<Slice<F32>>, a: Usize, b: Usize): F32 {
+  "use rt";
+  requires(xs.length > usize(0));
+  let i: Usize = usize(0);
+  while (i + usize(1) < xs.length) {
+    invariant(i < xs.length);
+    if (i === a) {
+      break;
+    }
+    if (i === b) {
+      break;
+    }
+    i += usize(1);
+  }
+  return xs.get(i);
+}
+`,
+      "utf8",
+    );
+
+    const res = await proveFile(file, { cache: false, solver: detectSolver() });
+    expect(res.diagnostics).toEqual([]);
+    const byFn = new Map(res.functions.map((f) => [f.fn, f]));
+    for (const fnName of [
+      "microdawBreakThenSecondLoop",
+      "infiniteLoopSingleBreak",
+      "multiBreakPreservesBounds",
+    ]) {
+      const fn = byFn.get(fnName);
+      expect(fn, `${fnName} missing`).toBeDefined();
+      expect(fn!.summary.failed, `${fnName} failed`).toBe(0);
+      expect(fn!.summary.unknown, `${fnName} unknown`).toBe(0);
+      expect(fn!.summary.timeout, `${fnName} timeout`).toBe(0);
+    }
+  });
+
+  test("1-B: soundness — loop break that invalidates invariant before exiting never false-proves", async () => {
+    const dir = makeTempDir("break-inv-neg-");
+    const file = join(dir, "break_inv_neg.ts");
+    writeFileSync(
+      file,
+      `
+import {
+  divTrunc, f32, invariant, requires, usize,
+  type Ref, type Slice,
+  type f32 as F32, type usize as Usize,
+} from "@kw4r3n/triad-core";
+
+export function badBreakExceedsBound(n: Usize): Usize {
+  "use rt";
+  requires(n < usize(1000));
+  let i: Usize = usize(0);
+  while (i < n) {
+    invariant(i <= n);
+    i = n + usize(1);
+    break;
+  }
+  return divTrunc(usize(10), n - i + usize(1));
+}
+
+export function badBreakAtLength(xs: Ref<Slice<F32>>, flag: boolean): F32 {
+  "use rt";
+  requires(xs.length > usize(0));
+  let i: Usize = usize(0);
+  while (i < xs.length) {
+    invariant(i < xs.length);
+    if (flag) {
+      i = xs.length;
+      break;
+    }
+    i += usize(1);
+  }
+  return xs.get(i);
+}
+
+export function badDoWhileBreakAtLength(xs: Ref<Slice<F32>>, flag: boolean): F32 {
+  "use rt";
+  requires(xs.length > usize(0));
+  let i: Usize = usize(0);
+  do {
+    invariant(i < xs.length);
+    i = xs.length;
+    if (flag) {
+      break;
+    }
+  } while (i < xs.length);
+  return xs.get(i);
+}
+`,
+      "utf8",
+    );
+
+    const res = await proveFile(file, { cache: false, solver: detectSolver() });
+    expect(res.diagnostics).toEqual([]);
+    const byFn = new Map(res.functions.map((f) => [f.fn, f]));
+    for (const fnName of ["badBreakExceedsBound", "badBreakAtLength", "badDoWhileBreakAtLength"]) {
+      const fn = byFn.get(fnName);
+      expect(fn, `${fnName} missing`).toBeDefined();
+      expect(fn!.summary.failed + fn!.summary.unknown, `${fnName} must not prove`).toBeGreaterThan(0);
+    }
+  });
+});

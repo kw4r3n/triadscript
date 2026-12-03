@@ -33,6 +33,7 @@ import {
   isMutatingNonSliceArg,
   pathIsInside,
   placePathOf,
+  resolveCallArgModPaths,
   stmtsContainContinue,
   stmtsContainEarlyExit,
   synthesizeCountingAutoInvariants,
@@ -55,6 +56,22 @@ interface SymState {
   pathExact: boolean;
   /** True once control flow / `requires` on this path depends on a loop-havoced value. */
   pathHavoced: boolean;
+}
+
+const MAX_JOINED_LOOP_EXITS = 16;
+
+function parentPlacePath(p: string): string | undefined {
+  const lastClose = p.lastIndexOf(")");
+  const baseOffset = lastClose >= 0 ? lastClose + 1 : 0;
+  const suffix = p.slice(baseOffset);
+  const atIdx = suffix.lastIndexOf("@");
+  if (atIdx >= 0) return p.slice(0, baseOffset + atIdx);
+  const dotIdx = suffix.lastIndexOf(".");
+  if (dotIdx >= 0) return p.slice(0, baseOffset + dotIdx);
+  if (p.startsWith("optv(") && p.endsWith(")")) return p.slice(5, -1);
+  if (p.startsWith("ok(") && p.endsWith(")")) return p.slice(3, -1);
+  if (p.startsWith("err(") && p.endsWith(")")) return p.slice(4, -1);
+  return undefined;
 }
 
 function cloneState(s: SymState): SymState {
@@ -1705,23 +1722,21 @@ export class IrFnProver {
             }
           }
 
-          // Havoc non-slice mutable arguments BEFORE evaluating callee `ensures` postconditions.
-          for (const a of e.args) {
+          // Havoc only callee-mutated subpaths of non-slice mutable arguments BEFORE evaluating callee `ensures` postconditions.
+          for (let ai = 0; ai < e.args.length; ai++) {
+            const a = e.args[ai]!;
             if (isMutatingNonSliceArg(a)) {
               const pp = placePathOf(a.expr);
               if (pp) {
-                const ty = this.pathTypes.get(pp) ?? unwrapBorrow(a.expr.ty);
-                const disp = this.pathDisplay.get(pp) ?? pp;
-                this.clearPathKeys(st, pp);
-                this.initPath(st, pp, ty, disp, false, false);
-                this.markPathInexact(st, pp);
+                const modTargets = resolveCallArgModPaths(callee, ai, pp, this.fnByName);
+                this.havocCallArgPaths(st, pp, unwrapBorrow(a.expr.ty), modTargets);
               }
             }
           }
 
           const retTerm = this.allocFreshCalleeRet(e.ty, `${callee.sourceName}_ret`);
           if (callee.ensures.length > 0) {
-            const calleeModPaths = getFnModPaths(callee);
+            const calleeModPaths = getFnModPaths(callee, this.fnByName);
             const postArgs: TermVal[] = callee.params.map((param, idx) => {
               const arg = e.args[idx];
               if (arg && isMutatingNonSliceArg(arg)) {
@@ -1830,6 +1845,37 @@ export class IrFnProver {
     }
   }
 
+  private havocCallArgPaths(
+    st: SymState,
+    argRootPath: string,
+    argRootTy: StrictType,
+    targetPaths: readonly string[],
+  ): void {
+    if (targetPaths.length === 0) return;
+    const resolved = new Set<string>();
+    for (const tp of targetPaths) {
+      let cur: string | undefined = tp;
+      while (cur !== undefined && cur !== argRootPath && !this.pathTypes.has(cur)) {
+        cur = parentPlacePath(cur);
+      }
+      resolved.add(
+        cur !== undefined && (cur === argRootPath || this.pathTypes.has(cur)) ? cur : argRootPath,
+      );
+    }
+    const sorted = [...resolved].sort((a, b) => a.length - b.length);
+    const done: string[] = [];
+    for (const p of sorted) {
+      if (done.some((d) => pathIsInside(p, d))) continue;
+      done.push(p);
+      const ty = this.pathTypes.get(p) ?? (p === argRootPath ? argRootTy : undefined);
+      if (!ty) continue;
+      const disp = this.pathDisplay.get(p) ?? p;
+      this.clearPathKeys(st, p);
+      this.initPath(st, p, ty, disp, false, false);
+      this.markPathInexact(st, p);
+    }
+  }
+
   private havocModPaths(modPaths: ReadonlySet<string>, st: SymState, exactKeepPath?: string): void {
     const pathsToHavoc = new Set<string>();
     for (const p of this.pathTypes.keys()) {
@@ -1933,10 +1979,11 @@ export class IrFnProver {
     if (isFor && s.step) loopStmts.push(...s.step);
     if (isDo && s.condPre) loopStmts.push(...s.condPre);
     const condExprAll = s.cond;
-    const modPaths = collectModPathsFrom(loopStmts, condExprAll ? [condExprAll] : undefined);
+    const modPaths = collectModPathsFrom(loopStmts, condExprAll ? [condExprAll] : undefined, this.fnByName);
     const condModPaths = collectModPathsFrom(
       isDo && s.condPre ? s.condPre : [],
       condExprAll ? [condExprAll] : undefined,
+      this.fnByName,
     );
 
     let autoTemplates: string[] = [];
@@ -2060,8 +2107,54 @@ export class IrFnProver {
       }
     }
 
+    const applyJoinedLoopExits = (exits: readonly SymState[]): void => {
+      if (exits.length === 0) {
+        st.terminated = true;
+        return;
+      }
+      let acc = cloneState(exits[0]!);
+      if (exits.length > 1) {
+        for (let i = 1; i < exits.length; i++) {
+          const merged = cloneState(loopSt);
+          const sel = this.fresh("Bool", "loop_exit");
+          this.joinInto(merged, acc, exits[i]!, sel, loopSt.assumptions.length, true, true);
+          acc = merged;
+        }
+        if (exits.some((ex) => !ex.pathExact)) acc.pathExact = false;
+        acc.pathHavoced = true;
+      }
+      st.env = acc.env;
+      st.inexact = acc.inexact;
+      st.havoced = acc.havoced;
+      st.assumptions = acc.assumptions;
+      st.pathExact = acc.pathExact;
+      st.pathHavoced = acc.pathHavoced;
+      st.terminated = false;
+    };
+
     if (isDo && breaks.length === 0 && backEdges.length === 0) {
       st.terminated = true;
+    } else if (!isDo && breaks.length > 0 && breaks.length <= MAX_JOINED_LOOP_EXITS) {
+      const exits: SymState[] = [];
+      if (!exitFalseSt.terminated) exits.push(exitFalseSt);
+      for (const b of breaks) {
+        const bx = cloneState(b);
+        bx.terminated = false;
+        exits.push(bx);
+      }
+      applyJoinedLoopExits(exits);
+    } else if (
+      isDo &&
+      breaks.length > 0 &&
+      backEdges.length === 0 &&
+      breaks.length <= MAX_JOINED_LOOP_EXITS
+    ) {
+      const exits = breaks.map((b) => {
+        const bx = cloneState(b);
+        bx.terminated = false;
+        return bx;
+      });
+      applyJoinedLoopExits(exits);
     } else if (breaks.length > 0 || isDo) {
       this.havocModPaths(modPaths, st);
       if (!isDo && !exitFalseSt.terminated) {

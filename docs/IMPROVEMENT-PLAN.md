@@ -1,0 +1,111 @@
+# TriadScript 改善計画（Post-Stage 5 / Phase 3）
+
+作成日: 2026-12-03  
+ステータス: **Step 1 完了（Step 2〜6 未着手）**  
+親ドキュメント: [DESIGN-v0.md](DESIGN-v0.md) / [REFACTOR-PLAN.md](REFACTOR-PLAN.md) / [AUDIT-AND-PERF-PLAN.md](AUDIT-AND-PERF-PLAN.md) / [REALWORLD-REPORT-MICRODAW.md](REALWORLD-REPORT-MICRODAW.md) / [AGENTS.md](../AGENTS.md)
+
+---
+
+## 0. 概要と前提
+
+Stage 4.5 のリファクタリング、Ponytail 監査＆高速化（Phase 1–3）、クロスプラットフォーム対応（Linux / macOS / Windows）、および外部実アプリ検証（`microdaw-ts`）を経て残存している改善課題を、費用対効果と安全性の観点から 6 ステップに整理した実施計画です。
+
+### 厳守する不変条件
+- **[AGENTS.md](../AGENTS.md) §2 のアーキテクチャ境界**: 無改造 `tsc --noEmit` 互換、非サンドボックス原則、C/Wasm 実行時安全性、ドメイン I/O のコンパイラ非ハードコード。
+- **`--release` 健全性（false-proved ゼロ）**: SMT 証明器の保守的フォールバック・`inexact`/`havoced`/`pathExact` の厳密運用を絶対に緩めない。
+- **モジュール境界制約**: `packages/compiler/src/*.ts` 間の循環依存ゼロ、`emit-c-wasm.test.ts` の隔離ルールを維持。
+
+### 進捗トラッカー
+
+| Step | 内容 | 主な対象 | ステータス |
+| --- | --- | --- | --- |
+| **Step 1** | **SMT 証明器（`prove`）の実用性向上**（1-A: 引数のフィールド単位フレーム条件／部分 havoc、1-B: ループ `break` 時の脱出状態合流による不変条件保持） | `prove-loop.ts`, `prove-smt.ts`, `prove.ts`, `stage4-b.test.ts` | **完了** |
+| **Step 2** | **`triad run` キャッシュの正確性向上と重複整理**（C FFI 環境変数・C ヘッダ変更のキー反映、`pruneRunCacheDir` と `build-cache.ts` `pruneCacheDir` 統合） | `cli.ts`, `build-cache.ts`, `cli.test.ts` | 未着手 |
+| **Step 3** | **CI・リリース品質ゲートの強化**（Windows CI のホワイトリスト脱却と網羅拡大、Linux CI の SDL3 / Browser E2E 検証、`publish.yml` のテストゲート追加） | `.github/workflows/ci.yml`, `.github/workflows/publish.yml` | 未着手 |
+| **Step 4** | **DX・外部導入の摩擦低減**（Browser ビルド向け COOP/COEP プレビューコマンド `triad preview`、`triad init` テンプレートの `src/**` 対応と既存 `package.json` 案内改善） | `cli.ts`, `cli.test.ts`, `README.md`, `README.ja.md` | 未着手 |
+| **Step 5** | **`@kw4r3n/triad-sdl` / `@kw4r3n/triad-display` デスクトップ UI 基本機能拡張**（`SDL_WINDOW_RESIZABLE` + `resize` イベント、クリップボード、`textInput` 等） | `packages/sdl/`, `packages/display/`, `stage5b2-*.test.ts` | 未着手 |
+| **Step 6** | **長期保守性（巨大ファイルの段階的責務分割）**（`wasm-runtime.ts`, `ir-lower.ts`, `emit-c-core.ts`, `core/internal.ts`, `prove-smt.ts`, `emit-c-napi.ts`） | `packages/compiler/src/`, `packages/core/src/` | 未着手 |
+
+---
+
+## Step 1: SMT 証明器（`prove`）の実用性向上
+
+実アプリ（特に複数の `Vec` や状態フィールドを抱える `"use rt"` カーネル）で発生しやすい `UNKNOWN` を、`--release` 健全性を損なわずに解消する。
+
+### 1-A. `Mut<OwnedStruct<T>>` 等のフィールド単位フレーム条件（部分 havoc）
+- **課題**: 関数呼び出しの `Mut<OwnedStruct<T>>` 等（`isMutatingNonSliceArg`）やループ内呼び出し（`collectModPathsFrom`）において、callee が実際に書き換えるフィールドだけを追跡せず引数ルート全体（構造体丸ごと）を havoc していた。そのため、無関係な `Vec.length` や他フィールドの仮定が失われて `UNKNOWN` が発生していた。
+- **方針**:
+  1. `prove-loop.ts` に callee 単位の変更サマリ解析（`FnModSummary`）とパスルート抽出・リマップ（`rootSlotPathOf`, `remapParamModPath`, `resolveCallArgModPaths`, `getCalleeMutatedParamSubpaths`）を導入する。
+  2. `arena*` / `ring*` 変更・`cCall`・`ptrWrite`・`unsafe` 関数・未知関数・再帰サイクル・`placePathOf` 不能ターゲットを検出した場合は `conservativeMutParams = true` として安全側フォールバック（引数全体 havoc）を徹底する。
+  3. `prove-smt.ts` の `call` 引数処理（`havocCallArgPaths`）および `checkLoop` の `collectModPathsFrom` で `fnByName` を連携させ、変更されたサブパスのみ（未登録パスは登録済み祖先または引数ルートへ安全に丸める）を havoc する。
+  4. `prove.ts` の `PROVE_VERSION` を `"triad-ir-v6"` へ更新し、`getCalleeContractHash` に詳細な `getCalleeMutatedParamSubpaths` を含めてキャッシュ無効化漏れを防止する。
+
+### 1-B. ループ `break` 時の脱出状態合流による不変条件保持
+- **課題**: `checkLoop` で `breaks.length > 0` のとき、`havocModPaths(modPaths, st)` のみを行いループ不変条件 `invs` や `break` 経路の状態を保持していなかった。そのため、`break` を 1 つ含むだけで後続コード・次ループで `UNKNOWN` になっていた。
+- **方針**:
+  1. `!isDo && breaks.length > 0 && breaks.length <= 16` のとき、通常終了状態（`!exitFalseSt.terminated` なら `exitFalseSt`）と各 `break` 時点の実到達状態 `b` を `loopSt.assumptions.length` 基準で `joinInto` 畳み込み合流する。
+  2. `isDo && breaks.length > 0 && backEdges.length === 0 && breaks.length <= 16` の場合も同様に `breaks` を合流する。
+  3. `break` 前に不変条件を壊す変更があれば `b.env` が新しい値を持つため false-proved にならず、複数脱出路の合流では `pathHavoced = true`（および任意脱出路の `!pathExact` 伝播）により誤反例（false `failed`）も防ぐ。上限超過時および `isDo` の複合脱出時は既存の保守的 `havocModPaths` へフォールバックする。
+- **検証済み範囲**:
+  - `pnpm run typecheck`・`pnpm run typecheck:sample`: 0 エラー
+  - `stage4-b.test.ts`（1-A ポジティブ/ネガティブ・1-B ポジティブ/ネガティブ各新設テスト含む）・`review-prover-codegen.test.ts`・`audit-regressions.test.ts`・`emit-c-wasm.test.ts`: 59/59 パス
+  - `node packages/compiler/src/cli.ts prove --strict --all examples/synth-pad/dsp.ts`: `proved=57 failed=0 unknown=0 timeout=0`
+  - `pnpm test`: 50/50 files・530/530 tests 全件パス
+
+---
+
+## Step 2: `triad run` キャッシュの正確性向上と重複整理
+
+- **課題**:
+  1. `cli.ts` の `computeRunCacheKey` が `.c.d.ts` 本体はハッシュするものの、`CC` / `PKG_CONFIG_PATH` / `TRIAD_C_FLAGS` / `TRIAD_C_LDFLAGS` / `TRIAD_WASM_CC` 等のツールチェーン環境変数や、C FFI が `#include` する外部 `.h`／ローカル静的ライブラリの変更を含めていない。
+  2. `cli.ts` の `pruneRunCacheDir` が `build-cache.ts` の `pruneCacheDir` と重複しており、`shortcut:` コメント通り未統合のまま残っている。
+- **方針**:
+  - `.c.d.ts` を検出した `run` キャッシュキーに、関連環境変数と `build-cache.ts` の C ヘッダ stat フィンガープリントを含める。
+  - `build-cache.ts` の `pruneCacheDir` に `includeDirs` オプションを追加し、`cli.ts` の `pruneRunCacheDir` を統合する。
+
+---
+
+## Step 3: CI・リリース品質ゲートの強化
+
+- **課題**:
+  1. `.github/workflows/ci.yml` の Windows ジョブが 31 ファイルの手動ホワイトリスト実行になっており、新規テストや `stage4-*` / `audit-regressions` / `external-package` 等が自動実行されない。
+  2. Linux CI に SDL3 / Playwright Chromium が入っておらず、`stage5b2-*` の実機テストや Browser AudioWorklet E2E がスキップされている。
+  3. `.github/workflows/publish.yml` に `build` + `typecheck` のみでテスト実行ゲートがない。
+- **方針**:
+  - Windows 非対応の限定テストのみ OS ガード（`skipIf`）を整理し、Windows CI を標準 `pnpm test`（または除外方式）へ統一する。
+  - Linux CI での SDL3（オフスクリーン／ダミーオーディオ）・Browser E2E 実行可否とコストを検証して組み込む。
+  - `publish.yml` に公開前スモークテスト（`external-package.test.ts` 等）を追加する。
+
+---
+
+## Step 4: DX・外部導入の摩擦低減
+
+- **課題**:
+  1. `triad build --target=browser --mode=app` で生成される `SharedArrayBuffer` / `AudioWorklet` アプリは `COOP`/`COEP` ヘッダ付き HTTP サーバーが必須だが、CLI に簡易プレビュー手段がない。
+  2. `triad init` が生成する `tsconfig.json` の `include` が `["./*.ts", "./*.c.d.ts"]` 固定で、`src/` サブディレクトリ構成時に `tsc` 対象から外れる。また既存 `package.json` がある場合は推奨 `scripts` の案内がない。
+- **方針**:
+  - `triad preview <dir>`（`Cross-Origin-Opener-Policy: same-origin` / `Cross-Origin-Embedder-Policy: require-corp` 付きローカル HTTP サーバー）を追加する。
+  - `triad init` の `include` を `["./**/*.ts", "./**/*.c.d.ts"]`＋適切な `exclude` に改善し、スキップ時の案内出力を充実させる。
+
+---
+
+## Step 5: `@kw4r3n/triad-sdl` / `@kw4r3n/triad-display` デスクトップ UI 基本機能拡張
+
+- **課題**: 現行の `@kw4r3n/triad-sdl` は固定サイズウィンドウ（`SDL_CreateWindowAndRenderer(..., 0u, ...)`）、8×8 ASCII 固定デバッグテキスト、クリップボード・テキスト入力イベント未対応のため、本格的デスクトップ GUI には制約がある。
+- **方針**:
+  - 外部ライブラリ無依存ポリシーを保ったまま、`SDL_WINDOW_RESIZABLE`＋`resize` イベント、`SDL_GetClipboardText` / `SDL_SetClipboardText`、`SDL_EVENT_TEXT_INPUT`（`textInput` イベント）を追加し、Web バックエンドとのインターフェース整合を図る。
+
+---
+
+## Step 6: 長期保守性（巨大ファイルの段階的責務分割）
+
+- **対象**: `wasm-runtime.ts`（~4,060 行）、`ir-lower.ts`（~3,840 行）、`emit-c-core.ts`（~3,280 行）、`core/internal.ts`（~2,600 行）、`prove-smt.ts`（~2,530 行）、`emit-c-napi.ts`（~2,510 行）。
+- **方針**: 一括の機械的分割は行わず、各ファイルに機能改修が入るタイミング、または Step 1–5 完了後のメンテナビリティ確認時に、循環依存ゼロ・隔離テスト遵守のもとで責務単位に切り出す。
+
+---
+
+## 検証基準（各 Step 完了時）
+
+1. `pnpm run typecheck` および `pnpm run typecheck:sample` がエラー 0。
+2. `pnpm test`（全ユニット・MBT・回帰テスト、および `emit-c-wasm.test.ts` の循環依存／隔離チェック含む）が全件パス。
+3. 変更対象に関連する CLI / サンプル実地検証（`triad prove`, `examples/synth-pad` 等）で回帰なし。

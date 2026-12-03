@@ -56,6 +56,21 @@ export function pathIsInside(p: string, m: string): boolean {
   );
 }
 
+export function rootSlotPathOf(p: string): string | undefined {
+  return /(?:^|\()(s\d+)(?=$|[.@)])/.exec(p)?.[1];
+}
+
+export function remapParamModPath(
+  modPath: string,
+  paramRoot: string,
+  argPath: string,
+): string | undefined {
+  const m = /(^|\()(s\d+)(?=$|[.@)])/.exec(modPath);
+  if (!m || m[2] !== paramRoot) return undefined;
+  const start = m.index + m[1]!.length;
+  return modPath.slice(0, start) + argPath + modPath.slice(start + paramRoot.length);
+}
+
 export function envKeyMatchesPath(k: string, path: string): boolean {
   return (
     k === `val:${path}` ||
@@ -71,32 +86,78 @@ export function envKeyMatchesPath(k: string, path: string): boolean {
   );
 }
 
-const fnModPathsCache = new WeakMap<IrFn, ReadonlySet<string>>();
+interface FnModSummary {
+  readonly modPaths: ReadonlySet<string>;
+  readonly conservativeMutParams: boolean;
+}
 
-export function collectModPathsFrom(
+const fnModSummaryNoGraphCache = new WeakMap<IrFn, FnModSummary>();
+const fnModSummaryByGraphCache = new WeakMap<ReadonlyMap<string, IrFn>, WeakMap<IrFn, FnModSummary>>();
+
+function collectModPathsInternal(
   stmts: readonly IrStmt[],
-  extraExprs?: readonly IrExpr[],
-): Set<string> {
+  extraExprs: readonly IrExpr[] | undefined,
+  fnByName: ReadonlyMap<string, IrFn> | undefined,
+  visiting: Set<string> | undefined,
+): { readonly paths: Set<string>; readonly conservative: boolean; readonly hitCycle: boolean } {
   const out = new Set<string>();
+  let conservative = false;
+  let hitCycle = false;
+
+  const markTarget = (target: IrExpr): void => {
+    const pp = placePathOf(target);
+    if (pp) out.add(pp);
+    else conservative = true;
+  };
+
   const onExpr = (e: IrExpr): void => {
     switch (e.k) {
       case "vecPop":
       case "vecTryPush":
       case "vecSwapRemove":
       case "poolInsert":
-      case "poolRemove": {
-        const pp = placePathOf(e.target);
-        if (pp) out.add(pp);
+      case "poolRemove":
+      case "arenaAlloc":
+      case "ringPush":
+      case "ringPop":
+        markTarget(e.target);
         return;
-      }
-      case "call":
-        for (const a of e.args) {
-          if (isMutatingNonSliceArg(a)) {
-            const pp = placePathOf(a.expr);
-            if (pp) out.add(pp);
+      case "cCall":
+        conservative = true;
+        return;
+      case "call": {
+        const callee = fnByName?.get(e.fn);
+        for (let idx = 0; idx < e.args.length; idx++) {
+          const a = e.args[idx]!;
+          if (!isMutatingNonSliceArg(a)) continue;
+          const pp = placePathOf(a.expr);
+          if (!pp) {
+            conservative = true;
+            continue;
+          }
+          if (!callee || callee.unsafe || idx >= callee.params.length) {
+            out.add(pp);
+            continue;
+          }
+          if (visiting?.has(callee.name)) {
+            out.add(pp);
+            hitCycle = true;
+            continue;
+          }
+          const sub = getFnModSummaryInternal(callee, fnByName, visiting);
+          if (sub.hitCycle) hitCycle = true;
+          if (sub.summary.conservativeMutParams) {
+            out.add(pp);
+            continue;
+          }
+          const paramRoot = `s${callee.params[idx]!.id}`;
+          for (const cm of sub.summary.modPaths) {
+            const remapped = remapParamModPath(cm, paramRoot, pp);
+            if (remapped !== undefined) out.add(remapped);
           }
         }
         return;
+      }
     }
   };
   const onStmt = (s: IrStmt): void => {
@@ -109,32 +170,130 @@ export function collectModPathsFrom(
       case "fieldAssign": {
         const base = placePathOf(s.target);
         if (base) out.add(`${base}.${s.field}`);
+        else conservative = true;
         return;
       }
       case "vecPush":
       case "vecExtendFromSlice":
       case "vecClear":
-      case "poolClear": {
-        const pp = placePathOf(s.target);
-        if (pp) out.add(pp);
+      case "poolClear":
+      case "arenaReset":
+      case "arenaRewind":
+        markTarget(s.target);
         return;
-      }
+      case "ptrWrite":
+        conservative = true;
+        return;
     }
   };
   walkIrStmts(stmts, onExpr, onStmt);
   if (extraExprs) {
     for (const ex of extraExprs) walkIrExpr(ex, onExpr);
   }
+  return { paths: out, conservative, hitCycle };
+}
+
+function getFnModSummaryInternal(
+  fn: IrFn,
+  fnByName: ReadonlyMap<string, IrFn> | undefined,
+  visiting?: Set<string>,
+): { readonly summary: FnModSummary; readonly hitCycle: boolean } {
+  if (fn.unsafe) {
+    return {
+      summary: {
+        modPaths: new Set(fn.params.map((p) => `s${p.id}`)),
+        conservativeMutParams: true,
+      },
+      hitCycle: false,
+    };
+  }
+  let graphMap: WeakMap<IrFn, FnModSummary>;
+  if (fnByName) {
+    let m = fnModSummaryByGraphCache.get(fnByName);
+    if (!m) {
+      m = new WeakMap();
+      fnModSummaryByGraphCache.set(fnByName, m);
+    }
+    graphMap = m;
+  } else {
+    graphMap = fnModSummaryNoGraphCache;
+  }
+  const cached = graphMap.get(fn);
+  if (cached) return { summary: cached, hitCycle: false };
+
+  const nextVisiting = visiting ?? new Set<string>();
+  nextVisiting.add(fn.name);
+  try {
+    const res = collectModPathsInternal(fn.body, undefined, fnByName, nextVisiting);
+    const summary: FnModSummary = {
+      modPaths: res.paths,
+      conservativeMutParams: res.conservative,
+    };
+    if (!res.hitCycle) {
+      graphMap.set(fn, summary);
+    }
+    return { summary, hitCycle: res.hitCycle };
+  } finally {
+    nextVisiting.delete(fn.name);
+  }
+}
+
+export function collectModPathsFrom(
+  stmts: readonly IrStmt[],
+  extraExprs?: readonly IrExpr[],
+  fnByName?: ReadonlyMap<string, IrFn>,
+): Set<string> {
+  return collectModPathsInternal(stmts, extraExprs, fnByName, undefined).paths;
+}
+
+export function getFnModPaths(
+  fn: IrFn,
+  fnByName?: ReadonlyMap<string, IrFn>,
+): ReadonlySet<string> {
+  const { summary } = getFnModSummaryInternal(fn, fnByName);
+  if (!summary.conservativeMutParams) return summary.modPaths;
+  const out = new Set(summary.modPaths);
+  for (const p of fn.params) out.add(`s${p.id}`);
   return out;
 }
 
-export function getFnModPaths(fn: IrFn): ReadonlySet<string> {
-  let cached = fnModPathsCache.get(fn);
-  if (!cached) {
-    cached = collectModPathsFrom(fn.body);
-    fnModPathsCache.set(fn, cached);
+export function resolveCallArgModPaths(
+  callee: IrFn | undefined,
+  argIdx: number,
+  argPath: string,
+  fnByName?: ReadonlyMap<string, IrFn>,
+): readonly string[] {
+  if (!callee || callee.unsafe || argIdx >= callee.params.length) {
+    return [argPath];
   }
-  return cached;
+  const { summary } = getFnModSummaryInternal(callee, fnByName);
+  if (summary.conservativeMutParams) {
+    return [argPath];
+  }
+  const paramRoot = `s${callee.params[argIdx]!.id}`;
+  const out = new Set<string>();
+  for (const cm of summary.modPaths) {
+    const remapped = remapParamModPath(cm, paramRoot, argPath);
+    if (remapped !== undefined) out.add(remapped);
+  }
+  return [...out];
+}
+
+export function getCalleeMutatedParamSubpaths(
+  target: IrFn,
+  fnByName?: ReadonlyMap<string, IrFn>,
+): readonly string[] {
+  const { summary } = getFnModSummaryInternal(target, fnByName);
+  if (summary.conservativeMutParams) {
+    return target.params.map((p) => `s${p.id}`).sort();
+  }
+  const paramRoots = new Set(target.params.map((p) => `s${p.id}`));
+  const out = new Set<string>();
+  for (const m of summary.modPaths) {
+    const root = rootSlotPathOf(m);
+    if (root && paramRoots.has(root)) out.add(m);
+  }
+  return [...out].sort();
 }
 
 export function stmtsContainEarlyExit(

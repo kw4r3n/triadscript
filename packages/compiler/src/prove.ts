@@ -20,7 +20,7 @@ import {
 } from "./ir-rt-traps.ts";
 import { collectDirectCalledFnNames, someIrExprInStmts } from "./ir-walk.ts";
 import { checkFilesWithStrict } from "./overlay.ts";
-import { getFnModPaths, pathIsInside } from "./prove-loop.ts";
+import { getCalleeMutatedParamSubpaths } from "./prove-loop.ts";
 import {
   IrFnProver,
   type ObligationKind,
@@ -51,7 +51,7 @@ export {
   type TrapSite,
 };
 
-const PROVE_VERSION = "triad-ir-v5";
+const PROVE_VERSION = "triad-ir-v6";
 const DEFAULT_CACHE_DIR = ".triad-cache";
 const MAX_PROVE_CACHE_ENTRIES = 2000;
 
@@ -165,7 +165,10 @@ function jsonWithBigInt(v: unknown, stripPos = false): string {
 }
 
 const ownIrHashCache = new WeakMap<IrFn, string>();
-const calleeContractHashCache = new WeakMap<IrFn, string>();
+const calleeContractHashByGraphCache = new WeakMap<
+  ReadonlyMap<string, IrFn>,
+  WeakMap<IrFn, string>
+>();
 
 function getOwnIrHash(fn: IrFn): string {
   const cached = ownIrHashCache.get(fn);
@@ -188,19 +191,15 @@ function getOwnIrHash(fn: IrFn): string {
   return h;
 }
 
-function getCalleeContractHash(target: IrFn): string {
-  const cached = calleeContractHashCache.get(target);
+function getCalleeContractHash(target: IrFn, fnByName: ReadonlyMap<string, IrFn>): string {
+  let graphMap = calleeContractHashByGraphCache.get(fnByName);
+  if (!graphMap) {
+    graphMap = new WeakMap();
+    calleeContractHashByGraphCache.set(fnByName, graphMap);
+  }
+  const cached = graphMap.get(target);
   if (cached !== undefined) return cached;
-  const modPaths = getFnModPaths(target);
-  const mutatedParamPaths = target.params
-    .map((p) => `s${p.id}`)
-    .filter((pp) => {
-      for (const m of modPaths) {
-        if (pathIsInside(m, pp)) return true;
-      }
-      return false;
-    })
-    .sort();
+  const mutatedParamPaths = getCalleeMutatedParamSubpaths(target, fnByName);
   const targetEnd = target.leadingContractEnd ?? 0;
   const h = createHash("sha256")
     .update(
@@ -216,7 +215,7 @@ function getCalleeContractHash(target: IrFn): string {
       ),
     )
     .digest("hex");
-  calleeContractHashCache.set(target, h);
+  graphMap.set(target, h);
   return h;
 }
 
@@ -237,7 +236,7 @@ function computeIrFnCacheKey(
       seen.add(calledName);
       const target = fnByName.get(calledName);
       if (!target) continue;
-      calleeHashes.push([target.name, getCalleeContractHash(target)]);
+      calleeHashes.push([target.name, getCalleeContractHash(target, fnByName)]);
       queue.push(target);
     }
   }
