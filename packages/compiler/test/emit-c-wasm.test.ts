@@ -1351,7 +1351,7 @@ test("nm-sum", (t) => { t.eq(sumVec(t.alloc()), 12); });
       expect(distOut[0]!.ok).toBe(true);
     }
 
-    // 3. Module boundary isolation checks: emit-managed.ts, build-cache.ts, wasm-runtime.ts, and wasm-runtime-ring.ts.
+    // 3. Module boundary isolation checks: emit-managed.ts, build-cache.ts, and wasm-runtime*.ts.
     const importsOf = (dirPath: string, fileName: string, runtimeOnly = false): string[] => {
       const src = readFileSync(join(dirPath, fileName), "utf8");
       const specs: string[] = [];
@@ -1367,10 +1367,17 @@ test("nm-sum", (t) => { t.eq(sumVec(t.alloc()), 12); });
     );
     const buildCacheImports = importsOf(srcDir, "build-cache.ts");
     expect(buildCacheImports.join("\n")).not.toMatch(/ts-host|typescript\/unstable/);
-    const wasmRuntimeImports = importsOf(srcDir, "wasm-runtime.ts");
-    expect(wasmRuntimeImports.join("\n")).not.toMatch(/node:|typescript\/unstable|ts-host|native|wasm-build/);
-    const wasmRingImports = importsOf(srcDir, "wasm-runtime-ring.ts");
-    expect(wasmRingImports.join("\n")).not.toMatch(/node:|typescript\/unstable|ts-host|native|wasm-build/);
+    for (const wasmRtFile of [
+      "wasm-runtime.ts",
+      "wasm-runtime-types.ts",
+      "wasm-runtime-ring.ts",
+      "wasm-runtime-codec.ts",
+      "wasm-runtime-handles.ts",
+      "wasm-runtime-transfer.ts",
+    ]) {
+      const imports = importsOf(srcDir, wasmRtFile);
+      expect(imports.join("\n")).not.toMatch(/node:|typescript\/unstable|ts-host|native|wasm-build/);
+    }
 
     // 4. Zero circular dependencies across all packages/compiler/src/*.ts and runtime packages/core/src/*.ts modules.
     const assertAcyclicDir = (dirPath: string, runtimeOnly = false): void => {

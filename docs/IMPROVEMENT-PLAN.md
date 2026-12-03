@@ -122,14 +122,17 @@ Stage 4.5 のリファクタリング、Ponytail 監査＆高速化（Phase 1–
 
 ## Step 6: 長期保守性（巨大ファイルの段階的責務分割）
 
-- **対象**: `wasm-runtime.ts`（~4,060 行）、`ir-lower.ts`（~3,840 行）、`emit-c-core.ts`（~3,280 行）、`core/internal.ts`（~2,600 行）、`prove-smt.ts`（~2,530 行）、`emit-c-napi.ts`（~2,510 行）。
+- **対象**: `wasm-runtime.ts`（~4,060 行）、`ir-lower.ts`（~3,840 行）、`emit-c-core.ts`（~3,280 行）、`core/internal.ts`（~2,600 行）、`prove-smt.ts`（~2,530 行）、`emit-c-napi.ts`（~2,510 行）、`managed-ownership.ts`（~2,490 行）、`ts-host.ts`（~2,050 行）。
 - **実施内容**:
   - `packages/core/src/internal.ts`（2,600 → 171 行）を `internal-transfer.ts`（891 行）・`internal-test.ts`（921 行）・`internal-spawn.ts`（713 行）へ責務分割し、既存エクスポートを 100% 維持。あわせて `overlay-boundary.ts`（`E5003`）と `ts-host.ts`（`HostCaps` 解決）を `internal-*.ts` へ追従。
   - `packages/compiler/src/emit-c-napi.ts`（2,509 → 754 行）を `emit-c-napi-codec.ts`（694 行）・`emit-c-napi-handles.ts`（1,092 行）へ分割。
-  - `packages/compiler/src/emit-c-core.ts`（3,278 → 2,530 行）から型登録・解析・定数テーブル群を `emit-c-core-analysis.ts`（806 行）へ抽出。
-  - `packages/compiler/src/wasm-runtime.ts`（4,061 → 3,485 行）から純 ES2024 のリングホストテーブルを `wasm-runtime-ring.ts`（578 行）へ抽出。
-  - 単一ステートフルビジタークラス中心の `ir-lower.ts`（`FnLowerer`）・`prove-smt.ts`（`IrFnProver`）は機械的分割による結合度悪化を避け据え置きとした。
-  - `packages/compiler/test/emit-c-wasm.test.ts` へ `wasm-runtime-ring.ts` のモジュール隔離検査と `packages/core/src` のランタイム循環依存 0 検査を追加。あわせて合成 `node_modules/@kw4r3n/triad-core/src` フィクスチャを持つ 4 テストファイル（`cli.test.ts`, `contracts-and-emit.test.ts`, `stage2b2.test.ts`, `stage5a-app.test.ts`）を全 `*.ts` コピーへ更新。
+  - `packages/compiler/src/emit-c-core.ts`（3,278 → 2,530 → 1,478 行）から型登録・解析・定数テーブル群を `emit-c-core-analysis.ts`（806 行）へ、関数内式・コンテナ操作出力を `emit-c-core-expr.ts`（1,177 行）へ抽出。
+  - `packages/compiler/src/wasm-runtime.ts`（4,061 → 3,485 → 1,355 行）から純 ES2024 の型・ランタイムコアを `wasm-runtime-types.ts`（503 行）、Codec/メモリ読み書きを `wasm-runtime-codec.ts`（719 行）、ハンドル管理を `wasm-runtime-handles.ts`（605 行）、所有権転送/ABIを `wasm-runtime-transfer.ts`（677 行）、リングホストテーブルを `wasm-runtime-ring.ts`（578 行）へ分割。
+  - `packages/compiler/src/ir-lower.ts`（3,844 → 1,694 行）を `ir-lower-types.ts`（272 行）・`ir-lower-coerce.ts`（436 行）・`ir-lower-expr.ts`（897 行）・`ir-lower-calls.ts`（768 行）へ分割し、`FnLowererHost` リーフインターフェースで循環依存なしに結合。
+  - `packages/compiler/src/prove-smt.ts`（2,619 → 821 行）を `prove-smt-types.ts`（211 行）・`prove-smt-expr.ts`（1,030 行）・`prove-smt-stmt.ts`（786 行）へ分割。
+  - `packages/compiler/src/managed-ownership.ts`（2,492 → 1,215 行）を `managed-ownership-types.ts`（261 行）・`managed-ownership-assign.ts`（434 行）・`managed-ownership-borrows.ts`（760 行）へ分割。
+  - `packages/compiler/src/ts-host.ts`（2,050 → 1,296 行）から tsconfig 探索/検証・`.c.d.ts` グラフ探索を `ts-host-tsconfig.ts`（275 行）、プロジェクトホスト構築・インターフェース群を `ts-host-project.ts`（573 行）へ抽出（`typescript/unstable/*` 実行時インポートは `ts-host.ts` 単一集約を維持）。
+  - `packages/compiler/test/emit-c-wasm.test.ts` のモジュール隔離検査を分割後の `wasm-runtime*.ts` 6 ファイルすべてへ拡張し、合わせて全パッケージ配下の非テスト `.ts` ソースを 2,000 行未満（最大 `emit-managed.ts` 1,902 行）に収束。
 - **検証済み範囲**:
   - `pnpm run build`: 6 パッケージ正常ビルド（`Built 6 packages.`）
   - `pnpm run typecheck`・`pnpm run typecheck:sample`: 0 エラー
