@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, test } from "vitest";
 import { trap, type Arena, type Pool, type Vec } from "@kw4r3n/triad-core";
 import { RT_KERNEL_SYMBOL, createHostAlloc, reclaimTransferTokens } from "@kw4r3n/triad-core/internal";
@@ -49,13 +49,14 @@ import {
 import {
   ASAN_CFLAGS,
   HAS_ASAN,
-  NAPI_SHARED_FLAGS,
   TEST_ASAN_OPTIONS,
+  compileTestNodeAddon,
   createTempDirFactory,
   expectBuildError,
   expectTrapCode,
   hasClang,
   resolveTestWasmTools,
+  writeNodeShim,
 } from "./helpers.ts";
 
 const makeTempDir = createTempDirFactory("triad-review-pc-");
@@ -114,7 +115,7 @@ function makeFakeCPkg(
   writeFileSync(join(incDir, headerName), headerBody);
   writeFileSync(
     join(pcDir, `${pkgName}.pc`),
-    `Name: ${pkgName}\nDescription: test pkg\nVersion: 1.0.0\nCflags: -I${incDir}\nLibs:\n`,
+    `Name: ${pkgName}\nDescription: test pkg\nVersion: 1.0.0\nCflags: -I${incDir.replaceAll("\\", "/")}\nLibs:\n`,
   );
   return { pcDir };
 }
@@ -135,22 +136,13 @@ function compileWasmAddon(dir: string, name: string, file: string) {
 }
 
 function compileNapiAddon(dir: string, name: string, file: string) {
-  const inc = resolve(process.execPath, "../../include/node");
-  if (!existsSync(join(inc, "node_api.h"))) {
-    throw new Error(`Node-API headers not found at ${inc}`);
-  }
   const lowered = lowerFileToIr(file);
   expect(lowered.diagnostics).toEqual([]);
   const cSrc = emitNodeAddonC(lowered.ir!);
   const srcPath = join(dir, `${name}.c`);
   const outPath = join(dir, `${name}.node`);
   writeFileSync(srcPath, cSrc);
-  const compiler = hasClang() ? "clang" : process.env.CC || "cc";
-  execFileSync(
-    compiler,
-    ["-std=gnu11", "-O2", ...NAPI_SHARED_FLAGS, `-I${inc}`, srcPath, "-o", outPath, "-lm"],
-    { stdio: "pipe" },
-  );
+  compileTestNodeAddon({ srcPath, outPath, cc: hasClang() ? "clang" : undefined });
   return req(outPath) as {
     createInstance(opts?: { trap?: typeof trap }): Record<PropertyKey, (...a: unknown[]) => unknown>;
   };
@@ -935,12 +927,11 @@ export function callerOfResourceHelper(x: I32): I32 {
 
   test("Round 2: cvc5 multi-query batch elapsed > 0.9*timeoutMs preserves genuine unknown without false timeout rewrite", async () => {
     const dir = makeTempDir("triad-r2-cvc5-");
-    const cvc5Shim = join(dir, "fake-cvc5-slow");
     const argsLog = join(dir, "cvc5-args.log");
-    writeFileSync(
-      cvc5Shim,
-      `#!${process.execPath}
-import { appendFileSync, readFileSync } from "node:fs";
+    const cvc5Shim = writeNodeShim(
+      dir,
+      "fake-cvc5-slow",
+      `import { appendFileSync, readFileSync } from "node:fs";
 if (process.argv.includes("--version")) {
   console.log("FakeCvc5 2.0");
   process.exit(0);
@@ -954,7 +945,6 @@ for (const m of input.matchAll(/\\(echo "(__TRIAD_Q_\\d+__)"\\)/g)) {
   console.log("unknown");
 }
 `,
-      { mode: 0o755 },
     );
 
     const prevSmt = process.env.TRIAD_SMT;
@@ -1092,7 +1082,6 @@ export const kScalar = rtAudioKernel(renderScalar);
     const rtRenderEnd = rawCSrc.indexOf("\n}", rtRenderStart);
     expect(rtRenderStart).toBeGreaterThan(-1);
     expect(rawCSrc.slice(rtRenderStart, rtRenderEnd)).not.toContain("triad_ctx_init_stack_limit");
-    const inc = resolve(process.execPath, "../../include/node");
     const patchedCSrc = rawCSrc
       .replace(
         "static napi_value triad_napi_check_trap_bus(napi_env env, napi_callback_info info) {",
@@ -1131,12 +1120,7 @@ export const kScalar = rtAudioKernel(renderScalar);
     const probeSrcPath = join(dir, "t1_napi_probe.c");
     const probeOutPath = join(dir, "t1_napi_probe.node");
     writeFileSync(probeSrcPath, patchedCSrc);
-    const compiler = hasClang() ? "clang" : process.env.CC || "cc";
-    execFileSync(
-      compiler,
-      ["-std=gnu11", "-O2", ...NAPI_SHARED_FLAGS, `-I${inc}`, probeSrcPath, "-o", probeOutPath, "-lm"],
-      { stdio: "pipe" },
-    );
+    compileTestNodeAddon({ srcPath: probeSrcPath, outPath: probeOutPath, cc: hasClang() ? "clang" : undefined });
     const cAddon = req(probeOutPath) as {
       createInstance(opts?: { trap?: typeof trap }): Record<PropertyKey, (...a: unknown[]) => unknown>;
     };

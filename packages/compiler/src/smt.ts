@@ -1,5 +1,5 @@
 // Stage 4B SMT-LIB2 solver adapter: external `z3` / `cvc5` (`TRIAD_SMT` override) with `z3-solver` Wasm fallback.
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename } from "node:path";
@@ -31,6 +31,38 @@ export interface SmtBatchOptions {
   readonly solver?: SmtSolverInfo;
 }
 
+function isWinBatchCmd(cmd: string): boolean {
+  return process.platform === "win32" && /\.(?:cmd|bat)$/i.test(cmd);
+}
+
+function quoteWinCmdArg(arg: string): string {
+  return `"${arg.replace(/"/g, '""')}"`;
+}
+
+function buildWinCmdSpec(
+  cmd: string,
+  args: readonly string[],
+): { readonly file: string; readonly args: string[] } {
+  const cmdline = `"${[cmd, ...args].map(quoteWinCmdArg).join(" ")}"`;
+  return { file: process.env.ComSpec || "cmd.exe", args: ["/d", "/s", "/c", cmdline] };
+}
+
+function killSmtChild(child: ChildProcess): void {
+  if (process.platform === "win32" && child.pid !== undefined) {
+    try {
+      const killer = spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore" });
+      killer.on("error", () => {});
+    } catch {
+      // ignore taskkill spawn failure
+    }
+  }
+  try {
+    child.kill("SIGKILL");
+  } catch {
+    // Ignore already-exited child.
+  }
+}
+
 const binProbeCache = new Map<string, { readonly ok: true; readonly id: string }>();
 
 function probeBinary(cmd: string): { readonly ok: boolean; readonly id: string } {
@@ -38,11 +70,25 @@ function probeBinary(cmd: string): { readonly ok: boolean; readonly id: string }
   const cached = binProbeCache.get(cacheKey);
   if (cached) return cached;
   try {
-    const out = execFileSync(cmd, ["--version"], {
-      encoding: "utf8",
-      timeout: 2000,
-      stdio: ["ignore", "pipe", "ignore"],
-    });
+    const out = isWinBatchCmd(cmd)
+      ? (() => {
+          const spec = buildWinCmdSpec(cmd, ["--version"]);
+          const res = spawnSync(spec.file, spec.args, {
+            encoding: "utf8",
+            timeout: 2000,
+            stdio: ["ignore", "pipe", "ignore"],
+            windowsVerbatimArguments: true,
+          });
+          if (res.error || res.status !== 0) {
+            throw res.error ?? new Error(`probeBinary exit ${res.status}`);
+          }
+          return res.stdout ?? "";
+        })()
+      : execFileSync(cmd, ["--version"], {
+          encoding: "utf8",
+          timeout: 2000,
+          stdio: ["ignore", "pipe", "ignore"],
+        });
     const first = out.trim().split(/\r?\n/)[0]?.trim() || basename(cmd);
     const res = { ok: true as const, id: first };
     binProbeCache.set(cacheKey, res);
@@ -120,11 +166,7 @@ async function getWasm(): Promise<Z3WasmModule> {
 /** Terminates active SMT child processes and `z3-solver` background Emscripten pthreads so Node/CLI processes exit cleanly. */
 export async function shutdownSmt(): Promise<void> {
   for (const child of activeChildren) {
-    try {
-      child.kill("SIGKILL");
-    } catch {
-      // Ignore already-exited child.
-    }
+    killSmtChild(child);
   }
   activeChildren.clear();
   let pending: unknown;
@@ -188,7 +230,15 @@ function runExternal(
   const killMs = Math.min(MAX_TIMER_MS, perMs * Math.max(1, queryCount) + 2000);
   const startMs = Date.now();
   return new Promise((resolve) => {
-    const child = spawn(cmd, args, { stdio: ["pipe", "pipe", "pipe"] });
+    const child = isWinBatchCmd(cmd)
+      ? (() => {
+          const spec = buildWinCmdSpec(cmd, args);
+          return spawn(spec.file, spec.args, {
+            stdio: ["pipe", "pipe", "pipe"],
+            windowsVerbatimArguments: true,
+          });
+        })()
+      : spawn(cmd, args, { stdio: ["pipe", "pipe", "pipe"] });
     activeChildren.add(child);
     let stdout = "";
     let stderr = "";
@@ -196,7 +246,7 @@ function runExternal(
     let settled = false;
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGKILL");
+      killSmtChild(child);
     }, killMs);
 
     child.stdout.setEncoding("utf8");

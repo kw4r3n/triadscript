@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,6 +13,7 @@ import {
   explainCode,
   queryFile,
 } from "../src/index.ts";
+import { safeRmSync } from "./helpers.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, "../../..");
@@ -77,7 +78,7 @@ void fake_touch_point(FakePoint *p);
     `Name: ${pkgName}
 Description: Fake C test package for TriadScript Slice 3A
 Version: 1.0.0
-Cflags: -I${incDir}
+Cflags: -I${incDir.replaceAll("\\", "/")}
 Libs:
 `,
   );
@@ -89,7 +90,7 @@ afterEach(() => {
   else process.env.PKG_CONFIG_PATH = origPkgConfigPath;
   clearHeaderCheckCache();
   while (tempDirs.length > 0) {
-    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    safeRmSync(tempDirs.pop()!);
   }
 });
 

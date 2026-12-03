@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, test } from "vitest";
@@ -808,18 +808,9 @@ test("standalone works", (t: Test) => {
         exports: { ".": "./src/index.ts", "./internal": "./src/internal.ts" },
       }),
     );
-    writeFileSync(
-      join(installedCoreDir, "src", "trap.ts"),
-      readFileSync(join(coreSrcDir, "trap.ts"), "utf8"),
-    );
-    writeFileSync(
-      join(installedCoreDir, "src", "arbitrary.ts"),
-      readFileSync(join(coreSrcDir, "arbitrary.ts"), "utf8"),
-    );
-    writeFileSync(
-      join(installedCoreDir, "src", "internal.ts"),
-      readFileSync(join(coreSrcDir, "internal.ts"), "utf8"),
-    );
+    for (const f of readdirSync(coreSrcDir).filter((x) => x.endsWith(".ts") && x !== "index.ts")) {
+      writeFileSync(join(installedCoreDir, "src", f), readFileSync(join(coreSrcDir, f), "utf8"));
+    }
     const coreSrc = readFileSync(BUNDLED_CORE_ENTRY, "utf8");
     const customCorePath = join(installedCoreDir, "src", "index.ts");
     writeFileSync(customCorePath, `${coreSrc}\nexport const CORE_ORIGIN = "project-local";\n`);

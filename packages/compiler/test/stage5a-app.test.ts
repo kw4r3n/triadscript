@@ -209,7 +209,7 @@ export function badForge(): Fs {
         exports: { ".": "./src/index.ts", "./internal": "./src/internal.ts" },
       }),
     );
-    for (const f of ["index.ts", "internal.ts", "trap.ts", "arbitrary.ts"]) {
+    for (const f of readdirSync(coreSrcDir).filter((x) => x.endsWith(".ts"))) {
       writeFileSync(join(coreDir, "src", f), readFileSync(join(coreSrcDir, f), "utf8"));
     }
 
@@ -1033,7 +1033,7 @@ export function safeAdd(a: I32, b: I32): I32 {
       }),
       "utf8",
     );
-    for (const f of ["index.ts", "internal.ts", "trap.ts", "arbitrary.ts"]) {
+    for (const f of readdirSync(coreSrcDir).filter((x) => x.endsWith(".ts"))) {
       writeFileSync(join(coreDir, "src", f), readFileSync(join(coreSrcDir, f), "utf8"), "utf8");
     }
 

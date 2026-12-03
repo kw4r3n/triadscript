@@ -216,16 +216,33 @@ export function expectBuildError<E extends { readonly kind: string; readonly exi
   expect.unreachable(`expected ${ErrorCtor.name}(${kind}), but succeeded`);
 }
 
+export function safeRmSync(target: string): void {
+  try {
+    rmSync(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  } catch (e) {
+    // Loaded .node DLLs remain locked in-process on Windows until exit.
+    if (process.platform !== "win32") throw e;
+  }
+}
+
+export function writeNodeShim(dir: string, name: string, esmSource: string): string {
+  if (process.platform === "win32") {
+    const scriptPath = join(dir, `${name}.mjs`);
+    const cmdPath = join(dir, `${name}.cmd`);
+    writeFileSync(scriptPath, esmSource);
+    writeFileSync(cmdPath, `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`);
+    return cmdPath;
+  }
+  const shimPath = join(dir, name);
+  writeFileSync(shimPath, `#!${process.execPath}\n${esmSource}`, { mode: 0o755 });
+  return shimPath;
+}
+
 export function createTempDirFactory(defaultPrefix: string): (prefix?: string) => string {
   const dirs: string[] = [];
   afterEach(() => {
     while (dirs.length > 0) {
-      try {
-        rmSync(dirs.pop()!, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-      } catch (e) {
-        // Loaded .node DLLs remain locked in-process on Windows until exit.
-        if (process.platform !== "win32") throw e;
-      }
+      safeRmSync(dirs.pop()!);
     }
   });
   return (prefix = defaultPrefix) => {
@@ -253,12 +270,7 @@ export function useSharedTsSession(defaultPrefix: string): {
     session?.close();
     session = undefined;
     while (dirs.length > 0) {
-      try {
-        rmSync(dirs.pop()!, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-      } catch (e) {
-        // Loaded .node DLLs remain locked in-process on Windows until exit.
-        if (process.platform !== "win32") throw e;
-      }
+      safeRmSync(dirs.pop()!);
     }
   });
   return {

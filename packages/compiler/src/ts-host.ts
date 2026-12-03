@@ -961,7 +961,7 @@ function buildProjectHost(
       for (const name of program.getSourceFileNames()) {
         if (!checkIsTriadCorePath(name, corePathCache)) continue;
         const real = resolveRealpath(name);
-        if (real.endsWith("internal.ts") || real.endsWith("internal.js") || real.endsWith("internal.d.ts")) {
+        if (/[/\\]internal(?:-[a-z0-9-]+)?\.(?:ts|js|d\.ts)$/.test(real)) {
           continue;
         }
         const coreSf = program.getSourceFile(name);
@@ -1117,8 +1117,16 @@ export function createTsSession(cwd?: string): TsHostSession {
   // Keep user overlays strictly separate from `virtualFiles` (`.triad.virtual.tsconfig.json`)
   // so overlaid `tsconfig.json` files still undergo `validateTsConfig` (`E7003`).
   const VIRTUAL_TSCONFIG_SUFFIX = ".triad.virtual.tsconfig.json";
+  const isWin = process.platform === "win32";
+  const pathKey = (p: string): string => (isWin ? p.toLowerCase() : p);
   const virtualFiles = new Map<string, string>();
-  const userOverlays = new Map<string, string>();
+  const getVirtualFile = (p: string): string | undefined => virtualFiles.get(pathKey(p));
+  const hasVirtualFile = (p: string): boolean => virtualFiles.has(pathKey(p));
+  const setVirtualFile = (p: string, json: string): void => {
+    virtualFiles.set(pathKey(p), json);
+  };
+  const deleteVirtualFile = (p: string): boolean => virtualFiles.delete(pathKey(p));
+  const userOverlays = new Map<string, { readonly canon: string; readonly text: string }>();
   const corePathCache = new Map<string, boolean>();
   const realpathCache = new Map<string, string>();
 
@@ -1135,7 +1143,7 @@ export function createTsSession(cwd?: string): TsHostSession {
 
   const readOverlayFile = (p: string): string | undefined => {
     const canon = sessionRealpath(p);
-    const overlaid = userOverlays.get(canon);
+    const overlaid = userOverlays.get(pathKey(canon))?.text;
     if (overlaid !== undefined) return overlaid;
     try {
       return readFileSync(canon, "utf8");
@@ -1146,7 +1154,7 @@ export function createTsSession(cwd?: string): TsHostSession {
 
   const overlayFileExists = (p: string): boolean => {
     const canon = sessionRealpath(p);
-    if (userOverlays.has(canon)) return true;
+    if (userOverlays.has(pathKey(canon))) return true;
     try {
       return existsSync(canon) && statSync(canon).isFile();
     } catch {
@@ -1170,10 +1178,10 @@ export function createTsSession(cwd?: string): TsHostSession {
       // ignore non-existent dir on disk (may have overlay-only files)
     }
     if (userOverlays.size > 0) {
-      const prefix = prefixOfDir(canonDir);
-      for (const key of userOverlays.keys()) {
-        if (key.startsWith(prefix) && key.indexOf(sep, prefix.length) < 0) {
-          out.add(key);
+      const normPrefix = pathKey(prefixOfDir(canonDir));
+      for (const [normKey, entry] of userOverlays) {
+        if (normKey.startsWith(normPrefix) && normKey.indexOf(sep, normPrefix.length) < 0) {
+          out.add(entry.canon);
         }
       }
     }
@@ -1190,16 +1198,16 @@ export function createTsSession(cwd?: string): TsHostSession {
     readFile(fileName) {
       if (userOverlays.size > 0) {
         const hit =
-          userOverlays.get(fileName) ??
-          userOverlays.get(resolve(fileName)) ??
-          userOverlays.get(sessionRealpath(fileName));
+          userOverlays.get(pathKey(fileName))?.text ??
+          userOverlays.get(pathKey(resolve(fileName)))?.text ??
+          userOverlays.get(pathKey(sessionRealpath(fileName)))?.text;
         if (hit !== undefined) return hit;
       }
-      if (virtualFiles.size > 0 && fileName.endsWith(VIRTUAL_TSCONFIG_SUFFIX)) {
+      if (virtualFiles.size > 0 && fileName.toLowerCase().endsWith(VIRTUAL_TSCONFIG_SUFFIX)) {
         return (
-          virtualFiles.get(fileName) ??
-          virtualFiles.get(resolve(fileName)) ??
-          virtualFiles.get(sessionRealpath(fileName))
+          getVirtualFile(fileName) ??
+          getVirtualFile(resolve(fileName)) ??
+          getVirtualFile(sessionRealpath(fileName))
         );
       }
       return undefined;
@@ -1207,18 +1215,18 @@ export function createTsSession(cwd?: string): TsHostSession {
     fileExists(fileName) {
       if (userOverlays.size > 0) {
         if (
-          userOverlays.has(fileName) ||
-          userOverlays.has(resolve(fileName)) ||
-          userOverlays.has(sessionRealpath(fileName))
+          userOverlays.has(pathKey(fileName)) ||
+          userOverlays.has(pathKey(resolve(fileName))) ||
+          userOverlays.has(pathKey(sessionRealpath(fileName)))
         ) {
           return true;
         }
       }
-      if (virtualFiles.size > 0 && fileName.endsWith(VIRTUAL_TSCONFIG_SUFFIX)) {
+      if (virtualFiles.size > 0 && fileName.toLowerCase().endsWith(VIRTUAL_TSCONFIG_SUFFIX)) {
         if (
-          virtualFiles.has(fileName) ||
-          virtualFiles.has(resolve(fileName)) ||
-          virtualFiles.has(sessionRealpath(fileName))
+          hasVirtualFile(fileName) ||
+          hasVirtualFile(resolve(fileName)) ||
+          hasVirtualFile(sessionRealpath(fileName))
         ) {
           return true;
         }
@@ -1227,21 +1235,26 @@ export function createTsSession(cwd?: string): TsHostSession {
     },
     directoryExists(directoryName) {
       if (userOverlays.size === 0) return undefined;
-      const prefix = prefixOfDir(sessionRealpath(directoryName));
-      for (const key of userOverlays.keys()) {
-        if (key.startsWith(prefix)) return true;
+      const normPrefix = pathKey(prefixOfDir(sessionRealpath(directoryName)));
+      for (const normKey of userOverlays.keys()) {
+        if (normKey.startsWith(normPrefix)) return true;
       }
       return undefined;
     },
     getAccessibleEntries(directoryName) {
       if (userOverlays.size === 0) return undefined;
       const canonDir = sessionRealpath(directoryName);
-      const prefix = prefixOfDir(canonDir);
+      const rawPrefix = prefixOfDir(canonDir);
+      const normPrefix = pathKey(rawPrefix);
       const overlayFiles = new Set<string>();
       const overlayDirs = new Set<string>();
-      for (const key of userOverlays.keys()) {
-        if (!key.startsWith(prefix)) continue;
-        const rel = key.slice(prefix.length);
+      for (const [normKey, entry] of userOverlays) {
+        if (!normKey.startsWith(normPrefix)) continue;
+        const relSource =
+          entry.canon.length === normKey.length && rawPrefix.length === normPrefix.length
+            ? entry.canon
+            : normKey;
+        const rel = relSource.slice(normPrefix.length);
         const slash = rel.indexOf(sep);
         if (slash < 0) {
           if (rel.length > 0) overlayFiles.add(rel);
@@ -1312,7 +1325,7 @@ export function createTsSession(cwd?: string): TsHostSession {
       seen.add(cfg);
       const project = snap?.getProject(cfg);
       if (!project?.program.getSourceFile(realFile)) return undefined;
-      if (virtualFiles.has(cfg)) {
+      if (hasVirtualFile(cfg)) {
         const realDir = dirname(realFile);
         const vEntry = virtualByDir.get(realDir);
         if (vEntry && vEntry.configPath === cfg && vEntry.files.has(realFile)) {
@@ -1416,16 +1429,16 @@ export function createTsSession(cwd?: string): TsHostSession {
   ): number => {
     const prevSnapshots: [string, string | undefined][] = [];
     for (const [cfgPath, nextJson] of updates) {
-      prevSnapshots.push([cfgPath, virtualFiles.get(cfgPath)]);
-      if (nextJson === undefined) virtualFiles.delete(cfgPath);
-      else virtualFiles.set(cfgPath, nextJson);
+      prevSnapshots.push([cfgPath, getVirtualFile(cfgPath)]);
+      if (nextJson === undefined) deleteVirtualFile(cfgPath);
+      else setVirtualFile(cfgPath, nextJson);
     }
     try {
       return applySnapshotUpdate(params).elapsedMs;
     } catch (err) {
       for (const [cfgPath, prevJson] of prevSnapshots) {
-        if (prevJson === undefined) virtualFiles.delete(cfgPath);
-        else virtualFiles.set(cfgPath, prevJson);
+        if (prevJson === undefined) deleteVirtualFile(cfgPath);
+        else setVirtualFile(cfgPath, prevJson);
       }
       throw err;
     }
@@ -1467,7 +1480,7 @@ export function createTsSession(cwd?: string): TsHostSession {
           openedRealProjects.size > 0 && realPath.toLowerCase().endsWith(".json");
         if (
           !openedRealProjects.has(realPath) &&
-          !virtualFiles.has(realPath) &&
+          !hasVirtualFile(realPath) &&
           !isLoaded &&
           !isJsonInRealProject
         ) {
@@ -1801,7 +1814,7 @@ export function createTsSession(cwd?: string): TsHostSession {
         }
         let cfgDiags = configDiagsByCfg.get(cfgPath);
         if (cfgDiags === undefined) {
-          cfgDiags = virtualFiles.has(cfgPath)
+          cfgDiags = hasVirtualFile(cfgPath)
             ? []
             : validateTsConfig(cfgPath, project.compilerOptions, readOverlayFile(cfgPath));
           configDiagsByCfg.set(cfgPath, cfgDiags);
@@ -1834,15 +1847,19 @@ export function createTsSession(cwd?: string): TsHostSession {
 
     setOverlays(overlays) {
       realpathCache.clear();
-      const prevByCanon = new Map<string, string | undefined>();
+      const prevByKey = new Map<
+        string,
+        { readonly canon: string; readonly prev: { readonly canon: string; readonly text: string } | undefined }
+      >();
       for (const [rawPath, text] of overlays) {
         const canon = sessionRealpath(rawPath);
-        if (!prevByCanon.has(canon)) prevByCanon.set(canon, userOverlays.get(canon));
-        userOverlays.set(canon, text);
+        const norm = pathKey(canon);
+        if (!prevByKey.has(norm)) prevByKey.set(norm, { canon, prev: userOverlays.get(norm) });
+        userOverlays.set(norm, { canon, text });
       }
       const changedPaths: string[] = [];
-      for (const [canon, prev] of prevByCanon) {
-        if (userOverlays.get(canon) !== prev) changedPaths.push(canon);
+      for (const [norm, { canon, prev }] of prevByKey) {
+        if (userOverlays.get(norm)?.text !== prev?.text) changedPaths.push(canon);
       }
       if (changedPaths.length === 0 || !api) return;
       if (!apiHasFs) {
@@ -1861,9 +1878,9 @@ export function createTsSession(cwd?: string): TsHostSession {
       try {
         invalidateFilesImpl(changedPaths);
       } catch (err) {
-        for (const [canon, prev] of prevByCanon) {
-          if (prev === undefined) userOverlays.delete(canon);
-          else userOverlays.set(canon, prev);
+        for (const [norm, { prev }] of prevByKey) {
+          if (prev === undefined) userOverlays.delete(norm);
+          else userOverlays.set(norm, prev);
         }
         throw err;
       }
@@ -1872,37 +1889,38 @@ export function createTsSession(cwd?: string): TsHostSession {
     clearOverlays(paths) {
       realpathCache.clear();
       if (userOverlays.size === 0) return;
-      const removed: [string, string][] = [];
+      const removed: [string, { readonly canon: string; readonly text: string }][] = [];
       if (paths === undefined) {
         for (const entry of userOverlays.entries()) removed.push(entry);
         userOverlays.clear();
       } else {
         for (const rawPath of paths) {
           const canon = sessionRealpath(rawPath);
-          const prev = userOverlays.get(canon);
+          const norm = pathKey(canon);
+          const prev = userOverlays.get(norm);
           if (prev !== undefined) {
-            removed.push([canon, prev]);
-            userOverlays.delete(canon);
+            removed.push([norm, prev]);
+            userOverlays.delete(norm);
           }
         }
       }
       if (removed.length === 0 || !api) return;
       try {
-        invalidateFilesImpl(removed.map(([k]) => k));
+        invalidateFilesImpl(removed.map(([, entry]) => entry.canon));
       } catch (err) {
-        for (const [canon, prev] of removed) {
-          userOverlays.set(canon, prev);
+        for (const [norm, prev] of removed) {
+          userOverlays.set(norm, prev);
         }
         throw err;
       }
     },
 
     hasOverlay(filePath) {
-      return userOverlays.has(safeRealpath(filePath));
+      return userOverlays.has(pathKey(safeRealpath(filePath)));
     },
 
     readOverlay(filePath) {
-      return userOverlays.get(safeRealpath(filePath));
+      return userOverlays.get(pathKey(safeRealpath(filePath)))?.text;
     },
 
     getLoadedFiles(forFiles) {
@@ -1917,13 +1935,13 @@ export function createTsSession(cwd?: string): TsHostSession {
         ) {
           continue;
         }
-        if (!virtualFiles.has(project.configFileName)) {
+        if (!hasVirtualFile(project.configFileName)) {
           out.add(sessionRealpath(project.configFileName));
         }
         for (const name of project.program.getSourceFileNames()) {
-          if (!isAbsolute(name) || isInsideNodeModules(name) || virtualFiles.has(name)) continue;
+          if (!isAbsolute(name) || isInsideNodeModules(name) || hasVirtualFile(name)) continue;
           const real = sessionRealpath(name);
-          if (!isInsideNodeModules(real) && !virtualFiles.has(real)) {
+          if (!isInsideNodeModules(real) && !hasVirtualFile(real)) {
             out.add(real);
           }
         }

@@ -1,7 +1,7 @@
 # TriadScript 改善計画（Post-Stage 5 / Phase 3）
 
 作成日: 2026-12-03  
-ステータス: **Step 5 完了（Step 6 未着手）**  
+ステータス: **全 Step（Step 1〜6）完了**  
 親ドキュメント: [DESIGN-v0.md](DESIGN-v0.md) / [REFACTOR-PLAN.md](REFACTOR-PLAN.md) / [AUDIT-AND-PERF-PLAN.md](AUDIT-AND-PERF-PLAN.md) / [REALWORLD-REPORT-MICRODAW.md](REALWORLD-REPORT-MICRODAW.md) / [AGENTS.md](../AGENTS.md)
 
 ---
@@ -24,7 +24,7 @@ Stage 4.5 のリファクタリング、Ponytail 監査＆高速化（Phase 1–
 | **Step 3** | **CI・リリース品質ゲートの強化**（Windows CI の除外方式化と 39 ファイル網羅、Linux CI の SDL3 / Playwright Chromium E2E 組み込み、`publish.yml` の公開前テストゲート追加） | `.github/workflows/ci.yml`, `.github/workflows/publish.yml`, `packages/compiler/test/*.ts` | **完了** |
 | **Step 4** | **DX・外部導入の摩擦低減**（Browser ビルド向け COOP/COEP プレビューコマンド `triad preview`、`triad init` テンプレートの `src/**` 対応と既存 `package.json` 案内改善） | `cli.ts`, `cli.test.ts`, `README.md`, `README.ja.md` | **完了** |
 | **Step 5** | **`@kw4r3n/triad-sdl` / `@kw4r3n/triad-display` デスクトップ UI 基本機能拡張**（`SDL_WINDOW_RESIZABLE` + `resize` イベント、クリップボード、`textInput` 等） | `packages/sdl/`, `packages/display/`, `stage5b2-*.test.ts` | **完了** |
-| **Step 6** | **長期保守性（巨大ファイルの段階的責務分割）**（`wasm-runtime.ts`, `ir-lower.ts`, `emit-c-core.ts`, `core/internal.ts`, `prove-smt.ts`, `emit-c-napi.ts`） | `packages/compiler/src/`, `packages/core/src/` | 未着手 |
+| **Step 6** | **長期保守性（巨大ファイルの段階的責務分割）**（`wasm-runtime.ts`, `ir-lower.ts`, `emit-c-core.ts`, `core/internal.ts`, `prove-smt.ts`, `emit-c-napi.ts`） | `packages/compiler/src/`, `packages/core/src/` | **完了** |
 
 ---
 
@@ -123,7 +123,17 @@ Stage 4.5 のリファクタリング、Ponytail 監査＆高速化（Phase 1–
 ## Step 6: 長期保守性（巨大ファイルの段階的責務分割）
 
 - **対象**: `wasm-runtime.ts`（~4,060 行）、`ir-lower.ts`（~3,840 行）、`emit-c-core.ts`（~3,280 行）、`core/internal.ts`（~2,600 行）、`prove-smt.ts`（~2,530 行）、`emit-c-napi.ts`（~2,510 行）。
-- **方針**: 一括の機械的分割は行わず、各ファイルに機能改修が入るタイミング、または Step 1–5 完了後のメンテナビリティ確認時に、循環依存ゼロ・隔離テスト遵守のもとで責務単位に切り出す。
+- **実施内容**:
+  - `packages/core/src/internal.ts`（2,600 → 171 行）を `internal-transfer.ts`（891 行）・`internal-test.ts`（921 行）・`internal-spawn.ts`（713 行）へ責務分割し、既存エクスポートを 100% 維持。あわせて `overlay-boundary.ts`（`E5003`）と `ts-host.ts`（`HostCaps` 解決）を `internal-*.ts` へ追従。
+  - `packages/compiler/src/emit-c-napi.ts`（2,509 → 754 行）を `emit-c-napi-codec.ts`（694 行）・`emit-c-napi-handles.ts`（1,092 行）へ分割。
+  - `packages/compiler/src/emit-c-core.ts`（3,278 → 2,530 行）から型登録・解析・定数テーブル群を `emit-c-core-analysis.ts`（806 行）へ抽出。
+  - `packages/compiler/src/wasm-runtime.ts`（4,061 → 3,485 行）から純 ES2024 のリングホストテーブルを `wasm-runtime-ring.ts`（578 行）へ抽出。
+  - 単一ステートフルビジタークラス中心の `ir-lower.ts`（`FnLowerer`）・`prove-smt.ts`（`IrFnProver`）は機械的分割による結合度悪化を避け据え置きとした。
+  - `packages/compiler/test/emit-c-wasm.test.ts` へ `wasm-runtime-ring.ts` のモジュール隔離検査と `packages/core/src` のランタイム循環依存 0 検査を追加。あわせて合成 `node_modules/@kw4r3n/triad-core/src` フィクスチャを持つ 4 テストファイル（`cli.test.ts`, `contracts-and-emit.test.ts`, `stage2b2.test.ts`, `stage5a-app.test.ts`）を全 `*.ts` コピーへ更新。
+- **検証済み範囲**:
+  - `pnpm run build`: 6 パッケージ正常ビルド（`Built 6 packages.`）
+  - `pnpm run typecheck`・`pnpm run typecheck:sample`: 0 エラー
+  - `pnpm test`: **50/50 files・534/534 tests** 全件パス（循環依存・モジュール隔離チェック含む）
 
 ---
 

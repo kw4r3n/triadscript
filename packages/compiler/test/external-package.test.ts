@@ -1,21 +1,38 @@
-import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
-import { REPO_ROOT } from "./helpers.ts";
+import { REPO_ROOT, safeRmSync } from "./helpers.ts";
 
 const PKG_DIRS = ["core", "sdl", "std", "audio", "display", "compiler"] as const;
 
-function execChecked(cmd: string, args: readonly string[], cwd: string): string {
-  try {
-    return execFileSync(cmd, [...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-  } catch (e: unknown) {
-    const err = e as { status?: number; stdout?: string; stderr?: string; message?: string };
+function execChecked(
+  cmd: string,
+  args: readonly string[],
+  cwd: string,
+  windowsVerbatimArguments = false,
+): string {
+  const res = spawnSync(cmd, [...args], {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    ...(windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+  });
+  if (res.error || res.status !== 0) {
     throw new Error(
-      `${cmd} ${args.join(" ")} failed (status=${err.status}):\nstdout:\n${err.stdout ?? ""}\nstderr:\n${err.stderr ?? err.message ?? ""}`,
+      `${cmd} ${args.join(" ")} failed (status=${res.status}):\nstdout:\n${res.stdout ?? ""}\nstderr:\n${res.stderr ?? res.error?.message ?? ""}`,
     );
   }
+  return res.stdout ?? "";
+}
+
+function execPnpm(args: readonly string[], cwd: string): string {
+  if (process.platform === "win32") {
+    const cmdline = `"${["pnpm.cmd", ...args].map((a) => `"${a.replace(/"/g, '""')}"`).join(" ")}"`;
+    return execChecked(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", cmdline], cwd, true);
+  }
+  return execChecked("pnpm", args, cwd);
 }
 
 function readPackedPackageJson(tgzPath: string): Record<string, unknown> {
@@ -112,11 +129,7 @@ describe("external npm/GitHub Packages consumption via pnpm pack", () => {
     });
     packDir = realpathSync(mkdtempSync(join(tmpdir(), "triad-packs-")));
     for (const dir of PKG_DIRS) {
-      execFileSync("pnpm", ["pack", "--pack-destination", packDir], {
-        cwd: join(REPO_ROOT, "packages", dir),
-        encoding: "utf8",
-        stdio: "pipe",
-      });
+      execPnpm(["pack", "--pack-destination", packDir], join(REPO_ROOT, "packages", dir));
     }
     for (const file of readdirSync(packDir)) {
       if (!file.endsWith(".tgz")) continue;
@@ -129,8 +142,8 @@ describe("external npm/GitHub Packages consumption via pnpm pack", () => {
   }, 120_000);
 
   afterAll(() => {
-    if (packDir) rmSync(packDir, { recursive: true, force: true });
-    if (extDir) rmSync(extDir, { recursive: true, force: true });
+    if (packDir) safeRmSync(packDir);
+    if (extDir) safeRmSync(extDir);
   });
 
   test("packed tarballs promote dist exports/bin and work end-to-end in an isolated external project", async () => {
@@ -184,7 +197,7 @@ describe("external npm/GitHub Packages consumption via pnpm pack", () => {
       "utf8",
     );
 
-    execChecked("pnpm", ["install", "--prefer-offline"], extDir);
+    execPnpm(["install", "--prefer-offline"], extDir);
 
     const triadBin = join(extDir, "node_modules/.bin", process.platform === "win32" ? "triad.cmd" : "triad");
     const tscBin = join(extDir, "node_modules/.bin", process.platform === "win32" ? "tsc.cmd" : "tsc");

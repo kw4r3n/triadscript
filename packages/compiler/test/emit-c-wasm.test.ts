@@ -1351,52 +1351,59 @@ test("nm-sum", (t) => { t.eq(sumVec(t.alloc()), 12); });
       expect(distOut[0]!.ok).toBe(true);
     }
 
-    // 3. Module boundary isolation checks: emit-managed.ts, build-cache.ts, and wasm-runtime.ts.
-    const importsOf = (fileName: string): string[] => {
-      const src = readFileSync(join(srcDir, fileName), "utf8");
+    // 3. Module boundary isolation checks: emit-managed.ts, build-cache.ts, wasm-runtime.ts, and wasm-runtime-ring.ts.
+    const importsOf = (dirPath: string, fileName: string, runtimeOnly = false): string[] => {
+      const src = readFileSync(join(dirPath, fileName), "utf8");
       const specs: string[] = [];
-      for (const m of src.matchAll(/^\s*(?:import|export)\b[^"']*?\bfrom\s+["']([^"']+)["']/gm)) {
-        specs.push(m[1]!);
+      for (const m of src.matchAll(/^(\s*(?:import|export)\b[^"']*?)\bfrom\s+["']([^"']+)["']/gm)) {
+        if (runtimeOnly && /^\s*(?:import|export)\s+type\b/.test(m[1]!)) continue;
+        specs.push(m[2]!);
       }
       return specs;
     };
-    const emitManagedImports = importsOf("emit-managed.ts");
+    const emitManagedImports = importsOf(srcDir, "emit-managed.ts");
     expect(emitManagedImports.join("\n")).not.toMatch(
       /test-runner|emit-c-|native|wasm|overlay|ir-lower|node:fs|node:module|node:os/,
     );
-    const buildCacheImports = importsOf("build-cache.ts");
+    const buildCacheImports = importsOf(srcDir, "build-cache.ts");
     expect(buildCacheImports.join("\n")).not.toMatch(/ts-host|typescript\/unstable/);
-    const wasmRuntimeImports = importsOf("wasm-runtime.ts");
+    const wasmRuntimeImports = importsOf(srcDir, "wasm-runtime.ts");
     expect(wasmRuntimeImports.join("\n")).not.toMatch(/node:|typescript\/unstable|ts-host|native|wasm-build/);
+    const wasmRingImports = importsOf(srcDir, "wasm-runtime-ring.ts");
+    expect(wasmRingImports.join("\n")).not.toMatch(/node:|typescript\/unstable|ts-host|native|wasm-build/);
 
-    // 4. Zero circular dependencies across all packages/compiler/src/*.ts modules.
-    const tsFiles = readdirSync(srcDir).filter((f) => f.endsWith(".ts"));
-    const graph = new Map<string, string[]>();
-    for (const f of tsFiles) {
-      const deps = importsOf(f)
-        .filter((s) => s.startsWith("./"))
-        .map((s) => s.slice(2));
-      graph.set(f, deps);
-    }
-    const state = new Map<string, "visiting" | "done">();
-    const cycles: string[] = [];
-    const dfs = (u: string, stack: string[]): void => {
-      state.set(u, "visiting");
-      stack.push(u);
-      for (const v of graph.get(u) ?? []) {
-        if (state.get(v) === "visiting") {
-          cycles.push([...stack.slice(stack.indexOf(v)), v].join(" -> "));
-        } else if (!state.has(v) && graph.has(v)) {
-          dfs(v, stack);
-        }
+    // 4. Zero circular dependencies across all packages/compiler/src/*.ts and runtime packages/core/src/*.ts modules.
+    const assertAcyclicDir = (dirPath: string, runtimeOnly = false): void => {
+      const tsFiles = readdirSync(dirPath).filter((f) => f.endsWith(".ts"));
+      const graph = new Map<string, string[]>();
+      for (const f of tsFiles) {
+        const deps = importsOf(dirPath, f, runtimeOnly)
+          .filter((s) => s.startsWith("./"))
+          .map((s) => s.slice(2));
+        graph.set(f, deps);
       }
-      stack.pop();
-      state.set(u, "done");
+      const state = new Map<string, "visiting" | "done">();
+      const cycles: string[] = [];
+      const dfs = (u: string, stack: string[]): void => {
+        state.set(u, "visiting");
+        stack.push(u);
+        for (const v of graph.get(u) ?? []) {
+          if (state.get(v) === "visiting") {
+            cycles.push([...stack.slice(stack.indexOf(v)), v].join(" -> "));
+          } else if (!state.has(v) && graph.has(v)) {
+            dfs(v, stack);
+          }
+        }
+        stack.pop();
+        state.set(u, "done");
+      };
+      for (const f of tsFiles) {
+        if (!state.has(f)) dfs(f, []);
+      }
+      expect(cycles).toEqual([]);
     };
-    for (const f of tsFiles) {
-      if (!state.has(f)) dfs(f, []);
-    }
-    expect(cycles).toEqual([]);
+    assertAcyclicDir(srcDir);
+    assertAcyclicDir(join(ROOT, "packages/core/src"), true);
   }, 30_000);
 
   test("Phase 3 Wasm speedups: in-place triad_realloc (tail + adjacent coalesce), word-loop memcpy/memmove/memset, direct thunks, shared scratch reentrancy, and cross-realm RtAudioBox scratchView cache", () => {

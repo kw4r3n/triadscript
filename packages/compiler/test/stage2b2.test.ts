@@ -881,16 +881,9 @@ test("pure managed works without cc", (t: Test) => {
         exports: { ".": "./src/index.ts", "./internal": "./src/internal.ts" },
       }),
     );
-    writeFileSync(join(nmCore, "src", "trap.ts"), readFileSync(join(coreSrcDir, "trap.ts"), "utf8"));
-    writeFileSync(
-      join(nmCore, "src", "arbitrary.ts"),
-      readFileSync(join(coreSrcDir, "arbitrary.ts"), "utf8"),
-    );
-    writeFileSync(
-      join(nmCore, "src", "internal.ts"),
-      readFileSync(join(coreSrcDir, "internal.ts"), "utf8"),
-    );
-    writeFileSync(join(nmCore, "src", "index.ts"), readFileSync(BUNDLED_CORE_ENTRY, "utf8"));
+    for (const f of readdirSync(coreSrcDir).filter((x) => x.endsWith(".ts"))) {
+      writeFileSync(join(nmCore, "src", f), readFileSync(join(coreSrcDir, f), "utf8"));
+    }
 
     const anon1 = join(projDir, "anon1.ts");
     const anon2 = join(projDir, "anon2.ts");

@@ -32,6 +32,7 @@ import {
   hasClang,
   parseNdjson,
   runCli,
+  writeNodeShim,
 } from "./helpers.ts";
 
 const makeTempDir = createTempDirFactory("triad-4b-");
@@ -1716,11 +1717,10 @@ export function callTrulyPrivate(): I32 {
     const argsLog = join(dir, "args.log");
 
     // 1. Fake `z3` executable shim supporting --version, unsat, sat + get-value model, and timeout
-    const z3Shim = join(dir, "fake-z3");
-    writeFileSync(
-      z3Shim,
-      `#!${process.execPath}
-import { readFileSync } from "node:fs";
+    const z3Shim = writeNodeShim(
+      dir,
+      "fake-z3",
+      `import { readFileSync } from "node:fs";
 if (process.argv.includes("--version")) {
   console.log("FakeZ3 1.0");
   process.exit(0);
@@ -1750,15 +1750,13 @@ for (const m of qMatches) {
   }
 }
 `,
-      { mode: 0o755 },
     );
 
     // 2. Fake `cvc5` executable shim verifying cvc5 CLI flags
-    const cvc5Shim = join(dir, "fake-cvc5");
-    writeFileSync(
-      cvc5Shim,
-      `#!${process.execPath}
-import { appendFileSync, readFileSync } from "node:fs";
+    const cvc5Shim = writeNodeShim(
+      dir,
+      "fake-cvc5",
+      `import { appendFileSync, readFileSync } from "node:fs";
 if (process.argv.includes("--version")) {
   console.log("FakeCvc5 1.0");
   process.exit(0);
@@ -1770,7 +1768,6 @@ for (const m of input.matchAll(/\\(echo "(__TRIAD_Q_\\d+__)"\\)/g)) {
   console.log("unsat");
 }
 `,
-      { mode: 0o755 },
     );
 
     const srcFile = join(dir, "multi.ts");
@@ -1910,11 +1907,10 @@ export function divByPos(): I32 {
 
     // 3. synthesizeCountingAutoInvariants timeout propagation + smt.ts error isolation / Phase 2 / binProbeCache
     const timeoutLog = join(dir, "timeouts.log");
-    const z3TimeoutShim = join(dir, "z3-timeout-shim");
-    writeFileSync(
-      z3TimeoutShim,
-      `#!${process.execPath}
-import { appendFileSync, readFileSync } from "node:fs";
+    const z3TimeoutShim = writeNodeShim(
+      dir,
+      "z3-timeout-shim",
+      `import { appendFileSync, readFileSync } from "node:fs";
 if (process.argv.includes("--version")) {
   console.log("TimeoutShimZ3 1.0");
   process.exit(0);
@@ -1928,14 +1924,12 @@ for (const m of input.matchAll(/\\(echo "(__TRIAD_[QM]_\\d+__)"\\)/g)) {
   console.log("unsat");
 }
 `,
-      { mode: 0o755 },
     );
 
-    const z3EdgeShim = join(dir, "z3-edge-shim");
-    writeFileSync(
-      z3EdgeShim,
-      `#!${process.execPath}
-import { readFileSync } from "node:fs";
+    const z3EdgeShim = writeNodeShim(
+      dir,
+      "z3-edge-shim",
+      `import { readFileSync } from "node:fs";
 if (process.argv.includes("--version")) {
   console.log("EdgeShimZ3 1.0");
   process.exit(0);
@@ -1977,7 +1971,6 @@ if (mode === "err-isolation") {
   }
 }
 `,
-      { mode: 0o755 },
     );
 
     const forLoopFile = join(dir, "auto-inv-timeout.ts");
@@ -2037,16 +2030,11 @@ export function sumLoop(s: Ref<Slice<I32>>): I32 {
       expect(dupRes[0]).toEqual({ status: "sat", model: { i: 0, last: 0, next: 6 } });
 
       // 3c. binProbeCache does NOT cache missing `{ ok: false }` permanently
-      const lateZ3 = join(dir, "late-z3");
+      const lateName = process.platform === "win32" ? "late-z3.cmd" : "late-z3";
+      const lateZ3 = join(dir, lateName);
       process.env.TRIAD_SMT = lateZ3;
-      expect(detectSolver()).toMatchObject({ kind: "z3", cmd: lateZ3, id: "late-z3" });
-      writeFileSync(
-        lateZ3,
-        `#!${process.execPath}
-console.log("LateZ3 1.0");
-`,
-        { mode: 0o755 },
-      );
+      expect(detectSolver()).toMatchObject({ kind: "z3", cmd: lateZ3, id: lateName });
+      writeNodeShim(dir, "late-z3", 'console.log("LateZ3 1.0");\n');
       expect(detectSolver()).toMatchObject({ kind: "z3", cmd: lateZ3, id: "LateZ3 1.0" });
     } finally {
       delete process.env.FAKE_EDGE_MODE;
@@ -2335,11 +2323,10 @@ export function bigIntCtors(): I64 {
     //    (b) Follow-up `(get-info :reason-unknown)` only runs on bare `unknown` and resolves `timeout` vs `unknown`
     //    (c) Phase 2 (`__TRIAD_M_`) is skipped when obligations are `exact === false`
     const logFile = join(dir, "shim.log");
-    const spyShim = join(dir, "z3-spy-shim");
-    writeFileSync(
-      spyShim,
-      `#!${process.execPath}
-import { appendFileSync, readFileSync } from "node:fs";
+    const spyShim = writeNodeShim(
+      dir,
+      "z3-spy-shim",
+      `import { appendFileSync, readFileSync } from "node:fs";
 if (process.argv.includes("--version")) {
   console.log("SpyZ3 1.0");
   process.exit(0);
@@ -2365,7 +2352,6 @@ for (const m of input.matchAll(/\\(echo "(__TRIAD_[QM]_\\d+__)"\\)/g)) {
   }
 }
 `,
-      { mode: 0o755 },
     );
 
     const floatVarFile = join(dir, "inexact-sat.ts");

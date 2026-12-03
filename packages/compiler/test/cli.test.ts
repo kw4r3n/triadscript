@@ -1,5 +1,5 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { transformSync } from "esbuild";
 import { describe, expect, test } from "vitest";
@@ -416,15 +416,9 @@ test("subprocess clean", (t: Test) => {
         exports: { ".": "./src/index.ts", "./internal": "./src/internal.ts" },
       }),
     );
-    writeFileSync(join(nmTsCore, "src", "trap.ts"), readFileSync(join(coreSrcDir, "trap.ts"), "utf8"));
-    writeFileSync(
-      join(nmTsCore, "src", "arbitrary.ts"),
-      readFileSync(join(coreSrcDir, "arbitrary.ts"), "utf8"),
-    );
-    writeFileSync(
-      join(nmTsCore, "src", "internal.ts"),
-      readFileSync(join(coreSrcDir, "internal.ts"), "utf8"),
-    );
+    for (const f of readdirSync(coreSrcDir).filter((x) => x.endsWith(".ts") && x !== "index.ts")) {
+      writeFileSync(join(nmTsCore, "src", f), readFileSync(join(coreSrcDir, f), "utf8"));
+    }
     writeFileSync(
       join(nmTsCore, "src", "index.ts"),
       `${readFileSync(BUNDLED_CORE_ENTRY, "utf8")}\nexport const NM_TAG = "ts-core";\n`,

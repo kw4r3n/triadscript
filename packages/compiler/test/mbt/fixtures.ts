@@ -1,9 +1,10 @@
 // Shared compiled fixture for all TriadScript Stage 2 & Stage 3 MBT suites.
 // Built once in `beforeAll` so C (Node-API), freestanding Wasm, and pure C ASan/UBSan replay
 // share a single compilation pass (~5-7s total test runtime).
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { safeRmSync } from "../helpers.ts";
 import {
   LIVE_ALLOCS_SYMBOL,
   LIVE_MANAGED_HANDLES_SYMBOL,
@@ -886,13 +887,13 @@ export function compileMbtFixtures(): CompiledMbtFixtures {
       cResourceAddon,
     };
   } catch (e) {
-    rmSync(dir, { recursive: true, force: true });
+    safeRmSync(dir);
     throw e;
   }
 }
 
 export function disposeMbtFixtures(fixtures: CompiledMbtFixtures): void {
-  rmSync(fixtures.dir, { recursive: true, force: true });
+  safeRmSync(fixtures.dir);
 }
 
 export function checkAllocAccounting(inst: NativeInstance, expectedLiveAllocs: number): string | undefined {

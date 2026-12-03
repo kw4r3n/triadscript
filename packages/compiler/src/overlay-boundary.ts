@@ -1,5 +1,5 @@
 // Layer/module boundary, C FFI import/re-export, ambient global, and capability-forge overlay checks (E5001-E5003, E7002).
-import { dirname, isAbsolute, resolve } from "node:path";
+import { basename, dirname, isAbsolute, resolve } from "node:path";
 import {
   ALL_ASSIGNMENT_OPS,
   BANNED_AMBIENT_GLOBALS,
@@ -83,13 +83,22 @@ export function validateFileBoundaryDeclsAndImports(params: {
 
   const sfDir = dirname(canonFile);
   const installedCoreInternal = safeRealpath(resolveTriadCoreInternalEntry(sfDir));
+  const bundledCoreInternalDir = dirname(BUNDLED_CORE_INTERNAL_ENTRY);
+  const installedCoreInternalDir = dirname(installedCoreInternal);
+  const coreInternalFileRe = /^internal(?:-[a-z0-9-]+)?\.(?:ts|js|mjs|d\.ts)$/;
+  const isCoreInternalFileTarget = (target: string): boolean => {
+    if (target === BUNDLED_CORE_INTERNAL_ENTRY || target === installedCoreInternal) return true;
+    const dir = dirname(target);
+    if (dir !== bundledCoreInternalDir && dir !== installedCoreInternalDir) return false;
+    return coreInternalFileRe.test(basename(target));
+  };
   const isCoreInternalSpec = (spec: string): boolean => {
     if (spec === "@kw4r3n/triad-core/internal" || spec.startsWith("@kw4r3n/triad-core/internal/")) return true;
     if (spec.startsWith("./") || spec.startsWith("../") || spec.startsWith("/") || isAbsolute(spec)) {
       const base = resolve(sfDir, spec);
       for (const cand of [...relativeImportCandidates(sfDir, spec), `${base}.js`, `${base}.mjs`]) {
         const target = safeRealpath(cand);
-        if (target === BUNDLED_CORE_INTERNAL_ENTRY || target === installedCoreInternal) return true;
+        if (isCoreInternalFileTarget(target)) return true;
       }
     }
     return false;

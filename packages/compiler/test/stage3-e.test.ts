@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import { describe, expect, test } from "vitest";
 import { main as cliMain } from "../src/cli.ts";
 import { buildProject } from "../src/index.ts";
-import { findPlaywrightAndChromium } from "./helpers.ts";
+import { findPlaywrightAndChromium, safeRmSync } from "./helpers.ts";
 
 const hasBrowserE2E = findPlaywrightAndChromium() !== undefined;
 
@@ -196,7 +196,7 @@ export async function runDemo(alloc: Alloc, spawn: Spawn): Promise<{
         expect(out).toEqual({ tag: "EXT:42", workerSum: 100, sample: 0.625 });
       }
     } finally {
-      rmSync(projDir, { recursive: true, force: true });
+      safeRmSync(projDir);
     }
   }, 60_000);
 
@@ -308,7 +308,7 @@ export function badUnsafe(x: i32): i32 {
       expect(outMissingMain).toContain('"E2014"');
       expect(await cliMain(["build", entry, "--target=node", "--mode=invalid"], () => {}, () => {})).toBe(2);
     } finally {
-      rmSync(projDir, { recursive: true, force: true });
+      safeRmSync(projDir);
     }
   }, 30_000);
 
@@ -628,7 +628,7 @@ export async function runSynthWithHost(
     } finally {
       if (browser) await browser.close();
       if (server) server.close();
-      rmSync(projDir, { recursive: true, force: true });
+      safeRmSync(projDir);
     }
   }, 60_000);
 
@@ -1310,7 +1310,7 @@ export async function withI32Ring(
     } finally {
       if (browser) await browser.close();
       if (server) server.close();
-      rmSync(projDir, { recursive: true, force: true });
+      safeRmSync(projDir);
     }
   }, 60_000);
 });

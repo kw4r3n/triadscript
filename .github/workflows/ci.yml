@@ -47,6 +47,7 @@ jobs:
               -DSDL_EXAMPLES=OFF \
               -DSDL_WAYLAND=OFF \
               -DSDL_X11=OFF \
+              -DSDL_UNIX_CONSOLE_BUILD=ON \
               -DSDL_PULSEAUDIO=OFF \
               -DSDL_PIPEWIRE=OFF \
               -DSDL_ALSA=OFF \

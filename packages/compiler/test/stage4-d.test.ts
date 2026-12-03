@@ -50,7 +50,7 @@ ${extraDecls}
     `Name: ${pkgName}
 Description: Fake C package for Stage 4D tests
 Version: 1.0.0
-Cflags: -I${incDir}
+Cflags: -I${incDir.replaceAll("\\", "/")}
 Libs:
 `,
   );
@@ -82,7 +82,7 @@ static inline int32_t noisy_emit(int32_t x) {
     `Name: triad_noisy_4d
 Description: Noisy inline stdout header
 Version: 1.0.0
-Cflags: -I${incDir}
+Cflags: -I${incDir.replaceAll("\\", "/")}
 Libs:
 `,
   );
@@ -1048,7 +1048,7 @@ export function inc(x: i32): i32 {
     }
   }, 45_000);
 
-  test("triad mcp exits cleanly with code 0 on SIGTERM when idle and aborts active worker promptly", async () => {
+  test.skipIf(process.platform === "win32")("triad mcp exits cleanly with code 0 on SIGTERM when idle and aborts active worker promptly", async () => {
     // 1. Idle SIGTERM must not crash with ERR_STREAM_PREMATURE_CLOSE (exit 70)
     const idleChild = spawn(process.execPath, [CLI_PATH, "mcp"], {
       stdio: ["pipe", "pipe", "pipe"],
@@ -1408,7 +1408,7 @@ export function bounded(x: i32): i32 {
       `Name: triad_4d_pkg
 Description: Fake C package with missing linker library for NativeBuildError test
 Version: 1.0.0
-Cflags: -I${pkg.incDir}
+Cflags: -I${pkg.incDir.replaceAll("\\", "/")}
 Libs: -lnonexistent_4d_lib
 `,
     );
