@@ -48,6 +48,7 @@ import {
 } from "../src/strict-types.ts";
 import {
   ASAN_CFLAGS,
+  HAS_ASAN,
   NAPI_SHARED_FLAGS,
   TEST_ASAN_OPTIONS,
   createTempDirFactory,
@@ -1372,14 +1373,16 @@ int main(void) {
 }
 `,
     );
-    const compiler = process.env.CC || "cc";
-    execFileSync(compiler, [...ASAN_CFLAGS, `-I${join(dir, "include")}`, asanSrc, "-o", asanBin, "-lm"], {
-      stdio: "pipe",
-    });
-    execFileSync(asanBin, [], {
-      env: { ...process.env, ASAN_OPTIONS: TEST_ASAN_OPTIONS },
-      stdio: "pipe",
-    });
+    if (HAS_ASAN) {
+      const compiler = process.env.CC || "cc";
+      execFileSync(compiler, [...ASAN_CFLAGS, `-I${join(dir, "include")}`, asanSrc, "-o", asanBin, "-lm"], {
+        stdio: "pipe",
+      });
+      execFileSync(asanBin, [], {
+        env: { ...process.env, ASAN_OPTIONS: TEST_ASAN_OPTIONS },
+        stdio: "pipe",
+      });
+    }
 
     // 2. headercheck rejects out-of-range f32 (1e300), extern double as f32, and extern long double as f64
     const badDir = join(dir, "bad");
@@ -1533,13 +1536,15 @@ int main(void) {
 }
 `,
     );
-    const compiler = process.env.CC || "cc";
-    execFileSync(compiler, [...ASAN_CFLAGS, `-I${join(dir, "include")}`, src, "-o", bin, "-lm"], {
-      stdio: "pipe",
-    });
-    execFileSync(bin, [], {
-      env: { ...process.env, ASAN_OPTIONS: TEST_ASAN_OPTIONS },
-      stdio: "pipe",
-    });
+    if (HAS_ASAN) {
+      const compiler = process.env.CC || "cc";
+      execFileSync(compiler, [...ASAN_CFLAGS, `-I${join(dir, "include")}`, src, "-o", bin, "-lm"], {
+        stdio: "pipe",
+      });
+      execFileSync(bin, [], {
+        env: { ...process.env, ASAN_OPTIONS: TEST_ASAN_OPTIONS },
+        stdio: "pipe",
+      });
+    }
   });
 });

@@ -1,7 +1,7 @@
 # TriadScript 改善計画（Post-Stage 5 / Phase 3）
 
 作成日: 2026-12-03  
-ステータス: **Step 2 完了（Step 3〜6 未着手）**  
+ステータス: **Step 3 完了（Step 4〜6 未着手）**  
 親ドキュメント: [DESIGN-v0.md](DESIGN-v0.md) / [REFACTOR-PLAN.md](REFACTOR-PLAN.md) / [AUDIT-AND-PERF-PLAN.md](AUDIT-AND-PERF-PLAN.md) / [REALWORLD-REPORT-MICRODAW.md](REALWORLD-REPORT-MICRODAW.md) / [AGENTS.md](../AGENTS.md)
 
 ---
@@ -21,7 +21,7 @@ Stage 4.5 のリファクタリング、Ponytail 監査＆高速化（Phase 1–
 | --- | --- | --- | --- |
 | **Step 1** | **SMT 証明器（`prove`）の実用性向上**（1-A: 引数のフィールド単位フレーム条件／部分 havoc、1-B: ループ `break` 時の脱出状態合流による不変条件保持） | `prove-loop.ts`, `prove-smt.ts`, `prove.ts`, `stage4-b.test.ts` | **完了** |
 | **Step 2** | **`triad run` キャッシュの正確性向上と重複整理**（C FFI 環境変数・C ヘッダ／ライブラリ変更のキー反映、`native.ts` ライブラリ指紋追加、`pruneRunCacheDir` と `build-cache.ts` `pruneCacheDir` 統合） | `cli.ts`, `build-cache.ts`, `native.ts`, `stage5a-app.test.ts`, `review-runtime-build.test.ts` | **完了** |
-| **Step 3** | **CI・リリース品質ゲートの強化**（Windows CI のホワイトリスト脱却と網羅拡大、Linux CI の SDL3 / Browser E2E 検証、`publish.yml` のテストゲート追加） | `.github/workflows/ci.yml`, `.github/workflows/publish.yml` | 未着手 |
+| **Step 3** | **CI・リリース品質ゲートの強化**（Windows CI の除外方式化と 39 ファイル網羅、Linux CI の SDL3 / Playwright Chromium E2E 組み込み、`publish.yml` の公開前テストゲート追加） | `.github/workflows/ci.yml`, `.github/workflows/publish.yml`, `packages/compiler/test/*.ts` | **完了** |
 | **Step 4** | **DX・外部導入の摩擦低減**（Browser ビルド向け COOP/COEP プレビューコマンド `triad preview`、`triad init` テンプレートの `src/**` 対応と既存 `package.json` 案内改善） | `cli.ts`, `cli.test.ts`, `README.md`, `README.ja.md` | 未着手 |
 | **Step 5** | **`@kw4r3n/triad-sdl` / `@kw4r3n/triad-display` デスクトップ UI 基本機能拡張**（`SDL_WINDOW_RESIZABLE` + `resize` イベント、クリップボード、`textInput` 等） | `packages/sdl/`, `packages/display/`, `stage5b2-*.test.ts` | 未着手 |
 | **Step 6** | **長期保守性（巨大ファイルの段階的責務分割）**（`wasm-runtime.ts`, `ir-lower.ts`, `emit-c-core.ts`, `core/internal.ts`, `prove-smt.ts`, `emit-c-napi.ts`） | `packages/compiler/src/`, `packages/core/src/` | 未着手 |
@@ -77,10 +77,15 @@ Stage 4.5 のリファクタリング、Ponytail 監査＆高速化（Phase 1–
   1. `.github/workflows/ci.yml` の Windows ジョブが 31 ファイルの手動ホワイトリスト実行になっており、新規テストや `stage4-*` / `audit-regressions` / `external-package` 等が自動実行されない。
   2. Linux CI に SDL3 / Playwright Chromium が入っておらず、`stage5b2-*` の実機テストや Browser AudioWorklet E2E がスキップされている。
   3. `.github/workflows/publish.yml` に `build` + `typecheck` のみでテスト実行ゲートがない。
-- **方針**:
-  - Windows 非対応の限定テストのみ OS ガード（`skipIf`）を整理し、Windows CI を標準 `pnpm test`（または除外方式）へ統一する。
-  - Linux CI での SDL3（オフスクリーン／ダミーオーディオ）・Browser E2E 実行可否とコストを検証して組み込む。
-  - `publish.yml` に公開前スモークテスト（`external-package.test.ts` 等）を追加する。
+- **実施内容**:
+  - **Windows テストのクロスプラットフォーム整備＆網羅拡大**: `helpers.ts` へ `HAS_ASAN` を追加し、`mbt-state-machines.test.ts`・`stage4-b.test.ts`・`stage4-c.test.ts`・`review-prover-codegen.test.ts` の ASan 実行／`chmodSync` 箇所へ最小限の OS ガードを導入、`stage4-d.test.ts` を Windows `"junction"` 対応、`external-package.test.ts` を `file:` スラッシュ正規化＋`process.execPath` 経由実行へ統一した。これにより `.github/workflows/ci.yml` の Windows ジョブを 31 ファイル手動ホワイトリストから POSIX/ASan 専用 11 ファイル除外方式（`39` ファイル網羅＋新規テスト自動包含）へ転換した。
+  - **Linux CI の SDL3 / Browser E2E 必須化**: `.github/workflows/ci.yml` の `linux` ジョブに `cmake` / `ninja-build` ＋キャッシュ付き純オフスクリーン／ダミーオーディオ構成の SDL3 3.2.8 ビルド、およびキャッシュ付き Playwright `1.52.0` (`chromium-headless-shell` + `TRIAD_REQUIRE_BROWSER_E2E=1`) を追加した。
+  - **公開前テストゲート**: `.github/workflows/publish.yml` に `clang lld pkg-config` 導入と `external-package.test.ts` / `cli.test.ts` / `emit-c-wasm.test.ts` の実行ステップを追加した。
+- **検証済み範囲**:
+  - `ci.yml` / `publish.yml` の YAML 構文チェックおよび除外リスト全 11 パスの実在確認: OK
+  - `pnpm run typecheck`・`pnpm run typecheck:sample`: 0 エラー
+  - 変更対象 7 テストファイル個別実行: **95 passed, 0 failed**
+  - `pnpm test`: **50/50 files・532/532 tests** 全件パス（注: Linux CI 追加ステップおよび Windows ランナー上の実実行は GitHub Actions 上での次回実行対象）
 
 ---
 

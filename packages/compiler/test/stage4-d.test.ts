@@ -322,7 +322,7 @@ export function run(ffi: Ffi, x: i32): i32 {
     const realDir = join(dir, "real");
     const linkDir = join(dir, "link");
     mkdirSync(realDir, { recursive: true });
-    symlinkSync(realDir, linkDir);
+    symlinkSync(realDir, linkDir, process.platform === "win32" ? "junction" : undefined);
     writeStrictConfig(realDir, { paths: { "@kw4r3n/triad-core": [BUNDLED_CORE_ENTRY] } });
 
     const depReal = join(realDir, "dep.ts");

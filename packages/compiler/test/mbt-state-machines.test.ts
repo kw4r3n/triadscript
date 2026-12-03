@@ -5,6 +5,7 @@
 // compiled C (Node-API) and freestanding Wasm backends simultaneously, plus standalone ASan/UBSan/LSan
 // pure C core replay.
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import { HAS_ASAN } from "./helpers.ts";
 import { registerAllocBudgetSuite } from "./mbt/alloc-budget.ts";
 import { registerArenaSuite } from "./mbt/arena.ts";
 import { registerAsanReplaySuite } from "./mbt/asan-replay.ts";
@@ -38,4 +39,4 @@ registerWasmAllocatorSuite(getFixtures, vt);
 registerAllocBudgetSuite(getFixtures, vt);
 registerRingSpscSuite(getFixtures, vt);
 registerResourceSuite(getFixtures, vt);
-registerAsanReplaySuite(getFixtures, vt);
+if (HAS_ASAN) registerAsanReplaySuite(getFixtures, vt);

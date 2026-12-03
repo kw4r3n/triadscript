@@ -26,6 +26,7 @@ import { proveFiles } from "../src/prove.ts";
 import { safeRealpath } from "../src/build-cache.ts";
 import {
   CLI_PATH,
+  HAS_ASAN,
   compileAndRunAsanC,
   createTempDirFactory,
   hasClang,
@@ -781,9 +782,11 @@ int main(void) {
 }
 `;
     const expected = "0 -2 -3 42 1073741760 0 0 1 2 13";
-    expect(compileAndRunAsanC(dir, "rel_cc", relC, harness).trim()).toBe(expected);
-    if (hasClang()) {
-      expect(compileAndRunAsanC(dir, "rel_clang", relC, harness, "clang").trim()).toBe(expected);
+    if (HAS_ASAN) {
+      expect(compileAndRunAsanC(dir, "rel_cc", relC, harness).trim()).toBe(expected);
+      if (hasClang()) {
+        expect(compileAndRunAsanC(dir, "rel_clang", relC, harness, "clang").trim()).toBe(expected);
+      }
     }
   }, 30_000);
 
@@ -978,16 +981,18 @@ export function useHelper(n: I32): I32 {
     );
 
     // Read-only cache directory must not throw (D7)
-    const roDir = join(dir, "ro-cache");
-    mkdirSync(roDir, { recursive: true });
-    const prevMode = statSync(roDir).mode;
-    chmodSync(roDir, 0o555);
-    try {
-      const rRo = await proveFile(entryFile, { cacheFile: join(roDir, "prove.json") });
-      expect(rRo.diagnostics).toEqual([]);
-      expect(rRo.summary.failed).toBe(0);
-    } finally {
-      chmodSync(roDir, prevMode);
+    if (process.platform !== "win32") {
+      const roDir = join(dir, "ro-cache");
+      mkdirSync(roDir, { recursive: true });
+      const prevMode = statSync(roDir).mode;
+      chmodSync(roDir, 0o555);
+      try {
+        const rRo = await proveFile(entryFile, { cacheFile: join(roDir, "prove.json") });
+        expect(rRo.diagnostics).toEqual([]);
+        expect(rRo.summary.failed).toBe(0);
+      } finally {
+        chmodSync(roDir, prevMode);
+      }
     }
 
     // In-process CLI `prove --json --all --no-cache`
@@ -1609,7 +1614,9 @@ int main(void) {
   return 0;
 }
 `;
-    expect(compileAndRunAsanC(dir, "soundness_cc", relC, harness).trim()).toBe("2 7 3 0");
+    if (HAS_ASAN) {
+      expect(compileAndRunAsanC(dir, "soundness_cc", relC, harness).trim()).toBe("2 7 3 0");
+    }
   });
 
   test("externallyCallable preserves private requires for rtAudioKernel, Resource.own cleanup, export alias, and out-of-target callers", async () => {

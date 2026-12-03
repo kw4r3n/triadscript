@@ -159,6 +159,8 @@ export function compileTestNodeAddon(opts: {
 export const TEST_ASAN_OPTIONS: string =
   process.platform === "darwin" ? "abort_on_error=1" : "detect_leaks=1:abort_on_error=1";
 
+export const HAS_ASAN: boolean = process.platform !== "win32";
+
 export function resolveTestWasmTools(): { readonly clang: string; readonly wasmLd: string } {
   const envClang = process.env.TRIAD_WASM_CC;
   const envLd = process.env.TRIAD_WASM_LD;

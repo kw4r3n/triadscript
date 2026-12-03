@@ -12,6 +12,7 @@ import {
 import {
   ASAN_CFLAGS,
   CLI_PATH,
+  HAS_ASAN,
   TEST_ASAN_OPTIONS,
   parseNdjson,
   runCli,
@@ -671,30 +672,31 @@ int main(void) {
     const optCType = unwrapDeclMatch![1]!;
     const fixedHarness1 = harnessMutate1.replace("triad_t_0", optCType);
 
-    const compiler = process.env.CC || "cc";
-    const runWithFlag = (name: string, defFlag: string, harness: string): string => {
-      const fullC = `${coreC}\n\n#include <stdio.h>\n#include <assert.h>\n\n${harness}\n`;
-      const srcPath = join(dir, `${name}.c`);
-      const binPath = join(dir, `${name}.bin`);
-      writeFileSync(srcPath, fullC, "utf8");
-      execFileSync(compiler, [...ASAN_CFLAGS, defFlag, srcPath, "-o", binPath, "-lm"], {
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      return execFileSync(binPath, [], {
-        encoding: "utf8",
-        env: {
-          ...process.env,
-          ASAN_OPTIONS: TEST_ASAN_OPTIONS,
-          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1",
-        },
-        stdio: ["ignore", "pipe", "pipe"],
-      }).trim();
-    };
+    if (HAS_ASAN) {
+      const compiler = process.env.CC || "cc";
+      const runWithFlag = (name: string, defFlag: string, harness: string): string => {
+        const fullC = `${coreC}\n\n#include <stdio.h>\n#include <assert.h>\n\n${harness}\n`;
+        const srcPath = join(dir, `${name}.c`);
+        const binPath = join(dir, `${name}.bin`);
+        writeFileSync(srcPath, fullC, "utf8");
+        execFileSync(compiler, [...ASAN_CFLAGS, defFlag, srcPath, "-o", binPath, "-lm"], {
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        return execFileSync(binPath, [], {
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            ASAN_OPTIONS: TEST_ASAN_OPTIONS,
+            UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1",
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        }).trim();
+      };
 
-    expect(runWithFlag("mut1", "-DTRIAD_MUTATE=1", fixedHarness1)).toBe("ASAN_MUT1_OK");
+      expect(runWithFlag("mut1", "-DTRIAD_MUTATE=1", fixedHarness1)).toBe("ASAN_MUT1_OK");
 
-    // Verify zero-overhead compilation with -DTRIAD_MUTATE=0 (and -Wall -Wextra -Werror!)
-    const harnessMutate0 = `
+      // Verify zero-overhead compilation with -DTRIAD_MUTATE=0 (and -Wall -Wextra -Werror!)
+      const harnessMutate0 = `
 int main(void) {
   TriadCtx ctx;
   triad_ctx_init(&ctx);
@@ -707,7 +709,8 @@ int main(void) {
   return 0;
 }
 `;
-    expect(runWithFlag("mut0", "-DTRIAD_MUTATE=0", harnessMutate0)).toBe("ASAN_MUT0_OK");
+      expect(runWithFlag("mut0", "-DTRIAD_MUTATE=0", harnessMutate0)).toBe("ASAN_MUT0_OK");
+    }
   });
 
   test("diff cache (.triad-cache/mutate.json): cache hit, unrelated-fn edit keeps cache, test edit invalidates, read-only fallback", async () => {
@@ -773,19 +776,21 @@ test("test B", (t) => {
     expect(r4.summary.cached).toBe(0);
 
     // 5th run: read-only cache directory gracefully skips write without error
-    const roDir = join(dir, "ro-cache");
-    mkdirSync(roDir, { recursive: true });
-    chmodSync(roDir, 0o500);
-    try {
-      const r5 = await mutateFile(file, {
-        session: getSession(),
-        cacheFile: join(roDir, "sub", "mutate.json"),
-      });
-      expect(r5.diagnostics).toEqual([]);
-      expect(r5.baselineFailure).toBeUndefined();
-      expect(r5.mutants.length).toBeGreaterThan(0);
-    } finally {
-      chmodSync(roDir, 0o700);
+    if (process.platform !== "win32") {
+      const roDir = join(dir, "ro-cache");
+      mkdirSync(roDir, { recursive: true });
+      chmodSync(roDir, 0o500);
+      try {
+        const r5 = await mutateFile(file, {
+          session: getSession(),
+          cacheFile: join(roDir, "sub", "mutate.json"),
+        });
+        expect(r5.diagnostics).toEqual([]);
+        expect(r5.baselineFailure).toBeUndefined();
+        expect(r5.mutants.length).toBeGreaterThan(0);
+      } finally {
+        chmodSync(roDir, 0o700);
+      }
     }
   });
 
@@ -1810,20 +1815,22 @@ int main(void) {
   return 0;
 }
 `;
-    const cPath = join(dir, "adv-c.c");
-    const binPath = join(dir, "adv-c.bin");
-    writeFileSync(cPath, `${coreC}\n${harness}`, "utf8");
-    execFileSync(process.env.CC || "cc", [...ASAN_CFLAGS, "-DTRIAD_MUTATE=1", cPath, "-o", binPath, "-lm"]);
-    expect(
-      execFileSync(binPath, [], {
-        encoding: "utf8",
-        env: {
-          ...process.env,
-          ASAN_OPTIONS: TEST_ASAN_OPTIONS,
-          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1",
-        },
-      }).trim(),
-    ).toBe("ADV_C_OK");
+    if (HAS_ASAN) {
+      const cPath = join(dir, "adv-c.c");
+      const binPath = join(dir, "adv-c.bin");
+      writeFileSync(cPath, `${coreC}\n${harness}`, "utf8");
+      execFileSync(process.env.CC || "cc", [...ASAN_CFLAGS, "-DTRIAD_MUTATE=1", cPath, "-o", binPath, "-lm"]);
+      expect(
+        execFileSync(binPath, [], {
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            ASAN_OPTIONS: TEST_ASAN_OPTIONS,
+            UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1",
+          },
+        }).trim(),
+      ).toBe("ADV_C_OK");
+    }
   }, 30_000);
 
   test("Item 15 regression: strictTypeToGenDesc generates witnesses for Result<void, E> and Result<T, never>", async () => {

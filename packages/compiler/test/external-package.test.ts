@@ -25,9 +25,9 @@ function readPackedPackageJson(tgzPath: string): Record<string, unknown> {
   return JSON.parse(raw) as Record<string, unknown>;
 }
 
-async function queryMcpCoreTypes(triadBin: string, cwd: string): Promise<string> {
+async function queryMcpCoreTypes(triadCliJs: string, cwd: string): Promise<string> {
   return await new Promise<string>((resolvePromise, reject) => {
-    const child = spawn(triadBin, ["mcp"], {
+    const child = spawn(process.execPath, [triadCliJs, "mcp"], {
       cwd,
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -153,8 +153,9 @@ describe("external npm/GitHub Packages consumption via pnpm pack", () => {
     expect((stdPkg.exports as Record<string, { import?: string }>)["./detmath"]?.import).toBe("./src/detmath.ts");
 
     extDir = realpathSync(mkdtempSync(join(tmpdir(), "triad-ext-")));
+    const toFileUrl = (p: string): string => `file:${p.replace(/\\/g, "/")}`;
     const overrideLines = [...tgzByPkg.entries()]
-      .map(([pkgName, tgzPath]) => `  "${pkgName}": "file:${tgzPath}"`)
+      .map(([pkgName, tgzPath]) => `  "${pkgName}": "${toFileUrl(tgzPath)}"`)
       .join("\n");
     writeFileSync(
       join(extDir, "pnpm-workspace.yaml"),
@@ -169,11 +170,11 @@ describe("external npm/GitHub Packages consumption via pnpm pack", () => {
           private: true,
           type: "module",
           dependencies: {
-            "@kw4r3n/triad-core": `file:${coreTgz}`,
-            "@kw4r3n/triad-std": `file:${stdTgz}`,
+            "@kw4r3n/triad-core": toFileUrl(coreTgz),
+            "@kw4r3n/triad-std": toFileUrl(stdTgz),
           },
           devDependencies: {
-            "@kw4r3n/triad-compiler": `file:${compilerTgz}`,
+            "@kw4r3n/triad-compiler": toFileUrl(compilerTgz),
             typescript: "7.0.2",
           },
         },
@@ -185,13 +186,17 @@ describe("external npm/GitHub Packages consumption via pnpm pack", () => {
 
     execChecked("pnpm", ["install", "--prefer-offline"], extDir);
 
-    const triadBin = join(extDir, "node_modules/.bin/triad");
-    const tscBin = join(extDir, "node_modules/.bin/tsc");
+    const triadBin = join(extDir, "node_modules/.bin", process.platform === "win32" ? "triad.cmd" : "triad");
+    const tscBin = join(extDir, "node_modules/.bin", process.platform === "win32" ? "tsc.cmd" : "tsc");
     expect(existsSync(triadBin)).toBe(true);
     expect(existsSync(tscBin)).toBe(true);
+    const triadCliJs = join(extDir, "node_modules/@kw4r3n/triad-compiler/dist/cli.js");
+    const tscJs = join(extDir, "node_modules/typescript/bin/tsc");
+    expect(existsSync(triadCliJs)).toBe(true);
+    expect(existsSync(tscJs)).toBe(true);
 
     // 1. triad init --mcp scaffolds config & main.ts while skipping existing package.json
-    const initOut = execChecked(triadBin, ["init", "--mcp", "--json"], extDir);
+    const initOut = execChecked(process.execPath, [triadCliJs, "init", "--mcp", "--json"], extDir);
     expect(JSON.parse(initOut.trim())).toEqual({
       kind: "init",
       dir: extDir,
@@ -200,21 +205,21 @@ describe("external npm/GitHub Packages consumption via pnpm pack", () => {
     });
 
     // 2. Standard tsc --noEmit using extended @kw4r3n/triad-core/tsconfig.json
-    execChecked(tscBin, ["--noEmit"], extDir);
+    execChecked(process.execPath, [tscJs, "--noEmit"], extDir);
 
     // 3. triad check, test --backend=both, run, and build --release --strict
-    execChecked(triadBin, ["check", "main.ts"], extDir);
+    execChecked(process.execPath, [triadCliJs, "check", "main.ts"], extDir);
 
-    const testOut = execChecked(triadBin, ["test", "--backend=both", "main.ts"], extDir);
+    const testOut = execChecked(process.execPath, [triadCliJs, "test", "--backend=both", "main.ts"], extDir);
     expect(testOut).toContain("ok computeTotal sums 1..10");
     expect(testOut).toContain("1 passed, 0 failed");
 
-    const runOut = execChecked(triadBin, ["run", "main.ts"], extDir);
+    const runOut = execChecked(process.execPath, [triadCliJs, "run", "main.ts"], extDir);
     expect(runOut).toContain("total=55");
 
     execChecked(
-      triadBin,
-      ["build", "--target=node", "--mode=app", "--release", "--strict", "-o", "dist", "main.ts"],
+      process.execPath,
+      [triadCliJs, "build", "--target=node", "--mode=app", "--release", "--strict", "-o", "dist", "main.ts"],
       extDir,
     );
     const builtRunOut = execChecked(process.execPath, [join(extDir, "dist/app.js")], extDir);
@@ -241,13 +246,13 @@ test("detmath 1-TU and FakeFs work from installed package", (t: Test) => {
 `,
       "utf8",
     );
-    execChecked(tscBin, ["--noEmit"], extDir);
-    execChecked(triadBin, ["check", "math_test.ts"], extDir);
-    const mathTestOut = execChecked(triadBin, ["test", "--backend=both", "math_test.ts"], extDir);
+    execChecked(process.execPath, [tscJs, "--noEmit"], extDir);
+    execChecked(process.execPath, [triadCliJs, "check", "math_test.ts"], extDir);
+    const mathTestOut = execChecked(process.execPath, [triadCliJs, "test", "--backend=both", "math_test.ts"], extDir);
     expect(mathTestOut).toContain("1 passed, 0 failed");
 
     // 5. triad mcp serves triad://core-types from installed dist/index.d.ts
-    const coreTypesText = await queryMcpCoreTypes(triadBin, extDir);
+    const coreTypesText = await queryMcpCoreTypes(triadCliJs, extDir);
     expect(coreTypesText).toContain("export type f32 = number;");
     expect(coreTypesText).toContain("export interface Vec");
   }, 180_000);

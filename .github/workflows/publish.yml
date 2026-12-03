@@ -23,6 +23,11 @@ jobs:
           node-version: 24
           cache: pnpm
 
+      - name: Install system toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld pkg-config
+
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
@@ -31,6 +36,13 @@ jobs:
           pnpm run build
           pnpm run typecheck
           pnpm run typecheck:sample
+
+      - name: Run pre-publish verification tests
+        run: >-
+          pnpm exec vitest run
+          packages/compiler/test/external-package.test.ts
+          packages/compiler/test/cli.test.ts
+          packages/compiler/test/emit-c-wasm.test.ts
 
       - name: Publish to GitHub Packages
         env:

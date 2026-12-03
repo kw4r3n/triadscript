@@ -24,7 +24,70 @@ jobs:
       - name: Install system toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang lld pkg-config zlib1g-dev z3
+          sudo apt-get install -y clang lld pkg-config zlib1g-dev z3 cmake ninja-build
+
+      - name: Cache SDL3 (Linux headless)
+        id: cache-sdl3
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/sdl3
+          key: linux-sdl3-3.2.8-${{ runner.arch }}
+
+      - name: Build and configure SDL3 (headless/dummy)
+        run: |
+          if [ "${{ steps.cache-sdl3.outputs.cache-hit }}" != "true" ]; then
+            tmpdir="$(mktemp -d)"
+            curl -fsSL "https://github.com/libsdl-org/SDL/releases/download/release-3.2.8/SDL3-3.2.8.tar.gz" -o "$tmpdir/sdl3.tar.gz"
+            tar -xzf "$tmpdir/sdl3.tar.gz" -C "$tmpdir"
+            cmake -S "$tmpdir/SDL3-3.2.8" -B "$tmpdir/build" -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_INSTALL_PREFIX="$HOME/.local/sdl3" \
+              -DSDL_TEST_LIBRARY=OFF \
+              -DSDL_TESTS=OFF \
+              -DSDL_EXAMPLES=OFF \
+              -DSDL_WAYLAND=OFF \
+              -DSDL_X11=OFF \
+              -DSDL_PULSEAUDIO=OFF \
+              -DSDL_PIPEWIRE=OFF \
+              -DSDL_ALSA=OFF \
+              -DSDL_OSS=OFF \
+              -DSDL_SNDIO=OFF \
+              -DSDL_JACK=OFF \
+              -DSDL_VULKAN=OFF \
+              -DSDL_OPENGL=OFF \
+              -DSDL_OPENGLES=OFF
+            cmake --build "$tmpdir/build"
+            cmake --install "$tmpdir/build"
+            rm -rf "$tmpdir"
+          fi
+          {
+            echo "PKG_CONFIG_PATH=$HOME/.local/sdl3/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+            echo "LD_LIBRARY_PATH=$HOME/.local/sdl3/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          } >> "$GITHUB_ENV"
+          PKG_CONFIG_PATH="$HOME/.local/sdl3/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" pkg-config --exists sdl3
+          PKG_CONFIG_PATH="$HOME/.local/sdl3/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" pkg-config --modversion sdl3
+
+      - name: Cache Playwright Chromium
+        id: cache-pw
+        uses: actions/cache@v4
+        with:
+          path: |
+            /tmp/triad-pw
+            ~/.cache/ms-playwright
+          key: linux-pw-1.52.0-${{ runner.arch }}
+
+      - name: Install Playwright Chromium and OS deps
+        run: |
+          if [ ! -d /tmp/triad-pw/node_modules/playwright ]; then
+            mkdir -p /tmp/triad-pw
+            npm --prefix /tmp/triad-pw install --no-save playwright@1.52.0
+            /tmp/triad-pw/node_modules/.bin/playwright install chromium-headless-shell
+          fi
+          sudo /tmp/triad-pw/node_modules/.bin/playwright install-deps chromium-headless-shell
+          {
+            echo "PLAYWRIGHT_NODE_MODULES=/tmp/triad-pw/node_modules"
+            echo "TRIAD_REQUIRE_BROWSER_E2E=1"
+          } >> "$GITHUB_ENV"
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -121,37 +184,18 @@ jobs:
           pnpm run typecheck
           pnpm run typecheck:sample
 
-      - name: Run Phase 2 Windows tests (managed + wasm + C + SDL3 + std)
-        run: >
+      - name: Run Windows test suite (exclude POSIX/ASan-only tests)
+        run: >-
           pnpm exec vitest run
-          packages/std/test/std.test.ts
-          packages/compiler/test/overlay.test.ts
-          packages/compiler/test/contracts-and-emit.test.ts
-          packages/compiler/test/stage1-hardening.test.ts
-          packages/compiler/test/variance-and-query.test.ts
-          packages/compiler/test/probe-ts.test.ts
-          packages/compiler/test/strict-check.test.ts
-          packages/compiler/test/ownership.test.ts
-          packages/compiler/test/ir-lower.test.ts
-          packages/compiler/test/stage2b0.test.ts
-          packages/compiler/test/review-frontend.test.ts
-          packages/compiler/test/emit-c-napi.test.ts
-          packages/compiler/test/emit-c-wasm.test.ts
-          packages/compiler/test/stage2b2.test.ts
-          packages/compiler/test/stage2c-diff.test.ts
-          packages/compiler/test/stage4-a.test.ts
-          packages/compiler/test/stage5a-core.test.ts
-          packages/compiler/test/stage5a-app.test.ts
-          packages/compiler/test/stage5b-std.test.ts
-          packages/compiler/test/stage5b-audio.test.ts
-          packages/compiler/test/stage5b-browser-app.test.ts
-          packages/compiler/test/stage5b-detmath-tu.test.ts
-          packages/compiler/test/stage5b-websynth.test.ts
-          packages/compiler/test/stage5b2-sdl.test.ts
-          packages/compiler/test/stage5b2-audio-sdl.test.ts
-          packages/compiler/test/stage5b2-display.test.ts
-          packages/compiler/test/stage5b2-synth-pad.test.ts
-          packages/compiler/test/stage5c-lang-cleanup.test.ts
-          packages/compiler/test/stage5c2-unused-result.test.ts
-          packages/compiler/test/stage5c2-bench-smoke.test.ts
-          packages/compiler/test/cli.test.ts
+          --exclude '**/.triad-cache/**'
+          --exclude 'packages/compiler/test/emit-c-asan.test.ts'
+          --exclude 'packages/compiler/test/stage3-0.test.ts'
+          --exclude 'packages/compiler/test/stage3-b.test.ts'
+          --exclude 'packages/compiler/test/stage3-c.test.ts'
+          --exclude 'packages/compiler/test/stage3-d.test.ts'
+          --exclude 'packages/compiler/test/stage3-regressions.test.ts'
+          --exclude 'packages/compiler/test/audit-regressions.test.ts'
+          --exclude 'packages/compiler/test/boost-regressions.test.ts'
+          --exclude 'packages/compiler/test/boost-v2-regressions.test.ts'
+          --exclude 'packages/compiler/test/review-runtime-build.test.ts'
+          --exclude 'packages/compiler/test/review-strict-ir.test.ts'
