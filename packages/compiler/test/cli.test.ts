@@ -1066,7 +1066,9 @@ test("entry b", (t: Test) => {
   test("triad init --mcp emits package-manager-specific .mcp.json and next-step commands", () => {
     const base = makeTempDir("triad-cli-init-pm-");
     const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
-    delete cleanEnv.npm_config_user_agent;
+    for (const k of Object.keys(cleanEnv)) {
+      if (k.toLowerCase() === "npm_config_user_agent") delete cleanEnv[k];
+    }
 
     const runInitClean = (dir: string) => {
       const res = spawnSync(process.execPath, [CLI_PATH, "init", "--mcp", dir], {
