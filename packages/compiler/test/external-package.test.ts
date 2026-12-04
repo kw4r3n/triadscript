@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
@@ -12,11 +12,13 @@ function execChecked(
   args: readonly string[],
   cwd: string,
   windowsVerbatimArguments = false,
+  env?: NodeJS.ProcessEnv,
 ): Promise<string> {
   return new Promise((resolvePromise, reject) => {
     const child = spawn(cmd, [...args], {
       cwd,
       stdio: ["ignore", "pipe", "pipe"],
+      ...(env ? { env } : {}),
       ...(windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     });
     let stdout = "";
@@ -46,13 +48,16 @@ function execChecked(
   });
 }
 
-function execPnpm(args: readonly string[], cwd: string): Promise<string> {
+function execWithPm(pm: "pnpm" | "npm", args: readonly string[], cwd: string): Promise<string> {
   if (process.platform === "win32") {
-    const cmdline = `"pnpm ${args.map((a) => `"${a.replace(/"/g, '""')}"`).join(" ")}"`;
+    const cmdline = `"${pm} ${args.map((a) => `"${a.replace(/"/g, '""')}"`).join(" ")}"`;
     return execChecked(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", cmdline], cwd, true);
   }
-  return execChecked("pnpm", args, cwd);
+  return execChecked(pm, args, cwd);
 }
+
+const execPnpm = (args: readonly string[], cwd: string): Promise<string> => execWithPm("pnpm", args, cwd);
+const execNpm = (args: readonly string[], cwd: string): Promise<string> => execWithPm("npm", args, cwd);
 
 function readPackedPackageJson(tgzPath: string): Record<string, unknown> {
   const raw = execFileSync("tar", ["-xOf", tgzPath, "package/package.json"], {
@@ -136,10 +141,100 @@ async function queryMcpCoreTypes(triadCliJs: string, cwd: string): Promise<strin
   });
 }
 
-describe("external npm/GitHub Packages consumption via pnpm pack", () => {
+async function verifyExternalProject(opts: {
+  readonly extDir: string;
+  readonly expectedMcpCommand: { readonly command: string; readonly args: readonly string[] };
+  readonly env?: NodeJS.ProcessEnv;
+}): Promise<void> {
+  const { extDir, expectedMcpCommand, env } = opts;
+  const triadBin = join(extDir, "node_modules/.bin", process.platform === "win32" ? "triad.cmd" : "triad");
+  const tscBin = join(extDir, "node_modules/.bin", process.platform === "win32" ? "tsc.cmd" : "tsc");
+  expect(existsSync(triadBin)).toBe(true);
+  expect(existsSync(tscBin)).toBe(true);
+  const triadCliJs = join(extDir, "node_modules/@kw4r3n/triad-compiler/dist/cli.js");
+  const tscJs = join(extDir, "node_modules/typescript/bin/tsc");
+  expect(existsSync(triadCliJs)).toBe(true);
+  expect(existsSync(tscJs)).toBe(true);
+
+  // 1. triad init --mcp scaffolds config & main.ts while skipping existing package.json
+  const initOut = await execChecked(process.execPath, [triadCliJs, "init", "--mcp", "--json"], extDir, false, env);
+  expect(JSON.parse(initOut.trim())).toEqual({
+    kind: "init",
+    dir: extDir,
+    created: ["tsconfig.json", "main.ts", ".npmrc", ".mcp.json"],
+    skipped: ["package.json"],
+  });
+  expect(JSON.parse(readFileSync(join(extDir, ".mcp.json"), "utf8"))).toEqual({
+    mcpServers: { triad: expectedMcpCommand },
+  });
+
+  // 2. Standard tsc --noEmit using extended @kw4r3n/triad-core/tsconfig.json
+  await execChecked(process.execPath, [tscJs, "--noEmit"], extDir);
+
+  // 3. triad check, test --backend=both, run, and build --release --strict
+  await execChecked(process.execPath, [triadCliJs, "check", "main.ts"], extDir);
+
+  const testOut = await execChecked(
+    process.execPath,
+    [triadCliJs, "test", "--backend=both", "main.ts"],
+    extDir,
+  );
+  expect(testOut).toContain("ok computeTotal sums 1..10");
+  expect(testOut).toContain("1 passed, 0 failed");
+
+  const runOut = await execChecked(process.execPath, [triadCliJs, "run", "main.ts"], extDir);
+  expect(runOut).toContain("total=55");
+
+  await execChecked(
+    process.execPath,
+    [triadCliJs, "build", "--target=node", "--mode=app", "--release", "--strict", "-o", "dist", "main.ts"],
+    extDir,
+  );
+  const builtRunOut = await execChecked(process.execPath, [join(extDir, "dist/app.js")], extDir);
+  expect(builtRunOut).toContain("total=55");
+
+  // 4. detmath 1-TU inclusion and FakeFs (#private .d.ts class) from installed @kw4r3n/triad-std
+  writeFileSync(
+    join(extDir, "math_test.ts"),
+    `import { test, type Test, type f64 } from "@kw4r3n/triad-core";
+import { FakeFs } from "@kw4r3n/triad-std";
+import { sin } from "@kw4r3n/triad-std/detmath";
+
+function rtSin(x: f64): f64 {
+  "use rt";
+  return sin(x);
+}
+
+test("detmath 1-TU and FakeFs work from installed package", (t: Test) => {
+  t.ok(Math.abs(rtSin(0.5) - Math.sin(0.5)) < 1e-12);
+  const fs = new FakeFs();
+  const res = fs.readText("/missing.txt");
+  t.eq(res.kind, "err");
+});
+`,
+    "utf8",
+  );
+  await execChecked(process.execPath, [tscJs, "--noEmit"], extDir);
+  await execChecked(process.execPath, [triadCliJs, "check", "math_test.ts"], extDir);
+  const mathTestOut = await execChecked(
+    process.execPath,
+    [triadCliJs, "test", "--backend=both", "math_test.ts"],
+    extDir,
+  );
+  expect(mathTestOut).toContain("1 passed, 0 failed");
+
+  // 5. triad mcp serves triad://core-types from installed dist/index.d.ts
+  const coreTypesText = await queryMcpCoreTypes(triadCliJs, extDir);
+  expect(coreTypesText).toContain("export type f32 = number;");
+  expect(coreTypesText).toContain("export interface Vec");
+}
+
+describe("external npm/GitHub Packages consumption via packed tarballs", () => {
   let packDir = "";
   let extDir = "";
+  let npmExtDir = "";
   const tgzByPkg = new Map<string, string>();
+  const toFileUrl = (p: string): string => `file:${p.replace(/\\/g, "/")}`;
 
   beforeAll(async () => {
     await execChecked(process.execPath, [join(REPO_ROOT, "scripts/build-packages.mjs")], REPO_ROOT);
@@ -160,9 +255,10 @@ describe("external npm/GitHub Packages consumption via pnpm pack", () => {
   afterAll(() => {
     if (packDir) safeRmSync(packDir);
     if (extDir) safeRmSync(extDir);
+    if (npmExtDir) safeRmSync(npmExtDir);
   });
 
-  test("packed tarballs promote dist exports/bin and work end-to-end in an isolated external project", async () => {
+  test("packed tarballs promote dist exports/bin and work end-to-end with pnpm", async () => {
     const coreTgz = tgzByPkg.get("@kw4r3n/triad-core")!;
     const stdTgz = tgzByPkg.get("@kw4r3n/triad-std")!;
     const compilerTgz = tgzByPkg.get("@kw4r3n/triad-compiler")!;
@@ -181,8 +277,7 @@ describe("external npm/GitHub Packages consumption via pnpm pack", () => {
     const stdPkg = readPackedPackageJson(stdTgz);
     expect((stdPkg.exports as Record<string, { import?: string }>)["./detmath"]?.import).toBe("./src/detmath.ts");
 
-    extDir = realpathSync(mkdtempSync(join(tmpdir(), "triad-ext-")));
-    const toFileUrl = (p: string): string => `file:${p.replace(/\\/g, "/")}`;
+    extDir = realpathSync(mkdtempSync(join(tmpdir(), "triad-ext-pnpm-")));
     const overrideLines = [...tgzByPkg.entries()]
       .map(([pkgName, tgzPath]) => `  "${pkgName}": "${toFileUrl(tgzPath)}"`)
       .join("\n");
@@ -214,83 +309,53 @@ describe("external npm/GitHub Packages consumption via pnpm pack", () => {
     );
 
     await execPnpm(["install", "--prefer-offline"], extDir);
-
-    const triadBin = join(extDir, "node_modules/.bin", process.platform === "win32" ? "triad.cmd" : "triad");
-    const tscBin = join(extDir, "node_modules/.bin", process.platform === "win32" ? "tsc.cmd" : "tsc");
-    expect(existsSync(triadBin)).toBe(true);
-    expect(existsSync(tscBin)).toBe(true);
-    const triadCliJs = join(extDir, "node_modules/@kw4r3n/triad-compiler/dist/cli.js");
-    const tscJs = join(extDir, "node_modules/typescript/bin/tsc");
-    expect(existsSync(triadCliJs)).toBe(true);
-    expect(existsSync(tscJs)).toBe(true);
-
-    // 1. triad init --mcp scaffolds config & main.ts while skipping existing package.json
-    const initOut = await execChecked(process.execPath, [triadCliJs, "init", "--mcp", "--json"], extDir);
-    expect(JSON.parse(initOut.trim())).toEqual({
-      kind: "init",
-      dir: extDir,
-      created: ["tsconfig.json", "main.ts", ".npmrc", ".mcp.json"],
-      skipped: ["package.json"],
+    await verifyExternalProject({
+      extDir,
+      expectedMcpCommand: { command: "pnpm", args: ["exec", "triad", "mcp"] },
     });
+  }, 180_000);
 
-    // 2. Standard tsc --noEmit using extended @kw4r3n/triad-core/tsconfig.json
-    await execChecked(process.execPath, [tscJs, "--noEmit"], extDir);
+  test("packed tarballs work end-to-end with standard npm install and flat node_modules", async () => {
+    const coreTgz = tgzByPkg.get("@kw4r3n/triad-core")!;
+    const stdTgz = tgzByPkg.get("@kw4r3n/triad-std")!;
+    const compilerTgz = tgzByPkg.get("@kw4r3n/triad-compiler")!;
 
-    // 3. triad check, test --backend=both, run, and build --release --strict
-    await execChecked(process.execPath, [triadCliJs, "check", "main.ts"], extDir);
-
-    const testOut = await execChecked(
-      process.execPath,
-      [triadCliJs, "test", "--backend=both", "main.ts"],
-      extDir,
+    npmExtDir = realpathSync(mkdtempSync(join(tmpdir(), "triad-ext-npm-")));
+    const overrides = Object.fromEntries(
+      [...tgzByPkg.entries()].map(([pkgName, tgzPath]) => [pkgName, toFileUrl(tgzPath)]),
     );
-    expect(testOut).toContain("ok computeTotal sums 1..10");
-    expect(testOut).toContain("1 passed, 0 failed");
-
-    const runOut = await execChecked(process.execPath, [triadCliJs, "run", "main.ts"], extDir);
-    expect(runOut).toContain("total=55");
-
-    await execChecked(
-      process.execPath,
-      [triadCliJs, "build", "--target=node", "--mode=app", "--release", "--strict", "-o", "dist", "main.ts"],
-      extDir,
-    );
-    const builtRunOut = await execChecked(process.execPath, [join(extDir, "dist/app.js")], extDir);
-    expect(builtRunOut).toContain("total=55");
-
-    // 4. detmath 1-TU inclusion and FakeFs (#private .d.ts class) from installed @kw4r3n/triad-std
     writeFileSync(
-      join(extDir, "math_test.ts"),
-      `import { test, type Test, type f64 } from "@kw4r3n/triad-core";
-import { FakeFs } from "@kw4r3n/triad-std";
-import { sin } from "@kw4r3n/triad-std/detmath";
-
-function rtSin(x: f64): f64 {
-  "use rt";
-  return sin(x);
-}
-
-test("detmath 1-TU and FakeFs work from installed package", (t: Test) => {
-  t.ok(Math.abs(rtSin(0.5) - Math.sin(0.5)) < 1e-12);
-  const fs = new FakeFs();
-  const res = fs.readText("/missing.txt");
-  t.eq(res.kind, "err");
-});
-`,
+      join(npmExtDir, "package.json"),
+      JSON.stringify(
+        {
+          name: "triad-external-npm-smoke",
+          private: true,
+          type: "module",
+          dependencies: {
+            "@kw4r3n/triad-core": toFileUrl(coreTgz),
+            "@kw4r3n/triad-std": toFileUrl(stdTgz),
+          },
+          devDependencies: {
+            "@kw4r3n/triad-compiler": toFileUrl(compilerTgz),
+            typescript: "7.0.2",
+          },
+          overrides,
+        },
+        null,
+        2,
+      ),
       "utf8",
     );
-    await execChecked(process.execPath, [tscJs, "--noEmit"], extDir);
-    await execChecked(process.execPath, [triadCliJs, "check", "math_test.ts"], extDir);
-    const mathTestOut = await execChecked(
-      process.execPath,
-      [triadCliJs, "test", "--backend=both", "math_test.ts"],
-      extDir,
-    );
-    expect(mathTestOut).toContain("1 passed, 0 failed");
 
-    // 5. triad mcp serves triad://core-types from installed dist/index.d.ts
-    const coreTypesText = await queryMcpCoreTypes(triadCliJs, extDir);
-    expect(coreTypesText).toContain("export type f32 = number;");
-    expect(coreTypesText).toContain("export interface Vec");
+    await execNpm(["install", "--prefer-offline", "--no-audit", "--no-fund"], npmExtDir);
+    expect(existsSync(join(npmExtDir, "package-lock.json"))).toBe(true);
+
+    const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
+    delete cleanEnv.npm_config_user_agent;
+    await verifyExternalProject({
+      extDir: npmExtDir,
+      expectedMcpCommand: { command: "npx", args: ["--no", "--", "triad", "mcp"] },
+      env: cleanEnv,
+    });
   }, 180_000);
 });

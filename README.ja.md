@@ -84,33 +84,58 @@ Linux x86_64 環境にて、非数値ワークロード 5 種（`t1`–`t5`）�
 
 ### 前提環境
 
-- **Node.js `>= 24`**（パッケージマネージャは `pnpm` 推奨）
+- **Node.js `>= 24`**（パッケージマネージャは `npm` / `pnpm` / `yarn`（`nodeLinker: node-modules`） / `bun` に対応。実行ランタイムには Node.js `>= 24` が必要で、Yarn PnP は非対応）
 - **ネイティブ C バックエンド & `@kw4r3n/triad-sdl`**: **Linux**、C コンパイラ（`cc`: GCC / Clang 等）、Node-API ヘッダ（`node_api.h`）
 - **Wasm バックエンド**: `clang`（`--target=wasm32`）および `wasm-ld`
 - **サンプル用の任意ライブラリ**: `zlib`（`examples/gzlog`）、`SDL3`（`examples/synth-pad` デスクトップ版）
 
 ### GitHub Packages からのインストール
 
-GitHub Packages は public パッケージの取得にも認証が必要です。`read:packages` 権限付きの Personal Access Token を `~/.npmrc` に設定してください（トークンをプロジェクト内の `.npmrc` へコミットしないでください）。
+GitHub Packages は public パッケージの取得にも認証が必要です。`npm` / `pnpm` / `bun` / Yarn Classic では、`read:packages` 権限付きの Personal Access Token を `~/.npmrc` に設定してください（トークンをプロジェクト内の `.npmrc` へコミットしないでください）。
 
 ```ini
 @kw4r3n:registry=https://npm.pkg.github.com
 //npm.pkg.github.com/:_authToken=<GitHub PAT (read:packages)>
 ```
 
-パッケージをインストールし、プロジェクトを初期化します。
+> **Yarn Berry (v2+)**: Yarn Berry は `.npmrc` を参照しないため、`.yarnrc.yml` に `nodeLinker: node-modules` と `npmScopes.kw4r3n` を設定してください:
+> ```yaml
+> nodeLinker: node-modules
+> npmScopes:
+>   kw4r3n:
+>     npmRegistryServer: "https://npm.pkg.github.com"
+>     npmAlwaysAuth: true
+>     npmAuthToken: "${GITHUB_TOKEN}"
+> ```
 
+パッケージをインストールし、プロジェクトを初期化します（`triad init --mcp` は `package.json#packageManager`・ロックファイル・`npm_config_user_agent` からパッケージマネージャを自動検出し、未検出時は `npm` として生成します）。
+
+**npm**（既定）:
 ```bash
-pnpm add @kw4r3n/triad-core @kw4r3n/triad-std
-pnpm add -D @kw4r3n/triad-compiler typescript
-# pnpm v10+ で esbuild のビルドスクリプト確認が出た場合は `pnpm approve-builds` を実行
-# `pnpm add` 後に package.json の scripts 等も初期化する場合は `--force` を付与
-pnpm exec triad init --mcp --force
-pnpm run typecheck
-pnpm run check
-pnpm run test
-pnpm run run
-pnpm run build
+npm install @kw4r3n/triad-core @kw4r3n/triad-std
+npm install -D @kw4r3n/triad-compiler typescript
+# `npm install` 後に package.json の scripts 等も初期化する場合は `--force` を付与
+npx --no -- triad init --mcp --force
+npm run typecheck
+npm run check
+npm run test
+npm run run
+npm run build
+```
+
+**pnpm / yarn / bun**:
+```bash
+# pnpm（pnpm v10+ で esbuild のビルドスクリプト確認が出た場合は `pnpm approve-builds` を実行）
+pnpm add @kw4r3n/triad-core @kw4r3n/triad-std && pnpm add -D @kw4r3n/triad-compiler typescript
+pnpm exec triad init --mcp --force && pnpm run typecheck && pnpm run check && pnpm run test && pnpm run build
+
+# yarn（nodeLinker: node-modules 構成。`yarn run test` / `yarn run check` を使用）
+yarn add @kw4r3n/triad-core @kw4r3n/triad-std && yarn add -D @kw4r3n/triad-compiler typescript
+npx --no -- triad init --mcp --force && yarn run typecheck && yarn run check && yarn run test && yarn run build
+
+# bun（パッケージマネージャとして利用する場合。`bun test` ではなく `bun run test` を使用）
+bun add @kw4r3n/triad-core @kw4r3n/triad-std && bun add -D @kw4r3n/triad-compiler typescript
+bun x triad init --mcp --force && bun run typecheck && bun run check && bun run test && bun run build
 ```
 
 生成される `tsconfig.json` は `@kw4r3n/triad-core/tsconfig.json` を継承するため、ローカル固有の絶対パスに依存しません。

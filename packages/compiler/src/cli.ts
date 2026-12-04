@@ -78,12 +78,60 @@ function sanitizePackageName(raw: string): string {
   return cleaned || "triad-app";
 }
 
+export type PackageManager = "npm" | "pnpm" | "yarn" | "bun";
+
+const SUPPORTED_PACKAGE_MANAGERS = new Set<string>(["npm", "pnpm", "yarn", "bun"]);
+
+/** Detects the project's package manager from `packageManager`, local lockfiles, or `npm_config_user_agent`. */
+export function detectPackageManager(
+  targetDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+): PackageManager {
+  const pkgJsonPath = join(targetDir, "package.json");
+  if (existsSync(pkgJsonPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(pkgJsonPath, "utf8")) as { packageManager?: unknown };
+      if (typeof parsed.packageManager === "string") {
+        const name = parsed.packageManager.trim().split("@")[0]?.toLowerCase() ?? "";
+        if (SUPPORTED_PACKAGE_MANAGERS.has(name)) {
+          return name as PackageManager;
+        }
+      }
+    } catch {
+      // ignore malformed package.json
+    }
+  }
+
+  if (existsSync(join(targetDir, "pnpm-lock.yaml"))) return "pnpm";
+  if (existsSync(join(targetDir, "yarn.lock"))) return "yarn";
+  if (existsSync(join(targetDir, "bun.lock")) || existsSync(join(targetDir, "bun.lockb"))) return "bun";
+  if (existsSync(join(targetDir, "package-lock.json")) || existsSync(join(targetDir, "npm-shrinkwrap.json"))) {
+    return "npm";
+  }
+
+  const ua = env.npm_config_user_agent?.trim().toLowerCase() ?? "";
+  if (ua.startsWith("pnpm/")) return "pnpm";
+  if (ua.startsWith("yarn/")) return "yarn";
+  if (ua.startsWith("bun/")) return "bun";
+  if (ua.startsWith("npm/")) return "npm";
+
+  return "npm";
+}
+
+function getMcpServerCommand(pm: PackageManager): { readonly command: string; readonly args: readonly string[] } {
+  if (pm === "pnpm") return { command: "pnpm", args: ["exec", "triad", "mcp"] };
+  if (pm === "bun") return { command: "bun", args: ["x", "triad", "mcp"] };
+  // `npx --no --` avoids Yarn v1's stdout banner (which corrupts stdio JSON-RPC) and works on npm & Yarn node-modules.
+  return { command: "npx", args: ["--no", "--", "triad", "mcp"] };
+}
+
 function runInitCommand(opts: {
   readonly targetDir: string;
   readonly mcp: boolean;
   readonly force: boolean;
-}): { readonly created: readonly string[]; readonly skipped: readonly string[] } {
+}): { readonly created: readonly string[]; readonly skipped: readonly string[]; readonly pm: PackageManager } {
   const { targetDir, mcp, force } = opts;
+  const pm = detectPackageManager(targetDir);
   mkdirSync(targetDir, { recursive: true });
   const version = readCompilerVersion();
   const pkgName = sanitizePackageName(basename(targetDir));
@@ -185,10 +233,7 @@ test("computeTotal sums 1..10", (t: Test) => {
             `${JSON.stringify(
               {
                 mcpServers: {
-                  triad: {
-                    command: "pnpm",
-                    args: ["exec", "triad", "mcp"],
-                  },
+                  triad: getMcpServerCommand(pm),
                 },
               },
               null,
@@ -210,7 +255,7 @@ test("computeTotal sums 1..10", (t: Test) => {
     writeFileSync(dest, content, "utf8");
     created.push(name);
   }
-  return { created, skipped };
+  return { created, skipped, pm };
 }
 
 class CliError extends Error {
@@ -1044,7 +1089,7 @@ export async function main(
             'note: existing package.json preserved; add scripts ("check", "test", "run", "build", "typecheck") or re-run with --force to scaffold them\n',
           );
         }
-        out("next: pnpm install && pnpm run check && pnpm run test\n");
+        out(`next: ${res.pm} install && ${res.pm} run check && ${res.pm} run test\n`);
       }
       return 0;
     }

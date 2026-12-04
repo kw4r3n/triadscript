@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFil
 import { join } from "node:path";
 import { transformSync } from "esbuild";
 import { describe, expect, test } from "vitest";
-import { startPreviewServer } from "../src/cli.ts";
+import { detectPackageManager, startPreviewServer } from "../src/cli.ts";
 import { BUNDLED_CORE_ENTRY } from "../src/index.ts";
 import { CLI_PATH, createTempDirFactory, parseNdjson, REPO_ROOT as ROOT, runCli } from "./helpers.ts";
 
@@ -1022,6 +1022,102 @@ test("entry b", (t: Test) => {
     expect(badFlag.code).toBe(2);
     const badCheckFlag = await runCli(["check", "--mcp", join(targetDir, "main.ts")]);
     expect(badCheckFlag.code).toBe(2);
+  });
+
+  test("detectPackageManager resolves packageManager > lockfile > npm_config_user_agent > npm default", () => {
+    const base = makeTempDir("triad-pm-detect-");
+
+    // 1. Default fallback in empty dir with empty env
+    const emptyDir = join(base, "empty");
+    mkdirSync(emptyDir, { recursive: true });
+    expect(detectPackageManager(emptyDir, {})).toBe("npm");
+
+    // 2. npm_config_user_agent detection
+    expect(detectPackageManager(emptyDir, { npm_config_user_agent: "npm/11.0.0 node/v24.0.0" })).toBe("npm");
+    expect(detectPackageManager(emptyDir, { npm_config_user_agent: "pnpm/12.21.0 npm/? node/v24.0.0" })).toBe("pnpm");
+    expect(detectPackageManager(emptyDir, { npm_config_user_agent: "yarn/4.5.0 npm/? node/v24.0.0" })).toBe("yarn");
+    expect(detectPackageManager(emptyDir, { npm_config_user_agent: "bun/1.4.5 npm/? node/v24.0.0" })).toBe("bun");
+
+    // 3. Lockfiles take precedence over npm_config_user_agent
+    const lockCases: ReadonlyArray<readonly [string, string, "npm" | "pnpm" | "yarn" | "bun"]> = [
+      ["pnpm", "pnpm-lock.yaml", "pnpm"],
+      ["yarn", "yarn.lock", "yarn"],
+      ["bun", "bun.lock", "bun"],
+      ["bunb", "bun.lockb", "bun"],
+      ["npm", "package-lock.json", "npm"],
+      ["shrinkwrap", "npm-shrinkwrap.json", "npm"],
+    ];
+    for (const [name, lockFile, expected] of lockCases) {
+      const dir = join(base, `lock-${name}`);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, lockFile), "", "utf8");
+      const conflictingUa = expected === "pnpm" ? "npm/11.0.0" : "pnpm/12.0.0";
+      expect(detectPackageManager(dir, { npm_config_user_agent: conflictingUa })).toBe(expected);
+    }
+
+    // 4. package.json#packageManager takes precedence over lockfiles and user agent
+    const pkgMgrDir = join(base, "pkg-mgr");
+    mkdirSync(pkgMgrDir, { recursive: true });
+    writeFileSync(join(pkgMgrDir, "pnpm-lock.yaml"), "", "utf8");
+    writeFileSync(join(pkgMgrDir, "package.json"), JSON.stringify({ packageManager: "yarn@4.5.0" }), "utf8");
+    expect(detectPackageManager(pkgMgrDir, { npm_config_user_agent: "bun/1.4.5" })).toBe("yarn");
+  });
+
+  test("triad init --mcp emits package-manager-specific .mcp.json and next-step commands", () => {
+    const base = makeTempDir("triad-cli-init-pm-");
+    const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
+    delete cleanEnv.npm_config_user_agent;
+
+    const runInitClean = (dir: string) => {
+      const res = spawnSync(process.execPath, [CLI_PATH, "init", "--mcp", dir], {
+        encoding: "utf8",
+        env: cleanEnv,
+      });
+      return res;
+    };
+
+    // Default (no lockfile, no user agent) -> npm + npx --no --
+    const npmDir = join(base, "npm-proj");
+    mkdirSync(npmDir, { recursive: true });
+    const npmRes = runInitClean(npmDir);
+    expect(npmRes.status).toBe(0);
+    expect(npmRes.stdout).toContain("next: npm install && npm run check && npm run test");
+    expect(JSON.parse(readFileSync(join(npmDir, ".mcp.json"), "utf8"))).toEqual({
+      mcpServers: { triad: { command: "npx", args: ["--no", "--", "triad", "mcp"] } },
+    });
+
+    // pnpm-lock.yaml -> pnpm exec
+    const pnpmDir = join(base, "pnpm-proj");
+    mkdirSync(pnpmDir, { recursive: true });
+    writeFileSync(join(pnpmDir, "pnpm-lock.yaml"), "", "utf8");
+    const pnpmRes = runInitClean(pnpmDir);
+    expect(pnpmRes.status).toBe(0);
+    expect(pnpmRes.stdout).toContain("next: pnpm install && pnpm run check && pnpm run test");
+    expect(JSON.parse(readFileSync(join(pnpmDir, ".mcp.json"), "utf8"))).toEqual({
+      mcpServers: { triad: { command: "pnpm", args: ["exec", "triad", "mcp"] } },
+    });
+
+    // bun.lock -> bun x
+    const bunDir = join(base, "bun-proj");
+    mkdirSync(bunDir, { recursive: true });
+    writeFileSync(join(bunDir, "bun.lock"), "", "utf8");
+    const bunRes = runInitClean(bunDir);
+    expect(bunRes.status).toBe(0);
+    expect(bunRes.stdout).toContain("next: bun install && bun run check && bun run test");
+    expect(JSON.parse(readFileSync(join(bunDir, ".mcp.json"), "utf8"))).toEqual({
+      mcpServers: { triad: { command: "bun", args: ["x", "triad", "mcp"] } },
+    });
+
+    // yarn.lock -> npx --no -- + yarn next-step
+    const yarnDir = join(base, "yarn-proj");
+    mkdirSync(yarnDir, { recursive: true });
+    writeFileSync(join(yarnDir, "yarn.lock"), "", "utf8");
+    const yarnRes = runInitClean(yarnDir);
+    expect(yarnRes.status).toBe(0);
+    expect(yarnRes.stdout).toContain("next: yarn install && yarn run check && yarn run test");
+    expect(JSON.parse(readFileSync(join(yarnDir, ".mcp.json"), "utf8"))).toEqual({
+      mcpServers: { triad: { command: "npx", args: ["--no", "--", "triad", "mcp"] } },
+    });
   });
 
   test("Step 4: triad preview serves static files with COOP/COEP headers, blocks path traversal/symlink escape, and handles CLI lifecycle", async () => {

@@ -84,33 +84,58 @@ See [bench/workloads/README.md](bench/workloads/README.md) for methodology, hard
 
 ### Prerequisites
 
-- **Node.js `>= 24`** (`pnpm` recommended)
+- **Node.js `>= 24`** (compatible with `npm`, `pnpm`, `yarn` using `nodeLinker: node-modules`, or `bun` as package manager; Node.js `>= 24` is still required as the runtime, and Yarn PnP is not supported)
 - **Native C backend & `@kw4r3n/triad-sdl`**: **Linux** with a C compiler (`cc`, e.g., GCC or Clang) and Node-API headers (`node_api.h`)
 - **Wasm backend**: `clang` (`--target=wasm32`) and `wasm-ld`
 - **Optional native libraries for examples**: `zlib` (`examples/gzlog`), `SDL3` (`examples/synth-pad` desktop)
 
 ### Install from GitHub Packages
 
-GitHub Packages requires authentication even for public packages. Add your `read:packages` Personal Access Token to `~/.npmrc` (never commit tokens to a project `.npmrc`):
+GitHub Packages requires authentication even for public packages. For `npm`, `pnpm`, `bun`, and Yarn Classic, add your `read:packages` Personal Access Token to `~/.npmrc` (never commit tokens to a project `.npmrc`):
 
 ```ini
 @kw4r3n:registry=https://npm.pkg.github.com
 //npm.pkg.github.com/:_authToken=<GitHub PAT with read:packages>
 ```
 
-Install the packages and scaffold a project:
+> **Yarn Berry (v2+)**: Yarn Berry ignores `.npmrc` and requires `node_modules` linking. Configure `nodeLinker: node-modules` and `npmScopes.kw4r3n` in `.yarnrc.yml` instead:
+> ```yaml
+> nodeLinker: node-modules
+> npmScopes:
+>   kw4r3n:
+>     npmRegistryServer: "https://npm.pkg.github.com"
+>     npmAlwaysAuth: true
+>     npmAuthToken: "${GITHUB_TOKEN}"
+> ```
 
+Install the packages and scaffold a project (`triad init --mcp` auto-detects `package.json#packageManager`, lockfiles, or `npm_config_user_agent`, defaulting to `npm`).
+
+**npm** (default):
 ```bash
-pnpm add @kw4r3n/triad-core @kw4r3n/triad-std
-pnpm add -D @kw4r3n/triad-compiler typescript
-# On pnpm v10+, approve esbuild build scripts if prompted (`pnpm approve-builds`)
-# Pass --force if initializing package.json scripts after `pnpm add`
-pnpm exec triad init --mcp --force
-pnpm run typecheck
-pnpm run check
-pnpm run test
-pnpm run run
-pnpm run build
+npm install @kw4r3n/triad-core @kw4r3n/triad-std
+npm install -D @kw4r3n/triad-compiler typescript
+# Pass --force if initializing package.json scripts after `npm install`
+npx --no -- triad init --mcp --force
+npm run typecheck
+npm run check
+npm run test
+npm run run
+npm run build
+```
+
+**pnpm / yarn / bun**:
+```bash
+# pnpm (on pnpm v10+, approve esbuild build scripts if prompted: `pnpm approve-builds`)
+pnpm add @kw4r3n/triad-core @kw4r3n/triad-std && pnpm add -D @kw4r3n/triad-compiler typescript
+pnpm exec triad init --mcp --force && pnpm run typecheck && pnpm run check && pnpm run test && pnpm run build
+
+# yarn (nodeLinker: node-modules; use `yarn run test` / `yarn run check`)
+yarn add @kw4r3n/triad-core @kw4r3n/triad-std && yarn add -D @kw4r3n/triad-compiler typescript
+npx --no -- triad init --mcp --force && yarn run typecheck && yarn run check && yarn run test && yarn run build
+
+# bun (as package manager; use `bun run test` instead of `bun test`)
+bun add @kw4r3n/triad-core @kw4r3n/triad-std && bun add -D @kw4r3n/triad-compiler typescript
+bun x triad init --mcp --force && bun run typecheck && bun run check && bun run test && bun run build
 ```
 
 The generated `tsconfig.json` extends `@kw4r3n/triad-core/tsconfig.json` with no local path dependencies.
