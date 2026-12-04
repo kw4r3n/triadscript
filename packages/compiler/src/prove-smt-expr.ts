@@ -996,6 +996,21 @@ export function checkIrExpr(h: ProverHost, e: IrExpr, p: string, st: SymState): 
       h.checkExpr(e.len, `${p}.len`, st);
       if (st.terminated) return { smt: "0", exact: false };
       return h.allocFreshCalleeRet(e.ty, "pslice");
+    case "bytesLit": {
+      const len = String(Buffer.byteLength(e.text, "utf8"));
+      return {
+        smt: len,
+        exact: true,
+        containerLen: len,
+        containerLenExact: true,
+      };
+    }
+    case "ptrCstr":
+      return { smt: h.fresh("Int", "cstr"), exact: false };
+    case "ptrOfSlice":
+      h.checkExpr(e.target, `${p}.t`, st);
+      if (st.terminated) return { smt: "0", exact: false };
+      return { smt: h.fresh("Int", "ptrs"), exact: false };
     case "ptrIsNull":
     case "ptrCast":
     case "ptrRead":

@@ -327,6 +327,9 @@ export type IrExpr =
     }
   | { readonly k: "ptrBorrow"; readonly ty: StrictType; readonly target: IrExpr; readonly pos: IrPos }
   | { readonly k: "ptrUnbox"; readonly ty: StrictType; readonly target: IrExpr; readonly pos: IrPos }
+  | { readonly k: "bytesLit"; readonly ty: StrictType; readonly text: string }
+  | { readonly k: "ptrCstr"; readonly ty: StrictType; readonly text: string }
+  | { readonly k: "ptrOfSlice"; readonly ty: StrictType; readonly target: IrExpr; readonly isVec: boolean }
   | { readonly k: "cHandleCreate"; readonly ty: StrictType; readonly ptr: IrExpr }
   | { readonly k: "cHandleGet"; readonly ty: StrictType; readonly target: IrExpr }
   | { readonly k: "resourceBorrow"; readonly ty: StrictType; readonly slot: IrSlotId }
@@ -346,6 +349,10 @@ export interface IrCSpecRef {
   readonly spec: string;
   readonly pkg: string;
   readonly header: string;
+  readonly kind?: "pkg" | "local";
+  readonly pkgs?: readonly string[];
+  readonly includeDir?: string;
+  readonly sourceFile?: string;
 }
 
 export interface IrCfnWrapper {
@@ -703,6 +710,12 @@ function formatIrExpr(e: IrExpr, slots: ReadonlyMap<IrSlotId, IrSlot>): string {
       return `${f(e.target)}.borrow()`;
     case "ptrUnbox":
       return `${f(e.target)}.unbox()`;
+    case "bytesLit":
+      return `bytes(${JSON.stringify(e.text)})`;
+    case "ptrCstr":
+      return `Ptr.cstr(${JSON.stringify(e.text)})`;
+    case "ptrOfSlice":
+      return `Ptr.${e.ty.k === "ptr" && e.ty.isConst ? "ofConstSlice" : "ofSlice"}(${f(e.target)})`;
     case "cHandleCreate":
       return `CHandle.create(${f(e.ptr)})`;
     case "cHandleGet":

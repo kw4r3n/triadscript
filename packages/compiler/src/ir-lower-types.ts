@@ -187,7 +187,7 @@ export function isCheckedBinOp(op: IrBinOp, operandTy: StrictType): boolean {
 
 /** True for cheap side-effect-free projections that can be read multiple times when no mutation intervenes. */
 export function isCheapPureExpr(expr: IrExpr): boolean {
-  if (expr.k === "var" || expr.k === "lit") return true;
+  if (expr.k === "var" || expr.k === "lit" || expr.k === "bytesLit" || expr.k === "ptrCstr") return true;
   if (expr.k === "optionUnwrap" || expr.k === "taggedKind") return isCheapPureExpr(expr.target);
   return false;
 }

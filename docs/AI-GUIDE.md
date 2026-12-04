@@ -95,7 +95,8 @@ TriadScript uses **`.ts` files everywhere** (only C FFI ambient declarations use
   - `Pool.create<T>(alloc, cap)` — generation-tagged slot pool (`insert` returns `Handle<T> | undefined`; `get`, `set`, `remove`, `has`, `firstHandle`, `nextHandle`; stale handle traps `T011`).
   - `Arena.create(alloc, bytes)` — `alloc<T>(len, init)` (`ArenaBuf<T> | undefined`), `view(buf)` (`Slice<T>`), `mark()` (`ArenaMark | undefined`), `rewind(mark)`, `reset()` (stale use traps `T012`).
   - `Ring.create<T>(alloc, cap)` — lock-free SPSC queue. `cap` must be a power of 2 in `1..2^31` (`T014`). Destructure `const { tx, rx } = Ring.create<Cmd>(alloc, usize(16))`; both `RingTx<T>` and `RingRx<T>` are `Send`.
-- **`u8` Bulk Transfers (`managed` <-> `strict`)**:
+- **`u8` Bulk Transfers & Static Bytes (`managed` <-> `strict`)**:
+  - `bytes("...")` (`strict`/`rt` only) — creates a read-only zero-allocation temporary `Ref<Slice<u8>>` view of static UTF-8 bytes in `.rodata` (pass to helpers taking `Ref<Slice<u8>>`, `Vec.extendFromSlice`, `Slice.copyFrom`, etc.).
   - `Slice<u8>.toBytes(): Uint8Array<ArrayBuffer>` / `Slice<u8>.copyFromBytes(src: Uint8Array): void`
   - `Vec<u8>.extendFromBytes(src: Uint8Array): void`
   - **TS 7 TypedArray note**: TS 7 distinguishes `Float32Array<ArrayBuffer>` / `Uint8Array<ArrayBuffer>` from `ArrayBufferLike`; annotate freshly-allocated TypedArray return types with `<ArrayBuffer>` when callers pass them to browser APIs such as `AudioBuffer.copyToChannel` or `Blob`.
@@ -119,8 +120,8 @@ TriadScript uses **`.ts` files everywhere** (only C FFI ambient declarations use
   - Audio kernels: pass a top-level non-generic safe `"use rt"` function `(state: Mut<S> | S, out: Mut<Slice<f32>>, frames: usize) => void` to `rtAudioKernel(render)` (`S` must be `Native & Send` without raw pointers/`CHandle`/`ArenaBuf`/owned `Result`, `E2013`).
 
 ### 4.5 C FFI & `"use unsafe"` (`--backend=c` Only)
-- **Declarations**: Put `declare module "c:<pkg>:<header>" { import type { ... } from "@kw4r3n/triad-core"; ... }` in `*.c.d.ts` (no top-level `import`/`export`, `E7002`). Verified against real system headers at compile time via `pkg-config` + `cc` (`headercheck`, `E2009`). Named imports only; no re-exports, `import * as`, or default imports.
-- **Primitives**: `CType<Name>`, `CStruct<T>`, `Ptr<T>`, `ConstPtr<T>` (`Ptr.box`, `Ptr.null`, `Ptr.sizeOf`), `CHandle<T>` (`CHandle.create`, `.get()`, `.dispose()`), `cfn(rtFn)`, `cCallRt(cFn, ...args)`.
+- **Declarations**: Put `declare module "c:<pkg>:<header>" { ... }` or `declare module "c:local:<header>[:<source>[:<pkg1,pkg2>]]" { ... }` (local/bundled C shims resolved relative to the `*.c.d.ts` directory; pull across directories via `/// <reference path="./shim.c.d.ts" />`) in `*.c.d.ts` (no top-level `import`/`export`, `E7002`). Verified against real headers at compile time via `pkg-config` + `cc` (`headercheck`, `E2009`). Named imports only; no re-exports, `import * as`, or default imports.
+- **Primitives**: `CType<Name>`, `CStruct<T>`, `Ptr<T>`, `ConstPtr<T>` (`Ptr.box`, `Ptr.null`, `Ptr.sizeOf`, `Ptr.cstr` for static NUL-terminated UTF-8 strings, `Ptr.ofSlice` for mutable `Vec`/`Mut<Slice>` borrows, `Ptr.ofConstSlice` for read-only `Vec`/`Slice`/`bytes(...)`), `CHandle<T>` (`CHandle.create`, `.get()`, `.dispose()`), `cfn(rtFn)`, `cCallRt(cFn, ...args)`.
 - **Scoped Cleanup**: `using r = Resource.own(val, cleanupFn)` or `Resource.ownWith(val, ctx, cleanupFn)` (`Resource<T>` is restricted to `using` local bindings, `E3004`).
 
 ---
@@ -128,10 +129,16 @@ TriadScript uses **`.ts` files everywhere** (only C FFI ambient declarations use
 ## 5. Capabilities, Entrypoints & Standard Packages
 
 - **App Entrypoint (`triad build --mode=app` / `triad run`, `E2014`)**:
-  ```ts
-  export function main(host: HostCaps): number | void { ... } // or async
-  ```
-  `HostCaps`: `{ readonly alloc: Alloc; readonly spawn: Spawn; readonly js: Js; readonly ffi?: Ffi; readonly audioWorklet?: RtAudioWorkletHost; readonly args: readonly string[] }`.
+  - **Node / Browser (`--target=node|browser`)**:
+    ```ts
+    export function main(host: HostCaps): number | void { ... } // or async
+    ```
+    `HostCaps`: `{ readonly alloc: Alloc; readonly spawn: Spawn; readonly js: Js; readonly ffi?: Ffi; readonly audioWorklet?: RtAudioWorkletHost; readonly args: readonly string[] }`.
+  - **Standalone Native (`--target=native --mode=app` / `triad run --target=native`, C backend, zero Node.js)**:
+    ```ts
+    export function main(alloc: Alloc, ffi: Ffi, args: Ref<Slice<u8>>): i32 { "use owned"; ... }
+    ```
+    Accepts 0..3 unique top-level parameters from `Alloc`, `Ffi`, and `Ref<Slice<u8>>` (NUL-delimited UTF-8 `argv[1..argc-1]`), returning `i32 | void | never`. (`"use rt"` allowed when no `Capability` params are taken.)
 - **Parallel Isolates (`Spawn`)**: `host.spawn.isolate(workerFn, ...args)` / `isolateWithAlloc(alloc, workerFn, ...args)` returns `Port<S, R>` (`send`, `recv`, `close`, `dispose`). `workerFn` must be a direct reference to a non-generic top-level `managed` function (`E2011`). Crossing types must satisfy `Send`, and `Port<S, R>` message types cannot include `undefined` (`E2010`).
 - **Package Exports**:
   - `@kw4r3n/triad-core`: numeric types/casts, `Result`, `OwnedStruct`, `Vec`, `Pool`, `Arena`, `Ring`, `Ptr`, `ConstPtr`, `CHandle`, `Resource`, `cfn`, `cCallRt`, `rtAudioKernel`, `requires`, `ensures`, `invariant`, `panic`, `test`, `createFakeSpawn`, `Alloc`/`Ffi`/`Js`/`Spawn`/`Port`/`HostCaps`.
@@ -161,7 +168,8 @@ pnpm run triad -- test --backend=both --all --json <file.ts>          # Differen
 pnpm run triad -- prove --strict --json <file.ts>                     # Z3/cvc5 SMT proofs (--all / --no-cache / --timeout=<ms>)
 pnpm run triad -- mutate --fail-on-survived --json <file.ts>          # Mutation testing + witness search (--all / --no-cache / --timeout=<ms>)
 pnpm run triad -- build --target=node --mode=app --release --strict -o dist <entry.ts>
-pnpm run triad -- run [--backend=c|wasm] [--release] [--strict] <entry.ts> -- <app-args...>
+pnpm run triad -- build --target=native --mode=app --release --strict -o dist <entry.ts>
+pnpm run triad -- run [--target=node|native] [--backend=c|wasm] [--release] [--strict] <entry.ts> -- <app-args...>
 ```
 
 ### 6.2.1 JSON Output Schemas (`prove` & `mutate`) and Fix Loops

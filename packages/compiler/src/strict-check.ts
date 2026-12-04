@@ -18,6 +18,7 @@ import {
   STRICT_ONLY_ARITH_FNS,
   STRICT_ONLY_CTORS,
   STRICT_ONLY_FFI_FNS,
+  STRICT_ONLY_VALUE_FNS,
   createStrictCheckContext,
   formatMonoKey,
   getFnLocationKey,
@@ -362,10 +363,11 @@ function isDirectCallCallee(node: Node): boolean {
   return cur.parent?.kind === SyntaxKind.CallExpression && (cur.parent as ts.CallExpression).expression === cur;
 }
 
-const STRICT_ONLY_CTOR_METHOD_NAMES = new Set(["create", "filled", "box", "null", "sizeOf"]);
+const STRICT_ONLY_CTOR_METHOD_NAMES = new Set(["create", "filled", "box", "null", "sizeOf", "cstr", "ofSlice", "ofConstSlice"]);
 const STRICT_ONLY_CORE_NAMES = new Set([
   ...STRICT_ONLY_ARITH_FNS,
   ...STRICT_ONLY_FFI_FNS,
+  ...STRICT_ONLY_VALUE_FNS,
   ...STRICT_ONLY_CTORS.keys(),
 ]);
 const MANAGED_CHECKED_MEMBER_NAMES = new Set([
@@ -654,7 +656,7 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
     allowCtorNs = true,
   ): boolean => {
     if (!coreName) return false;
-    if (STRICT_ONLY_ARITH_FNS.has(coreName) || STRICT_ONLY_FFI_FNS.has(coreName)) {
+    if (STRICT_ONLY_ARITH_FNS.has(coreName) || STRICT_ONLY_FFI_FNS.has(coreName) || STRICT_ONLY_VALUE_FNS.has(coreName)) {
       if (STRICT_ONLY_FFI_FNS.has(coreName)) ctx.noteUnsafeOp(reportNode);
       ctx.emitStrict(
         "E4001",
@@ -901,7 +903,8 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
         callee.kind === SyntaxKind.Identifier ||
         (isProp &&
           (STRICT_ONLY_ARITH_FNS.has((callee as ts.PropertyAccessExpression).name.text) ||
-            STRICT_ONLY_FFI_FNS.has((callee as ts.PropertyAccessExpression).name.text)));
+            STRICT_ONLY_FFI_FNS.has((callee as ts.PropertyAccessExpression).name.text) ||
+            STRICT_ONLY_VALUE_FNS.has((callee as ts.PropertyAccessExpression).name.text)));
       const coreName = calleeCoreCheckNeeded ? ctx.resolveCoreName(callee) : undefined;
       if (checkStrictOnlyCoreRef(coreName, call, "called", false)) {
         for (const arg of call.arguments) walkManaged(arg);

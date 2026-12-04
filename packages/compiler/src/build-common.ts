@@ -27,6 +27,7 @@ import {
 import {
   SignatureKind,
   SymbolFlags,
+  SyntaxKind,
   TypeFlags,
   createTsSession,
   getOwnerSymbol,
@@ -35,15 +36,18 @@ import {
   resolveTriadCoreInternalEntry,
   resolveTriadStdEntry,
   safeRealpath,
+  type Node,
   type Signature,
   type TsHostSession,
   type TsProjectHost,
   type Type,
+  type ts,
 } from "./ts-host.ts";
+import type { StrictCheckResult } from "./strict-context.ts";
 import { getTypeAnalyzer, type TypeAnalyzer } from "./type-analysis.ts";
 import { buildWasmBinary, type BuildWasmOptions } from "./wasm-build.ts";
 
-export type BuildTarget = "node" | "browser";
+export type BuildTarget = "node" | "browser" | "native";
 export type BuildBackend = "c" | "wasm";
 export type BuildMode = "lib" | "app";
 
@@ -92,6 +96,7 @@ type PreparedBuildReady = {
   readonly wasmRtEntry: string;
   readonly provedEliminated: number | undefined;
   readonly proveResult: ProveResult | undefined;
+  readonly nativeMainKey?: string;
 };
 
 type PreparedBuildResult =
@@ -391,20 +396,40 @@ async function prepareBuildContext(
     }
   }
 
+  let nativeMainKey: string | undefined;
   if (opts.mode === "app") {
     const entryHost = checked.hostsByFile.get(absEntry);
-    const mainDiags = entryHost ? validateAppMain(absEntry, entryHost, target) : [];
-    if (mainDiags.length > 0) {
-      return {
-        kind: "early",
-        result: {
-          diagnostics: dedupeDiagnostics([...diagnostics, ...mainDiags]),
-          outDir,
-          target,
-          backend,
-          outputs: [],
-        },
-      };
+    if (target === "native") {
+      const nativeMain = entryHost
+        ? validateNativeAppMain(absEntry, entryHost, checked.strictByFile)
+        : { diagnostics: [] };
+      if (nativeMain.diagnostics.length > 0) {
+        return {
+          kind: "early",
+          result: {
+            diagnostics: dedupeDiagnostics([...diagnostics, ...nativeMain.diagnostics]),
+            outDir,
+            target,
+            backend,
+            outputs: [],
+          },
+        };
+      }
+      nativeMainKey = nativeMain.mainKey;
+    } else {
+      const mainDiags = entryHost ? validateAppMain(absEntry, entryHost, target) : [];
+      if (mainDiags.length > 0) {
+        return {
+          kind: "early",
+          result: {
+            diagnostics: dedupeDiagnostics([...diagnostics, ...mainDiags]),
+            outDir,
+            target,
+            backend,
+            outputs: [],
+          },
+        };
+      }
     }
   }
 
@@ -465,6 +490,7 @@ async function prepareBuildContext(
     wasmRtEntry: resolveWasmRuntimeEntry(),
     provedEliminated,
     proveResult,
+    ...(nativeMainKey !== undefined ? { nativeMainKey } : {}),
   };
 }
 
@@ -822,6 +848,166 @@ function validateAppMain(
       anchorRange,
     ),
   ];
+}
+
+function sameDeclNode(a: Node, b: Node): boolean {
+  if (a === b) return true;
+  const sfA = a.getSourceFile();
+  const sfB = b.getSourceFile();
+  return (
+    safeRealpath(sfA.fileName) === safeRealpath(sfB.fileName) &&
+    a.getStart(sfA) === b.getStart(sfB) &&
+    a.getEnd() === b.getEnd()
+  );
+}
+
+/** Validates that a `--target=native --mode=app` entry exports a concrete `strict`/`rt` `main` entrypoint (`E2014`). */
+function validateNativeAppMain(
+  absEntry: string,
+  host: TsProjectHost,
+  strictByFile: ReadonlyMap<string, StrictCheckResult>,
+): { readonly diagnostics: Diagnostic[]; readonly mainKey?: string } {
+  const sf = host.getSourceFile(absEntry);
+  const canonEntry = safeRealpath(absEntry);
+  const defaultRange: Range = { start: { line: 1, col: 1 }, end: { line: 1, col: 1 } };
+  if (!sf) return { diagnostics: [] };
+
+  const makeDiag = (message: string, range: Range = defaultRange): Diagnostic => ({
+    code: "E2014",
+    severity: "error",
+    message,
+    file: canonEntry,
+    range,
+    data: { target: "native", mode: "app" },
+  });
+
+  const modSym = host.getSymbolAtLocation(sf);
+  const mainExport = modSym ? host.checker.getMemberInModuleExports(modSym, "main") : undefined;
+  if (!mainExport) {
+    return {
+      diagnostics: [
+        makeDiag(`'--target=native --mode=app' requires entry file '${basename(absEntry)}' to export a 'main' function`),
+      ],
+    };
+  }
+
+  let anchorRange = defaultRange;
+  const anchorNode = mainExport.valueDeclaration?.resolve() ?? mainExport.declarations[0]?.resolve();
+  if (anchorNode && anchorNode.getSourceFile() === sf) {
+    anchorRange = rangeOfNode(sf, anchorNode);
+  }
+
+  const resolvedMain = host.resolveAliased(mainExport);
+  if ((resolvedMain.flags & SymbolFlags.Value) === 0) {
+    return {
+      diagnostics: [
+        makeDiag(`'main' exported by '${basename(absEntry)}' must be a callable function (found type-only export)`, anchorRange),
+      ],
+    };
+  }
+
+  let decl: ts.FunctionDeclaration | undefined;
+  const valDecl = resolvedMain.valueDeclaration?.resolve();
+  if (valDecl && valDecl.kind === SyntaxKind.FunctionDeclaration) {
+    decl = valDecl as ts.FunctionDeclaration;
+  } else {
+    for (const d of resolvedMain.declarations) {
+      const r = d.resolve();
+      if (r && r.kind === SyntaxKind.FunctionDeclaration) {
+        decl = r as ts.FunctionDeclaration;
+        break;
+      }
+    }
+  }
+  if (!decl) {
+    return {
+      diagnostics: [
+        makeDiag(`'--target=native' 'main' must be a named top-level 'strict' ("use owned") or 'rt' ("use rt") function declaration`, anchorRange),
+      ],
+    };
+  }
+
+  let body: StrictCheckResult["checkedBodies"][number] | undefined;
+  let isGeneric = false;
+  for (const sr of strictByFile.values()) {
+    for (const b of sr.checkedBodies) {
+      if (!b.isTemplate && b.typeArgs.length === 0 && sameDeclNode(b.fnDecl, decl)) {
+        body = b;
+        break;
+      }
+    }
+    if (body) break;
+    for (const tb of sr.templateBodies) {
+      if (sameDeclNode(tb.fnDecl, decl)) {
+        isGeneric = true;
+        break;
+      }
+    }
+  }
+
+  if (!body) {
+    return {
+      diagnostics: [
+        makeDiag(
+          isGeneric
+            ? `'--target=native' 'main' cannot have generic type parameters`
+            : `'--target=native' 'main' must be a concrete top-level 'strict' ("use owned") or 'rt' ("use rt") function`,
+          anchorRange,
+        ),
+      ],
+    };
+  }
+
+  let seenAlloc = false;
+  let seenFfi = false;
+  let seenArgs = false;
+  for (const p of body.params) {
+    const t = p.type;
+    if (t.k === "alloc") {
+      if (seenAlloc) {
+        return { diagnostics: [makeDiag(`'--target=native' 'main' cannot declare duplicate 'Alloc' parameter '${p.name}'`, anchorRange)] };
+      }
+      seenAlloc = true;
+    } else if (t.k === "ffi") {
+      if (seenFfi) {
+        return { diagnostics: [makeDiag(`'--target=native' 'main' cannot declare duplicate 'Ffi' parameter '${p.name}'`, anchorRange)] };
+      }
+      seenFfi = true;
+    } else if (
+      t.k === "ref" &&
+      t.inner.k === "slice" &&
+      t.inner.elem.k === "num" &&
+      t.inner.elem.name === "u8"
+    ) {
+      if (seenArgs) {
+        return { diagnostics: [makeDiag(`'--target=native' 'main' cannot declare duplicate 'Ref<Slice<u8>>' parameter '${p.name}'`, anchorRange)] };
+      }
+      seenArgs = true;
+    } else {
+      return {
+        diagnostics: [
+          makeDiag(
+            `'--target=native' 'main' parameter '${p.name}' must be 'Alloc', 'Ffi', or 'Ref<Slice<u8>>'`,
+            anchorRange,
+          ),
+        ],
+      };
+    }
+  }
+
+  const validRet =
+    (body.ret.k === "num" && body.ret.name === "i32") ||
+    body.ret.k === "void" ||
+    body.ret.k === "never";
+  if (!validRet) {
+    return {
+      diagnostics: [
+        makeDiag(`'--target=native' 'main' must return 'i32', 'void', or 'never'`, anchorRange),
+      ],
+    };
+  }
+
+  return { diagnostics: [], mainKey: body.key };
 }
 
 export function buildOkResult(

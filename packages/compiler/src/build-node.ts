@@ -22,7 +22,7 @@ import {
   type BuildTarget,
 } from "./build-common.ts";
 import { emitNodeAddonC } from "./emit-c-napi.ts";
-import { buildNativeAddon } from "./native.ts";
+import { buildNativeAddon, collectIrNativeBuildOptions } from "./native.ts";
 
 export {
   emitBuildManagedGraph,
@@ -68,13 +68,8 @@ export async function buildNodeLibrary(opts: BuildProjectOptions): Promise<Build
       let wasmSchemaJson = "null";
       if (hasNative && backend === "c") {
         const cSource = emitNodeAddonC(ir, { trackAllocs: !opts.release });
-        const irPkgs = [...new Set((ir.cSpecs ?? []).map((s) => s.pkg))];
-        const mergedPkgs = [...new Set([...(opts.nativeOptions?.cPackages ?? []), ...irPkgs])];
         // Keep C --release at -O2: GCC -O3 regresses t4 grouping (~51ms vs ~40ms) while inline helpers + leaf inlining already deliver the hot-loop gains.
-        const built = buildNativeAddon(cSource, {
-          ...opts.nativeOptions,
-          ...(mergedPkgs.length > 0 ? { cPackages: mergedPkgs } : {}),
-        });
+        const built = buildNativeAddon(cSource, collectIrNativeBuildOptions(ir, opts.nativeOptions));
         staged.push({ src: built.path, name: "native.node" });
       } else if (hasNative && backend === "wasm") {
         wasmSchemaJson = stageWasmArtifact(ir, opts, staged);

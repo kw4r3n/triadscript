@@ -95,6 +95,9 @@ const STATIC_CTOR_METHOD_NAMES = new Set([
   "box",
   "null",
   "sizeOf",
+  "cstr",
+  "ofSlice",
+  "ofConstSlice",
   "own",
   "ownWith",
 ]);
@@ -545,15 +548,16 @@ class StrictOwnershipChecker {
     }
   }
 
-  /** Identifies temporary borrow-producing calls: `v.borrowSlice(...)`, `arena.view(...)`, `ptr.slice(...)`, `ptr.borrow()`, `res.borrow()`. */
+  /** Identifies temporary borrow-producing calls: `v.borrowSlice(...)`, `arena.view(...)`, `ptr.slice(...)`, `ptr.borrow()`, `res.borrow()`, `bytes(...)`. */
   private tempBorrowCallInfo(
     node: Node,
   ):
     | {
         readonly call: ts.CallExpression;
-        readonly pa: ts.PropertyAccessExpression;
-        readonly method: "borrowSlice" | "view" | "slice" | "borrow";
-        readonly kind: "slice" | "ptrSlice" | "ptrBorrow" | "resourceBorrow";
+        readonly pa?: ts.PropertyAccessExpression;
+        readonly anchor: Node;
+        readonly method: "borrowSlice" | "view" | "slice" | "borrow" | "bytes";
+        readonly kind: "slice" | "ptrSlice" | "ptrBorrow" | "resourceBorrow" | "staticBytes";
         readonly readOnly: boolean;
       }
     | undefined {
@@ -561,23 +565,30 @@ class StrictOwnershipChecker {
     if (inner.kind !== SyntaxKind.CallExpression) return undefined;
     const call = inner as ts.CallExpression;
     const callee = unwrapParens(call.expression);
+    if (
+      (callee.kind === SyntaxKind.Identifier || callee.kind === SyntaxKind.PropertyAccessExpression) &&
+      !(callee.kind === SyntaxKind.Identifier && this.lookupLocal((callee as ts.Identifier).text) !== undefined) &&
+      this.ctx.resolveCoreName(callee) === "bytes"
+    ) {
+      return { call, anchor: callee, method: "bytes", kind: "staticBytes", readOnly: true };
+    }
     if (callee.kind !== SyntaxKind.PropertyAccessExpression) return undefined;
     const pa = callee as ts.PropertyAccessExpression;
     const recvTy = unwrapBorrow(this.exprType(pa.expression));
     if (pa.name.text === "borrowSlice" && (recvTy.k === "vec" || recvTy.k === "slice")) {
-      return { call, pa, method: "borrowSlice", kind: "slice", readOnly: false };
+      return { call, pa, anchor: pa.name, method: "borrowSlice", kind: "slice", readOnly: false };
     }
     if (pa.name.text === "view" && recvTy.k === "arena") {
-      return { call, pa, method: "view", kind: "slice", readOnly: false };
+      return { call, pa, anchor: pa.name, method: "view", kind: "slice", readOnly: false };
     }
     if (pa.name.text === "slice" && recvTy.k === "ptr") {
-      return { call, pa, method: "slice", kind: "ptrSlice", readOnly: recvTy.isConst };
+      return { call, pa, anchor: pa.name, method: "slice", kind: "ptrSlice", readOnly: recvTy.isConst };
     }
     if (pa.name.text === "borrow" && recvTy.k === "ptr") {
-      return { call, pa, method: "borrow", kind: "ptrBorrow", readOnly: recvTy.isConst };
+      return { call, pa, anchor: pa.name, method: "borrow", kind: "ptrBorrow", readOnly: recvTy.isConst };
     }
     if (pa.name.text === "borrow" && recvTy.k === "resource") {
-      return { call, pa, method: "borrow", kind: "resourceBorrow", readOnly: false };
+      return { call, pa, anchor: pa.name, method: "borrow", kind: "resourceBorrow", readOnly: false };
     }
     return undefined;
   }
@@ -599,7 +610,7 @@ class StrictOwnershipChecker {
       return this.isReadOnly(ce.whenTrue) || this.isReadOnly(ce.whenFalse);
     }
     const tb = this.tempBorrowCallInfo(inner);
-    if (tb) return tb.readOnly || this.isReadOnly(tb.pa.expression);
+    if (tb) return tb.readOnly || (tb.pa ? this.isReadOnly(tb.pa.expression) : false);
     return false;
   }
 
@@ -619,7 +630,7 @@ class StrictOwnershipChecker {
       return base ? { ...base, path: [...base.path, pa.name.text] } : undefined;
     }
     const tb = this.tempBorrowCallInfo(inner);
-    if (tb) {
+    if (tb && tb.pa) {
       if (tb.kind === "slice") {
         const anchor = sliceAnchor ?? tb.pa.name;
         const base = this.placeOf(tb.pa.expression, anchor);
@@ -648,7 +659,7 @@ class StrictOwnershipChecker {
     }
     const tb = this.tempBorrowCallInfo(inner);
     if (tb) {
-      this.walkPlace(tb.pa.expression);
+      if (tb.pa) this.walkPlace(tb.pa.expression);
       for (const arg of tb.call.arguments) this.walkExpr(arg, "read");
       return;
     }
@@ -739,8 +750,8 @@ class StrictOwnershipChecker {
     const inner = unwrapParens(node);
     const tb = this.tempBorrowCallInfo(inner);
     if (tb) {
-      if (tb.kind === "ptrSlice" || tb.kind === "ptrBorrow") return true;
-      if (tb.kind === "slice") return this.isPtrBorrowChain(tb.pa.expression);
+      if (tb.kind === "ptrSlice" || tb.kind === "ptrBorrow" || tb.kind === "staticBytes") return true;
+      if (tb.kind === "slice" && tb.pa) return this.isPtrBorrowChain(tb.pa.expression);
       return false;
     }
     if (inner.kind === SyntaxKind.PropertyAccessExpression) {
@@ -849,10 +860,10 @@ class StrictOwnershipChecker {
     }
     const pa = inner as ts.PropertyAccessExpression;
     const tb = this.tempBorrowCallInfo(pa.expression);
-    if (tb && (tb.kind === "slice" || tb.kind === "ptrSlice")) {
+    if (tb && (tb.kind === "slice" || tb.kind === "ptrSlice" || tb.kind === "staticBytes")) {
       this.emit(
         "E3004",
-        tb.pa.name,
+        tb.anchor,
         `'${tb.method}' can only be used as a borrowed argument or method receiver`,
         { kind: "borrow-temp-position" },
       );
@@ -1020,16 +1031,16 @@ class StrictOwnershipChecker {
   private walkCall(call: ts.CallExpression): void {
     const callee = unwrapParens(call.expression);
 
-    // 1. Temporary borrow-producing call (`v.borrowSlice`, `arena.view`, `ptr.slice`, `ptr.borrow`, `res.borrow`) outside a valid borrow position -> E3004.
+    // 1. Temporary borrow-producing call (`v.borrowSlice`, `arena.view`, `ptr.slice`, `ptr.borrow`, `res.borrow`, `bytes`) outside a valid borrow position -> E3004.
     const tb = this.tempBorrowCallInfo(call);
     if (tb) {
       this.emit(
         "E3004",
-        tb.pa.name,
+        tb.anchor,
         `'${tb.method}' produces a temporary borrow and can only be used as a borrowed argument or method receiver; pass it directly to a helper taking 'Ref<...>'/'Mut<...>'`,
         { kind: "borrow-temp-position" },
       );
-      this.walkPlace(tb.pa.expression);
+      if (tb.pa) this.walkPlace(tb.pa.expression);
       for (const a of call.arguments) this.walkExpr(a, "read");
       return;
     }
@@ -1112,6 +1123,25 @@ class StrictOwnershipChecker {
           if (coreRecv === "Resource" && (pa.name.text === "own" || pa.name.text === "ownWith")) {
             if (call.arguments[0]) this.walkExpr(call.arguments[0], "move");
             if (pa.name.text === "ownWith" && call.arguments[1]) this.walkExpr(call.arguments[1], "read");
+            return;
+          }
+          if (coreRecv === "Ptr" && (pa.name.text === "ofSlice" || pa.name.text === "ofConstSlice")) {
+            const mode: BorrowMode = pa.name.text === "ofSlice" ? "mut" : "ref";
+            const uses: CallUse[] = [];
+            const mark = this.active.length;
+            const outerCallMark = this.callMark;
+            this.callMark = mark;
+            try {
+              if (call.arguments[0]) {
+                this.walkBorrow(call.arguments[0], mode, uses, pa.name as ts.Identifier, 0);
+              }
+              for (let i = 1; i < call.arguments.length; i++) {
+                this.walkExpr(call.arguments[i]!, "read");
+              }
+            } finally {
+              this.active.length = mark;
+              this.callMark = outerCallMark;
+            }
             return;
           }
           if (

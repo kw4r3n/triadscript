@@ -858,27 +858,59 @@ export function fingerprintCLibs(ldflags: readonly string[]): string {
   return recorded > 0 ? hash.digest("hex") : "";
 }
 
+export interface CFfiSpecFingerprintInput {
+  readonly kind?: "pkg" | "local";
+  readonly pkg: string;
+  readonly header: string;
+  readonly source?: string;
+  readonly pkgs?: readonly string[];
+  readonly localDir?: string;
+}
+
 /**
- * Computes a combined fingerprint for `c:<pkg>:<header>` FFI specs by querying `pkg-config`
- * `--cflags`/`--libs` and fingerprinting transitive included C headers and linked libraries.
+ * Fingerprints C FFI specs (`c:<pkg>:<header>` and `c:local:<header>[:<source>[:<pkg1,pkg2>]]`)
+ * by querying `pkg-config --cflags/--libs` and fingerprinting transitive included C headers,
+ * local `.c` shim sources, and linked libraries.
  */
-export function fingerprintCFfiSpecs(
-  specs: readonly { readonly pkg: string; readonly header: string }[],
-): string {
+export function fingerprintCFfiSpecs(specs: readonly CFfiSpecFingerprintInput[]): string {
   if (specs.length === 0) return "";
   const pkgs = new Set<string>();
   const headers = new Set<string>();
+  const localDirs = new Set<string>();
+  const localSources = new Set<string>();
   for (const s of specs) {
-    if (isSafeRunPkgName(s.pkg)) pkgs.add(s.pkg);
-    if (isSafeRunCHeader(s.header)) headers.add(s.header);
+    if (s.kind === "local" || s.pkg === "local") {
+      if (s.pkgs) {
+        for (const p of s.pkgs) {
+          if (isSafeRunPkgName(p) && p !== "local") pkgs.add(p);
+        }
+      }
+      if (s.localDir) {
+        localDirs.add(resolve(s.localDir));
+        if (isSafeRunCHeader(s.header)) headers.add(s.header);
+        if (s.source && isSafeRunCHeader(s.source)) {
+          localSources.add(resolve(s.localDir, s.source));
+        }
+      }
+    } else {
+      if (isSafeRunPkgName(s.pkg)) pkgs.add(s.pkg);
+      if (isSafeRunCHeader(s.header)) headers.add(s.header);
+    }
   }
-  if (pkgs.size === 0) return "";
+  if (pkgs.size === 0 && localDirs.size === 0) return "";
 
   const sortedPkgs = [...pkgs].sort();
   const sortedHeaders = [...headers].sort();
+  const sortedLocalDirs = [...localDirs].sort();
+  const sortedLocalSources = [...localSources].sort();
   const hash = createHash("sha256");
   const allCflags: string[] = [];
   const allLdflags: string[] = [];
+
+  for (const dir of sortedLocalDirs) {
+    allCflags.push("-I", dir);
+    hash.update(`incdir\0${dir}\0`);
+  }
 
   for (const pkg of sortedPkgs) {
     hash.update(`pkg\0${pkg}\0`);
@@ -912,5 +944,17 @@ export function fingerprintCFfiSpecs(
   const incFp = syntheticC.length > 0 ? fingerprintCIncludes(syntheticC, allCflags) : "";
   const libsFp = fingerprintCLibs(allLdflags);
   hash.update(`inc\0${incFp}\0libs\0${libsFp}\0`);
+  for (const srcPath of sortedLocalSources) {
+    try {
+      const real = safeRealpath(srcPath);
+      const bytes = readFileSync(real);
+      const srcIncFp = fingerprintCIncludes(bytes.toString("utf8"), [...allCflags, "-I", resolve(real, "..")]);
+      hash.update(`src\0${real}\0${bytes.byteLength}\0`);
+      hash.update(bytes);
+      hash.update(`\0srcinc\0${srcIncFp}\0`);
+    } catch {
+      hash.update(`src\0missing\0${srcPath}\0`);
+    }
+  }
   return hash.digest("hex");
 }

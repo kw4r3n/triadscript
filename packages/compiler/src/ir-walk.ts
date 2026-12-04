@@ -12,6 +12,8 @@ export function forEachIrExprChild(e: IrExpr, visit: (child: IrExpr) => void): v
     case "cfn":
     case "ptrNull":
     case "ptrSizeOf":
+    case "bytesLit":
+    case "ptrCstr":
     case "resourceBorrow":
     case "resourceGet":
     case "resourceTake":
@@ -57,6 +59,7 @@ export function forEachIrExprChild(e: IrExpr, visit: (child: IrExpr) => void): v
     case "ptrRead":
     case "ptrBorrow":
     case "ptrUnbox":
+    case "ptrOfSlice":
     case "cHandleGet":
       visit(e.target);
       return;
@@ -452,6 +455,7 @@ export function mapIrExpr(
     case "ptrRead":
     case "ptrBorrow":
     case "ptrUnbox":
+    case "ptrOfSlice":
     case "cHandleGet": {
       const target = rec(e.target, `${path}.t`);
       if (target !== e.target) next = { ...e, target };

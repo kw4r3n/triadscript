@@ -34,6 +34,7 @@ export {
   type IrMutantSpec,
 } from "./emit-c-core.ts";
 export { emitNodeAddonC, type EmitNodeAddonOptions } from "./emit-c-napi.ts";
+export { emitNativeAppC, type EmitNativeAppOptions } from "./emit-c-native.ts";
 export {
   emitWasmBundle,
   type EmitWasmBundleOptions,
@@ -120,6 +121,8 @@ export {
   UNPACK_HANDLE_SYMBOL,
   buildAndLoadNativeAddon,
   buildNativeAddon,
+  buildNativeExecutable,
+  collectIrNativeBuildOptions,
   ensurePrivateCacheDir,
   loadNativeAddon,
   pkgConfigLibs,
@@ -174,6 +177,7 @@ export {
   buildBrowserLibrary,
   buildProject,
 } from "./build-browser.ts";
+export { buildNativeApp } from "./build-native.ts";
 export {
   formatIrFn,
   formatIrModule,

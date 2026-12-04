@@ -4,7 +4,7 @@
 // loop break/continue, discarded owned temporaries, and trap-unwind cleanup lists.
 import { resolve } from "node:path";
 import { posOf, rangeOfNode, unwrapParens } from "./ast-utils.ts";
-import { parseCSpec } from "./cdecl.ts";
+import { collectCDecls, parseCSpec, type MergedCSpec } from "./cdecl.ts";
 import { dedupeDiagnostics, type Diagnostic } from "./diagnostics.ts";
 import type {
   IrCSpecRef,
@@ -1540,10 +1540,49 @@ function lowerCheckedProgramToIrInner(
       });
     }
   }
+  const mergedBySpec = new Map<string, MergedCSpec>();
+  for (const entry of externalCache.values()) {
+    if (entry.strict.importedCSpecs.length === 0) continue;
+    const reg = collectCDecls(entry.host);
+    for (const sp of entry.strict.importedCSpecs) {
+      const m = reg.specs.get(sp);
+      if (m && !mergedBySpec.has(sp)) mergedBySpec.set(sp, m);
+    }
+  }
   const cSpecs: IrCSpecRef[] = [];
   for (const spec of [...cSpecSet].sort()) {
     const parsed = parseCSpec(spec);
-    if (parsed) cSpecs.push({ spec, pkg: parsed.pkg, header: parsed.header });
+    if (!parsed) continue;
+    let merged = mergedBySpec.get(spec);
+    if (!merged && parsed.kind === "local") {
+      for (const entry of entries) {
+        const m = collectCDecls(entry.host).specs.get(spec);
+        if (m) {
+          merged = m;
+          break;
+        }
+      }
+    }
+    if (parsed.kind === "local") {
+      const pkgs = merged?.extraPkgs ?? parsed.pkgs;
+      cSpecs.push({
+        spec,
+        pkg: parsed.pkg,
+        header: parsed.header,
+        kind: "local",
+        ...(pkgs.length > 0 ? { pkgs } : {}),
+        ...(merged?.localDir ? { includeDir: merged.localDir } : {}),
+        ...(merged?.localSourcePath ? { sourceFile: merged.localSourcePath } : {}),
+      });
+    } else {
+      cSpecs.push({
+        spec,
+        pkg: parsed.pkg,
+        header: parsed.header,
+        kind: "pkg",
+        pkgs: [parsed.pkg],
+      });
+    }
   }
 
   const rtAudioKernels: IrRtAudioKernel[] = [];

@@ -63,6 +63,12 @@ function registerExprExtraTypes(e: IrExpr, reg: CTypeRegistry): void {
     case "arenaView":
       reg.registerArenaElem(e.ty.k === "slice" ? e.ty.elem : e.ty);
       return;
+    case "ptrOfSlice":
+      if (e.isVec) {
+        const u = unwrapBorrow(e.target.ty);
+        if (u.k === "vec") reg.register(sliceT(u.elem));
+      }
+      return;
     case "call":
       for (const a of e.args) {
         if (a.asSlice) {
@@ -717,6 +723,8 @@ function isPtrOrCCallExpr(e: IrExpr): boolean {
     case "ptrSlice":
     case "ptrBorrow":
     case "ptrUnbox":
+    case "ptrCstr":
+    case "ptrOfSlice":
     case "cHandleCreate":
     case "cHandleGet":
       return true;

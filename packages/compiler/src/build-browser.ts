@@ -21,6 +21,7 @@ import {
   type BuildProjectOptions,
   type BuildProjectResult,
 } from "./build-common.ts";
+import { buildNativeApp } from "./build-native.ts";
 import { buildNodeLibrary } from "./build-node.ts";
 import { dedupeDiagnostics, type Diagnostic } from "./diagnostics.ts";
 import { collectModuleSpecifiers } from "./emit-managed.ts";
@@ -837,8 +838,11 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
   );
 }
 
-/** Unified entry point for `triad build --target=node|browser [--backend=c|wasm] [--mode=lib|app] [-o <dir>]`. */
+/** Unified entry point for `triad build --target=node|browser|native [--backend=c|wasm] [--mode=lib|app] [-o <dir>]`. */
 export async function buildProject(opts: BuildProjectOptions): Promise<BuildProjectResult> {
+  if (opts.target === "native") {
+    return await buildNativeApp(opts);
+  }
   if (opts.target === "browser") {
     return await buildBrowserLibrary(opts);
   }

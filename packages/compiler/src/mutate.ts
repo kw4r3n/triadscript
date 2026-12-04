@@ -2,7 +2,7 @@
 // mutation testing orchestrator with reached filtering, `.triad-cache/mutate.json` diff caching,
 // `// triad-equivalent[op,...]: reason` suppression, and both-layer witness search (D5-D7).
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -28,7 +28,7 @@ import { pkgConfigCflags } from "./headercheck.ts";
 import type { IrFn, IrRange } from "./ir.ts";
 import { collectDirectCalledFnNames } from "./ir-walk.ts";
 import { lowerCheckedProgramToIr } from "./ir-lower.ts";
-import { buildNativeAddon, type BuildNativeOptions } from "./native.ts";
+import { buildNativeAddon, collectIrNativeBuildOptions, type BuildNativeOptions } from "./native.ts";
 import type {
   MutateWorkerCommand,
   MutateWorkerInit,
@@ -691,23 +691,39 @@ function stageMutateBuild(params: {
   let nativeUrl: string | undefined;
   let cHeaderFingerprint = "";
   let mergedPkgs: string[] = [];
+  let mergedIncDirs: string[] = [];
+  let mergedCSources: string[] = [];
 
   if (needsNative) {
     const cSource = emitNodeAddonC(ir, {
       ...(extraNativeTypes.length > 0 ? { extraNativeTypes } : {}),
       mutate: { targetFnIds: targetIrFnIds, isSuppressed, mutants: allMutants },
     });
-    const irPkgs = [...new Set((ir.cSpecs ?? []).map((s) => s.pkg))];
-    mergedPkgs = [...new Set([...(opts?.nativeOptions?.cPackages ?? []), ...irPkgs])].sort();
+    const nativeOpts = collectIrNativeBuildOptions(ir, opts?.nativeOptions);
+    mergedPkgs = [...(nativeOpts.cPackages ?? [])];
+    mergedIncDirs = [...(nativeOpts.cIncludeDirs ?? [])];
+    mergedCSources = [...(nativeOpts.cSources ?? [])];
     const cflags: string[] = [];
+    for (const dir of mergedIncDirs) {
+      if (dir.length > 0 && !dir.startsWith("@")) cflags.push("-I", dir);
+    }
     for (const pkg of mergedPkgs) cflags.push(...pkgConfigCflags(pkg));
     if (opts?.nativeOptions?.extraCflags) cflags.push(...sanitizeCflags(opts.nativeOptions.extraCflags));
-    cHeaderFingerprint = fingerprintCIncludes(cSource, cflags);
+    const srcParts: string[] = [fingerprintCIncludes(cSource, cflags)];
+    for (const srcFile of mergedCSources) {
+      try {
+        const real = safeRealpath(srcFile);
+        const bytes = readFileSync(real);
+        srcParts.push(`${real}\0${bytes.byteLength}\0${createHash("sha256").update(bytes).digest("hex")}\0${fingerprintCIncludes(bytes.toString("utf8"), [...cflags, "-I", dirname(real)])}`);
+      } catch {
+        srcParts.push(`missing\0${srcFile}`);
+      }
+    }
+    cHeaderFingerprint = srcParts.join("\0");
     const built = buildNativeAddon(cSource, {
-      ...opts?.nativeOptions,
+      ...nativeOpts,
       optimize: "O1",
-      extraCflags: [...(opts?.nativeOptions?.extraCflags ?? []), "-DTRIAD_MUTATE=1"],
-      ...(mergedPkgs.length > 0 ? { cPackages: mergedPkgs } : {}),
+      extraCflags: [...(nativeOpts.extraCflags ?? []), "-DTRIAD_MUTATE=1"],
     });
     const nativePath = join(tmpDir, "__triad_native.mjs");
     writeFileSync(
@@ -771,6 +787,8 @@ function stageMutateBuild(params: {
     allMutants,
     cHeaderFingerprint,
     mergedPkgs,
+    mergedIncDirs,
+    mergedCSources,
   };
 }
 
@@ -782,6 +800,8 @@ function createTargetCacheHasher(params: {
   readonly sfByCanon: ReadonlyMap<string, { readonly host: TsProjectHost; readonly sf: SourceFile }>;
   readonly cHeaderFingerprint: string;
   readonly mergedPkgs: readonly string[];
+  readonly mergedIncDirs: readonly string[];
+  readonly mergedCSources: readonly string[];
   readonly session: TsHostSession;
   readonly dispFile: (canonPath: string) => string;
   readonly strictDeclByKey: ReadonlyMap<string, StrictDeclEntry>;
@@ -794,6 +814,8 @@ function createTargetCacheHasher(params: {
     sfByCanon,
     cHeaderFingerprint,
     mergedPkgs,
+    mergedIncDirs,
+    mergedCSources,
     session,
     dispFile,
     strictDeclByKey,
@@ -839,6 +861,8 @@ function createTargetCacheHasher(params: {
       (ir.cSpecs?.length ?? 0) > 0 ||
       cHeaderFingerprint.length > 0 ||
       mergedPkgs.length > 0 ||
+      mergedIncDirs.length > 0 ||
+      mergedCSources.length > 0 ||
       (opts?.nativeOptions?.extraCflags?.length ?? 0) > 0 ||
       (opts?.nativeOptions?.extraLdflags?.length ?? 0) > 0
     ) {
@@ -848,6 +872,10 @@ function createTargetCacheHasher(params: {
         .update(mergedPkgs.join("\0"))
         .update("\0CHDR\0")
         .update(cHeaderFingerprint)
+        .update("\0CINCDIRS\0")
+        .update(mergedIncDirs.join("\0"))
+        .update("\0CSRCPATHS\0")
+        .update(mergedCSources.join("\0"))
         .update("\0CFLAGS\0")
         .update((opts?.nativeOptions?.extraCflags ?? []).join("\0"))
         .update("\0LDFLAGS\0")
@@ -1476,6 +1504,8 @@ export async function mutateFiles(
       allMutants,
       cHeaderFingerprint,
       mergedPkgs,
+      mergedIncDirs,
+      mergedCSources,
     } = stageMutateBuild({
       tmpDir,
       baseDir: dirname(firstAbsEntry),
@@ -1516,6 +1546,8 @@ export async function mutateFiles(
             sfByCanon,
             cHeaderFingerprint,
             mergedPkgs,
+            mergedIncDirs,
+            mergedCSources,
             session,
             dispFile,
             strictDeclByKey,

@@ -3,7 +3,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { rangeOfNode } from "./ast-utils.ts";
 import {
   NativeBuildError,
@@ -58,6 +58,11 @@ export function isValidCHeader(header: string): boolean {
     !header.startsWith("/") &&
     !header.split("/").some((seg) => seg === "" || seg === "." || seg === "..")
   );
+}
+
+/** Safe relative local `.c` source path for `c:local:<header>:<source>`. */
+export function isValidLocalCSource(source: string): boolean {
+  return isValidCHeader(source) && source.toLowerCase().endsWith(".c");
 }
 
 export const TWO_TOKEN_CFLAGS: ReadonlySet<string> = new Set([
@@ -118,10 +123,42 @@ export function sanitizeCflags(flags: readonly string[]): string[] {
   });
 }
 
-/** `c:<package>:<header>`: the package is a pkg-config name, the header an angle-bracket path. */
-export function parseCSpec(spec: string): { readonly pkg: string; readonly header: string } | undefined {
-  const m = /^c:([^:]+):(.+)$/.exec(spec);
-  return m ? { pkg: m[1]!, header: m[2]! } : undefined;
+export interface ParsedCSpec {
+  readonly kind: "pkg" | "local";
+  readonly pkg: string;
+  readonly header: string;
+  readonly source?: string;
+  readonly pkgs: readonly string[];
+}
+
+/** `c:<pkg>:<header>` or `c:local:<header>[:<source>[:<pkg1,pkg2>]]`. */
+export function parseCSpec(spec: string): ParsedCSpec | undefined {
+  if (!spec.startsWith("c:")) return undefined;
+  const rest = spec.slice(2);
+  const firstColon = rest.indexOf(":");
+  if (firstColon < 0) return undefined;
+  const pkg = rest.slice(0, firstColon);
+  const afterPkg = rest.slice(firstColon + 1);
+  if (!pkg || !afterPkg) return undefined;
+  if (pkg !== "local") {
+    return { kind: "pkg", pkg, header: afterPkg, pkgs: [pkg] };
+  }
+  const parts = afterPkg.split(":");
+  if (parts.length < 1 || parts.length > 3) return undefined;
+  const header = parts[0]!;
+  if (!header) return undefined;
+  const rawSource = parts[1];
+  const source = rawSource !== undefined && rawSource.length > 0 ? rawSource : undefined;
+  const rawPkgs = parts[2];
+  if (parts.length === 3 && (!rawPkgs || rawPkgs.length === 0)) return undefined;
+  const pkgs = rawPkgs !== undefined ? rawPkgs.split(",") : [];
+  return {
+    kind: "local",
+    pkg: "local",
+    header,
+    ...(source !== undefined ? { source } : {}),
+    pkgs,
+  };
 }
 
 type BuildErrorFactory = (kind: NativeBuildErrorKind, message: string) => NativeBuildError;
@@ -449,8 +486,13 @@ interface CSpecAnchor {
 
 export interface MergedCSpec {
   readonly spec: string;
+  readonly kind: "pkg" | "local";
   readonly pkg: string;
   readonly header: string;
+  readonly extraPkgs: readonly string[];
+  readonly localDir?: string;
+  readonly localHeaderPath?: string;
+  readonly localSourcePath?: string;
   readonly validSpec: boolean;
   readonly anchors: CSpecAnchor[];
   readonly fns: Map<string, CFnDecl>;
@@ -550,16 +592,38 @@ export function collectCDecls(host: TsProjectHost): CDeclRegistry {
   }
   const pendingBySpec = new Map<string, PendingSpec>();
 
+  const isParsedSpecValid = (parsed: ParsedCSpec | undefined): boolean => {
+    if (!parsed || !isValidCHeader(parsed.header)) return false;
+    if (parsed.kind === "pkg") return isValidPkgName(parsed.pkg);
+    if (parsed.source !== undefined && !isValidLocalCSource(parsed.source)) return false;
+    return parsed.pkgs.every((dep) => isValidPkgName(dep) && dep !== "local");
+  };
+
   const getOrCreatePending = (spec: string, anchor: CSpecAnchor): PendingSpec => {
     let p = pendingBySpec.get(spec);
     if (!p) {
       const parsed = parseCSpec(spec);
-      const validSpec =
-        parsed !== undefined && isValidPkgName(parsed.pkg) && isValidCHeader(parsed.header);
+      const validSpec = isParsedSpecValid(parsed);
+      const anchorDir = dirname(anchor.file);
+      const localFields =
+        parsed?.kind === "local"
+          ? {
+              localDir: anchorDir,
+              ...(validSpec
+                ? {
+                    localHeaderPath: resolve(anchorDir, parsed.header),
+                    ...(parsed.source ? { localSourcePath: resolve(anchorDir, parsed.source) } : {}),
+                  }
+                : {}),
+            }
+          : {};
       const merged: MergedCSpec = {
         spec,
+        kind: parsed?.kind ?? "pkg",
         pkg: parsed?.pkg ?? "",
         header: parsed?.header ?? "",
+        extraPkgs: parsed?.kind === "local" ? parsed.pkgs : [],
+        ...localFields,
         validSpec,
         anchors: [anchor],
         fns: new Map(),
@@ -578,6 +642,18 @@ export function collectCDecls(host: TsProjectHost): CDeclRegistry {
       specs.set(spec, merged);
     } else {
       p.merged.anchors.push(anchor);
+      if (p.merged.kind === "local" && dirname(anchor.file) !== p.merged.localDir) {
+        p.merged.diagnostics.push(
+          diagAt(
+            anchor.sf,
+            anchor.file,
+            "E7002",
+            anchor.node,
+            `Local C shim spec '${spec}' cannot be declared in multiple directories`,
+            { kind: "cdecl-duplicate-local-dir", spec },
+          ),
+        );
+      }
     }
     return p;
   };
@@ -658,13 +734,13 @@ export function collectCDecls(host: TsProjectHost): CDeclRegistry {
             file,
             "E7002",
             specLit,
-            `Invalid C module specifier '${spec}'; expected 'c:<pkg>:<header>'`,
+            `Invalid C module specifier '${spec}'; expected 'c:<pkg>:<header>' or 'c:local:<header>[:<source>[:<pkg1,pkg2>]]'`,
             { kind: "cdecl-invalid-spec", spec },
           ),
         );
         continue;
       }
-      if (!isValidPkgName(parsed.pkg)) {
+      if (parsed.kind === "pkg" && !isValidPkgName(parsed.pkg)) {
         pending.merged.diagnostics.push(
           diagAt(
             sf,
@@ -689,6 +765,35 @@ export function collectCDecls(host: TsProjectHost): CDeclRegistry {
           ),
         );
         continue;
+      }
+      if (parsed.kind === "local") {
+        if (parsed.source !== undefined && !isValidLocalCSource(parsed.source)) {
+          pending.merged.diagnostics.push(
+            diagAt(
+              sf,
+              file,
+              "E7002",
+              specLit,
+              `Invalid local C source path '${parsed.source}' in '${spec}'; expected a relative '.c' path`,
+              { kind: "cdecl-invalid-source", source: parsed.source },
+            ),
+          );
+          continue;
+        }
+        const badDep = parsed.pkgs.find((dep) => !isValidPkgName(dep) || dep === "local");
+        if (badDep !== undefined) {
+          pending.merged.diagnostics.push(
+            diagAt(
+              sf,
+              file,
+              "E7002",
+              specLit,
+              `Invalid pkg-config dependency '${badDep}' in '${spec}'`,
+              { kind: "cdecl-invalid-pkg", pkg: badDep },
+            ),
+          );
+          continue;
+        }
       }
 
       // Collect `@kw4r3n/triad-core` type imports inside this `declare module "c:..."` block.

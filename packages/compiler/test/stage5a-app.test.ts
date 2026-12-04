@@ -1002,7 +1002,7 @@ export function safeAdd(a: I32, b: I32): I32 {
     expect((await runCli(["run"])).code).toBe(2);
     expect((await runCli(["run", "--backend=both", appFile])).code).toBe(2);
     expect((await runCli(["run", "--strict", appFile])).code).toBe(2);
-    expect((await runCli(["run", "--target=node", appFile])).code).toBe(2);
+    expect((await runCli(["run", "--target=browser", appFile])).code).toBe(2);
     expect((await runCli(["run", "--mode=app", appFile])).code).toBe(2);
     const checkDashDash = runSubprocessCli(["check", "--", "--json"], workDir);
     expect(checkDashDash.status).toBe(2);

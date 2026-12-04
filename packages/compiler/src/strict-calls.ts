@@ -3,6 +3,7 @@ import {
   BANNED_AMBIENT_GLOBALS,
   BANNED_AMBIENT_MEMBERS,
   getSourceFileOf,
+  getStaticStringLiteral,
   unwrapParens,
 } from "./ast-utils.ts";
 import { isCAbiParamType, isCAbiReturnType, type CFnDecl } from "./cdecl.ts";
@@ -312,6 +313,28 @@ function checkCoreFunctionCall(
   }
   if (coreCalleeName === "test") {
     return VOID_T; // Overlay emits E6003.
+  }
+  if (coreCalleeName === "bytes") {
+    if (call.typeArguments && call.typeArguments.length > 0) {
+      env.ctx.emitStrict("E4001", errSite(env, call), "'bytes' does not take type arguments");
+      return ERR_T;
+    }
+    const text =
+      call.arguments.length === 1 && call.arguments[0]
+        ? getStaticStringLiteral(call.arguments[0])
+        : undefined;
+    if (text === undefined) {
+      env.ctx.emitStrict(
+        "E4007",
+        errSite(env, call.arguments[0] ?? call),
+        "'bytes' requires a single static string literal argument",
+      );
+      return sliceT(numT("u8"));
+    }
+    if (Buffer.byteLength(text, "utf8") > 0x7fffffff) {
+      env.ctx.emitStrict("E4007", errSite(env, call.arguments[0]!), "'bytes' literal exceeds maximum byte length");
+    }
+    return sliceT(numT("u8"));
   }
   if (NUM_TYPE_SET.has(coreCalleeName)) {
     const target = numT(coreCalleeName as NumType);
@@ -723,6 +746,89 @@ function checkCoreStaticMethodCall(
         }
       }
       return USIZE_T;
+    }
+    if (methodName === "cstr") {
+      if (call.typeArguments && call.typeArguments.length > 0) {
+        env.ctx.emitStrict("E4001", errSite(env, call), "'Ptr.cstr' does not take type arguments");
+        return ERR_T;
+      }
+      const text =
+        call.arguments.length === 1 && call.arguments[0]
+          ? getStaticStringLiteral(call.arguments[0])
+          : undefined;
+      if (text === undefined) {
+        env.ctx.emitStrict(
+          "E4007",
+          errSite(env, call.arguments[0] ?? call),
+          "'Ptr.cstr' requires a single static string literal argument",
+        );
+      } else if (text.includes("\0")) {
+        env.ctx.emitStrict(
+          "E4007",
+          errSite(env, call.arguments[0]!),
+          "'Ptr.cstr' literal cannot contain interior NUL bytes; use 'bytes(...)' for embedded NUL bytes",
+        );
+      } else if (Buffer.byteLength(text, "utf8") > 0x7fffffff) {
+        env.ctx.emitStrict(
+          "E4007",
+          errSite(env, call.arguments[0]!),
+          "'Ptr.cstr' literal exceeds maximum byte length",
+        );
+      }
+      return constPtrT(numT("u8"));
+    }
+    if (methodName === "ofSlice" || methodName === "ofConstSlice") {
+      const isConst = methodName === "ofConstSlice";
+      let wantElem: StrictType | undefined;
+      if (call.typeArguments?.[0]) {
+        wantElem = resolveLocalType(env, call.typeArguments[0], { allowCType: true });
+      } else if (wantInner?.k === "ptr") {
+        wantElem = wantInner.inner;
+      }
+      const arg = call.arguments[0];
+      if (!arg || call.arguments.length !== 1) {
+        env.ctx.emitStrict(
+          "E4007",
+          errSite(env, call),
+          `'Ptr.${methodName}' expects exactly 1 Slice or Vec argument`,
+        );
+        return ERR_T;
+      }
+      const wantArg =
+        wantElem && wantElem.k !== "error"
+          ? isConst
+            ? refT(sliceT(wantElem))
+            : mutT(sliceT(wantElem))
+          : undefined;
+      const argTy = ops.checkExpr(env, arg, wantArg);
+      if (argTy.k === "error" || argTy.k === "never") return ERR_T;
+      const unwrapped = unwrapBorrow(argTy);
+      if (unwrapped.k !== "slice" && unwrapped.k !== "vec") {
+        env.ctx.emitStrict(
+          "E4007",
+          errSite(env, arg),
+          `'Ptr.${methodName}' requires a 'Slice<T>' or 'Vec<T>' argument (got '${formatStrictType(argTy)}')`,
+        );
+        return ERR_T;
+      }
+      const elem = unwrapped.elem;
+      if (wantElem && wantElem.k !== "error" && !sameStrictType(wantElem, elem)) {
+        env.ctx.emitStrict(
+          "E4007",
+          errSite(env, call.typeArguments?.[0] ?? arg),
+          `'Ptr.${methodName}' element type mismatch: expected '${formatStrictType(wantElem)}', got '${formatStrictType(elem)}'`,
+        );
+        return ERR_T;
+      }
+      if (!isPtrTargetStrictType(elem, false) || (elem.k === "num" && elem.name === "usize")) {
+        env.ctx.emitStrict(
+          "E4007",
+          errSite(env, call.typeArguments?.[0] ?? arg),
+          `'Ptr.${methodName}' cannot create raw pointer to '${formatStrictType(elem)}'`,
+        );
+        return ERR_T;
+      }
+      return isConst ? constPtrT(elem) : ptrT(elem);
     }
     env.ctx.emitStrict("E4001", errSite(env, call), `'Ptr.${methodName}' is not a valid Ptr operation`);
     return ERR_T;

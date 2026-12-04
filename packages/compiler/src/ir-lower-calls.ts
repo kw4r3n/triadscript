@@ -1,5 +1,5 @@
 // Typed-IR call lowering (core intrinsics, C FFI, container/resource/ptr methods, and user function calls).
-import { unwrapParens } from "./ast-utils.ts";
+import { getStaticStringLiteral, unwrapParens } from "./ast-utils.ts";
 import type {
   IrCallArg,
   IrDropStmt,
@@ -34,12 +34,14 @@ import {
   USIZE_T,
   VOID_T,
   checkNumericLiteralRange,
+  constPtrT,
   isBigIntNum,
   isFloatNum,
   isOwnedStrictType,
   isOwnedStructReadonlyCompat,
   numT,
   ptrT,
+  sliceT,
   unwrapBorrow,
   type NumType,
   type StrictType,
@@ -119,6 +121,10 @@ export function lowerIrCallExpr(
           ? (msgInner as ts.StringLiteral).text
           : "panic";
       return { k: "panic", ty: NEVER_T, message, pos };
+    }
+    if (coreName === "bytes") {
+      const text = call.arguments[0] ? (getStaticStringLiteral(call.arguments[0]) ?? "") : "";
+      return { k: "bytesLit", ty: sliceT(numT("u8")), text };
     }
     if (NUM_TYPE_SET.has(coreName)) {
       const to = coreName as NumType;
@@ -294,6 +300,16 @@ export function lowerIrCallExpr(
       if (method === "sizeOf") {
         const targetTy = h.body.ptrSizeOfTargets.get(call) ?? ERR_T;
         return { k: "ptrSizeOf", ty: USIZE_T, targetTy, pos };
+      }
+      if (method === "cstr") {
+        const text = call.arguments[0] ? (getStaticStringLiteral(call.arguments[0]) ?? "") : "";
+        return { k: "ptrCstr", ty: constPtrT(numT("u8")), text };
+      }
+      if (method === "ofSlice" || method === "ofConstSlice") {
+        const target = h.lowerReceiver(call.arguments[0]!, out, deferred);
+        if (target.ty.k === "never") return target;
+        const isVec = unwrapBorrow(target.ty).k === "vec";
+        return { k: "ptrOfSlice", ty, target, isVec };
       }
     }
     if (coreRecv === "CHandle" && method === "create") {

@@ -66,6 +66,7 @@ import {
   pkgConfigCflags,
   registerHeaderCheckCacheClearer,
 } from "./headercheck.ts";
+import type { IrModule } from "./ir.ts";
 
 export {
   ALLOC_LEAK_SITES_SYMBOL,
@@ -178,6 +179,33 @@ export const WIN32_NATIVE_CFLAGS: readonly string[] = [
   "-ffp-contract=off",
   "-fno-fast-math",
   "-shared",
+  "-DWIN32_LEAN_AND_MEAN",
+  "-DNOMINMAX",
+  "-w",
+];
+
+export const NATIVE_EXE_CFLAGS: readonly string[] = [
+  "-std=gnu11",
+  "-O2",
+  "-ffp-contract=off",
+  "-fno-fast-math",
+  "-fexcess-precision=standard",
+  "-w",
+];
+
+export const DARWIN_NATIVE_EXE_CFLAGS: readonly string[] = [
+  "-std=gnu11",
+  "-O2",
+  "-ffp-contract=off",
+  "-fno-fast-math",
+  "-w",
+];
+
+export const WIN32_NATIVE_EXE_CFLAGS: readonly string[] = [
+  "-std=gnu11",
+  "-O2",
+  "-ffp-contract=off",
+  "-fno-fast-math",
   "-DWIN32_LEAN_AND_MEAN",
   "-DNOMINMAX",
   "-w",
@@ -320,6 +348,8 @@ export interface BuildNativeOptions {
   readonly pruneMaxEntries?: number;
   readonly pruneMaxAgeMs?: number;
   readonly cPackages?: readonly string[];
+  readonly cIncludeDirs?: readonly string[];
+  readonly cSources?: readonly string[];
   readonly extraCflags?: readonly string[];
   readonly extraLdflags?: readonly string[];
   /** C compiler optimization level (`"O2"` default; `"O1"` for mutation addons; `"O3"` for `--release` builds). */
@@ -332,10 +362,13 @@ export interface BuildNativeResult {
   readonly cached: boolean;
 }
 
-interface ResolvedToolchain {
+interface ResolvedCompilerToolchain {
   readonly platform: NodeJS.Platform;
   readonly cc: string;
   readonly ccArgs: readonly string[];
+}
+
+interface ResolvedToolchain extends ResolvedCompilerToolchain {
   readonly inc: string;
 }
 
@@ -343,24 +376,40 @@ const loadedAddons = new Map<string, NativeAddon>();
 const makeNativeError = (kind: NativeBuildErrorKind, message: string): NativeBuildError =>
   new NativeBuildError(kind, message);
 
-function resolveToolchain(opts?: BuildNativeOptions): ResolvedToolchain {
+/** Merges `ir.cSpecs` (`c:<pkg>:...` and `c:local:...`) with caller-provided `BuildNativeOptions`. */
+export function collectIrNativeBuildOptions(
+  ir: IrModule,
+  base?: BuildNativeOptions,
+): BuildNativeOptions {
+  const pkgSet = new Set<string>(base?.cPackages ?? []);
+  const incSet = new Set<string>(base?.cIncludeDirs ?? []);
+  const srcSet = new Set<string>(base?.cSources ?? []);
+  for (const s of ir.cSpecs ?? []) {
+    if (s.pkgs && s.pkgs.length > 0) {
+      for (const p of s.pkgs) pkgSet.add(p);
+    } else if (s.kind !== "local" && s.pkg !== "local") {
+      pkgSet.add(s.pkg);
+    }
+    if (s.includeDir) incSet.add(s.includeDir);
+    if (s.sourceFile) srcSet.add(s.sourceFile);
+  }
+  const cPackages = [...pkgSet].sort();
+  const cIncludeDirs = [...incSet].sort();
+  const cSources = [...srcSet].sort();
+  return {
+    ...base,
+    ...(cPackages.length > 0 ? { cPackages } : {}),
+    ...(cIncludeDirs.length > 0 ? { cIncludeDirs } : {}),
+    ...(cSources.length > 0 ? { cSources } : {}),
+  };
+}
+
+function resolveCompilerToolchain(opts?: BuildNativeOptions): ResolvedCompilerToolchain {
   const platform = opts?.platform ?? process.platform;
   if (platform !== "linux" && platform !== "darwin" && platform !== "win32") {
     throw new NativeBuildError(
       "toolchain",
       `C backend: unsupported platform '${platform}'; native C builds require Linux, macOS, or Windows`,
-    );
-  }
-
-  const inc = resolveNodeIncludeDir(opts?.nodeIncludeDir);
-  if (!inc) {
-    const missingTarget =
-      opts?.nodeIncludeDir !== undefined
-        ? resolve(opts.nodeIncludeDir)
-        : resolve(process.execPath, "../../include/node");
-    throw new NativeBuildError(
-      "toolchain",
-      `C backend: Node-API headers (node_api.h) not found at ${missingTarget}`,
     );
   }
 
@@ -373,7 +422,23 @@ function resolveToolchain(opts?: BuildNativeOptions): ResolvedToolchain {
     "C backend: empty C compiler command",
     makeNativeError,
   );
-  return { platform, cc: tool.bin, ccArgs: tool.args, inc };
+  return { platform, cc: tool.bin, ccArgs: tool.args };
+}
+
+function resolveToolchain(opts?: BuildNativeOptions): ResolvedToolchain {
+  const base = resolveCompilerToolchain(opts);
+  const inc = resolveNodeIncludeDir(opts?.nodeIncludeDir);
+  if (!inc) {
+    const missingTarget =
+      opts?.nodeIncludeDir !== undefined
+        ? resolve(opts.nodeIncludeDir)
+        : resolve(process.execPath, "../../include/node");
+    throw new NativeBuildError(
+      "toolchain",
+      `C backend: Node-API headers (node_api.h) not found at ${missingTarget}`,
+    );
+  }
+  return { ...base, inc };
 }
 
 /** Creates and verifies a private (`0o700`, owned by current uid, non-symlink) cache directory. */
@@ -384,9 +449,18 @@ export function ensurePrivateCacheDir(overrideDir?: string): string {
 function resolvePkgFlags(opts?: BuildNativeOptions): {
   readonly cflags: readonly string[];
   readonly ldflags: readonly string[];
+  readonly cSources: readonly string[];
 } {
   const cflags: string[] = [];
   const ldflags: string[] = [];
+  if (opts?.cIncludeDirs && opts.cIncludeDirs.length > 0) {
+    const uniqDirs = [...new Set(opts.cIncludeDirs)].sort();
+    for (const dir of uniqDirs) {
+      if (dir.length > 0 && !dir.startsWith("@")) {
+        cflags.push("-I", dir);
+      }
+    }
+  }
   if (opts?.cPackages && opts.cPackages.length > 0) {
     const uniqPkgs = [...new Set(opts.cPackages)].sort();
     for (const pkg of uniqPkgs) {
@@ -396,15 +470,22 @@ function resolvePkgFlags(opts?: BuildNativeOptions): {
   }
   if (opts?.extraCflags) cflags.push(...sanitizeCflags(opts.extraCflags));
   if (opts?.extraLdflags) ldflags.push(...sanitizeLdflags(opts.extraLdflags));
-  return { cflags, ldflags };
+  const cSources = [...new Set((opts?.cSources ?? []).map((s) => resolve(s)))].sort();
+  return { cflags, ldflags, cSources };
 }
 
 function resolveBaseCflags(
   optimize?: "O1" | "O2" | "O3",
   platform: NodeJS.Platform = process.platform,
+  executable = false,
 ): readonly string[] {
-  const base =
-    platform === "darwin"
+  const base = executable
+    ? platform === "darwin"
+      ? DARWIN_NATIVE_EXE_CFLAGS
+      : platform === "win32"
+        ? WIN32_NATIVE_EXE_CFLAGS
+        : NATIVE_EXE_CFLAGS
+    : platform === "darwin"
       ? DARWIN_NATIVE_CFLAGS
       : platform === "win32"
         ? WIN32_NATIVE_CFLAGS
@@ -415,16 +496,36 @@ function resolveBaseCflags(
   return base;
 }
 
+function fingerprintCSources(cSources: readonly string[], cflags: readonly string[]): string {
+  if (cSources.length === 0) return "";
+  const parts: string[] = [];
+  for (const src of cSources) {
+    try {
+      const real = safeRealpath(src);
+      const bytes = readFileSync(real);
+      const incFp = fingerprintCIncludes(bytes.toString("utf8"), [...cflags, "-I", dirname(real)]);
+      parts.push(
+        `src\0${real}\0${bytes.byteLength}\0${hashCacheKey([bytes.toString("hex"), incFp])}`,
+      );
+    } catch {
+      parts.push(`missing\0${src}`);
+    }
+  }
+  return hashCacheKey(parts);
+}
+
 function computeCacheHash(
   cSource: string,
   tc: ResolvedToolchain,
   baseCflags: readonly string[],
   cflags: readonly string[],
   ldflags: readonly string[],
+  cSources: readonly string[],
 ): string {
   const ccVer = getToolVersionFingerprint(tc.cc, tc.ccArgs);
   const hdrFp = fingerprintCIncludes(cSource, [...cflags, `-I${tc.inc}`]);
   const libsFp = fingerprintCLibs(ldflags);
+  const srcsFp = fingerprintCSources(cSources, cflags);
   return hashCacheKey([
     tc.cc,
     tc.ccArgs.join("\0"),
@@ -435,10 +536,40 @@ function computeCacheHash(
     ldflags.join("\0"),
     hdrFp,
     libsFp,
+    srcsFp,
     tc.platform,
     process.arch,
     process.version,
     process.versions.modules ?? "",
+    cSource,
+  ]);
+}
+
+function computeExeCacheHash(
+  cSource: string,
+  tc: ResolvedCompilerToolchain,
+  baseCflags: readonly string[],
+  cflags: readonly string[],
+  ldflags: readonly string[],
+  cSources: readonly string[],
+): string {
+  const ccVer = getToolVersionFingerprint(tc.cc, tc.ccArgs);
+  const hdrFp = fingerprintCIncludes(cSource, cflags);
+  const libsFp = fingerprintCLibs(ldflags);
+  const srcsFp = fingerprintCSources(cSources, cflags);
+  return hashCacheKey([
+    "exe",
+    tc.cc,
+    tc.ccArgs.join("\0"),
+    ccVer,
+    baseCflags.join(" "),
+    cflags.join("\0"),
+    ldflags.join("\0"),
+    hdrFp,
+    libsFp,
+    srcsFp,
+    tc.platform,
+    process.arch,
     cSource,
   ]);
 }
@@ -450,6 +581,7 @@ function compileToPath(
   baseCflags: readonly string[],
   cflags: readonly string[],
   ldflags: readonly string[],
+  cSources: readonly string[],
 ): void {
   const winImportArgs =
     tc.platform === "win32" ? [ensureWindowsNodeImportLib(dirname(outPath), tc.cc, makeNativeError)] : [];
@@ -471,6 +603,7 @@ function compileToPath(
           `-I${tc.inc}`,
           ...cflags,
           srcPath,
+          ...cSources,
           "-o",
           tmpOut,
           ...ldflags,
@@ -485,12 +618,54 @@ function compileToPath(
   });
 }
 
+function compileExecutableToPath(
+  cSource: string,
+  outPath: string,
+  outExt: string,
+  tc: ResolvedCompilerToolchain,
+  baseCflags: readonly string[],
+  cflags: readonly string[],
+  ldflags: readonly string[],
+  cSources: readonly string[],
+): void {
+  const trailingLibs =
+    tc.platform === "darwin" ? ["-lm"] : tc.platform === "win32" ? ["-lshell32"] : ["-lm", "-pthread"];
+  runAtomicCachedCompile({
+    cSource,
+    outPath,
+    outExt,
+    backendLabel: "C backend",
+    artifactLabel: "cached native executable",
+    makeError: makeNativeError,
+    compile({ srcPath, tmpOut }) {
+      execBuildTool({
+        bin: tc.cc,
+        args: [
+          ...tc.ccArgs,
+          ...baseCflags,
+          ...cflags,
+          srcPath,
+          ...cSources,
+          "-o",
+          tmpOut,
+          ...ldflags,
+          ...trailingLibs,
+        ],
+        backendLabel: "C backend",
+        toolRole: "C compiler",
+        failAction: "failed to compile native executable",
+        makeError: makeNativeError,
+      });
+    },
+  });
+}
+
 /** Compiles (or fetches from private `0o700` cache) a Node-API `.node` shared library for `cSource`. */
 export function buildNativeAddon(cSource: string, opts?: BuildNativeOptions): BuildNativeResult {
   const tc = resolveToolchain(opts);
-  const baseCflags = resolveBaseCflags(opts?.optimize, tc.platform);
-  const { cflags, ldflags } = resolvePkgFlags(opts);
-  const hash = computeCacheHash(cSource, tc, baseCflags, cflags, ldflags);
+  const baseCflags = resolveBaseCflags(opts?.optimize, tc.platform, false);
+  const { cflags, ldflags, cSources } = resolvePkgFlags(opts);
+  const hash = computeCacheHash(cSource, tc, baseCflags, cflags, ldflags, cSources);
   return buildCachedArtifact({
     hash,
     ext: ".node",
@@ -500,7 +675,28 @@ export function buildNativeAddon(cSource: string, opts?: BuildNativeOptions): Bu
     makeError: makeNativeError,
     pruneMaxEntries: opts?.pruneMaxEntries,
     pruneMaxAgeMs: opts?.pruneMaxAgeMs,
-    compile: (outPath) => compileToPath(cSource, outPath, tc, baseCflags, cflags, ldflags),
+    compile: (outPath) => compileToPath(cSource, outPath, tc, baseCflags, cflags, ldflags, cSources),
+  });
+}
+
+/** Compiles (or fetches from private `0o700` cache) a standalone native executable without Node-API headers. */
+export function buildNativeExecutable(cSource: string, opts?: BuildNativeOptions): BuildNativeResult {
+  const tc = resolveCompilerToolchain(opts);
+  const baseCflags = resolveBaseCflags(opts?.optimize, tc.platform, true);
+  const { cflags, ldflags, cSources } = resolvePkgFlags(opts);
+  const hash = computeExeCacheHash(cSource, tc, baseCflags, cflags, ldflags, cSources);
+  const ext = tc.platform === "win32" ? ".exe" : ".bin";
+  return buildCachedArtifact({
+    hash,
+    ext,
+    cacheDir: opts?.cacheDir,
+    defaultSubdir: "triad-native",
+    backendLabel: "C backend",
+    makeError: makeNativeError,
+    pruneMaxEntries: opts?.pruneMaxEntries,
+    pruneMaxAgeMs: opts?.pruneMaxAgeMs,
+    compile: (outPath) =>
+      compileExecutableToPath(cSource, outPath, ext, tc, baseCflags, cflags, ldflags, cSources),
   });
 }
 

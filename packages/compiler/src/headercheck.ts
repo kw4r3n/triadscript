@@ -3,6 +3,7 @@
 // against the real C header via `pkg-config` + `cc -std=gnu11 -fsyntax-only` `_Static_assert`s.
 // Diagnostics (`E2009`) are anchored precisely to each offending `*.c.d.ts` declaration or call site.
 import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { rangeOfNode } from "./ast-utils.ts";
 import {
   NativeBuildError,
@@ -517,29 +518,85 @@ export function runHeaderCheck(
       headerInfoBySpec.set(spec, { ok: false, header: merged.header, cflags: [] });
       return undefined;
     }
-    const pkgInfo = queryPkgCflags(merged.pkg);
-    if (!pkgInfo.exists) {
+    let specCflags: string[] = [];
+    if (merged.kind === "local") {
       const anchor0 = merged.anchors[0];
-      if (anchor0) {
-        out.push(
-          e2009(
-            anchor0.sf,
-            anchor0.file,
-            anchor0.node,
-            `pkg-config does not know the package '${merged.pkg}'`,
-            { pkg: merged.pkg, header: merged.header },
-          ),
-        );
+      if (!merged.localDir || !merged.localHeaderPath || !existsSync(merged.localHeaderPath)) {
+        if (anchor0) {
+          out.push(
+            e2009(
+              anchor0.sf,
+              anchor0.file,
+              anchor0.node,
+              `Local C header '${merged.header}' not found at '${merged.localHeaderPath ?? merged.header}'`,
+              { pkg: merged.pkg, header: merged.header },
+            ),
+          );
+        }
+        headerInfoBySpec.set(spec, { ok: false, header: merged.header, cflags: [] });
+        return undefined;
       }
-      headerInfoBySpec.set(spec, { ok: false, header: merged.header, cflags: [] });
-      return undefined;
+      if (merged.localSourcePath && !existsSync(merged.localSourcePath)) {
+        if (anchor0) {
+          out.push(
+            e2009(
+              anchor0.sf,
+              anchor0.file,
+              anchor0.node,
+              `Local C source '${merged.localSourcePath}' not found`,
+              { pkg: merged.pkg, header: merged.header, source: merged.localSourcePath },
+            ),
+          );
+        }
+        headerInfoBySpec.set(spec, { ok: false, header: merged.header, cflags: [] });
+        return undefined;
+      }
+      specCflags.push("-I", merged.localDir);
+      for (const depPkg of merged.extraPkgs) {
+        const depInfo = queryPkgCflags(depPkg);
+        if (!depInfo.exists) {
+          if (anchor0) {
+            out.push(
+              e2009(
+                anchor0.sf,
+                anchor0.file,
+                anchor0.node,
+                `pkg-config does not know the package '${depPkg}'`,
+                { pkg: depPkg, header: merged.header },
+              ),
+            );
+          }
+          headerInfoBySpec.set(spec, { ok: false, header: merged.header, cflags: [] });
+          return undefined;
+        }
+        specCflags.push(...depInfo.cflags);
+      }
+    } else {
+      const pkgInfo = queryPkgCflags(merged.pkg);
+      if (!pkgInfo.exists) {
+        const anchor0 = merged.anchors[0];
+        if (anchor0) {
+          out.push(
+            e2009(
+              anchor0.sf,
+              anchor0.file,
+              anchor0.node,
+              `pkg-config does not know the package '${merged.pkg}'`,
+              { pkg: merged.pkg, header: merged.header },
+            ),
+          );
+        }
+        headerInfoBySpec.set(spec, { ok: false, header: merged.header, cflags: [] });
+        return undefined;
+      }
+      specCflags = [...pkgInfo.cflags];
     }
-    const sharedKey = `${merged.header}\0${pkgInfo.cflags.join("\0")}`;
+    const sharedKey = `${merged.kind}\0${merged.header}\0${specCflags.join("\0")}`;
     const entry: ValidSpecEntry = {
       spec,
       merged,
       header: merged.header,
-      cflags: pkgInfo.cflags,
+      cflags: specCflags,
       sharedKey,
     };
     validSpecByName.set(spec, entry);

@@ -23,6 +23,7 @@ import {
   pruneCacheDir,
   safeRealpath,
   touchCacheEntry,
+  type CFfiSpecFingerprintInput,
 } from "./build-cache.ts";
 import type { BuildBackend, BuildMode, BuildTarget } from "./build-node.ts";
 import { dedupeDiagnostics, diagnosticKey, type Diagnostic } from "./diagnostics.ts";
@@ -31,8 +32,8 @@ import type { TestBackend } from "./test-runner.ts";
 import type { TsHostSession } from "./ts-host.ts";
 
 const CLI_NAME = "triad";
-const USAGE = `usage: ${CLI_NAME} <init|check|test|build|run|preview|prove|mutate|query|explain|mcp> [--version|-V] [--json] [--fix] [--all] [--filter=<pat>] [--backend=c|wasm|both] [--target=node|browser] [--mode=lib|app] [--release] [--strict] [--no-cache] [--fail-on-survived] [--timeout=<ms>] [--mcp] [--force] [--port=<n>] [--host=<addr>] [-o <dir>] <file...|code...|dir> [-- app-args...]`;
-const RUN_CACHE_VERSION = "triad-run-v3";
+const USAGE = `usage: ${CLI_NAME} <init|check|test|build|run|preview|prove|mutate|query|explain|mcp> [--version|-V] [--json] [--fix] [--all] [--filter=<pat>] [--backend=c|wasm|both] [--target=node|browser|native] [--mode=lib|app] [--release] [--strict] [--no-cache] [--fail-on-survived] [--timeout=<ms>] [--mcp] [--force] [--port=<n>] [--host=<addr>] [-o <dir>] <file...|code...|dir> [-- app-args...]`;
+const RUN_CACHE_VERSION = "triad-run-v4";
 const RUN_CACHE_MAX_ENTRIES = 64;
 let runTmpSeq = 0;
 
@@ -555,8 +556,34 @@ const JS_TS_SCAN_EXTS = new Set([".ts", ".mts", ".cts", ".js", ".mjs", ".cjs"]);
 
 const MODULE_SPEC_RE =
   /(?:^|[^\w$])(?:(?:import|export)\b[^"'`;=]*?\bfrom\s*|import\s+)["']([^"'`]+)["']|\bimport\s*\(\s*["']([^"'`]+)["']\s*\)/g;
+const REF_PATH_RE = /\/\/\/\s*<reference\s+path=["']([^"']+)["']\s*\/>/g;
 const C_DECL_MOD_RE = /\bdeclare\s+module\s+["'](c:[^"'\s]+)["']/g;
 const C_SPEC_RE = /^c:([^:]+):(.+)$/;
+
+function parseRunCSpec(spec: string, localDir?: string): CFfiSpecFingerprintInput | undefined {
+  const m = C_SPEC_RE.exec(spec);
+  if (!m) return undefined;
+  const pkg = m[1]!;
+  const afterPkg = m[2]!;
+  if (pkg !== "local") {
+    return { kind: "pkg", pkg, header: afterPkg };
+  }
+  const parts = afterPkg.split(":");
+  if (parts.length < 1 || parts.length > 3 || !parts[0]) return undefined;
+  const header = parts[0];
+  const source = parts[1] !== undefined && parts[1].length > 0 ? parts[1] : undefined;
+  const rawPkgs = parts[2];
+  if (parts.length === 3 && (!rawPkgs || rawPkgs.length === 0)) return undefined;
+  const pkgs = rawPkgs !== undefined ? rawPkgs.split(",") : [];
+  return {
+    kind: "local",
+    pkg: "local",
+    header,
+    ...(source !== undefined ? { source } : {}),
+    ...(pkgs.length > 0 ? { pkgs } : {}),
+    ...(localDir !== undefined ? { localDir } : {}),
+  };
+}
 
 function findNearestTsconfigPath(startDir: string, rp: (p: string) => string): string | undefined {
   let cur = rp(startDir);
@@ -610,11 +637,12 @@ function resolveLocalRunSpecifier(
 
 async function computeRunCacheKey(params: {
   readonly absEntry: string;
+  readonly target: "node" | "native";
   readonly backend: BuildBackend;
   readonly release: boolean;
   readonly strict: boolean;
 }): Promise<string> {
-  const { absEntry, backend, release, strict } = params;
+  const { absEntry, target, backend, release, strict } = params;
   const {
     resolveExternalPackageEntry,
     resolveTriadCoreEntry,
@@ -634,12 +662,16 @@ async function computeRunCacheKey(params: {
 
   const fileContents = new Map<string, Buffer | null>();
   const scannedCDeclDirs = new Set<string>();
-  const cSpecMap = new Map<string, { readonly pkg: string; readonly header: string }>();
+  const cSpecMap = new Map<string, CFfiSpecFingerprintInput>();
   const queue: { readonly realPath: string; readonly scanCDecls: boolean }[] = [];
 
-  const addCSpec = (spec: string): void => {
-    const m = C_SPEC_RE.exec(spec);
-    if (m) cSpecMap.set(spec, { pkg: m[1]!, header: m[2]! });
+  const addCSpec = (spec: string, localDir?: string): void => {
+    const parsed = parseRunCSpec(spec, localDir);
+    if (!parsed) return;
+    const prev = cSpecMap.get(spec);
+    if (!prev || (localDir !== undefined && prev.localDir === undefined)) {
+      cSpecMap.set(spec, parsed);
+    }
   };
 
   const scanDirCDecls = (dir: string): void => {
@@ -669,10 +701,11 @@ async function computeRunCacheKey(params: {
     fileContents.set(real, buf);
     if (buf !== null && real.toLowerCase().endsWith(".c.d.ts")) {
       const declText = buf.toString("utf8");
+      const declDir = dirname(real);
       C_DECL_MOD_RE.lastIndex = 0;
       let dm: RegExpExecArray | null;
       while ((dm = C_DECL_MOD_RE.exec(declText)) !== null) {
-        if (dm[1]) addCSpec(dm[1]);
+        if (dm[1]) addCSpec(dm[1], declDir);
       }
     }
     if (buf !== null && scanImports && JS_TS_SCAN_EXTS.has(extname(real).toLowerCase())) {
@@ -763,23 +796,35 @@ async function computeRunCacheKey(params: {
         addCSpec(spec);
       }
     }
+    REF_PATH_RE.lastIndex = 0;
+    let rm: RegExpExecArray | null;
+    while ((rm = REF_PATH_RE.exec(text)) !== null) {
+      const refPath = rm[1];
+      if (!refPath) continue;
+      const resolvedRef = resolve(curDir, refPath);
+      if (isExistingFile(resolvedRef)) {
+        addFile(resolvedRef, false, false);
+      }
+    }
   }
 
   const hash = createHash("sha256");
   hash.update(`${RUN_CACHE_VERSION}\0${process.platform}\0${process.arch}\0${process.version}\0`);
-  hash.update(`${backend}\0${release ? "1" : "0"}\0${strict ? "1" : "0"}\0${entryReal}\0`);
+  hash.update(`${target}\0${backend}\0${release ? "1" : "0"}\0${strict ? "1" : "0"}\0${entryReal}\0`);
 
   const envVars =
-    backend === "c"
-      ? [
-          "CC",
-          "TRIAD_NODE_INCLUDE_DIR",
-          "TRIAD_DLLTOOL",
-          "PKG_CONFIG_PATH",
-          "PKG_CONFIG_LIBDIR",
-          "PKG_CONFIG_SYSROOT_DIR",
-        ]
-      : ["TRIAD_WASM_CC", "TRIAD_WASM_LD"];
+    target === "native"
+      ? ["CC", "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "PKG_CONFIG_SYSROOT_DIR"]
+      : backend === "c"
+        ? [
+            "CC",
+            "TRIAD_NODE_INCLUDE_DIR",
+            "TRIAD_DLLTOOL",
+            "PKG_CONFIG_PATH",
+            "PKG_CONFIG_LIBDIR",
+            "PKG_CONFIG_SYSROOT_DIR",
+          ]
+        : ["TRIAD_WASM_CC", "TRIAD_WASM_LD"];
   for (const name of envVars) {
     hash.update(`E:${name}=${process.env[name] ?? ""}\0`);
   }
@@ -803,21 +848,33 @@ async function computeRunCacheKey(params: {
 }
 
 const RUN_CACHE_MANIFEST = ".triad-run-cache.json";
+const NATIVE_APP_BIN_NAME = process.platform === "win32" ? "app.exe" : "app";
 
-function isValidRunCacheDir(cacheDir: string, backend: BuildBackend): boolean {
+function isValidRunCacheDir(
+  cacheDir: string,
+  target: "node" | "native",
+  backend: BuildBackend,
+): boolean {
   const manifestPath = join(cacheDir, RUN_CACHE_MANIFEST);
   if (!existsSync(manifestPath)) return false;
   try {
     const parsed = JSON.parse(readFileSync(manifestPath, "utf8")) as {
       version?: unknown;
+      target?: unknown;
       backend?: unknown;
       outputs?: unknown;
     };
-    if (parsed.version !== 1 || parsed.backend !== backend || !Array.isArray(parsed.outputs)) {
+    if (
+      parsed.version !== 1 ||
+      parsed.target !== target ||
+      parsed.backend !== backend ||
+      !Array.isArray(parsed.outputs)
+    ) {
       return false;
     }
     const outputs = parsed.outputs.filter((x): x is string => typeof x === "string");
-    if (!outputs.includes("app.js")) return false;
+    const expectedEntry = target === "native" ? NATIVE_APP_BIN_NAME : "app.js";
+    if (!outputs.includes(expectedEntry)) return false;
     return outputs.every((name) => {
       const p = join(cacheDir, name);
       return existsSync(p) && statSync(p).isFile();
@@ -827,9 +884,9 @@ function isValidRunCacheDir(cacheDir: string, backend: BuildBackend): boolean {
   }
 }
 
-async function execNodeApp(params: {
-  readonly appJsPath: string;
-  readonly appArgs: readonly string[];
+async function execProcessApp(params: {
+  readonly command: string;
+  readonly args: readonly string[];
   readonly captureOutput: boolean;
   readonly timeoutMs?: number;
 }): Promise<{
@@ -838,9 +895,9 @@ async function execNodeApp(params: {
   readonly stderr: string;
   readonly timedOut: boolean;
 }> {
-  const { appJsPath, appArgs, captureOutput, timeoutMs } = params;
+  const { command, args, captureOutput, timeoutMs } = params;
   return await new Promise((resolveRun, rejectRun) => {
-    const child = spawn(process.execPath, [appJsPath, ...appArgs], {
+    const child = spawn(command, args, {
       stdio: captureOutput ? ["ignore", "pipe", "pipe"] : "inherit",
     });
     const outChunks: Buffer[] = [];
@@ -1126,8 +1183,8 @@ export async function main(
     if (filter === "") {
       throw new CliError(`test: --filter requires a non-empty pattern\n${USAGE}`);
     }
-    if (rawTarget !== undefined && cmd !== "build") {
-      throw new CliError(`${cmd}: --target is only supported for build\n${USAGE}`);
+    if (rawTarget !== undefined && cmd !== "build" && cmd !== "run") {
+      throw new CliError(`${cmd}: --target is only supported for build and run\n${USAGE}`);
     }
     if (rawMode !== undefined && cmd !== "build") {
       throw new CliError(`${cmd}: --mode is only supported for build\n${USAGE}`);
@@ -1168,12 +1225,14 @@ export async function main(
     let buildMode: BuildMode = "lib";
     if (cmd === "build") {
       if (rawTarget === undefined) {
-        throw new CliError(`build: --target=node|browser is required\n${USAGE}`);
+        throw new CliError(`build: --target=node|browser|native is required\n${USAGE}`);
       }
-      if (rawTarget === "node" || rawTarget === "browser") {
+      if (rawTarget === "node" || rawTarget === "browser" || rawTarget === "native") {
         buildTarget = rawTarget;
       } else {
-        throw new CliError(`build: invalid --target '${rawTarget}' (expected 'node' or 'browser')\n${USAGE}`);
+        throw new CliError(
+          `build: invalid --target '${rawTarget}' (expected 'node', 'browser', or 'native')\n${USAGE}`,
+        );
       }
       if (rawBackend !== undefined) {
         if (rawBackend === "c" || rawBackend === "wasm") {
@@ -1188,19 +1247,38 @@ export async function main(
         } else {
           throw new CliError(`build: unsupported --mode '${rawMode}' (expected 'lib' or 'app')\n${USAGE}`);
         }
+      } else if (buildTarget === "native") {
+        buildMode = "app";
+      }
+      if (buildTarget === "native" && buildBackend === "wasm") {
+        throw new CliError(`build: --target=native only supports --backend=c\n${USAGE}`);
+      }
+      if (buildTarget === "native" && buildMode !== "app") {
+        throw new CliError(`build: --target=native only supports --mode=app\n${USAGE}`);
       }
       if (targets.length !== 1) {
         throw new CliError(`build: expected exactly 1 entry '.ts' file\n${USAGE}`);
       }
     }
+    let runTarget: "node" | "native" = "node";
     let runBackend: BuildBackend = "c";
     if (cmd === "run") {
+      if (rawTarget !== undefined) {
+        if (rawTarget === "node" || rawTarget === "native") {
+          runTarget = rawTarget;
+        } else {
+          throw new CliError(`run: invalid --target '${rawTarget}' (expected 'node' or 'native')\n${USAGE}`);
+        }
+      }
       if (rawBackend !== undefined) {
         if (rawBackend === "c" || rawBackend === "wasm") {
           runBackend = rawBackend;
         } else {
           throw new CliError(`run: invalid --backend '${rawBackend}' (expected 'c' or 'wasm')\n${USAGE}`);
         }
+      }
+      if (runTarget === "native" && runBackend === "wasm") {
+        throw new CliError(`run: --target=native only supports --backend=c\n${USAGE}`);
       }
       if (targets.length !== 1) {
         throw new CliError(`run: expected exactly 1 entry '.ts' file\n${USAGE}`);
@@ -1304,6 +1382,7 @@ export async function main(
       const absEntry = resolve(entry);
       const cacheKey = await computeRunCacheKey({
         absEntry,
+        target: runTarget,
         backend: runBackend,
         release,
         strict,
@@ -1320,7 +1399,7 @@ export async function main(
       const cacheDir = join(runCacheRoot, cacheKey);
       let stageOutDir: string | undefined;
       try {
-        const cacheHit = !noCache && !ephemeralRoot && isValidRunCacheDir(cacheDir, runBackend);
+        const cacheHit = !noCache && !ephemeralRoot && isValidRunCacheDir(cacheDir, runTarget, runBackend);
         if (cacheHit) {
           touchCacheEntry(cacheDir);
         } else {
@@ -1334,7 +1413,7 @@ export async function main(
           const built = await buildProject({
             entryFile: entry,
             outDir: builtStageDir,
-            target: "node",
+            target: runTarget,
             backend: runBackend,
             mode: "app",
             ...(release ? { release: true } : {}),
@@ -1353,6 +1432,7 @@ export async function main(
             join(builtStageDir, RUN_CACHE_MANIFEST),
             JSON.stringify({
               version: 1,
+              target: runTarget,
               backend: runBackend,
               outputs: built.outputs.map((p) => basename(p)),
             }),
@@ -1373,7 +1453,7 @@ export async function main(
             renameSync(builtStageDir, cacheDir);
             stageOutDir = undefined;
           } catch {
-            if (!isValidRunCacheDir(cacheDir, runBackend)) {
+            if (!isValidRunCacheDir(cacheDir, runTarget, runBackend)) {
               rmSync(cacheDir, { recursive: true, force: true });
               renameSync(builtStageDir, cacheDir);
               stageOutDir = undefined;
@@ -1391,9 +1471,9 @@ export async function main(
           }
         }
 
-        const runRes = await execNodeApp({
-          appJsPath: join(cacheDir, "app.js"),
-          appArgs,
+        const runRes = await execProcessApp({
+          command: runTarget === "native" ? join(cacheDir, NATIVE_APP_BIN_NAME) : process.execPath,
+          args: runTarget === "native" ? appArgs : [join(cacheDir, "app.js"), ...appArgs],
           captureOutput: json,
           ...(timeoutMs !== undefined ? { timeoutMs } : {}),
         });

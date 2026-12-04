@@ -104,6 +104,11 @@ export function wrapMul(_a: number | bigint, _b: number | bigint): number | bigi
   throw new Error("wrapMul is a strict/rt-only native primitive compiled to C/Wasm");
 }
 
+/** `[strict/rt]` Compile-time UTF-8 read-only byte slice literal (`Slice<u8>` in static rodata, zero allocation). Pass directly as `Ref<Slice<u8>>` or method receiver. */
+export function bytes(_text: string): Slice<u8> {
+  throw new Error("bytes is a strict/rt-only compile-time UTF-8 literal primitive");
+}
+
 // shortcut: string-keyed marker for simple tsgo IPC inspection in v0 spike; upgrade to unique symbol if namespace collision becomes a concern.
 /** Marker for explicit authority; must be passed as a parameter. Forbidden in `"use rt"` (`E4006`), at module top level (`E5002`), and cannot be forged (`E5003`). */
 export interface Capability {
@@ -383,6 +388,15 @@ export const Ptr = {
   },
   sizeOf<T>(): usize {
     throw new Error("Ptr.sizeOf is an unsafe native primitive compiled to C");
+  },
+  cstr(_text: string): ConstPtr<u8> {
+    throw new Error("Ptr.cstr is an unsafe native primitive compiled to C");
+  },
+  ofSlice<T>(_slice: Mut<Slice<T>>): Ptr<T> {
+    throw new Error("Ptr.ofSlice is an unsafe native primitive compiled to C");
+  },
+  ofConstSlice<T>(_slice: Ref<Slice<T>>): ConstPtr<T> {
+    throw new Error("Ptr.ofConstSlice is an unsafe native primitive compiled to C");
   },
 };
 

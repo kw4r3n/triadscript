@@ -208,7 +208,7 @@ export const MCP_TOOLS = [
   {
     name: "triad_build",
     description:
-      "Compile a disk .ts entry file into a deployable Node or Browser library bundle (optionally with release SMT check elimination).",
+      "Compile a disk .ts entry file into a Node/Browser library bundle or a standalone native executable (optionally with release SMT check elimination).",
     inputSchema: {
       type: "object",
       properties: {
@@ -216,14 +216,14 @@ export const MCP_TOOLS = [
         outDir: { type: "string", minLength: 1, description: "Output directory path (default: 'dist')." },
         target: {
           type: "string",
-          enum: ["node", "browser"],
+          enum: ["node", "browser", "native"],
           default: "node",
-          description: "Target runtime ('node' or 'browser', default: 'node').",
+          description: "Target runtime ('node', 'browser', or 'native', default: 'node').",
         },
         backend: {
           type: "string",
           enum: ["c", "wasm"],
-          description: "Native/Wasm backend ('c' or 'wasm' for node; 'wasm' for browser).",
+          description: "Native/Wasm backend ('c' or 'wasm' for node; 'wasm' for browser; 'c' for native).",
         },
         release: {
           type: "boolean",
@@ -721,7 +721,7 @@ async function handleWorker(
       outDir,
       target: req.target,
       ...(req.backend !== undefined ? { backend: req.backend } : {}),
-      mode: "lib",
+      mode: req.target === "native" ? "app" : "lib",
       ...(req.release ? { release: true } : {}),
       ...(req.strict ? { strict: true } : {}),
       ...(req.noCache ? { proveCache: false } : {}),
@@ -1234,13 +1234,19 @@ export async function serveMcp(opts: McpOptions = {}): Promise<number> {
       );
     }
 
+    const buildTarget = (args.target as BuildTarget | undefined) ?? "node";
+    const buildBackend = args.backend as BuildBackend | undefined;
+    if (buildTarget === "native" && buildBackend === "wasm") {
+      return okTool({ ok: false, error: "triad_build: target 'native' only supports backend 'c'" }, true);
+    }
+
     return await worker.run(
       {
         op: "build",
         file,
         ...(args.outDir !== undefined ? { outDir: args.outDir as string } : {}),
-        target: (args.target as BuildTarget | undefined) ?? "node",
-        ...(args.backend !== undefined ? { backend: args.backend as BuildBackend } : {}),
+        target: buildTarget,
+        ...(buildBackend !== undefined ? { backend: buildBackend } : {}),
         ...(args.release ? { release: true } : {}),
         ...(args.strict ? { strict: true } : {}),
         ...(args.noCache ? { noCache: true } : {}),

@@ -32,6 +32,7 @@ import { lowerCheckedProgramToIr } from "./ir-lower.ts";
 import {
   NativeBuildError,
   buildNativeAddon,
+  collectIrNativeBuildOptions,
   type BuildNativeOptions,
 } from "./native.ts";
 import { checkFilesWithStrict } from "./overlay.ts";
@@ -1085,12 +1086,10 @@ export async function runTestFiles(
           ir,
           forAllNativeTypes.length > 0 ? { extraNativeTypes: forAllNativeTypes } : undefined,
         );
-        const irPkgs = [...new Set((ir.cSpecs ?? []).map((s) => s.pkg))];
-        const mergedPkgs = [...new Set([...(opts?.nativeOptions?.cPackages ?? []), ...irPkgs])];
+        const nativeOpts = collectIrNativeBuildOptions(ir, opts?.nativeOptions);
         const built = buildNativeAddon(cSource, {
-          ...opts?.nativeOptions,
-          optimize: opts?.nativeOptions?.optimize ?? "O1",
-          ...(mergedPkgs.length > 0 ? { cPackages: mergedPkgs } : {}),
+          ...nativeOpts,
+          optimize: nativeOpts.optimize ?? "O1",
         });
         const nativePath = join(cDir, "__triad_native.mjs");
         writeFileSync(

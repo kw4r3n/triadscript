@@ -164,6 +164,7 @@ export interface StrictCheckResult {
 }
 
 export const STRICT_ONLY_ARITH_FNS = new Set(["divTrunc", "rem", "wrapAdd", "wrapSub", "wrapMul"]);
+export const STRICT_ONLY_VALUE_FNS = new Set(["bytes"]);
 export const STRICT_ONLY_FFI_FNS = new Set(["cfn", "cCallRt"]);
 export const RESERVED_OWNED_STRUCT_PROPS = new Set(["dispose", "toString", "constructor", "__proto__"]);
 export const STRICT_ONLY_CTORS = new Map<string, ReadonlySet<string>>([
@@ -172,7 +173,7 @@ export const STRICT_ONLY_CTORS = new Map<string, ReadonlySet<string>>([
   ["Arena", new Set(["create"])],
   ["Ring", new Set(["create"])],
   ["OwnedStruct", new Set(["create"])],
-  ["Ptr", new Set(["box", "null", "sizeOf"])],
+  ["Ptr", new Set(["box", "null", "sizeOf", "cstr", "ofSlice", "ofConstSlice"])],
   ["CHandle", new Set(["create"])],
 ]);
 

@@ -801,6 +801,9 @@ export function emitIrExpr(h: FnExprEmitHost, e: IrExpr, out: string[], indent: 
         h.emitExpr(e.target, out, indent);
         return h.reg.cZeroInit(e.ty);
       }
+      if (e.prop === "length" && e.target.k === "bytesLit") {
+        return `((uint32_t)${Buffer.byteLength(e.target.text, "utf8")}u)`;
+      }
       if (e.prop === "length" && e.target.k === "var" && h.restrictSliceParams.has(e.target.slot)) {
         return `__rsl_${e.target.slot}`;
       }
@@ -1146,6 +1149,31 @@ export function emitIrExpr(h: FnExprEmitHost, e: IrExpr, out: string[], indent: 
         "#endif",
       );
       return tV;
+    }
+
+    case "bytesLit": {
+      const byteLen = Buffer.byteLength(e.text, "utf8");
+      const slTy = h.reg.cValType(e.ty);
+      if (byteLen === 0) {
+        return `((${slTy}){ NULL, 0u })`;
+      }
+      return `((${slTy}){ (uint8_t *)(const void *)(const char *)${cStringLiteral(e.text)}, ${byteLen}u })`;
+    }
+
+    case "ptrCstr":
+      return `((const uint8_t *)(const char *)${cStringLiteral(e.text)})`;
+
+    case "ptrOfSlice": {
+      if (e.target.ty.k === "never") {
+        h.emitExpr(e.target, out, indent);
+        return "NULL";
+      }
+      const s = h.emitSliceArg(e.target, e.isVec, out, indent);
+      const u = unwrapBorrow(e.target.ty);
+      const slTy = u.k === "vec" ? sliceT(u.elem) : u;
+      const tS = h.tmp("psl");
+      out.push(`${indent}${h.reg.cValType(slTy)} ${tS} = ${s};`);
+      return `((${h.reg.cValType(e.ty)})(${tS}.data))`;
     }
 
     case "cHandleCreate": {
