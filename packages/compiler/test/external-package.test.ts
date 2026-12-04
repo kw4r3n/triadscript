@@ -276,6 +276,17 @@ describe("external npm/GitHub Packages consumption via packed tarballs", () => {
 
     const stdPkg = readPackedPackageJson(stdTgz);
     expect((stdPkg.exports as Record<string, { import?: string }>)["./detmath"]?.import).toBe("./src/detmath.ts");
+    expect((stdPkg.exports as Record<string, { import?: string }>)["./native"]?.import).toBe("./src/native.ts");
+    const stdEntries = new Set(
+      execFileSync("tar", ["-tf", stdTgz], { encoding: "utf8" })
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    );
+    expect(stdEntries.has("package/src/native.ts")).toBe(true);
+    expect(stdEntries.has("package/src/native_shim.c.d.ts")).toBe(true);
+    expect(stdEntries.has("package/src/native_shim.h")).toBe(true);
+    expect(stdEntries.has("package/src/native_shim.c")).toBe(true);
 
     extDir = realpathSync(mkdtempSync(join(tmpdir(), "triad-ext-pnpm-")));
     const overrideLines = [...tgzByPkg.entries()]

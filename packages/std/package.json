@@ -12,7 +12,11 @@
   },
   "files": [
     "dist",
-    "src/detmath.ts"
+    "src/detmath.ts",
+    "src/native.ts",
+    "src/native_shim.c.d.ts",
+    "src/native_shim.h",
+    "src/native_shim.c"
   ],
   "dependencies": {
     "@kw4r3n/triad-core": "workspace:*"
@@ -32,6 +36,11 @@
       "types": "./src/detmath.ts",
       "import": "./src/detmath.ts",
       "default": "./src/detmath.ts"
+    },
+    "./native": {
+      "types": "./src/native.ts",
+      "import": "./src/native.ts",
+      "default": "./src/native.ts"
     }
   },
   "publishConfig": {
@@ -56,6 +65,11 @@
         "types": "./src/detmath.ts",
         "import": "./src/detmath.ts",
         "default": "./src/detmath.ts"
+      },
+      "./native": {
+        "types": "./src/native.ts",
+        "import": "./src/native.ts",
+        "default": "./src/native.ts"
       }
     }
   }

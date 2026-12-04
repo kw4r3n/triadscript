@@ -146,6 +146,7 @@ TriadScript uses **`.ts` files everywhere** (only C FFI ambient declarations use
   - `@kw4r3n/triad-std/node`: `createNodeStd(host)`, `createNodeFs`, `createNodeProc`, `createNodeClock`, `createNodeRandom`, `createNodeLog`, `createNodeHttpClient`, `createNodeNet`.
   - `@kw4r3n/triad-std/browser`: `createBrowserStd(host)`, `createBrowserClock`, `createBrowserRandom`, `createBrowserLog`, `createBrowserHttpClient`.
   - `@kw4r3n/triad-std/detmath`: `sin`, `cos`, `tan`, `atan`, `atan2`, `exp`, `log`, `log10`, `pow`, `tanh` (`"use rt"`).
+  - `@kw4r3n/triad-std/native`: standalone native (`--target=native`, C backend) OS utilities & `"use rt"` byte/CLI helpers (`readFile`, `writeFile`, `writeFileAtomic`, `fileExists`, `isDirectory`, `mkdirAll`, `removeFile`, `getEnv`, `getCwd`, `writeStdout`, `writeStderr`, `flushStdout`, `flushStderr`, `monotonicNowNs`, `monotonicNowMs`, `wallTimeMs`, `sleepMs`, `runCommand`, `spawnDetached`, `argsCount`, `argRange`, `bytesEqual`, `bytesStartsWith`, `joinPath`, `pushNulArg`).
   - `@kw4r3n/triad-audio` / `/web` / `/sdl`: `Audio`, `AudioStream`, `FakeAudio`, `createWebAudio`, `createSdlAudio`.
   - `@kw4r3n/triad-display` / `/web` / `/sdl`: `Display`, `DisplaySurface`, `FakeDisplay`, `createWebDisplay`, `createSdlDisplay`.
 
