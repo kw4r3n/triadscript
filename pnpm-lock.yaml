@@ -247,7 +247,11 @@ importers:
         specifier: workspace:*
         version: link:../std
 
-  packages/sdl: {}
+  packages/sdl:
+    dependencies:
+      '@kw4r3n/triad-core':
+        specifier: workspace:*
+        version: link:../core
 
   packages/std:
     dependencies:

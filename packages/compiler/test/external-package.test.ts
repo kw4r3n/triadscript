@@ -261,9 +261,11 @@ describe("external npm/GitHub Packages consumption via packed tarballs", () => {
   test("packed tarballs promote dist exports/bin and work end-to-end with pnpm", async () => {
     const coreTgz = tgzByPkg.get("@kw4r3n/triad-core")!;
     const stdTgz = tgzByPkg.get("@kw4r3n/triad-std")!;
+    const sdlTgz = tgzByPkg.get("@kw4r3n/triad-sdl")!;
     const compilerTgz = tgzByPkg.get("@kw4r3n/triad-compiler")!;
     expect(existsSync(coreTgz)).toBe(true);
     expect(existsSync(stdTgz)).toBe(true);
+    expect(existsSync(sdlTgz)).toBe(true);
     expect(existsSync(compilerTgz)).toBe(true);
 
     const compilerPkg = readPackedPackageJson(compilerTgz);
@@ -287,6 +289,19 @@ describe("external npm/GitHub Packages consumption via packed tarballs", () => {
     expect(stdEntries.has("package/src/native_shim.c.d.ts")).toBe(true);
     expect(stdEntries.has("package/src/native_shim.h")).toBe(true);
     expect(stdEntries.has("package/src/native_shim.c")).toBe(true);
+
+    const sdlPkg = readPackedPackageJson(sdlTgz);
+    expect((sdlPkg.exports as Record<string, { import?: string }>)["./native"]?.import).toBe("./src/native.ts");
+    const sdlEntries = new Set(
+      execFileSync("tar", ["-tf", sdlTgz], { encoding: "utf8" })
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    );
+    expect(sdlEntries.has("package/src/native.ts")).toBe(true);
+    expect(sdlEntries.has("package/src/sdl_native_shim.c.d.ts")).toBe(true);
+    expect(sdlEntries.has("package/src/sdl_native_shim.h")).toBe(true);
+    expect(sdlEntries.has("package/src/sdl_native_shim.c")).toBe(true);
 
     extDir = realpathSync(mkdtempSync(join(tmpdir(), "triad-ext-pnpm-")));
     const overrideLines = [...tgzByPkg.entries()]

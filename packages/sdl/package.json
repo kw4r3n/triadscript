@@ -11,13 +11,25 @@
     "directory": "packages/sdl"
   },
   "files": [
-    "dist"
+    "dist",
+    "src/native.ts",
+    "src/sdl_native_shim.c.d.ts",
+    "src/sdl_native_shim.h",
+    "src/sdl_native_shim.c"
   ],
+  "dependencies": {
+    "@kw4r3n/triad-core": "workspace:*"
+  },
   "exports": {
     ".": {
       "types": "./src/index.d.ts",
       "import": "./src/index.ts",
       "default": "./src/index.ts"
+    },
+    "./native": {
+      "types": "./src/native.ts",
+      "import": "./src/native.ts",
+      "default": "./src/native.ts"
     }
   },
   "publishConfig": {
@@ -27,6 +39,11 @@
         "types": "./dist/index.d.ts",
         "import": "./dist/index.js",
         "default": "./dist/index.js"
+      },
+      "./native": {
+        "types": "./src/native.ts",
+        "import": "./src/native.ts",
+        "default": "./src/native.ts"
       }
     }
   }
