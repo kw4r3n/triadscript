@@ -160,6 +160,17 @@ int32_t ts_sdl_fill_rect(
     uint8_t g,
     uint8_t b,
     uint8_t a);
+int32_t ts_sdl_fill_rounded_rect(
+    TS_SdlWindow *win,
+    float x,
+    float y,
+    float w,
+    float h,
+    float radius,
+    uint8_t r,
+    uint8_t g,
+    uint8_t b,
+    uint8_t a);
 int32_t ts_sdl_stroke_rect(
     TS_SdlWindow *win,
     float x,

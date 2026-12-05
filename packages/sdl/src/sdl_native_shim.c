@@ -708,6 +708,108 @@ int32_t ts_sdl_fill_rect(
   return SDL_RenderFillRect(win->renderer, &rect) ? TS_SDL_OK : TS_SDL_ERR_RENDERER;
 }
 
+int32_t ts_sdl_fill_rounded_rect(
+    TS_SdlWindow *win,
+    float x,
+    float y,
+    float w,
+    float h,
+    float radius,
+    uint8_t r,
+    uint8_t g,
+    uint8_t b,
+    uint8_t a) {
+  if (!win || !win->renderer) return TS_SDL_ERR_INVALID_ARG;
+  if (w <= 0.0f || h <= 0.0f || a == 0u) return TS_SDL_OK;
+
+  float half_w = w * 0.5f;
+  float half_h = h * 0.5f;
+  float max_r = half_w < half_h ? half_w : half_h;
+  float rad = radius;
+  if (rad < 0.0f) rad = 0.0f;
+  if (rad > max_r) rad = max_r;
+
+  SDL_BlendMode prev = SDL_BLENDMODE_NONE;
+  SDL_GetRenderDrawBlendMode(win->renderer, &prev);
+
+  if (rad < 1.0f) {
+    bool ok =
+        SDL_SetRenderDrawBlendMode(win->renderer, a == 255u ? SDL_BLENDMODE_NONE : SDL_BLENDMODE_BLEND) &&
+        SDL_SetRenderDrawColor(win->renderer, r, g, b, a);
+    if (ok) {
+      SDL_FRect rc = { x, y, w, h };
+      ok = SDL_RenderFillRect(win->renderer, &rc);
+    }
+    SDL_SetRenderDrawBlendMode(win->renderer, prev);
+    return ok ? TS_SDL_OK : TS_SDL_ERR_RENDERER;
+  }
+
+  float sx = 1.0f, sy = 1.0f;
+  if (!SDL_GetRenderScale(win->renderer, &sx, &sy)) {
+    sx = 1.0f;
+    sy = 1.0f;
+  }
+  float mscale = sx > sy ? sx : sy;
+  if (mscale < 1.0f) mscale = 1.0f;
+  float edge = 0.5f / mscale;
+
+  if (!SDL_SetRenderDrawBlendMode(win->renderer, SDL_BLENDMODE_BLEND)) {
+    return TS_SDL_ERR_RENDERER;
+  }
+
+  SDL_FColor vc = {
+      (float)r / 255.0f,
+      (float)g / 255.0f,
+      (float)b / 255.0f,
+      (float)a / 255.0f,
+  };
+  SDL_FColor vout = vc;
+  vout.a = 0.0f;
+
+  enum { TS_SDL_ROUND_STEPS = 8, TS_SDL_ROUND_COUNT = 4 * (TS_SDL_ROUND_STEPS + 1) };
+  SDL_Vertex verts[TS_SDL_ROUND_COUNT * 2 + 1];
+  int idxs[TS_SDL_ROUND_COUNT * 9];
+  memset(verts, 0, sizeof(verts));
+  verts[0].position.x = x + half_w;
+  verts[0].position.y = y + half_h;
+  verts[0].color = vc;
+
+  const float pi_half = 1.57079632679f;
+  for (int corner = 0; corner < 4; corner++) {
+    float cx = (corner == 0 || corner == 3) ? (x + rad) : (x + w - rad);
+    float cy = (corner < 2) ? (y + rad) : (y + h - rad);
+    for (int step = 0; step <= TS_SDL_ROUND_STEPS; step++) {
+      int at = corner * (TS_SDL_ROUND_STEPS + 1) + step;
+      float angle = ((float)corner + 2.0f + (float)step / (float)TS_SDL_ROUND_STEPS) * pi_half;
+      float ca = SDL_cosf(angle);
+      float sa = SDL_sinf(angle);
+      int inner = 1 + at * 2;
+      int outer = inner + 1;
+      int next = 1 + ((at + 1) % TS_SDL_ROUND_COUNT) * 2;
+      verts[inner].position.x = cx + ca * (rad - edge);
+      verts[inner].position.y = cy + sa * (rad - edge);
+      verts[inner].color = vc;
+      verts[outer].position.x = cx + ca * (rad + edge);
+      verts[outer].position.y = cy + sa * (rad + edge);
+      verts[outer].color = vout;
+      int base = at * 9;
+      idxs[base + 0] = 0;
+      idxs[base + 1] = inner;
+      idxs[base + 2] = next;
+      idxs[base + 3] = inner;
+      idxs[base + 4] = outer;
+      idxs[base + 5] = next;
+      idxs[base + 6] = outer;
+      idxs[base + 7] = next + 1;
+      idxs[base + 8] = next;
+    }
+  }
+  bool ok = SDL_RenderGeometry(
+      win->renderer, NULL, verts, TS_SDL_ROUND_COUNT * 2 + 1, idxs, TS_SDL_ROUND_COUNT * 9);
+  SDL_SetRenderDrawBlendMode(win->renderer, prev);
+  return ok ? TS_SDL_OK : TS_SDL_ERR_RENDERER;
+}
+
 int32_t ts_sdl_stroke_rect(
     TS_SdlWindow *win,
     float x,

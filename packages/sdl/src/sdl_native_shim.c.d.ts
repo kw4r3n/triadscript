@@ -220,6 +220,19 @@ declare module "c:local:sdl_native_shim.h:sdl_native_shim.c:sdl3" {
     b: u8,
     a: u8,
   ): i32;
+  export function ts_sdl_fill_rounded_rect(
+    _ffi: Ffi,
+    win: Ptr<CType<"TS_SdlWindow">>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+  ): i32;
   export function ts_sdl_stroke_rect(
     _ffi: Ffi,
     win: Ptr<CType<"TS_SdlWindow">>,

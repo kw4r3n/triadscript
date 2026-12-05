@@ -195,7 +195,9 @@ import {
   defaultWindowOptions,
   destroyTexture,
   drawLine,
+  drawRoundedPanel,
   fillRect,
+  fillRoundedRect,
   getClipboardText,
   getDisplayScale,
   getWindowPixelSize,
@@ -325,6 +327,12 @@ export function main(alloc: Alloc, ffi: Ffi, _args: Ref<Slice<U8>>): I32 {
   if (clear(ffi, winRes.borrow(), u8(20), u8(24), u8(30), u8(255)).kind === "err") return i32(37);
   if (fillRect(ffi, winRes.borrow(), f32(4), f32(4), f32(40), f32(20), u8(255), u8(120), u8(0), u8(255)).kind === "err") {
     return i32(38);
+  }
+  if (fillRoundedRect(ffi, winRes.borrow(), f32(8), f32(8), f32(60), f32(24), f32(6), u8(40), u8(140), u8(220), u8(255)).kind === "err") {
+    return i32(55);
+  }
+  if (drawRoundedPanel(ffi, winRes.borrow(), f32(12), f32(12), f32(80), f32(32), f32(8), u8(24), u8(28), u8(34), u8(255), u8(70), u8(80), u8(90), u8(255)).kind === "err") {
+    return i32(56);
   }
   if (strokeRect(ffi, winRes.borrow(), f32(2), f32(2), f32(44), f32(24), u8(255), u8(255), u8(255), u8(255)).kind === "err") {
     return i32(39);

@@ -92,6 +92,7 @@ import {
   ts_sdl_destroy_texture,
   ts_sdl_draw_line,
   ts_sdl_fill_rect,
+  ts_sdl_fill_rounded_rect,
   ts_sdl_get_display_scale,
   ts_sdl_get_window_pixel_size,
   ts_sdl_get_window_size,
@@ -726,6 +727,66 @@ export function fillRect(
   "use owned";
   "use unsafe";
   return codeToVoid(ts_sdl_fill_rect(ffi, win.get(), x, y, w, h, r, g, b, a));
+}
+
+/** Fills an anti-aliased rounded rectangle on the current render target. */
+export function fillRoundedRect(
+  ffi: Ffi,
+  win: Mut<SdlWindow>,
+  x: F32,
+  y: F32,
+  w: F32,
+  h: F32,
+  radius: F32,
+  r: U8,
+  g: U8,
+  b: U8,
+  a: U8,
+): Result<void, SdlError> {
+  "use owned";
+  "use unsafe";
+  return codeToVoid(ts_sdl_fill_rounded_rect(ffi, win.get(), x, y, w, h, radius, r, g, b, a));
+}
+
+/** Draws an anti-aliased rounded panel with a 1px outer border and inset background. */
+export function drawRoundedPanel(
+  ffi: Ffi,
+  win: Mut<SdlWindow>,
+  x: F32,
+  y: F32,
+  w: F32,
+  h: F32,
+  radius: F32,
+  bgR: U8,
+  bgG: U8,
+  bgB: U8,
+  bgA: U8,
+  borderR: U8,
+  borderG: U8,
+  borderB: U8,
+  borderA: U8,
+): Result<void, SdlError> {
+  "use owned";
+  if (w <= f32(0) || h <= f32(0)) return Result.ok<void>(undefined);
+  const outer = fillRoundedRect(ffi, win, x, y, w, h, radius, borderR, borderG, borderB, borderA);
+  if (outer.kind === "err") return outer;
+  if (w > f32(2) && h > f32(2)) {
+    const inRad: F32 = radius > f32(1) ? radius - f32(1) : f32(0);
+    return fillRoundedRect(
+      ffi,
+      win,
+      x + f32(1),
+      y + f32(1),
+      w - f32(2),
+      h - f32(2),
+      inRad,
+      bgR,
+      bgG,
+      bgB,
+      bgA,
+    );
+  }
+  return outer;
 }
 
 /** Strokes a rectangle outline on the current render target. */
