@@ -349,6 +349,27 @@ export function checkIrExpr(h: ProverHost, e: IrExpr, p: string, st: SymState): 
       const v = h.checkExpr(e.expr, `${p}.e`, st);
       if (st.terminated) return { smt: "0", exact: false };
       const floatLit = extractExactFloatLit(e.expr, e.from);
+      if (e.saturating) {
+        const toB = INT_BOUNDS[e.to];
+        if (toB && isIntType(e.from)) {
+          if (v.constVal !== undefined) {
+            const c = v.constVal < toB.lo ? toB.lo : v.constVal > toB.hi ? toB.hi : v.constVal;
+            return { smt: smtInt(c), exact: v.exact, havoced: v.havoced, constVal: c };
+          }
+          const loS = smtInt(toB.lo);
+          const hiS = smtInt(toB.hi);
+          return {
+            smt: `(ite (< ${v.smt} ${loS}) ${loS} (ite (> ${v.smt} ${hiS}) ${hiS} ${v.smt}))`,
+            exact: v.exact,
+            havoced: v.havoced,
+          };
+        }
+        if (toB && floatLit?.kind === "int") {
+          const c = floatLit.value < toB.lo ? toB.lo : floatLit.value > toB.hi ? toB.hi : floatLit.value;
+          return { smt: smtInt(c), exact: true, constVal: c };
+        }
+        return { smt: h.freshScalar(e.ty, `sat_${e.to}`), exact: false };
+      }
       if (!e.checked || !isCastFallible(e.from, e.to)) {
         if (isIntType(e.from) && isIntType(e.ty)) return v;
         if (floatLit?.kind === "int" && isIntType(e.ty)) {

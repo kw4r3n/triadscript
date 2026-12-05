@@ -140,6 +140,41 @@ export function convF32(x: number | bigint): number {
   return typeof x === "bigint" ? bigintToF32(x) : Math.fround(x);
 }
 
+/** Saturating numeric conversion to an integer range `[min, max]` represented as `number` (`NaN` -> `0`). */
+export function saturatingInt(x: number | bigint, min: number, max: number): number {
+  if (typeof x === "bigint") {
+    const bMin = BigInt(min);
+    const bMax = BigInt(max);
+    if (x <= bMin) return min;
+    if (x >= bMax) return max;
+    return Number(x);
+  }
+  if (Number.isNaN(x)) return 0;
+  if (x <= min) return min;
+  if (x >= max) return max;
+  const t = Math.trunc(x);
+  return t === 0 ? 0 : t;
+}
+
+/** Saturating numeric conversion to a 64-bit integer range `[min, max]` represented as `bigint` (`NaN` -> `0n`). */
+export function saturatingBigInt(
+  x: number | bigint,
+  min: bigint,
+  max: bigint,
+  minFloat: number,
+  maxExclFloat: number,
+): bigint {
+  if (typeof x === "bigint") {
+    if (x <= min) return min;
+    if (x >= max) return max;
+    return x;
+  }
+  if (Number.isNaN(x)) return 0n;
+  if (x <= minFloat) return min;
+  if (x >= maxExclFloat) return max;
+  return BigInt(Math.trunc(x));
+}
+
 export function makeManagedResource<T>(val: T, runCleanup: (v: T) => void): Resource<T> {
   let active = true;
   const ensureActive = (): T => {

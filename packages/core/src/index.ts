@@ -6,6 +6,8 @@ import {
   convF32,
   createFakeSpawnImpl,
   makeManagedResource,
+  saturatingBigInt,
+  saturatingInt,
 } from "./internal.ts";
 import { trap, type Pos } from "./trap.ts";
 
@@ -68,6 +70,29 @@ export function f64(x: number | bigint): f64 { return typeof x === "bigint" ? Nu
 export function i64(x: number | bigint): i64 { return checkedBigInt("i64", x, -9223372036854775808n, 9223372036854775807n); }
 /** Range-checked conversion to `u64` (`bigint`); traps `T003` when out of range (all layers). */
 export function u64(x: number | bigint): u64 { return checkedBigInt("u64", x, 0n, 18446744073709551615n); }
+
+/** Saturating trap-free conversion to `i8` (`NaN` -> `0`, clamps to `-128..127`, truncates floats toward zero). */
+export function satI8(x: number | bigint): i8 { return saturatingInt(x, -128, 127); }
+/** Saturating trap-free conversion to `i16` (`NaN` -> `0`, clamps to `-32768..32767`, truncates floats toward zero). */
+export function satI16(x: number | bigint): i16 { return saturatingInt(x, -32768, 32767); }
+/** Saturating trap-free conversion to `i32` (`NaN` -> `0`, clamps to `-2147483648..2147483647`, truncates floats toward zero). */
+export function satI32(x: number | bigint): i32 { return saturatingInt(x, -2147483648, 2147483647); }
+/** Saturating trap-free conversion to `u8` (`NaN` -> `0`, clamps to `0..255`, truncates floats toward zero). */
+export function satU8(x: number | bigint): u8 { return saturatingInt(x, 0, 255); }
+/** Saturating trap-free conversion to `u16` (`NaN` -> `0`, clamps to `0..65535`, truncates floats toward zero). */
+export function satU16(x: number | bigint): u16 { return saturatingInt(x, 0, 65535); }
+/** Saturating trap-free conversion to `u32` (`NaN` -> `0`, clamps to `0..4294967295`, truncates floats toward zero). */
+export function satU32(x: number | bigint): u32 { return saturatingInt(x, 0, 4294967295); }
+/** Saturating trap-free conversion to `usize` (`NaN` -> `0`, clamps to `0..4294967295`, truncates floats toward zero). */
+export function satUsize(x: number | bigint): usize { return saturatingInt(x, 0, 4294967295); }
+/** Saturating trap-free conversion to `i64` (`NaN` -> `0n`, clamps to `i64` bounds, truncates floats toward zero). */
+export function satI64(x: number | bigint): i64 {
+  return saturatingBigInt(x, -9223372036854775808n, 9223372036854775807n, -(2 ** 63), 2 ** 63);
+}
+/** Saturating trap-free conversion to `u64` (`NaN` -> `0n`, clamps to `u64` bounds, truncates floats toward zero). */
+export function satU64(x: number | bigint): u64 {
+  return saturatingBigInt(x, 0n, 18446744073709551615n, 0, 2 ** 64);
+}
 
 /** `[strict/rt]` Integer truncating division; required instead of `/` on integers (`E2007`). Traps `T007` on zero divisor, `T001` on `MIN / -1`. */
 export function divTrunc(a: number, b: number): number;

@@ -40,6 +40,7 @@ import {
   F64_T,
   NEVER_T,
   NUM_TYPE_SET,
+  SAT_CAST_TARGETS,
   USIZE_T,
   VOID_T,
   arenaBufT,
@@ -336,8 +337,11 @@ function checkCoreFunctionCall(
     }
     return sliceT(numT("u8"));
   }
-  if (NUM_TYPE_SET.has(coreCalleeName)) {
-    const target = numT(coreCalleeName as NumType);
+  const castTargetName = NUM_TYPE_SET.has(coreCalleeName)
+    ? (coreCalleeName as NumType)
+    : SAT_CAST_TARGETS.get(coreCalleeName);
+  if (castTargetName) {
+    const target = numT(castTargetName);
     const arg = call.arguments[0];
     if (arg) {
       const lit = isSimpleLiteralExpr(arg);

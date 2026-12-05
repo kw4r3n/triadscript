@@ -128,6 +128,7 @@ export type IrExpr =
       readonly to: NumType;
       readonly expr: IrExpr;
       readonly checked: boolean;
+      readonly saturating?: boolean;
       readonly pos: IrPos;
       readonly range?: IrRange;
     }
@@ -591,7 +592,7 @@ function formatIrExpr(e: IrExpr, slots: ReadonlyMap<IrSlotId, IrSlot>): string {
     case "bin":
       return `(${f(e.left)} ${e.op}${e.checked ? "!" : ""} ${f(e.right)})`;
     case "cast":
-      return `${e.to}${e.checked ? "!" : ""}(${f(e.expr)})`;
+      return `${e.saturating ? `sat:${e.to}` : e.to}${e.checked ? "!" : ""}(${f(e.expr)})`;
     case "math":
       return `math.${e.op}(${e.args.map(f).join(", ")})`;
     case "cond":

@@ -42,6 +42,7 @@ import {
   I64_MAX,
   NEVER_T,
   NUM_TYPE_SET,
+  SAT_CAST_TARGETS,
   UNDEF_T,
   VOID_T,
   arenaBufT,
@@ -1130,8 +1131,14 @@ export function evaluateConstExprAst(
       callee.kind === SyntaxKind.Identifier || callee.kind === SyntaxKind.PropertyAccessExpression
         ? env.resolveCoreName(callee)
         : undefined;
-    if (coreName && NUM_TYPE_SET.has(coreName) && ce.arguments.length === 1) {
-      const to = coreName as NumType;
+    const satTarget = coreName ? SAT_CAST_TARGETS.get(coreName) : undefined;
+    const castTarget =
+      coreName && NUM_TYPE_SET.has(coreName)
+        ? (coreName as NumType)
+        : satTarget;
+    if (castTarget && ce.arguments.length === 1) {
+      const to = castTarget;
+      const saturating = satTarget !== undefined;
       const arg = unwrapConstExpr(ce.arguments[0]!);
       const argLit = isSimpleLiteralExpr(arg);
       if (argLit) {
@@ -1171,12 +1178,18 @@ export function evaluateConstExprAst(
             ? numT("u64")
             : numT("i64")
           : F64_T;
-        return { k: "cast", ty: numT(to), to, expr: { k: "lit", ty: srcTy, value: rawVal } };
+        return {
+          k: "cast",
+          ty: numT(to),
+          to,
+          expr: { k: "lit", ty: srcTy, value: rawVal },
+          ...(saturating ? { saturating: true } : {}),
+        };
       }
       const innerVal = evaluateConstExprAst(env, arg, undefined);
       if (innerVal && (innerVal.ty.k === "num" || innerVal.ty.k === "error")) {
         if (innerVal.ty.k === "error") return { k: "lit", ty: ERR_T, value: 0 };
-        return { k: "cast", ty: numT(to), to, expr: innerVal };
+        return { k: "cast", ty: numT(to), to, expr: innerVal, ...(saturating ? { saturating: true } : {}) };
       }
     }
     return undefined;

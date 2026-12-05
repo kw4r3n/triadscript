@@ -79,8 +79,17 @@ export function constValToIrExpr(h: FnLowererHost, v: ModuleConstValue, out: IrS
       return { k: "lit", ty: v.ty, value: v.value };
     case "cast": {
       const inner = constValToIrExpr(h, v.expr, out, usePos);
-      const checked = !(inner.ty.k === "num" && inner.ty.name === v.to);
-      return { k: "cast", ty: v.ty, from: inner.ty, to: v.to, expr: inner, checked, pos: usePos };
+      const checked = v.saturating ? false : !(inner.ty.k === "num" && inner.ty.name === v.to);
+      return {
+        k: "cast",
+        ty: v.ty,
+        from: inner.ty,
+        to: v.to,
+        expr: inner,
+        checked,
+        ...(v.saturating ? { saturating: true } : {}),
+        pos: usePos,
+      };
     }
     case "rec":
       return {

@@ -31,6 +31,7 @@ import {
   FFI_T,
   NEVER_T,
   NUM_TYPE_SET,
+  SAT_CAST_TARGETS,
   USIZE_T,
   VOID_T,
   checkNumericLiteralRange,
@@ -126,11 +127,13 @@ export function lowerIrCallExpr(
       const text = call.arguments[0] ? (getStaticStringLiteral(call.arguments[0]) ?? "") : "";
       return { k: "bytesLit", ty: sliceT(numT("u8")), text };
     }
-    if (NUM_TYPE_SET.has(coreName)) {
-      const to = coreName as NumType;
+    const satTarget = SAT_CAST_TARGETS.get(coreName);
+    if (NUM_TYPE_SET.has(coreName) || satTarget !== undefined) {
+      const to = satTarget ?? (coreName as NumType);
+      const saturating = satTarget !== undefined;
       const arg = call.arguments[0]!;
       const argLit = isSimpleLiteralExpr(arg);
-      if (argLit && !isFloatNum(to) && !(argLit.isBigInt && isBigIntNum(to))) {
+      if (!saturating && argLit && !isFloatNum(to) && !(argLit.isBigInt && isBigIntNum(to))) {
         const rawVal = parseLitValue(argLit.raw, argLit.negated, argLit.isBigInt);
         const inRangeExact =
           (!argLit.isBigInt &&
@@ -170,9 +173,19 @@ export function lowerIrCallExpr(
           ? numT(to)
           : undefined;
       const innerArg = h.lowerExpr(arg, false, litWant, out, deferred);
-      const checked = !(innerArg.ty.k === "num" && innerArg.ty.name === to);
+      const checked = saturating ? false : !(innerArg.ty.k === "num" && innerArg.ty.name === to);
       const castTy = innerArg.ty.k === "never" ? NEVER_T : numT(to);
-      return { k: "cast", ty: castTy, from: innerArg.ty, to, expr: innerArg, checked, pos, range: h.range(call) };
+      return {
+        k: "cast",
+        ty: castTy,
+        from: innerArg.ty,
+        to,
+        expr: innerArg,
+        checked,
+        ...(saturating ? { saturating: true } : {}),
+        pos,
+        range: h.range(call),
+      };
     }
     if (STRICT_ONLY_ARITH_FNS.has(coreName)) {
       const op = coreName as "divTrunc" | "rem" | "wrapAdd" | "wrapSub" | "wrapMul";

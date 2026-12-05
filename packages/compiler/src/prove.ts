@@ -974,7 +974,7 @@ function releaseProveHint(obl: ProveObligation): string {
     case "T002":
       return " (hint: add requires(...)/invariant(...) or an explicit length guard before indexing)";
     case "T003":
-      return " (hint: add requires(...)/invariant(...) bounding the cast input, or convert before entering strict/rt)";
+      return " (hint: add requires(...)/invariant(...) bounding the cast input, use satI32/satU8/... for saturating casts, or convert before entering strict/rt)";
     case "T007":
       return " (hint: add requires(...)/invariant(...) proving the divisor is non-zero)";
     default:

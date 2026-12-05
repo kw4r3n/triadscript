@@ -376,7 +376,13 @@ function intLiteralBigInt(e: IrExpr): bigint | undefined {
           const fl = extractExactFloatLit(e.expr, e.from);
           return fl?.kind === "int" ? fl.value : undefined;
         })();
-    return inner !== undefined && inner >= toB.lo && inner <= toB.hi ? inner : undefined;
+    return inner !== undefined && (e.saturating || (inner >= toB.lo && inner <= toB.hi))
+      ? inner < toB.lo
+        ? toB.lo
+        : inner > toB.hi
+          ? toB.hi
+          : inner
+      : undefined;
   }
   if (e.k !== "lit") return undefined;
   if (typeof e.value === "bigint") return e.value;

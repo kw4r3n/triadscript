@@ -30,6 +30,19 @@ const NUM_TYPES: readonly NumType[] = [
 
 export const NUM_TYPE_SET: ReadonlySet<string> = new Set<string>(NUM_TYPES);
 
+/** Mapping from `@kw4r3n/triad-core` saturating conversion helper name to target integer `NumType`. */
+export const SAT_CAST_TARGETS: ReadonlyMap<string, NumType> = new Map<string, NumType>([
+  ["satI8", "i8"],
+  ["satI16", "i16"],
+  ["satI32", "i32"],
+  ["satI64", "i64"],
+  ["satU8", "u8"],
+  ["satU16", "u16"],
+  ["satU32", "u32"],
+  ["satU64", "u64"],
+  ["satUsize", "usize"],
+]);
+
 export interface StrictField {
   readonly name: string;
   readonly type: StrictType;

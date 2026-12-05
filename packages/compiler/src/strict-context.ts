@@ -188,6 +188,7 @@ export type ModuleConstValue =
       readonly ty: StrictType;
       readonly to: NumType;
       readonly expr: ModuleConstValue;
+      readonly saturating?: boolean;
     }
   | {
       readonly k: "rec";

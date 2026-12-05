@@ -163,7 +163,7 @@ function buildRtTrapHooks(
           }
           return e;
         case "cast":
-          if (e.checked && isCastFallible(e.from, e.to)) add("T003", e.pos, p);
+          if (e.checked && !e.saturating && isCastFallible(e.from, e.to)) add("T003", e.pos, p);
           return e;
         case "ownedStructCreate":
           add("T006", e.pos, p);
@@ -544,6 +544,7 @@ export function applyProvedChecksToIr(
             };
           }
           case "cast": {
+            if (e.saturating) return e;
             const fromIsFloat = e.from.k === "num" && isFloatNum(e.from.name);
             const exactIntFloatLit = fromIsFloat && extractExactFloatLit(e.expr, e.from)?.kind === "int";
             const canDrop =

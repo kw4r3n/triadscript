@@ -46,6 +46,7 @@ import {
   ERR_T,
   F64_T,
   NUM_TYPE_SET,
+  SAT_CAST_TARGETS,
   UNDEF_T,
   canonicalStrictTypeKey,
   containsTParam,
@@ -575,6 +576,8 @@ function inferManagedArgStrictType(
         ? ctx.resolveCoreName(cCallee)
         : undefined;
     if (coreName && NUM_TYPE_SET.has(coreName)) return numT(coreName as NumType);
+    const satTo = coreName ? SAT_CAST_TARGETS.get(coreName) : undefined;
+    if (satTo) return numT(satTo);
     if (cCallee.kind === SyntaxKind.PropertyAccessExpression) {
       const pa = cCallee as ts.PropertyAccessExpression;
       if (pa.name.text === "borrowSlice") {

@@ -709,6 +709,73 @@ export class CTypeRegistry {
       );
     }
     out.push("");
+
+    out.push("/* ---- Saturating trap-free numeric casts ---- */");
+    const satFloatBounds: readonly {
+      readonly name: string;
+      readonly cType: string;
+      readonly signed: boolean;
+      readonly minDouble: string;
+      readonly maxDouble: string;
+      readonly minMacro: string;
+      readonly maxMacro: string;
+      readonly zeroLit: string;
+    }[] = [
+      { name: "i8", cType: "int8_t", signed: true, minDouble: "-128.0", maxDouble: "127.0", minMacro: "INT8_MIN", maxMacro: "INT8_MAX", zeroLit: "0" },
+      { name: "i16", cType: "int16_t", signed: true, minDouble: "-32768.0", maxDouble: "32767.0", minMacro: "INT16_MIN", maxMacro: "INT16_MAX", zeroLit: "0" },
+      { name: "i32", cType: "int32_t", signed: true, minDouble: "-2147483648.0", maxDouble: "2147483647.0", minMacro: "INT32_MIN", maxMacro: "INT32_MAX", zeroLit: "0" },
+      { name: "i64", cType: "int64_t", signed: true, minDouble: "-0x1p63", maxDouble: "0x1p63", minMacro: "INT64_MIN", maxMacro: "INT64_MAX", zeroLit: "0" },
+      { name: "u8", cType: "uint8_t", signed: false, minDouble: "0.0", maxDouble: "255.0", minMacro: "0u", maxMacro: "UINT8_MAX", zeroLit: "0u" },
+      { name: "u16", cType: "uint16_t", signed: false, minDouble: "0.0", maxDouble: "65535.0", minMacro: "0u", maxMacro: "UINT16_MAX", zeroLit: "0u" },
+      { name: "u32", cType: "uint32_t", signed: false, minDouble: "0.0", maxDouble: "4294967295.0", minMacro: "0u", maxMacro: "UINT32_MAX", zeroLit: "0u" },
+      { name: "u64", cType: "uint64_t", signed: false, minDouble: "0.0", maxDouble: "0x1p64", minMacro: "0ULL", maxMacro: "UINT64_MAX", zeroLit: "0ULL" },
+    ];
+    for (const b of satFloatBounds) {
+      if (b.signed) {
+        out.push(
+          `static inline TRIAD_UNUSED ${b.cType} triad_sat_f64_to_${b.name}(double d) {`,
+          `  if (isnan(d)) return ${b.zeroLit};`,
+          `  if (d <= ${b.minDouble}) return ${b.minMacro};`,
+          `  if (d >= ${b.maxDouble}) return ${b.maxMacro};`,
+          `  return (${b.cType})d;`,
+          `}`,
+        );
+      } else {
+        out.push(
+          `static inline TRIAD_UNUSED ${b.cType} triad_sat_f64_to_${b.name}(double d) {`,
+          `  if (isnan(d) || d <= 0.0) return ${b.zeroLit};`,
+          `  if (d >= ${b.maxDouble}) return ${b.maxMacro};`,
+          `  return (${b.cType})d;`,
+          `}`,
+        );
+      }
+    }
+    const satIntMacros: Readonly<Record<string, { readonly minExpr: string; readonly maxExpr: string }>> = {
+      i8: { minExpr: "INT8_MIN", maxExpr: "INT8_MAX" },
+      i16: { minExpr: "INT16_MIN", maxExpr: "INT16_MAX" },
+      i32: { minExpr: "INT32_MIN", maxExpr: "INT32_MAX" },
+      i64: { minExpr: "INT64_MIN", maxExpr: "INT64_MAX" },
+      u8: { minExpr: "0u", maxExpr: "UINT8_MAX" },
+      u16: { minExpr: "0u", maxExpr: "UINT16_MAX" },
+      u32: { minExpr: "0u", maxExpr: "UINT32_MAX" },
+      u64: { minExpr: "0ULL", maxExpr: "UINT64_MAX" },
+    };
+    for (const dst of intTargets) {
+      const dr = intRanges[dst]!;
+      const dm = satIntMacros[dst]!;
+      out.push(
+        `static inline TRIAD_UNUSED ${dr.cType} triad_sat_si64_to_${dst}(int64_t x) {`,
+        ...(dr.min > -9223372036854775808n ? [`  if (x < INT64_C(${dr.min})) return ${dm.minExpr};`] : []),
+        ...(dr.max < 9223372036854775807n ? [`  if (x > INT64_C(${dr.max})) return ${dm.maxExpr};`] : []),
+        `  return (${dr.cType})x;`,
+        `}`,
+        `static inline TRIAD_UNUSED ${dr.cType} triad_sat_ui64_to_${dst}(uint64_t x) {`,
+        ...(dr.max < 18446744073709551615n ? [`  if (x > UINT64_C(${dr.max})) return ${dm.maxExpr};`] : []),
+        `  return (${dr.cType})x;`,
+        `}`,
+      );
+    }
+    out.push("");
     return out.join("\n");
   }
 
@@ -1739,4 +1806,34 @@ export function emitCheckedCastCall(
     expr: `triad_cast_ui64_to_${dst}(ctx, (uint64_t)(${valExpr}), &${outVar}, ${line}, ${col}, __triad_file)`,
     fallible: true,
   };
+}
+
+/** Saturating trap-free numeric cast helper from `from` -> `to`. */
+export function emitSaturatingCastCall(
+  from: NumType,
+  to: NumType,
+  valExpr: string,
+): string {
+  if (from === to || (from === "usize" && to === "u32") || (from === "u32" && to === "usize")) {
+    return valExpr;
+  }
+  const dst = canonicalIntHelperName(to);
+  if (isFloatNum(from)) {
+    return `triad_sat_f64_to_${dst}((double)(${valExpr}))`;
+  }
+  const fromBits = INT_BITS[from];
+  const toBits = INT_BITS[to];
+  const fromSigned = isSignedIntNum(from);
+  const toSigned = isSignedIntNum(to);
+  if (
+    fromBits !== undefined &&
+    toBits !== undefined &&
+    ((fromSigned === toSigned && fromBits <= toBits) || (!fromSigned && toSigned && fromBits < toBits))
+  ) {
+    return `((${cNumType(to)})(${valExpr}))`;
+  }
+  if (fromSigned) {
+    return `triad_sat_si64_to_${dst}((int64_t)(${valExpr}))`;
+  }
+  return `triad_sat_ui64_to_${dst}((uint64_t)(${valExpr}))`;
 }

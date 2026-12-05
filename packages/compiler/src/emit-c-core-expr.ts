@@ -25,6 +25,7 @@ import {
   cStringLiteral,
   canonicalIntHelperName,
   emitCheckedCastCall,
+  emitSaturatingCastCall,
 } from "./emit-c-types.ts";
 import {
   CONTAINER_CREATE_SPECS,
@@ -446,6 +447,9 @@ export function emitIrExpr(h: FnExprEmitHost, e: IrExpr, out: string[], indent: 
         : h.emitExpr(e.expr, out, indent);
       if (e.expr.ty.k === "never") return h.reg.cZeroInit(e.ty);
       const fromNum: NumType = e.from.k === "num" ? e.from.name : e.to;
+      if (e.saturating) {
+        return emitSaturatingCastCall(fromNum, e.to, val);
+      }
       if (!e.checked && (!isFloatNum(fromNum) || extractExactFloatLit(e.expr, e.from)?.kind === "int")) {
         return `((${cNumType(e.to)})(${val}))`;
       }

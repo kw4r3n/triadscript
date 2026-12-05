@@ -80,7 +80,7 @@ TriadScript uses **`.ts` files everywhere** (only C FFI ambient declarations use
 
 ### 4.1 Exact Numeric Types & Arithmetic (`E2003`, `E2007`, `E2008`)
 - **Types**: `i8`, `i16`, `i32`, `u8`, `u16`, `u32`, `usize`, `f32`, `f64` (`number` in TS), and `i64`, `u64` (`bigint` in TS, literals `0n`, `1n`).
-- **No Mixed Arithmetic (`E2003`)**: Binary arithmetic, comparisons, bitwise ops, and equality require exact matching width and signedness. Convert explicitly via range-checked helpers `i32(x)`, `usize(n)`, `f32(x)`, `f64(x)`, `u64(n)`, etc. (invalid/out-of-range traps `T003`).
+- **No Mixed Arithmetic (`E2003`)**: Binary arithmetic, comparisons, bitwise ops, and equality require exact matching width and signedness. Convert explicitly via range-checked helpers `i32(x)`, `usize(n)`, `f32(x)`, `f64(x)`, `u64(n)`, etc. (invalid/out-of-range traps `T003`), or trap-free saturating integer helpers `satI8`..`satUsize` (`NaN` -> `0`, clamps to target bounds, truncates floats toward zero; compose with `Math.round`/`Math.floor`/`Math.ceil` for rounding).
 - **Integer Division (`E2007`)**: `/` is forbidden on integer types; use `divTrunc(a, b)` and `rem(a, b)` (div/rem by 0 traps `T007`). Standard `+`/`-`/`*` check for overflow (`T001`); use `wrapAdd`/`wrapSub`/`wrapMul` when wrapping is intended.
 
 ### 4.2 Native Types, Containers & `u8` Bulk Byte Transfers
