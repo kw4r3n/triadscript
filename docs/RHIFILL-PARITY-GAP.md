@@ -182,13 +182,13 @@ git -C /home/kw4/Work/Projects/Tools/rhifill rev-parse --short HEAD
 - **確認ダイアログの動的タブ数文面、タイトルバーへの一時通知複製、フォーカス枠 3 物理 px 固定、`kreadconfig6` サブプロセス起動.** 現行のペインヘッダ通知と DIP 単位の枠線の方が簡潔で、高 DPI でも一貫します。`kdeglobals` は現行の直接読込に `[KDE]` セクション判定を足すだけでサブプロセス起動を避けられます。
 - **`--smoke-panes`、`--smoke-controls`、`--smoke-prefix`、`--smoke-ime-edge` の 4 分割フラグ.** 現行の `--smoke` 1 本で基本のスモーク確認は足ります。
 
-## 7. `@kw4r3n/triad-sdl/native` で必要な最小追加 API
+## 7. `@kw4r3n/triad-sdl/native` で必要な最小追加 API（TriadScript 側実装済み: `647464e`）
 
-`rhifill` 側の修正に加え、[packages/sdl/src/native.ts](../packages/sdl/src/native.ts) と [packages/sdl/src/sdl_native_shim.c](../packages/sdl/src/sdl_native_shim.c) へは次の最小限の追加が必要です。
+`rhifill` 側の修正に加え、[packages/sdl/src/native.ts](../packages/sdl/src/native.ts) と [packages/sdl/src/sdl_native_shim.c](../packages/sdl/src/sdl_native_shim.c) 側で要求していた以下の最小 API はすべてコミット `647464e` で実装済みです。
 
-- **P0 向け.** `SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE` を `"0"` に設定できるヒントまたは初期化オプション、および `clearComposition`（`SDL_ClearComposition`）。ウィンドウ単位の `transparent` オプション自体は既存 `SdlWindowOptions` に定義済みのため、`rhifill` 側から有効化できます。
-- **P1 向け.** `setWindowMinimumSize`（`SDL_SetWindowMinimumSize`）、`captureMouse`（`SDL_CaptureMouse`）、および `SDL_EVENT_RENDER_DEVICE_RESET` と `SDL_EVENT_RENDER_TARGETS_RESET` のイベント転送。
-- **P2 向け.** 修飾キービットでの左 Alt（`SDL_KMOD_LALT`）と右 Alt（`SDL_KMOD_RALT`）の区別（AltGr 対応が必要な場合のみ）。
+- **P0 向け（実装済み）.** `SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE="0"`（`sdl_native_shim.c` 既定設定）、および `clearComposition`（`SDL_ClearComposition`）。ウィンドウ単位の `transparent` オプション自体は既存 `SdlWindowOptions` に定義済みのため、`rhifill` 側から有効化できます。
+- **P1 向け（実装済み）.** `setWindowMinimumSize`（`SDL_SetWindowMinimumSize`）、`captureMouse`（`SDL_CaptureMouse`）、および `renderDeviceReset` / `renderTargetsReset` イベント転送。
+- **P2 向け（実装済み）.** 修飾キービットでの左 Alt（`SDL_MOD_LALT` / `hasModLAlt`）、右 Alt（`SDL_MOD_RALT` / `hasModRAlt`）、および `SDL_MOD_MODE` / `hasModMode` の区別。
 
 ## 8. 現行 `main` での拡張項目と元から未実装の項目
 

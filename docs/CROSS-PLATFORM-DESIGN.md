@@ -54,7 +54,7 @@ TriadScript の OS 対応は、既存の Linux 向け健全性・非サンドボ
    - `triad_core.h` / `triad_napi.h` / `packages/sdl/src/addon-c.ts` に `SRWLOCK`、`SwitchToThread()`、`GetCurrentThreadStackLimits()`、`NAPI_MODULE_INIT()` による `#ifdef _WIN32` 分岐を実装済み。
 4. **Windows LLP64 ABI とテスト範囲**:
    - Windows 64-bit（LLP64）では `sizeof(long) == 4` となるため、`zlib.h` の `uLong` のような `long` 依存の `*.c.d.ts` は `u32` と `u64` で Linux/macOS（LP64）と ABI が異なる。`sizeof(long) == 8` ガードにより誤って `u64` として通ることを防ぐ。
-   - Windows CI（`msys2/setup-msys2@v2` UCRT64: `clang` / `lld` / `pkgconf` / `SDL3` / `zlib`）で `managed` / `wasm` / ネイティブ `c` / SDL3 / Audio / Display / `synth-pad` / CLI の 31 テストファイルを継続検証する。
+   - Windows CI（`msys2/setup-msys2@v2` UCRT64: `clang` / `lld` / `pkgconf` / `SDL3` / `zlib`）では、POSIX/ASan 専用ファイルのみを `--exclude` で除外する方式で `managed` / `wasm` / ネイティブ `c` / `--target=native`（`std/native` / `sdl/native` 含む）/ SDL3 / Audio / Display / `synth-pad` / CLI を継続検証する。なお、Linux / macOS / Windows の全 3 OS で `--target=native` および `@kw4r3n/triad-std/native` / `@kw4r3n/triad-sdl/native` が動作する。
 
 ### 3.2 Plan C（MSVC `cl.exe` 対応 — 用意するが非推奨）
 将来どうしても MSVC 環境が必要になった場合の設計方針（現状は実装しない）：

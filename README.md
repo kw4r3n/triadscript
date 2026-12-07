@@ -85,7 +85,7 @@ See [bench/workloads/README.md](bench/workloads/README.md) for methodology, hard
 ### Prerequisites
 
 - **Node.js `>= 24`** (compatible with `npm`, `pnpm`, `yarn` using `nodeLinker: node-modules`, or `bun` as package manager; Node.js `>= 24` is still required as the runtime, and Yarn PnP is not supported)
-- **Native C backend & `@kw4r3n/triad-sdl`**: **Linux** with a C compiler (`cc`, e.g., GCC or Clang) and Node-API headers (`node_api.h`)
+- **Native C backend, `--target=native`, & `@kw4r3n/triad-sdl`**: **Linux** (`cc` / GCC or Clang), **macOS** (Apple Clang / Homebrew LLVM), or **Windows** (`clang` + `lld` + `llvm-dlltool` via MSYS2 UCRT64 or llvm-mingw)
 - **Wasm backend**: `clang` (`--target=wasm32`) and `wasm-ld`
 - **Optional native libraries for examples**: `zlib` (`examples/gzlog`), `SDL3` (`examples/synth-pad` desktop)
 
@@ -149,8 +149,8 @@ Run `triad --version` (`-V`) to print the compiler version, or use any of the su
 | `triad init [dir]` | Scaffold `tsconfig.json`, `main.ts`, `package.json`, `.npmrc` | `--mcp`, `--force` |
 | `triad check <files...>` | Run `tsgo` + TriadScript overlay + `strict`/`rt` checks | `--json`, `--fix` |
 | `triad test <files...>` | Run `test(...)` blocks and `t.forAll` property tests | `--backend=c\|wasm\|both`, `--all`, `--filter=<pat>`, `--json` |
-| `triad run <file.ts> [-- args...]` | Compile and execute a `main(host)` application | `-- <app-args...>` |
-| `triad build <file.ts>` | Build a library or app bundle | `--target=node\|browser`, `--mode=lib\|app`, `--release`, `--strict`, `--no-cache`, `-o <dir>` |
+| `triad run <file.ts> [-- args...]` | Compile and execute a Node or standalone native application | `--target=node\|native`, `--backend=c\|wasm`, `--release`, `--strict`, `--no-cache`, `-- <app-args...>` |
+| `triad build <file.ts>` | Build a library, app bundle, or standalone native executable | `--target=node\|browser\|native`, `--mode=lib\|app`, `--backend=c\|wasm`, `--release`, `--strict`, `--no-cache`, `-o <dir>` |
 | `triad preview [dir]` | Serve a browser build with COOP/COEP headers (`SharedArrayBuffer` / `AudioWorklet`) | `--port=<n>`, `--host=<addr>`, `--json` |
 | `triad prove <files...>` | Verify `requires`/`ensures`/`invariant` and trap-freedom via Z3 | `--strict`, `--timeout=<ms>`, `--json` |
 | `triad mutate <files...>` | Run mutation testing on `strict`/`rt` functions | `--all`, `--fail-on-survived`, `--json` |
@@ -162,12 +162,12 @@ Run `triad --version` (`-V`) to print the compiler version, or use any of the su
 
 | Package | Directory | Role |
 | :--- | :--- | :--- |
-| `@kw4r3n/triad-core` | [`packages/core`](packages/core) | Core types (`Ref`, `Mut`, `Vec`, `Slice`, `Pool`, `Arena`, `Ring`, `Result`, `Capability`), numeric helpers, contracts, `tsconfig.base.json` |
-| `@kw4r3n/triad-compiler` | [`packages/compiler`](packages/compiler) | `triad` CLI, hybrid `tsgo` + `strict`/`rt` checker, typed IR, C/Wasm codegen, Z3 `prove`, `mutate`, `mcp` |
-| `@kw4r3n/triad-std` | [`packages/std`](packages/std) | Explicit-capability stdlib (`Fs`, `Net`/`HttpClient`, `Proc`, `Clock`, `Random`, `Log`, `Url`, `Json`), `node`/`browser`/`detmath` adapters, `Fake*` doubles |
+| `@kw4r3n/triad-core` | [`packages/core`](packages/core) | Core types (`Ref`, `Mut`, `Vec`, `Slice`, `Pool`, `Arena`, `Ring`, `Result`, `Capability`), `bytes()`, `satI8..satUsize`, numeric helpers, contracts, `tsconfig.json` |
+| `@kw4r3n/triad-compiler` | [`packages/compiler`](packages/compiler) | `triad` CLI, hybrid `tsgo` + `strict`/`rt` checker, typed IR, C/Wasm/standalone-native codegen, Z3 `prove`, `mutate`, `mcp` |
+| `@kw4r3n/triad-std` | [`packages/std`](packages/std) | Explicit-capability stdlib (`Fs`, `Net`/`HttpClient`, `Proc`, `Clock`, `Random`, `Log`, `Url`, `Json`), `node`/`browser`/`detmath`/`native` adapters, `Fake*` doubles |
 | `@kw4r3n/triad-audio` | [`packages/audio`](packages/audio) | Audio output capability & `AudioWorklet` (`/web`) / SDL3 (`/sdl`) adapters |
 | `@kw4r3n/triad-display` | [`packages/display`](packages/display) | 2D display capability & Web Canvas (`/web`) / SDL3 (`/sdl`) / `FakeDisplay` adapters |
-| `@kw4r3n/triad-sdl` | [`packages/sdl`](packages/sdl) | Shared native SDL3 Linux addon used by `@kw4r3n/triad-audio/sdl` and `@kw4r3n/triad-display/sdl` |
+| `@kw4r3n/triad-sdl` | [`packages/sdl`](packages/sdl) | Shared native SDL3 Node-API addon (`@kw4r3n/triad-sdl`) and standalone native bindings (`@kw4r3n/triad-sdl/native`) for Linux, macOS, and Windows |
 
 ## Examples
 
@@ -180,7 +180,7 @@ Run `triad --version` (`-V`) to print the compiler version, or use any of the su
   pnpm run triad -- build --target=browser --mode=app --release --strict -o dist-web examples/web-synth/web-main.ts
   pnpm run triad -- preview dist-web
   ```
-- [`examples/synth-pad`](examples/synth-pad) — Cross-target Linux SDL3 desktop & browser synth pad sharing one `"use rt"` DSP core:
+- [`examples/synth-pad`](examples/synth-pad) — Cross-target SDL3 desktop & browser synth pad sharing one `"use rt"` DSP core:
   ```bash
   pnpm run triad -- prove --strict examples/synth-pad/dsp.ts
   pnpm run triad -- test --backend=both examples/synth-pad/test.ts

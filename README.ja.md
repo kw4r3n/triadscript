@@ -85,7 +85,7 @@ Linux x86_64 環境にて、非数値ワークロード 5 種（`t1`–`t5`）�
 ### 前提環境
 
 - **Node.js `>= 24`**（パッケージマネージャは `npm` / `pnpm` / `yarn`（`nodeLinker: node-modules`） / `bun` に対応。実行ランタイムには Node.js `>= 24` が必要で、Yarn PnP は非対応）
-- **ネイティブ C バックエンド & `@kw4r3n/triad-sdl`**: **Linux**、C コンパイラ（`cc`: GCC / Clang 等）、Node-API ヘッダ（`node_api.h`）
+- **ネイティブ C バックエンド / `--target=native` / `@kw4r3n/triad-sdl`**: **Linux**（`cc`: GCC / Clang 等）、**macOS**（Apple Clang / Homebrew LLVM）、または **Windows**（MSYS2 UCRT64 または llvm-mingw の `clang` + `lld` + `llvm-dlltool`）
 - **Wasm バックエンド**: `clang`（`--target=wasm32`）および `wasm-ld`
 - **サンプル用の任意ライブラリ**: `zlib`（`examples/gzlog`）、`SDL3`（`examples/synth-pad` デスクトップ版）
 
@@ -149,8 +149,8 @@ bun x triad init --mcp --force && bun run typecheck && bun run check && bun run 
 | `triad init [dir]` | `tsconfig.json` / `main.ts` / `package.json` / `.npmrc` を生成 | `--mcp`, `--force` |
 | `triad check <files...>` | `tsgo` + TriadScript オーバーレイ + `strict`/`rt` 検査を実行 | `--json`, `--fix` |
 | `triad test <files...>` | `test(...)` ブロックと `t.forAll` プロパティテストを実行 | `--backend=c\|wasm\|both`, `--all`, `--filter=<pat>`, `--json` |
-| `triad run <file.ts> [-- args...]` | `main(host)` アプリをコンパイルして即座に実行 | `-- <app-args...>` |
-| `triad build <file.ts>` | ライブラリまたはアプリバンドルをビルド | `--target=node\|browser`, `--mode=lib\|app`, `--release`, `--strict`, `--no-cache`, `-o <dir>` |
+| `triad run <file.ts> [-- args...]` | Node またはスタンドアロンネイティブアプリをコンパイルして即座に実行 | `--target=node\|native`, `--backend=c\|wasm`, `--release`, `--strict`, `--no-cache`, `-- <app-args...>` |
+| `triad build <file.ts>` | ライブラリ、アプリバンドル、またはスタンドアロンネイティブ実行ファイルをビルド | `--target=node\|browser\|native`, `--mode=lib\|app`, `--backend=c\|wasm`, `--release`, `--strict`, `--no-cache`, `-o <dir>` |
 | `triad preview [dir]` | `SharedArrayBuffer` / `AudioWorklet` 向けの COOP/COEP ヘッダ付き静的サーバーを起動 | `--port=<n>`, `--host=<addr>`, `--json` |
 | `triad prove <files...>` | Z3 により `requires`/`ensures`/`invariant` とトラップゼロを静的証明 | `--strict`, `--timeout=<ms>`, `--json` |
 | `triad mutate <files...>` | `strict`/`rt` 関数に対する変異テストと反例探索を実行 | `--all`, `--fail-on-survived`, `--json` |
@@ -162,12 +162,12 @@ bun x triad init --mcp --force && bun run typecheck && bun run check && bun run 
 
 | パッケージ | ディレクトリ | 役割 |
 | :--- | :--- | :--- |
-| `@kw4r3n/triad-core` | [`packages/core`](packages/core) | コア型（`Ref`, `Mut`, `Vec`, `Slice`, `Pool`, `Arena`, `Ring`, `Result`, `Capability`）、数値変換、契約、`tsconfig.base.json` |
-| `@kw4r3n/triad-compiler` | [`packages/compiler`](packages/compiler) | `triad` CLI、`tsgo` + `strict`/`rt` ハイブリッド検査器、型付き IR、C/Wasm コード生成、Z3 `prove`、`mutate`、`mcp` |
-| `@kw4r3n/triad-std` | [`packages/std`](packages/std) | 明示権限ベース標準ライブラリ（`Fs`, `Net`/`HttpClient`, `Proc`, `Clock`, `Random`, `Log`, `Url`, `Json`）、`node`/`browser`/`detmath` アダプタ、`Fake*` ダブル |
+| `@kw4r3n/triad-core` | [`packages/core`](packages/core) | コア型（`Ref`, `Mut`, `Vec`, `Slice`, `Pool`, `Arena`, `Ring`, `Result`, `Capability`）、`bytes()`、`satI8..satUsize`、数値変換、契約、`tsconfig.json` |
+| `@kw4r3n/triad-compiler` | [`packages/compiler`](packages/compiler) | `triad` CLI、`tsgo` + `strict`/`rt` ハイブリッド検査器、型付き IR、C/Wasm/スタンドアロンネイティブコード生成、Z3 `prove`、`mutate`、`mcp` |
+| `@kw4r3n/triad-std` | [`packages/std`](packages/std) | 明示権限ベース標準ライブラリ（`Fs`, `Net`/`HttpClient`, `Proc`, `Clock`, `Random`, `Log`, `Url`, `Json`）、`node`/`browser`/`detmath`/`native` アダプタ、`Fake*` ダブル |
 | `@kw4r3n/triad-audio` | [`packages/audio`](packages/audio) | 音声出力権限と `AudioWorklet`（`/web`） / SDL3（`/sdl`）アダプタ |
 | `@kw4r3n/triad-display` | [`packages/display`](packages/display) | 2D 表示権限と Web Canvas（`/web`） / SDL3（`/sdl`） / `FakeDisplay` アダプタ |
-| `@kw4r3n/triad-sdl` | [`packages/sdl`](packages/sdl) | `@kw4r3n/triad-audio/sdl` と `@kw4r3n/triad-display/sdl` が共有する Linux ネイティブ SDL3 アドオン |
+| `@kw4r3n/triad-sdl` | [`packages/sdl`](packages/sdl) | Linux / macOS / Windows 対応の SDL3 Node-API アドオン（`@kw4r3n/triad-sdl`）とスタンドアロンネイティブバインディング（`@kw4r3n/triad-sdl/native`） |
 
 ## サンプルアプリケーション
 
@@ -180,7 +180,7 @@ bun x triad init --mcp --force && bun run typecheck && bun run check && bun run 
   pnpm run triad -- build --target=browser --mode=app --release --strict -o dist-web examples/web-synth/web-main.ts
   pnpm run triad -- preview dist-web
   ```
-- [`examples/synth-pad`](examples/synth-pad) — 単一の `"use rt"` DSP コアを共有する Linux SDL3 デスクトップ＆ブラウザ両対応シンセパッド:
+- [`examples/synth-pad`](examples/synth-pad) — 単一の `"use rt"` DSP コアを共有する SDL3 デスクトップ＆ブラウザ両対応シンセパッド:
   ```bash
   pnpm run triad -- prove --strict examples/synth-pad/dsp.ts
   pnpm run triad -- test --backend=both examples/synth-pad/test.ts

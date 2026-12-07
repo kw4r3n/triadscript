@@ -30,7 +30,7 @@ TriadScript uses **`.ts` files everywhere** (only C FFI ambient declarations use
     "noEmit": true,
     "types": []
   },
-  "include": ["./*.ts", "./*.c.d.ts"]
+  "include": ["./**/*.ts", "./**/*.c.d.ts"]
 }
 ```
 
@@ -95,6 +95,7 @@ TriadScript uses **`.ts` files everywhere** (only C FFI ambient declarations use
   - `Pool.create<T>(alloc, cap)` — generation-tagged slot pool (`insert` returns `Handle<T> | undefined`; `get`, `set`, `remove`, `has`, `firstHandle`, `nextHandle`; stale handle traps `T011`).
   - `Arena.create(alloc, bytes)` — `alloc<T>(len, init)` (`ArenaBuf<T> | undefined`), `view(buf)` (`Slice<T>`), `mark()` (`ArenaMark | undefined`), `rewind(mark)`, `reset()` (stale use traps `T012`).
   - `Ring.create<T>(alloc, cap)` — lock-free SPSC queue. `cap` must be a power of 2 in `1..2^31` (`T014`). Destructure `const { tx, rx } = Ring.create<Cmd>(alloc, usize(16))`; both `RingTx<T>` and `RingRx<T>` are `Send`.
+  - **Fixed-capacity / multi-lane buffer idiom** (while `FixedArray<T, N>` is deferred): pre-allocate a flat `Vec.filled<T>(alloc, count * stride, init)` (or one `Vec<T>` per SoA field) inside an `OwnedStruct<State>` and slice/index lanes by `slot * stride + idx` (`borrowSlice` for `"use rt"` helpers), or use `Arena.alloc<T>(len, init)` for transient frame buffers.
 - **`u8` Bulk Transfers & Static Bytes (`managed` <-> `strict`)**:
   - `bytes("...")` (`strict`/`rt` only) — creates a read-only zero-allocation temporary `Ref<Slice<u8>>` view of static UTF-8 bytes in `.rodata` (pass to helpers taking `Ref<Slice<u8>>`, `Vec.extendFromSlice`, `Slice.copyFrom`, etc.).
   - `Slice<u8>.toBytes(): Uint8Array<ArrayBuffer>` / `Slice<u8>.copyFromBytes(src: Uint8Array): void`
@@ -141,13 +142,13 @@ TriadScript uses **`.ts` files everywhere** (only C FFI ambient declarations use
     Accepts 0..3 unique top-level parameters from `Alloc`, `Ffi`, and `Ref<Slice<u8>>` (NUL-delimited UTF-8 `argv[1..argc-1]`), returning `i32 | void | never`. (`"use rt"` allowed when no `Capability` params are taken.)
 - **Parallel Isolates (`Spawn`)**: `host.spawn.isolate(workerFn, ...args)` / `isolateWithAlloc(alloc, workerFn, ...args)` returns `Port<S, R>` (`send`, `recv`, `close`, `dispose`). `workerFn` must be a direct reference to a non-generic top-level `managed` function (`E2011`). Crossing types must satisfy `Send`, and `Port<S, R>` message types cannot include `undefined` (`E2010`).
 - **Package Exports**:
-  - `@kw4r3n/triad-core`: numeric types/casts, `Result`, `OwnedStruct`, `Vec`, `Pool`, `Arena`, `Ring`, `Ptr`, `ConstPtr`, `CHandle`, `Resource`, `cfn`, `cCallRt`, `rtAudioKernel`, `requires`, `ensures`, `invariant`, `panic`, `test`, `createFakeSpawn`, `Alloc`/`Ffi`/`Js`/`Spawn`/`Port`/`HostCaps`.
+  - `@kw4r3n/triad-core`: numeric types/casts (`satI8..satUsize`), `bytes`, `Result`, `OwnedStruct`, `Vec`, `Pool`, `Arena`, `Ring`, `Ptr`, `ConstPtr`, `CHandle`, `Resource`, `cfn`, `cCallRt`, `rtAudioKernel`, `requires`, `ensures`, `invariant`, `panic`, `test`, `createFakeSpawn`, `Alloc`/`Ffi`/`Js`/`Spawn`/`Port`/`HostCaps`.
   - `@kw4r3n/triad-std`: types `Fs`, `Proc`, `Clock`, `Random`, `Log`, `HttpClient`, `Net`; pure helpers `Json.parse`/`stringify`, `Url.parse`/`format`; test doubles `FakeFs`, `FakeProc`, `FakeClock`, `SeededRandom`, `MemoryLog`, `FakeNet`, `createFakeStd`.
   - `@kw4r3n/triad-std/node`: `createNodeStd(host)`, `createNodeFs`, `createNodeProc`, `createNodeClock`, `createNodeRandom`, `createNodeLog`, `createNodeHttpClient`, `createNodeNet`.
   - `@kw4r3n/triad-std/browser`: `createBrowserStd(host)`, `createBrowserClock`, `createBrowserRandom`, `createBrowserLog`, `createBrowserHttpClient`.
   - `@kw4r3n/triad-std/detmath`: `sin`, `cos`, `tan`, `atan`, `atan2`, `exp`, `log`, `log10`, `pow`, `tanh` (`"use rt"`).
   - `@kw4r3n/triad-std/native`: standalone native (`--target=native`, C backend) OS utilities & `"use rt"` byte/CLI helpers (`readFile`, `writeFile`, `writeFileAtomic`, `fileExists`, `isDirectory`, `mkdirAll`, `removeFile`, `getEnv`, `getCwd`, `writeStdout`, `writeStderr`, `flushStdout`, `flushStderr`, `monotonicNowNs`, `monotonicNowMs`, `wallTimeMs`, `sleepMs`, `runCommand`, `spawnDetached`, `argsCount`, `argRange`, `bytesEqual`, `bytesStartsWith`, `joinPath`, `pushNulArg`).
-  - `@kw4r3n/triad-sdl/native`: standalone native (`--target=native`, SDL3 C backend) window/event/IME/2D renderer/texture bindings (`openWindow`, `closeWindow`, `pollEvent`, `waitEventTimeout`, `copyEventText`, `readEventText`, `wakeEventType`, `pushWakeEvent`, `startTextInput`, `stopTextInput`, `isTextInputActive`, `setTextInputArea`, `getWindowSize`, `getWindowPixelSize`, `getDisplayScale`, `setWindowTitle`, `setWindowSize`, `setSystemCursor`, `getClipboardText`, `setClipboardText`, `setDrawBlendMode`, `clear`, `fillRect`, `strokeRect`, `drawLine`, `setClipRect`, `clearClipRect`, `present`, `createTexture`, `destroyTexture`, `setTextureBlendMode`, `setTextureScaleMode`, `updateTexture`, `updateTextureRect`, `setRenderTarget`, `resetRenderTarget`, `renderTexture`, `renderTextureFull`, `rawWindowPtr`, `rawRendererPtr`, `rawTexturePtr`, `defaultWindowOptions`, `hasMod*`).
+  - `@kw4r3n/triad-sdl/native`: standalone native (`--target=native`, SDL3 C backend) window/event/IME/2D renderer/texture bindings (`openWindow`, `closeWindow`, `pollEvent`, `waitEventTimeout`, `copyEventText`, `readEventText`, `wakeEventType`, `pushWakeEvent`, `emptyWakePayload`, `startTextInput`, `stopTextInput`, `isTextInputActive`, `setTextInputArea`, `clearComposition`, `getWindowSize`, `getWindowPixelSize`, `getDisplayScale`, `setWindowTitle`, `setWindowSize`, `setWindowMinimumSize`, `setSystemCursor`, `captureMouse`, `getClipboardText`, `setClipboardText`, `setDrawBlendMode`, `clear`, `fillRect`, `fillRoundedRect`, `drawRoundedPanel`, `strokeRect`, `drawLine`, `setClipRect`, `clearClipRect`, `present`, `createTexture`, `destroyTexture`, `setTextureBlendMode`, `setTextureScaleMode`, `updateTexture`, `updateTextureRect`, `setRenderTarget`, `resetRenderTarget`, `renderTexture`, `renderTextureFull`, `rawWindowPtr`, `rawRendererPtr`, `rawTexturePtr`, `zeroRawPtr`, `defaultWindowOptions`, `hasModShift`, `hasModCtrl`, `hasModAlt`, `hasModGui`, `hasModCaps`, `hasModNum`, `hasModLAlt`, `hasModRAlt`, `hasModMode`; events include `renderTargetsReset`, `renderDeviceReset`).
   - `@kw4r3n/triad-audio` / `/web` / `/sdl`: `Audio`, `AudioStream`, `FakeAudio`, `createWebAudio`, `createSdlAudio`.
   - `@kw4r3n/triad-display` / `/web` / `/sdl`: `Display`, `DisplaySurface`, `FakeDisplay`, `createWebDisplay`, `createSdlDisplay`.
 
@@ -165,12 +166,14 @@ TriadScript uses **`.ts` files everywhere** (only C FFI ambient declarations use
 
 ### 6.2 Recommended CLI Verification Loop
 ```bash
+pnpm run triad -- init --mcp --force                                  # Scaffold tsconfig.json, main.ts, scripts
 pnpm run triad -- check --json <file.ts>                              # P1-P4 static checks (supports --fix)
 pnpm run triad -- test --backend=both --all --json <file.ts>          # Differential C + Wasm test run
 pnpm run triad -- prove --strict --json <file.ts>                     # Z3/cvc5 SMT proofs (--all / --no-cache / --timeout=<ms>)
 pnpm run triad -- mutate --fail-on-survived --json <file.ts>          # Mutation testing + witness search (--all / --no-cache / --timeout=<ms>)
 pnpm run triad -- build --target=node --mode=app --release --strict -o dist <entry.ts>
 pnpm run triad -- build --target=native --mode=app --release --strict -o dist <entry.ts>
+pnpm run triad -- preview dist-web                                    # Serve browser build with COOP/COEP headers
 pnpm run triad -- run [--target=node|native] [--backend=c|wasm] [--release] [--strict] <entry.ts> -- <app-args...>
 ```
 

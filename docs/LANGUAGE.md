@@ -25,7 +25,7 @@ TriadScript（CLI: `triad` / 拡張子: `.ts`）は、TypeScript の表現力と
     "noEmit": true,
     "types": []
   },
-  "include": ["./*.ts", "./*.c.d.ts"]
+  "include": ["./**/*.ts", "./**/*.c.d.ts"]
 }
 ```
 
@@ -163,7 +163,7 @@ export function readSafe(js: Js, fn: () => string): Result<string, string> {
 | `Pool<T>` / `Handle<T>` | O(1) 挿入・削除ができる世代タグ付きスロットプール。ダングリング参照を防止 |
 | `Arena` | リニアアロケータ。`mark()` / `rewind()` / `reset()` による高速な一括確保・巻き戻し |
 
-`u8` スライス・ベクタには `Slice<u8>.toBytes()` / `copyFromBytes(src)` や `Vec<u8>.extendFromBytes(src)` が用意されており、`managed` 側の `Uint8Array` と高速に一括コピーできます。
+`u8` スライス・ベクタには `Slice<u8>.toBytes()` / `copyFromBytes(src)` や `Vec<u8>.extendFromBytes(src)` が用意されており、`managed` 側の `Uint8Array` と高速に一括コピーできます。また、`strict`/`rt` 内の `bytes("...")` は静的 UTF-8 バイト列へのゼロ確保 `Ref<Slice<u8>>` ビューを生成します。
 
 ### 所有権・ムーブ・二級借用（`Ref<T>` / `Mut<T>`）
 
@@ -298,11 +298,11 @@ export function createToneRing(alloc: Alloc): OwnedStruct<ToneBundle> {
 コンパイラ組み込みの基本権限は `Alloc`（ネイティブメモリ確保）、`Ffi`（C FFI）、`Js`（JS 例外境界）、`Spawn`（並列アイソレート）の 4 つ＋汎用 `Capability` マーカーのみです。ファイルやネットワーク等の具体的な I/O はパッケージに分離されています。
 
 - **`@kw4r3n/triad-std`**: `Fs`, `Proc`, `Clock`, `Random`, `Log`, `HttpClient`, `Net`, `Json`, `Url`
-  - 本番用生成: `@kw4r3n/triad-std/node`（`createNodeStd`）、`@kw4r3n/triad-std/browser`（`createBrowserStd`）
+  - 本番用生成: `@kw4r3n/triad-std/node`（`createNodeStd`）、`@kw4r3n/triad-std/browser`（`createBrowserStd`）、および `--target=native` 向け `@kw4r3n/triad-std/native`（ファイル・環境変数・時刻・標準出力・子プロセス・`use rt` バイト列/引数ヘルパ）
   - テスト用偽物（Fake）: `FakeFs`, `FakeProc`, `FakeClock`, `SeededRandom`, `MemoryLog`, `FakeNet`, `createFakeStd`
-- **`@kw4r3n/triad-audio` / `@kw4r3n/triad-display`**: クロスプラットフォームの音声・2D 描画権限
+- **`@kw4r3n/triad-audio` / `@kw4r3n/triad-display` / `@kw4r3n/triad-sdl`**: クロスプラットフォームの音声・2D 描画権限と SDL3 バインディング
   - ブラウザ向け: `@kw4r3n/triad-audio/web`（AudioWorklet）、`@kw4r3n/triad-display/web`（HTML Canvas）
-  - デスクトップ向け: `@kw4r3n/triad-audio/sdl` / `@kw4r3n/triad-display/sdl`（SDL3 ネイティブ）
+  - デスクトップ向け: `@kw4r3n/triad-audio/sdl` / `@kw4r3n/triad-display/sdl`（Node-API SDL3）、および `--target=native` 向け `@kw4r3n/triad-sdl/native`（ウィンドウ・イベント・IME・2D 描画・テクスチャ）
   - ヘッドレス検証用: `FakeAudio` / `FakeDisplay`（CI やユニットテストで OS デバイス不要・決定的検証）
 
 ### 並列アイソレート（`Spawn.isolate` & `Port<S, R>`）
@@ -382,14 +382,15 @@ test("parseLogBuffer preserves total byte invariant", (t: Test) => {
 
 ---
 
-## 8. C FFI と `"use unsafe"`（Node C バックエンド）
+## 8. C FFI と `"use unsafe"`（C バックエンド / `--target=native`）
 
-既存の C ライブラリ（zlib、SQLite、システム API 等）は、`*.c.d.ts` ファイルに `declare module "c:<pkg>:<header>"` として型宣言するだけで直接呼び出せます。
+既存の C ライブラリ（zlib、SQLite、システム API 等）は、`*.c.d.ts` ファイルに `declare module "c:<pkg>:<header>"` またはローカル同梱シム `declare module "c:local:<header>[:<source>[:<pkg1,pkg2>]]"` として型宣言するだけで直接呼び出せます。
 
 - **C ヘッダ自動照合**: コンパイラが `pkg-config` とシステムの C コンパイラを用いて、`*.c.d.ts` の関数シグネチャ・定数・`CStruct<T>` レイアウトが本物の C ヘッダと一致するかをコンパイル時に検証します。
-- **Unsafe 隔離**: 生ポインタ `Ptr<T>` / `ConstPtr<T>` や C 関数の直接呼び出しには、関数先頭への `"use unsafe"` 指定と `Ffi` 権限が必須です。
+- **Unsafe 隔離**: 生ポインタ `Ptr<T>` / `ConstPtr<T>`（`Ptr.cstr`、`Ptr.ofSlice`、`Ptr.ofConstSlice`、`Ptr.box` 等）や C 関数の直接呼び出しには、関数先頭への `"use unsafe"` 指定と `Ffi` 権限が必須です。
 - **RAII による確実な解放**: `CHandle<T>` や `using r = Resource.own(ptr, freeFn)` / `Resource.ownWith(val, ffi, cleanupFn)` を使うことで、早期 `return` やエラー分岐があっても C リソースのリークを防ぎます。
 - **C コールバック連携**: `cfn(rtFn)` で `"use rt"` 関数を C の関数ポインタとして渡し、`cCallRt` で RT コンテキストから安全に C 関数を呼び出せます。
+- **スタンドアロン実行バイナリ (`--target=native`)**: Node.js を介さず単一ネイティブバイナリを生成できます。`main(alloc?, ffi?, args?)`（`"use owned"` または `"use rt"`、戻り値 `i32 | void`）をエクスポートしてください。
 
 （実例: [examples/gzlog/zlib.c.d.ts](../examples/gzlog/zlib.c.d.ts) および [examples/gzlog/zlib.ts](../examples/gzlog/zlib.ts)）
 
@@ -401,12 +402,14 @@ test("parseLogBuffer preserves total byte invariant", (t: Test) => {
 
 | コマンド | 役割 |
 | :--- | :--- |
+| `triad init [dir] [--mcp] [--force]` | `tsconfig.json` / `main.ts` / `package.json` / `.npmrc` の雛形生成 |
 | `triad check [--fix] [--json]` | 型・層・所有権・契約・C ヘッダの統合静的検査（`--fix` で自動修正） |
 | `triad test [--backend=c\|wasm\|both] [--all] [--filter=...]` | コロケートテストと `t.forAll` の実行 |
 | `triad prove [--strict] [--all]` | SMT ソルバによる静的証明・反例検出 |
 | `triad mutate [--fail-on-survived] [--all]` | 単一ビルド変異テストによるテスト網羅性監査 |
-| `triad build --target=node\|browser --mode=lib\|app [--release] [--strict] -o <dir>` | ライブラリまたは実行可能アプリのビルド（`--release` で証明済みチェック除去） |
-| `triad run [--backend=c\|wasm] [--release] <entry.ts> -- <args...>` | キャッシュ付き即時ビルド＆実行 |
+| `triad build --target=node\|browser\|native --mode=lib\|app [--release] [--strict] -o <dir>` | ライブラリ・アプリ・スタンドアロンバイナリのビルド（`--release` で証明済みチェック除去） |
+| `triad preview [dir] [--port=<n>] [--host=<addr>]` | ブラウザ向けビルドを COOP/COEP ヘッダ付きで配信 |
+| `triad run [--target=node\|native] [--backend=c\|wasm] [--release] <entry.ts> -- <args...>` | キャッシュ付き即時ビルド＆実行 |
 | `triad query [--json]` | シンボル・層・Capability・決定性メタデータの抽出 |
 | `triad explain <CODE>` | エラーコード（`E*`）・トラップコード（`T*`）の解説と対処法表示 |
 | `triad mcp` | AI エディタ・エージェント向けの stdio JSON-RPC 2.0 MCP サーバ起動 |
