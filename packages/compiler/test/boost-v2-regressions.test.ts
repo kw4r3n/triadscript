@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -46,7 +46,7 @@ import {
 import { getToolVersionFingerprint } from "../src/build-cache.ts";
 import { collectCDecls } from "../src/cdecl.ts";
 import { BOOL_T, VOID_T, mutT, numT, vecT } from "../src/strict-types.ts";
-import { writeStrictConfig } from "./helpers.ts";
+import { safeRmSync, writeStrictConfig } from "./helpers.ts";
 
 const I32_T = numT("i32");
 
@@ -168,7 +168,7 @@ test("t.alloc(), custom fake capability, and isolateWithAlloc work cleanly", asy
         { name: "t.alloc(), custom fake capability, and isolateWithAlloc work cleanly", ok: true },
       ]);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      safeRmSync(dir);
     }
   }, 45_000);
 
@@ -414,7 +414,7 @@ export function badSpawnCalls(sp: Spawn, fns: (() => void)[]): void {
       expect(m3l2Res.diagnostics.some((d) => d.code === "E2011" && d.data?.kind === "anonymous-entry")).toBe(true);
       expect(m3l2Res.diagnostics.some((d) => d.code === "E2010")).toBe(true);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      safeRmSync(dir);
     }
   });
 
@@ -692,7 +692,7 @@ declare module "c:m5pkg:m5.h" {
         session.close();
       }
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      safeRmSync(dir);
     }
   });
 
@@ -754,7 +754,7 @@ export function detGeneric<T extends i32>(x: T): i32 {
       expect(ndSym?.deterministic).toBe(false);
       expect(dSym?.deterministic).toBe(true);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      safeRmSync(dir);
     }
   });
 
@@ -870,7 +870,7 @@ test("deep recursion traps T006 with 0 leaks and recovery in both C and Wasm", (
         },
       ]);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      safeRmSync(dir);
     }
   }, 45_000);
 
@@ -1063,7 +1063,7 @@ export function takeTx(tx: RingTx<i32>): void {
         session.close();
       }
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      safeRmSync(dir);
     }
   }, 45_000);
 
@@ -1282,7 +1282,7 @@ export function makeTxAndSpawn(alloc: Alloc, sp: Spawn, onReady: (tx: RingTx<I32
         // expected simulated worker startup error surfaced on stop()
       }
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      safeRmSync(dir);
     }
   }, 45_000);
 
@@ -1450,7 +1450,7 @@ export function makeTinyRing(alloc: Alloc): RingPair<i32> {
         session.close();
       }
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      safeRmSync(dir);
     }
 
     // L6: bounded showVal output for huge Uint8Array / ArrayBuffer + explain T015 + unsigned containerIdBase
@@ -1600,7 +1600,7 @@ test("param destructured ffi", ({ ffi }: Test) => {
       const e4009 = m8Run.diagnostics.filter((d) => d.code === "E4009");
       expect(e4009.length).toBeGreaterThanOrEqual(7);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      safeRmSync(dir);
     }
   }, 45_000);
 
@@ -1942,7 +1942,7 @@ export function spawnHangRing(alloc: Alloc, sp: Spawn, onReady: (tx: RingTx<I32>
       }
       await brB.stop();
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      safeRmSync(dir);
     }
   }, 45_000);
 });

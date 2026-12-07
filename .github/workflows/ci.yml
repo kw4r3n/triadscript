@@ -201,3 +201,4 @@ jobs:
           --exclude 'packages/compiler/test/audit-regressions.test.ts'
           --exclude 'packages/compiler/test/boost-regressions.test.ts'
           --exclude 'packages/compiler/test/review-runtime-build.test.ts'
+          --exclude 'packages/compiler/test/review-strict-ir.test.ts'

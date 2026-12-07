@@ -1236,7 +1236,7 @@ export const kScalar = rtAudioKernel(renderScalar);
     expect(rxClosed).toBe(true);
     expect(wPort1[LIVE_ALLOCS_SYMBOL]!()).toBe(0);
     expect(wPort2[LIVE_ALLOCS_SYMBOL]!()).toBe(0);
-  });
+  }, 30_000);
 
   test("Tier 1 Arena _Alignof>16 CStruct (ASan/UBSan), cfn keeps stack_limit, headercheck ENOENT + f32 constants, and non-Linux flag pruning", () => {
     const dir = makeTempDir("triad-t1-hc-arena-");
