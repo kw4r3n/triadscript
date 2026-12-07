@@ -429,7 +429,8 @@ async function workerBTrap(p: Port<i32, i32>): Promise<void> {
 
 async function workerARelayThenTrap(p: Port<Port<i32, i32>, i32>, bPort: Port<i32, i32>): Promise<void> {
   p.send(bPort);
-  await delay(40);
+  const go = await p.recv();
+  void go;
   panic("boomA");
 }
 
@@ -474,6 +475,7 @@ test("forwarded Port trapId isolation does not duplicate or swallow carrier work
       await f.recv();
     });
   }
+  aPort.send(i32(1));
   await t.trapsAsync("T006", async () => {
     await aPort.recv();
   });
