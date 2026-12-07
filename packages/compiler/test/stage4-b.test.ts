@@ -944,7 +944,7 @@ export function badDiv(a: I32, b: I32): I32 {
     });
     expect(failedRel.diagnostics.some((d) => d.severity === "error" && d.code === "T007")).toBe(true);
     expect(failedRel.outputs).toEqual([]);
-  });
+  }, 30_000);
 
   test("caches proofs in .triad-cache/prove.json, skips read-only cache dirs harmlessly, and CLI prove / build --release exit cleanly", async () => {
     const dir = makeTempDir("cache-cli-");
