@@ -15,7 +15,7 @@ export function readCompilerVersion(): string {
   } catch {
     // ignore missing package.json
   }
-  return "0.20261207.1";
+  return "0.20261208.1";
 }
 
 function sanitizePackageName(raw: string): string {
