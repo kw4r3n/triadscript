@@ -25,11 +25,13 @@ const PACKAGES = [
   {
     dir: "sdl",
     handDts: ["index.d.ts"],
+    skipEmit: ["native.ts"],
     extraCopy: [],
   },
   {
     dir: "std",
     handDts: ["node.d.ts", "browser.d.ts"],
+    skipEmit: ["detmath.ts", "native.ts"],
     extraCopy: [],
   },
   {
@@ -49,11 +51,13 @@ const PACKAGES = [
   },
 ];
 
-function listSourceTsFiles(srcDir) {
+function listSourceTsFiles(srcDir, skipEmit = []) {
+  const skipSet = new Set(skipEmit);
   const out = [];
   for (const ent of readdirSync(srcDir, { withFileTypes: true })) {
     if (!ent.isFile()) continue;
     if (!ent.name.endsWith(".ts") || ent.name.endsWith(".d.ts")) continue;
+    if (skipSet.has(ent.name)) continue;
     out.push(join(srcDir, ent.name));
   }
   out.sort();
@@ -75,7 +79,7 @@ for (const pkg of PACKAGES) {
   rmSync(distDir, { recursive: true, force: true });
   mkdirSync(distDir, { recursive: true });
 
-  const tsFiles = listSourceTsFiles(srcDir);
+  const tsFiles = listSourceTsFiles(srcDir, pkg.skipEmit);
   const tmpCfgPath = join(pkgRoot, ".tsconfig.build.json");
   const buildCfg = {
     compilerOptions: {

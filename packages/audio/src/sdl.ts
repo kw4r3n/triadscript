@@ -28,7 +28,7 @@ function disposeBoxSafely<S>(box: RtAudioBox<S>): void {
   }
 }
 
-/** Creates an `Audio` capability backed by `@kw4r3n/triad-sdl` (Linux SDL3 real-time audio output). */
+/** Creates an `Audio` capability backed by `@kw4r3n/triad-sdl` (native SDL3 real-time audio output on Linux, macOS, and Windows). */
 export function createSdlAudio(host: { readonly js: Js }, opts?: SdlAudioOptions): Audio {
   assertValidJsHost(host, "createSdlAudio");
   const loadOpts = opts ? { ...opts } : undefined;

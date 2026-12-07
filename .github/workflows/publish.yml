@@ -26,7 +26,49 @@ jobs:
       - name: Install system toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang lld pkg-config
+          sudo apt-get install -y clang lld pkg-config zlib1g-dev z3 cmake ninja-build
+
+      - name: Cache SDL3 (Linux headless)
+        id: cache-sdl3
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/sdl3
+          key: linux-sdl3-3.2.8-${{ runner.arch }}
+
+      - name: Build and configure SDL3 (headless/dummy)
+        run: |
+          if [ "${{ steps.cache-sdl3.outputs.cache-hit }}" != "true" ]; then
+            tmpdir="$(mktemp -d)"
+            curl -fsSL "https://github.com/libsdl-org/SDL/releases/download/release-3.2.8/SDL3-3.2.8.tar.gz" -o "$tmpdir/sdl3.tar.gz"
+            tar -xzf "$tmpdir/sdl3.tar.gz" -C "$tmpdir"
+            cmake -S "$tmpdir/SDL3-3.2.8" -B "$tmpdir/build" -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_INSTALL_PREFIX="$HOME/.local/sdl3" \
+              -DSDL_TEST_LIBRARY=OFF \
+              -DSDL_TESTS=OFF \
+              -DSDL_EXAMPLES=OFF \
+              -DSDL_WAYLAND=OFF \
+              -DSDL_X11=OFF \
+              -DSDL_UNIX_CONSOLE_BUILD=ON \
+              -DSDL_PULSEAUDIO=OFF \
+              -DSDL_PIPEWIRE=OFF \
+              -DSDL_ALSA=OFF \
+              -DSDL_OSS=OFF \
+              -DSDL_SNDIO=OFF \
+              -DSDL_JACK=OFF \
+              -DSDL_VULKAN=OFF \
+              -DSDL_OPENGL=OFF \
+              -DSDL_OPENGLES=OFF
+            cmake --build "$tmpdir/build"
+            cmake --install "$tmpdir/build"
+            rm -rf "$tmpdir"
+          fi
+          {
+            echo "PKG_CONFIG_PATH=$HOME/.local/sdl3/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+            echo "LD_LIBRARY_PATH=$HOME/.local/sdl3/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          } >> "$GITHUB_ENV"
+          PKG_CONFIG_PATH="$HOME/.local/sdl3/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" pkg-config --exists sdl3
+          PKG_CONFIG_PATH="$HOME/.local/sdl3/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" pkg-config --modversion sdl3
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -36,13 +78,10 @@ jobs:
           pnpm run build
           pnpm run typecheck
           pnpm run typecheck:sample
+          pnpm run typecheck:gzlog
 
       - name: Run pre-publish verification tests
-        run: >-
-          pnpm exec vitest run
-          packages/compiler/test/external-package.test.ts
-          packages/compiler/test/cli.test.ts
-          packages/compiler/test/emit-c-wasm.test.ts
+        run: pnpm test
 
       - name: Publish to GitHub Packages
         env:

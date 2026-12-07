@@ -25,6 +25,7 @@
     ".": "./src/index.ts",
     "./node": {
       "types": "./src/node.d.ts",
+      "import": "./src/node.ts",
       "default": "./src/node.ts"
     },
     "./browser": {

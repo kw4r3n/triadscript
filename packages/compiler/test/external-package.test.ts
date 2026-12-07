@@ -2,6 +2,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { REPO_ROOT, safeRmSync } from "./helpers.ts";
 
@@ -289,6 +290,8 @@ describe("external npm/GitHub Packages consumption via packed tarballs", () => {
     expect(stdEntries.has("package/src/native_shim.c.d.ts")).toBe(true);
     expect(stdEntries.has("package/src/native_shim.h")).toBe(true);
     expect(stdEntries.has("package/src/native_shim.c")).toBe(true);
+    expect(stdEntries.has("package/dist/detmath.js")).toBe(false);
+    expect(stdEntries.has("package/dist/native.js")).toBe(false);
 
     const sdlPkg = readPackedPackageJson(sdlTgz);
     expect((sdlPkg.exports as Record<string, { import?: string }>)["./native"]?.import).toBe("./src/native.ts");
@@ -302,6 +305,7 @@ describe("external npm/GitHub Packages consumption via packed tarballs", () => {
     expect(sdlEntries.has("package/src/sdl_native_shim.c.d.ts")).toBe(true);
     expect(sdlEntries.has("package/src/sdl_native_shim.h")).toBe(true);
     expect(sdlEntries.has("package/src/sdl_native_shim.c")).toBe(true);
+    expect(sdlEntries.has("package/dist/native.js")).toBe(false);
 
     extDir = realpathSync(mkdtempSync(join(tmpdir(), "triad-ext-pnpm-")));
     const overrideLines = [...tgzByPkg.entries()]
@@ -384,4 +388,31 @@ describe("external npm/GitHub Packages consumption via packed tarballs", () => {
       env: cleanEnv,
     });
   }, 180_000);
+
+  test("hand-maintained .d.ts declarations match runtime src/*.ts exports and skipEmit omits dead dist artifacts", async () => {
+    expect(existsSync(join(REPO_ROOT, "packages/std/dist/detmath.js"))).toBe(false);
+    expect(existsSync(join(REPO_ROOT, "packages/std/dist/native.js"))).toBe(false);
+    expect(existsSync(join(REPO_ROOT, "packages/sdl/dist/native.js"))).toBe(false);
+
+    const pairs: ReadonlyArray<readonly [string, string]> = [
+      ["packages/sdl/src/index.d.ts", "packages/sdl/src/index.ts"],
+      ["packages/std/src/node.d.ts", "packages/std/src/node.ts"],
+      ["packages/std/src/browser.d.ts", "packages/std/src/browser.ts"],
+      ["packages/audio/src/web.d.ts", "packages/audio/src/web.ts"],
+      ["packages/audio/src/sdl.d.ts", "packages/audio/src/sdl.ts"],
+      ["packages/display/src/web.d.ts", "packages/display/src/web.ts"],
+      ["packages/display/src/sdl.d.ts", "packages/display/src/sdl.ts"],
+    ];
+
+    const declRe = /^export\s+declare\s+(?:function|const|class)\s+([A-Za-z_$][A-Za-z0-9_$]*)/gm;
+    for (const [dtsRel, tsRel] of pairs) {
+      const dtsText = readFileSync(join(REPO_ROOT, dtsRel), "utf8");
+      const declared = [...dtsText.matchAll(declRe)].map((m) => m[1]!);
+      expect(declared.length, dtsRel).toBeGreaterThan(0);
+      const mod = (await import(pathToFileURL(join(REPO_ROOT, tsRel)).href)) as Record<string, unknown>;
+      for (const sym of declared) {
+        expect(Object.prototype.hasOwnProperty.call(mod, sym), `${dtsRel} -> ${sym}`).toBe(true);
+      }
+    }
+  });
 });

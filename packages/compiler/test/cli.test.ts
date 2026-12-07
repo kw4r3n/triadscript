@@ -3,9 +3,21 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFil
 import { join } from "node:path";
 import { transformSync } from "esbuild";
 import { describe, expect, test } from "vitest";
-import { detectPackageManager, startPreviewServer } from "../src/cli.ts";
+import {
+  computeRunCacheKey,
+  detectPackageManager,
+  formatHumanDiagnostics,
+  startPreviewServer,
+} from "../src/cli.ts";
 import { BUNDLED_CORE_ENTRY } from "../src/index.ts";
-import { CLI_PATH, createTempDirFactory, parseNdjson, REPO_ROOT as ROOT, runCli } from "./helpers.ts";
+import {
+  CLI_PATH,
+  createTempDirFactory,
+  parseNdjson,
+  REPO_ROOT as ROOT,
+  runCli,
+  writeStrictConfig,
+} from "./helpers.ts";
 
 const GOOD_FILE = join(ROOT, "packages/compiler/test/fixtures/sample/good.ts");
 const BAD_FILE = join(ROOT, "packages/compiler/test/fixtures/bad/bad.ts");
@@ -1228,4 +1240,110 @@ test("entry b", (t: Test) => {
     expect((await runCli(["preview", "--fix", siteDir])).code).toBe(2);
     expect((await runCli(["check", "--port=4173", GOOD_FILE])).code).toBe(2);
   }, 30_000);
+
+  test("computeRunCacheKey invalidates when compilerVersion changes", async () => {
+    const dir = makeTempDir("triad-run-cache-ver-");
+    const entry = join(dir, "app.ts");
+    writeFileSync(
+      entry,
+      `import type { HostCaps } from "@kw4r3n/triad-core";\nexport function main(_host: HostCaps): number { return 0; }\n`,
+      "utf8",
+    );
+    const k1a = await computeRunCacheKey({
+      absEntry: entry,
+      target: "node",
+      backend: "c",
+      release: false,
+      strict: false,
+      compilerVersion: "0.20261204.1",
+    });
+    const k1b = await computeRunCacheKey({
+      absEntry: entry,
+      target: "node",
+      backend: "c",
+      release: false,
+      strict: false,
+      compilerVersion: "0.20261204.1",
+    });
+    const k2 = await computeRunCacheKey({
+      absEntry: entry,
+      target: "node",
+      backend: "c",
+      release: false,
+      strict: false,
+      compilerVersion: "0.20261207.0",
+    });
+    expect(k1a).toBe(k1b);
+    expect(k1a).not.toBe(k2);
+  });
+
+  test("human diagnostic formatting shows snippet, caret, relative path, and explain hint while --json stays NDJSON", async () => {
+    const dir = makeTempDir("triad-human-diag-");
+    const subDir = join(dir, "src");
+    mkdirSync(subDir, { recursive: true });
+    const badFile = join(subDir, "bad.ts");
+    writeFileSync(badFile, `export function f(x: number): number {\n  var y = x;\n  return y;\n}\n`, "utf8");
+
+    const humanRes = await runCli(["check", badFile]);
+    expect(humanRes.code).toBe(1);
+    expect(humanRes.stdout).toContain("error E1001:");
+    expect(humanRes.stdout).toContain("2 |   var y = x;");
+    expect(humanRes.stdout).toContain("|   ^^^");
+    expect(humanRes.stdout).toContain("hint: run 'triad explain E1001' for details");
+
+    const relFormatted = formatHumanDiagnostics(
+      [
+        {
+          code: "E1001",
+          severity: "error",
+          file: badFile,
+          range: { start: { line: 2, col: 3 }, end: { line: 2, col: 6 } },
+          message: "'var' declarations are disallowed",
+        },
+      ],
+      dir,
+      (code) => code === "E1001",
+    );
+    expect(relFormatted).toContain(`${join("src", "bad.ts")}:2:3: error E1001:`);
+    expect(relFormatted).toContain("2 |   var y = x;");
+    expect(relFormatted).toContain("  |   ^^^");
+    expect(relFormatted).toContain("hint: run 'triad explain E1001' for details");
+
+    const jsonRes = await runCli(["check", "--json", badFile]);
+    expect(jsonRes.code).toBe(1);
+    const items = parseNdjson<{ kind: string; code: string }>(jsonRes.stdout);
+    expect(items.length).toBeGreaterThan(0);
+    expect(items.every((i) => i.kind === "diagnostic")).toBe(true);
+  });
+
+  test("directory target expansion works for check and ignores .d.ts/node_modules while build rejects directories", async () => {
+    const dir = makeTempDir("triad-dir-targets-");
+    const sub = join(dir, "src");
+    const nm = join(dir, "node_modules", "ignored");
+    const emptyDir = join(dir, "empty");
+    mkdirSync(sub, { recursive: true });
+    mkdirSync(nm, { recursive: true });
+    mkdirSync(emptyDir, { recursive: true });
+
+    writeStrictConfig(dir);
+    writeFileSync(join(sub, "ok.ts"), `export function ok(x: number): number { return x + 1; }\n`, "utf8");
+    writeFileSync(join(sub, "types.d.ts"), `export declare const validDts: number;\n`, "utf8");
+    writeFileSync(join(nm, "bad.ts"), `export var ignoredVar = 1;\n`, "utf8");
+
+    const okDir = await runCli(["check", dir]);
+    expect(okDir).toEqual({ code: 0, stdout: "", stderr: "" });
+
+    writeFileSync(join(sub, "bad.ts"), `export function bad(): number { var x = 1; return x; }\n`, "utf8");
+    const badDir = await runCli(["check", dir]);
+    expect(badDir.code).toBe(1);
+    expect(badDir.stdout).toContain("E1001");
+
+    const emptyRes = await runCli(["check", emptyDir]);
+    expect(emptyRes.code).toBe(2);
+    expect(emptyRes.stderr).toContain("no '.ts' files found in directory");
+
+    const buildDirRes = await runCli(["build", "--target=node", dir]);
+    expect(buildDirRes.code).toBe(2);
+    expect(buildDirRes.stderr).toContain("not a file:");
+  });
 });

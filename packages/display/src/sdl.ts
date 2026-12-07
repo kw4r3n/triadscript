@@ -14,7 +14,7 @@ import {
 /** Optional native loader overrides forwarded to `@kw4r3n/triad-sdl`'s `loadSdl()`. */
 export type SdlDisplayOptions = SdlLoadOptions;
 
-/** Creates a `Display` capability backed by `@kw4r3n/triad-sdl` (native SDL3 on Linux). */
+/** Creates a `Display` capability backed by `@kw4r3n/triad-sdl` (native SDL3 on Linux, macOS, and Windows). */
 export function createSdlDisplay(
   host: { readonly js: Js },
   opts?: SdlDisplayOptions,

@@ -228,8 +228,8 @@ const ENTRIES: Record<string, ExplainEntry> = Object.fromEntries([
     "E2014",
     "P2",
     "Invalid '--mode=app' entrypoint 'main'",
-    "'triad build --mode=app' ('--target=node' or '--target=browser') and 'triad run' require the entry file to export a callable 'main' function accepting 0..1 parameters compatible with 'HostCaps' and returning 'void | number | Promise<void | number>'.",
-    "Export 'export function main(host: HostCaps): number | void' (or 'async function main(...)') from the entry file.",
+    "'triad build --mode=app' ('--target=node' or '--target=browser') and 'triad run' require the entry file to export a callable 'main' function accepting 0..1 parameters compatible with 'HostCaps' and returning 'void | number | Promise<void | number>'. For '--target=native', 'main' must be a '\"use owned\"' or '\"use rt\"' function accepting optional '(alloc?, ffi?, args?)' parameters (with 'args?: Ref<Slice<u8>>') and returning 'void | i32'.",
+    "Export 'export function main(host: HostCaps): number | void' (or 'async function main(...)') for Node/Browser, or 'export function main(alloc?: Alloc, ffi?: Ffi, args?: Ref<Slice<u8>>): i32 | void { \"use rt\"; ... }' for '--target=native'.",
   ),
   e(
     "E2015",

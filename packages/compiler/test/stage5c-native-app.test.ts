@@ -905,6 +905,21 @@ export function main(): I32 { "use rt"; return i32(bytes("a").get(usize(5))); }`
       });
       expect(mcpBadWasm.result.isError).toBe(true);
       expect(mcpBadWasm.result.structuredContent).toMatchObject({ ok: false });
+
+      const mcpBadLib = await rpc({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: {
+          name: "triad_build",
+          arguments: { file: rtVoidFile, outDir: mcpOutDir, target: "native", mode: "lib" },
+        },
+      });
+      expect(mcpBadLib.result.isError).toBe(true);
+      expect(mcpBadLib.result.structuredContent).toMatchObject({
+        ok: false,
+        error: "triad_build: target 'native' only supports mode 'app'",
+      });
     } finally {
       inStream.end();
       await mcpDone;

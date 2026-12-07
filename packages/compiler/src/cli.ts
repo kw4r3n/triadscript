@@ -14,7 +14,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, extname, join, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import {
@@ -635,14 +635,132 @@ function resolveLocalRunSpecifier(
   return undefined;
 }
 
-async function computeRunCacheKey(params: {
+const IGNORED_DIR_NAMES = new Set(["node_modules", ".git", ".triad-cache", "dist"]);
+
+function collectDirTsFiles(dirPath: string, out: string[]): void {
+  const entries = readdirSync(dirPath, { withFileTypes: true }).sort((a, b) =>
+    a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+  );
+  for (const ent of entries) {
+    const full = join(dirPath, ent.name);
+    if (ent.isDirectory()) {
+      if (!IGNORED_DIR_NAMES.has(ent.name)) {
+        collectDirTsFiles(full, out);
+      }
+      continue;
+    }
+    if (ent.isFile() && isTriadTsFile(full)) {
+      out.push(full);
+    }
+  }
+}
+
+export function expandTargetFiles(rawTargets: readonly string[], allowDirs: boolean): string[] {
+  const expanded: string[] = [];
+  const seen = new Set<string>();
+  const pushUnique = (filePath: string): void => {
+    const key = safeRealpath(filePath);
+    if (seen.has(key)) return;
+    seen.add(key);
+    expanded.push(filePath);
+  };
+
+  for (const f of rawTargets) {
+    if (!existsSync(f)) throw new CliError(`no such file: ${f}`);
+    const st = statSync(f);
+    if (st.isDirectory()) {
+      if (!allowDirs) throw new CliError(`not a file: ${f}`);
+      const dirFiles: string[] = [];
+      collectDirTsFiles(f, dirFiles);
+      if (dirFiles.length === 0) {
+        throw new CliError(`no '.ts' files found in directory: ${f}`);
+      }
+      for (const df of dirFiles) pushUnique(df);
+      continue;
+    }
+    if (!st.isFile()) throw new CliError(`not a file: ${f}`);
+    if (!isTriadTsFile(f)) {
+      throw new CliError(`unsupported file '${f}': TriadScript only accepts '.ts' files`);
+    }
+    pushUnique(f);
+  }
+  return expanded;
+}
+
+export function formatHumanDiagnostics(
+  ds: readonly Diagnostic[],
+  cwd: string = process.cwd(),
+  hasExplain?: (code: string) => boolean,
+  seenHintCodes?: Set<string>,
+): string {
+  if (ds.length === 0) return "";
+  const fileLines = new Map<string, readonly string[] | null>();
+  const getLines = (file: string): readonly string[] | null => {
+    if (fileLines.has(file)) return fileLines.get(file)!;
+    let lines: readonly string[] | null = null;
+    try {
+      if (existsSync(file) && statSync(file).isFile()) {
+        lines = readFileSync(file, "utf8").split(/\r?\n/);
+      }
+    } catch {
+      lines = null;
+    }
+    fileLines.set(file, lines);
+    return lines;
+  };
+
+  const parts: string[] = [];
+  const hintCodes: string[] = [];
+  const batchSeenHints = new Set<string>();
+  for (const d of ds) {
+    const rel = relative(cwd, d.file);
+    const displayPath =
+      rel && rel !== "." && !rel.startsWith("..") && !isAbsolute(rel) ? rel : d.file;
+    const lineNum = d.range.start.line;
+    const colNum = d.range.start.col;
+    parts.push(`${displayPath}:${lineNum}:${colNum}: ${d.severity} ${d.code}: ${d.message}\n`);
+
+    const lines = lineNum >= 1 ? getLines(d.file) : null;
+    const srcLine = lines && lineNum <= lines.length ? lines[lineNum - 1] : undefined;
+    if (srcLine !== undefined) {
+      const lineStr = String(lineNum);
+      const colIdx = Math.max(0, Math.min(colNum - 1, srcLine.length));
+      const sameLineEnd =
+        d.range.end.line === lineNum && d.range.end.col > colNum ? d.range.end.col - colNum : 1;
+      const maxSpan = Math.max(1, srcLine.length - colIdx);
+      const caretLen = Math.max(1, Math.min(sameLineEnd, maxSpan));
+      const indentPrefix = srcLine.slice(0, colIdx).replace(/[^\t]/g, " ");
+      parts.push(`  ${lineStr} | ${srcLine}\n`);
+      parts.push(`  ${" ".repeat(lineStr.length)} | ${indentPrefix}${"^".repeat(caretLen)}\n`);
+    }
+
+    if (
+      hasExplain &&
+      hintCodes.length < 3 &&
+      !batchSeenHints.has(d.code) &&
+      !seenHintCodes?.has(d.code) &&
+      hasExplain(d.code)
+    ) {
+      batchSeenHints.add(d.code);
+      seenHintCodes?.add(d.code);
+      hintCodes.push(d.code);
+    }
+  }
+  for (const code of hintCodes) {
+    parts.push(`hint: run 'triad explain ${code}' for details\n`);
+  }
+  return parts.join("");
+}
+
+export async function computeRunCacheKey(params: {
   readonly absEntry: string;
   readonly target: "node" | "native";
   readonly backend: BuildBackend;
   readonly release: boolean;
   readonly strict: boolean;
+  readonly compilerVersion?: string;
 }): Promise<string> {
-  const { absEntry, target, backend, release, strict } = params;
+  const { absEntry, target, backend, release, strict, compilerVersion = readCompilerVersion() } = params;
   const {
     resolveExternalPackageEntry,
     resolveTriadCoreEntry,
@@ -809,7 +927,9 @@ async function computeRunCacheKey(params: {
   }
 
   const hash = createHash("sha256");
-  hash.update(`${RUN_CACHE_VERSION}\0${process.platform}\0${process.arch}\0${process.version}\0`);
+  hash.update(
+    `${RUN_CACHE_VERSION}\0${compilerVersion}\0${process.platform}\0${process.arch}\0${process.version}\0`,
+  );
   hash.update(`${target}\0${backend}\0${release ? "1" : "0"}\0${strict ? "1" : "0"}\0${entryReal}\0`);
 
   const envVars =
@@ -1003,7 +1123,8 @@ export async function main(
     return 0;
   }
 
-  const [cmd, ...targets] = args.positionals;
+  const cmd = args.positionals[0];
+  let targets = args.positionals.slice(1);
   const json = !!args.values.json;
   jsonMode = json;
   const fix = !!args.values.fix;
@@ -1023,14 +1144,13 @@ export async function main(
   const rawPort = args.values.port as string | undefined;
   const rawHost = args.values.host as string | undefined;
   const line = (o: unknown): string => `${JSON.stringify(o)}\n`;
-  const formatDiags = (ds: readonly Diagnostic[]): string =>
-    ds
-      .map((d) =>
-        json
-          ? line({ kind: "diagnostic", ...d })
-          : `${d.file}:${d.range.start.line}:${d.range.start.col}: ${d.severity} ${d.code}: ${d.message}\n`,
-      )
-      .join("");
+  const seenHintCodes = new Set<string>();
+  const formatDiags = async (ds: readonly Diagnostic[]): Promise<string> => {
+    if (ds.length === 0) return "";
+    if (json) return ds.map((d) => line({ kind: "diagnostic", ...d })).join("");
+    const { explainCode } = await import("./explain.ts");
+    return formatHumanDiagnostics(ds, process.cwd(), (code) => explainCode(code) !== undefined, seenHintCodes);
+  };
 
   let session: TsHostSession | undefined;
   let mayUseSmt = false;
@@ -1315,16 +1435,11 @@ export async function main(
     }
 
     if (!targets.length) throw new CliError(`${cmd}: at least one file required\n${USAGE}`);
-    for (const f of targets) {
-      if (!existsSync(f)) throw new CliError(`no such file: ${f}`);
-      if (!statSync(f).isFile()) throw new CliError(`not a file: ${f}`);
-      if (!isTriadTsFile(f)) {
-        throw new CliError(`unsupported file '${f}': TriadScript only accepts '.ts' files`);
-      }
-    }
+    const allowDirs = cmd !== "build" && cmd !== "run";
+    targets = expandTargetFiles(targets, allowDirs);
 
     const seenDiagKeys = new Set<string>();
-    const emitNovelDiags = (ds: readonly Diagnostic[]): void => {
+    const emitNovelDiags = async (ds: readonly Diagnostic[]): Promise<void> => {
       if (ds.length === 0) return;
       const novel: Diagnostic[] = [];
       for (const d of ds) {
@@ -1333,7 +1448,7 @@ export async function main(
         seenDiagKeys.add(k);
         novel.push(d);
       }
-      if (novel.length > 0) out(formatDiags(novel));
+      if (novel.length > 0) out(await formatDiags(novel));
     };
 
     if (cmd === "build") {
@@ -1357,7 +1472,7 @@ export async function main(
         session: tsSession,
       });
       if (res.diagnostics.length > 0) {
-        emitNovelDiags(res.diagnostics);
+        await emitNovelDiags(res.diagnostics);
         if (res.diagnostics.some((d) => d.severity === "error")) {
           return 1;
         }
@@ -1423,7 +1538,7 @@ export async function main(
             session: tsSession,
           });
           if (built.diagnostics.length > 0) {
-            emitNovelDiags(built.diagnostics);
+            await emitNovelDiags(built.diagnostics);
             if (built.diagnostics.some((d) => d.severity === "error")) {
               return 1;
             }
@@ -1523,7 +1638,7 @@ export async function main(
           : await proveFile(targets[0]!, proveOpts);
 
       if (res.diagnostics.length > 0) {
-        emitNovelDiags(res.diagnostics);
+        await emitNovelDiags(res.diagnostics);
         if (res.diagnostics.some((d) => d.severity === "error")) {
           return 1;
         }
@@ -1598,7 +1713,7 @@ export async function main(
 
       for (const res of mutateResults) {
         if (res.diagnostics.length > 0) {
-          emitNovelDiags(res.diagnostics);
+          await emitNovelDiags(res.diagnostics);
           if (res.diagnostics.some((d) => d.severity === "error")) {
             bad = true;
             continue;
@@ -1676,7 +1791,7 @@ export async function main(
           out(`${idx > 0 ? "\n" : ""}== ${targets[idx]!} ==\n`);
         }
         if (r.diagnostics.length > 0) {
-          emitNovelDiags(r.diagnostics);
+          await emitNovelDiags(r.diagnostics);
           if (r.diagnostics.some((d) => d.severity === "error")) bad = true;
         }
         for (const sym of r.symbols) {
@@ -1732,7 +1847,7 @@ export async function main(
         const f = targets[idx]!;
         const res = testResults[idx]!;
         if (res.diagnostics.length > 0) {
-          emitNovelDiags(res.diagnostics);
+          await emitNovelDiags(res.diagnostics);
           if (res.diagnostics.some((d) => d.severity === "error")) {
             bad = true;
             continue;
@@ -1792,7 +1907,7 @@ export async function main(
         }
       }
     }
-    out(formatDiags(ds));
+    out(await formatDiags(ds));
     return ds.some((d) => d.severity === "error") ? 1 : 0;
   } catch (e) {
     if (e instanceof CliError) {

@@ -428,6 +428,7 @@ export function badCaller(n: i32): i32 {
     expect((await rpc({ jsonrpc: "2.0", id: 31, method: "tools/call", params: { name: "triad_test", arguments: { file: "x.ts", timeoutMs: 50 } } })).error.code).toBe(-32602);
     expect((await rpc({ jsonrpc: "2.0", id: 32, method: "tools/call", params: { name: "triad_prove", arguments: { file: "x.ts", proveTimeoutMs: 60001 } } })).error.code).toBe(-32602);
     expect((await rpc({ jsonrpc: "2.0", id: 33, method: "tools/call", params: { name: "triad_build", arguments: { file: "x.ts", target: "invalid" } } })).error.code).toBe(-32602);
+    expect((await rpc({ jsonrpc: "2.0", id: 34, method: "tools/call", params: { name: "triad_build", arguments: { file: "x.ts", mode: "invalid" } } })).error.code).toBe(-32602);
     expect((await rpc({ jsonrpc: "2.0", id: 4, method: "resources/read", params: { uri: "triad://nope" } })).error.code).toBe(-32602);
 
     inStream.end();
@@ -915,6 +916,30 @@ test("weak", (t: Test) => {
       });
       expect(bldRes.result.structuredContent.provedEliminated).toBeGreaterThan(0);
       expect(bldRes.result.structuredContent.proveResult?.proved).toBeUndefined();
+
+      // 10b. triad_build (target: "node", mode: "app")
+      const appEntry = join(dir, "node_app.ts");
+      writeFileSync(
+        appEntry,
+        `import type { HostCaps } from "@kw4r3n/triad-core";\nexport function main(_host: HostCaps): number { return 0; }\n`,
+        "utf8",
+      );
+      const appOutDir = join(dir, "dist-app");
+      const appRes = await rpc({
+        jsonrpc: "2.0",
+        id: 221,
+        method: "tools/call",
+        params: {
+          name: "triad_build",
+          arguments: { file: appEntry, outDir: appOutDir, target: "node", mode: "app" },
+        },
+      });
+      expect(appRes.result.isError).toBeUndefined();
+      expect(appRes.result.structuredContent).toMatchObject({
+        ok: true,
+        target: "node",
+      });
+      expect(appRes.result.structuredContent.outputs).toContain(join(appOutDir, "app.js"));
 
       // 11. Worker timeout kills process group + transparently respawns on next tool call
       const tLoop0 = performance.now();

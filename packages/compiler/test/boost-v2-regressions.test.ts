@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, test } from "vitest";
 import {
@@ -1476,7 +1476,8 @@ export function makeTinyRing(alloc: Alloc): RingPair<i32> {
     const dir = makeTempDir("triad-m7m8-");
     try {
       // M7a: tool version fingerprint
-      expect(getToolVersionFingerprint("cc").length).toBeGreaterThan(0);
+      const defaultCc = process.env.CC || (process.platform === "win32" ? "clang" : "cc");
+      expect(getToolVersionFingerprint(defaultCc).length).toBeGreaterThan(0);
 
       // M7b: custom pkg-config + header edit invalidates BOTH headercheck & buildNativeAddon without clearing cache!
       const incDir = join(dir, "inc");
@@ -1487,21 +1488,22 @@ export function makeTinyRing(alloc: Alloc): RingPair<i32> {
       const hdrPath = join(incDir, "m7hdr.h");
       writeFileSync(hdrPath, `#define M7_VAL 10\nstatic inline int m7_fn(int x) { return x + M7_VAL; }\n`, "utf8");
       const pcPath = join(pcDir, "m7pkg.pc");
+      const pcIncDir = incDir.replaceAll("\\", "/");
       writeFileSync(
         pcPath,
-        `Name: m7pkg\nDescription: test\nVersion: 1.0\nCflags: -I${incDir}\nLibs: -lm\n`,
+        `Name: m7pkg\nDescription: test\nVersion: 1.0\nCflags: -I${pcIncDir}\nLibs: -lm\n`,
         "utf8",
       );
 
       const prevPc = process.env.PKG_CONFIG_PATH;
-      process.env.PKG_CONFIG_PATH = prevPc ? `${pcDir}:${prevPc}` : pcDir;
+      process.env.PKG_CONFIG_PATH = prevPc ? `${pcDir}${delimiter}${prevPc}` : pcDir;
       try {
         clearHeaderCheckCache();
         expect(pkgConfigLibs("m7pkg")).toEqual(["-lm"]);
         // Edit .pc Libs and verify clearHeaderCheckCache() also clears pkgLibsCache!
         writeFileSync(
           pcPath,
-          `Name: m7pkg\nDescription: test\nVersion: 1.0\nCflags: -I${incDir}\nLibs: -lpthread\n`,
+          `Name: m7pkg\nDescription: test\nVersion: 1.0\nCflags: -I${pcIncDir}\nLibs: -lpthread\n`,
           "utf8",
         );
         expect(pkgConfigLibs("m7pkg")).toEqual(["-lm"]); // still cached before clear

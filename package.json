@@ -10,6 +10,7 @@
     "build": "node scripts/build-packages.mjs",
     "typecheck": "tsc --noEmit",
     "typecheck:sample": "tsc -p packages/compiler/test/fixtures/sample/tsconfig.json --noEmit",
+    "typecheck:gzlog": "tsc -p examples/gzlog/tsconfig.json --noEmit",
     "triad": "node packages/compiler/src/cli.ts",
     "test": "vitest run --exclude '**/.triad-cache/**'",
     "bench:workloads": "node bench/workloads/run.ts"

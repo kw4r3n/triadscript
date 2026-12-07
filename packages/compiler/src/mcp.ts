@@ -6,7 +6,7 @@ import { performance } from "node:perf_hooks";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isTriadTsFile } from "./ast-utils.ts";
 import { buildProject } from "./build-browser.ts";
-import type { BuildBackend, BuildTarget } from "./build-node.ts";
+import type { BuildBackend, BuildMode, BuildTarget } from "./build-node.ts";
 import { DIAGNOSTIC_CATALOG, explainCode } from "./explain.ts";
 import { mutateFile } from "./mutate.ts";
 import { checkFiles } from "./overlay.ts";
@@ -208,7 +208,7 @@ export const MCP_TOOLS = [
   {
     name: "triad_build",
     description:
-      "Compile a disk .ts entry file into a Node/Browser library bundle or a standalone native executable (optionally with release SMT check elimination).",
+      "Compile a disk .ts entry file into a Node/Browser library or app bundle, or a standalone native executable (optionally with release SMT check elimination).",
     inputSchema: {
       type: "object",
       properties: {
@@ -225,9 +225,16 @@ export const MCP_TOOLS = [
           enum: ["c", "wasm"],
           description: "Native/Wasm backend ('c' or 'wasm' for node; 'wasm' for browser; 'c' for native).",
         },
+        mode: {
+          type: "string",
+          enum: ["lib", "app"],
+          description:
+            "Build mode ('lib' or 'app'; defaults to 'app' for target 'native' and 'lib' for 'node'/'browser').",
+        },
         release: {
           type: "boolean",
-          description: "Enable release SMT proof check elimination and disable alloc tracking (default: false).",
+          description:
+            "Enable release SMT proof check elimination (and disable alloc tracking for target 'native'; default: false).",
         },
         strict: {
           type: "boolean",
@@ -297,6 +304,7 @@ type WorkerReq =
       readonly outDir?: string;
       readonly target: BuildTarget;
       readonly backend?: BuildBackend;
+      readonly mode?: BuildMode;
       readonly release?: boolean;
       readonly strict?: boolean;
       readonly noCache?: boolean;
@@ -721,7 +729,7 @@ async function handleWorker(
       outDir,
       target: req.target,
       ...(req.backend !== undefined ? { backend: req.backend } : {}),
-      mode: req.target === "native" ? "app" : "lib",
+      mode: req.mode ?? (req.target === "native" ? "app" : "lib"),
       ...(req.release ? { release: true } : {}),
       ...(req.strict ? { strict: true } : {}),
       ...(req.noCache ? { proveCache: false } : {}),
@@ -1236,8 +1244,12 @@ export async function serveMcp(opts: McpOptions = {}): Promise<number> {
 
     const buildTarget = (args.target as BuildTarget | undefined) ?? "node";
     const buildBackend = args.backend as BuildBackend | undefined;
+    const buildMode = args.mode as BuildMode | undefined;
     if (buildTarget === "native" && buildBackend === "wasm") {
       return okTool({ ok: false, error: "triad_build: target 'native' only supports backend 'c'" }, true);
+    }
+    if (buildTarget === "native" && buildMode === "lib") {
+      return okTool({ ok: false, error: "triad_build: target 'native' only supports mode 'app'" }, true);
     }
 
     return await worker.run(
@@ -1247,6 +1259,7 @@ export async function serveMcp(opts: McpOptions = {}): Promise<number> {
         ...(args.outDir !== undefined ? { outDir: args.outDir as string } : {}),
         target: buildTarget,
         ...(buildBackend !== undefined ? { backend: buildBackend } : {}),
+        ...(buildMode !== undefined ? { mode: buildMode } : {}),
         ...(args.release ? { release: true } : {}),
         ...(args.strict ? { strict: true } : {}),
         ...(args.noCache ? { noCache: true } : {}),
