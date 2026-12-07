@@ -77,6 +77,21 @@ export interface BodyCheckEnv {
   inferredRet: StrictType | undefined;
 }
 
+export interface BodyExprOps {
+  readonly checkExpr: (env: BodyCheckEnv, node: Node, want: StrictType | undefined) => StrictType;
+  readonly checkObjectLiteral: (
+    env: BodyCheckEnv,
+    ol: ts.ObjectLiteralExpression,
+    want: StrictType | undefined,
+    asOwnedStruct: boolean,
+  ) => StrictType;
+  readonly checkBlockStmts: (
+    env: BodyCheckEnv,
+    stmts: readonly ts.Statement[],
+    allowPrologue: boolean,
+  ) => void;
+}
+
 export function createBodyCheckEnv(
   ctx: StrictCheckContext,
   fnDecl: ts.FunctionDeclaration,
