@@ -67,10 +67,15 @@ import {
   TS_SDL_EV_MOUSE_WHEEL,
   TS_SDL_EV_PIXEL_SIZE_CHANGED,
   TS_SDL_EV_QUIT,
+  TS_SDL_EV_RENDER_DEVICE_RESET,
+  TS_SDL_EV_RENDER_TARGETS_RESET,
   TS_SDL_EV_RESIZE,
   TS_SDL_EV_TEXT_EDITING,
   TS_SDL_EV_TEXT_INPUT,
   TS_SDL_EV_WAKE,
+  TS_SDL_MOD_LALT,
+  TS_SDL_MOD_MODE,
+  TS_SDL_MOD_RALT,
   TS_SDL_OK,
   TS_SDL_SCALE_LINEAR,
   TS_SDL_SCALE_NEAREST,
@@ -82,8 +87,10 @@ import {
   TS_SDL_WIN_HIGH_DPI,
   TS_SDL_WIN_RESIZABLE,
   TS_SDL_WIN_TRANSPARENT,
+  ts_sdl_capture_mouse,
   ts_sdl_clear,
   ts_sdl_clear_clip_rect,
+  ts_sdl_clear_composition,
   ts_sdl_clipboard_copy,
   ts_sdl_clipboard_len,
   ts_sdl_close_window,
@@ -114,6 +121,7 @@ import {
   ts_sdl_set_text_input_area,
   ts_sdl_set_texture_blend_mode,
   ts_sdl_set_texture_scale_mode,
+  ts_sdl_set_window_minimum_size,
   ts_sdl_set_window_size,
   ts_sdl_set_window_title,
   ts_sdl_start_text_input,
@@ -236,7 +244,9 @@ export type SdlEvent =
   | { readonly kind: "displayScaleChanged"; readonly scale: F32 }
   | { readonly kind: "focusGained" }
   | { readonly kind: "focusLost" }
-  | { readonly kind: "exposed" };
+  | { readonly kind: "exposed" }
+  | { readonly kind: "renderTargetsReset" }
+  | { readonly kind: "renderDeviceReset" };
 
 export const SDL_MOD_SHIFT: U32 = u32(1);
 export const SDL_MOD_CTRL: U32 = u32(2);
@@ -244,6 +254,9 @@ export const SDL_MOD_ALT: U32 = u32(4);
 export const SDL_MOD_GUI: U32 = u32(8);
 export const SDL_MOD_CAPS: U32 = u32(16);
 export const SDL_MOD_NUM: U32 = u32(32);
+export const SDL_MOD_LALT: U32 = u32(64);
+export const SDL_MOD_RALT: U32 = u32(128);
+export const SDL_MOD_MODE: U32 = u32(256);
 
 /** Returns default resizable, high-DPI window options with the given logical size. */
 export function defaultWindowOptions(width: I32, height: I32): SdlWindowOptions {
@@ -293,6 +306,24 @@ export function hasModCaps(mod: U32): boolean {
 export function hasModNum(mod: U32): boolean {
   "use rt";
   return (mod & SDL_MOD_NUM) !== u32(0);
+}
+
+/** Returns true if the left Alt modifier bit is set in `mod`. */
+export function hasModLAlt(mod: U32): boolean {
+  "use rt";
+  return (mod & SDL_MOD_LALT) !== u32(0);
+}
+
+/** Returns true if the right Alt modifier bit is set in `mod`. */
+export function hasModRAlt(mod: U32): boolean {
+  "use rt";
+  return (mod & SDL_MOD_RALT) !== u32(0);
+}
+
+/** Returns true if the AltGr/Mode modifier bit is set in `mod`. */
+export function hasModMode(mod: U32): boolean {
+  "use rt";
+  return (mod & SDL_MOD_MODE) !== u32(0);
 }
 
 function mapSdlError(code: I32): SdlError {
@@ -454,6 +485,12 @@ function decodeEvent(ev: TS_SdlEventFlat): SdlEvent {
   if (ev.kind === TS_SDL_EV_EXPOSED) {
     return { kind: "exposed" };
   }
+  if (ev.kind === TS_SDL_EV_RENDER_TARGETS_RESET) {
+    return { kind: "renderTargetsReset" };
+  }
+  if (ev.kind === TS_SDL_EV_RENDER_DEVICE_RESET) {
+    return { kind: "renderDeviceReset" };
+  }
   return { kind: "none" };
 }
 
@@ -594,6 +631,13 @@ export function setTextInputArea(
   return codeToVoid(ts_sdl_set_text_input_area(ffi, win.get(), x, y, w, h, cursor));
 }
 
+/** Cancels active IME composition and flushes queued text/editing events. */
+export function clearComposition(ffi: Ffi, win: Mut<SdlWindow>): Result<void, SdlError> {
+  "use owned";
+  "use unsafe";
+  return codeToVoid(ts_sdl_clear_composition(ffi, win.get()));
+}
+
 /** Returns the window size in logical coordinates. */
 export function getWindowSize(ffi: Ffi, win: Ref<SdlWindow>): SdlSize {
   "use owned";
@@ -643,6 +687,18 @@ export function setWindowSize(
   return codeToVoid(ts_sdl_set_window_size(ffi, win.get(), width, height));
 }
 
+/** Sets the minimum allowed window size in logical coordinates. */
+export function setWindowMinimumSize(
+  ffi: Ffi,
+  win: Mut<SdlWindow>,
+  minWidth: I32,
+  minHeight: I32,
+): Result<void, SdlError> {
+  "use owned";
+  "use unsafe";
+  return codeToVoid(ts_sdl_set_window_minimum_size(ffi, win.get(), minWidth, minHeight));
+}
+
 /** Sets the active mouse cursor shape using a cached SDL3 system cursor. */
 export function setSystemCursor(
   ffi: Ffi,
@@ -652,6 +708,13 @@ export function setSystemCursor(
   "use owned";
   "use unsafe";
   return codeToVoid(ts_sdl_set_system_cursor(ffi, win.get(), mapSystemCursor(cursor)));
+}
+
+/** Enables or disables capturing mouse events outside the window during drags. */
+export function captureMouse(ffi: Ffi, enabled: boolean): Result<void, SdlError> {
+  "use owned";
+  "use unsafe";
+  return codeToVoid(ts_sdl_capture_mouse(ffi, enabled));
 }
 
 /** Reads the system clipboard UTF-8 text into an owned `Vec<u8>`. */

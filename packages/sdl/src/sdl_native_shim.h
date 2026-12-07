@@ -38,6 +38,8 @@
 #define TS_SDL_EV_FOCUS_GAINED 17
 #define TS_SDL_EV_FOCUS_LOST 18
 #define TS_SDL_EV_EXPOSED 19
+#define TS_SDL_EV_RENDER_TARGETS_RESET 20
+#define TS_SDL_EV_RENDER_DEVICE_RESET 21
 
 #define TS_SDL_MOD_SHIFT 1u
 #define TS_SDL_MOD_CTRL 2u
@@ -45,6 +47,9 @@
 #define TS_SDL_MOD_GUI 8u
 #define TS_SDL_MOD_CAPS 16u
 #define TS_SDL_MOD_NUM 32u
+#define TS_SDL_MOD_LALT 64u
+#define TS_SDL_MOD_RALT 128u
+#define TS_SDL_MOD_MODE 256u
 
 #define TS_SDL_BLEND_NONE 0
 #define TS_SDL_BLEND_BLEND 1
@@ -136,13 +141,16 @@ int32_t ts_sdl_stop_text_input(TS_SdlWindow *win);
 bool ts_sdl_is_text_input_active(const TS_SdlWindow *win);
 int32_t ts_sdl_set_text_input_area(
     TS_SdlWindow *win, int32_t x, int32_t y, int32_t w, int32_t h, int32_t cursor);
+int32_t ts_sdl_clear_composition(TS_SdlWindow *win);
 
 TS_SdlSize ts_sdl_get_window_size(const TS_SdlWindow *win);
 TS_SdlSize ts_sdl_get_window_pixel_size(const TS_SdlWindow *win);
 float ts_sdl_get_display_scale(const TS_SdlWindow *win);
 int32_t ts_sdl_set_window_title(TS_SdlWindow *win, const uint8_t *title, uint32_t title_len);
 int32_t ts_sdl_set_window_size(TS_SdlWindow *win, int32_t width, int32_t height);
+int32_t ts_sdl_set_window_minimum_size(TS_SdlWindow *win, int32_t min_w, int32_t min_h);
 int32_t ts_sdl_set_system_cursor(TS_SdlWindow *win, int32_t cursor_id);
+int32_t ts_sdl_capture_mouse(bool enabled);
 
 TS_SdlClipRes ts_sdl_clipboard_len(void);
 TS_SdlClipRes ts_sdl_clipboard_copy(uint8_t *dst, uint32_t dst_cap);

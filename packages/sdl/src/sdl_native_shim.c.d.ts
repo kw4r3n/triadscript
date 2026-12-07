@@ -48,6 +48,8 @@ declare module "c:local:sdl_native_shim.h:sdl_native_shim.c:sdl3" {
   export const TS_SDL_EV_FOCUS_GAINED: i32;
   export const TS_SDL_EV_FOCUS_LOST: i32;
   export const TS_SDL_EV_EXPOSED: i32;
+  export const TS_SDL_EV_RENDER_TARGETS_RESET: i32;
+  export const TS_SDL_EV_RENDER_DEVICE_RESET: i32;
 
   export const TS_SDL_MOD_SHIFT: u32;
   export const TS_SDL_MOD_CTRL: u32;
@@ -55,6 +57,9 @@ declare module "c:local:sdl_native_shim.h:sdl_native_shim.c:sdl3" {
   export const TS_SDL_MOD_GUI: u32;
   export const TS_SDL_MOD_CAPS: u32;
   export const TS_SDL_MOD_NUM: u32;
+  export const TS_SDL_MOD_LALT: u32;
+  export const TS_SDL_MOD_RALT: u32;
+  export const TS_SDL_MOD_MODE: u32;
 
   export const TS_SDL_BLEND_NONE: i32;
   export const TS_SDL_BLEND_BLEND: i32;
@@ -163,6 +168,7 @@ declare module "c:local:sdl_native_shim.h:sdl_native_shim.c:sdl3" {
     h: i32,
     cursor: i32,
   ): i32;
+  export function ts_sdl_clear_composition(_ffi: Ffi, win: Ptr<CType<"TS_SdlWindow">>): i32;
 
   export function ts_sdl_get_window_size(
     _ffi: Ffi,
@@ -185,11 +191,18 @@ declare module "c:local:sdl_native_shim.h:sdl_native_shim.c:sdl3" {
     width: i32,
     height: i32,
   ): i32;
+  export function ts_sdl_set_window_minimum_size(
+    _ffi: Ffi,
+    win: Ptr<CType<"TS_SdlWindow">>,
+    min_w: i32,
+    min_h: i32,
+  ): i32;
   export function ts_sdl_set_system_cursor(
     _ffi: Ffi,
     win: Ptr<CType<"TS_SdlWindow">>,
     cursor_id: i32,
   ): i32;
+  export function ts_sdl_capture_mouse(_ffi: Ffi, enabled: boolean): i32;
 
   export function ts_sdl_clipboard_len(_ffi: Ffi): TS_SdlClipRes;
   export function ts_sdl_clipboard_copy(_ffi: Ffi, dst: Ptr<u8>, dst_cap: u32): TS_SdlClipRes;

@@ -187,9 +187,14 @@ import {
   SDL_MOD_ALT,
   SDL_MOD_CTRL,
   SDL_MOD_GUI,
+  SDL_MOD_LALT,
+  SDL_MOD_MODE,
+  SDL_MOD_RALT,
   SDL_MOD_SHIFT,
+  captureMouse,
   clear,
   clearClipRect,
+  clearComposition,
   closeWindow,
   createTexture,
   defaultWindowOptions,
@@ -206,7 +211,10 @@ import {
   hasModCaps,
   hasModCtrl,
   hasModGui,
+  hasModLAlt,
+  hasModMode,
   hasModNum,
+  hasModRAlt,
   hasModShift,
   isTextInputActive,
   openWindow,
@@ -227,6 +235,7 @@ import {
   setTextInputArea,
   setTextureBlendMode,
   setTextureScaleMode,
+  setWindowMinimumSize,
   setWindowSize,
   setWindowTitle,
   startTextInput,
@@ -246,7 +255,9 @@ export function main(alloc: Alloc, ffi: Ffi, _args: Ref<Slice<U8>>): I32 {
     return i32(10);
   }
   const mods2 = SDL_MOD_CTRL | SDL_MOD_ALT;
-  if (!hasModCtrl(mods2) || !hasModAlt(mods2)) return i32(11);
+  if (!hasModCtrl(mods2) || !hasModAlt(mods2) || hasModLAlt(mods2) || hasModRAlt(mods2) || hasModMode(mods2)) return i32(11);
+  const mods3 = SDL_MOD_LALT | SDL_MOD_RALT | SDL_MOD_MODE;
+  if (!hasModLAlt(mods3) || !hasModRAlt(mods3) || !hasModMode(mods3)) return i32(11);
 
   const baseOpts = defaultWindowOptions(i32(640), i32(480));
   const opts = {
@@ -272,7 +283,12 @@ export function main(alloc: Alloc, ffi: Ffi, _args: Ref<Slice<U8>>): I32 {
   if (scale <= f32(0)) return i32(16);
 
   if (setWindowTitle(ffi, winRes.borrow(), bytes("Updated Title")).kind === "err") return i32(17);
+  if (setWindowMinimumSize(ffi, winRes.borrow(), i32(320), i32(200)).kind === "err") return i32(18);
   if (setWindowSize(ffi, winRes.borrow(), i32(800), i32(500)).kind === "err") return i32(18);
+  const capOn = captureMouse(ffi, true);
+  if (capOn.kind === "err" && capOn.error.code !== "sdl") return i32(19);
+  const capOff = captureMouse(ffi, false);
+  if (capOff.kind === "err" && capOff.error.code !== "sdl") return i32(19);
   const c1 = setSystemCursor(ffi, winRes.borrow(), "text");
   if (c1.kind === "err" && c1.error.code !== "sdl") return i32(19);
   const c2 = setSystemCursor(ffi, winRes.borrow(), "ew_resize");
@@ -290,6 +306,8 @@ export function main(alloc: Alloc, ffi: Ffi, _args: Ref<Slice<U8>>): I32 {
   if (setTextInputArea(ffi, winRes.borrow(), i32(16), i32(32), i32(120), i32(24), i32(12)).kind === "err") {
     return i32(26);
   }
+  const clrComp = clearComposition(ffi, winRes.borrow());
+  if (clrComp.kind === "err" && clrComp.error.code !== "sdl") return i32(26);
   if (stopTextInput(ffi, winRes.borrow()).kind === "err") return i32(27);
   if (isTextInputActive(ffi, winRes.borrow())) return i32(28);
 

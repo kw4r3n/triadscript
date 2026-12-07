@@ -78,6 +78,7 @@ static bool acquire_video_subsys(void) {
   ts_sdl_lock(&g_sdl_mu);
   if (g_video_refs == 0u) {
     sync_sdl_video_env_locked();
+    SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
   }
   if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
     ts_sdl_unlock(&g_sdl_mu);
@@ -131,6 +132,9 @@ static uint32_t pack_sdl_mod(SDL_Keymod mod) {
   if ((mod & SDL_KMOD_GUI) != 0u) out |= TS_SDL_MOD_GUI;
   if ((mod & SDL_KMOD_CAPS) != 0u) out |= TS_SDL_MOD_CAPS;
   if ((mod & SDL_KMOD_NUM) != 0u) out |= TS_SDL_MOD_NUM;
+  if ((mod & SDL_KMOD_LALT) != 0u) out |= TS_SDL_MOD_LALT;
+  if ((mod & SDL_KMOD_RALT) != 0u) out |= TS_SDL_MOD_RALT;
+  if ((mod & SDL_KMOD_MODE) != 0u) out |= TS_SDL_MOD_MODE;
   return out;
 }
 
@@ -351,6 +355,12 @@ static bool translate_event(TS_SdlWindow *win, const SDL_Event *ev, TS_SdlEventF
       if (ev->window.windowID != win->window_id) return false;
       out->kind = TS_SDL_EV_EXPOSED;
       return true;
+    case SDL_EVENT_RENDER_TARGETS_RESET:
+      out->kind = TS_SDL_EV_RENDER_TARGETS_RESET;
+      return true;
+    case SDL_EVENT_RENDER_DEVICE_RESET:
+      out->kind = TS_SDL_EV_RENDER_DEVICE_RESET;
+      return true;
     default:
       return false;
   }
@@ -558,6 +568,15 @@ int32_t ts_sdl_set_text_input_area(
   return SDL_SetTextInputArea(win->window, &rect, cursor) ? TS_SDL_OK : TS_SDL_ERR_SDL;
 }
 
+int32_t ts_sdl_clear_composition(TS_SdlWindow *win) {
+  if (!win || !win->window) return TS_SDL_ERR_INVALID_ARG;
+  bool ok = SDL_ClearComposition(win->window);
+  SDL_FlushEvent(SDL_EVENT_TEXT_INPUT);
+  SDL_FlushEvent(SDL_EVENT_TEXT_EDITING);
+  win->last_text_len = 0u;
+  return ok ? TS_SDL_OK : TS_SDL_ERR_SDL;
+}
+
 TS_SdlSize ts_sdl_get_window_size(const TS_SdlWindow *win) {
   TS_SdlSize sz = { 0, 0 };
   if (!win || !win->window) return sz;
@@ -600,6 +619,15 @@ int32_t ts_sdl_set_window_title(TS_SdlWindow *win, const uint8_t *title, uint32_
 int32_t ts_sdl_set_window_size(TS_SdlWindow *win, int32_t width, int32_t height) {
   if (!win || !win->window || width <= 0 || height <= 0) return TS_SDL_ERR_INVALID_ARG;
   return SDL_SetWindowSize(win->window, width, height) ? TS_SDL_OK : TS_SDL_ERR_SDL;
+}
+
+int32_t ts_sdl_set_window_minimum_size(TS_SdlWindow *win, int32_t min_w, int32_t min_h) {
+  if (!win || !win->window || min_w < 0 || min_h < 0) return TS_SDL_ERR_INVALID_ARG;
+  return SDL_SetWindowMinimumSize(win->window, min_w, min_h) ? TS_SDL_OK : TS_SDL_ERR_SDL;
+}
+
+int32_t ts_sdl_capture_mouse(bool enabled) {
+  return SDL_CaptureMouse(enabled) ? TS_SDL_OK : TS_SDL_ERR_SDL;
 }
 
 int32_t ts_sdl_set_system_cursor(TS_SdlWindow *win, int32_t cursor_id) {
