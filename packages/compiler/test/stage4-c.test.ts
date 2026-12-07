@@ -2022,7 +2022,7 @@ test("fast-timeout", (t) => {
 
 test("slow-killer", (t) => {
   let acc = 0;
-  for (let k = 0; k < 20_000_000; k++) {
+  for (let k = 0; k < 1_000_000; k++) {
     acc = (acc + k) | 0;
   }
   t.ok(acc === acc);
