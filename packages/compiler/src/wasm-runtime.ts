@@ -276,20 +276,30 @@ function buildWasmInstanceRuntime(
     isHandleValid,
   };
 
+  const layoutMetaCache = new WeakMap<StrictType, { readonly id: number; readonly spec: WasmLayoutMetaSpec }>();
   const layoutMetaOf = (t: StrictType): { readonly id: number; readonly spec: WasmLayoutMetaSpec } => {
+    const cached = layoutMetaCache.get(t);
+    if (cached !== undefined) return cached;
     const key = cLayoutKey(t);
     const id = schema.layoutIdByKey[key];
     if (id === undefined) throw new Error(`wasm runtime: missing layout for '${key}'`);
     const spec = schema.layouts[id];
     if (!spec) throw new Error(`wasm runtime: missing layout spec for id ${id}`);
-    return { id, spec };
+    const res = { id, spec };
+    layoutMetaCache.set(t, res);
+    return res;
   };
 
+  const handleClassCache = new WeakMap<StrictType, WasmHandleClassSchema>();
   const handleClassOf = (t: StrictType): WasmHandleClassSchema => {
+    const cached = handleClassCache.get(t);
+    if (cached !== undefined) return cached;
     const key = canonicalStrictTypeKey(unwrapBorrow(t));
     const cid = schema.handleClassIdByKey[key];
     if (cid === undefined) throw new Error(`wasm runtime: missing handle class for '${key}'`);
-    return schema.handleClasses[cid]!;
+    const res = schema.handleClasses[cid]!;
+    handleClassCache.set(t, res);
+    return res;
   };
 
   const SHARED_SCRATCH_SIZE = 256;

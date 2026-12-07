@@ -67,7 +67,10 @@ export async function buildNodeLibrary(opts: BuildProjectOptions): Promise<Build
 
       let wasmSchemaJson = "null";
       if (hasNative && backend === "c") {
-        const cSource = emitNodeAddonC(ir, { trackAllocs: !opts.release });
+        const cSource = emitNodeAddonC(ir, {
+          trackAllocs: !opts.release,
+          onlyExternallyCallable: true,
+        });
         // Keep C --release at -O2: GCC -O3 regresses t4 grouping (~51ms vs ~40ms) while inline helpers + leaf inlining already deliver the hot-loop gains.
         const built = buildNativeAddon(cSource, collectIrNativeBuildOptions(ir, opts.nativeOptions));
         staged.push({ src: built.path, name: "native.node" });

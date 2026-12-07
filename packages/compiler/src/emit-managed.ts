@@ -605,7 +605,13 @@ export function emitManagedJs(
   const strictTopFns = new Set<ts.FunctionDeclaration>();
   const strictFnReplacements = new Map<
     ts.FunctionDeclaration,
-    | { readonly kind: "bridge"; readonly prefix: string; readonly name: string; readonly irName: string }
+    | {
+        readonly kind: "bridge";
+        readonly prefix: string;
+        readonly name: string;
+        readonly irName: string;
+        readonly paramCount: number;
+      }
     | { readonly kind: "genericStub"; readonly prefix: string; readonly name: string }
     | { readonly kind: "unmanagedStub"; readonly prefix: string; readonly name: string; readonly reason: string }
   >();
@@ -655,7 +661,8 @@ export function emitManagedJs(
         strictFnReplacements.set(fn, { kind: "unmanagedStub", prefix, name, reason });
         needsRuntime = true;
       } else {
-        strictFnReplacements.set(fn, { kind: "bridge", prefix, name, irName });
+        const paramCount = irFn ? irFn.params.length : fn.parameters.length;
+        strictFnReplacements.set(fn, { kind: "bridge", prefix, name, irName, paramCount });
         needsNative = true;
       }
     }
@@ -1468,10 +1475,13 @@ export function emitManagedJs(
     if (strictRepl) {
       const namePart = strictRepl.name ? ` ${strictRepl.name}` : "";
       if (strictRepl.kind === "bridge") {
-        const argParam = `${natId}_a`;
+        const argList =
+          strictRepl.paramCount === 0
+            ? ""
+            : Array.from({ length: strictRepl.paramCount }, (_, i) => `${natId}_a${i}`).join(", ");
         return preserveNewlines(
           origText,
-          `${strictRepl.prefix}function${namePart}(...${argParam}) { return ${natId}.inst[${JSON.stringify(strictRepl.irName)}](...${argParam}); }`,
+          `${strictRepl.prefix}function${namePart}(${argList}) { return ${natId}.inst[${JSON.stringify(strictRepl.irName)}](${argList}); }`,
         );
       }
       if (strictRepl.kind === "unmanagedStub") {

@@ -6,7 +6,6 @@ import {
   PACK_HANDLE_SYMBOL,
   RECLAIM_RING_TOKEN_SYMBOL,
   UNPACK_HANDLE_SYMBOL,
-  instantiateWasmModule,
   type NativeAddon,
   type NativeInstance,
 } from "../../src/index.ts";
@@ -406,9 +405,9 @@ function makeCreditRingTarget(
   onWitness?: (event: string) => void,
 ): MbtTarget<CreditRingState, CreditRingAction, CreditRingOutcome> {
   const insts: [NativeInstance, NativeInstance, NativeInstance] = [
-    instantiateWasmModule(fixtures.wasmBytes, fixtures.wasmSchema, { trap, forceMessagePortRing: true }),
-    instantiateWasmModule(fixtures.wasmBytes, fixtures.wasmSchema, { trap, forceMessagePortRing: true }),
-    instantiateWasmModule(fixtures.wasmBytes, fixtures.wasmSchema, { trap, forceMessagePortRing: true }),
+    fixtures.wasmAddon.createInstance({ trap, forceMessagePortRing: true }),
+    fixtures.wasmAddon.createInstance({ trap, forceMessagePortRing: true }),
+    fixtures.wasmAddon.createInstance({ trap, forceMessagePortRing: true }),
   ];
   const alloc = createHostAlloc();
   const pair = insts[0].makeRingI32!(alloc, cap) as RingPair<number>;
@@ -943,11 +942,11 @@ export function registerRingSpscSuite(getFixtures: () => CompiledMbtFixtures, vt
 
       // Real (unmocked!) Node MessageChannel end-to-end non-COI credit backpressure & drain check (cap=4 & cap=8).
       for (const cap of [4, 8] as const) {
-        const instA = instantiateWasmModule(fixtures.wasmBytes, fixtures.wasmSchema, {
+        const instA = fixtures.wasmAddon.createInstance({
           trap,
           forceMessagePortRing: true,
         });
-        const instB = instantiateWasmModule(fixtures.wasmBytes, fixtures.wasmSchema, {
+        const instB = fixtures.wasmAddon.createInstance({
           trap,
           forceMessagePortRing: true,
         });
@@ -997,7 +996,7 @@ export function registerRingSpscSuite(getFixtures: () => CompiledMbtFixtures, vt
 
       // Non-COI (mode="port") unread Ring token reclamation (both rx and tx tokens + idempotent double reclaim + peer drop)
       for (const packKind of ["rx", "tx"] as const) {
-        const inst = instantiateWasmModule(fixtures.wasmBytes, fixtures.wasmSchema, {
+        const inst = fixtures.wasmAddon.createInstance({
           trap,
           forceMessagePortRing: true,
         });
@@ -1028,9 +1027,9 @@ export function registerRingSpscSuite(getFixtures: () => CompiledMbtFixtures, vt
       // Wrapped-around local buffer split (both rx & tx), simultaneous pack-both before unpack,
       // push before rx unpack, AND wrapped-around rxPort repack with unacked > 0 on real Node MessageChannel!
       {
-        const inst0 = instantiateWasmModule(fixtures.wasmBytes, fixtures.wasmSchema, { trap, forceMessagePortRing: true });
-        const inst1 = instantiateWasmModule(fixtures.wasmBytes, fixtures.wasmSchema, { trap, forceMessagePortRing: true });
-        const inst2 = instantiateWasmModule(fixtures.wasmBytes, fixtures.wasmSchema, { trap, forceMessagePortRing: true });
+        const inst0 = fixtures.wasmAddon.createInstance({ trap, forceMessagePortRing: true });
+        const inst1 = fixtures.wasmAddon.createInstance({ trap, forceMessagePortRing: true });
+        const inst2 = fixtures.wasmAddon.createInstance({ trap, forceMessagePortRing: true });
         const alloc = createHostAlloc();
         const pair = inst0.makeRingI32!(alloc, 8) as RingPair<number>;
         const { tx: tx0, rx: rx0 } = inst0[CONSUME_OWNED_STRUCT_SYMBOL]!(pair) as { tx: RingTx<number>; rx: RingRx<number> };
@@ -1086,8 +1085,8 @@ export function registerRingSpscSuite(getFixtures: () => CompiledMbtFixtures, vt
 
       // Corrupted Wasm Ring tokens must trap T003 cleanly (no uncaught RangeError, zero leaks) for both port & sab modes!
       {
-        const instA = instantiateWasmModule(fixtures.wasmBytes, fixtures.wasmSchema, { trap, forceMessagePortRing: true });
-        const instB = instantiateWasmModule(fixtures.wasmBytes, fixtures.wasmSchema, { trap, forceMessagePortRing: true });
+        const instA = fixtures.wasmAddon.createInstance({ trap, forceMessagePortRing: true });
+        const instB = fixtures.wasmAddon.createInstance({ trap, forceMessagePortRing: true });
         const alloc = createHostAlloc();
         const portMutations: readonly ((t: Record<string, unknown>) => void)[] = [
           (t) => { t.initialCount = 10; t.initialBuf = new ArrayBuffer(40); },

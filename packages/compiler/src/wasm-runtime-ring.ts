@@ -1,6 +1,14 @@
 // Zero-Node-dependency Wasm Ring<T> host table (`SharedArrayBuffer`, local queue, and MessagePort transfer).
 import { RING_HDR_BYTES } from "./emit-c-handles.ts";
 
+function copyRingBytes(dst: Uint8Array, dstOff: number, src: Uint8Array, srcOff: number, len: number): void {
+  if (len <= 64) {
+    for (let i = 0; i < len; i++) dst[dstOff + i] = src[srcOff + i]!;
+  } else {
+    dst.set(src.subarray(srcOff, srcOff + len), dstOff);
+  }
+}
+
 interface HostMessagePortLike {
   postMessage(value: unknown, transfer?: unknown[]): void;
   close(): void;
@@ -259,7 +267,7 @@ export function createWasmRingHostTable(forceMessagePortRing: boolean): WasmRing
           if (((tail - head) >>> 0) >= entry.cap) return 0;
           const idx = tail & entry.mask;
           if (es > 0) {
-            entry.data.set(getU8().subarray(ptr, ptr + es), idx * es);
+            copyRingBytes(entry.data, idx * es, getU8(), ptr, es);
           }
           Atomics.store(entry.ctrl, 16, (tail + 1) | 0);
           return 1;
@@ -268,7 +276,7 @@ export function createWasmRingHostTable(forceMessagePortRing: boolean): WasmRing
           if (((entry.tail - entry.head) >>> 0) >= entry.cap) return 0;
           const idx = entry.tail & entry.mask;
           if (es > 0) {
-            entry.buf.set(getU8().subarray(ptr, ptr + es), idx * es);
+            copyRingBytes(entry.buf, idx * es, getU8(), ptr, es);
           }
           entry.tail = (entry.tail + 1) >>> 0;
           return 1;
@@ -294,7 +302,7 @@ export function createWasmRingHostTable(forceMessagePortRing: boolean): WasmRing
           if (head === tail) return 0;
           const idx = head & entry.mask;
           if (es > 0) {
-            getU8().set(entry.data.subarray(idx * es, (idx + 1) * es), ptr);
+            copyRingBytes(getU8(), ptr, entry.data, idx * es, es);
           }
           Atomics.store(entry.ctrl, 0, (head + 1) | 0);
           return 1;
@@ -303,7 +311,7 @@ export function createWasmRingHostTable(forceMessagePortRing: boolean): WasmRing
           if (entry.head === entry.tail) return 0;
           const idx = entry.head & entry.mask;
           if (es > 0) {
-            getU8().set(entry.buf.subarray(idx * es, (idx + 1) * es), ptr);
+            copyRingBytes(getU8(), ptr, entry.buf, idx * es, es);
           }
           entry.head = (entry.head + 1) >>> 0;
           return 1;
@@ -312,7 +320,7 @@ export function createWasmRingHostTable(forceMessagePortRing: boolean): WasmRing
           if (entry.head === entry.tail) return 0;
           const idx = entry.head & entry.mask;
           if (es > 0) {
-            getU8().set(entry.buf.subarray(idx * es, (idx + 1) * es), ptr);
+            copyRingBytes(getU8(), ptr, entry.buf, idx * es, es);
           }
           entry.head = (entry.head + 1) >>> 0;
           entry.unacked++;

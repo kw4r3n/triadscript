@@ -10,6 +10,7 @@ import {
   LIVE_MANAGED_HANDLES_SYMBOL,
   buildAndLoadNativeAddon,
   buildWasmBinary,
+  createTsSession,
   emitNodeAddonC,
   emitWasmBundle,
   loadWasmModule,
@@ -855,17 +856,24 @@ export function compileMbtFixtures(): CompiledMbtFixtures {
     writeFileSync(srcPath, MBT_RUNTIME_SOURCE);
     writeFileSync(cResPath, MBT_C_RESOURCE_SOURCE);
 
-    const lowered = lowerFileToIr(srcPath);
-    if (lowered.diagnostics.length > 0 || !lowered.ir) {
-      throw new Error(
-        `MBT fixture failed lowering:\n${lowered.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n")}`,
-      );
-    }
-    const loweredRes = lowerFileToIr(cResPath);
-    if (loweredRes.diagnostics.length > 0 || !loweredRes.ir) {
-      throw new Error(
-        `MBT C resource fixture failed lowering:\n${loweredRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n")}`,
-      );
+    const tsSession = createTsSession(dir);
+    let lowered: ReturnType<typeof lowerFileToIr>;
+    let loweredRes: ReturnType<typeof lowerFileToIr>;
+    try {
+      lowered = lowerFileToIr(srcPath, { session: tsSession });
+      if (lowered.diagnostics.length > 0 || !lowered.ir) {
+        throw new Error(
+          `MBT fixture failed lowering:\n${lowered.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n")}`,
+        );
+      }
+      loweredRes = lowerFileToIr(cResPath, { session: tsSession });
+      if (loweredRes.diagnostics.length > 0 || !loweredRes.ir) {
+        throw new Error(
+          `MBT C resource fixture failed lowering:\n${loweredRes.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n")}`,
+        );
+      }
+    } finally {
+      tsSession.close();
     }
     const cCache = join(dir, "c-cache");
     const wCache = join(dir, "w-cache");

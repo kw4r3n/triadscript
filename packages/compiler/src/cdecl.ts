@@ -242,12 +242,27 @@ export function loadCachedByPath<T>(params: {
   readonly artifactLabel: string;
   readonly makeError: BuildErrorFactory;
   readonly load: (canon: string, prev: T | undefined) => T;
+  readonly maxEntries?: number;
 }): T {
   const canon = safeRealpath(resolve(params.filePath));
   const prev = params.cache.get(canon);
   try {
     const next = params.load(canon, prev);
-    if (next !== prev) params.cache.set(canon, next);
+    if (params.maxEntries !== undefined && params.maxEntries > 0) {
+      if (prev !== undefined && next === prev) {
+        params.cache.delete(canon);
+        params.cache.set(canon, next);
+      } else if (next !== prev) {
+        params.cache.set(canon, next);
+      }
+      while (params.cache.size > params.maxEntries) {
+        const oldestKey = params.cache.keys().next().value;
+        if (oldestKey === undefined) break;
+        params.cache.delete(oldestKey);
+      }
+    } else if (next !== prev) {
+      params.cache.set(canon, next);
+    }
     return next;
   } catch (e) {
     if (e instanceof NativeBuildError) throw e;

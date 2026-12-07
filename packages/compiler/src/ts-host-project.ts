@@ -4,6 +4,7 @@ import type * as ast from "typescript/unstable/ast";
 import type { Node, SourceFile } from "typescript/unstable/ast";
 import type {
   Checker,
+  InterfaceType,
   NodeBuilderFlags as NodeBuilderFlagsEnum,
   ObjectFlags as ObjectFlagsEnum,
   Program,
@@ -157,6 +158,10 @@ export function buildProjectHost(
   const propsOfTypeCache = new Map<number, readonly TsSymbol[]>();
   const indexInfosCache = new Map<number, ReturnType<Checker["getIndexInfosOfType"]>>();
   const resolvedSigCache = new Map<Node, Signature | undefined>();
+  const baseTypesCache = new Map<number, ReturnType<Checker["getBaseTypes"]>>();
+  const sigReturnCache = new WeakMap<Signature, ReturnType<Checker["getReturnTypeOfSignature"]>>();
+  const sigParamCache = new WeakMap<Signature, Map<number, ReturnType<Checker["getParameterType"]>>>();
+  const isAssignableCache = new Map<number, Map<number, boolean>>();
   let ambientCDeclFilesCache: readonly SourceFile[] | undefined;
   let hostCapsTypeCached = false;
   let hostCapsTypeValue: Type | undefined;
@@ -225,6 +230,36 @@ export function buildProjectHost(
       }
       byName.set(name, sym);
       return sym;
+    },
+    getBaseTypes(type: InterfaceType): ReturnType<Checker["getBaseTypes"]> {
+      let res = baseTypesCache.get(type.id);
+      if (res === undefined) {
+        res = rawChecker.getBaseTypes(type);
+        baseTypesCache.set(type.id, res);
+      }
+      return res;
+    },
+    getReturnTypeOfSignature(sig: Signature): ReturnType<Checker["getReturnTypeOfSignature"]> {
+      let res = sigReturnCache.get(sig);
+      if (res === undefined) {
+        res = rawChecker.getReturnTypeOfSignature(sig);
+        sigReturnCache.set(sig, res);
+      }
+      return res;
+    },
+    getParameterType(sig: Signature, index: number): ReturnType<Checker["getParameterType"]> {
+      let byIdx = sigParamCache.get(sig);
+      if (byIdx) {
+        const hit = byIdx.get(index);
+        if (hit !== undefined) return hit;
+      }
+      const res = rawChecker.getParameterType(sig, index);
+      if (!byIdx) {
+        byIdx = new Map<number, ReturnType<Checker["getParameterType"]>>();
+        sigParamCache.set(sig, byIdx);
+      }
+      byIdx.set(index, res);
+      return res;
     },
   });
 
@@ -378,12 +413,24 @@ export function buildProjectHost(
 
   const isAssignableTo = (source: Type, target: Type): boolean => {
     assertActive();
-    try {
-      return checker.isTypeAssignableTo(source, target);
-    } catch (err) {
-      if (isTsgoEmptyTuplePanic(err)) return false;
-      throw err;
+    let byTarget = isAssignableCache.get(source.id);
+    if (byTarget !== undefined) {
+      const hit = byTarget.get(target.id);
+      if (hit !== undefined) return hit;
     }
+    let res: boolean;
+    try {
+      res = checker.isTypeAssignableTo(source, target);
+    } catch (err) {
+      if (isTsgoEmptyTuplePanic(err)) res = false;
+      else throw err;
+    }
+    if (byTarget === undefined) {
+      byTarget = new Map<number, boolean>();
+      isAssignableCache.set(source.id, byTarget);
+    }
+    byTarget.set(target.id, res);
+    return res;
   };
 
   // Cycle-safe top-level type.id cache: recursive calls may read completed root entries,

@@ -330,6 +330,7 @@ const BUNDLED_TRIAD_PKG_DIRS = [
 
 /** Tracks non-overlaid disk mtimes so resident `tsgo` sessions invalidate edits between sequential MCP calls. */
 class DiskCacheTracker {
+  private static readonly MAX_TRACKED_FILES = 8192;
   private readonly mtimes = new Map<string, string | null>();
   private readonly trackedDirs = new Set<string>();
   private readonly trackedRoots = new Set<string>();
@@ -493,6 +494,7 @@ class DiskCacheTracker {
     const toInvalidate: string[] = [];
     for (const canon of candidates) {
       if (session.hasOverlay(canon)) continue;
+      if (this.mtimes.has(canon) && DiskCacheTracker.isBundledTriadDir(dirname(canon))) continue;
       const curMtime = getStat(canon);
       const prevMtime = this.mtimes.get(canon);
       if (prevMtime === undefined) {
@@ -561,15 +563,17 @@ class DiskCacheTracker {
         cur = parent;
       }
     };
-    const recordFileAndAncestors = (canon: string): void => {
+    const recordFileAndAncestors = (canon: string, skipStatIfTracked = false): void => {
       if (!recordedFiles.has(canon)) {
         recordedFiles.add(canon);
-        if (!session.hasOverlay(canon)) {
+        if (!session.hasOverlay(canon) && !(skipStatIfTracked && this.mtimes.has(canon))) {
           const m = getStat(canon);
           if (m !== null) this.mtimes.set(canon, m);
         }
       }
-      recordAncestors(dirname(canon));
+      if (!skipStatIfTracked) {
+        recordAncestors(dirname(canon));
+      }
     };
 
     for (const f of files) {
@@ -592,7 +596,7 @@ class DiskCacheTracker {
       const inActiveRoot = activeRoot !== undefined && DiskCacheTracker.isInsideDir(d, activeRoot);
       const isBundled = DiskCacheTracker.isBundledTriadDir(d) && !inActiveRoot;
       if (isBundled) {
-        recordFileAndAncestors(canon);
+        recordFileAndAncestors(canon, true);
         continue;
       }
       if (inActiveRoot) {
@@ -611,6 +615,26 @@ class DiskCacheTracker {
           const m = getStat(canon);
           if (m !== null) this.mtimes.set(canon, m);
         }
+      }
+    }
+    if (this.mtimes.size > DiskCacheTracker.MAX_TRACKED_FILES) {
+      const keepExtra = activeRoot ? this.extraFilesByRoot.get(activeRoot) : undefined;
+      for (const k of this.mtimes.keys()) {
+        if (this.mtimes.size <= DiskCacheTracker.MAX_TRACKED_FILES) break;
+        const inActive =
+          (activeRoot !== undefined && DiskCacheTracker.isInsideDir(k, activeRoot)) ||
+          (keepExtra?.has(k) ?? false);
+        if (inActive || DiskCacheTracker.isBundledTriadDir(dirname(k))) continue;
+        this.mtimes.delete(k);
+        this.parsedImportStamp.delete(k);
+        this.missingByImporter.delete(k);
+      }
+      for (const k of this.mtimes.keys()) {
+        if (this.mtimes.size <= DiskCacheTracker.MAX_TRACKED_FILES) break;
+        if (DiskCacheTracker.isBundledTriadDir(dirname(k))) continue;
+        this.mtimes.delete(k);
+        this.parsedImportStamp.delete(k);
+        this.missingByImporter.delete(k);
       }
     }
   }

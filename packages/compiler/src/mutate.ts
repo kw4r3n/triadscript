@@ -1135,6 +1135,18 @@ function createTargetCacheHasher(params: {
     }
     return v;
   };
+  const irFnJsonCache = new Map<string, string>();
+  const serializeIrFn = (nm: string, f: IrFn): string => {
+    let cached = irFnJsonCache.get(nm);
+    if (cached === undefined) {
+      cached = JSON.stringify(
+        { params: f.params, ret: f.ret, ensures: f.ensures, body: f.body },
+        irJsonReplacer,
+      );
+      irFnJsonCache.set(nm, cached);
+    }
+    return cached;
+  };
 
   return (
     target: TargetInfo,
@@ -1169,12 +1181,7 @@ function createTargetCacheHasher(params: {
         h.update("\0IR\0")
           .update(nm)
           .update("\0")
-          .update(
-            JSON.stringify(
-              { params: f.params, ret: f.ret, ensures: f.ensures, body: f.body },
-              irJsonReplacer,
-            ),
-          );
+          .update(serializeIrFn(nm, f));
         const fp = sfByCanon.get(f.file);
         const decl = strictDeclByKey.get(`${f.file}::${f.sourceName}`)?.decl;
         if (fp && decl) {
@@ -1324,7 +1331,7 @@ function collectMutateReports(params: {
   }
 
   if (useCache && dirtyCacheEntries.size > 0) {
-    mergeWriteJsonCacheAtomic(cacheFile, dirtyCacheEntries);
+    mergeWriteJsonCacheAtomic(cacheFile, dirtyCacheEntries, 2000);
   }
 
   const total = reports.length;

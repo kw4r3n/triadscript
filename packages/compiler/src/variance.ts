@@ -404,13 +404,12 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
     if (isMutableArrayType(target)) {
       const tElem = safeGetTypeArguments(target)[0];
       if (tElem && isAnyType(tElem)) return undefined;
-      const targetStr = checker.typeToString(target);
       if (hasMutableTupleConstituent(source)) {
         if (!safeIsAssignableTo(target, source)) {
           return {
             kind: "mutable-tuple-covariance",
             source: checker.typeToString(source),
-            target: targetStr,
+            target: checker.typeToString(target),
             position,
           };
         }
@@ -425,7 +424,7 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
           return {
             kind: "mutable-array-covariance",
             source: checker.typeToString(source),
-            target: targetStr,
+            target: checker.typeToString(target),
             position,
           };
         }
@@ -437,7 +436,7 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
             ? "mutable-tuple-covariance"
             : "mutable-array-covariance",
           source: checker.typeToString(source),
-          target: targetStr,
+          target: checker.typeToString(target),
           position,
         };
       }
@@ -683,7 +682,7 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
   const getDeclaredTargetType = (lhsExpr: Node): Type | undefined => {
     const cur = unwrapParens(lhsExpr);
     if (cur.kind === SyntaxKind.Identifier) {
-      const sym = checker.getSymbolAtLocation(cur);
+      const sym = host.getSymbolAtLocation(cur);
       if (sym) {
         const symType = safeGetTypeOfSymbol(sym);
         if (symType && !isErrorType(symType)) return symType;
@@ -884,7 +883,7 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
   const getClassHeritageInfo = (classNode: ast.ClassLikeDeclaration): ClassHeritageInfo => {
     let clsType: Type | undefined;
     if (classNode.name) {
-      const s = checker.getSymbolAtLocation(classNode.name);
+      const s = host.getSymbolAtLocation(classNode.name);
       clsType = s ? checker.getDeclaredTypeOfSymbol(s) : undefined;
     } else {
       const ctorType = safeGetTypeAtLocation(classNode);

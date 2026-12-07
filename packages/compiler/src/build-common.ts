@@ -103,19 +103,31 @@ type PreparedBuildResult =
   | { readonly kind: "early"; readonly result: BuildProjectResult }
   | PreparedBuildReady;
 
-function toPosixRelPath(rootDir: string, filePath: string): string {
-  const rel = relative(safeRealpath(rootDir), safeRealpath(filePath)).split(sep).join("/");
+function toPosixRelPathFromRealRoot(realRoot: string, filePath: string): string {
+  const rel = relative(realRoot, safeRealpath(filePath)).split(sep).join("/");
   if (!rel || rel.startsWith("../") || rel.startsWith("/") || isAbsolute(rel) || /^[A-Za-z]:/.test(rel)) {
     return basename(filePath);
   }
   return rel;
 }
 
+function toPosixRelPath(rootDir: string, filePath: string): string {
+  return toPosixRelPathFromRealRoot(safeRealpath(rootDir), filePath);
+}
+
 /** Replaces absolute host paths in `IrModule` (`IrFn.file`, `IrPos.file`, `IrCfnWrapper.file`) with relative POSIX paths. */
 function relativizeIrPaths(ir: IrModule, rootDir: string): IrModule {
+  const realRoot = safeRealpath(rootDir);
+  const pathCache = new Map<string, string>();
   const seen = new WeakMap<object, unknown>();
-  const mapPath = (p: string): string =>
-    p && (isAbsolute(p) || p.startsWith("/") || p.includes(sep)) ? toPosixRelPath(rootDir, p) : p;
+  const mapPath = (p: string): string => {
+    if (!p || (!isAbsolute(p) && !p.startsWith("/") && !p.includes(sep))) return p;
+    const hit = pathCache.get(p);
+    if (hit !== undefined) return hit;
+    const converted = toPosixRelPathFromRealRoot(realRoot, p);
+    pathCache.set(p, converted);
+    return converted;
+  };
   const clone = (val: unknown): unknown => {
     if (val === null || val === undefined || typeof val !== "object") return val;
     if (val instanceof Map || val instanceof Set) return val;
@@ -146,11 +158,14 @@ function renderBuildNativeBridge(opts?: { readonly useAsyncLocalStorage?: boolea
   const useAls = Boolean(opts?.useAsyncLocalStorage);
   return [
     "const __activeCtxs = [];",
+    "let __totalLoads = 0;",
+    "let __singleCtx = null;",
     ...(useAls
       ? [
           'import { AsyncLocalStorage } from "node:async_hooks";',
           "const __als = new AsyncLocalStorage();",
           "function __curCtx() {",
+          "  if (__singleCtx !== null) return __singleCtx;",
           "  const s = __als.getStore();",
           "  if (s) return s;",
           "  return __activeCtxs.length > 0 ? __activeCtxs[__activeCtxs.length - 1] : null;",
@@ -163,6 +178,7 @@ function renderBuildNativeBridge(opts?: { readonly useAsyncLocalStorage?: boolea
           "const __ctxStack = [];",
           "let __resumedCtx = null;",
           "function __curCtx() {",
+          "  if (__singleCtx !== null) return __singleCtx;",
           "  if (__ctxStack.length > 0) return __ctxStack[__ctxStack.length - 1];",
           "  if (__resumedCtx) return __resumedCtx;",
           "  return __activeCtxs.length > 0 ? __activeCtxs[__activeCtxs.length - 1] : null;",
@@ -181,12 +197,25 @@ function renderBuildNativeBridge(opts?: { readonly useAsyncLocalStorage?: boolea
         ]),
     'const __RT_KERNEL_ID_SYM = Symbol.for("triad.rtKernelId");',
     "",
+    "const __proxyInst = new Proxy({}, {",
+    "  get(_t, prop) { return __getTriadInstance()[prop]; },",
+    "});",
+    "export let inst = __proxyInst;",
+    "",
     "export function __createTriadLoadCtx(realInst) {",
     '  const checkNative = realInst && typeof realInst[Symbol.for("triad.checkTrapBus")] === "function"',
     '    ? realInst[Symbol.for("triad.checkTrapBus")]',
     "    : () => {};",
     "  const ctx = { inst: realInst, checkNative, checkHost: null };",
+    "  __totalLoads++;",
     "  __activeCtxs.push(ctx);",
+    "  if (__totalLoads === 1 && __activeCtxs.length === 1 && realInst) {",
+    "    __singleCtx = ctx;",
+    "    inst = realInst;",
+    "  } else {",
+    "    __singleCtx = null;",
+    "    inst = __proxyInst;",
+    "  }",
     ...(useAls ? [] : ["  __resumedCtx = ctx;"]),
     "  return ctx;",
     "}",
@@ -194,6 +223,10 @@ function renderBuildNativeBridge(opts?: { readonly useAsyncLocalStorage?: boolea
     "  if (!ctx) return;",
     "  const idx = __activeCtxs.lastIndexOf(ctx);",
     "  if (idx >= 0) __activeCtxs.splice(idx, 1);",
+    "  if (__singleCtx === ctx || __activeCtxs.length !== 1) {",
+    "    __singleCtx = null;",
+    "    inst = __proxyInst;",
+    "  }",
     ...(useAls ? [] : ["  if (__resumedCtx === ctx) __resumedCtx = null;"]),
     "}",
     "export function __bindUserExports(mod, ctx) {",
@@ -234,9 +267,6 @@ function renderBuildNativeBridge(opts?: { readonly useAsyncLocalStorage?: boolea
     "export function checkTrapBus() { const c = __curCtx(); if (c) { if (c.checkHost) c.checkHost(); else c.checkNative(); } }",
     "export function afterAwait(v, ctx) { if (ctx) resumeCtx(ctx); checkTrapBus(); return v; }",
     "export function run(fn, ...args) { return fn(...args); }",
-    "export const inst = new Proxy({}, {",
-    "  get(_t, prop) { return __getTriadInstance()[prop]; },",
-    "});",
     "export function checkSliceOverlap(a, b, f, l, c) {",
     '  return __getTriadInstance()[Symbol.for("triad.checkSliceOverlap")](a, b, f, l, c);',
     "}",
@@ -544,7 +574,10 @@ export function stageWasmArtifact(
   opts: BuildProjectOptions,
   staged: { readonly src: string; readonly name: string }[],
 ): string {
-  const wasmBundle = emitWasmBundle(ir, { trackAllocs: !opts.release });
+  const wasmBundle = emitWasmBundle(ir, {
+    trackAllocs: !opts.release,
+    onlyExternallyCallable: true,
+  });
   const built = buildWasmBinary(wasmBundle.code, {
     ...opts.wasmOptions,
     optimize: opts.wasmOptions?.optimize ?? (opts.release ? "O3" : "O2"),

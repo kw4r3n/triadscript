@@ -229,6 +229,7 @@ export interface VirtualDiscoveryFs {
 export function discoverVirtualCDeclFiles(
   rootFiles: Iterable<string>,
   fsOps: VirtualDiscoveryFs,
+  outDirs?: Set<string>,
 ): Set<string> {
   const dirs = new Set<string>();
   const visitedTs = new Set<string>();
@@ -265,6 +266,7 @@ export function discoverVirtualCDeclFiles(
   }
   const cdecls = new Set<string>();
   for (const d of dirs) {
+    outDirs?.add(d);
     for (const full of fsOps.listDirFiles(d)) {
       if (full.toLowerCase().endsWith(".c.d.ts")) {
         cdecls.add(safeRealpath(full));

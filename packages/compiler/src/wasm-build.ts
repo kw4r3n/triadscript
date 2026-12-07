@@ -92,6 +92,7 @@ interface WasmCompileApi {
 }
 
 const WasmCompile = (globalThis as unknown as { readonly WebAssembly: WasmCompileApi }).WebAssembly;
+const MAX_LOADED_WASM_MODULES = 64;
 const loadedWasmModules = new Map<string, { readonly digest: Buffer; readonly mod: WasmModule }>();
 
 const DARWIN_CLANG_CANDIDATES = [
@@ -155,10 +156,15 @@ function resolveWasmCflags(optimize?: "O2" | "O3"): readonly string[] {
   return WASM_CFLAGS;
 }
 
+function resolveWasmLdflags(optimize?: "O2" | "O3"): readonly string[] {
+  return optimize === "O3" ? [...WASM_LDFLAGS, "--strip-all"] : WASM_LDFLAGS;
+}
+
 function computeWasmCacheHash(
   cSource: string,
   tc: ResolvedWasmToolchain,
   cflags: readonly string[],
+  ldflags: readonly string[],
 ): string {
   const clangVer = getToolVersionFingerprint(tc.clang, tc.clangArgs);
   const ldVer = getToolVersionFingerprint(tc.wasmLd, tc.wasmLdArgs);
@@ -170,7 +176,7 @@ function computeWasmCacheHash(
     tc.wasmLdArgs.join("\0"),
     ldVer,
     cflags.join(" "),
-    WASM_LDFLAGS.join(" "),
+    ldflags.join(" "),
     cSource,
   ]);
 }
@@ -180,6 +186,7 @@ function compileWasmToPath(
   outPath: string,
   tc: ResolvedWasmToolchain,
   cflags: readonly string[],
+  ldflags: readonly string[],
 ): void {
   runAtomicCachedCompile({
     cSource,
@@ -212,7 +219,7 @@ function compileWasmToPath(
       });
       execBuildTool({
         bin: tc.wasmLd,
-        args: [...tc.wasmLdArgs, ...WASM_LDFLAGS, objPath, "-o", tmpOut],
+        args: [...tc.wasmLdArgs, ...ldflags, objPath, "-o", tmpOut],
         backendLabel: "Wasm backend",
         toolRole: "wasm-ld linker",
         failAction: "failed to link wasm32 module",
@@ -226,7 +233,8 @@ function compileWasmToPath(
 export function buildWasmBinary(cSource: string, opts?: BuildWasmOptions): BuildWasmResult {
   const tc = resolveWasmToolchain(opts);
   const cflags = resolveWasmCflags(opts?.optimize);
-  const hash = computeWasmCacheHash(cSource, tc, cflags);
+  const ldflags = resolveWasmLdflags(opts?.optimize);
+  const hash = computeWasmCacheHash(cSource, tc, cflags, ldflags);
   return buildCachedArtifact({
     hash,
     ext: ".wasm",
@@ -236,7 +244,7 @@ export function buildWasmBinary(cSource: string, opts?: BuildWasmOptions): Build
     makeError: makeWasmError,
     pruneMaxEntries: opts?.pruneMaxEntries,
     pruneMaxAgeMs: opts?.pruneMaxAgeMs,
-    compile: (outPath) => compileWasmToPath(cSource, outPath, tc, cflags),
+    compile: (outPath) => compileWasmToPath(cSource, outPath, tc, cflags, ldflags),
   });
 }
 
@@ -248,6 +256,7 @@ export function loadWasmModule(wasmPath: string, schema: WasmModuleSchema): Nati
     backendLabel: "Wasm backend",
     artifactLabel: "Wasm module",
     makeError: makeWasmError,
+    maxEntries: MAX_LOADED_WASM_MODULES,
     load(canon, prev) {
       const bytes = readFileSync(canon);
       const digest = createHash("sha256").update(bytes).digest();

@@ -62,6 +62,8 @@ export interface EmitNodeAddonOptions {
   readonly extraNativeTypes?: readonly StrictType[];
   /** Whether to enable `TRIAD_TRACK_ALLOCS` (defaults to `true`; `false` for `--release` builds). */
   readonly trackAllocs?: boolean;
+  /** Emit Node-API JS wrappers only for functions reachable from managed JS (`fn.externallyCallable`). */
+  readonly onlyExternallyCallable?: boolean;
   /** Optional Stage 4C single-build IR mutation instrumentation (`#if defined(TRIAD_MUTATE) && TRIAD_MUTATE`). */
   readonly mutate?: EmitCCoreMutateOptions;
 }
@@ -622,8 +624,11 @@ function emitRtAudioKernels(mod: IrModule, reg: NapiRegistry): string {
   return out.join("\n");
 }
 
-function emitUserExportsAttachFn(mod: IrModule): string {
-  const userFnNames = new Set(mod.fns.map((fn) => fn.name));
+function emitUserExportsAttachFn(
+  allFns: readonly IrFn[],
+  exportedFns: readonly IrFn[],
+): string {
+  const userFnNames = new Set(allFns.map((fn) => fn.name));
   const builtinExports: readonly [string, string][] = [
     ["triad_live_allocs", "triad_napi_live_allocs"],
     ["triad_live_managed_handles", "triad_napi_live_managed_handles"],
@@ -638,7 +643,7 @@ function emitUserExportsAttachFn(mod: IrModule): string {
       out.push(`  if (!triad_napi_attach_fn(env, inst, ${cStringLiteral(jsName)}, ${cName}, nctx)) return false;`);
     }
   }
-  for (const fn of mod.fns) {
+  for (const fn of exportedFns) {
     const wName = `triad_napi_fn_${escapeCIdent(fn.name)}`;
     out.push(`  if (!triad_napi_attach_fn(env, inst, ${cStringLiteral(fn.name)}, ${wName}, nctx)) return false;`);
   }
@@ -657,20 +662,29 @@ export function emitNodeAddonC(mod: IrModule, opts?: EmitNodeAddonOptions): stri
   registerModuleTypes(mod, coreReg);
   const napiReg = new NapiRegistry(coreReg);
 
-  collectModuleBoundaryHandles(mod, coreReg, opts?.extraNativeTypes, {
-    onParam: (ty) => {
-      if (ty.k === "ref" || ty.k === "mut") {
-        napiReg.registerHandleClass(ty.inner);
-        if (ty.inner.k === "slice") napiReg.registerHandleClass(vecT(ty.inner.elem));
-      } else {
-        napiReg.registerUnmarshal(ty);
-      }
+  const onlyExternallyCallable = Boolean(opts?.onlyExternallyCallable);
+  const exportedFns = onlyExternallyCallable ? mod.fns.filter((fn) => fn.externallyCallable) : mod.fns;
+
+  collectModuleBoundaryHandles(
+    mod,
+    coreReg,
+    opts?.extraNativeTypes,
+    {
+      onParam: (ty) => {
+        if (ty.k === "ref" || ty.k === "mut") {
+          napiReg.registerHandleClass(ty.inner);
+          if (ty.inner.k === "slice") napiReg.registerHandleClass(vecT(ty.inner.elem));
+        } else {
+          napiReg.registerUnmarshal(ty);
+        }
+      },
+      onReturn: (ty) => napiReg.registerMarshal(ty),
+      onRtState: (ty) => napiReg.registerUnmarshal(ty),
+      onExtraValue: (ty) => napiReg.registerUnmarshal(ty),
+      registerHandleClass: (ty) => napiReg.registerHandleClass(ty),
     },
-    onReturn: (ty) => napiReg.registerMarshal(ty),
-    onRtState: (ty) => napiReg.registerUnmarshal(ty),
-    onExtraValue: (ty) => napiReg.registerUnmarshal(ty),
-    registerHandleClass: (ty) => napiReg.registerHandleClass(ty),
-  });
+    onlyExternallyCallable,
+  );
   // Ensure every field of every OwnedStruct handle class has a marshaler (for consuming destructuring)
   // and every materializable OwnedStruct field has an unmarshaler (for native materialization).
   for (let i = 0; i < napiReg.handleClasses.length; i++) {
@@ -740,11 +754,11 @@ export function emitNodeAddonC(mod: IrModule, opts?: EmitNodeAddonOptions): stri
     emitSliceRangeHelper(napiReg),
     GCC_O1_END,
     "/* ---- Exported Function Wrappers ---- */",
-    ...mod.fns.map((fn) => emitExportedFnWrapper(fn, napiReg, hasExternalC)),
+    ...exportedFns.map((fn) => emitExportedFnWrapper(fn, napiReg, hasExternalC)),
     emitRtAudioKernels(mod, napiReg),
     GCC_O1_BEGIN,
     napiTail.trim(),
-    emitUserExportsAttachFn(mod),
+    emitUserExportsAttachFn(mod.fns, exportedFns),
     NAPI_H_INIT.trim(),
     GCC_O1_END,
     "",

@@ -184,8 +184,10 @@ export function collectModuleBoundaryHandles(
   coreReg: CTypeRegistryLike,
   extraNativeTypes: readonly StrictType[] | undefined,
   cb: ModuleBoundaryCallbacks,
+  onlyExternallyCallable?: boolean,
 ): void {
   for (const fn of mod.fns) {
+    if (onlyExternallyCallable && !fn.externallyCallable) continue;
     if (!isManagedCallableFn(fn)) continue;
     for (const p of fn.params) cb.onParam(p.ty);
     if (fn.ret.k !== "void" && fn.ret.k !== "never") cb.onReturn(fn.ret);

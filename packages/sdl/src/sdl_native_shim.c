@@ -47,7 +47,7 @@ struct TS_SdlTexture {
 
 static TS_SdlMutex g_sdl_mu = TS_SDL_MUTEX_INIT;
 static uint32_t g_video_refs = 0u;
-static uint32_t g_wake_event_type = 0u;
+static SDL_AtomicInt g_wake_event_type = { 0 };
 
 static const char *ts_getenv_cstr(const char *name, char *buf, size_t cap) {
 #if defined(_WIN32)
@@ -84,8 +84,8 @@ static bool acquire_video_subsys(void) {
     ts_sdl_unlock(&g_sdl_mu);
     return false;
   }
-  if (g_wake_event_type == 0u) {
-    g_wake_event_type = SDL_RegisterEvents(1);
+  if (SDL_GetAtomicInt(&g_wake_event_type) == 0) {
+    SDL_SetAtomicInt(&g_wake_event_type, (int)SDL_RegisterEvents(1));
   }
   g_video_refs += 1u;
   ts_sdl_unlock(&g_sdl_mu);
@@ -97,7 +97,7 @@ static void release_video_subsys(void) {
   if (g_video_refs > 0u) {
     g_video_refs -= 1u;
     if (g_video_refs == 0u) {
-      g_wake_event_type = 0u;
+      SDL_SetAtomicInt(&g_wake_event_type, 0);
       SDL_QuitSubSystem(SDL_INIT_VIDEO);
     }
   }
@@ -105,10 +105,7 @@ static void release_video_subsys(void) {
 }
 
 static uint32_t get_wake_type_safe(void) {
-  ts_sdl_lock(&g_sdl_mu);
-  uint32_t wt = g_wake_event_type;
-  ts_sdl_unlock(&g_sdl_mu);
-  return wt;
+  return (uint32_t)SDL_GetAtomicInt(&g_wake_event_type);
 }
 
 static char *dup_utf8_cstr(const uint8_t *bytes, uint32_t len) {
@@ -795,45 +792,59 @@ int32_t ts_sdl_fill_rounded_rect(
   vout.a = 0.0f;
 
   enum { TS_SDL_ROUND_STEPS = 8, TS_SDL_ROUND_COUNT = 4 * (TS_SDL_ROUND_STEPS + 1) };
+  static const float k_round_cos[TS_SDL_ROUND_COUNT] = {
+    -1.0f, -0.98078528f, -0.92387953f, -0.83146961f, -0.70710678f, -0.55557023f, -0.38268343f, -0.19509032f, 0.0f,
+    0.0f, 0.19509032f, 0.38268343f, 0.55557023f, 0.70710678f, 0.83146961f, 0.92387953f, 0.98078528f, 1.0f,
+    1.0f, 0.98078528f, 0.92387953f, 0.83146961f, 0.70710678f, 0.55557023f, 0.38268343f, 0.19509032f, 0.0f,
+    0.0f, -0.19509032f, -0.38268343f, -0.55557023f, -0.70710678f, -0.83146961f, -0.92387953f, -0.98078528f, -1.0f,
+  };
+  static const float k_round_sin[TS_SDL_ROUND_COUNT] = {
+    0.0f, -0.19509032f, -0.38268343f, -0.55557023f, -0.70710678f, -0.83146961f, -0.92387953f, -0.98078528f, -1.0f,
+    -1.0f, -0.98078528f, -0.92387953f, -0.83146961f, -0.70710678f, -0.55557023f, -0.38268343f, -0.19509032f, 0.0f,
+    0.0f, 0.19509032f, 0.38268343f, 0.55557023f, 0.70710678f, 0.83146961f, 0.92387953f, 0.98078528f, 1.0f,
+    1.0f, 0.98078528f, 0.92387953f, 0.83146961f, 0.70710678f, 0.55557023f, 0.38268343f, 0.19509032f, 0.0f,
+  };
+  static const int k_round_idxs[TS_SDL_ROUND_COUNT * 9] = {
+    0, 1, 3, 1, 2, 3, 2, 4, 3, 0, 3, 5, 3, 4, 5, 4, 6, 5, 0, 5, 7, 5, 6, 7, 6, 8, 7,
+    0, 7, 9, 7, 8, 9, 8, 10, 9, 0, 9, 11, 9, 10, 11, 10, 12, 11, 0, 11, 13, 11, 12, 13, 12, 14, 13,
+    0, 13, 15, 13, 14, 15, 14, 16, 15, 0, 15, 17, 15, 16, 17, 16, 18, 17, 0, 17, 19, 17, 18, 19, 18, 20, 19,
+    0, 19, 21, 19, 20, 21, 20, 22, 21, 0, 21, 23, 21, 22, 23, 22, 24, 23, 0, 23, 25, 23, 24, 25, 24, 26, 25,
+    0, 25, 27, 25, 26, 27, 26, 28, 27, 0, 27, 29, 27, 28, 29, 28, 30, 29, 0, 29, 31, 29, 30, 31, 30, 32, 31,
+    0, 31, 33, 31, 32, 33, 32, 34, 33, 0, 33, 35, 33, 34, 35, 34, 36, 35, 0, 35, 37, 35, 36, 37, 36, 38, 37,
+    0, 37, 39, 37, 38, 39, 38, 40, 39, 0, 39, 41, 39, 40, 41, 40, 42, 41, 0, 41, 43, 41, 42, 43, 42, 44, 43,
+    0, 43, 45, 43, 44, 45, 44, 46, 45, 0, 45, 47, 45, 46, 47, 46, 48, 47, 0, 47, 49, 47, 48, 49, 48, 50, 49,
+    0, 49, 51, 49, 50, 51, 50, 52, 51, 0, 51, 53, 51, 52, 53, 52, 54, 53, 0, 53, 55, 53, 54, 55, 54, 56, 55,
+    0, 55, 57, 55, 56, 57, 56, 58, 57, 0, 57, 59, 57, 58, 59, 58, 60, 59, 0, 59, 61, 59, 60, 61, 60, 62, 61,
+    0, 61, 63, 61, 62, 63, 62, 64, 63, 0, 63, 65, 63, 64, 65, 64, 66, 65, 0, 65, 67, 65, 66, 67, 66, 68, 67,
+    0, 67, 69, 67, 68, 69, 68, 70, 69, 0, 69, 71, 69, 70, 71, 70, 72, 71, 0, 71, 1, 71, 72, 1, 72, 2, 1,
+  };
   SDL_Vertex verts[TS_SDL_ROUND_COUNT * 2 + 1];
-  int idxs[TS_SDL_ROUND_COUNT * 9];
   memset(verts, 0, sizeof(verts));
   verts[0].position.x = x + half_w;
   verts[0].position.y = y + half_h;
   verts[0].color = vc;
 
-  const float pi_half = 1.57079632679f;
+  float rad_inner = rad - edge;
+  float rad_outer = rad + edge;
   for (int corner = 0; corner < 4; corner++) {
     float cx = (corner == 0 || corner == 3) ? (x + rad) : (x + w - rad);
     float cy = (corner < 2) ? (y + rad) : (y + h - rad);
     for (int step = 0; step <= TS_SDL_ROUND_STEPS; step++) {
       int at = corner * (TS_SDL_ROUND_STEPS + 1) + step;
-      float angle = ((float)corner + 2.0f + (float)step / (float)TS_SDL_ROUND_STEPS) * pi_half;
-      float ca = SDL_cosf(angle);
-      float sa = SDL_sinf(angle);
+      float ca = k_round_cos[at];
+      float sa = k_round_sin[at];
       int inner = 1 + at * 2;
       int outer = inner + 1;
-      int next = 1 + ((at + 1) % TS_SDL_ROUND_COUNT) * 2;
-      verts[inner].position.x = cx + ca * (rad - edge);
-      verts[inner].position.y = cy + sa * (rad - edge);
+      verts[inner].position.x = cx + ca * rad_inner;
+      verts[inner].position.y = cy + sa * rad_inner;
       verts[inner].color = vc;
-      verts[outer].position.x = cx + ca * (rad + edge);
-      verts[outer].position.y = cy + sa * (rad + edge);
+      verts[outer].position.x = cx + ca * rad_outer;
+      verts[outer].position.y = cy + sa * rad_outer;
       verts[outer].color = vout;
-      int base = at * 9;
-      idxs[base + 0] = 0;
-      idxs[base + 1] = inner;
-      idxs[base + 2] = next;
-      idxs[base + 3] = inner;
-      idxs[base + 4] = outer;
-      idxs[base + 5] = next;
-      idxs[base + 6] = outer;
-      idxs[base + 7] = next + 1;
-      idxs[base + 8] = next;
     }
   }
   bool ok = SDL_RenderGeometry(
-      win->renderer, NULL, verts, TS_SDL_ROUND_COUNT * 2 + 1, idxs, TS_SDL_ROUND_COUNT * 9);
+      win->renderer, NULL, verts, TS_SDL_ROUND_COUNT * 2 + 1, k_round_idxs, TS_SDL_ROUND_COUNT * 9);
   SDL_SetRenderDrawBlendMode(win->renderer, prev);
   return ok ? TS_SDL_OK : TS_SDL_ERR_RENDERER;
 }

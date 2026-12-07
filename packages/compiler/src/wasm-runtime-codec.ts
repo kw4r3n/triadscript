@@ -533,12 +533,17 @@ export function createWasmCodec(core: WasmRuntimeCore): WasmRuntimeCodec {
     const obj: Record<string, unknown> = {};
     for (let i = 0; i < fields.length; i++) {
       const f = fields[i]!;
-      Object.defineProperty(obj, f.name, {
-        value: readWasmValue(f.type, ptr + meta[offsetIdxs[i]!]!),
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
+      const val = readWasmValue(f.type, ptr + meta[offsetIdxs[i]!]!);
+      if (f.name === "__proto__") {
+        Object.defineProperty(obj, f.name, {
+          value: val,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      } else {
+        obj[f.name] = val;
+      }
     }
     return obj;
   };

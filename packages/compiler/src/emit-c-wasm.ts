@@ -72,6 +72,8 @@ export interface EmitWasmBundleOptions {
   readonly extraNativeTypes?: readonly StrictType[];
   /** Whether to enable `TRIAD_TRACK_ALLOCS` (defaults to `true`; `false` for `--release` builds). */
   readonly trackAllocs?: boolean;
+  /** Emit Wasm JS-boundary thunks and schema entries only for functions reachable from managed JS (`fn.externallyCallable`). */
+  readonly onlyExternallyCallable?: boolean;
 }
 
 class WasmSchemaBuilder {
@@ -664,13 +666,22 @@ export function emitWasmBundle(mod: IrModule, opts?: EmitWasmBundleOptions): Emi
   registerModuleTypes(mod, coreReg);
   const builder = new WasmSchemaBuilder(coreReg);
 
-  collectModuleBoundaryHandles(mod, coreReg, opts?.extraNativeTypes, {
-    onParam: (ty) => builder.registerBoundaryType(ty),
-    onReturn: (ty) => builder.registerBoundaryType(ty),
-    onRtState: (ty) => builder.registerBoundaryType(ty),
-    onExtraValue: (ty) => builder.registerBoundaryType(ty),
-    registerHandleClass: (ty) => builder.registerHandleClass(ty),
-  });
+  const onlyExternallyCallable = Boolean(opts?.onlyExternallyCallable);
+  const exportedFns = onlyExternallyCallable ? mod.fns.filter((fn) => fn.externallyCallable) : mod.fns;
+
+  collectModuleBoundaryHandles(
+    mod,
+    coreReg,
+    opts?.extraNativeTypes,
+    {
+      onParam: (ty) => builder.registerBoundaryType(ty),
+      onReturn: (ty) => builder.registerBoundaryType(ty),
+      onRtState: (ty) => builder.registerBoundaryType(ty),
+      onExtraValue: (ty) => builder.registerBoundaryType(ty),
+      registerHandleClass: (ty) => builder.registerHandleClass(ty),
+    },
+    onlyExternallyCallable,
+  );
 
   const coreCode = emitCCoreBundle(mod, { registry: coreReg }).code;
 
@@ -752,8 +763,8 @@ export function emitWasmBundle(mod: IrModule, opts?: EmitWasmBundleOptions): Emi
 
   const fnThunks: string[] = [];
   const fnSchemas: WasmFnSchema[] = [];
-  for (let i = 0; i < mod.fns.length; i++) {
-    const emitted = emitWasmFnThunk(mod.fns[i]!, i, builder);
+  for (let i = 0; i < exportedFns.length; i++) {
+    const emitted = emitWasmFnThunk(exportedFns[i]!, i, builder);
     fnThunks.push(emitted.code);
     fnSchemas.push(emitted.schema);
   }

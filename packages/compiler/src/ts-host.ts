@@ -559,6 +559,7 @@ export function createTsSession(cwd?: string): TsHostSession {
   let snap: Snapshot | undefined;
   let pendingStartupMs = 0;
   let snapshotState = { active: true };
+  const MAX_RESIDENT_PROJECTS = 32;
   const cachedHostsByCfg = new Map<
     string,
     { readonly host: TsProjectHost; readonly timingsRef: { current: HostTimings } }
@@ -567,7 +568,7 @@ export function createTsSession(cwd?: string): TsHostSession {
   const excludedFromRealProject = new Map<string, Set<string>>();
   const virtualByDir = new Map<
     string,
-    { configPath: string; files: Set<string>; cdecls: Set<string> }
+    { configPath: string; files: Set<string>; cdecls: Set<string>; scannedDirs: Set<string> }
   >();
   const recentConfigs: string[] = [];
 
@@ -804,11 +805,22 @@ export function createTsSession(cwd?: string): TsHostSession {
     const virtualFsUpdates = new Map<string, string | undefined>();
     const nextVirtualEntries = new Map<
       string,
-      { configPath: string; files: Set<string>; cdecls: Set<string> } | undefined
+      { configPath: string; files: Set<string>; cdecls: Set<string>; scannedDirs: Set<string> } | undefined
     >();
-    // Re-scan virtual projects whose root files changed/removed or whose directory tree may have added/removed *.c.d.ts.
+    const realDirs = new Set(realPaths.map((rp) => dirname(rp)));
+    // Re-scan only virtual projects touched by removed roots, known files/cdecls, or scanned import directories.
     for (const [dir, existing] of virtualByDir) {
       const removed = virtualRemovalsByDir.get(dir);
+      const isDirAffected =
+        removed !== undefined ||
+        realDirs.has(dir) ||
+        realPaths.some(
+          (rp) =>
+            existing.files.has(rp) ||
+            existing.cdecls.has(rp) ||
+            existing.scannedDirs.has(dirname(rp)),
+        );
+      if (!isDirAffected) continue;
       const nextFiles = new Set<string>(existing.files);
       let modified = false;
       if (removed) {
@@ -816,8 +828,11 @@ export function createTsSession(cwd?: string): TsHostSession {
           if (nextFiles.delete(f)) modified = true;
         }
       }
+      const nextScannedDirs = new Set<string>();
       const nextCDecls =
-        nextFiles.size > 0 ? discoverVirtualCDeclFiles(nextFiles, virtualFsOps) : new Set<string>();
+        nextFiles.size > 0
+          ? discoverVirtualCDeclFiles(nextFiles, virtualFsOps, nextScannedDirs)
+          : new Set<string>();
       if (!sameStringSet(existing.cdecls, nextCDecls)) {
         modified = true;
         for (const c of nextCDecls) {
@@ -829,7 +844,12 @@ export function createTsSession(cwd?: string): TsHostSession {
           }
         }
       }
-      if (!modified) continue;
+      if (!modified) {
+        if (!sameStringSet(existing.scannedDirs, nextScannedDirs)) {
+          existing.scannedDirs = nextScannedDirs;
+        }
+        continue;
+      }
       if (nextFiles.size === 0) {
         closeProjects.push(existing.configPath);
         deletedFiles.push(existing.configPath);
@@ -839,7 +859,12 @@ export function createTsSession(cwd?: string): TsHostSession {
         changedFiles.push(existing.configPath);
         const allFiles = new Set<string>([...nextFiles, ...nextCDecls]);
         virtualFsUpdates.set(existing.configPath, makeVirtualConfigJson(dir, allFiles));
-        nextVirtualEntries.set(dir, { configPath: existing.configPath, files: nextFiles, cdecls: nextCDecls });
+        nextVirtualEntries.set(dir, {
+          configPath: existing.configPath,
+          files: nextFiles,
+          cdecls: nextCDecls,
+          scannedDirs: nextScannedDirs,
+        });
       }
     }
 
@@ -996,7 +1021,7 @@ export function createTsSession(cwd?: string): TsHostSession {
         const virtualFsUpdates = new Map<string, string | undefined>();
         const nextVirtualEntries = new Map<
           string,
-          { configPath: string; files: Set<string>; cdecls: Set<string> } | undefined
+          { configPath: string; files: Set<string>; cdecls: Set<string>; scannedDirs: Set<string> } | undefined
         >();
 
         const affectedDirs = new Set<string>([
@@ -1030,8 +1055,11 @@ export function createTsSession(cwd?: string): TsHostSession {
               matchedConfigs.push(configPath);
             }
           }
+          const nextScannedDirs = new Set<string>();
           const nextCDecls =
-            nextFiles.size > 0 ? discoverVirtualCDeclFiles(nextFiles, virtualFsOps) : new Set<string>();
+            nextFiles.size > 0
+              ? discoverVirtualCDeclFiles(nextFiles, virtualFsOps, nextScannedDirs)
+              : new Set<string>();
           if (!sameStringSet(existing?.cdecls ?? new Set(), nextCDecls)) {
             modified = true;
             for (const c of nextCDecls) {
@@ -1048,7 +1076,12 @@ export function createTsSession(cwd?: string): TsHostSession {
           } else {
             const allFiles = new Set<string>([...nextFiles, ...nextCDecls]);
             virtualFsUpdates.set(configPath, makeVirtualConfigJson(dir, allFiles));
-            nextVirtualEntries.set(dir, { configPath, files: nextFiles, cdecls: nextCDecls });
+            nextVirtualEntries.set(dir, {
+              configPath,
+              files: nextFiles,
+              cdecls: nextCDecls,
+              scannedDirs: nextScannedDirs,
+            });
             if (!existing) openVirtual.push(configPath);
             else changedVirtual.push(configPath);
           }
@@ -1106,6 +1139,48 @@ export function createTsSession(cwd?: string): TsHostSession {
 
       for (const cfgPath of matchedConfigs) {
         touchRecentConfig(cfgPath);
+      }
+
+      if (recentConfigs.length > MAX_RESIDENT_PROJECTS) {
+        const keep = new Set(matchedConfigs);
+        const evictClose: string[] = [];
+        const virtualDirByConfig = new Map<string, string>();
+        for (const [vDir, vEntry] of virtualByDir) {
+          virtualDirByConfig.set(vEntry.configPath, vDir);
+        }
+        for (const cfg of recentConfigs) {
+          if (recentConfigs.length - evictClose.length <= MAX_RESIDENT_PROJECTS) break;
+          if (!keep.has(cfg)) evictClose.push(cfg);
+        }
+        if (evictClose.length > 0) {
+          const evictVirtualFs = new Map<string, string | undefined>();
+          const evictDeleted: string[] = [];
+          const evictedVDirs: string[] = [];
+          for (const cfg of evictClose) {
+            const vDir = virtualDirByConfig.get(cfg);
+            if (vDir !== undefined) {
+              evictVirtualFs.set(cfg, undefined);
+              evictDeleted.push(cfg);
+              evictedVDirs.push(vDir);
+            }
+          }
+          if (evictVirtualFs.size > 0) {
+            snapshotMs += applyVirtualFsUpdate(evictVirtualFs, {
+              closeProjects: evictClose,
+              fileChanges: { deleted: evictDeleted },
+            });
+          } else {
+            snapshotMs += applySnapshotUpdate({ closeProjects: evictClose }).elapsedMs;
+          }
+          for (const cfg of evictClose) {
+            removeRecentConfig(cfg);
+            openedRealProjects.delete(cfg);
+            excludedFromRealProject.delete(cfg);
+          }
+          for (const vDir of evictedVDirs) {
+            virtualByDir.delete(vDir);
+          }
+        }
       }
 
       const currentSnap = snap!;

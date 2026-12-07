@@ -278,13 +278,6 @@ TS_StdOpenRes ts_std_file_open_read(const uint8_t *path, uint32_t path_len) {
     res.os_errno = EINVAL;
     return res;
   }
-  struct stat st;
-  if (stat(cpath, &st) == 0 && S_ISDIR(st.st_mode)) {
-    free(cpath);
-    res.code = TS_STD_ERR_IS_DIR;
-    res.os_errno = EISDIR;
-    return res;
-  }
   FILE *fp = fopen(cpath, "rb");
   int open_err = fp ? 0 : errno;
   free(cpath);
