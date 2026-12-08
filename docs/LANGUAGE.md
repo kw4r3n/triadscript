@@ -428,4 +428,4 @@ test("parseLogBuffer preserves total byte invariant", (t: Test) => {
 
 ### 実行性能
 
-非 CI ベンチマーク（[bench/workloads/README.md](../bench/workloads/README.md)）における `rust-same`（同レイアウト Rust `-C opt-level=3`）比の実測では、**C `--release` が `0.92x`–`1.43x`、Wasm `--release` が `1.00x`–`1.24x`** と、TypeScript 構文のままネイティブ／Rust 級の速度を達成しています。
+非 CI ベンチマーク（[bench/workloads/README.md](../bench/workloads/README.md)）における `rust-same`（同レイアウト Rust `-C opt-level=3`）比の実測では、**C `--release` が `0.92x`–`1.15x`、Wasm `--release` が `0.96x`–`1.26x`** と、TypeScript 構文のままネイティブ／Rust 級の速度を達成しています。

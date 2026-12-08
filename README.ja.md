@@ -74,9 +74,9 @@ test("computeTotal sums 1..10", (t: Test) => {
 
 Linux x86_64 環境にて、非数値ワークロード 5 種（`t1`–`t5`）および確保・境界マイクロベンチマークを、同一レイアウトの Rust（`rust-same`）および標準ライブラリ風の Rust（`rust-idiom`）と比較計測したベースライン結果です。
 
-- **`triad C --release`**: `rust-same` 比 `0.92x–1.43x`（`t1`–`t4` では `rust-idiom` より高速）
-- **`triad Wasm --release`**: `rust-same` 比 `1.00x–1.24x`（`t1`–`t4` では `rust-idiom` より高速）
-- **マイクロベンチマーク**: `push_grow` `0.85 ns`（C `--release`、Rust の `0.85 ns` と同等）、`alloc_small` `17.0 ns`（C `--release`） / `56.0 ns`（Wasm `--release`）
+- **`triad C --release`**: `rust-same` 比 `0.92x–1.15x`（`t1`–`t5` すべてで `rust-idiom` より高速）
+- **`triad Wasm --release`**: `rust-same` 比 `0.96x–1.26x`（`t1`–`t4` では `rust-idiom` より高速）
+- **マイクロベンチマーク**: `push_grow` `0.75 ns`（C `--release`、Rust の `0.86 ns` より高速）、`alloc_small` `12.0 ns`（C `--release`） / `45.0 ns`（Wasm `--release`）、`call_scalar` `24.0 ns`（C `--release`） / `16.0 ns`（Wasm `--release`）、`call_slice_small` `130.0 ns`（C `--release`） / `38.0 ns`（Wasm `--release`）
 
 測定条件・環境・全ベンチマーク結果は [bench/workloads/README.md](bench/workloads/README.md) を参照してください。
 

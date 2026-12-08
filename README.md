@@ -74,9 +74,9 @@ test("computeTotal sums 1..10", (t: Test) => {
 
 Measured on Linux x86_64 across 5 non-numeric workloads (`t1`–`t5`) and allocation micro-benchmarks against layout-matched Rust (`rust-same`) and idiomatic stdlib Rust (`rust-idiom`):
 
-- **`triad C --release`**: `0.92x–1.43x` vs `rust-same` (faster than `rust-idiom` on `t1`–`t4`)
-- **`triad Wasm --release`**: `1.00x–1.24x` vs `rust-same` (faster than `rust-idiom` on `t1`–`t4`)
-- **Micro-benchmarks**: `push_grow` `0.85 ns` (C `--release`, matching Rust `0.85 ns`), `alloc_small` `17.0 ns` (C `--release`) / `56.0 ns` (Wasm `--release`)
+- **`triad C --release`**: `0.92x–1.15x` vs `rust-same` (faster than `rust-idiom` on `t1`–`t5`)
+- **`triad Wasm --release`**: `0.96x–1.26x` vs `rust-same` (faster than `rust-idiom` on `t1`–`t4`)
+- **Micro-benchmarks**: `push_grow` `0.75 ns` (C `--release`, faster than Rust `0.86 ns`), `alloc_small` `12.0 ns` (C `--release`) / `45.0 ns` (Wasm `--release`), `call_scalar` `24.0 ns` (C `--release`) / `16.0 ns` (Wasm `--release`), `call_slice_small` `130.0 ns` (C `--release`) / `38.0 ns` (Wasm `--release`)
 
 See [bench/workloads/README.md](bench/workloads/README.md) for methodology, hardware details, and full results.
 
