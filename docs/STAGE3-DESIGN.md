@@ -1,7 +1,11 @@
 # TriadScript Stage 3 詳細設計
 
 作成日: 2026-11-28  
+ステータス: **完了（履歴記録）**  
 親ドキュメント: [DESIGN-v0.md](DESIGN-v0.md) / [ODIN-EVALUATION.md](ODIN-EVALUATION.md) / [AGENTS.md](../AGENTS.md)
+
+> [!NOTE]
+> 本書は Stage 3 実装時の設計記録です。後続ステージで以下の変更が加わっています: パッケージ名を `@triad/*` から `@kw4r3n/triad-*` へ改称、Stage 5B-1 にて `RtAudioKernel.free` / `RtAudioBox.free` を `dispose()` へ一本化、Stage 5C-1 にて `T | null` を廃止、`wasm.ts` を削除、Linux に加え macOS / Windows および `--target=native` をサポート。最新仕様は [AI-GUIDE.md](AI-GUIDE.md) / [LANGUAGE.md](LANGUAGE.md) を参照してください。
 
 本書は、[DESIGN-v0.md §8](DESIGN-v0.md#8-%E6%AE%B5%E9%9A%8E%E7%9A%84%E3%83%AD%E3%83%BC%E3%83%89%E3%83%9E%E3%83%83%E3%83%97) に定める **Stage 3（C FFI（`*.c.d.ts`）・`Spawn` / `Ring`・RT Audio プリミティブ・Node/Browser ビルド）** および [ODIN-EVALUATION.md](ODIN-EVALUATION.md) の Tier 1 前半について、実装着手に先立ち合意・確定した設計判断、実装スライス、既知の罠と対策をまとめたものです。
 

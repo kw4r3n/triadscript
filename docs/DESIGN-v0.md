@@ -45,8 +45,8 @@
 | 層 | 指定方法 | 主用途 | 型検査 | メモリモデル | 出力・実行 |
 | --- | --- | --- | --- | --- | --- |
 | **`managed`** | 既定（指示子なし） | アプリ本体・UI・I/O・npm 連携・`test(...)` | `tsgo` `Checker` + オーバーレイ | JS GC（リソースは `using`/`await using`） | 型除去 JS（Node / Browser） |
-| **`strict`** | `"use owned"` | ホットパス・データ構造・C FFI | 専用検査器 → **型付き IR** | 純ネイティブ確保 + スコープ終端平坦 Drop | **C (Node-API) / Wasm** のみ |
-| **`rt`** | `"use rt"` | 音声コールバック・ロックフリー処理 | 同上（確保/Drop/権限/再帰を禁止） | 確保なし（借用 `Ref`/`Mut` のみ） | **C / Wasm**（SMT でトラップゼロ証明） |
+| **`strict`** | `"use owned"` | ホットパス・データ構造・C FFI | 専用検査器 → **型付き IR** | 純ネイティブ確保 + スコープ終端平坦 Drop | **C (Node-API / 単独ネイティブ `--target=native`) / Wasm** のみ |
+| **`rt`** | `"use rt"` | 音声コールバック・ロックフリー処理 | 同上（確保/Drop/権限/再帰を禁止） | 確保なし（借用 `Ref`/`Mut` のみ） | **C (Node-API / 単独ネイティブ `--target=native`) / Wasm**（SMT でトラップゼロ証明） |
 
 ### `managed` オーバーレイ規則（TS に対する禁止・追加のみ）
 
@@ -55,14 +55,14 @@ TS の意味論（`?`、`undefined`、`indexOf === -1`、構造的部分型、`c
 - **健全性**: `any`（明示・暗黙推論・外部 `.d.ts` 流入とも `E1004`、`unknown` 境界での明示隔離と絞り込み、および動的 JS/npm 境界の `Js` 権限での封じ込めを要求。ローカル `any` の重複抑止は直接のローカルシンボル定義スパン判定を用い、汎用 AST 型評価器は持たない。非宣言分割代入・`for..of` 分割代入は要素分解せず右辺/要素型全体の外部 `any` を一律禁止）、`as` / `<T>`（`E1005`、`as const` のみ許可）、`!` 非 null / 確定代入表明（`E1006`）、`throw`/`try`/`catch`/`finally`（`E1007` → `Result<T, E>` を使用）、未 `await` の `Promise` 文（`E2002`）、可変配列・可変タプルの共変代入/引数/返り値/`override`/`implements`・直接の `Map`/`Set`/`Promise` 型引数・`OwnedStruct readonly` 剥奪（`E2005`、ジェネリック型制約への誤爆検査、サブクラス `.forEach`/`.then` 逆推論、オブジェクト拡散上書き分解、非対称 setter、`yield*` 追跡は行わない。非宣言分割代入および `new Map`/`new Set`/`Promise.resolve` は型レベル `findMutableVarianceViolation` へ統一し、フレッシュ配列を広げる場合は明示型引数を要求）、`ensures` 述語と返り値型の不一致（`E2006`）。
 - **曖昧さの排除**: `var`（`E1001`）、`==`/`!=`（`E1002`）、暗黙の truthiness（`if (n)` 等は `E2004` → 明示比較を強制）。
 - **契約・テスト**: `requires` / `ensures` / `invariant` の配置・純粋性（`E6001`/`E6002`）とトップレベル `test(...)` 配置（`E6003`）。
-- **効果と大域状態の境界**: トップレベル `let` / `var` / `using` および `Capability` を保持するトップレベル `const` 束縛（`E5002`）、ambient / 非決定グローバル（`console`, `fetch`, `Date`, `Math.random`, `JSON.parse`, `process`, `globalThis`, `eval`, `Function` 等は `E5001`）。`Math` / `JSON` および `@triad/core` 名前空間は直接メンバーアクセス（`Math.floor`, `JSON.stringify`, `core.requires(...)` 等）と素の宣言分割代入（`const { floor } = Math` 等）のレシーバ位置のみ許可し、裸のファーストクラス値参照は一律禁止する（`E5001` / `E6001` / `E6003`）。非サンドボックス境界として、`E5003` は静的 `import`/`export`・リテラル `import("@triad/core/internal")`・直接リテラル `__triad*` マーカー偽造の禁止に留め、リフレクション・計算キー・`fn.constructor`・バレル別名迂回の敵対的追跡は行わない（詳細は [REFACTOR-PLAN.md](REFACTOR-PLAN.md)）。`tsconfig.json` の `"types": []` と組み合わせる。
+- **効果と大域状態の境界**: トップレベル `let` / `var` / `using` および `Capability` を保持するトップレベル `const` 束縛（`E5002`）、ambient / 非決定グローバル（`console`, `fetch`, `Date`, `Math.random`, `JSON.parse`, `process`, `globalThis`, `eval`, `Function` 等は `E5001`）。`Math` / `JSON` および `@kw4r3n/triad-core` 名前空間は直接メンバーアクセス（`Math.floor`, `JSON.stringify`, `core.requires(...)` 等）と素の宣言分割代入（`const { floor } = Math` 等）のレシーバ位置のみ許可し、裸のファーストクラス値参照は一律禁止する（`E5001` / `E6001` / `E6003`）。非サンドボックス境界として、`E5003` は静的 `import`/`export`・リテラル `import("@kw4r3n/triad-core/internal")`・直接リテラル `__triad*` マーカー偽造の禁止に留め、リフレクション・計算キー・`fn.constructor`・バレル別名迂回の敵対的追跡は行わない（詳細は [REFACTOR-PLAN.md](REFACTOR-PLAN.md)）。`tsconfig.json` の `"types": []` と組み合わせる。
 - **シンボル照会（`triad query`）**: 宣言メタデータ・層（`layer`、クラスメソッドは常に `managed`）・`Capability`（継承チェーン上の名前付き権限を保持）・決定性（`deterministic` は `strict`/`rt` 層関数専用で、`managed` には付与しない）を返却し、クロスファイルの関数本体クロールは行わない。
 
 ### 標準 `tsc` 赤波線ゼロを実現する記法ルール
 
-1. **整数・浮動小数型**: `i8..usize`, `f32`, `f64` は TS 上では `number` 型エイリアス、`i64`/`u64` は TS 上では `bigint` 型エイリアス（リテラル `1n`）。`strict`/`rt` 検査器内では厳密にビット幅・符号を区別し、暗黙混在を拒否する。
-2. **C FFI 宣言**: `declare module "c:..."` はモジュール本体の `.ts` に直書きせず、標準のアンビエント型定義ファイル **`*.c.d.ts`** に分離する（`szigyr` の `cdecl`/`headercheck` がそのまま検証）。
-3. **所有権・コンテナ型**: `@triad/core` が `Ref<T>`, `Mut<T>`, `OwnedStruct<T>`, `Vec<T>`, `Slice<T>`, `Pool<T>`, `Arena`, `Result<T, E>`, `Capability` を標準 TS 型として提供する。`managed` の `Array<T>` は `noUncheckedIndexedAccess` に従い `arr[i]` が `T | undefined` となる一方、`strict`/`rt` の `Slice<T>`・`Vec<T>` は `T002` 境界トラップ付きの `.get(i)` / `.set(i, v)` を用い、無改造 `tsc --noEmit` でも `T` として扱えるようにする。
+1. **整数・浮動小数型**: `i8..usize`, `f32`, `f64` は TS 上では `number` 型エイリアス、`i64`/`u64` は TS 上では `bigint` 型エイリアス（リテラル `1n`）。`strict`/`rt` 検査器内では厳密にビット幅・符号を区別し、暗黙混在を拒否する。飽和キャスト `satI8`..`satI64`・`satU8`..`satU64`・`satUsize` も `@kw4r3n/triad-core` が提供する。
+2. **C FFI 宣言**: `declare module "c:..."` およびローカル／パッケージ同梱シム向けの `declare module "c:local:<header>[:<source>[:<pkg1,pkg2>]]"` はモジュール本体の `.ts` に直書きせず、標準のアンビエント型定義ファイル **`*.c.d.ts`** に分離する（`cdecl`/`headercheck` が検証）。
+3. **所有権・コンテナ型・ポインタ補助**: `@kw4r3n/triad-core` が `Ref<T>`, `Mut<T>`, `OwnedStruct<T>`, `Vec<T>`, `Slice<T>`, `Pool<T>`, `Arena`, `Result<T, E>`, `Capability`, 静的 UTF-8 バイト列 `bytes("...")`, および `"use unsafe"` 向け `Ptr.{cstr,ofSlice,ofConstSlice}` を標準 TS 型・関数として提供する。`managed` の `Array<T>` は `noUncheckedIndexedAccess` に従い `arr[i]` が `T | undefined` となる一方、`strict`/`rt` の `Slice<T>`・`Vec<T>` は `T002` 境界トラップ付きの `.get(i)` / `.set(i, v)` を用い、無改造 `tsc --noEmit` でも `T` として扱えるようにする。
 
 ---
 
@@ -90,10 +90,10 @@ TS の意味論（`?`、`undefined`、`indexOf === -1`、構造的部分型、`c
   │ ・契約 assert 挿入         │   └───────┬──────┬──────┬─────┘
   │ ・test 除去 / 境界スタブ   │           │      │      │
   │ ・stripTypeScriptTypes    │           ▼      ▼      ▼
-  └───────────────┬───────────┘         C/NAPI  Wasm   SMT Prove
-                  │                     (単一ビルド mutate 含む)
+  └───────────────┬───────────┘      C (NAPI/native)  Wasm   SMT Prove
+                  │                  (単一ビルド mutate 含む)
                   ▼
-     Node / Browser (esbuild 等)
+     Node / Browser (esbuild 等) / 単独ネイティブ実行ファイル (--target=native)
 ```
 
 - **`strict` / `rt` の JS エミュレーションは廃止**: 実行時・テスト時・`mutate` 時すべて、ネイティブ C（キャッシュ付き高速ビルド）または Wasm で直接動かす。独立オラクルの不在は `ASan + UBSan`、C vs Wasm 比較、契約、`forAll` で補う。
@@ -120,10 +120,12 @@ TS の意味論（`?`、`undefined`、`indexOf === -1`、構造的部分型、`c
 - **コンパイラ内蔵コア**:
   - **汎用 `Capability` マーカー**: `Capability` を継承（または該当プロパティを保持）する型はすべてコンパイラが自動的に能力オブジェクトとして認識し、`"use rt"` への持ち込み（`E4006`）・トップレベル `const` への束縛（`E5002`）・契約/`Pure` からの参照を禁止する。
   - **基盤権限 4 種 + RT プリミティブ**: `Alloc`（ネイティブ確保）、`Ffi`（C 呼び出し）、`Js`（動的 JS / npm 境界）、`Spawn`（isolate 起動）、および RT コールバック登録プリミティブ。
-- **標準パッケージ `@triad/std`（純 TS + `Js` / `Ffi` ラッパ）**:
+- **標準パッケージ `@kw4r3n/triad-std`（純 TS + `Js` / `Ffi` ラッパ）**:
   - `Fs`, `Net`, `Proc`, `Clock`, `Random`, `Log`, `Url`, `Json`, および各 `Fake*` テスト用実装。
-- **任意拡張パッケージ（`@triad/display`, `@triad/audio` 等）**:
+  - サブパス `@kw4r3n/triad-std/native` は単独ネイティブ実行ファイル（`--target=native`）向けに、`rt`/`strict` バイト列・引数ヘルパーと `Ffi` 経由の最小 OS ユーティリティを提供する。
+- **任意拡張パッケージ（`@kw4r3n/triad-sdl`, `@kw4r3n/triad-display`, `@kw4r3n/triad-audio` 等）**:
   - SDL3 / Web Canvas / AudioWorklet 等のドメイン固有機能は独立パッケージとして提供する。
+  - `@kw4r3n/triad-sdl/native` は `strict`/`rt` 単独ネイティブアプリ向けの SDL3 UI・IME・描画バインディングを提供する。
 
 ---
 
@@ -131,14 +133,14 @@ TS の意味論（`?`、`undefined`、`indexOf === -1`、構造的部分型、`c
 
 | 分類 | `szigyr` 内の資産 | TriadScript（v0）での扱い |
 | --- | --- | --- |
-| **ほぼそのまま移植** | `packages/std/detmath.szigyr` | TS 互換調整し `@triad/std`（または `@triad/math`）へ移植 |
+| **ほぼそのまま移植** | `packages/std/detmath.szigyr` | TS 互換調整し `@kw4r3n/triad-std`（または `@kw4r3n/triad-math`）へ移植 |
 | | `packages/compiler/src/c/sz_wasm_rt.h`（32 ビン分離フリーリスト） | Wasm ランタイム基盤として移植 |
 | | `packages/compiler/src/cdecl.ts`, `headercheck.ts`, `native.ts`, `wasm.ts` | C/Wasm ビルド・`*.c.d.ts` `_Static_assert` 検証へ流用 |
 | | `packages/compiler/src/smt.ts`, `explain.ts`, `diagnostics.ts` | ソルバアダプタ（Emscripten スタック回避込み）と JSON 診断骨格を移植 |
 | | `packages/runtime-js/src/arbitrary.ts`, `isolate*.ts`, `port.ts` | `forAll` 生成・縮小器と Isolate 通信を移植 |
 | | `bench/workloads/`, `examples/*` | 回帰ベンチ・移植検証ターゲットとして活用 |
 | **型付き IR 上で再設計** | `ownership.ts`, `emit-c.ts`, `prove.ts`, `mutate.ts` | 生 AST + `WeakMap` を廃し、型付き IR ベースで小さく書き直す |
-| | `packages/std/src/*` (`Fs`/`Net`/`Proc`/`Fake*`) | コンパイラ内蔵 table を外し、`Capability` ベースの `@triad/std` へ整理（`szigyr` 非互換・TS 標準イディオムで新規設計） |
+| | `packages/std/src/*` (`Fs`/`Net`/`Proc`/`Fake*`) | コンパイラ内蔵 table を外し、`Capability` ベースの `@kw4r3n/triad-std` へ整理（`szigyr` 非互換・TS 標準イディオムで新規設計） |
 | **廃止・委譲** | `checker.ts` / `expr.ts` の `managed` 部、`syntax.ts` の過剰禁止 | `tsgo` `Checker` + 薄いオーバーレイへ置換 |
 | | `emit.ts` / `collections.ts` / `num.ts` の `strict`/`rt` JS エミュレーション | バックエンド一本化に伴い廃止 |
 | | `lsp.ts`, `editors/vscode/`, `bundle-npm.ts` | `tsserver`/`tsgo` および `esbuild` 等へ委譲し廃止 |
@@ -158,10 +160,13 @@ TS の意味論（`?`、`undefined`、`indexOf === -1`、構造的部分型、`c
 - **Stage 4: `forAll` / 単一 C ビルド `mutate` / IR ベース SMT `prove` / 薄い `mcp`**（詳細設計: [STAGE4-DESIGN.md](STAGE4-DESIGN.md)）
   - 証明済み検査の `--release` 除去、witness 探索、MCP サーバ統合。
 - **Stage 4.5（剪定・リファクタリング）: 脅威モデル再定義・バグ修正・重複統合**（詳細計画: [REFACTOR-PLAN.md](REFACTOR-PLAN.md)）
-  - Tier 1（検証済み実バグ修正・無リスク重複削除）→ Tier 2（非サンドボックス方針に基づく脱出対策削減・`strict`/`managed` 規則単純化）→ Tier 3（共通 AST 型解決・`ir-walk` 統一・`prove.ts` 同期化/分割・C ランタイム `.h` 外出し/テーブル駆動化・Spawn/Worker/`@triad/core` 整理）。
-- **Stage 5: `@triad/std`・実行基盤・拡張パッケージ・実アプリ構築**（詳細設計: [STAGE5-DESIGN.md](STAGE5-DESIGN.md)）
-  - **5A（完了: `5351563`）**: `@triad/std` 最小コア（`Fs`/`Proc`/`Clock`/`Random`/`Log`/`Json` + `Fake*`）・`Js` 例外境界・`u8` 一括転送・Node `--mode=app`/`triad run`・`examples/gzlog` 実証。
-  - **5B-1（完了: `f9d4b49`）**: 解放 API 統一（`RtAudioBox.dispose`）・`HttpClient`/`Net`/`FakeNet`/`Url`・`@triad/std/browser`・`@triad/std/detmath` + 外部 1-TU 取込・Browser `--mode=app`・`@triad/audio`（Web）・`examples/web-synth`。
+  - Tier 1（検証済み実バグ修正・無リスク重複削除）→ Tier 2（非サンドボックス方針に基づく脱出対策削減・`strict`/`managed` 規則単純化）→ Tier 3（共通 AST 型解決・`ir-walk` 統一・`prove.ts` 同期化/分割・C ランタイム `.h` 外出し/テーブル駆動化・Spawn/Worker/`@kw4r3n/triad-core` 整理）。
+- **Stage 5: `@kw4r3n/triad-std`・実行基盤・拡張パッケージ・実アプリ構築**（詳細設計: [STAGE5-DESIGN.md](STAGE5-DESIGN.md)）
+  - **5A（完了: `5351563`）**: `@kw4r3n/triad-std` 最小コア（`Fs`/`Proc`/`Clock`/`Random`/`Log`/`Json` + `Fake*`）・`Js` 例外境界・`u8` 一括転送・Node `--mode=app`/`triad run`・`examples/gzlog` 実証。
+  - **5B-1（完了: `f9d4b49`）**: 解放 API 統一（`RtAudioBox.dispose`）・`HttpClient`/`Net`/`FakeNet`/`Url`・`@kw4r3n/triad-std/browser`・`@kw4r3n/triad-std/detmath` + 外部 1-TU 取込・Browser `--mode=app`・`@kw4r3n/triad-audio`（Web）・`examples/web-synth`。
   - **5C-1（完了: `462aba9`）**: 言語仕様の `szigyr` 遺産整理（`strict`/`rt` `Option` の `T | undefined` 一本化・`taggedUnion` 任意判別子化・`emit-managed-mutate.ts` 掃除）。
-  - **5B-2（完了: `ccb3bd9`）**: 共有 SDL3 ネイティブ基盤 `@triad/sdl`・`@triad/audio/sdl`・`@triad/display`（Web Canvas / SDL3 / `FakeDisplay`）・クロスプラットフォーム統合アプリ `examples/synth-pad`。
+  - **5B-2（完了: `ccb3bd9`）**: 共有 SDL3 ネイティブ基盤 `@kw4r3n/triad-sdl`・`@kw4r3n/triad-audio/sdl`・`@kw4r3n/triad-display`（Web Canvas / SDL3 / `FakeDisplay`）・クロスプラットフォーム統合アプリ `examples/synth-pad`。
   - **5C-2（完了・Stage 5 完了／言語コア凍結）**: 独立回帰ベンチ `bench/workloads/` 移植・実測（`27fb76e` で C `--release` `0.92x`–`1.43x`・Wasm `--release` `1.00x`–`1.24x` 対 `rust-same`、Wasm `alloc_small` `56.00 ns`）、コード生成ホットパス最適化（`1a97beb` / `27fb76e`）、`Result<T, E>` 未使用診断 `E2015`（`5a0d6fc`）の実装を経て、残り先送り機能群（`FixedArray`/`SmallVec`・`OwnedCell`・`managed` 直接コンテナ生成・`SoaVec`・`BitSet`・`GrowArena`・`Distinct`/`sizeOf`）をすべて正式見送り確定とし言語コアを凍結した（[STAGE5-DESIGN.md §10](STAGE5-DESIGN.md#10-stage-5c-2-詳細設計確定-5c2-d1d5)）。
+- **Post-Stage 5（完了）: 3 OS 対応・改善計画 Step 1〜6・単独ネイティブ実行ファイル基盤**
+  - Linux / macOS / Windows 3 OS 対応（詳細: [CROSS-PLATFORM-DESIGN.md](CROSS-PLATFORM-DESIGN.md)）と [IMPROVEMENT-PLAN.md](IMPROVEMENT-PLAN.md) Step 1〜6（SMT 部分 havoc / `break` 合流、`triad run` キャッシュ指紋強化、3 OS CI / 公開前ゲート、`triad preview` / `triad init` 拡張、SDL3/Display 拡張、大規模ファイル分割）を完了。
+  - 単独ネイティブ実行ファイル出力（`--target=native`）、`bytes()`、`Ptr.{cstr,ofSlice,ofConstSlice}`、`c:local:` ローカル C シム宣言、飽和キャスト `satI8`..`satI64`・`satU8`..`satU64`・`satUsize`、および `@kw4r3n/triad-std/native`・`@kw4r3n/triad-sdl/native` を整備した（詳細: [RHIFILL-HANDOFF.md](RHIFILL-HANDOFF.md)）。

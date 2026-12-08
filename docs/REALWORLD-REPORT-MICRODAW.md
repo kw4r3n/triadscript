@@ -30,11 +30,11 @@
 ## 1. 外部プロジェクト導入・CLI・パッケージ解決での摩擦
 
 ### 1.1 GitHub Packages 認証の案内不足（401 Unauthorized）
-- [README.md](../README.md#L50-L54) の外部プロジェクト導入手順にはプロジェクト `.npmrc` への `@kw4r3n:registry=https://npm.pkg.github.com` しか書かれていなかったが、GitHub Packages は public パッケージのメタデータ取得でも `_authToken`（`read:packages`）が必須であり、未設定のまま `pnpm add @kw4r3n/triad-core` を実行すると **401 Unauthorized** になる。
+- [README.md](../README.md#install-from-github-packages) の外部プロジェクト導入手順にはプロジェクト `.npmrc` への `@kw4r3n:registry=https://npm.pkg.github.com` しか書かれていなかったが、GitHub Packages は public パッケージのメタデータ取得でも `_authToken`（`read:packages`）が必須であり、未設定のまま `pnpm add @kw4r3n/triad-core` を実行すると **401 Unauthorized** になる。
 - `~/.npmrc` に `//npm.pkg.github.com/:_authToken=...` が必要である点を README に明記すべき（本報告後に README へ追記済み）。
 
 ### 1.2 pnpm v12 のビルドスクリプト承認と公開猶予設定
-- 外部で `pnpm add -D @kw4r3n/triad-compiler` を実行すると、`esbuild@0.28.2` のポストインストールスクリプトに対して `ERR_PNPM_IGNORED_BUILDS` で一度失敗する（[README.md](../README.md#L61) の注記どおり `pnpm-workspace.yaml` の `allowBuilds: { esbuild: true }` へ書き換え＋再 `pnpm install` が必要）。
+- 外部で `pnpm add -D @kw4r3n/triad-compiler` を実行すると、`esbuild@0.28.2` のポストインストールスクリプトに対して `ERR_PNPM_IGNORED_BUILDS` で一度失敗する（[README.md](../README.md#install-from-github-packages) の注記どおり `pnpm-workspace.yaml` の `allowBuilds: { esbuild: true }` へ書き換え＋再 `pnpm install` が必要）。
 - また pnpm v12 は `minimumReleaseAgeExclude` を `pnpm-workspace.yaml` へ自動追記するため、単発外部プロジェクトでも `pnpm-workspace.yaml` が生成される。
 
 ### 1.3 `triad run` / `triad build --target=node|browser` における間接 `@kw4r3n/triad-sdl` 解決バグ（重要・修正済み）
@@ -49,14 +49,14 @@
 - **コンパイラ側の対応（修正・実地再検証済み）**: [packages/compiler/src/pkg-resolve.ts](../packages/compiler/src/pkg-resolve.ts) の `resolveExternalPackageEntry` に `fallbackFromDir` を追加し、[packages/compiler/src/build-common.ts](../packages/compiler/src/build-common.ts) の `resolveBuiltTriadPackageEntry` 経由で `args.resolveDir` 起点（`tmpDir` 内は `rootDir` にフォールバック）から解決するよう修正した。GitHub Packages `0.20261201.2` 公開後、`microdaw-ts` から `@kw4r3n/triad-sdl` を削除し `node_modules/@kw4r3n/triad-sdl` が存在しない状態で `triad run`・`triad build --target=node`・`triad build --target=browser` のすべてが通過することを確認済み。
 
 ### 1.4 `triad init` の生成物
-- `triad init --mcp` は既に `package.json` / `.npmrc` が存在するとスキップするため、`pnpm add` 後に実行すると `package.json` の `scripts` が追加されない（先発で `triad init` してから `pnpm add` するか、`--force` を付ける前提の設計）。また `tsconfig.json` の `include` が `["./*.ts", "./*.c.d.ts"]` 固定なため、ファイルをサブディレクトリ（例: `src/*.ts`）に分けたい場合は手動で `tsconfig.json` を書き換える必要がある。
+- `triad init --mcp` は既に `package.json` / `.npmrc` が存在するとスキップするため、`pnpm add` 後に実行すると `package.json` の `scripts` が追加されない（先発で `triad init` してから `pnpm add` するか、`--force` を付ける前提の設計）。また `tsconfig.json` の `include` が `["./*.ts", "./*.c.d.ts"]` 固定なため、ファイルをサブディレクトリ（例: `src/*.ts`）に分けたい場合は手動で `tsconfig.json` を書き換える必要がある（後続改善で対応済み: `triad init` は `include: ["./**/*.ts", "./**/*.c.d.ts"]` を出力するよう更新済み）。
 
 ---
 
 ## 2. 言語・型・3 層設計（`managed` / `strict` / `rt`）で書きづらかった点
 
 ### 2.1 `FixedArray<T, N>` 不在による `"use rt"` バッファ取り回し
-- Microdaw の Zig 版では `voices: [256]Voice` や `delay: [2][240]f32` を値型固定長配列として `Engine` 構造体へ埋め込めるが、TriadScript では `FixedArray<T, N>` / `SmallVec<T, N>` が Stage 5 で見送られている（[docs/AI-GUIDE.md](AI-GUIDE.md#L187)）。
+- Microdaw の Zig 版では `voices: [256]Voice` や `delay: [2][240]f32` を値型固定長配列として `Engine` 構造体へ埋め込めるが、TriadScript では `FixedArray<T, N>` / `SmallVec<T, N>` が Stage 5 で見送られている（[docs/AI-GUIDE.md](AI-GUIDE.md#anti-hallucination-checklist-features-that-do-not-exist)）。
 - そのため `dsp.ts` では `EngineState` に `Vec.filled<Voice>(alloc, MAX_VOICES, ...)` や `limDelayL`/`limDelayR`/`limR`/`limH` の 4 本の `Vec` を持たせ、`voiceCount: usize` を手動管理し、`"use rt"` 内では `voices.get(i)` / `voices.set(i, ...)` のみを使う形になった。
 - 動作・アロケーションゼロ保証（`t.withAllocBudget(0, ...)`）自体は問題なく達成できるが、以下の冗長さが発生した:
   1. `voices.get(i)` は `Voice`（Copy レコード）を値コピーで返すため、1 フィールド（`phase` や `stage`）だけ更新したくても全 10 フィールドを `{ endFrame: v.endFrame, phase: nextPhase, ... }` と書き直して `voices.set(i, ...)` する必要がある。
@@ -74,7 +74,7 @@
 ### 2.4 SMT `prove --strict` の通る範囲と詰まりどころ
 - **`pitch.ts`（純粋な整数・小関数群）**: `gcdU64`・`reduceRatio`・`mulRatio`・`divRatio`・`inPitchRange`・`ratioToHz` の全 7 関数（16 VC）が `proved=16 failed=0 unknown=0` で完全証明できた。なお `gcdU64` では最初 `invariant(x <= a)` と書いて Z3 から反例（`a < b` の初回反復で `x` と `y` が入れ替わる）を出され、`lim = max(a, b)` へ直してバグ/仕様ミスを防げた。
 - **`dsp.ts`（多段ループ＋可変 `OwnedStruct` フィールドを持つ RT カーネル）**: `emptyVoice`〜`writeFrameOut` の 14 個の補助関数は `failed=0 unknown=0` で証明できたが、約 250 行・多重 `while` を持つ `renderMicrodaw` では **23 個の `unknown`** が残った（`failed=0`）。主な理由:
-  1. 外部ヘルパー `releaseAllVoices(state)` をループ内で呼ぶと、`Mut<OwnedStruct<EngineState>>` 越しに他のフィールド（`voiceCount` や `limR.length`）が不変である事後条件を Z3 に伝えにくい。
+  1. 外部ヘルパー `releaseAllVoices(state)` をループ内で呼ぶと、`Mut<OwnedStruct<EngineState>>` 越しに他のフィールド（`voiceCount` や `limR.length`）が不変である事後条件を Z3 に伝えにくい（後続改善で対応済み: `prove-loop.ts` にフィールド単位の部分 havoc を追加）。
   2. 多重ネストループ内での複数 `Vec` 境界（`voices`, `parts`, `events`, `limR`, `limH`, `limDelayL`, `limDelayR`）を 1 関数の VC にまとめるとソルバが `unknown` になりやすい。
   - 実務上の落とし所としては、**数学・境界の要所（`pitch.ts` や `writeFrameOut` 等）を小関数に切って `prove --strict` を通し、巨大な統合オーディオコールバックは `t.withAllocBudget(0, ...)` + `triad test --backend=both` + `triad build --release` で検証する**運用が現実的だった。
 
@@ -86,15 +86,15 @@
 
 | 機能 | オリジナル `microdaw`（Zig + SDL3） | 現行 `@kw4r3n/triad-sdl`（[addon-c.ts](../packages/sdl/src/addon-c.ts)） | 影響 |
 | :--- | :--- | :--- | :--- |
-| **ウィンドウリサイズ** | 最小 `640×360` で動的リサイズ対応 | `SDL_CreateWindowAndRenderer(..., 0u, ...)` でリサイズ不可、`resize` イベントも未公開 | レイアウトが初期サイズ固定になる |
+| **ウィンドウリサイズ** | 最小 `640×360` で動的リサイズ対応 | `SDL_CreateWindowAndRenderer(..., 0u, ...)` でリサイズ不可、`resize` イベントも未公開（後続改善で対応済み: `fe76d48` にて `@kw4r3n/triad-sdl` / `@kw4r3n/triad-display` に `resizable` / `resize` を実装、`@kw4r3n/triad-sdl/native` も追加） | レイアウトが初期サイズ固定になる |
 | **フォント描画** | `SDL3_ttf`（`NotoSansMono-Regular.ttf` 13px）＋文字幅計測 | `SDL_RenderDebugText` のみ（8×8 固定ビットマップ、ASCII のみ、計測 API なし） | 日本語・比率分数・高密度ピアノロールの視認性・レイアウト計算が厳しい |
-| **クリップボード** | `SDL_SetClipboardText` / `GetClipboardText` で `note` テキストコピー | 未公開 | DAW のクリップボード連携不可 |
+| **クリップボード** | `SDL_SetClipboardText` / `GetClipboardText` で `note` テキストコピー | 未公開（後続改善で対応済み: `fe76d48` にて `@kw4r3n/triad-sdl` / `@kw4r3n/triad-display` に実装） | DAW のクリップボード連携不可 |
 | **ベクタ図形** | 三角形（再生/前後/ピッカー矢印）、任意多角形 | `fillRect` / `strokeRect` / `drawLine` / `blitRgba` のみ | トランスポートアイコンや複雑なカーブ描画を線分分解か RGBA ブリットで代替する必要がある |
-| **イベント種別** | テキスト入力（`SDL_EVENT_TEXT_INPUT`）、ウィンドウフォーカス等 | `pointerDown/Move/Up`, `wheel`, `keyDown/Up`, `close` | 数値入力・日本語 IME 入力が組めない |
+| **イベント種別** | テキスト入力（`SDL_EVENT_TEXT_INPUT`）、ウィンドウフォーカス等 | `pointerDown/Move/Up`, `wheel`, `keyDown/Up`, `close`（後続改善で対応済み: `fe76d48` にて `textInput` を実装） | 数値入力・日本語 IME 入力が組めない |
 
 ### WebView / Browser UI との比較
 - 同じ `song.ts` + `dsp.ts` エンジンを `@kw4r3n/triad-display/web` + `@kw4r3n/triad-audio/web` に繋いだ `web-main.ts` は、`triad build --target=browser --mode=app` でそのまま Wasm + AudioWorklet アプリとしてビルドでき、実ブラウザ上でも `Audio 48000Hz` の AudioWorklet 駆動・Canvas 2D ピアノロール・シーク・一時停止がエラーなしで動作した。
-- **ブラウザ配信時の必須条件（COOP/COEP）**: `dist-web/` の `Ring<T>` / `AudioWorklet` は `SharedArrayBuffer` に依存するため、`Cross-Origin-Opener-Policy: same-origin` と `Cross-Origin-Embedder-Policy: require-corp` ヘッダを付与する HTTP サーバーが必要（`file://` 直開きや通常の静的サーバーでは `crossOriginIsolated` にならず動作しない）。現状 `triad` CLI には COOP/COEP 付きの簡易プレビューサーバー（`triad preview` 相当）が無いため、外部プロジェクト側で `serve-web.mjs` のような薄い静的サーバーを用意する必要があった。
+- **ブラウザ配信時の必須条件（COOP/COEP）**: `dist-web/` の `Ring<T>` / `AudioWorklet` は `SharedArrayBuffer` に依存するため、`Cross-Origin-Opener-Policy: same-origin` と `Cross-Origin-Embedder-Policy: require-corp` ヘッダを付与する HTTP サーバーが必要（`file://` 直開きや通常の静的サーバーでは `crossOriginIsolated` にならず動作しない）。現状 `triad` CLI には COOP/COEP 付きの簡易プレビューサーバー（`triad preview` 相当）が無いため、外部プロジェクト側で `serve-web.mjs` のような薄い静的サーバーを用意する必要があった（後続改善で対応済み: `6f90cd1` にて `triad preview` を実装）。
 - 現時点の TriadScript で本格的な DAW UI を組むなら、以下の 2 択になる:
   1. **WebView / Browser UI 方式（推奨・即戦力）**: コア DSP（`dsp.ts`）と理論演算（`pitch.ts`）を `"use rt"` で書いて Wasm AudioWorklet に載せ、UI 側は Browser / WebView（Canvas 2D や標準 DOM / Web フロントエンド、あるいは Node 側 `@kw4r3n/triad-std` HTTP サーバー＋ローカル WebView）に任せる。
   2. **`@kw4r3n/triad-sdl` 拡張方式**: ネイティブ SDL3 ウィンドウ単体にこだわるなら、`@kw4r3n/triad-sdl` に `SDL_WINDOW_RESIZABLE` + `resize` イベント、`SDL3_ttf`（`drawText` フォント指定＋`measureText`）、クリップボード API、`fillTriangle` 等を追加する必要がある（あるいは `*.c.d.ts` + `"use unsafe"` で直接 SDL3/SDL3_ttf を呼ぶ）。
@@ -103,11 +103,11 @@
 
 ## 4. CLAP プラグインホスティングの壁
 
-オリジナルの `microdaw/src/clap.zig`（1,224 行）を TriadScript へそのまま移植しようとすると、現行の C FFI 設計（[packages/compiler/src/cdecl.ts](../packages/compiler/src/cdecl.ts)、[docs/AI-GUIDE.md](AI-GUIDE.md#L120-L124)）との間に大きなギャップがある。
+オリジナルの `microdaw/src/clap.zig`（1,224 行）を TriadScript へそのまま移植しようとすると、現行の C FFI 設計（[packages/compiler/src/cdecl.ts](../packages/compiler/src/cdecl.ts)、[docs/AI-GUIDE.md](AI-GUIDE.md#45-c-ffi--use-unsafe---backendc-only)）との間に大きなギャップがある。
 
 1. **動的ロード（`dlopen` / `dlsym`）前提のプラグインアーキテクチャ**:
    - CLAP はコンパイル時にリンクする固定ライブラリではなく、実行時に `.clap`（共有ライブラリ）をスキャンして `dlopen` し、`clap_entry` シンボルから `get_factory` → `create_plugin` → 各種 extension struct（関数ポインタテーブル）を動的取得する。
-   - TriadScript の `declare module "c:<pkg>:<header>"` は **`pkg-config` + 静的ヘッダ名指定によるコンパイル時バインディング**を前提としており、任意の共有ライブラリを後から動的に開いて関数ポインタ配列を解釈する用途には向かない。
+   - TriadScript の `declare module "c:<pkg>:<header>"` は **`pkg-config` + 静的ヘッダ名指定によるコンパイル時バインディング**を前提としており、任意の共有ライブラリを後から動的に開いて関数ポインタ配列を解釈する用途には向かない（後続改善で `84fb03f` にて `c:local:...` によるローカル C ヘッダ参照を追加したが、動的 `dlopen` / CLAP ホスティングに関する本結論は変わらない）。
 2. **双方向・マルチスレッドの巨大な C vtable 群**:
    - CLAP はホスト側が `clap_host_t`（`request_restart`, `request_process`, `get_extension` 等）、`clap_host_timer_support_t`、`clap_host_posix_fd_support_t`、`clap_host_gui_t`、`clap_host_state_t` などの関数ポインタ入り構造体をプラグインへ渡し、逆にプラグイン側からは `process`（音声バッファ配列のポインタ配列 `float**`＋`clap_input_events_t`/`clap_output_events_t` vtable）を呼び出す。
    - [packages/compiler/src/cdecl.ts](../packages/compiler/src/cdecl.ts#L300-L332) では `cfn` や `Ptr` はサポートされるものの、数十個に及ぶネストした `CStruct` 関数ポインタテーブル、`void*` 多用、メインスレッド（GUI/タイマー/fd ポーリング）とオーディオスレッドの分離を `*.c.d.ts` + `"use unsafe"` だけで手書きするのは極めて冗長かつ壊れやすい。
@@ -126,8 +126,8 @@
 ### 優先度付き改善候補（今回の実運用で得た知見）
 1. **[P0 / バグ修正・対応 & 実地検証済み] `build-node.ts` / `build-browser.ts` の `@kw4r3n/triad-*` 解決起点**: `resolveBuiltTriadPackageEntry`（`build-common.ts`）+ `resolveExternalPackageEntry(..., fallbackFromDir)`（`pkg-resolve.ts`）で `args.resolveDir` 起点から探索し `rootDir` へフォールバックするよう修正済み。`0.20261201.2` で `@kw4r3n/triad-sdl` 直接依存なしの外部 pnpm 環境から通過を確認した。
 2. **[P1 / ドキュメント・対応済み] GitHub Packages 認証手順の追記**: `README.md` の外部導入節に `~/.npmrc` への `//npm.pkg.github.com/:_authToken=...`（`read:packages`）設定例と `triad init` の既存ファイルスキップ仕様を追記済み。
-3. **[P2 / ライブラリ拡張] `@kw4r3n/triad-sdl` のデスクトップ UI 基本機能**: ウィンドウリサイズ（`SDL_WINDOW_RESIZABLE` + `resize` イベント）、フォント描画/計測（`SDL3_ttf` またはテクスチャアトラス）、クリップボードを整備すれば、Browser ではなくネイティブデスクトップアプリとしての表現幅が大きく広がる。
-4. **[P2 / DX] ブラウザビルド向け COOP/COEP 付き簡易プレビューコマンド（または案内）**: `triad build --target=browser` 後の `dist-web/` をワンコマンドで開ける COOP/COEP 付きローカルサーバー（あるいは docs への明記）があると外部ユーザーがすぐ試せる。
+3. **[P2 / ライブラリ拡張] `@kw4r3n/triad-sdl` のデスクトップ UI 基本機能**: ウィンドウリサイズ（`SDL_WINDOW_RESIZABLE` + `resize` イベント）、フォント描画/計測（`SDL3_ttf` またはテクスチャアトラス）、クリップボードを整備すれば、Browser ではなくネイティブデスクトップアプリとしての表現幅が大きく広がる（後続改善で一部対応済み: `fe76d48` にて `@kw4r3n/triad-sdl` / `@kw4r3n/triad-display` に `resizable` / `resize`・クリップボード・`textInput` を実装し、スタンドアロン `@kw4r3n/triad-sdl/native` も追加）。
+4. **[P2 / DX] ブラウザビルド向け COOP/COEP 付き簡易プレビューコマンド（または案内）**: `triad build --target=browser` 後の `dist-web/` をワンコマンドで開ける COOP/COEP 付きローカルサーバー（あるいは docs への明記）があると外部ユーザーがすぐ試せる（後続改善で対応済み: `6f90cd1` にて `triad preview` を実装）。
 5. **[P2 / 言語・証明エルゴノミクス] 固定長インライン配列または構造化バッファの扱い改善**: `FixedArray<T, N>` 見送り後の代替として、`"use rt"` 内で複数 `Vec` の同一長不変条件や `OwnedStruct` 内固定容量バッファを簡潔に書けるイディオム（またはヘルパ）を `AI-GUIDE.md` に整理すると DSP 記述性が上がる。
 
 ---
@@ -186,8 +186,8 @@ TriadScript の未検証コア機能であった **オーディオカーネル�
   - **`host.spawn.isolateWithAlloc` 並列ステムレンダー ([render.ts](../../microdaw-ts/render.ts) / [main.ts](../../microdaw-ts/main.ts))**: アクティブなパートごとにアイソレートワーカーを起動して `bypassLimiter=true` でステレオステムを描画・加算し、`applyMasterState` でマスタゲインカーブ＋リミッタを通す `--jobs=<1..16>` を実装した。`createFakeSpawn()` テスト（`triad test --backend=both --all` **18 passed, 0 failed**）および実 CLI（`--from 0 --to 16 --jobs=1` vs `--jobs=4`）で **`2167676 bytes`・`peak=-11.82dBFS`・最大差分 1 LSB (`diffs=66`)** を確認した。
   - **変異テスト ([mutate.test.ts](../../microdaw-ts/mutate.test.ts))**: `triad mutate --all --fail-on-survived mutate.test.ts` を [wav.ts](../../microdaw-ts/wav.ts) と [scl.ts](../../microdaw-ts/scl.ts) に対して実行し、`scl.ts` の到達不能デッドコード（`if (lo > n) best = n;`）を発見・削除し、`5/4` 分数入力や `1e2/2`・非 `0` 開始ステップ・`0.75` クランプ検査を追加。最終的に **`killed=177 survived=0 timeout=4 total=181 score=100%`** で終了コード `0` を達成した。
 - **新たに観察したコンパイラバグ・設計知見**:
-  1. **`triad mutate --all` が `node_modules` 内パッケージ（`detmath.ts`）まで変異対象に含めてハングする問題**: `collectLocalTsGraphs`（[test-runner.ts](../packages/compiler/src/test-runner.ts#L350-L362)）は `@kw4r3n/triad-std/detmath` の実体（1,123 行の `"use rt"` ファイル）を TU コンパイル用に `entryGraphs` へ追加し、`mutate.ts` 側の `--all` ターゲット収集が `node_modules` を除外していない。その結果、`detmath` を import する `pitch.ts` / `auto.ts` 等に対して `triad mutate --all` を走らせるとライブラリ本体まで変異・Witness 探索が走り、119% CPU / 約 6.3 GB RAM を消費して 60 秒超でも完了しなかった（一方、`detmath` 非依存の `wav.ts` / `scl.ts` に対する `--all` 実行は約 2 秒で完了）。外部ユーザー目線では `mutate --all` は `node_modules` 配下をターゲット除外すべき。
-  2. **`while` 内 `break` と Z3 `T010` `havoced` 伝播**: `renderMicrodaw` のイベント走査ループに `if (...) break;` があると、ループ終了後の次ループの `invariant (entry)` で `state.cursor` / `state.events.length` が `UNKNOWN` になったが、`let scanningEvents = true` による条件制御へ変えただけで即座に 135 VC すべてが証明された。
+  1. **`triad mutate --all` が `node_modules` 内パッケージ（`detmath.ts`）まで変異対象に含めてハングする問題**（後続改善で対応済み: [§13](#13-phase-c-追記コンパイラ側不具合-2-件の修正回帰テスト実アプリ再検証) を参照）: `collectLocalTsGraphs`（[test-runner.ts](../packages/compiler/src/test-runner.ts#L350-L362)）は `@kw4r3n/triad-std/detmath` の実体（1,123 行の `"use rt"` ファイル）を TU コンパイル用に `entryGraphs` へ追加し、`mutate.ts` 側の `--all` ターゲット収集が `node_modules` を除外していない。その結果、`detmath` を import する `pitch.ts` / `auto.ts` 等に対して `triad mutate --all` を走らせるとライブラリ本体まで変異・Witness 探索が走り、119% CPU / 約 6.3 GB RAM を消費して 60 秒超でも完了しなかった（一方、`detmath` 非依存の `wav.ts` / `scl.ts` に対する `--all` 実行は約 2 秒で完了）。外部ユーザー目線では `mutate --all` は `node_modules` 配下をターゲット除外すべき。
+  2. **`while` 内 `break` と Z3 `T010` `havoced` 伝播**（後続改善で対応済み: `2f07087` にて `prove-loop.ts` のフィールド単位部分 havoc と `prove-smt-stmt.ts` のループ `break` 状態合流を追加）: `renderMicrodaw` のイベント走査ループに `if (...) break;` があると、ループ終了後の次ループの `invariant (entry)` で `state.cursor` / `state.events.length` が `UNKNOWN` になったが、`let scanningEvents = true` による条件制御へ変えただけで即座に 135 VC すべてが証明された。
   3. **`Port<S, R>` の所有配列制約 (`E3007`) 回避パターン**: `Port` は所有ハンドルであり配列やオブジェクトへ保持すると `E3007` になるが、`async function runStemTask(...): Promise<StemWorkResult>` の内部ローカル `using port = spawn.isolateWithAlloc(...)` へ閉じ込めて `Promise.all` で並列待ち受けするパターンにすると、並列バッチ処理が極めて簡潔に書ける。
 
 ---
@@ -210,7 +210,7 @@ Microdaw の双方向ワークフロー（テキスト記述 `.microdaw` のコ�
     - **実ブラウザ検証** (`http://127.0.0.1:4173/`): `EDIT` オン → `15/8 @ pad-a` ノート挿入 → `PARTS` の `bass` Mute → `UNDO`/`REDO` → `PLAY` によるライブ再構築後 `AudioWorklet` 再生（`96bpm 4/4 JI B1.5 0.9/30.6s Audio 48000Hz`）まで、コンソールエラー・ページエラーともに 0 件で動作を確認。
 - **新たに観察した設計知見と全 Slice 総括**:
   1. **UI イベントループでの `RingTx` 再利用とクロージャ捕捉 (`E3007`)**: `applySeekAtX` のようなループ内ローカルヘルパーが所有変数 `activeTx` を捕捉すると `E3007` でコンパイルエラーになる。計算だけを行う純ヘルパー `computeSeekFrame` を返し、`activeTx.push(...)` はループ直下に残す設計にすると所有検査と素直に噛み合う。
-  2. **前節までのコンパイラ改善効果**: Slice 2 で報告・修正された `= new Map()`（`E1004`）解消後、Slice 4〜6 を通じて `managed` 層の型・所有検査で理不尽な詰まりは発生せず、`DisplayEvent.button` / `ctrl` / `shift` や `AudioWorklet` 再オープンを含めて外部パッケージ（`@kw4r3n/triad-*@0.20261201.2`）のみで実用 DAW を組み上げられた。一方で 9 節で記録した `triad mutate --all` の `node_modules`（`detmath.ts`）混入バグのみがコンパイラ側の残課題として特定された。
+  2. **前節までのコンパイラ改善効果**: Slice 2 で報告・修正された `= new Map()`（`E1004`）解消後、Slice 4〜6 を通じて `managed` 層の型・所有検査で理不尽な詰まりは発生せず、`DisplayEvent.button` / `ctrl` / `shift` や `AudioWorklet` 再オープンを含めて外部パッケージ（`@kw4r3n/triad-*@0.20261201.2`）のみで実用 DAW を組み上げられた。一方で 9 節で記録した `triad mutate --all` の `node_modules`（`detmath.ts`）混入バグのみがコンパイラ側の残課題として特定された（後続改善で対応済み: [§13](#13-phase-c-追記コンパイラ側不具合-2-件の修正回帰テスト実アプリ再検証) を参照）。
 
 ---
 
@@ -254,7 +254,7 @@ SDL3 ネイティブ版に加え、ブラウザ向けビルド（`dist-web/` の
   - **実 WebKit2GTK 4.1 ウィンドウ実起動テスト**: `./microdaw-webview examples/prism.microdaw --auto-close-ms=2500` および `./dist-node/app.js --webview examples/prism.microdaw --auto-close-ms=2000` を実ディスプレイセッション上で実行し、双方とも `WEBVIEW_LOAD_FINISHED`、`WEBVIEW_TITLE: microdaw-ts — prism.microdaw`、および JS DOM プローブ `WEBVIEW_STATE: {"title":"microdaw-ts — prism.microdaw","canvas":"1024x600","appText":"","sab":true,"dispose":"symbol"}` を出力して終了コード `0` で正常終了した。
 - **新たに観察した設計知見（SDL3 版との比較・`managed` 制約・ブラウザ互換バグ）**:
   1. **WebKit2GTK 4.1 での `SharedArrayBuffer` 有効化条件**: Linux の素の `webkit2gtk-4.1`（2.54.3）は COOP/COEP ヘッダだけでは `self.crossOriginIsolated === true` でも `SharedArrayBuffer` が `undefined` になり、起動環境に **`JSC_useSharedArrayBuffer=1`** を渡して `http://localhost:<port>/`（`127.0.0.1` ではなくセキュアコンテキスト扱いの `localhost`）から読み込むことで `SharedArrayBuffer` と共有 `WebAssembly.Memory` が同時に有効化された。
-  2. **WebKit2GTK / Safari（JavaScriptCore）での `TypeError: Object not disposable` 問題**: WebKit2GTK 4.1（Safari 605.1.15 系）では `Symbol.dispose` と `Symbol.asyncDispose` が未定義（`undefined`）であり、`await using` を含むコードおよび TriadScript コンパイラが生成する `__triad_nat_au0 = __using(..., { [Symbol.asyncDispose]() { ... } }, true)` がブラウザ実行時に `TypeError: Object not disposable` を投げて `#app` へ失敗表示する問題を確認した。`daw-ui.ts` から `await using _surfaceGuard` を除去しつつ [webview-api.ts](../../microdaw-ts/webview-api.ts) で `<head>` 先頭インラインスクリプトにより `Symbol.dispose` / `Symbol.asyncDispose` をポリフィルして解消した。根本対策としては TriadScript 側の `triad build --target=browser` が生成する `boot.js` / `index.html` で同ポリフィルを自動注入すべき。
+  2. **WebKit2GTK / Safari（JavaScriptCore）での `TypeError: Object not disposable` 問題**（後続改善で対応済み: [§13](#13-phase-c-追記コンパイラ側不具合-2-件の修正回帰テスト実アプリ再検証) を参照）: WebKit2GTK 4.1（Safari 605.1.15 系）では `Symbol.dispose` と `Symbol.asyncDispose` が未定義（`undefined`）であり、`await using` を含むコードおよび TriadScript コンパイラが生成する `__triad_nat_au0 = __using(..., { [Symbol.asyncDispose]() { ... } }, true)` がブラウザ実行時に `TypeError: Object not disposable` を投げて `#app` へ失敗表示する問題を確認した。`daw-ui.ts` から `await using _surfaceGuard` を除去しつつ [webview-api.ts](../../microdaw-ts/webview-api.ts) で `<head>` 先頭インラインスクリプトにより `Symbol.dispose` / `Symbol.asyncDispose` をポリフィルして解消した。根本対策としては TriadScript 側の `triad build --target=browser` が生成する `boot.js` / `index.html` で同ポリフィルを自動注入すべき。
   3. **`E5001` (`globalThis` 禁止) と `HttpOnly; SameSite=Strict` セッションクッキー**: 最初は `?token=...` を `web-main.ts` 側から `globalThis.location` で読む設計を試みたが TriadScript の `E5001` で抑止された。サーバー側で `GET /?token=...` を検証して `Set-Cookie: microdaw_tok=...; HttpOnly; SameSite=Strict; Path=/` を発行する設計へ切り替えた結果、`web-main.ts` 側の `globalThis` 参照自体が不要になり、よりクリーンで安全な実装になった。
   4. **SDL3 版 (`microdaw-desktop`) と WebView 版 (`microdaw-webview`) の使い分け**: UI コード（[daw-ui.ts](../../microdaw-ts/daw-ui.ts)）は完全に共通のままで、高リアルタイム性・低レイテンシ音声を優先するなら SDL3 版、今後のリッチ DOM UI 拡張やブラウザ互換配布を重視するなら WebView 版を同一コードベースから選べる状態になった。
 

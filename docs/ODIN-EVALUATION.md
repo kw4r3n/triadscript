@@ -1,7 +1,11 @@
 # Odin 言語設計（メモリ管理中心）の TriadScript 導入評価
 
 作成日: 2026-11-28  
+ステータス: **評価完了（履歴記録 — §3.1 / §3.2 / §3.4 / §7 対応済み、§3.3 見送り確定）**  
 親ドキュメント: [DESIGN-v0.md](DESIGN-v0.md) / [STAGE2-DESIGN.md](STAGE2-DESIGN.md) / [AGENTS.md](../AGENTS.md)
+
+> [!NOTE]
+> 本書は Stage 2 完了時点の評価記録です。§3.1（`Arena.mark`/`rewind`・`capacity`/`used`）・§3.2（`TriadCtx` バイト／ピーク／予算計測）・§3.4（`Vec`/`Slice`/`Pool` API 補完＋ゼロ初期化最適化）は Stage 3 Slice 3-0 で実装済み、§7（`Result` 未使用診断 `E2015`）は Stage 5C-2a で実装済み、§3.3（`FixedArray`/`SmallVec`）および §4–§5 の先送り群は Stage 5C-2 で公式見送り確定となりました。後続ステージで `@triad/*` は `@kw4r3n/triad-*` へ改称され、Linux に加え macOS / Windows および `--target=native` をサポートしています。
 
 本書は、システム／データ指向プログラミング言語 **Odin**（https://odin-lang.org/）の設計、特にメモリ管理・コンテナ・エラー抑制機能について、TriadScript の不変条件と Stage 2 完了時点の実コードおよび前身 `szigyr` の実ワークロードに照らして精査し、導入すべきもの・保留するもの・不採用とするものを整理した設計記録です。
 
@@ -136,7 +140,7 @@
   2. **定数長 `N` 解決と Wasm 1 MiB スタック保護**: [strict-resolve.ts:552-579](../packages/compiler/src/strict-resolve.ts#L552-L579) で正整数リテラル型 `LiteralTypeNode`（`N >= 1` 必須：ISO C11 では長さ 0 配列 `E data[0]` が違法）および `typeof CONST_N`（`as const` は `E1005` で既に許可済み）を解決する。Wasm のスタックは `--stack-first -z stack-size=1048576`（**1 MiB 固定**, [wasm-build.ts:44-46](../packages/compiler/src/wasm-build.ts#L44-L46)）で超過時に回復不能な Wasm OOB トラップになるため、インライン上限（例: `N * sizeof(T) <= 65536`、ネスト `OwnedStruct` 合計含む、`E4002` で `Vec`/`Arena` へ誘導）を静的に強制する。
   3. **IR と `managed` 境界の `Slice` 親解決の一般化**:
      - [ir.ts:167,177,277,285](../packages/compiler/src/ir.ts#L167-L285) の `isVec: boolean` を `targetKind: "slice" | "vec" | "fixedArray" | "smallVec"` へ一般化する。
-     - [emit-c-napi.ts:1299-1310](../packages/compiler/src/emit-c-napi.ts#L1299-L1310)、[emit-c-wasm.ts:449-457](../packages/compiler/src/emit-c-wasm.ts#L449-L457)、[emit-c-handles.ts:137-139](../packages/compiler/src/emit-c-handles.ts#L137-L139) は現在「`managed` `Slice` ハンドルの親は必ず `Vec<E>`」とハードコードしている。`TriadHandle` / `WasmHandleState` に親種別を持たせ、`FixedArray`/`SmallVec` からの `borrowSlice` および `Slice` 引数渡しを統一解決する。
+     - [emit-c-napi.ts:1299-1310](../packages/compiler/src/emit-c-napi.ts)、[emit-c-wasm.ts:449-457](../packages/compiler/src/emit-c-wasm.ts#L449-L457)、[emit-c-handles.ts:137-139](../packages/compiler/src/emit-c-handles.ts#L137-L139) は現在「`managed` `Slice` ハンドルの親は必ず `Vec<E>`」とハードコードしている。`TriadHandle` / `WasmHandleState` に親種別を持たせ、`FixedArray`/`SmallVec` からの `borrowSlice` および `Slice` 引数渡しを統一解決する。
 - **導入推奨時期**: **Stage 3 後半**（RT / AudioWorklet 整備と同時期）。
 
 ---
@@ -148,7 +152,7 @@
   1. **`Vec<T>.capacity: usize`**: `Pool` との対称性確保。`Vec.create(alloc, cap)` の最小容量 `4`（[emit-c-types.ts:986](../packages/compiler/src/emit-c-types.ts#L986)）を C/Wasm 共通仕様として明文化する。
   2. **`Vec<T>.tryPush(x: T): boolean`**: `v->len < v->cap` のときだけ追加し `realloc` しない。ゼロ確保・`"use rt"` 許可（既存の `pop`/`clear` と合わせ、事前確保済み `Mut<Vec<T>>` を RT バッファとして完結）。
   3. **`Vec<T>.reserve(minCap: usize): void`**: `Vec.push` 同様に `Alloc` 引数なし・`strict`/`managed` 専用（`"use rt"` は `E4004`）。`minCap > v->cap` 時に 1 回で拡張。
-  4. **`Vec<T>.swapRemove(i: usize): T`**: Odin `unordered_remove` 相当。O(1)・ゼロ確保・`"use rt"` 許可・範囲外 `T002`（`Vec<Option<T>>` でも安全）。`len` が縮むため `managed` ハンドル側（[emit-c-napi.ts:1418-1449](../packages/compiler/src/emit-c-napi.ts#L1418-L1449) 同様）では **`slice_epoch` インクリメントが必須**。
+  4. **`Vec<T>.swapRemove(i: usize): T`**: Odin `unordered_remove` 相当。O(1)・ゼロ確保・`"use rt"` 許可・範囲外 `T002`（`Vec<Option<T>>` でも安全）。`len` が縮むため `managed` ハンドル側（[emit-c-napi.ts:1418-1449](../packages/compiler/src/emit-c-napi.ts) 同様）では **`slice_epoch` インクリメントが必須**。
   5. **`Slice<T>.copyFrom(src: Ref<Slice<T>>): void` ＋ `Vec<T>.extendFromSlice(src: Ref<Slice<T>>): void`**:
      - [retouch/kernels.szigyr:391-398](../../szigyr/examples/retouch/kernels.szigyr#L391-L398)（`clonePixels`）や [gzlog/parse.szigyr:31-44](../../szigyr/examples/gzlog/parse.szigyr#L31-L44)（`copySlice`, `appendSlice`）の手動コピーを置き換える。
      - `copyFrom`: 長さ不一致は `T002`。既存の `sliceOverlapGroups`（[strict-ownership.ts:110-139](../packages/compiler/src/strict-ownership.ts#L110-L139)）はユーザ関数呼び出し（`IrExpr.call`）専用でコンテナメソッドには発火しない。また C11/UBSan では `len == 0` でも `memcpy(NULL, NULL, 0)` が UB となり、空 `ArenaBuf` は `ptr = NULL` を返す（[emit-c-types.ts:1172](../packages/compiler/src/emit-c-types.ts#L1172)）。したがって **`triad_slice_N_copy_from` 内で `len > 0u` ガード＋`triad_ranges_overlap` による `T013` トラップ（または `memmove`）** を実装し、`strict`/`rt`/`managed` 全層で UBSan 安全性を保証する。

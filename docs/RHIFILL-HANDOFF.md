@@ -2,16 +2,17 @@
 
 作成日: 2026-12-04  
 改訂日: 2026-12-04（ゼロベース方針へ全面改訂）  
-対象: Rhifill（[PRODUCT.md](/home/kw4/Work/Projects/Nyrwvy/rhifill/PRODUCT.md)）← TriadScript（`/home/kw4/Work/Projects/Tools/triadscript`）  
-前提到達点: TriadScript `0.20261204.1`（[IMPROVEMENT-PLAN.md](IMPROVEMENT-PLAN.md) Step 1〜6 完了時点）  
-関連ドキュメント: [AGENTS.md](../AGENTS.md) / [AI-GUIDE.md](AI-GUIDE.md) / [IMPROVEMENT-PLAN.md](IMPROVEMENT-PLAN.md) / [REALWORLD-REPORT-MICRODAW.md](REALWORLD-REPORT-MICRODAW.md)
+ステータス: 完了（Phase 1〜4 実装済み）  
+対象: Rhifill（`/home/kw4/Work/Projects/Tools/rhifill` の `zig-final:PRODUCT.md`）← TriadScript（`/home/kw4/Work/Projects/Tools/triadscript`）  
+開始時点: TriadScript `0.20261204.1`（[IMPROVEMENT-PLAN.md](IMPROVEMENT-PLAN.md) Step 1〜6 完了時点） / 現行リリース: `0.20261208.1`  
+関連ドキュメント: [AGENTS.md](../AGENTS.md) / [AI-GUIDE.md](AI-GUIDE.md) / [IMPROVEMENT-PLAN.md](IMPROVEMENT-PLAN.md) / [RHIFILL-PARITY-GAP.md](RHIFILL-PARITY-GAP.md) / [REALWORLD-REPORT-MICRODAW.md](REALWORLD-REPORT-MICRODAW.md)
 
 ---
 
 ## 1. 方針の前提（ゼロベース再構築）
 
 旧 Rhifill（Zig / Nyrwvy 由来の `liblayout.so` / `ny_*` C ABI / 既存 `bridge.c` 分割）の内部実装や関数境界を再現することは前提としない。  
-[PRODUCT.md](/home/kw4/Work/Projects/Nyrwvy/rhifill/PRODUCT.md) が定義する製品仕様を、**Node.js 非依存の TriadScript 単独ネイティブアプリ**としてゼロから自然に記述・検証・ビルドできる基盤を整備する。
+`/home/kw4/Work/Projects/Tools/rhifill` の `zig-final:PRODUCT.md` が定義する製品仕様を、**Node.js 非依存の TriadScript 単独ネイティブアプリ**としてゼロから自然に記述・検証・ビルドできる基盤を整備する。
 
 ### 確定した 4 つの設計方針
 
@@ -37,7 +38,7 @@
 - **文字送りと描画整合**: 端末コアの論理セル幅 1 / 2 を保ちつつ、主フォントの実測幅または `cell_ratio` に応じて欧文:和文の文字送り比（1:2 / 2:3 / 3:5）を切り替え、カーソル・マウス選択・IME 変換候補矩形を描画座標へ一致させる。
 - **操作面・並行作業**: ペイン分割・タブ管理、各ペイン独立 PTY、キーバインド・プレフィックス操作・右クリックメニュー、`$XDG_CONFIG_HOME/rhifill/rhifill.conf` による設定、KDE `WheelScrollLines` 連動、エージェント状態推定（実行中・入力待ち・完了）と非表示ペインの `notify-send` 通知。
 
-### 目標性能水準（現行 Rhifill `docs/native-io-render-optimization.md` 実測値）
+### 目標性能水準（旧 Rhifill `zig-final:docs/native-io-render-optimization.md` 実測値）
 - PTY 出力 → 画面表示レイテンシ: p50 `3.57 ms` / p95 `4.40 ms`
 - 1 フレーム描画（OpenGL）: `1.28–2.95 ms`
 - 300×100 グリッドの 1 行変更スナップショット: `0.011 ms`
@@ -46,7 +47,9 @@
 
 ## 3. 技術ギャップと 4 フェーズ実施計画
 
-### Phase 1: コンパイラ基盤（単独ネイティブアプリ出力 ＋ `strict` / C FFI 3 点強化）
+### Phase 1: コンパイラ基盤（単独ネイティブアプリ出力 ＋ `strict` / C FFI 3 点強化）— 実装済み（`84fb03f`）
+
+実装モジュール: [build-native.ts](../packages/compiler/src/build-native.ts) / [emit-c-native.ts](../packages/compiler/src/emit-c-native.ts) / [cdecl.ts](../packages/compiler/src/cdecl.ts) / [packages/core/src/index.ts](../packages/core/src/index.ts)
 
 1. **単独ネイティブ実行ファイル出力（`triad build --target=native --mode=app` / `triad run --target=native`）**
    - Node-API（`triad_napi.h` / `node_api.h`）非依存の [emit-c-core.ts](../packages/compiler/src/emit-c-core.ts) + [triad_core.h](../packages/compiler/src/c/triad_core.h) から直接 C `int main(int argc, char **argv)` を生成・コンパイル・リンクする。
@@ -59,11 +62,13 @@
 4. **ローカル／パッケージ同梱 C シム宣言 `c:local:<header>[:<source>[:<pkg1,pkg2>]]`**
    - 従来のシステム `pkg-config` 専用の `c:<pkg>:<header>` に加え、パッケージやプロジェクトに同梱した薄い `.h` / `.c` シムを `.pc` ファイル手書きなしで `headercheck`・ネイティブビルド・`triad test`・`triad mutate`・`triad run` キャッシュ指紋へ統合する。
 
-### Phase 2: `@kw4r3n/triad-std/native`（最小ネイティブ OS 基盤）
-- `"use owned"` 単独ネイティブアプリから `Capability` 経由で使える最小の OS ユーティリティを提供する（設定ファイル読書き、環境変数取得、単調時計、プロセス終了コード・通知起動等）。
-- テストダブル（`FakeFs` / `FakeClock` 等）との親和性を保ち、設定パーサ・セッション管理・エージェント待機計算を単体テストおよび SMT 証明可能にする。
+### Phase 2: `@kw4r3n/triad-std/native`（最小ネイティブ OS 基盤）— 実装済み（`f13bf26`）
+- 実装モジュール: [packages/std/src/native.ts](../packages/std/src/native.ts)
+- `"use owned"` 単独ネイティブアプリから `Ffi` 経由で使える最小の OS ユーティリティ（ファイル読書き・原子的書込・環境変数・CWD・単調時計・プロセス起動等）と、`rt`/`strict` 純粋バイト列・引数ヘルパー（`argsCount`, `argRange`, `bytesEqual`, `bytesStartsWith`, `joinPath`, `pushNulArg`）を提供する。
+- `FakeFs` / `FakeClock` は引き続き `managed` 層のテストダブルとして維持し、単独ネイティブ側の設定パーサ・セッション管理・エージェント待機計算は `rt`/`strict` 純粋関数＋バイト列ヘルパーとして単体テストおよび SMT 証明を行う。
 
-### Phase 3: `@kw4r3n/triad-sdl/native`（SDL3 ネイティブ UI パッケージ）
+### Phase 3: `@kw4r3n/triad-sdl/native`（SDL3 ネイティブ UI パッケージ）— 実装済み（`e57e4ea`, `4c4f408`, `647464e`）
+- 実装モジュール: [packages/sdl/src/native.ts](../packages/sdl/src/native.ts) / [packages/sdl/src/sdl_native_shim.c](../packages/sdl/src/sdl_native_shim.c)
 - パッケージ内の薄いフラット C シム（`c:local:...` 経由で `SDL_Event` 共用体・マクロ等を隠蔽）と `strict` 向け型付き API を組み合わせ、以下を提供する：
   - **日本語 IME フル対応**: `SDL_EVENT_TEXT_EDITING`（preedit `text`, `start`, `length`）、`SDL_SetTextInputArea` による変換候補矩形の追従、開始/停止制御。
   - **ブロッキング待機と外部スレッド起床**: `waitEventTimeout` と `SDL_RegisterEvents` + `SDL_PushEvent` による外部スレッド（PTY `epoll` スレッド等）からの即時 wake。
@@ -71,8 +76,8 @@
   - **高 DPI・透過・ウィンドウ状態**: `SDL_WINDOW_HIGH_PIXEL_DENSITY`、ディスプレイ倍率・ピクセルサイズ変更イベント、`SDL_WINDOW_TRANSPARENT` + ブレンドモード、フォーカス取得/喪失、マウスウィンドウ離脱、動的タイトル、システムカーソル、クリップボード。
   - **GPU 描画と C 描画層協調**: `SDL_TEXTUREACCESS_TARGET` によるペイン別 Retained 描画、永続テクスチャ、クリップ矩形、および FreeType / HarfBuzz / `libghostty-vt` 描画層へ `SDL_Renderer*` / `SDL_Window*` を受け渡す不透明ハンドル取得。
 
-### Phase 4: Rhifill 新規構築と性能検証
-- 上記 Phase 1〜3 の基盤上に Rhifill の `strict` / `rt` 本体＋最小 C シム（`libghostty-vt`・FreeType / HarfBuzz グリフアトラス・`openpty` + `epoll` wake）を構築する。
+### Phase 4: Rhifill 新規構築と性能検証 — 実装済み（`/home/kw4/Work/Projects/Tools/rhifill`）
+- 上記 Phase 1〜3 の基盤上に Rhifill の `strict` / `rt` 本体＋最小 C シム（`libghostty-vt`・FreeType / HarfBuzz グリフアトラス・`openpty` + `epoll` wake）を `/home/kw4/Work/Projects/Tools/rhifill` で再構築した（旧 `zig-final` との機能差分・P0/P1 追従状況は [RHIFILL-PARITY-GAP.md](RHIFILL-PARITY-GAP.md) を参照）。
 - 純粋ロジック層へ `triad prove --strict` と `triad mutate` を適用し、Wayland / KDE 実機で日本語 IME・文字送り・コピー整合・起動時間・常駐メモリ・フレーム描画時間・PTY→表示レイテンシを検証する。
 
 ---
@@ -98,9 +103,12 @@
 - [REALWORLD-REPORT-MICRODAW.md](REALWORLD-REPORT-MICRODAW.md) — `microdaw-ts` 実戦レポート（C 境界判断を含む）
 - [packages/core/src/index.ts](../packages/core/src/index.ts) — `@kw4r3n/triad-core` 公開型・プリミティブ定義
 - [packages/compiler/src/emit-c-core.ts](../packages/compiler/src/emit-c-core.ts) / [packages/compiler/src/c/triad_core.h](../packages/compiler/src/c/triad_core.h) — Node-API / Wasm 非依存の純 C11 コアエミッタ＆ランタイム
+- [packages/compiler/src/build-native.ts](../packages/compiler/src/build-native.ts) / [packages/compiler/src/emit-c-native.ts](../packages/compiler/src/emit-c-native.ts) — 単独ネイティブ実行ファイル（`--target=native`）ビルド＆ `main` エミッタ
 - [packages/compiler/src/cdecl.ts](../packages/compiler/src/cdecl.ts) / [packages/compiler/src/headercheck.ts](../packages/compiler/src/headercheck.ts) / [packages/compiler/src/native.ts](../packages/compiler/src/native.ts) — C FFI 宣言解析・ヘッダ検証・ネイティブコンパイル
-- [packages/sdl/src/addon-c.ts](../packages/sdl/src/addon-c.ts) / [packages/sdl/src/index.d.ts](../packages/sdl/src/index.d.ts) — 現行 Node-API `@kw4r3n/triad-sdl`
+- [packages/std/src/native.ts](../packages/std/src/native.ts) — `@kw4r3n/triad-std/native`（`rt`/`strict` バイト列・引数ヘルパー＆ `Ffi` 最小 OS ユーティリティ）
+- [packages/sdl/src/native.ts](../packages/sdl/src/native.ts) / [packages/sdl/src/sdl_native_shim.c](../packages/sdl/src/sdl_native_shim.c) — `@kw4r3n/triad-sdl/native`（単独ネイティブ向け SDL3 バインディング＆薄い C シム）
+- [packages/sdl/src/addon-c.ts](../packages/sdl/src/addon-c.ts) / [packages/sdl/src/index.d.ts](../packages/sdl/src/index.d.ts) — Node-API 向け `@kw4r3n/triad-sdl`
 
 ### Rhifill 側（仕様・参考実測）
-- `/home/kw4/Work/Projects/Nyrwvy/rhifill/PRODUCT.md` — 製品要件・技術前提・成功基準
-- `/home/kw4/Work/Projects/Nyrwvy/rhifill/docs/native-io-render-optimization.md` — 描画・PTY レイテンシの目標基準値
+- `/home/kw4/Work/Projects/Tools/rhifill` の `zig-final:PRODUCT.md` — 製品要件・技術前提・成功基準
+- `/home/kw4/Work/Projects/Tools/rhifill` の `zig-final:docs/native-io-render-optimization.md` — 描画・PTY レイテンシの目標基準値

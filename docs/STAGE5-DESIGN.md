@@ -4,6 +4,9 @@
 ステータス: **Stage 5 全完了（5A: `5351563` / 5B-1: `f9d4b49` / 5C-1: `462aba9` / 5B-2: `ccb3bd9` / 5C-2a: `76a28b4` / 5C-2b 最適化＋言語コア凍結: `27fb76e`）**  
 親ドキュメント: [DESIGN-v0.md](DESIGN-v0.md) / [STAGE3-DESIGN.md](STAGE3-DESIGN.md) / [STAGE4-DESIGN.md](STAGE4-DESIGN.md) / [REFACTOR-PLAN.md](REFACTOR-PLAN.md) / [ODIN-EVALUATION.md](ODIN-EVALUATION.md) / [AGENTS.md](../AGENTS.md)
 
+> [!NOTE]
+> Stage 5 完了後の追記: パッケージ名を `@triad/*` から `@kw4r3n/triad-*` へ改称し、Linux に加え macOS / Windows サポート、`--target=native`、`@kw4r3n/triad-std/native`、`@kw4r3n/triad-sdl/native`、飽和変換 `satI8..satU64` / `satUsize`、`bytes()` / `Ptr` ヘルパ、`Display` のリサイズ・`textInput`・クリップボードを追加しています。最新仕様は [AI-GUIDE.md](AI-GUIDE.md) / [LANGUAGE.md](LANGUAGE.md) を参照してください。
+
 本書は、[DESIGN-v0.md §8](DESIGN-v0.md#8-%E6%AE%B5%E9%9A%8E%E7%9A%84%E3%83%AD%E3%83%BC%E3%83%89%E3%83%9E%E3%83%83%E3%83%97) に定める **Stage 5（`@triad/std`・アプリ実行基盤・拡張パッケージ・実アプリ構築）** について、Stage 4.5 剪定完了時点の実コード検査・設計グリル（D1–D8）・前身 `szigyr` v1 遺産の棚卸しを経て確定した設計判断、Stage 5A の実装仕様、既知の罠と対策をまとめたものです。
 
 ---
@@ -67,12 +70,12 @@
   - `Slice<T>`（[L134-L141](../packages/core/src/index.ts#L134-L141)）に `toBytes(this: Slice<u8>): Uint8Array;` と `copyFromBytes(this: Slice<u8>, src: Uint8Array): void;` を、`Vec<T>`（[L143-L153](../packages/core/src/index.ts#L143-L153)）に `extendFromBytes(this: Vec<u8>, src: Uint8Array): void;` を追加する（いずれも `managed` 境界専用；`this: Slice<u8>` により他要素型の `Slice<f32>` 等では `tsc` レベルで呼び出し不可）。
 - **[packages/core/src/internal.ts](../packages/core/src/internal.ts)**:
   - `createHostJs(): Js` を実装する。`try` / `tryAsync` は `isTrap(e)` のとき必ず再送出し、通常の JS 例外だけを `Result.err({ name, message, cause: e })` に変換する。
-  - `Test`（[L1515-L1534](../packages/core/src/internal.ts#L1515-L1534)）へ `js(): Js` を追加し、`t.alloc()` / `t.ffi()` / `t.spawn()` と合わせて 4 基盤権限すべてをテスト内で取得可能にする。なお `Test.js()` は `t.alloc()` 同様にトラップし得ず `Pos` 引数を取らないため、[emit-managed.ts:91-100](../packages/compiler/src/emit-managed.ts#L91-L100) の `TEST_METHOD_ARITY` への登録は不要とする。
+  - `Test`（[L1515-L1534](../packages/core/src/internal.ts)）へ `js(): Js` を追加し、`t.alloc()` / `t.ffi()` / `t.spawn()` と合わせて 4 基盤権限すべてをテスト内で取得可能にする。なお `Test.js()` は `t.alloc()` 同様にトラップし得ず `Pos` 引数を取らないため、[emit-managed.ts:91-100](../packages/compiler/src/emit-managed.ts#L91-L100) の `TEST_METHOD_ARITY` への登録は不要とする。
 - **コンパイラ側の最小追従**:
   - [ast-utils.ts:102](../packages/compiler/src/ast-utils.ts#L102): `CAP_MINTER_NAMES` に `"createHostJs"` を追加し、[overlay-boundary.ts:566,621,635,783](../packages/compiler/src/overlay-boundary.ts#L566-L783) の `E5003` でユーザコードからの直接生成を禁止する。
   - [type-analysis.ts:115-158](../packages/compiler/src/type-analysis.ts#L115-L158): `CORE_CONTAINER_MUTATORS`（`Slice` に `"copyFromBytes"`、`Vec` に `"copyFromBytes"`, `"extendFromBytes"`）と `REF_MUTATING_METHODS` に `"copyFromBytes"`, `"extendFromBytes"` を追加し、契約純粋性（`E6002`）と `Ref<T>` 書き換え禁止（`E3006`）を自動連携させる。
-  - [strict-calls.ts](../packages/compiler/src/strict-calls.ts): `Json` 特別扱い（[L429](../packages/compiler/src/strict-calls.ts#L429), [L1040-L1043](../packages/compiler/src/strict-calls.ts#L1040-L1043), [L1827](../packages/compiler/src/strict-calls.ts#L1827)）を削除し、`toBytes` / `copyFromBytes` / `extendFromBytes` の `strict`/`rt` 内呼び出しを `E4001`（`managed`-only）で拒否する。
-  - [emit-c-napi.ts:1040-1151](../packages/compiler/src/emit-c-napi.ts#L1040-L1151) および [wasm-runtime.ts:2070-2187](../packages/compiler/src/wasm-runtime.ts#L2070-L2187): 要素型が `t.elem.k === "num" && t.elem.name === "u8"` のハンドルクラスにのみ `toBytes` / `copyFromBytes` / `extendFromBytes` を生成する。N-API は `napi_get_typedarray_info`（`napi_uint8_array`、非 `Uint8Array` は `T003`）＋ `memcpy` / `napi_create_typedarray`、Wasm はリニアメモリ `Uint8Array.subarray`/`set`/`slice` を用い、長さ不一致 `T002`、空長 `len === 0` でのゼロ長ガード、`extendFromBytes` での再確保 OOM `T006` 保護および `Vec` 容量拡張と整合させる。
+  - [strict-calls.ts](../packages/compiler/src/strict-calls.ts): `Json` 特別扱い（[L429](../packages/compiler/src/strict-calls.ts#L429), [L1040-L1043](../packages/compiler/src/strict-calls.ts), [L1827](../packages/compiler/src/strict-calls.ts)）を削除し、`toBytes` / `copyFromBytes` / `extendFromBytes` の `strict`/`rt` 内呼び出しを `E4001`（`managed`-only）で拒否する。
+  - [emit-c-napi.ts:1040-1151](../packages/compiler/src/emit-c-napi.ts) および [wasm-runtime.ts:2070-2187](../packages/compiler/src/wasm-runtime.ts): 要素型が `t.elem.k === "num" && t.elem.name === "u8"` のハンドルクラスにのみ `toBytes` / `copyFromBytes` / `extendFromBytes` を生成する。N-API は `napi_get_typedarray_info`（`napi_uint8_array`、非 `Uint8Array` は `T003`）＋ `memcpy` / `napi_create_typedarray`、Wasm はリニアメモリ `Uint8Array.subarray`/`set`/`slice` を用い、長さ不一致 `T002`、空長 `len === 0` でのゼロ長ガード、`extendFromBytes` での再確保 OOM `T006` 保護および `Vec` 容量拡張と整合させる。
 
 ### 2.2 `@triad/std` パッケージ設計（`packages/std/`）
 
@@ -162,7 +165,7 @@ TriadScript の模範構成として `examples/gzlog/` を新規構築する（`
 
 ## 3. Stage 5B / 5C の位置づけと意図的な見送り
 
-Stage 5B は依存境界とリスク分離（純計算・ネットワーク・Browser Audio 先行 vs SDL3 ネイティブ GUI/Audio 後行）のため **5B-1** と **5B-2** の 2 段階に分割し（5B-D1、詳細設計は §7・§9）、さらに設計の綺麗さと手戻り防止のため言語仕様クリーンアップを **5C-1** として 5B-2 に先行させた（**5B-1（完了）→ 5C-1（完了・§8）→ 5B-2（完了・§9）→ 5C-2（ゲート 1 実測完了・ゲート 2 判定待ち・§10）**）：
+Stage 5B は依存境界とリスク分離（純計算・ネットワーク・Browser Audio 先行 vs SDL3 ネイティブ GUI/Audio 後行）のため **5B-1** と **5B-2** の 2 段階に分割し（5B-D1、詳細設計は §7・§9）、さらに設計の綺麗さと手戻り防止のため言語仕様クリーンアップを **5C-1** として 5B-2 に先行させた（**5B-1（完了）→ 5C-1（完了・§8）→ 5B-2（完了・§9）→ 5C-2（完了: `27fb76e`・§10）**）：
 
 - **Stage 5B-1（完了: `f9d4b49` — ネットワーク・計算コア・Browser `--mode=app`・`@triad/audio` 基盤）**:
   - 所有ハンドルの解放 API を整理し、`RtAudioBox.free()` / `RtAudioKernel.free(box)` / `RtAudioKernel.render(box, ...)` を廃止して `Disposable`（`box.dispose()` / `using`）＋ `box.render()` へ一本化した（`Resource<T>` は `using` 専用を維持、§5.1 #5 / §7.2）。
@@ -176,9 +179,9 @@ Stage 5B は依存境界とリスク分離（純計算・ネットワーク・Br
   - `packages/sdl`（`@triad/sdl`）に薄い共有 C N-API アドオン（`SDL_INIT_AUDIO`/`SDL_INIT_VIDEO` 参照カウント、既存 `RtAudioBox.boxPtr`/`renderCAddr` 経由の RT オーディオコールバック、2D 描画/イベント）を集約し、コンパイラ本体 `packages/compiler/src` を SDL3 非依存のまま保つ。
   - `createSdlAudio(host)`（`@triad/audio/sdl`）および `createSdlDisplay(host)`（`@triad/display/sdl`）は対称な `host: { readonly js: Js }` を受け取り、Node `--backend=wasm` 下の `createSdlAudio.openOutput()` では `renderCAddr === 0n` を検出して `ENOTSUP` を返す。
   - `packages/display`（`@triad/display`, `@triad/display/web`, `@triad/display/sdl`, `FakeDisplay`）を新設し、共通 `dsp.ts`（`"use owned"`/`"use rt"`）＋ `core.ts` を SDL3 デスクトップと Browser（Canvas + WebAudio）で共有するクロスプラットフォーム最小統合アプリ `examples/synth-pad` で検証する。
-- **Stage 5C-2（ゲート 1 実測完了・ゲート 2 判定待ち: `5C2-D1`–`D5` — 回帰ベンチ・`E2015`・5 群公式見送り ADR、詳細: §10）**:
+- **Stage 5C-2（完了: 5C-2a `76a28b4` / 5C-2b `27fb76e` — 回帰ベンチ・`E2015`・先送り群 ADR・言語コア凍結、詳細: §10）**:
   - **5C-2a（ゲート 1 完了: `76a28b4`＋実測記録済み）**: 独立回帰ベンチ `bench/workloads/`（`t1`–`t5`, `m` ＋ Rust 参照）を移植して C dev / C `--release` / Wasm dev / Wasm `--release`（＋証明除去数 `provedEliminated`＋ Rust 比較）の実性能ベースラインを計測し、`Result<T, E>` 未使用診断（`E2015`）の実装と、先送り 5 群（`OwnedCell<T>`・`managed` 直接コンテナ生成・`SoaVec`・`BitSet`・`GrowArena`・`Distinct`/`sizeOf`）の公式見送り確定（ADR）を完了した。
-  - **5C-2b（ゲート後判定）**: 5C-2a の実測レポートと実需（`examples/{gzlog,web-synth,synth-pad}` および `bench/workloads/`）に基づき、`FixedArray<T, N>` / `SmallVec<T, N>` の採否および Stage 5 完了を判定する。
+  - **5C-2b（ゲート 2 完了: `27fb76e`）**: 5C-2a の実測レポートと実需（`examples/{gzlog,web-synth,synth-pad}` および `bench/workloads/`）に基づき、`FixedArray<T, N>` / `SmallVec<T, N>` の見送り・最適化・言語コア凍結をもって Stage 5 を完了した。
 - **意図的な見送り**:
   - MCP `triad_run` ツール（実 I/O 実行面の拡大回避、テストは `triad_test` で代替）。
   - `Proc.setExitCode`（グローバル変異状態を廃し `main` の戻り値 `number` に統一）。
@@ -193,12 +196,12 @@ Stage 5B は依存境界とリスク分離（純計算・ネットワーク・Br
    - `packages/std/src/node.ts` 自体は `node:fs` / `node:child_process` を import するため、ユーザ側 `"types": []` 環境で直接 `.d.ts` 代わりに読まれると TS エラーになり得る。`package.json` の `"exports"."./node"."types"` を純 TS 型宣言ファイル `./src/node.d.ts`（`@triad/core` と `@triad/std` のみ参照）へ分離し、[ts-host.ts:664-687](../packages/compiler/src/ts-host.ts#L664-L687) のフォールバック `paths` も `./src/node.d.ts` を指すことで `tsc`・`tsgo` 双方の赤波線を完全に防ぐ。
 2. **`u8 = number` 透過エイリアスと一括バイト転送の境界安全**:
    - `Slice<u8>` の `toBytes()` / `copyFromBytes()`、`Vec<u8>` の `extendFromBytes()` は `@triad/core` 上 `this: Slice<u8>` / `this: Vec<u8>` で制約し、コンパイラの `strict`/`rt` 内呼び出しは [strict-calls.ts](../packages/compiler/src/strict-calls.ts) で `E4001` 拒否する。
-   - N-API（[emit-c-napi.ts:1040-1151](../packages/compiler/src/emit-c-napi.ts#L1040-L1151)）と Wasm（[wasm-runtime.ts:2070-2187](../packages/compiler/src/wasm-runtime.ts#L2070-L2187)）は `u8` クラス限定でメソッドを生成し、引数非 `Uint8Array` の `T003`・長さ不一致の `T002`・空スライスでの `memcpy(NULL, ..., 0)` 回避（`len > 0` ガード）・Wasm メモリ再割当 OOM `T006` 保護を必ず揃える。
+   - N-API（[emit-c-napi.ts:1040-1151](../packages/compiler/src/emit-c-napi.ts)）と Wasm（[wasm-runtime.ts:2070-2187](../packages/compiler/src/wasm-runtime.ts)）は `u8` クラス限定でメソッドを生成し、引数非 `Uint8Array` の `T003`・長さ不一致の `T002`・空スライスでの `memcpy(NULL, ..., 0)` 回避（`len > 0` ガード）・Wasm メモリ再割当 OOM `T006` 保護を必ず揃える。
 3. **`Js.try` / `Js.tryAsync` の `Trap` 非捕捉と所有権境界**:
    - `Js.try` / `Js.tryAsync` は `isTrap(e)` を決して `Result.err` に変換せず即再送出し、契約違反（`T004`/`T005`/`T010`）・所有権違反（`T008`/`T013`）・OOM（`T006`）の握り潰しを防ぐ。
    - [managed-ownership.ts:185-210](../packages/compiler/src/managed-ownership.ts#L185-L210) の `isSyncExemptCallback` には追加しない（外側の所有ハンドル捕捉を `E3007` で防ぐ）。また `createHostJs` は [ast-utils.ts:102](../packages/compiler/src/ast-utils.ts#L102) の `CAP_MINTER_NAMES` へ登録し、[overlay-boundary.ts:566,621,635,783](../packages/compiler/src/overlay-boundary.ts#L566-L783) の `E5003` 検査を効かせる。
 4. **`Json` の `@triad/core` → `@triad/std` 移設に伴う既存参照更新**:
-   - [strict-calls.ts:429,1040-1043,1827](../packages/compiler/src/strict-calls.ts#L1040-L1043) の `Json` 特別扱いを整理し、[explain.ts:53,336](../packages/compiler/src/explain.ts#L53) のメッセージ表現と、既存テスト（[overlay.test.ts:1019,1028](../packages/compiler/test/overlay.test.ts#L1019-L1028), [variance-and-query.test.ts:870](../packages/compiler/test/variance-and-query.test.ts#L870), [fixtures/sample/good.ts:4,47](../packages/compiler/test/fixtures/sample/good.ts#L4-L47)）の import 先を `@triad/std` へ更新する。
+   - [strict-calls.ts:429,1040-1043,1827](../packages/compiler/src/strict-calls.ts) の `Json` 特別扱いを整理し、[explain.ts:53,336](../packages/compiler/src/explain.ts#L53) のメッセージ表現と、既存テスト（[overlay.test.ts:1019,1028](../packages/compiler/test/overlay.test.ts#L1019-L1028), [variance-and-query.test.ts:870](../packages/compiler/test/variance-and-query.test.ts#L870), [fixtures/sample/good.ts:4,47](../packages/compiler/test/fixtures/sample/good.ts#L4-L47)）の import 先を `@triad/std` へ更新する。
 5. **Node `--mode=app` / `triad run` の実行ライフサイクルとキャッシュキー**:
    - 生成 `app.js` の直接起動判定は `realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))` とし、symlink 経由の実行やライブラリとしての `import { load }` 両方に対応する。
    - 実行経路は `try { ... } finally { await app.stop(); }` で必ず `Spawn` Worker とネイティブコンテキストを終了する。
@@ -217,8 +220,8 @@ Stage 5B は依存境界とリスク分離（純計算・ネットワーク・Br
 | # | 対象と現行箇所 | 現行の課題・対応前の状態 | 解消時期・到達設計 |
 | --- | --- | --- | --- |
 | 1 | `@triad/core` の `Json` 仮置き（旧 [packages/core/src/index.ts](../packages/core/src/index.ts) → [packages/std/src/json.ts](../packages/std/src/json.ts)） | `// shortcut:` の通り `@triad/std` 未整備期の仮置きだった | **完了（Stage 5A `5351563`）**: `@triad/std` へ移設し `Json.stringify`（循環参照等 `Result` 化）を追加済み |
-| 2 | 4 基盤権限のテストヘルパ非対称（[packages/core/src/internal.ts:1544-1568](../packages/core/src/internal.ts#L1544-L1568)） | `t.alloc()` / `t.ffi()` / `t.spawn()` に対して `t.js()` が無かった | **完了（Stage 5A `5351563`）**: `Test.js(): Js` を追加し 4 基盤権限すべてをテスト内で取得可能にした |
-| 3 | `t.traps` / `t.trapsAsync` 失敗 detail の `actualCode: null`（[packages/core/src/internal.ts:1483-1527](../packages/core/src/internal.ts#L1483-L1527)・[contracts-and-emit.test.ts:759](../packages/compiler/test/contracts-and-emit.test.ts#L759)） | トラップ未発生時の診断 detail に `null` を出力していた | **完了（Stage 5A `5351563`）**: 未発生時は `actualCode` キー自体を省略し公開 JSON 契約から `null` を一掃済み |
+| 2 | 4 基盤権限のテストヘルパ非対称（[packages/core/src/internal.ts:1544-1568](../packages/core/src/internal.ts)） | `t.alloc()` / `t.ffi()` / `t.spawn()` に対して `t.js()` が無かった | **完了（Stage 5A `5351563`）**: `Test.js(): Js` を追加し 4 基盤権限すべてをテスト内で取得可能にした |
+| 3 | `t.traps` / `t.trapsAsync` 失敗 detail の `actualCode: null`（[packages/core/src/internal.ts:1483-1527](../packages/core/src/internal.ts)・[contracts-and-emit.test.ts:759](../packages/compiler/test/contracts-and-emit.test.ts#L759)） | トラップ未発生時の診断 detail に `null` を出力していた | **完了（Stage 5A `5351563`）**: 未発生時は `actualCode` キー自体を省略し公開 JSON 契約から `null` を一掃済み |
 | 4 | C ヘッダ検査の `sz_` 識別子名残（[headercheck.ts:501,522-524](../packages/compiler/src/headercheck.ts#L501-L524)） | 内部 C 識別子に `__triad_sz_*` が残存していた | **完了（Stage 5A `5351563`）**: `__triad_hc_*` へ改名してプレフィックスを統一済み |
 | 5 | 所有ハンドルの解放・実行メソッド不統一と重複（[packages/core/src/index.ts:106-410](../packages/core/src/index.ts#L106-L410)） | `Vec`/`Pool`/`Arena`/`OwnedStruct`/`Ring*`/`CHandle`/`Port` は `Disposable` + `dispose()`、`Resource<T>`（[L355-L361](../packages/core/src/index.ts#L355-L361)）は `[Symbol.dispose]()` のみ、`RtAudioBox<S>`（[L388-L399](../packages/core/src/index.ts#L388-L399)）は `free()` + `dispose()` + `[Symbol.dispose]()`、`RtAudioKernel<S>`（[L402-L410](../packages/core/src/index.ts#L402-L410)）は重複 `render(box, ...)` + `free(box)` が並存していた | **完了（Stage 5B-1 `dd02067` / `f9d4b49`）**: `RtAudioBox.free()`・`RtAudioKernel.free(box)`・`RtAudioKernel.render(box, ...)` を廃止し `box.dispose()` / `using`（`[Symbol.dispose]()`）/ `box.render()` へ一本化済み。`Resource<T>` は `using` 専用（`[Symbol.dispose]()` のみ）を確定維持 |
 | 6 | `strict`/`rt` `Option` の `T \| null` と `T \| undefined` 二重保持（[strict-types.ts:52,78](../packages/compiler/src/strict-types.ts#L52-L78) 他 12 ファイル） | `strict-resolve` / `strict-body` / `ir-lower` / `gendesc` / C・Wasm マーシャラ等が `null` と `undefined` の両系統を分岐保持 | **完了（Stage 5C-1a `acb5687`・§8.2）**: `NULL_T` と `StrictType.option.nullish` を撤去して **`T \| undefined` 一本へ統一済み**。`strict`/`rt` 内の `null` 型・リテラルを全面禁止（`E4002` で `undefined` 案内）し、`managed` 境界への `null` 渡しは厳格 `T003` トラップを維持（`managed` 層と C FFI `Ptr.null<T>()`・`GenDesc` は非破壊） |
@@ -236,7 +239,7 @@ Stage 5B は依存境界とリスク分離（純計算・ネットワーク・Br
 2. **`divTrunc` / `rem` / `wrapAdd` / `wrapSub` / `wrapMul` と `E2007`（整数 `/` 禁止）**:
    - C11 のゼロ除算 / `INT_MIN / -1` UB 回避および浮動小数除算との取り違え防止に不可欠であり、`managed` 層からの誤呼び出しも [strict-check.ts:658-673,818-828,1057-1065,1131-1140](../packages/compiler/src/strict-check.ts#L818-L828)（検証: [strict-check.test.ts:395-420](../packages/compiler/test/strict-check.test.ts#L395-L420)）で既に `E4001` として静的に防止済み。
 3. **`Resource.borrow()` / `.get()` / `.ownWith()` の分離**:
-   - [strict-calls.ts:1515,1526](../packages/compiler/src/strict-calls.ts#L1515-L1526) および [internal.ts:1826-1835](../packages/core/src/internal.ts#L1826-L1835) の通り、`borrow()` は `Owned` 値の借用返却、`get()` は `Ptr`/`ConstPtr`（`Copy`）値の取得専用であり、所有権モデル上の意図的な役割分離である。また `ownWith` はクロージャ非対応の `strict`/`rt` で文脈値を渡すために不可欠な設計として維持する。
+   - [strict-calls.ts:1515,1526](../packages/compiler/src/strict-calls.ts) および [internal.ts:1826-1835](../packages/core/src/internal.ts) の通り、`borrow()` は `Owned` 値の借用返却、`get()` は `Ptr`/`ConstPtr`（`Copy`）値の取得専用であり、所有権モデル上の意図的な役割分離である。また `ownWith` はクロージャ非対応の `strict`/`rt` で文脈値を渡すために不可欠な設計として維持する。
 4. **`E2004`（暗黙 truthiness 禁止）・`E1007`（`throw`/`try`/`catch` 禁止 → `Result`）・`E5001`（ambient global / `JSON.parse` 禁止 + `JSON.stringify` 許可）・`E2010`（`Port` メッセージの `undefined` 禁止）**:
    - AI 生成コードの典型的バグ（`0`/`""` 誤判定、未捕捉例外、暗黙グローバル状態、`Port.recv()` の番兵 `undefined` との衝突）を防ぐ中核ガードレールとして維持する。
 
@@ -295,7 +298,7 @@ Stage 5A（`5351563`）で確定したワークスペース運用・能力境界
   - `Resource<T>`（[L320-L327](../packages/core/src/index.ts#L320-L327)）は `using` 専用（`[Symbol.dispose]()` のみ）として据え置く。
 - **コンパイラ・ランタイム整合**:
   - [packages/compiler/src/type-analysis.ts:158-159](../packages/compiler/src/type-analysis.ts#L158-L159): `REF_MUTATING_METHODS` 等の `free` エントリを棚卸しし、`RtAudioBox.render` 等必要なミューテーティングメソッドだけを残す。
-  - [packages/compiler/src/emit-c-napi.ts:2461-2462](../packages/compiler/src/emit-c-napi.ts#L2461-L2462): N-API カーネル生成オブジェクトから `render` / `free` プロパティを除去する（ボックス側の `dispose` / `render` を使用）。
+  - [packages/compiler/src/emit-c-napi.ts:2461-2462](../packages/compiler/src/emit-c-napi.ts): N-API カーネル生成オブジェクトから `render` / `free` プロパティを除去する（ボックス側の `dispose` / `render` を使用）。
   - [packages/compiler/src/build-common.ts:207-208,241-242](../packages/compiler/src/build-common.ts#L207-L208): `buildNode` / `buildBrowser` 共通カーネルラッパの `kernel.render(box, ...)` / `kernel.free(box)` 委譲を削除する。
   - [packages/compiler/src/wasm-runtime.ts](../packages/compiler/src/wasm-runtime.ts): L3267 付近の Wasm `RtAudioKernel` オブジェクトから `free(box)` / `render(box, ...)` を除去し、`box.dispose()` / `[Symbol.dispose]()` / `box.render()` に揃える。
   - [packages/compiler/src/build-browser.ts:117](../packages/compiler/src/build-browser.ts#L117): AudioWorklet クリーンアップ呼び出し `this._box.free()` を `this._box.dispose()` へ更新する。
@@ -333,7 +336,7 @@ Stage 5A（`5351563`）で確定したワークスペース運用・能力境界
   - 実装 `browser.ts` は `performance.now` / `Date.now` / `crypto.getRandomValues` / `console` / `globalThis.fetch` を最小のローカル構造型経由で呼び出し、`host.js` と合わせて権限発行源（`CAP_MINTER_NAMES` / `E5003`）と整合させる。
 
 #### 7.3.3 `@triad/std/detmath`（fdlibm `"use rt"` 決定論算術モジュール）
-- 前身 [detmath.szigyr](file:///home/kw4/Work/Projects/Tools/szigyr/packages/std/detmath.szigyr) の fdlibm（IEEE-754 倍精度決定論実装）を、`packages/std/src/detmath.ts` として標準 TS 互換構文へ移植する（モジュール先頭に `"use rt"` を配置）。
+- 前身 `/home/kw4/Work/Projects/Tools/szigyr/packages/std/detmath.szigyr` の fdlibm（IEEE-754 倍精度決定論実装）を、`packages/std/src/detmath.ts` として標準 TS 互換構文へ移植する（モジュール先頭に `"use rt"` を配置）。
 - 初期公開関数群：`sin`, `cos`, `tan`, `atan`, `atan2`, `exp`, `log`, `log10`, `pow`, `tanh`（引数・戻り値は `f64`、純粋・非アロケーション）。
 - `detmath` では TriadScript の「ビジネス境界エラーは `Result`・整数 `/` 禁止」という設計と競合させず、DSP 実数関数の IEEE-754 `NaN` / `±Infinity` 規約を保持することで C バックエンドと Wasm バックエンドのビットレベル再現性とゼロ分岐性能を両立する。
 

@@ -29,14 +29,14 @@ For fast local iteration (1 run, smaller `N`, and `"smoke"` counts on `m`):
 node bench/workloads/run.ts --quick
 ```
 
-- Requires a C compiler and `clang`/`lld` (for Wasm). If `rustc` is installed, `rust-same` and `rust-idiom` columns and ratios are included; otherwise `rustc` columns are omitted with a one-line notice.
+- Requires a C compiler and `clang`/`lld` (for Wasm). If `rustc` is installed, `rust-same` and `rust-idiom` columns and ratios are included in full runs; otherwise `rustc` columns are omitted with a one-line notice. Under `--quick`, the `rust-same`, `rust-idiom`, and `Rust` columns are omitted, and Rust is skipped for `t1`, `t3`, `t4`, `t5`, and `m` (only `t2` runs Rust for checksum verification).
 - Builds and measures four TriadScript variants (`cDev`, `cRel`, `wasmDev`, `wasmRel`) and records `provedEliminated` for `--release` builds.
 - Each workload variant (`t1`–`t5`) runs 3 times (1 time under `--quick`) and reports the minimum `best_ms`. If any variant produces a mismatched checksum, the script exits with code `1`.
 - This benchmark is **not** run in CI.
 
 ## Baseline
 
-Measured on `master` at commit `27fb76e` (`2026-11-30`) via `pnpm bench:workloads` (exit code `0`, all checksums matched):
+Measured on `master` at commit `27fb76e` (`2026-11-30`) via `pnpm bench:workloads` (exit code `0`, all checksums matched). This baseline predates `be0e86c` (Wasm allocator, bridge fast-path, and `--strip-all` optimizations); re-run `pnpm bench:workloads` to measure current `HEAD`.
 
 - **OS / Arch**: `Linux 7.3.6-3-cachyos x86_64`
 - **CPU**: `AMD Ryzen 9 5900X 12-Core Processor` (24 logical CPUs)

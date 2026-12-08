@@ -2,7 +2,7 @@
 
 English | [日本語](README.ja.md)
 
-**TriadScript** (`triad` CLI, `.ts` files) is a TypeScript-compatible language and toolchain that combines a **3-layer execution model** (`managed` / `strict` / `rt`), **explicit capability passing**, **integrated verification** (contracts, property tests, Z3 SMT proofs, mutation testing), and **native C (Node-API) / freestanding WebAssembly compilation**—with zero red squiggles in unmodified `tsc` and VS Code.
+**TriadScript** (`triad` CLI, `.ts` files) is a TypeScript-compatible language and toolchain that combines a **3-layer execution model** (`managed` / `strict` / `rt`), **explicit capability passing**, **integrated verification** (contracts, property tests, Z3 SMT proofs, mutation testing), and **native C (Node-API / standalone native) / freestanding WebAssembly compilation**—with zero red squiggles in unmodified `tsc` and VS Code.
 
 ## At a Glance
 
@@ -60,7 +60,7 @@ test("computeTotal sums 1..10", (t: Test) => {
 | Layer | Directive | Target | Memory Model | Can Call | Typical Use Cases |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`managed`** (default) | *(none)* | JS (Node / Browser) | JS GC (`using` for external resources) | `managed`, `strict`, `rt` | App logic, CLI, HTTP, UI, tests, npm interop |
-| **`strict`** | `"use owned"` | C (Node-API) / Wasm | Native heap + ownership, second-class borrows (`Ref<T>`/`Mut<T>`), deterministic scope-end Drop | `strict`, `rt` | Hot paths, data structures, parsers, C FFI (`"use unsafe"`, C backend only) |
+| **`strict`** | `"use owned"` | C (Node-API / standalone native) / Wasm | Native heap + ownership, second-class borrows (`Ref<T>`/`Mut<T>`), deterministic scope-end Drop | `strict`, `rt` | Hot paths, data structures, parsers, C FFI (`"use unsafe"`, C backend only) |
 | **`rt`** | `"use rt"` | C / Wasm (`AudioWorklet`, etc.) | Zero allocation / zero Drop (borrows & values only); no recursion, no capabilities | `rt` only | Real-time audio DSP, lock-free kernels (SMT-proved trap-free) |
 
 ## Key Features
@@ -142,30 +142,30 @@ The generated `tsconfig.json` extends `@kw4r3n/triad-core/tsconfig.json` with no
 
 ## CLI Reference
 
-Run `triad --version` (`-V`) to print the compiler version, or use any of the subcommands below:
+Run `triad --version` (`-V`, supports `--json`) to print the compiler version, or use any of the subcommands below:
 
 | Command | Purpose | Representative Flags |
 | :--- | :--- | :--- |
-| `triad init [dir]` | Scaffold `tsconfig.json`, `main.ts`, `package.json`, `.npmrc` | `--mcp`, `--force` |
+| `triad init [dir]` | Scaffold `tsconfig.json`, `main.ts`, `package.json`, `.npmrc`, and `.mcp.json` (with `--mcp`) | `--mcp`, `--force`, `--json` |
 | `triad check <files...>` | Run `tsgo` + TriadScript overlay + `strict`/`rt` checks | `--json`, `--fix` |
 | `triad test <files...>` | Run `test(...)` blocks and `t.forAll` property tests | `--backend=c\|wasm\|both`, `--all`, `--filter=<pat>`, `--json` |
-| `triad run <file.ts> [-- args...]` | Compile and execute a Node or standalone native application | `--target=node\|native`, `--backend=c\|wasm`, `--release`, `--strict`, `--no-cache`, `-- <app-args...>` |
-| `triad build <file.ts>` | Build a library, app bundle, or standalone native executable | `--target=node\|browser\|native`, `--mode=lib\|app`, `--backend=c\|wasm`, `--release`, `--strict`, `--no-cache`, `-o <dir>` |
-| `triad preview [dir]` | Serve a browser build with COOP/COEP headers (`SharedArrayBuffer` / `AudioWorklet`) | `--port=<n>`, `--host=<addr>`, `--json` |
-| `triad prove <files...>` | Verify `requires`/`ensures`/`invariant` and trap-freedom via Z3 | `--strict`, `--timeout=<ms>`, `--json` |
-| `triad mutate <files...>` | Run mutation testing on `strict`/`rt` functions | `--all`, `--fail-on-survived`, `--json` |
+| `triad run <file.ts> [-- args...]` | Compile and execute a Node or standalone native application | `--target=node\|native`, `--backend=c\|wasm`, `--release`, `--strict`, `--no-cache`, `--timeout=<ms>`, `--json`, `-- <app-args...>` |
+| `triad build <file.ts>` | Build a library, app bundle, or standalone native executable | `--target=node\|browser\|native`, `--mode=lib\|app`, `--backend=c\|wasm`, `--release`, `--strict`, `--no-cache`, `--timeout=<ms>`, `--json`, `-o <dir>` |
+| `triad preview [dir]` | Serve a browser build with COOP/COEP headers (`SharedArrayBuffer` / `AudioWorklet`) | `--port=<n>` (`-p`), `--host=<addr>`, `--json` |
+| `triad prove <files...>` | Verify `requires`/`ensures`/`invariant` and trap-freedom via Z3 | `--strict`, `--all`, `--no-cache`, `--timeout=<ms>`, `--json` |
+| `triad mutate <files...>` | Run mutation testing on `strict`/`rt` and `managed` functions | `--all`, `--fail-on-survived`, `--no-cache`, `--timeout=<ms>`, `--json` |
 | `triad query <files...>` | Inspect symbol types, layers, capabilities, and determinism | `--json` |
-| `triad explain <CODE>` | Explain any `E*` diagnostic or `T*` runtime trap | — |
+| `triad explain <CODE...>` | Explain any `E*` diagnostic or `T*` runtime trap | `--json` |
 | `triad mcp` | Start the stdio JSON-RPC 2.0 MCP server for AI agents | — |
 
 ## Packages
 
 | Package | Directory | Role |
 | :--- | :--- | :--- |
-| `@kw4r3n/triad-core` | [`packages/core`](packages/core) | Core types (`Ref`, `Mut`, `Vec`, `Slice`, `Pool`, `Arena`, `Ring`, `Result`, `Capability`), `bytes()`, `satI8..satUsize`, numeric helpers, contracts, `tsconfig.json` |
+| `@kw4r3n/triad-core` | [`packages/core`](packages/core) | Core types (`Ref`, `Mut`, `Vec`, `Slice`, `Pool`, `Arena`, `Ring`, `Result`, `Capability`), `bytes()`, `satI8..satI64`, `satU8..satU64`, `satUsize`, numeric helpers, contracts, `tsconfig.json` |
 | `@kw4r3n/triad-compiler` | [`packages/compiler`](packages/compiler) | `triad` CLI, hybrid `tsgo` + `strict`/`rt` checker, typed IR, C/Wasm/standalone-native codegen, Z3 `prove`, `mutate`, `mcp` |
 | `@kw4r3n/triad-std` | [`packages/std`](packages/std) | Explicit-capability stdlib (`Fs`, `Net`/`HttpClient`, `Proc`, `Clock`, `Random`, `Log`, `Url`, `Json`), `node`/`browser`/`detmath`/`native` adapters, `Fake*` doubles |
-| `@kw4r3n/triad-audio` | [`packages/audio`](packages/audio) | Audio output capability & `AudioWorklet` (`/web`) / SDL3 (`/sdl`) adapters |
+| `@kw4r3n/triad-audio` | [`packages/audio`](packages/audio) | Audio output capability & `AudioWorklet` (`/web`) / SDL3 (`/sdl`) / `FakeAudio` adapters |
 | `@kw4r3n/triad-display` | [`packages/display`](packages/display) | 2D display capability & Web Canvas (`/web`) / SDL3 (`/sdl`) / `FakeDisplay` adapters |
 | `@kw4r3n/triad-sdl` | [`packages/sdl`](packages/sdl) | Shared native SDL3 Node-API addon (`@kw4r3n/triad-sdl`) and standalone native bindings (`@kw4r3n/triad-sdl/native`) for Linux, macOS, and Windows |
 
@@ -178,13 +178,15 @@ Run `triad --version` (`-V`) to print the compiler version, or use any of the su
 - [`examples/web-synth`](examples/web-synth) — Browser real-time synthesizer running a `"use rt"` Wasm `AudioWorklet` DSP kernel:
   ```bash
   pnpm run triad -- build --target=browser --mode=app --release --strict -o dist-web examples/web-synth/web-main.ts
-  pnpm run triad -- preview dist-web
+  pnpm run triad -- run examples/web-synth/server.ts -- --dir dist-web --port 4173
   ```
 - [`examples/synth-pad`](examples/synth-pad) — Cross-target SDL3 desktop & browser synth pad sharing one `"use rt"` DSP core:
   ```bash
   pnpm run triad -- prove --strict examples/synth-pad/dsp.ts
   pnpm run triad -- test --backend=both examples/synth-pad/test.ts
   pnpm run triad -- run examples/synth-pad/desktop-main.ts -- --frames=60
+  pnpm run triad -- build --target=browser --mode=app --release --strict -o dist-pad examples/synth-pad/web-main.ts
+  pnpm run triad -- preview dist-pad
   ```
 
 ## Building from Source (Contributors)
@@ -194,11 +196,12 @@ pnpm install
 pnpm run build            # Build all workspace packages
 pnpm run typecheck        # Workspace-wide tsc check
 pnpm run typecheck:sample # Verify unmodified tsc passes on sample .ts fixtures
+pnpm run typecheck:gzlog  # Verify unmodified tsc passes on examples/gzlog
 pnpm test                 # Run Vitest suite
 pnpm bench:workloads      # Run full C/Wasm/Rust benchmark (quick: node bench/workloads/run.ts --quick)
 ```
 
-Packages are published to GitHub Packages via [`.github/workflows/publish.yml`](.github/workflows/publish.yml) (or locally with `pnpm run build && pnpm -r publish --access public`).
+Packages are published to GitHub Packages via [`.github/workflows/publish.yml`](.github/workflows/publish.yml) (or locally with `pnpm run build && pnpm -r publish --no-git-checks`).
 
 ## Documentation
 

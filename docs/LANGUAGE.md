@@ -10,7 +10,7 @@ TriadScript（CLI: `triad` / 拡張子: `.ts`）は、TypeScript の表現力と
 
 ### プロジェクト設定（`tsconfig.json`）
 
-標準 `tsc` と `triad check` の判定を完全に一致させるため、次の厳格オプションを設定します（`allowImportingTsExtensions` を含め、`tsc --noEmit` でもそのまま検査できます）。
+標準 `tsc` と `triad check` の判定を完全に一致させるため、次の厳格オプションを設定します（`allowImportingTsExtensions` を含め、`tsc --noEmit` でもそのまま検査できます）。`triad init` を実行すると、`@kw4r3n/triad-core/tsconfig.json` を `extends` する `tsconfig.json` が自動生成されます。
 
 ```json
 {
@@ -36,14 +36,14 @@ TriadScript（CLI: `triad` / 拡張子: `.ts`）は、TypeScript の表現力と
 アプリのエントリポイントは `main(host: HostCaps)` をエクスポートします。標準出力や乱数、ネイティブメモリ確保などの権限はすべて `host` から受け取ります。
 
 ```ts
-import { f32, requires, usize, Vec, type Alloc, type HostCaps, type Ref, type Slice } from "@kw4r3n/triad-core";
+import { f32, invariant, requires, usize, Vec, type Alloc, type HostCaps, type Ref, type Slice } from "@kw4r3n/triad-core";
 import { createNodeStd } from "@kw4r3n/triad-std/node";
 
 function sumSlice(xs: Ref<Slice<f32>>): f32 {
   "use rt";
-  requires(xs.length > 0);
   let acc: f32 = 0;
   for (let i: usize = 0; i < xs.length; i += 1) {
+    invariant(i <= xs.length);
     acc = acc + xs.get(i);
   }
   return acc;
@@ -51,8 +51,10 @@ function sumSlice(xs: Ref<Slice<f32>>): f32 {
 
 function computeTotal(alloc: Alloc, n: usize): f32 {
   "use owned";
+  requires(n <= usize(10000));
   const buf = Vec.create<f32>(alloc, n);
   for (let i: usize = 0; i < n; i += 1) {
+    invariant(i <= n);
     buf.push(f32(i + 1));
   }
   return sumSlice(buf);
@@ -67,10 +69,12 @@ export function main(host: HostCaps): number {
 ```
 
 ```bash
-pnpm run triad -- check app.ts
-pnpm run triad -- run app.ts
-pnpm run triad -- build --target=node --mode=app --release --strict -o dist app.ts
+triad check app.ts
+triad run app.ts
+triad build --target=node --mode=app --release --strict -o dist app.ts
 ```
+
+外部プロジェクトでは `npx --no -- triad`、`pnpm exec triad`、または `bun x triad` として実行します（このコンパイラモノレポ内では `pnpm run triad -- ...` を使用します）。
 
 ---
 
@@ -81,7 +85,7 @@ TriadScript では 1 つのファイル・1 つの言語の中で、関数の先
 | レイヤー | 指定ディレクティブ | 実行先 | メモリ管理 | 主な用途 | 呼び出せる層 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`managed`**（既定） | なし | JS（Node / Browser） | GC | CLI、HTTP、UI、テスト、オーケストレーション | `managed`, `strict`, `rt` |
-| **`strict`** | `"use owned"` | C（Node-API） / Wasm | 所有権 ＋ スコープ終端の決定的 Drop | パーサ、数値計算、データ構造、C FFI | `strict`, `rt` |
+| **`strict`** | `"use owned"` | C（Node-API / スタンドアロンネイティブ `--target=native`） / Wasm | 所有権 ＋ スコープ終端の決定的 Drop | パーサ、数値計算、データ構造、C FFI | `strict`, `rt` |
 | **`rt`** | `"use rt"` | C / Wasm（AudioWorklet 等） | **動的確保・解放なし**（借用と値のみ） | 音声 DSP、画像ピクセル処理、高頻度カーネル | `rt` のみ |
 
 `managed` から `strict` / `rt` を呼ぶことは自然に行えますが、逆方向（たとえば `rt` の中から GC 確保を伴う `managed` 関数や確保を伴う `strict` 関数を呼ぶこと）は静的に禁止されます。
@@ -141,7 +145,7 @@ export function readSafe(js: Js, fn: () => string): Result<string, string> {
 
 ## 4. `strict` 層（`"use owned"`）— 所有権とゼロコスト・ネイティブ実行
 
-`"use owned"` を付けた関数は、**JS の GC を一切使わず**、純粋なネイティブメモリ上で実行される C（Node-API）またはフリースタンディング Wasm へコンパイルされます。
+`"use owned"` を付けた関数は、**JS の GC を一切使わず**、純粋なネイティブメモリ上で実行される C（Node-API / スタンドアロンネイティブ `--target=native`）またはフリースタンディング Wasm へコンパイルされます。
 
 ### 厳密な数値型とオーバーフロー保護
 
@@ -151,14 +155,14 @@ export function readSafe(js: Js, fn: () => string): Result<string, string> {
 - 浮動小数点（`number` 表現）: `f32`, `f64`
 - 64 ビット整数（`bigint` 表現）: `i64`, `u64`（リテラルは `0n`, `1n`）
 
-異なる数値型同士を暗黙に混ぜて演算・比較することはできず、`i32(x)` や `usize(n)` のような範囲検証付き変換ヘルパで明示的に揃えます（`NaN` や範囲外・非整数からのトラップを避けてクランプしたい場合は、トラップなしの飽和変換 `satI8`〜`satUsize` を使い、`Math.round` 等と組み合わせます）。整数同士の `/` も禁止されており、切り捨て除算は `divTrunc(a, b)`、剰余は `rem(a, b)` を使用します。通常の算術演算はオーバーフロー時にトラップし、ラップアラウンドが必要な場面では `wrapAdd` / `wrapSub` / `wrapMul` を明示的に使います。
+異なる数値型同士を暗黙に混ぜて演算・比較することはできず、`i32(x)` や `usize(n)` のような範囲検証付き変換ヘルパで明示的に揃えます（`NaN` や範囲外・非整数からのトラップを避けてクランプしたい場合は、トラップなしの飽和変換 `satI8`〜`satI64` / `satU8`〜`satU64` / `satUsize` を使い、`Math.round` 等と組み合わせます）。整数同士の `/` も禁止されており、切り捨て除算は `divTrunc(a, b)`、剰余は `rem(a, b)` を使用します。通常の算術演算はオーバーフロー時にトラップし、ラップアラウンドが必要な場面では `wrapAdd` / `wrapSub` / `wrapMul` を明示的に使います。
 
 ### データ指向コンテナ
 
 | 型 | 特徴と用途 |
 | :--- | :--- |
-| `Vec<T>` | 可変長ネイティブ配列（`push`, `tryPush`, `pop`, `swapRemove`, `borrowSlice`） |
-| `Slice<T>` | 連続メモリへの境界付きビュー（`get`, `set`, `borrowSlice`）。引数は必ず `Ref<Slice<T>>` / `Mut<Slice<T>>` |
+| `Vec<T>` | 可変長ネイティブ配列（`push`, `tryPush`, `reserve`, `pop`, `swapRemove`, `extendFromSlice`, `clear`, `borrowSlice`） |
+| `Slice<T>` | 連続メモリへの境界付きビュー（`get`, `set`, `fill`, `copyFrom`, `borrowSlice`）。引数は必ず `Ref<Slice<T>>` / `Mut<Slice<T>>` |
 | `OwnedStruct<T>` | ヒープ確保された可変・所有レコード（`dispose()` / `using` 対応） |
 | `Pool<T>` / `Handle<T>` | O(1) 挿入・削除ができる世代タグ付きスロットプール。ダングリング参照を防止 |
 | `Arena` | リニアアロケータ。`mark()` / `rewind()` / `reset()` による高速な一括確保・巻き戻し |
@@ -390,7 +394,7 @@ test("parseLogBuffer preserves total byte invariant", (t: Test) => {
 - **Unsafe 隔離**: 生ポインタ `Ptr<T>` / `ConstPtr<T>`（`Ptr.cstr`、`Ptr.ofSlice`、`Ptr.ofConstSlice`、`Ptr.box` 等）や C 関数の直接呼び出しには、関数先頭への `"use unsafe"` 指定と `Ffi` 権限が必須です。
 - **RAII による確実な解放**: `CHandle<T>` や `using r = Resource.own(ptr, freeFn)` / `Resource.ownWith(val, ffi, cleanupFn)` を使うことで、早期 `return` やエラー分岐があっても C リソースのリークを防ぎます。
 - **C コールバック連携**: `cfn(rtFn)` で `"use rt"` 関数を C の関数ポインタとして渡し、`cCallRt` で RT コンテキストから安全に C 関数を呼び出せます。
-- **スタンドアロン実行バイナリ (`--target=native`)**: Node.js を介さず単一ネイティブバイナリを生成できます。`main(alloc?, ffi?, args?)`（`"use owned"` または `"use rt"`、戻り値 `i32 | void`）をエクスポートしてください。
+- **スタンドアロン実行バイナリ (`--target=native`)**: Node.js を介さず単一ネイティブバイナリを生成できます。`main(alloc?, ffi?, args?)`（`"use owned"` または `"use rt"`、戻り値 `i32 | void | never`）をエクスポートしてください。
 
 （実例: [examples/gzlog/zlib.c.d.ts](../examples/gzlog/zlib.c.d.ts) および [examples/gzlog/zlib.ts](../examples/gzlog/zlib.ts)）
 
@@ -400,18 +404,20 @@ test("parseLogBuffer preserves total byte invariant", (t: Test) => {
 
 ### 主な `triad` コマンド
 
+コンパイラバージョンは `triad --version`（`-V`、`--json` 対応）で確認できます。
+
 | コマンド | 役割 |
 | :--- | :--- |
-| `triad init [dir] [--mcp] [--force]` | `tsconfig.json` / `main.ts` / `package.json` / `.npmrc` の雛形生成 |
+| `triad init [dir] [--mcp] [--force] [--json]` | `tsconfig.json` / `main.ts` / `package.json` / `.npmrc` / `.mcp.json`（`--mcp` 指定時）の雛形生成 |
 | `triad check [--fix] [--json]` | 型・層・所有権・契約・C ヘッダの統合静的検査（`--fix` で自動修正） |
-| `triad test [--backend=c\|wasm\|both] [--all] [--filter=...]` | コロケートテストと `t.forAll` の実行 |
-| `triad prove [--strict] [--all]` | SMT ソルバによる静的証明・反例検出 |
-| `triad mutate [--fail-on-survived] [--all]` | 単一ビルド変異テストによるテスト網羅性監査 |
-| `triad build --target=node\|browser\|native --mode=lib\|app [--release] [--strict] -o <dir>` | ライブラリ・アプリ・スタンドアロンバイナリのビルド（`--release` で証明済みチェック除去） |
-| `triad preview [dir] [--port=<n>] [--host=<addr>]` | ブラウザ向けビルドを COOP/COEP ヘッダ付きで配信 |
-| `triad run [--target=node\|native] [--backend=c\|wasm] [--release] <entry.ts> -- <args...>` | キャッシュ付き即時ビルド＆実行 |
+| `triad test [--backend=c\|wasm\|both] [--all] [--filter=...] [--json]` | コロケートテストと `t.forAll` の実行 |
+| `triad prove [--strict] [--all] [--no-cache] [--timeout=<ms>] [--json]` | SMT ソルバによる静的証明・反例検出 |
+| `triad mutate [--fail-on-survived] [--all] [--no-cache] [--timeout=<ms>] [--json]` | 単一ビルド変異テストによるテスト網羅性監査 |
+| `triad build --target=node\|browser\|native --mode=lib\|app [--backend=c\|wasm] [--release] [--strict] [--no-cache] [--timeout=<ms>] [--json] -o <dir>` | ライブラリ・アプリ・スタンドアロンバイナリのビルド（`--release` で証明済みチェック除去） |
+| `triad preview [dir] [--port=<n>\|-p <n>] [--host=<addr>] [--json]` | ブラウザ向けビルドを COOP/COEP ヘッダ付きで配信 |
+| `triad run [--target=node\|native] [--backend=c\|wasm] [--release] [--strict] [--no-cache] [--timeout=<ms>] [--json] <entry.ts> -- <args...>` | キャッシュ付き即時ビルド＆実行 |
 | `triad query [--json]` | シンボル・層・Capability・決定性メタデータの抽出 |
-| `triad explain <CODE>` | エラーコード（`E*`）・トラップコード（`T*`）の解説と対処法表示 |
+| `triad explain <CODE...> [--json]` | エラーコード（`E*`）・トラップコード（`T*`）の解説と対処法表示 |
 | `triad mcp` | AI エディタ・エージェント向けの stdio JSON-RPC 2.0 MCP サーバ起動 |
 
 ### サンプルアプリケーション

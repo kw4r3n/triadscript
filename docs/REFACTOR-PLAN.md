@@ -44,7 +44,7 @@ Stage 1 剪定（`c5c2a8e`: **10,958 LOC**）・Stage 2 剪定（`8da7d43`: **34
 
 1. **D1（全体スコープと進め方）**:
    - Tier 1（バグ修正＋無リスク削除）→ Tier 2（脅威モデル再定義＋脱出対策削減）→ Tier 3（構造統合・分割・`.h` 外出し）まで一貫した設計方針を採る。
-   - 本ターンでは設計ドキュメント（`AGENTS.md` / `DESIGN-v0.md` / 本書）の更新までを完了し、実コード変更（Tier 1〜3）は次ターン以降の指示を受けて段階的に実施する。
+   - 本ターンでは設計ドキュメント（`AGENTS.md` / `DESIGN-v0.md` / 本書）の更新までを完了し、実コード変更（Tier 1〜3）は次ターン以降の指示を受けて段階的に実施する（2026-11-30 コミット `413db7a` にて Tier 1–3 実施完了）。
 2. **D2（脅威モデル再定義 — 非サンドボックス原則）**:
    - `AGENTS.md` に「敵対的 JS サンドボックス的脱出追跡を行わない」を不変条件として明記する。
    - `Object.defineProperty` エイリアス/計算キー `E5003`、`fn.constructor`、`Reflect.apply`/`.bind()()` 多段追跡、バレル別名 `capMint*`、動的/算出キー偽造、ネスト分割代入・高階型体操の静的追跡を削除・単純化し、該当ハードニングテスト（`audit-regressions.test.ts:649-832` Items 6–9、`stage1-hardening.test.ts`、`boost-v2-regressions.test.ts` 等の該当項目）を計画に沿って削除または緩和する。
@@ -74,25 +74,26 @@ Stage 1 剪定（`c5c2a8e`: **10,958 LOC**）・Stage 2 剪定（`8da7d43`: **34
 ### 3.1 維持必須（`Keep — load-bearing`）領域
 - **無改造 `tsc --noEmit` 互換**: `Ref<T> = T` / `Mut<T> = T` の透過エイリアス維持、数値型エイリアス、`*.c.d.ts` 分離。
 - **C / Wasm メモリ安全**:
-  - 2-phase JS getter 再入防御＋`TriadPendingMoves`（`emit-c-napi.ts` / `wasm-runtime.ts`）。
+  - 2-phase JS getter 再入防御＋`TriadPendingMoves`（`packages/compiler/src/emit-c-napi.ts` / `packages/compiler/src/emit-c-napi-handles.ts` / `packages/compiler/src/wasm-runtime-{codec,handles,transfer}.ts`）。
   - 128-bit `TRIAD_HANDLE_TAG` / `class_id` / `TRIAD_CTOR_SENTINEL` / `TRIAD_RT_BOX_TAG`。
-  - `TriadTrapBus` / `TriadRing` の mutex＋生リスト検証（`emit-c-napi.ts:257-276`, `emit-c-types.ts:1233-1255`）。
-  - `triad_pool_restore` の `free_stack[i] < cap` 境界検査（`emit-c-types.ts:2008-2027`）。
+  - `TriadTrapBus` / `TriadRing` の mutex＋生リスト検証（`packages/compiler/src/c/triad_napi.h:47-144`、`packages/compiler/src/c/triad_core.h:494-618`）。
+  - `pool_restore` の `free_stack[i] < cap` 境界検査（`packages/compiler/src/emit-c-types.ts:1473-1492`）。
   - `ir-lower.ts` の CFG 合流 `liveOwned`・全脱出路 Drop・`Resource` LIFO `resourceSlots`。
-  - `emit-c-core.ts:912-930`（`emitMutUnionGuard`）、`AudioWorklet` 用 `decodeUtf8Fallback`（~15 行への縮小は可、全面削除は不可）。
+  - `emitMutUnionGuard`（`packages/compiler/src/emit-c-core.ts:280-297`）、`AudioWorklet` 用 `decodeUtf8Fallback`（`packages/compiler/src/wasm-runtime-types.ts:444-473`、全面削除不可）。
   - `strict-ownership.ts` / `managed-ownership.ts` の通常借用検査・`T013` スライス重複検査。
 - **`--release` 健全性（false-proved ゼロ / C11 UB ゼロ）**:
-  - `prove.ts:995-1020, 1628-1732`（`inexact`/`havoced`/`pathExact`）、`L2641-2676`（`noMinDivOverflow` + `rem(MIN, -1) === 0`）、`L2720-2755`（非リテラル float→int `T003` 保持）、`L4404-4911`（`externallyCallable` と `trapFreeFns` 不動点）。
-  - `emit-c-core.ts:698-740`（`Option`/`Result`/`taggedUnion` narrowing ガード非変異と `move` 含有文非削除）。
+  - `packages/compiler/src/prove-smt-types.ts:23-30` / `packages/compiler/src/prove-smt.ts`（`inexact` / `havoced` / `pathExact` / `pathHavoced`）、`packages/compiler/src/emit-c-core-expr.ts:151-175`（`noMinDivOverflow` + `rem(MIN, -1) === 0`）、`packages/compiler/src/prove-smt-expr.ts:392-405`（非リテラル float→int `T003` 保持）、`packages/compiler/src/prove.ts:604-700` & `packages/compiler/src/ir-rt-traps.ts:32,211,511`（`externallyCallable` と `trapFreeFns` 不動点）。
+  - `packages/compiler/src/emit-c-core.ts:679-710`（`isDeletableStmt`）& `packages/compiler/src/emit-c-core-analysis.ts:346-360`（`stmtHasMoveOrTake`, `typeContainsNarrowableOrOwned` による `Option`/`Result`/`taggedUnion` narrowing ガード非変異と `move` 含有文非削除）。
 - **キャッシュ・ランタイム不変条件**:
-  - `mutate.ts:1273-1485` の `topDeclByName` / 推移 `import` 追跡（`nonFnContextHash` が関数/クラスを除外しているため削除不可；ただし bare `name` 衝突バグは修正）。
-  - `TRAP_BRAND` / `TEST_FAILURE_BRAND`、`emit-managed.ts` の ASI 防御、`overlay.ts` の静的 `@triad/core/internal` 禁止（`E5003`）。
+  - `packages/compiler/src/mutate.ts:827-1158` の `topDeclByKey` / `nonFnContextHash` と推移 `import` 追跡（`nonFnContextHash` が関数/クラスを除外しているため削除不可；bare `name` 衝突バグ修正済み）。
+  - `TRAP_BRAND`（`packages/core/src/trap.ts:26-39`） / `TEST_FAILURE_BRAND`（`packages/core/src/internal-test.ts:146-159`）、`emit-managed.ts` の ASI 防御、`packages/compiler/src/overlay-boundary.ts:96,125,166` / `packages/compiler/src/overlay.ts:964-969` の静的・動的 `@kw4r3n/triad-core/internal` 禁止（`E5003`）。
 
-### 3.2 コンパイラ内部のモジュール境界制約（`emit-c-wasm.test.ts:1347-1357`）
+### 3.2 コンパイラ内部のモジュール境界制約（`packages/compiler/test/emit-c-wasm.test.ts:1354-1414`）
 Tier 3 の統合・ファイル分割時は以下を厳守する：
-- `packages/compiler/src/*.ts` 間の**循環依存ゼロ**。
+- `packages/compiler/src/*.ts` 間の**循環依存ゼロ**および `packages/core/src/*.ts` 間の**実行時循環依存ゼロ**。
 - `emit-managed.ts`（および分離先の `emit-managed-mutate.ts`）は `test-runner` / `emit-c-*` / `native` / `wasm` / `overlay` / `ir-lower` / `node:fs` / `node:module` / `node:os` を import してはならない。
 - `build-cache.ts` は `ts-host` / `typescript/unstable` を import してはならない。
+- `wasm-runtime.ts` / `wasm-runtime-types.ts` / `wasm-runtime-ring.ts` / `wasm-runtime-codec.ts` / `wasm-runtime-handles.ts` / `wasm-runtime-transfer.ts`（6 ファイル）は `node:` / `typescript/unstable` / `ts-host` / `native` / `wasm-build` を import してはならない。
 - 共通抽出先は一方向依存の末端（`ir-walk.ts` / `core/internal.ts` / 独立ユーティリティ）に置くこと。
 
 ---

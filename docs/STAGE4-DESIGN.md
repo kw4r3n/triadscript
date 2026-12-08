@@ -1,8 +1,11 @@
 # TriadScript Stage 4 詳細設計
 
 作成日: 2026-11-28  
-ステータス: **確定（2026-11-28 グリル完了）**  
+ステータス: **完了（Slices 4A–4D 実装済み・履歴記録）**  
 親ドキュメント: [DESIGN-v0.md](DESIGN-v0.md) / [STAGE2-DESIGN.md](STAGE2-DESIGN.md) / [STAGE3-DESIGN.md](STAGE3-DESIGN.md) / [AGENTS.md](../AGENTS.md)
+
+> [!NOTE]
+> 本書は Stage 4 実装時の設計記録です。後続ステージでパッケージ名を `@triad/*` から `@kw4r3n/triad-*` へ改称し、`packages/core/src/internal.ts`・`emit-c-core.ts`・`emit-c-napi.ts`・`wasm-runtime.ts` 等を複数ファイルへ分割しています。最新仕様は [AI-GUIDE.md](AI-GUIDE.md) / [LANGUAGE.md](LANGUAGE.md) を参照してください。
 
 本書は、[DESIGN-v0.md §8](DESIGN-v0.md#8-%E6%AE%B5%E9%9A%8E%E7%9A%84%E3%83%AD%E3%83%BC%E3%83%89%E3%83%9E%E3%83%83%E3%83%97) に定める **Stage 4（`t.forAll` / 単一 C ビルド＋JS 統合 `mutate` / IR ベース SMT `prove` / `build --release` 検査除去 / 薄い `triad mcp`）** について、Stage 3 完了時点の実コードと前身 `szigyr` v1 資産の照合、最小スパイク（`z3-solver@5.4.1`・`tsgo` `FileSystem` オーバーレイ）、および設計グリル（D1–D9）を経て確定した設計判断、実装スライス、既知の罠と対策をまとめたものです。
 
@@ -48,7 +51,7 @@
   - TriadScript v0 には JS-backed `Vec` が存在しない。そのため `emit-c-napi.ts` と `wasm-runtime.ts`（テスト／変異ビルド時）に、`GenDesc` からネイティブハンドルを構築する内部フック（例: `Symbol.for("triad.materializeNative")`）を追加し、[test-runner.ts](../packages/compiler/src/test-runner.ts) から `Test` インスタンスへ直接注入する（暗黙のモジュール大域フックは持たない）。
   - `Ref<Slice<T>>` / `Mut<Slice<T>>` 引数にはネイティブ `Vec<T>` を生成して渡す（`Vec<T>` は `@triad/core` で `Slice<T>` を継承し、既存マーシャラで受理済み）。
   - 純 `managed` モジュール（`ir.fns.length === 0`）であってもテスト内でネイティブ型を引数に取る `t.forAll` が存在する場合は、[test-runner.ts:1128-1137](../packages/compiler/src/test-runner.ts#L1128-L1137) の純 JS 短絡条件を `ir.fns.length === 0 && forAllNativeTypes.length === 0` へ拡張し、必要最小限のネイティブ／Wasm ハンドル環境を立ち上げる。
-  - 各試行の `finally` で、生成した入力ネイティブハンドルを確実に解放して `live_allocs` / `live_managed_handles` リークゼロと `--backend=both` 差動一致を保つ。なお、所有ハンドルへの `.dispose()` はムーブ後・二重解放後も冪等だが（[emit-c-napi.ts:717-736](../packages/compiler/src/emit-c-napi.ts#L717-L736), [wasm-runtime.ts:1871-1889](../packages/compiler/src/wasm-runtime.ts#L1871-L1889)）、**親束縛ビュー（`is_view` / `isView`）への `.dispose()` は `T008` をトラップする**（[emit-c-napi.ts:725-728](../packages/compiler/src/emit-c-napi.ts#L725-L728), [wasm-runtime.ts:1874-1876](../packages/compiler/src/wasm-runtime.ts#L1874-L1876)）ため、4C witness 等の共有解放経路も含め非ビューのみ解放する内部ヘルパ（例: `Symbol.for("triad.disposeIfOwned")`）を経由する。
+  - 各試行の `finally` で、生成した入力ネイティブハンドルを確実に解放して `live_allocs` / `live_managed_handles` リークゼロと `--backend=both` 差動一致を保つ。なお、所有ハンドルへの `.dispose()` はムーブ後・二重解放後も冪等だが（[emit-c-napi.ts:717-736](../packages/compiler/src/emit-c-napi.ts#L717-L736), [wasm-runtime.ts:1871-1889](../packages/compiler/src/wasm-runtime.ts)）、**親束縛ビュー（`is_view` / `isView`）への `.dispose()` は `T008` をトラップする**（[emit-c-napi.ts:725-728](../packages/compiler/src/emit-c-napi.ts#L725-L728), [wasm-runtime.ts:1874-1876](../packages/compiler/src/wasm-runtime.ts)）ため、4C witness 等の共有解放経路も含め非ビューのみ解放する内部ヘルパ（例: `Symbol.for("triad.disposeIfOwned")`）を経由する。
 - **事前条件（`requires`）の扱い**:
   - `t.forAll((...) => { requires(...); ... })` は同期 `managed` インラインラムダであるため、`emit-managed.ts` が先頭 `requires` 文群を JS 述語 `pre` へ抽出して棄却判定できる（`fuzzContracts` を見送ったため、4A で C/Wasm 双方への深さ 1 `ownReq` 配線は不要）。
 - **コンパイラ結合点**:
@@ -92,8 +95,8 @@
   - `szigyr/packages/compiler/src/smt.ts`（408 行）を移植し、環境変数名を `TRIAD_SMT` へ変更。優先順位は `TRIAD_SMT` → `z3` → `cvc5` → `z3-solver@5.4.1`（`packages/compiler/package.json` の `dependencies` に同梱）。
   - `evalWasmSmtLib2` の Emscripten ヒープコピー回避と、`cli.ts` / MCP ワーカー `finally` での `shutdownSmt()`（`killThreads`）を必須組み込みとする。
 - **現行 `emit-c-core.ts` / `emit-c-{napi,wasm}.ts` / `build-*.ts` の未配線箇所の補完**:
-  - 現在 `emit-c-core.ts` で `checked: false` が未配線となっている `un` `-`（[L630-L636](../packages/compiler/src/emit-c-core.ts#L630-L636)）、`cast`（[L682-L692](../packages/compiler/src/emit-c-core.ts#L682-L692)）、`divTrunc`/`rem`/`%`/`<<`/`>>`/`>>>`（[L1788-L1799](../packages/compiler/src/emit-c-core.ts#L1788-L1799)）、`sliceCopyFrom`（[L2133-L2153](../packages/compiler/src/emit-c-core.ts#L2133-L2153)）へ、C11 UB を踏まない unchecked 経路を実装する（詳細は §4 #1）。
-  - `emitNodeAddonC`（[emit-c-napi.ts:3939-3941](../packages/compiler/src/emit-c-napi.ts#L3939-L3941)）と `emitWasmBundle`（[emit-c-wasm.ts:99-101](../packages/compiler/src/emit-c-wasm.ts#L99-L101)）へ `{ trackAllocs?: boolean }` オプションを追加する（現在 `wasm-build.ts` には `extraCflags` がなく、出力 C ソース側で `#define TRIAD_TRACK_ALLOCS 0` を切り替える方が C / Wasm 両方の内容ハッシュキャッシュにも自動反映される）。
+  - 現在 `emit-c-core.ts` で `checked: false` が未配線となっている `un` `-`（[L630-L636](../packages/compiler/src/emit-c-core.ts#L630-L636)）、`cast`（[L682-L692](../packages/compiler/src/emit-c-core.ts#L682-L692)）、`divTrunc`/`rem`/`%`/`<<`/`>>`/`>>>`（[L1788-L1799](../packages/compiler/src/emit-c-core.ts)）、`sliceCopyFrom`（[L2133-L2153](../packages/compiler/src/emit-c-core.ts)）へ、C11 UB を踏まない unchecked 経路を実装する（詳細は §4 #1）。
+  - `emitNodeAddonC`（[emit-c-napi.ts:3939-3941](../packages/compiler/src/emit-c-napi.ts)）と `emitWasmBundle`（[emit-c-wasm.ts:99-101](../packages/compiler/src/emit-c-wasm.ts#L99-L101)）へ `{ trackAllocs?: boolean }` オプションを追加する（現在 `wasm-build.ts` には `extraCflags` がなく、出力 C ソース側で `#define TRIAD_TRACK_ALLOCS 0` を切り替える方が C / Wasm 両方の内容ハッシュキャッシュにも自動反映される）。
   - `buildProject`（[build-node.ts](../packages/compiler/src/build-node.ts), [build-browser.ts](../packages/compiler/src/build-browser.ts)）へ `release?: boolean`, `strict?: boolean`, `proveCache?: boolean`, `proveCacheFile?: string`, `proveTimeoutMs?: number` を追加し、`--release` ビルド時は `relativizeIrPaths` の前に `proveIrModule`＋`applyProvedChecksToIr` を適用し、`trackAllocs: false` で C/Wasm を生成する。
 - **CLI**: `triad prove [--all] [--no-cache] [--strict] [--timeout=<ms>] [--json] <file...>`、`triad build --release [--strict] [--no-cache] [--timeout=<ms>] ...`。
 
@@ -108,7 +111,7 @@
   - `bool mut_recording;` ＋ コンパイル時定数 `TRIAD_MUT_FN_COUNT` / `TRIAD_MUT_COUNT` でサイズ決定した到達ビットセット `mut_reached_fns` / `mut_reached_mutants`（`m = 0` ベースライン実行時に O(1) 記録）
   - `int32_t mut_watch_fn; uint32_t mut_watch_depth;`（4C witness 探索時に対象 `strict`/`rt` 関数自身の深さ 1 `requires` 違反を内部トラップコード `TRIAD_TRAP_OWN_REQ = 101` として識別）
 - **非 `Trap` 例外チャネル（`t.traps` 誤分類の防止）**:
-  - `triad_napi_throw_trap`（[emit-c-napi.ts:500-555](../packages/compiler/src/emit-c-napi.ts#L500-L555)）は通常すべての `trap_code` を `"T%03d"` として `nctx->trap_fn_ref`（`new Trap(...)`）へ渡すため、そのままではテスト内の `t.traps(...)` / `t.trapsAsync(...)`（[packages/core/src/internal.ts:1250-1296](../packages/core/src/internal.ts#L1250-L1296)）が `TRIAD_TRAP_MUT_TIMEOUT` を捕捉して `TestFailure`（`killed`）へ誤変換してしまう。
+  - `triad_napi_throw_trap`（[emit-c-napi.ts:500-555](../packages/compiler/src/emit-c-napi.ts#L500-L555)）は通常すべての `trap_code` を `"T%03d"` として `nctx->trap_fn_ref`（`new Trap(...)`）へ渡すため、そのままではテスト内の `t.traps(...)` / `t.trapsAsync(...)`（[packages/core/src/internal.ts:1250-1296](../packages/core/src/internal.ts)）が `TRIAD_TRAP_MUT_TIMEOUT` を捕捉して `TestFailure`（`killed`）へ誤変換してしまう。
   - `TRIAD_MUTATE` 下では `triad_napi_throw_trap` が `TRIAD_TRAP_MUT_TIMEOUT` / `TRIAD_TRAP_OWN_REQ` を `trap_fn_ref` の手前で横取りし、`Trap` でも `TestFailure` でもない専用 JS エラー（`StepLimitReached` / `OwnRequiresError`）を送出するコールバックを呼び出すことで、`t.traps` / `t.trapsAsync` / `capturing` をすり抜けて `mutate` ハーネスへ正確に到達させる。
 - **Node-API 制御シンボルと mutant 間状態隔離**:
   - `Symbol.for("triad.mutControl")` 等で JS 側オーケストレータから `arm(mId, stepLimit, recording, watchFn)` / `readReached()` を呼び出す。
@@ -122,7 +125,7 @@
   6. 式文・副作用文の削除（生存時 `deadCode: true`）
   - **必須の安全除外（C11 UB・メモリリーク防止、単なる等価最適化ではない）**:
     - **型絞り込みガードの保護**: `emit-c-core.ts` の `optionUnwrap` / `resultUnwrapOk` / `resultUnwrapErr` / `taggedFieldGet`（[emit-c-core.ts:867-987](../packages/compiler/src/emit-c-core.ts#L867-L987)）は検証済み前提で C `union` メンバを無検査直読みする。これらを支配する `if` 条件やタグ比較（`optionIsSome`/`resultIsOk`/`taggedKind`）は**決して反転・変異しない**（違反すると `Result<Vec<T>, E>` 等で非アクティブ union 読出による C11 UB / SEGFAULT を起こす）。
-    - **所有ムーブ・Drop・契約の保護**: 式文・代入削除（演算子 6）は `drop`/`dropField`/`resourceDrop`/`resourceInit`/`requires`/`let` および所有スロットの `move(...)` を含む文を**決して削除しない**（通常 `return` は `s.drops` のみ解放する [emit-c-core.ts:2366](../packages/compiler/src/emit-c-core.ts#L2366) ため、`move` 含有文の削除はネイティブメモリリークを起こす）。また `requires`/`invariant`/`ensures` 契約式自体は仕様であり変異対象外とする。
+    - **所有ムーブ・Drop・契約の保護**: 式文・代入削除（演算子 6）は `drop`/`dropField`/`resourceDrop`/`resourceInit`/`requires`/`let` および所有スロットの `move(...)` を含む文を**決して削除しない**（通常 `return` は `s.drops` のみ解放する [emit-c-core.ts:2366](../packages/compiler/src/emit-c-core.ts) ため、`move` 含有文の削除はネイティブメモリリークを起こす）。また `requires`/`invariant`/`ensures` 契約式自体は仕様であり変異対象外とする。
   - **等価変異の低減とソース範囲**:
     - 静的スキップ（`Vec.create` 容量ヒント、`for` の `step` 内定数の `0` 化、直後に必ず上書きされる `let` 初期化リテラル、等価境界比較等）。
     - `ir.ts` / `ir-lower.ts` で変異対象ノード（`lit`, `if`, `expr`, `assign`, `fieldAssign`, `bin`, `un` 等）へ `IrRange` を付与し、`MutantReport.range` と明示抑制コメント `// triad-equivalent[op,...]: reason`（行末または直前行）の行照合を IR 単体で完結させる。
@@ -134,7 +137,7 @@
 - **Witness 探索（両層対象＋`Mut<T>`／可変引数書き戻し比較、D6）**:
   - 生存した **`strict`/`rt` の決定的（`deterministic === true`）関数および権限を持たない同期 `managed` 関数** に対し、4A の `arbitrary.ts` + `gendesc.ts` + ネイティブ materializer を流用して `m = 0` と `m = id` へ独立した同値入力を供給し、挙動差（戻り値・トラップコード・**`Mut<T>` および可変 `Array`/`Map`/`Set` 引数の書き戻し事後スナップショット差分**）が出る入力を探索・縮小して `{ args, base, mutant }` として報告する。
   - 非 `export` の `managed` 関数にもテスト/変異ビルド用内部エクスポートエイリアス（例: `__triad_mut_fn_N`）を付与し、`managed` 関数については可変トップレベル `const` コンテナ等による非決定性を偽 witness として出力しないよう **`base` を 2 回実行して一致する場合のみ差分採用する決定性ガード** を入れる。
-  - TriadScript v0 の `deepEq` は `NATIVE_HANDLE_SYMBOL` 付きハンドルを参照同一性 `===` で比較し（[packages/core/src/internal.ts:872](../packages/core/src/internal.ts#L872)）、`OwnedStruct` フィールドも非列挙プロトタイプ getter である。そのため witness 比較の `snapshot(v, desc)` / `formatJsonVal(v, desc)` は **`GenDesc`/`StrictType` 駆動で構造スナップショット**（`Vec`/`Slice` は `.length`/`.get(i)`、`OwnedStruct` は定義フィールド `f.n` を読出）を取ってから、所有ハンドル（非ビュー）を `finally` で確実に解放する。
+  - TriadScript v0 の `deepEq` は `NATIVE_HANDLE_SYMBOL` 付きハンドルを参照同一性 `===` で比較し（[packages/core/src/internal.ts:872](../packages/core/src/internal.ts)）、`OwnedStruct` フィールドも非列挙プロトタイプ getter である。そのため witness 比較の `snapshot(v, desc)` / `formatJsonVal(v, desc)` は **`GenDesc`/`StrictType` 駆動で構造スナップショット**（`Vec`/`Slice` は `.length`/`.get(i)`、`OwnedStruct` は定義フィールド `f.n` を読出）を取ってから、所有ハンドル（非ビュー）を `finally` で確実に解放する。
 - **CLI**: `triad mutate [--all] [--no-cache] [--fail-on-survived] [--json] <file...>`。
 
 ### 2.4 Pillar 4D: 薄い `triad mcp`（Stdio JSON-RPC 2.0 サーバ）
@@ -175,7 +178,7 @@
 Stage 3 完了時点の実コード・`szigyr` v1 資産・実機スパイクを照合して特定した具体的な罠を、実装着手前の不変条件として記録します。
 
 1. **`emit-c-core.ts` の `checked: false` 未配線と符号付き `rem`/`shr`/`sliceCopyFrom` の C11 UB 罠**:
-   - `sliceGet`/`sliceSet`/`borrowSlice`/`vecSwapRemove` と `bin` `+`/`-`/`*` はすでに `checked` を参照しているが、`un` `-`（[emit-c-core.ts:630-636](../packages/compiler/src/emit-c-core.ts#L630-L636)）、`cast`（[L682-L692](../packages/compiler/src/emit-c-core.ts#L682-L692)）、`divTrunc`/`rem`/`%`/`<<`/`>>`/`>>>`（[L1788-L1799](../packages/compiler/src/emit-c-core.ts#L1788-L1799)）、`sliceCopyFrom`（[L2133-L2153](../packages/compiler/src/emit-c-core.ts#L2133-L2153)）は常時チェック付きヘルパを呼んでいる。
+   - `sliceGet`/`sliceSet`/`borrowSlice`/`vecSwapRemove` と `bin` `+`/`-`/`*` はすでに `checked` を参照しているが、`un` `-`（[emit-c-core.ts:630-636](../packages/compiler/src/emit-c-core.ts#L630-L636)）、`cast`（[L682-L692](../packages/compiler/src/emit-c-core.ts#L682-L692)）、`divTrunc`/`rem`/`%`/`<<`/`>>`/`>>>`（[L1788-L1799](../packages/compiler/src/emit-c-core.ts)）、`sliceCopyFrom`（[L2133-L2153](../packages/compiler/src/emit-c-core.ts)）は常時チェック付きヘルパを呼んでいる。
    - **対策**: Slice 4B で unchecked 経路を追加する際、以下の C11 UB / 意味論要件を厳守する：
      - 符号付き `divTrunc`: `b != 0`（`T007`）と `!(a == MIN && b == -1)`（`T001`）の**両方**が証明された場合のみ生 `a / b` 化。
      - 符号付き `rem`/`%`: TriadScript では `rem(MIN, -1) === 0`（`T001` なし）だが、C11 の `MIN % -1` は UB（x86-64 で `SIGFPE`）のため、`T007` のみ証明された unchecked `rem` では `if (a == MIN && b == -1) return 0;`（[emit-c-types.ts:892](../packages/compiler/src/emit-c-types.ts#L892)）を維持し、`!(a == MIN && b == -1)` も証明された場合のみ生 `a % b` に落とす。
@@ -188,19 +191,19 @@ Stage 3 完了時点の実コード・`szigyr` v1 資産・実機スパイクを
    - `emit-c-napi.ts:3939` と `emit-c-wasm.ts:99` はいずれも `#ifndef TRIAD_TRACK_ALLOCS / #define TRIAD_TRACK_ALLOCS 1` を出力し、`wasm-build.ts` には `extraCflags` がない。また `build-node.ts:354` / `build-browser.ts:444` の `relativizeIrPaths` 後に `prove` を走らせるとキャッシュキー・診断パスが相対化で崩れる。
    - **対策**: `proveIrModule`＋`applyProvedChecksToIr` は必ず `relativizeIrPaths` の**前**に `rawIr` へ適用し、`emitNodeAddonC` / `emitWasmBundle` の `{ trackAllocs: !release }` オプションで C/Wasm 双方のソースとキャッシュハッシュを統一制御する。
 4. **`mutate` の `TRIAD_TRAP_MUT_TIMEOUT` / `OwnRequires` が `t.traps` に呑み込まれる罠**:
-   - `triad_napi_throw_trap`（[emit-c-napi.ts:500-555](../packages/compiler/src/emit-c-napi.ts#L500-L555)）は任意の `trap_code` を `"T%03d"` として `trap_fn_ref`（`new Trap(...)`）で送出するため、`t.traps(...)` / `t.trapsAsync(...)`（[packages/core/src/internal.ts:1250-1296](../packages/core/src/internal.ts#L1250-L1296)）が無限ループタイムアウトを `Trap("T100")` として捕捉し `TestFailure`（`killed`）へ誤変換する。
+   - `triad_napi_throw_trap`（[emit-c-napi.ts:500-555](../packages/compiler/src/emit-c-napi.ts#L500-L555)）は任意の `trap_code` を `"T%03d"` として `trap_fn_ref`（`new Trap(...)`）で送出するため、`t.traps(...)` / `t.trapsAsync(...)`（[packages/core/src/internal.ts:1250-1296](../packages/core/src/internal.ts)）が無限ループタイムアウトを `Trap("T100")` として捕捉し `TestFailure`（`killed`）へ誤変換する。
    - **対策**: `TRIAD_MUTATE` 時は `triad_napi_throw_trap` の先頭で `TRIAD_TRAP_MUT_TIMEOUT` / `TRIAD_TRAP_OWN_REQ` を横取りし、非 `Trap`・非 `TestFailure` の専用 JS 例外コールバックを送出する。
 5. **単一 C ビルド `mutate` における型絞り込みガード変異 UB と `move` 削除リーク**:
-   - `emit-c-core.ts:867-987` の `optionUnwrap` / `resultUnwrapOk` / `resultUnwrapErr` / `taggedFieldGet` は無検査で C `union` を直読みするため、型絞り込み `if`/比較の反転は C11 UB / SEGFAULT を起こす。また通常 `return`（[emit-c-core.ts:2366](../packages/compiler/src/emit-c-core.ts#L2366)）は `s.drops` のみ解放するため、所有 `move(...)` を含む文の削除はネイティブリークを起こす。
+   - `emit-c-core.ts:867-987` の `optionUnwrap` / `resultUnwrapOk` / `resultUnwrapErr` / `taggedFieldGet` は無検査で C `union` を直読みするため、型絞り込み `if`/比較の反転は C11 UB / SEGFAULT を起こす。また通常 `return`（[emit-c-core.ts:2366](../packages/compiler/src/emit-c-core.ts)）は `s.drops` のみ解放するため、所有 `move(...)` を含む文の削除はネイティブリークを起こす。
    - **対策**: これらを等価最適化ではなく**必須の安全除外規則**として変異生成段階で一律スキップする（`4C-2` `managed` JS スイッチでも同様に所有ハンドル境界・契約式を除外）。
 6. **単一 C ビルド `mutate` のタイムアウト巻き戻しと `Resource` cleanup 競合、および mutant 間状態隔離**:
-   - `Resource` cleanup は通常終了の `resourceDrop`（[emit-c-core.ts:1828-1840](../packages/compiler/src/emit-c-core.ts#L1828-L1840)）とトラップ巻き戻しの `__triad_cleanup`（[L2462-L2491](../packages/compiler/src/emit-c-core.ts#L2462-L2491)）の 2 箇所にある。燃料超過直後に cleanup へ入ると再超過で C 資源がリークし得る。また 1 インスタンスを全 mutant で使い回すと途中失敗時の未解放ハンドル・`TriadTrapBus`・`allocStats` が次 mutant へ漏れる。さらに `4C-2` `managed` 層では `E5002` が許容する可変トップレベル `const` コンテナ（`const m = new Map()` 等）が mutant 間で状態を持ち越し得る。
+   - `Resource` cleanup は通常終了の `resourceDrop`（[emit-c-core.ts:1828-1840](../packages/compiler/src/emit-c-core.ts)）とトラップ巻き戻しの `__triad_cleanup`（[L2462-L2491](../packages/compiler/src/emit-c-core.ts)）の 2 箇所にある。燃料超過直後に cleanup へ入ると再超過で C 資源がリークし得る。また 1 インスタンスを全 mutant で使い回すと途中失敗時の未解放ハンドル・`TriadTrapBus`・`allocStats` が次 mutant へ漏れる。さらに `4C-2` `managed` 層では `E5002` が許容する可変トップレベル `const` コンテナ（`const m = new Map()` 等）が mutant 間で状態を持ち越し得る。
    - **対策**: `cleanup_depth == 0u` 遷移時の両箇所で `mut_step_limit` を退避して有界猶予を与え、`cleanup_depth > 0` の間は変異スイッチを無効化する。また mutant ごとに独立した `addon.createInstance(...)`（または完全リセット）で隔離し、`mut_reached_*` ビットセットは `TRIAD_MUT_FN_COUNT`/`TRIAD_MUT_COUNT` でサイズ決定する。`managed` witness では `base` 2 回実行の決定性ガードにより非決定的な状態持ち越し由来の偽 witness を排除する。
 7. **`tsgo` 型エイリアス展開による `NumType` 消失（`t.forAll` / witness）と `strict` 関数 `requires` の扱い**:
    - `@triad/core` で `i8..f64` は `number`、`i64`/`u64` は `bigint` のエイリアスのため、`host.getTypeAtLocation()` は幅・符号を保持しない。また 4C の witness 探索で `strict`/`rt` 関数を呼ぶ際、先頭 `requires` は `strict` 専用プリミティブを含み得るため JS `pre` へ抽出できない。
    - **対策**: `gendesc.ts` は `strict-resolve.ts` 同様に AST `TypeNode` とエイリアス定義から `NumType` を決定する。`t.forAll` の `managed` インラインラムダ内 `requires` は `emit-managed.ts` で JS 述語 `pre` へ抽出し、4C witness で `strict`/`rt` 関数を直接実行するときはネイティブ側深さ 1 `ownReq`（`TRIAD_TRAP_OWN_REQ`）で入力棄却する。
 8. **`t.forAll` / witness の未登録 `HandleClass`・純 `managed` 起動・親束縛ビュー `T008`・`deepEq` 同一性比較**:
-   - (a) `sum(s: Ref<Slice<i32>>)` のみのモジュールでは `Vec<i32>` の `HandleClass` が未登録になり得る。(b) 純 `managed` ファイル（`ir.fns.length === 0`）でネイティブ型 `t.forAll` を書くと [test-runner.ts:1129](../packages/compiler/src/test-runner.ts#L1129) がネイティブ環境を起動しない。(c) 親束縛ビューへの `.dispose()` は `T008` を投げる（[emit-c-napi.ts:725-728](../packages/compiler/src/emit-c-napi.ts#L725-L728), [wasm-runtime.ts:1874-1876](../packages/compiler/src/wasm-runtime.ts#L1874-L1876)）。(d) `deepEq` は `NATIVE_HANDLE_SYMBOL` を `===` で比較し（[packages/core/src/internal.ts:872](../packages/core/src/internal.ts#L872)）、`OwnedStruct` フィールドは非列挙 getter のため、witness の `base` vs `mutant` 比較に素の `deepEq`/`Object.entries` は使えない。
+   - (a) `sum(s: Ref<Slice<i32>>)` のみのモジュールでは `Vec<i32>` の `HandleClass` が未登録になり得る。(b) 純 `managed` ファイル（`ir.fns.length === 0`）でネイティブ型 `t.forAll` を書くと [test-runner.ts:1129](../packages/compiler/src/test-runner.ts#L1129) がネイティブ環境を起動しない。(c) 親束縛ビューへの `.dispose()` は `T008` を投げる（[emit-c-napi.ts:725-728](../packages/compiler/src/emit-c-napi.ts#L725-L728), [wasm-runtime.ts:1874-1876](../packages/compiler/src/wasm-runtime.ts)）。(d) `deepEq` は `NATIVE_HANDLE_SYMBOL` を `===` で比較し（[packages/core/src/internal.ts:872](../packages/core/src/internal.ts)）、`OwnedStruct` フィールドは非列挙 getter のため、witness の `base` vs `mutant` 比較に素の `deepEq`/`Object.entries` は使えない。
    - **対策**: 必要 `Vec<T>`/`OwnedStruct<T>` 型を `CTypeRegistry`/`NapiRegistry`/`WasmSchemaBuilder` へ事前登録し、`test-runner.ts` で `forAllNativeTypes.length > 0` を判定条件に加え、解放は非ビュー限定の内部ヘルパ（`disposeIfOwned`）経由で行う。witness 比較は `GenDesc`/`StrictType` 駆動で事前入力のクローン・事後書き戻しスナップショット（`Vec`/`Slice` は `.length`/`.get(i)`、`OwnedStruct` は定義フィールド `f.n`）を取得してから安全解放する。
 9. **`z3-solver@5.4.1` Wasm の Emscripten スタック競合と終了ハング**:
    - `z3-solver@5.4.1` の `Z3.eval_smtlib2_string` を直呼びすると、`ccall` の C スタック復元と非同期 pthread 読取が競合する。また終了時に Emscripten pthread を停止しないと Node プロセスが終了しない。

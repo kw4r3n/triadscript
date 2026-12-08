@@ -1,5 +1,7 @@
 # Rhifill `zig-final` と `main` の機能差分および再実装優先度
 
+> **ステータス（スナップショット記録）:** 本書は `zig-final`（`bb6768c`）と初期 TriadScript 版 `main`（`b2c91fa`）の差分分析である。ここで挙げた P0（§3.1〜3.9）および P1（§4.1〜4.8）の項目は、その後 `/home/kw4/Work/Projects/Tools/rhifill` の `main`（`f952019`..`dcfff45`）ですべて実装された。
+
 この文書は、元の Zig と C で書かれた Rhifill（`/home/kw4/Work/Projects/Tools/rhifill` のタグ `zig-final`、コミット `bb6768c`）から、現行の TriadScript 版（ブランチ `main`、コミット `b2c91fa`）へ移行した際に欠落または縮小した機能を網羅し、再実装の要否を分類します。対象リポジトリのコード自体は変更せず、静的比較で確認した実装事実のみを記載します。
 
 比較対象の基準コミットは次のコマンドで確認できます。
@@ -78,7 +80,7 @@ git -C /home/kw4/Work/Projects/Tools/rhifill rev-parse --short HEAD
 
 ### 3.3 対話ウィンドウの透過修正
 
-- **`SDL_WINDOW_TRANSPARENT` の要求と不透過フォールバック.** `zig-final:spikes/native-pane/src/main.zig:1520-1527` は `opacity < 255` のとき `SDL_WINDOW_TRANSPARENT` でウィンドウを開き、コンポジタ拒否時は不透過へフォールバックしていました。現行の `rhifill/src/app.ts:2645-2646` は `packages/sdl/src/native.ts:249-260` の `defaultWindowOptions`（`transparent: false` 固定）を使うため透過が機能しません。さらに `rhifill/src/c/rhifill_render.c:795-797` は行の背景クリアで非プリマルチプライ RGB のまま `SDL_BLENDMODE_NONE` を使っており、ウィンドウクリアとアルファ計算が食い違っています。
+- **`SDL_WINDOW_TRANSPARENT` の要求と不透過フォールバック.** `zig-final:spikes/native-pane/src/main.zig:1520-1527` は `opacity < 255` のとき `SDL_WINDOW_TRANSPARENT` でウィンドウを開き、コンポジタ拒否時は不透過へフォールバックしていました。現行の `rhifill/src/app.ts:2645-2646` は `packages/sdl/src/native.ts:262-273` の `defaultWindowOptions`（`transparent: false` 固定）を使うため透過が機能しません。さらに `rhifill/src/c/rhifill_render.c:795-797` は行の背景クリアで非プリマルチプライ RGB のまま `SDL_BLENDMODE_NONE` を使っており、ウィンドウクリアとアルファ計算が食い違っています。
 
 ### 3.4 非 bracketed-paste 時の危険な複数行ペースト拒否
 

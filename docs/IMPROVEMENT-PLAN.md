@@ -140,6 +140,20 @@ Stage 4.5 のリファクタリング、Ponytail 監査＆高速化（Phase 1–
 
 ---
 
+## 後続コミットによる最新状態（HEAD 時点）
+
+Step 1〜6 完了後の後続コミット（`0536c03` / バージョン `0.20261208.1` 時点）で、以下の点が進展している。
+
+- **`triad run` キャッシュ（Step 2 後続）**: `computeRunCacheKey` は `packages/compiler/src/cli-run.ts` へ分離され、`RUN_CACHE_VERSION` は `"triad-run-v4"` に更新されている。
+- **CLI `init` / `preview` 分離（Step 4 後続）**: `init` と `preview` の実装は `packages/compiler/src/cli-init-preview.ts` へ抽出され、`detectPackageManager` による複数パッケージマネージャ対応が追加されている。
+- **CI と公開前ゲート（Step 3 後続）**:
+  - `.github/workflows/ci.yml` の Playwright は `1.65.2` へ更新されている。
+  - Windows CI は全 55 テストファイル中 45 ファイルを実行する（POSIX/ASan 専用の 10 ファイルを除外）。
+  - `.github/workflows/publish.yml` はヘッドレス SDL3 3.2.8 ビルド、`pnpm run typecheck:gzlog`、および `pnpm test` 全件を実行する。
+- **ファイル規模と追加分割（Step 6 後続）**: `packages/` 配下の非テスト `.ts` ファイルはすべて 2,000 行未満を維持している（最大は `packages/compiler/src/emit-managed.ts` の 1,912 行）。Step 6 以降に `strict-calls-containers.ts`、`cli-run.ts`、`cli-init-preview.ts` を追加分割した。
+
+---
+
 ## 検証基準（各 Step 完了時）
 
 1. `pnpm run typecheck` および `pnpm run typecheck:sample` がエラー 0。

@@ -9,7 +9,7 @@
 
 TriadScript の OS 対応は、既存の Linux 向け健全性・非サンドボックス境界・C11/Wasm 実行モデルを維持したまま、検証可能な範囲から段階的に広げる。
 
-- **Phase 1（本段階）**:
+- **Phase 1（実装済み）**:
   - **macOS (`darwin`, arm64 / x64) フル対応**: Node-API C バックエンド、`wasm32` ビルド（Homebrew LLVM 自動探索）、`headercheck`（LP64 の `long`/`unsigned long` 互換）、`@kw4r3n/triad-sdl`（`-dynamiclib -undefined dynamic_lookup` と `-framework`/`-F`/`.dylib` リンカフラグ許可）、`triad_core.h`/`triad_napi.h` の `__APPLE__` 分岐。
   - **Windows (`win32`, x64) 基盤対応**: `managed` 層・`wasm` バックエンド・`scripts/build-packages.mjs`・キャッシュディレクトリ（`%LOCALAPPDATA%` + POSIX `0o700`/`getuid` 検査の OS ガード）・`splitShellFlags`（Windows `\` パス保持）・POSIX 絶対パス判定の `isAbsolute` 化。
   - **GitHub Actions CI (`.github/workflows/ci.yml`)**: `ubuntu-latest` / `macos-latest` / `windows-latest` の 3 OS マトリクスを構築し、実機を持たない環境でも回帰を継続検証する。
@@ -35,9 +35,9 @@ TriadScript の OS 対応は、既存の Linux 向け健全性・非サンドボ
   - macOS（arm64/x64 LP64）では `uint64_t` が `unsigned long long`、一方 `zlib.h` の `uLong` 等は `unsigned long`（同じ 8 バイト）と定義されるため、`__builtin_types_compatible_p` が厳密には不一致となる。
   - ポインタ（`Ptr<u64>` は引き続き `uint64_t *` 厳格一致）・構造体・その他型はそのまま維持し、関数シグネチャの**トップレベル値渡しの `i64`/`u64`** に限り `sizeof(long) == 8` 下で `long` / `unsigned long` 互換も許容する。
 
-### 2.2 Windows (`win32`) Phase 1 範囲
-- `managed` 層、`triad check` / `triad test --backend=wasm` / `triad prove` / `triad build --target=node --backend=wasm`・`--target=browser` が動作する。
-- ネイティブ C バックエンド（`native.ts`）および `@kw4r3n/triad-sdl` は Phase 1 では `toolchain` / `ENOTSUP` エラーで `--backend=wasm` へ案内する。
+### 2.2 Windows (`win32`) Phase 1 範囲（履歴）
+- Phase 1 時点では、`managed` 層、`triad check` / `triad test --backend=wasm` / `triad prove` / `triad build --target=node --backend=wasm`・`--target=browser` を先行対応した。
+- ネイティブ C バックエンド（`native.ts`）および `@kw4r3n/triad-sdl` は Phase 1 時点では `toolchain` / `ENOTSUP` エラーで `--backend=wasm` へ案内していたが、後続の Phase 2（§3.1）で Windows ネイティブ C・`--target=native`・`@kw4r3n/triad-sdl` フル対応へ置き換わっている。
 - `splitShellFlags` は Windows 上で `\` をエスケープ文字扱いせず保持し（`C:\Program Files\LLVM\bin\clang.exe` 等を破壊しない）、`ensurePrivateCacheDirWith` は `%LOCALAPPDATA%` 既定＋Windows では POSIX `getuid`/`0o700` 権限検査をスキップ（ディレクトリ実体／非シンボリックリンク検査は維持）する。
 - `runAtomicCachedCompile` の `renameSync` で Windows 特有の同時アクセス競合（`EPERM`/`EACCES`/`EBUSY`）が起きた場合は、内容アドレス済みターゲットが既に非空で存在すれば他ワーカーによる完了とみなして成功扱いとする。
 

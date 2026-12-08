@@ -61,11 +61,11 @@
   - `ir-lower.ts` の CFG 合流 `liveOwned`・全脱出路 Drop・`Resource` LIFO `resourceSlots`。
   - `emitMutUnionGuard`（[emit-c-core.ts](../packages/compiler/src/emit-c-core.ts)）、`AudioWorklet` 用 `decodeUtf8Fallback`、`cfn` スタック限度検証。
 - **`--release` 健全性**: `inexact` / `havoced` / `pathExact`、`noMinDivOverflow` + `rem(MIN, -1) === 0`、非リテラル float→int `T003` 保持、`externallyCallable` と `trapFreeFns` 不動点、narrowing ガード非変異。
-- **モジュール境界制約（[emit-c-wasm.test.ts](../packages/compiler/test/emit-c-wasm.test.ts#L1343-L1375)）**:
-  - `packages/compiler/src/*.ts` 間の**循環依存ゼロ**。
+- **モジュール境界制約（[emit-c-wasm.test.ts](../packages/compiler/test/emit-c-wasm.test.ts#L1354-L1414)）**:
+  - `packages/compiler/src/*.ts` 間の**循環依存ゼロ**および `packages/core/src/*.ts` 間の**実行時循環依存ゼロ**。
   - `emit-managed.ts`（および `emit-managed-mutate.ts`）は `test-runner` / `emit-c-*` / `native` / `wasm` / `overlay` / `ir-lower` / `node:fs` / `node:module` / `node:os` を import 禁止。
   - `build-cache.ts` は `ts-host` / `typescript/unstable` を import 禁止。
-  - `wasm-runtime.ts` は `node:` / `typescript/unstable` / `ts-host` / `native` / `wasm-build` を import 禁止。
+  - `wasm-runtime.ts` / `wasm-runtime-types.ts` / `wasm-runtime-ring.ts` / `wasm-runtime-codec.ts` / `wasm-runtime-handles.ts` / `wasm-runtime-transfer.ts`（6 ファイル）は `node:` / `typescript/unstable` / `ts-host` / `native` / `wasm-build` を import 禁止。
   - `emit-managed.ts` の ASI 防御、`TRAP_BRAND` / `TEST_FAILURE_BRAND` を維持。
 
 ### 2.2 検証で「不採用・誤認・条件付き」と確定した項目（再導入禁止）
@@ -74,7 +74,7 @@
 | --- | --- | --- |
 | **`A8`: 非リーフ `call_depth` サンプリング化** | **不採用** | [mbt/resource.ts](../packages/compiler/test/mbt/resource.ts#L851) の厳密 `TRIAD_MAX_CALL_DEPTH (2048)` 解放契約と [boost-v2-regressions.test.ts](../packages/compiler/test/boost-v2-regressions.test.ts#L761-L768) の 1 MiB Wasm シャドウスタック redzone `T006` 契約に違反し、大フレームで SIGSEGV/OOB 化する。代わりに `#14` の「0 呼び出し export leaf 免除」と `slice _fill` inline 化のみ採用する。 |
 | **`#18` 案: `smt.ts` `binProbeCache` 負キャッシュ** | **不採用** | [stage4-b.test.ts](../packages/compiler/test/stage4-b.test.ts#L2002)（`binProbeCache does NOT cache missing { ok: false } permanently`）と [REFACTOR-PLAN.md](REFACTOR-PLAN.md#L125) に違反。代わりに `#12` の「`proveIrModule` から `opts.solver` を引数渡し」で `detectSolver()` 再起動（-48ms）を解消する。 |
-| **`A2`: `Vec.filled(..., 0)` が `t4` で遅い** | **部分誤認** | [emit-c-core.ts](../packages/compiler/src/emit-c-core.ts#L258-L259), [L1548-L1552](../packages/compiler/src/emit-c-core.ts#L1548-L1552) で `u32(0)`/`i32(0)` 等の定数 0 は既に `triad_calloc` 版 `_filled_zero` に分岐済み（[t4.ts](../bench/workloads/t4/t4.ts#L113-L115), [stage3-0.test.ts](../packages/compiler/test/stage3-0.test.ts#L656)）。動的に 0 が渡る `_filled` の `memset` 分岐と、`_create`/`_filled_zero` の約 10 行重複統合のみ有効。 |
+| **`A2`: `Vec.filled(..., 0)` が `t4` で遅い** | **部分誤認** | [emit-c-core.ts](../packages/compiler/src/emit-c-core.ts#L258-L259), [L1548-L1552](../packages/compiler/src/emit-c-core.ts) で `u32(0)`/`i32(0)` 等の定数 0 は既に `triad_calloc` 版 `_filled_zero` に分岐済み（[t4.ts](../bench/workloads/t4/t4.ts#L113-L115), [stage3-0.test.ts](../packages/compiler/test/stage3-0.test.ts#L656)）。動的に 0 が渡る `_filled` の `memset` 分岐と、`_create`/`_filled_zero` の約 10 行重複統合のみ有効。 |
 | **`A6`: 確保会計の `--release` 省略** | **条件付き** | [triad_core.h](../packages/compiler/src/c/triad_core.h#L299-L375) の**予算 3 分岐**を単一フラグ `if (TRIAD_UNLIKELY(ctx->budget_active))` に寄せるのは完全無リスクで採用。`live_allocs` 等 5 カウンタは `--release` でも `Memory.stats()` / リーク検知が参照するため、既定では維持（変更要否は §7）。 |
 | **`B12/B13`: `safeRealpath` / `run` `(mtime, size)` キャッシュ** | **条件付き** | `safeRealpath`（[build-cache.ts](../packages/compiler/src/build-cache.ts#L60-L79)）の永続キャッシュは常駐 `triad mcp` や symlink 変更で壊れるため **1 コマンド / `TsHostSession` 寿命に限定**する。`run` キャッシュは `(realpath, mtime, size)` 一致時スキップ・不一致時のみ SHA-256 の 2 段構成にする。 |
 | **C11 `restrict` on スライス引数（`#14`）** | **条件付き** | 借用検査＋`T013` により安全関数では非重複が保証されるが、**`!fn.unsafe` かつ `Ptr<T>`/`cCall` エイリアスなし**を必須条件とする。 |
@@ -87,14 +87,14 @@
 ## 3. Must fix（#1〜#10：UB・健全性・実バグ・キャッシュ破損）
 
 ### 1. `--release` 誤証明：`Option`/`Result` 引数を callee が書き換えると C11 UB / SIGFPE
-- **箇所**: [prove-loop.ts](../packages/compiler/src/prove-loop.ts#L48-L50), [prove-smt.ts](../packages/compiler/src/prove-smt.ts#L1782-L1788), [prove-smt.ts](../packages/compiler/src/prove-smt.ts#L1895-L1903), [prove.ts](../packages/compiler/src/prove.ts#L180-L188)
+- **箇所**: [prove-loop.ts](../packages/compiler/src/prove-loop.ts#L48-L50), [prove-smt.ts](../packages/compiler/src/prove-smt.ts), [prove-smt.ts](../packages/compiler/src/prove-smt.ts), [prove.ts](../packages/compiler/src/prove.ts#L180-L188)
 - **対象**: 関数呼び出しやループ内の変更パスが引数配下に当たるかを判定する `pathIsInside(p, m)`。
 - **問題**: 直下の `envKeyMatchesPath`（`prove-loop.ts:L61-63`）と異なり、`optv(...)`/`ok(...)`/`err(...)` ラッパを認識しない。callee が `x: OwnedStruct<{ a: i32 }> | undefined`（`optv(s0).a`）や `Option<Vec<i32>>` / `Result<Vec<i32>, E>` を書き換えても呼び出し側の `postArgs` が変更前の状態を `ensures` に結び付け、`divTrunc(10, r - 99)`（`10 / 0`, `T007`）を**誤証明**して `--release --strict` を通過・SIGFPE 化する（`mutatedParamPaths` キャッシュキーや `havocModPaths` も壊れる）。
 - **最小修正案**: `pathIsInside` で `p.includes("(${m})") || p.includes("(${m}.") || p.includes("(${m}@")` も一致させ、`havocModPaths`（`prove-smt.ts:L1898`）からも共通利用する（`+5 LOC`＋回帰テスト 3 件）。
 - **放置リスク**: 正当なプログラムのゼロ除算・境界検査が `--release` で消える。
 
 ### 2. C11 UB：`Ptr.box<CStruct>`（および `triad_arena_restore`）の過大アライメント誤配置
-- **箇所**: [emit-c-core.ts](../packages/compiler/src/emit-c-core.ts#L1859-L1866), [emit-c-types.ts](../packages/compiler/src/emit-c-types.ts#L1512)
+- **箇所**: [emit-c-core.ts](../packages/compiler/src/emit-c-core.ts), [emit-c-types.ts](../packages/compiler/src/emit-c-types.ts#L1512)
 - **対象**: `Ptr.box<T>`（[strict-types.ts](../packages/compiler/src/strict-types.ts#L585) で `CStruct` を許可）のヒープ確保。
 - **問題**: 16 バイト境界の `triad_malloc(sizeof(T))` へ即座に `*tPtr = tVal;` を実行する。`__attribute__((aligned(32)))` を持つ `Align32Box` の UBSan 実測で即座に `store to misaligned address` UB で停止。`triad_arena_restore` も同様。
 - **最小修正案**: `#ifndef TRIAD_FREESTANDING` 下で `_Alignof(T) > _Alignof(max_align_t)` の場合は `aligned_alloc(_Alignof(T), sizeof(T))` を使用し、`triad_arena_restore` もアラインメント対応する（`+3 LOC`＋[review-prover-codegen.test.ts](../packages/compiler/test/review-prover-codegen.test.ts#L1254) に UBSan テスト追加）。
@@ -115,7 +115,7 @@
 - **放置リスク**: `T | undefined` を期待する呼び出し側へ不正な `0` や壊れた所有ハンドルが返る。
 
 ### 5. `managed` 健全性の穴 3 件（算出キー分割代入・`{ p: any }` 型ガード・固定タプルスプレッド `E2005`）＋誤検知 2 件
-- **箇所**: [managed-ownership.ts](../packages/compiler/src/managed-ownership.ts#L293-L298), [L1372-L1452](../packages/compiler/src/managed-ownership.ts#L1372-L1452), [L1535-L1570](../packages/compiler/src/managed-ownership.ts#L1535-L1570), [overlay-any.ts](../packages/compiler/src/overlay-any.ts#L384-L403), [variance.ts](../packages/compiler/src/variance.ts#L833-L855)
+- **箇所**: [managed-ownership.ts](../packages/compiler/src/managed-ownership.ts#L293-L298), [L1372-L1452](../packages/compiler/src/managed-ownership.ts), [L1535-L1570](../packages/compiler/src/managed-ownership.ts), [overlay-any.ts](../packages/compiler/src/overlay-any.ts#L384-L403), [variance.ts](../packages/compiler/src/variance.ts#L833-L855)
 - **対象**: `managed` 層の所有権・外部 `any`・`E2005` 変性検査。
 - **問題**: すべて再現確認済み: (a) `const { [k]: x } = s`（`k: "v" | "n"`）で `hasNonStatic` のみ立ち `extractsAnyOwned` が立たず、`Ref` 越し抽出や所有 `Vec` のエイリアス化が通る。(b) `{ p: any }` へ絞る外部型ガードが `!ta.containsDirectAny(t)`（`L386, L400`）をすり抜ける。(c) `take(...pair, subs)` で固定長タプルでも `paramPos += 1` しか進まず後続の `E2005` が消える。(d) `isSymbolDisposeKey`（`L293-298`）が全 `unique symbol` 呼び出しを `E3006` 誤検知し、`checkWriteTarget`（`L1536, L1562`）が `OwnedStruct` union への所有フィールド代入を `E3007` 誤検知する。
 - **最小修正案**: `ownedFields.size > 0` 内での `fieldName === undefined` を即 `E3003`/`E3004` 拒否、`!ta.containsDirectAny(t) ||` 削除、固定タプルのみ `layout.args.length` 加算（Tier 2 削減済み変長タプル精密整列は復活させない）、`L293-298` 削除（`-6 LOC`）＋全 `OwnedStruct` union 許容。
@@ -136,7 +136,7 @@
 - **放置リスク**: 変異テストでネイティブ `OwnedStruct` がリークし、同名関数/メソッドでキャッシュ破壊が起きる。
 
 ### 8. `a && panic(...)` / `a || panic(...)` の SMT ソート不一致で関数全体の証明が破綻
-- **箇所**: [prove-smt.ts](../packages/compiler/src/prove-smt.ts#L997-L1036)
+- **箇所**: [prove-smt.ts](../packages/compiler/src/prove-smt.ts)
 - **対象**: 短絡論理演算 `&&` / `||` の記号実行。
 - **問題**: `panic`（`never`）が `Int` 仮変数を作り `rSt.terminated = true` になるが、`(and a_1 panic_3)` / `(or a_1 panic_3)` を出力して Z3 がソート不一致エラーを返し、関数内の全義務が `unknown` 化・キャッシュ破損する。
 - **最小修正案**: `joinInto` 後、`rSt.terminated && !st.terminated` なら `&&` は `"false"`、`||` は `"true"` を返す（`+4 LOC`）。
@@ -150,7 +150,7 @@
 - **放置リスク**: ウォーム `triad run` が毎回遅く、ディスクを無制限に消費し、`@triad/*` 変更時に古い成果物が走る。
 
 ### 10. ランタイム・ブラウザ契約バグ 4 件＋`Port` キューの `O(N^2)` 劣化
-- **箇所**: [build-browser.ts](../packages/compiler/src/build-browser.ts#L679), [explain.ts](../packages/compiler/src/explain.ts#L172), [fake.ts](../packages/std/src/fake.ts#L697-L778), [url.ts](../packages/std/src/url.ts#L336-L354), [L490-L492](../packages/std/src/url.ts#L490-L492), [internal.ts](../packages/core/src/internal.ts#L773-L965), [L1883-L2242](../packages/core/src/internal.ts#L1883-L2242)
+- **箇所**: [build-browser.ts](../packages/compiler/src/build-browser.ts#L679), [explain.ts](../packages/compiler/src/explain.ts#L172), [fake.ts](../packages/std/src/fake.ts#L697-L778), [url.ts](../packages/std/src/url.ts#L336-L354), [L490-L492](../packages/std/src/url.ts#L490-L492), [internal.ts](../packages/core/src/internal.ts), [L1883-L2242](../packages/core/src/internal.ts)
 - **対象**: Browser `--mode=app` の `main` 呼び出し、`FakeNet` / `Url.resolve`、`FakeSpawn` `Port` 転送、`Port` FIFO キュー。
 - **問題**: (a) Browser `start()` が `main.length === 0` 分岐のため rest/デフォルト引数付き `main` に `host` を渡さず `undefined` になる（`explain.ts:L172` も Node 限定表現）。(b) `FakeNet.serve({ host: "::1" })` のキー形式が `Url.parse`（`"[::1]"`）と合わず `ECONNREFUSED`＋`#nextPort` が 65535 超で溢れる。(c) `Url.resolve` が `.`/`..` の末尾 `/` を落とし空相対 URL で `#fragment` を残す。(d) `FakeSpawn` の `PACK_PORT_SYMBOL` が `queue`/`waiters` 残存時の `T008` ガードを欠き送信側がメッセージを横取り。(e) `queue.shift()`/`waiters.shift()` が `O(N^2)`（1 万→4 万件で **26〜43×** 遅延）。
 - **最小修正案**: 常に `await app.exports.main(host)` 呼び出し＋`explain.ts` 更新（`-1 LOC`）、`FakeNet` 括弧正規化＋ポート上限（`+4 LOC`）、`Url.resolve` 2 点修正（`+2 LOC`）、`FakeSpawn` に `T008` ガード追加（`+3 LOC`）、`Port` キューを head インデックス化＋重複 `checkTrapBus` 削除（`+6 LOC`）。
@@ -163,7 +163,7 @@
 ### 4.1 ランタイム・生成コードの高速化
 
 1. **Wasm ランタイム・ABI 高速化（`#13` + `A1` + `A3` + `A4` + `A5`系）**
-   - **箇所**: [triad_wasm.h](../packages/compiler/src/c/triad_wasm.h#L35-L304), [emit-c-wasm.ts](../packages/compiler/src/emit-c-wasm.ts#L435-L524), [emit-c-types.ts](../packages/compiler/src/emit-c-types.ts#L902-L1201), [emit-c-core.ts](../packages/compiler/src/emit-c-core.ts#L1034-L1039), [wasm-runtime.ts](../packages/compiler/src/wasm-runtime.ts#L325-L347), [L1135-L1221](../packages/compiler/src/wasm-runtime.ts#L1135-L1221), [L2090-L2809](../packages/compiler/src/wasm-runtime.ts#L2090-L2809)
+   - **箇所**: [triad_wasm.h](../packages/compiler/src/c/triad_wasm.h#L35-L304), [emit-c-wasm.ts](../packages/compiler/src/emit-c-wasm.ts#L435-L524), [emit-c-types.ts](../packages/compiler/src/emit-c-types.ts#L902-L1201), [emit-c-core.ts](../packages/compiler/src/emit-c-core.ts#L1034-L1039), [wasm-runtime.ts](../packages/compiler/src/wasm-runtime.ts#L325-L347), [L1135-L1221](../packages/compiler/src/wasm-runtime.ts#L1135-L1221), [L2090-L2809](../packages/compiler/src/wasm-runtime.ts)
    - **施策**:
      - `triad_realloc`（`A3`/`#13`）の `b == triad_heap_tail` および隣接空きブロックのインプレース拡張＋`bool` 返却 `triad_vec_*_push` 化（`push_grow` **3.0–3.2×**、ピーク RAM **半減**）。
      - スカラー/借用スライス専用直接 Wasm サンク＋20 個の単一 getter を `triad_wasm_ctx_ptr()`（`-75 LOC`）＋キャッシュ済み `Int32Array` `trap_code` 参照へ統合（`call_scalar` **6.5–31×**、`call_slice_small` **7.3–33×**）。オブジェクト/move 引数は安全な 2-phase ABI を維持。
@@ -172,7 +172,7 @@
      - `#13`: `triad_heap_end_bytes` キャッシュ＋`vec_create`/`drop` `static inline` 化（`alloc_small` **-16%**）。
 
 2. **C11 ホットループ・N-API ラッパ・コンパイル時間最適化（`#14` + `A5` + `A6`予算部 + `A7`）**
-   - **箇所**: [emit-c-core.ts](../packages/compiler/src/emit-c-core.ts#L645-L784), [L2543-L2579](../packages/compiler/src/emit-c-core.ts#L2543-L2579), [emit-c-napi.ts](../packages/compiler/src/emit-c-napi.ts#L2093-L2568), [triad_core.h](../packages/compiler/src/c/triad_core.h#L299-L346), [triad_napi.h](../packages/compiler/src/c/triad_napi.h#L199-L220), [L627-L810](../packages/compiler/src/c/triad_napi.h#L627-L810), [native.ts](../packages/compiler/src/native.ts#L136-L248)
+   - **箇所**: [emit-c-core.ts](../packages/compiler/src/emit-c-core.ts#L645-L784), [L2543-L2579](../packages/compiler/src/emit-c-core.ts), [emit-c-napi.ts](../packages/compiler/src/emit-c-napi.ts), [triad_core.h](../packages/compiler/src/c/triad_core.h#L299-L346), [triad_napi.h](../packages/compiler/src/c/triad_napi.h#L199-L220), [L627-L810](../packages/compiler/src/c/triad_napi.h#L627-L810), [native.ts](../packages/compiler/src/native.ts#L136-L248)
    - **施策**:
      - `TriadCtx *restrict ctx`＋直接トラップ分岐＋`!fn.unsafe`（かつ `Ptr`/`cCall` 非併用）での独立スライス `restrict`（`t4` **-18.5%**、対 Rust `1.14×`）。
      - `A7`: 不変条件・変異ステップ等がない `for` ループで `bool for_first` を省いた通常 `for` を生成（ループあたり約 6 行削減、ベクタ化促進）。`slice _fill` も `inline` 化。
@@ -190,7 +190,7 @@
 ### 4.2 コンパイラ・ツールチェーンの高速化
 
 1. **Frontend `tsgo` IPC・FS 解決・キャッシュ削減（`#11`, `B13`, `B14`, `B17`, `B21`）**
-   - **箇所**: [pkg-resolve.ts](../packages/compiler/src/pkg-resolve.ts#L81-L84), [L366-L419](../packages/compiler/src/pkg-resolve.ts#L366-L419), [build-cache.ts](../packages/compiler/src/build-cache.ts#L60-L79), [ts-host.ts](../packages/compiler/src/ts-host.ts#L577-L955), [type-analysis.ts](../packages/compiler/src/type-analysis.ts#L306-L518), [managed-ownership.ts](../packages/compiler/src/managed-ownership.ts#L462-L2370), [strict-check.ts](../packages/compiler/src/strict-check.ts#L1057-L1174), [strict-types.ts](../packages/compiler/src/strict-types.ts#L825-L940), [contracts.ts](../packages/compiler/src/contracts.ts#L127-L165), [mcp.ts](../packages/compiler/src/mcp.ts#L393-L460)
+   - **箇所**: [pkg-resolve.ts](../packages/compiler/src/pkg-resolve.ts#L81-L84), [L366-L419](../packages/compiler/src/pkg-resolve.ts#L366-L419), [build-cache.ts](../packages/compiler/src/build-cache.ts#L60-L79), [ts-host.ts](../packages/compiler/src/ts-host.ts#L577-L955), [type-analysis.ts](../packages/compiler/src/type-analysis.ts#L306-L518), [managed-ownership.ts](../packages/compiler/src/managed-ownership.ts), [strict-check.ts](../packages/compiler/src/strict-check.ts#L1057-L1174), [strict-types.ts](../packages/compiler/src/strict-types.ts#L825-L940), [contracts.ts](../packages/compiler/src/contracts.ts#L127-L165), [mcp.ts](../packages/compiler/src/mcp.ts#L393-L460)
    - **施策**:
      - `checkIsTriadCorePath` の `cache.get` 先行（**-13% / 74–123ms**）、`discoverBundledTriadPackages` プロセス内メモ化（`B14`）、`safeRealpath` のセッション/`TsHostSession` 内 `Map` メモ化（`B13`）。
      - `ts-host.ts` で `project.checker` の読み取り専用 7 メソッドをスナップショット単位でメモ化（`checkFiles` **-24%〜-37%**）、`API` の FS コールバックを仮想ファイル/オーバーレイ存在時のみ遅延登録（**-61ms / -3,500+ IPC**）。
@@ -198,7 +198,7 @@
      - `mcp.ts`（`B21`/`#11`）で余分な `collectLocalTsGraph` 呼び出しを `session.getLoadedFiles()` に置換（**-117ms/回**）し、`trackedDirs` 走査をアクティブプロジェクト配下に限定。
 
 2. **SMT 証明・IR Lowering・Emit 高速化（`#12`, `B15`, `B18`）**
-   - **箇所**: [ir-lower.ts](../packages/compiler/src/ir-lower.ts#L2909-L2923), [L3618-L3636](../packages/compiler/src/ir-lower.ts#L3618-L3636), [smt.ts](../packages/compiler/src/smt.ts#L245-L275), [L505-L520](../packages/compiler/src/smt.ts#L505-L520), [prove.ts](../packages/compiler/src/prove.ts#L147-L230), [L498-L680](../packages/compiler/src/prove.ts#L498-L680), [prove-smt.ts](../packages/compiler/src/prove-smt.ts#L1157-L1189), [ir-rt-traps.ts](../packages/compiler/src/ir-rt-traps.ts#L282-L353), [emit-c-core.ts](../packages/compiler/src/emit-c-core.ts#L2470-L2576)
+   - **箇所**: [ir-lower.ts](../packages/compiler/src/ir-lower.ts), [L3618-L3636](../packages/compiler/src/ir-lower.ts), [smt.ts](../packages/compiler/src/smt.ts#L245-L275), [L505-L520](../packages/compiler/src/smt.ts#L505-L520), [prove.ts](../packages/compiler/src/prove.ts#L147-L230), [L498-L680](../packages/compiler/src/prove.ts#L498-L680), [prove-smt.ts](../packages/compiler/src/prove-smt.ts), [ir-rt-traps.ts](../packages/compiler/src/ir-rt-traps.ts#L282-L353), [emit-c-core.ts](../packages/compiler/src/emit-c-core.ts)
    - **施策**:
      - 範囲内整数リテラルキャスト（`usize(1)`, `u32(0)` 等）の畳み込み（SMT 義務 **-55.4%**＋25 ループの自動不変条件回復、`stage4-b.test.ts:L1122` 更新）。
      - Phase 1 から `(get-info :reason-unknown)` 削除（**5.3×**）、`!exact` の Phase 2 モデル省略（**-23.3%**）、`proveIrModule` から `opts.solver` 渡し（**-48ms**）、`z3-wasm` コンテキストの `(reset)` 再利用（**-24%**）、定数右シフト `>>`/`>>>` の `(div l 2^k)` 化。
@@ -221,7 +221,7 @@
 
 | スライス / 項目 | 対象ファイル・内容 | 削減見込み | テスト変更 |
 | --- | --- | ---: | --- |
-| **Frontend `pkg-resolve` 自前レキサー置換**（`#17`） | [pkg-resolve.ts](../packages/compiler/src/pkg-resolve.ts#L545-L1022) の 478 行 TS/JS レキサーを `typescript/unstable/ast/scanner`（`ts-host.ts` へ移動）に置換＋`hasInstalledTriadCore` 等削除 | **`-405 LOC`** | なし |
+| **Frontend `pkg-resolve` 自前レキサー置換**（`#17`） | [pkg-resolve.ts](../packages/compiler/src/pkg-resolve.ts) の 478 行 TS/JS レキサーを `typescript/unstable/ast/scanner`（`ts-host.ts` へ移動）に置換＋`hasInstalledTriadCore` 等削除 | **`-405 LOC`** | なし |
 | **`strict-ir` 重複・dead 削除**（`#16` #5–#9） | `strict-types.ts` 型ペア走査 3 重化・述語統合（`-155`）、`strict-check.ts` `STRICT_ONLY_*` 4 重化・関数解決 3 重化・`ensures` 2 重化（`-160`）、`cdecl.ts` vs `strict-resolve.ts` C-ABI 解析＆検証重複（`-145`）、`ast-utils.ts`/`cdecl.ts`/`strict-calls.ts` 小ヘルパ（`-55`） | **`-515 LOC`** | なし |
 | **`emit-test` 重複・dead 削除**（`#14` #8–#9） | `gendesc.ts` vs `mutate.ts` 引数書戻し・`Slice`/`Vec`・native union 統合（`-190`〜`-260`）、dead `resolveSpecifierUrl`/`externalPaths`/ワーカー `capturing` 重複・`JS_TYPE_ONLY_KINDS` 等（`-180`〜`-220`） | **`-370 LOC`**（最大 `-480`） | なし（`index.ts` `emitGenDesc` 維持） |
 | **`backends` 重複・dead 削除**（`#15` #5, #7–#8） | N-API pack/unpack/`Handle<T>`/`extendFromBytes` 統合（`-185`）、`wasm-runtime.ts` `createWasmAddon*`/転送統合＆20 getter→1 ptr 統合（`-150`）、`triad_core.h`/`triad_napi.h`（`-38`）、dead `WasmRtAudioKernelSchema` fallback＆`cEnumValue`（`-35`） | **`-370 LOC`**（`backends` 純減 `-275`） | なし |

@@ -1,7 +1,11 @@
 # TriadScript Stage 2 詳細設計
 
 作成日: 2026-11-26  
+ステータス: **完了（履歴記録）**  
 親ドキュメント: [DESIGN-v0.md](DESIGN-v0.md) / [AGENTS.md](../AGENTS.md)
+
+> [!NOTE]
+> 本書は Stage 2 実装時の設計記録です。後続ステージで以下の変更が加わっています: パッケージ名を `@triad/*` から `@kw4r3n/triad-*` へ改称、Stage 5C-1 にて `strict`/`rt` の `T | null` を廃止し `T | undefined` へ統一、`wasm.ts` を削除（`wasm-runtime*.ts` へ再編）、Linux に加え macOS / Windows および `--target=native` をサポート。最新仕様は [AI-GUIDE.md](AI-GUIDE.md) / [LANGUAGE.md](LANGUAGE.md) を参照してください。
 
 本書は、[DESIGN-v0.md §8](DESIGN-v0.md#8-%E6%AE%B5%E9%9A%8E%E7%9A%84%E3%83%AD%E3%83%BC%E3%83%89%E3%83%9E%E3%83%83%E3%83%97) に定める **Stage 2（`strict` / `rt` 型付き IR・所有権・C/Wasm バックエンド）** について、Task 2A および Task 2B/2C 着手に先立ち確定した設計判断と実装スライスをまとめたものです。
 
