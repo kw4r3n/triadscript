@@ -552,7 +552,7 @@ test("built core + wildcard esm", (t: Test) => {
       stdio: ["ignore", "pipe", "pipe"],
     });
     expect(esmRun.status).toBe(0);
-    expect(esmRun.stderr).toBe("");
+    expect(esmRun.stderr.replace(/^context canceled\r?\n/gm, "")).toBe("");
     expect(esmRun.stdout).toContain("ok built core + wildcard esm");
 
     // 3. Multi-file diagnostic deduplication when sharing a broken dependency

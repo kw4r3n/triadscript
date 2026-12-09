@@ -2332,9 +2332,7 @@ export async function runHost(spawn: Spawn): Promise<number> {
       mkdirSync(d, { recursive: true });
     }
     writeFileSync(join(staleDir, "app.js"), "stale\n");
-    if (process.platform !== "win32") {
-      symlinkSync(symTarget, symLink);
-    }
+    symlinkSync(symTarget, symLink, process.platform === "win32" ? "junction" : undefined);
     const now = Date.now();
     utimesSync(keepDir, new Date(now - 50_000), new Date(now - 50_000));
     utimesSync(staleDir, new Date(now - 20_000), new Date(now - 20_000));
@@ -2352,9 +2350,7 @@ export async function runHost(spawn: Spawn): Promise<number> {
     expect(existsSync(recentStale)).toBe(true);
     expect(existsSync(oldSurv1)).toBe(false);
     expect(existsSync(oldSurv2)).toBe(true);
-    if (process.platform !== "win32") {
-      expect(existsSync(symTarget)).toBe(true);
-    }
+    expect(existsSync(symTarget)).toBe(true);
 
     // 3. fingerprintCLibs detects -L/-l and direct .a library edits
     const libDir = join(dir, "libs");
