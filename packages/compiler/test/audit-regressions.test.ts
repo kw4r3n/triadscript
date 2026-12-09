@@ -1,6 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { describe, expect, test } from "vitest";
 import { asTrap, createFakeSpawn, trap } from "@kw4r3n/triad-core";
@@ -229,7 +230,7 @@ test("step works", (t: Test) => {
       child.stdin.end();
       await new Promise<void>((resolveExit) => {
         const timer = setTimeout(() => {
-          child.kill("SIGKILL");
+          process.platform === "win32" ? child.kill() : child.kill("SIGKILL");
           resolveExit();
         }, 3000);
         child.once("exit", () => {
@@ -457,9 +458,9 @@ export const kMix = rtAudioKernel(mixVecRender);
     const { coreUrl, coreInternalUrl } = prepareTempCoreModules(REPO_ROOT, dir);
     writeFileSync(workerScript, renderNodeWorkerBootstrapModule(coreUrl, coreInternalUrl), "utf8");
     const entry = async () => {};
-    registerIsolateEntry("audit_ping", entry, new URL(`file://${modPath}`).href, "ping");
+    registerIsolateEntry("audit_ping", entry, pathToFileURL(modPath).href, "ping");
 
-    const nodeHost = createNodeSpawnHost({ workerUrl: new URL(`file://${workerScript}`).href });
+    const nodeHost = createNodeSpawnHost({ workerUrl: pathToFileURL(workerScript).href });
     const p1 = nodeHost.spawn.isolate(entry);
     expect(await p1.recv()).toBe(77);
     await nodeHost.stop();
@@ -507,7 +508,7 @@ export async function drive(spawn: Spawn): Promise<void> {
       tsconfigPath: brCfg,
     });
     expect(brBuild.diagnostics).toEqual([]);
-    const brMod = (await import(new URL(`file://${join(brOutDir, "app.js")}`).href)) as {
+    const brMod = (await import(pathToFileURL(join(brOutDir, "app.js")).href)) as {
       load: (opts?: { wasmBytes?: Uint8Array }) => Promise<{
         createHostCaps: () => { alloc: unknown; spawn: { isolate: (fn: unknown) => unknown } };
         exports: { drive: (s: unknown) => Promise<void> };
@@ -1064,7 +1065,7 @@ test("weak tests allow mutants to survive with witnesses", (t: Test) => {
 
     // Race multiple worker processes updating disjoint keys concurrently against `.lock`.
     const workerScript = `
-      import { mergeWriteJsonCacheAtomic } from ${JSON.stringify(join(REPO_ROOT, "packages/compiler/src/build-cache.ts"))};
+      import { mergeWriteJsonCacheAtomic } from ${JSON.stringify(pathToFileURL(join(REPO_ROOT, "packages/compiler/src/build-cache.ts")).href)};
       const [cachePath, key, val] = process.argv.slice(2);
       mergeWriteJsonCacheAtomic(cachePath, new Map([[key, { val: Number(val) }]]));
     `;
@@ -1091,8 +1092,8 @@ test("weak tests allow mutants to survive with witnesses", (t: Test) => {
     writeStrictConfig(dir);
     const triadScope = join(dir, "node_modules", "@kw4r3n");
     mkdirSync(triadScope, { recursive: true });
-    symlinkSync(join(REPO_ROOT, "packages", "core"), join(triadScope, "triad-core"), "dir");
-    symlinkSync(join(REPO_ROOT, "packages", "std"), join(triadScope, "triad-std"), "dir");
+    symlinkSync(join(REPO_ROOT, "packages", "core"), join(triadScope, "triad-core"), process.platform === "win32" ? "junction" : "dir");
+    symlinkSync(join(REPO_ROOT, "packages", "std"), join(triadScope, "triad-std"), process.platform === "win32" ? "junction" : "dir");
 
     const modFile = join(dir, "math_user.ts");
     writeFileSync(

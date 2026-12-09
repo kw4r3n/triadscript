@@ -22,9 +22,9 @@ import {
   runTestFile,
 } from "../src/index.ts";
 import {
-  NAPI_LINK_LIBS,
-  NAPI_SHARED_FLAGS,
+  HAS_ASAN,
   compileAndRunAsanC,
+  compileTestNodeAddon,
   createTempDirFactory,
   hasClang,
   REPO_ROOT as ROOT,
@@ -820,45 +820,33 @@ int main(void) {
 }
 `;
     // Compile & execute without define, with #define TRIAD_TRACK_ALLOCS 0, and with #define TRIAD_TRACK_ALLOCS 1 under ASan+UBSan+LSan!
-    const disabledCore = `#define TRIAD_TRACK_ALLOCS 0\n${coreBundle.code}`;
-    const trackedCore = `#define TRIAD_TRACK_ALLOCS 1\n${coreBundle.code}`;
-    const compilers = [process.env.CC || "cc", ...(hasClang() ? ["clang"] : [])];
-    for (let i = 0; i < compilers.length; i++) {
-      expect(
-        compileAndRunAsanC(dir, `slice30_untracked_${i}`, coreBundle.code, harness, compilers[i]!).trim(),
-      ).toBe("SLICE30_ASAN_OK");
-      expect(
-        compileAndRunAsanC(dir, `slice30_disabled_${i}`, disabledCore, harness, compilers[i]!).trim(),
-      ).toBe("SLICE30_ASAN_OK");
-      expect(
-        compileAndRunAsanC(dir, `slice30_tracked_${i}`, trackedCore, harness, compilers[i]!).trim(),
-      ).toBe("SLICE30_ASAN_OK");
+    if (HAS_ASAN) {
+      const disabledCore = `#define TRIAD_TRACK_ALLOCS 0\n${coreBundle.code}`;
+      const trackedCore = `#define TRIAD_TRACK_ALLOCS 1\n${coreBundle.code}`;
+      const compilers = [process.env.CC || "cc", ...(hasClang() ? ["clang"] : [])];
+      for (let i = 0; i < compilers.length; i++) {
+        expect(
+          compileAndRunAsanC(dir, `slice30_untracked_${i}`, coreBundle.code, harness, compilers[i]!).trim(),
+        ).toBe("SLICE30_ASAN_OK");
+        expect(
+          compileAndRunAsanC(dir, `slice30_disabled_${i}`, disabledCore, harness, compilers[i]!).trim(),
+        ).toBe("SLICE30_ASAN_OK");
+        expect(
+          compileAndRunAsanC(dir, `slice30_tracked_${i}`, trackedCore, harness, compilers[i]!).trim(),
+        ).toBe("SLICE30_ASAN_OK");
+      }
     }
 
     // Verify REAL CLI flag `-DTRIAD_TRACK_ALLOCS=0` (with `-Wundef -Wall -Wextra -Werror`) compiles cleanly
     // and actually disables leak-site recording in pure C, Node-API `.node`, and freestanding Wasm builds.
-    const nodeIncDir = join(process.execPath, "..", "..", "include", "node");
     const napiCPath = join(dir, "slice30_napi_off.c");
     const napiNodePath = join(dir, "slice30_napi_off.node");
     writeFileSync(napiCPath, emitNodeAddonC(ir));
-    execFileSync(
-      process.env.CC || "cc",
-      [
-        "-std=gnu11",
-        ...NAPI_SHARED_FLAGS,
-        `-I${nodeIncDir}`,
-        "-Wall",
-        "-Wextra",
-        "-Wundef",
-        "-Werror",
-        "-DTRIAD_TRACK_ALLOCS=0",
-        napiCPath,
-        "-o",
-        napiNodePath,
-        ...NAPI_LINK_LIBS,
-      ],
-      { stdio: "pipe" },
-    );
+    compileTestNodeAddon({
+      srcPath: napiCPath,
+      outPath: napiNodePath,
+      extraCflags: ["-Wundef", "-DTRIAD_TRACK_ALLOCS=0"],
+    });
     const cOff = loadNativeAddon(napiNodePath);
 
     const wBundle = emitWasmBundle(ir);

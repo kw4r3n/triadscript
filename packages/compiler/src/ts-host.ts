@@ -738,6 +738,21 @@ export function createTsSession(cwd?: string): TsHostSession {
     }
   };
 
+  const resetSessionApi = (): void => {
+    invalidateCurrentSnapshotHosts();
+    snap?.dispose();
+    snap = undefined;
+    api?.close();
+    api = undefined;
+    apiHasFs = false;
+    openedRealProjects.clear();
+    excludedFromRealProject.clear();
+    virtualByDir.clear();
+    virtualFiles.clear();
+    recentConfigs.length = 0;
+    corePathCache.clear();
+  };
+
   const invalidateFilesImpl = (filePaths: readonly string[]): void => {
     realpathCache.clear();
     nativeRealpathCache.clear();
@@ -787,18 +802,7 @@ export function createTsSession(cwd?: string): TsHostSession {
     }
 
     if (isWin && openedRealProjects.size > 0 && (createdFiles.length > 0 || deletedFiles.length > 0)) {
-      invalidateCurrentSnapshotHosts();
-      snap?.dispose();
-      snap = undefined;
-      api.close();
-      api = undefined;
-      apiHasFs = false;
-      openedRealProjects.clear();
-      excludedFromRealProject.clear();
-      virtualByDir.clear();
-      virtualFiles.clear();
-      recentConfigs.length = 0;
-      corePathCache.clear();
+      resetSessionApi();
       return;
     }
 
@@ -920,10 +924,11 @@ export function createTsSession(cwd?: string): TsHostSession {
 
       const assignedConfigByReal = new Map<string, string>();
       const matchedConfigs: string[] = [];
+      let canResetForWin = isWin;
 
       const openBatch = (
         batch: readonly { readonly absFile: string; readonly realFile: string }[],
-      ): void => {
+      ): boolean => {
         const candidateConfigByReal = new Map<string, string | undefined>();
         const neededRealConfigs = new Set<string>();
         for (const { realFile } of batch) {
@@ -970,6 +975,13 @@ export function createTsSession(cwd?: string): TsHostSession {
           }
         }
         if (newlyCreatedForRealProjects.size > 0) {
+          if (canResetForWin) {
+            canResetForWin = false;
+            resetSessionApi();
+            assignedConfigByReal.clear();
+            matchedConfigs.length = 0;
+            return true;
+          }
           api?.clearSourceFileCache();
           snapshotMs += applySnapshotUpdate({
             fileChanges: { created: [...newlyCreatedForRealProjects] },
@@ -1107,34 +1119,37 @@ export function createTsSession(cwd?: string): TsHostSession {
             else virtualByDir.set(dir, nextEntry);
           }
         }
+        return false;
       };
 
-      if (!absExplicit && normalized.length > 1) {
-        const unmatched: { readonly absFile: string; readonly realFile: string }[] = [];
-        for (const item of normalized) {
-          const reused = findReusableProjectConfig(item.realFile, matchedConfigs);
-          if (reused) {
-            assignedConfigByReal.set(item.realFile, reused);
-            matchedConfigs.push(reused);
-          } else {
-            unmatched.push(item);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (!absExplicit && normalized.length > 1) {
+          const unmatched: { readonly absFile: string; readonly realFile: string }[] = [];
+          for (const item of normalized) {
+            const reused = findReusableProjectConfig(item.realFile, matchedConfigs);
+            if (reused) {
+              assignedConfigByReal.set(item.realFile, reused);
+              matchedConfigs.push(reused);
+            } else {
+              unmatched.push(item);
+            }
           }
-        }
-        if (unmatched.length > 1) {
-          const primaryDir = dirname(unmatched[0]!.realFile);
-          const primaryGroup = unmatched.filter((u) => dirname(u.realFile) === primaryDir);
-          const secondaryGroup = unmatched.filter((u) => dirname(u.realFile) !== primaryDir);
-          if (secondaryGroup.length > 0) {
-            openBatch(primaryGroup);
-            openBatch(secondaryGroup);
-          } else {
-            openBatch(unmatched);
+          if (unmatched.length > 1) {
+            const primaryDir = dirname(unmatched[0]!.realFile);
+            const primaryGroup = unmatched.filter((u) => dirname(u.realFile) === primaryDir);
+            const secondaryGroup = unmatched.filter((u) => dirname(u.realFile) !== primaryDir);
+            if (secondaryGroup.length > 0) {
+              if (openBatch(primaryGroup) || openBatch(secondaryGroup)) continue;
+            } else {
+              if (openBatch(unmatched)) continue;
+            }
+          } else if (unmatched.length === 1 || !snap) {
+            if (openBatch(unmatched)) continue;
           }
-        } else if (unmatched.length === 1 || !snap) {
-          openBatch(unmatched);
+        } else {
+          if (openBatch(normalized)) continue;
         }
-      } else {
-        openBatch(normalized);
+        break;
       }
 
       for (const cfgPath of matchedConfigs) {

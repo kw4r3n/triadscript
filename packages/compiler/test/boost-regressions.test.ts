@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, expect, test } from "vitest";
 import {
@@ -22,7 +22,7 @@ import {
   queryFiles,
   runTestFile,
 } from "../src/index.ts";
-import { REPO_ROOT, createTempDirFactory, runCli, writeStrictConfig } from "./helpers.ts";
+import { REPO_ROOT, createTempDirFactory, runCli, safeRmSync, writeStrictConfig } from "./helpers.ts";
 
 const CORE_ENTRY = resolve(REPO_ROOT, "packages/core/src/index.ts");
 const makeTempDir = createTempDirFactory("triad-boost-reg-");
@@ -408,7 +408,7 @@ test("do-while invariant C+Wasm parity", (t: Test) => {
 
     // 2. Symlink to realDir does not open duplicate project; same snapshot reuses TsProjectHost instance & startupMs=0 on follow-up
     const symDir = join(dir, "sym");
-    symlinkSync(realDir, symDir);
+    symlinkSync(realDir, symDir, process.platform === "win32" ? "junction" : undefined);
     const symFileA = join(symDir, "a.ts");
 
     const session = createTsSession(realDir);
@@ -673,7 +673,7 @@ test("nested managed calls with default type args", (t: Test) => {
     const realSub = join(lifeDir, "real-sub");
     mkdirSync(realSub);
     const symSub = join(lifeDir, "sym-sub");
-    symlinkSync(realSub, symSub);
+    symlinkSync(realSub, symSub, process.platform === "win32" ? "junction" : undefined);
     const deepDir = join(realSub, "deep");
     mkdirSync(deepDir);
     const deepFile = join(deepDir, "x.ts");
@@ -706,7 +706,7 @@ test("nested managed calls with default type args", (t: Test) => {
       expect(o4.hostsByFile.get(deepFile)!.getSemanticDiagnostics(deepFile).diags).toEqual([]);
 
       // Delete entire nested dir under symlink & invalidate via symlink path:
-      rmSync(deepDir, { recursive: true, force: true });
+      safeRmSync(deepDir);
       sess.invalidateFiles([cfg, symDeepFile]);
       const sibling = join(realSub, "sibling.ts");
       writeFileSync(sibling, "export const z: number = 3;\n");
