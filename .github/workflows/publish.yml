@@ -79,6 +79,8 @@ jobs:
           pnpm run typecheck
           pnpm run typecheck:sample
           pnpm run typecheck:gzlog
+          pnpm run typecheck:synth-pad
+          pnpm run typecheck:web-synth
 
       - name: Run pre-publish verification tests
         run: pnpm test

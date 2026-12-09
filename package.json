@@ -11,6 +11,8 @@
     "typecheck": "tsc --noEmit",
     "typecheck:sample": "tsc -p packages/compiler/test/fixtures/sample/tsconfig.json --noEmit",
     "typecheck:gzlog": "tsc -p examples/gzlog/tsconfig.json --noEmit",
+    "typecheck:synth-pad": "tsc -p examples/synth-pad/tsconfig.json --noEmit",
+    "typecheck:web-synth": "tsc -p examples/web-synth/tsconfig.json --noEmit",
     "triad": "node packages/compiler/src/cli.ts",
     "test": "vitest run --exclude '**/.triad-cache/**'",
     "bench:workloads": "node bench/workloads/run.ts"

@@ -99,6 +99,8 @@ jobs:
           pnpm run typecheck
           pnpm run typecheck:sample
           pnpm run typecheck:gzlog
+          pnpm run typecheck:synth-pad
+          pnpm run typecheck:web-synth
 
       - name: Run full test suite
         run: pnpm test
@@ -131,6 +133,8 @@ jobs:
           pnpm run typecheck
           pnpm run typecheck:sample
           pnpm run typecheck:gzlog
+          pnpm run typecheck:synth-pad
+          pnpm run typecheck:web-synth
 
       - name: Run full test suite
         run: pnpm test
@@ -187,18 +191,15 @@ jobs:
           pnpm run typecheck
           pnpm run typecheck:sample
           pnpm run typecheck:gzlog
+          pnpm run typecheck:synth-pad
+          pnpm run typecheck:web-synth
 
       - name: Run Windows test suite (exclude POSIX/ASan-only tests)
         run: >-
           pnpm exec vitest run
           --exclude '**/.triad-cache/**'
           --exclude 'packages/compiler/test/emit-c-asan.test.ts'
-          --exclude 'packages/compiler/test/stage3-0.test.ts'
           --exclude 'packages/compiler/test/stage3-b.test.ts'
-          --exclude 'packages/compiler/test/stage3-c.test.ts'
           --exclude 'packages/compiler/test/stage3-d.test.ts'
           --exclude 'packages/compiler/test/stage3-regressions.test.ts'
-          --exclude 'packages/compiler/test/audit-regressions.test.ts'
-          --exclude 'packages/compiler/test/boost-regressions.test.ts'
-          --exclude 'packages/compiler/test/review-runtime-build.test.ts'
           --exclude 'packages/compiler/test/review-strict-ir.test.ts'

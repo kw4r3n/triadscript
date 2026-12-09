@@ -831,7 +831,7 @@ export function run(x: i32): i32 {
 `,
       "utf8",
     );
-    symlinkSync(realWs, linkWs);
+    symlinkSync(realWs, linkWs, process.platform === "win32" ? "junction" : undefined);
     const linkOut = join(dir, "sym-dist");
     const symRes = await buildProject({
       entryFile: join(linkWs, "main.ts"),
@@ -1108,7 +1108,7 @@ export default function <T>(x: T): T {
     writeFileSync(hdrFile, "#pragma once\n#define R2_VAL 10\nstatic inline int r2_add(int x) { return x + R2_VAL; }\n", "utf8");
     writeFileSync(
       join(pcDir, "r2pkg.pc"),
-      `Name: r2pkg\nDescription: r2 test pkg\nVersion: 1.0.0\nCflags: -I${incDir}\nLibs:\n`,
+      `Name: r2pkg\nDescription: r2 test pkg\nVersion: 1.0.0\nCflags: -I${incDir.replace(/\\/g, "/")}\nLibs:\n`,
       "utf8",
     );
     writeFileSync(
@@ -2241,7 +2241,7 @@ export async function runHost(spawn: Spawn): Promise<number> {
       "utf8",
     );
 
-    symlinkSync(storeOuter, join(rootScope, "triad-outer-test"));
+    symlinkSync(storeOuter, join(rootScope, "triad-outer-test"), process.platform === "win32" ? "junction" : undefined);
 
     writeFileSync(
       join(dir, "tsconfig.json"),

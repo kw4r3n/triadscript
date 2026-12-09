@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
@@ -21,7 +21,7 @@ import {
   RECLAIM_RING_TOKEN_SYMBOL,
   UNPACK_HANDLE_SYMBOL,
 } from "../src/index.ts";
-import { TEST_ASAN_OPTIONS } from "./helpers.ts";
+import { HAS_ASAN, TEST_ASAN_OPTIONS, safeRmSync } from "./helpers.ts";
 
 describe("Stage 3C: Ring<T>, Send (E2010/E2011), OwnedStruct destructuring, Spawn/Port, FakeSpawn, async Wasm", () => {
   test("1. Ring<T> ops, T014 bounds, and full-consuming OwnedStruct destructuring across strict/rt/managed (--backend=both)", async () => {
@@ -193,7 +193,7 @@ test("managed Ring & consuming OwnedStruct destructuring + T008 on consumed pare
         expect(r.ok, `${r.name}: ${r.failure}`).toBe(true);
       }
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      safeRmSync(dir);
     }
   }, 30_000);
 
@@ -310,7 +310,7 @@ test("2-worker SPSC stress (cap=16, N=600)", async (t: Test) => {
       expect(mpRes.results).toHaveLength(1);
       expect(mpRes.results[0]!.ok, mpRes.results[0]!.failure).toBe(true);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      safeRmSync(dir);
     }
   }, 60_000);
 
@@ -566,7 +566,7 @@ test("unread RingTx in closed Port is reclaimed with 0 leaks", async (t: Test) =
         expect(r.ok, `${r.name}: ${r.failure}`).toBe(true);
       }
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      safeRmSync(dir);
     }
   }, 60_000);
 
@@ -691,7 +691,7 @@ test("FakeSpawn deterministic Vec move (T008) + 2-party & 3-party deadlock (T006
       expect(res.results[1]!.trap?.code).toBe("T006");
       expect(res.results[2]!.ok, res.results[2]!.failure).toBe(true);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      safeRmSync(dir);
     }
   }, 60_000);
 
@@ -853,7 +853,7 @@ function okWorkerNonSend4(_p: Port<i32, i32>, _cb: () => number): void { void _p
       expect(explainCode("E2011")?.title).toBeTruthy();
       expect(explainCode("E2013")?.title).toBeTruthy();
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      safeRmSync(dir);
     }
   }, 30_000);
 
@@ -936,8 +936,9 @@ export function popVal(rx: Mut<RingRx<i32>>): i32 | undefined {
       expect(instA[LIVE_MANAGED_HANDLES_SYMBOL]()).toBe(0);
 
       // Part B: Pure C11 TriadRing cross-pthread stress under ASan + UBSan + LSan
-      const cBundle = emitCCoreBundle(ir);
-      const mainC = `${cBundle.code}
+      if (HAS_ASAN) {
+        const cBundle = emitCCoreBundle(ir);
+        const mainC = `${cBundle.code}
 #include <assert.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -993,35 +994,36 @@ int main(void) {
   return 0;
 }
 `;
-      const cPath = join(dir, "ring_asan.c");
-      const binPath = join(dir, "ring_asan");
-      writeFileSync(cPath, mainC, "utf8");
-      execFileSync(
-        process.env.CC || "cc",
-        [
-          "-std=gnu11",
-          "-O1",
-          "-g",
-          "-pthread",
-          "-fsanitize=address,undefined",
-          "-fno-omit-frame-pointer",
-          cPath,
-          "-o",
-          binPath,
-          "-lm",
-        ],
-        { stdio: "pipe" },
-      );
-      execFileSync(binPath, [], {
-        stdio: "pipe",
-        env: {
-          ...process.env,
-          ASAN_OPTIONS: TEST_ASAN_OPTIONS,
-          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1",
-        },
-      });
+        const cPath = join(dir, "ring_asan.c");
+        const binPath = join(dir, "ring_asan");
+        writeFileSync(cPath, mainC, "utf8");
+        execFileSync(
+          process.env.CC || "cc",
+          [
+            "-std=gnu11",
+            "-O1",
+            "-g",
+            "-pthread",
+            "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer",
+            cPath,
+            "-o",
+            binPath,
+            "-lm",
+          ],
+          { stdio: "pipe" },
+        );
+        execFileSync(binPath, [], {
+          stdio: "pipe",
+          env: {
+            ...process.env,
+            ASAN_OPTIONS: TEST_ASAN_OPTIONS,
+            UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1",
+          },
+        });
+      }
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      safeRmSync(dir);
     }
   }, 30_000);
 });
