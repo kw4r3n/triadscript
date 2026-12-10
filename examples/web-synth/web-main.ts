@@ -112,29 +112,32 @@ async function startSynthResult(
   const initialPreset = presetRes.value;
 
   const audio = createWebAudio(host, opts?.webAudio);
+  const devRes = await audio.openDevice({ sampleRate: initialPreset.sampleRate, channels: 1 });
+  if (devRes.kind === "err") {
+    return Result.err({ kind: "audio", preset: initialPreset, error: devRes.error });
+  }
+  const device = devRes.value;
+
   const { tx, state } = createSynthBundle(
     host.alloc,
     waveformToCode(initialPreset.waveform),
     f64(initialPreset.freqHz),
     f64(initialPreset.gain),
-    f64(initialPreset.sampleRate),
+    f64(device.sampleRate),
   );
 
-  const openRes = await audio.openOutput(
-    { sampleRate: initialPreset.sampleRate, channels: 1 },
-    synthKernel,
-    state,
-  );
+  const openRes = await device.openStream(synthKernel, state);
   if (openRes.kind === "err") {
     state.dispose();
     tx.dispose();
+    await device.close();
     return Result.err({ kind: "audio", preset: initialPreset, error: openRes.error });
   }
 
   const stream = openRes.value;
   const startRes = await stream.start();
   if (startRes.kind === "err") {
-    await stream.close();
+    await device.close();
     tx.dispose();
     return Result.err({ kind: "audio", preset: initialPreset, error: startRes.error });
   }
@@ -187,7 +190,7 @@ async function startSynthResult(
       }
       stopped = true;
       bridge.close();
-      await stream.close();
+      await device.close();
     },
   });
 }

@@ -1,5 +1,7 @@
 // Shared AST classification, span/position, directive, and destructuring helpers for overlay and query.
 import { basename } from "node:path";
+import { isTriadTsFile } from "./specifier-utils.ts";
+export { isTriadTsFile };
 import {
   extractTypeAliasOrInterfaces,
   resolveTypeRefTargetSymbol,
@@ -15,12 +17,6 @@ import {
   type TsSymbol,
   type ts,
 } from "./ts-host.ts";
-
-export function isTriadTsFile(filePath: string): boolean {
-  const base = basename(filePath);
-  const lower = base.toLowerCase();
-  return base.length > 3 && base.endsWith(".ts") && !lower.endsWith(".d.ts");
-}
 
 export function isCDeclFile(filePath: string): boolean {
   const lower = basename(filePath).toLowerCase();

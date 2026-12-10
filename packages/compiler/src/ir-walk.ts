@@ -129,6 +129,11 @@ export function forEachIrExprChild(e: IrExpr, visit: (child: IrExpr) => void): v
     case "call":
       for (const a of e.args) visit(a.expr);
       return;
+    default: {
+      const _exhaustive: never = e;
+      void _exhaustive;
+      return;
+    }
   }
 }
 
@@ -245,6 +250,11 @@ export function forEachIrStmtChild(
     case "return":
       if (s.value) visitExpr(s.value);
       return;
+    default: {
+      const _exhaustive: never = s;
+      void _exhaustive;
+      return;
+    }
   }
 }
 
@@ -394,6 +404,8 @@ export function mapIrExpr(
     case "cfn":
     case "ptrNull":
     case "ptrSizeOf":
+    case "bytesLit":
+    case "ptrCstr":
     case "resourceBorrow":
     case "resourceGet":
     case "resourceTake":
@@ -558,6 +570,11 @@ export function mapIrExpr(
         return expr === a.expr ? a : { ...a, expr };
       });
       if (args !== e.args) next = { ...e, args };
+      break;
+    }
+    default: {
+      const _exhaustive: never = e;
+      void _exhaustive;
       break;
     }
   }
@@ -754,6 +771,11 @@ export function mapIrStmt(
         const value = me(s.value, `${path}.v`);
         if (value !== s.value) next = { ...s, value };
       }
+      break;
+    }
+    default: {
+      const _exhaustive: never = s;
+      void _exhaustive;
       break;
     }
   }

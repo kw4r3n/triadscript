@@ -10,11 +10,15 @@ import {
 } from "@kw4r3n/triad-core";
 import { assertValidJsHost, errorToIoError, type IoError } from "@kw4r3n/triad-std";
 import {
+  createManagedAudioDevice,
   normalizeAudioConfig,
+  openOutputWithDevice,
+  wrapOutputStream,
   type Audio,
   type AudioConfig,
   type AudioDevice,
   type AudioStream,
+  type ManagedAudioDevice,
 } from "./index.ts";
 
 /** Options for creating a Web Audio backend via `createWebAudio`. */
@@ -85,7 +89,7 @@ export function createWebAudio(
   const openWebDevice = async (
     config: AudioConfig,
     caller: string,
-  ): Promise<Result<AudioDevice, IoError>> => {
+  ): Promise<Result<ManagedAudioDevice, IoError>> => {
     if (!workletHost || typeof workletHost.createWorkletNode !== "function") {
       return Result.err({
         code: "ENOTSUP",
@@ -140,188 +144,132 @@ export function createWebAudio(
       typeof ctxRate === "number" && Number.isFinite(ctxRate) && ctxRate > 0 ? ctxRate : sampleRate;
     const offline = isOfflineContext(ctx);
 
-    let deviceClosed = false;
-    let deviceClosePromise: Promise<void> | undefined;
-    let activeStreamClose: (() => Promise<void>) | undefined;
-    let openingStream = false;
-
-    const closeDevice = (): Promise<void> => {
-      if (deviceClosePromise !== undefined) return deviceClosePromise;
-      deviceClosed = true;
-      deviceClosePromise = (async () => {
-        let pendingTrap: unknown;
-        if (activeStreamClose !== undefined) {
-          const closeStream = activeStreamClose;
-          activeStreamClose = undefined;
-          try {
-            await closeStream();
-          } catch (e) {
-            pendingTrap = e;
-          }
-        }
-        try {
-          await closeOwnedContext();
-        } catch (e) {
-          if (pendingTrap === undefined || isTrap(e)) {
-            pendingTrap = e;
-          }
-        }
-        if (pendingTrap !== undefined) {
-          throw pendingTrap;
-        }
-      })();
-      return deviceClosePromise;
-    };
-
-    const device: AudioDevice = {
+    const device = createManagedAudioDevice({
       sampleRate: actualSampleRate,
       channels,
       ...(bufferFrames !== undefined ? { bufferFrames } : {}),
-
+      closeDevice: closeOwnedContext,
       async openStream<S>(
         kernel: RtAudioKernel<S>,
         initialState: S,
+        onStreamClose: () => void,
+        isDeviceClosed: () => boolean,
       ): Promise<Result<AudioStream, IoError>> {
-        if (deviceClosed) {
-          return Result.err({
-            code: "EINVAL",
-            message: "AudioDevice.openStream: device is closed",
-          });
-        }
-        if (openingStream || activeStreamClose !== undefined) {
-          return Result.err({
-            code: "EBUSY",
-            message: "AudioDevice.openStream: device already has an active stream; close it first",
-          });
-        }
-
         const workletOpts: RtAudioWorkletOptions = {
           numberOfInputs: 0,
           numberOfOutputs: 1,
           outputChannelCount: [channels],
         };
 
-        openingStream = true;
-        try {
-          const nodeRes = await js.tryAsync(
-            async () => await workletHost.createWorkletNode(ctx, kernel, initialState, workletOpts),
-          );
-          if (nodeRes.kind === "err") {
-            return Result.err(errorToIoError(nodeRes.error));
-          }
+        const nodeRes = await js.tryAsync(
+          async () => await workletHost.createWorkletNode(ctx, kernel, initialState, workletOpts),
+        );
+        if (nodeRes.kind === "err") {
+          return Result.err(errorToIoError(nodeRes.error));
+        }
 
-          const node = nodeRes.value;
+        const node = nodeRes.value;
 
-          const teardownNode = (shouldDisconnect: boolean): void => {
-            let pendingTrap: unknown;
-            if (shouldDisconnect) {
-              try {
-                js.try(() => {
-                  if (typeof node.disconnect === "function") {
-                    node.disconnect();
-                  }
-                });
-              } catch (e) {
-                if (pendingTrap === undefined) pendingTrap = e;
-              }
-            }
+        const teardownNode = (shouldDisconnect: boolean): void => {
+          let pendingTrap: unknown;
+          if (shouldDisconnect) {
             try {
               js.try(() => {
-                closeWorkletNodeHandle(workletHost, node);
+                if (typeof node.disconnect === "function") {
+                  node.disconnect();
+                }
               });
             } catch (e) {
               if (pendingTrap === undefined) pendingTrap = e;
             }
-            if (pendingTrap !== undefined) {
-              throw pendingTrap;
-            }
-          };
-
-          if (deviceClosed) {
-            teardownNode(false);
-            return Result.err({
-              code: "EINVAL",
-              message: "AudioDevice.openStream: device is closed",
+          }
+          try {
+            js.try(() => {
+              closeWorkletNodeHandle(workletHost, node);
             });
+          } catch (e) {
+            if (pendingTrap === undefined) pendingTrap = e;
           }
-
-          if (connectDestination) {
-            let connRes: Result<unknown, JsError>;
-            try {
-              connRes = js.try(() => node.connect(ctx.destination));
-            } catch (e) {
-              teardownNode(false);
-              throw e;
-            }
-            if (connRes.kind === "err") {
-              teardownNode(false);
-              return Result.err(errorToIoError(connRes.error));
-            }
+          if (pendingTrap !== undefined) {
+            throw pendingTrap;
           }
+        };
 
-          let closed = false;
-          let closePromise: Promise<void> | undefined;
-
-          const close = (): Promise<void> => {
-            if (closePromise !== undefined) return closePromise;
-            closed = true;
-            if (activeStreamClose === close) activeStreamClose = undefined;
-            closePromise = (async () => {
-              teardownNode(true);
-            })();
-            return closePromise;
-          };
-
-          activeStreamClose = close;
-
-          return Result.ok({
-            sampleRate: actualSampleRate,
-            channels,
-            async start(): Promise<Result<void, IoError>> {
-              if (closed) {
-                return Result.err({ code: "EINVAL", message: "AudioStream.start: stream is closed" });
-              }
-              if (offline) {
-                return Result.ok(undefined);
-              }
-              const res = await js.tryAsync(async () => {
-                const resumeFn = ctx.resume;
-                if (typeof resumeFn === "function") {
-                  await resumeFn.call(ctx);
-                }
-              });
-              return res.kind === "err" ? Result.err(errorToIoError(res.error)) : Result.ok(undefined);
-            },
-            async stop(): Promise<Result<void, IoError>> {
-              if (closed) {
-                return Result.err({ code: "EINVAL", message: "AudioStream.stop: stream is closed" });
-              }
-              if (!ownsContext || offline) {
-                return Result.ok(undefined);
-              }
-              const res = await js.tryAsync(async () => {
-                const suspendFn = ctx.suspend;
-                if (typeof suspendFn === "function") {
-                  await suspendFn.call(ctx);
-                }
-              });
-              return res.kind === "err" ? Result.err(errorToIoError(res.error)) : Result.ok(undefined);
-            },
-            close,
-            async [Symbol.asyncDispose](): Promise<void> {
-              await close();
-            },
+        if (isDeviceClosed()) {
+          teardownNode(false);
+          return Result.err({
+            code: "EINVAL",
+            message: "AudioDevice.openStream: device is closed",
           });
-        } finally {
-          openingStream = false;
         }
-      },
 
-      close: closeDevice,
-      async [Symbol.asyncDispose](): Promise<void> {
-        await closeDevice();
+        if (connectDestination) {
+          let connRes: Result<unknown, JsError>;
+          try {
+            connRes = js.try(() => node.connect(ctx.destination));
+          } catch (e) {
+            teardownNode(false);
+            throw e;
+          }
+          if (connRes.kind === "err") {
+            teardownNode(false);
+            return Result.err(errorToIoError(connRes.error));
+          }
+        }
+
+        let closed = false;
+        let closePromise: Promise<void> | undefined;
+
+        const close = (): Promise<void> => {
+          if (closePromise !== undefined) return closePromise;
+          closed = true;
+          onStreamClose();
+          closePromise = (async () => {
+            teardownNode(true);
+          })();
+          return closePromise;
+        };
+
+        return Result.ok({
+          sampleRate: actualSampleRate,
+          channels,
+          async start(): Promise<Result<void, IoError>> {
+            if (closed) {
+              return Result.err({ code: "EINVAL", message: "AudioStream.start: stream is closed" });
+            }
+            if (offline) {
+              return Result.ok(undefined);
+            }
+            const res = await js.tryAsync(async () => {
+              const resumeFn = ctx.resume;
+              if (typeof resumeFn === "function") {
+                await resumeFn.call(ctx);
+              }
+            });
+            return res.kind === "err" ? Result.err(errorToIoError(res.error)) : Result.ok(undefined);
+          },
+          async stop(): Promise<Result<void, IoError>> {
+            if (closed) {
+              return Result.err({ code: "EINVAL", message: "AudioStream.stop: stream is closed" });
+            }
+            if (!ownsContext || offline) {
+              return Result.ok(undefined);
+            }
+            const res = await js.tryAsync(async () => {
+              const suspendFn = ctx.suspend;
+              if (typeof suspendFn === "function") {
+                await suspendFn.call(ctx);
+              }
+            });
+            return res.kind === "err" ? Result.err(errorToIoError(res.error)) : Result.ok(undefined);
+          },
+          close,
+          async [Symbol.asyncDispose](): Promise<void> {
+            await close();
+          },
+        });
       },
-    };
+    });
 
     return Result.ok(device);
   };
@@ -340,36 +288,7 @@ export function createWebAudio(
       initialState: S,
     ): Promise<Result<AudioStream, IoError>> {
       const devRes = await openWebDevice(config, "Audio.openOutput");
-      if (devRes.kind === "err") return devRes;
-      const device = devRes.value;
-
-      let streamRes: Result<AudioStream, IoError>;
-      try {
-        streamRes = await device.openStream(kernel, initialState);
-      } catch (e) {
-        await device.close();
-        throw e;
-      }
-      if (streamRes.kind === "err") {
-        await device.close();
-        return streamRes;
-      }
-
-      const inner = streamRes.value;
-      const close = async (): Promise<void> => {
-        await device.close();
-      };
-
-      return Result.ok({
-        sampleRate: inner.sampleRate,
-        channels: inner.channels,
-        start: () => inner.start(),
-        stop: () => inner.stop(),
-        close,
-        async [Symbol.asyncDispose](): Promise<void> {
-          await close();
-        },
-      });
+      return await openOutputWithDevice(devRes, kernel, initialState, wrapOutputStream);
     },
   };
 }

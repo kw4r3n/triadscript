@@ -144,45 +144,37 @@ export async function runSynthPad(
   let pointerActive = false;
 
   using rgba = allocRgbaBuffer(caps.alloc, usize(bufW * bufH * 4));
+  const openDeviceRes = await caps.audio.openDevice({ sampleRate: requestedRate, channels: 1 });
+  if (openDeviceRes.kind === "err") {
+    return openDeviceRes;
+  }
+  const device = openDeviceRes.value;
+  let closeAudioOnExit = true;
+  await using _audioGuard = {
+    [Symbol.asyncDispose]: async (): Promise<void> => {
+      if (closeAudioOnExit) {
+        await device.close();
+      }
+    },
+  };
+
+  const sampleRate = device.sampleRate;
   const { tx, state } = createSynthPadBundle(
     caps.alloc,
     waveformToCode(waveform),
     f64(freqHz),
     f64(gain),
-    f64(requestedRate),
+    f64(sampleRate),
     muted,
   );
   using _tx = tx;
 
-  const openAudio = await caps.audio.openOutput(
-    { sampleRate: requestedRate, channels: 1 },
-    synthPadKernel,
-    state,
-  );
-  if (openAudio.kind === "err") {
+  const openStreamRes = await device.openStream(synthPadKernel, state);
+  if (openStreamRes.kind === "err") {
     state.dispose();
-    return openAudio;
+    return openStreamRes;
   }
-  const stream = openAudio.value;
-  let closeStreamOnExit = true;
-  await using _streamGuard = {
-    [Symbol.asyncDispose]: async (): Promise<void> => {
-      if (closeStreamOnExit) {
-        await stream.close();
-      }
-    },
-  };
-
-  const sampleRate = stream.sampleRate;
-  if (sampleRate !== requestedRate) {
-    _tx.push({
-      op: "tone",
-      waveform: waveformToCode(waveform),
-      freqHz: f64(freqHz),
-      gain: f64(gain),
-      sampleRate: f64(sampleRate),
-    });
-  }
+  const stream = openStreamRes.value;
 
   const startRes = await stream.start();
   if (startRes.kind === "err") {
@@ -301,7 +293,7 @@ export async function runSynthPad(
   }
 
   if (keepOpen && !closedByUser) {
-    closeStreamOnExit = false;
+    closeAudioOnExit = false;
     closeSurfaceOnExit = false;
   }
 

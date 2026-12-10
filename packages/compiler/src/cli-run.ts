@@ -1,33 +1,23 @@
 // TriadScript CLI `run` cache keying, validation, and subprocess execution helpers.
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { basename, dirname, extname, join, resolve } from "node:path";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { dirname, extname, join, resolve } from "node:path";
 import { fingerprintCFfiSpecs, safeRealpath, type CFfiSpecFingerprintInput } from "./build-cache.ts";
 import type { BuildBackend } from "./build-node.ts";
 import { readCompilerVersion } from "./cli-init-preview.ts";
+import {
+  findNearestTsconfigPath,
+  isExistingRegularFile,
+  isTriadTsFile,
+  parseCSpec,
+  resolveLocalSpecifierWith,
+} from "./specifier-utils.ts";
+export { isTriadTsFile };
 
 const RUN_CACHE_VERSION = "triad-run-v4";
 export const RUN_CACHE_MANIFEST = ".triad-run-cache.json";
 export const NATIVE_APP_BIN_NAME = process.platform === "win32" ? "app.exe" : "app";
-
-export function isTriadTsFile(filePath: string): boolean {
-  const base = basename(filePath);
-  const lower = base.toLowerCase();
-  return base.length > 3 && base.endsWith(".ts") && !lower.endsWith(".d.ts");
-}
-
-function isInsideNodeModules(p: string): boolean {
-  return /(?:^|[\\/])node_modules(?:[\\/]|$)/.test(p);
-}
-
-function isExistingFile(p: string): boolean {
-  try {
-    return existsSync(p) && statSync(p).isFile();
-  } catch {
-    return false;
-  }
-}
 
 const JS_TS_SCAN_EXTS = new Set([".ts", ".mts", ".cts", ".js", ".mjs", ".cjs"]);
 
@@ -35,82 +25,6 @@ const MODULE_SPEC_RE =
   /(?:^|[^\w$])(?:(?:import|export)\b[^"'`;=]*?\bfrom\s*|import\s+)["']([^"'`]+)["']|\bimport\s*\(\s*["']([^"'`]+)["']\s*\)/g;
 const REF_PATH_RE = /\/\/\/\s*<reference\s+path=["']([^"']+)["']\s*\/>/g;
 const C_DECL_MOD_RE = /\bdeclare\s+module\s+["'](c:[^"'\s]+)["']/g;
-const C_SPEC_RE = /^c:([^:]+):(.+)$/;
-
-function parseRunCSpec(spec: string, localDir?: string): CFfiSpecFingerprintInput | undefined {
-  const m = C_SPEC_RE.exec(spec);
-  if (!m) return undefined;
-  const pkg = m[1]!;
-  const afterPkg = m[2]!;
-  if (pkg !== "local") {
-    return { kind: "pkg", pkg, header: afterPkg };
-  }
-  const parts = afterPkg.split(":");
-  if (parts.length < 1 || parts.length > 3 || !parts[0]) return undefined;
-  const header = parts[0];
-  const source = parts[1] !== undefined && parts[1].length > 0 ? parts[1] : undefined;
-  const rawPkgs = parts[2];
-  if (parts.length === 3 && (!rawPkgs || rawPkgs.length === 0)) return undefined;
-  const pkgs = rawPkgs !== undefined ? rawPkgs.split(",") : [];
-  return {
-    kind: "local",
-    pkg: "local",
-    header,
-    ...(source !== undefined ? { source } : {}),
-    ...(pkgs.length > 0 ? { pkgs } : {}),
-    ...(localDir !== undefined ? { localDir } : {}),
-  };
-}
-
-function findNearestTsconfigPath(startDir: string, rp: (p: string) => string): string | undefined {
-  let cur = rp(startDir);
-  while (true) {
-    if (isInsideNodeModules(cur)) return undefined;
-    const cand = join(cur, "tsconfig.json");
-    if (isExistingFile(cand)) return rp(cand);
-    const parent = dirname(cur);
-    if (parent === cur) return undefined;
-    cur = parent;
-  }
-}
-
-function resolveLocalRunSpecifier(
-  spec: string,
-  fromFile: string,
-  rp: (p: string) => string,
-): { readonly path: string; readonly isLocalTs: boolean } | undefined {
-  const isBareDirRef = spec === "." || spec === "..";
-  if (!isBareDirRef && !spec.startsWith("./") && !spec.startsWith("../")) return undefined;
-  const base = resolve(dirname(fromFile), spec);
-  if (!isBareDirRef && isExistingFile(base)) {
-    const real = rp(base);
-    return { path: real, isLocalTs: isTriadTsFile(real) };
-  }
-  if (spec.endsWith(".js") || spec.endsWith(".mjs")) {
-    const tsCand = base.slice(0, -extname(base).length) + ".ts";
-    if (isExistingFile(tsCand)) {
-      return { path: rp(tsCand), isLocalTs: true };
-    }
-  }
-  const tsCands = isBareDirRef ? [join(base, "index.ts")] : [`${base}.ts`, join(base, "index.ts")];
-  for (const cand of tsCands) {
-    if (isExistingFile(cand)) return { path: rp(cand), isLocalTs: true };
-  }
-  const otherCands = isBareDirRef
-    ? [join(base, "index.mjs"), join(base, "index.js"), join(base, "index.cjs")]
-    : [
-        `${base}.mjs`,
-        `${base}.js`,
-        `${base}.cjs`,
-        join(base, "index.mjs"),
-        join(base, "index.js"),
-        join(base, "index.cjs"),
-      ];
-  for (const cand of otherCands) {
-    if (isExistingFile(cand)) return { path: rp(cand), isLocalTs: false };
-  }
-  return undefined;
-}
 
 export async function computeRunCacheKey(params: {
   readonly absEntry: string;
@@ -144,7 +58,7 @@ export async function computeRunCacheKey(params: {
   const queue: { readonly realPath: string; readonly scanCDecls: boolean }[] = [];
 
   const addCSpec = (spec: string, localDir?: string): void => {
-    const parsed = parseRunCSpec(spec, localDir);
+    const parsed = parseCSpec(spec, localDir);
     if (!parsed) return;
     const prev = cSpecMap.get(spec);
     if (!prev || (localDir !== undefined && prev.localDir === undefined)) {
@@ -159,7 +73,7 @@ export async function computeRunCacheKey(params: {
       for (const ent of readdirSync(dir)) {
         if (!ent.toLowerCase().endsWith(".c.d.ts")) continue;
         const full = join(dir, ent);
-        if (isExistingFile(full)) addFile(full, false, false);
+        if (isExistingRegularFile(full)) addFile(full, false, false);
       }
     } catch {
       // ignore dir scan errors
@@ -197,14 +111,14 @@ export async function computeRunCacheKey(params: {
       ext === ".mjs" ? ".d.mts" : ext === ".cjs" ? ".d.cts" : ext === ".js" ? ".d.ts" : undefined;
     if (!dtsExt) return;
     const dtsCand = jsRealPath.slice(0, -ext.length) + dtsExt;
-    if (isExistingFile(dtsCand)) addFile(dtsCand, true, false);
+    if (isExistingRegularFile(dtsCand)) addFile(dtsCand, true, false);
   };
 
   const entryReal = rp(absEntry);
   const rootDir = dirname(entryReal);
   addFile(entryReal, true, true);
 
-  const nearestTsconfig = findNearestTsconfigPath(rootDir, rp);
+  const nearestTsconfig = findNearestTsconfigPath(rootDir, isExistingRegularFile, rp);
   if (nearestTsconfig) {
     scanDirCDecls(dirname(nearestTsconfig));
     let cfgPath: string | undefined = nearestTsconfig;
@@ -220,7 +134,7 @@ export async function computeRunCacheKey(params: {
         if (typeof parsed.extends === "string" && parsed.extends.startsWith(".")) {
           const extCand = resolve(dirname(cfgPath), parsed.extends);
           for (const p of [extCand, `${extCand}.json`]) {
-            if (isExistingFile(p)) {
+            if (isExistingRegularFile(p)) {
               nextCfg = rp(p);
               break;
             }
@@ -258,10 +172,15 @@ export async function computeRunCacheKey(params: {
       const spec = m[1] ?? m[2];
       if (!spec) continue;
       if (spec === "." || spec === ".." || spec.startsWith("./") || spec.startsWith("../")) {
-        const local = resolveLocalRunSpecifier(spec, item.realPath, rp);
+        const local = resolveLocalSpecifierWith(spec, item.realPath, {
+          realpath: rp,
+          allowDtsAsOther: true,
+          includeCjs: true,
+        });
         if (!local) continue;
-        addFile(local.path, true, item.scanCDecls && local.isLocalTs);
-        if (!local.isLocalTs) addSiblingDecl(local.path);
+        const isLocalTs = local.kind === "local-ts";
+        addFile(local.path, true, item.scanCDecls && isLocalTs);
+        if (!isLocalTs) addSiblingDecl(local.path);
       } else if (spec.startsWith("@kw4r3n/triad-")) {
         const cacheSpecKey = `${curDir}\0${spec}`;
         if (resolvedTriadSpecs.has(cacheSpecKey)) continue;
@@ -280,7 +199,7 @@ export async function computeRunCacheKey(params: {
       const refPath = rm[1];
       if (!refPath) continue;
       const resolvedRef = resolve(curDir, refPath);
-      if (isExistingFile(resolvedRef)) {
+      if (isExistingRegularFile(resolvedRef)) {
         addFile(resolvedRef, false, false);
       }
     }
@@ -354,7 +273,7 @@ export function isValidRunCacheDir(
     if (!outputs.includes(expectedEntry)) return false;
     return outputs.every((name) => {
       const p = join(cacheDir, name);
-      return existsSync(p) && statSync(p).isFile();
+      return isExistingRegularFile(p);
     });
   } catch {
     return false;

@@ -687,12 +687,7 @@ export function createTsSession(cwd?: string): TsHostSession {
       upgradedFromNoFs = true;
       const closedSet = new Set(params?.closeProjects ?? []);
       const reopenProjects = [...openedRealProjects].filter((p) => !closedSet.has(p));
-      invalidateCurrentSnapshotHosts();
-      snap?.dispose();
-      snap = undefined;
-      api.close();
-      api = undefined;
-      apiHasFs = false;
+      disposeApiClient();
       const mergedOpen = [...new Set([...reopenProjects, ...(params?.openProjects ?? [])])];
       effectiveParams = mergedOpen.length > 0 ? { openProjects: mergedOpen } : {};
     }
@@ -738,13 +733,17 @@ export function createTsSession(cwd?: string): TsHostSession {
     }
   };
 
-  const resetSessionApi = (): void => {
+  const disposeApiClient = (): void => {
     invalidateCurrentSnapshotHosts();
     snap?.dispose();
     snap = undefined;
     api?.close();
     api = undefined;
     apiHasFs = false;
+  };
+
+  const resetSessionApi = (): void => {
+    disposeApiClient();
     openedRealProjects.clear();
     excludedFromRealProject.clear();
     virtualByDir.clear();
@@ -1277,16 +1276,7 @@ export function createTsSession(cwd?: string): TsHostSession {
       }
       if (changedPaths.length === 0 || !api) return;
       if (!apiHasFs) {
-        invalidateCurrentSnapshotHosts();
-        snap?.dispose();
-        snap = undefined;
-        api.close();
-        api = undefined;
-        apiHasFs = false;
-        openedRealProjects.clear();
-        excludedFromRealProject.clear();
-        virtualByDir.clear();
-        recentConfigs.length = 0;
+        resetSessionApi();
         return;
       }
       try {
@@ -1365,20 +1355,9 @@ export function createTsSession(cwd?: string): TsHostSession {
     },
 
     close() {
-      invalidateCurrentSnapshotHosts();
-      snap?.dispose();
-      snap = undefined;
-      api?.close();
-      api = undefined;
-      apiHasFs = false;
+      resetSessionApi();
       pendingStartupMs = 0;
-      openedRealProjects.clear();
-      excludedFromRealProject.clear();
-      virtualByDir.clear();
-      recentConfigs.length = 0;
-      virtualFiles.clear();
       userOverlays.clear();
-      corePathCache.clear();
       realpathCache.clear();
       nativeRealpathCache.clear();
     },

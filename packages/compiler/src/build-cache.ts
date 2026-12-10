@@ -787,21 +787,9 @@ export function fingerprintCIncludes(cSource: string, cflags: readonly string[])
   return count > 0 ? hash.digest("hex") : "";
 }
 
+import { isValidCHeader, isValidPkgName } from "./specifier-utils.ts";
+
 const DIRECT_LIB_EXT_RE = /\.(?:a|lib|so(?:\.\d+)*|dylib|dll\.a)$/i;
-const SAFE_PKG_NAME_RE = /^[A-Za-z0-9_][A-Za-z0-9._+-]*$/;
-
-function isSafeRunPkgName(pkg: string): boolean {
-  return SAFE_PKG_NAME_RE.test(pkg) && !pkg.endsWith(".pc") && !pkg.includes("..");
-}
-
-function isSafeRunCHeader(header: string): boolean {
-  return (
-    header.length > 0 &&
-    !/[\s\x00-\x1f\x7f:<>"\\]/.test(header) &&
-    !header.startsWith("/") &&
-    !header.split("/").some((seg) => seg === "" || seg === "." || seg === "..")
-  );
-}
 
 /**
  * Fingerprints static/shared library files referenced via `-L`/`-l` or direct archive/library paths
@@ -902,19 +890,19 @@ export function fingerprintCFfiSpecs(specs: readonly CFfiSpecFingerprintInput[])
     if (s.kind === "local" || s.pkg === "local") {
       if (s.pkgs) {
         for (const p of s.pkgs) {
-          if (isSafeRunPkgName(p) && p !== "local") pkgs.add(p);
+          if (isValidPkgName(p) && p !== "local") pkgs.add(p);
         }
       }
       if (s.localDir) {
         localDirs.add(resolve(s.localDir));
-        if (isSafeRunCHeader(s.header)) headers.add(s.header);
-        if (s.source && isSafeRunCHeader(s.source)) {
+        if (isValidCHeader(s.header)) headers.add(s.header);
+        if (s.source && isValidCHeader(s.source)) {
           localSources.add(resolve(s.localDir, s.source));
         }
       }
     } else {
-      if (isSafeRunPkgName(s.pkg)) pkgs.add(s.pkg);
-      if (isSafeRunCHeader(s.header)) headers.add(s.header);
+      if (isValidPkgName(s.pkg)) pkgs.add(s.pkg);
+      if (isValidCHeader(s.header)) headers.add(s.header);
     }
   }
   if (pkgs.size === 0 && localDirs.size === 0) return "";

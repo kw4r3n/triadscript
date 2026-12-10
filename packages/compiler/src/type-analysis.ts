@@ -1495,17 +1495,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
     "ArrayBuffer",
     "SharedArrayBuffer",
     "DataView",
-    "Uint8Array",
-    "Int8Array",
-    "Uint8ClampedArray",
-    "Int16Array",
-    "Uint16Array",
-    "Int32Array",
-    "Uint32Array",
-    "Float32Array",
-    "Float64Array",
-    "BigInt64Array",
-    "BigUint64Array",
+    ...TYPED_ARRAY_NAMES,
   ]);
   const NON_SEND_CORE_NAMES = new Set([
     "Ptr",

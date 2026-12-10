@@ -4,7 +4,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { basename, dirname, extname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { deepEq, type Pos, type TestResult } from "@kw4r3n/triad-core";
 export { createAllocBudgetController, type AllocBudgetController } from "@kw4r3n/triad-core/internal";
@@ -37,6 +37,7 @@ import {
 } from "./native.ts";
 import { checkFilesWithStrict } from "./overlay.ts";
 import { renderNodeWorkerBootstrapModule } from "./spawn-node.ts";
+import { isExistingRegularFile, resolveLocalSpecifierWith } from "./specifier-utils.ts";
 import {
   canonicalStrictTypeKey,
   hasAnyPtrOrCHandleStrictType,
@@ -98,44 +99,10 @@ export function resolveLocalSpecifier(
   fromFile: string,
   session?: TsHostSession,
 ): { readonly kind: "local-ts" | "local-other"; readonly path: string } | undefined {
-  const hasFile = (p: string): boolean => {
-    if (session?.hasOverlay(p)) return true;
-    try {
-      return existsSync(p) && statSync(p).isFile();
-    } catch {
-      return false;
-    }
-  };
-  const isBareDirRef = spec === "." || spec === "..";
-  if (!isBareDirRef && !spec.startsWith("./") && !spec.startsWith("../")) return undefined;
-  const base = resolve(dirname(fromFile), spec);
-  if (!isBareDirRef && hasFile(base)) {
-    const real = safeRealpath(base);
-    if (isTriadTsFile(real)) return { kind: "local-ts", path: real };
-    if (basename(real).toLowerCase().endsWith(".d.ts")) return undefined;
-    return { kind: "local-other", path: real };
-  }
-  if (spec.endsWith(".js") || spec.endsWith(".mjs")) {
-    const tsCand = base.slice(0, -extname(base).length) + ".ts";
-    if (hasFile(tsCand)) {
-      return { kind: "local-ts", path: safeRealpath(tsCand) };
-    }
-  }
-  const tsCands = isBareDirRef ? [join(base, "index.ts")] : [`${base}.ts`, join(base, "index.ts")];
-  for (const cand of tsCands) {
-    if (hasFile(cand)) {
-      return { kind: "local-ts", path: safeRealpath(cand) };
-    }
-  }
-  const otherCands = isBareDirRef
-    ? [join(base, "index.mjs"), join(base, "index.js")]
-    : [`${base}.mjs`, `${base}.js`, join(base, "index.mjs"), join(base, "index.js")];
-  for (const cand of otherCands) {
-    if (hasFile(cand)) {
-      return { kind: "local-other", path: safeRealpath(cand) };
-    }
-  }
-  return undefined;
+  return resolveLocalSpecifierWith(spec, fromFile, {
+    hasFile: (p) => (session?.hasOverlay(p) ? true : isExistingRegularFile(p)),
+    realpath: safeRealpath,
+  });
 }
 
 function resolveBareSpecifierFrom(spec: string, fromFile: string): string | undefined {

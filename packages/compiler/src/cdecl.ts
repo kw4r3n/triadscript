@@ -43,22 +43,15 @@ import {
   type ts,
 } from "./ts-host.ts";
 
+import {
+  isValidCHeader,
+  isValidPkgName,
+  parseCSpec,
+  type ParsedCSpec,
+} from "./specifier-utils.ts";
+export { isValidCHeader, isValidPkgName, parseCSpec, type ParsedCSpec };
+
 export const C_IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
-
-/** Safe `pkg-config` package identifier (no options, paths, traversal, or `.pc` file paths). */
-export function isValidPkgName(pkg: string): boolean {
-  return /^[A-Za-z0-9_][A-Za-z0-9._+-]*$/.test(pkg) && !pkg.endsWith(".pc") && !pkg.includes("..");
-}
-
-/** Safe angle-bracket `#include <...>` path without whitespace, quotes, leading `/`, or `.` / `..` segments. */
-export function isValidCHeader(header: string): boolean {
-  return (
-    header.length > 0 &&
-    !/[\s\x00-\x1f\x7f:<>"\\]/.test(header) &&
-    !header.startsWith("/") &&
-    !header.split("/").some((seg) => seg === "" || seg === "." || seg === "..")
-  );
-}
 
 /** Safe relative local `.c` source path for `c:local:<header>:<source>`. */
 export function isValidLocalCSource(source: string): boolean {
@@ -121,44 +114,6 @@ export function sanitizeCflags(flags: readonly string[]): string[] {
     allowSingle: (f) =>
       f === "-pthread" || f === "-w" || SAFE_CFLAG_PREFIX.test(f) || SAFE_FFLAG.test(f),
   });
-}
-
-export interface ParsedCSpec {
-  readonly kind: "pkg" | "local";
-  readonly pkg: string;
-  readonly header: string;
-  readonly source?: string;
-  readonly pkgs: readonly string[];
-}
-
-/** `c:<pkg>:<header>` or `c:local:<header>[:<source>[:<pkg1,pkg2>]]`. */
-export function parseCSpec(spec: string): ParsedCSpec | undefined {
-  if (!spec.startsWith("c:")) return undefined;
-  const rest = spec.slice(2);
-  const firstColon = rest.indexOf(":");
-  if (firstColon < 0) return undefined;
-  const pkg = rest.slice(0, firstColon);
-  const afterPkg = rest.slice(firstColon + 1);
-  if (!pkg || !afterPkg) return undefined;
-  if (pkg !== "local") {
-    return { kind: "pkg", pkg, header: afterPkg, pkgs: [pkg] };
-  }
-  const parts = afterPkg.split(":");
-  if (parts.length < 1 || parts.length > 3) return undefined;
-  const header = parts[0]!;
-  if (!header) return undefined;
-  const rawSource = parts[1];
-  const source = rawSource !== undefined && rawSource.length > 0 ? rawSource : undefined;
-  const rawPkgs = parts[2];
-  if (parts.length === 3 && (!rawPkgs || rawPkgs.length === 0)) return undefined;
-  const pkgs = rawPkgs !== undefined ? rawPkgs.split(",") : [];
-  return {
-    kind: "local",
-    pkg: "local",
-    header,
-    ...(source !== undefined ? { source } : {}),
-    pkgs,
-  };
 }
 
 type BuildErrorFactory = (kind: NativeBuildErrorKind, message: string) => NativeBuildError;

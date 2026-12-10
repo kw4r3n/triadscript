@@ -79,13 +79,13 @@ static bool acquire_video_subsys(void) {
   if (g_video_refs == 0u) {
     sync_sdl_video_env_locked();
     SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
-  }
-  if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
-    ts_sdl_unlock(&g_sdl_mu);
-    return false;
-  }
-  if (SDL_GetAtomicInt(&g_wake_event_type) == 0) {
-    SDL_SetAtomicInt(&g_wake_event_type, (int)SDL_RegisterEvents(1));
+    if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
+      ts_sdl_unlock(&g_sdl_mu);
+      return false;
+    }
+    if (SDL_GetAtomicInt(&g_wake_event_type) == 0) {
+      SDL_SetAtomicInt(&g_wake_event_type, (int)SDL_RegisterEvents(1));
+    }
   }
   g_video_refs += 1u;
   ts_sdl_unlock(&g_sdl_mu);

@@ -4,6 +4,8 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { safeRealpath } from "./build-cache.ts";
 import type { Diagnostic, Range } from "./diagnostics.ts";
 import { listBundledTriadTypePaths } from "./pkg-resolve.ts";
+import { findNearestTsconfigPath, isInsideNodeModules } from "./specifier-utils.ts";
+export { isInsideNodeModules };
 
 export interface TsConfigOptionsLike {
   readonly strict?: boolean;
@@ -34,10 +36,6 @@ const STRICT_SUB_FLAGS = [
   "strictBuiltinIteratorReturn",
 ] as const;
 
-export function isInsideNodeModules(p: string): boolean {
-  return /(?:^|[\\/])node_modules(?:[\\/]|$)/.test(p);
-}
-
 export function isPathInsideDir(filePath: string, dirPath: string): boolean {
   const rel = relative(dirPath, filePath);
   return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
@@ -66,15 +64,7 @@ export function findNearestTsconfig(
   startDir: string,
   fileExistsFn: (p: string) => boolean,
 ): string | undefined {
-  let cur = safeRealpath(startDir);
-  while (true) {
-    if (isInsideNodeModules(cur)) return undefined;
-    const candidate = join(cur, "tsconfig.json");
-    if (fileExistsFn(candidate)) return safeRealpath(candidate);
-    const parent = dirname(cur);
-    if (parent === cur) return undefined;
-    cur = parent;
-  }
+  return findNearestTsconfigPath(startDir, fileExistsFn, safeRealpath);
 }
 
 function findOptionRange(configText: string | undefined, optionKey: string): Range {

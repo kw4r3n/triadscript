@@ -8,11 +8,16 @@ import {
 import { loadSdl, type SdlAddon, type SdlLoadOptions } from "@kw4r3n/triad-sdl";
 import { assertValidJsHost, errorToIoError, type IoError } from "@kw4r3n/triad-std";
 import {
+  createManagedAudioDevice,
+  initRtAudioBox,
   normalizeAudioConfig,
+  openOutputWithDevice,
+  wrapOutputStream,
   type Audio,
   type AudioConfig,
   type AudioDevice,
   type AudioStream,
+  type ManagedAudioDevice,
   type NormalizedAudioConfig,
 } from "./index.ts";
 
@@ -88,25 +93,11 @@ function openSdlStream<S>(
 ): Result<AudioStream, IoError> {
   const { sampleRate, channels, bufferFrames } = cfg;
 
-  let box: RtAudioBox<S>;
-  try {
-    box = kernel.init(state);
-  } catch (e) {
-    if (isTrap(e)) throw e;
-    return Result.err(errorToIoError(e));
-  }
-
-  if (
-    !box ||
-    typeof box !== "object" ||
-    typeof box.render !== "function" ||
-    typeof box.dispose !== "function"
-  ) {
-    return Result.err({
-      code: "EIO",
-      message: `${caller}: kernel.init did not return a valid RtAudioBox`,
-    });
-  }
+  const kRes = validateSdlKernel(kernel, caller);
+  if (kRes.kind === "err") return kRes;
+  const boxRes = initRtAudioBox(kernel, state, caller);
+  if (boxRes.kind === "err") return boxRes;
+  const box = boxRes.value;
 
   if (
     typeof box.boxPtr !== "bigint" ||
@@ -192,79 +183,45 @@ export function createSdlAudio(host: { readonly js: Js }, opts?: SdlAudioOptions
   assertValidJsHost(host, "createSdlAudio");
   const loadOpts = opts ? { ...opts } : undefined;
 
+  const openSdlDevice = (
+    config: AudioConfig,
+    deviceCaller: string,
+    streamCaller: string,
+    precheckKernel?: RtAudioKernel<never>,
+  ): Result<ManagedAudioDevice, IoError> => {
+    const cfgRes = validateSdlConfig(config, deviceCaller);
+    if (cfgRes.kind === "err") return cfgRes;
+    if (precheckKernel !== undefined) {
+      const kRes = validateSdlKernel(precheckKernel, deviceCaller);
+      if (kRes.kind === "err") return kRes;
+    }
+    const sdlRes = loadSdl(loadOpts);
+    if (!sdlRes.ok) return Result.err(sdlRes.error);
+    const sdl = sdlRes.value;
+    const cfg = cfgRes.value;
+
+    return Result.ok(
+      createManagedAudioDevice({
+        sampleRate: cfg.sampleRate,
+        channels: cfg.channels,
+        ...(cfg.bufferFrames !== undefined ? { bufferFrames: cfg.bufferFrames } : {}),
+        openStream<S>(
+          kernel: RtAudioKernel<S>,
+          initialState: S,
+          onStreamClose: () => void,
+        ): Result<AudioStream, IoError> {
+          return openSdlStream(sdl, cfg, kernel, initialState, streamCaller, onStreamClose);
+        },
+      }),
+    );
+  };
+
   return {
     __triadCapability: true,
     __triadAudio: true,
 
     async openDevice(config: AudioConfig): Promise<Result<AudioDevice, IoError>> {
-      const cfgRes = validateSdlConfig(config, "Audio.openDevice");
-      if (cfgRes.kind === "err") return cfgRes;
-      const sdlRes = loadSdl(loadOpts);
-      if (!sdlRes.ok) return Result.err(sdlRes.error);
-      const sdl = sdlRes.value;
-      const cfg = cfgRes.value;
-
-      let deviceClosed = false;
-      let deviceClosePromise: Promise<void> | undefined;
-      let activeStreamClose: (() => Promise<void>) | undefined;
-
-      const closeDevice = (): Promise<void> => {
-        if (deviceClosePromise !== undefined) return deviceClosePromise;
-        deviceClosed = true;
-        deviceClosePromise = (async () => {
-          if (activeStreamClose !== undefined) {
-            const closeStream = activeStreamClose;
-            activeStreamClose = undefined;
-            await closeStream();
-          }
-        })();
-        return deviceClosePromise;
-      };
-
-      return Result.ok({
-        sampleRate: cfg.sampleRate,
-        channels: cfg.channels,
-        ...(cfg.bufferFrames !== undefined ? { bufferFrames: cfg.bufferFrames } : {}),
-        async openStream<S>(
-          kernel: RtAudioKernel<S>,
-          initialState: S,
-        ): Promise<Result<AudioStream, IoError>> {
-          if (deviceClosed) {
-            return Result.err({
-              code: "EINVAL",
-              message: "AudioDevice.openStream: device is closed",
-            });
-          }
-          if (activeStreamClose !== undefined) {
-            return Result.err({
-              code: "EBUSY",
-              message: "AudioDevice.openStream: device already has an active stream; close it first",
-            });
-          }
-          const kRes = validateSdlKernel(kernel, "AudioDevice.openStream");
-          if (kRes.kind === "err") return kRes;
-          let streamCloseRef: (() => Promise<void>) | undefined;
-          const res = openSdlStream(
-            sdl,
-            cfg,
-            kernel,
-            initialState,
-            "AudioDevice.openStream",
-            () => {
-              if (activeStreamClose === streamCloseRef) activeStreamClose = undefined;
-            },
-          );
-          if (res.kind === "ok") {
-            streamCloseRef = res.value.close;
-            activeStreamClose = streamCloseRef;
-          }
-          return res;
-        },
-        close: closeDevice,
-        async [Symbol.asyncDispose](): Promise<void> {
-          await closeDevice();
-        },
-      });
+      return openSdlDevice(config, "Audio.openDevice", "AudioDevice.openStream");
     },
 
     async openOutput<S>(
@@ -272,17 +229,13 @@ export function createSdlAudio(host: { readonly js: Js }, opts?: SdlAudioOptions
       kernel: RtAudioKernel<S>,
       initialState: S,
     ): Promise<Result<AudioStream, IoError>> {
-      const cfgRes = validateSdlConfig(config, "Audio.openOutput");
-      if (cfgRes.kind === "err") return cfgRes;
-      const kRes = validateSdlKernel(kernel, "Audio.openOutput");
-      if (kRes.kind === "err") return kRes;
-
-      const sdlRes = loadSdl(loadOpts);
-      if (!sdlRes.ok) {
-        return Result.err(sdlRes.error);
-      }
-
-      return openSdlStream(sdlRes.value, cfgRes.value, kernel, initialState, "Audio.openOutput");
+      const devRes = openSdlDevice(
+        config,
+        "Audio.openOutput",
+        "Audio.openOutput",
+        kernel as unknown as RtAudioKernel<never>,
+      );
+      return await openOutputWithDevice(devRes, kernel, initialState, wrapOutputStream);
     },
   };
 }

@@ -591,7 +591,7 @@ export function runHeaderCheck(
       }
       specCflags = [...pkgInfo.cflags];
     }
-    const sharedKey = `${merged.kind}\0${merged.header}\0${specCflags.join("\0")}`;
+    const sharedKey = `${merged.header}\0${specCflags.join("\0")}`;
     const entry: ValidSpecEntry = {
       spec,
       merged,
