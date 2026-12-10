@@ -129,14 +129,12 @@ describe("Phase 3: @kw4r3n/triad-sdl/native", () => {
       unitFile,
       `import { i32, test, u32 } from "@kw4r3n/triad-core";
 import {
+  SDL_MOD_ALT,
   SDL_MOD_CTRL,
   SDL_MOD_GUI,
   SDL_MOD_SHIFT,
   defaultWindowOptions,
-  hasModAlt,
-  hasModCtrl,
-  hasModGui,
-  hasModShift,
+  hasMod,
   openWindow,
 } from "@kw4r3n/triad-sdl/native";
 
@@ -146,10 +144,10 @@ test("sdl/native modifier helpers", (t) => {
   t.eq(opts.resizable, true);
   t.eq(opts.highPixelDensity, true);
   const mask = SDL_MOD_SHIFT | SDL_MOD_CTRL;
-  t.eq(hasModShift(mask), true);
-  t.eq(hasModCtrl(mask), true);
-  t.eq(hasModAlt(mask), false);
-  t.eq(hasModGui(SDL_MOD_GUI), true);
+  t.eq(hasMod(mask, SDL_MOD_SHIFT), true);
+  t.eq(hasMod(mask, SDL_MOD_CTRL), true);
+  t.eq(hasMod(mask, SDL_MOD_ALT), false);
+  t.eq(hasMod(SDL_MOD_GUI, SDL_MOD_GUI), true);
   void openWindow;
   void u32;
 });
@@ -185,10 +183,12 @@ test("sdl/native modifier helpers", (t) => {
 import { bytesEqual } from "@kw4r3n/triad-std/native";
 import {
   SDL_MOD_ALT,
+  SDL_MOD_CAPS,
   SDL_MOD_CTRL,
   SDL_MOD_GUI,
   SDL_MOD_LALT,
   SDL_MOD_MODE,
+  SDL_MOD_NUM,
   SDL_MOD_RALT,
   SDL_MOD_SHIFT,
   captureMouse,
@@ -207,15 +207,7 @@ import {
   getDisplayScale,
   getWindowPixelSize,
   getWindowSize,
-  hasModAlt,
-  hasModCaps,
-  hasModCtrl,
-  hasModGui,
-  hasModLAlt,
-  hasModMode,
-  hasModNum,
-  hasModRAlt,
-  hasModShift,
+  hasMod,
   isTextInputActive,
   openWindow,
   pollEvent,
@@ -251,13 +243,13 @@ export function main(alloc: Alloc, ffi: Ffi, _args: Ref<Slice<U8>>): I32 {
   "use owned";
   // Modifier helpers ("use rt")
   const mods = SDL_MOD_SHIFT | SDL_MOD_GUI;
-  if (!hasModShift(mods) || !hasModGui(mods) || hasModCtrl(mods) || hasModAlt(mods) || hasModCaps(mods) || hasModNum(mods)) {
+  if (!hasMod(mods, SDL_MOD_SHIFT) || !hasMod(mods, SDL_MOD_GUI) || hasMod(mods, SDL_MOD_CTRL) || hasMod(mods, SDL_MOD_ALT) || hasMod(mods, SDL_MOD_CAPS) || hasMod(mods, SDL_MOD_NUM)) {
     return i32(10);
   }
   const mods2 = SDL_MOD_CTRL | SDL_MOD_ALT;
-  if (!hasModCtrl(mods2) || !hasModAlt(mods2) || hasModLAlt(mods2) || hasModRAlt(mods2) || hasModMode(mods2)) return i32(11);
+  if (!hasMod(mods2, SDL_MOD_CTRL) || !hasMod(mods2, SDL_MOD_ALT) || hasMod(mods2, SDL_MOD_LALT) || hasMod(mods2, SDL_MOD_RALT) || hasMod(mods2, SDL_MOD_MODE)) return i32(11);
   const mods3 = SDL_MOD_LALT | SDL_MOD_RALT | SDL_MOD_MODE;
-  if (!hasModLAlt(mods3) || !hasModRAlt(mods3) || !hasModMode(mods3)) return i32(11);
+  if (!hasMod(mods3, SDL_MOD_LALT) || !hasMod(mods3, SDL_MOD_RALT) || !hasMod(mods3, SDL_MOD_MODE)) return i32(11);
 
   const baseOpts = defaultWindowOptions(i32(640), i32(480));
   const opts = {
@@ -342,20 +334,20 @@ export function main(alloc: Alloc, ffi: Ffi, _args: Ref<Slice<U8>>): I32 {
   if (setTextureScaleMode(ffi, rtTex.borrow(), "linear").kind === "err") return i32(35);
 
   if (setRenderTarget(ffi, winRes.borrow(), rtTex.borrow()).kind === "err") return i32(36);
-  if (clear(ffi, winRes.borrow(), u8(20), u8(24), u8(30), u8(255)).kind === "err") return i32(37);
-  if (fillRect(ffi, winRes.borrow(), f32(4), f32(4), f32(40), f32(20), u8(255), u8(120), u8(0), u8(255)).kind === "err") {
+  if (clear(ffi, winRes.borrow(), { r: u8(20), g: u8(24), b: u8(30), a: u8(255) }).kind === "err") return i32(37);
+  if (fillRect(ffi, winRes.borrow(), { x: f32(4), y: f32(4), w: f32(40), h: f32(20) }, { r: u8(255), g: u8(120), b: u8(0), a: u8(255) }).kind === "err") {
     return i32(38);
   }
-  if (fillRoundedRect(ffi, winRes.borrow(), f32(8), f32(8), f32(60), f32(24), f32(6), u8(40), u8(140), u8(220), u8(255)).kind === "err") {
+  if (fillRoundedRect(ffi, winRes.borrow(), { x: f32(8), y: f32(8), w: f32(60), h: f32(24) }, f32(6), { r: u8(40), g: u8(140), b: u8(220), a: u8(255) }).kind === "err") {
     return i32(55);
   }
-  if (drawRoundedPanel(ffi, winRes.borrow(), f32(12), f32(12), f32(80), f32(32), f32(8), u8(24), u8(28), u8(34), u8(255), u8(70), u8(80), u8(90), u8(255)).kind === "err") {
+  if (drawRoundedPanel(ffi, winRes.borrow(), { x: f32(12), y: f32(12), w: f32(80), h: f32(32) }, f32(8), { r: u8(24), g: u8(28), b: u8(34), a: u8(255) }, { r: u8(70), g: u8(80), b: u8(90), a: u8(255) }).kind === "err") {
     return i32(56);
   }
-  if (strokeRect(ffi, winRes.borrow(), f32(2), f32(2), f32(44), f32(24), u8(255), u8(255), u8(255), u8(255)).kind === "err") {
+  if (strokeRect(ffi, winRes.borrow(), { x: f32(2), y: f32(2), w: f32(44), h: f32(24) }, { r: u8(255), g: u8(255), b: u8(255), a: u8(255) }).kind === "err") {
     return i32(39);
   }
-  if (drawLine(ffi, winRes.borrow(), f32(0), f32(0), f32(127), f32(63), u8(80), u8(200), u8(255), u8(255)).kind === "err") {
+  if (drawLine(ffi, winRes.borrow(), f32(0), f32(0), f32(127), f32(63), { r: u8(80), g: u8(200), b: u8(255), a: u8(255) }).kind === "err") {
     return i32(40);
   }
   if (resetRenderTarget(ffi, winRes.borrow()).kind === "err") return i32(41);
@@ -373,7 +365,7 @@ export function main(alloc: Alloc, ffi: Ffi, _args: Ref<Slice<U8>>): I32 {
 
   // Composite onto backbuffer with clipping
   if (setDrawBlendMode(ffi, winRes.borrow(), "blend").kind === "err") return i32(45);
-  if (clear(ffi, winRes.borrow(), u8(10), u8(12), u8(16), u8(255)).kind === "err") return i32(46);
+  if (clear(ffi, winRes.borrow(), { r: u8(10), g: u8(12), b: u8(16), a: u8(255) }).kind === "err") return i32(46);
   if (setClipRect(ffi, winRes.borrow(), i32(0), i32(0), i32(256), i32(256)).kind === "err") return i32(47);
   if (renderTextureFull(ffi, winRes.borrow(), rtTex.borrow(), f32(0), f32(0), f32(128), f32(64)).kind === "err") {
     return i32(48);
@@ -551,11 +543,12 @@ import {
 } from "@kw4r3n/triad-core";
 import { bytesEqual } from "@kw4r3n/triad-std/native";
 import {
+  SDL_MOD_GUI,
+  SDL_MOD_SHIFT,
   closeWindow,
   copyEventText,
   defaultWindowOptions,
-  hasModGui,
-  hasModShift,
+  hasMod,
   openWindow,
   pollEvent,
   readEventText,
@@ -594,7 +587,7 @@ export function main(alloc: Alloc, ffi: Ffi, _args: Ref<Slice<U8>>): I32 {
     const ev = waitEventTimeout(ffi, winRes.borrow(), i32(2000));
     if (ev.kind === "keyDown") {
       if (ev.scancode !== u32(4) || ev.unshifted !== u32(97)) return i32(11);
-      if (!hasModGui(ev.mod) || hasModShift(ev.mod)) return i32(12);
+      if (!hasMod(ev.mod, SDL_MOD_GUI) || hasMod(ev.mod, SDL_MOD_SHIFT)) return i32(12);
       gotKey = true;
     } else if (ev.kind === "textEditing") {
       if (ev.start !== i32(0) || ev.length !== i32(6) || ev.textLen !== u32(6)) return i32(13);

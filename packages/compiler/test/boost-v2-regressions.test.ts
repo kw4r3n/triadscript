@@ -1288,7 +1288,7 @@ export function makeTxAndSpawn(alloc: Alloc, sp: Spawn, onReady: (tx: RingTx<I32
 
   test("M2, L1, L5(Wasm txPort), L6: FakeSpawn timer non-deadlock + partial multi-arg reclaim, finishWaiters/makeForwardedPort, Wasm txPort postMessage credit safety, showVal preview bound", async () => {
     // M2a: FakeSpawn must NOT trigger false T006 deadlock when parent awaits setTimeout while isolate waits on recv()
-    const fakeSpawn = createFakeSpawn();
+    await using fakeSpawn = createFakeSpawn();
     const echo = async (port: { recv: () => Promise<number | undefined>; send: (v: number) => void }): Promise<void> => {
       const x = await port.recv();
       if (x !== undefined) port.send(x + 1);
@@ -1299,7 +1299,7 @@ export function makeTxAndSpawn(alloc: Alloc, sp: Spawn, onReady: (tx: RingTx<I32
     p.send(41);
     expect(await p.recv()).toBe(42);
     p.close();
-    await fakeSpawn.stop();
+    await fakeSpawn.close();
 
     // M2b: FakeSpawn multi-arg partial pack failure must reclaim earlier SAB Ring tokens cleanly!
     const sab = new SharedArrayBuffer(256);

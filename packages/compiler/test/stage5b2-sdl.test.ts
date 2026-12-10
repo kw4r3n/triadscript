@@ -15,7 +15,7 @@ import {
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, test } from "vitest";
-import { trap, type OwnedStruct, type RtAudioKernel } from "@kw4r3n/triad-core";
+import { trap, type OwnedStruct, type Result, type RtAudioKernel } from "@kw4r3n/triad-core";
 import { createHostAlloc } from "@kw4r3n/triad-core/internal";
 import {
   loadSdl,
@@ -25,7 +25,6 @@ import {
   type SdlError,
   type SdlLoadOptions,
   type SdlRawEvent,
-  type SdlResult,
   type SdlWindowHandle,
 } from "../../sdl/src/index.ts";
 import { SDL_ADDON_C_SOURCE } from "../../sdl/src/addon-c.ts";
@@ -79,8 +78,8 @@ function compileTriadNapiAddon(dir: string, name: string, tsFile: string) {
   return { addon: mod.exports, ir: ir! };
 }
 
-function mustOk<T>(res: SdlResult<T>, label: string): T {
-  if (!res.ok) {
+function mustOk<T>(res: Result<T, SdlError>, label: string): T {
+  if (res.kind === "err") {
     throw new Error(`${label} failed (${res.error.code}): ${res.error.message}`);
   }
   return res.value;
@@ -159,6 +158,7 @@ console.log(typeof sdl.loadSdl, typeof sdl.resetSdlCacheForTest);`,
     const dir = makeTempDir("triad-5b2-sdl-tsc-");
     const triadScope = join(dir, "node_modules", "@kw4r3n");
     mkdirSync(triadScope, { recursive: true });
+    symlinkSync(join(REPO_ROOT, "packages", "core"), join(triadScope, "triad-core"), "dir");
     symlinkSync(SDL_PKG_DIR, join(triadScope, "triad-sdl"), "dir");
 
     writeFileSync(
@@ -205,6 +205,7 @@ console.log(typeof sdl.loadSdl, typeof sdl.resetSdlCacheForTest);`,
             module: "ESNext",
             moduleResolution: "Bundler",
             paths: {
+              "@kw4r3n/triad-core": [join(REPO_ROOT, "packages", "core", "src", "index.ts")],
               "@kw4r3n/triad-sdl": [join(SDL_PKG_DIR, "src", "index.d.ts")],
             },
           },
@@ -218,7 +219,8 @@ console.log(typeof sdl.loadSdl, typeof sdl.resetSdlCacheForTest);`,
 
     writeFileSync(
       join(dir, "consumer.ts"),
-      `import {
+      `import type { Result } from "@kw4r3n/triad-core";
+import {
   loadSdl,
   resetSdlCacheForTest,
   type SdlAddon,
@@ -226,28 +228,27 @@ console.log(typeof sdl.loadSdl, typeof sdl.resetSdlCacheForTest);`,
   type SdlError,
   type SdlLoadOptions,
   type SdlRawEvent,
-  type SdlResult,
   type SdlWindowHandle,
 } from "@kw4r3n/triad-sdl";
 
 export async function exerciseTypes(boxObj: object, pixels: Uint8Array): Promise<SdlError | undefined> {
   const opts: SdlLoadOptions = { cacheDir: "/tmp/c" };
-  const res: SdlResult<SdlAddon> = loadSdl(opts);
-  if (!res.ok) return res.error;
+  const res: Result<SdlAddon, SdlError> = loadSdl(opts);
+  if (res.kind === "err") return res.error;
   const sdl: SdlAddon = res.value;
 
-  const aRes: SdlResult<SdlAudioHandle> = sdl.openAudio(48000, 2, boxObj, 1n, 2n, 512);
-  if (aRes.ok) {
+  const aRes: Result<SdlAudioHandle, SdlError> = sdl.openAudio(48000, 2, boxObj, 1n, 2n, 512);
+  if (aRes.kind === "ok") {
     const ah: SdlAudioHandle = aRes.value;
-    const r1: SdlResult<void> = sdl.resumeAudio(ah);
-    const r2: SdlResult<void> = sdl.pauseAudio(ah);
-    if (!r1.ok) return r1.error;
-    if (!r2.ok) return r2.error;
+    const r1: Result<void, SdlError> = sdl.resumeAudio(ah);
+    const r2: Result<void, SdlError> = sdl.pauseAudio(ah);
+    if (r1.kind === "err") return r1.error;
+    if (r2.kind === "err") return r2.error;
     sdl.closeAudio(ah);
   }
 
-  const wRes: SdlResult<SdlWindowHandle> = sdl.openWindow("Win", 320, 240, true);
-  if (wRes.ok) {
+  const wRes: Result<SdlWindowHandle, SdlError> = sdl.openWindow("Win", 320, 240, true);
+  if (wRes.kind === "ok") {
     const wh: SdlWindowHandle = wRes.value;
     sdl.clear(wh, 0, 0, 0, 255);
     sdl.fillRect(wh, 1, 2, 10, 20, 255, 0, 0, 255);
@@ -256,10 +257,10 @@ export async function exerciseTypes(boxObj: object, pixels: Uint8Array): Promise
     sdl.drawText(wh, 4, 4, "hi", 255, 255, 255, 255);
     sdl.blitRgba(wh, pixels, 1, 1, 0, 0, 1, 1);
     sdl.present(wh);
-    const setClipRes: SdlResult<void> = sdl.setClipboardText(wh, "hello");
-    const getClipRes: SdlResult<string> = sdl.getClipboardText(wh);
-    if (!setClipRes.ok) return setClipRes.error;
-    if (!getClipRes.ok) return getClipRes.error;
+    const setClipRes: Result<void, SdlError> = sdl.setClipboardText(wh, "hello");
+    const getClipRes: Result<string, SdlError> = sdl.getClipboardText(wh);
+    if (setClipRes.kind === "err") return setClipRes.error;
+    if (getClipRes.kind === "err") return getClipRes.error;
     void getClipRes.value.length;
     const evs: SdlRawEvent[] = sdl.pollEvents(wh);
     for (const ev of evs) {
@@ -323,7 +324,7 @@ export async function exerciseTypes(boxObj: object, pixels: Uint8Array): Promise
     expect(rootTsc.status).toBe(0);
 
     // Keep unused runtime-type imports referenced for tsc verification of index.ts vs index.d.ts parity
-    const checkAssignable: (o: SdlLoadOptions) => SdlResult<SdlAddon> = loadSdl;
+    const checkAssignable: (o: SdlLoadOptions) => Result<SdlAddon, SdlError> = loadSdl;
     expect(typeof checkAssignable).toBe("function");
   });
 });
@@ -334,8 +335,8 @@ describe("Stage 5B2-1: loadSdl resolution, caching, sanitization, and failure mo
     Object.defineProperty(process, "platform", { value: "freebsd", configurable: true });
     try {
       const res = loadSdl();
-      expect(res.ok).toBe(false);
-      if (!res.ok) {
+      expect(res.kind).toBe("err");
+      if (res.kind === "err") {
         expect(res.error.code).toBe("ENOTSUP");
       }
     } finally {
@@ -348,32 +349,32 @@ describe("Stage 5B2-1: loadSdl resolution, caching, sanitization, and failure mo
 
     // 1. Explicit addonPath missing / empty / invalid ELF / incomplete exports
     const emptyPathRes = loadSdl({ addonPath: "" });
-    expect(emptyPathRes.ok).toBe(false);
-    if (!emptyPathRes.ok) expect(emptyPathRes.error.code).toBe("ENOENT");
+    expect(emptyPathRes.kind).toBe("err");
+    if (emptyPathRes.kind === "err") expect(emptyPathRes.error.code).toBe("ENOENT");
 
     const missingAddonRes = loadSdl({ addonPath: join(dir, "missing.node") });
-    expect(missingAddonRes.ok).toBe(false);
-    if (!missingAddonRes.ok) expect(missingAddonRes.error.code).toBe("ENOENT");
+    expect(missingAddonRes.kind).toBe("err");
+    if (missingAddonRes.kind === "err") expect(missingAddonRes.error.code).toBe("ENOENT");
 
     const badElf = join(dir, "bad.node");
     writeFileSync(badElf, "not a shared object", "utf8");
     const badElfRes = loadSdl({ addonPath: badElf });
-    expect(badElfRes.ok).toBe(false);
-    if (!badElfRes.ok) expect(badElfRes.error.code).toBe("EIO");
+    expect(badElfRes.kind).toBe("err");
+    if (badElfRes.kind === "err") expect(badElfRes.error.code).toBe("EIO");
 
     const incompleteAddon = join(dir, "incomplete.cjs");
     writeFileSync(incompleteAddon, "module.exports = { openAudio() {} };", "utf8");
     const incompleteRes = loadSdl({ addonPath: incompleteAddon });
-    expect(incompleteRes.ok).toBe(false);
-    if (!incompleteRes.ok) expect(incompleteRes.error.code).toBe("EIO");
+    expect(incompleteRes.kind).toBe("err");
+    if (incompleteRes.kind === "err") expect(incompleteRes.error.code).toBe("EIO");
 
     // 2. TRIAD_SDL_ADDON env missing does not fall back to build
     const prevEnvAddon = process.env.TRIAD_SDL_ADDON;
     process.env.TRIAD_SDL_ADDON = join(dir, "env-missing.node");
     try {
       const envRes = loadSdl({ cacheDir: makePrivateCache(dir) });
-      expect(envRes.ok).toBe(false);
-      if (!envRes.ok) expect(envRes.error.code).toBe("ENOENT");
+      expect(envRes.kind).toBe("err");
+      if (envRes.kind === "err") expect(envRes.error.code).toBe("ENOENT");
     } finally {
       if (prevEnvAddon === undefined) delete process.env.TRIAD_SDL_ADDON;
       else process.env.TRIAD_SDL_ADDON = prevEnvAddon;
@@ -384,8 +385,8 @@ describe("Stage 5B2-1: loadSdl resolution, caching, sanitization, and failure mo
       pkgConfig: join(dir, "no-such-pkg-config"),
       cacheDir: makePrivateCache(dir, "c1"),
     });
-    expect(missingPkgCfg.ok).toBe(false);
-    if (!missingPkgCfg.ok) expect(missingPkgCfg.error.code).toBe("ENOENT");
+    expect(missingPkgCfg.kind).toBe("err");
+    if (missingPkgCfg.kind === "err") expect(missingPkgCfg.error.code).toBe("ENOENT");
 
     if (process.platform !== "win32") {
       const failingPkgCfg = join(dir, "fail-pkg-config.sh");
@@ -394,8 +395,8 @@ describe("Stage 5B2-1: loadSdl resolution, caching, sanitization, and failure mo
         pkgConfig: failingPkgCfg,
         cacheDir: makePrivateCache(dir, "c2"),
       });
-      expect(failingPkgRes.ok).toBe(false);
-      if (!failingPkgRes.ok) expect(failingPkgRes.error.code).toBe("ENOENT");
+      expect(failingPkgRes.kind).toBe("err");
+      if (failingPkgRes.kind === "err") expect(failingPkgRes.error.code).toBe("ENOENT");
 
       // Create a minimal passing pkg-config script for subsequent toolchain failure checks
       const okPkgCfg = join(dir, "ok-pkg-config.sh");
@@ -409,8 +410,8 @@ describe("Stage 5B2-1: loadSdl resolution, caching, sanitization, and failure mo
         nodeIncludeDir: emptyIncDir,
         cacheDir: makePrivateCache(dir, "c3"),
       });
-      expect(badIncRes.ok).toBe(false);
-      if (!badIncRes.ok) expect(badIncRes.error.code).toBe("ENOENT");
+      expect(badIncRes.kind).toBe("err");
+      if (badIncRes.kind === "err") expect(badIncRes.error.code).toBe("ENOENT");
 
       // 5. Missing cc and failing cc
       const missingCcRes = loadSdl({
@@ -418,8 +419,8 @@ describe("Stage 5B2-1: loadSdl resolution, caching, sanitization, and failure mo
         cc: join(dir, "no-such-cc"),
         cacheDir: makePrivateCache(dir, "c4"),
       });
-      expect(missingCcRes.ok).toBe(false);
-      if (!missingCcRes.ok) expect(missingCcRes.error.code).toBe("ENOENT");
+      expect(missingCcRes.kind).toBe("err");
+      if (missingCcRes.kind === "err") expect(missingCcRes.error.code).toBe("ENOENT");
 
       const failingCc = join(dir, "fail-cc.sh");
       writeFileSync(
@@ -432,8 +433,8 @@ describe("Stage 5B2-1: loadSdl resolution, caching, sanitization, and failure mo
         cc: failingCc,
         cacheDir: makePrivateCache(dir, "c5"),
       });
-      expect(failingCcRes.ok).toBe(false);
-      if (!failingCcRes.ok) {
+      expect(failingCcRes.kind).toBe("err");
+      if (failingCcRes.kind === "err") {
         expect(failingCcRes.error.code).toBe("EIO");
         expect(failingCcRes.error.message).toContain("forced compile error");
       }
@@ -442,38 +443,38 @@ describe("Stage 5B2-1: loadSdl resolution, caching, sanitization, and failure mo
       const fileCache = join(dir, "file-cache");
       writeFileSync(fileCache, "not a dir", "utf8");
       const fileCacheRes = loadSdl({ pkgConfig: okPkgCfg, cacheDir: fileCache });
-      expect(fileCacheRes.ok).toBe(false);
-      if (!fileCacheRes.ok) expect(fileCacheRes.error.code).toBe("EIO");
+      expect(fileCacheRes.kind).toBe("err");
+      if (fileCacheRes.kind === "err") expect(fileCacheRes.error.code).toBe("EIO");
 
       const symTarget = makePrivateCache(dir, "sym-target");
       const symCache = join(dir, "sym-cache");
       symlinkSync(symTarget, symCache);
       const symCacheRes = loadSdl({ pkgConfig: okPkgCfg, cacheDir: symCache });
-      expect(symCacheRes.ok).toBe(false);
-      if (!symCacheRes.ok) expect(symCacheRes.error.code).toBe("EIO");
+      expect(symCacheRes.kind).toBe("err");
+      if (symCacheRes.kind === "err") expect(symCacheRes.error.code).toBe("EIO");
 
       const worldDir = join(dir, "world-dir");
       mkdirSync(worldDir, { mode: 0o755 });
       chmodSync(worldDir, 0o755);
       const worldDirRes = loadSdl({ pkgConfig: okPkgCfg, cacheDir: worldDir });
-      expect(worldDirRes.ok).toBe(false);
-      if (!worldDirRes.ok) expect(worldDirRes.error.code).toBe("EIO");
+      expect(worldDirRes.kind).toBe("err");
+      if (worldDirRes.kind === "err") expect(worldDirRes.error.code).toBe("EIO");
     } else if (hasSdl3()) {
       const emptyIncDir = join(dir, "empty-inc");
       mkdirSync(emptyIncDir);
       const badIncRes = loadSdl({ nodeIncludeDir: emptyIncDir, cacheDir: makePrivateCache(dir, "c3") });
-      expect(badIncRes.ok).toBe(false);
-      if (!badIncRes.ok) expect(badIncRes.error.code).toBe("ENOENT");
+      expect(badIncRes.kind).toBe("err");
+      if (badIncRes.kind === "err") expect(badIncRes.error.code).toBe("ENOENT");
 
       const missingCcRes = loadSdl({ cc: join(dir, "no-such-cc"), cacheDir: makePrivateCache(dir, "c4") });
-      expect(missingCcRes.ok).toBe(false);
-      if (!missingCcRes.ok) expect(missingCcRes.error.code).toBe("ENOENT");
+      expect(missingCcRes.kind).toBe("err");
+      if (missingCcRes.kind === "err") expect(missingCcRes.error.code).toBe("ENOENT");
 
       const fileCache = join(dir, "file-cache");
       writeFileSync(fileCache, "not a dir", "utf8");
       const fileCacheRes = loadSdl({ cacheDir: fileCache });
-      expect(fileCacheRes.ok).toBe(false);
-      if (!fileCacheRes.ok) expect(fileCacheRes.error.code).toBe("EIO");
+      expect(fileCacheRes.kind).toBe("err");
+      if (fileCacheRes.kind === "err") expect(fileCacheRes.error.code).toBe("EIO");
     }
   });
 
@@ -577,6 +578,9 @@ exec cc "$@"
       // Sibling ./triad-sdl.node resolution works without pkg-config or cc
       const siblingDir = join(dir, "relocated-sdl");
       mkdirSync(siblingDir);
+      const siblingCoreScope = join(siblingDir, "node_modules", "@kw4r3n");
+      mkdirSync(siblingCoreScope, { recursive: true });
+      symlinkSync(join(REPO_ROOT, "packages", "core"), join(siblingCoreScope, "triad-core"), "dir");
       for (const f of ["index.ts", "addon-c.ts", "node-api-embed.ts", "index.d.ts"]) {
         copyFileSync(join(SDL_PKG_DIR, "src", f), join(siblingDir, f));
       }
@@ -588,7 +592,7 @@ exec cc "$@"
           "-e",
           `import { loadSdl } from ${JSON.stringify(pathToFileURL(join(siblingDir, "index.ts")).href)};
 const r = loadSdl();
-if (!r.ok) { console.error(r.error); process.exit(1); }
+if (r.kind === "err") { console.error(r.error); process.exit(1); }
 console.log("sibling-ok", typeof r.value.openAudio, typeof r.value.openWindow);`,
         ],
         {
@@ -703,8 +707,8 @@ export const toneKernel = rtAudioKernel(renderTone);
       [48000, 2, dummyObj, 1n, 2n, 12.5],
     ] as const) {
       const r = sdl.openAudio(sr, ch, bo, bp, fn, bf);
-      expect(r.ok).toBe(false);
-      if (!r.ok) expect(r.error.code).toBe("EINVAL");
+      expect(r.kind).toBe("err");
+      if (r.kind === "err") expect(r.error.code).toBe("EINVAL");
     }
 
     const diskOut = join(dir, "disk-audio.raw");
@@ -756,7 +760,7 @@ export const toneKernel = rtAudioKernel(renderTone);
         throw new Error(`diskOut did not flush frame with level ${target} within 4s`);
       };
 
-      expect(sdl.resumeAudio(audioHandle)).toEqual({ ok: true, value: undefined });
+      expect(sdl.resumeAudio(audioHandle)).toEqual({ kind: "ok", value: undefined });
       if (process.platform === "win32") {
         // Win32 SDL3 disk driver holds diskOut exclusively until closeAudio: verify PCM after close instead.
         await sleep(150);
@@ -769,8 +773,8 @@ export const toneKernel = rtAudioKernel(renderTone);
       }
 
       // Pause then dispose box BEFORE closing audio: SDL thread must safely render silence with zero UAF
-      expect(sdl.pauseAudio(audioHandle)).toEqual({ ok: true, value: undefined });
-      expect(sdl.resumeAudio(audioHandle)).toEqual({ ok: true, value: undefined });
+      expect(sdl.pauseAudio(audioHandle)).toEqual({ kind: "ok", value: undefined });
+      expect(sdl.resumeAudio(audioHandle)).toEqual({ kind: "ok", value: undefined });
       await sleep(40);
       openBox.dispose();
       await sleep(40);
@@ -780,11 +784,11 @@ export const toneKernel = rtAudioKernel(renderTone);
 
       // Post-close resume/pause return EINVAL
       const postRes = sdl.resumeAudio(audioHandle);
-      expect(postRes.ok).toBe(false);
-      if (!postRes.ok) expect(postRes.error.code).toBe("EINVAL");
+      expect(postRes.kind).toBe("err");
+      if (postRes.kind === "err") expect(postRes.error.code).toBe("EINVAL");
       const postPause = sdl.pauseAudio(audioHandle);
-      expect(postPause.ok).toBe(false);
-      if (!postPause.ok) expect(postPause.error.code).toBe("EINVAL");
+      expect(postPause.kind).toBe("err");
+      if (postPause.kind === "err") expect(postPause.error.code).toBe("EINVAL");
 
       tx.dispose();
       expect(inst[ALLOC_STATS_SYMBOL]().liveAllocs).toBe(0);
@@ -853,21 +857,21 @@ const dspAddon = req(${JSON.stringify(addonPath)});
 const inst = dspAddon.createInstance();
 const kernel = inst[RT_KERNEL_SYMBOL](${JSON.stringify(kernelId)});
 const sdlRes = loadSdl();
-if (!sdlRes.ok) throw new Error(sdlRes.error.message);
+if (sdlRes.kind === "err") throw new Error(sdlRes.error.message);
 const sdl = sdlRes.value;
 
 let handle;
 {
   let box = kernel.init(0.125);
   const openRes = sdl.openAudio(48000, 1, box, box.boxPtr, box.renderCAddr, 256);
-  if (!openRes.ok) throw new Error(openRes.error.message);
+  if (openRes.kind === "err") throw new Error(openRes.error.message);
   handle = openRes.value;
   box = undefined;
 }
 // GC must NOT finalize box while handle holds box_ref
 global.gc();
 const res = sdl.resumeAudio(handle);
-if (!res.ok) throw new Error(res.error.message);
+if (res.kind === "err") throw new Error(res.error.message);
 await new Promise((r) => setTimeout(r, 60));
 
 // Leave handle open deliberately so sdl_env_cleanup tears down stream + box_ref on exit
@@ -1083,12 +1087,12 @@ NAPI_MODULE_INIT() {
         [Number.NaN, 10],
       ] as const) {
         const bad = sdl.openWindow("Bad", w, h);
-        expect(bad.ok).toBe(false);
-        if (!bad.ok) expect(bad.error.code).toBe("EINVAL");
+        expect(bad.kind).toBe("err");
+        if (bad.kind === "err") expect(bad.error.code).toBe("EINVAL");
       }
       const badResizeFlag = sdl.openWindow("BadFlag", 64, 48, "yes" as unknown as boolean);
-      expect(badResizeFlag.ok).toBe(false);
-      if (!badResizeFlag.ok) expect(badResizeFlag.error.code).toBe("EINVAL");
+      expect(badResizeFlag.kind).toBe("err");
+      if (badResizeFlag.kind === "err") expect(badResizeFlag.error.code).toBe("EINVAL");
 
       const w1: SdlWindowHandle = mustOk(sdl.openWindow("Win1", 64, 48), "openWindow w1");
       const w2: SdlWindowHandle = mustOk(sdl.openWindow("Win2", 64, 48, true), "openWindow w2");
@@ -1177,14 +1181,14 @@ NAPI_MODULE_INIT() {
       expect(ev2.filter((e) => e.kind === "close")).toHaveLength(2);
 
       // Clipboard round-trip (short UTF-8 + heap fallback > 256 bytes + invalid arg)
-      expect(sdl.setClipboardText(w1, "Copy 日本語")).toEqual({ ok: true, value: undefined });
-      expect(sdl.getClipboardText(w1)).toEqual({ ok: true, value: "Copy 日本語" });
+      expect(sdl.setClipboardText(w1, "Copy 日本語")).toEqual({ kind: "ok", value: undefined });
+      expect(sdl.getClipboardText(w1)).toEqual({ kind: "ok", value: "Copy 日本語" });
       const longClip = "Z".repeat(320);
-      expect(sdl.setClipboardText(w1, longClip)).toEqual({ ok: true, value: undefined });
-      expect(sdl.getClipboardText(w1)).toEqual({ ok: true, value: longClip });
+      expect(sdl.setClipboardText(w1, longClip)).toEqual({ kind: "ok", value: undefined });
+      expect(sdl.getClipboardText(w1)).toEqual({ kind: "ok", value: longClip });
       const badClip = sdl.setClipboardText(w1, 123 as unknown as string);
-      expect(badClip.ok).toBe(false);
-      if (!badClip.ok) expect(badClip.error.code).toBe("EINVAL");
+      expect(badClip.kind).toBe("err");
+      if (badClip.kind === "err") expect(badClip.error.code).toBe("EINVAL");
 
       // Simultaneous audio + video refcounting: compile simple dsp, open audio alongside open windows
       const dspFile = join(dir, "combo_dsp.ts");
@@ -1206,7 +1210,7 @@ export const k = rtAudioKernel(r);
       const kernel = inst[RT_KERNEL_SYMBOL](ir.rtAudioKernels![0]!.id);
       const box = kernel.init(0.1);
       const a1 = mustOk(sdl.openAudio(48000, 1, box, box.boxPtr, box.renderCAddr), "openAudio combo");
-      expect(sdl.resumeAudio(a1)).toEqual({ ok: true, value: undefined });
+      expect(sdl.resumeAudio(a1)).toEqual({ kind: "ok", value: undefined });
 
       // Close audio while windows are still open -> video keeps working
       sdl.closeAudio(a1);
@@ -1219,11 +1223,11 @@ export const k = rtAudioKernel(r);
       sdl.closeWindow(w1); // idempotent
       expect(sdl.pollEvents(w1)).toEqual([]);
       const closedClipGet = sdl.getClipboardText(w1);
-      expect(closedClipGet.ok).toBe(false);
-      if (!closedClipGet.ok) expect(closedClipGet.error.code).toBe("EINVAL");
+      expect(closedClipGet.kind).toBe("err");
+      if (closedClipGet.kind === "err") expect(closedClipGet.error.code).toBe("EINVAL");
       const closedClipSet = sdl.setClipboardText(w1, "after close");
-      expect(closedClipSet.ok).toBe(false);
-      if (!closedClipSet.ok) expect(closedClipSet.error.code).toBe("EINVAL");
+      expect(closedClipSet.kind).toBe("err");
+      if (closedClipSet.kind === "err") expect(closedClipSet.error.code).toBe("EINVAL");
       sdl.clear(w1, 0, 0, 0, 0); // post-close safe no-op
       sdl.closeWindow(w2);
 
@@ -1236,8 +1240,8 @@ export const k = rtAudioKernel(r);
       // Refcount rollback on SDL open failures (subsequent valid open still works cleanly)
       process.env.SDL_VIDEODRIVER = "nonexistent_triad_video_driver";
       const badWin = sdl.openWindow("FailWin", 32, 32);
-      expect(badWin.ok).toBe(false);
-      if (!badWin.ok) expect(badWin.error.code).toBe("EIO");
+      expect(badWin.kind).toBe("err");
+      if (badWin.kind === "err") expect(badWin.error.code).toBe("EIO");
       process.env.SDL_VIDEODRIVER = "dummy";
       const w4 = mustOk(sdl.openWindow("AfterVideoErr", 32, 32), "openWindow after video error");
       sdl.closeWindow(w4);
@@ -1245,8 +1249,8 @@ export const k = rtAudioKernel(r);
       process.env.SDL_AUDIO_DRIVER = "nonexistent_triad_audio_driver";
       const box2 = kernel.init(0.2);
       const badAud = sdl.openAudio(48000, 1, box2, box2.boxPtr, box2.renderCAddr);
-      expect(badAud.ok).toBe(false);
-      if (!badAud.ok) expect(badAud.error.code).toBe("EIO");
+      expect(badAud.kind).toBe("err");
+      if (badAud.kind === "err") expect(badAud.error.code).toBe("EIO");
       box2.dispose();
       process.env.SDL_AUDIO_DRIVER = "disk";
       const box3 = kernel.init(0.2);
@@ -1271,12 +1275,12 @@ export const k = rtAudioKernel(r);
       entry,
       `import { loadSdl } from ${JSON.stringify(join(SDL_PKG_DIR, "src", "index.ts"))};
 const res = loadSdl({ cacheDir: process.env.TEST_CACHE_DIR });
-if (!res.ok) {
+if (res.kind === "err") {
   console.error(res.error);
   process.exit(1);
 }
 const w = res.value.openWindow("Bundled", 32, 32);
-if (!w.ok) {
+if (w.kind === "err") {
   console.error(w.error);
   process.exit(1);
 }

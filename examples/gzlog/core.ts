@@ -15,6 +15,7 @@ import {
   FakeFs,
   Json,
   MemoryLog,
+  Utf8,
   type Clock,
   type Fs,
   type Log,
@@ -53,37 +54,6 @@ export interface GzlogReport {
 function formatCrcHex(crc: u32): string {
   const unsigned = crc >>> 0;
   return `0x${unsigned.toString(16).padStart(8, "0")}`;
-}
-
-function encodeUtf8(text: string): Uint8Array {
-  const bytes: number[] = [];
-  for (let i = 0; i < text.length; i += 1) {
-    const code = text.charCodeAt(i);
-    if (code < 0x80) {
-      bytes.push(code);
-    } else if (code < 0x800) {
-      bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
-    } else if (code >= 0xd800 && code <= 0xdbff) {
-      const lo = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
-      if (lo >= 0xdc00 && lo <= 0xdfff) {
-        const cp = 0x10000 + ((code - 0xd800) << 10) + (lo - 0xdc00);
-        bytes.push(
-          0xf0 | (cp >> 18),
-          0x80 | ((cp >> 12) & 0x3f),
-          0x80 | ((cp >> 6) & 0x3f),
-          0x80 | (cp & 0x3f),
-        );
-        i += 1;
-      } else {
-        bytes.push(0xef, 0xbf, 0xbd);
-      }
-    } else if (code >= 0xdc00 && code <= 0xdfff) {
-      bytes.push(0xef, 0xbf, 0xbd);
-    } else {
-      bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
-    }
-  }
-  return new Uint8Array(bytes);
 }
 
 function emitReport(log: Log, report: GzlogReport): number {
@@ -156,7 +126,7 @@ function cmdCompress(caps: GzlogCaps, inPath: string, outPath: string, startMs: 
     rawBytes: inVec.length,
     compressedBytes: gzBytes.byteLength,
     crc32Hex: formatCrcHex(crc),
-    durationMs: Math.max(0, caps.clock.nowMs() - startMs),
+    durationMs: Math.max(0, caps.clock.monotonicMs() - startMs),
   });
 }
 
@@ -186,7 +156,7 @@ function cmdDecompress(caps: GzlogCaps, inPath: string, outPath: string, startMs
     rawBytes: rawBytes.byteLength,
     compressedBytes: gzVec.length,
     crc32Hex: formatCrcHex(crc),
-    durationMs: Math.max(0, caps.clock.nowMs() - startMs),
+    durationMs: Math.max(0, caps.clock.monotonicMs() - startMs),
   });
 }
 
@@ -211,7 +181,7 @@ function cmdAnalyze(caps: GzlogCaps, gzPath: string, startMs: number): number {
     compressedBytes: gzVec.length,
     crc32Hex: formatCrcHex(crc),
     stats,
-    durationMs: Math.max(0, caps.clock.nowMs() - startMs),
+    durationMs: Math.max(0, caps.clock.monotonicMs() - startMs),
   });
 }
 
@@ -250,12 +220,12 @@ function cmdRoundtrip(caps: GzlogCaps, inPath: string, startMs: number): number 
     crc32Hex: formatCrcHex(rtCrc),
     crc32Match: true,
     stats,
-    durationMs: Math.max(0, caps.clock.nowMs() - startMs),
+    durationMs: Math.max(0, caps.clock.monotonicMs() - startMs),
   });
 }
 
 export function runGzlog(caps: GzlogCaps, args: readonly string[]): number {
-  const startMs = caps.clock.nowMs();
+  const startMs = caps.clock.monotonicMs();
   const cmd = args[0];
   if (cmd === "compress") {
     const inPath = args[1];
@@ -394,7 +364,7 @@ test("gzlog compress + analyze + roundtrip via FakeFs, FakeClock, MemoryLog, and
   const fields = expectReportFields(t, infoEntries[1]?.message ?? "");
   t.eq(fields.ok, true);
   t.eq(fields.command, "analyze");
-  t.eq(fields.rawBytes, encodeUtf8(sampleLog).byteLength);
+  t.eq(fields.rawBytes, Utf8.encode(sampleLog).byteLength);
   t.eq(fields.lines, 5);
   t.eq(fields.errorCount, 1);
   t.eq(fields.warnCount, 1);
@@ -418,7 +388,7 @@ test("gzlog handles empty input, IEEE 802.3 CRC-32 check vector, and corrupt/mis
   const caps: GzlogCaps = { fs, alloc, log, clock, codec };
 
   // Standard IEEE 802.3 CRC-32 check vector: crc32("123456789") === 0xcbf43926
-  const crcBytes = encodeUtf8("123456789");
+  const crcBytes = Utf8.encode("123456789");
   using crcVec = allocByteVec(alloc, usize(crcBytes.byteLength));
   crcVec.copyFromBytes(crcBytes);
   t.eq(codec.crc32(alloc, crcVec), u32(0xcbf43926));
@@ -494,7 +464,7 @@ test("gzlog decompression & compression handle multi-chunk streams (>16 KiB) wit
 test("gzlog Resource.ownWith and flat Drop unwind cleanly with zero leaks on T006 OOM trap", (t: Test) => {
   const alloc = t.alloc();
   const ffi = t.ffi();
-  const seed = encodeUtf8("INFO hello\nERROR world\n");
+  const seed = Utf8.encode("INFO hello\nERROR world\n");
   using seedVec = allocByteVec(alloc, usize(seed.byteLength));
   seedVec.copyFromBytes(seed);
 

@@ -188,8 +188,10 @@ export interface Spawn extends Capability {
 }
 
 /** Deterministic in-process test double for `Spawn` with deadlock (`T006`) detection. */
-export interface FakeSpawn extends Spawn {
+export interface FakeSpawn extends Spawn, AsyncDisposable {
+  close(): Promise<void>;
   stop(): Promise<void>;
+  [Symbol.asyncDispose](): Promise<void>;
 }
 
 /** DOM-free options subset for creating an `AudioWorkletNode` hosting an `RtAudioKernel`. */

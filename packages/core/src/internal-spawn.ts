@@ -281,6 +281,31 @@ export function createFakeSpawnImpl(): FakeSpawn {
     return parent;
   };
 
+  const close = async (): Promise<void> => {
+    for (const p of allPorts) {
+      p.closed = true;
+      while (p.queue.size > 0) {
+        reclaimTransferTokens(p.queue.shift());
+      }
+      while (p.waiters.size > 0) {
+        p.waiters.shift()!.resolve(undefined);
+      }
+    }
+    await Promise.all([...runningTasks]);
+    allPorts.clear();
+    if (errorPorts.size > 0) {
+      let firstErr: { value: unknown } | undefined;
+      for (const p of errorPorts) {
+        if (p.pendingError) {
+          if (!firstErr) firstErr = p.pendingError;
+          p.pendingError = undefined;
+        }
+      }
+      errorPorts.clear();
+      if (firstErr) throw firstErr.value;
+    }
+  };
+
   return {
     __triadCapability: true,
     __triadSpawn: true,
@@ -300,29 +325,10 @@ export function createFakeSpawnImpl(): FakeSpawn {
         args,
       );
     },
-    async stop(): Promise<void> {
-      for (const p of allPorts) {
-        p.closed = true;
-        while (p.queue.size > 0) {
-          reclaimTransferTokens(p.queue.shift());
-        }
-        while (p.waiters.size > 0) {
-          p.waiters.shift()!.resolve(undefined);
-        }
-      }
-      await Promise.all([...runningTasks]);
-      allPorts.clear();
-      if (errorPorts.size > 0) {
-        let firstErr: { value: unknown } | undefined;
-        for (const p of errorPorts) {
-          if (p.pendingError) {
-            if (!firstErr) firstErr = p.pendingError;
-            p.pendingError = undefined;
-          }
-        }
-        errorPorts.clear();
-        if (firstErr) throw firstErr.value;
-      }
+    close,
+    stop: close,
+    async [Symbol.asyncDispose](): Promise<void> {
+      await close();
     },
   };
 }

@@ -1,8 +1,7 @@
 import { Result, type Js } from "@kw4r3n/triad-core";
-import { loadSdl, type SdlLoadOptions } from "@kw4r3n/triad-sdl";
-import type { IoError } from "@kw4r3n/triad-std";
+import { loadSdl, type SdlError, type SdlLoadOptions } from "@kw4r3n/triad-sdl";
+import { assertValidJsHost, type IoError } from "@kw4r3n/triad-std";
 import {
-  assertValidDisplayHost,
   createValidatedDisplaySurface,
   errorToIoError,
   normalizeDisplayConfig,
@@ -14,12 +13,23 @@ import {
 /** Optional native loader overrides forwarded to `@kw4r3n/triad-sdl`'s `loadSdl()`. */
 export type SdlDisplayOptions = SdlLoadOptions;
 
+function callSdlResult<T>(
+  js: Js,
+  fn: () => Result<T, SdlError>,
+): Result<T, IoError> {
+  const res = js.try(fn);
+  if (res.kind === "err") {
+    return Result.err(errorToIoError(res.error));
+  }
+  return res.value;
+}
+
 /** Creates a `Display` capability backed by `@kw4r3n/triad-sdl` (native SDL3 on Linux, macOS, and Windows). */
 export function createSdlDisplay(
   host: { readonly js: Js },
   opts?: SdlDisplayOptions,
 ): Display {
-  const js = assertValidDisplayHost(host, "createSdlDisplay");
+  const js = assertValidJsHost(host, "createSdlDisplay");
   const loadOpts = opts ? { ...opts } : undefined;
 
   return {
@@ -31,29 +41,13 @@ export function createSdlDisplay(
       if (cfgRes.kind === "err") return cfgRes;
       const { title, width, height, resizable } = cfgRes.value;
 
-      const loadRes = js.try(() => loadSdl(loadOpts));
-      if (loadRes.kind === "err") {
-        return Result.err(errorToIoError(loadRes.error));
-      }
-      if (!loadRes.value.ok) {
-        return Result.err({
-          code: loadRes.value.error.code,
-          message: loadRes.value.error.message,
-        });
-      }
-      const sdl = loadRes.value.value;
+      const loadRes = callSdlResult(js, () => loadSdl(loadOpts));
+      if (loadRes.kind === "err") return loadRes;
+      const sdl = loadRes.value;
 
-      const winRes = js.try(() => sdl.openWindow(title, width, height, resizable));
-      if (winRes.kind === "err") {
-        return Result.err(errorToIoError(winRes.error));
-      }
-      if (!winRes.value.ok) {
-        return Result.err({
-          code: winRes.value.error.code,
-          message: winRes.value.error.message,
-        });
-      }
-      const handle = winRes.value.value;
+      const winRes = callSdlResult(js, () => sdl.openWindow(title, width, height, resizable));
+      if (winRes.kind === "err") return winRes;
+      const handle = winRes.value;
       let closed = false;
       let curWidth = width;
       let curHeight = height;
@@ -87,30 +81,10 @@ export function createSdlDisplay(
             return events;
           },
           async getClipboardText() {
-            const res = js.try(() => sdl.getClipboardText(handle));
-            if (res.kind === "err") {
-              return Result.err(errorToIoError(res.error));
-            }
-            if (!res.value.ok) {
-              return Result.err({
-                code: res.value.error.code,
-                message: res.value.error.message,
-              });
-            }
-            return Result.ok(res.value.value);
+            return callSdlResult(js, () => sdl.getClipboardText(handle));
           },
           async setClipboardText(text: string) {
-            const res = js.try(() => sdl.setClipboardText(handle, text));
-            if (res.kind === "err") {
-              return Result.err(errorToIoError(res.error));
-            }
-            if (!res.value.ok) {
-              return Result.err({
-                code: res.value.error.code,
-                message: res.value.error.message,
-              });
-            }
-            return Result.ok(undefined);
+            return callSdlResult(js, () => sdl.setClipboardText(handle, text));
           },
           async close() {
             if (closed) return;

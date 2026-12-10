@@ -384,6 +384,10 @@ export function getEnv(alloc: Alloc, ffi: Ffi, name: Ref<Slice<U8>>): Vec<U8> | 
   if (copied.code !== TS_STD_OK || copied.value < zero64) {
     return undefined;
   }
+  const actualLen: USize = usize(copied.value);
+  while (buf.length > actualLen) {
+    buf.pop();
+  }
   return buf;
 }
 
@@ -408,6 +412,12 @@ export function getCwd(alloc: Alloc, ffi: Ffi): Result<Vec<U8>, NativeIoError> {
   const copied = ts_std_cwd_copy(ffi, Ptr.ofSlice(buf), u32(len));
   if (copied.code !== TS_STD_OK) {
     return Result.err<NativeIoError>(mapIoError(copied.code, copied.os_errno));
+  }
+  if (copied.value >= zero64) {
+    const actualLen: USize = usize(copied.value);
+    while (buf.length > actualLen) {
+      buf.pop();
+    }
   }
   return Result.ok<Vec<U8>>(buf);
 }

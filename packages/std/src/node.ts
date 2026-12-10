@@ -36,11 +36,12 @@ import type {
   ServeOptions,
 } from "./types.ts";
 import {
-  assertValidJs,
   assertValidJsHost,
   errorToIoError,
+  extractJs,
   setSafeRecordProp,
-} from "./url.ts";
+  type JsInput,
+} from "./shared.ts";
 import { createFetchHttpClient } from "./browser.ts";
 
 export interface NodeStdCaps {
@@ -112,8 +113,8 @@ function writeAtomic(path: string, data: string | Uint8Array): Result<void, IoEr
   }
 }
 
-export function createNodeFs(js: Js): Fs {
-  assertValidJs(js, "createNodeFs");
+export function createNodeFs(jsOrHost: JsInput): Fs {
+  extractJs(jsOrHost, "createNodeFs");
   return {
     __triadCapability: true,
     readText(path) {
@@ -209,8 +210,8 @@ export function createNodeFs(js: Js): Fs {
   };
 }
 
-export function createNodeProc(js: Js, args?: readonly string[]): Proc {
-  assertValidJs(js, "createNodeProc");
+export function createNodeProc(jsOrHost: JsInput, args?: readonly string[]): Proc {
+  extractJs(jsOrHost, "createNodeProc");
   const fixedArgs = args ? [...args] : undefined;
   return {
     __triadCapability: true,
@@ -352,12 +353,15 @@ export function createNodeProc(js: Js, args?: readonly string[]): Proc {
   };
 }
 
-export function createNodeClock(js: Js): Clock {
-  assertValidJs(js, "createNodeClock");
+export function createNodeClock(jsOrHost: JsInput): Clock {
+  extractJs(jsOrHost, "createNodeClock");
   return {
     __triadCapability: true,
     nowMs() {
       return Date.now();
+    },
+    monotonicMs() {
+      return performance.now();
     },
     sleep(ms) {
       const delay = Number.isFinite(ms) && ms > 0 ? Math.min(ms, MAX_TIMEOUT_MS) : 0;
@@ -368,8 +372,8 @@ export function createNodeClock(js: Js): Clock {
   };
 }
 
-export function createNodeRandom(js: Js): Random {
-  assertValidJs(js, "createNodeRandom");
+export function createNodeRandom(jsOrHost: JsInput): Random {
+  extractJs(jsOrHost, "createNodeRandom");
   return {
     __triadCapability: true,
     nextF64() {
@@ -389,8 +393,8 @@ export function createNodeRandom(js: Js): Random {
   };
 }
 
-export function createNodeLog(js: Js): Log {
-  assertValidJs(js, "createNodeLog");
+export function createNodeLog(jsOrHost: JsInput): Log {
+  extractJs(jsOrHost, "createNodeLog");
   return {
     __triadCapability: true,
     info(msg) {
@@ -438,12 +442,12 @@ function readNodeRequestBody(req: IncomingMessage): Promise<Uint8Array<ArrayBuff
   });
 }
 
-export function createNodeHttpClient(js: Js): HttpClient {
-  return createFetchHttpClient(js, "createNodeHttpClient");
+export function createNodeHttpClient(jsOrHost: JsInput): HttpClient {
+  return createFetchHttpClient(jsOrHost, "createNodeHttpClient");
 }
 
-export function createNodeNet(js: Js): Net {
-  assertValidJs(js, "createNodeNet");
+export function createNodeNet(jsOrHost: JsInput): Net {
+  const js = extractJs(jsOrHost, "createNodeNet");
   const client = createNodeHttpClient(js);
   return {
     __triadCapability: true,

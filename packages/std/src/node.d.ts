@@ -1,6 +1,8 @@
 import type { Js } from "@kw4r3n/triad-core";
 import type { Clock, Fs, HttpClient, Log, Net, Proc, Random } from "./types.ts";
 
+export type NodeJsInput = Js | { readonly js: Js };
+
 /** `[managed]` Bundle of Node-backed std capabilities returned by `createNodeStd`. */
 export interface NodeStdCaps {
   readonly fs: Fs;
@@ -12,20 +14,20 @@ export interface NodeStdCaps {
   readonly net: Net;
 }
 
-/** `[managed]` Node-backed `Fs`; requires the host `Js` capability. */
-export declare function createNodeFs(js: Js): Fs;
-/** `[managed]` Node-backed `Proc`; requires the host `Js` capability. */
-export declare function createNodeProc(js: Js, args?: readonly string[]): Proc;
-/** `[managed]` Node-backed `Clock`; requires the host `Js` capability. */
-export declare function createNodeClock(js: Js): Clock;
-/** `[managed]` Node-backed `Random`; requires the host `Js` capability. */
-export declare function createNodeRandom(js: Js): Random;
-/** `[managed]` Node-backed `Log`; requires the host `Js` capability. */
-export declare function createNodeLog(js: Js): Log;
-/** `[managed]` Node-backed `HttpClient`; requires the host `Js` capability. */
-export declare function createNodeHttpClient(js: Js): HttpClient;
-/** `[managed]` Node-backed `Net` (client + server); requires the host `Js` capability. */
-export declare function createNodeNet(js: Js): Net;
+/** `[managed]` Node-backed `Fs`; requires the host `Js` capability (or `HostCaps`). */
+export declare function createNodeFs(jsOrHost: NodeJsInput): Fs;
+/** `[managed]` Node-backed `Proc`; requires the host `Js` capability (or `HostCaps`). */
+export declare function createNodeProc(jsOrHost: NodeJsInput, args?: readonly string[]): Proc;
+/** `[managed]` Node-backed `Clock`; requires the host `Js` capability (or `HostCaps`). */
+export declare function createNodeClock(jsOrHost: NodeJsInput): Clock;
+/** `[managed]` Node-backed `Random`; requires the host `Js` capability (or `HostCaps`). */
+export declare function createNodeRandom(jsOrHost: NodeJsInput): Random;
+/** `[managed]` Node-backed `Log`; requires the host `Js` capability (or `HostCaps`). */
+export declare function createNodeLog(jsOrHost: NodeJsInput): Log;
+/** `[managed]` Node-backed `HttpClient`; requires the host `Js` capability (or `HostCaps`). */
+export declare function createNodeHttpClient(jsOrHost: NodeJsInput): HttpClient;
+/** `[managed]` Node-backed `Net` (client + server); requires the host `Js` capability (or `HostCaps`). */
+export declare function createNodeNet(jsOrHost: NodeJsInput): Net;
 /** `[managed]` Creates all Node std capabilities from `HostCaps` (`main(host)`): `createNodeStd(host)`. */
 export declare function createNodeStd(host: {
   readonly js: Js;

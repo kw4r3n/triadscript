@@ -1,7 +1,6 @@
 import { Result, isTrap, type Js, type JsError } from "@kw4r3n/triad-core";
-import type { IoError } from "@kw4r3n/triad-std";
+import { assertValidJsHost, type IoError } from "@kw4r3n/triad-std";
 import {
-  assertValidDisplayHost,
   createValidatedDisplaySurface,
   errorToIoError,
   normalizeDisplayConfig,
@@ -215,7 +214,7 @@ export function createWebDisplay(
   host: { readonly js: Js },
   opts?: WebDisplayOptions,
 ): Display {
-  const js = assertValidDisplayHost(host, "createWebDisplay");
+  const js = assertValidJsHost(host, "createWebDisplay");
 
   return {
     __triadCapability: true,

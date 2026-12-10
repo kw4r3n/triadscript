@@ -27,7 +27,9 @@ export type {
   UrlParts,
 } from "./types.ts";
 export { Json } from "./json.ts";
-export { Url, assertValidJs, assertValidJsHost, errorToIoError } from "./url.ts";
+export { assertValidJs, assertValidJsHost, errorToIoError } from "./shared.ts";
+export { Url } from "./url.ts";
+export { Utf8 } from "./utf8.ts";
 export {
   FakeClock,
   FakeFs,

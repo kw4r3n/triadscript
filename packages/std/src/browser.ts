@@ -9,13 +9,14 @@ import type {
   Random,
 } from "./types.ts";
 import {
-  assertValidJs,
   assertValidJsHost,
-  decodeUtf8,
   errorToIoError,
+  extractJs,
   normalizeHttpRequest,
   setSafeRecordProp,
-} from "./url.ts";
+  type JsInput,
+} from "./shared.ts";
+import { decodeUtf8 } from "./utf8.ts";
 
 export interface BrowserStdCaps {
   readonly clock: Clock;
@@ -139,11 +140,14 @@ function extractHeaders(raw: BrowserHeadersLike | undefined): Record<string, str
   return out;
 }
 
-export function createBrowserClock(js: Js): Clock {
-  assertValidJs(js, "createBrowserClock");
+export function createBrowserClock(jsOrHost: JsInput): Clock {
+  extractJs(jsOrHost, "createBrowserClock");
   return {
     __triadCapability: true,
     nowMs(): number {
+      return Date.now();
+    },
+    monotonicMs(): number {
       const perf = getBrowserGlobal().performance;
       if (perf && typeof perf.now === "function") {
         return perf.now();
@@ -164,8 +168,8 @@ export function createBrowserClock(js: Js): Clock {
   };
 }
 
-export function createBrowserRandom(js: Js): Random {
-  assertValidJs(js, "createBrowserRandom");
+export function createBrowserRandom(jsOrHost: JsInput): Random {
+  extractJs(jsOrHost, "createBrowserRandom");
   const getRandomBytes = (dst: Uint8Array): void => {
     const cr = getBrowserGlobal().crypto;
     if (!cr || typeof cr.getRandomValues !== "function") {
@@ -198,8 +202,8 @@ export function createBrowserRandom(js: Js): Random {
   };
 }
 
-export function createBrowserLog(js: Js): Log {
-  assertValidJs(js, "createBrowserLog");
+export function createBrowserLog(jsOrHost: JsInput): Log {
+  extractJs(jsOrHost, "createBrowserLog");
   return {
     __triadCapability: true,
     info(msg: string): void {
@@ -214,8 +218,8 @@ export function createBrowserLog(js: Js): Log {
   };
 }
 
-export function createFetchHttpClient(js: Js, caller: string): HttpClient {
-  assertValidJs(js, caller);
+export function createFetchHttpClient(jsOrHost: JsInput, caller: string): HttpClient {
+  extractJs(jsOrHost, caller);
   return {
     __triadCapability: true,
     __triadHttpClient: true,
@@ -288,8 +292,8 @@ export function createFetchHttpClient(js: Js, caller: string): HttpClient {
   };
 }
 
-export function createBrowserHttpClient(js: Js): HttpClient {
-  return createFetchHttpClient(js, "createBrowserHttpClient");
+export function createBrowserHttpClient(jsOrHost: JsInput): HttpClient {
+  return createFetchHttpClient(jsOrHost, "createBrowserHttpClient");
 }
 
 export function createBrowserStd(host: { readonly js: Js }): BrowserStdCaps {

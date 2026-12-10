@@ -12,6 +12,7 @@ import {
   Json,
   MemoryLog,
   SeededRandom,
+  Utf8,
   createFakeStd,
   type Clock,
   type Fs,
@@ -312,19 +313,33 @@ describe("Fake* test doubles", () => {
     if (missRun.kind === "err") expect(missRun.error.code).toBe("ENOENT");
   });
 
-  test("FakeClock advances on sleep and advance while ignoring non-positive/non-finite deltas", async () => {
-    const clock = new FakeClock(1000);
+  test("FakeClock advances both nowMs and monotonicMs on sleep and advance", async () => {
+    const clock = new FakeClock(1000, 50);
     expect(clock.nowMs()).toBe(1000);
+    expect(clock.monotonicMs()).toBe(50);
     await clock.sleep(250);
     expect(clock.nowMs()).toBe(1250);
+    expect(clock.monotonicMs()).toBe(300);
     clock.advance(75);
     expect(clock.nowMs()).toBe(1325);
+    expect(clock.monotonicMs()).toBe(375);
     await clock.sleep(0);
     await clock.sleep(-50);
     await clock.sleep(Number.NaN);
     await clock.sleep(Number.POSITIVE_INFINITY);
     clock.advance(-10);
     expect(clock.nowMs()).toBe(1325);
+    expect(clock.monotonicMs()).toBe(375);
+  });
+
+  test("Utf8 encodes and decodes ASCII, multi-byte UTF-8, and invalid sequences cleanly", () => {
+    const sample = "Hello 日本語 🚀";
+    const bytes = Utf8.encode(sample);
+    expect(Utf8.decode(bytes)).toBe(sample);
+    expect(Utf8.decodeStrict(bytes)).toBe(sample);
+    const bad = new Uint8Array([0x41, 0xff, 0x42]);
+    expect(Utf8.decode(bad)).toBe("A\uFFFD" + "B");
+    expect(Utf8.decodeStrict(bad)).toBeUndefined();
   });
 
   test("SeededRandom produces deterministic sequences per seed", () => {
@@ -575,9 +590,12 @@ describe("@kw4r3n/triad-std/node real adapters", () => {
 
     expect(std.proc.args()).toEqual(["arg0"]);
     const t0 = std.clock.nowMs();
+    const m0 = std.clock.monotonicMs();
     expect(t0).toBeGreaterThan(0);
+    expect(m0).toBeGreaterThanOrEqual(0);
     await std.clock.sleep(10);
     expect(std.clock.nowMs()).toBeGreaterThanOrEqual(t0);
+    expect(std.clock.monotonicMs()).toBeGreaterThan(m0);
 
     const u = std.random.nextU32();
     expect(Number.isInteger(u)).toBe(true);
@@ -695,6 +713,7 @@ import {
   Json,
   MemoryLog,
   SeededRandom,
+  Utf8,
   createFakeStd,
   type Clock,
   type DirEntry,

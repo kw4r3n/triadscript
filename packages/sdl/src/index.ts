@@ -15,6 +15,7 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { Result } from "@kw4r3n/triad-core";
 import { SDL_ADDON_C_SOURCE } from "./addon-c.ts";
 import {
   NODE_API_EMBEDDED_DEF,
@@ -26,10 +27,6 @@ export interface SdlError {
   readonly code: string;
   readonly message: string;
 }
-
-export type SdlResult<T> =
-  | { readonly ok: true; readonly value: T }
-  | { readonly ok: false; readonly error: SdlError };
 
 export interface SdlLoadOptions {
   readonly addonPath?: string;
@@ -79,12 +76,12 @@ export interface SdlAddon {
     boxPtr: bigint,
     renderCAddr: bigint,
     bufferFrames?: number,
-  ): SdlResult<SdlAudioHandle>;
-  resumeAudio(handle: SdlAudioHandle): SdlResult<void>;
-  pauseAudio(handle: SdlAudioHandle): SdlResult<void>;
+  ): Result<SdlAudioHandle, SdlError>;
+  resumeAudio(handle: SdlAudioHandle): Result<void, SdlError>;
+  pauseAudio(handle: SdlAudioHandle): Result<void, SdlError>;
   closeAudio(handle: SdlAudioHandle): void;
 
-  openWindow(title: string, width: number, height: number, resizable?: boolean): SdlResult<SdlWindowHandle>;
+  openWindow(title: string, width: number, height: number, resizable?: boolean): Result<SdlWindowHandle, SdlError>;
   clear(handle: SdlWindowHandle, r: number, g: number, b: number, a: number): void;
   fillRect(
     handle: SdlWindowHandle,
@@ -141,8 +138,8 @@ export interface SdlAddon {
   ): void;
   present(handle: SdlWindowHandle): void;
   pollEvents(handle: SdlWindowHandle): SdlRawEvent[];
-  getClipboardText(handle: SdlWindowHandle): SdlResult<string>;
-  setClipboardText(handle: SdlWindowHandle, text: string): SdlResult<void>;
+  getClipboardText(handle: SdlWindowHandle): Result<string, SdlError>;
+  setClipboardText(handle: SdlWindowHandle, text: string): Result<void, SdlError>;
   closeWindow(handle: SdlWindowHandle): void;
 
   yieldTick(): Promise<void>;
@@ -205,12 +202,12 @@ const nodeRequire = createRequire(import.meta.url);
 const loadedByPath = new Map<string, SdlAddon>();
 let cachedDefaultAddon: SdlAddon | undefined;
 
-function sdlOk<T>(value: T): SdlResult<T> {
-  return { ok: true, value };
+function sdlOk<T>(value: T): Result<T, SdlError> {
+  return Result.ok(value);
 }
 
-function sdlErr(code: string, message: string): SdlResult<never> {
-  return { ok: false, error: { code, message } };
+function sdlErr(code: string, message: string): Result<never, SdlError> {
+  return Result.err({ code, message });
 }
 
 function safeRealpath(p: string): string {
@@ -344,7 +341,7 @@ function sanitizePkgFlags(tokens: readonly string[]): {
   return { cflags, ldflags };
 }
 
-function parseNativeResult<T>(raw: unknown): SdlResult<T> {
+function parseNativeResult<T>(raw: unknown): Result<T, SdlError> {
   if (raw !== null && typeof raw === "object") {
     const rec = raw as {
       readonly ok?: unknown;
@@ -365,12 +362,12 @@ function parseNativeResult<T>(raw: unknown): SdlResult<T> {
   return sdlErr("EIO", "unexpected response from native SDL addon");
 }
 
-function parseVoidResult(raw: unknown): SdlResult<void> {
+function parseVoidResult(raw: unknown): Result<void, SdlError> {
   const res = parseNativeResult<unknown>(raw);
-  return res.ok ? sdlOk(undefined) : res;
+  return res.kind === "ok" ? sdlOk(undefined) : res;
 }
 
-function wrapNativeAddon(rawUnknown: unknown): SdlResult<SdlAddon> {
+function wrapNativeAddon(rawUnknown: unknown): Result<SdlAddon, SdlError> {
   if (rawUnknown === null || typeof rawUnknown !== "object") {
     return sdlErr("EIO", "@kw4r3n/triad-sdl: native addon did not export an object");
   }
@@ -443,14 +440,14 @@ function wrapNativeAddon(rawUnknown: unknown): SdlResult<SdlAddon> {
   return sdlOk(addon);
 }
 
-function loadAddonFromPath(filePath: string): SdlResult<SdlAddon> {
+function loadAddonFromPath(filePath: string): Result<SdlAddon, SdlError> {
   const canon = safeRealpath(resolve(filePath));
   const cached = loadedByPath.get(canon);
   if (cached !== undefined) return sdlOk(cached);
   try {
     const raw = nodeRequire(canon) as unknown;
     const wrapped = wrapNativeAddon(raw);
-    if (!wrapped.ok) return wrapped;
+    if (wrapped.kind === "err") return wrapped;
     loadedByPath.set(canon, wrapped.value);
     return wrapped;
   } catch (e) {
@@ -461,7 +458,7 @@ function loadAddonFromPath(filePath: string): SdlResult<SdlAddon> {
   }
 }
 
-function ensurePrivateCacheDir(overrideDir?: string): SdlResult<string> {
+function ensurePrivateCacheDir(overrideDir?: string): Result<string, SdlError> {
   const defaultBase =
     process.env.XDG_CACHE_HOME ||
     (process.platform === "win32"
@@ -555,7 +552,7 @@ function renameFileAtomicWinSafe(tmpPath: string, outPath: string): { readonly o
   }
 }
 
-function ensureWindowsSdlImportLib(cacheDir: string, ccBin: string): SdlResult<string> {
+function ensureWindowsSdlImportLib(cacheDir: string, ccBin: string): Result<string, SdlError> {
   const pkgDef = loadNodeApiHeadersPkg()?.def_paths?.node_api_def;
   let defPath: string;
   if (pkgDef && existsSync(pkgDef)) {
@@ -650,7 +647,7 @@ export function resetSdlCacheForTest(): void {
   loadedByPath.clear();
 }
 
-export function loadSdl(opts?: SdlLoadOptions): SdlResult<SdlAddon> {
+export function loadSdl(opts?: SdlLoadOptions): Result<SdlAddon, SdlError> {
   const platform = process.platform;
   if (platform !== "linux" && platform !== "darwin" && platform !== "win32") {
     return sdlErr(
@@ -668,8 +665,8 @@ export function loadSdl(opts?: SdlLoadOptions): SdlResult<SdlAddon> {
     return sdlOk(cachedDefaultAddon);
   }
 
-  const finishDefault = (res: SdlResult<SdlAddon>): SdlResult<SdlAddon> => {
-    if (useDefaultCache && res.ok) {
+  const finishDefault = (res: Result<SdlAddon, SdlError>): Result<SdlAddon, SdlError> => {
+    if (useDefaultCache && res.kind === "ok") {
       cachedDefaultAddon = res.value;
     }
     return res;
@@ -781,7 +778,7 @@ export function loadSdl(opts?: SdlLoadOptions): SdlResult<SdlAddon> {
   }
 
   const cacheDirRes = ensurePrivateCacheDir(opts?.cacheDir);
-  if (!cacheDirRes.ok) return cacheDirRes;
+  if (cacheDirRes.kind === "err") return cacheDirRes;
   const cacheDir = cacheDirRes.value;
 
   if (!nodeInc) {
@@ -821,7 +818,7 @@ export function loadSdl(opts?: SdlLoadOptions): SdlResult<SdlAddon> {
       trailingLibs = ["-lm"];
     } else if (platform === "win32") {
       const impRes = ensureWindowsSdlImportLib(cacheDir, ccTool.bin);
-      if (!impRes.ok) return impRes;
+      if (impRes.kind === "err") return impRes;
       trailingLibs = [impRes.value];
     } else {
       trailingLibs = ["-lm", "-pthread"];

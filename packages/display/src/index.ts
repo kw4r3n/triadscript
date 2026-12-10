@@ -1,5 +1,5 @@
 import { Result, trap, type Capability, type Js } from "@kw4r3n/triad-core";
-import { assertValidJsHost, errorToIoError, type IoError } from "@kw4r3n/triad-std";
+import { errorToIoError, type IoError } from "@kw4r3n/triad-std";
 export { errorToIoError };
 
 const DEFAULT_DISPLAY_TITLE = "TriadScript";
@@ -256,11 +256,6 @@ export function validateBlitRgba(
   return isFinitePositiveSize(dstW, dstH);
 }
 
-/** Shared host `{ js }` validation matching `@kw4r3n/triad-audio/web` (`T003` on invalid host). */
-export function assertValidDisplayHost(host: { readonly js: Js }, caller: string): Js {
-  return assertValidJsHost(host, caller);
-}
-
 /** True when both coordinates are finite numbers. */
 export function isFinitePoint(x: number, y: number): boolean {
   return typeof x === "number" && typeof y === "number" && Number.isFinite(x) && Number.isFinite(y);
@@ -509,33 +504,35 @@ function createFakeDisplaySurface(
     },
   });
 
-  return {
-    ...base,
-    get width(): number {
-      return curWidth;
-    },
-    get height(): number {
-      return curHeight;
-    },
-    title,
-    resizable,
-    get closed(): boolean {
-      return closed;
-    },
-    get presentCount(): number {
-      return presentCount;
-    },
-    get commands(): readonly FakeDrawCommand[] {
-      return commands.map(cloneFakeDrawCommand);
-    },
-    get lastBlit(): FakeBlitRecord | undefined {
-      return lastBlit === undefined ? undefined : { ...lastBlit, pixels: lastBlit.pixels.slice() };
-    },
-    pushEvent(ev: DisplayEvent): void {
-      if (closed) return;
-      events.push({ ...ev });
-    },
-  };
+  return Object.defineProperties(
+    base,
+    Object.getOwnPropertyDescriptors({
+      get width(): number {
+        return curWidth;
+      },
+      get height(): number {
+        return curHeight;
+      },
+      title,
+      resizable,
+      get closed(): boolean {
+        return closed;
+      },
+      get presentCount(): number {
+        return presentCount;
+      },
+      get commands(): readonly FakeDrawCommand[] {
+        return commands.map(cloneFakeDrawCommand);
+      },
+      get lastBlit(): FakeBlitRecord | undefined {
+        return lastBlit === undefined ? undefined : { ...lastBlit, pixels: lastBlit.pixels.slice() };
+      },
+      pushEvent(ev: DisplayEvent): void {
+        if (closed) return;
+        events.push({ ...ev });
+      },
+    }),
+  ) as FakeDisplaySurface;
 }
 
 /** Deterministic headless test double for `Display` without OS or browser dependencies. */

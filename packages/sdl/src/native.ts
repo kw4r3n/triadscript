@@ -10,9 +10,7 @@ import {
   Vec,
   f32,
   i32,
-  i64 as toI64,
   u32,
-  u64 as toU64,
   u8,
   usize,
   type Alloc,
@@ -145,13 +143,27 @@ export type SdlErrorCode =
   | "clipboard"
   | "sdl";
 
-export interface SdlError {
+export interface NativeSdlError {
   readonly code: SdlErrorCode;
 }
 
 export interface SdlSize {
   readonly width: I32;
   readonly height: I32;
+}
+
+export interface SdlColor {
+  readonly r: U8;
+  readonly g: U8;
+  readonly b: U8;
+  readonly a: U8;
+}
+
+export interface SdlRect {
+  readonly x: F32;
+  readonly y: F32;
+  readonly w: F32;
+  readonly h: F32;
 }
 
 export interface SdlWindowOptions {
@@ -272,61 +284,13 @@ export function defaultWindowOptions(width: I32, height: I32): SdlWindowOptions 
   };
 }
 
-/** Returns true if the Shift modifier bit is set in `mod`. */
-export function hasModShift(mod: U32): boolean {
+/** Returns true if all bits in `flag` are set in modifier mask `mod`. */
+export function hasMod(mod: U32, flag: U32): boolean {
   "use rt";
-  return (mod & SDL_MOD_SHIFT) !== u32(0);
+  return (mod & flag) !== u32(0);
 }
 
-/** Returns true if the Ctrl modifier bit is set in `mod`. */
-export function hasModCtrl(mod: U32): boolean {
-  "use rt";
-  return (mod & SDL_MOD_CTRL) !== u32(0);
-}
-
-/** Returns true if the Alt modifier bit is set in `mod`. */
-export function hasModAlt(mod: U32): boolean {
-  "use rt";
-  return (mod & SDL_MOD_ALT) !== u32(0);
-}
-
-/** Returns true if the GUI/Super/Cmd modifier bit is set in `mod`. */
-export function hasModGui(mod: U32): boolean {
-  "use rt";
-  return (mod & SDL_MOD_GUI) !== u32(0);
-}
-
-/** Returns true if the CapsLock modifier bit is set in `mod`. */
-export function hasModCaps(mod: U32): boolean {
-  "use rt";
-  return (mod & SDL_MOD_CAPS) !== u32(0);
-}
-
-/** Returns true if the NumLock modifier bit is set in `mod`. */
-export function hasModNum(mod: U32): boolean {
-  "use rt";
-  return (mod & SDL_MOD_NUM) !== u32(0);
-}
-
-/** Returns true if the left Alt modifier bit is set in `mod`. */
-export function hasModLAlt(mod: U32): boolean {
-  "use rt";
-  return (mod & SDL_MOD_LALT) !== u32(0);
-}
-
-/** Returns true if the right Alt modifier bit is set in `mod`. */
-export function hasModRAlt(mod: U32): boolean {
-  "use rt";
-  return (mod & SDL_MOD_RALT) !== u32(0);
-}
-
-/** Returns true if the AltGr/Mode modifier bit is set in `mod`. */
-export function hasModMode(mod: U32): boolean {
-  "use rt";
-  return (mod & SDL_MOD_MODE) !== u32(0);
-}
-
-function mapSdlError(code: I32): SdlError {
+function mapSdlError(code: I32): NativeSdlError {
   "use owned";
   "use unsafe";
   if (code === TS_SDL_ERR_INIT) return { code: "init" };
@@ -338,13 +302,13 @@ function mapSdlError(code: I32): SdlError {
   return { code: "sdl" };
 }
 
-function codeToVoid(code: I32): Result<void, SdlError> {
+function codeToVoid(code: I32): Result<void, NativeSdlError> {
   "use owned";
   "use unsafe";
   if (code === TS_SDL_OK) {
     return Result.ok<void>(undefined);
   }
-  return Result.err<SdlError>(mapSdlError(code));
+  return Result.err<NativeSdlError>(mapSdlError(code));
 }
 
 function mapBlendMode(mode: SdlBlendMode): I32 {
@@ -499,7 +463,7 @@ export function openWindow(
   ffi: Ffi,
   title: Ref<Slice<U8>>,
   opts: SdlWindowOptions,
-): Result<SdlWindow, SdlError> {
+): Result<SdlWindow, NativeSdlError> {
   "use owned";
   "use unsafe";
   let flagsMask: U32 = u32(0);
@@ -520,7 +484,7 @@ export function openWindow(
           flagsMask,
         );
   if (res.code !== TS_SDL_OK || res.win.isNull()) {
-    return Result.err<SdlError>(mapSdlError(res.code));
+    return Result.err<NativeSdlError>(mapSdlError(res.code));
   }
   return Result.ok<SdlWindow>(CHandle.create(res.win));
 }
@@ -589,21 +553,21 @@ export function pushWakeEvent(
   code: I32,
   data1: i64,
   data2: i64,
-): Result<void, SdlError> {
+): Result<void, NativeSdlError> {
   "use owned";
   "use unsafe";
   return codeToVoid(ts_sdl_push_wake(ffi, code, data1, data2));
 }
 
 /** Enables IME/text input for `win`. */
-export function startTextInput(ffi: Ffi, win: Mut<SdlWindow>): Result<void, SdlError> {
+export function startTextInput(ffi: Ffi, win: Mut<SdlWindow>): Result<void, NativeSdlError> {
   "use owned";
   "use unsafe";
   return codeToVoid(ts_sdl_start_text_input(ffi, win.get()));
 }
 
 /** Disables IME/text input for `win`. */
-export function stopTextInput(ffi: Ffi, win: Mut<SdlWindow>): Result<void, SdlError> {
+export function stopTextInput(ffi: Ffi, win: Mut<SdlWindow>): Result<void, NativeSdlError> {
   "use owned";
   "use unsafe";
   return codeToVoid(ts_sdl_stop_text_input(ffi, win.get()));
@@ -625,14 +589,14 @@ export function setTextInputArea(
   w: I32,
   h: I32,
   cursor: I32,
-): Result<void, SdlError> {
+): Result<void, NativeSdlError> {
   "use owned";
   "use unsafe";
   return codeToVoid(ts_sdl_set_text_input_area(ffi, win.get(), x, y, w, h, cursor));
 }
 
 /** Cancels active IME composition and flushes queued text/editing events. */
-export function clearComposition(ffi: Ffi, win: Mut<SdlWindow>): Result<void, SdlError> {
+export function clearComposition(ffi: Ffi, win: Mut<SdlWindow>): Result<void, NativeSdlError> {
   "use owned";
   "use unsafe";
   return codeToVoid(ts_sdl_clear_composition(ffi, win.get()));
@@ -666,7 +630,7 @@ export function setWindowTitle(
   ffi: Ffi,
   win: Mut<SdlWindow>,
   title: Ref<Slice<U8>>,
-): Result<void, SdlError> {
+): Result<void, NativeSdlError> {
   "use owned";
   "use unsafe";
   if (title.length === usize(0)) {
@@ -681,7 +645,7 @@ export function setWindowSize(
   win: Mut<SdlWindow>,
   width: I32,
   height: I32,
-): Result<void, SdlError> {
+): Result<void, NativeSdlError> {
   "use owned";
   "use unsafe";
   return codeToVoid(ts_sdl_set_window_size(ffi, win.get(), width, height));
@@ -693,7 +657,7 @@ export function setWindowMinimumSize(
   win: Mut<SdlWindow>,
   minWidth: I32,
   minHeight: I32,
-): Result<void, SdlError> {
+): Result<void, NativeSdlError> {
   "use owned";
   "use unsafe";
   return codeToVoid(ts_sdl_set_window_minimum_size(ffi, win.get(), minWidth, minHeight));
@@ -704,26 +668,26 @@ export function setSystemCursor(
   ffi: Ffi,
   win: Mut<SdlWindow>,
   cursor: SdlSystemCursor,
-): Result<void, SdlError> {
+): Result<void, NativeSdlError> {
   "use owned";
   "use unsafe";
   return codeToVoid(ts_sdl_set_system_cursor(ffi, win.get(), mapSystemCursor(cursor)));
 }
 
 /** Enables or disables capturing mouse events outside the window during drags. */
-export function captureMouse(ffi: Ffi, enabled: boolean): Result<void, SdlError> {
+export function captureMouse(ffi: Ffi, enabled: boolean): Result<void, NativeSdlError> {
   "use owned";
   "use unsafe";
   return codeToVoid(ts_sdl_capture_mouse(ffi, enabled));
 }
 
 /** Reads the system clipboard UTF-8 text into an owned `Vec<u8>`. */
-export function getClipboardText(alloc: Alloc, ffi: Ffi): Result<Vec<U8>, SdlError> {
+export function getClipboardText(alloc: Alloc, ffi: Ffi): Result<Vec<U8>, NativeSdlError> {
   "use owned";
   "use unsafe";
   const lenRes = ts_sdl_clipboard_len(ffi);
   if (lenRes.code !== TS_SDL_OK) {
-    return Result.err<SdlError>(mapSdlError(lenRes.code));
+    return Result.err<NativeSdlError>(mapSdlError(lenRes.code));
   }
   if (lenRes.len === u32(0)) {
     return Result.ok<Vec<U8>>(Vec.create<U8>(alloc, usize(0)));
@@ -731,7 +695,21 @@ export function getClipboardText(alloc: Alloc, ffi: Ffi): Result<Vec<U8>, SdlErr
   const out = Vec.filled<U8>(alloc, usize(lenRes.len), u8(0));
   const copyRes = ts_sdl_clipboard_copy(ffi, Ptr.ofSlice(out), lenRes.len);
   if (copyRes.code !== TS_SDL_OK) {
-    return Result.err<SdlError>(mapSdlError(copyRes.code));
+    return Result.err<NativeSdlError>(mapSdlError(copyRes.code));
+  }
+  if (copyRes.len > lenRes.len) {
+    const grown = Vec.filled<U8>(alloc, usize(copyRes.len), u8(0));
+    const retryRes = ts_sdl_clipboard_copy(ffi, Ptr.ofSlice(grown), copyRes.len);
+    if (retryRes.code !== TS_SDL_OK) {
+      return Result.err<NativeSdlError>(mapSdlError(retryRes.code));
+    }
+    if (retryRes.len > copyRes.len) {
+      return Result.err<NativeSdlError>(mapSdlError(TS_SDL_ERR_CLIPBOARD));
+    }
+    while (grown.length > usize(retryRes.len)) {
+      grown.pop();
+    }
+    return Result.ok<Vec<U8>>(grown);
   }
   while (out.length > usize(copyRes.len)) {
     out.pop();
@@ -740,7 +718,7 @@ export function getClipboardText(alloc: Alloc, ffi: Ffi): Result<Vec<U8>, SdlErr
 }
 
 /** Writes UTF-8 bytes to the system clipboard. */
-export function setClipboardText(ffi: Ffi, text: Ref<Slice<U8>>): Result<void, SdlError> {
+export function setClipboardText(ffi: Ffi, text: Ref<Slice<U8>>): Result<void, NativeSdlError> {
   "use owned";
   "use unsafe";
   if (text.length === usize(0)) {
@@ -754,99 +732,76 @@ export function setDrawBlendMode(
   ffi: Ffi,
   win: Mut<SdlWindow>,
   mode: SdlBlendMode,
-): Result<void, SdlError> {
+): Result<void, NativeSdlError> {
   "use owned";
   "use unsafe";
   return codeToVoid(ts_sdl_set_draw_blend_mode(ffi, win.get(), mapBlendMode(mode)));
 }
 
-/** Clears the current render target with `(r, g, b, a)`. */
+/** Clears the current render target with `color`. */
 export function clear(
   ffi: Ffi,
   win: Mut<SdlWindow>,
-  r: U8,
-  g: U8,
-  b: U8,
-  a: U8,
-): Result<void, SdlError> {
+  color: SdlColor,
+): Result<void, NativeSdlError> {
   "use owned";
   "use unsafe";
-  return codeToVoid(ts_sdl_clear(ffi, win.get(), r, g, b, a));
+  return codeToVoid(ts_sdl_clear(ffi, win.get(), color.r, color.g, color.b, color.a));
 }
 
-/** Fills a rectangle on the current render target. */
+/** Fills a rectangle `rect` on the current render target with `color`. */
 export function fillRect(
   ffi: Ffi,
   win: Mut<SdlWindow>,
-  x: F32,
-  y: F32,
-  w: F32,
-  h: F32,
-  r: U8,
-  g: U8,
-  b: U8,
-  a: U8,
-): Result<void, SdlError> {
+  rect: SdlRect,
+  color: SdlColor,
+): Result<void, NativeSdlError> {
   "use owned";
   "use unsafe";
-  return codeToVoid(ts_sdl_fill_rect(ffi, win.get(), x, y, w, h, r, g, b, a));
+  return codeToVoid(ts_sdl_fill_rect(ffi, win.get(), rect.x, rect.y, rect.w, rect.h, color.r, color.g, color.b, color.a));
 }
 
 /** Fills an anti-aliased rounded rectangle on the current render target. */
 export function fillRoundedRect(
   ffi: Ffi,
   win: Mut<SdlWindow>,
-  x: F32,
-  y: F32,
-  w: F32,
-  h: F32,
+  rect: SdlRect,
   radius: F32,
-  r: U8,
-  g: U8,
-  b: U8,
-  a: U8,
-): Result<void, SdlError> {
+  color: SdlColor,
+): Result<void, NativeSdlError> {
   "use owned";
   "use unsafe";
-  return codeToVoid(ts_sdl_fill_rounded_rect(ffi, win.get(), x, y, w, h, radius, r, g, b, a));
+  return codeToVoid(
+    ts_sdl_fill_rounded_rect(ffi, win.get(), rect.x, rect.y, rect.w, rect.h, radius, color.r, color.g, color.b, color.a),
+  );
 }
 
-/** Draws an anti-aliased rounded panel with a 1px outer border and inset background. */
+/** Draws an anti-aliased rounded panel with a 1px outer `border` and inset `bg`. */
 export function drawRoundedPanel(
   ffi: Ffi,
   win: Mut<SdlWindow>,
-  x: F32,
-  y: F32,
-  w: F32,
-  h: F32,
+  rect: SdlRect,
   radius: F32,
-  bgR: U8,
-  bgG: U8,
-  bgB: U8,
-  bgA: U8,
-  borderR: U8,
-  borderG: U8,
-  borderB: U8,
-  borderA: U8,
-): Result<void, SdlError> {
+  bg: SdlColor,
+  border: SdlColor,
+): Result<void, NativeSdlError> {
   "use owned";
-  if (w <= f32(0) || h <= f32(0)) return Result.ok<void>(undefined);
-  const outer = fillRoundedRect(ffi, win, x, y, w, h, radius, borderR, borderG, borderB, borderA);
+  if (rect.w <= f32(0) || rect.h <= f32(0)) return Result.ok<void>(undefined);
+  const outer = fillRoundedRect(ffi, win, rect, radius, border);
   if (outer.kind === "err") return outer;
-  if (w > f32(2) && h > f32(2)) {
+  if (rect.w > f32(2) && rect.h > f32(2)) {
     const inRad: F32 = radius > f32(1) ? radius - f32(1) : f32(0);
     return fillRoundedRect(
       ffi,
       win,
-      x + f32(1),
-      y + f32(1),
-      w - f32(2),
-      h - f32(2),
+      {
+        x: rect.x + f32(1),
+        y: rect.y + f32(1),
+        w: rect.w - f32(2),
+        h: rect.h - f32(2),
+      },
       inRad,
-      bgR,
-      bgG,
-      bgB,
-      bgA,
+      bg,
     );
   }
   return outer;
@@ -856,18 +811,12 @@ export function drawRoundedPanel(
 export function strokeRect(
   ffi: Ffi,
   win: Mut<SdlWindow>,
-  x: F32,
-  y: F32,
-  w: F32,
-  h: F32,
-  r: U8,
-  g: U8,
-  b: U8,
-  a: U8,
-): Result<void, SdlError> {
+  rect: SdlRect,
+  color: SdlColor,
+): Result<void, NativeSdlError> {
   "use owned";
   "use unsafe";
-  return codeToVoid(ts_sdl_stroke_rect(ffi, win.get(), x, y, w, h, r, g, b, a));
+  return codeToVoid(ts_sdl_stroke_rect(ffi, win.get(), rect.x, rect.y, rect.w, rect.h, color.r, color.g, color.b, color.a));
 }
 
 /** Draws a line segment on the current render target. */
@@ -878,14 +827,11 @@ export function drawLine(
   y1: F32,
   x2: F32,
   y2: F32,
-  r: U8,
-  g: U8,
-  b: U8,
-  a: U8,
-): Result<void, SdlError> {
+  color: SdlColor,
+): Result<void, NativeSdlError> {
   "use owned";
   "use unsafe";
-  return codeToVoid(ts_sdl_draw_line(ffi, win.get(), x1, y1, x2, y2, r, g, b, a));
+  return codeToVoid(ts_sdl_draw_line(ffi, win.get(), x1, y1, x2, y2, color.r, color.g, color.b, color.a));
 }
 
 /** Sets a scissor clip rectangle on the renderer. */
@@ -896,21 +842,21 @@ export function setClipRect(
   y: I32,
   w: I32,
   h: I32,
-): Result<void, SdlError> {
+): Result<void, NativeSdlError> {
   "use owned";
   "use unsafe";
   return codeToVoid(ts_sdl_set_clip_rect(ffi, win.get(), x, y, w, h));
 }
 
 /** Clears the active renderer scissor clip rectangle. */
-export function clearClipRect(ffi: Ffi, win: Mut<SdlWindow>): Result<void, SdlError> {
+export function clearClipRect(ffi: Ffi, win: Mut<SdlWindow>): Result<void, NativeSdlError> {
   "use owned";
   "use unsafe";
   return codeToVoid(ts_sdl_clear_clip_rect(ffi, win.get()));
 }
 
 /** Presents the rendered frame to the window. */
-export function present(ffi: Ffi, win: Mut<SdlWindow>): Result<void, SdlError> {
+export function present(ffi: Ffi, win: Mut<SdlWindow>): Result<void, NativeSdlError> {
   "use owned";
   "use unsafe";
   return codeToVoid(ts_sdl_present(ffi, win.get()));
@@ -923,12 +869,12 @@ export function createTexture(
   width: I32,
   height: I32,
   access: SdlTextureAccess,
-): Result<SdlTexture, SdlError> {
+): Result<SdlTexture, NativeSdlError> {
   "use owned";
   "use unsafe";
   const res = ts_sdl_create_texture(ffi, win.get(), width, height, mapTextureAccess(access));
   if (res.code !== TS_SDL_OK || res.tex.isNull()) {
-    return Result.err<SdlError>(mapSdlError(res.code));
+    return Result.err<NativeSdlError>(mapSdlError(res.code));
   }
   return Result.ok<SdlTexture>(CHandle.create(res.tex));
 }
@@ -945,7 +891,7 @@ export function setTextureBlendMode(
   ffi: Ffi,
   tex: Mut<SdlTexture>,
   mode: SdlBlendMode,
-): Result<void, SdlError> {
+): Result<void, NativeSdlError> {
   "use owned";
   "use unsafe";
   return codeToVoid(ts_sdl_set_texture_blend_mode(ffi, tex.get(), mapBlendMode(mode)));
@@ -956,7 +902,7 @@ export function setTextureScaleMode(
   ffi: Ffi,
   tex: Mut<SdlTexture>,
   mode: SdlScaleMode,
-): Result<void, SdlError> {
+): Result<void, NativeSdlError> {
   "use owned";
   "use unsafe";
   const m = mode === "nearest" ? TS_SDL_SCALE_NEAREST : TS_SDL_SCALE_LINEAR;
@@ -973,11 +919,11 @@ export function updateTextureRect(
   h: I32,
   pixels: Ref<Slice<U8>>,
   pitch: I32,
-): Result<void, SdlError> {
+): Result<void, NativeSdlError> {
   "use owned";
   "use unsafe";
   if (pixels.length === usize(0)) {
-    return Result.err<SdlError>({ code: "invalid_arg" });
+    return Result.err<NativeSdlError>({ code: "invalid_arg" });
   }
   return codeToVoid(
     ts_sdl_update_texture(
@@ -1002,11 +948,11 @@ export function updateTexture(
   height: I32,
   pixels: Ref<Slice<U8>>,
   pitch: I32,
-): Result<void, SdlError> {
+): Result<void, NativeSdlError> {
   "use owned";
   "use unsafe";
   if (pixels.length === usize(0)) {
-    return Result.err<SdlError>({ code: "invalid_arg" });
+    return Result.err<NativeSdlError>({ code: "invalid_arg" });
   }
   return codeToVoid(
     ts_sdl_update_texture(
@@ -1028,14 +974,14 @@ export function setRenderTarget(
   ffi: Ffi,
   win: Mut<SdlWindow>,
   tex: Mut<SdlTexture>,
-): Result<void, SdlError> {
+): Result<void, NativeSdlError> {
   "use owned";
   "use unsafe";
   return codeToVoid(ts_sdl_set_render_target(ffi, win.get(), tex.get()));
 }
 
 /** Restores rendering back to the default window backbuffer. */
-export function resetRenderTarget(ffi: Ffi, win: Mut<SdlWindow>): Result<void, SdlError> {
+export function resetRenderTarget(ffi: Ffi, win: Mut<SdlWindow>): Result<void, NativeSdlError> {
   "use owned";
   "use unsafe";
   return codeToVoid(ts_sdl_reset_render_target(ffi, win.get()));
@@ -1054,7 +1000,7 @@ export function renderTexture(
   dy: F32,
   dw: F32,
   dh: F32,
-): Result<void, SdlError> {
+): Result<void, NativeSdlError> {
   "use owned";
   "use unsafe";
   return codeToVoid(
@@ -1071,7 +1017,7 @@ export function renderTextureFull(
   dy: F32,
   dw: F32,
   dh: F32,
-): Result<void, SdlError> {
+): Result<void, NativeSdlError> {
   "use owned";
   "use unsafe";
   const z = f32(0);
@@ -1099,15 +1045,4 @@ export function rawTexturePtr(ffi: Ffi, tex: Ref<SdlTexture>): u64 {
   "use owned";
   "use unsafe";
   return ts_sdl_raw_texture_ptr(ffi, tex.get());
-}
-
-// Keep `toI64` / `toU64` / `TS_SdlEventFlat` helpers available if extended cleanly later.
-export function emptyWakePayload(): i64 {
-  "use rt";
-  return toI64(0n);
-}
-
-export function zeroRawPtr(): u64 {
-  "use rt";
-  return toU64(0n);
 }

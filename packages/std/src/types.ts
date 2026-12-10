@@ -67,9 +67,10 @@ export interface Proc extends Capability {
   args(): readonly string[];
 }
 
-/** `[managed]` Time capability (`nowMs`, `sleep`); replaces ambient `Date` / `setTimeout` (`E5001`). Use `FakeClock` in tests. */
+/** `[managed]` Time capability (`nowMs` wall-clock ms, `monotonicMs` monotonic ms, `sleep`); replaces ambient `Date` / `setTimeout` (`E5001`). Use `FakeClock` in tests. */
 export interface Clock extends Capability {
   nowMs(): number;
+  monotonicMs(): number;
   sleep(ms: number): Promise<void>;
 }
 

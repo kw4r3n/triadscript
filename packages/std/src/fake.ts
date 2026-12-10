@@ -23,7 +23,9 @@ import type {
   Random,
   ServeOptions,
 } from "./types.ts";
-import { Url, decodeUtf8, encodeUtf8, normalizeHttpHeaders, normalizeHttpRequest } from "./url.ts";
+import { normalizeHttpHeaders, normalizeHttpRequest } from "./shared.ts";
+import { Url } from "./url.ts";
+import { decodeUtf8, encodeUtf8 } from "./utf8.ts";
 
 interface FakeFileNode {
   readonly kind: "file";
@@ -508,24 +510,32 @@ export class FakeProc implements Proc {
 export class FakeClock implements Clock {
   readonly __triadCapability = true as const;
   #nowMs: number;
+  #monoMs: number;
 
-  constructor(startMs = 0) {
+  constructor(startMs = 0, startMonoMs = 0) {
     this.#nowMs = Number.isFinite(startMs) ? startMs : 0;
+    this.#monoMs = Number.isFinite(startMonoMs) ? startMonoMs : 0;
   }
 
   nowMs(): number {
     return this.#nowMs;
   }
 
+  monotonicMs(): number {
+    return this.#monoMs;
+  }
+
   advance(ms: number): void {
     if (Number.isFinite(ms) && ms > 0) {
       this.#nowMs += ms;
+      this.#monoMs += ms;
     }
   }
 
   async sleep(ms: number): Promise<void> {
     if (Number.isFinite(ms) && ms > 0) {
       this.#nowMs += ms;
+      this.#monoMs += ms;
     }
   }
 }

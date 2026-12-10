@@ -116,9 +116,9 @@ function openSdlStream<S>(
     bufferFrames !== undefined
       ? sdl.openAudio(sampleRate, channels, box, box.boxPtr, box.renderCAddr, bufferFrames)
       : sdl.openAudio(sampleRate, channels, box, box.boxPtr, box.renderCAddr);
-  if (!openRes.ok) {
+  if (openRes.kind === "err") {
     disposeBoxSafely(box);
-    return Result.err(openRes.error);
+    return openRes;
   }
 
   const sdlHandle = openRes.value;
@@ -161,15 +161,13 @@ function openSdlStream<S>(
       if (closed) {
         return Result.err({ code: "EINVAL", message: "AudioStream.start: stream is closed" });
       }
-      const res = sdl.resumeAudio(sdlHandle);
-      return res.ok ? Result.ok(undefined) : Result.err(res.error);
+      return sdl.resumeAudio(sdlHandle);
     },
     async stop(): Promise<Result<void, IoError>> {
       if (closed) {
         return Result.err({ code: "EINVAL", message: "AudioStream.stop: stream is closed" });
       }
-      const res = sdl.pauseAudio(sdlHandle);
-      return res.ok ? Result.ok(undefined) : Result.err(res.error);
+      return sdl.pauseAudio(sdlHandle);
     },
     close,
     async [Symbol.asyncDispose](): Promise<void> {
@@ -196,7 +194,7 @@ export function createSdlAudio(host: { readonly js: Js }, opts?: SdlAudioOptions
       if (kRes.kind === "err") return kRes;
     }
     const sdlRes = loadSdl(loadOpts);
-    if (!sdlRes.ok) return Result.err(sdlRes.error);
+    if (sdlRes.kind === "err") return sdlRes;
     const sdl = sdlRes.value;
     const cfg = cfgRes.value;
 

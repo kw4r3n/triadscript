@@ -799,7 +799,12 @@ describe("Stage 5B-1b: @kw4r3n/triad-std/browser with mocked globalThis", () => 
       expect("proc" in std).toBe(false);
       expect("net" in std).toBe(false);
 
-      expect(std.clock.nowMs()).toBe(4321.5);
+      const beforeWall = Date.now();
+      const wall = std.clock.nowMs();
+      const afterWall = Date.now();
+      expect(wall).toBeGreaterThanOrEqual(beforeWall);
+      expect(wall).toBeLessThanOrEqual(afterWall);
+      expect(std.clock.monotonicMs()).toBe(4321.5);
       await std.clock.sleep(1);
 
       const u = std.random.nextU32();
@@ -1030,10 +1035,10 @@ test("detmath C/Wasm parity and IEEE-754 edge cases", (t: Test) => {
         "@kw4r3n/triad-std": [join(STD_SRC_DIR, "index.ts")],
       },
     });
-    const localTypes = join(dir, "types.ts");
+    for (const f of ["types.ts", "shared.ts", "utf8.ts", "url.ts"]) {
+      writeFileSync(join(dir, f), readFileSync(join(STD_SRC_DIR, f), "utf8"), "utf8");
+    }
     const localUrl = join(dir, "url.ts");
-    writeFileSync(localTypes, readFileSync(join(STD_SRC_DIR, "types.ts"), "utf8"), "utf8");
-    writeFileSync(localUrl, readFileSync(join(STD_SRC_DIR, "url.ts"), "utf8"), "utf8");
     expect(checkFile(localUrl).diagnostics).toEqual([]);
 
     const capFile = join(dir, "net_caps.ts");

@@ -1,11 +1,9 @@
+import { Result } from "@kw4r3n/triad-core";
+
 export interface SdlError {
   readonly code: string;
   readonly message: string;
 }
-
-export type SdlResult<T> =
-  | { readonly ok: true; readonly value: T }
-  | { readonly ok: false; readonly error: SdlError };
 
 export interface SdlLoadOptions {
   readonly addonPath?: string;
@@ -55,12 +53,12 @@ export interface SdlAddon {
     boxPtr: bigint,
     renderCAddr: bigint,
     bufferFrames?: number,
-  ): SdlResult<SdlAudioHandle>;
-  resumeAudio(handle: SdlAudioHandle): SdlResult<void>;
-  pauseAudio(handle: SdlAudioHandle): SdlResult<void>;
+  ): Result<SdlAudioHandle, SdlError>;
+  resumeAudio(handle: SdlAudioHandle): Result<void, SdlError>;
+  pauseAudio(handle: SdlAudioHandle): Result<void, SdlError>;
   closeAudio(handle: SdlAudioHandle): void;
 
-  openWindow(title: string, width: number, height: number, resizable?: boolean): SdlResult<SdlWindowHandle>;
+  openWindow(title: string, width: number, height: number, resizable?: boolean): Result<SdlWindowHandle, SdlError>;
   clear(handle: SdlWindowHandle, r: number, g: number, b: number, a: number): void;
   fillRect(
     handle: SdlWindowHandle,
@@ -117,12 +115,12 @@ export interface SdlAddon {
   ): void;
   present(handle: SdlWindowHandle): void;
   pollEvents(handle: SdlWindowHandle): SdlRawEvent[];
-  getClipboardText(handle: SdlWindowHandle): SdlResult<string>;
-  setClipboardText(handle: SdlWindowHandle, text: string): SdlResult<void>;
+  getClipboardText(handle: SdlWindowHandle): Result<string, SdlError>;
+  setClipboardText(handle: SdlWindowHandle, text: string): Result<void, SdlError>;
   closeWindow(handle: SdlWindowHandle): void;
 
   yieldTick(): Promise<void>;
 }
 
-export declare function loadSdl(opts?: SdlLoadOptions): SdlResult<SdlAddon>;
+export declare function loadSdl(opts?: SdlLoadOptions): Result<SdlAddon, SdlError>;
 export declare function resetSdlCacheForTest(): void;
