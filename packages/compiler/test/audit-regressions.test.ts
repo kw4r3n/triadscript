@@ -1137,4 +1137,101 @@ test("weak tests allow mutants to survive with witnesses", (t: Test) => {
     expect(res.mutants.some((m) => m.file.includes("detmath"))).toBe(false);
     expect(res.mutants.some((m) => m.file.includes("node_modules"))).toBe(false);
   }, 45_000);
+
+  test("Item 20b: mutate --all skips *.test.ts/*.spec.ts helpers when non-test local files exist, but mutates standalone *.test.ts", async () => {
+    const dir = makeTempDir();
+    writeProjectConfig(dir);
+
+    const modFile = join(dir, "math_user.ts");
+    writeFileSync(
+      modFile,
+      [
+        `import { i32, type i32 as I32 } from "@kw4r3n/triad-core";`,
+        `export function addScaled(x: I32): I32 {`,
+        `  "use rt";`,
+        `  return x + i32(3);`,
+        `}`,
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const specHelperFile = join(dir, "helper.spec.ts");
+    writeFileSync(
+      specHelperFile,
+      [
+        `import { i32, type Alloc, type i32 as I32 } from "@kw4r3n/triad-core";`,
+        `export function ownedSpecHelper(_alloc: Alloc, x: I32): I32 {`,
+        `  "use owned";`,
+        `  return x + i32(1);`,
+        `}`,
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const testFile = join(dir, "math_user.test.ts");
+    writeFileSync(
+      testFile,
+      [
+        `import { i32, test, type Alloc, type i32 as I32, type Test } from "@kw4r3n/triad-core";`,
+        `import { addScaled } from "./math_user.ts";`,
+        `import { ownedSpecHelper } from "./helper.spec.ts";`,
+        ``,
+        `function ownedTestLocalHelper(_alloc: Alloc, x: I32): I32 {`,
+        `  "use owned";`,
+        `  return x + i32(2);`,
+        `}`,
+        ``,
+        `test("addScaled with test helpers", (t: Test) => {`,
+        `  t.eq(addScaled(i32(4)), i32(7));`,
+        `  t.eq(ownedTestLocalHelper(t.alloc(), i32(1)), i32(3));`,
+        `  t.eq(ownedSpecHelper(t.alloc(), i32(1)), i32(2));`,
+        `});`,
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const resWithProd = await mutateFile(testFile, {
+      all: true,
+      cache: false,
+      session: getSession(),
+      tsconfigPath: join(dir, "tsconfig.json"),
+    });
+    expect(resWithProd.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+    expect(resWithProd.baselineFailure).toBeUndefined();
+    expect(resWithProd.mutants.some((m) => m.file.includes("math_user.ts") && m.fn === "addScaled")).toBe(true);
+    expect(resWithProd.mutants.some((m) => m.file.includes("math_user.test.ts"))).toBe(false);
+    expect(resWithProd.mutants.some((m) => m.file.includes("helper.spec.ts"))).toBe(false);
+
+    // Standalone *.test.ts with no non-test local files still mutates itself as before.
+    const onlyTestFile = join(dir, "only.test.ts");
+    writeFileSync(
+      onlyTestFile,
+      [
+        `import { i32, test, type Alloc, type i32 as I32, type Test } from "@kw4r3n/triad-core";`,
+        `function standaloneOwned(_alloc: Alloc, x: I32): I32 {`,
+        `  "use owned";`,
+        `  return x + i32(5);`,
+        `}`,
+        `test("standalone", (t: Test) => {`,
+        `  t.eq(standaloneOwned(t.alloc(), i32(2)), i32(7));`,
+        `});`,
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const resStandalone = await mutateFile(onlyTestFile, {
+      all: true,
+      cache: false,
+      session: getSession(),
+      tsconfigPath: join(dir, "tsconfig.json"),
+    });
+    expect(resStandalone.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+    expect(resStandalone.baselineFailure).toBeUndefined();
+    expect(resStandalone.mutants.length).toBeGreaterThan(0);
+    expect(resStandalone.mutants.some((m) => m.file.includes("only.test.ts") && m.fn === "standaloneOwned")).toBe(true);
+  }, 45_000);
 });

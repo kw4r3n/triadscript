@@ -5,7 +5,7 @@
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { unwrapParens } from "./ast-utils.ts";
-import { mergeWriteJsonCacheAtomic, readJsonCache } from "./build-cache.ts";
+import { mergeWriteJsonCacheAtomic, readCompilerVersion, readJsonCache } from "./build-cache.ts";
 import { createCorePrimitiveResolver } from "./contracts.ts";
 import { dedupeDiagnostics, type Diagnostic, type Range } from "./diagnostics.ts";
 import type { IrFn, IrLayer, IrModule } from "./ir.ts";
@@ -243,6 +243,8 @@ function computeIrFnCacheKey(
   calleeHashes.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
   const h = createHash("sha256");
   h.update(PROVE_VERSION)
+    .update("\0")
+    .update(readCompilerVersion())
     .update("\0")
     .update(solverId)
     .update("\0")

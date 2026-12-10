@@ -2,6 +2,8 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
+import { readCompilerVersion } from "../src/build-cache.ts";
+import { readCompilerVersion as readCliCompilerVersion } from "../src/cli-init-preview.ts";
 import {
   cFnName,
   emitCCore,
@@ -2165,5 +2167,88 @@ test("dual static and instance", (t) => {
     const d2 = await mutateFile(dualFile, { session: getSession(), cacheFile: dualCache });
     expect(d2.diagnostics).toEqual([]);
     expect(d2.summary.cached).toBe(d2.mutants.length);
+  }, 45_000);
+
+  test("3.4 & 3.2: mutate cache misses when entry key differs (compiler version) and CLI --exclude skips files", async () => {
+    const v1 = readCompilerVersion();
+    const v2 = readCliCompilerVersion();
+    expect(v1.length).toBeGreaterThan(0);
+    expect(v2).toBe(v1);
+
+    const dir = makeTempDir("triad-4c-ver-excl-");
+    const modA = join(dir, "mod_a.ts");
+    const modB = join(dir, "mod_b.ts");
+    const testEntry = join(dir, "suite.test.ts");
+    const cacheFile = join(dir, ".triad-cache", "mutate.json");
+
+    writeFileSync(
+      modA,
+      `export function incA(x: number): number {
+  return x + 1;
+}
+`,
+      "utf8",
+    );
+    writeFileSync(
+      modB,
+      `export function incB(x: number): number {
+  return x + 2;
+}
+`,
+      "utf8",
+    );
+    writeFileSync(
+      testEntry,
+      `import { test, type Test } from "@kw4r3n/triad-core";
+import { incA } from "./mod_a.ts";
+import { incB } from "./mod_b.ts";
+
+test("incA and incB", (t: Test) => {
+  t.eq(incA(1), 2);
+  t.eq(incB(1), 3);
+});
+`,
+      "utf8",
+    );
+
+    const m1 = await mutateFile(testEntry, { session: getSession(), all: true, cacheFile });
+    expect(m1.diagnostics).toEqual([]);
+    expect(m1.summary.cached).toBe(0);
+    expect(m1.mutants.some((m) => m.fn === "incA")).toBe(true);
+    expect(m1.mutants.some((m) => m.fn === "incB")).toBe(true);
+
+    const m2 = await mutateFile(testEntry, { session: getSession(), all: true, cacheFile });
+    expect(m2.summary.cached).toBe(m2.mutants.length);
+
+    // Simulate a cached entry written by a different compiler version -> must miss and re-run incA only.
+    const cacheObj = JSON.parse(readFileSync(cacheFile, "utf8")) as Record<string, { key: string }>;
+    const incAId = Object.keys(cacheObj).find((k) => k.endsWith("::incA"));
+    expect(incAId).toBeDefined();
+    const currentKey = cacheObj[incAId!]!.key;
+    cacheObj[incAId!]!.key = `${currentKey}-stale-version`;
+    writeFileSync(cacheFile, JSON.stringify(cacheObj), "utf8");
+
+    const m3 = await mutateFile(testEntry, { session: getSession(), all: true, cacheFile });
+    const aMuts = m3.mutants.filter((m) => m.fn === "incA");
+    const bMuts = m3.mutants.filter((m) => m.fn === "incB");
+    expect(aMuts.length).toBeGreaterThan(0);
+    expect(bMuts.length).toBeGreaterThan(0);
+    expect(aMuts.every((m) => m.cached !== true)).toBe(true);
+    expect(bMuts.every((m) => m.cached === true)).toBe(true);
+
+    const refreshed = JSON.parse(readFileSync(cacheFile, "utf8")) as Record<string, { key: string }>;
+    expect(refreshed[incAId!]!.key).toBe(currentKey);
+
+    // CLI `--exclude` skips mod_a.ts while mutating mod_b.ts
+    const cliExcl = runSubprocessCli(
+      ["mutate", "--all", "--no-cache", "--json", `--exclude=${modA}`, testEntry],
+      dir,
+    );
+    expect(cliExcl.status).toBe(0);
+    const exclMutants = parseNdjson<{ kind: string; fn?: string }>(cliExcl.stdout).filter(
+      (i) => i.kind === "mutant",
+    );
+    expect(exclMutants.some((m) => m.fn === "incA")).toBe(false);
+    expect(exclMutants.some((m) => m.fn === "incB")).toBe(true);
   }, 45_000);
 });

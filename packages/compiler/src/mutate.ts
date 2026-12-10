@@ -4,11 +4,16 @@
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { GenDesc } from "@kw4r3n/triad-core/internal";
 import { unwrapParens, isAsyncFn } from "./ast-utils.ts";
-import { fingerprintCIncludes, mergeWriteJsonCacheAtomic, readJsonCache } from "./build-cache.ts";
+import {
+  fingerprintCIncludes,
+  mergeWriteJsonCacheAtomic,
+  readCompilerVersion,
+  readJsonCache,
+} from "./build-cache.ts";
 import { sanitizeCflags } from "./cdecl.ts";
 import { dedupeDiagnostics, type Diagnostic, type Range } from "./diagnostics.ts";
 import type { IrMutantSpec } from "./emit-c-core.ts";
@@ -827,6 +832,8 @@ function createTargetCacheHasher(params: {
   const nonFnContextHash = (() => {
     const h = createHash("sha256")
       .update(MUTATE_CACHE_VERSION)
+      .update("\0")
+      .update(readCompilerVersion())
       .update("\0TIMEOUT\0")
       .update(String(opts?.timeoutMs ?? ""));
     for (const f of [...graphFiles].sort()) {
@@ -1354,6 +1361,11 @@ function collectMutateReports(params: {
   };
 }
 
+function isTestFilePath(filePath: string): boolean {
+  const base = basename(filePath).toLowerCase();
+  return base.endsWith(".test.ts") || base.endsWith(".spec.ts");
+}
+
 /**
  * Runs single-build C (`strict`/`rt`) + JS (`managed`) mutation testing with witness search
  * across one or more TriadScript `.ts` entry files, sharing the union local TS graph,
@@ -1407,9 +1419,15 @@ export async function mutateFiles(
       const eGraph = entryGraphs[idx]!;
       const tFiles = new Set<string>();
       if (all) {
+        const candidates: string[] = [];
         for (const f of eGraph) {
           const real = safeRealpath(f);
           if (externalFiles.has(real) && !realEntrySet.has(real)) continue;
+          candidates.push(real);
+        }
+        const hasNonTestLocal = candidates.some((r) => !isTestFilePath(r));
+        for (const real of candidates) {
+          if (hasNonTestLocal && isTestFilePath(real)) continue;
           if (!seenReal.has(real)) {
             tFiles.add(real);
             seenReal.add(real);

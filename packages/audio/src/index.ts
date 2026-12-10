@@ -29,6 +29,19 @@ export interface NormalizedAudioConfig {
   readonly bufferFrames?: number;
 }
 
+/** Initial state value or factory receiving the resolved audio output configuration. */
+export type AudioInitialState<S> = S | ((resolved: NormalizedAudioConfig) => S);
+
+/** Resolves `AudioInitialState<S>` against the backend's actual normalized configuration. */
+export function resolveAudioInitialState<S>(
+  initialState: AudioInitialState<S>,
+  resolved: NormalizedAudioConfig,
+): S {
+  return typeof initialState === "function"
+    ? (initialState as (r: NormalizedAudioConfig) => S)(resolved)
+    : initialState;
+}
+
 /** Active audio output stream bound to a compiled `RtAudioKernel` state box. */
 export interface AudioStream extends AsyncDisposable {
   readonly sampleRate: number;
@@ -45,7 +58,7 @@ export interface Audio extends Capability {
   openOutput<S>(
     config: AudioConfig,
     kernel: RtAudioKernel<S>,
-    initialState: S,
+    initialState: AudioInitialState<S>,
   ): Promise<Result<AudioStream, IoError>>;
 }
 
@@ -173,7 +186,7 @@ export class FakeAudio implements Audio {
   async openOutput<S>(
     config: AudioConfig,
     kernel: RtAudioKernel<S>,
-    initialState: S,
+    initialState: AudioInitialState<S>,
   ): Promise<Result<FakeAudioStream, IoError>> {
     const cfgRes = normalizeAudioConfig(config, "FakeAudio.openOutput");
     if (cfgRes.kind === "err") return cfgRes;
@@ -186,7 +199,8 @@ export class FakeAudio implements Audio {
 
     let box: RtAudioBox<S>;
     try {
-      box = kernel.init(initialState);
+      const state = resolveAudioInitialState(initialState, cfgRes.value);
+      box = kernel.init(state);
     } catch (e) {
       if (isTrap(e)) throw e;
       return Result.err(errorToIoError(e));

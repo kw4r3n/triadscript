@@ -211,6 +211,67 @@ describe("Stage 5B-1b: Url pure module", () => {
     });
     expect(Url.resolve("not-a-base", "/x").kind).toBe("err");
   });
+
+  test("encodeComponent and decodeComponent handle RFC 3986 escaping, UTF-8, + preservation, and strict errors", () => {
+    expect(Url.encodeComponent("")).toBe("");
+    expect(Url.encodeComponent("AZaz09-_.~")).toBe("AZaz09-_.~");
+    expect(Url.encodeComponent("a b+c/d?e=f&g%h!'()*")).toBe(
+      "a%20b%2Bc%2Fd%3Fe%3Df%26g%25h%21%27%28%29%2A",
+    );
+    expect(Url.encodeComponent("hello 世界 😀")).toBe("hello%20%E4%B8%96%E7%95%8C%20%F0%9F%98%80");
+
+    expect(Url.decodeComponent("")).toEqual({ kind: "ok", value: "" });
+    expect(Url.decodeComponent("AZaz09-_.~")).toEqual({ kind: "ok", value: "AZaz09-_.~" });
+    expect(Url.decodeComponent("a+b%20c%2Bd%2520")).toEqual({
+      kind: "ok",
+      value: "a+b c+d%20",
+    });
+    expect(Url.decodeComponent("hello%20%e4%b8%96%E7%95%8C%20%F0%9F%98%80!")).toEqual({
+      kind: "ok",
+      value: "hello 世界 😀!",
+    });
+
+    const samples = [
+      "",
+      "plain-text_1.2~3",
+      "a+b=c&d/e?f#g h%",
+      "日本語テスト",
+      "emoji 😀🎉🚀",
+      "mix/path?x=1+2&y=世界%20!",
+    ];
+    for (const s of samples) {
+      expect(Url.decodeComponent(Url.encodeComponent(s))).toEqual({ kind: "ok", value: s });
+    }
+
+    const malformed = ["%", "%2", "%ZZ", "ok%2G", "prefix%E4%B8%ZZsuffix"];
+    for (const bad of malformed) {
+      const res = Url.decodeComponent(bad);
+      expect(res.kind).toBe("err");
+      if (res.kind === "err") {
+        expect(res.error.input).toBe(bad);
+        expect(res.error.message).toContain("malformed percent-escape");
+      }
+    }
+
+    const invalidUtf8 = [
+      "%80", // stray continuation byte
+      "%C0%AF", // overlong 2-byte
+      "%E0%80%AF", // overlong 3-byte
+      "%F0%80%80%AF", // overlong 4-byte
+      "%ED%A0%80", // UTF-16 high surrogate U+D800
+      "%F4%90%80%80", // > U+10FFFF
+      "%E3%81", // truncated 3-byte sequence
+      "ok%E3%81tail", // truncated sequence followed by literal text
+    ];
+    for (const bad of invalidUtf8) {
+      const res = Url.decodeComponent(bad);
+      expect(res.kind).toBe("err");
+      if (res.kind === "err") {
+        expect(res.error.input).toBe(bad);
+        expect(res.error.message).toContain("invalid UTF-8 percent-escape");
+      }
+    }
+  });
 });
 
 describe("Stage 5B-1b: FakeNet and createFakeStd", () => {
@@ -1164,7 +1225,10 @@ export function useAll(js: Js): void {
   }
   const q: Record<string, string> = Url.parseQuery("a=1");
   const qs: string = Url.formatQuery(q);
+  const enc: string = Url.encodeComponent("a b");
+  const dec: Result<string, UrlError> = Url.decodeComponent(enc);
   void qs;
+  void dec;
 
   const method: HttpMethod = "POST";
   const headers: HttpHeaders = { "content-type": "text/plain" };

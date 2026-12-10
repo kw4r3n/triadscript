@@ -57,6 +57,7 @@ const CLI_PARSE_OPTIONS = {
   fix: { type: "boolean" },
   all: { type: "boolean" },
   filter: { type: "string" },
+  exclude: { type: "string", multiple: true },
   backend: { type: "string" },
   target: { type: "string" },
   mode: { type: "string" },
@@ -345,6 +346,7 @@ export async function main(
   const fix = !!args.values.fix;
   const all = !!args.values.all;
   const filter = args.values.filter as string | undefined;
+  const rawExclude = args.values.exclude as readonly string[] | undefined;
   const rawBackend = args.values.backend as string | undefined;
   const rawTarget = args.values.target as string | undefined;
   const rawMode = args.values.mode as string | undefined;
@@ -517,6 +519,13 @@ export async function main(
     }
     if (filter === "") {
       throw new CliError(`test: --filter requires a non-empty pattern\n${USAGE}`);
+    }
+    if (rawExclude !== undefined && cmd !== "mutate") {
+      throw new CliError(`${cmd}: --exclude is only supported for mutate\n${USAGE}`);
+    }
+    const excludes = rawExclude ?? [];
+    if (excludes.some((p) => p.trim() === "")) {
+      throw new CliError(`mutate: --exclude requires a non-empty path\n${USAGE}`);
     }
     if (rawTarget !== undefined && cmd !== "build" && cmd !== "run") {
       throw new CliError(`${cmd}: --target is only supported for build and run\n${USAGE}`);
@@ -919,6 +928,7 @@ export async function main(
         session: tsSession,
         all,
         cache: !noCache,
+        ...(excludes.length > 0 ? { skipFiles: new Set(excludes.map((p) => resolve(p))) } : {}),
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       };
       const mutateResults =
