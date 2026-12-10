@@ -1346,4 +1346,57 @@ test("entry b", (t: Test) => {
     expect(buildDirRes.code).toBe(2);
     expect(buildDirRes.stderr).toContain("not a file:");
   });
+
+  test("mutate --exclude supports repeatable flags, skips excluded files, and rejects non-mutate commands or empty paths with exit 2", async () => {
+    const dir = makeTempDir("triad-cli-exclude-");
+    const modA = join(dir, "a.ts");
+    const modB = join(dir, "b.ts");
+    const modC = join(dir, "c.ts");
+    const testEntry = join(dir, "main.test.ts");
+
+    writeFileSync(modA, `export function fnA(x: number): number { return x + 1; }\n`, "utf8");
+    writeFileSync(modB, `export function fnB(x: number): number { return x + 2; }\n`, "utf8");
+    writeFileSync(modC, `export function fnC(x: number): number { return x + 3; }\n`, "utf8");
+    writeFileSync(
+      testEntry,
+      `import { test, type Test } from "@kw4r3n/triad-core";
+import { fnA } from "./a.ts";
+import { fnB } from "./b.ts";
+import { fnC } from "./c.ts";
+
+test("all", (t: Test) => {
+  t.eq(fnA(1), 2);
+  t.eq(fnB(1), 3);
+  t.eq(fnC(1), 4);
+});
+`,
+      "utf8",
+    );
+
+    const mutRes = await runCli([
+      "mutate",
+      "--all",
+      "--no-cache",
+      "--json",
+      `--exclude=${modA}`,
+      "--exclude",
+      modB,
+      testEntry,
+    ]);
+    expect(mutRes.code).toBe(0);
+    const mutants = parseNdjson<{ kind: string; fn?: string }>(mutRes.stdout).filter(
+      (i) => i.kind === "mutant",
+    );
+    expect(mutants.some((m) => m.fn === "fnA")).toBe(false);
+    expect(mutants.some((m) => m.fn === "fnB")).toBe(false);
+    expect(mutants.some((m) => m.fn === "fnC")).toBe(true);
+
+    const checkExcl = await runCli(["check", "--exclude=a.ts", modA]);
+    expect(checkExcl.code).toBe(2);
+    expect(checkExcl.stderr).toContain("--exclude is only supported for mutate");
+
+    const emptyExcl = await runCli(["mutate", "--exclude=", testEntry]);
+    expect(emptyExcl.code).toBe(2);
+    expect(emptyExcl.stderr).toContain("--exclude requires a non-empty path");
+  }, 45_000);
 });

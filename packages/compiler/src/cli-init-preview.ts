@@ -1,22 +1,12 @@
 // TriadScript CLI `init` scaffolding and `preview` static COOP/COEP server helpers.
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, extname, join, resolve, sep } from "node:path";
-import { safeRealpath } from "./build-cache.ts";
+import { readCompilerVersion, safeRealpath } from "./build-cache.ts";
+
+export { readCompilerVersion };
 
 export const CLI_NAME = "triad";
-export const USAGE = `usage: ${CLI_NAME} <init|check|test|build|run|preview|prove|mutate|query|explain|mcp> [--version|-V] [--json] [--fix] [--all] [--filter=<pat>] [--backend=c|wasm|both] [--target=node|browser|native] [--mode=lib|app] [--release] [--strict] [--no-cache] [--fail-on-survived] [--timeout=<ms>] [--mcp] [--force] [--port=<n>] [--host=<addr>] [-o <dir>] <file...|code...|dir> [-- app-args...]`;
-
-export function readCompilerVersion(): string {
-  try {
-    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
-      version?: unknown;
-    };
-    if (typeof pkg.version === "string" && pkg.version.length > 0) return pkg.version;
-  } catch {
-    // ignore missing package.json
-  }
-  return "0.20261209.1";
-}
+export const USAGE = `usage: ${CLI_NAME} <init|check|test|build|run|preview|prove|mutate|query|explain|mcp> [--version|-V] [--json] [--fix] [--all] [--filter=<pat>] [--exclude=<path>] [--backend=c|wasm|both] [--target=node|browser|native] [--mode=lib|app] [--release] [--strict] [--no-cache] [--fail-on-survived] [--timeout=<ms>] [--mcp] [--force] [--port=<n>] [--host=<addr>] [-o <dir>] <file...|code...|dir> [-- app-args...]`;
 
 function sanitizePackageName(raw: string): string {
   const cleaned = raw

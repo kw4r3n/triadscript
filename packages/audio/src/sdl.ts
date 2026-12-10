@@ -9,8 +9,10 @@ import { loadSdl, type SdlLoadOptions } from "@kw4r3n/triad-sdl";
 import { assertValidJsHost, errorToIoError, type IoError } from "@kw4r3n/triad-std";
 import {
   normalizeAudioConfig,
+  resolveAudioInitialState,
   type Audio,
   type AudioConfig,
+  type AudioInitialState,
   type AudioStream,
 } from "./index.ts";
 
@@ -40,7 +42,7 @@ export function createSdlAudio(host: { readonly js: Js }, opts?: SdlAudioOptions
     async openOutput<S>(
       config: AudioConfig,
       kernel: RtAudioKernel<S>,
-      initialState: S,
+      initialState: AudioInitialState<S>,
     ): Promise<Result<AudioStream, IoError>> {
       const cfgRes = normalizeAudioConfig(config, "Audio.openOutput");
       if (cfgRes.kind === "err") return cfgRes;
@@ -86,7 +88,8 @@ export function createSdlAudio(host: { readonly js: Js }, opts?: SdlAudioOptions
 
       let box: RtAudioBox<S>;
       try {
-        box = kernel.init(initialState);
+        const state = resolveAudioInitialState(initialState, cfgRes.value);
+        box = kernel.init(state);
       } catch (e) {
         if (isTrap(e)) throw e;
         return Result.err(errorToIoError(e));

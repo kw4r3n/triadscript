@@ -28,6 +28,26 @@ import { threadId } from "node:worker_threads";
 export const DEFAULT_PRUNE_MAX_ENTRIES = 500;
 export const DEFAULT_PRUNE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
+let cachedCompilerVersion: string | undefined;
+
+/** Reads and caches the compiler package version from `../package.json`. */
+export function readCompilerVersion(): string {
+  if (cachedCompilerVersion !== undefined) return cachedCompilerVersion;
+  try {
+    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
+      version?: unknown;
+    };
+    if (typeof pkg.version === "string" && pkg.version.length > 0) {
+      cachedCompilerVersion = pkg.version;
+      return cachedCompilerVersion;
+    }
+  } catch {
+    // ignore missing package.json
+  }
+  cachedCompilerVersion = "0.20261209.1";
+  return cachedCompilerVersion;
+}
+
 export const TOOLCHAIN_SPAWN_ERRNOS: ReadonlySet<string> = new Set([
   "ENOENT",
   "EACCES",

@@ -11,9 +11,12 @@ import {
 import { assertValidJsHost, errorToIoError, type IoError } from "@kw4r3n/triad-std";
 import {
   normalizeAudioConfig,
+  resolveAudioInitialState,
   type Audio,
   type AudioConfig,
+  type AudioInitialState,
   type AudioStream,
+  type NormalizedAudioConfig,
 } from "./index.ts";
 
 /** Options for creating a Web Audio backend via `createWebAudio`. */
@@ -88,7 +91,7 @@ export function createWebAudio(
     async openOutput<S>(
       config: AudioConfig,
       kernel: RtAudioKernel<S>,
-      initialState: S,
+      initialState: AudioInitialState<S>,
     ): Promise<Result<AudioStream, IoError>> {
       if (!workletHost || typeof workletHost.createWorkletNode !== "function") {
         return Result.err({
@@ -139,6 +142,26 @@ export function createWebAudio(
         });
       };
 
+      const ctxRate = ctx.sampleRate;
+      const actualSampleRate =
+        typeof ctxRate === "number" && Number.isFinite(ctxRate) && ctxRate > 0 ? ctxRate : sampleRate;
+      const resolvedCfg: NormalizedAudioConfig = {
+        sampleRate: actualSampleRate,
+        channels,
+        ...(cfgRes.value.bufferFrames !== undefined
+          ? { bufferFrames: cfgRes.value.bufferFrames }
+          : {}),
+      };
+
+      let state: S;
+      try {
+        state = resolveAudioInitialState(initialState, resolvedCfg);
+      } catch (e) {
+        await closeOwnedContext();
+        if (isTrap(e)) throw e;
+        return Result.err(errorToIoError(e));
+      }
+
       const workletOpts: RtAudioWorkletOptions = {
         numberOfInputs: 0,
         numberOfOutputs: 1,
@@ -148,7 +171,7 @@ export function createWebAudio(
       let nodeRes: Result<RtAudioWorkletNodeHandle, JsError>;
       try {
         nodeRes = await js.tryAsync(
-          async () => await workletHost.createWorkletNode(ctx, kernel, initialState, workletOpts),
+          async () => await workletHost.createWorkletNode(ctx, kernel, state, workletOpts),
         );
       } catch (e) {
         await closeOwnedContext();
@@ -206,9 +229,6 @@ export function createWebAudio(
         }
       }
 
-      const ctxRate = ctx.sampleRate;
-      const actualSampleRate =
-        typeof ctxRate === "number" && Number.isFinite(ctxRate) && ctxRate > 0 ? ctxRate : sampleRate;
       const offline = isOfflineContext(ctx);
       let closed = false;
       let closePromise: Promise<void> | undefined;

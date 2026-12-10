@@ -144,7 +144,7 @@ TriadScript uses **`.ts` files everywhere** (only C FFI ambient declarations use
 - **Parallel Isolates (`Spawn`)**: `host.spawn.isolate(workerFn, ...args)` / `isolateWithAlloc(alloc, workerFn, ...args)` returns `Port<S, R>` (`send`, `recv`, `close`, `dispose`). `workerFn` must be a direct reference to a non-generic top-level `managed` function (`E2011`). Crossing types must satisfy `Send`, and `Port<S, R>` message types cannot include `undefined` (`E2010`).
 - **Package Exports**:
   - `@kw4r3n/triad-core`: numeric types/casts (`satI8..satI64`, `satU8..satU64`, `satUsize`), `bytes`, `Result`, `OwnedStruct`, `Vec`, `Pool`, `Arena`, `Ring`, `Ptr`, `ConstPtr`, `CHandle`, `Resource`, `cfn`, `cCallRt`, `rtAudioKernel`, `requires`, `ensures`, `invariant`, `panic`, `test`, `createFakeSpawn`, `Alloc`/`Ffi`/`Js`/`Spawn`/`Port`/`HostCaps`.
-  - `@kw4r3n/triad-std`: types `Fs`, `Proc`, `Clock`, `Random`, `Log`, `HttpClient`, `Net`; pure helpers `Json.parse`/`stringify`, `Url.parse`/`format`/`parseQuery`/`formatQuery`/`resolve`; test doubles `FakeFs`, `FakeProc`, `FakeClock`, `SeededRandom`, `MemoryLog`, `FakeNet`, `createFakeStd`.
+  - `@kw4r3n/triad-std`: types `Fs`, `Proc`, `Clock`, `Random`, `Log`, `HttpClient`, `Net`; pure helpers `Json.parse`/`stringify`, `Url.parse`/`format`/`parseQuery`/`formatQuery`/`resolve`/`decodeComponent`/`encodeComponent`; test doubles `FakeFs`, `FakeProc`, `FakeClock`, `SeededRandom`, `MemoryLog`, `FakeNet`, `createFakeStd`.
   - `@kw4r3n/triad-std/node`: `createNodeStd(host)`, `createNodeFs`, `createNodeProc`, `createNodeClock`, `createNodeRandom`, `createNodeLog`, `createNodeHttpClient`, `createNodeNet`.
   - `@kw4r3n/triad-std/browser`: `createBrowserStd(host)`, `createBrowserClock`, `createBrowserRandom`, `createBrowserLog`, `createBrowserHttpClient`.
   - `@kw4r3n/triad-std/detmath`: `sin`, `cos`, `tan`, `atan`, `atan2`, `exp`, `log`, `log10`, `pow`, `tanh` (`"use rt"`).
@@ -172,12 +172,13 @@ triad init --mcp --force                                  # Scaffold tsconfig.js
 triad check --json <file.ts>                              # P1-P4 static checks (supports --fix)
 triad test --backend=both --all --json <file.ts>          # Differential C + Wasm test run
 triad prove --strict --json <file.ts>                     # Z3/cvc5 SMT proofs (--all / --no-cache / --timeout=<ms>)
-triad mutate --fail-on-survived --json <file.ts>          # Mutation testing + witness search (--all / --no-cache / --timeout=<ms>)
+triad mutate --fail-on-survived --json <file.ts>          # Mutation testing + witness search (--all / --exclude=<path> / --no-cache / --timeout=<ms>)
 triad build --target=node --mode=app --release --strict -o dist <entry.ts>
 triad build --target=native --mode=app --release --strict -o dist <entry.ts>
 triad preview dist-web                                    # Serve browser build with COOP/COEP headers
 triad run [--target=node|native] [--backend=c|wasm] [--release] [--strict] [--no-cache] [--timeout=<ms>] [--json] <entry.ts> -- <app-args...>
 ```
+- `triad mutate`: pass repeatable `--exclude=<path>` to skip files; `--all` automatically skips `*.test.ts`/`*.spec.ts` when non-test local files exist in the module graph (standalone test files with no other local files still mutate themselves).
 
 ### 6.2.1 JSON Output Schemas (`prove` & `mutate`) and Fix Loops
 
@@ -187,6 +188,7 @@ With `--json` each line is one JSON object (NDJSON) discriminated by `kind`. Dia
 - `{ kind: "prove-fn", file, fn, layer, solver, cached, obligations: [{ kind, label, range, status, counterexample? }], summary: { proved, failed, unknown, timeout }, remainingRtTrapSites? }` — `status` is `proved | failed | unknown | timeout`.
 - `{ kind: "prove-summary", solver, functions, proved, failed, unknown, timeout, cached, skipped? }` — exit `1` when `failed > 0` (or `unknown`/`timeout` with `--strict`).
 - MCP `triad_prove` returns one object: `{ ok, file, files?, diagnostics, solver, functions, summary, durationMs }`.
+- **Scope & float bounds**: SMT proves integer, bool, length, and tag obligations; `f32`/`f64` arithmetic and comparisons are over-approximated (`exact: false`), so float range `ensures` yield `unknown` (verify float math with `triad test` / `t.forAll` instead of `prove --strict`).
 - **Fix loop**: for a `failed` obligation, `counterexample` maps variable names to concrete values. Write a `test(...)` that calls the function with those values (expect `t.traps("T00x", ...)` for trap obligations), then fix the code or add/tighten `requires` / `invariant`.
 
 **`mutate`**

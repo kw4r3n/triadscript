@@ -51,7 +51,7 @@ export function encodeUtf8(text: string): Uint8Array<ArrayBuffer> {
   return pos === out.length ? out : out.slice(0, pos);
 }
 
-export function decodeUtf8(bytes: Uint8Array): string {
+function decodeUtf8Core(bytes: Uint8Array, strict: boolean): string | undefined {
   const chunks: string[] = [];
   let units: number[] = [];
   const flushUnits = (): void => {
@@ -82,6 +82,7 @@ export function decodeUtf8(bytes: Uint8Array): string {
         pushCodePoint(((b0 & 0x1f) << 6) | (b1 & 0x3f));
         i += 2;
       } else {
+        if (strict) return undefined;
         pushCodePoint(0xfffd);
         i += 1;
       }
@@ -90,12 +91,14 @@ export function decodeUtf8(bytes: Uint8Array): string {
       const b1Min = b0 === 0xe0 ? 0xa0 : 0x80;
       const b1Max = b0 === 0xed ? 0x9f : 0xbf;
       if (b1 < b1Min || b1 > b1Max) {
+        if (strict) return undefined;
         pushCodePoint(0xfffd);
         i += 1;
         continue;
       }
       const b2 = bytes[i + 2] ?? -1;
       if (b2 < 0x80 || b2 > 0xbf) {
+        if (strict) return undefined;
         pushCodePoint(0xfffd);
         i += 2;
         continue;
@@ -107,18 +110,21 @@ export function decodeUtf8(bytes: Uint8Array): string {
       const b1Min = b0 === 0xf0 ? 0x90 : 0x80;
       const b1Max = b0 === 0xf4 ? 0x8f : 0xbf;
       if (b1 < b1Min || b1 > b1Max) {
+        if (strict) return undefined;
         pushCodePoint(0xfffd);
         i += 1;
         continue;
       }
       const b2 = bytes[i + 2] ?? -1;
       if (b2 < 0x80 || b2 > 0xbf) {
+        if (strict) return undefined;
         pushCodePoint(0xfffd);
         i += 2;
         continue;
       }
       const b3 = bytes[i + 3] ?? -1;
       if (b3 < 0x80 || b3 > 0xbf) {
+        if (strict) return undefined;
         pushCodePoint(0xfffd);
         i += 3;
         continue;
@@ -126,12 +132,21 @@ export function decodeUtf8(bytes: Uint8Array): string {
       pushCodePoint(((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f));
       i += 4;
     } else {
+      if (strict) return undefined;
       pushCodePoint(0xfffd);
       i += 1;
     }
   }
   flushUnits();
   return chunks.join("");
+}
+
+export function decodeUtf8(bytes: Uint8Array): string {
+  return decodeUtf8Core(bytes, false) ?? "";
+}
+
+export function decodeUtf8Strict(bytes: Uint8Array): string | undefined {
+  return decodeUtf8Core(bytes, true);
 }
 
 export function setSafeRecordProp(obj: Record<string, string>, key: string, value: string): void {
@@ -531,6 +546,49 @@ export const Url = {
       parts.push(`${percentEncode(entry[0])}=${percentEncode(entry[1])}`);
     }
     return parts.join("&");
+  },
+
+  /** Percent-encodes a URL component per RFC 3986 unreserved characters (`A-Za-z0-9-_.~`). */
+  encodeComponent(text: string): string {
+    return percentEncode(text);
+  },
+
+  /** Decodes a percent-encoded URL component using strict UTF-8; never throws (`+` is preserved). */
+  decodeComponent(raw: string): Result<string, UrlError> {
+    let out = "";
+    let i = 0;
+    const len = raw.length;
+    while (i < len) {
+      const pctIdx = raw.indexOf("%", i);
+      if (pctIdx < 0) {
+        out += raw.slice(i);
+        break;
+      }
+      if (pctIdx > i) {
+        out += raw.slice(i, pctIdx);
+      }
+      const bytes: number[] = [];
+      let j = pctIdx;
+      while (j < len && raw.charCodeAt(j) === 0x25) {
+        if (j + 2 >= len) {
+          return urlErr(raw, "Url.decodeComponent: malformed percent-escape sequence");
+        }
+        const hi = hexVal(raw.charCodeAt(j + 1));
+        const lo = hexVal(raw.charCodeAt(j + 2));
+        if (hi < 0 || lo < 0) {
+          return urlErr(raw, "Url.decodeComponent: malformed percent-escape sequence");
+        }
+        bytes.push((hi << 4) | lo);
+        j += 3;
+      }
+      const decoded = decodeUtf8Strict(new Uint8Array(bytes));
+      if (decoded === undefined) {
+        return urlErr(raw, "Url.decodeComponent: invalid UTF-8 percent-escape sequence");
+      }
+      out += decoded;
+      i = j;
+    }
+    return Result.ok(out);
   },
 
   resolve(base: string, relative: string): Result<string, UrlError> {

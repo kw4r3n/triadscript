@@ -182,12 +182,23 @@ function isPrintableTextKey(key: string): boolean {
   return cp !== undefined && cp >= 0x20 && cp !== 0x7f;
 }
 
+const INTERACTIVE_TAG_NAMES = new Set([
+  "INPUT",
+  "TEXTAREA",
+  "SELECT",
+  "BUTTON",
+  "SUMMARY",
+  "A",
+]);
+
 function isFormTarget(target: unknown): boolean {
   if (!target || typeof target !== "object") return false;
+  if ((target as { readonly isContentEditable?: unknown }).isContentEditable === true) {
+    return true;
+  }
   const tag = (target as { readonly tagName?: unknown }).tagName;
   if (typeof tag !== "string") return false;
-  const upper = tag.toUpperCase();
-  return upper === "INPUT" || upper === "TEXTAREA" || upper === "SELECT";
+  return INTERACTIVE_TAG_NAMES.has(tag.toUpperCase());
 }
 
 function cleanupOwnedCanvas(canvas: WebCanvasLike, owned: boolean): void {

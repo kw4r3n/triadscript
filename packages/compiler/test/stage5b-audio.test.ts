@@ -6,8 +6,10 @@ import {
   FakeAudio,
   type Audio,
   type AudioConfig,
+  type AudioInitialState,
   type AudioStream,
   type FakeAudioStream,
+  type NormalizedAudioConfig,
 } from "@kw4r3n/triad-audio";
 import { createWebAudio, type WebAudioOptions } from "@kw4r3n/triad-audio/web";
 import {
@@ -271,6 +273,79 @@ describe("Stage 5B-1c: @kw4r3n/triad-audio FakeAudio & AudioStream lifecycle", (
     expect(stereo.channels).toBe(2);
     expect(Array.from(audio.renderLatest(2))).toEqual([0.5, 0.75, 1, 1.25]);
     expectTrapCode(() => stereo.renderFrames(0x2000_0000), "T006");
+  });
+
+  test("FakeAudio supports initialState factory callback, error conversion, and Trap propagation", async () => {
+    const audio = new FakeAudio();
+    let seenResolved: NormalizedAudioConfig | undefined;
+    let initStateArg: number | undefined;
+    const kernel: RtAudioKernel<number> = {
+      id: "factory_k",
+      renderCAddr: 0n,
+      init(state: number): RtAudioBox<number> {
+        initStateArg = state;
+        return makeDummyKernel().init(state);
+      },
+    };
+
+    const defaultRes = await audio.openOutput({}, kernel, (resolved) => {
+      seenResolved = resolved;
+      return resolved.sampleRate === 48000 ? 2 : 0;
+    });
+    expect(defaultRes.kind).toBe("ok");
+    if (defaultRes.kind !== "ok") throw new Error(defaultRes.error.message);
+    await using defaultStream = defaultRes.value;
+    expect(seenResolved).toEqual({ sampleRate: 48000, channels: 1 });
+    expect("bufferFrames" in seenResolved!).toBe(false);
+    expect(initStateArg).toBe(2);
+    expect(Array.from(defaultStream.renderFrames(2))).toEqual([2, 2.25]);
+
+    const customRes = await audio.openOutput(
+      { sampleRate: 44100, channels: 2, bufferFrames: 256 },
+      kernel,
+      (resolved) => {
+        seenResolved = resolved;
+        return resolved.sampleRate === 44100 ? 0.5 : 0;
+      },
+    );
+    expect(customRes.kind).toBe("ok");
+    if (customRes.kind !== "ok") throw new Error(customRes.error.message);
+    await using customStream = customRes.value;
+    expect(seenResolved).toEqual({ sampleRate: 44100, channels: 2, bufferFrames: 256 });
+    expect(Array.from(customStream.renderFrames(1))).toEqual([0.5, 0.75]);
+
+    // Factory is not called on invalid config/kernel
+    let factoryCalled = false;
+    const badCfgRes = await audio.openOutput({ sampleRate: 0 }, kernel, () => {
+      factoryCalled = true;
+      return 1;
+    });
+    expect(badCfgRes.kind).toBe("err");
+    expect(factoryCalled).toBe(false);
+
+    // Factory JS Error -> Result.err(IoError), kernel.init not called
+    let kernelCalled = false;
+    const spyKernel: RtAudioKernel<number> = {
+      id: "spy_k",
+      renderCAddr: 0n,
+      init(state: number): RtAudioBox<number> {
+        kernelCalled = true;
+        return makeDummyKernel().init(state);
+      },
+    };
+    const errRes = await audio.openOutput({}, spyKernel, () => {
+      throw Object.assign(new Error("factory failed"), { code: "EINVAL" });
+    });
+    expect(errRes).toEqual({ kind: "err", error: { code: "EINVAL", message: "factory failed" } });
+    expect(kernelCalled).toBe(false);
+
+    // Factory Trap -> rethrows Trap, kernel.init not called
+    await expect(
+      audio.openOutput({}, spyKernel, () => {
+        trap("T008", "factory trap");
+      }),
+    ).rejects.toThrow(Trap);
+    expect(kernelCalled).toBe(false);
   });
 
   test("FakeAudio integrates with compiled rtAudioKernel across C and Wasm with liveAllocs === 0", async () => {
@@ -906,6 +981,141 @@ describe("Stage 5B-1c: @kw4r3n/triad-audio/web createWebAudio", () => {
       else delete g["AudioContext"];
     }
   });
+
+  test("resolves initialState callback with actual ctx.sampleRate before createWorkletNode and closes owned context on callback error or Trap", async () => {
+    const js = createHostJs();
+    const kernel = makeDummyKernel();
+    const g = globalThis as Record<string, unknown>;
+    const origCtxDesc = Object.getOwnPropertyDescriptor(g, "AudioContext");
+
+    const events: string[] = [];
+    let ctxCloseCount = 0;
+    let createWorkletCount = 0;
+    let passedState: unknown;
+    let seenResolved: NormalizedAudioConfig | undefined;
+
+    class ResamplingMockAudioContext {
+      // Simulate OS/hardware forcing 44100 Hz despite 48000 Hz request
+      readonly sampleRate = 44100;
+      readonly destination = {};
+      constructor() {
+        events.push("ctx:new");
+      }
+      async close(): Promise<void> {
+        ctxCloseCount += 1;
+        events.push("ctx:close");
+      }
+    }
+    g["AudioContext"] = ResamplingMockAudioContext;
+
+    try {
+      const workletHost: RtAudioWorkletHost = {
+        workletUrl: "https://example.test/w.js",
+        async createWorkletNode(_ctx, _kernel, state) {
+          createWorkletCount += 1;
+          passedState = state;
+          events.push("worklet:create");
+          return {
+            connect() {
+              events.push("node:connect");
+              return undefined;
+            },
+            disconnect() {},
+            port: { postMessage() {}, close() {} },
+          };
+        },
+      };
+
+      const audio = createWebAudio({ js, audioWorklet: workletHost });
+      const res = await audio.openOutput(
+        { sampleRate: 48000, channels: 2, bufferFrames: 128 },
+        kernel,
+        (resolved) => {
+          seenResolved = resolved;
+          events.push(`state:${resolved.sampleRate}:${resolved.channels}:${resolved.bufferFrames ?? "none"}`);
+          return resolved.sampleRate * 2;
+        },
+      );
+      expect(res.kind).toBe("ok");
+      if (res.kind !== "ok") throw new Error(res.error.message);
+      await using stream = res.value;
+
+      expect(stream.sampleRate).toBe(44100);
+      expect(stream.channels).toBe(2);
+      expect(seenResolved).toEqual({ sampleRate: 44100, channels: 2, bufferFrames: 128 });
+      expect(passedState).toBe(88200);
+      expect(events).toEqual([
+        "ctx:new",
+        "state:44100:2:128",
+        "worklet:create",
+        "node:connect",
+      ]);
+
+      // Without bufferFrames, resolvedCfg omits bufferFrames property
+      const noBufRes = await audio.openOutput({ sampleRate: 48000 }, kernel, (resolved) => {
+        seenResolved = resolved;
+        return 1;
+      });
+      expect(noBufRes.kind).toBe("ok");
+      if (noBufRes.kind !== "ok") throw new Error(noBufRes.error.message);
+      expect(seenResolved).toEqual({ sampleRate: 44100, channels: 1 });
+      expect("bufferFrames" in seenResolved!).toBe(false);
+      await noBufRes.value.close();
+
+      // Factory JS Error -> closes owned context, does not call createWorkletNode, returns Result.err
+      ctxCloseCount = 0;
+      createWorkletCount = 0;
+      const errRes = await audio.openOutput({ sampleRate: 48000 }, kernel, () => {
+        throw Object.assign(new Error("bad initial state"), { code: "EINVAL" });
+      });
+      expect(errRes).toEqual({
+        kind: "err",
+        error: { code: "EINVAL", message: "bad initial state" },
+      });
+      expect(ctxCloseCount).toBe(1);
+      expect(createWorkletCount).toBe(0);
+
+      // Factory Trap -> closes owned context, does not call createWorkletNode, rethrows Trap
+      ctxCloseCount = 0;
+      createWorkletCount = 0;
+      await expect(
+        audio.openOutput({ sampleRate: 48000 }, kernel, () => {
+          trap("T008", "state factory trap");
+        }),
+      ).rejects.toThrow(Trap);
+      expect(ctxCloseCount).toBe(1);
+      expect(createWorkletCount).toBe(0);
+
+      // Caller-owned context is never closed when factory throws Error or Trap
+      let extClosed = 0;
+      const extAudio = createWebAudio(
+        { js, audioWorklet: workletHost },
+        {
+          context: {
+            sampleRate: 96000,
+            destination: {},
+            async close() {
+              extClosed += 1;
+            },
+          },
+        },
+      );
+      const extErr = await extAudio.openOutput({ sampleRate: 48000 }, kernel, (resolved) => {
+        expect(resolved.sampleRate).toBe(96000);
+        throw new Error("ext state err");
+      });
+      expect(extErr.kind).toBe("err");
+      await expect(
+        extAudio.openOutput({ sampleRate: 48000 }, kernel, () => {
+          trap("T003", "ext state trap");
+        }),
+      ).rejects.toThrow(Trap);
+      expect(extClosed).toBe(0);
+    } finally {
+      if (origCtxDesc) Object.defineProperty(g, "AudioContext", origCtxDesc);
+      else delete g["AudioContext"];
+    }
+  });
 });
 
 describe("Stage 5B-1c: @kw4r3n/triad-audio types:[] + exactOptionalPropertyTypes + Triad capability invariants", () => {
@@ -1000,8 +1210,10 @@ describe("Stage 5B-1c: @kw4r3n/triad-audio types:[] + exactOptionalPropertyTypes
   FakeAudio,
   type Audio,
   type AudioConfig,
+  type AudioInitialState,
   type AudioStream,
   type FakeAudioStream,
+  type NormalizedAudioConfig,
 } from "@kw4r3n/triad-audio";
 import { createWebAudio, type WebAudioOptions } from "@kw4r3n/triad-audio/web";
 import {
@@ -1031,7 +1243,9 @@ export async function runWithHost(host: HostCaps, ctx?: unknown): Promise<Result
   const cap: Capability = audio;
   void cap;
   const cfg: AudioConfig = { sampleRate: 48000, channels: 2 };
-  const openRes: Result<AudioStream, IoError> = await audio.openOutput(cfg, gainKernel, f32(0.5));
+  const initState: AudioInitialState<typeof gainKernel extends import("@kw4r3n/triad-core").RtAudioKernel<infer S> ? S : never> =
+    (resolved: NormalizedAudioConfig) => f32(resolved.sampleRate > 0 ? 0.5 : 0.25);
+  const openRes: Result<AudioStream, IoError> = await audio.openOutput(cfg, gainKernel, initState);
   if (openRes.kind === "err") return openRes;
   await using stream = openRes.value;
   return await stream.start();

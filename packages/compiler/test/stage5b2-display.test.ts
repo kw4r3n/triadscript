@@ -1016,6 +1016,84 @@ describe("Stage 5B2-3: @kw4r3n/triad-display/web createWebDisplay", () => {
       else delete g["ResizeObserver"];
     }
   });
+
+  test("ignores keydown, keyup, and compositionend from buttons, summary, links, and contentEditable targets without calling preventDefault", async () => {
+    const js = createHostJs();
+    const g = globalThis as Record<string, unknown>;
+    const origWinDesc = Object.getOwnPropertyDescriptor(g, "window");
+
+    const canvasMock = createMockCanvasAndCtx();
+    const mockWin = createMockEventTarget();
+    g["window"] = mockWin;
+
+    try {
+      const display = createWebDisplay({ js }, { canvas: canvasMock.canvas });
+      const openRes = await display.open({ width: 200, height: 100 });
+      expect(openRes.kind).toBe("ok");
+      if (openRes.kind !== "ok") throw new Error(openRes.error.message);
+      const surface = openRes.value;
+
+      const ignoredTargets = [
+        { tagName: "BUTTON" },
+        { tagName: "button" },
+        { tagName: "SUMMARY" },
+        { tagName: "A" },
+        { tagName: "DIV", isContentEditable: true },
+      ];
+
+      let ignoredPreventCount = 0;
+      const ignoredPreventDefault = () => {
+        ignoredPreventCount += 1;
+      };
+
+      for (const target of ignoredTargets) {
+        mockWin.dispatch("keydown", { key: " ", target, preventDefault: ignoredPreventDefault });
+        mockWin.dispatch("keydown", { key: "ArrowUp", target, preventDefault: ignoredPreventDefault });
+        mockWin.dispatch("keyup", { key: " ", target, preventDefault: ignoredPreventDefault });
+        mockWin.dispatch("keyup", { key: "ArrowUp", target, preventDefault: ignoredPreventDefault });
+        mockWin.dispatch("compositionend", { data: "日本語", target });
+      }
+
+      expect(ignoredPreventCount).toBe(0);
+      expect(surface.pollEvents()).toEqual([]);
+
+      let canvasSpacePrevented = false;
+      let divArrowPrevented = false;
+      mockWin.dispatch("keydown", {
+        key: " ",
+        target: { tagName: "CANVAS" },
+        preventDefault() {
+          canvasSpacePrevented = true;
+        },
+      });
+      mockWin.dispatch("keydown", {
+        key: "ArrowUp",
+        target: { tagName: "DIV" },
+        preventDefault() {
+          divArrowPrevented = true;
+        },
+      });
+      mockWin.dispatch("keyup", { key: " ", target: { tagName: "CANVAS" } });
+      mockWin.dispatch("keyup", { key: "ArrowUp", target: { tagName: "DIV" } });
+      mockWin.dispatch("compositionend", { data: "かな", target: { tagName: "DIV" } });
+
+      expect(canvasSpacePrevented).toBe(true);
+      expect(divArrowPrevented).toBe(true);
+      expect(surface.pollEvents()).toEqual([
+        { kind: "keyDown", key: "Space", repeat: false, shift: false, ctrl: false, alt: false },
+        { kind: "textInput", text: " " },
+        { kind: "keyDown", key: "ArrowUp", repeat: false, shift: false, ctrl: false, alt: false },
+        { kind: "keyUp", key: "Space", shift: false, ctrl: false, alt: false },
+        { kind: "keyUp", key: "ArrowUp", shift: false, ctrl: false, alt: false },
+        { kind: "textInput", text: "かな" },
+      ]);
+
+      await surface.close();
+    } finally {
+      if (origWinDesc) Object.defineProperty(g, "window", origWinDesc);
+      else delete g["window"];
+    }
+  });
 });
 
 describe("Stage 5B2-3: @kw4r3n/triad-display/sdl createSdlDisplay", () => {

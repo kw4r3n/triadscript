@@ -11,7 +11,13 @@ import {
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, test } from "vitest";
-import type { Audio, AudioConfig, AudioStream } from "@kw4r3n/triad-audio";
+import type {
+  Audio,
+  AudioConfig,
+  AudioInitialState,
+  AudioStream,
+  NormalizedAudioConfig,
+} from "@kw4r3n/triad-audio";
 import { createSdlAudio, type SdlAudioOptions } from "@kw4r3n/triad-audio/sdl";
 import {
   Trap,
@@ -454,6 +460,98 @@ module.exports = {
     } finally {
       if (origDesc) Object.defineProperty(process, "platform", origDesc);
     }
+  });
+
+  test("SDL openOutput resolves initialState factory after loadSdl and handles factory errors and Traps", async () => {
+    const dir = makeTempDir("triad-5b2-audio-factory-");
+    const addonPath = join(dir, "mock-sdl-factory.cjs");
+    writeFileSync(
+      addonPath,
+      `module.exports = {
+  openAudio() { return { ok: true, value: { __triadSdlAudioHandle: true } }; },
+  resumeAudio() { return { ok: true, value: undefined }; },
+  pauseAudio() { return { ok: true, value: undefined }; },
+  closeAudio() {},
+  openWindow() { return { ok: false, error: { code: "ENOTSUP", message: "unused" } }; },
+  clear() {},
+  fillRect() {},
+  strokeRect() {},
+  drawLine() {},
+  drawText() {},
+  blitRgba() {},
+  present() {},
+  pollEvents() { return []; },
+  getClipboardText() { return { ok: false, error: { code: "ENOTSUP", message: "unused" } }; },
+  setClipboardText() { return { ok: false, error: { code: "ENOTSUP", message: "unused" } }; },
+  closeWindow() {},
+};
+`,
+      "utf8",
+    );
+
+    const events: string[] = [];
+    let seenInitState: number | undefined;
+    let seenResolved: NormalizedAudioConfig | undefined;
+    const kernel: RtAudioKernel<number> = {
+      id: "factory_k",
+      renderCAddr: 123n,
+      init(state: number): RtAudioBox<number> {
+        seenInitState = state;
+        events.push(`kernel.init:${state}`);
+        return makeDummyKernel({ renderCAddr: 123n, boxPtr: 456n, boxRenderCAddr: 123n }).init(state);
+      },
+    };
+
+    const audio = createSdlAudio({ js: createHostJs() }, { addonPath });
+    const okRes = await audio.openOutput(
+      { sampleRate: 44100, channels: 2, bufferFrames: 256 },
+      kernel,
+      (resolved) => {
+        seenResolved = resolved;
+        events.push(`factory:${resolved.sampleRate}:${resolved.channels}:${resolved.bufferFrames ?? "none"}`);
+        return resolved.sampleRate / 100;
+      },
+    );
+    expect(okRes.kind).toBe("ok");
+    if (okRes.kind !== "ok") throw new Error(okRes.error.message);
+    await okRes.value.close();
+    expect(seenResolved).toEqual({ sampleRate: 44100, channels: 2, bufferFrames: 256 });
+    expect(seenInitState).toBe(441);
+    expect(events).toEqual(["factory:44100:2:256", "kernel.init:441"]);
+
+    // Factory is NOT called if loadSdl fails (e.g. missing addon / ENOENT)
+    const emptyCache = makePrivateCache(dir, "empty-cache");
+    let calledOnMissing = false;
+    const missingAudio = createSdlAudio(
+      { js: createHostJs() },
+      { pkgConfig: "/nonexistent/pkg-config", cacheDir: emptyCache },
+    );
+    const missingRes = await missingAudio.openOutput({}, kernel, () => {
+      calledOnMissing = true;
+      return 1;
+    });
+    expect(missingRes.kind).toBe("err");
+    if (missingRes.kind === "err") expect(missingRes.error.code).toBe("ENOENT");
+    expect(calledOnMissing).toBe(false);
+
+    // Factory JS Error -> Result.err(IoError), kernel.init not called
+    events.length = 0;
+    const errRes = await audio.openOutput({}, kernel, () => {
+      throw Object.assign(new Error("sdl state factory boom"), { code: "EBUSY" });
+    });
+    expect(errRes).toEqual({
+      kind: "err",
+      error: { code: "EBUSY", message: "sdl state factory boom" },
+    });
+    expect(events).toEqual([]);
+
+    // Factory Trap -> rethrows Trap, kernel.init not called
+    await expect(
+      audio.openOutput({}, kernel, () => {
+        trap("T008", "sdl factory trap");
+      }),
+    ).rejects.toThrow(Trap);
+    expect(events).toEqual([]);
   });
 });
 
@@ -1023,7 +1121,13 @@ console.log(typeof createSdlAudio);`,
 
     writeFileSync(
       join(dir, "consumer.ts"),
-      `import type { Audio, AudioConfig, AudioStream } from "@kw4r3n/triad-audio";
+      `import type {
+  Audio,
+  AudioConfig,
+  AudioInitialState,
+  AudioStream,
+  NormalizedAudioConfig,
+} from "@kw4r3n/triad-audio";
 import { createSdlAudio, type SdlAudioOptions } from "@kw4r3n/triad-audio/sdl";
 import {
   f32,
@@ -1052,7 +1156,9 @@ export async function runWithHost(host: HostCaps, cacheDir?: string): Promise<Re
   const cap: Capability = audio;
   void cap;
   const cfg: AudioConfig = { sampleRate: 48000, channels: 2, bufferFrames: 128 };
-  const openRes: Result<AudioStream, IoError> = await audio.openOutput(cfg, gainKernel, f32(0.5));
+  const initState: AudioInitialState<f32> = (resolved: NormalizedAudioConfig) =>
+    f32(resolved.sampleRate > 0 ? 0.5 : 0.25);
+  const openRes: Result<AudioStream, IoError> = await audio.openOutput(cfg, gainKernel, initState);
   if (openRes.kind === "err") return openRes;
   await using stream = openRes.value;
   return await stream.start();

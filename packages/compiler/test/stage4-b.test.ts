@@ -23,7 +23,8 @@ import {
 } from "../src/index.ts";
 import { numT, sliceT } from "../src/strict-types.ts";
 import { proveFiles } from "../src/prove.ts";
-import { safeRealpath } from "../src/build-cache.ts";
+import { readCompilerVersion, safeRealpath } from "../src/build-cache.ts";
+import { readCompilerVersion as readCliCompilerVersion } from "../src/cli-init-preview.ts";
 import {
   CLI_PATH,
   HAS_ASAN,
@@ -3128,5 +3129,63 @@ export function badDoWhileBreakAtLength(xs: Ref<Slice<F32>>, flag: boolean): F32
       expect(fn, `${fnName} missing`).toBeDefined();
       expect(fn!.summary.failed + fn!.summary.unknown, `${fnName} must not prove`).toBeGreaterThan(0);
     }
+  });
+
+  test("3.4: readCompilerVersion is cached/re-exported and prove cache misses when entry key differs (e.g. compiler version change)", async () => {
+    const v1 = readCompilerVersion();
+    const v2 = readCliCompilerVersion();
+    expect(v1.length).toBeGreaterThan(0);
+    expect(v2).toBe(v1);
+
+    const dir = makeTempDir("prove-ver-cache-");
+    const file = join(dir, "ver_prove.ts");
+    const cacheFile = join(dir, ".triad-cache", "prove.json");
+    writeFileSync(
+      file,
+      `
+import { i32, requires, ensures, type i32 as I32 } from "@kw4r3n/triad-core";
+
+export function addOne(x: I32): I32 {
+  "use rt";
+  requires(x >= 0 && x <= 100);
+  ensures((r: I32) => r === x + 1);
+  return x + 1;
+}
+
+export function addTwo(x: I32): I32 {
+  "use rt";
+  requires(x >= 0 && x <= 100);
+  ensures((r: I32) => r === x + 2);
+  return x + 2;
+}
+`,
+      "utf8",
+    );
+
+    const r1 = await proveFile(file, { cacheFile });
+    expect(r1.diagnostics).toEqual([]);
+    expect(r1.summary.functions).toBe(2);
+    expect(r1.summary.cached).toBe(0);
+    expect(r1.summary.failed).toBe(0);
+
+    const r2 = await proveFile(file, { cacheFile });
+    expect(r2.summary.cached).toBe(2);
+
+    // Simulate a cached entry computed under a different compiler version key -> must miss and re-prove.
+    const cacheObj = JSON.parse(readFileSync(cacheFile, "utf8")) as Record<string, { key: string }>;
+    const addOneId = Object.keys(cacheObj).find((k) => k.endsWith("::addOne"));
+    expect(addOneId).toBeDefined();
+    const currentKey = cacheObj[addOneId!]!.key;
+    cacheObj[addOneId!]!.key = `${currentKey}-stale-version`;
+    writeFileSync(cacheFile, JSON.stringify(cacheObj), "utf8");
+
+    const r3 = await proveFile(file, { cacheFile });
+    expect(r3.summary.cached).toBe(1);
+    const byFn = new Map(r3.functions.map((f) => [f.fn, f]));
+    expect(byFn.get("addOne")!.cached).toBe(false);
+    expect(byFn.get("addTwo")!.cached).toBe(true);
+
+    const refreshed = JSON.parse(readFileSync(cacheFile, "utf8")) as Record<string, { key: string }>;
+    expect(refreshed[addOneId!]!.key).toBe(currentKey);
   });
 });
