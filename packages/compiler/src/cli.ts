@@ -2,26 +2,21 @@
 // TriadScript CLI (check, test, build, run, prove, mutate, query, explain, mcp). Exit codes: 0 ok, 1 compile/test/prove/mutate errors, 2 usage / CLI error, 70 internal error.
 import {
   existsSync,
-  mkdirSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
-  renameSync,
-  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
-import { basename, isAbsolute, join, relative, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
+import { NativeBuildError, safeRealpath } from "./build-cache.ts";
 import {
-  NativeBuildError,
-  pruneCacheDir,
-  safeRealpath,
-  touchCacheEntry,
-} from "./build-cache.ts";
-import type { BuildBackend, BuildMode, BuildTarget } from "./build-node.ts";
+  validateBuildTargetCombo,
+  type BuildBackend,
+  type BuildMode,
+  type BuildTarget,
+} from "./specifier-utils.ts";
 import {
   CLI_NAME,
   CliError,
@@ -31,14 +26,7 @@ import {
   runInitCommand,
   startPreviewServer,
 } from "./cli-init-preview.ts";
-import {
-  NATIVE_APP_BIN_NAME,
-  RUN_CACHE_MANIFEST,
-  computeRunCacheKey,
-  execProcessApp,
-  isTriadTsFile,
-  isValidRunCacheDir,
-} from "./cli-run.ts";
+import { computeRunCacheKey, isTriadTsFile, runAppCommand } from "./cli-run.ts";
 import { dedupeDiagnostics, diagnosticKey, type Diagnostic } from "./diagnostics.ts";
 import type { MutateSkippedTarget } from "./mutate.ts";
 import type { TestBackend } from "./test-runner.ts";
@@ -47,8 +35,41 @@ import type { TsHostSession } from "./ts-host.ts";
 export { computeRunCacheKey, detectPackageManager, startPreviewServer };
 export type { PackageManager, PreviewServerHandle } from "./cli-init-preview.ts";
 
-const RUN_CACHE_MAX_ENTRIES = 64;
-let runTmpSeq = 0;
+const CMD_ALLOWED_FLAGS = {
+  init: new Set(["help", "json", "mcp", "force"]),
+  check: new Set(["help", "json", "fix"]),
+  test: new Set(["help", "json", "all", "filter", "backend"]),
+  build: new Set(["help", "json", "target", "backend", "mode", "out", "release", "strict", "no-cache", "timeout"]),
+  run: new Set(["help", "json", "target", "backend", "release", "strict", "no-cache", "timeout"]),
+  preview: new Set(["help", "json", "port", "host"]),
+  prove: new Set(["help", "json", "all", "strict", "no-cache", "timeout"]),
+  mutate: new Set(["help", "json", "all", "exclude", "no-cache", "fail-on-survived", "timeout"]),
+  query: new Set(["help", "json"]),
+  explain: new Set(["help", "json"]),
+  mcp: new Set(["help"]),
+} as const satisfies Record<string, ReadonlySet<string>>;
+
+const FLAG_SUPPORT_MSG: Readonly<Record<string, string>> = {
+  mcp: "--mcp is only supported for init",
+  force: "--force is only supported for init",
+  port: "--port is only supported for preview",
+  host: "--host is only supported for preview",
+  fix: "--fix is only supported for check",
+  all: "--all is only supported for test, prove, and mutate",
+  filter: "--filter is only supported for test",
+  exclude: "--exclude is only supported for mutate",
+  target: "--target is only supported for build and run",
+  mode: "--mode is only supported for build",
+  out: "-o/--out is only supported for build",
+  backend: "--backend is only supported for test, build, and run",
+  release: "--release is only supported for build and run",
+  strict: "--strict is only supported for prove, build --release, and run --release",
+  "no-cache": "--no-cache is only supported for prove, mutate, run, and build --release",
+  "fail-on-survived": "--fail-on-survived is only supported for mutate",
+  timeout: "--timeout is only supported for prove, mutate, run, and build --release",
+};
+
+type CliCommand = keyof typeof CMD_ALLOWED_FLAGS;
 
 const CLI_PARSE_OPTIONS = {
   help: { type: "boolean", short: "h" },
@@ -379,49 +400,27 @@ export async function main(
     return session;
   };
   try {
-    if (
-      cmd !== "init" &&
-      cmd !== "check" &&
-      cmd !== "test" &&
-      cmd !== "build" &&
-      cmd !== "run" &&
-      cmd !== "preview" &&
-      cmd !== "prove" &&
-      cmd !== "mutate" &&
-      cmd !== "query" &&
-      cmd !== "explain" &&
-      cmd !== "mcp"
-    ) {
+    if (!cmd || !(cmd in CMD_ALLOWED_FLAGS)) {
       throw new CliError(cmd ? `unknown command '${cmd}'\n${USAGE}` : USAGE);
     }
-    if (cmd === "mcp") {
+    const cliCmd = cmd as CliCommand;
+    const allowedFlags = CMD_ALLOWED_FLAGS[cliCmd];
+    for (const [k, v] of Object.entries(args.values)) {
+      if (v === undefined || v === false || allowedFlags.has(k)) continue;
+      const support = cliCmd !== "mcp" && cliCmd !== "preview" && cliCmd !== "init" ? FLAG_SUPPORT_MSG[k] : undefined;
+      throw new CliError(`${cliCmd}: ${support ?? `unexpected flag '--${k}'`}\n${USAGE}`);
+    }
+    if (cliCmd === "mcp") {
       if (targets.length > 0) {
         throw new CliError(`mcp: unexpected positional arguments (${targets.join(" ")})\n${USAGE}`);
-      }
-      for (const [k, v] of Object.entries(args.values)) {
-        if (k !== "help" && v !== undefined && v !== false) {
-          throw new CliError(`mcp: unexpected flag '--${k}'\n${USAGE}`);
-        }
       }
       mayUseSmt = true;
       const [{ serveMcp }, tsSession] = await Promise.all([import("./mcp.ts"), getSession()]);
       return await serveMcp({ session: tsSession });
     }
-    if (cmd === "preview") {
+    if (cliCmd === "preview") {
       if (targets.length > 1) {
         throw new CliError(`preview: expected at most 1 directory argument\n${USAGE}`);
-      }
-      for (const [k, v] of Object.entries(args.values)) {
-        if (
-          k !== "help" &&
-          k !== "json" &&
-          k !== "port" &&
-          k !== "host" &&
-          v !== undefined &&
-          v !== false
-        ) {
-          throw new CliError(`preview: unexpected flag '--${k}'\n${USAGE}`);
-        }
       }
       let previewPort: number | undefined;
       if (rawPort !== undefined) {
@@ -461,14 +460,9 @@ export async function main(
       await srv.close();
       return 0;
     }
-    if (cmd === "init") {
+    if (cliCmd === "init") {
       if (targets.length > 1) {
         throw new CliError(`init: expected at most 1 directory argument\n${USAGE}`);
-      }
-      for (const [k, v] of Object.entries(args.values)) {
-        if (k !== "help" && k !== "json" && k !== "mcp" && k !== "force" && v !== undefined && v !== false) {
-          throw new CliError(`init: unexpected flag '--${k}'\n${USAGE}`);
-        }
       }
       const targetDir = resolve(targets[0] ?? ".");
       const res = runInitCommand({ targetDir, mcp: initMcp, force: initForce });
@@ -487,18 +481,6 @@ export async function main(
       }
       return 0;
     }
-    if (initMcp) {
-      throw new CliError(`${cmd}: --mcp is only supported for init\n${USAGE}`);
-    }
-    if (initForce) {
-      throw new CliError(`${cmd}: --force is only supported for init\n${USAGE}`);
-    }
-    if (rawPort !== undefined) {
-      throw new CliError(`${cmd}: --port is only supported for preview\n${USAGE}`);
-    }
-    if (rawHost !== undefined) {
-      throw new CliError(`${cmd}: --host is only supported for preview\n${USAGE}`);
-    }
     let timeoutMs: number | undefined;
     if (rawTimeout !== undefined) {
       if (!/^\d+$/.test(rawTimeout) || Number(rawTimeout) <= 0 || Number(rawTimeout) > 2_147_483_647) {
@@ -508,54 +490,24 @@ export async function main(
       }
       timeoutMs = Number(rawTimeout);
     }
-    if (fix && cmd !== "check") {
-      throw new CliError(`${cmd}: --fix is only supported for check\n${USAGE}`);
-    }
-    if (all && cmd !== "test" && cmd !== "prove" && cmd !== "mutate") {
-      throw new CliError(`${cmd}: --all is only supported for test, prove, and mutate\n${USAGE}`);
-    }
-    if (filter !== undefined && cmd !== "test") {
-      throw new CliError(`${cmd}: --filter is only supported for test\n${USAGE}`);
-    }
     if (filter === "") {
       throw new CliError(`test: --filter requires a non-empty pattern\n${USAGE}`);
-    }
-    if (rawExclude !== undefined && cmd !== "mutate") {
-      throw new CliError(`${cmd}: --exclude is only supported for mutate\n${USAGE}`);
     }
     const excludes = rawExclude ?? [];
     if (excludes.some((p) => p.trim() === "")) {
       throw new CliError(`mutate: --exclude requires a non-empty path\n${USAGE}`);
     }
-    if (rawTarget !== undefined && cmd !== "build" && cmd !== "run") {
-      throw new CliError(`${cmd}: --target is only supported for build and run\n${USAGE}`);
+    if (strict && (cliCmd === "build" || cliCmd === "run") && !release) {
+      throw new CliError(`${cliCmd}: ${FLAG_SUPPORT_MSG.strict}\n${USAGE}`);
     }
-    if (rawMode !== undefined && cmd !== "build") {
-      throw new CliError(`${cmd}: --mode is only supported for build\n${USAGE}`);
+    if (noCache && cliCmd === "build" && !release) {
+      throw new CliError(`build: ${FLAG_SUPPORT_MSG["no-cache"]}\n${USAGE}`);
     }
-    if (rawOut !== undefined && cmd !== "build") {
-      throw new CliError(`${cmd}: -o/--out is only supported for build\n${USAGE}`);
-    }
-    if (rawBackend !== undefined && cmd !== "test" && cmd !== "build" && cmd !== "run") {
-      throw new CliError(`${cmd}: --backend is only supported for test, build, and run\n${USAGE}`);
-    }
-    if (release && cmd !== "build" && cmd !== "run") {
-      throw new CliError(`${cmd}: --release is only supported for build and run\n${USAGE}`);
-    }
-    if (strict && cmd !== "prove" && !((cmd === "build" || cmd === "run") && release)) {
-      throw new CliError(`${cmd}: --strict is only supported for prove, build --release, and run --release\n${USAGE}`);
-    }
-    if (noCache && cmd !== "prove" && cmd !== "mutate" && cmd !== "run" && !(cmd === "build" && release)) {
-      throw new CliError(`${cmd}: --no-cache is only supported for prove, mutate, run, and build --release\n${USAGE}`);
-    }
-    if (failOnSurvived && cmd !== "mutate") {
-      throw new CliError(`${cmd}: --fail-on-survived is only supported for mutate\n${USAGE}`);
-    }
-    if (rawTimeout !== undefined && cmd !== "prove" && cmd !== "mutate" && cmd !== "run" && !(cmd === "build" && release)) {
-      throw new CliError(`${cmd}: --timeout is only supported for prove, mutate, run, and build --release\n${USAGE}`);
+    if (rawTimeout !== undefined && cliCmd === "build" && !release) {
+      throw new CliError(`build: ${FLAG_SUPPORT_MSG.timeout}\n${USAGE}`);
     }
     let backend: TestBackend = "c";
-    if (cmd === "test" && rawBackend !== undefined) {
+    if (cliCmd === "test" && rawBackend !== undefined) {
       if (rawBackend === "c" || rawBackend === "wasm" || rawBackend === "both") {
         backend = rawBackend;
       } else {
@@ -567,7 +519,7 @@ export async function main(
     let buildTarget: BuildTarget = "node";
     let buildBackend: BuildBackend | undefined;
     let buildMode: BuildMode = "lib";
-    if (cmd === "build") {
+    if (cliCmd === "build") {
       if (rawTarget === undefined) {
         throw new CliError(`build: --target=node|browser|native is required\n${USAGE}`);
       }
@@ -594,19 +546,15 @@ export async function main(
       } else if (buildTarget === "native") {
         buildMode = "app";
       }
-      if (buildTarget === "native" && buildBackend === "wasm") {
-        throw new CliError(`build: --target=native only supports --backend=c\n${USAGE}`);
-      }
-      if (buildTarget === "native" && buildMode !== "app") {
-        throw new CliError(`build: --target=native only supports --mode=app\n${USAGE}`);
-      }
+      const comboErr = validateBuildTargetCombo(buildTarget, buildBackend, buildMode);
+      if (comboErr) throw new CliError(`build: ${comboErr}\n${USAGE}`);
       if (targets.length !== 1) {
         throw new CliError(`build: expected exactly 1 entry '.ts' file\n${USAGE}`);
       }
     }
     let runTarget: "node" | "native" = "node";
     let runBackend: BuildBackend = "c";
-    if (cmd === "run") {
+    if (cliCmd === "run") {
       if (rawTarget !== undefined) {
         if (rawTarget === "node" || rawTarget === "native") {
           runTarget = rawTarget;
@@ -621,9 +569,8 @@ export async function main(
           throw new CliError(`run: invalid --backend '${rawBackend}' (expected 'c' or 'wasm')\n${USAGE}`);
         }
       }
-      if (runTarget === "native" && runBackend === "wasm") {
-        throw new CliError(`run: --target=native only supports --backend=c\n${USAGE}`);
-      }
+      const comboErr = validateBuildTargetCombo(runTarget, runBackend, undefined);
+      if (comboErr) throw new CliError(`run: ${comboErr}\n${USAGE}`);
       if (targets.length !== 1) {
         throw new CliError(`run: expected exactly 1 entry '.ts' file\n${USAGE}`);
       }
@@ -680,7 +627,7 @@ export async function main(
       const outDir = resolve(rawOut ?? "dist");
       if (release) mayUseSmt = true;
       const [{ buildProject }, tsSession] = await Promise.all([
-        import("./build-browser.ts"),
+        import("./build.ts"),
         getSession(),
       ]);
       const res = await buildProject({
@@ -717,131 +664,41 @@ export async function main(
     }
 
     if (cmd === "run") {
-      const entry = targets[0]!;
-      const absEntry = resolve(entry);
-      const cacheKey = await computeRunCacheKey({
-        absEntry,
+      const runRes = await runAppCommand({
+        entry: targets[0]!,
         target: runTarget,
         backend: runBackend,
         release,
         strict,
+        noCache,
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        captureOutput: json,
+        appArgs,
+        getSession,
+        onUseSmt: () => {
+          mayUseSmt = true;
+        },
+        emitNovelDiags,
       });
-      const preferredCacheRoot = resolve(".triad-cache", "run");
-      let runCacheRoot = preferredCacheRoot;
-      let ephemeralRoot: string | undefined;
-      try {
-        mkdirSync(runCacheRoot, { recursive: true });
-      } catch {
-        ephemeralRoot = mkdtempSync(join(tmpdir(), "triad-run-cache-"));
-        runCacheRoot = ephemeralRoot;
+      if (runRes.diagFailed) return 1;
+      if (json) {
+        const trapCode =
+          runRes.exitCode !== 0
+            ? /(?:^|\n)(T0(?:0[1-9]|1[0-5])):\s/.exec(runRes.stderr)?.[1]
+            : undefined;
+        out(
+          line({
+            kind: "run",
+            exitCode: runRes.exitCode,
+            stdout: runRes.stdout,
+            stderr: runRes.stderr,
+            ...(trapCode ? { trap: trapCode } : {}),
+          }),
+        );
+      } else if (runRes.timedOut) {
+        err(`${CLI_NAME}: run timed out after ${timeoutMs}ms\n`);
       }
-      const cacheDir = join(runCacheRoot, cacheKey);
-      let stageOutDir: string | undefined;
-      try {
-        const cacheHit = !noCache && !ephemeralRoot && isValidRunCacheDir(cacheDir, runTarget, runBackend);
-        if (cacheHit) {
-          touchCacheEntry(cacheDir);
-        } else {
-          const builtStageDir = join(runCacheRoot, `.tmp-${cacheKey}-${process.pid}-${++runTmpSeq}`);
-          stageOutDir = builtStageDir;
-          if (release) mayUseSmt = true;
-          const [{ buildProject }, tsSession] = await Promise.all([
-            import("./build-browser.ts"),
-            getSession(),
-          ]);
-          const built = await buildProject({
-            entryFile: entry,
-            outDir: builtStageDir,
-            target: runTarget,
-            backend: runBackend,
-            mode: "app",
-            ...(release ? { release: true } : {}),
-            ...(strict ? { strict: true } : {}),
-            ...(noCache ? { proveCache: false } : {}),
-            ...(timeoutMs !== undefined && release ? { proveTimeoutMs: timeoutMs } : {}),
-            session: tsSession,
-          });
-          if (built.diagnostics.length > 0) {
-            await emitNovelDiags(built.diagnostics);
-            if (built.diagnostics.some((d) => d.severity === "error")) {
-              return 1;
-            }
-          }
-          writeFileSync(
-            join(builtStageDir, RUN_CACHE_MANIFEST),
-            JSON.stringify({
-              version: 1,
-              target: runTarget,
-              backend: runBackend,
-              outputs: built.outputs.map((p) => basename(p)),
-            }),
-            "utf8",
-          );
-          const staleDir =
-            noCache && existsSync(cacheDir)
-              ? join(runCacheRoot, `.stale-${cacheKey}-${process.pid}-${++runTmpSeq}`)
-              : undefined;
-          if (staleDir) {
-            try {
-              renameSync(cacheDir, staleDir);
-            } catch {
-              // ignore if concurrently moved/removed
-            }
-          }
-          try {
-            renameSync(builtStageDir, cacheDir);
-            stageOutDir = undefined;
-          } catch {
-            if (!isValidRunCacheDir(cacheDir, runTarget, runBackend)) {
-              rmSync(cacheDir, { recursive: true, force: true });
-              renameSync(builtStageDir, cacheDir);
-              stageOutDir = undefined;
-            }
-          } finally {
-            if (staleDir) {
-              rmSync(staleDir, { recursive: true, force: true });
-            }
-          }
-          if (!ephemeralRoot) {
-            pruneCacheDir(runCacheRoot, cacheKey, {
-              maxEntries: RUN_CACHE_MAX_ENTRIES,
-              includeDirs: true,
-            });
-          }
-        }
-
-        const runRes = await execProcessApp({
-          command: runTarget === "native" ? join(cacheDir, NATIVE_APP_BIN_NAME) : process.execPath,
-          args: runTarget === "native" ? appArgs : [join(cacheDir, "app.js"), ...appArgs],
-          captureOutput: json,
-          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-        });
-        if (json) {
-          const trapCode =
-            runRes.exitCode !== 0
-              ? /(?:^|\n)(T0(?:0[1-9]|1[0-5])):\s/.exec(runRes.stderr)?.[1]
-              : undefined;
-          out(
-            line({
-              kind: "run",
-              exitCode: runRes.exitCode,
-              stdout: runRes.stdout,
-              stderr: runRes.stderr,
-              ...(trapCode ? { trap: trapCode } : {}),
-            }),
-          );
-        } else if (runRes.timedOut) {
-          err(`${CLI_NAME}: run timed out after ${timeoutMs}ms\n`);
-        }
-        return runRes.exitCode;
-      } finally {
-        if (stageOutDir) {
-          rmSync(stageOutDir, { recursive: true, force: true });
-        }
-        if (ephemeralRoot) {
-          rmSync(ephemeralRoot, { recursive: true, force: true });
-        }
-      }
+      return runRes.exitCode;
     }
 
     if (cmd === "prove") {

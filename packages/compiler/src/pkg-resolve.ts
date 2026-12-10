@@ -372,6 +372,18 @@ function discoverBundledTriadPackages(): readonly BundledPackageInfo[] {
   return discovered;
 }
 
+/** Lists existing `src` and `dist` directories for all bundled `@kw4r3n/triad-*` packages. */
+export function listBundledTriadPackageDirs(): readonly string[] {
+  const dirs: string[] = [];
+  for (const pkg of discoverBundledTriadPackages()) {
+    for (const sub of ["src", "dist"]) {
+      const cand = join(pkg.pkgDir, sub);
+      if (existsSync(cand)) dirs.push(cand);
+    }
+  }
+  return dirs;
+}
+
 function listExportsSubpaths(exportsField: unknown): string[] {
   if (exportsField === null || exportsField === undefined) return ["."];
   if (typeof exportsField === "string" || Array.isArray(exportsField)) return ["."];

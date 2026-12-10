@@ -1,25 +1,14 @@
 // C FFI ambient `*.c.d.ts` declaration parser, validator, spec merger, and C ABI type mapper.
 // Shared by `headercheck.ts`, `overlay.ts`, `strict-*`, `ir-lower.ts`, `emit-c-*`, `native.ts`, and `wasm-build.ts`.
-import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { rangeOfNode } from "./ast-utils.ts";
-import {
-  NativeBuildError,
-  TOOLCHAIN_SPAWN_ERRNOS,
-  ensurePrivateCacheDirWith,
-  errorDetail,
-  pruneCacheDir,
-  resolveToolCommand,
-  touchCacheEntry,
-  type NativeBuildErrorKind,
-} from "./build-cache.ts";
 import type { Diagnostic } from "./diagnostics.ts";
 import {
   BOOL_T,
   ERR_T,
   FFI_T,
+  NUM_META,
   NUM_TYPE_SET,
   VOID_T,
   constPtrT,
@@ -116,153 +105,12 @@ export function sanitizeCflags(flags: readonly string[]): string[] {
   });
 }
 
-type BuildErrorFactory = (kind: NativeBuildErrorKind, message: string) => NativeBuildError;
-
-/** Computes a truncated 32-hex SHA-256 cache key over null-delimited segments. */
-export function hashCacheKey(parts: readonly string[]): string {
-  const h = createHash("sha256");
-  for (let i = 0; i < parts.length; i++) {
-    if (i > 0) h.update("\0");
-    h.update(parts[i]!);
-  }
-  return h.digest("hex").slice(0, 32);
-}
-
-/** Executes a compiler/linker step and maps spawn errnos vs compile/link failures into `NativeBuildError`. */
-export function execBuildTool(params: {
-  readonly bin: string;
-  readonly args: readonly string[];
-  readonly backendLabel: string;
-  readonly toolRole: string;
-  readonly failAction: string;
-  readonly makeError: BuildErrorFactory;
-  readonly classifyCompileError?: (detail: string) => NativeBuildError | undefined;
-}): void {
-  try {
-    execFileSync(params.bin, params.args, { stdio: ["ignore", "pipe", "pipe"] });
-  } catch (e) {
-    const err = e as { code?: string };
-    if (err.code && TOOLCHAIN_SPAWN_ERRNOS.has(err.code)) {
-      throw params.makeError(
-        "toolchain",
-        `${params.backendLabel}: ${params.toolRole} '${params.bin}' is unavailable (${err.code})`,
-      );
-    }
-    const detail = errorDetail(e).trim();
-    const custom = params.classifyCompileError?.(detail);
-    if (custom) throw custom;
-    throw params.makeError(
-      "compile",
-      `${params.backendLabel}: ${params.failAction} with '${params.bin}':\n${detail}`,
-    );
-  }
-}
-
-/** Checks private cache for `${hash}${ext}`, touching on hit or compiling + pruning on miss. */
-export function buildCachedArtifact(params: {
-  readonly hash: string;
-  readonly ext: string;
-  readonly cacheDir?: string;
-  readonly defaultSubdir: string;
-  readonly backendLabel: string;
-  readonly makeError: BuildErrorFactory;
-  readonly pruneMaxEntries?: number;
-  readonly pruneMaxAgeMs?: number;
-  readonly compile: (outPath: string) => void;
-}): { readonly path: string; readonly hash: string; readonly cached: boolean } {
-  const dir = ensurePrivateCacheDirWith(
-    params.cacheDir,
-    params.defaultSubdir,
-    params.backendLabel,
-    params.makeError,
-  );
-  const outPath = join(dir, `${params.hash}${params.ext}`);
-  if (existsSync(outPath)) {
-    touchCacheEntry(outPath);
-    return { path: outPath, hash: params.hash, cached: true };
-  }
-  params.compile(outPath);
-  pruneCacheDir(dir, basename(outPath), {
-    ...(params.pruneMaxEntries !== undefined ? { maxEntries: params.pruneMaxEntries } : {}),
-    ...(params.pruneMaxAgeMs !== undefined ? { maxAgeMs: params.pruneMaxAgeMs } : {}),
-  });
-  return { path: outPath, hash: params.hash, cached: false };
-}
-
-/** Resolves canonical path and loads/caches an artifact in `cache`, mapping non-`NativeBuildError` exceptions to `"compile"`. */
-export function loadCachedByPath<T>(params: {
-  readonly filePath: string;
-  readonly cache: Map<string, T>;
-  readonly backendLabel: string;
-  readonly artifactLabel: string;
-  readonly makeError: BuildErrorFactory;
-  readonly load: (canon: string, prev: T | undefined) => T;
-  readonly maxEntries?: number;
-}): T {
-  const canon = safeRealpath(resolve(params.filePath));
-  const prev = params.cache.get(canon);
-  try {
-    const next = params.load(canon, prev);
-    if (params.maxEntries !== undefined && params.maxEntries > 0) {
-      if (prev !== undefined && next === prev) {
-        params.cache.delete(canon);
-        params.cache.set(canon, next);
-      } else if (next !== prev) {
-        params.cache.set(canon, next);
-      }
-      while (params.cache.size > params.maxEntries) {
-        const oldestKey = params.cache.keys().next().value;
-        if (oldestKey === undefined) break;
-        params.cache.delete(oldestKey);
-      }
-    } else if (next !== prev) {
-      params.cache.set(canon, next);
-    }
-    return next;
-  } catch (e) {
-    if (e instanceof NativeBuildError) throw e;
-    throw params.makeError(
-      "compile",
-      `${params.backendLabel}: failed to load ${params.artifactLabel} '${canon}': ${(e as Error).message}`,
-    );
-  }
-}
-
-/** `$CC` (default `cc`, or `clang` on Windows) as a command and its leading arguments, so `CC="ccache cc"`, `CC="cc -m64"`, and paths with spaces work. */
-export function ccCommand(): readonly [string, readonly string[]] {
-  const defaultCc = process.platform === "win32" ? "clang" : "cc";
-  const res = resolveToolCommand(
-    process.env.CC || defaultCc,
-    false,
-    defaultCc,
-    "",
-    (kind, msg) => new NativeBuildError(kind, msg),
-  );
-  return [res.bin, res.args];
-}
-
-/** Env-keyed cache discriminator for `pkg-config` queries (tracks `PKG_CONFIG_PATH`/`LIBDIR`/`SYSROOT_DIR`). */
-export function pkgConfigEnvKey(pkg: string): string {
-  return (
-    ["PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "PKG_CONFIG_SYSROOT_DIR"]
-      .map((k) => process.env[k] ?? "")
-      .join("\0") + `\0${pkg}`
-  );
-}
-
-const C_ABI_NUM: Readonly<Record<NumType, string>> = {
-  i8: "int8_t",
-  i16: "int16_t",
-  i32: "int32_t",
-  i64: "int64_t",
-  u8: "uint8_t",
-  u16: "uint16_t",
-  u32: "uint32_t",
-  u64: "uint64_t",
-  usize: "size_t",
-  f32: "float",
-  f64: "double",
-};
+const C_ABI_NUM: Readonly<Record<NumType, string>> = Object.fromEntries(
+  (Object.keys(NUM_META) as NumType[]).map((k) => [
+    k,
+    k === "usize" ? "size_t" : NUM_META[k].cType,
+  ]),
+) as Readonly<Record<NumType, string>>;
 
 /** Maps a C-ABI `StrictType` to its C type string (used by `headercheck.ts` and `emit-c-*`). */
 export function cTypeOf(t: StrictType): string {

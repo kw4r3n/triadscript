@@ -1,11 +1,29 @@
 // TriadScript CLI `run` cache keying, validation, and subprocess execution helpers.
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { dirname, extname, join, resolve } from "node:path";
-import { fingerprintCFfiSpecs, safeRealpath, type CFfiSpecFingerprintInput } from "./build-cache.ts";
-import type { BuildBackend } from "./build-node.ts";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, extname, join, resolve } from "node:path";
+import {
+  fingerprintCFfiSpecs,
+  pruneCacheDir,
+  safeRealpath,
+  touchCacheEntry,
+  type CFfiSpecFingerprintInput,
+} from "./build-cache.ts";
+import type { BuildBackend } from "./specifier-utils.ts";
 import { readCompilerVersion } from "./cli-init-preview.ts";
+import type { Diagnostic } from "./diagnostics.ts";
+import type { TsHostSession } from "./ts-host.ts";
 import {
   findNearestTsconfigPath,
   isExistingRegularFile,
@@ -16,6 +34,8 @@ import {
 export { isTriadTsFile };
 
 const RUN_CACHE_VERSION = "triad-run-v4";
+const RUN_CACHE_MAX_ENTRIES = 64;
+let runTmpSeq = 0;
 export const RUN_CACHE_MANIFEST = ".triad-run-cache.json";
 export const NATIVE_APP_BIN_NAME = process.platform === "win32" ? "app.exe" : "app";
 
@@ -345,4 +365,147 @@ export async function execProcessApp(params: {
       });
     });
   });
+}
+
+export interface RunAppCommandResult {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly timedOut: boolean;
+  readonly diagFailed?: boolean;
+}
+
+/** Builds (with `.triad-cache/run` reuse) and executes a TriadScript CLI entry for `triad run`. */
+export async function runAppCommand(params: {
+  readonly entry: string;
+  readonly target: "node" | "native";
+  readonly backend: BuildBackend;
+  readonly release: boolean;
+  readonly strict: boolean;
+  readonly noCache: boolean;
+  readonly timeoutMs?: number;
+  readonly captureOutput: boolean;
+  readonly appArgs: readonly string[];
+  readonly getSession: () => Promise<TsHostSession>;
+  readonly onUseSmt: () => void;
+  readonly emitNovelDiags: (ds: readonly Diagnostic[]) => Promise<void>;
+}): Promise<RunAppCommandResult> {
+  const {
+    entry,
+    target,
+    backend,
+    release,
+    strict,
+    noCache,
+    timeoutMs,
+    captureOutput,
+    appArgs,
+    getSession,
+    onUseSmt,
+    emitNovelDiags,
+  } = params;
+  const cacheKey = await computeRunCacheKey({
+    absEntry: resolve(entry),
+    target,
+    backend,
+    release,
+    strict,
+  });
+  let runCacheRoot = resolve(".triad-cache", "run");
+  let ephemeralRoot: string | undefined;
+  try {
+    mkdirSync(runCacheRoot, { recursive: true });
+  } catch {
+    ephemeralRoot = mkdtempSync(join(tmpdir(), "triad-run-cache-"));
+    runCacheRoot = ephemeralRoot;
+  }
+  const cacheDir = join(runCacheRoot, cacheKey);
+  let stageOutDir: string | undefined;
+  try {
+    const cacheHit = !noCache && !ephemeralRoot && isValidRunCacheDir(cacheDir, target, backend);
+    if (cacheHit) {
+      touchCacheEntry(cacheDir);
+    } else {
+      const builtStageDir = join(runCacheRoot, `.tmp-${cacheKey}-${process.pid}-${++runTmpSeq}`);
+      stageOutDir = builtStageDir;
+      if (release) onUseSmt();
+      const [{ buildProject }, tsSession] = await Promise.all([
+        import("./build.ts"),
+        getSession(),
+      ]);
+      const built = await buildProject({
+        entryFile: entry,
+        outDir: builtStageDir,
+        target,
+        backend,
+        mode: "app",
+        ...(release ? { release: true } : {}),
+        ...(strict ? { strict: true } : {}),
+        ...(noCache ? { proveCache: false } : {}),
+        ...(timeoutMs !== undefined && release ? { proveTimeoutMs: timeoutMs } : {}),
+        session: tsSession,
+      });
+      if (built.diagnostics.length > 0) {
+        await emitNovelDiags(built.diagnostics);
+        if (built.diagnostics.some((d) => d.severity === "error")) {
+          return { exitCode: 1, stdout: "", stderr: "", timedOut: false, diagFailed: true };
+        }
+      }
+      writeFileSync(
+        join(builtStageDir, RUN_CACHE_MANIFEST),
+        JSON.stringify({
+          version: 1,
+          target,
+          backend,
+          outputs: built.outputs.map((p) => basename(p)),
+        }),
+        "utf8",
+      );
+      const staleDir =
+        noCache && existsSync(cacheDir)
+          ? join(runCacheRoot, `.stale-${cacheKey}-${process.pid}-${++runTmpSeq}`)
+          : undefined;
+      if (staleDir) {
+        try {
+          renameSync(cacheDir, staleDir);
+        } catch {
+          // ignore if concurrently moved/removed
+        }
+      }
+      try {
+        renameSync(builtStageDir, cacheDir);
+        stageOutDir = undefined;
+      } catch {
+        if (!isValidRunCacheDir(cacheDir, target, backend)) {
+          rmSync(cacheDir, { recursive: true, force: true });
+          renameSync(builtStageDir, cacheDir);
+          stageOutDir = undefined;
+        }
+      } finally {
+        if (staleDir) {
+          rmSync(staleDir, { recursive: true, force: true });
+        }
+      }
+      if (!ephemeralRoot) {
+        pruneCacheDir(runCacheRoot, cacheKey, {
+          maxEntries: RUN_CACHE_MAX_ENTRIES,
+          includeDirs: true,
+        });
+      }
+    }
+
+    return await execProcessApp({
+      command: target === "native" ? join(cacheDir, NATIVE_APP_BIN_NAME) : process.execPath,
+      args: target === "native" ? appArgs : [join(cacheDir, "app.js"), ...appArgs],
+      captureOutput,
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    });
+  } finally {
+    if (stageOutDir) {
+      rmSync(stageOutDir, { recursive: true, force: true });
+    }
+    if (ephemeralRoot) {
+      rmSync(ephemeralRoot, { recursive: true, force: true });
+    }
+  }
 }

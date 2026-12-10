@@ -165,18 +165,16 @@ export {
   type NodeSpawnHost,
   type NodeSpawnHostOptions,
 } from "./spawn-node.ts";
+export { buildProject } from "./build.ts";
 export {
-  buildNodeLibrary,
   type BuildBackend,
   type BuildMode,
   type BuildProjectOptions,
   type BuildProjectResult,
   type BuildTarget,
-} from "./build-node.ts";
-export {
-  buildBrowserLibrary,
-  buildProject,
-} from "./build-browser.ts";
+} from "./build-common.ts";
+export { buildNodeLibrary } from "./build-node.ts";
+export { buildBrowserLibrary } from "./build-browser.ts";
 export { buildNativeApp } from "./build-native.ts";
 export {
   formatIrFn,

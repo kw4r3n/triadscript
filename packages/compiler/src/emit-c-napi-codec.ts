@@ -1,22 +1,7 @@
 // Node-API registry, JS <-> C marshalers/unmarshalers, and Slice resolution helpers (`emit-c-napi.ts`).
-import { canonicalStrictTypeKey, vecT, type StrictType } from "./strict-types.ts";
+import { NUM_META, canonicalStrictTypeKey, vecT, type StrictType } from "./strict-types.ts";
 import { CTypeRegistry, cFieldName, cStringLiteral } from "./emit-c-types.ts";
 import { HandleClassRegistry, visitBoundaryType, type HandleClassRecord } from "./emit-c-handles.ts";
-
-export function replaceOptSection(
-  text: string,
-  tag: string,
-  keep: boolean,
-  fallback = "",
-): string {
-  const startM = `/* @TRIAD_NAPI_OPT_${tag}_START@ */`;
-  const endM = `/* @TRIAD_NAPI_OPT_${tag}_END@ */`;
-  const s = text.indexOf(startM);
-  const e = text.indexOf(endM, s >= 0 ? s + startM.length : 0);
-  if (s < 0 || e < 0) return text;
-  const inner = keep ? text.slice(s + startM.length, e) : fallback;
-  return `${text.slice(0, s)}${inner}${text.slice(e + endM.length)}`;
-}
 
 export type HandleClassSpec = HandleClassRecord;
 
@@ -440,20 +425,11 @@ export function emitUnmarshalHelpers(reg: NapiRegistry): string {
         out.push("  return triad_napi_get_bool(env, nctx, js_val, out);");
         break;
       case "num": {
-        const bounds: Record<string, readonly [string, string] | undefined> = {
-          i8: ["-128.0", "127.0"],
-          i16: ["-32768.0", "32767.0"],
-          i32: ["-2147483648.0", "2147483647.0"],
-          u8: ["0.0", "255.0"],
-          u16: ["0.0", "65535.0"],
-          u32: ["0.0", "4294967295.0"],
-          usize: ["0.0", "4294967295.0"],
-        };
-        const b = bounds[t.name];
-        if (b) {
+        const meta = NUM_META[t.name];
+        if (meta.kind === "int" && meta.bits <= 32) {
           out.push(
             "  double d = 0.0;",
-            `  if (!triad_napi_get_double_int(env, nctx, js_val, ${b[0]}, ${b[1]}, &d)) return false;`,
+            `  if (!triad_napi_get_double_int(env, nctx, js_val, ${meta.min!}.0, ${meta.max!}.0, &d)) return false;`,
             `  *out = (${cT})d; return true;`,
           );
         } else if (t.name === "i64") {

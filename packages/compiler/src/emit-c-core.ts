@@ -1,58 +1,38 @@
 // Stage 2B-1: Production pure C11 core emitter for TriadScript typed IR (`IrModule`).
 // Completely independent of Node-API and Wasm; uses cooperative `TriadCtx` trap unwinding,
 // zero `-fwrapv` reliance, and flat idempotent Drop on all normal, early-exit, and trap paths.
-import {
-  extractExactFloatLit,
-  type IrBinOp,
-  type IrCfnWrapper,
-  type IrDropStmt,
-  type IrExpr,
-  type IrFn,
-  type IrLoopInvariant,
-  type IrModule,
-  type IrMutantSpec,
-  type IrPos,
-  type IrRange,
-  type IrResourceSlot,
-  type IrSlot,
-  type IrSlotId,
-  type IrStmt,
+import type {
+  IrCfnWrapper,
+  IrDropStmt,
+  IrExpr,
+  IrFn,
+  IrLoopInvariant,
+  IrModule,
+  IrMutantSpec,
+  IrRange,
+  IrResourceSlot,
+  IrSlot,
+  IrSlotId,
+  IrStmt,
 } from "./ir.ts";
 import { someIrExprInStmts } from "./ir-walk.ts";
 import {
-  isFloatNum,
   isOwnedStrictType,
-  isSignedIntNum,
   sliceT,
   unwrapBorrow,
-  type NumType,
   type StrictType,
 } from "./strict-types.ts";
 import {
   CTypeRegistry,
   cFieldName,
   cFnName,
-  cNumType,
   cStringLiteral,
-  canonicalIntHelperName,
-  emitCheckedCastCall,
 } from "./emit-c-types.ts";
 import {
-  CONTAINER_CREATE_SPECS,
-  CONTAINER_EXPR_SPECS,
-  CONTAINER_PROP_FIELDS,
   CONTAINER_STMT_SPECS,
-  EQ_STRUCT_FIELDS,
-  INT_BINOP_SPECS,
-  IR_ARITH_MUT,
-  IR_CMP_MUT,
-  IR_LOGIC_MUT,
-  MATH_UNARY_C,
   STMT_HAS_UNION_READ,
-  arenaAllocElem,
   computeRestrictSliceParams,
   exprHasTagGuard,
-  exprHasUnionRead,
   formatNumLit,
   isAddressablePlace,
   isAllBitsZeroIrExpr,
@@ -66,8 +46,6 @@ import {
   summarizeStmt,
   typeContainsNarrowableOrOwned,
   unwrapAccessSpec,
-  type ContainerCreateNode,
-  type ContainerCreateSpec,
   type ContainerExprNode,
   type ContainerOpSpec,
   type ContainerStmtNode,
@@ -716,36 +694,13 @@ class FnEmitter implements FnExprEmitHost {
     indent: string,
     stmtOpts?: {
       readonly inLoopHeader?: boolean;
-      readonly leadingRequires?: boolean;
+      readonly leadingContractEnd?: number;
       readonly subsequentUnionRead?: boolean;
     },
   ): void {
+    const leadingContractEnd = stmtOpts?.leadingContractEnd ?? 0;
     const isContractPreStmt = (st: IrStmt): boolean =>
       "fromContract" in st && st.fromContract === true;
-    let leadingContractEnd = 0;
-    if (stmtOpts?.leadingRequires) {
-      let lastReq = -1;
-      for (let k = 0; k < stmts.length; k++) {
-        const st = stmts[k]!;
-        if (st.k === "requires") {
-          lastReq = k;
-        } else if (isContractPreStmt(st)) {
-          continue;
-        } else if (
-          this.stmtRangeOf(st) !== undefined ||
-          st.k === "return" ||
-          st.k === "break" ||
-          st.k === "continue" ||
-          st.k === "while" ||
-          st.k === "doWhile" ||
-          st.k === "for" ||
-          st.k === "switch"
-        ) {
-          break;
-        }
-      }
-      leadingContractEnd = lastReq + 1;
-    }
 
     let hasUnionReadAfter: boolean[] | undefined;
     if (this.canMutate()) {
@@ -1239,7 +1194,7 @@ class FnEmitter implements FnExprEmitHost {
     const hasRetVal = !isVoidOrNever(this.fn.ret);
     const bodyOut: string[] = [];
     this.usedCleanup = !this.isLeafInline;
-    this.emitStmts(this.fn.body, bodyOut, "  ", { leadingRequires: true });
+    this.emitStmts(this.fn.body, bodyOut, "  ", { leadingContractEnd: this.fn.leadingContractEnd ?? 0 });
 
     const out: string[] = [];
     out.push(`${this.effectiveLinkage(linkage)} ${this.reg.cRetType(this.fn.ret)} ${cFnName(this.fn.name)}(${params.join(", ")}) {`);

@@ -37,12 +37,12 @@ import {
   isMaterializableHandleType,
 } from "./emit-c-handles.ts";
 import {
+  NAPI_ALIVE_CHECK_BY_KIND,
   NapiRegistry,
   emitMarshalHelpers,
   emitSliceResolveHelpers,
   emitUnmarshalHelpers,
   maxMovesInType,
-  replaceOptSection,
 } from "./emit-c-napi-codec.ts";
 import {
   emitHandleClasses,
@@ -93,17 +93,6 @@ function emitNapiRuntimePreamble(
     "}",
     "",
   ];
-  const napiRuntime = replaceOptSection(
-    replaceOptSection(
-      napiRuntimeRaw,
-      "RING_LIST",
-      reg.core.hasRing,
-      "\ntypedef struct TriadPackedRingList { int _unused; } TriadPackedRingList;\nstatic inline TRIAD_UNUSED void triad_packed_ring_list_reclaim(TriadPackedRingList *list) { (void)list; }\nstatic inline TRIAD_UNUSED void triad_packed_ring_list_free(TriadPackedRingList *list) { (void)list; }\n",
-    ),
-    "RT_BOX",
-    hasRtAudio,
-  );
-
   return [
     "/* ---- Node-API Wrapper Runtime (Stage 2B-1) ---- */",
     `static const napi_type_tag TRIAD_HANDLE_TAG = { ${tagLo}ULL, ${tagHi}ULL };`,
@@ -111,13 +100,14 @@ function emitNapiRuntimePreamble(
     "static const int TRIAD_CTOR_SENTINEL = 1;",
     `#define TRIAD_NUM_HANDLE_CLASSES ${reg.handleClasses.length}u`,
     `#define TRIAD_HAS_RING ${reg.core.hasRing ? 1 : 0}`,
+    `#define TRIAD_HAS_RT_BOX ${hasRtAudio ? 1 : 0}`,
     "#ifndef TRIAD_RING_HDR_BYTES",
     `#define TRIAD_RING_HDR_BYTES ${RING_HDR_BYTES}ULL`,
     "#endif",
     "#ifndef TRIAD_ARENA_HEADER_SIZE",
     `#define TRIAD_ARENA_HEADER_SIZE ${TRIAD_ARENA_HEADER_SIZE}u`,
     "#endif",
-    napiRuntime.trim(),
+    napiRuntimeRaw.trim(),
     "",
     ...emitCompatFn("triad_napi_class_compat", compatPairs),
     ...emitCompatFn("triad_napi_class_compat_mut", mutCompatPairs),
@@ -368,16 +358,11 @@ function emitExportedFnWrapper(fn: IrFn, reg: NapiRegistry, hasExternalC: boolea
         const hc = reg.handleClassOf(inner);
         const cPtrTy = reg.core.cValType(p.ty);
         const compatFn = p.ty.k === "mut" ? "triad_napi_class_compat_mut" : "triad_napi_class_compat";
-        const backingCheck =
-          hc.kind === "vec"
-            ? ` || !((const ${hc.cTypeName} *)${bhVar}->payload_ptr)->data`
-            : hc.kind === "pool"
-              ? ` || !((const ${hc.cTypeName} *)${bhVar}->payload_ptr)->buf`
-              : hc.kind === "arena"
-                ? ` || !((const triad_arena *)${bhVar}->payload_ptr)->buf`
-                : hc.kind === "ringTx" || hc.kind === "ringRx"
-                  ? ` || !((const ${hc.cTypeName} *)${bhVar}->payload_ptr)->ring`
-                  : "";
+        const aliveField = NAPI_ALIVE_CHECK_BY_KIND[hc.kind]?.field;
+        const aliveStruct = hc.kind === "arena" ? "triad_arena" : hc.cTypeName;
+        const backingCheck = aliveField
+          ? ` || !((const ${aliveStruct} *)${bhVar}->payload_ptr)->${aliveField}`
+          : "";
         const recordBorrowLine = `    borrows[borrowed_count++] = (TriadBorrowInfo){ ${bhVar}->root, ${bhVar}->payload_ptr, sizeof(${hc.cTypeName}), NULL, 0u, ${isMut}, false };`;
         out.push(
           `  ${cPtrTy} ${argVar} = NULL;`,
@@ -711,19 +696,9 @@ export function emitNodeAddonC(mod: IrModule, opts?: EmitNodeAddonOptions): stri
   const tagLo = `0x${h.subarray(0, 8).toString("hex")}`;
   const tagHi = `0x${h.subarray(8, 16).toString("hex")}`;
 
-  const [NAPI_H_TOP, NAPI_H_RUNTIME, NAPI_H_TAIL_RAW, NAPI_H_INIT] = getNapiHeaderParts();
+  const [NAPI_H_TOP, NAPI_H_RUNTIME, napiTail, NAPI_H_INIT] = getNapiHeaderParts();
   const hasRtAudio = (mod.rtAudioKernels ?? []).length > 0;
   const hasExternalC = (mod.cSpecs?.length ?? 0) > 0 || (mod.cfnWrappers?.length ?? 0) > 0;
-  const napiTail = replaceOptSection(
-    replaceOptSection(
-      NAPI_H_TAIL_RAW,
-      "RING_RECLAIM",
-      coreReg.hasRing,
-      "\n  (void)argc; (void)argv;\n",
-    ),
-    "MUTATE",
-    Boolean(opts?.mutate),
-  );
 
   const GCC_O1_BEGIN = [
     "#if defined(__GNUC__) && !defined(__clang__)",

@@ -7,18 +7,16 @@ import type { IrModule } from "./ir.ts";
 import { emitWasmBundle } from "./emit-c-wasm.ts";
 import {
   NativeBuildError,
+  buildCachedArtifact,
   ensurePrivateCacheDirWith,
+  execBuildTool,
   getToolVersionFingerprint,
+  hashCacheKey,
+  loadCachedByPath,
   resolveToolCommand,
   runAtomicCachedCompile,
   type NativeBuildErrorKind,
 } from "./build-cache.ts";
-import {
-  buildCachedArtifact,
-  execBuildTool,
-  hashCacheKey,
-  loadCachedByPath,
-} from "./cdecl.ts";
 import {
   createWasmAddon,
   type NativeAddon,

@@ -14,7 +14,7 @@ import {
   type IrStmt,
 } from "./ir.ts";
 import { mapIrExpr, mapIrStmt, mapIrStmts, type IrPathMapHooks } from "./ir-walk.ts";
-import { isFloatNum, unwrapBorrow, type NumType, type StrictType } from "./strict-types.ts";
+import { NUM_META, isFloatNum, unwrapBorrow, type NumType, type StrictType } from "./strict-types.ts";
 
 export const MAX_U32 = 4294967295n;
 
@@ -40,17 +40,12 @@ export interface IntBound {
   readonly bits: number;
 }
 
-export const INT_BOUNDS: Readonly<Partial<Record<NumType, IntBound>>> = {
-  i8: { lo: -128n, hi: 127n, signed: true, bits: 8 },
-  i16: { lo: -32768n, hi: 32767n, signed: true, bits: 16 },
-  i32: { lo: -2147483648n, hi: 2147483647n, signed: true, bits: 32 },
-  i64: { lo: -9223372036854775808n, hi: 9223372036854775807n, signed: true, bits: 64 },
-  u8: { lo: 0n, hi: 255n, signed: false, bits: 8 },
-  u16: { lo: 0n, hi: 65535n, signed: false, bits: 16 },
-  u32: { lo: 0n, hi: 4294967295n, signed: false, bits: 32 },
-  u64: { lo: 0n, hi: 18446744073709551615n, signed: false, bits: 64 },
-  usize: { lo: 0n, hi: 4294967295n, signed: false, bits: 32 },
-};
+export const INT_BOUNDS: Readonly<Partial<Record<NumType, IntBound>>> = Object.fromEntries(
+  (Object.keys(NUM_META) as NumType[]).flatMap((k) => {
+    const m = NUM_META[k];
+    return m.kind === "int" ? [[k, { lo: m.min!, hi: m.max!, signed: m.signed, bits: m.bits }]] : [];
+  }),
+);
 
 export function intBoundOf(ty: StrictType): IntBound | undefined {
   const u = unwrapBorrow(ty);
@@ -362,51 +357,12 @@ export function forEachLoopInvariant(
   prefix: string,
   visit: (ip: string, inv: IrLoopInvariant) => void,
 ): void {
-  const walk = (ss: readonly IrStmt[], pfx: string): void => {
-    for (let i = 0; i < ss.length; i++) {
-      const s = ss[i]!;
-      const p = `${pfx}.${i}`;
-      switch (s.k) {
-        case "if":
-          walk(s.then, `${p}.t`);
-          if (s.else) walk(s.else, `${p}.e`);
-          break;
-        case "while":
-          if (s.invariants) {
-            for (let ii = 0; ii < s.invariants.length; ii++) {
-              visit(`${p}.inv.${ii}`, s.invariants[ii]!);
-            }
-          }
-          walk(s.body, `${p}.b`);
-          break;
-        case "doWhile":
-          if (s.invariants) {
-            for (let ii = 0; ii < s.invariants.length; ii++) {
-              visit(`${p}.inv.${ii}`, s.invariants[ii]!);
-            }
-          }
-          walk(s.body, `${p}.b`);
-          if (s.condPre) walk(s.condPre, `${p}.cp`);
-          break;
-        case "for":
-          if (s.init) walk(s.init, `${p}.i`);
-          if (s.invariants) {
-            for (let ii = 0; ii < s.invariants.length; ii++) {
-              visit(`${p}.inv.${ii}`, s.invariants[ii]!);
-            }
-          }
-          if (s.step) walk(s.step, `${p}.u`);
-          walk(s.body, `${p}.b`);
-          break;
-        case "switch":
-          for (let ci = 0; ci < s.cases.length; ci++) {
-            walk(s.cases[ci]!.body, `${p}.c.${ci}`);
-          }
-          break;
-      }
-    }
-  };
-  walk(stmts, prefix);
+  mapIrStmts(stmts, prefix, {
+    preInv(inv, ip) {
+      visit(ip, inv);
+      return inv;
+    },
+  });
 }
 
 /** Filters proved contract path keys (`ens.*`, `*.inv.*`) whenever any sub-obligation or contract trap remains. */

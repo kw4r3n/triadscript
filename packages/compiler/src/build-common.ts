@@ -7,23 +7,23 @@ import { rangeOfNode } from "./ast-utils.ts";
 import { dedupeDiagnostics, type Diagnostic, type Range } from "./diagnostics.ts";
 import { emitWasmBundle } from "./emit-c-wasm.ts";
 import { emitManagedJs } from "./emit-managed.ts";
+import { resolveCompilerSiblingEntry } from "./exec-bridge.ts";
 import type { IrModule } from "./ir.ts";
 import { lowerCheckedProgramToIr } from "./ir-lower.ts";
 import type { BuildNativeOptions } from "./native.ts";
 import { checkFilesWithStrict } from "./overlay.ts";
+import {
+  collectE4009Diagnostics,
+  collectIsolateEntryNamesByFile,
+  collectLocalTsGraph,
+  resolveLocalSpecifier,
+} from "./project-graph.ts";
 import {
   applyProvedChecksToIr,
   collectReleaseProveDiagnostics,
   proveIrModule,
   type ProveResult,
 } from "./prove.ts";
-import {
-  collectE4009Diagnostics,
-  collectIsolateEntryNamesByFile,
-  collectLocalTsGraph,
-  resolveLocalSpecifier,
-  resolveWasmRuntimeEntry,
-} from "./test-runner.ts";
 import {
   SignatureKind,
   SymbolFlags,
@@ -40,16 +40,21 @@ import {
   type Signature,
   type TsHostSession,
   type TsProjectHost,
+  type TsSymbol,
   type Type,
   type ts,
 } from "./ts-host.ts";
 import type { StrictCheckResult } from "./strict-context.ts";
 import { getTypeAnalyzer, type TypeAnalyzer } from "./type-analysis.ts";
+import {
+  validateBuildTargetCombo,
+  type BuildBackend,
+  type BuildMode,
+  type BuildTarget,
+} from "./specifier-utils.ts";
 import { buildWasmBinary, type BuildWasmOptions } from "./wasm-build.ts";
 
-export type BuildTarget = "node" | "browser" | "native";
-export type BuildBackend = "c" | "wasm";
-export type BuildMode = "lib" | "app";
+export { validateBuildTargetCombo, type BuildBackend, type BuildMode, type BuildTarget };
 
 export interface BuildProjectOptions {
   readonly entryFile: string;
@@ -77,6 +82,24 @@ export interface BuildProjectResult {
   readonly release?: boolean;
   readonly provedEliminated?: number;
   readonly proveResult?: ProveResult;
+}
+
+/** Validates `(target, backend, mode)` defaults for `buildProject` callers. */
+export function normalizeBuildOptions(opts: BuildProjectOptions): {
+  readonly backend: BuildBackend;
+  readonly mode: BuildMode;
+} {
+  const err = validateBuildTargetCombo(opts.target, opts.backend, opts.mode);
+  if (err) {
+    throw new Error(`buildProject: ${err}`);
+  }
+  if (opts.target === "native") {
+    return { backend: "c", mode: "app" };
+  }
+  if (opts.target === "browser") {
+    return { backend: opts.backend ?? "wasm", mode: opts.mode ?? "lib" };
+  }
+  return { backend: opts.backend ?? "c", mode: opts.mode ?? "lib" };
 }
 
 type PreparedBuildReady = {
@@ -503,6 +526,7 @@ async function prepareBuildContext(
   }
 
   const ir = relativizeIrPaths(activeIr, rootDir);
+  const isNativeTarget = target === "native";
   return {
     kind: "ready",
     absEntry,
@@ -514,10 +538,10 @@ async function prepareBuildContext(
     ir,
     hasNative: ir.fns.length > 0,
     isolateEntryNamesByFile: collectIsolateEntryNamesByFile(graphFiles, checked.strictByFile),
-    coreEntry: resolveTriadCoreEntry(rootDir),
-    coreInternalEntry: resolveTriadCoreInternalEntry(rootDir),
-    stdEntry: resolveTriadStdEntry(rootDir),
-    wasmRtEntry: resolveWasmRuntimeEntry(),
+    coreEntry: isNativeTarget ? "" : resolveTriadCoreEntry(rootDir),
+    coreInternalEntry: isNativeTarget ? "" : resolveTriadCoreInternalEntry(rootDir),
+    stdEntry: isNativeTarget ? "" : resolveTriadStdEntry(rootDir),
+    wasmRtEntry: isNativeTarget ? "" : resolveCompilerSiblingEntry("wasm-runtime"),
     provedEliminated,
     proveResult,
     ...(nativeMainKey !== undefined ? { nativeMainKey } : {}),
@@ -651,12 +675,12 @@ export function renderBuiltWorkerBootstrap(target: BuildTarget): string {
   ].join("\n");
 }
 
-/** Shared session + temp staging directory lifecycle for `buildNodeLibrary` and `buildBrowserLibrary`. */
+/** Shared session + temp staging directory lifecycle for `buildNodeLibrary`, `buildBrowserLibrary`, and `buildNativeApp`. */
 export async function runWithBuildTempDir(
   opts: BuildProjectOptions,
   target: BuildTarget,
   backend: BuildBackend,
-  prefix: string,
+  prefix: string | undefined,
   run: (ctx: {
     readonly prep: PreparedBuildReady;
     readonly tmpDir: string;
@@ -669,6 +693,9 @@ export async function runWithBuildTempDir(
   try {
     const prep = await prepareBuildContext(opts, session, target, backend);
     if (prep.kind === "early") return prep.result;
+    if (prefix === undefined) {
+      return await run({ prep, tmpDir: "", stageDir: "", staged: [] });
+    }
     const tmpDir = mkdtempSync(join(tmpdir(), prefix));
     try {
       const stageDir = join(tmpDir, "stage");
@@ -815,19 +842,26 @@ function isValidAppMainSignature(
   return retTy !== undefined && isValidAppMainReturnType(host, ta, retTy);
 }
 
-/** Validates that a `--mode=app` entry exports a `main` function compatible with `HostCaps` (`E2014`). */
-function validateAppMain(
+function resolveEntryMainExport(
   absEntry: string,
   host: TsProjectHost,
-  target: BuildTarget = "node",
-): Diagnostic[] {
+  target: BuildTarget,
+  missingMsg: string,
+):
+  | {
+      readonly ok: true;
+      readonly sf: ts.SourceFile;
+      readonly mainExport: TsSymbol;
+      readonly resolvedMain: TsSymbol;
+      readonly anchorRange: Range;
+      readonly makeDiag: (message: string, range?: Range) => Diagnostic;
+    }
+  | { readonly ok: false; readonly diagnostics: Diagnostic[] } {
   const sf = host.getSourceFile(absEntry);
   const canonEntry = safeRealpath(absEntry);
   const defaultRange: Range = { start: { line: 1, col: 1 }, end: { line: 1, col: 1 } };
-  if (!sf) return [];
+  if (!sf) return { ok: false, diagnostics: [] };
 
-  const modSym = host.getSymbolAtLocation(sf);
-  const mainExport = modSym ? host.checker.getMemberInModuleExports(modSym, "main") : undefined;
   const makeDiag = (message: string, range: Range = defaultRange): Diagnostic => ({
     code: "E2014",
     severity: "error",
@@ -837,8 +871,10 @@ function validateAppMain(
     data: { target, mode: "app" },
   });
 
+  const modSym = host.getSymbolAtLocation(sf);
+  const mainExport = modSym ? host.checker.getMemberInModuleExports(modSym, "main") : undefined;
   if (!mainExport) {
-    return [makeDiag(`'--mode=app' requires entry file '${basename(absEntry)}' to export a 'main' function`)];
+    return { ok: false, diagnostics: [makeDiag(missingMsg)] };
   }
 
   let anchorRange = defaultRange;
@@ -849,13 +885,34 @@ function validateAppMain(
 
   const resolvedMain = host.resolveAliased(mainExport);
   if ((resolvedMain.flags & SymbolFlags.Value) === 0) {
-    return [
-      makeDiag(
-        `'main' exported by '${basename(absEntry)}' must be a callable function (found type-only export)`,
-        anchorRange,
-      ),
-    ];
+    return {
+      ok: false,
+      diagnostics: [
+        makeDiag(
+          `'main' exported by '${basename(absEntry)}' must be a callable function (found type-only export)`,
+          anchorRange,
+        ),
+      ],
+    };
   }
+
+  return { ok: true, sf, mainExport, resolvedMain, anchorRange, makeDiag };
+}
+
+/** Validates that a `--mode=app` entry exports a `main` function compatible with `HostCaps` (`E2014`). */
+function validateAppMain(
+  absEntry: string,
+  host: TsProjectHost,
+  target: BuildTarget = "node",
+): Diagnostic[] {
+  const found = resolveEntryMainExport(
+    absEntry,
+    host,
+    target,
+    `'--mode=app' requires entry file '${basename(absEntry)}' to export a 'main' function`,
+  );
+  if (!found.ok) return found.diagnostics;
+  const { mainExport, anchorRange, makeDiag } = found;
 
   const mainType = host.getDeclaredSymbolType(mainExport);
   const callSigs = mainType ? host.checker.getSignaturesOfType(mainType, SignatureKind.Call) : [];
@@ -900,44 +957,14 @@ function validateNativeAppMain(
   host: TsProjectHost,
   strictByFile: ReadonlyMap<string, StrictCheckResult>,
 ): { readonly diagnostics: Diagnostic[]; readonly mainKey?: string } {
-  const sf = host.getSourceFile(absEntry);
-  const canonEntry = safeRealpath(absEntry);
-  const defaultRange: Range = { start: { line: 1, col: 1 }, end: { line: 1, col: 1 } };
-  if (!sf) return { diagnostics: [] };
-
-  const makeDiag = (message: string, range: Range = defaultRange): Diagnostic => ({
-    code: "E2014",
-    severity: "error",
-    message,
-    file: canonEntry,
-    range,
-    data: { target: "native", mode: "app" },
-  });
-
-  const modSym = host.getSymbolAtLocation(sf);
-  const mainExport = modSym ? host.checker.getMemberInModuleExports(modSym, "main") : undefined;
-  if (!mainExport) {
-    return {
-      diagnostics: [
-        makeDiag(`'--target=native --mode=app' requires entry file '${basename(absEntry)}' to export a 'main' function`),
-      ],
-    };
-  }
-
-  let anchorRange = defaultRange;
-  const anchorNode = mainExport.valueDeclaration?.resolve() ?? mainExport.declarations[0]?.resolve();
-  if (anchorNode && anchorNode.getSourceFile() === sf) {
-    anchorRange = rangeOfNode(sf, anchorNode);
-  }
-
-  const resolvedMain = host.resolveAliased(mainExport);
-  if ((resolvedMain.flags & SymbolFlags.Value) === 0) {
-    return {
-      diagnostics: [
-        makeDiag(`'main' exported by '${basename(absEntry)}' must be a callable function (found type-only export)`, anchorRange),
-      ],
-    };
-  }
+  const found = resolveEntryMainExport(
+    absEntry,
+    host,
+    "native",
+    `'--target=native --mode=app' requires entry file '${basename(absEntry)}' to export a 'main' function`,
+  );
+  if (!found.ok) return { diagnostics: found.diagnostics };
+  const { resolvedMain, anchorRange, makeDiag } = found;
 
   let decl: ts.FunctionDeclaration | undefined;
   const valDecl = resolvedMain.valueDeclaration?.resolve();

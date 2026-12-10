@@ -934,7 +934,6 @@ static TRIAD_UNUSED bool triad_napi_unpack_buf_handle(
   return triad_napi_get_ab_bytes(env, nctx, v_buf, out_data, out_len);
 }
 
-/* @TRIAD_NAPI_OPT_RING_LIST_START@ */
 #if defined(TRIAD_HAS_RING) && TRIAD_HAS_RING
 typedef struct TriadPackedRingItem {
   TriadRing *ring;
@@ -970,7 +969,6 @@ typedef struct TriadPackedRingList { int _unused; } TriadPackedRingList;
 static inline TRIAD_UNUSED void triad_packed_ring_list_reclaim(TriadPackedRingList *list) { (void)list; }
 static inline TRIAD_UNUSED void triad_packed_ring_list_free(TriadPackedRingList *list) { (void)list; }
 #endif
-/* @TRIAD_NAPI_OPT_RING_LIST_END@ */
 
 static TRIAD_UNUSED bool triad_napi_attach_cb(napi_env env, napi_value obj, const char *utf8name, napi_value sym, const char *debug_name, napi_callback cb, napi_property_attributes attrs, TriadNapiCtx *nctx) {
   napi_value fn = NULL;
@@ -992,7 +990,7 @@ static inline TRIAD_UNUSED bool triad_napi_attach_sym_fn(napi_env env, napi_valu
   return triad_napi_attach_cb(env, obj, NULL, sym, debug_name, cb, napi_default, nctx);
 }
 
-/* @TRIAD_NAPI_OPT_RT_BOX_START@ */
+#if defined(TRIAD_HAS_RT_BOX) && TRIAD_HAS_RT_BOX
 /* ---- Shared RT Audio Box Base Runtime (rtAudioKernel<S>) ---- */
 typedef void (*triad_rt_render_fn)(void *raw_box, float *out, uint32_t samples, uint32_t frames);
 typedef void (*triad_rt_drop_fn)(TriadCtx *ctx, void *state);
@@ -1194,7 +1192,7 @@ static TRIAD_UNUSED napi_value triad_rt_wrap_box_obj(
   if (!triad_napi_attach_cb(env, obj, NULL, dispose_sym, "dispose", free_cb, napi_default_method, nctx)) return NULL;
   return obj;
 }
-/* @TRIAD_NAPI_OPT_RT_BOX_END@ */
+#endif
 
 /* @TRIAD_NAPI_TAIL@ */
 static napi_value triad_napi_owns_handle(napi_env env, napi_callback_info info) {
@@ -1249,7 +1247,6 @@ static napi_value triad_napi_reclaim_ring_token(napi_env env, napi_callback_info
   napi_get_cb_info(env, info, &argc, argv, NULL, &raw);
   (void)raw;
   napi_value undef; napi_get_undefined(env, &undef);
-/* @TRIAD_NAPI_OPT_RING_RECLAIM_START@ */
 #if defined(TRIAD_HAS_RING) && TRIAD_HAS_RING
   if (argc >= 1u && triad_napi_is_plain_object(env, argv[0])) {
     napi_value v_ptr = NULL, v_kind = NULL;
@@ -1283,7 +1280,6 @@ static napi_value triad_napi_reclaim_ring_token(napi_env env, napi_callback_info
 #else
   (void)argc; (void)argv;
 #endif
-/* @TRIAD_NAPI_OPT_RING_RECLAIM_END@ */
   return triad_napi_check_pending(env) ? NULL : undef;
 }
 
@@ -1488,7 +1484,6 @@ static napi_value triad_napi_release_trap_bus(napi_env env, napi_callback_info i
   napi_value undef; napi_get_undefined(env, &undef); return undef;
 }
 
-/* @TRIAD_NAPI_OPT_MUTATE_START@ */
 #if defined(TRIAD_MUTATE) && TRIAD_MUTATE
 static napi_value triad_napi_mut_arm(napi_env env, napi_callback_info info) {
   size_t argc = 4u; napi_value argv[4]; void *raw = NULL;
@@ -1553,7 +1548,6 @@ static napi_value triad_napi_mut_read_reached(napi_env env, napi_callback_info i
   return obj;
 }
 #endif
-/* @TRIAD_NAPI_OPT_MUTATE_END@ */
 
 typedef struct TriadSymHookEntry {
   const char *sym_name;

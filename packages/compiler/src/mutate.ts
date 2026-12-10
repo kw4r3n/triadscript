@@ -2,7 +2,7 @@
 // mutation testing orchestrator with reached filtering, `.triad-cache/mutate.json` diff caching,
 // `// triad-equivalent[op,...]: reason` suppression, and both-layer witness search (D5-D7).
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -10,6 +10,7 @@ import type { GenDesc } from "@kw4r3n/triad-core/internal";
 import { unwrapParens, isAsyncFn } from "./ast-utils.ts";
 import {
   fingerprintCIncludes,
+  fingerprintCSources,
   mergeWriteJsonCacheAtomic,
   readCompilerVersion,
   readJsonCache,
@@ -53,11 +54,14 @@ import {
   type StrictType,
 } from "./strict-types.ts";
 import {
-  collectForAllNativeTypes,
   collectLocalTsGraphs,
-  emitTempManagedGraph,
+  computeAllowedTestFiles,
   partitionDiagnosticsByEntry,
   resolveLocalSpecifier,
+} from "./project-graph.ts";
+import {
+  collectForAllNativeTypes,
+  emitTempManagedGraph,
 } from "./test-runner.ts";
 import {
   SyntaxKind,
@@ -714,17 +718,7 @@ function stageMutateBuild(params: {
     }
     for (const pkg of mergedPkgs) cflags.push(...pkgConfigCflags(pkg));
     if (opts?.nativeOptions?.extraCflags) cflags.push(...sanitizeCflags(opts.nativeOptions.extraCflags));
-    const srcParts: string[] = [fingerprintCIncludes(cSource, cflags)];
-    for (const srcFile of mergedCSources) {
-      try {
-        const real = safeRealpath(srcFile);
-        const bytes = readFileSync(real);
-        srcParts.push(`${real}\0${bytes.byteLength}\0${createHash("sha256").update(bytes).digest("hex")}\0${fingerprintCIncludes(bytes.toString("utf8"), [...cflags, "-I", dirname(real)])}`);
-      } catch {
-        srcParts.push(`missing\0${srcFile}`);
-      }
-    }
-    cHeaderFingerprint = srcParts.join("\0");
+    cHeaderFingerprint = `${fingerprintCIncludes(cSource, cflags)}\0${fingerprintCSources(mergedCSources, cflags)}`;
     const built = buildNativeAddon(cSource, {
       ...nativeOpts,
       optimize: "O1",
@@ -1610,21 +1604,15 @@ export async function mutateFiles(
         .filter((s) => tFiles.has(s.canon))
         .map((s) => s.item);
 
-      let allowedTestFiles: readonly string[] | undefined;
-      if (multiActive) {
-        if (all) {
-          const allowed: string[] = [];
-          for (const f of eGraph) {
-            const rf = safeRealpath(f);
-            if (seenTestReals.has(rf)) continue;
-            seenTestReals.add(rf);
-            allowed.push(dispFile(rf));
-          }
-          allowedTestFiles = allowed;
-        } else {
-          allowedTestFiles = [dispFile(realEntries[idx]!)];
-        }
-      }
+      const allowedTestFiles = computeAllowedTestFiles({
+        multiEntry: multiActive,
+        all,
+        entryGraph: eGraph,
+        absEntry: realEntries[idx]!,
+        realEntry: realEntries[idx]!,
+        seenRealFiles: seenTestReals,
+        formatFile: (_abs, real) => dispFile(real),
+      });
 
       const entryWitnessFiles = [...witnessExportsByFile.keys()].filter((k) => tFiles.has(k));
       const workerInit: MutateWorkerInit = {

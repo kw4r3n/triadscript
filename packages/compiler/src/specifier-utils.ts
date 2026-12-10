@@ -141,3 +141,26 @@ export function resolveLocalSpecifierWith(
   }
   return undefined;
 }
+
+export type BuildTarget = "node" | "browser" | "native";
+export type BuildBackend = "c" | "wasm";
+export type BuildMode = "lib" | "app";
+
+export function validateBuildTargetCombo(
+  target: BuildTarget,
+  backend: BuildBackend | undefined,
+  mode: BuildMode | undefined,
+  cliFlags = true,
+): string | undefined {
+  if (target === "native" && backend === "wasm") {
+    return cliFlags
+      ? "--target=native only supports --backend=c"
+      : "target 'native' only supports backend 'c'";
+  }
+  if (target === "native" && mode === "lib") {
+    return cliFlags
+      ? "--target=native only supports --mode=app"
+      : "target 'native' only supports mode 'app'";
+  }
+  return undefined;
+}

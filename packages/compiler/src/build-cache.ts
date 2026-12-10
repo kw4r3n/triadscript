@@ -966,3 +966,154 @@ export function fingerprintCFfiSpecs(specs: readonly CFfiSpecFingerprintInput[])
   }
   return hash.digest("hex");
 }
+
+/** Computes a truncated 32-hex SHA-256 cache key over null-delimited segments. */
+export function hashCacheKey(parts: readonly string[]): string {
+  const h = createHash("sha256");
+  for (let i = 0; i < parts.length; i++) {
+    if (i > 0) h.update("\0");
+    h.update(parts[i]!);
+  }
+  return h.digest("hex").slice(0, 32);
+}
+
+/** Fingerprints local `.c` sources and their transitive `#include` headers. */
+export function fingerprintCSources(cSources: readonly string[], cflags: readonly string[]): string {
+  if (cSources.length === 0) return "";
+  const parts: string[] = [];
+  for (const src of cSources) {
+    try {
+      const real = safeRealpath(src);
+      const bytes = readFileSync(real);
+      const incFp = fingerprintCIncludes(bytes.toString("utf8"), [...cflags, "-I", dirname(real)]);
+      parts.push(
+        `src\0${real}\0${bytes.byteLength}\0${hashCacheKey([bytes.toString("hex"), incFp])}`,
+      );
+    } catch {
+      parts.push(`missing\0${src}`);
+    }
+  }
+  return hashCacheKey(parts);
+}
+
+/** Executes a compiler/linker step and maps spawn errnos vs compile/link failures into `NativeBuildError`. */
+export function execBuildTool(params: {
+  readonly bin: string;
+  readonly args: readonly string[];
+  readonly backendLabel: string;
+  readonly toolRole: string;
+  readonly failAction: string;
+  readonly makeError: BuildErrorFactory;
+  readonly classifyCompileError?: (detail: string) => NativeBuildError | undefined;
+}): void {
+  try {
+    execFileSync(params.bin, params.args, { stdio: ["ignore", "pipe", "pipe"] });
+  } catch (e) {
+    const err = e as { code?: string };
+    if (err.code && TOOLCHAIN_SPAWN_ERRNOS.has(err.code)) {
+      throw params.makeError(
+        "toolchain",
+        `${params.backendLabel}: ${params.toolRole} '${params.bin}' is unavailable (${err.code})`,
+      );
+    }
+    const detail = errorDetail(e).trim();
+    const custom = params.classifyCompileError?.(detail);
+    if (custom) throw custom;
+    throw params.makeError(
+      "compile",
+      `${params.backendLabel}: ${params.failAction} with '${params.bin}':\n${detail}`,
+    );
+  }
+}
+
+/** Checks private cache for `${hash}${ext}`, touching on hit or compiling + pruning on miss. */
+export function buildCachedArtifact(params: {
+  readonly hash: string;
+  readonly ext: string;
+  readonly cacheDir?: string;
+  readonly defaultSubdir: string;
+  readonly backendLabel: string;
+  readonly makeError: BuildErrorFactory;
+  readonly pruneMaxEntries?: number;
+  readonly pruneMaxAgeMs?: number;
+  readonly compile: (outPath: string) => void;
+}): { readonly path: string; readonly hash: string; readonly cached: boolean } {
+  const dir = ensurePrivateCacheDirWith(
+    params.cacheDir,
+    params.defaultSubdir,
+    params.backendLabel,
+    params.makeError,
+  );
+  const outPath = join(dir, `${params.hash}${params.ext}`);
+  if (existsSync(outPath)) {
+    touchCacheEntry(outPath);
+    return { path: outPath, hash: params.hash, cached: true };
+  }
+  params.compile(outPath);
+  pruneCacheDir(dir, basename(outPath), {
+    ...(params.pruneMaxEntries !== undefined ? { maxEntries: params.pruneMaxEntries } : {}),
+    ...(params.pruneMaxAgeMs !== undefined ? { maxAgeMs: params.pruneMaxAgeMs } : {}),
+  });
+  return { path: outPath, hash: params.hash, cached: false };
+}
+
+/** Resolves canonical path and loads/caches an artifact in `cache`, mapping non-`NativeBuildError` exceptions to `"compile"`. */
+export function loadCachedByPath<T>(params: {
+  readonly filePath: string;
+  readonly cache: Map<string, T>;
+  readonly backendLabel: string;
+  readonly artifactLabel: string;
+  readonly makeError: BuildErrorFactory;
+  readonly load: (canon: string, prev: T | undefined) => T;
+  readonly maxEntries?: number;
+}): T {
+  const canon = safeRealpath(resolve(params.filePath));
+  const prev = params.cache.get(canon);
+  try {
+    const next = params.load(canon, prev);
+    if (params.maxEntries !== undefined && params.maxEntries > 0) {
+      if (prev !== undefined && next === prev) {
+        params.cache.delete(canon);
+        params.cache.set(canon, next);
+      } else if (next !== prev) {
+        params.cache.set(canon, next);
+      }
+      while (params.cache.size > params.maxEntries) {
+        const oldestKey = params.cache.keys().next().value;
+        if (oldestKey === undefined) break;
+        params.cache.delete(oldestKey);
+      }
+    } else if (next !== prev) {
+      params.cache.set(canon, next);
+    }
+    return next;
+  } catch (e) {
+    if (e instanceof NativeBuildError) throw e;
+    throw params.makeError(
+      "compile",
+      `${params.backendLabel}: failed to load ${params.artifactLabel} '${canon}': ${(e as Error).message}`,
+    );
+  }
+}
+
+/** `$CC` (default `cc`, or `clang` on Windows) as a command and its leading arguments, so `CC="ccache cc"`, `CC="cc -m64"`, and paths with spaces work. */
+export function ccCommand(): readonly [string, readonly string[]] {
+  const defaultCc = process.platform === "win32" ? "clang" : "cc";
+  const res = resolveToolCommand(
+    process.env.CC || defaultCc,
+    false,
+    defaultCc,
+    "",
+    (kind, msg) => new NativeBuildError(kind, msg),
+  );
+  return [res.bin, res.args];
+}
+
+/** Env-keyed cache discriminator for `pkg-config` queries (tracks `PKG_CONFIG_PATH`/`LIBDIR`/`SYSROOT_DIR`). */
+export function pkgConfigEnvKey(pkg: string): string {
+  return (
+    ["PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "PKG_CONFIG_SYSROOT_DIR"]
+      .map((k) => process.env[k] ?? "")
+      .join("\0") + `\0${pkg}`
+  );
+}

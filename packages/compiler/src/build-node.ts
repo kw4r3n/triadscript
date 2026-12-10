@@ -3,8 +3,7 @@
 // and `native.node` (C backend) or `module.wasm` (Wasm backend).
 // Bundles `@kw4r3n/triad-core`, `@kw4r3n/triad-std`, `@kw4r3n/triad-std/node`, and local `.ts` files; leaves external `npm` packages as ESM external imports.
 import { existsSync, writeFileSync } from "node:fs";
-import { basename, isAbsolute, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { isAbsolute, join } from "node:path";
 import { build, type Plugin } from "esbuild";
 import {
   buildOkResult,
@@ -22,6 +21,7 @@ import {
   type BuildTarget,
 } from "./build-common.ts";
 import { emitNodeAddonC } from "./emit-c-napi.ts";
+import { resolveCompilerSiblingEntry } from "./exec-bridge.ts";
 import { buildNativeAddon, collectIrNativeBuildOptions } from "./native.ts";
 
 export {
@@ -32,11 +32,6 @@ export {
   type BuildProjectResult,
   type BuildTarget,
 };
-
-function resolveSpawnNodeEntry(): string {
-  const selfExt = basename(fileURLToPath(import.meta.url)).endsWith(".ts") ? ".ts" : ".js";
-  return fileURLToPath(new URL(`./spawn-node${selfExt}`, import.meta.url));
-}
 
 /** Builds a TriadScript project for Node.js (`--mode=lib|app`, `--backend=c|wasm`). */
 export async function buildNodeLibrary(opts: BuildProjectOptions): Promise<BuildProjectResult> {
@@ -63,7 +58,7 @@ export async function buildNodeLibrary(opts: BuildProjectOptions): Promise<Build
         wasmRtEntry,
       } = prep;
 
-      const spawnNodeEntry = resolveSpawnNodeEntry();
+      const spawnNodeEntry = resolveCompilerSiblingEntry("spawn-node");
 
       let wasmSchemaJson = "null";
       if (hasNative && backend === "c") {

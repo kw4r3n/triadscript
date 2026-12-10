@@ -4,6 +4,7 @@
 import type { IrFn, IrModule } from "./ir.ts";
 import {
   F32_T,
+  NUM_META,
   isOwnedStrictType,
   isSendStrictType,
   optionT,
@@ -452,25 +453,7 @@ function isDirectWasmFn(fn: IrFn): boolean {
 }
 
 function directWasmNumCType(name: Extract<StrictType, { readonly k: "num" }>["name"]): string {
-  switch (name) {
-    case "i8":
-    case "i16":
-    case "i32":
-      return "int32_t";
-    case "u8":
-    case "u16":
-    case "u32":
-    case "usize":
-      return "uint32_t";
-    case "i64":
-      return "int64_t";
-    case "u64":
-      return "uint64_t";
-    case "f32":
-      return "float";
-    case "f64":
-      return "double";
-  }
+  return NUM_META[name].wasmCType;
 }
 
 function emitWasmFnThunk(

@@ -39,7 +39,7 @@ import {
   pruneCacheDir,
   readJsonCache,
 } from "../src/build-cache.ts";
-import { buildProject } from "../src/build-browser.ts";
+import { buildProject } from "../src/build.ts";
 import { buildNodeLibrary, emitBuildManagedGraph } from "../src/build-node.ts";
 import { main as cliMain } from "../src/cli.ts";
 import { emitManagedJs } from "../src/emit-managed.ts";

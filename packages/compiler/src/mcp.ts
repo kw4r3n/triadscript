@@ -5,18 +5,22 @@ import { dirname, join, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isTriadTsFile } from "./ast-utils.ts";
-import { buildProject } from "./build-browser.ts";
-import type { BuildBackend, BuildMode, BuildTarget } from "./build-node.ts";
+import { buildProject } from "./build.ts";
+import {
+  validateBuildTargetCombo,
+  type BuildBackend,
+  type BuildMode,
+  type BuildTarget,
+} from "./build-common.ts";
 import { DIAGNOSTIC_CATALOG, explainCode } from "./explain.ts";
 import { mutateFile } from "./mutate.ts";
 import { checkFiles } from "./overlay.ts";
+import { listBundledTriadPackageDirs } from "./pkg-resolve.ts";
 import { proveFile } from "./prove.ts";
 import { queryFile } from "./query.ts";
 import { shutdownSmt } from "./smt.ts";
 import { runTestFile, type TestBackend } from "./test-runner.ts";
 import {
-  BUNDLED_CORE_ENTRY,
-  BUNDLED_STD_ENTRY,
   REL_IMPORT_RE,
   createTsSession,
   relativeImportCandidates,
@@ -314,19 +318,7 @@ type WorkerReq =
 type WorkerMsg = { readonly id: number; readonly req: WorkerReq } | { readonly shutdown: true };
 type WorkerReply = { readonly id: number; readonly okToolArgs: [unknown, boolean?] };
 
-const BUNDLED_CORE_DIR = dirname(BUNDLED_CORE_ENTRY);
-const BUNDLED_STD_DIR = dirname(BUNDLED_STD_ENTRY);
-const BUNDLED_PACKAGES_DIR = dirname(dirname(BUNDLED_CORE_DIR));
-const BUNDLED_TRIAD_PKG_DIRS = [
-  BUNDLED_CORE_DIR,
-  BUNDLED_STD_DIR,
-  join(BUNDLED_PACKAGES_DIR, "display", "src"),
-  join(BUNDLED_PACKAGES_DIR, "audio", "src"),
-  join(BUNDLED_PACKAGES_DIR, "sdl", "src"),
-  join(BUNDLED_PACKAGES_DIR, "triad-display", "dist"),
-  join(BUNDLED_PACKAGES_DIR, "triad-audio", "dist"),
-  join(BUNDLED_PACKAGES_DIR, "triad-sdl", "dist"),
-].filter((d) => existsSync(d));
+const BUNDLED_TRIAD_PKG_DIRS = listBundledTriadPackageDirs();
 
 /** Tracks non-overlaid disk mtimes so resident `tsgo` sessions invalidate edits between sequential MCP calls. */
 class DiskCacheTracker {
@@ -675,18 +667,36 @@ async function withOverlaysAsync<T>(
   }
 }
 
+async function runTrackedTool<T>(
+  session: TsHostSession,
+  tracker: DiskCacheTracker,
+  entryFile: string,
+  run: (
+    absFile: string,
+    ms: () => number,
+    setRecordedFiles: (files: readonly string[]) => void,
+  ) => Promise<T>,
+): Promise<T> {
+  const t0 = performance.now();
+  const ms = (): number => +(performance.now() - t0).toFixed(2);
+  tracker.syncBeforeCall(session, entryFile);
+  const absFile = resolve(entryFile);
+  let recordedFiles: readonly string[] = [absFile];
+  try {
+    return await run(absFile, ms, (files) => {
+      if (files.length > 0) recordedFiles = files;
+    });
+  } finally {
+    tracker.record(session, recordedFiles, entryFile);
+  }
+}
+
 async function handleWorker(
   req: WorkerReq,
   session: TsHostSession,
   tracker: DiskCacheTracker,
 ): Promise<[unknown, boolean?]> {
-  const t0 = performance.now();
-  const ms = (): number => +(performance.now() - t0).toFixed(2);
-  tracker.syncBeforeCall(session, req.file);
-  const absFile = resolve(req.file);
-  let recordedFiles: readonly string[] = [absFile];
-
-  try {
+  return await runTrackedTool(session, tracker, req.file, async (absFile, ms, setRecordedFiles) => {
     if (req.op === "test") {
       const r = await runTestFile(req.file, {
         backend: req.backend,
@@ -694,7 +704,7 @@ async function handleWorker(
         ...(req.all ? { all: true } : {}),
         ...(req.filter !== undefined ? { filter: req.filter } : {}),
       });
-      if (r.files.length > 0) recordedFiles = r.files;
+      setRecordedFiles(r.files);
       const hasErrors = r.diagnostics.some((d) => d.severity === "error");
       const passed = r.results.filter((t) => t.ok).length;
       const failed = r.results.length - passed;
@@ -718,7 +728,7 @@ async function handleWorker(
         session,
         ...(req.all ? { all: true } : {}),
       });
-      if (r.files && r.files.length > 0) recordedFiles = r.files;
+      if (r.files) setRecordedFiles(r.files);
       const hasErrors = r.diagnostics.some((d) => d.severity === "error");
       const ok = !hasErrors && !r.baselineFailure && !(req.failOnSurvived && r.summary.survived > 0);
       return [{ ok, file: absFile, ...r, durationMs: ms() }];
@@ -733,8 +743,8 @@ async function handleWorker(
           ...(req.all ? { all: true } : {}),
           ...(req.proveTimeoutMs !== undefined ? { timeoutMs: req.proveTimeoutMs } : {}),
         });
-        if (req.all && proved.files && proved.files.length > 0) {
-          recordedFiles = [...proved.files];
+        if (req.all && proved.files) {
+          setRecordedFiles([...proved.files]);
         }
         return proved;
       });
@@ -776,9 +786,7 @@ async function handleWorker(
         durationMs: ms(),
       },
     ];
-  } finally {
-    tracker.record(session, recordedFiles, req.file);
-  }
+  });
 }
 
 const MAX_WORKER_STDERR = 64 * 1024;
@@ -1187,30 +1195,23 @@ export async function serveMcp(opts: McpOptions = {}): Promise<number> {
       const fileErr = validateEntryFile(file, inOverlays);
       if (fileErr) return okTool({ ok: false, error: fileErr }, true);
 
-      tracker.syncBeforeCall(session, file);
-      const t0 = performance.now();
-      const absFile = resolve(file);
-      try {
+      return await runTrackedTool(session, tracker, file, async (absFile, ms) => {
         if (name === "triad_check") {
           const res = await withOverlaysAsync(session, file, content, overlays, () =>
             checkFiles([file], { session }),
           );
-          const durationMs = +(performance.now() - t0).toFixed(2);
           return okTool({
             ok: res.diagnostics.every((d) => d.severity !== "error"),
             file: absFile,
             diagnostics: res.diagnostics,
-            durationMs,
+            durationMs: ms(),
           });
         }
         const q = await withOverlaysAsync(session, file, content, overlays, () =>
           queryFile(file, { session }),
         );
-        const durationMs = +(performance.now() - t0).toFixed(2);
-        return okTool({ ok: q.diagnostics.every((d) => d.severity !== "error"), ...q, durationMs });
-      } finally {
-        tracker.record(session, [absFile], file);
-      }
+        return okTool({ ok: q.diagnostics.every((d) => d.severity !== "error"), ...q, durationMs: ms() });
+      });
     }
 
     const timeoutMs = (args.timeoutMs as number | undefined) ?? 30_000;
@@ -1269,11 +1270,9 @@ export async function serveMcp(opts: McpOptions = {}): Promise<number> {
     const buildTarget = (args.target as BuildTarget | undefined) ?? "node";
     const buildBackend = args.backend as BuildBackend | undefined;
     const buildMode = args.mode as BuildMode | undefined;
-    if (buildTarget === "native" && buildBackend === "wasm") {
-      return okTool({ ok: false, error: "triad_build: target 'native' only supports backend 'c'" }, true);
-    }
-    if (buildTarget === "native" && buildMode === "lib") {
-      return okTool({ ok: false, error: "triad_build: target 'native' only supports mode 'app'" }, true);
+    const comboErr = validateBuildTargetCombo(buildTarget, buildBackend, buildMode, false);
+    if (comboErr) {
+      return okTool({ ok: false, error: `triad_build: ${comboErr}` }, true);
     }
 
     return await worker.run(

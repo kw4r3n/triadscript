@@ -5,6 +5,7 @@ import {
   buildOkResult,
   installBuildOutputs,
   runWithBuildTempDir,
+  validateBuildTargetCombo,
   type BuildProjectOptions,
   type BuildProjectResult,
 } from "./build-common.ts";
@@ -13,17 +14,15 @@ import { buildNativeExecutable, collectIrNativeBuildOptions } from "./native.ts"
 
 /** Builds a standalone native executable for `--target=native --mode=app`. */
 export async function buildNativeApp(opts: BuildProjectOptions): Promise<BuildProjectResult> {
-  if (opts.backend === "wasm") {
-    throw new Error("buildNativeApp: --target=native only supports --backend=c");
-  }
-  if (opts.mode === "lib") {
-    throw new Error("buildNativeApp: --target=native only supports --mode=app");
+  const err = validateBuildTargetCombo("native", opts.backend, opts.mode);
+  if (err) {
+    throw new Error(`buildNativeApp: ${err}`);
   }
   return await runWithBuildTempDir(
     { ...opts, mode: "app" },
     "native",
     "c",
-    "triad-build-native-",
+    undefined,
     async ({ prep, staged }) => {
       const { absEntry, outDir, ir, nativeMainKey } = prep;
       const mainIrName = nativeMainKey ? ir.irNameByKey.get(nativeMainKey) : undefined;

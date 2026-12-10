@@ -14,19 +14,31 @@ export type NumType =
   | "f32"
   | "f64";
 
-const NUM_TYPES: readonly NumType[] = [
-  "i8",
-  "i16",
-  "i32",
-  "i64",
-  "u8",
-  "u16",
-  "u32",
-  "u64",
-  "usize",
-  "f32",
-  "f64",
-];
+export interface NumMeta {
+  readonly kind: "int" | "float";
+  readonly bits: 8 | 16 | 32 | 64;
+  readonly signed: boolean;
+  readonly cType: string;
+  readonly wasmCType: string;
+  readonly min?: bigint;
+  readonly max?: bigint;
+}
+
+export const NUM_META: Readonly<Record<NumType, NumMeta>> = {
+  i8: { kind: "int", bits: 8, signed: true, cType: "int8_t", wasmCType: "int32_t", min: -128n, max: 127n },
+  i16: { kind: "int", bits: 16, signed: true, cType: "int16_t", wasmCType: "int32_t", min: -32768n, max: 32767n },
+  i32: { kind: "int", bits: 32, signed: true, cType: "int32_t", wasmCType: "int32_t", min: -2147483648n, max: 2147483647n },
+  i64: { kind: "int", bits: 64, signed: true, cType: "int64_t", wasmCType: "int64_t", min: -9223372036854775808n, max: 9223372036854775807n },
+  u8: { kind: "int", bits: 8, signed: false, cType: "uint8_t", wasmCType: "uint32_t", min: 0n, max: 255n },
+  u16: { kind: "int", bits: 16, signed: false, cType: "uint16_t", wasmCType: "uint32_t", min: 0n, max: 65535n },
+  u32: { kind: "int", bits: 32, signed: false, cType: "uint32_t", wasmCType: "uint32_t", min: 0n, max: 4294967295n },
+  u64: { kind: "int", bits: 64, signed: false, cType: "uint64_t", wasmCType: "uint64_t", min: 0n, max: 18446744073709551615n },
+  usize: { kind: "int", bits: 32, signed: false, cType: "uint32_t", wasmCType: "uint32_t", min: 0n, max: 4294967295n },
+  f32: { kind: "float", bits: 32, signed: true, cType: "float", wasmCType: "float" },
+  f64: { kind: "float", bits: 64, signed: true, cType: "double", wasmCType: "double" },
+};
+
+const NUM_TYPES: readonly NumType[] = Object.keys(NUM_META) as NumType[];
 
 export const NUM_TYPE_SET: ReadonlySet<string> = new Set<string>(NUM_TYPES);
 
@@ -1476,19 +1488,14 @@ export function isNumericMismatch(src: StrictType, dst: StrictType): boolean {
   );
 }
 
-export const I64_MAX = 9223372036854775807n;
+export const I64_MAX = NUM_META.i64.max!;
 
-export const INT_RANGES: Readonly<Record<string, readonly [bigint, bigint]>> = {
-  i8: [-128n, 127n],
-  i16: [-32768n, 32767n],
-  i32: [-2147483648n, 2147483647n],
-  i64: [-9223372036854775808n, I64_MAX],
-  u8: [0n, 255n],
-  u16: [0n, 65535n],
-  u32: [0n, 4294967295n],
-  usize: [0n, 4294967295n],
-  u64: [0n, 18446744073709551615n],
-};
+export const INT_RANGES: Readonly<Record<string, readonly [bigint, bigint]>> = Object.fromEntries(
+  NUM_TYPES.flatMap((k) => {
+    const m = NUM_META[k];
+    return m.kind === "int" ? [[k, [m.min!, m.max!] as const]] : [];
+  }),
+);
 
 /** Validates a numeric or bigint literal against `target`. Returns an error description if out of range (E2008), else undefined. */
 export function checkNumericLiteralRange(
