@@ -1,9 +1,9 @@
 # Microdaw-ts 改善調査で判明した TriadScript 側ハンドオフ
 
 作成日: 2026-12-10  
-ステータス: 対応完了（採用項目実装済み・一部見送り／非採用）  
+ステータス: 対応完了（3.6 追対応 `Audio.openDevice -> AudioDevice.openStream` 実装済み・一部見送り／非採用）  
 対象: `microdaw-ts`（`/home/kw4/Work/Projects/Tools/microdaw-ts`）→ TriadScript（`/home/kw4/Work/Projects/Tools/triadscript`）  
-確認バージョン: TriadScript `0.20261209.1`（`ae4b974`）  
+確認バージョン: TriadScript `0.20261209.1`（`ae4b974`） → `0.20261210.1`（`eb3e31b`、追対応後未リリース）  
 関連ドキュメント: [AGENTS.md](../AGENTS.md) / [AI-GUIDE.md](AI-GUIDE.md) / [REALWORLD-REPORT-MICRODAW.md](REALWORLD-REPORT-MICRODAW.md) / [RHIFILL-HANDOFF.md](RHIFILL-HANDOFF.md)
 
 ---
@@ -17,7 +17,7 @@
 | **3.3** `triad prove` 浮動小数比較 | ドキュメント対応 | [AI-GUIDE.md](AI-GUIDE.md) に `f32`/`f64` 演算・比較は過剰近似（`exact: false`）で float 範囲 `ensures` が `unknown` になるため `triad test` / `t.forAll` を使う旨を明記 | 浮動小数区間伝播の追加（丸め・NaN 等に対し不健全になるリスクを回避） |
 | **3.4** `.triad-cache/` 更新と競合 | 一部実装 | `readCompilerVersion()` を `prove.ts`（`computeIrFnCacheKey`）と `mutate.ts`（`nonFnContextHash`）のキャッシュキーへ追加 | ロック・原子的書換の再実装（`mergeWriteJsonCacheAtomic` に既存のロックと原子的書換があるため不要） |
 | **3.5** `Url` デコードと例外禁止 | 一部実装 | `@kw4r3n/triad-std` に `Url.decodeComponent`（`Result<string, UrlError>`）と `Url.encodeComponent` を追加し [AI-GUIDE.md](AI-GUIDE.md) へ追記 | `decodeURIComponent` / `decodeURI` の `E5001` 禁止追加（既存コードや JS 相互運用を壊さないため） |
-| **3.6** `Audio.openOutput` 遅延状態 | 実装済み | `initialState: S \| ((resolved: NormalizedAudioConfig) => S)` を受け付け、実サンプルレート確定後に評価（Web / SDL / FakeAudio） | — |
+| **3.6** `Audio.openOutput` 遅延状態 | 実装済み（`AudioDevice` 導入） | `Audio.openDevice(config) -> AudioDevice`（確定済み `sampleRate` / `channels`、1 本排他の `openStream(kernel, initialState)`、`AsyncDisposable` によるストリーム・デバイス解放）を Web / SDL / FakeAudio へ追加し、`openOutput` は値渡し専用へ整理 | `(resolved) => S` コールバック版および `openOutputWith` 案（いずれも所有値のクロージャ捕捉・managed コンテナ格納禁止 `E3007` に抵触するため非採用） |
 
 ---
 
@@ -105,3 +105,15 @@
 - **事象** `openOutput<S>(config, kernel, initialState)` はオーディオデバイスを開いて実サンプルレート `AudioStream.sampleRate` が確定する前に `initialState` を渡す設計になっている。デバイスが要求レート以外で開いた場合、イベント時刻やリバーブ遅延長がずれたまま再生が始まる。
 - **最小修正案** `initialState` に `S | ((resolved: NormalizedAudioConfig) => S)` を受け取れるオーバーロード（または `openOutputWith`）を追加し、既存の直接渡しと後方互換を保つ。
 - **受け入れ確認** バックエンドが実サンプルレートを確定した後に、そのレートで構築された状態 `S` を `RtAudioKernel.init` へ渡せること。
+
+#### 3.6 追検証結果（`0.20261210.1` 実測）
+
+- **再現場所** [main.ts](../../microdaw-ts/main.ts)（`--play`）および [daw-ui.ts](../../microdaw-ts/daw-ui.ts) で、`buildEngineFromSong`（戻り値 `{ tx: RingTx<EngineCmd>, state: OwnedStruct<EngineState> }`）を `(resolved) => S` ファクトリ内から呼び、外側の変数へ `tx` を代入しようとすると `triad check` が次の 2 エラーで失敗する。
+  - `E3007: Owned value 'tx' cannot be captured by a closure`
+  - `E3003: Cannot partially move owned field 'tx' / 'state' out of OwnedStruct`
+- **原因** `state` が `RingRx` を所有し、呼び出し側がペアとなる `RingTx` を受け取る構造では、`RingTx` も `RingRx` もクロージャで捕捉できないため、単一値 `S` だけを返す `(resolved) => S` 形式から `tx` を取り出すことも、外で作った `rx` を中へ渡すこともできない。
+- **追加修正結果（`AudioDevice -> openStream` 採用）**
+  - 案 1 の `openOutputWith` は `(resolved) => ({ state, handle })` の時点で所有値を managed オブジェクトリテラルへ格納するため `E3007` に当たり不成立。`(resolved) => S` コールバック版も中途半端な選択肢を残すため削除し、`openOutput` は単純な値渡し専用へ戻した。
+  - デバイス開設（実 `sampleRate` 確定と `AudioContext` / SDL ロードの所有）とストリーム生成を分離した `Audio.openDevice(config) -> AudioDevice`（`sampleRate` / `channels` / `bufferFrames?`、`openStream(kernel, initialState)`、`close()`、`AsyncDisposable`）を `@kw4r3n/triad-audio` 全バックエンド（Web / SDL / FakeAudio）へ実装した。1 デバイスにつきアクティブストリームは 1 本まで（既存ストリーム開放前の重複 `openStream` は `EBUSY`）とし、曲再読込時は前ストリームを `close()` してから `openStream` を再実行し、`device.close()` でアクティブストリームと所有 `AudioContext` を一括解放する。
+  - `OwnedStruct<{ tx: RingTx<i32>, state: OwnedStruct<...> }>` を返すエンジンの初回起動＋同一デバイス上での再読込が `triad check`（エラー 0 件）を通過することを確認した。
+  - 今後も実行時設定確定後に所有値を構築・借用する API は、コールバックや使い捨て中間トークンではなく、下位セッション／デバイスを分離する 2 段階 API（`openDevice -> openStream` 型）で統一する方針を [AGENTS.md](../AGENTS.md) §2 と [AI-GUIDE.md](AI-GUIDE.md) へ明記した。

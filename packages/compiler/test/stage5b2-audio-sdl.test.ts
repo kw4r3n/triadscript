@@ -14,7 +14,7 @@ import { afterEach, describe, expect, test } from "vitest";
 import type {
   Audio,
   AudioConfig,
-  AudioInitialState,
+  AudioDevice,
   AudioStream,
   NormalizedAudioConfig,
 } from "@kw4r3n/triad-audio";
@@ -462,16 +462,34 @@ module.exports = {
     }
   });
 
-  test("SDL openOutput resolves initialState factory after loadSdl and handles factory errors and Traps", async () => {
-    const dir = makeTempDir("triad-5b2-audio-factory-");
-    const addonPath = join(dir, "mock-sdl-factory.cjs");
+  test("createSdlAudio().openDevice exposes config, supports stream reload, error resilience, and cascading dispose", async () => {
+    const dir = makeTempDir("triad-5b2-audio-dev-");
+    const prevAddon = process.env.TRIAD_SDL_ADDON;
+    const prevPkgConfig = process.env.TRIAD_SDL_PKG_CONFIG;
+    const prevCacheDir = process.env.TRIAD_SDL_CACHE_DIR;
+
+    const events: unknown[] = [];
+    const mockAddonPath = join(dir, "mock-sdl-dev.cjs");
     writeFileSync(
-      addonPath,
-      `module.exports = {
-  openAudio() { return { ok: true, value: { __triadSdlAudioHandle: true } }; },
-  resumeAudio() { return { ok: true, value: undefined }; },
-  pauseAudio() { return { ok: true, value: undefined }; },
-  closeAudio() {},
+      mockAddonPath,
+      `
+let nextHandle = 1;
+module.exports = {
+  openAudio(sampleRate, channels, _boxObj, _boxPtr, _renderCAddr, bufferFrames) {
+    globalThis.__sdlDevEvents.push(["openAudio", sampleRate, channels, bufferFrames]);
+    return { ok: true, value: { id: nextHandle++ } };
+  },
+  closeAudio(h) {
+    globalThis.__sdlDevEvents.push(["closeAudio", h.id]);
+  },
+  resumeAudio(h) {
+    globalThis.__sdlDevEvents.push(["resumeAudio", h.id]);
+    return { ok: true, value: undefined };
+  },
+  pauseAudio(h) {
+    globalThis.__sdlDevEvents.push(["pauseAudio", h.id]);
+    return { ok: true, value: undefined };
+  },
   openWindow() { return { ok: false, error: { code: "ENOTSUP", message: "unused" } }; },
   clear() {},
   fillRect() {},
@@ -488,70 +506,102 @@ module.exports = {
 `,
       "utf8",
     );
+    (globalThis as Record<string, unknown>).__sdlDevEvents = events;
 
-    const events: string[] = [];
-    let seenInitState: number | undefined;
-    let seenResolved: NormalizedAudioConfig | undefined;
     const kernel: RtAudioKernel<number> = {
-      id: "factory_k",
-      renderCAddr: 123n,
+      id: "sdl_dev_k",
+      renderCAddr: 0x1000n,
       init(state: number): RtAudioBox<number> {
-        seenInitState = state;
         events.push(`kernel.init:${state}`);
-        return makeDummyKernel({ renderCAddr: 123n, boxPtr: 456n, boxRenderCAddr: 123n }).init(state);
+        return {
+          boxPtr: 0x2000n,
+          renderCAddr: 0x1000n,
+          render() {},
+          dispose() {
+            events.push("box.dispose");
+          },
+          [Symbol.dispose]() {
+            this.dispose();
+          },
+        };
       },
     };
 
-    const audio = createSdlAudio({ js: createHostJs() }, { addonPath });
-    const okRes = await audio.openOutput(
-      { sampleRate: 44100, channels: 2, bufferFrames: 256 },
-      kernel,
-      (resolved) => {
-        seenResolved = resolved;
-        events.push(`factory:${resolved.sampleRate}:${resolved.channels}:${resolved.bufferFrames ?? "none"}`);
-        return resolved.sampleRate / 100;
-      },
-    );
-    expect(okRes.kind).toBe("ok");
-    if (okRes.kind !== "ok") throw new Error(okRes.error.message);
-    await okRes.value.close();
-    expect(seenResolved).toEqual({ sampleRate: 44100, channels: 2, bufferFrames: 256 });
-    expect(seenInitState).toBe(441);
-    expect(events).toEqual(["factory:44100:2:256", "kernel.init:441"]);
+    try {
+      process.env.TRIAD_SDL_ADDON = mockAddonPath;
+      resetSdlCacheForTest();
+      const audio = createSdlAudio({ js: createHostJs() });
 
-    // Factory is NOT called if loadSdl fails (e.g. missing addon / ENOENT)
-    const emptyCache = makePrivateCache(dir, "empty-cache");
-    let calledOnMissing = false;
-    const missingAudio = createSdlAudio(
-      { js: createHostJs() },
-      { pkgConfig: "/nonexistent/pkg-config", cacheDir: emptyCache },
-    );
-    const missingRes = await missingAudio.openOutput({}, kernel, () => {
-      calledOnMissing = true;
-      return 1;
-    });
-    expect(missingRes.kind).toBe("err");
-    if (missingRes.kind === "err") expect(missingRes.error.code).toBe("ENOENT");
-    expect(calledOnMissing).toBe(false);
+      // Invalid config fails cleanly
+      const badCfg = await audio.openDevice({ sampleRate: 0 });
+      expect(badCfg.kind).toBe("err");
+      if (badCfg.kind === "err") expect(badCfg.error.code).toBe("EINVAL");
 
-    // Factory JS Error -> Result.err(IoError), kernel.init not called
-    events.length = 0;
-    const errRes = await audio.openOutput({}, kernel, () => {
-      throw Object.assign(new Error("sdl state factory boom"), { code: "EBUSY" });
-    });
-    expect(errRes).toEqual({
-      kind: "err",
-      error: { code: "EBUSY", message: "sdl state factory boom" },
-    });
-    expect(events).toEqual([]);
+      // Valid openDevice exposes normalized config before kernel.init
+      const devRes = await audio.openDevice({ sampleRate: 44100, channels: 2, bufferFrames: 256 });
+      expect(devRes.kind).toBe("ok");
+      if (devRes.kind !== "ok") throw new Error(devRes.error.message);
+      const device = devRes.value;
+      expect(device.sampleRate).toBe(44100);
+      expect(device.channels).toBe(2);
+      expect(device.bufferFrames).toBe(256);
+      expect(events).toEqual([]);
 
-    // Factory Trap -> rethrows Trap, kernel.init not called
-    await expect(
-      audio.openOutput({}, kernel, () => {
-        trap("T008", "sdl factory trap");
-      }),
-    ).rejects.toThrow(Trap);
-    expect(events).toEqual([]);
+      // Invalid kernel fails without closing device
+      const badKernel = await device.openStream(makeDummyKernel({ renderCAddr: 0n }), 0);
+      expect(badKernel.kind).toBe("err");
+      if (badKernel.kind === "err") expect(badKernel.error.code).toBe("ENOTSUP");
+
+      // Stream #1 opens, overlapping openStream returns EBUSY, and closing s1 leaves device usable for stream #2
+      const s1Res = await device.openStream(kernel, device.sampleRate);
+      expect(s1Res.kind).toBe("ok");
+      if (s1Res.kind !== "ok") throw new Error(s1Res.error.message);
+      const busyRes = await device.openStream(kernel, 999);
+      expect(busyRes.kind).toBe("err");
+      if (busyRes.kind === "err") expect(busyRes.error.code).toBe("EBUSY");
+      await s1Res.value.close();
+
+      // Stream #2 opens on the same device and closes via cascading device.close()
+      const s2Res = await device.openStream(kernel, device.sampleRate * 2);
+      expect(s2Res.kind).toBe("ok");
+      if (s2Res.kind !== "ok") throw new Error(s2Res.error.message);
+
+      await device.close();
+      expect(events).toEqual([
+        "kernel.init:44100",
+        ["openAudio", 44100, 2, 256],
+        ["closeAudio", 1],
+        "box.dispose",
+        "kernel.init:88200",
+        ["openAudio", 44100, 2, 256],
+        ["closeAudio", 2],
+        "box.dispose",
+      ]);
+
+      // openStream after device.close() returns EINVAL
+      const afterClose = await device.openStream(kernel, 1);
+      expect(afterClose.kind).toBe("err");
+      if (afterClose.kind === "err") expect(afterClose.error.code).toBe("EINVAL");
+
+      // loadSdl failure propagates from openDevice
+      delete process.env.TRIAD_SDL_ADDON;
+      process.env.TRIAD_SDL_PKG_CONFIG = "/nonexistent/pkg-config";
+      process.env.TRIAD_SDL_CACHE_DIR = makePrivateCache(dir, "empty-dev-cache");
+      resetSdlCacheForTest();
+      const missingAudio = createSdlAudio({ js: createHostJs() });
+      const missingRes = await missingAudio.openDevice({});
+      expect(missingRes.kind).toBe("err");
+      if (missingRes.kind === "err") expect(missingRes.error.code).toBe("ENOENT");
+    } finally {
+      delete (globalThis as Record<string, unknown>).__sdlDevEvents;
+      if (prevAddon === undefined) delete process.env.TRIAD_SDL_ADDON;
+      else process.env.TRIAD_SDL_ADDON = prevAddon;
+      if (prevPkgConfig === undefined) delete process.env.TRIAD_SDL_PKG_CONFIG;
+      else process.env.TRIAD_SDL_PKG_CONFIG = prevPkgConfig;
+      if (prevCacheDir === undefined) delete process.env.TRIAD_SDL_CACHE_DIR;
+      else process.env.TRIAD_SDL_CACHE_DIR = prevCacheDir;
+      resetSdlCacheForTest();
+    }
   });
 });
 
@@ -1124,7 +1174,7 @@ console.log(typeof createSdlAudio);`,
       `import type {
   Audio,
   AudioConfig,
-  AudioInitialState,
+  AudioDevice,
   AudioStream,
   NormalizedAudioConfig,
 } from "@kw4r3n/triad-audio";
@@ -1156,11 +1206,20 @@ export async function runWithHost(host: HostCaps, cacheDir?: string): Promise<Re
   const cap: Capability = audio;
   void cap;
   const cfg: AudioConfig = { sampleRate: 48000, channels: 2, bufferFrames: 128 };
-  const initState: AudioInitialState<f32> = (resolved: NormalizedAudioConfig) =>
-    f32(resolved.sampleRate > 0 ? 0.5 : 0.25);
-  const openRes: Result<AudioStream, IoError> = await audio.openOutput(cfg, gainKernel, initState);
+  const normalized: NormalizedAudioConfig = { sampleRate: 48000, channels: 2, bufferFrames: 128 };
+  void normalized;
+  const devRes: Result<AudioDevice, IoError> = await audio.openDevice(cfg);
+  if (devRes.kind === "err") return devRes;
+  await using device = devRes.value;
+  const openRes: Result<AudioStream, IoError> = await device.openStream(
+    gainKernel,
+    f32(device.sampleRate > 0 ? 0.5 : 0.25),
+  );
   if (openRes.kind === "err") return openRes;
   await using stream = openRes.value;
+  const directRes: Result<AudioStream, IoError> = await audio.openOutput(cfg, gainKernel, f32(0.5));
+  if (directRes.kind === "err") return directRes;
+  await directRes.value.close();
   return await stream.start();
 }
 `,
@@ -1224,6 +1283,7 @@ export function badForge(): Audio {
   return {
     __triadCapability: true,
     __triadAudio: true,
+    openDevice: async () => Result.err({ code: "E", message: "m" }),
     openOutput: async () => Result.err({ code: "E", message: "m" }),
   };
 }

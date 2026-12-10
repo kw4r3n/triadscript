@@ -29,19 +29,6 @@ export interface NormalizedAudioConfig {
   readonly bufferFrames?: number;
 }
 
-/** Initial state value or factory receiving the resolved audio output configuration. */
-export type AudioInitialState<S> = S | ((resolved: NormalizedAudioConfig) => S);
-
-/** Resolves `AudioInitialState<S>` against the backend's actual normalized configuration. */
-export function resolveAudioInitialState<S>(
-  initialState: AudioInitialState<S>,
-  resolved: NormalizedAudioConfig,
-): S {
-  return typeof initialState === "function"
-    ? (initialState as (r: NormalizedAudioConfig) => S)(resolved)
-    : initialState;
-}
-
 /** Active audio output stream bound to a compiled `RtAudioKernel` state box. */
 export interface AudioStream extends AsyncDisposable {
   readonly sampleRate: number;
@@ -52,13 +39,39 @@ export interface AudioStream extends AsyncDisposable {
   [Symbol.asyncDispose](): Promise<void>;
 }
 
-/** Media capability for opening real-time audio output streams. */
+/**
+ * Opened audio output device/session with negotiated hardware parameters.
+ * Holds at most one active stream at a time (`EBUSY` until the active stream is closed).
+ */
+export interface AudioDevice extends AsyncDisposable {
+  readonly sampleRate: number;
+  readonly channels: number;
+  readonly bufferFrames?: number;
+  openStream<S>(
+    kernel: RtAudioKernel<S>,
+    initialState: S,
+  ): Promise<Result<AudioStream, IoError>>;
+  close(): Promise<void>;
+  [Symbol.asyncDispose](): Promise<void>;
+}
+
+/** Deterministic headless audio device created by `FakeAudio.openDevice`. */
+export interface FakeAudioDevice extends AudioDevice {
+  openStream<S>(
+    kernel: RtAudioKernel<S>,
+    initialState: S,
+  ): Promise<Result<FakeAudioStream, IoError>>;
+  readonly closed: boolean;
+}
+
+/** Media capability for opening audio devices and real-time audio output streams. */
 export interface Audio extends Capability {
   readonly __triadAudio: true;
+  openDevice(config: AudioConfig): Promise<Result<AudioDevice, IoError>>;
   openOutput<S>(
     config: AudioConfig,
     kernel: RtAudioKernel<S>,
-    initialState: AudioInitialState<S>,
+    initialState: S,
   ): Promise<Result<AudioStream, IoError>>;
 }
 
@@ -112,13 +125,15 @@ class FakeAudioStreamImpl<S> implements FakeAudioStream {
   readonly sampleRate: number;
   readonly channels: number;
   readonly #box: RtAudioBox<S>;
+  readonly #onClose: (() => void) | undefined;
   #running = false;
   #closed = false;
 
-  constructor(sampleRate: number, channels: number, box: RtAudioBox<S>) {
+  constructor(sampleRate: number, channels: number, box: RtAudioBox<S>, onClose?: () => void) {
     this.sampleRate = sampleRate;
     this.channels = channels;
     this.#box = box;
+    this.#onClose = onClose;
   }
 
   get running(): boolean {
@@ -165,6 +180,7 @@ class FakeAudioStreamImpl<S> implements FakeAudioStream {
     if (this.#closed) return;
     this.#closed = true;
     this.#running = false;
+    this.#onClose?.();
     this.#box.dispose();
   }
 
@@ -183,39 +199,109 @@ export class FakeAudio implements Audio {
     return [...this.#streams];
   }
 
+  async openDevice(config: AudioConfig): Promise<Result<FakeAudioDevice, IoError>> {
+    const cfgRes = normalizeAudioConfig(config, "FakeAudio.openDevice");
+    if (cfgRes.kind === "err") return cfgRes;
+    return Result.ok(this.#createDevice(cfgRes.value, "AudioDevice.openStream"));
+  }
+
+  #createDevice(cfg: NormalizedAudioConfig, streamCaller: string): FakeAudioDevice {
+    let deviceClosed = false;
+    let closePromise: Promise<void> | undefined;
+    const streams = this.#streams;
+    let activeStream: FakeAudioStream | undefined;
+
+    const close = (): Promise<void> => {
+      if (closePromise !== undefined) return closePromise;
+      deviceClosed = true;
+      closePromise = (async () => {
+        if (activeStream !== undefined) {
+          const s = activeStream;
+          activeStream = undefined;
+          await s.close();
+        }
+      })();
+      return closePromise;
+    };
+
+    return {
+      sampleRate: cfg.sampleRate,
+      channels: cfg.channels,
+      ...(cfg.bufferFrames !== undefined ? { bufferFrames: cfg.bufferFrames } : {}),
+      get closed(): boolean {
+        return deviceClosed;
+      },
+      async openStream<S>(
+        kernel: RtAudioKernel<S>,
+        initialState: S,
+      ): Promise<Result<FakeAudioStream, IoError>> {
+        if (deviceClosed) {
+          return Result.err({
+            code: "EINVAL",
+            message: "AudioDevice.openStream: device is closed",
+          });
+        }
+        if (activeStream !== undefined) {
+          return Result.err({
+            code: "EBUSY",
+            message: "AudioDevice.openStream: device already has an active stream; close it first",
+          });
+        }
+        if (!kernel || typeof kernel !== "object" || typeof kernel.init !== "function") {
+          return Result.err({
+            code: "EINVAL",
+            message: `${streamCaller}: expected valid RtAudioKernel`,
+          });
+        }
+
+        let box: RtAudioBox<S>;
+        try {
+          box = kernel.init(initialState);
+        } catch (e) {
+          if (isTrap(e)) throw e;
+          return Result.err(errorToIoError(e));
+        }
+
+        if (!box || typeof box !== "object" || typeof box.render !== "function" || typeof box.dispose !== "function") {
+          return Result.err({
+            code: "EIO",
+            message: `${streamCaller}: kernel.init did not return a valid RtAudioBox`,
+          });
+        }
+
+        let stream!: FakeAudioStreamImpl<S>;
+        stream = new FakeAudioStreamImpl(cfg.sampleRate, cfg.channels, box, () => {
+          if (activeStream === stream) activeStream = undefined;
+        });
+        activeStream = stream;
+        streams.push(stream);
+        return Result.ok(stream);
+      },
+      close,
+      async [Symbol.asyncDispose](): Promise<void> {
+        await close();
+      },
+    };
+  }
+
   async openOutput<S>(
     config: AudioConfig,
     kernel: RtAudioKernel<S>,
-    initialState: AudioInitialState<S>,
+    initialState: S,
   ): Promise<Result<FakeAudioStream, IoError>> {
     const cfgRes = normalizeAudioConfig(config, "FakeAudio.openOutput");
     if (cfgRes.kind === "err") return cfgRes;
-    if (!kernel || typeof kernel !== "object" || typeof kernel.init !== "function") {
-      return Result.err({
-        code: "EINVAL",
-        message: "FakeAudio.openOutput: expected valid RtAudioKernel",
-      });
-    }
-
-    let box: RtAudioBox<S>;
+    const device = this.#createDevice(cfgRes.value, "FakeAudio.openOutput");
     try {
-      const state = resolveAudioInitialState(initialState, cfgRes.value);
-      box = kernel.init(state);
+      const res = await device.openStream(kernel, initialState);
+      if (res.kind === "err") {
+        await device.close();
+      }
+      return res;
     } catch (e) {
-      if (isTrap(e)) throw e;
-      return Result.err(errorToIoError(e));
+      await device.close();
+      throw e;
     }
-
-    if (!box || typeof box !== "object" || typeof box.render !== "function" || typeof box.dispose !== "function") {
-      return Result.err({
-        code: "EIO",
-        message: "FakeAudio.openOutput: kernel.init did not return a valid RtAudioBox",
-      });
-    }
-
-    const stream = new FakeAudioStreamImpl(cfgRes.value.sampleRate, cfgRes.value.channels, box);
-    this.#streams.push(stream);
-    return Result.ok(stream);
   }
 
   /** Renders `frames` from the most recently opened stream (trapping `T008` if none or closed). */

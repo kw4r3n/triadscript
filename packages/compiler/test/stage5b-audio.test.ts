@@ -6,8 +6,9 @@ import {
   FakeAudio,
   type Audio,
   type AudioConfig,
-  type AudioInitialState,
+  type AudioDevice,
   type AudioStream,
+  type FakeAudioDevice,
   type FakeAudioStream,
   type NormalizedAudioConfig,
 } from "@kw4r3n/triad-audio";
@@ -275,77 +276,86 @@ describe("Stage 5B-1c: @kw4r3n/triad-audio FakeAudio & AudioStream lifecycle", (
     expectTrapCode(() => stereo.renderFrames(0x2000_0000), "T006");
   });
 
-  test("FakeAudio supports initialState factory callback, error conversion, and Trap propagation", async () => {
+  test("FakeAudio.openDevice supports config resolution, stream reload, error resilience, and cascading dispose", async () => {
     const audio = new FakeAudio();
-    let seenResolved: NormalizedAudioConfig | undefined;
-    let initStateArg: number | undefined;
-    const kernel: RtAudioKernel<number> = {
-      id: "factory_k",
-      renderCAddr: 0n,
-      init(state: number): RtAudioBox<number> {
-        initStateArg = state;
-        return makeDummyKernel().init(state);
-      },
-    };
+    const badCfg = await audio.openDevice({ sampleRate: 0 });
+    expect(badCfg.kind).toBe("err");
+    if (badCfg.kind === "err") expect(badCfg.error.code).toBe("EINVAL");
 
-    const defaultRes = await audio.openOutput({}, kernel, (resolved) => {
-      seenResolved = resolved;
-      return resolved.sampleRate === 48000 ? 2 : 0;
+    const devRes = await audio.openDevice({ sampleRate: 44100, channels: 2, bufferFrames: 128 });
+    expect(devRes.kind).toBe("ok");
+    if (devRes.kind !== "ok") throw new Error(devRes.error.message);
+    const device: FakeAudioDevice = devRes.value;
+    expect(device.sampleRate).toBe(44100);
+    expect(device.channels).toBe(2);
+    expect(device.bufferFrames).toBe(128);
+    expect(device.closed).toBe(false);
+
+    let disposeCount = 0;
+    const kernel = makeDummyKernel({
+      onDispose: () => {
+        disposeCount += 1;
+      },
     });
-    expect(defaultRes.kind).toBe("ok");
-    if (defaultRes.kind !== "ok") throw new Error(defaultRes.error.message);
-    await using defaultStream = defaultRes.value;
-    expect(seenResolved).toEqual({ sampleRate: 48000, channels: 1 });
-    expect("bufferFrames" in seenResolved!).toBe(false);
-    expect(initStateArg).toBe(2);
-    expect(Array.from(defaultStream.renderFrames(2))).toEqual([2, 2.25]);
 
-    const customRes = await audio.openOutput(
-      { sampleRate: 44100, channels: 2, bufferFrames: 256 },
-      kernel,
-      (resolved) => {
-        seenResolved = resolved;
-        return resolved.sampleRate === 44100 ? 0.5 : 0;
+    // Stream #1 -> duplicate openStream returns EBUSY -> close stream #1 -> device remains open for stream #2
+    const s1Res = await device.openStream(kernel, 1);
+    expect(s1Res.kind).toBe("ok");
+    if (s1Res.kind !== "ok") throw new Error(s1Res.error.message);
+    const busyRes = await device.openStream(kernel, 99);
+    expect(busyRes.kind).toBe("err");
+    if (busyRes.kind === "err") expect(busyRes.error.code).toBe("EBUSY");
+    await s1Res.value.close();
+    expect(s1Res.value.closed).toBe(true);
+    expect(device.closed).toBe(false);
+    expect(disposeCount).toBe(1);
+
+    // Failed openStream (invalid / throwing / trapping kernel) leaves device open and usable
+    const badKernelRes = await device.openStream(null as unknown as RtAudioKernel<number>, 0);
+    expect(badKernelRes.kind).toBe("err");
+    if (badKernelRes.kind === "err") expect(badKernelRes.error.code).toBe("EINVAL");
+
+    const errRes = await device.openStream(
+      {
+        id: "err_k",
+        renderCAddr: 0n,
+        init() {
+          throw Object.assign(new Error("init failed"), { code: "EBUSY" });
+        },
       },
+      0,
     );
-    expect(customRes.kind).toBe("ok");
-    if (customRes.kind !== "ok") throw new Error(customRes.error.message);
-    await using customStream = customRes.value;
-    expect(seenResolved).toEqual({ sampleRate: 44100, channels: 2, bufferFrames: 256 });
-    expect(Array.from(customStream.renderFrames(1))).toEqual([0.5, 0.75]);
+    expect(errRes).toEqual({ kind: "err", error: { code: "EBUSY", message: "init failed" } });
 
-    // Factory is not called on invalid config/kernel
-    let factoryCalled = false;
-    const badCfgRes = await audio.openOutput({ sampleRate: 0 }, kernel, () => {
-      factoryCalled = true;
-      return 1;
-    });
-    expect(badCfgRes.kind).toBe("err");
-    expect(factoryCalled).toBe(false);
-
-    // Factory JS Error -> Result.err(IoError), kernel.init not called
-    let kernelCalled = false;
-    const spyKernel: RtAudioKernel<number> = {
-      id: "spy_k",
-      renderCAddr: 0n,
-      init(state: number): RtAudioBox<number> {
-        kernelCalled = true;
-        return makeDummyKernel().init(state);
-      },
-    };
-    const errRes = await audio.openOutput({}, spyKernel, () => {
-      throw Object.assign(new Error("factory failed"), { code: "EINVAL" });
-    });
-    expect(errRes).toEqual({ kind: "err", error: { code: "EINVAL", message: "factory failed" } });
-    expect(kernelCalled).toBe(false);
-
-    // Factory Trap -> rethrows Trap, kernel.init not called
     await expect(
-      audio.openOutput({}, spyKernel, () => {
-        trap("T008", "factory trap");
-      }),
+      device.openStream(
+        {
+          id: "trap_k",
+          renderCAddr: 0n,
+          init() {
+            trap("T008", "init trap");
+          },
+        },
+        0,
+      ),
     ).rejects.toThrow(Trap);
-    expect(kernelCalled).toBe(false);
+    expect(device.closed).toBe(false);
+
+    // Stream #2 opens on the same device and closes when device.close() runs
+    const s2Res = await device.openStream(kernel, 2);
+    expect(s2Res.kind).toBe("ok");
+    if (s2Res.kind !== "ok") throw new Error(s2Res.error.message);
+    expect(Array.from(s2Res.value.renderFrames(1))).toEqual([2, 2.25]);
+
+    await device.close();
+    expect(device.closed).toBe(true);
+    expect(s2Res.value.closed).toBe(true);
+    expect(disposeCount).toBe(2);
+
+    // openStream after device.close() returns EINVAL
+    const afterClose = await device.openStream(kernel, 3);
+    expect(afterClose.kind).toBe("err");
+    if (afterClose.kind === "err") expect(afterClose.error.code).toBe("EINVAL");
   });
 
   test("FakeAudio integrates with compiled rtAudioKernel across C and Wasm with liveAllocs === 0", async () => {
@@ -982,112 +992,145 @@ describe("Stage 5B-1c: @kw4r3n/triad-audio/web createWebAudio", () => {
     }
   });
 
-  test("resolves initialState callback with actual ctx.sampleRate before createWorkletNode and closes owned context on callback error or Trap", async () => {
-    const js = createHostJs();
-    const kernel = makeDummyKernel();
+  test("createWebAudio().openDevice exposes negotiated sampleRate, reuses AudioContext across streams, and cascades close", async () => {
     const g = globalThis as Record<string, unknown>;
     const origCtxDesc = Object.getOwnPropertyDescriptor(g, "AudioContext");
+    const js = createHostJs();
+    const kernel = makeDummyKernel({ fillValue: 0.5 });
 
     const events: string[] = [];
+    let ctxConstructCount = 0;
     let ctxCloseCount = 0;
-    let createWorkletCount = 0;
-    let passedState: unknown;
-    let seenResolved: NormalizedAudioConfig | undefined;
+    let resumeCount = 0;
+    let suspendCount = 0;
+    let shouldFailWorklet = false;
+    let shouldFailConnect = false;
+    const passedStates: unknown[] = [];
 
-    class ResamplingMockAudioContext {
-      // Simulate OS/hardware forcing 44100 Hz despite 48000 Hz request
+    class MockWebAudioContext {
       readonly sampleRate = 44100;
-      readonly destination = {};
+      readonly destination = { id: "dest" };
       constructor() {
-        events.push("ctx:new");
+        ctxConstructCount += 1;
+        events.push(`ctx:new#${ctxConstructCount}`);
       }
-      async close(): Promise<void> {
+      async resume() {
+        resumeCount += 1;
+        events.push("ctx:resume");
+      }
+      async suspend() {
+        suspendCount += 1;
+        events.push("ctx:suspend");
+      }
+      async close() {
         ctxCloseCount += 1;
         events.push("ctx:close");
       }
     }
-    g["AudioContext"] = ResamplingMockAudioContext;
+
+    let nextNodeId = 0;
+    const workletHost: RtAudioWorkletHost = {
+      workletUrl: "mock-worklet.js",
+      async createWorkletNode<S>(_ctx: unknown, k: RtAudioKernel<S>, initialState: S) {
+        if (shouldFailWorklet) {
+          throw Object.assign(new Error("worklet boom"), { code: "EIO" });
+        }
+        const id = ++nextNodeId;
+        passedStates.push(initialState);
+        events.push(`worklet:create#${id}:${String(initialState)}`);
+        const box = k.init(initialState);
+        return {
+          connect() {
+            if (shouldFailConnect) {
+              throw Object.assign(new Error("connect boom"), { code: "EIO" });
+            }
+            events.push(`node:connect#${id}`);
+          },
+          disconnect() {
+            events.push(`node:disconnect#${id}`);
+            box.dispose();
+          },
+          port: {
+            postMessage() {},
+            close() {
+              events.push(`port:close#${id}`);
+            },
+          },
+        };
+      },
+    };
 
     try {
-      const workletHost: RtAudioWorkletHost = {
-        workletUrl: "https://example.test/w.js",
-        async createWorkletNode(_ctx, _kernel, state) {
-          createWorkletCount += 1;
-          passedState = state;
-          events.push("worklet:create");
-          return {
-            connect() {
-              events.push("node:connect");
-              return undefined;
-            },
-            disconnect() {},
-            port: { postMessage() {}, close() {} },
-          };
-        },
-      };
+      Object.defineProperty(g, "AudioContext", { value: MockWebAudioContext, configurable: true, writable: true });
+      const webAudio = createWebAudio({ js, audioWorklet: workletHost });
 
-      const audio = createWebAudio({ js, audioWorklet: workletHost });
-      const res = await audio.openOutput(
-        { sampleRate: 48000, channels: 2, bufferFrames: 128 },
-        kernel,
-        (resolved) => {
-          seenResolved = resolved;
-          events.push(`state:${resolved.sampleRate}:${resolved.channels}:${resolved.bufferFrames ?? "none"}`);
-          return resolved.sampleRate * 2;
-        },
-      );
-      expect(res.kind).toBe("ok");
-      if (res.kind !== "ok") throw new Error(res.error.message);
-      await using stream = res.value;
+      const devRes = await webAudio.openDevice({ sampleRate: 48000, channels: 2, bufferFrames: 128 });
+      expect(devRes.kind).toBe("ok");
+      if (devRes.kind !== "ok") throw new Error(devRes.error.message);
+      const device = devRes.value;
+      expect(device.sampleRate).toBe(44100);
+      expect(device.channels).toBe(2);
+      expect(device.bufferFrames).toBe(128);
+      expect(ctxConstructCount).toBe(1);
+      expect(ctxCloseCount).toBe(0);
 
-      expect(stream.sampleRate).toBe(44100);
-      expect(stream.channels).toBe(2);
-      expect(seenResolved).toEqual({ sampleRate: 44100, channels: 2, bufferFrames: 128 });
-      expect(passedState).toBe(88200);
-      expect(events).toEqual([
-        "ctx:new",
-        "state:44100:2:128",
-        "worklet:create",
-        "node:connect",
-      ]);
+      // Failed openStream (worklet error / connect error) does NOT close owned AudioContext
+      shouldFailWorklet = true;
+      const wFail = await device.openStream(kernel, 0);
+      expect(wFail.kind).toBe("err");
+      expect(ctxCloseCount).toBe(0);
+      shouldFailWorklet = false;
 
-      // Without bufferFrames, resolvedCfg omits bufferFrames property
-      const noBufRes = await audio.openOutput({ sampleRate: 48000 }, kernel, (resolved) => {
-        seenResolved = resolved;
-        return 1;
-      });
-      expect(noBufRes.kind).toBe("ok");
-      if (noBufRes.kind !== "ok") throw new Error(noBufRes.error.message);
-      expect(seenResolved).toEqual({ sampleRate: 44100, channels: 1 });
-      expect("bufferFrames" in seenResolved!).toBe(false);
-      await noBufRes.value.close();
+      shouldFailConnect = true;
+      const cFail = await device.openStream(kernel, 0);
+      expect(cFail.kind).toBe("err");
+      expect(ctxCloseCount).toBe(0);
+      shouldFailConnect = false;
 
-      // Factory JS Error -> closes owned context, does not call createWorkletNode, returns Result.err
-      ctxCloseCount = 0;
-      createWorkletCount = 0;
-      const errRes = await audio.openOutput({ sampleRate: 48000 }, kernel, () => {
-        throw Object.assign(new Error("bad initial state"), { code: "EINVAL" });
-      });
-      expect(errRes).toEqual({
-        kind: "err",
-        error: { code: "EINVAL", message: "bad initial state" },
-      });
+      // Stream #1 uses negotiated sampleRate; overlapping openStream returns EBUSY; closing s1 leaves AudioContext open
+      const s1Res = await device.openStream(kernel, device.sampleRate);
+      expect(s1Res.kind).toBe("ok");
+      if (s1Res.kind !== "ok") throw new Error(s1Res.error.message);
+      const busyRes = await device.openStream(kernel, 999);
+      expect(busyRes.kind).toBe("err");
+      if (busyRes.kind === "err") expect(busyRes.error.code).toBe("EBUSY");
+      expect(ctxConstructCount).toBe(1);
+      expect(ctxCloseCount).toBe(0);
+      await s1Res.value.close();
+      expect(ctxCloseCount).toBe(0);
+
+      // Stream #2 opens on the same AudioContext after s1 closes, starts/stops cleanly, and closes via device.close()
+      const s2Res = await device.openStream(kernel, device.sampleRate * 2);
+      expect(s2Res.kind).toBe("ok");
+      if (s2Res.kind !== "ok") throw new Error(s2Res.error.message);
+
+      expect((await s2Res.value.start()).kind).toBe("ok");
+      expect(resumeCount).toBe(1);
+      expect((await s2Res.value.stop()).kind).toBe("ok");
+      expect(suspendCount).toBe(1);
+
+      // Closing device closes remaining active stream (#2) and closes AudioContext once
+      await device.close();
+      expect(ctxConstructCount).toBe(1);
       expect(ctxCloseCount).toBe(1);
-      expect(createWorkletCount).toBe(0);
+      expect(passedStates).toEqual([0, 44100, 88200]);
+      expect(events).toContain("node:disconnect#2");
+      expect(events).toContain("node:disconnect#3");
+      expect((await device.openStream(kernel, 1)).kind).toBe("err");
 
-      // Factory Trap -> closes owned context, does not call createWorkletNode, rethrows Trap
+      // Unused `await using device` closes owned AudioContext cleanly
       ctxCloseCount = 0;
-      createWorkletCount = 0;
-      await expect(
-        audio.openOutput({ sampleRate: 48000 }, kernel, () => {
-          trap("T008", "state factory trap");
-        }),
-      ).rejects.toThrow(Trap);
+      {
+        const unusedRes = await webAudio.openDevice({ sampleRate: 48000 });
+        expect(unusedRes.kind).toBe("ok");
+        if (unusedRes.kind !== "ok") throw new Error(unusedRes.error.message);
+        await using _unused = unusedRes.value;
+        expect(ctxCloseCount).toBe(0);
+      }
       expect(ctxCloseCount).toBe(1);
-      expect(createWorkletCount).toBe(0);
 
-      // Caller-owned context is never closed when factory throws Error or Trap
-      let extClosed = 0;
+      // Caller-owned context is never closed by device.close()
+      let extCloseCount = 0;
       const extAudio = createWebAudio(
         { js, audioWorklet: workletHost },
         {
@@ -1095,22 +1138,17 @@ describe("Stage 5B-1c: @kw4r3n/triad-audio/web createWebAudio", () => {
             sampleRate: 96000,
             destination: {},
             async close() {
-              extClosed += 1;
+              extCloseCount += 1;
             },
           },
         },
       );
-      const extErr = await extAudio.openOutput({ sampleRate: 48000 }, kernel, (resolved) => {
-        expect(resolved.sampleRate).toBe(96000);
-        throw new Error("ext state err");
-      });
-      expect(extErr.kind).toBe("err");
-      await expect(
-        extAudio.openOutput({ sampleRate: 48000 }, kernel, () => {
-          trap("T003", "ext state trap");
-        }),
-      ).rejects.toThrow(Trap);
-      expect(extClosed).toBe(0);
+      const extDevRes = await extAudio.openDevice({ sampleRate: 48000 });
+      expect(extDevRes.kind).toBe("ok");
+      if (extDevRes.kind !== "ok") throw new Error(extDevRes.error.message);
+      expect(extDevRes.value.sampleRate).toBe(96000);
+      await extDevRes.value.close();
+      expect(extCloseCount).toBe(0);
     } finally {
       if (origCtxDesc) Object.defineProperty(g, "AudioContext", origCtxDesc);
       else delete g["AudioContext"];
@@ -1210,8 +1248,9 @@ describe("Stage 5B-1c: @kw4r3n/triad-audio types:[] + exactOptionalPropertyTypes
   FakeAudio,
   type Audio,
   type AudioConfig,
-  type AudioInitialState,
+  type AudioDevice,
   type AudioStream,
+  type FakeAudioDevice,
   type FakeAudioStream,
   type NormalizedAudioConfig,
 } from "@kw4r3n/triad-audio";
@@ -1243,17 +1282,29 @@ export async function runWithHost(host: HostCaps, ctx?: unknown): Promise<Result
   const cap: Capability = audio;
   void cap;
   const cfg: AudioConfig = { sampleRate: 48000, channels: 2 };
-  const initState: AudioInitialState<typeof gainKernel extends import("@kw4r3n/triad-core").RtAudioKernel<infer S> ? S : never> =
-    (resolved: NormalizedAudioConfig) => f32(resolved.sampleRate > 0 ? 0.5 : 0.25);
-  const openRes: Result<AudioStream, IoError> = await audio.openOutput(cfg, gainKernel, initState);
+  const normalized: NormalizedAudioConfig = { sampleRate: 48000, channels: 2 };
+  void normalized;
+  const devRes: Result<AudioDevice, IoError> = await audio.openDevice(cfg);
+  if (devRes.kind === "err") return devRes;
+  await using device = devRes.value;
+  const openRes: Result<AudioStream, IoError> = await device.openStream(
+    gainKernel,
+    f32(device.sampleRate > 0 ? 0.5 : 0.25),
+  );
   if (openRes.kind === "err") return openRes;
   await using stream = openRes.value;
+  const directRes: Result<AudioStream, IoError> = await audio.openOutput(cfg, gainKernel, f32(0.5));
+  if (directRes.kind === "err") return directRes;
+  await directRes.value.close();
   return await stream.start();
 }
 
 export async function runFake(): Promise<Float32Array<ArrayBuffer>> {
   const fake = new FakeAudio();
-  const res: Result<FakeAudioStream, IoError> = await fake.openOutput({}, gainKernel, f32(0.25));
+  const devRes: Result<FakeAudioDevice, IoError> = await fake.openDevice({});
+  if (devRes.kind === "err") return new Float32Array(0);
+  await using dev = devRes.value;
+  const res: Result<FakeAudioStream, IoError> = await dev.openStream(gainKernel, f32(0.25));
   if (res.kind === "err") return new Float32Array(0);
   await using stream = res.value;
   const rendered: Float32Array<ArrayBuffer> = stream.renderFrames(4);
@@ -1300,6 +1351,7 @@ export function badForge(): Audio {
   return {
     __triadCapability: true,
     __triadAudio: true,
+    openDevice: async () => Result.err({ code: "E", message: "m" }),
     openOutput: async () => Result.err({ code: "E", message: "m" }),
   };
 }
@@ -1311,5 +1363,80 @@ export function badForge(): Audio {
     expect(codes).toContain("E4006");
     expect(codes).toContain("E6002");
     expect(codes).toContain("E5003");
+
+    // Verify closure-free AudioDevice -> openStream (plus stream reload) passes `triad check`
+    // for an engine returning OwnedStruct<{ tx: RingTx, state: OwnedStruct }> without E3003/E3004/E3007.
+    const twoPhaseFile = join(dir, "audio_device_flow.ts");
+    writeFileSync(
+      twoPhaseFile,
+      `import type { Audio } from "@kw4r3n/triad-audio";
+import {
+  OwnedStruct,
+  Ring,
+  f32,
+  f64,
+  i32,
+  rtAudioKernel,
+  usize,
+  type Alloc,
+  type Mut,
+  type RingRx,
+  type RingTx,
+  type Slice,
+} from "@kw4r3n/triad-core";
+
+type EngineState = { readonly sampleRate: i32; readonly rx: RingRx<i32> };
+type EngineBundle = { readonly tx: RingTx<i32>; readonly state: OwnedStruct<EngineState> };
+
+export function buildEngine(alloc: Alloc, sampleRate: f64): OwnedStruct<EngineBundle> {
+  "use owned";
+  const { tx, rx } = Ring.create<i32>(alloc, usize(16));
+  const state = OwnedStruct.create<EngineState>({
+    sampleRate: i32(sampleRate),
+    rx,
+  });
+  return OwnedStruct.create<EngineBundle>({ tx, state });
+}
+
+function renderEngine(st: Mut<OwnedStruct<EngineState>>, out: Mut<Slice<f32>>, frames: usize): void {
+  "use rt";
+  const msg = st.rx.pop();
+  void msg;
+  for (let i: usize = 0; i < frames; i += 1) {
+    out.set(i, f32(0));
+  }
+}
+
+const engineKernel = rtAudioKernel(renderEngine);
+
+export async function runEngine(alloc: Alloc, audio: Audio): Promise<number> {
+  const devRes = await audio.openDevice({ sampleRate: 48000, channels: 2, bufferFrames: 256 });
+  if (devRes.kind === "err") return 1;
+  await using device = devRes.value;
+
+  const { tx, state } = buildEngine(alloc, f64(device.sampleRate));
+  using _tx = tx;
+  const openRes = await device.openStream(engineKernel, state);
+  if (openRes.kind === "err") {
+    state.dispose();
+    return 1;
+  }
+  await openRes.value.close();
+
+  const { tx: nextTx, state: nextState } = buildEngine(alloc, f64(device.sampleRate));
+  using _nextTx = nextTx;
+  const reloadRes = await device.openStream(engineKernel, nextState);
+  if (reloadRes.kind === "err") {
+    nextState.dispose();
+    return 1;
+  }
+  await using stream = reloadRes.value;
+  const startRes = await stream.start();
+  return startRes.kind === "ok" ? 0 : 1;
+}
+`,
+      "utf8",
+    );
+    expect(checkFile(twoPhaseFile).diagnostics).toEqual([]);
   });
 });
