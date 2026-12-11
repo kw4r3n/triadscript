@@ -1,6 +1,6 @@
 {
   "name": "@kw4r3n/triad-core",
-  "version": "0.20261211.2",
+  "version": "0.20261212.1",
   "type": "module",
   "engines": {
     "node": ">=24"
