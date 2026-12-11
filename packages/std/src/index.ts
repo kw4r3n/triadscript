@@ -31,6 +31,7 @@ export type {
   UrlError,
   UrlParts,
   WalkEntry,
+  WalkError,
   WalkOptions,
 } from "./types.ts";
 export { Json } from "./json.ts";

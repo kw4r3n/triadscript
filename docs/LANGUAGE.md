@@ -301,7 +301,7 @@ export function createToneRing(alloc: Alloc): OwnedStruct<ToneBundle> {
 
 コンパイラ組み込みの基本権限は `Alloc`（ネイティブメモリ確保）、`Ffi`（C FFI）、`Js`（JS 例外境界）、`Spawn`（並列アイソレート）の 4 つ＋汎用 `Capability` マーカーのみです。ファイルやネットワーク等の具体的な I/O はパッケージに分離されています。
 
-- **`@kw4r3n/triad-std`**: `Fs`（`readLink`・一括走査 `walk`・POSIX `mode`/`uid`/`gid` 付き `FileStat`）、`Proc`, `Clock`, `Random`, `Log`, `HttpClient`, `Net`, `Hash`, `Compress`, `Json`, `Url`, `Utf8`
+- **`@kw4r3n/triad-std`**: `Fs`（`readLink`・一括走査 `walk` / `WalkError`・POSIX `mode`/`uid`/`gid` 付き `FileStat`）、`Proc`, `Clock`, `Random`, `Log`, `HttpClient`, `Net`, `Hash`, `Compress`, `Json`, `Url`, `Utf8`
   - 本番用生成: `@kw4r3n/triad-std/node`（`createNodeStd`, `createNodeHash`, `createNodeCompress` 等）、`@kw4r3n/triad-std/browser`（`createBrowserStd`）、および `--target=native` 向け `@kw4r3n/triad-std/native`（ファイル・環境変数・時刻・標準出力・子プロセス・`use rt` バイト列/引数ヘルパ）
   - テスト用偽物（Fake）: `FakeFs`, `FakeProc`, `FakeClock`, `SeededRandom`, `MemoryLog`, `FakeNet`, `FakeHash`, `FakeCompress`, `createFakeStd`
 - **`@kw4r3n/triad-audio` / `@kw4r3n/triad-display` / `@kw4r3n/triad-sdl`**: クロスプラットフォームの音声・2D 描画権限と SDL3 バインディング

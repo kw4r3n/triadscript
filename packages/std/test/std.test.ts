@@ -1,5 +1,14 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -23,6 +32,8 @@ import {
   type Log,
   type Proc,
   type Random,
+  type WalkError,
+  type WalkOptions,
 } from "@kw4r3n/triad-std";
 import {
   createNodeClock,
@@ -528,6 +539,44 @@ describe("@kw4r3n/triad-std/node real adapters", () => {
       kind: "err",
       error: expect.objectContaining({ code: "EINVAL" }),
     });
+
+    const lockedFake = new FakeFs({
+      files: {
+        "/etc/ok.txt": "ok",
+        "/etc/secret.d/hidden.txt": "secret",
+        "/etc/private.key": "key",
+      },
+      unreadable: ["/etc/secret.d", "/etc/private.key"],
+    });
+    const fakeErrs: WalkError[] = [];
+    const skipRes = lockedFake.walk("/etc", {
+      sort: true,
+      onError(err) {
+        fakeErrs.push(err);
+      },
+    });
+    expect(skipRes.kind).toBe("ok");
+    if (skipRes.kind === "ok") {
+      expect(skipRes.value.map((e) => e.path)).toEqual(["/etc/ok.txt", "/etc/secret.d"]);
+    }
+    expect(fakeErrs).toEqual([
+      {
+        path: "/etc/private.key",
+        error: expect.objectContaining({ code: "EACCES" }),
+      },
+      {
+        path: "/etc/secret.d",
+        error: expect.objectContaining({ code: "EACCES" }),
+      },
+    ]);
+    expect(lockedFake.walk("/etc", { skipErrors: false })).toEqual({
+      kind: "err",
+      error: expect.objectContaining({ code: "EACCES" }),
+    });
+    expect(lockedFake.walk("/etc/secret.d")).toEqual({
+      kind: "err",
+      error: expect.objectContaining({ code: "EACCES" }),
+    });
   });
 
   test("createNodeFs exposes stat POSIX metadata, readLink, and fast walk with ignore/maxDepth/readLinks", () => {
@@ -590,6 +639,123 @@ describe("@kw4r3n/triad-std/node real adapters", () => {
       expect(shallow.value.map((e) => e.name)).toEqual(["a.link", "a.txt", "dir.link", "sub"]);
     }
     expect(fs.walk(join(dir, "keep", "a.txt")).kind).toBe("err");
+  });
+
+  test("createNodeFs walk native backend matches JS fallback across globs, depths, links, stats, and errors", () => {
+    const dir = makeTempDir("triad-node-walk-parity-");
+    const fs = createNodeFs(createHostJs());
+    mkdirSync(join(dir, "keep", "sub", "deep"), { recursive: true });
+    mkdirSync(join(dir, "keep", "__pycache__"), { recursive: true });
+    mkdirSync(join(dir, "skipdir", "inner"), { recursive: true });
+    mkdirSync(join(dir, "a", "mid", "nested"), { recursive: true });
+    writeFileSync(join(dir, ".dotfile"), "d", "utf8");
+    writeFileSync(join(dir, "a1c.txt"), "q1", "utf8");
+    writeFileSync(join(dir, "abbc.txt"), "noq", "utf8");
+    writeFileSync(join(dir, "keep", "hello 世界.txt"), "utf8-content", "utf8");
+    writeFileSync(join(dir, "keep", "drop.bak"), "bak", "utf8");
+    writeFileSync(join(dir, "keep", "sub", "nested.bak"), "bak2", "utf8");
+    writeFileSync(join(dir, "keep", "sub", "deep", "ok.txt"), "deep", "utf8");
+    writeFileSync(join(dir, "keep", "__pycache__", "mod.pyc"), "pyc", "utf8");
+    writeFileSync(join(dir, "skipdir", "inner", "ignored.txt"), "ign", "utf8");
+    writeFileSync(join(dir, "a", "mid", "nested", "gone.txt"), "mid", "utf8");
+    symlinkSync(join(dir, "keep", "hello 世界.txt"), join(dir, "keep", "utf8.link"));
+    symlinkSync("/nonexistent/triad-dangling-target", join(dir, "keep", "broken.link"));
+
+    const lockedDir = join(dir, "locked");
+    mkdirSync(lockedDir);
+    writeFileSync(join(lockedDir, "secret.txt"), "s", "utf8");
+    const testUnreadable = process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0;
+    if (testUnreadable) {
+      chmodSync(lockedDir, 0o000);
+    }
+
+    const normDir = dir.replaceAll("\\", "/");
+    const patterns = [
+      `${normDir}/skipdir/**`,
+      `${normDir}/skipdir`,
+      "**/__pycache__",
+      "**/__pycache__/**",
+      "**/mid/**",
+      `${normDir}/**/*.bak`,
+      `${normDir}/a?c.txt`,
+    ];
+    const prevEnv = process.env.TRIAD_STD_NATIVE_WALK;
+    try {
+      const optionCases: readonly Omit<WalkOptions, "onError">[] = [
+        { ignore: patterns, includeStat: false, readLinks: false, sort: true },
+        { ignore: patterns, includeStat: true, readLinks: true, sort: true },
+        { ignore: patterns, includeStat: true, readLinks: false, maxDepth: 1, sort: true },
+        { ignore: patterns, includeStat: false, readLinks: true, maxDepth: 0, sort: true },
+      ];
+
+      for (const opts of optionCases) {
+        delete process.env.TRIAD_STD_NATIVE_WALK;
+        const nativeErrs: WalkError[] = [];
+        const nativeRes = fs.walk(dir, {
+          ...opts,
+          onError(err) {
+            nativeErrs.push(err);
+          },
+        });
+
+        process.env.TRIAD_STD_NATIVE_WALK = "0";
+        const jsErrs: WalkError[] = [];
+        const jsRes = fs.walk(dir, {
+          ...opts,
+          onError(err) {
+            jsErrs.push(err);
+          },
+        });
+
+        expect(nativeRes).toEqual(jsRes);
+        nativeErrs.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+        jsErrs.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+        expect(nativeErrs.map((e) => ({ path: e.path, code: e.error.code }))).toEqual(
+          jsErrs.map((e) => ({ path: e.path, code: e.error.code })),
+        );
+
+        if (opts.maxDepth === undefined && nativeRes.kind === "ok") {
+          const rels = nativeRes.value.map((e) => e.path.replaceAll("\\", "/").slice(normDir.length));
+          expect(rels).toContain("/.dotfile");
+          expect(rels).toContain("/abbc.txt");
+          expect(rels).toContain("/keep/hello 世界.txt");
+          expect(rels).toContain("/keep/utf8.link");
+          expect(rels).toContain("/keep/broken.link");
+          expect(rels).toContain("/a/mid");
+          expect(rels).not.toContain("/a/mid/nested");
+          expect(rels).not.toContain("/a1c.txt");
+          expect(rels).not.toContain("/keep/drop.bak");
+          expect(rels).not.toContain("/keep/sub/nested.bak");
+          expect(rels).not.toContain("/keep/__pycache__");
+          expect(rels).not.toContain("/skipdir");
+          if (testUnreadable) {
+            expect(nativeErrs).toEqual([
+              { path: lockedDir, error: expect.objectContaining({ code: "EACCES" }) },
+            ]);
+          }
+        }
+      }
+
+      if (testUnreadable) {
+        delete process.env.TRIAD_STD_NATIVE_WALK;
+        const nativeAbort = fs.walk(dir, { skipErrors: false });
+        process.env.TRIAD_STD_NATIVE_WALK = "0";
+        const jsAbort = fs.walk(dir, { skipErrors: false });
+        expect(nativeAbort.kind).toBe("err");
+        expect(jsAbort.kind).toBe("err");
+        if (nativeAbort.kind === "err" && jsAbort.kind === "err") {
+          expect(nativeAbort.error.code).toBe("EACCES");
+          expect(jsAbort.error.code).toBe("EACCES");
+        }
+      }
+    } finally {
+      if (testUnreadable) chmodSync(lockedDir, 0o700);
+      if (prevEnv === undefined) {
+        delete process.env.TRIAD_STD_NATIVE_WALK;
+      } else {
+        process.env.TRIAD_STD_NATIVE_WALK = prevEnv;
+      }
+    }
   });
 
   test("FakeHash and createNodeHash match NIST/RFC vectors, digestFile*, and parity on multi-block input", async () => {
@@ -973,6 +1139,7 @@ import {
   type ProcOutput,
   type Random,
   type WalkEntry,
+  type WalkError,
 } from "@kw4r3n/triad-std";
 import {
   createNodeClock,
@@ -1004,10 +1171,17 @@ export function useStd(caps: NodeStdCaps, js: Js): Promise<Result<ProcOutput, Io
   const str: Result<string, JsonError> = Json.stringify({ kind, ok: parsed.kind === "ok" }, 2);
   caps.log.info(str.kind === "ok" ? str.value : str.error.message);
 
-  const walkRes: Result<WalkEntry[], IoError> = caps.fs.walk("/tmp", { maxDepth: 1 });
+  const walkErrs: WalkError[] = [];
+  const walkRes: Result<WalkEntry[], IoError> = caps.fs.walk("/tmp", {
+    maxDepth: 1,
+    onError(err) {
+      walkErrs.push(err);
+    },
+  });
   const linkRes: Result<string, IoError> = caps.fs.readLink("/tmp/a");
   const digestStr: string = caps.hash.digest("sha256", "ok");
   const gzRes = caps.compress.gzip("ok");
+  void walkErrs;
   void walkRes;
   void linkRes;
   void digestStr;

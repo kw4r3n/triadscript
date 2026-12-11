@@ -36,6 +36,11 @@ export interface WalkEntry {
   readonly linkTarget?: string;
 }
 
+export interface WalkError {
+  readonly path: string;
+  readonly error: IoError;
+}
+
 export interface WalkOptions {
   /** Exact paths or glob patterns (`*` matches within a segment, `**` across segments, `?` one char) to prune before descending. */
   readonly ignore?: readonly string[];
@@ -47,6 +52,8 @@ export interface WalkOptions {
   readonly maxDepth?: number;
   /** Skip unreadable entries/subdirectories instead of aborting the walk (default `true`). */
   readonly skipErrors?: boolean;
+  /** Invoked for each skipped unreadable entry/directory when `skipErrors` is not `false`. */
+  readonly onError?: (err: WalkError) => void;
   /** Sort returned entries lexicographically by `path` (default `false`). */
   readonly sort?: boolean;
 }

@@ -112,6 +112,7 @@ export interface FakeFsOptions {
   readonly files?: Readonly<Record<string, string | Uint8Array>>;
   readonly symlinks?: Readonly<Record<string, string>>;
   readonly metadata?: Readonly<Record<string, FakeFsMeta>>;
+  readonly unreadable?: readonly string[];
   readonly clock?: Clock;
 }
 
@@ -137,6 +138,7 @@ export class FakeFs implements Fs {
   readonly __triadCapability = true as const;
   readonly #root: FakeDirNode;
   readonly #clock: Clock | undefined;
+  readonly #unreadable = new Set<string>();
   #seq = 0;
 
   constructor(opts?: FakeFsOptions) {
@@ -167,6 +169,14 @@ export class FakeFs implements Fs {
     if (opts?.metadata) {
       for (const [path, meta] of Object.entries(opts.metadata)) {
         this.setMetadata(path, meta);
+      }
+    }
+    if (opts?.unreadable) {
+      for (const rawPath of opts.unreadable) {
+        const segs = parsePathSegments(rawPath);
+        if (segs) {
+          this.#unreadable.add(segs.length === 0 ? "/" : `/${segs.join("/")}`);
+        }
       }
     }
   }
@@ -366,11 +376,17 @@ export class FakeFs implements Fs {
       return Result.err({ code: "ENOTDIR", message: `ENOTDIR: not a directory, scandir '${root}'` });
     }
 
+    const rootPath = segs.length === 0 ? "/" : `/${segs.join("/")}`;
+    if (this.#unreadable.has(rootPath)) {
+      return Result.err({ code: "EACCES", message: `EACCES: permission denied, scandir '${rootPath}'` });
+    }
+
     const ignoreFn = compileIgnoreMatcher(opts?.ignore);
     const includeStat = opts?.includeStat === true;
     const readLinks = opts?.readLinks === true;
     const maxDepth = opts?.maxDepth;
-    const rootPath = segs.length === 0 ? "/" : `/${segs.join("/")}`;
+    const skipErrors = opts?.skipErrors !== false;
+    const onError = opts?.onError;
     const out: WalkEntry[] = [];
     const stack: { readonly dir: FakeDirNode; readonly dirPath: string; readonly depth: number }[] = [
       { dir: res.node, dirPath: rootPath, depth: 0 },
@@ -378,6 +394,17 @@ export class FakeFs implements Fs {
 
     while (stack.length > 0) {
       const cur = stack.pop()!;
+      if (this.#unreadable.has(cur.dirPath)) {
+        const err: IoError = {
+          code: "EACCES",
+          message: `EACCES: permission denied, scandir '${cur.dirPath}'`,
+        };
+        if (skipErrors) {
+          onError?.({ path: cur.dirPath, error: err });
+          continue;
+        }
+        return Result.err(err);
+      }
       const names = [...cur.dir.children.keys()].sort();
       const canDescend = maxDepth === undefined || cur.depth < maxDepth;
       const nextDepth = cur.depth + 1;
@@ -385,14 +412,27 @@ export class FakeFs implements Fs {
         const name = names[i]!;
         const child = cur.dir.children.get(name)!;
         const full = cur.dirPath === "/" ? `/${name}` : `${cur.dirPath}/${name}`;
-        if (ignoreFn && ignoreFn(full)) continue;
-        out.push({
-          path: full,
-          name,
-          kind: child.kind,
-          ...(includeStat ? { stat: statOfFakeNode(child) } : {}),
-          ...(readLinks && child.kind === "symlink" ? { linkTarget: child.target } : {}),
-        });
+        if (ignoreFn && ignoreFn(full, name)) continue;
+        if (child.kind !== "dir" && this.#unreadable.has(full)) {
+          const err: IoError = {
+            code: "EACCES",
+            message: `EACCES: permission denied, lstat '${full}'`,
+          };
+          if (skipErrors) {
+            onError?.({ path: full, error: err });
+            continue;
+          }
+          return Result.err(err);
+        }
+        const entry: WalkEntry =
+          includeStat && readLinks && child.kind === "symlink"
+            ? { path: full, name, kind: child.kind, stat: statOfFakeNode(child), linkTarget: child.target }
+            : includeStat
+              ? { path: full, name, kind: child.kind, stat: statOfFakeNode(child) }
+              : readLinks && child.kind === "symlink"
+                ? { path: full, name, kind: child.kind, linkTarget: child.target }
+                : { path: full, name, kind: child.kind };
+        out.push(entry);
         if (canDescend && child.kind === "dir") {
           stack.push({ dir: child, dirPath: full, depth: nextDepth });
         }

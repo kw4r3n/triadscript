@@ -72,6 +72,7 @@ import {
   validateDecompressOptions,
 } from "./codec.ts";
 import { compileIgnoreMatcher, validateWalkOptions } from "./walk.ts";
+import { runNativeWalk } from "./walk-native.ts";
 
 export interface NodeStdCaps {
   readonly fs: Fs;
@@ -242,12 +243,16 @@ export function createNodeFs(jsOrHost: JsInput): Fs {
         return Result.err(toIoError(e));
       }
 
+      const baseDir = root.length > 1 && root.endsWith("/") ? root.slice(0, -1) : root;
+      const nativeRes = runNativeWalk(baseDir, opts);
+      if (nativeRes !== undefined) return nativeRes;
+
       const ignoreFn = compileIgnoreMatcher(opts?.ignore);
       const includeStat = opts?.includeStat === true;
       const readLinks = opts?.readLinks === true;
       const maxDepth = opts?.maxDepth;
       const skipErrors = opts?.skipErrors !== false;
-      const baseDir = root.length > 1 && root.endsWith("/") ? root.slice(0, -1) : root;
+      const onError = opts?.onError;
       const out: WalkEntry[] = [];
       const stack: { readonly dir: string; readonly depth: number }[] = [
         { dir: baseDir, depth: 0 },
@@ -259,8 +264,12 @@ export function createNodeFs(jsOrHost: JsInput): Fs {
         try {
           dirents = readdirSync(cur.dir, { withFileTypes: true });
         } catch (e) {
-          if (skipErrors) continue;
-          return Result.err(toIoError(e));
+          const ioErr = toIoError(e);
+          if (skipErrors) {
+            onError?.({ path: cur.dir, error: ioErr });
+            continue;
+          }
+          return Result.err(ioErr);
         }
 
         const isRootSlash = cur.dir === "/";
@@ -271,7 +280,7 @@ export function createNodeFs(jsOrHost: JsInput): Fs {
           const d = dirents[i]!;
           const name = d.name;
           const full = isRootSlash ? `/${name}` : `${cur.dir}/${name}`;
-          if (ignoreFn && ignoreFn(full)) continue;
+          if (ignoreFn && ignoreFn(full, name)) continue;
 
           let kind: FsEntryKind;
           let entryStat: FileStat | undefined;
@@ -288,8 +297,12 @@ export function createNodeFs(jsOrHost: JsInput): Fs {
                 gid: st.gid,
               };
             } catch (e) {
-              if (skipErrors) continue;
-              return Result.err(toIoError(e));
+              const ioErr = toIoError(e);
+              if (skipErrors) {
+                onError?.({ path: full, error: ioErr });
+                continue;
+              }
+              return Result.err(ioErr);
             }
           } else {
             kind = entryKindOf(d);
@@ -298,8 +311,12 @@ export function createNodeFs(jsOrHost: JsInput): Fs {
               try {
                 kind = entryKindOf(lstatSync(full));
               } catch (e) {
-                if (skipErrors) continue;
-                return Result.err(toIoError(e));
+                const ioErr = toIoError(e);
+                if (skipErrors) {
+                  onError?.({ path: full, error: ioErr });
+                  continue;
+                }
+                return Result.err(ioErr);
               }
             }
           }
@@ -309,17 +326,21 @@ export function createNodeFs(jsOrHost: JsInput): Fs {
             try {
               linkTarget = readlinkSync(full, "utf8");
             } catch (e) {
-              if (!skipErrors) return Result.err(toIoError(e));
+              const ioErr = toIoError(e);
+              if (!skipErrors) return Result.err(ioErr);
+              onError?.({ path: full, error: ioErr });
             }
           }
 
-          out.push({
-            path: full,
-            name,
-            kind,
-            ...(entryStat !== undefined ? { stat: entryStat } : {}),
-            ...(linkTarget !== undefined ? { linkTarget } : {}),
-          });
+          const entry: WalkEntry =
+            entryStat !== undefined && linkTarget !== undefined
+              ? { path: full, name, kind, stat: entryStat, linkTarget }
+              : entryStat !== undefined
+                ? { path: full, name, kind, stat: entryStat }
+                : linkTarget !== undefined
+                  ? { path: full, name, kind, linkTarget }
+                  : { path: full, name, kind };
+          out.push(entry);
 
           if (canDescend && kind === "dir") {
             stack.push({ dir: full, depth: nextDepth });
