@@ -1,7 +1,8 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { randomBytes, randomFillSync } from "node:crypto";
+import { createHash, randomBytes, randomFillSync } from "node:crypto";
 import {
   closeSync,
+  createReadStream,
   existsSync,
   fsyncSync,
   lstatSync,
@@ -9,19 +10,39 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
+  readSync,
   renameSync,
   rmSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { basename, dirname, join } from "node:path";
-import { Result, isTrap, type Js } from "@kw4r3n/triad-core";
+import {
+  deflate,
+  deflateSync,
+  gunzip,
+  gunzipSync,
+  gzip,
+  gzipSync,
+  inflate,
+  inflateSync,
+  type ZlibOptions,
+} from "node:zlib";
+import { Result, isTrap, trap, type Js } from "@kw4r3n/triad-core";
 import type {
   Clock,
+  Compress,
+  CompressOptions,
+  DecompressOptions,
   DirEntry,
+  FileStat,
   Fs,
   FsEntryKind,
+  Hash,
+  HashAlgorithm,
   HttpClient,
   HttpHandler,
   HttpServer,
@@ -34,6 +55,8 @@ import type {
   ProcOutput,
   Random,
   ServeOptions,
+  WalkEntry,
+  WalkOptions,
 } from "./types.ts";
 import {
   assertValidJsHost,
@@ -43,6 +66,12 @@ import {
   type JsInput,
 } from "./shared.ts";
 import { createFetchHttpClient } from "./browser.ts";
+import {
+  toBytesInput,
+  validateCompressOptions,
+  validateDecompressOptions,
+} from "./codec.ts";
+import { compileIgnoreMatcher, validateWalkOptions } from "./walk.ts";
 
 export interface NodeStdCaps {
   readonly fs: Fs;
@@ -52,6 +81,8 @@ export interface NodeStdCaps {
   readonly log: Log;
   readonly http: HttpClient;
   readonly net: Net;
+  readonly hash: Hash;
+  readonly compress: Compress;
 }
 
 const MAX_PROC_OUTPUT_BYTES = 16 * 1024 * 1024;
@@ -164,6 +195,9 @@ export function createNodeFs(jsOrHost: JsInput): Fs {
           kind: entryKindOf(st),
           size: st.size,
           mtimeMs: Number(st.mtimeMs),
+          mode: Number(st.mode) & 0o7777,
+          uid: Number(st.uid),
+          gid: Number(st.gid),
         });
       } catch (e) {
         return Result.err(toIoError(e));
@@ -182,6 +216,121 @@ export function createNodeFs(jsOrHost: JsInput): Fs {
       } catch (e) {
         return Result.err(toIoError(e));
       }
+    },
+    readLink(path) {
+      try {
+        return Result.ok(readlinkSync(path, "utf8"));
+      } catch (e) {
+        return Result.err(toIoError(e));
+      }
+    },
+    walk(root, opts) {
+      const optErr = validateWalkOptions(opts);
+      if (optErr) return Result.err(optErr);
+      if (root.length === 0) {
+        return Result.err({ code: "ENOENT", message: "ENOENT: no such file or directory, ''" });
+      }
+      try {
+        const rootStat = statSync(root);
+        if (!rootStat.isDirectory()) {
+          return Result.err({
+            code: "ENOTDIR",
+            message: `ENOTDIR: not a directory, scandir '${root}'`,
+          });
+        }
+      } catch (e) {
+        return Result.err(toIoError(e));
+      }
+
+      const ignoreFn = compileIgnoreMatcher(opts?.ignore);
+      const includeStat = opts?.includeStat === true;
+      const readLinks = opts?.readLinks === true;
+      const maxDepth = opts?.maxDepth;
+      const skipErrors = opts?.skipErrors !== false;
+      const baseDir = root.length > 1 && root.endsWith("/") ? root.slice(0, -1) : root;
+      const out: WalkEntry[] = [];
+      const stack: { readonly dir: string; readonly depth: number }[] = [
+        { dir: baseDir, depth: 0 },
+      ];
+
+      while (stack.length > 0) {
+        const cur = stack.pop()!;
+        let dirents;
+        try {
+          dirents = readdirSync(cur.dir, { withFileTypes: true });
+        } catch (e) {
+          if (skipErrors) continue;
+          return Result.err(toIoError(e));
+        }
+
+        const isRootSlash = cur.dir === "/";
+        const canDescend = maxDepth === undefined || cur.depth < maxDepth;
+        const nextDepth = cur.depth + 1;
+
+        for (let i = 0; i < dirents.length; i += 1) {
+          const d = dirents[i]!;
+          const name = d.name;
+          const full = isRootSlash ? `/${name}` : `${cur.dir}/${name}`;
+          if (ignoreFn && ignoreFn(full)) continue;
+
+          let kind: FsEntryKind;
+          let entryStat: FileStat | undefined;
+          if (includeStat) {
+            try {
+              const st = lstatSync(full);
+              kind = entryKindOf(st);
+              entryStat = {
+                kind,
+                size: BigInt(st.size),
+                mtimeMs: st.mtimeMs,
+                mode: st.mode & 0o7777,
+                uid: st.uid,
+                gid: st.gid,
+              };
+            } catch (e) {
+              if (skipErrors) continue;
+              return Result.err(toIoError(e));
+            }
+          } else {
+            kind = entryKindOf(d);
+            if (kind === "other" && !d.isSymbolicLink() && !d.isDirectory() && !d.isFile()) {
+              // Fallback when filesystem does not populate dirent d_type (DT_UNKNOWN)
+              try {
+                kind = entryKindOf(lstatSync(full));
+              } catch (e) {
+                if (skipErrors) continue;
+                return Result.err(toIoError(e));
+              }
+            }
+          }
+
+          let linkTarget: string | undefined;
+          if (readLinks && kind === "symlink") {
+            try {
+              linkTarget = readlinkSync(full, "utf8");
+            } catch (e) {
+              if (!skipErrors) return Result.err(toIoError(e));
+            }
+          }
+
+          out.push({
+            path: full,
+            name,
+            kind,
+            ...(entryStat !== undefined ? { stat: entryStat } : {}),
+            ...(linkTarget !== undefined ? { linkTarget } : {}),
+          });
+
+          if (canDescend && kind === "dir") {
+            stack.push({ dir: full, depth: nextDepth });
+          }
+        }
+      }
+
+      if (opts?.sort === true) {
+        out.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+      }
+      return Result.ok(out);
     },
     mkdir(path, opts) {
       try {
@@ -606,6 +755,202 @@ export function createNodeNet(jsOrHost: JsInput): Net {
   };
 }
 
+function assertHashAlgo(algo: HashAlgorithm, label: string): void {
+  if (algo !== "sha256" && algo !== "md5") {
+    trap("T003", `${label}: unsupported hash algorithm '${String(algo)}'`);
+  }
+}
+
+export function createNodeHash(jsOrHost: JsInput): Hash {
+  extractJs(jsOrHost, "createNodeHash");
+  return {
+    __triadCapability: true,
+    digest(algo, data) {
+      assertHashAlgo(algo, "Hash.digest");
+      return createHash(algo).update(toBytesInput(data)).digest("hex");
+    },
+    digestBytes(algo, data) {
+      assertHashAlgo(algo, "Hash.digestBytes");
+      return new Uint8Array(createHash(algo).update(toBytesInput(data)).digest());
+    },
+    digestFile(algo, path) {
+      assertHashAlgo(algo, "Hash.digestFile");
+      if (path.length === 0) {
+        return Result.err({ code: "ENOENT", message: "ENOENT: no such file or directory, open ''" });
+      }
+      let fd: number | undefined;
+      try {
+        fd = openSync(path, "r");
+        const h = createHash(algo);
+        const buf = Buffer.allocUnsafe(65536);
+        while (true) {
+          const n = readSync(fd, buf, 0, buf.length, null);
+          if (n === 0) break;
+          h.update(n === buf.length ? buf : buf.subarray(0, n));
+        }
+        return Result.ok(h.digest("hex"));
+      } catch (e) {
+        return Result.err(toIoError(e));
+      } finally {
+        if (fd !== undefined) {
+          try {
+            closeSync(fd);
+          } catch {
+            // ignore close error
+          }
+        }
+      }
+    },
+    digestFileAsync(algo, path) {
+      assertHashAlgo(algo, "Hash.digestFileAsync");
+      if (path.length === 0) {
+        return Promise.resolve(
+          Result.err({ code: "ENOENT", message: "ENOENT: no such file or directory, open ''" }),
+        );
+      }
+      return new Promise<Result<string, IoError>>((resolve) => {
+        const h = createHash(algo);
+        const stream = createReadStream(path, { highWaterMark: 65536 });
+        let settled = false;
+        stream.on("data", (chunk: string | Buffer) => {
+          h.update(chunk);
+        });
+        stream.once("end", () => {
+          if (settled) return;
+          settled = true;
+          resolve(Result.ok(h.digest("hex")));
+        });
+        stream.once("error", (e) => {
+          if (settled) return;
+          settled = true;
+          resolve(Result.err(toIoError(e)));
+        });
+      });
+    },
+  };
+}
+
+function toZlibError(e: unknown): IoError {
+  if (
+    typeof e === "object" &&
+    e !== null &&
+    (e as { readonly code?: unknown }).code === "ERR_BUFFER_TOO_LARGE"
+  ) {
+    return { code: "EFBIG", message: (e as Error).message };
+  }
+  return toIoError(e);
+}
+
+type ZlibSyncFn = (buf: Buffer | Uint8Array, opts: ZlibOptions) => Buffer;
+type ZlibAsyncFn = (
+  buf: Buffer | Uint8Array,
+  opts: ZlibOptions,
+  cb: (err: Error | null, res: Buffer) => void,
+) => void;
+
+function toOwnedUint8Array(buf: Buffer): Uint8Array<ArrayBuffer> {
+  if (
+    buf.buffer instanceof ArrayBuffer &&
+    buf.byteOffset === 0 &&
+    buf.byteLength === buf.buffer.byteLength
+  ) {
+    return new Uint8Array(buf.buffer);
+  }
+  return new Uint8Array(buf);
+}
+
+function runZlibSync(
+  fn: ZlibSyncFn,
+  input: Uint8Array,
+  opts: ZlibOptions,
+): Result<Uint8Array<ArrayBuffer>, IoError> {
+  try {
+    return Result.ok(toOwnedUint8Array(fn(input, opts)));
+  } catch (e) {
+    return Result.err(toZlibError(e));
+  }
+}
+
+function runZlibAsync(
+  fn: ZlibAsyncFn,
+  input: Uint8Array,
+  opts: ZlibOptions,
+): Promise<Result<Uint8Array<ArrayBuffer>, IoError>> {
+  return new Promise((resolve) => {
+    try {
+      fn(input, opts, (err, buf) => {
+        if (err) {
+          resolve(Result.err(toZlibError(err)));
+        } else {
+          resolve(Result.ok(toOwnedUint8Array(buf)));
+        }
+      });
+    } catch (e) {
+      resolve(Result.err(toZlibError(e)));
+    }
+  });
+}
+
+function toZlibCompressOpts(opts: CompressOptions | undefined): ZlibOptions {
+  return opts?.level !== undefined ? { level: opts.level } : {};
+}
+
+function toZlibDecompressOpts(opts: DecompressOptions | undefined): ZlibOptions {
+  return opts?.maxOutputBytes !== undefined ? { maxOutputLength: opts.maxOutputBytes } : {};
+}
+
+export function createNodeCompress(jsOrHost: JsInput): Compress {
+  extractJs(jsOrHost, "createNodeCompress");
+  const runCmpSync = (
+    fn: ZlibSyncFn,
+    data: Uint8Array | string,
+    opts?: CompressOptions,
+  ): Result<Uint8Array<ArrayBuffer>, IoError> => {
+    const err = validateCompressOptions(opts);
+    return err ? Result.err(err) : runZlibSync(fn, toBytesInput(data), toZlibCompressOpts(opts));
+  };
+  const runCmpAsync = (
+    fn: ZlibAsyncFn,
+    data: Uint8Array | string,
+    opts?: CompressOptions,
+  ): Promise<Result<Uint8Array<ArrayBuffer>, IoError>> => {
+    const err = validateCompressOptions(opts);
+    return err
+      ? Promise.resolve(Result.err(err))
+      : runZlibAsync(fn, toBytesInput(data), toZlibCompressOpts(opts));
+  };
+  const runDecSync = (
+    fn: ZlibSyncFn,
+    data: Uint8Array,
+    opts?: DecompressOptions,
+  ): Result<Uint8Array<ArrayBuffer>, IoError> => {
+    const err = validateDecompressOptions(opts);
+    return err ? Result.err(err) : runZlibSync(fn, data, toZlibDecompressOpts(opts));
+  };
+  const runDecAsync = (
+    fn: ZlibAsyncFn,
+    data: Uint8Array,
+    opts?: DecompressOptions,
+  ): Promise<Result<Uint8Array<ArrayBuffer>, IoError>> => {
+    const err = validateDecompressOptions(opts);
+    return err
+      ? Promise.resolve(Result.err(err))
+      : runZlibAsync(fn, data, toZlibDecompressOpts(opts));
+  };
+
+  return {
+    __triadCapability: true,
+    gzip: (data, opts) => runCmpSync(gzipSync, data, opts),
+    gunzip: (data, opts) => runDecSync(gunzipSync, data, opts),
+    gzipAsync: (data, opts) => runCmpAsync(gzip, data, opts),
+    gunzipAsync: (data, opts) => runDecAsync(gunzip, data, opts),
+    deflate: (data, opts) => runCmpSync(deflateSync, data, opts),
+    inflate: (data, opts) => runDecSync(inflateSync, data, opts),
+    deflateAsync: (data, opts) => runCmpAsync(deflate, data, opts),
+    inflateAsync: (data, opts) => runDecAsync(inflate, data, opts),
+  };
+}
+
 export function createNodeStd(host: {
   readonly js: Js;
   readonly args?: readonly string[];
@@ -620,5 +965,7 @@ export function createNodeStd(host: {
     log: createNodeLog(js),
     http: net,
     net,
+    hash: createNodeHash(js),
+    compress: createNodeCompress(js),
   };
 }

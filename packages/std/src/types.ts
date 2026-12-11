@@ -23,6 +23,32 @@ export interface FileStat {
   readonly kind: FsEntryKind;
   readonly size: bigint;
   readonly mtimeMs: number;
+  readonly mode?: number;
+  readonly uid?: number;
+  readonly gid?: number;
+}
+
+export interface WalkEntry {
+  readonly path: string;
+  readonly name: string;
+  readonly kind: FsEntryKind;
+  readonly stat?: FileStat;
+  readonly linkTarget?: string;
+}
+
+export interface WalkOptions {
+  /** Exact paths or glob patterns (`*` matches within a segment, `**` across segments, `?` one char) to prune before descending. */
+  readonly ignore?: readonly string[];
+  /** Populate `stat` (`lstat`) for every entry (default `false`; dirent-only walk avoids per-file `lstat`). */
+  readonly includeStat?: boolean;
+  /** Populate `linkTarget` (`readlink`) for symlink entries (default `false`). */
+  readonly readLinks?: boolean;
+  /** Maximum directory depth (`0` = direct children of `root` only; omitted = unlimited). */
+  readonly maxDepth?: number;
+  /** Skip unreadable entries/subdirectories instead of aborting the walk (default `true`). */
+  readonly skipErrors?: boolean;
+  /** Sort returned entries lexicographically by `path` (default `false`). */
+  readonly sort?: boolean;
 }
 
 /** `[managed]` File-system capability (replaces ambient `node:fs`); all fallible calls return `Result<T, IoError>`. Use `FakeFs` in tests. */
@@ -36,9 +62,58 @@ export interface Fs extends Capability {
   exists(path: string): boolean;
   stat(path: string): Result<FileStat, IoError>;
   readDir(path: string): Result<DirEntry[], IoError>;
+  readLink(path: string): Result<string, IoError>;
+  walk(root: string, opts?: WalkOptions): Result<WalkEntry[], IoError>;
   mkdir(path: string, opts?: { readonly recursive?: boolean }): Result<void, IoError>;
   remove(path: string, opts?: { readonly recursive?: boolean }): Result<void, IoError>;
   rename(from: string, to: string): Result<void, IoError>;
+}
+
+export type HashAlgorithm = "sha256" | "md5";
+
+/** `[managed]` Cryptographic hash capability (`sha256` / `md5`) backed by native OpenSSL in Node; replaces ambient `node:crypto` (`E5001`). */
+export interface Hash extends Capability {
+  digest(algo: HashAlgorithm, data: Uint8Array | string): string;
+  digestBytes(algo: HashAlgorithm, data: Uint8Array | string): Uint8Array<ArrayBuffer>;
+  digestFile(algo: HashAlgorithm, path: string): Result<string, IoError>;
+  digestFileAsync(algo: HashAlgorithm, path: string): Promise<Result<string, IoError>>;
+}
+
+export interface CompressOptions {
+  /** zlib compression level `0..9` (default `6`). */
+  readonly level?: number;
+}
+
+export interface DecompressOptions {
+  /** Upper bound on decompressed byte length (returns `EFBIG` error if exceeded). */
+  readonly maxOutputBytes?: number;
+}
+
+/** `[managed]` Gzip / raw Deflate capability backed by native zlib / libuv in Node; replaces ambient `node:zlib` (`E5001`). */
+export interface Compress extends Capability {
+  gzip(data: Uint8Array | string, opts?: CompressOptions): Result<Uint8Array<ArrayBuffer>, IoError>;
+  gunzip(data: Uint8Array, opts?: DecompressOptions): Result<Uint8Array<ArrayBuffer>, IoError>;
+  gzipAsync(
+    data: Uint8Array | string,
+    opts?: CompressOptions,
+  ): Promise<Result<Uint8Array<ArrayBuffer>, IoError>>;
+  gunzipAsync(
+    data: Uint8Array,
+    opts?: DecompressOptions,
+  ): Promise<Result<Uint8Array<ArrayBuffer>, IoError>>;
+  deflate(
+    data: Uint8Array | string,
+    opts?: CompressOptions,
+  ): Result<Uint8Array<ArrayBuffer>, IoError>;
+  inflate(data: Uint8Array, opts?: DecompressOptions): Result<Uint8Array<ArrayBuffer>, IoError>;
+  deflateAsync(
+    data: Uint8Array | string,
+    opts?: CompressOptions,
+  ): Promise<Result<Uint8Array<ArrayBuffer>, IoError>>;
+  inflateAsync(
+    data: Uint8Array,
+    opts?: DecompressOptions,
+  ): Promise<Result<Uint8Array<ArrayBuffer>, IoError>>;
 }
 
 export interface ProcOptions {

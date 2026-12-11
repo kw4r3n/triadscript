@@ -1,9 +1,14 @@
-import { Result, isTrap } from "@kw4r3n/triad-core";
+import { Result, isTrap, trap } from "@kw4r3n/triad-core";
 import type {
   Clock,
+  Compress,
+  CompressOptions,
+  DecompressOptions,
   DirEntry,
   FileStat,
   Fs,
+  Hash,
+  HashAlgorithm,
   HttpBody,
   HttpClient,
   HttpHandler,
@@ -22,24 +27,56 @@ import type {
   ProcOutput,
   Random,
   ServeOptions,
+  WalkEntry,
+  WalkOptions,
 } from "./types.ts";
+import {
+  bytesToHex,
+  deflateStored,
+  digestPureBytes,
+  gunzipStored,
+  gzipStored,
+  inflateStored,
+} from "./codec.ts";
 import { normalizeHttpHeaders, normalizeHttpRequest } from "./shared.ts";
 import { Url } from "./url.ts";
 import { decodeUtf8, encodeUtf8 } from "./utf8.ts";
+import { compileIgnoreMatcher, validateWalkOptions } from "./walk.ts";
+
+export interface FakeFsMeta {
+  readonly mode?: number;
+  readonly uid?: number;
+  readonly gid?: number;
+}
 
 interface FakeFileNode {
   readonly kind: "file";
   data: Uint8Array;
   mtimeMs: number;
+  mode?: number;
+  uid?: number;
+  gid?: number;
 }
 
 interface FakeDirNode {
   readonly kind: "dir";
   readonly children: Map<string, FakeNode>;
   mtimeMs: number;
+  mode?: number;
+  uid?: number;
+  gid?: number;
 }
 
-type FakeNode = FakeFileNode | FakeDirNode;
+interface FakeSymlinkNode {
+  readonly kind: "symlink";
+  target: string;
+  mtimeMs: number;
+  mode?: number;
+  uid?: number;
+  gid?: number;
+}
+
+type FakeNode = FakeFileNode | FakeDirNode | FakeSymlinkNode;
 
 function parsePathSegments(rawPath: string): string[] | undefined {
   if (rawPath.length === 0) return undefined;
@@ -73,7 +110,26 @@ function isStrictPrefix(prefix: readonly string[], full: readonly string[]): boo
 
 export interface FakeFsOptions {
   readonly files?: Readonly<Record<string, string | Uint8Array>>;
+  readonly symlinks?: Readonly<Record<string, string>>;
+  readonly metadata?: Readonly<Record<string, FakeFsMeta>>;
   readonly clock?: Clock;
+}
+
+function statOfFakeNode(node: FakeNode): FileStat {
+  const size =
+    node.kind === "file"
+      ? BigInt(node.data.byteLength)
+      : node.kind === "symlink"
+        ? BigInt(node.target.length)
+        : 0n;
+  return {
+    kind: node.kind,
+    size,
+    mtimeMs: node.mtimeMs,
+    ...(node.mode !== undefined ? { mode: node.mode } : {}),
+    ...(node.uid !== undefined ? { uid: node.uid } : {}),
+    ...(node.gid !== undefined ? { gid: node.gid } : {}),
+  };
 }
 
 /** `[managed]` In-memory deterministic `Fs` test double for `test(...)`. */
@@ -86,19 +142,31 @@ export class FakeFs implements Fs {
   constructor(opts?: FakeFsOptions) {
     this.#clock = opts?.clock;
     this.#root = { kind: "dir", children: new Map(), mtimeMs: this.#nextMtime() };
+    const ensureParents = (path: string): void => {
+      const segs = parsePathSegments(path);
+      if (segs && segs.length > 1) {
+        this.mkdir(`/${segs.slice(0, -1).join("/")}`, { recursive: true });
+      }
+    };
     if (opts?.files) {
       for (const [path, content] of Object.entries(opts.files)) {
-        const segs = parsePathSegments(path);
-        if (!segs || segs.length === 0) continue;
-        const parentPath = `/${segs.slice(0, -1).join("/")}`;
-        if (segs.length > 1) {
-          this.mkdir(parentPath, { recursive: true });
-        }
+        ensureParents(path);
         if (typeof content === "string") {
           this.writeText(path, content);
         } else {
           this.writeBytes(path, content);
         }
+      }
+    }
+    if (opts?.symlinks) {
+      for (const [path, target] of Object.entries(opts.symlinks)) {
+        ensureParents(path);
+        this.symlink(path, target);
+      }
+    }
+    if (opts?.metadata) {
+      for (const [path, meta] of Object.entries(opts.metadata)) {
+        this.setMetadata(path, meta);
       }
     }
   }
@@ -167,8 +235,12 @@ export class FakeFs implements Fs {
     const now = this.#nextMtime();
     const copy = new Uint8Array(bytes);
     if (existing) {
-      existing.data = copy;
-      existing.mtimeMs = now;
+      if (existing.kind === "file") {
+        existing.data = copy;
+        existing.mtimeMs = now;
+      } else {
+        parentRes.parent.children.set(parentRes.name, { kind: "file", data: copy, mtimeMs: now });
+      }
     } else {
       parentRes.parent.children.set(parentRes.name, { kind: "file", data: copy, mtimeMs: now });
     }
@@ -197,10 +269,16 @@ export class FakeFs implements Fs {
     }
     const res = this.#resolveNode(path, segs);
     if (!res.ok) return Result.err(res.error);
-    if (res.node.kind !== "file") {
+    if (res.node.kind === "dir") {
       return Result.err({
         code: "EISDIR",
         message: `EISDIR: illegal operation on a directory, '${path}'`,
+      });
+    }
+    if (res.node.kind !== "file") {
+      return Result.err({
+        code: "EINVAL",
+        message: `EINVAL: cannot read non-regular entry directly in FakeFs, '${path}'`,
       });
     }
     return Result.ok(new Uint8Array(res.node.data));
@@ -227,18 +305,104 @@ export class FakeFs implements Fs {
     }
     const res = this.#resolveNode(path, segs);
     if (!res.ok) return Result.err(res.error);
-    if (res.node.kind === "file") {
-      return Result.ok({
-        kind: "file",
-        size: BigInt(res.node.data.byteLength),
-        mtimeMs: res.node.mtimeMs,
-      });
+    return Result.ok(statOfFakeNode(res.node));
+  }
+
+  symlink(path: string, target: string): Result<void, IoError> {
+    const segs = parsePathSegments(path);
+    if (!segs) {
+      return Result.err({ code: "ENOENT", message: "ENOENT: no such file or directory, ''" });
     }
-    return Result.ok({
-      kind: "dir",
-      size: 0n,
-      mtimeMs: res.node.mtimeMs,
-    });
+    if (segs.length === 0) {
+      return Result.err({ code: "EEXIST", message: `EEXIST: file already exists, symlink '${path}'` });
+    }
+    const parentRes = this.#resolveParent(path, segs);
+    if (!parentRes.ok) return Result.err(parentRes.error);
+    if (parentRes.parent.children.has(parentRes.name)) {
+      return Result.err({ code: "EEXIST", message: `EEXIST: file already exists, symlink '${path}'` });
+    }
+    const now = this.#nextMtime();
+    parentRes.parent.children.set(parentRes.name, { kind: "symlink", target, mtimeMs: now });
+    parentRes.parent.mtimeMs = now;
+    return Result.ok(undefined);
+  }
+
+  setMetadata(path: string, meta: FakeFsMeta): Result<void, IoError> {
+    const segs = parsePathSegments(path);
+    if (!segs) {
+      return Result.err({ code: "ENOENT", message: "ENOENT: no such file or directory, ''" });
+    }
+    const res = this.#resolveNode(path, segs);
+    if (!res.ok) return Result.err(res.error);
+    if (meta.mode !== undefined) res.node.mode = meta.mode & 0o7777;
+    if (meta.uid !== undefined) res.node.uid = meta.uid;
+    if (meta.gid !== undefined) res.node.gid = meta.gid;
+    return Result.ok(undefined);
+  }
+
+  readLink(path: string): Result<string, IoError> {
+    const segs = parsePathSegments(path);
+    if (!segs) {
+      return Result.err({ code: "ENOENT", message: "ENOENT: no such file or directory, ''" });
+    }
+    const res = this.#resolveNode(path, segs);
+    if (!res.ok) return Result.err(res.error);
+    if (res.node.kind !== "symlink") {
+      return Result.err({ code: "EINVAL", message: `EINVAL: invalid argument, readlink '${path}'` });
+    }
+    return Result.ok(res.node.target);
+  }
+
+  walk(root: string, opts?: WalkOptions): Result<WalkEntry[], IoError> {
+    const optErr = validateWalkOptions(opts);
+    if (optErr) return Result.err(optErr);
+    const segs = parsePathSegments(root);
+    if (!segs) {
+      return Result.err({ code: "ENOENT", message: "ENOENT: no such file or directory, ''" });
+    }
+    const res = this.#resolveNode(root, segs);
+    if (!res.ok) return Result.err(res.error);
+    if (res.node.kind !== "dir") {
+      return Result.err({ code: "ENOTDIR", message: `ENOTDIR: not a directory, scandir '${root}'` });
+    }
+
+    const ignoreFn = compileIgnoreMatcher(opts?.ignore);
+    const includeStat = opts?.includeStat === true;
+    const readLinks = opts?.readLinks === true;
+    const maxDepth = opts?.maxDepth;
+    const rootPath = segs.length === 0 ? "/" : `/${segs.join("/")}`;
+    const out: WalkEntry[] = [];
+    const stack: { readonly dir: FakeDirNode; readonly dirPath: string; readonly depth: number }[] = [
+      { dir: res.node, dirPath: rootPath, depth: 0 },
+    ];
+
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      const names = [...cur.dir.children.keys()].sort();
+      const canDescend = maxDepth === undefined || cur.depth < maxDepth;
+      const nextDepth = cur.depth + 1;
+      for (let i = 0; i < names.length; i += 1) {
+        const name = names[i]!;
+        const child = cur.dir.children.get(name)!;
+        const full = cur.dirPath === "/" ? `/${name}` : `${cur.dirPath}/${name}`;
+        if (ignoreFn && ignoreFn(full)) continue;
+        out.push({
+          path: full,
+          name,
+          kind: child.kind,
+          ...(includeStat ? { stat: statOfFakeNode(child) } : {}),
+          ...(readLinks && child.kind === "symlink" ? { linkTarget: child.target } : {}),
+        });
+        if (canDescend && child.kind === "dir") {
+          stack.push({ dir: child, dirPath: full, depth: nextDepth });
+        }
+      }
+    }
+
+    if (opts?.sort === true) {
+      out.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    }
+    return Result.ok(out);
   }
 
   readDir(path: string): Result<DirEntry[], IoError> {
@@ -381,13 +545,13 @@ export class FakeFs implements Fs {
     if (!dstParent.ok) return Result.err(dstParent.error);
     const dstNode = dstParent.parent.children.get(dstParent.name);
     if (dstNode) {
-      if (srcNode.kind === "file" && dstNode.kind === "dir") {
+      if (srcNode.kind !== "dir" && dstNode.kind === "dir") {
         return Result.err({
           code: "EISDIR",
           message: `EISDIR: illegal operation on a directory, '${to}'`,
         });
       }
-      if (srcNode.kind === "dir" && dstNode.kind === "file") {
+      if (srcNode.kind === "dir" && dstNode.kind !== "dir") {
         return Result.err({ code: "ENOTDIR", message: `ENOTDIR: not a directory, '${to}'` });
       }
       if (srcNode.kind === "dir" && dstNode.kind === "dir" && dstNode.children.size > 0) {
@@ -902,6 +1066,116 @@ export class FakeNet implements Net, HttpClient {
   }
 }
 
+function assertFakeHashAlgo(algo: HashAlgorithm, label: string): void {
+  if (algo !== "sha256" && algo !== "md5") {
+    trap("T003", `${label}: unsupported hash algorithm '${String(algo)}'`);
+  }
+}
+
+/** `[managed]` Deterministic SHA-256 / MD5 test double implementing `Hash` (wired to optional `Fs` for `digestFile*`). */
+export class FakeHash implements Hash {
+  readonly __triadCapability = true as const;
+  readonly #fs: Fs | undefined;
+
+  constructor(fs?: Fs) {
+    this.#fs = fs;
+  }
+
+  digest(algo: HashAlgorithm, data: Uint8Array | string): string {
+    assertFakeHashAlgo(algo, "FakeHash.digest");
+    return bytesToHex(digestPureBytes(algo, data));
+  }
+
+  digestBytes(algo: HashAlgorithm, data: Uint8Array | string): Uint8Array<ArrayBuffer> {
+    assertFakeHashAlgo(algo, "FakeHash.digestBytes");
+    return digestPureBytes(algo, data);
+  }
+
+  digestFile(algo: HashAlgorithm, path: string): Result<string, IoError> {
+    assertFakeHashAlgo(algo, "FakeHash.digestFile");
+    if (!this.#fs) {
+      return Result.err({
+        code: "ENOSYS",
+        message: "FakeHash.digestFile requires an Fs instance passed to new FakeHash(fs)",
+      });
+    }
+    const bytes = this.#fs.readBytes(path);
+    if (bytes.kind === "err") return bytes;
+    return Result.ok(bytesToHex(digestPureBytes(algo, bytes.value)));
+  }
+
+  digestFileAsync(algo: HashAlgorithm, path: string): Promise<Result<string, IoError>> {
+    return Promise.resolve(this.digestFile(algo, path));
+  }
+}
+
+export interface FakeCompressOptions {
+  readonly onGzip?: (data: Uint8Array, opts?: CompressOptions) => Result<Uint8Array<ArrayBuffer>, IoError>;
+  readonly onGunzip?: (data: Uint8Array, opts?: DecompressOptions) => Result<Uint8Array<ArrayBuffer>, IoError>;
+}
+
+/** `[managed]` Deterministic RFC 1951/1952 stored-block test double implementing `Compress` (compatible with Node `zlib`). */
+export class FakeCompress implements Compress {
+  readonly __triadCapability = true as const;
+  readonly #opts: FakeCompressOptions | undefined;
+
+  constructor(opts?: FakeCompressOptions) {
+    this.#opts = opts;
+  }
+
+  gzip(data: Uint8Array | string, opts?: CompressOptions): Result<Uint8Array<ArrayBuffer>, IoError> {
+    if (this.#opts?.onGzip) {
+      const bytes = typeof data === "string" ? encodeUtf8(data) : data;
+      return this.#opts.onGzip(bytes, opts);
+    }
+    return gzipStored(data, opts);
+  }
+
+  gunzip(data: Uint8Array, opts?: DecompressOptions): Result<Uint8Array<ArrayBuffer>, IoError> {
+    if (this.#opts?.onGunzip) return this.#opts.onGunzip(data, opts);
+    return gunzipStored(data, opts);
+  }
+
+  gzipAsync(
+    data: Uint8Array | string,
+    opts?: CompressOptions,
+  ): Promise<Result<Uint8Array<ArrayBuffer>, IoError>> {
+    return Promise.resolve(this.gzip(data, opts));
+  }
+
+  gunzipAsync(
+    data: Uint8Array,
+    opts?: DecompressOptions,
+  ): Promise<Result<Uint8Array<ArrayBuffer>, IoError>> {
+    return Promise.resolve(this.gunzip(data, opts));
+  }
+
+  deflate(
+    data: Uint8Array | string,
+    opts?: CompressOptions,
+  ): Result<Uint8Array<ArrayBuffer>, IoError> {
+    return deflateStored(data, opts);
+  }
+
+  inflate(data: Uint8Array, opts?: DecompressOptions): Result<Uint8Array<ArrayBuffer>, IoError> {
+    return inflateStored(data, opts);
+  }
+
+  deflateAsync(
+    data: Uint8Array | string,
+    opts?: CompressOptions,
+  ): Promise<Result<Uint8Array<ArrayBuffer>, IoError>> {
+    return Promise.resolve(this.deflate(data, opts));
+  }
+
+  inflateAsync(
+    data: Uint8Array,
+    opts?: DecompressOptions,
+  ): Promise<Result<Uint8Array<ArrayBuffer>, IoError>> {
+    return Promise.resolve(this.inflate(data, opts));
+  }
+}
+
 export interface FakeStdCaps {
   readonly fs: FakeFs;
   readonly proc: FakeProc;
@@ -910,17 +1184,20 @@ export interface FakeStdCaps {
   readonly log: MemoryLog;
   readonly http: HttpClient;
   readonly net: FakeNet;
+  readonly hash: FakeHash;
+  readonly compress: FakeCompress;
 }
 
 export interface FakeStdOptions {
   readonly fs?: FakeFsOptions;
   readonly proc?: FakeProcOptions;
   readonly net?: FakeNetOptions;
+  readonly compress?: FakeCompressOptions;
   readonly startMs?: number;
   readonly seed?: number;
 }
 
-/** `[managed]` Builds a full set of fake std capabilities (`fs`, `proc`, `clock`, `random`, `log`, `http`, `net`) for tests. */
+/** `[managed]` Builds a full set of fake std capabilities (`fs`, `proc`, `clock`, `random`, `log`, `http`, `net`, `hash`, `compress`) for tests. */
 export function createFakeStd(opts?: FakeStdOptions): FakeStdCaps {
   const clock = new FakeClock(opts?.startMs);
   const fs = new FakeFs(opts?.fs ? { clock, ...opts.fs } : { clock });
@@ -928,5 +1205,7 @@ export function createFakeStd(opts?: FakeStdOptions): FakeStdCaps {
   const random = new SeededRandom(opts?.seed);
   const log = new MemoryLog();
   const net = new FakeNet(opts?.net);
-  return { fs, proc, clock, random, log, http: net, net };
+  const hash = new FakeHash(fs);
+  const compress = new FakeCompress(opts?.compress);
+  return { fs, proc, clock, random, log, http: net, net, hash, compress };
 }

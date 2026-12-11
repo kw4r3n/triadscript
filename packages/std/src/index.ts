@@ -1,9 +1,14 @@
 export type {
   Clock,
+  Compress,
+  CompressOptions,
+  DecompressOptions,
   DirEntry,
   FileStat,
   Fs,
   FsEntryKind,
+  Hash,
+  HashAlgorithm,
   HttpBody,
   HttpClient,
   HttpHandler,
@@ -25,6 +30,8 @@ export type {
   ServeOptions,
   UrlError,
   UrlParts,
+  WalkEntry,
+  WalkOptions,
 } from "./types.ts";
 export { Json } from "./json.ts";
 export { assertValidJs, assertValidJsHost, errorToIoError } from "./shared.ts";
@@ -32,13 +39,17 @@ export { Url } from "./url.ts";
 export { Utf8 } from "./utf8.ts";
 export {
   FakeClock,
+  FakeCompress,
   FakeFs,
+  FakeHash,
   FakeNet,
   FakeProc,
   MemoryLog,
   SeededRandom,
   createFakeStd,
+  type FakeCompressOptions,
   type FakeFetchHandler,
+  type FakeFsMeta,
   type FakeFsOptions,
   type FakeHttpCall,
   type FakeNetOptions,

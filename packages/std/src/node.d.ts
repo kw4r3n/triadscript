@@ -1,5 +1,5 @@
 import type { Js } from "@kw4r3n/triad-core";
-import type { Clock, Fs, HttpClient, Log, Net, Proc, Random } from "./types.ts";
+import type { Clock, Compress, Fs, Hash, HttpClient, Log, Net, Proc, Random } from "./types.ts";
 
 export type NodeJsInput = Js | { readonly js: Js };
 
@@ -12,6 +12,8 @@ export interface NodeStdCaps {
   readonly log: Log;
   readonly http: HttpClient;
   readonly net: Net;
+  readonly hash: Hash;
+  readonly compress: Compress;
 }
 
 /** `[managed]` Node-backed `Fs`; requires the host `Js` capability (or `HostCaps`). */
@@ -28,6 +30,10 @@ export declare function createNodeLog(jsOrHost: NodeJsInput): Log;
 export declare function createNodeHttpClient(jsOrHost: NodeJsInput): HttpClient;
 /** `[managed]` Node-backed `Net` (client + server); requires the host `Js` capability (or `HostCaps`). */
 export declare function createNodeNet(jsOrHost: NodeJsInput): Net;
+/** `[managed]` Node-backed `Hash`; requires the host `Js` capability (or `HostCaps`). */
+export declare function createNodeHash(jsOrHost: NodeJsInput): Hash;
+/** `[managed]` Node-backed `Compress`; requires the host `Js` capability (or `HostCaps`). */
+export declare function createNodeCompress(jsOrHost: NodeJsInput): Compress;
 /** `[managed]` Creates all Node std capabilities from `HostCaps` (`main(host)`): `createNodeStd(host)`. */
 export declare function createNodeStd(host: {
   readonly js: Js;

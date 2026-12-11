@@ -7,7 +7,9 @@ import { Trap, type Capability, type Js } from "@kw4r3n/triad-core";
 import { createHostJs } from "@kw4r3n/triad-core/internal";
 import {
   FakeClock,
+  FakeCompress,
   FakeFs,
+  FakeHash,
   FakeProc,
   Json,
   MemoryLog,
@@ -15,14 +17,18 @@ import {
   Utf8,
   createFakeStd,
   type Clock,
+  type Compress,
   type Fs,
+  type Hash,
   type Log,
   type Proc,
   type Random,
 } from "@kw4r3n/triad-std";
 import {
   createNodeClock,
+  createNodeCompress,
   createNodeFs,
+  createNodeHash,
   createNodeLog,
   createNodeProc,
   createNodeRandom,
@@ -442,9 +448,244 @@ describe("@kw4r3n/triad-std/node real adapters", () => {
       expectTrapT003(() => createNodeClock(fakeJs));
       expectTrapT003(() => createNodeRandom(fakeJs));
       expectTrapT003(() => createNodeLog(fakeJs));
+      expectTrapT003(() => createNodeHash(fakeJs));
+      expectTrapT003(() => createNodeCompress(fakeJs));
       expectTrapT003(() => createNodeStd({ js: fakeJs }));
     }
     expectTrapT003(() => createNodeStd(null as unknown as { readonly js: Js }));
+  });
+
+  test("FakeFs supports readLink, metadata (mode/uid/gid), and walk pruning without following symlinked dirs", () => {
+    const fs = new FakeFs({
+      files: {
+        "/etc/pacman.conf": "[options]\n",
+        "/etc/gufw/gufw.cfg": "secret",
+        "/usr/bin/app": "bin",
+        "/var/cache/pkg/foo.pkg.tar.zst": "cached",
+        "/var/tmp/junk": "tmp",
+      },
+      symlinks: {
+        "/etc/localtime": "/usr/share/zoneinfo/Asia/Tokyo",
+        "/etc/dirlink": "/etc",
+      },
+      metadata: {
+        "/etc/gufw/gufw.cfg": { mode: 0o600, uid: 0, gid: 0 },
+      },
+    });
+
+    const st = fs.stat("/etc/gufw/gufw.cfg");
+    expect(st.kind).toBe("ok");
+    if (st.kind === "ok") {
+      expect(st.value.mode).toBe(0o600);
+      expect(st.value.uid).toBe(0);
+      expect(st.value.gid).toBe(0);
+    }
+
+    expect(fs.readLink("/etc/localtime")).toEqual({
+      kind: "ok",
+      value: "/usr/share/zoneinfo/Asia/Tokyo",
+    });
+    const notLink = fs.readLink("/etc/pacman.conf");
+    expect(notLink.kind).toBe("err");
+    if (notLink.kind === "err") expect(notLink.error.code).toBe("EINVAL");
+    const missingLink = fs.readLink("/missing");
+    expect(missingLink.kind).toBe("err");
+    if (missingLink.kind === "err") expect(missingLink.error.code).toBe("ENOENT");
+
+    // Walk prunes ignored subtrees, respects maxDepth, does NOT recurse into /etc/dirlink
+    const walked = fs.walk("/", {
+      ignore: ["/var/cache", "/var/cache/*", "/var/tmp*", "/**/junk"],
+      includeStat: true,
+      readLinks: true,
+      sort: true,
+    });
+    expect(walked.kind).toBe("ok");
+    if (walked.kind === "ok") {
+      const paths = walked.value.map((e) => e.path);
+      expect(paths).toContain("/etc/pacman.conf");
+      expect(paths).toContain("/etc/localtime");
+      expect(paths).toContain("/etc/dirlink");
+      expect(paths).not.toContain("/var/cache");
+      expect(paths).not.toContain("/var/cache/pkg/foo.pkg.tar.zst");
+      expect(paths).not.toContain("/var/tmp/junk");
+      const linkEntry = walked.value.find((e) => e.path === "/etc/localtime");
+      expect(linkEntry?.linkTarget).toBe("/usr/share/zoneinfo/Asia/Tokyo");
+      const gufwEntry = walked.value.find((e) => e.path === "/etc/gufw/gufw.cfg");
+      expect(gufwEntry?.stat?.mode).toBe(0o600);
+    }
+
+    const depth0 = fs.walk("/etc", { maxDepth: 0, sort: true });
+    expect(depth0.kind).toBe("ok");
+    if (depth0.kind === "ok") {
+      expect(depth0.value.every((e) => !e.path.slice("/etc/".length).includes("/"))).toBe(true);
+    }
+
+    expect(fs.walk("/etc/pacman.conf")).toEqual({
+      kind: "err",
+      error: expect.objectContaining({ code: "ENOTDIR" }),
+    });
+    expect(fs.walk("/", { maxDepth: -1 })).toEqual({
+      kind: "err",
+      error: expect.objectContaining({ code: "EINVAL" }),
+    });
+  });
+
+  test("createNodeFs exposes stat POSIX metadata, readLink, and fast walk with ignore/maxDepth/readLinks", () => {
+    const dir = makeTempDir("triad-node-walk-");
+    const fs = createNodeFs(createHostJs());
+    mkdirSync(join(dir, "keep", "sub"), { recursive: true });
+    mkdirSync(join(dir, "skip", "deep"), { recursive: true });
+    writeFileSync(join(dir, "keep", "a.txt"), "hello", "utf8");
+    writeFileSync(join(dir, "keep", "sub", "b.txt"), "world!", "utf8");
+    writeFileSync(join(dir, "skip", "deep", "ignored.txt"), "x", "utf8");
+    symlinkSync(join(dir, "keep", "a.txt"), join(dir, "keep", "a.link"));
+    symlinkSync(join(dir, "keep"), join(dir, "keep", "dir.link"));
+
+    const st = fs.stat(join(dir, "keep", "a.txt"));
+    expect(st.kind).toBe("ok");
+    if (st.kind === "ok") {
+      expect(typeof st.value.mode).toBe("number");
+      expect(typeof st.value.uid).toBe("number");
+      expect(typeof st.value.gid).toBe("number");
+    }
+
+    expect(fs.readLink(join(dir, "keep", "a.link"))).toEqual({
+      kind: "ok",
+      value: join(dir, "keep", "a.txt"),
+    });
+    const badReadLink = fs.readLink(join(dir, "keep", "a.txt"));
+    expect(badReadLink.kind).toBe("err");
+    if (badReadLink.kind === "err") expect(badReadLink.error.code).toBe("EINVAL");
+
+    const normDir = dir.replaceAll("\\", "/");
+    const walkRes = fs.walk(dir, {
+      ignore: [`${normDir}/skip`, `${normDir}/**/*.skip`],
+      includeStat: true,
+      readLinks: true,
+      sort: true,
+    });
+    expect(walkRes.kind).toBe("ok");
+    if (walkRes.kind === "ok") {
+      const relPaths = walkRes.value.map((e) => e.path.replaceAll("\\", "/").slice(normDir.length));
+      expect(relPaths).toEqual([
+        "/keep",
+        "/keep/a.link",
+        "/keep/a.txt",
+        "/keep/dir.link",
+        "/keep/sub",
+        "/keep/sub/b.txt",
+      ]);
+      const dirLink = walkRes.value.find((e) => e.name === "dir.link");
+      expect(dirLink?.kind).toBe("symlink");
+      expect(dirLink?.linkTarget).toBe(join(dir, "keep"));
+      const bFile = walkRes.value.find((e) => e.name === "b.txt");
+      expect(bFile?.stat?.size).toBe(6n);
+      expect(typeof bFile?.stat?.mode).toBe("number");
+    }
+
+    // root passed via symlink follows root itself but never child symlinks; depth=0 stops after direct children
+    const shallow = fs.walk(join(dir, "keep", "dir.link"), { maxDepth: 0, sort: true });
+    expect(shallow.kind).toBe("ok");
+    if (shallow.kind === "ok") {
+      expect(shallow.value.map((e) => e.name)).toEqual(["a.link", "a.txt", "dir.link", "sub"]);
+    }
+    expect(fs.walk(join(dir, "keep", "a.txt")).kind).toBe("err");
+  });
+
+  test("FakeHash and createNodeHash match NIST/RFC vectors, digestFile*, and parity on multi-block input", async () => {
+    const dir = makeTempDir("triad-hash-");
+    const bin = new Uint8Array(70_000);
+    for (let i = 0; i < bin.length; i += 1) bin[i] = (i * 31 + 7) & 0xff;
+    const binPath = join(dir, "blob.bin");
+    writeFileSync(binPath, bin);
+
+    const fakeFs = new FakeFs({ files: { "/blob.bin": bin } });
+    const fakeHash = new FakeHash(fakeFs);
+    const nodeHash = createNodeHash(createHostJs());
+
+    const SHA256_EMPTY = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    const SHA256_ABC = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    const MD5_EMPTY = "d41d8cd98f00b204e9800998ecf8427e";
+    const MD5_ABC = "900150983cd24fb0d6963f7d28e17f72";
+
+    for (const h of [fakeHash, nodeHash]) {
+      expect(h.digest("sha256", "")).toBe(SHA256_EMPTY);
+      expect(h.digest("sha256", "abc")).toBe(SHA256_ABC);
+      expect(h.digest("md5", "")).toBe(MD5_EMPTY);
+      expect(h.digest("md5", "abc")).toBe(MD5_ABC);
+      expect(h.digestBytes("sha256", "abc").byteLength).toBe(32);
+      expect(h.digestBytes("md5", "abc").byteLength).toBe(16);
+      expect(h.digest("sha256", "世界")).toBe(h.digest("sha256", Utf8.encode("世界")));
+    }
+
+    expect(fakeHash.digestFile("sha256", "/blob.bin")).toEqual(nodeHash.digestFile("sha256", binPath));
+    expect(fakeHash.digestFile("md5", "/blob.bin")).toEqual(nodeHash.digestFile("md5", binPath));
+    expect(await fakeHash.digestFileAsync("sha256", "/blob.bin")).toEqual(
+      await nodeHash.digestFileAsync("sha256", binPath),
+    );
+    expect((await nodeHash.digestFileAsync("sha256", join(dir, "missing"))).kind).toBe("err");
+    expect(fakeHash.digestFile("sha256", "/missing").kind).toBe("err");
+  });
+
+  test("FakeCompress and createNodeCompress roundtrip gzip/deflate, enforce maxOutputBytes, and interoperate", async () => {
+    const fakeCmp = new FakeCompress();
+    const nodeCmp = createNodeCompress(createHostJs());
+    const multiBlock = new Uint8Array(70_000);
+    for (let i = 0; i < multiBlock.length; i += 1) multiBlock[i] = (i * 17 + 3) & 0xff;
+
+    for (const cmp of [fakeCmp, nodeCmp]) {
+      for (const sample of [new Uint8Array(0), Utf8.encode("hello 圧縮 😀"), multiBlock]) {
+        const gz = cmp.gzip(sample);
+        expect(gz.kind).toBe("ok");
+        if (gz.kind === "ok") {
+          const out = cmp.gunzip(gz.value);
+          expect(out).toEqual({ kind: "ok", value: sample });
+          const gzAsync = await cmp.gzipAsync(sample);
+          expect(gzAsync.kind).toBe("ok");
+          if (gzAsync.kind === "ok") {
+            expect(await cmp.gunzipAsync(gzAsync.value)).toEqual({ kind: "ok", value: sample });
+          }
+        }
+
+        const df = cmp.deflate(sample);
+        expect(df.kind).toBe("ok");
+        if (df.kind === "ok") {
+          expect(cmp.inflate(df.value)).toEqual({ kind: "ok", value: sample });
+          const dfAsync = await cmp.deflateAsync(sample);
+          expect(dfAsync.kind).toBe("ok");
+          if (dfAsync.kind === "ok") {
+            expect(await cmp.inflateAsync(dfAsync.value)).toEqual({ kind: "ok", value: sample });
+          }
+        }
+      }
+
+      const bigGz = cmp.gzip(multiBlock);
+      expect(bigGz.kind).toBe("ok");
+      if (bigGz.kind === "ok") {
+        const bombErr = cmp.gunzip(bigGz.value, { maxOutputBytes: 1024 });
+        expect(bombErr.kind).toBe("err");
+        if (bombErr.kind === "err") expect(bombErr.error.code).toBe("EFBIG");
+      }
+
+      const badLevel = cmp.gzip("x", { level: 99 });
+      expect(badLevel.kind).toBe("err");
+      if (badLevel.kind === "err") expect(badLevel.error.code).toBe("EINVAL");
+
+      expect(cmp.gunzip(new Uint8Array([1, 2, 3])).kind).toBe("err");
+      expect(cmp.inflate(new Uint8Array([1, 2, 3])).kind).toBe("err");
+    }
+
+    // Stored gzip/deflate emitted by FakeCompress must decode identically under real zlib
+    const fakeGz = fakeCmp.gzip(multiBlock);
+    expect(fakeGz.kind).toBe("ok");
+    if (fakeGz.kind === "ok") {
+      expect(nodeCmp.gunzip(fakeGz.value)).toEqual({ kind: "ok", value: multiBlock });
+    }
+    const fakeDf = fakeCmp.deflate(multiBlock);
+    expect(fakeDf.kind).toBe("ok");
+    if (fakeDf.kind === "ok") {
+      expect(nodeCmp.inflate(fakeDf.value)).toEqual({ kind: "ok", value: multiBlock });
+    }
   });
 
   test("createNodeFs performs real temp-dir file I/O, symlinks, atomic writes, and temp cleanup on error", () => {
@@ -708,7 +949,9 @@ describe("tsc --noEmit under types:[] and strict options without skipLibCheck", 
       `import { type Capability, type Js, Result } from "@kw4r3n/triad-core";
 import {
   FakeClock,
+  FakeCompress,
   FakeFs,
+  FakeHash,
   FakeProc,
   Json,
   MemoryLog,
@@ -716,10 +959,12 @@ import {
   Utf8,
   createFakeStd,
   type Clock,
+  type Compress,
   type DirEntry,
   type FileStat,
   type Fs,
   type FsEntryKind,
+  type Hash,
   type IoError,
   type JsonError,
   type Log,
@@ -727,10 +972,13 @@ import {
   type ProcOptions,
   type ProcOutput,
   type Random,
+  type WalkEntry,
 } from "@kw4r3n/triad-std";
 import {
   createNodeClock,
+  createNodeCompress,
   createNodeFs,
+  createNodeHash,
   createNodeLog,
   createNodeProc,
   createNodeRandom,
@@ -756,16 +1004,29 @@ export function useStd(caps: NodeStdCaps, js: Js): Promise<Result<ProcOutput, Io
   const str: Result<string, JsonError> = Json.stringify({ kind, ok: parsed.kind === "ok" }, 2);
   caps.log.info(str.kind === "ok" ? str.value : str.error.message);
 
+  const walkRes: Result<WalkEntry[], IoError> = caps.fs.walk("/tmp", { maxDepth: 1 });
+  const linkRes: Result<string, IoError> = caps.fs.readLink("/tmp/a");
+  const digestStr: string = caps.hash.digest("sha256", "ok");
+  const gzRes = caps.compress.gzip("ok");
+  void walkRes;
+  void linkRes;
+  void digestStr;
+  void gzRes;
+
   const fs2: Fs = createNodeFs(js);
   const proc2: Proc = createNodeProc(js, ["--x"]);
   const clock2: Clock = createNodeClock(js);
   const rand2: Random = createNodeRandom(js);
   const log2: Log = createNodeLog(js);
+  const hash2: Hash = createNodeHash(js);
+  const cmp2: Compress = createNodeCompress(js);
   const std2: NodeStdCaps = createNodeStd({ js, args: proc2.args() });
   void fs2;
   void clock2;
   void rand2;
   void log2;
+  void hash2;
+  void cmp2;
   void std2;
 
   const fakes = createFakeStd();
@@ -774,12 +1035,16 @@ export function useStd(caps: NodeStdCaps, js: Js): Promise<Result<ProcOutput, Io
   const fakeClock: Clock = new FakeClock(0);
   const fakeRand: Random = new SeededRandom(1);
   const fakeLog: Log = new MemoryLog();
+  const fakeHash: Hash = new FakeHash(fakeFs);
+  const fakeCmp: Compress = new FakeCompress();
   void fakes;
   void fakeFs;
   void fakeProc;
   void fakeClock;
   void fakeRand;
   void fakeLog;
+  void fakeHash;
+  void fakeCmp;
 
   const opts: ProcOptions = { timeoutMs: 100 };
   return caps.proc.run("echo", ["hi"], opts);
