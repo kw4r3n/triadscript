@@ -1,6 +1,6 @@
 {
   "name": "@kw4r3n/triad-audio",
-  "version": "0.20261210.2",
+  "version": "0.20261211.1",
   "type": "module",
   "engines": {
     "node": ">=24"

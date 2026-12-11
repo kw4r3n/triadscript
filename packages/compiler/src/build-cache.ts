@@ -44,7 +44,7 @@ export function readCompilerVersion(): string {
   } catch {
     // ignore missing package.json
   }
-  cachedCompilerVersion = "0.20261210.2";
+  cachedCompilerVersion = "0.20261211.1";
   return cachedCompilerVersion;
 }
 
