@@ -445,6 +445,10 @@ export class FakeFs implements Fs {
     return Result.ok(out);
   }
 
+  async walkAsync(root: string, opts?: WalkOptions): Promise<Result<WalkEntry[], IoError>> {
+    return this.walk(root, opts);
+  }
+
   readDir(path: string): Result<DirEntry[], IoError> {
     const segs = parsePathSegments(path);
     if (!segs) {

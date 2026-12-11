@@ -72,7 +72,7 @@ import {
   validateDecompressOptions,
 } from "./codec.ts";
 import { compileIgnoreMatcher, validateWalkOptions } from "./walk.ts";
-import { runNativeWalk } from "./walk-native.ts";
+import { runNativeWalk, runNativeWalkAsync } from "./walk-native.ts";
 
 export interface NodeStdCaps {
   readonly fs: Fs;
@@ -143,6 +143,139 @@ function writeAtomic(path: string, data: string | Uint8Array): Result<void, IoEr
     }
     return Result.err(toIoError(e));
   }
+}
+
+function prepareWalk(
+  root: string,
+  opts: WalkOptions | undefined,
+): { readonly baseDir: string } | { readonly err: Result<WalkEntry[], IoError> } {
+  const optErr = validateWalkOptions(opts);
+  if (optErr) return { err: Result.err(optErr) };
+  if (root.length === 0) {
+    return { err: Result.err({ code: "ENOENT", message: "ENOENT: no such file or directory, ''" }) };
+  }
+  try {
+    const rootStat = statSync(root);
+    if (!rootStat.isDirectory()) {
+      return {
+        err: Result.err({
+          code: "ENOTDIR",
+          message: `ENOTDIR: not a directory, scandir '${root}'`,
+        }),
+      };
+    }
+  } catch (e) {
+    return { err: Result.err(toIoError(e)) };
+  }
+  return { baseDir: root.length > 1 && root.endsWith("/") ? root.slice(0, -1) : root };
+}
+
+function walkJs(baseDir: string, opts: WalkOptions | undefined): Result<WalkEntry[], IoError> {
+  const ignoreFn = compileIgnoreMatcher(opts?.ignore);
+  const includeStat = opts?.includeStat === true;
+  const readLinks = opts?.readLinks === true;
+  const maxDepth = opts?.maxDepth;
+  const skipErrors = opts?.skipErrors !== false;
+  const onError = opts?.onError;
+  const out: WalkEntry[] = [];
+  const stack: { readonly dir: string; readonly depth: number }[] = [
+    { dir: baseDir, depth: 0 },
+  ];
+
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    let dirents;
+    try {
+      dirents = readdirSync(cur.dir, { withFileTypes: true });
+    } catch (e) {
+      const ioErr = toIoError(e);
+      if (skipErrors) {
+        onError?.({ path: cur.dir, error: ioErr });
+        continue;
+      }
+      return Result.err(ioErr);
+    }
+
+    const isRootSlash = cur.dir === "/";
+    const canDescend = maxDepth === undefined || cur.depth < maxDepth;
+    const nextDepth = cur.depth + 1;
+
+    for (let i = 0; i < dirents.length; i += 1) {
+      const d = dirents[i]!;
+      const name = d.name;
+      const full = isRootSlash ? `/${name}` : `${cur.dir}/${name}`;
+      if (ignoreFn && ignoreFn(full, name)) continue;
+
+      let kind: FsEntryKind;
+      let entryStat: FileStat | undefined;
+      if (includeStat) {
+        try {
+          const st = lstatSync(full);
+          kind = entryKindOf(st);
+          entryStat = {
+            kind,
+            size: BigInt(st.size),
+            mtimeMs: st.mtimeMs,
+            mode: st.mode & 0o7777,
+            uid: st.uid,
+            gid: st.gid,
+          };
+        } catch (e) {
+          const ioErr = toIoError(e);
+          if (skipErrors) {
+            onError?.({ path: full, error: ioErr });
+            continue;
+          }
+          return Result.err(ioErr);
+        }
+      } else {
+        kind = entryKindOf(d);
+        if (kind === "other" && !d.isSymbolicLink() && !d.isDirectory() && !d.isFile()) {
+          // Fallback when filesystem does not populate dirent d_type (DT_UNKNOWN)
+          try {
+            kind = entryKindOf(lstatSync(full));
+          } catch (e) {
+            const ioErr = toIoError(e);
+            if (skipErrors) {
+              onError?.({ path: full, error: ioErr });
+              continue;
+            }
+            return Result.err(ioErr);
+          }
+        }
+      }
+
+      let linkTarget: string | undefined;
+      if (readLinks && kind === "symlink") {
+        try {
+          linkTarget = readlinkSync(full, "utf8");
+        } catch (e) {
+          const ioErr = toIoError(e);
+          if (!skipErrors) return Result.err(ioErr);
+          onError?.({ path: full, error: ioErr });
+        }
+      }
+
+      const entry: WalkEntry =
+        entryStat !== undefined && linkTarget !== undefined
+          ? { path: full, name, kind, stat: entryStat, linkTarget }
+          : entryStat !== undefined
+            ? { path: full, name, kind, stat: entryStat }
+            : linkTarget !== undefined
+              ? { path: full, name, kind, linkTarget }
+              : { path: full, name, kind };
+      out.push(entry);
+
+      if (canDescend && kind === "dir") {
+        stack.push({ dir: full, depth: nextDepth });
+      }
+    }
+  }
+
+  if (opts?.sort === true) {
+    out.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  }
+  return Result.ok(out);
 }
 
 export function createNodeFs(jsOrHost: JsInput): Fs {
@@ -226,132 +359,18 @@ export function createNodeFs(jsOrHost: JsInput): Fs {
       }
     },
     walk(root, opts) {
-      const optErr = validateWalkOptions(opts);
-      if (optErr) return Result.err(optErr);
-      if (root.length === 0) {
-        return Result.err({ code: "ENOENT", message: "ENOENT: no such file or directory, ''" });
-      }
-      try {
-        const rootStat = statSync(root);
-        if (!rootStat.isDirectory()) {
-          return Result.err({
-            code: "ENOTDIR",
-            message: `ENOTDIR: not a directory, scandir '${root}'`,
-          });
-        }
-      } catch (e) {
-        return Result.err(toIoError(e));
-      }
-
-      const baseDir = root.length > 1 && root.endsWith("/") ? root.slice(0, -1) : root;
-      const nativeRes = runNativeWalk(baseDir, opts);
+      const prep = prepareWalk(root, opts);
+      if ("err" in prep) return prep.err;
+      const nativeRes = runNativeWalk(prep.baseDir, opts);
       if (nativeRes !== undefined) return nativeRes;
-
-      const ignoreFn = compileIgnoreMatcher(opts?.ignore);
-      const includeStat = opts?.includeStat === true;
-      const readLinks = opts?.readLinks === true;
-      const maxDepth = opts?.maxDepth;
-      const skipErrors = opts?.skipErrors !== false;
-      const onError = opts?.onError;
-      const out: WalkEntry[] = [];
-      const stack: { readonly dir: string; readonly depth: number }[] = [
-        { dir: baseDir, depth: 0 },
-      ];
-
-      while (stack.length > 0) {
-        const cur = stack.pop()!;
-        let dirents;
-        try {
-          dirents = readdirSync(cur.dir, { withFileTypes: true });
-        } catch (e) {
-          const ioErr = toIoError(e);
-          if (skipErrors) {
-            onError?.({ path: cur.dir, error: ioErr });
-            continue;
-          }
-          return Result.err(ioErr);
-        }
-
-        const isRootSlash = cur.dir === "/";
-        const canDescend = maxDepth === undefined || cur.depth < maxDepth;
-        const nextDepth = cur.depth + 1;
-
-        for (let i = 0; i < dirents.length; i += 1) {
-          const d = dirents[i]!;
-          const name = d.name;
-          const full = isRootSlash ? `/${name}` : `${cur.dir}/${name}`;
-          if (ignoreFn && ignoreFn(full, name)) continue;
-
-          let kind: FsEntryKind;
-          let entryStat: FileStat | undefined;
-          if (includeStat) {
-            try {
-              const st = lstatSync(full);
-              kind = entryKindOf(st);
-              entryStat = {
-                kind,
-                size: BigInt(st.size),
-                mtimeMs: st.mtimeMs,
-                mode: st.mode & 0o7777,
-                uid: st.uid,
-                gid: st.gid,
-              };
-            } catch (e) {
-              const ioErr = toIoError(e);
-              if (skipErrors) {
-                onError?.({ path: full, error: ioErr });
-                continue;
-              }
-              return Result.err(ioErr);
-            }
-          } else {
-            kind = entryKindOf(d);
-            if (kind === "other" && !d.isSymbolicLink() && !d.isDirectory() && !d.isFile()) {
-              // Fallback when filesystem does not populate dirent d_type (DT_UNKNOWN)
-              try {
-                kind = entryKindOf(lstatSync(full));
-              } catch (e) {
-                const ioErr = toIoError(e);
-                if (skipErrors) {
-                  onError?.({ path: full, error: ioErr });
-                  continue;
-                }
-                return Result.err(ioErr);
-              }
-            }
-          }
-
-          let linkTarget: string | undefined;
-          if (readLinks && kind === "symlink") {
-            try {
-              linkTarget = readlinkSync(full, "utf8");
-            } catch (e) {
-              const ioErr = toIoError(e);
-              if (!skipErrors) return Result.err(ioErr);
-              onError?.({ path: full, error: ioErr });
-            }
-          }
-
-          const entry: WalkEntry =
-            entryStat !== undefined && linkTarget !== undefined
-              ? { path: full, name, kind, stat: entryStat, linkTarget }
-              : entryStat !== undefined
-                ? { path: full, name, kind, stat: entryStat }
-                : linkTarget !== undefined
-                  ? { path: full, name, kind, linkTarget }
-                  : { path: full, name, kind };
-          out.push(entry);
-
-          if (canDescend && kind === "dir") {
-            stack.push({ dir: full, depth: nextDepth });
-          }
-        }
-      }
-
-      if (opts?.sort === true) {
-        out.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-      }
-      return Result.ok(out);
+      return walkJs(prep.baseDir, opts);
+    },
+    async walkAsync(root, opts) {
+      const prep = prepareWalk(root, opts);
+      if ("err" in prep) return prep.err;
+      const nativePromise = runNativeWalkAsync(prep.baseDir, opts);
+      if (nativePromise !== undefined) return await nativePromise;
+      return walkJs(prep.baseDir, opts);
     },
     mkdir(path, opts) {
       try {

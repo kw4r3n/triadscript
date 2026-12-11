@@ -36,6 +36,15 @@ interface NativeWalkAddon {
     skipErrors: boolean,
     collectErrors: boolean,
   ): NativeWalkRawResult;
+  walkNativeAsync(
+    root: string,
+    ignorePatterns: readonly string[],
+    includeStat: boolean,
+    readLinks: boolean,
+    maxDepth: number,
+    skipErrors: boolean,
+    collectErrors: boolean,
+  ): Promise<NativeWalkRawResult>;
 }
 
 const WALK_ADDON_C_SOURCE = String.raw`#if defined(__linux__) && !defined(_GNU_SOURCE)
@@ -885,25 +894,72 @@ static char *napi_dup_string_utf8(napi_env env, napi_value val) {
   return buf;
 }
 
-static napi_value walk_native(napi_env env, napi_callback_info info) {
+typedef struct {
+  char *root;
+  IgnoreMatcher matcher;
+  bool has_matcher;
+  bool include_stat;
+  bool read_links;
+  int32_t max_depth;
+  bool skip_errors;
+  bool collect_errors;
+  DirQueue queue;
+  bool queue_init;
+  WalkWorker *workers;
+  size_t nworkers;
+  char fatal_code[32];
+  char *fatal_msg;
+  napi_deferred deferred;
+  napi_async_work work;
+} WalkJob;
+
+static void walk_job_set_fatal(WalkJob *job, const char *code, const char *msg) {
+  if (job->fatal_code[0] != '\0') return;
+  snprintf(job->fatal_code, sizeof(job->fatal_code), "%s", code);
+  if (msg != NULL) job->fatal_msg = strdup(msg);
+}
+
+static void walk_job_cleanup(WalkJob *job) {
+  if (job->workers != NULL) {
+    for (size_t i = 0; i < job->nworkers; i++) free_worker(&job->workers[i]);
+    free(job->workers);
+    job->workers = NULL;
+    job->nworkers = 0;
+  }
+  if (job->queue_init) {
+    dq_free(&job->queue);
+    job->queue_init = false;
+  }
+  if (job->has_matcher) {
+    free_ignore_matcher(&job->matcher);
+    job->has_matcher = false;
+  }
+  free(job->root);
+  job->root = NULL;
+  free(job->fatal_msg);
+  job->fatal_msg = NULL;
+}
+
+static bool walk_job_parse_args(napi_env env, napi_callback_info info, WalkJob *job) {
   size_t argc = 7;
   napi_value argv[7];
   if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 7) {
     napi_throw_type_error(env, "EINVAL", "walkNative requires 7 arguments");
-    return NULL;
+    return false;
   }
 
-  char *root = napi_dup_string_utf8(env, argv[0]);
-  if (root == NULL) {
-    return make_fatal_result(env, "ENOMEM", "ENOMEM: failed to allocate root path");
+  job->root = napi_dup_string_utf8(env, argv[0]);
+  if (job->root == NULL) {
+    walk_job_set_fatal(job, "ENOMEM", "ENOMEM: failed to allocate root path");
+    return true;
   }
 
   uint32_t pat_count = 0;
   napi_get_array_length(env, argv[1], &pat_count);
   char **raw_pats = pat_count > 0 ? (char **)calloc(pat_count, sizeof(char *)) : NULL;
   if (pat_count > 0 && raw_pats == NULL) {
-    free(root);
-    return make_fatal_result(env, "ENOMEM", "ENOMEM: failed to allocate ignore list");
+    walk_job_set_fatal(job, "ENOMEM", "ENOMEM: failed to allocate ignore list");
+    return true;
   }
   for (uint32_t i = 0; i < pat_count; i++) {
     napi_value el;
@@ -912,54 +968,61 @@ static napi_value walk_native(napi_env env, napi_callback_info info) {
     }
   }
 
-  bool include_stat = false, read_links = false, skip_errors = true, collect_errors = false;
-  int32_t max_depth = -1;
-  napi_get_value_bool(env, argv[2], &include_stat);
-  napi_get_value_bool(env, argv[3], &read_links);
-  napi_get_value_int32(env, argv[4], &max_depth);
-  napi_get_value_bool(env, argv[5], &skip_errors);
-  napi_get_value_bool(env, argv[6], &collect_errors);
+  job->include_stat = false;
+  job->read_links = false;
+  job->skip_errors = true;
+  job->collect_errors = false;
+  job->max_depth = -1;
+  napi_get_value_bool(env, argv[2], &job->include_stat);
+  napi_get_value_bool(env, argv[3], &job->read_links);
+  napi_get_value_int32(env, argv[4], &job->max_depth);
+  napi_get_value_bool(env, argv[5], &job->skip_errors);
+  napi_get_value_bool(env, argv[6], &job->collect_errors);
 
-  IgnoreMatcher matcher;
-  bool matcher_ok = compile_ignore_matcher(&matcher, raw_pats, pat_count);
+  bool matcher_ok = compile_ignore_matcher(&job->matcher, raw_pats, pat_count);
   for (uint32_t i = 0; i < pat_count; i++) free(raw_pats[i]);
   free(raw_pats);
   if (!matcher_ok) {
-    free(root);
-    return make_fatal_result(env, "ENOMEM", "ENOMEM: failed to compile ignore patterns");
+    walk_job_set_fatal(job, "ENOMEM", "ENOMEM: failed to compile ignore patterns");
+    return true;
   }
+  job->has_matcher = (pat_count > 0);
+  return true;
+}
 
-  DirQueue queue;
-  if (!dq_init(&queue)) {
-    free_ignore_matcher(&matcher);
-    free(root);
-    return make_fatal_result(env, "ENOMEM", "ENOMEM: failed to initialize walk queue");
+static void walk_job_execute(WalkJob *job) {
+  if (job->fatal_code[0] != '\0') return;
+  if (!dq_init(&job->queue)) {
+    walk_job_set_fatal(job, "ENOMEM", "ENOMEM: failed to initialize walk queue");
+    return;
   }
+  job->queue_init = true;
 
   long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
   size_t nworkers = ncpu > 1 ? (size_t)(ncpu > 8 ? 8 : ncpu) : 1u;
 
   WalkWorker *workers = (WalkWorker *)calloc(nworkers, sizeof(WalkWorker));
   if (workers == NULL) {
-    dq_free(&queue);
-    free_ignore_matcher(&matcher);
-    free(root);
-    return make_fatal_result(env, "ENOMEM", "ENOMEM: failed to allocate workers");
+    walk_job_set_fatal(job, "ENOMEM", "ENOMEM: failed to allocate workers");
+    return;
   }
+  job->workers = workers;
+  job->nworkers = nworkers;
   for (size_t i = 0; i < nworkers; i++) {
-    workers[i].matcher = pat_count > 0 ? &matcher : NULL;
-    workers[i].queue = &queue;
-    workers[i].include_stat = include_stat;
-    workers[i].read_links = read_links;
-    workers[i].max_depth = max_depth;
-    workers[i].skip_errors = skip_errors;
-    workers[i].collect_errors = collect_errors;
+    workers[i].matcher = job->has_matcher ? &job->matcher : NULL;
+    workers[i].queue = &job->queue;
+    workers[i].include_stat = job->include_stat;
+    workers[i].read_links = job->read_links;
+    workers[i].max_depth = job->max_depth;
+    workers[i].skip_errors = job->skip_errors;
+    workers[i].collect_errors = job->collect_errors;
   }
 
   // Process depth 0 on calling thread first; skip thread creation for shallow/tiny walks.
-  process_directory(&workers[0], root, 0, false);
+  process_directory(&workers[0], job->root, 0, false);
 
-  if (!atomic_load_explicit(&queue.abort_flag, memory_order_acquire) && queue.head < queue.tail) {
+  if (!atomic_load_explicit(&job->queue.abort_flag, memory_order_acquire) &&
+      job->queue.head < job->queue.tail) {
     size_t spawn_count = nworkers - 1u;
     pthread_t tids[7];
     size_t spawned = 0;
@@ -975,29 +1038,34 @@ static napi_value walk_native(napi_env env, napi_callback_info info) {
       pthread_join(tids[i], NULL);
     }
   }
+}
 
-  if (queue.oom) {
-    for (size_t i = 0; i < nworkers; i++) free_worker(&workers[i]);
-    free(workers);
-    dq_free(&queue);
-    free_ignore_matcher(&matcher);
-    free(root);
-    return make_fatal_result(env, "ENOMEM", "ENOMEM: out of memory during Fs.walk");
-  }
-
-  if (queue.has_fatal) {
+static napi_value walk_job_build_result(napi_env env, WalkJob *job) {
+  if (job->fatal_code[0] != '\0') {
     napi_value fatal = make_fatal_result(
         env,
-        queue.fatal_code[0] ? queue.fatal_code : "EIO",
-        queue.fatal_msg ? queue.fatal_msg : "EIO: Fs.walk failed");
-    for (size_t i = 0; i < nworkers; i++) free_worker(&workers[i]);
-    free(workers);
-    dq_free(&queue);
-    free_ignore_matcher(&matcher);
-    free(root);
+        job->fatal_code,
+        job->fatal_msg ? job->fatal_msg : "EIO: Fs.walk failed");
+    walk_job_cleanup(job);
     return fatal;
   }
 
+  if (job->queue.oom) {
+    walk_job_cleanup(job);
+    return make_fatal_result(env, "ENOMEM", "ENOMEM: out of memory during Fs.walk");
+  }
+
+  if (job->queue.has_fatal) {
+    napi_value fatal = make_fatal_result(
+        env,
+        job->queue.fatal_code[0] ? job->queue.fatal_code : "EIO",
+        job->queue.fatal_msg ? job->queue.fatal_msg : "EIO: Fs.walk failed");
+    walk_job_cleanup(job);
+    return fatal;
+  }
+
+  WalkWorker *workers = job->workers;
+  size_t nworkers = job->nworkers;
   size_t entry_count = 0, link_count = 0, error_count = 0;
   size_t paths_bytes = 0, kinds_bytes = 0, sizes_bytes = 0, mtimes_bytes = 0, metas_bytes = 0;
   size_t link_flags_bytes = 0, links_bytes = 0;
@@ -1030,12 +1098,12 @@ static napi_value walk_native(napi_env env, napi_callback_info info) {
   bool ab_ok =
       concat_vec_to_ab(env, obj, "pathsBuf", workers, nworkers, offsetof(WalkWorker, paths), paths_bytes) &&
       concat_vec_to_ab(env, obj, "kindsBuf", workers, nworkers, offsetof(WalkWorker, kinds), kinds_bytes) &&
-      (!include_stat || (
+      (!job->include_stat || (
         concat_vec_to_ab(env, obj, "sizesBuf", workers, nworkers, offsetof(WalkWorker, sizes), sizes_bytes) &&
         concat_vec_to_ab(env, obj, "mtimesBuf", workers, nworkers, offsetof(WalkWorker, mtimes), mtimes_bytes) &&
         concat_vec_to_ab(env, obj, "metasBuf", workers, nworkers, offsetof(WalkWorker, metas), metas_bytes)
       )) &&
-      (!read_links || (
+      (!job->read_links || (
         concat_vec_to_ab(env, obj, "linkFlagsBuf", workers, nworkers, offsetof(WalkWorker, link_flags), link_flags_bytes) &&
         concat_vec_to_ab(env, obj, "linksBuf", workers, nworkers, offsetof(WalkWorker, links), links_bytes)
       )) &&
@@ -1045,11 +1113,7 @@ static napi_value walk_native(napi_env env, napi_callback_info info) {
         concat_vec_to_ab(env, obj, "errorPathsBuf", workers, nworkers, offsetof(WalkWorker, err_paths), err_paths_bytes)
       ));
 
-  for (size_t i = 0; i < nworkers; i++) free_worker(&workers[i]);
-  free(workers);
-  dq_free(&queue);
-  free_ignore_matcher(&matcher);
-  free(root);
+  walk_job_cleanup(job);
 
   if (!ab_ok) {
     return make_fatal_result(env, "ENOMEM", "ENOMEM: failed to allocate result buffer");
@@ -1057,10 +1121,83 @@ static napi_value walk_native(napi_env env, napi_callback_info info) {
   return obj;
 }
 
+static napi_value walk_native(napi_env env, napi_callback_info info) {
+  WalkJob job = {0};
+  if (!walk_job_parse_args(env, info, &job)) {
+    walk_job_cleanup(&job);
+    return NULL;
+  }
+  walk_job_execute(&job);
+  return walk_job_build_result(env, &job);
+}
+
+static void walk_async_execute(napi_env env, void *data) {
+  (void)env;
+  walk_job_execute((WalkJob *)data);
+}
+
+static void walk_async_complete(napi_env env, napi_status status, void *data) {
+  WalkJob *job = (WalkJob *)data;
+  napi_value res;
+  if (status != napi_ok) {
+    walk_job_cleanup(job);
+    res = make_fatal_result(env, "ECANCELED", "ECANCELED: async walk cancelled");
+  } else {
+    res = walk_job_build_result(env, job);
+  }
+  napi_resolve_deferred(env, job->deferred, res);
+  if (job->work != NULL) {
+    napi_delete_async_work(env, job->work);
+  }
+  free(job);
+}
+
+static napi_value walk_native_async(napi_env env, napi_callback_info info) {
+  WalkJob *job = (WalkJob *)calloc(1, sizeof(WalkJob));
+  if (job == NULL) {
+    napi_throw_error(env, "ENOMEM", "ENOMEM: failed to allocate WalkJob");
+    return NULL;
+  }
+  if (!walk_job_parse_args(env, info, job)) {
+    walk_job_cleanup(job);
+    free(job);
+    return NULL;
+  }
+
+  napi_value promise;
+  if (napi_create_promise(env, &job->deferred, &promise) != napi_ok) {
+    walk_job_cleanup(job);
+    free(job);
+    return NULL;
+  }
+
+  if (job->fatal_code[0] != '\0') {
+    napi_value res = walk_job_build_result(env, job);
+    napi_resolve_deferred(env, job->deferred, res);
+    free(job);
+    return promise;
+  }
+
+  napi_value res_name;
+  napi_create_string_utf8(env, "triad_walk_async", NAPI_AUTO_LENGTH, &res_name);
+  if (napi_create_async_work(env, NULL, res_name, walk_async_execute, walk_async_complete, job, &job->work) != napi_ok ||
+      napi_queue_async_work(env, job->work) != napi_ok) {
+    if (job->work != NULL) napi_delete_async_work(env, job->work);
+    walk_job_cleanup(job);
+    napi_value res = make_fatal_result(env, "EIO", "EIO: failed to schedule async walk");
+    napi_resolve_deferred(env, job->deferred, res);
+    free(job);
+    return promise;
+  }
+  return promise;
+}
+
 NAPI_MODULE_INIT() {
-  napi_value fn;
+  napi_value fn, fn_async;
   napi_create_function(env, "walkNative", NAPI_AUTO_LENGTH, walk_native, NULL, &fn);
   napi_set_named_property(env, exports, "walkNative", fn);
+  napi_create_function(env, "walkNativeAsync", NAPI_AUTO_LENGTH, walk_native_async, NULL, &fn_async);
+  napi_set_named_property(env, exports, "walkNativeAsync", fn_async);
   return exports;
 }
 `;
@@ -1199,7 +1336,7 @@ function loadNativeWalkAddon(): NativeWalkAddon | undefined {
 
   try {
     const loaded = nodeRequire(outPath) as Partial<NativeWalkAddon> | null;
-    if (loaded && typeof loaded.walkNative === "function") {
+    if (loaded && typeof loaded.walkNative === "function" && typeof loaded.walkNativeAsync === "function") {
       addonState = loaded as NativeWalkAddon;
       return addonState;
     }
@@ -1215,35 +1352,13 @@ function baseNameOf(path: string): string {
   return slash >= 0 ? path.slice(slash + 1) : path;
 }
 
-/**
- * `[managed]` Runs the parallel C11/Node-API walker on Linux/macOS when available.
- * Returns `undefined` when disabled (`TRIAD_STD_NATIVE_WALK=0`) or unavailable so caller falls back to JS.
- */
-export function runNativeWalk(
-  baseDir: string,
+function decodeNativeWalkResult(
+  raw: NativeWalkRawResult,
   opts: WalkOptions | undefined,
-): Result<WalkEntry[], IoError> | undefined {
-  if (process.env.TRIAD_STD_NATIVE_WALK === "0") return undefined;
-  const optErr = validateWalkOptions(opts);
-  if (optErr) return Result.err(optErr);
-
-  const addon = loadNativeWalkAddon();
-  if (!addon) return undefined;
-
+): Result<WalkEntry[], IoError> {
   const includeStat = opts?.includeStat === true;
   const readLinks = opts?.readLinks === true;
-  const maxDepth = opts?.maxDepth ?? -1;
-  const skipErrors = opts?.skipErrors !== false;
   const onError = opts?.onError;
-  const raw = addon.walkNative(
-    baseDir,
-    opts?.ignore ?? [],
-    includeStat,
-    readLinks,
-    maxDepth,
-    skipErrors,
-    onError !== undefined,
-  );
 
   if (raw.fatalCode !== undefined) {
     return Result.err({
@@ -1342,4 +1457,59 @@ export function runNativeWalk(
     out.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   }
   return Result.ok(out);
+}
+
+/**
+ * `[managed]` Runs the parallel C11/Node-API walker on Linux/macOS when available.
+ * Returns `undefined` when disabled (`TRIAD_STD_NATIVE_WALK=0`) or unavailable so caller falls back to JS.
+ */
+export function runNativeWalk(
+  baseDir: string,
+  opts: WalkOptions | undefined,
+): Result<WalkEntry[], IoError> | undefined {
+  if (process.env.TRIAD_STD_NATIVE_WALK === "0") return undefined;
+  const optErr = validateWalkOptions(opts);
+  if (optErr) return Result.err(optErr);
+
+  const addon = loadNativeWalkAddon();
+  if (!addon) return undefined;
+
+  const raw = addon.walkNative(
+    baseDir,
+    opts?.ignore ?? [],
+    opts?.includeStat === true,
+    opts?.readLinks === true,
+    opts?.maxDepth ?? -1,
+    opts?.skipErrors !== false,
+    opts?.onError !== undefined,
+  );
+  return decodeNativeWalkResult(raw, opts);
+}
+
+/**
+ * `[managed]` Runs the parallel C11/Node-API walker asynchronously off the JS event loop via `napi_async_work`.
+ * Returns `undefined` when disabled (`TRIAD_STD_NATIVE_WALK=0`) or unavailable so caller falls back to JS.
+ */
+export function runNativeWalkAsync(
+  baseDir: string,
+  opts: WalkOptions | undefined,
+): Promise<Result<WalkEntry[], IoError>> | undefined {
+  if (process.env.TRIAD_STD_NATIVE_WALK === "0") return undefined;
+  const optErr = validateWalkOptions(opts);
+  if (optErr) return Promise.resolve(Result.err(optErr));
+
+  const addon = loadNativeWalkAddon();
+  if (!addon) return undefined;
+
+  return addon
+    .walkNativeAsync(
+      baseDir,
+      opts?.ignore ?? [],
+      opts?.includeStat === true,
+      opts?.readLinks === true,
+      opts?.maxDepth ?? -1,
+      opts?.skipErrors !== false,
+      opts?.onError !== undefined,
+    )
+    .then((raw) => decodeNativeWalkResult(raw, opts));
 }

@@ -641,7 +641,7 @@ describe("@kw4r3n/triad-std/node real adapters", () => {
     expect(fs.walk(join(dir, "keep", "a.txt")).kind).toBe("err");
   });
 
-  test("createNodeFs walk native backend matches JS fallback across globs, depths, links, stats, and errors", () => {
+  test("createNodeFs walk native backend matches JS fallback across globs, depths, links, stats, and errors", async () => {
     const dir = makeTempDir("triad-node-walk-parity-");
     const fs = createNodeFs(createHostJs());
     mkdirSync(join(dir, "keep", "sub", "deep"), { recursive: true });
@@ -748,6 +748,55 @@ describe("@kw4r3n/triad-std/node real adapters", () => {
           expect(jsAbort.error.code).toBe("EACCES");
         }
       }
+
+      // Verify walkAsync parity with walk (both native async worker and JS fallback) and concurrent event-loop overlap.
+      delete process.env.TRIAD_STD_NATIVE_WALK;
+      const syncBaseline = fs.walk(dir, {
+        ignore: patterns,
+        includeStat: true,
+        readLinks: true,
+        sort: true,
+      });
+      let timerTicks = 0;
+      const asyncErrs: WalkError[] = [];
+      const [asyncNativeRes] = await Promise.all([
+        fs.walkAsync(dir, {
+          ignore: patterns,
+          includeStat: true,
+          readLinks: true,
+          sort: true,
+          onError(err) {
+            asyncErrs.push(err);
+          },
+        }),
+        Promise.resolve().then(() => {
+          timerTicks += 1;
+        }),
+      ]);
+      expect(timerTicks).toBe(1);
+      expect(asyncNativeRes).toEqual(syncBaseline);
+      if (testUnreadable) {
+        expect(asyncErrs.map((e) => ({ path: e.path, code: e.error.code }))).toEqual([
+          { path: lockedDir, code: "EACCES" },
+        ]);
+      }
+
+      process.env.TRIAD_STD_NATIVE_WALK = "0";
+      const asyncJsRes = await fs.walkAsync(dir, {
+        ignore: patterns,
+        includeStat: true,
+        readLinks: true,
+        sort: true,
+      });
+      expect(asyncJsRes).toEqual(syncBaseline);
+      expect(await fs.walkAsync(join(dir, "keep", "a.txt"))).toEqual(
+        fs.walk(join(dir, "keep", "a.txt")),
+      );
+      expect(await fs.walkAsync(dir, { maxDepth: -1 })).toEqual(fs.walk(dir, { maxDepth: -1 }));
+      const fakeWalkFs = new FakeFs({ files: { "/a/b.txt": "hi" } });
+      expect(await fakeWalkFs.walkAsync("/", { sort: true })).toEqual(
+        fakeWalkFs.walk("/", { sort: true }),
+      );
     } finally {
       if (testUnreadable) chmodSync(lockedDir, 0o700);
       if (prevEnv === undefined) {

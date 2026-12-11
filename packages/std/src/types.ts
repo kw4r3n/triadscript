@@ -71,6 +71,7 @@ export interface Fs extends Capability {
   readDir(path: string): Result<DirEntry[], IoError>;
   readLink(path: string): Result<string, IoError>;
   walk(root: string, opts?: WalkOptions): Result<WalkEntry[], IoError>;
+  walkAsync(root: string, opts?: WalkOptions): Promise<Result<WalkEntry[], IoError>>;
   mkdir(path: string, opts?: { readonly recursive?: boolean }): Result<void, IoError>;
   remove(path: string, opts?: { readonly recursive?: boolean }): Result<void, IoError>;
   rename(from: string, to: string): Result<void, IoError>;
