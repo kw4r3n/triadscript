@@ -27,6 +27,7 @@ import type {
   ProcOutput,
   Random,
   ServeOptions,
+  WalkColumns,
   WalkEntry,
   WalkOptions,
 } from "./types.ts";
@@ -41,7 +42,7 @@ import {
 import { normalizeHttpHeaders, normalizeHttpRequest } from "./shared.ts";
 import { Url } from "./url.ts";
 import { decodeUtf8, encodeUtf8 } from "./utf8.ts";
-import { compileIgnoreMatcher, validateWalkOptions } from "./walk.ts";
+import { compileIgnoreMatcher, packWalkEntriesToColumns, validateWalkOptions } from "./walk.ts";
 
 export interface FakeFsMeta {
   readonly mode?: number;
@@ -447,6 +448,15 @@ export class FakeFs implements Fs {
 
   async walkAsync(root: string, opts?: WalkOptions): Promise<Result<WalkEntry[], IoError>> {
     return this.walk(root, opts);
+  }
+
+  walkColumns(root: string, opts?: WalkOptions): Result<WalkColumns, IoError> {
+    const res = this.walk(root, opts);
+    return res.kind === "ok" ? Result.ok(packWalkEntriesToColumns(res.value, opts)) : res;
+  }
+
+  async walkColumnsAsync(root: string, opts?: WalkOptions): Promise<Result<WalkColumns, IoError>> {
+    return this.walkColumns(root, opts);
   }
 
   readDir(path: string): Result<DirEntry[], IoError> {

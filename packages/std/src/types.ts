@@ -36,6 +36,27 @@ export interface WalkEntry {
   readonly linkTarget?: string;
 }
 
+export const WalkKind = {
+  File: 0,
+  Dir: 1,
+  Symlink: 2,
+  Other: 3,
+} as const;
+
+export type WalkKindCode = (typeof WalkKind)[keyof typeof WalkKind];
+
+export interface WalkColumns {
+  readonly count: number;
+  readonly linkCount: number;
+  readonly pathsBuf: Uint8Array<ArrayBuffer>;
+  readonly kinds: Uint8Array<ArrayBuffer>;
+  readonly sizes?: BigInt64Array<ArrayBuffer>;
+  readonly mtimesMs?: Float64Array<ArrayBuffer>;
+  readonly metas?: Uint32Array<ArrayBuffer>;
+  readonly linkFlags?: Uint8Array<ArrayBuffer>;
+  readonly linksBuf?: Uint8Array<ArrayBuffer>;
+}
+
 export interface WalkError {
   readonly path: string;
   readonly error: IoError;
@@ -72,6 +93,8 @@ export interface Fs extends Capability {
   readLink(path: string): Result<string, IoError>;
   walk(root: string, opts?: WalkOptions): Result<WalkEntry[], IoError>;
   walkAsync(root: string, opts?: WalkOptions): Promise<Result<WalkEntry[], IoError>>;
+  walkColumns(root: string, opts?: WalkOptions): Result<WalkColumns, IoError>;
+  walkColumnsAsync(root: string, opts?: WalkOptions): Promise<Result<WalkColumns, IoError>>;
   mkdir(path: string, opts?: { readonly recursive?: boolean }): Result<void, IoError>;
   remove(path: string, opts?: { readonly recursive?: boolean }): Result<void, IoError>;
   rename(from: string, to: string): Result<void, IoError>;

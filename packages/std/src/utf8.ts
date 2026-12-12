@@ -138,11 +138,61 @@ function decodeUtf8Core(bytes: Uint8Array, strict: boolean): string | undefined 
   return chunks.join("");
 }
 
+interface TextDecoderLike {
+  decode(input?: Uint8Array): string;
+}
+
+type TextDecoderCtor = new (
+  label?: string,
+  options?: { readonly fatal?: boolean; readonly ignoreBOM?: boolean },
+) => TextDecoderLike;
+
+interface TextDecoderGlobalLike {
+  readonly TextDecoder?: TextDecoderCtor;
+}
+
+let cachedDecoderCtor: TextDecoderCtor | undefined;
+let cachedDecoderPermissive: TextDecoderLike | undefined;
+let cachedDecoderStrict: TextDecoderLike | undefined;
+
+function getTextDecoder(strict: boolean): TextDecoderLike | undefined {
+  const ctor = (globalThis as unknown as TextDecoderGlobalLike).TextDecoder;
+  if (typeof ctor !== "function") return undefined;
+  if (cachedDecoderCtor !== ctor) {
+    cachedDecoderCtor = ctor;
+    cachedDecoderPermissive = new ctor("utf-8", { ignoreBOM: true, fatal: false });
+    cachedDecoderStrict = new ctor("utf-8", { ignoreBOM: true, fatal: true });
+  }
+  return strict ? cachedDecoderStrict : cachedDecoderPermissive;
+}
+
+function canUseTextDecoder(bytes: Uint8Array): boolean {
+  return typeof ArrayBuffer === "function" && bytes.buffer instanceof ArrayBuffer;
+}
+
 export function decodeUtf8(bytes: Uint8Array): string {
+  if (bytes.length === 0) return "";
+  if (canUseTextDecoder(bytes)) {
+    const dec = getTextDecoder(false);
+    if (dec !== undefined) {
+      return dec.decode(bytes);
+    }
+  }
   return decodeUtf8Core(bytes, false) ?? "";
 }
 
 export function decodeUtf8Strict(bytes: Uint8Array): string | undefined {
+  if (bytes.length === 0) return "";
+  if (canUseTextDecoder(bytes)) {
+    const dec = getTextDecoder(true);
+    if (dec !== undefined) {
+      try {
+        return dec.decode(bytes);
+      } catch {
+        return undefined;
+      }
+    }
+  }
   return decodeUtf8Core(bytes, true);
 }
 

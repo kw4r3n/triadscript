@@ -5,8 +5,15 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { Result } from "@kw4r3n/triad-core";
-import type { FileStat, FsEntryKind, IoError, WalkEntry, WalkOptions } from "./types.ts";
-import { validateWalkOptions } from "./walk.ts";
+import type {
+  FileStat,
+  FsEntryKind,
+  IoError,
+  WalkColumns,
+  WalkEntry,
+  WalkOptions,
+} from "./types.ts";
+import { packWalkEntriesToColumns, validateWalkOptions } from "./walk.ts";
 
 interface NativeWalkRawResult {
   readonly fatalCode?: string;
@@ -1352,21 +1359,10 @@ function baseNameOf(path: string): string {
   return slash >= 0 ? path.slice(slash + 1) : path;
 }
 
-function decodeNativeWalkResult(
+function emitNativeWalkErrors(
   raw: NativeWalkRawResult,
-  opts: WalkOptions | undefined,
-): Result<WalkEntry[], IoError> {
-  const includeStat = opts?.includeStat === true;
-  const readLinks = opts?.readLinks === true;
-  const onError = opts?.onError;
-
-  if (raw.fatalCode !== undefined) {
-    return Result.err({
-      code: raw.fatalCode,
-      message: raw.fatalMessage ?? `${raw.fatalCode}: Fs.walk failed`,
-    });
-  }
-
+  onError: WalkOptions["onError"],
+): void {
   if (onError !== undefined && raw.errorCount > 0) {
     const errCount = raw.errorCount;
     const codes = Buffer.from(raw.errorCodesBuf!).toString("utf8").split("\0", errCount);
@@ -1379,6 +1375,23 @@ function decodeNativeWalkResult(
       });
     }
   }
+}
+
+function decodeNativeWalkResult(
+  raw: NativeWalkRawResult,
+  opts: WalkOptions | undefined,
+): Result<WalkEntry[], IoError> {
+  const includeStat = opts?.includeStat === true;
+  const readLinks = opts?.readLinks === true;
+
+  if (raw.fatalCode !== undefined) {
+    return Result.err({
+      code: raw.fatalCode,
+      message: raw.fatalMessage ?? `${raw.fatalCode}: Fs.walk failed`,
+    });
+  }
+
+  emitNativeWalkErrors(raw, opts?.onError);
 
   const n = raw.entryCount;
   if (n === 0) return Result.ok([]);
@@ -1512,4 +1525,125 @@ export function runNativeWalkAsync(
       opts?.onError !== undefined,
     )
     .then((raw) => decodeNativeWalkResult(raw, opts));
+}
+
+function decodeNativeWalkColumns(
+  raw: NativeWalkRawResult,
+  opts: WalkOptions | undefined,
+): Result<WalkColumns, IoError> {
+  if (opts?.sort === true) {
+    const sortedRes = decodeNativeWalkResult(raw, opts);
+    if (sortedRes.kind === "err") return sortedRes;
+    return Result.ok(packWalkEntriesToColumns(sortedRes.value, opts));
+  }
+
+  if (raw.fatalCode !== undefined) {
+    return Result.err({
+      code: raw.fatalCode,
+      message: raw.fatalMessage ?? `${raw.fatalCode}: Fs.walk failed`,
+    });
+  }
+
+  emitNativeWalkErrors(raw, opts?.onError);
+
+  const count = raw.entryCount;
+  const includeStat = opts?.includeStat === true;
+  const readLinks = opts?.readLinks === true;
+
+  if (count === 0) {
+    return Result.ok({
+      count: 0,
+      linkCount: 0,
+      pathsBuf: new Uint8Array(0),
+      kinds: new Uint8Array(0),
+      ...(includeStat
+        ? {
+            sizes: new BigInt64Array(0),
+            mtimesMs: new Float64Array(0),
+            metas: new Uint32Array(0),
+          }
+        : {}),
+      ...(readLinks
+        ? {
+            linkFlags: new Uint8Array(0),
+            linksBuf: new Uint8Array(0),
+          }
+        : {}),
+    });
+  }
+
+  return Result.ok({
+    count,
+    linkCount: raw.linkCount,
+    pathsBuf: new Uint8Array(raw.pathsBuf!),
+    kinds: new Uint8Array(raw.kindsBuf!),
+    ...(includeStat
+      ? {
+          sizes: new BigInt64Array(raw.sizesBuf!),
+          mtimesMs: new Float64Array(raw.mtimesBuf!),
+          metas: new Uint32Array(raw.metasBuf!),
+        }
+      : {}),
+    ...(readLinks
+      ? {
+          linkFlags: new Uint8Array(raw.linkFlagsBuf!),
+          linksBuf: raw.linksBuf ? new Uint8Array(raw.linksBuf) : new Uint8Array(0),
+        }
+      : {}),
+  });
+}
+
+/**
+ * `[managed]` Runs the parallel C11/Node-API walker returning zero-copy columnar typed arrays.
+ * Returns `undefined` when disabled (`TRIAD_STD_NATIVE_WALK=0`) or unavailable so caller falls back to JS.
+ */
+export function runNativeWalkColumns(
+  baseDir: string,
+  opts: WalkOptions | undefined,
+): Result<WalkColumns, IoError> | undefined {
+  if (process.env.TRIAD_STD_NATIVE_WALK === "0") return undefined;
+  const optErr = validateWalkOptions(opts);
+  if (optErr) return Result.err(optErr);
+
+  const addon = loadNativeWalkAddon();
+  if (!addon) return undefined;
+
+  const raw = addon.walkNative(
+    baseDir,
+    opts?.ignore ?? [],
+    opts?.includeStat === true,
+    opts?.readLinks === true,
+    opts?.maxDepth ?? -1,
+    opts?.skipErrors !== false,
+    opts?.onError !== undefined,
+  );
+  return decodeNativeWalkColumns(raw, opts);
+}
+
+/**
+ * `[managed]` Runs the parallel C11/Node-API walker asynchronously off the JS event loop returning zero-copy columnar typed arrays.
+ * Returns `undefined` when disabled (`TRIAD_STD_NATIVE_WALK=0`) or unavailable so caller falls back to JS.
+ */
+export function runNativeWalkColumnsAsync(
+  baseDir: string,
+  opts: WalkOptions | undefined,
+): Promise<Result<WalkColumns, IoError>> | undefined {
+  if (process.env.TRIAD_STD_NATIVE_WALK === "0") return undefined;
+  const optErr = validateWalkOptions(opts);
+  if (optErr) return Promise.resolve(Result.err(optErr));
+
+  const addon = loadNativeWalkAddon();
+  if (!addon) return undefined;
+
+  return addon
+    .walkNativeAsync(
+      baseDir,
+      opts?.ignore ?? [],
+      opts?.includeStat === true,
+      opts?.readLinks === true,
+      opts?.maxDepth ?? -1,
+      opts?.skipErrors !== false,
+      opts?.onError !== undefined,
+    )
+    .then((raw) => decodeNativeWalkColumns(raw, opts));
 }

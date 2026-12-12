@@ -30,10 +30,13 @@ export type {
   ServeOptions,
   UrlError,
   UrlParts,
+  WalkColumns,
   WalkEntry,
   WalkError,
+  WalkKindCode,
   WalkOptions,
 } from "./types.ts";
+export { WalkKind } from "./types.ts";
 export { Json } from "./json.ts";
 export { assertValidJs, assertValidJsHost, errorToIoError } from "./shared.ts";
 export { Url } from "./url.ts";

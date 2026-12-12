@@ -24,14 +24,18 @@ import {
   MemoryLog,
   SeededRandom,
   Utf8,
+  WalkKind,
   createFakeStd,
   type Clock,
   type Compress,
   type Fs,
+  type FsEntryKind,
   type Hash,
   type Log,
   type Proc,
   type Random,
+  type WalkColumns,
+  type WalkEntry,
   type WalkError,
   type WalkOptions,
 } from "@kw4r3n/triad-std";
@@ -349,7 +353,12 @@ describe("Fake* test doubles", () => {
     expect(clock.monotonicMs()).toBe(375);
   });
 
-  test("Utf8 encodes and decodes ASCII, multi-byte UTF-8, and invalid sequences cleanly", () => {
+  test("Utf8 encodes and decodes ASCII, multi-byte UTF-8, BOM, empty, and invalid sequences cleanly", () => {
+    expect(Utf8.decode(new Uint8Array(0))).toBe("");
+    expect(Utf8.decodeStrict(new Uint8Array(0))).toBe("");
+    const bom = new Uint8Array([0xef, 0xbb, 0xbf, 0x41]);
+    expect(Utf8.decode(bom)).toBe("\uFEFF" + "A");
+    expect(Utf8.decodeStrict(bom)).toBe("\uFEFF" + "A");
     const sample = "Hello 日本語 🚀";
     const bytes = Utf8.encode(sample);
     expect(Utf8.decode(bytes)).toBe(sample);
@@ -797,6 +806,131 @@ describe("@kw4r3n/triad-std/node real adapters", () => {
       expect(await fakeWalkFs.walkAsync("/", { sort: true })).toEqual(
         fakeWalkFs.walk("/", { sort: true }),
       );
+
+      // Verify walkColumns and walkColumnsAsync parity with walk (native, JS fallback, and FakeFs).
+      const unpackColumns = (cols: WalkColumns): WalkEntry[] => {
+        const kinds: FsEntryKind[] = ["file", "dir", "symlink", "other"];
+        const out: WalkEntry[] = [];
+        let pPos = 0;
+        let lPos = 0;
+        for (let i = 0; i < cols.count; i += 1) {
+          const pEnd = cols.pathsBuf.indexOf(0, pPos);
+          const path = Utf8.decode(cols.pathsBuf.subarray(pPos, pEnd));
+          pPos = pEnd + 1;
+          const slash = path.lastIndexOf("/");
+          const name = slash >= 0 ? path.slice(slash + 1) : path;
+          const kind = kinds[cols.kinds[i]!]!;
+          let linkTarget: string | undefined;
+          if (cols.linkFlags !== undefined && cols.linksBuf !== undefined && cols.linkFlags[i] === 1) {
+            const lEnd = cols.linksBuf.indexOf(0, lPos);
+            linkTarget = Utf8.decode(cols.linksBuf.subarray(lPos, lEnd));
+            lPos = lEnd + 1;
+          }
+          const stat =
+            cols.sizes !== undefined && cols.mtimesMs !== undefined && cols.metas !== undefined
+              ? {
+                  kind,
+                  size: cols.sizes[i]!,
+                  mtimeMs: cols.mtimesMs[i]!,
+                  mode: cols.metas[i * 3]!,
+                  uid: cols.metas[i * 3 + 1]!,
+                  gid: cols.metas[i * 3 + 2]!,
+                }
+              : undefined;
+          out.push({
+            path,
+            name,
+            kind,
+            ...(stat !== undefined ? { stat } : {}),
+            ...(linkTarget !== undefined ? { linkTarget } : {}),
+          });
+        }
+        return out;
+      };
+
+      const sortUnpacked = (arr: WalkEntry[]): WalkEntry[] =>
+        arr.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+
+      delete process.env.TRIAD_STD_NATIVE_WALK;
+      const colErrs: WalkError[] = [];
+      const colSyncRes = fs.walkColumns(dir, {
+        ignore: patterns,
+        includeStat: true,
+        readLinks: true,
+        onError(err) {
+          colErrs.push(err);
+        },
+      });
+      expect(colSyncRes.kind).toBe("ok");
+      if (colSyncRes.kind === "ok" && syncBaseline.kind === "ok") {
+        expect(sortUnpacked(unpackColumns(colSyncRes.value))).toEqual(syncBaseline.value);
+      }
+      if (testUnreadable) {
+        expect(colErrs.map((e) => ({ path: e.path, code: e.error.code }))).toEqual([
+          { path: lockedDir, code: "EACCES" },
+        ]);
+      }
+
+      const colAsyncNative = await fs.walkColumnsAsync(dir, {
+        ignore: patterns,
+        includeStat: true,
+        readLinks: true,
+        sort: true,
+      });
+      expect(colAsyncNative.kind).toBe("ok");
+      if (colAsyncNative.kind === "ok" && syncBaseline.kind === "ok") {
+        expect(unpackColumns(colAsyncNative.value)).toEqual(syncBaseline.value);
+      }
+
+      process.env.TRIAD_STD_NATIVE_WALK = "0";
+      const colJsRes = await fs.walkColumnsAsync(dir, {
+        ignore: patterns,
+        includeStat: true,
+        readLinks: true,
+        sort: true,
+      });
+      expect(colJsRes.kind).toBe("ok");
+      if (colJsRes.kind === "ok" && syncBaseline.kind === "ok") {
+        expect(unpackColumns(colJsRes.value)).toEqual(syncBaseline.value);
+      }
+
+      const emptyDir = join(dir, "empty-col");
+      mkdirSync(emptyDir, { recursive: true });
+      delete process.env.TRIAD_STD_NATIVE_WALK;
+      const emptyColRes = fs.walkColumns(emptyDir, { includeStat: true, readLinks: true });
+      expect(emptyColRes.kind).toBe("ok");
+      if (emptyColRes.kind === "ok") {
+        expect(emptyColRes.value.count).toBe(0);
+        expect(emptyColRes.value.sizes?.length).toBe(0);
+        expect(emptyColRes.value.linksBuf?.length).toBe(0);
+      }
+      expect(fs.walkColumns(join(dir, "keep", "a.txt"))).toEqual(
+        fs.walk(join(dir, "keep", "a.txt")) as never,
+      );
+      expect(await fs.walkColumnsAsync(dir, { maxDepth: -1 })).toEqual(
+        fs.walk(dir, { maxDepth: -1 }) as never,
+      );
+
+      const fakeColRes = await fakeWalkFs.walkColumnsAsync("/", { includeStat: true, readLinks: true, sort: true });
+      const fakeWalkRes = fakeWalkFs.walk("/", { includeStat: true, readLinks: true, sort: true });
+      expect(fakeColRes.kind).toBe("ok");
+      if (fakeColRes.kind === "ok" && fakeWalkRes.kind === "ok") {
+        expect(unpackColumns(fakeColRes.value)).toEqual(
+          fakeWalkRes.value.map((e) => ({
+            ...e,
+            ...(e.stat !== undefined
+              ? {
+                  stat: {
+                    ...e.stat,
+                    mode: e.stat.mode ?? 0,
+                    uid: e.stat.uid ?? 0,
+                    gid: e.stat.gid ?? 0,
+                  },
+                }
+              : {}),
+          })),
+        );
+      }
     } finally {
       if (testUnreadable) chmodSync(lockedDir, 0o700);
       if (prevEnv === undefined) {

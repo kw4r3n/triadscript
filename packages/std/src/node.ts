@@ -71,8 +71,13 @@ import {
   validateCompressOptions,
   validateDecompressOptions,
 } from "./codec.ts";
-import { compileIgnoreMatcher, validateWalkOptions } from "./walk.ts";
-import { runNativeWalk, runNativeWalkAsync } from "./walk-native.ts";
+import { compileIgnoreMatcher, packWalkEntriesToColumns, validateWalkOptions } from "./walk.ts";
+import {
+  runNativeWalk,
+  runNativeWalkAsync,
+  runNativeWalkColumns,
+  runNativeWalkColumnsAsync,
+} from "./walk-native.ts";
 
 export interface NodeStdCaps {
   readonly fs: Fs;
@@ -148,24 +153,24 @@ function writeAtomic(path: string, data: string | Uint8Array): Result<void, IoEr
 function prepareWalk(
   root: string,
   opts: WalkOptions | undefined,
-): { readonly baseDir: string } | { readonly err: Result<WalkEntry[], IoError> } {
+): { readonly baseDir: string } | { readonly err: IoError } {
   const optErr = validateWalkOptions(opts);
-  if (optErr) return { err: Result.err(optErr) };
+  if (optErr) return { err: optErr };
   if (root.length === 0) {
-    return { err: Result.err({ code: "ENOENT", message: "ENOENT: no such file or directory, ''" }) };
+    return { err: { code: "ENOENT", message: "ENOENT: no such file or directory, ''" } };
   }
   try {
     const rootStat = statSync(root);
     if (!rootStat.isDirectory()) {
       return {
-        err: Result.err({
+        err: {
           code: "ENOTDIR",
           message: `ENOTDIR: not a directory, scandir '${root}'`,
-        }),
+        },
       };
     }
   } catch (e) {
-    return { err: Result.err(toIoError(e)) };
+    return { err: toIoError(e) };
   }
   return { baseDir: root.length > 1 && root.endsWith("/") ? root.slice(0, -1) : root };
 }
@@ -360,17 +365,37 @@ export function createNodeFs(jsOrHost: JsInput): Fs {
     },
     walk(root, opts) {
       const prep = prepareWalk(root, opts);
-      if ("err" in prep) return prep.err;
+      if ("err" in prep) return Result.err(prep.err);
       const nativeRes = runNativeWalk(prep.baseDir, opts);
       if (nativeRes !== undefined) return nativeRes;
       return walkJs(prep.baseDir, opts);
     },
     async walkAsync(root, opts) {
       const prep = prepareWalk(root, opts);
-      if ("err" in prep) return prep.err;
+      if ("err" in prep) return Result.err(prep.err);
       const nativePromise = runNativeWalkAsync(prep.baseDir, opts);
       if (nativePromise !== undefined) return await nativePromise;
       return walkJs(prep.baseDir, opts);
+    },
+    walkColumns(root, opts) {
+      const prep = prepareWalk(root, opts);
+      if ("err" in prep) return Result.err(prep.err);
+      const nativeRes = runNativeWalkColumns(prep.baseDir, opts);
+      if (nativeRes !== undefined) return nativeRes;
+      const jsRes = walkJs(prep.baseDir, opts);
+      return jsRes.kind === "ok"
+        ? Result.ok(packWalkEntriesToColumns(jsRes.value, opts))
+        : jsRes;
+    },
+    async walkColumnsAsync(root, opts) {
+      const prep = prepareWalk(root, opts);
+      if ("err" in prep) return Result.err(prep.err);
+      const nativePromise = runNativeWalkColumnsAsync(prep.baseDir, opts);
+      if (nativePromise !== undefined) return await nativePromise;
+      const jsRes = walkJs(prep.baseDir, opts);
+      return jsRes.kind === "ok"
+        ? Result.ok(packWalkEntriesToColumns(jsRes.value, opts))
+        : jsRes;
     },
     mkdir(path, opts) {
       try {

@@ -1,4 +1,12 @@
-import type { IoError, WalkOptions } from "./types.ts";
+import {
+  WalkKind,
+  type FsEntryKind,
+  type IoError,
+  type WalkColumns,
+  type WalkEntry,
+  type WalkOptions,
+} from "./types.ts";
+import { encodeUtf8 } from "./utf8.ts";
 
 function normalizeIgnorePath(raw: string): string {
   const s = raw.replaceAll("\\", "/");
@@ -110,4 +118,93 @@ export function validateWalkOptions(opts: WalkOptions | undefined): IoError | un
     }
   }
   return undefined;
+}
+
+const KIND_CODE_MAP: Readonly<Record<FsEntryKind, number>> = {
+  file: WalkKind.File,
+  dir: WalkKind.Dir,
+  symlink: WalkKind.Symlink,
+  other: WalkKind.Other,
+};
+
+/** Packs materialized `WalkEntry[]` into columnar `WalkColumns` typed arrays. */
+export function packWalkEntriesToColumns(
+  entries: readonly WalkEntry[],
+  opts: WalkOptions | undefined,
+): WalkColumns {
+  const count = entries.length;
+  const includeStat = opts?.includeStat === true;
+  const readLinks = opts?.readLinks === true;
+
+  const encodedPaths = new Array<Uint8Array<ArrayBuffer>>(count);
+  let pathsBytes = 0;
+  let linkCount = 0;
+  let linksBytes = 0;
+  const encodedLinks = readLinks ? new Array<Uint8Array<ArrayBuffer> | undefined>(count) : undefined;
+
+  for (let i = 0; i < count; i += 1) {
+    const e = entries[i]!;
+    const pEnc = encodeUtf8(e.path);
+    encodedPaths[i] = pEnc;
+    pathsBytes += pEnc.length + 1;
+    if (encodedLinks !== undefined && e.linkTarget !== undefined) {
+      const lEnc = encodeUtf8(e.linkTarget);
+      encodedLinks[i] = lEnc;
+      linksBytes += lEnc.length + 1;
+      linkCount += 1;
+    }
+  }
+
+  const pathsBuf = new Uint8Array(pathsBytes);
+  const kinds = new Uint8Array(count);
+  const sizes = includeStat ? new BigInt64Array(count) : undefined;
+  const mtimesMs = includeStat ? new Float64Array(count) : undefined;
+  const metas = includeStat ? new Uint32Array(count * 3) : undefined;
+  const linkFlags = readLinks ? new Uint8Array(count) : undefined;
+  const linksBuf = readLinks ? new Uint8Array(linksBytes) : undefined;
+
+  let pathOff = 0;
+  let linkOff = 0;
+  for (let i = 0; i < count; i += 1) {
+    const e = entries[i]!;
+    const pEnc = encodedPaths[i]!;
+    pathsBuf.set(pEnc, pathOff);
+    pathOff += pEnc.length;
+    pathsBuf[pathOff] = 0;
+    pathOff += 1;
+
+    kinds[i] = KIND_CODE_MAP[e.kind];
+
+    if (sizes !== undefined && mtimesMs !== undefined && metas !== undefined) {
+      const st = e.stat;
+      sizes[i] = st?.size ?? 0n;
+      mtimesMs[i] = st?.mtimeMs ?? 0;
+      const mOff = i * 3;
+      metas[mOff] = st?.mode ?? 0;
+      metas[mOff + 1] = st?.uid ?? 0;
+      metas[mOff + 2] = st?.gid ?? 0;
+    }
+
+    if (linkFlags !== undefined && linksBuf !== undefined && encodedLinks !== undefined) {
+      const lEnc = encodedLinks[i];
+      if (lEnc !== undefined) {
+        linkFlags[i] = 1;
+        linksBuf.set(lEnc, linkOff);
+        linkOff += lEnc.length;
+        linksBuf[linkOff] = 0;
+        linkOff += 1;
+      }
+    }
+  }
+
+  return {
+    count,
+    linkCount,
+    pathsBuf,
+    kinds,
+    ...(sizes !== undefined && mtimesMs !== undefined && metas !== undefined
+      ? { sizes, mtimesMs, metas }
+      : {}),
+    ...(linkFlags !== undefined && linksBuf !== undefined ? { linkFlags, linksBuf } : {}),
+  };
 }
