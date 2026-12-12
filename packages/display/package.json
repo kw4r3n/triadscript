@@ -1,6 +1,6 @@
 {
   "name": "@kw4r3n/triad-display",
-  "version": "0.20261212.1",
+  "version": "0.20261212.2",
   "type": "module",
   "engines": {
     "node": ">=24"
