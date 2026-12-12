@@ -213,7 +213,7 @@ export function validateCompressOptions(opts: CompressOptions | undefined): IoEr
 
 export function validateDecompressOptions(opts: DecompressOptions | undefined): IoError | undefined {
   if (opts?.maxOutputBytes !== undefined) {
-    if (!Number.isInteger(opts.maxOutputBytes) || opts.maxOutputBytes < 0) {
+    if (!Number.isSafeInteger(opts.maxOutputBytes) || opts.maxOutputBytes < 0) {
       return {
         code: "EINVAL",
         message: `Compress: maxOutputBytes must be a non-negative integer, got ${opts.maxOutputBytes}`,

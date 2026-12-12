@@ -84,24 +84,6 @@ export interface BuildProjectResult {
   readonly proveResult?: ProveResult;
 }
 
-/** Validates `(target, backend, mode)` defaults for `buildProject` callers. */
-export function normalizeBuildOptions(opts: BuildProjectOptions): {
-  readonly backend: BuildBackend;
-  readonly mode: BuildMode;
-} {
-  const err = validateBuildTargetCombo(opts.target, opts.backend, opts.mode);
-  if (err) {
-    throw new Error(`buildProject: ${err}`);
-  }
-  if (opts.target === "native") {
-    return { backend: "c", mode: "app" };
-  }
-  if (opts.target === "browser") {
-    return { backend: opts.backend ?? "wasm", mode: opts.mode ?? "lib" };
-  }
-  return { backend: opts.backend ?? "c", mode: opts.mode ?? "lib" };
-}
-
 type PreparedBuildReady = {
   readonly kind: "ready";
   readonly absEntry: string;
@@ -714,10 +696,10 @@ function isCompatibleWithHostCapsFallback(host: TsProjectHost, paramTy: Type): b
   if (host.isErrorType(paramTy) || host.isAnyType(paramTy)) return false;
   if ((paramTy.flags & (TypeFlags.Unknown | TypeFlags.NonPrimitive)) !== 0) return true;
   if (paramTy.isUnionType()) {
-    return (paramTy.getTypes() ?? []).some((m) => isCompatibleWithHostCapsFallback(host, m));
+    return host.getTypesOf(paramTy).some((m) => isCompatibleWithHostCapsFallback(host, m));
   }
   if (paramTy.isIntersectionType()) {
-    const members = paramTy.getTypes() ?? [];
+    const members = host.getTypesOf(paramTy);
     return members.length > 0 && members.every((m) => isCompatibleWithHostCapsFallback(host, m));
   }
   if (!paramTy.isObjectType()) return false;
@@ -731,7 +713,7 @@ function isCompatibleWithHostCapsFallback(host: TsProjectHost, paramTy: Type): b
   }
   const acceptsUnknownObject = (t: Type): boolean => {
     if ((t.flags & (TypeFlags.Unknown | TypeFlags.NonPrimitive)) !== 0) return true;
-    if (t.isUnionType()) return (t.getTypes() ?? []).some(acceptsUnknownObject);
+    if (t.isUnionType()) return host.getTypesOf(t).some(acceptsUnknownObject);
     if (t.isObjectType() && !checker.isArrayType(t) && !checker.isTupleType(t)) {
       return (
         checker.getPropertiesOfType(t).length === 0 &&
@@ -744,7 +726,7 @@ function isCompatibleWithHostCapsFallback(host: TsProjectHost, paramTy: Type): b
   };
   const acceptsReadonlyStringArray = (t: Type): boolean => {
     if (acceptsUnknownObject(t)) return true;
-    if (t.isUnionType()) return (t.getTypes() ?? []).some(acceptsReadonlyStringArray);
+    if (t.isUnionType()) return host.getTypesOf(t).some(acceptsReadonlyStringArray);
     if (t.isTypeReference()) {
       const ownerSym = getOwnerSymbol(t);
       if (ownerSym?.name === "ReadonlyArray" && host.isPureDefaultLibrarySymbol(ownerSym)) {
@@ -779,7 +761,7 @@ function isValidAppMainReturnType(host: TsProjectHost, ta: TypeAnalyzer, retTy: 
   const checkSyncReturn = (t: Type): boolean => {
     if (host.isErrorType(t) || host.isAnyType(t)) return false;
     if (t.isUnionType()) {
-      const members = t.getTypes() ?? [];
+      const members = host.getTypesOf(t);
       return members.length > 0 && members.every(checkSyncReturn);
     }
     return host.isAssignableTo(t, voidTy) || host.isAssignableTo(t, numTy);
@@ -787,7 +769,7 @@ function isValidAppMainReturnType(host: TsProjectHost, ta: TypeAnalyzer, retTy: 
   const checkReturn = (t: Type): boolean => {
     if (host.isErrorType(t) || host.isAnyType(t)) return false;
     if (t.isUnionType()) {
-      const members = t.getTypes() ?? [];
+      const members = host.getTypesOf(t);
       return members.length > 0 && members.every(checkReturn);
     }
     if (t.isTypeReference()) {

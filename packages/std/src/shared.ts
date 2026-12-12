@@ -1,5 +1,15 @@
-import { Result, trap, type Js } from "@kw4r3n/triad-core";
-import type { HttpHeaders, HttpMethod, HttpRequest, IoError } from "./types.ts";
+import { Result, isTrap, trap, type Js } from "@kw4r3n/triad-core";
+import type {
+  HttpClient,
+  HttpHeaders,
+  HttpMethod,
+  HttpRequest,
+  HttpResponse,
+  IoError,
+} from "./types.ts";
+import { decodeUtf8 } from "./utf8.ts";
+
+export const MAX_TIMEOUT_MS = 2_147_483_647;
 
 export type JsInput = Js | { readonly js: Js };
 
@@ -117,4 +127,131 @@ export function errorToIoError(e: unknown): IoError {
     return { code: code ?? "EIO", message };
   }
   return { code: "EIO", message: String(e) };
+}
+
+interface FetchHeadersLike {
+  forEach?(cb: (value: string, key: string) => void): void;
+  entries?(): Iterable<[string, string]>;
+}
+
+interface FetchResponseLike {
+  readonly status: number;
+  readonly headers: FetchHeadersLike;
+  arrayBuffer(): Promise<ArrayBuffer>;
+}
+
+interface FetchAbortControllerLike {
+  readonly signal: unknown;
+  abort(): void;
+}
+
+interface FetchInitLike {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string | Uint8Array<ArrayBuffer>;
+  signal?: unknown;
+}
+
+interface FetchGlobalLike {
+  readonly fetch?: (input: string, init?: FetchInitLike) => Promise<FetchResponseLike>;
+  readonly AbortController?: new () => FetchAbortControllerLike;
+  readonly setTimeout?: (cb: () => void, ms: number) => unknown;
+  readonly clearTimeout?: (id: unknown) => void;
+}
+
+function extractFetchHeaders(raw: FetchHeadersLike | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!raw) return out;
+  if (typeof raw.forEach === "function") {
+    raw.forEach((value, key) => {
+      setSafeRecordProp(out, key.toLowerCase(), value);
+    });
+    return out;
+  }
+  if (typeof raw.entries === "function") {
+    for (const [key, value] of raw.entries()) {
+      setSafeRecordProp(out, key.toLowerCase(), value);
+    }
+    return out;
+  }
+  for (const [key, value] of Object.entries(raw as unknown as Record<string, unknown>)) {
+    if (typeof value === "string") {
+      setSafeRecordProp(out, key.toLowerCase(), value);
+    }
+  }
+  return out;
+}
+
+export function createFetchHttpClient(jsOrHost: JsInput, caller: string): HttpClient {
+  extractJs(jsOrHost, caller);
+  return {
+    __triadCapability: true,
+    __triadHttpClient: true,
+    async fetch(req: string | HttpRequest): Promise<Result<HttpResponse, IoError>> {
+      const norm = normalizeHttpRequest(req);
+      if (norm.kind === "err") return norm;
+      const { req: r, method } = norm.value;
+
+      const g = globalThis as unknown as FetchGlobalLike;
+      if (typeof g.fetch !== "function") {
+        return Result.err({
+          code: "ENOTSUP",
+          message: "HttpClient.fetch: global fetch is unavailable",
+        });
+      }
+
+      let timedOut = false;
+      let timer: unknown;
+      const controller =
+        typeof g.AbortController === "function" ? new g.AbortController() : undefined;
+      if (r.timeoutMs !== undefined && controller !== undefined && typeof g.setTimeout === "function") {
+        const delay = Math.min(MAX_TIMEOUT_MS, Math.trunc(r.timeoutMs));
+        timer = g.setTimeout(() => {
+          timer = undefined;
+          timedOut = true;
+          controller.abort();
+        }, delay);
+      }
+
+      const init: FetchInitLike = {
+        method,
+      };
+      if (r.headers !== undefined) {
+        init.headers = { ...r.headers };
+      }
+      if (r.body !== undefined) {
+        init.body = typeof r.body === "string" ? r.body : new Uint8Array(r.body);
+      }
+      if (controller !== undefined) {
+        init.signal = controller.signal;
+      }
+
+      try {
+        const resp = await g.fetch(r.url, init);
+        const bytes = new Uint8Array(await resp.arrayBuffer());
+        const headers = extractFetchHeaders(resp.headers);
+        return Result.ok({
+          status: resp.status,
+          headers,
+          body: bytes,
+          text(): string {
+            return decodeUtf8(bytes);
+          },
+        });
+      } catch (e) {
+        if (isTrap(e)) throw e;
+        if (timedOut) {
+          return Result.err({
+            code: "ETIMEDOUT",
+            message: `HttpClient.fetch: timed out after ${r.timeoutMs}ms`,
+          });
+        }
+        return Result.err(errorToIoError(e));
+      } finally {
+        if (timer !== undefined && typeof g.clearTimeout === "function") {
+          g.clearTimeout(timer);
+        }
+      }
+    },
+  };
 }

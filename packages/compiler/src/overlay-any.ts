@@ -235,6 +235,44 @@ export function runExternalAnyChecks(params: RunExternalAnyChecksParams): void {
     return calleeType !== undefined && ta.isUntypedFunctionType(calleeType);
   };
 
+function isSyntacticallyAnyFree(tn: ts.TypeNode): boolean {
+  switch (tn.kind) {
+    case SyntaxKind.StringKeyword:
+    case SyntaxKind.NumberKeyword:
+    case SyntaxKind.BooleanKeyword:
+    case SyntaxKind.VoidKeyword:
+    case SyntaxKind.UndefinedKeyword:
+    case SyntaxKind.NullKeyword:
+    case SyntaxKind.NeverKeyword:
+    case SyntaxKind.BigIntKeyword:
+    case SyntaxKind.SymbolKeyword:
+    case SyntaxKind.UnknownKeyword:
+    case SyntaxKind.ObjectKeyword:
+    case SyntaxKind.LiteralType:
+      return true;
+    case SyntaxKind.ArrayType:
+      return isSyntacticallyAnyFree((tn as ts.ArrayTypeNode).elementType);
+    case SyntaxKind.ParenthesizedType:
+    case SyntaxKind.OptionalType:
+    case SyntaxKind.RestType:
+    case SyntaxKind.TypeOperator:
+      return isSyntacticallyAnyFree(
+        (tn as ts.ParenthesizedTypeNode | ts.OptionalTypeNode | ts.RestTypeNode | ts.TypeOperatorNode).type,
+      );
+    case SyntaxKind.TupleType:
+      return (tn as ts.TupleTypeNode).elements.every((el) =>
+        el.kind === SyntaxKind.NamedTupleMember
+          ? isSyntacticallyAnyFree((el as ts.NamedTupleMember).type)
+          : isSyntacticallyAnyFree(el),
+      );
+    case SyntaxKind.UnionType:
+    case SyntaxKind.IntersectionType:
+      return (tn as ts.UnionTypeNode | ts.IntersectionTypeNode).types.every(isSyntacticallyAnyFree);
+    default:
+      return false;
+  }
+}
+
   const tpOrder = (tn: ts.TypeNode): number => (tn.parent?.kind === SyntaxKind.TypeParameter ? 0 : 1);
   const sortedTypeAnnotations = [...typeAnnotationChecks].sort(
     (a, b) => tpOrder(a) - tpOrder(b) || a.getEnd() - a.getStart(sf) - (b.getEnd() - b.getStart(sf)),
@@ -248,6 +286,7 @@ export function runExternalAnyChecks(params: RunExternalAnyChecksParams): void {
     ) {
       continue;
     }
+    if (isSyntacticallyAnyFree(tn)) continue;
     const t = host.getTypeFromTypeNode(tn);
     if (!t || host.isErrorType(t) || !ta.containsAnyValue(t)) continue;
     if (isLocalAnyTypeNode(tn)) continue;

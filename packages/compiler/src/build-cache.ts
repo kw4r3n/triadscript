@@ -12,8 +12,6 @@ import {
   openSync,
   readFileSync,
   readdirSync,
-  realpathSync,
-  renameSync,
   rmSync,
   statSync,
   unlinkSync,
@@ -22,8 +20,16 @@ import {
   writeSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, basename } from "node:path";
 import { threadId } from "node:worker_threads";
+import {
+  WIN_RENAME_RACE_CODES,
+  ensurePrivateCacheDirResult,
+  renameFileAtomicWinSafe,
+  resolveToolCommandArgs,
+  safeRealpath,
+  splitShellFlags,
+} from "@kw4r3n/triad-core/internal/native-build";
 
 export const DEFAULT_PRUNE_MAX_ENTRIES = 500;
 export const DEFAULT_PRUNE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -76,64 +82,7 @@ export class NativeBuildError extends Error {
 
 export type BuildErrorFactory = (kind: NativeBuildErrorKind, message: string) => NativeBuildError;
 
-/** Symlink-resolving canonical path that still resolves ancestor symlinks even when the leaf or parent dirs do not exist on disk. */
-export function safeRealpath(p: string): string {
-  const abs = resolve(p);
-  try {
-    return realpathSync(abs);
-  } catch {
-    const tail: string[] = [];
-    let cur = abs;
-    while (true) {
-      const parent = dirname(cur);
-      if (parent === cur) return abs;
-      tail.push(basename(cur));
-      cur = parent;
-      try {
-        return join(realpathSync(cur), ...tail.reverse());
-      } catch {
-        // continue walking up until an existing ancestor is found
-      }
-    }
-  }
-}
-
-/** Splits a shell-like compiler string (e.g. `CC="ccache gcc -m64"`) respecting quotes and POSIX backslash escapes (preserving `\` paths on Windows). */
-export function splitShellFlags(s: string, isWin: boolean = process.platform === "win32"): string[] {
-  const out: string[] = [];
-  let cur = "";
-  let inArg = false;
-  let quote: "'" | '"' | "" = "";
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i]!;
-    if (quote === "'") {
-      if (ch === "'") quote = "";
-      else cur += ch;
-      continue;
-    }
-    if (quote === '"') {
-      if (ch === '"') quote = "";
-      else if (ch === "\\" && i + 1 < s.length && (isWin ? s[i + 1] === '"' : /["\\$`\n]/.test(s[i + 1]!))) {
-        cur += s[++i]!;
-      } else cur += ch;
-      continue;
-    }
-    if (/\s/.test(ch)) {
-      if (inArg) {
-        out.push(cur);
-        cur = "";
-        inArg = false;
-      }
-      continue;
-    }
-    inArg = true;
-    if (ch === "'" || ch === '"') quote = ch;
-    else if (!isWin && ch === "\\" && i + 1 < s.length) cur += s[++i]!;
-    else cur += ch;
-  }
-  if (inArg) out.push(cur);
-  return out;
-}
+export { safeRealpath, splitShellFlags };
 
 export function resolveToolCommand(
   raw: string,
@@ -142,24 +91,12 @@ export function resolveToolCommand(
   emptyErrorMessage: string,
   makeError: BuildErrorFactory,
 ): { readonly bin: string; readonly args: readonly string[] } {
-  const trimmed = raw.trim();
-  if (trimmed.length > 0 && existsSync(trimmed)) {
-    try {
-      if (statSync(trimmed).isFile()) {
-        return { bin: trimmed, args: [] };
-      }
-    } catch {
-      // Fall through to shell flag splitting.
-    }
+  const parsed = resolveToolCommandArgs(raw);
+  if (parsed) return parsed;
+  if (explicit) {
+    throw makeError("toolchain", emptyErrorMessage);
   }
-  const parts = splitShellFlags(raw);
-  if (parts.length === 0) {
-    if (explicit) {
-      throw makeError("toolchain", emptyErrorMessage);
-    }
-    parts.push(fallback);
-  }
-  return { bin: parts[0]!, args: parts.slice(1) };
+  return { bin: fallback, args: [] };
 }
 
 export function errorDetail(e: unknown): string {
@@ -181,32 +118,12 @@ export function ensurePrivateCacheDirWith(
     (process.platform === "win32"
       ? process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local")
       : join(homedir(), ".cache"));
-  const dir = resolve(overrideDir ?? join(defaultBase, defaultSubdir));
-  let st;
-  try {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    st = lstatSync(dir);
-  } catch (e) {
-    throw makeError(
-      "toolchain",
-      `${backendLabel}: cache directory ${dir} is not usable: ${(e as Error).message}`,
-    );
+  const res = ensurePrivateCacheDirResult(overrideDir ?? join(defaultBase, defaultSubdir));
+  if (res.ok) return res.dir;
+  if (res.kind === "not-usable") {
+    throw makeError("toolchain", `${backendLabel}: cache directory ${res.dir} is not usable: ${res.reason}`);
   }
-  if (!st.isDirectory()) {
-    throw makeError(
-      "toolchain",
-      `${backendLabel}: cache directory ${dir} must be a real directory (not a file or symlink)`,
-    );
-  }
-  if (process.platform !== "win32") {
-    if ((process.getuid && st.uid !== process.getuid()) || (st.mode & 0o777) !== 0o700) {
-      throw makeError(
-        "toolchain",
-        `${backendLabel}: cache directory ${dir} must be private (0700) and owned by the current user`,
-      );
-    }
-  }
-  return dir;
+  throw makeError("toolchain", `${backendLabel}: cache directory ${res.dir} ${res.reason}`);
 }
 
 export function touchCacheEntry(filePath: string): void {
@@ -293,8 +210,6 @@ export function pruneCacheDir(
 
 let tmpSeq = 0;
 
-const WIN_RENAME_RACE_CODES: ReadonlySet<string> = new Set(["EPERM", "EACCES", "EEXIST", "EBUSY"]);
-
 /**
  * Atomically installs `tmpPath` at `outPath` via `renameSync`, tolerating concurrent Windows worker
  * contention when `outPath` already exists as a non-empty file. Returns `true` if this caller renamed `tmpPath`.
@@ -307,31 +222,11 @@ export function installTempFileAtomic(params: {
   readonly makeError: BuildErrorFactory;
 }): boolean {
   const { tmpPath, outPath, backendLabel, artifactLabel, makeError } = params;
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      renameSync(tmpPath, outPath);
-      return true;
-    } catch (e) {
-      const code = (e as NodeJS.ErrnoException).code;
-      if (process.platform === "win32" && code && WIN_RENAME_RACE_CODES.has(code)) {
-        // Concurrent Windows workers hit MoveFileExW EPERM/EACCES once outPath is installed or open.
-        try {
-          const st = statSync(outPath);
-          if (st.isFile() && st.size > 0) return false;
-        } catch {
-          // outPath does not exist yet; retry in case AV/indexer briefly locked tmpPath.
-        }
-        if (attempt < 5) {
-          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25 * (attempt + 1));
-          continue;
-        }
-      }
-      throw makeError(
-        "toolchain",
-        `${backendLabel}: failed to install ${artifactLabel} '${outPath}': ${(e as Error).message}`,
-      );
-    }
+  const res = renameFileAtomicWinSafe(tmpPath, outPath, { skipIfDestNonEmpty: true });
+  if (!res.ok) {
+    throw makeError("toolchain", `${backendLabel}: failed to install ${artifactLabel} '${outPath}': ${res.message}`);
   }
+  return res.renamed;
 }
 
 /**
@@ -398,7 +293,10 @@ export function writeJsonCacheAtomic(cacheFile: string, data: unknown): void {
   const tmpPath = `${cacheFile}.${process.pid}.${threadId}.${++tmpSeq}.tmp`;
   try {
     writeFileSync(tmpPath, JSON.stringify(data), "utf8");
-    renameSync(tmpPath, cacheFile);
+    const res = renameFileAtomicWinSafe(tmpPath, cacheFile, { skipIfDestNonEmpty: false });
+    if (!res.ok) {
+      throw new Error(res.message);
+    }
   } catch (err) {
     rmSync(tmpPath, { force: true });
     throw err;

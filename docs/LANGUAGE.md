@@ -304,7 +304,7 @@ export function createToneRing(alloc: Alloc): OwnedStruct<ToneBundle> {
 - **`@kw4r3n/triad-std`**: `Fs`（`readLink`・一括走査 `walk` / `walkAsync` / `walkColumns` / `walkColumnsAsync` / `WalkColumns` / `WalkKind` / `WalkError`・POSIX `mode`/`uid`/`gid` 付き `FileStat`）、`Proc`, `Clock`, `Random`, `Log`, `HttpClient`, `Net`, `Hash`, `Compress`, `Json`, `Url`, `Utf8`
   - 本番用生成: `@kw4r3n/triad-std/node`（`createNodeStd`, `createNodeHash`, `createNodeCompress` 等）、`@kw4r3n/triad-std/browser`（`createBrowserStd`）、および `--target=native` 向け `@kw4r3n/triad-std/native`（ファイル・環境変数・時刻・標準出力・子プロセス・`use rt` バイト列/引数ヘルパ）
   - テスト用偽物（Fake）: `FakeFs`, `FakeProc`, `FakeClock`, `SeededRandom`, `MemoryLog`, `FakeNet`, `FakeHash`, `FakeCompress`, `createFakeStd`
-- **`@kw4r3n/triad-audio` / `@kw4r3n/triad-display` / `@kw4r3n/triad-sdl`**: クロスプラットフォームの音声・2D 描画権限と SDL3 バインディング
+- **`@kw4r3n/triad-audio` / `@kw4r3n/triad-display` / `@kw4r3n/triad-sdl`**: クロスプラットフォームの音声・2D 描画権限と SDL3 バインディング（音声は `openDevice(config) -> AudioDevice` で実サンプルレート等を確定してから `openStream(...)` を開く 2 段階ライフサイクル）
   - ブラウザ向け: `@kw4r3n/triad-audio/web`（AudioWorklet）、`@kw4r3n/triad-display/web`（HTML Canvas）
   - デスクトップ向け: `@kw4r3n/triad-audio/sdl` / `@kw4r3n/triad-display/sdl`（Node-API SDL3）、および `--target=native` 向け `@kw4r3n/triad-sdl/native`（ウィンドウ・イベント・IME・2D 描画・テクスチャ）
   - ヘッドレス検証用: `FakeAudio` / `FakeDisplay`（CI やユニットテストで OS デバイス不要・決定的検証）
@@ -412,7 +412,7 @@ test("parseLogBuffer preserves total byte invariant", (t: Test) => {
 | `triad check [--fix] [--json]` | 型・層・所有権・契約・C ヘッダの統合静的検査（`--fix` で自動修正） |
 | `triad test [--backend=c\|wasm\|both] [--all] [--filter=...] [--json]` | コロケートテストと `t.forAll` の実行 |
 | `triad prove [--strict] [--all] [--no-cache] [--timeout=<ms>] [--json]` | SMT ソルバによる静的証明・反例検出 |
-| `triad mutate [--fail-on-survived] [--all] [--no-cache] [--timeout=<ms>] [--json]` | 単一ビルド変異テストによるテスト網羅性監査 |
+| `triad mutate [--fail-on-survived] [--all] [--exclude=<path>] [--no-cache] [--timeout=<ms>] [--json]` | 単一ビルド変異テストによるテスト網羅性監査 |
 | `triad build --target=node\|browser\|native --mode=lib\|app [--backend=c\|wasm] [--release] [--strict] [--no-cache] [--timeout=<ms>] [--json] -o <dir>` | ライブラリ・アプリ・スタンドアロンバイナリのビルド（`--release` で証明済みチェック除去） |
 | `triad preview [dir] [--port=<n>\|-p <n>] [--host=<addr>] [--json]` | ブラウザ向けビルドを COOP/COEP ヘッダ付きで配信 |
 | `triad run [--target=node\|native] [--backend=c\|wasm] [--release] [--strict] [--no-cache] [--timeout=<ms>] [--json] <entry.ts> -- <args...>` | キャッシュ付き即時ビルド＆実行 |

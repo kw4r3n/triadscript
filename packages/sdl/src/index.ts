@@ -2,20 +2,28 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
   existsSync,
-  lstatSync,
   mkdirSync,
-  readFileSync,
-  realpathSync,
-  renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Result } from "@kw4r3n/triad-core";
+import {
+  TOOLCHAIN_SPAWN_ERRNOS,
+  buildWindowsNodeImportLib,
+  ensurePrivateCacheDirResult,
+  findNodeIncludeDirPath,
+  loadNodeApiHeadersPkg,
+  renameFileAtomicWinSafe,
+  resolveToolCommandArgs,
+  safeRealpath,
+  sanitizePkgFlags,
+  splitShellFlags,
+} from "@kw4r3n/triad-core/internal/native-build";
 import { SDL_ADDON_C_SOURCE } from "./addon-c.ts";
 import {
   NODE_API_EMBEDDED_DEF,
@@ -176,27 +184,7 @@ const REQUIRED_NATIVE_METHODS: readonly (keyof RawNativeAddon)[] = [
   "closeWindow",
 ];
 
-const SPAWN_ERRNOS: ReadonlySet<string> = new Set(["ENOENT", "EACCES", "ENOTDIR", "EISDIR"]);
-
-const TWO_TOKEN_CFLAGS: ReadonlySet<string> = new Set([
-  "-I",
-  "-isystem",
-  "-idirafter",
-  "-iquote",
-  "-D",
-  "-U",
-]);
-const TWO_TOKEN_LDFLAGS: ReadonlySet<string> = new Set(["-L", "-l", "-F"]);
-const SAFE_FRAMEWORK_NAME = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
-const SAFE_CFLAG_PREFIX =
-  /^(?:-(?:[IDU]|isystem|idirafter|iquote).+|-std=[A-Za-z0-9+._-]+|-m[A-Za-z0-9._=-]+|-W[A-Za-z0-9_-]+(?:=[A-Za-z0-9_-]+)?|-O(?:[0-3sfgz]|fast)?|-g(?:[0-3]|gdb[0-3]?|dwarf-[2-5])?)$/;
-const SAFE_FFLAG =
-  /^-f(?:PIC|pic|PIE|pie|(?:no-)?(?:exceptions|rtti|strict-aliasing|omit-frame-pointer|wrapv|common|math-errno|fast-math|short-enums|stack-protector)|stack-protector-(?:strong|all)|function-sections|data-sections|unsigned-char|signed-char|gnu89-inline|visibility=(?:default|hidden|internal|protected)|fp-contract=(?:off|on|fast)|excess-precision=(?:standard|fast))$/;
-const SAFE_LDFLAG =
-  /^(?:-[LlF][^\s@-][^\s@]*|-pthread|-Wl,-rpath(?:,|=)(?:[^\s@,-][^\s@,]*|@(?:loader_path|executable_path|rpath)(?:\/[^\s@,]*)?)|-Wl,-rpath-link(?:,|=)[^\s@,-][^\s@,]*|-Wl,-(?:weak_)?framework,[A-Za-z_][A-Za-z0-9_.-]*|-Wl,--(?:as-needed|no-as-needed|enable-new-dtags|disable-new-dtags|Bdynamic|Bstatic|whole-archive|no-whole-archive)|(?:\/|[A-Za-z]:[\\/])[^\s@]+(?:\.so(?:\.[0-9]+)*|\.dylib|\.dll\.a|\.a|\.lib))$/;
-const SAFE_XLINKER_ARG =
-  /^(?:--(?:as-needed|no-as-needed|enable-new-dtags|disable-new-dtags|Bdynamic|Bstatic|whole-archive|no-whole-archive|export-dynamic)|-export-dynamic|-rpath=[^\s@-][^\s@]*|-rpath-link=[^\s@-][^\s@]*)$/;
-const SAFE_XLINKER_PATH = /^(?:[^\s@-][^\s@]*|@(?:loader_path|executable_path|rpath)(?:\/[^\s@]*)?)$/;
+const SPAWN_ERRNOS = TOOLCHAIN_SPAWN_ERRNOS;
 
 const nodeRequire = createRequire(import.meta.url);
 const loadedByPath = new Map<string, SdlAddon>();
@@ -208,137 +196,6 @@ function sdlOk<T>(value: T): Result<T, SdlError> {
 
 function sdlErr(code: string, message: string): Result<never, SdlError> {
   return Result.err({ code, message });
-}
-
-function safeRealpath(p: string): string {
-  const abs = resolve(p);
-  try {
-    return realpathSync(abs);
-  } catch {
-    const tail: string[] = [];
-    let cur = abs;
-    for (;;) {
-      const parent = dirname(cur);
-      if (parent === cur) return abs;
-      tail.push(basename(cur));
-      cur = parent;
-      try {
-        return join(realpathSync(cur), ...tail.reverse());
-      } catch {
-        // continue walking up until an existing ancestor is found
-      }
-    }
-  }
-}
-
-function splitShellFlags(s: string, isWin: boolean = process.platform === "win32"): string[] {
-  const out: string[] = [];
-  let cur = "";
-  let inArg = false;
-  let quote: "'" | '"' | "" = "";
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i]!;
-    if (quote === "'") {
-      if (ch === "'") quote = "";
-      else cur += ch;
-      continue;
-    }
-    if (quote === '"') {
-      if (ch === '"') quote = "";
-      else if (ch === "\\" && i + 1 < s.length && (isWin ? s[i + 1] === '"' : /["\\$`\n]/.test(s[i + 1]!))) {
-        cur += s[++i]!;
-      } else cur += ch;
-      continue;
-    }
-    if (/\s/.test(ch)) {
-      if (inArg) {
-        out.push(cur);
-        cur = "";
-        inArg = false;
-      }
-      continue;
-    }
-    inArg = true;
-    if (ch === "'" || ch === '"') quote = ch;
-    else if (!isWin && ch === "\\" && i + 1 < s.length) cur += s[++i]!;
-    else cur += ch;
-  }
-  if (inArg) out.push(cur);
-  return out;
-}
-
-function resolveToolCommand(raw: string): { readonly bin: string; readonly args: readonly string[] } | undefined {
-  const trimmed = raw.trim();
-  if (trimmed.length === 0) return undefined;
-  if (existsSync(trimmed)) {
-    try {
-      if (statSync(trimmed).isFile()) {
-        return { bin: trimmed, args: [] };
-      }
-    } catch {
-      // fall through to shell flag splitting
-    }
-  }
-  const parts = splitShellFlags(raw);
-  if (parts.length === 0) return undefined;
-  return { bin: parts[0]!, args: parts.slice(1) };
-}
-
-function sanitizePkgFlags(tokens: readonly string[]): {
-  readonly cflags: string[];
-  readonly ldflags: string[];
-} {
-  const cflags: string[] = [];
-  const ldflags: string[] = [];
-  for (let i = 0; i < tokens.length; i++) {
-    const f = tokens[i]!;
-    if (TWO_TOKEN_CFLAGS.has(f)) {
-      const next = tokens[i + 1];
-      if (next !== undefined) {
-        if (!next.startsWith("@")) cflags.push(f, next);
-        i++;
-      }
-      continue;
-    }
-    if (TWO_TOKEN_LDFLAGS.has(f)) {
-      const next = tokens[i + 1];
-      if (next !== undefined) {
-        if (!next.startsWith("@") && !next.startsWith("-")) ldflags.push(f, next);
-        i++;
-      }
-      continue;
-    }
-    if (f === "-framework" || f === "-weak_framework") {
-      const next = tokens[i + 1];
-      if (next !== undefined) {
-        if (SAFE_FRAMEWORK_NAME.test(next)) ldflags.push(f, next);
-        i++;
-      }
-      continue;
-    }
-    if (f === "-Xlinker") {
-      const next = tokens[i + 1];
-      if (next === undefined) continue;
-      if ((next === "-rpath" || next === "-rpath-link") && tokens[i + 2] === "-Xlinker") {
-        const pathArg = tokens[i + 3];
-        if (pathArg !== undefined && SAFE_XLINKER_PATH.test(pathArg)) {
-          ldflags.push(f, next, "-Xlinker", pathArg);
-        }
-        i += pathArg !== undefined ? 3 : 2;
-      } else {
-        if (SAFE_XLINKER_ARG.test(next)) ldflags.push(f, next);
-        i += 1;
-      }
-      continue;
-    }
-    if (f === "-pthread" || f === "-w" || SAFE_CFLAG_PREFIX.test(f) || SAFE_FFLAG.test(f)) {
-      cflags.push(f);
-    }
-    if (SAFE_LDFLAG.test(f)) {
-      ldflags.push(f);
-    }
-  }
-  return { cflags, ldflags };
 }
 
 function parseNativeResult<T>(raw: unknown): Result<T, SdlError> {
@@ -471,23 +328,12 @@ function ensurePrivateCacheDir(overrideDir?: string): Result<string, SdlError> {
   if (raw.trim().length === 0) {
     return sdlErr("EIO", "@kw4r3n/triad-sdl: cache directory path is empty");
   }
-  const dir = resolve(raw);
-  let st;
-  try {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    st = lstatSync(dir);
-  } catch (e) {
-    return sdlErr("EIO", `@kw4r3n/triad-sdl: cache directory '${dir}' is not usable: ${(e as Error).message}`);
+  const res = ensurePrivateCacheDirResult(raw);
+  if (res.ok) return sdlOk(res.dir);
+  if (res.kind === "not-usable") {
+    return sdlErr("EIO", `@kw4r3n/triad-sdl: cache directory '${res.dir}' is not usable: ${res.reason}`);
   }
-  if (!st.isDirectory()) {
-    return sdlErr("EIO", `@kw4r3n/triad-sdl: cache directory '${dir}' must be a real directory (not a file or symlink)`);
-  }
-  if (process.platform !== "win32") {
-    if ((process.getuid && st.uid !== process.getuid()) || (st.mode & 0o777) !== 0o700) {
-      return sdlErr("EIO", `@kw4r3n/triad-sdl: cache directory '${dir}' must be private (0700) and owned by current user`);
-    }
-  }
-  return sdlOk(dir);
+  return sdlErr("EIO", `@kw4r3n/triad-sdl: cache directory '${res.dir}' ${res.reason}`);
 }
 
 function hasOptionsOverride(opts?: SdlLoadOptions): boolean {
@@ -499,21 +345,6 @@ function hasOptionsOverride(opts?: SdlLoadOptions): boolean {
     opts.pkgConfig !== undefined ||
     opts.nodeIncludeDir !== undefined
   );
-}
-
-const WIN_RENAME_RACE_CODES: ReadonlySet<string> = new Set(["EPERM", "EACCES", "EEXIST", "EBUSY"]);
-
-interface NodeApiHeadersPkg {
-  readonly include_dir?: string;
-  readonly def_paths?: { readonly node_api_def?: string };
-}
-
-function loadNodeApiHeadersPkg(): NodeApiHeadersPkg | undefined {
-  try {
-    return nodeRequire("node-api-headers") as NodeApiHeadersPkg;
-  } catch {
-    return undefined;
-  }
 }
 
 function materializeEmbeddedNodeApiHeaders(cacheDir: string): string {
@@ -528,32 +359,8 @@ function materializeEmbeddedNodeApiHeaders(cacheDir: string): string {
   return dir;
 }
 
-function renameFileAtomicWinSafe(tmpPath: string, outPath: string): { readonly ok: true; readonly renamed: boolean } | { readonly ok: false; readonly message: string } {
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      renameSync(tmpPath, outPath);
-      return { ok: true, renamed: true };
-    } catch (e) {
-      const code = (e as NodeJS.ErrnoException).code;
-      if (process.platform === "win32" && code && WIN_RENAME_RACE_CODES.has(code)) {
-        try {
-          const st = statSync(outPath);
-          if (st.isFile() && st.size > 0) return { ok: true, renamed: false };
-        } catch {
-          // Retry below if tmpPath is briefly locked.
-        }
-        if (attempt < 5) {
-          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25 * (attempt + 1));
-          continue;
-        }
-      }
-      return { ok: false, message: (e as Error).message };
-    }
-  }
-}
-
 function ensureWindowsSdlImportLib(cacheDir: string, ccBin: string): Result<string, SdlError> {
-  const pkgDef = loadNodeApiHeadersPkg()?.def_paths?.node_api_def;
+  const pkgDef = loadNodeApiHeadersPkg(import.meta.url)?.def_paths?.node_api_def;
   let defPath: string;
   if (pkgDef && existsSync(pkgDef)) {
     defPath = pkgDef;
@@ -563,83 +370,26 @@ function ensureWindowsSdlImportLib(cacheDir: string, ccBin: string): Result<stri
       writeFileSync(defPath, NODE_API_EMBEDDED_DEF, "utf8");
     }
   }
-  const h = createHash("sha256");
-  h.update(process.arch);
-  h.update("\0");
-  h.update(readFileSync(defPath, "utf8"));
-  const defHash = h.digest("hex").slice(0, 16);
-  const libPath = join(cacheDir, `node-api-${process.arch}-${defHash}.a`);
-  if (existsSync(libPath)) {
-    try {
-      if (statSync(libPath).size > 0) return sdlOk(libPath);
-    } catch {
-      // Regenerate below.
-    }
+  const res = buildWindowsNodeImportLib({
+    cacheDir,
+    ccBin,
+    defPath,
+    ...(process.env.TRIAD_DLLTOOL !== undefined ? { dlltoolEnv: process.env.TRIAD_DLLTOOL } : {}),
+  });
+  if (res.ok) return sdlOk(res.libPath);
+  if (res.kind === "empty-dlltool") {
+    return sdlErr("ENOENT", `@kw4r3n/triad-sdl: ${res.message}`);
   }
-
-  const machine = process.arch === "arm64" ? "arm64" : process.arch === "ia32" ? "i386" : "i386:x86-64";
-  const toolCands: { readonly bin: string; readonly args: readonly string[] }[] = [];
-  if (process.env.TRIAD_DLLTOOL !== undefined) {
-    const t = resolveToolCommand(process.env.TRIAD_DLLTOOL);
-    if (!t) return sdlErr("ENOENT", "@kw4r3n/triad-sdl: empty TRIAD_DLLTOOL command");
-    toolCands.push(t);
-  } else {
-    if (ccBin.includes("/") || ccBin.includes("\\")) {
-      const ccDir = dirname(ccBin);
-      for (const name of ["llvm-dlltool.exe", "llvm-dlltool", "dlltool.exe", "dlltool"]) {
-        const sibling = join(ccDir, name);
-        if (existsSync(sibling)) toolCands.push({ bin: sibling, args: [] });
-      }
-    }
-    toolCands.push({ bin: "llvm-dlltool", args: [] }, { bin: "dlltool", args: [] });
+  if (res.kind === "exec-failed") {
+    return sdlErr("EIO", `@kw4r3n/triad-sdl: failed to generate Windows Node-API import library ${res.message}`);
   }
-
-  const tmpLib = `${libPath}.${process.pid}-${randomBytes(4).toString("hex")}.tmp.a`;
-  let renamed = false;
-  try {
-    let built = false;
-    for (const cand of toolCands) {
-      const res = spawnSync(
-        cand.bin,
-        [...cand.args, "-m", machine, "-d", defPath, "-D", "node.exe", "-l", tmpLib],
-        { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30_000 },
-      );
-      if (res.error) {
-        const errno = (res.error as { readonly code?: string }).code;
-        if (errno && SPAWN_ERRNOS.has(errno)) continue;
-        return sdlErr(
-          "EIO",
-          `@kw4r3n/triad-sdl: failed to generate Windows Node-API import library with '${cand.bin}': ${res.error.message}`,
-        );
-      }
-      if (res.status !== 0) {
-        const detail = `${res.stderr ?? ""}\n${res.stdout ?? ""}`.trim();
-        return sdlErr(
-          "EIO",
-          `@kw4r3n/triad-sdl: failed to generate Windows Node-API import library with '${cand.bin}':\n${detail}`,
-        );
-      }
-      built = true;
-      break;
-    }
-    if (!built) {
-      return sdlErr(
-        "ENOENT",
-        "@kw4r3n/triad-sdl: Windows native SDL3 builds require llvm-dlltool (from LLVM or MSYS2 UCRT64) to generate the Node-API import library",
-      );
-    }
-    const renRes = renameFileAtomicWinSafe(tmpLib, libPath);
-    if (!renRes.ok) {
-      return sdlErr(
-        "EIO",
-        `@kw4r3n/triad-sdl: failed to install Windows Node-API import library '${libPath}': ${renRes.message}`,
-      );
-    }
-    renamed = renRes.renamed;
-  } finally {
-    if (!renamed) rmSync(tmpLib, { force: true });
+  if (res.kind === "install-failed") {
+    return sdlErr("EIO", `@kw4r3n/triad-sdl: failed to install Windows Node-API import library ${res.message}`);
   }
-  return sdlOk(libPath);
+  return sdlErr(
+    "ENOENT",
+    "@kw4r3n/triad-sdl: Windows native SDL3 builds require llvm-dlltool (from LLVM or MSYS2 UCRT64) to generate the Node-API import library",
+  );
 }
 
 export function resetSdlCacheForTest(): void {
@@ -698,7 +448,7 @@ export function loadSdl(opts?: SdlLoadOptions): Result<SdlAddon, SdlError> {
   // 3. Cache lookup / on-demand build via pkg-config + cc
   const pkgConfigRaw =
     opts?.pkgConfig !== undefined ? opts.pkgConfig : process.env.TRIAD_SDL_PKG_CONFIG || "pkg-config";
-  const pkgTool = resolveToolCommand(pkgConfigRaw);
+  const pkgTool = resolveToolCommandArgs(pkgConfigRaw);
   if (!pkgTool) {
     return sdlErr("ENOENT", "@kw4r3n/triad-sdl: empty pkg-config command");
   }
@@ -715,37 +465,22 @@ export function loadSdl(opts?: SdlLoadOptions): Result<SdlAddon, SdlError> {
   }
   const { cflags, ldflags } = sanitizePkgFlags(splitShellFlags(pkgRes.stdout ?? ""));
 
-  let nodeInc: string | undefined;
-  const fallbackInc = resolve(process.execPath, "../../include/node");
-  if (opts?.nodeIncludeDir !== undefined) {
-    if (opts.nodeIncludeDir.trim().length > 0) {
-      const cand = resolve(opts.nodeIncludeDir);
-      if (existsSync(join(cand, "node_api.h"))) nodeInc = cand;
-    }
-    if (!nodeInc) {
-      return sdlErr(
-        "ENOENT",
-        `@kw4r3n/triad-sdl: Node-API headers (node_api.h) not found at '${opts.nodeIncludeDir}'`,
-      );
-    }
-  } else {
-    const envInc = process.env.TRIAD_NODE_INCLUDE_DIR?.trim();
-    const pkgInc = loadNodeApiHeadersPkg()?.include_dir;
-    const cands = [
-      ...(envInc ? [resolve(envInc)] : []),
-      fallbackInc,
-      resolve(safeRealpath(process.execPath), "../../include/node"),
-      ...(pkgInc ? [resolve(pkgInc)] : []),
-    ];
-    nodeInc = cands.find((c) => existsSync(join(c, "node_api.h")));
-    if (!nodeInc && platform !== "win32") {
-      return sdlErr("ENOENT", `@kw4r3n/triad-sdl: Node-API headers (node_api.h) not found at '${fallbackInc}'`);
-    }
+  const nodeIncInput = opts?.nodeIncludeDir;
+  let nodeInc = findNodeIncludeDirPath({
+    ...(nodeIncInput !== undefined ? { overrideDir: nodeIncInput } : {}),
+    includeUsrLocal: true,
+    fromUrl: import.meta.url,
+  });
+  if (nodeIncInput !== undefined && !nodeInc) {
+    return sdlErr(
+      "ENOENT",
+      `@kw4r3n/triad-sdl: Node-API headers (node_api.h) not found at '${nodeIncInput}'`,
+    );
   }
 
   const defaultCc = platform === "win32" ? "clang" : "cc";
   const rawCc = opts?.cc !== undefined ? opts.cc : process.env.CC || defaultCc;
-  const ccTool = resolveToolCommand(rawCc);
+  const ccTool = resolveToolCommandArgs(rawCc);
   if (!ccTool) {
     return sdlErr("ENOENT", "@kw4r3n/triad-sdl: empty C compiler command");
   }

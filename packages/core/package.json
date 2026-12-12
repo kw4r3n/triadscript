@@ -17,6 +17,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./internal": "./src/internal.ts",
+    "./internal/native-build": "./src/internal-native-build.ts",
     "./tsconfig.json": "./tsconfig.base.json"
   },
   "publishConfig": {
@@ -31,6 +32,11 @@
         "types": "./dist/internal.d.ts",
         "import": "./dist/internal.js",
         "default": "./dist/internal.js"
+      },
+      "./internal/native-build": {
+        "types": "./dist/internal-native-build.d.ts",
+        "import": "./dist/internal-native-build.js",
+        "default": "./dist/internal-native-build.js"
       },
       "./tsconfig.json": "./tsconfig.base.json"
     }

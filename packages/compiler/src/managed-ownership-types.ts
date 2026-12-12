@@ -166,7 +166,7 @@ export function mergeParamBorrowLists(
 
 export function isManagedCollectionTsType(ctx: StrictCheckContext, type: Type): boolean {
   if (type.isUnionType()) {
-    return (type.getTypes() ?? []).some((m) => isManagedCollectionTsType(ctx, m));
+    return ctx.host.getTypesOf(type).some((m) => isManagedCollectionTsType(ctx, m));
   }
   const sym = getOwnerSymbol(type);
   if (!sym) return false;

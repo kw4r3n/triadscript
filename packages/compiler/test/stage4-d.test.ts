@@ -897,6 +897,57 @@ test("weak", (t: Test) => {
       expect(mutSurvFail.result.structuredContent.ok).toBe(false);
       expect(mutSurvFail.result.structuredContent.summary.survived).toBeGreaterThan(0);
 
+      // 9b. triad_mutate with exclude (skips excluded imported module) + invalid exclude validation
+      const mutHelperFile = join(dir, "mut-helper.ts");
+      const mutMainFile = join(dir, "mut-main.ts");
+      writeFileSync(
+        mutHelperFile,
+        `import { i32, type i32 as I32 } from "@kw4r3n/triad-core";
+export function helperAdd(x: I32, y: I32): I32 {
+  "use rt";
+  return x + y;
+}
+`,
+      );
+      writeFileSync(
+        mutMainFile,
+        `import { i32, test, type i32 as I32, type Test } from "@kw4r3n/triad-core";
+import { helperAdd } from "./mut-helper.ts";
+export function mainSub(a: I32, b: I32): I32 {
+  "use rt";
+  return a - b;
+}
+test("mut-main", (t: Test) => {
+  t.eq(mainSub(i32(7), i32(3)), i32(4));
+  t.eq(helperAdd(i32(1), i32(2)), i32(3));
+});
+`,
+      );
+      const mutExclRes = await rpc({
+        jsonrpc: "2.0",
+        id: 213,
+        method: "tools/call",
+        params: {
+          name: "triad_mutate",
+          arguments: { file: mutMainFile, all: true, noCache: true, exclude: [mutHelperFile] },
+        },
+      });
+      expect(mutExclRes.result.structuredContent.ok).toBe(true);
+      expect(mutExclRes.result.structuredContent.mutants.length).toBeGreaterThan(0);
+      expect(
+        mutExclRes.result.structuredContent.mutants.every(
+          (m: { readonly file: string }) => !m.file.endsWith("mut-helper.ts"),
+        ),
+      ).toBe(true);
+
+      const mutBadExcl = await rpc({
+        jsonrpc: "2.0",
+        id: 214,
+        method: "tools/call",
+        params: { name: "triad_mutate", arguments: { file: mutMainFile, exclude: [""] } },
+      });
+      expect(mutBadExcl.error?.code).toBe(-32602);
+
       // 10. triad_build (release: true)
       const outDir = join(dir, "dist-out");
       const bldRes = await rpc({

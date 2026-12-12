@@ -33,12 +33,24 @@ import {
 } from "./ts-host.ts";
 
 import {
+  TWO_TOKEN_CFLAGS,
+  sanitizeCflags,
+  sanitizeFlagTokens,
+} from "@kw4r3n/triad-core/internal/native-build";
+import {
   isValidCHeader,
   isValidPkgName,
   parseCSpec,
   type ParsedCSpec,
 } from "./specifier-utils.ts";
-export { isValidCHeader, isValidPkgName, parseCSpec, type ParsedCSpec };
+export {
+  TWO_TOKEN_CFLAGS,
+  isValidCHeader,
+  isValidPkgName,
+  parseCSpec,
+  sanitizeCflags,
+  sanitizeFlagTokens,
+};
 
 export const C_IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -47,63 +59,7 @@ export function isValidLocalCSource(source: string): boolean {
   return isValidCHeader(source) && source.toLowerCase().endsWith(".c");
 }
 
-export const TWO_TOKEN_CFLAGS: ReadonlySet<string> = new Set([
-  "-I",
-  "-isystem",
-  "-idirafter",
-  "-iquote",
-  "-D",
-  "-U",
-]);
-const SAFE_CFLAG_PREFIX =
-  /^(?:-(?:[IDU]|isystem|idirafter|iquote).+|-std=[A-Za-z0-9+._-]+|-m[A-Za-z0-9._=-]+|-W[A-Za-z0-9_-]+(?:=[A-Za-z0-9_-]+)?|-O(?:[0-3sfgz]|fast)?|-g(?:[0-3]|gdb[0-3]?|dwarf-[2-5])?)$/;
-// Minimal allowlist of benign codegen `-f*` flags (blocks plugins, `-fpass-plugin=`, file-writing `-fdump-*`/`-fopt-info*`/`-fsave-optimization-record*`/`-fstack-usage`/`-fcallgraph-info*`/`-fprofile-*`, sanitizers, etc.).
-const SAFE_FFLAG =
-  /^-f(?:PIC|pic|PIE|pie|(?:no-)?(?:exceptions|rtti|strict-aliasing|omit-frame-pointer|wrapv|common|math-errno|fast-math|short-enums|stack-protector)|stack-protector-(?:strong|all)|function-sections|data-sections|unsigned-char|signed-char|gnu89-inline|visibility=(?:default|hidden|internal|protected)|fp-contract=(?:off|on|fast)|excess-precision=(?:standard|fast))$/;
-
-interface FlagSanitizerSpec {
-  readonly twoTokenFlags: ReadonlySet<string>;
-  readonly allowTwoTokenArg: (next: string) => boolean;
-  readonly allowSingle: (flag: string) => boolean;
-  readonly handleSpecial?: (flags: readonly string[], idx: number, out: string[]) => number | undefined;
-}
-
-/** Shared token-scanning flag sanitizer for `sanitizeCflags` and `sanitizeLdflags`. */
-export function sanitizeFlagTokens(flags: readonly string[], spec: FlagSanitizerSpec): string[] {
-  const out: string[] = [];
-  for (let i = 0; i < flags.length; i++) {
-    const f = flags[i]!;
-    if (spec.handleSpecial) {
-      const nextIdx = spec.handleSpecial(flags, i, out);
-      if (nextIdx !== undefined) {
-        i = nextIdx;
-        continue;
-      }
-    }
-    if (spec.twoTokenFlags.has(f)) {
-      const next = flags[i + 1];
-      if (next !== undefined) {
-        if (spec.allowTwoTokenArg(next)) out.push(f, next);
-        i++;
-      }
-      continue;
-    }
-    if (spec.allowSingle(f)) {
-      out.push(f);
-    }
-  }
-  return out;
-}
-
-/** Keeps only benign preprocessor/compiler flags from `pkg-config --cflags` (blocks plugins, specs, wrappers, response files). */
-export function sanitizeCflags(flags: readonly string[]): string[] {
-  return sanitizeFlagTokens(flags, {
-    twoTokenFlags: TWO_TOKEN_CFLAGS,
-    allowTwoTokenArg: (next) => !next.startsWith("@"),
-    allowSingle: (f) =>
-      f === "-pthread" || f === "-w" || SAFE_CFLAG_PREFIX.test(f) || SAFE_FFLAG.test(f),
-  });
-}
+// Flag sanitization helpers are re-exported from @kw4r3n/triad-core/internal/native-build.
 
 const C_ABI_NUM: Readonly<Record<NumType, string>> = Object.fromEntries(
   (Object.keys(NUM_META) as NumType[]).map((k) => [

@@ -72,7 +72,6 @@ export type {
   ResolvedUserCallTarget,
   SliceOverlapArg,
   SliceOverlapGroup,
-  StrictCheckParams,
   StrictCheckResult,
 };
 
@@ -294,7 +293,7 @@ interface ManagedInferState {
 
 function isCoreTypeNamed(ctx: StrictCheckContext, type: Type, names: ReadonlySet<string>): boolean {
   if (type.isUnionType()) {
-    return (type.getTypes() ?? []).some((m) => isCoreTypeNamed(ctx, m, names));
+    return ctx.host.getTypesOf(type).some((m) => isCoreTypeNamed(ctx, m, names));
   }
   const sym = getOwnerSymbol(type);
   return sym !== undefined && names.has(sym.name) && ctx.isTopLevelCoreExport(sym);
@@ -339,7 +338,7 @@ function getCoreContainerElemTsType(
   name: "Vec" | "RingRx",
 ): Type | undefined {
   if (type.isUnionType()) {
-    for (const m of type.getTypes() ?? []) {
+    for (const m of ctx.host.getTypesOf(type)) {
       const hit = getCoreContainerElemTsType(ctx, m, name);
       if (hit) return hit;
     }
@@ -351,10 +350,10 @@ function getCoreContainerElemTsType(
   return ctx.host.getTypeArguments(type)[0];
 }
 
-function isOptionalTsType(type: Type): boolean {
+function isOptionalTsType(ctx: StrictCheckContext, type: Type): boolean {
   if ((type.flags & (TypeFlags.Null | TypeFlags.Undefined)) !== 0) return true;
   if (type.isUnionType()) {
-    return (type.getTypes() ?? []).some((m) => (m.flags & (TypeFlags.Null | TypeFlags.Undefined)) !== 0);
+    return ctx.host.getTypesOf(type).some((m) => (m.flags & (TypeFlags.Null | TypeFlags.Undefined)) !== 0);
   }
   return false;
 }
@@ -807,7 +806,7 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
     if (memberName === "pop") {
       for (const kind of ["Vec", "RingRx"] as const) {
         const elemTy = getCoreContainerElemTsType(ctx, containerTy, kind);
-        if (elemTy && isOptionalTsType(elemTy)) {
+        if (elemTy && isOptionalTsType(ctx, elemTy)) {
           ctx.emitStrict(
             "E4002",
             reportNode,

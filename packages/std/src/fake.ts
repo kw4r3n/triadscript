@@ -122,7 +122,7 @@ function statOfFakeNode(node: FakeNode): FileStat {
     node.kind === "file"
       ? BigInt(node.data.byteLength)
       : node.kind === "symlink"
-        ? BigInt(node.target.length)
+        ? BigInt(encodeUtf8(node.target).byteLength)
         : 0n;
   return {
     kind: node.kind,

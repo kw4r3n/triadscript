@@ -33,7 +33,6 @@ import { checkFilesWithStrict } from "./overlay.ts";
 import {
   collectE4009Diagnostics,
   collectIsolateEntryNamesByFile,
-  collectLocalTsGraph,
   collectLocalTsGraphs,
   computeAllowedTestFiles,
   partitionDiagnosticsByEntry,
@@ -61,15 +60,6 @@ import {
 } from "./ts-host.ts";
 import { WasmBuildError, buildWasmBinary, type BuildWasmOptions } from "./wasm-build.ts";
 
-export {
-  collectE4009Diagnostics,
-  collectIsolateEntryNamesByFile,
-  collectLocalTsGraph,
-  collectLocalTsGraphs,
-  partitionDiagnosticsByEntry,
-  prepareTempCoreModules,
-  resolveLocalSpecifier,
-};
 export type { BackendTestRun, BackendTestSnapshot, TestBackend };
 
 export interface RunTestFileOptions {
@@ -84,8 +74,6 @@ export interface RunTestFileOptions {
   /** Forces Wasm `Ring<T>` to use non-COI credit-based `MessagePort` fallback (for testing non-SAB paths). */
   readonly forceMessagePortRing?: boolean;
 }
-
-export type RunTestOptions = RunTestFileOptions;
 
 export interface RunTestFileResult {
   readonly diagnostics: Diagnostic[];
@@ -120,10 +108,6 @@ function resolveBareSpecifierFrom(spec: string, fromFile: string): string | unde
     // leave unresolved specifier as-is
   }
   return undefined;
-}
-
-export function resolveWasmRuntimeEntry(): string {
-  return resolveCompilerSiblingEntry("wasm-runtime");
 }
 
 function rehydrateWorkerError(err: SerializedWorkerError): unknown {
@@ -697,7 +681,7 @@ export async function runTestFiles(
         const schemaPath = join(wasmDir, "__triad_wasm_schema.json");
         writeFileSync(schemaPath, JSON.stringify(wasmBundle.schema), "utf8");
 
-        const wasmRtPath = resolveWasmRuntimeEntry();
+        const wasmRtPath = resolveCompilerSiblingEntry("wasm-runtime");
         const wasmRuntimeUrl = transpileIfNodeModulesTs(
           wasmRtPath,
           "__triad_wasm_rt.mjs",

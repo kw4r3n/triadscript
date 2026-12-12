@@ -72,7 +72,7 @@ export function compileIgnoreMatcher(
     }
   }
 
-  const re = globRes.length > 0 ? new RegExp(`^(?:${globRes.join("|")})$`) : undefined;
+  const re = globRes.length > 0 ? new RegExp(`^(?:${globRes.join("|")})$`, "u") : undefined;
   if (
     exact.size === 0 &&
     prefixes.length === 0 &&

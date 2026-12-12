@@ -72,6 +72,7 @@ export interface TsProjectHost {
   getTypeAtLocation(node: Node): Type | undefined;
   getTypeFromTypeNode(node: ast.TypeNode): Type | undefined;
   getNonNullableType(type: Type): Type;
+  getTypesOf(type: Type): readonly Type[];
   getTypeArguments(type: TypeReference): readonly (Type | undefined)[];
   isAssignableTo(source: Type, target: Type): boolean;
   resolveAliased(sym: TsSymbol): TsSymbol;
@@ -147,6 +148,8 @@ export function buildProjectHost(
   const symAtLocCache = new Map<Node, TsSymbol | undefined>();
   const typeFromNodeCache = new Map<ast.TypeNode, Type | undefined>();
   const nonNullableCache = new Map<number, Type>();
+  const typesOfCache = new Map<number, readonly Type[]>();
+  const EMPTY_TYPES: readonly Type[] = [];
   const propOfTypeCache = new Map<number, Map<string, TsSymbol | undefined>>();
   const aliasedSymCache = new Map<number, TsSymbol>();
   const symTypeCache = new Map<number, Type | undefined>();
@@ -191,6 +194,7 @@ export function buildProjectHost(
       return res;
     },
     isArrayType(type: Type): boolean {
+      if (!type.isTypeReference()) return false;
       let res = isArrayTypeCache.get(type.id);
       if (res === undefined) {
         res = rawChecker.isArrayType(type);
@@ -329,6 +333,17 @@ export function buildProjectHost(
     const nn = checker.getNonNullableType(t) ?? t;
     nonNullableCache.set(t.id, nn);
     return nn;
+  };
+
+  const getTypesOf = (type: Type): readonly Type[] => {
+    assertActive();
+    if (!type.isUnionType() && !type.isIntersectionType()) return EMPTY_TYPES;
+    let res = typesOfCache.get(type.id);
+    if (res === undefined) {
+      res = type.getTypes() ?? EMPTY_TYPES;
+      typesOfCache.set(type.id, res);
+    }
+    return res;
   };
 
   const getPropertyOfType = (type: Type, name: string): TsSymbol | undefined => {
@@ -606,6 +621,7 @@ export function buildProjectHost(
     getTypeAtLocation,
     getTypeFromTypeNode,
     getNonNullableType,
+    getTypesOf,
     getTypeArguments,
     isAssignableTo,
     resolveAliased,

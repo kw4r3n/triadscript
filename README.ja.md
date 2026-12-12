@@ -153,7 +153,7 @@ bun x triad init --mcp --force && bun run typecheck && bun run check && bun run 
 | `triad build <file.ts>` | ライブラリ、アプリバンドル、またはスタンドアロンネイティブ実行ファイルをビルド | `--target=node\|browser\|native`, `--mode=lib\|app`, `--backend=c\|wasm`, `--release`, `--strict`, `--no-cache`, `--timeout=<ms>`, `--json`, `-o <dir>` |
 | `triad preview [dir]` | `SharedArrayBuffer` / `AudioWorklet` 向けの COOP/COEP ヘッダ付き静的サーバーを起動 | `--port=<n>`（`-p`）, `--host=<addr>`, `--json` |
 | `triad prove <files...>` | Z3 により `requires`/`ensures`/`invariant` とトラップゼロを静的証明 | `--strict`, `--all`, `--no-cache`, `--timeout=<ms>`, `--json` |
-| `triad mutate <files...>` | `strict`/`rt` および `managed` 関数に対する変異テストと反例探索を実行 | `--all`, `--fail-on-survived`, `--no-cache`, `--timeout=<ms>`, `--json` |
+| `triad mutate <files...>` | `strict`/`rt` および `managed` 関数に対する変異テストと反例探索を実行 | `--all`, `--exclude=<path>`, `--fail-on-survived`, `--no-cache`, `--timeout=<ms>`, `--json` |
 | `triad query <files...>` | シンボルの型・層・権限・決定性メタデータを照会 | `--json` |
 | `triad explain <CODE...>` | `E*` 診断コードや `T*` 実行時トラップの詳細を表示 | `--json` |
 | `triad mcp` | AI エージェント向け stdio JSON-RPC 2.0 MCP サーバーを起動 | — |
@@ -164,7 +164,7 @@ bun x triad init --mcp --force && bun run typecheck && bun run check && bun run 
 | :--- | :--- | :--- |
 | `@kw4r3n/triad-core` | [`packages/core`](packages/core) | コア型（`Ref`, `Mut`, `Vec`, `Slice`, `Pool`, `Arena`, `Ring`, `Result`, `Capability`）、`bytes()`、`satI8..satI64`、`satU8..satU64`、`satUsize`、数値変換、契約、`tsconfig.json` |
 | `@kw4r3n/triad-compiler` | [`packages/compiler`](packages/compiler) | `triad` CLI、`tsgo` + `strict`/`rt` ハイブリッド検査器、型付き IR、C/Wasm/スタンドアロンネイティブコード生成、Z3 `prove`、`mutate`、`mcp` |
-| `@kw4r3n/triad-std` | [`packages/std`](packages/std) | 明示権限ベース標準ライブラリ（`Fs`, `Net`/`HttpClient`, `Proc`, `Clock`, `Random`, `Log`, `Url`, `Json`）、`node`/`browser`/`detmath`/`native` アダプタ、`Fake*` ダブル |
+| `@kw4r3n/triad-std` | [`packages/std`](packages/std) | 明示権限ベース標準ライブラリ（`Fs`, `Net`/`HttpClient`, `Proc`, `Clock`, `Random`, `Log`, `Hash`, `Compress`, `Url`, `Json`, `Utf8`）、`node`/`browser`/`detmath`/`native` アダプタ、`Fake*` ダブル |
 | `@kw4r3n/triad-audio` | [`packages/audio`](packages/audio) | 音声出力権限と `AudioWorklet`（`/web`） / SDL3（`/sdl`） / `FakeAudio` アダプタ |
 | `@kw4r3n/triad-display` | [`packages/display`](packages/display) | 2D 表示権限と Web Canvas（`/web`） / SDL3（`/sdl`） / `FakeDisplay` アダプタ |
 | `@kw4r3n/triad-sdl` | [`packages/sdl`](packages/sdl) | Linux / macOS / Windows 対応の SDL3 Node-API アドオン（`@kw4r3n/triad-sdl`）とスタンドアロンネイティブバインディング（`@kw4r3n/triad-sdl/native`） |
@@ -195,8 +195,10 @@ bun x triad init --mcp --force && bun run typecheck && bun run check && bun run 
 pnpm install
 pnpm run build            # ワークスペース全パッケージのビルド
 pnpm run typecheck        # ワークスペース全体の tsc 検査
-pnpm run typecheck:sample # 無改造 tsc がサンプル .ts をエラー 0 で通すことを確認
-pnpm run typecheck:gzlog  # 無改造 tsc が examples/gzlog をエラー 0 で通すことを確認
+pnpm run typecheck:sample    # 無改造 tsc がサンプル .ts をエラー 0 で通すことを確認
+pnpm run typecheck:gzlog     # 無改造 tsc が examples/gzlog をエラー 0 で通すことを確認
+pnpm run typecheck:synth-pad # 無改造 tsc が examples/synth-pad をエラー 0 で通すことを確認
+pnpm run typecheck:web-synth # 無改造 tsc が examples/web-synth をエラー 0 で通すことを確認
 pnpm test                 # Vitest テストスイートを実行
 pnpm bench:workloads      # C/Wasm/Rust 比較ベンチマーク（簡易版: node bench/workloads/run.ts --quick）
 ```
