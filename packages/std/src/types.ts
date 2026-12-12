@@ -120,7 +120,7 @@ export interface DecompressOptions {
   readonly maxOutputBytes?: number;
 }
 
-/** `[managed]` Gzip / raw Deflate capability backed by native zlib / libuv in Node; replaces ambient `node:zlib` (`E5001`). */
+/** `[managed]` Gzip / zlib-wrapped Deflate (RFC 1950) capability backed by native zlib / libuv in Node; replaces ambient `node:zlib` (`E5001`). */
 export interface Compress extends Capability {
   gzip(data: Uint8Array | string, opts?: CompressOptions): Result<Uint8Array<ArrayBuffer>, IoError>;
   gunzip(data: Uint8Array, opts?: DecompressOptions): Result<Uint8Array<ArrayBuffer>, IoError>;

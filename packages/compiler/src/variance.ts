@@ -71,6 +71,7 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
     isAnyType,
     getTupleTarget,
     getNonNullableType,
+    getTypesOf,
     getDeclaredSymbolType: safeGetTypeOfSymbol,
     getTypeArguments: safeGetTypeArguments,
     getTypeAtLocation: safeGetTypeAtLocation,
@@ -146,7 +147,7 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
   const hasMutableTupleConstituent = (type: Type): boolean => {
     if (isMutableTupleType(type)) return !isVariadicOnlyMutableTuple(type);
     if (type.isIntersectionType()) {
-      return (type.getTypes() ?? []).some(hasMutableTupleConstituent);
+      return getTypesOf(type).some(hasMutableTupleConstituent);
     }
     return false;
   };
@@ -162,7 +163,7 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
     seen.add(type.id);
     if (isMutableArrayType(type)) return safeGetTypeArguments(type)[0];
     if (type.isIntersectionType()) {
-      for (const sm of type.getTypes() ?? []) {
+      for (const sm of getTypesOf(type)) {
         const e = getMutableArrayElementType(sm, seen);
         if (e) return e;
       }
@@ -204,7 +205,7 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
       seen.add(t.id);
       if (isMutableArrayType(t) || isMutableTupleType(t) || isOwnedStructType(t)) return true;
       if (t.isUnionType() || t.isIntersectionType()) {
-        return (t.getTypes() ?? []).some(visit);
+        return getTypesOf(t).some(visit);
       }
       if (isWrapperType(t)) {
         const base = checker.getBaseConstraintOfType(t);
@@ -316,7 +317,7 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
     if (safeIsAssignableTo(tm, source)) return true;
     if (isMutableArrayType(tm) || isMutableTupleType(tm)) return true;
     if (source.isIntersectionType()) {
-      return (source.getTypes() ?? []).some((sm) => safeIsAssignableTo(tm, sm));
+      return getTypesOf(source).some((sm) => safeIsAssignableTo(tm, sm));
     }
     return false;
   };
@@ -347,7 +348,7 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
     }
 
     if (source.isUnionType()) {
-      for (const sm of source.getTypes() ?? []) {
+      for (const sm of getTypesOf(source)) {
         const v = findMutableVarianceViolation(sm, target, seen, position);
         if (v) return v;
       }
@@ -356,7 +357,7 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
 
     if (target.isUnionType()) {
       let firstViolation: VarianceViolation | undefined;
-      for (const tm of target.getTypes() ?? []) {
+      for (const tm of getTypesOf(target)) {
         if (!safeIsAssignableTo(source, tm)) continue;
         const v = findMutableVarianceViolation(source, tm, seen, position);
         if (!v && isExactConstituentMatch(source, tm)) return undefined;
@@ -394,7 +395,7 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
     }
 
     if (target.isIntersectionType()) {
-      for (const tm of target.getTypes() ?? []) {
+      for (const tm of getTypesOf(target)) {
         const v = findMutableVarianceViolation(source, tm, seen, position);
         if (v) return v;
       }
@@ -481,7 +482,7 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
 
     if (isMutableTupleType(target)) {
       if (source.isIntersectionType()) {
-        for (const sm of source.getTypes() ?? []) {
+        for (const sm of getTypesOf(source)) {
           if (isMutableTupleType(sm) && safeIsAssignableTo(sm, target)) {
             if (safeIsAssignableTo(target, sm)) {
               return checkTupleElementsVariance(sm, target, nestedPos);
@@ -507,7 +508,7 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
     }
 
     if (source.isIntersectionType()) {
-      for (const sm of source.getTypes() ?? []) {
+      for (const sm of getTypesOf(source)) {
         if (safeIsAssignableTo(sm, target)) {
           const v = findMutableVarianceViolation(sm, target, seen, position);
           if (v) return v;
@@ -715,7 +716,7 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
       return base ? getTargetPropertyTypes(base, propName, out, seen) : out;
     }
     if (nn.isUnionType() || nn.isIntersectionType()) {
-      for (const m of nn.getTypes() ?? []) getTargetPropertyTypes(m, propName, out, seen);
+      for (const m of getTypesOf(nn)) getTargetPropertyTypes(m, propName, out, seen);
       return out;
     }
     if ((nn.flags & TypeFlags.Object) === 0) return out;
@@ -747,7 +748,7 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
     if (keyNn.isStringLiteralType()) return getTargetPropertyTypes(nn, keyNn.value, out, seen);
     if (keyNn.isNumberLiteralType()) return getTargetPropertyTypes(nn, String(keyNn.value), out, seen);
     if (keyNn.isUnionType()) {
-      for (const km of keyNn.getTypes() ?? []) {
+      for (const km of getTypesOf(keyNn)) {
         getTargetComputedPropertyTypes(nn, km, out, new Set(seen));
       }
       return out;
@@ -755,7 +756,7 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
     if (seen.has(nn.id)) return out;
     seen.add(nn.id);
     if (nn.isUnionType() || nn.isIntersectionType()) {
-      for (const m of nn.getTypes() ?? []) getTargetComputedPropertyTypes(m, keyNn, out, seen);
+      for (const m of getTypesOf(nn)) getTargetComputedPropertyTypes(m, keyNn, out, seen);
       return out;
     }
     if ((nn.flags & TypeFlags.Object) === 0) return out;
@@ -788,7 +789,7 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
         return;
       }
       if (nn.isUnionType() || nn.isIntersectionType()) {
-        for (const m of nn.getTypes() ?? []) visit(m);
+        for (const m of getTypesOf(nn)) visit(m);
         return;
       }
       const layout = getTupleLayout(nn);
@@ -962,7 +963,7 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
   ): readonly ContextualFunctionTargets[] => {
     const nn = getNonNullableType(targetType);
     const candidates = nn.isUnionType()
-      ? (nn.getTypes() ?? []).filter((m) => {
+      ? getTypesOf(nn).filter((m) => {
           const sigs = checker.getSignaturesOfType(m, SignatureKind.Call);
           if (sigs.length === 0) return false;
           return !fnType || safeIsAssignableTo(fnType, m);
@@ -1020,7 +1021,7 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
   const getMatchingUnionTargets = (sourceType: Type, targetType: Type): readonly Type[] => {
     const nn = getNonNullableType(targetType);
     if (!nn.isUnionType()) return [nn];
-    const members = nn.getTypes() ?? [];
+    const members = getTypesOf(nn);
     const matching = members.filter((tm) => safeIsAssignableTo(sourceType, tm));
     if (matching.length === 0) return [nn];
     const exact = matching.filter(

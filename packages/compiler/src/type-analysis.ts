@@ -198,6 +198,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
     isAnyType,
     getTupleTarget,
     getNonNullableType,
+    getTypesOf,
     getPropertyOfType,
     getSymbolAtLocation,
     getDeclaredSymbolType: safeGetTypeOfSymbol,
@@ -298,7 +299,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
         if (getTupleTarget(t) !== undefined) {
           return getIterableElementTypes(t, 0, true).some(visit);
         }
-        if (t.isUnionType()) return (t.getTypes() ?? []).some(visitRestTuple);
+        if (t.isUnionType()) return getTypesOf(t).some(visitRestTuple);
         return false;
       };
       if (restParamType && visitRestTuple(restParamType)) return true;
@@ -353,8 +354,22 @@ function createTypeAnalyzer(host: TsProjectHost) {
       return false;
     }
     if (includeBase && getBaseTypesOf(type).some(visit)) return true;
-    const props = checker.getPropertiesOfType(type);
-    const idxs = checker.getIndexInfosOfType(type);
+    const isAnonPureFnLike =
+      type.isObjectType() &&
+      (type.objectFlags & ObjectFlags.Anonymous) !== 0 &&
+      ownerSym !== undefined &&
+      (ownerSym.flags & (SymbolFlags.Function | SymbolFlags.Method | SymbolFlags.Signature)) !== 0 &&
+      (ownerSym.flags &
+        (SymbolFlags.NamespaceModule |
+          SymbolFlags.ValueModule |
+          SymbolFlags.Class |
+          SymbolFlags.Interface |
+          SymbolFlags.ObjectLiteral |
+          SymbolFlags.TypeLiteral)) ===
+        0;
+    const skipProps = isAnonPureFnLike && (ownerSym!.flags & SymbolFlags.Function) === 0;
+    const props = skipProps ? [] : checker.getPropertiesOfType(type);
+    const idxs = isAnonPureFnLike ? [] : checker.getIndexInfosOfType(type);
     if (
       opts.includeMapped !== false &&
       type.isObjectType() &&
@@ -393,7 +408,10 @@ function createTypeAnalyzer(host: TsProjectHost) {
     }
     const sigMode = opts.includeSignatures ?? "full";
     if (sigMode !== "none") {
-      for (const kind of [SignatureKind.Call, SignatureKind.Construct]) {
+      const sigKinds = isAnonPureFnLike
+        ? [SignatureKind.Call]
+        : [SignatureKind.Call, SignatureKind.Construct];
+      for (const kind of sigKinds) {
         for (const sig of checker.getSignaturesOfType(type, kind)) {
           if (someSignatureType(sig, sigMode, visit)) return true;
         }
@@ -422,7 +440,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
       seen.add(type.id);
       if (matchLeaf(type)) return true;
       if (type.isUnionType() || type.isIntersectionType()) {
-        return (type.getTypes() ?? []).some(visit);
+        return getTypesOf(type).some(visit);
       }
       if (opts.walkTypeParamBase && (type.flags & TypeFlags.TypeParameter) !== 0) {
         const base = checker.getBaseConstraintOfType(type);
@@ -478,7 +496,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
 
   const isOwnedStructOrUnionType = (type: Type): boolean => {
     if (type.isUnionType()) {
-      return (type.getTypes() ?? []).some(isOwnedStructOrUnionType);
+      return getTypesOf(type).some(isOwnedStructOrUnionType);
     }
     return isOwnedStructType(type);
   };
@@ -491,13 +509,20 @@ function createTypeAnalyzer(host: TsProjectHost) {
     return isOwnedStructType(type);
   };
 
-  const isResourceType = (type: Type): boolean => {
-    if (type.isUnionType()) {
-      return (type.getTypes() ?? []).some(isResourceType);
-    }
-    const ownerSym = getOwnerSymbol(type);
-    return ownerSym !== undefined && ownerSym.name === "Resource" && isTopLevelCoreExport(host, ownerSym);
-  };
+  const isResourceType = makeCachedTypePredicate((root, seen, cache) => {
+    const visit = (type: Type): boolean => {
+      const hit = cache.get(type.id);
+      if (hit !== undefined) return hit;
+      if (seen.has(type.id)) return false;
+      seen.add(type.id);
+      if (type.isUnionType()) {
+        return getTypesOf(type).some(visit);
+      }
+      const ownerSym = getOwnerSymbol(type);
+      return ownerSym !== undefined && ownerSym.name === "Resource" && isTopLevelCoreExport(host, ownerSym);
+    };
+    return visit(root);
+  });
 
   const isDirectSliceType = (type: Type): boolean => {
     const ownerSym = getOwnerSymbol(type);
@@ -521,7 +546,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
       if ((t.flags & (TypeFlags.Object | TypeFlags.UnionOrIntersection)) === 0) return false;
       if (isDirectOwnedType(t)) return true;
       if (t.isUnionType() || t.isIntersectionType()) {
-        return (t.getTypes() ?? []).some(check);
+        return getTypesOf(t).some(check);
       }
       // Check Result<Owned, E> alias or narrowed `{ kind: "ok"; value: Owned }` / `{ kind: "err"; error: Owned }`.
       const aliasSym = t.getAliasSymbol();
@@ -634,7 +659,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
         return base ? next(base) : false;
       }
       if (type.isUnionType() || type.isIntersectionType()) {
-        return (type.getTypes() ?? []).some(next);
+        return getTypesOf(type).some(next);
       }
       if (getTupleTarget(type) && type.isTypeReference()) {
         return safeGetTypeArguments(type).some((a) => a !== undefined && next(a));
@@ -666,7 +691,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
         seen.add(type.id);
         const next = (t: Type) => visit(t, depth + 1);
         if (type.isUnionType() || type.isIntersectionType()) {
-          return (type.getTypes() ?? []).some(next);
+          return getTypesOf(type).some(next);
         }
         if (isWrapperType(type)) {
           const base = checker.getBaseConstraintOfType(type);
@@ -717,7 +742,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
       if (seen.has(type.id)) return false;
       seen.add(type.id);
       if (type.isUnionType() || type.isIntersectionType()) {
-        return (type.getTypes() ?? []).some(visit);
+        return getTypesOf(type).some(visit);
       }
       if (isWrapperType(type)) {
         const base = checker.getBaseConstraintOfType(type);
@@ -771,7 +796,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
       const aliasSym = type.getAliasSymbol();
       if (aliasSym?.name === "Result" && isTopLevelCoreExport(host, aliasSym)) return true;
       if (type.isUnionType() || type.isIntersectionType()) {
-        return (type.getTypes() ?? []).some(next);
+        return getTypesOf(type).some(next);
       }
       return isCoreResultVariantObject(type);
     };
@@ -805,10 +830,10 @@ function createTypeAnalyzer(host: TsProjectHost) {
             res = visit(cur.getTrueType()) && visit(cur.getFalseType());
           }
         } else if (cur.isUnionType()) {
-          const members = cur.getTypes() ?? [];
+          const members = getTypesOf(cur);
           res = members.length > 0 && members.every(visit);
         } else if (cur.isIntersectionType()) {
-          res = (cur.getTypes() ?? []).some(visit);
+          res = getTypesOf(cur).some(visit);
         }
       } finally {
         active.delete(cur.id);
@@ -890,7 +915,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
       return;
     }
     if (nn.isUnionType() || nn.isIntersectionType()) {
-      for (const m of nn.getTypes() ?? []) {
+      for (const m of getTypesOf(nn)) {
         collectIterableElementTypes(m, index, isRest, out, seen);
       }
       return;
@@ -968,7 +993,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
       if (seen.has(t.id)) return undefined;
       seen.add(t.id);
       if (t.isUnionType() || t.isIntersectionType()) {
-        for (const m of t.getTypes() ?? []) {
+        for (const m of getTypesOf(t)) {
           const r = visit(m);
           if (r) return r;
         }
@@ -1014,7 +1039,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
       memberName === "random" ? "Math" : memberName === "parse" ? "JSON" : undefined;
     if (!expectedOwner) return undefined;
     if (type.isUnionType() || type.isIntersectionType()) {
-      for (const m of type.getTypes() ?? []) {
+      for (const m of getTypesOf(type)) {
         const hit = getBannedAmbientMemberTypeOwner(m, memberName, seen);
         if (hit) return hit;
       }
@@ -1095,7 +1120,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
       return undefined;
     }
     if (nn.isUnionType() || nn.isIntersectionType()) {
-      for (const m of nn.getTypes() ?? []) {
+      for (const m of getTypesOf(nn)) {
         const hit = getTriadCoreMemberKind(m, memberName, seen);
         if (hit) return hit;
       }
@@ -1148,7 +1173,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
       if (seen.has(nn.id)) return false;
       seen.add(nn.id);
       if (nn.isUnionType() || nn.isIntersectionType()) {
-        return (nn.getTypes() ?? []).some(visit);
+        return getTypesOf(nn).some(visit);
       }
       if (isWrapperType(nn)) {
         const base = checker.getBaseConstraintOfType(nn);
@@ -1218,7 +1243,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
       return base ? isMutatingContractCall(base, methodName, seen) : false;
     }
     if (nn.isUnionType() || nn.isIntersectionType()) {
-      return (nn.getTypes() ?? []).some((m) => isMutatingContractCall(m, methodName, seen));
+      return getTypesOf(nn).some((m) => isMutatingContractCall(m, methodName, seen));
     }
     if (
       ARRAY_MUTATORS.has(methodName) &&
@@ -1253,7 +1278,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
     }
     seen.add(type.id);
     if (type.isUnionType()) {
-      for (const m of type.getTypes() ?? []) {
+      for (const m of getTypesOf(type)) {
         collectAwaitedTypes(m, out, seen);
       }
       return;
@@ -1291,7 +1316,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
       return;
     }
     if (nn.isUnionType() || nn.isIntersectionType()) {
-      for (const m of nn.getTypes() ?? []) {
+      for (const m of getTypesOf(nn)) {
         collectAsyncIterableElementTypes(m, out, seen);
       }
       return;
@@ -1374,7 +1399,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
         return !constraint || safeIsAssignableTo(rt, constraint);
       }
       if (paramType.isUnionType()) {
-        return (paramType.getTypes() ?? []).some((m) => canAcceptReturnType(rt, m, sigTpIds, seen));
+        return getTypesOf(paramType).some((m) => canAcceptReturnType(rt, m, sigTpIds, seen));
       }
       if (paramType.isTypeReference()) {
         const pArgs = safeGetTypeArguments(paramType);
@@ -1450,7 +1475,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
       seen.add(t.id);
       const next = (c: Type): boolean => check(c, depth + 1);
       if (t.isUnionType() || t.isIntersectionType()) {
-        return (t.getTypes() ?? []).some(next);
+        return getTypesOf(t).some(next);
       }
       if (isWrapperType(t)) {
         const base = checker.getBaseConstraintOfType(t);
@@ -1526,7 +1551,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
     seen.add(type.id);
     if ((type.flags & TypeFlags.Undefined) !== 0) return true;
     if (type.isUnionType()) {
-      return (type.getTypes() ?? []).some((m) => typeIncludesUndefined(m, seen));
+      return getTypesOf(type).some((m) => typeIncludesUndefined(m, seen));
     }
     return false;
   };
@@ -1582,7 +1607,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
         return true;
       }
       if (t.isUnionType()) {
-        return (t.getTypes() ?? []).every(check);
+        return getTypesOf(t).every(check);
       }
 
       if ((t.flags & (TypeFlags.Object | TypeFlags.Intersection)) !== 0) {
@@ -1607,7 +1632,7 @@ function createTypeAnalyzer(host: TsProjectHost) {
       }
 
       if (t.isIntersectionType()) {
-        const members = t.getTypes() ?? [];
+        const members = getTypesOf(t);
         if (members.some((m) => !check(m))) return false;
         return true;
       }

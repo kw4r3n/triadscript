@@ -153,7 +153,7 @@ Run `triad --version` (`-V`, supports `--json`) to print the compiler version, o
 | `triad build <file.ts>` | Build a library, app bundle, or standalone native executable | `--target=node\|browser\|native`, `--mode=lib\|app`, `--backend=c\|wasm`, `--release`, `--strict`, `--no-cache`, `--timeout=<ms>`, `--json`, `-o <dir>` |
 | `triad preview [dir]` | Serve a browser build with COOP/COEP headers (`SharedArrayBuffer` / `AudioWorklet`) | `--port=<n>` (`-p`), `--host=<addr>`, `--json` |
 | `triad prove <files...>` | Verify `requires`/`ensures`/`invariant` and trap-freedom via Z3 | `--strict`, `--all`, `--no-cache`, `--timeout=<ms>`, `--json` |
-| `triad mutate <files...>` | Run mutation testing on `strict`/`rt` and `managed` functions | `--all`, `--fail-on-survived`, `--no-cache`, `--timeout=<ms>`, `--json` |
+| `triad mutate <files...>` | Run mutation testing on `strict`/`rt` and `managed` functions | `--all`, `--exclude=<path>`, `--fail-on-survived`, `--no-cache`, `--timeout=<ms>`, `--json` |
 | `triad query <files...>` | Inspect symbol types, layers, capabilities, and determinism | `--json` |
 | `triad explain <CODE...>` | Explain any `E*` diagnostic or `T*` runtime trap | `--json` |
 | `triad mcp` | Start the stdio JSON-RPC 2.0 MCP server for AI agents | — |
@@ -164,7 +164,7 @@ Run `triad --version` (`-V`, supports `--json`) to print the compiler version, o
 | :--- | :--- | :--- |
 | `@kw4r3n/triad-core` | [`packages/core`](packages/core) | Core types (`Ref`, `Mut`, `Vec`, `Slice`, `Pool`, `Arena`, `Ring`, `Result`, `Capability`), `bytes()`, `satI8..satI64`, `satU8..satU64`, `satUsize`, numeric helpers, contracts, `tsconfig.json` |
 | `@kw4r3n/triad-compiler` | [`packages/compiler`](packages/compiler) | `triad` CLI, hybrid `tsgo` + `strict`/`rt` checker, typed IR, C/Wasm/standalone-native codegen, Z3 `prove`, `mutate`, `mcp` |
-| `@kw4r3n/triad-std` | [`packages/std`](packages/std) | Explicit-capability stdlib (`Fs`, `Net`/`HttpClient`, `Proc`, `Clock`, `Random`, `Log`, `Url`, `Json`), `node`/`browser`/`detmath`/`native` adapters, `Fake*` doubles |
+| `@kw4r3n/triad-std` | [`packages/std`](packages/std) | Explicit-capability stdlib (`Fs`, `Net`/`HttpClient`, `Proc`, `Clock`, `Random`, `Log`, `Hash`, `Compress`, `Url`, `Json`, `Utf8`), `node`/`browser`/`detmath`/`native` adapters, `Fake*` doubles |
 | `@kw4r3n/triad-audio` | [`packages/audio`](packages/audio) | Audio output capability & `AudioWorklet` (`/web`) / SDL3 (`/sdl`) / `FakeAudio` adapters |
 | `@kw4r3n/triad-display` | [`packages/display`](packages/display) | 2D display capability & Web Canvas (`/web`) / SDL3 (`/sdl`) / `FakeDisplay` adapters |
 | `@kw4r3n/triad-sdl` | [`packages/sdl`](packages/sdl) | Shared native SDL3 Node-API addon (`@kw4r3n/triad-sdl`) and standalone native bindings (`@kw4r3n/triad-sdl/native`) for Linux, macOS, and Windows |
@@ -195,8 +195,10 @@ Run `triad --version` (`-V`, supports `--json`) to print the compiler version, o
 pnpm install
 pnpm run build            # Build all workspace packages
 pnpm run typecheck        # Workspace-wide tsc check
-pnpm run typecheck:sample # Verify unmodified tsc passes on sample .ts fixtures
-pnpm run typecheck:gzlog  # Verify unmodified tsc passes on examples/gzlog
+pnpm run typecheck:sample    # Verify unmodified tsc passes on sample .ts fixtures
+pnpm run typecheck:gzlog     # Verify unmodified tsc passes on examples/gzlog
+pnpm run typecheck:synth-pad # Verify unmodified tsc passes on examples/synth-pad
+pnpm run typecheck:web-synth # Verify unmodified tsc passes on examples/web-synth
 pnpm test                 # Run Vitest suite
 pnpm bench:workloads      # Run full C/Wasm/Rust benchmark (quick: node bench/workloads/run.ts --quick)
 ```

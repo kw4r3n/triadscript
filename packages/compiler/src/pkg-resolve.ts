@@ -493,6 +493,7 @@ const makeEntryFallbacks = (name: string): readonly string[] => [
 ];
 const ROOT_FALLBACKS = makeEntryFallbacks("index");
 const CORE_INTERNAL_FALLBACKS = makeEntryFallbacks("internal");
+const CORE_INTERNAL_NATIVE_BUILD_FALLBACKS = makeEntryFallbacks("internal-native-build");
 const STD_NODE_FALLBACKS = makeEntryFallbacks("node");
 
 function findInstalledTriadSubpathEntry(
@@ -558,6 +559,14 @@ export const BUNDLED_CORE_INTERNAL_ENTRY = resolveBundledEntry(
   "../../core/src/internal.ts",
 );
 
+export const BUNDLED_CORE_INTERNAL_NATIVE_BUILD_ENTRY = resolveBundledEntry(
+  "core",
+  "@kw4r3n/triad-core",
+  "./internal/native-build",
+  "runtime",
+  "../../core/src/internal-native-build.ts",
+);
+
 export const BUNDLED_STD_ENTRY = resolveBundledEntry(
   "std",
   "@kw4r3n/triad-std",
@@ -601,6 +610,18 @@ export function resolveTriadCoreInternalEntry(fromDir: string): string {
   return (
     findInstalledTriadSubpathEntry(fromDir, "@kw4r3n/triad-core", "./internal", CORE_INTERNAL_FALLBACKS) ??
     BUNDLED_CORE_INTERNAL_ENTRY
+  );
+}
+
+/** Resolves project-installed `node_modules/@kw4r3n/triad-core/internal/native-build` first, falling back to compiler-bundled `@kw4r3n/triad-core/internal/native-build`. */
+export function resolveTriadCoreInternalNativeBuildEntry(fromDir: string): string {
+  return (
+    findInstalledTriadSubpathEntry(
+      fromDir,
+      "@kw4r3n/triad-core",
+      "./internal/native-build",
+      CORE_INTERNAL_NATIVE_BUILD_FALLBACKS,
+    ) ?? BUNDLED_CORE_INTERNAL_NATIVE_BUILD_ENTRY
   );
 }
 

@@ -23,9 +23,9 @@ import {
 import { emitNodeAddonC } from "./emit-c-napi.ts";
 import { resolveCompilerSiblingEntry } from "./exec-bridge.ts";
 import { buildNativeAddon, collectIrNativeBuildOptions } from "./native.ts";
+import { resolveTriadCoreInternalNativeBuildEntry } from "./pkg-resolve.ts";
 
 export {
-  emitBuildManagedGraph,
   type BuildBackend,
   type BuildMode,
   type BuildProjectOptions,
@@ -233,6 +233,9 @@ export async function buildNodeLibrary(opts: BuildProjectOptions): Promise<Build
             }
             if (args.path === "@kw4r3n/triad-core") return { path: coreEntry };
             if (args.path === "@kw4r3n/triad-core/internal") return { path: coreInternalEntry };
+            if (args.path === "@kw4r3n/triad-core/internal/native-build") {
+              return { path: resolveTriadCoreInternalNativeBuildEntry(rootDir) };
+            }
             if (args.path.startsWith("node:")) return { path: args.path, external: true };
             if (args.path.startsWith("@kw4r3n/triad-")) {
               const resolved = resolveBuiltTriadPackageEntry(args.path, args.resolveDir, tmpDir, rootDir);

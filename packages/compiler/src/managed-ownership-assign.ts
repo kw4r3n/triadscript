@@ -243,7 +243,7 @@ export function checkNestedBindingPatterns(
 
 function isAllOwnedStructWriteTarget(h: ManagedOwnershipHost, ty: Type): boolean {
   if (ty.isUnionType()) {
-    const members = ty.getTypes() ?? [];
+    const members = h.ctx.host.getTypesOf(ty);
     return members.length > 0 && members.every((m) => isAllOwnedStructWriteTarget(h, m));
   }
   return h.ctx.ta.isOwnedStructType(ty);

@@ -174,6 +174,11 @@ export const MCP_TOOLS = [
           type: "boolean",
           description: "Set ok=false when any mutant survives (default: false).",
         },
+        exclude: {
+          type: "array",
+          items: { type: "string", minLength: 1 },
+          description: "Optional file paths to exclude from mutation targets (repeatable like CLI --exclude).",
+        },
         timeoutMs: TIMEOUT_SCHEMA,
       },
       required: ["file"],
@@ -291,6 +296,7 @@ type WorkerReq =
       readonly noCache: boolean;
       readonly all?: boolean;
       readonly failOnSurvived?: boolean;
+      readonly exclude?: readonly string[];
     }
   | {
       readonly op: "prove";
@@ -727,6 +733,9 @@ async function handleWorker(
         cache: !req.noCache,
         session,
         ...(req.all ? { all: true } : {}),
+        ...(req.exclude && req.exclude.length > 0
+          ? { skipFiles: new Set(req.exclude.map((p) => safeRealpath(resolve(p)))) }
+          : {}),
       });
       if (r.files) setRecordedFiles(r.files);
       const hasErrors = r.diagnostics.some((d) => d.severity === "error");
@@ -1044,12 +1053,13 @@ class McpWorker {
 }
 
 type ToolPropSchema = {
-  readonly type: "string" | "boolean" | "integer" | "object";
+  readonly type: "string" | "boolean" | "integer" | "object" | "array";
   readonly minLength?: number;
   readonly enum?: readonly string[];
   readonly minimum?: number;
   readonly maximum?: number;
   readonly propertyNames?: { readonly minLength?: number };
+  readonly items?: { readonly type: "string"; readonly minLength?: number };
 };
 
 function validateToolArgs(tool: string, args: Record<string, unknown>): void {
@@ -1120,6 +1130,23 @@ function validateToolArgs(tool: string, args: Record<string, unknown>): void {
       for (const [ek, ev] of Object.entries(raw)) {
         if (ek.length < minKey || typeof ev !== "string") {
           throw new RpcError(-32602, `'${key}' must map non-empty paths to strings`);
+        }
+      }
+    } else if (prop.type === "array") {
+      if (!Array.isArray(raw)) {
+        throw new RpcError(-32602, `'${tool}' '${key}' must be an array`);
+      }
+      if (prop.items?.type === "string") {
+        const minLen = prop.items.minLength ?? 0;
+        for (const el of raw) {
+          if (typeof el !== "string" || el.length < minLen) {
+            throw new RpcError(
+              -32602,
+              minLen > 0
+                ? `'${tool}' '${key}' entries must be non-empty strings`
+                : `'${tool}' '${key}' entries must be strings`,
+            );
+          }
         }
       }
     }
@@ -1255,6 +1282,7 @@ export async function serveMcp(opts: McpOptions = {}): Promise<number> {
     }
 
     if (name === "triad_mutate") {
+      const exclude = args.exclude as readonly string[] | undefined;
       return await worker.run(
         {
           op: "mutate",
@@ -1262,6 +1290,7 @@ export async function serveMcp(opts: McpOptions = {}): Promise<number> {
           noCache: Boolean(args.noCache),
           ...(args.all ? { all: true } : {}),
           ...(args.failOnSurvived ? { failOnSurvived: true } : {}),
+          ...(exclude && exclude.length > 0 ? { exclude } : {}),
         },
         timeoutMs,
       );

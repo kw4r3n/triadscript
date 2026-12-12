@@ -32,7 +32,7 @@ import {
   type Type,
   type TypeReference,
 } from "typescript/unstable/sync";
-import { NodeFlags, SyntaxKind, isTypeNode, type Node, type SourceFile } from "typescript/unstable/ast";
+import { NodeFlags, SyntaxKind, type Node, type SourceFile } from "typescript/unstable/ast";
 import { createScanner } from "typescript/unstable/ast/scanner";
 import type { FileSystem } from "typescript/unstable/fs";
 import type { Diagnostic } from "./diagnostics.ts";
@@ -70,7 +70,6 @@ export {
   TypeFlags,
   isErrorType,
   isInsideNodeModules,
-  isTypeNode,
   relativeImportCandidates,
 };
 export type * as ts from "typescript/unstable/ast";

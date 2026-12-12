@@ -2,6 +2,12 @@
 export function encodeUtf8(text: string): Uint8Array<ArrayBuffer> {
   const len = text.length;
   if (len === 0) return new Uint8Array(0);
+  if (len >= 256) {
+    const enc = getTextEncoder();
+    if (enc !== undefined) {
+      return enc.encode(text) as Uint8Array<ArrayBuffer>;
+    }
+  }
   const ascii = new Uint8Array(len);
   let i = 0;
   for (; i < len; i += 1) {
@@ -142,21 +148,40 @@ interface TextDecoderLike {
   decode(input?: Uint8Array): string;
 }
 
+interface TextEncoderLike {
+  encode(input?: string): Uint8Array;
+}
+
 type TextDecoderCtor = new (
   label?: string,
   options?: { readonly fatal?: boolean; readonly ignoreBOM?: boolean },
 ) => TextDecoderLike;
 
-interface TextDecoderGlobalLike {
+type TextEncoderCtor = new () => TextEncoderLike;
+
+interface TextCodecGlobalLike {
   readonly TextDecoder?: TextDecoderCtor;
+  readonly TextEncoder?: TextEncoderCtor;
 }
 
 let cachedDecoderCtor: TextDecoderCtor | undefined;
 let cachedDecoderPermissive: TextDecoderLike | undefined;
 let cachedDecoderStrict: TextDecoderLike | undefined;
+let cachedEncoderCtor: TextEncoderCtor | undefined;
+let cachedEncoder: TextEncoderLike | undefined;
+
+function getTextEncoder(): TextEncoderLike | undefined {
+  const ctor = (globalThis as unknown as TextCodecGlobalLike).TextEncoder;
+  if (typeof ctor !== "function") return undefined;
+  if (cachedEncoderCtor !== ctor) {
+    cachedEncoderCtor = ctor;
+    cachedEncoder = new ctor();
+  }
+  return cachedEncoder;
+}
 
 function getTextDecoder(strict: boolean): TextDecoderLike | undefined {
-  const ctor = (globalThis as unknown as TextDecoderGlobalLike).TextDecoder;
+  const ctor = (globalThis as unknown as TextCodecGlobalLike).TextDecoder;
   if (typeof ctor !== "function") return undefined;
   if (cachedDecoderCtor !== ctor) {
     cachedDecoderCtor = ctor;

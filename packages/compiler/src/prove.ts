@@ -29,7 +29,7 @@ import {
 } from "./prove-smt.ts";
 import { detectSolver, runSmtBatch, type SmtQuery, type SmtSolverInfo, type SmtValue } from "./smt.ts";
 import { getFunctionDeclLayer, type StrictCheckResult } from "./strict-context.ts";
-import { collectLocalTsGraph } from "./test-runner.ts";
+import { collectLocalTsGraphs } from "./project-graph.ts";
 import {
   SyntaxKind,
   createTsSession,
@@ -886,9 +886,13 @@ export async function proveFiles(
     const graphRealFiles: string[] = [];
     const graphRealSet = new Set<string>();
     if (opts.all) {
-      for (const e of uniqueEntries) {
-        if (graphRealSet.has(e.real)) continue;
-        for (const gf of collectLocalTsGraph(e.abs, session, opts.tsconfigPath)) {
+      const { entryGraphs } = collectLocalTsGraphs(
+        uniqueEntries.map((e) => e.abs),
+        session,
+        opts.tsconfigPath,
+      );
+      for (const eg of entryGraphs) {
+        for (const gf of eg) {
           const absGf = resolve(gf);
           const realGf = safeRealpath(absGf);
           if (graphRealSet.has(realGf)) continue;

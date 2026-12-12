@@ -1,11 +1,13 @@
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -50,6 +52,10 @@ import {
   createNodeStd,
   type NodeStdCaps,
 } from "@kw4r3n/triad-std/node";
+import {
+  WALK_ADDON_C_SOURCE,
+  resetNativeWalkAddonCacheForTest,
+} from "../src/walk-native.ts";
 import { afterEach, describe, expect, test } from "vitest";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -1423,6 +1429,340 @@ export function useStd(caps: NodeStdCaps, js: Js): Promise<Result<ProcOutput, Io
         );
       }
       expect(res.status).toBe(0);
+    }
+  });
+
+  test("WALK_ADDON_C_SOURCE compiles cleanly with -Wall -Wextra -Werror", () => {
+    if (process.platform !== "linux" && process.platform !== "darwin") return;
+    const cc = process.env.CC || "cc";
+    const incDir = [
+      process.env.TRIAD_NODE_INCLUDE_DIR?.trim(),
+      resolve(process.execPath, "../../include/node"),
+      resolve(realpathSync(process.execPath), "../../include/node"),
+      "/usr/include/node",
+    ].find((d): d is string => typeof d === "string" && d.length > 0 && existsSync(join(d, "node_api.h")));
+    if (!incDir) return;
+
+    const ver = spawnSync(cc, ["--version"], { encoding: "utf8" });
+    if (ver.error || ver.status !== 0) return;
+
+    const dir = makeTempDir("triad-walk-werror-");
+    const cPath = join(dir, "walk.c");
+    const outPath = join(dir, "walk.node");
+    writeFileSync(cPath, WALK_ADDON_C_SOURCE, "utf8");
+    const flags =
+      process.platform === "darwin"
+        ? ["-dynamiclib", "-undefined", "dynamic_lookup", "-fPIC"]
+        : ["-shared", "-fPIC", "-pthread"];
+    const res = spawnSync(
+      cc,
+      ["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", ...flags, `-I${incDir}`, cPath, "-o", outPath],
+      { encoding: "utf8" },
+    );
+    expect(res.status, res.stderr).toBe(0);
+  });
+
+  test("Fs.walk/stat/FakeFs parity regressions (unreadable root, UTF-8 ?, maxDepth, trailing slash, mtimeMs, cache security)", async () => {
+    const dir = makeTempDir("triad-std-parity-");
+    mkdirSync(join(dir, "sub", "deep"), { recursive: true });
+    writeFileSync(join(dir, "あ.txt"), "utf8-q", "utf8");
+    writeFileSync(join(dir, "ab.txt"), "two-ascii", "utf8");
+    writeFileSync(join(dir, "sub", "deep", "nest.txt"), "nested", "utf8");
+
+    const fs = createNodeFs(createHostJs());
+    const normDir = dir.replaceAll("\\", "/");
+    const prevWalkEnv = process.env.TRIAD_STD_NATIVE_WALK;
+
+    try {
+      for (const mode of ["native", "js"] as const) {
+        if (mode === "js") process.env.TRIAD_STD_NATIVE_WALK = "0";
+        else delete process.env.TRIAD_STD_NATIVE_WALK;
+
+        // UTF-8 '?' wildcard matches single multi-byte code point
+        const globRes = fs.walk(dir, { ignore: [`${normDir}/?.txt`], sort: true });
+        expect(globRes.kind).toBe("ok");
+        if (globRes.kind === "ok") {
+          const names = globRes.value.map((e) => e.name);
+          expect(names).not.toContain("あ.txt");
+          expect(names).toContain("ab.txt");
+        }
+
+        // maxDepth >= 2^32 does not wrap to 0 in int32
+        const deepRes = await fs.walkAsync(dir, { maxDepth: 2 ** 32, sort: true });
+        expect(deepRes.kind).toBe("ok");
+        if (deepRes.kind === "ok") {
+          expect(deepRes.value.map((e) => e.name)).toContain("nest.txt");
+        }
+
+        // Trailing slashes do not produce double slashes
+        const slashRes = fs.walk(`${dir}///`, { sort: true });
+        expect(slashRes.kind).toBe("ok");
+        if (slashRes.kind === "ok") {
+          for (const e of slashRes.value) {
+            expect(e.path).not.toContain("//");
+          }
+        }
+
+        // Fs.stat().mtimeMs matches Fs.walk({ includeStat: true }).stat.mtimeMs
+        const statRes = fs.stat(join(dir, "ab.txt"));
+        const walkStatRes = fs.walk(dir, { includeStat: true, maxDepth: 0 });
+        expect(statRes.kind).toBe("ok");
+        expect(walkStatRes.kind).toBe("ok");
+        if (statRes.kind === "ok" && walkStatRes.kind === "ok") {
+          const entry = walkStatRes.value.find((e) => e.name === "ab.txt");
+          expect(entry?.stat?.mtimeMs).toBeCloseTo(statRes.value.mtimeMs, 3);
+        }
+
+        // Unreadable root directory returns EACCES even when skipErrors !== false
+        if (process.platform !== "win32" && process.getuid?.() !== 0) {
+          const lockedRoot = join(dir, `locked-root-${mode}`);
+          mkdirSync(lockedRoot);
+          writeFileSync(join(lockedRoot, "secret.txt"), "x", "utf8");
+          chmodSync(lockedRoot, 0o000);
+          try {
+            const wSync = fs.walk(lockedRoot);
+            const wAsync = await fs.walkAsync(lockedRoot);
+            const cSync = fs.walkColumns(lockedRoot);
+            const cAsync = await fs.walkColumnsAsync(lockedRoot);
+            for (const r of [wSync, wAsync, cSync, cAsync]) {
+              expect(r.kind).toBe("err");
+              if (r.kind === "err") expect(r.error.code).toBe("EACCES");
+            }
+          } finally {
+            chmodSync(lockedRoot, 0o755);
+          }
+        }
+      }
+    } finally {
+      if (prevWalkEnv === undefined) delete process.env.TRIAD_STD_NATIVE_WALK;
+      else process.env.TRIAD_STD_NATIVE_WALK = prevWalkEnv;
+    }
+
+    // FakeFs UTF-8 '?' wildcard and UTF-8 symlink size parity
+    const fakeFs = new FakeFs({
+      files: { "/w/あ.txt": "1", "/w/ab.txt": "2" },
+      symlinks: { "/w/l": "あ/い" },
+    });
+    const fakeWalk = fakeFs.walk("/w", { ignore: ["/w/?.txt"], sort: true });
+    expect(fakeWalk.kind).toBe("ok");
+    if (fakeWalk.kind === "ok") {
+      expect(fakeWalk.value.map((e) => e.name)).not.toContain("あ.txt");
+      expect(fakeWalk.value.map((e) => e.name)).toContain("ab.txt");
+    }
+    const fakeSym = fakeFs.stat("/w/l");
+    expect(fakeSym.kind).toBe("ok");
+    if (fakeSym.kind === "ok") {
+      expect(fakeSym.value.size).toBe(BigInt(Utf8.encode("あ/い").byteLength));
+    }
+
+    // Native walk cache directory security + corrupt .node recovery (POSIX)
+    if (process.platform === "linux" || process.platform === "darwin") {
+      const prevCacheEnv = process.env.TRIAD_STD_CACHE_DIR;
+      try {
+        // 1. Symlink or non-0700 cache dir must be rejected (no .node written there)
+        const targetDir = join(dir, "sym-target");
+        mkdirSync(targetDir, { mode: 0o700 });
+        const symCache = join(dir, "sym-cache");
+        symlinkSync(targetDir, symCache);
+        process.env.TRIAD_STD_CACHE_DIR = symCache;
+        resetNativeWalkAddonCacheForTest();
+        expect(fs.walk(dir).kind).toBe("ok");
+        expect(readdirSync(targetDir)).toEqual([]);
+
+        const looseCache = join(dir, "loose-cache");
+        mkdirSync(looseCache, { mode: 0o755 });
+        chmodSync(looseCache, 0o755);
+        process.env.TRIAD_STD_CACHE_DIR = looseCache;
+        resetNativeWalkAddonCacheForTest();
+        expect(fs.walk(dir).kind).toBe("ok");
+        expect(readdirSync(looseCache)).toEqual([]);
+
+        // 2. Corrupt cached .node recovers by removing and recompiling
+        const priv1 = join(dir, "priv-cache-1");
+        mkdirSync(priv1, { mode: 0o700 });
+        process.env.TRIAD_STD_CACHE_DIR = priv1;
+        resetNativeWalkAddonCacheForTest();
+        expect(fs.walk(dir).kind).toBe("ok");
+        const nodeFile = readdirSync(priv1).find((f) => f.endsWith(".node"));
+        if (nodeFile) {
+          const priv2 = join(dir, "priv-cache-2");
+          mkdirSync(priv2, { mode: 0o700 });
+          const corruptPath = join(priv2, nodeFile);
+          writeFileSync(corruptPath, "corrupt-node-binary", "utf8");
+          process.env.TRIAD_STD_CACHE_DIR = priv2;
+          resetNativeWalkAddonCacheForTest();
+          expect(fs.walk(dir).kind).toBe("ok");
+          expect(statSync(corruptPath).size).toBeGreaterThan(1024);
+        }
+      } finally {
+        if (prevCacheEnv === undefined) delete process.env.TRIAD_STD_CACHE_DIR;
+        else process.env.TRIAD_STD_CACHE_DIR = prevCacheEnv;
+        resetNativeWalkAddonCacheForTest();
+      }
+    }
+  });
+
+  test("Compress maxOutputBytes: 0 and > MAX_SAFE_INTEGER parity across FakeCompress and createNodeCompress", async () => {
+    const nodeCmp = createNodeCompress(createHostJs());
+    const fakeCmp = new FakeCompress();
+    for (const cmp of [nodeCmp, fakeCmp]) {
+      const emptyGz = cmp.gzip("");
+      const nonEmptyGz = cmp.gzip("hello");
+      const emptyDef = cmp.deflate("");
+      const nonEmptyDef = cmp.deflate("hello");
+      expect(emptyGz.kind).toBe("ok");
+      expect(nonEmptyGz.kind).toBe("ok");
+      expect(emptyDef.kind).toBe("ok");
+      expect(nonEmptyDef.kind).toBe("ok");
+      if (
+        emptyGz.kind === "ok" &&
+        nonEmptyGz.kind === "ok" &&
+        emptyDef.kind === "ok" &&
+        nonEmptyDef.kind === "ok"
+      ) {
+        expect(cmp.gunzip(emptyGz.value, { maxOutputBytes: 0 })).toEqual({
+          kind: "ok",
+          value: new Uint8Array(0),
+        });
+        expect(await cmp.gunzipAsync(emptyGz.value, { maxOutputBytes: 0 })).toEqual({
+          kind: "ok",
+          value: new Uint8Array(0),
+        });
+        expect(cmp.inflate(emptyDef.value, { maxOutputBytes: 0 })).toEqual({
+          kind: "ok",
+          value: new Uint8Array(0),
+        });
+        expect(await cmp.inflateAsync(emptyDef.value, { maxOutputBytes: 0 })).toEqual({
+          kind: "ok",
+          value: new Uint8Array(0),
+        });
+
+        for (const res of [
+          cmp.gunzip(nonEmptyGz.value, { maxOutputBytes: 0 }),
+          await cmp.gunzipAsync(nonEmptyGz.value, { maxOutputBytes: 0 }),
+          cmp.inflate(nonEmptyDef.value, { maxOutputBytes: 0 }),
+          await cmp.inflateAsync(nonEmptyDef.value, { maxOutputBytes: 0 }),
+        ]) {
+          expect(res.kind).toBe("err");
+          if (res.kind === "err") expect(res.error.code).toBe("EFBIG");
+        }
+
+        const tooBig = cmp.gunzip(emptyGz.value, { maxOutputBytes: Number.MAX_SAFE_INTEGER + 1 });
+        expect(tooBig.kind).toBe("err");
+        if (tooBig.kind === "err") expect(tooBig.error.code).toBe("EINVAL");
+      }
+    }
+  });
+
+  test("Fs.walk/walkColumns C-sort UTF-16 parity, Utf8.encode TextEncoder fast path parity, and Fs.readBytes", async () => {
+    const dir = makeTempDir("triad-std-perf-");
+    mkdirSync(join(dir, "sub"), { recursive: true });
+    const emojiFile = "😀.txt";
+    const fullwidthFile = "！.txt";
+    writeFileSync(join(dir, emojiFile), "emoji-data", "utf8");
+    writeFileSync(join(dir, fullwidthFile), "fw-data-1234", "utf8");
+    writeFileSync(join(dir, "sub", "alpha.txt"), "a", "utf8");
+    symlinkSync(join(dir, emojiFile), join(dir, "sub", "z.link"));
+
+    const fs = createNodeFs(createHostJs());
+    const prevWalkEnv = process.env.TRIAD_STD_NATIVE_WALK;
+    const decodeNullStrings = (buf: Uint8Array, count: number): string[] => {
+      if (count === 0) return [];
+      return Utf8.decode(buf).split("\0", count);
+    };
+
+    try {
+      const results: Record<"native" | "js", { paths: string[]; sizes: bigint[]; linkTargets: (string | undefined)[] }> = {
+        native: { paths: [], sizes: [], linkTargets: [] },
+        js: { paths: [], sizes: [], linkTargets: [] },
+      };
+      for (const mode of ["native", "js"] as const) {
+        if (mode === "js") process.env.TRIAD_STD_NATIVE_WALK = "0";
+        else delete process.env.TRIAD_STD_NATIVE_WALK;
+
+        const wSync = fs.walk(dir, { includeStat: true, readLinks: true, sort: true });
+        const wAsync = await fs.walkAsync(dir, { includeStat: true, readLinks: true, sort: true });
+        const cSync = fs.walkColumns(dir, { includeStat: true, readLinks: true, sort: true });
+        const cAsync = await fs.walkColumnsAsync(dir, { includeStat: true, readLinks: true, sort: true });
+        expect(wSync.kind).toBe("ok");
+        expect(wAsync.kind).toBe("ok");
+        expect(cSync.kind).toBe("ok");
+        expect(cAsync.kind).toBe("ok");
+        if (wSync.kind === "ok" && wAsync.kind === "ok" && cSync.kind === "ok" && cAsync.kind === "ok") {
+          const paths = wSync.value.map((e) => e.path);
+          expect(wAsync.value.map((e) => e.path)).toEqual(paths);
+          expect(decodeNullStrings(cSync.value.pathsBuf, cSync.value.count)).toEqual(paths);
+          expect(decodeNullStrings(cAsync.value.pathsBuf, cAsync.value.count)).toEqual(paths);
+
+          // UTF-16 code unit order puts U+1F600 (0xD83D) before U+FF01 (0xFF01)
+          const idxEmoji = paths.findIndex((p) => p.endsWith(`/${emojiFile}`));
+          const idxFw = paths.findIndex((p) => p.endsWith(`/${fullwidthFile}`));
+          expect(idxEmoji).toBeGreaterThanOrEqual(0);
+          expect(idxFw).toBeGreaterThan(idxEmoji);
+
+          // Verify stat & link columns remain aligned after C qsort + scatter
+          const colSizes = Array.from(cSync.value.sizes ?? []);
+          expect(colSizes).toEqual(wSync.value.map((e) => e.stat?.size));
+          expect(Array.from(cAsync.value.sizes ?? [])).toEqual(colSizes);
+          const colLinks = decodeNullStrings(cSync.value.linksBuf ?? new Uint8Array(0), cSync.value.linkCount);
+          const expectedLinks = wSync.value.filter((e) => e.linkTarget !== undefined).map((e) => e.linkTarget!);
+          expect(colLinks).toEqual(expectedLinks);
+          expect(decodeNullStrings(cAsync.value.linksBuf ?? new Uint8Array(0), cAsync.value.linkCount)).toEqual(expectedLinks);
+
+          results[mode] = {
+            paths,
+            sizes: colSizes,
+            linkTargets: wSync.value.map((e) => e.linkTarget),
+          };
+        }
+      }
+      expect(results.native).toEqual(results.js);
+
+      // FakeFs sorted order agrees with Node/native UTF-16 order
+      const fake = new FakeFs({
+        files: {
+          [`/r/${emojiFile}`]: "emoji-data",
+          [`/r/${fullwidthFile}`]: "fw-data-1234",
+          "/r/sub/alpha.txt": "a",
+        },
+        symlinks: { "/r/sub/z.link": `/r/${emojiFile}` },
+      });
+      const fakeWalk = fake.walk("/r", { sort: true });
+      expect(fakeWalk.kind).toBe("ok");
+      if (fakeWalk.kind === "ok") {
+        expect(fakeWalk.value.map((e) => e.path.slice(2))).toEqual(
+          results.native.paths.map((p) => p.slice(dir.length)),
+        );
+      }
+    } finally {
+      if (prevWalkEnv === undefined) delete process.env.TRIAD_STD_NATIVE_WALK;
+      else process.env.TRIAD_STD_NATIVE_WALK = prevWalkEnv;
+    }
+
+    // Fs.readBytes returns exact bytes
+    const rb = fs.readBytes(join(dir, fullwidthFile));
+    expect(rb.kind).toBe("ok");
+    if (rb.kind === "ok") {
+      expect(Utf8.decode(rb.value)).toBe("fw-data-1234");
+    }
+
+    // Utf8.encode parity: TextEncoder fast path (>=256) vs pure-JS fallback
+    const origTextEncoder = globalThis.TextEncoder;
+    const samples = [
+      "hello",
+      "a".repeat(300),
+      "あいう😀".repeat(80),
+      `${"x".repeat(260)}\ud800${"y".repeat(20)}`,
+    ];
+    for (const s of samples) {
+      const fast = Utf8.encode(s);
+      Object.defineProperty(globalThis, "TextEncoder", { value: undefined, configurable: true });
+      try {
+        const fallback = Utf8.encode(s);
+        expect(fast).toEqual(fallback);
+      } finally {
+        Object.defineProperty(globalThis, "TextEncoder", { value: origTextEncoder, configurable: true });
+      }
     }
   });
 });

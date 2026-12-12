@@ -31,7 +31,7 @@ import { mergeWriteJsonCacheAtomic, readJsonCache } from "../src/build-cache.ts"
 import { applyProvedChecksToIr } from "../src/prove.ts";
 import { createNodeSpawnHost, renderNodeWorkerBootstrapModule } from "../src/spawn-node.ts";
 import { canonicalStrictTypeKey, numT, recordT, vecT } from "../src/strict-types.ts";
-import { prepareTempCoreModules } from "../src/test-runner.ts";
+import { prepareTempCoreModules } from "../src/exec-bridge.ts";
 import { useSharedTsSession, writeStrictConfig } from "./helpers.ts";
 
 const execFileAsync = promisify(execFile);

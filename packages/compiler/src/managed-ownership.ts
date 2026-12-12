@@ -90,7 +90,7 @@ class ManagedOwnershipChecker implements ManagedOwnershipHost {
 
   private isResourceWithOwnedPayload(type: Type): boolean {
     if (type.isUnionType()) {
-      return (type.getTypes() ?? []).some((m) => this.isResourceWithOwnedPayload(m));
+      return this.ctx.host.getTypesOf(type).some((m) => this.isResourceWithOwnedPayload(m));
     }
     if (!this.ctx.ta.isResourceType(type)) return false;
     if (type.isTypeReference()) {

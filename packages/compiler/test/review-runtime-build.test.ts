@@ -40,7 +40,8 @@ import {
   readJsonCache,
 } from "../src/build-cache.ts";
 import { buildProject } from "../src/build.ts";
-import { buildNodeLibrary, emitBuildManagedGraph } from "../src/build-node.ts";
+import { emitBuildManagedGraph } from "../src/build-common.ts";
+import { buildNodeLibrary } from "../src/build-node.ts";
 import { main as cliMain } from "../src/cli.ts";
 import { emitManagedJs } from "../src/emit-managed.ts";
 import { resolveGenDescFromTypeNode } from "../src/gendesc.ts";
@@ -49,7 +50,8 @@ import { serveMcp } from "../src/mcp.ts";
 import { mutateFile } from "../src/mutate.ts";
 import { checkFilesWithStrict } from "../src/overlay.ts";
 import { createNodeSpawnHost, renderNodeWorkerBootstrapModule } from "../src/spawn-node.ts";
-import { resolveLocalSpecifier, runTestFile } from "../src/test-runner.ts";
+import { resolveLocalSpecifier } from "../src/project-graph.ts";
+import { runTestFile } from "../src/test-runner.ts";
 import { BUNDLED_CORE_INTERNAL_ENTRY, SyntaxKind, type ts } from "../src/ts-host.ts";
 import { parseNdjson, useSharedTsSession } from "./helpers.ts";
 

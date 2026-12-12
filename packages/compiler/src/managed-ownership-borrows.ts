@@ -174,12 +174,23 @@ export function walkCallOrNew(
     return resolvedCallDecl;
   };
 
-  // 3b. `Spawn.isolate` / `Spawn.isolateWithAlloc` (gated on member name `"isolate"`/`"isolateWithAlloc"` or bare `Identifier`)
+  // 3b. `Spawn.isolate` / `Spawn.isolateWithAlloc` (gated on member name `"isolate"`/`"isolateWithAlloc"` or non-fn/non-class bare `Identifier`)
   if (node.kind === SyntaxKind.CallExpression) {
-    const maybeSpawn =
-      (calleeMem !== undefined &&
-        (calleeMem.keys.includes("isolate") || calleeMem.keys.includes("isolateWithAlloc"))) ||
-      callee.kind === SyntaxKind.Identifier;
+    let maybeSpawn =
+      calleeMem !== undefined &&
+      (calleeMem.keys.includes("isolate") || calleeMem.keys.includes("isolateWithAlloc"));
+    if (!maybeSpawn && callee.kind === SyntaxKind.Identifier) {
+      const sym = h.ctx.resolveSymbol(callee);
+      maybeSpawn =
+        sym === undefined ||
+        (!h.ctx.host.isPureDefaultLibrarySymbol(sym) &&
+          (sym.declarations.length === 0 ||
+            !sym.declarations.every(
+              (d) =>
+                d.kind === SyntaxKind.FunctionDeclaration ||
+                d.kind === SyntaxKind.ClassDeclaration,
+            )));
+    }
     if (maybeSpawn) {
       ensureResolvedSig();
       const spawnKind = resolveSpawnIsolateKind(
@@ -252,7 +263,7 @@ export function walkCallOrNew(
   //    plus receiver-vs-arg0 self-aliasing E3005 for `Vec.extendFromSlice` / `Slice.copyFrom` and `.call`/`.apply` forwarding.
   const isCoreVecOrSliceTsType = (t: Type | undefined): boolean => {
     if (!t) return false;
-    if (t.isUnionType()) return (t.getTypes() ?? []).some((m) => isCoreVecOrSliceTsType(m));
+    if (t.isUnionType()) return h.ctx.host.getTypesOf(t).some((m) => isCoreVecOrSliceTsType(m));
     const ownerSym = getOwnerSymbol(t);
     return (
       ownerSym !== undefined &&

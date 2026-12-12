@@ -123,6 +123,24 @@ test("test block allows fake custom capability and createFakeSpawn but blocks ho
       // forgedAlloc inside test (Object.defineProperty/Reflect.set pruned per Tier 2 shortcut) => >= 9
       expect(e5003.length).toBeGreaterThanOrEqual(9);
       expect(e5003.some((d) => d.data?.kind === "internal-import")).toBe(true);
+
+      const nativeBuildFile = join(dir, "bad-native-build-subpath.ts");
+      writeFileSync(
+        nativeBuildFile,
+        `
+import { safeRealpath } from "@kw4r3n/triad-core/internal/native-build";
+export const p = safeRealpath(".");
+export function dyn(): Promise<unknown> {
+  return import("@kw4r3n/triad-core/internal/native-build");
+}
+`,
+        "utf8",
+      );
+      const nbRes = checkFile(nativeBuildFile, { tsconfigPath: cfg });
+      const nbImports = nbRes.diagnostics.filter(
+        (d) => d.code === "E5003" && d.data?.kind === "internal-import",
+      );
+      expect(nbImports.length).toBe(2);
       expect(e5003.some((d) => d.data?.kind === "capability-mint")).toBe(true);
       expect(e5003.some((d) => d.data?.kind === "capability-forge")).toBe(true);
       expect(explainCode("E5003")?.code).toBe("E5003");

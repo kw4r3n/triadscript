@@ -200,7 +200,7 @@ function createQueryTypeHelper(host: TsProjectHost) {
     }
     seen.add(type.id);
     if (type.isUnionType() || type.isIntersectionType()) {
-      for (const m of type.getTypes() ?? []) {
+      for (const m of host.getTypesOf(type)) {
         collectCapabilityNamesInto(m, out, seen, inCapBase, dataOnly);
       }
       return;

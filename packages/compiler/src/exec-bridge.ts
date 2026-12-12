@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 import { build, buildSync } from "esbuild";
 import { isTriadTsFile } from "./ast-utils.ts";
+import { resolveTriadCoreInternalNativeBuildEntry } from "./pkg-resolve.ts";
 import {
   isInsideNodeModules,
   resolveExternalPackageEntry,
@@ -399,8 +400,23 @@ export function createTempTriadModuleResolver(params: {
   cache.set(coreInternalEntry, coreInternalUrl);
 
   let pkgSeq = 0;
+  let resolvedCoreInternalNativeBuildUrl: string | undefined;
   let resolvedStdUrl = typeof params.stdUrl === "string" ? params.stdUrl : undefined;
   let resolvedStdNodeUrl = typeof params.stdNodeUrl === "string" ? params.stdNodeUrl : undefined;
+
+  const getCoreInternalNativeBuildUrl = (): string => {
+    if (resolvedCoreInternalNativeBuildUrl !== undefined) return resolvedCoreInternalNativeBuildUrl;
+    const entry = safeRealpath(resolveTriadCoreInternalNativeBuildEntry(baseDir));
+    resolvedCoreInternalNativeBuildUrl = existsSync(entry)
+      ? resolveEntryUrl(
+          entry,
+          "@kw4r3n/triad-core/internal/native-build",
+          "__triad_core_internal_native_build.mjs",
+        )
+      : pathToFileURL(entry).href;
+    cache.set(entry, resolvedCoreInternalNativeBuildUrl);
+    return resolvedCoreInternalNativeBuildUrl;
+  };
 
   const getStdUrl = (): string => {
     if (resolvedStdUrl !== undefined) return resolvedStdUrl;
@@ -479,6 +495,8 @@ export function createTempTriadModuleResolver(params: {
           mappedTriadSpecs.set(imp.path, coreUrl);
         } else if (imp.path === "@kw4r3n/triad-core/internal") {
           mappedTriadSpecs.set(imp.path, coreInternalUrl);
+        } else if (imp.path === "@kw4r3n/triad-core/internal/native-build") {
+          mappedTriadSpecs.set(imp.path, getCoreInternalNativeBuildUrl());
         } else if (imp.path === "@kw4r3n/triad-std") {
           mappedTriadSpecs.set(imp.path, getStdUrl());
         } else if (imp.path === "@kw4r3n/triad-std/node") {

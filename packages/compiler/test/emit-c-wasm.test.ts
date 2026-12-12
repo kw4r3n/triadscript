@@ -1271,6 +1271,14 @@ test("nm-sum", (t) => { t.eq(sumVec(t.alloc()), 12); });
       target: "es2024",
       outfile: join(nmTriad, "triad-core/dist/internal.js"),
     });
+    buildSync({
+      entryPoints: [join(nmTriad, "triad-core/src/internal-native-build.ts")],
+      bundle: true,
+      format: "esm",
+      platform: "node",
+      target: "es2024",
+      outfile: join(nmTriad, "triad-core/dist/internal-native-build.js"),
+    });
     writeFileSync(
       join(nmTriad, "triad-core/package.json"),
       JSON.stringify({
@@ -1282,6 +1290,11 @@ test("nm-sum", (t) => { t.eq(sumVec(t.alloc()), 12); });
             types: "./src/internal.ts",
             import: "./dist/internal.js",
             default: "./dist/internal.js",
+          },
+          "./internal/native-build": {
+            types: "./src/internal-native-build.ts",
+            import: "./dist/internal-native-build.js",
+            default: "./dist/internal-native-build.js",
           },
         },
       }),
