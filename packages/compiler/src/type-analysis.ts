@@ -571,19 +571,10 @@ function createTypeAnalyzer(host: TsProjectHost) {
       if (aliasSym && aliasSym.name === "Result" && isTopLevelCoreExport(host, aliasSym)) {
         return t.getAliasTypeArguments().some(check);
       }
-      if ((t.flags & TypeFlags.Object) !== 0) {
-        const kindProp = getPropertyOfType(t, "kind");
-        if (kindProp) {
-          const kindTy = safeGetTypeOfSymbol(kindProp);
-          if (kindTy?.isStringLiteralType() && (kindTy.value === "ok" || kindTy.value === "err")) {
-            const payloadName = kindTy.value === "ok" ? "value" : "error";
-            const payloadProp = getPropertyOfType(t, payloadName);
-            if (payloadProp) {
-              const payloadTy = safeGetTypeOfSymbol(payloadProp);
-              if (payloadTy && check(payloadTy)) return true;
-            }
-          }
-        }
+      const payloadProp = getResultVariantPayloadProp(t, false);
+      if (payloadProp) {
+        const payloadTy = safeGetTypeOfSymbol(payloadProp);
+        if (payloadTy && check(payloadTy)) return true;
       }
       return false;
     };
@@ -776,22 +767,23 @@ function createTypeAnalyzer(host: TsProjectHost) {
     return visit(root);
   });
 
-  const isCoreResultVariantObject = (type: Type): boolean => {
-    if ((type.flags & TypeFlags.Object) === 0) return false;
-    const ownerSym = getOwnerSymbol(type);
-    if (!ownerSym || !ownerSym.declarations.some((d) => isTriadCorePath(d.path))) return false;
+  const getResultVariantPayloadProp = (type: Type, requireCoreOwner: boolean): TsSymbol | undefined => {
+    if ((type.flags & TypeFlags.Object) === 0) return undefined;
+    if (requireCoreOwner) {
+      const ownerSym = getOwnerSymbol(type);
+      if (!ownerSym || !ownerSym.declarations.some((d) => isTriadCorePath(d.path))) return undefined;
+    }
     const kindProp = getPropertyOfType(type, "kind");
-    if (!kindProp) return false;
+    if (!kindProp) return undefined;
     const kindTy = safeGetTypeOfSymbol(kindProp);
-    if (!kindTy?.isStringLiteralType()) return false;
-    if (kindTy.value === "ok") {
-      return getPropertyOfType(type, "value") !== undefined;
-    }
-    if (kindTy.value === "err") {
-      return getPropertyOfType(type, "error") !== undefined;
-    }
-    return false;
+    if (!kindTy?.isStringLiteralType()) return undefined;
+    if (kindTy.value === "ok") return getPropertyOfType(type, "value");
+    if (kindTy.value === "err") return getPropertyOfType(type, "error");
+    return undefined;
   };
+
+  const isCoreResultVariantObject = (type: Type): boolean =>
+    getResultVariantPayloadProp(type, true) !== undefined;
 
   /** Cached per-host predicate: true iff `type` is (or contains) `@kw4r3n/triad-core` `Result<T, E>`. */
   const isResultType = makeCachedTypePredicate((root, seen, cache) => {

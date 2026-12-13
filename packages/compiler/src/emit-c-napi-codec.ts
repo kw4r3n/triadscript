@@ -139,7 +139,7 @@ export function emitMarshalObjectFields(
   return lines;
 }
 
-export function emitUnmarshalObjectField(
+function emitUnmarshalObjectField(
   uf: string,
   jsName: string,
   dstExpr: string,
@@ -175,7 +175,7 @@ const TAGGED_FIELDS_META = {
   },
 } as const;
 
-export function isSimpleScalarCodec(t: StrictType): boolean {
+function isSimpleScalarCodec(t: StrictType): boolean {
   return (
     t.k === "void" ||
     t.k === "never" ||

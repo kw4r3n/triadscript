@@ -1,6 +1,6 @@
 // Internal `Spawn` / `FakeSpawn` runtime and shared parent/worker isolate coordinators.
 import type { Alloc, FakeSpawn, Port, Spawn } from "./index.ts";
-import { Trap, asTrap, hostGlobals, trap, type Pos, type TrapCode } from "./trap.ts";
+import { Trap, asTrap, hostGlobals, scheduleHostTurn, trap, type Pos, type TrapCode } from "./trap.ts";
 import {
   FifoQueue,
   PACK_PORT_SYMBOL,
@@ -67,15 +67,7 @@ export function createFakeSpawnImpl(): FakeSpawn {
   let pendingScheduledStarts = 0;
   let deadlockCheckScheduled = false;
 
-  const scheduleTurn = (cb: () => void): void => {
-    if (typeof hostGlobals.setImmediate === "function") {
-      hostGlobals.setImmediate(cb);
-    } else if (typeof hostGlobals.setTimeout === "function") {
-      hostGlobals.setTimeout(cb, 0);
-    } else {
-      void Promise.resolve().then(cb);
-    }
-  };
+  const scheduleTurn = scheduleHostTurn;
 
   const checkDeadlock = (): void => {
     deadlockCheckScheduled = false;
@@ -391,43 +383,34 @@ export function createHostSpawnController(driver: HostSpawnDriver): HostSpawnCon
     readonly handle: HostSpawnWorkerHandle;
   }
   const workers: TrackedHandle[] = [];
-  const trapStates: WorkerTrapState[] = [];
   const trapStateById = new Map<number, WorkerTrapState>();
   let nextTrapId = 1;
   let stopped = false;
   const stopTimeoutMs = driver.stopTimeoutMs ?? 3000;
 
-  const removeTrapState = (st: WorkerTrapState): void => {
-    trapStateById.delete(st.id);
-    const idx = trapStates.indexOf(st);
-    if (idx !== -1) trapStates.splice(idx, 1);
-  };
   const onTrapIdDelivered = (id: number): void => {
     const st = trapStateById.get(id);
     if (st) {
       st.delivered = true;
-      removeTrapState(st);
+      trapStateById.delete(id);
     }
   };
 
   const checkTrap = (): void => {
     driver.checkNativeTrapBus?.();
-    for (let i = 0; i < trapStates.length; i++) {
-      const st = trapStates[i]!;
+    for (const st of [...trapStateById.values()]) {
       if (st.delivered) {
-        trapStates.splice(i, 1);
-        i--;
         trapStateById.delete(st.id);
         continue;
       }
       if (st.trap) {
         st.delivered = true;
-        removeTrapState(st);
+        trapStateById.delete(st.id);
         throw st.trap;
       }
       if (st.error) {
         st.delivered = true;
-        removeTrapState(st);
+        trapStateById.delete(st.id);
         throw st.error;
       }
     }
@@ -486,7 +469,7 @@ export function createHostSpawnController(driver: HostSpawnDriver): HostSpawnCon
         },
         onErrorDelivered() {
           wState.delivered = true;
-          removeTrapState(wState);
+          trapStateById.delete(wState.id);
         },
       });
       return boundPort;
@@ -531,7 +514,7 @@ export function createHostSpawnController(driver: HostSpawnDriver): HostSpawnCon
             boundPort?.notifyPeerTrap(t);
           }
           if (code === 0 && !wState.trap && !wState.error) {
-            removeTrapState(wState);
+            trapStateById.delete(wState.id);
           }
           if (!doneReceived || code !== 0) {
             boundPort?.notifyPeerExited();
@@ -553,7 +536,6 @@ export function createHostSpawnController(driver: HostSpawnDriver): HostSpawnCon
     if (!boundPort) {
       throw new Error("HostSpawnDriver.launch() must call req.bindPort(rawPort)");
     }
-    trapStates.push(wState);
     trapStateById.set(trapId, wState);
     tracked = { port: boundPort, handle };
     workers.push(tracked);
@@ -603,11 +585,6 @@ export function createHostSpawnController(driver: HostSpawnDriver): HostSpawnCon
       );
     }
     // Prune already-delivered trap states while preserving undelivered traps for the caller's checkTrap().
-    for (let i = trapStates.length - 1; i >= 0; i--) {
-      if (trapStates[i]!.delivered || (!trapStates[i]!.trap && !trapStates[i]!.error)) {
-        trapStates.splice(i, 1);
-      }
-    }
     for (const [id, st] of trapStateById) {
       if (st.delivered || (!st.trap && !st.error)) trapStateById.delete(id);
     }

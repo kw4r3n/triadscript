@@ -1,7 +1,11 @@
 // C FFI ambient `*.c.d.ts` declaration parser, validator, spec merger, and C ABI type mapper.
 // Shared by `headercheck.ts`, `overlay.ts`, `strict-*`, `ir-lower.ts`, `emit-c-*`, `native.ts`, and `wasm-build.ts`.
-import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import {
+  parsePropertySignatureHeader,
+  resolveCoreNumTypeName,
+  unwrapParenTypeNode,
+} from "./ast-type-resolve.ts";
 import { rangeOfNode } from "./ast-utils.ts";
 import type { Diagnostic } from "./diagnostics.ts";
 import {
@@ -279,7 +283,6 @@ export interface CDeclRegistry {
   readonly specs: ReadonlyMap<string, MergedCSpec>;
   /** Diagnostics from invalid `*.c.d.ts` top-level constructs not belonging to a valid `c:` spec. */
   readonly fileDiagnostics: readonly Diagnostic[];
-  readonly cDeclFiles: readonly SourceFile[];
 }
 
 const registryCache = new WeakMap<TsProjectHost, CDeclRegistry>();
@@ -366,18 +369,67 @@ export function collectCDecls(host: TsProjectHost): CDeclRegistry {
   }
   const pendingBySpec = new Map<string, PendingSpec>();
 
-  const isParsedSpecValid = (parsed: ParsedCSpec | undefined): boolean => {
-    if (!parsed || !isValidCHeader(parsed.header)) return false;
-    if (parsed.kind === "pkg") return isValidPkgName(parsed.pkg);
-    if (parsed.source !== undefined && !isValidLocalCSource(parsed.source)) return false;
-    return parsed.pkgs.every((dep) => isValidPkgName(dep) && dep !== "local");
+  const validateParsedCSpec = (
+    spec: string,
+  ):
+    | { readonly ok: true; readonly parsed: ParsedCSpec }
+    | { readonly ok: false; readonly parsed: ParsedCSpec | undefined; readonly message: string; readonly data: Record<string, unknown> } => {
+    const parsed = parseCSpec(spec);
+    if (!parsed) {
+      return {
+        ok: false,
+        parsed: undefined,
+        message: `Invalid C module specifier '${spec}'; expected 'c:<pkg>:<header>' or 'c:local:<header>[:<source>[:<pkg1,pkg2>]]'`,
+        data: { kind: "cdecl-invalid-spec", spec },
+      };
+    }
+    if (parsed.kind === "pkg" && !isValidPkgName(parsed.pkg)) {
+      return {
+        ok: false,
+        parsed,
+        message: `Invalid pkg-config package name '${parsed.pkg}' in '${spec}'`,
+        data: { kind: "cdecl-invalid-pkg", pkg: parsed.pkg },
+      };
+    }
+    if (!isValidCHeader(parsed.header)) {
+      return {
+        ok: false,
+        parsed,
+        message: `Invalid C header path '${parsed.header}' in '${spec}'`,
+        data: { kind: "cdecl-invalid-header", header: parsed.header },
+      };
+    }
+    if (parsed.kind === "local") {
+      if (parsed.source !== undefined && !isValidLocalCSource(parsed.source)) {
+        return {
+          ok: false,
+          parsed,
+          message: `Invalid local C source path '${parsed.source}' in '${spec}'; expected a relative '.c' path`,
+          data: { kind: "cdecl-invalid-source", source: parsed.source },
+        };
+      }
+      const badDep = parsed.pkgs.find((dep) => !isValidPkgName(dep) || dep === "local");
+      if (badDep !== undefined) {
+        return {
+          ok: false,
+          parsed,
+          message: `Invalid pkg-config dependency '${badDep}' in '${spec}'`,
+          data: { kind: "cdecl-invalid-pkg", pkg: badDep },
+        };
+      }
+    }
+    return { ok: true, parsed };
   };
 
-  const getOrCreatePending = (spec: string, anchor: CSpecAnchor): PendingSpec => {
+  const getOrCreatePending = (
+    spec: string,
+    specCheck: ReturnType<typeof validateParsedCSpec>,
+    anchor: CSpecAnchor,
+  ): PendingSpec => {
     let p = pendingBySpec.get(spec);
     if (!p) {
-      const parsed = parseCSpec(spec);
-      const validSpec = isParsedSpecValid(parsed);
+      const parsed = specCheck.parsed;
+      const validSpec = specCheck.ok;
       const anchorDir = dirname(anchor.file);
       const localFields =
         parsed?.kind === "local"
@@ -499,75 +551,13 @@ export function collectCDecls(host: TsProjectHost): CDeclRegistry {
         continue;
       }
 
-      const pending = getOrCreatePending(spec, { sf, file, node: specLit });
-      const parsed = parseCSpec(spec);
-      if (!parsed) {
+      const specCheck = validateParsedCSpec(spec);
+      const pending = getOrCreatePending(spec, specCheck, { sf, file, node: specLit });
+      if (!specCheck.ok) {
         pending.merged.diagnostics.push(
-          diagAt(
-            sf,
-            file,
-            "E7002",
-            specLit,
-            `Invalid C module specifier '${spec}'; expected 'c:<pkg>:<header>' or 'c:local:<header>[:<source>[:<pkg1,pkg2>]]'`,
-            { kind: "cdecl-invalid-spec", spec },
-          ),
+          diagAt(sf, file, "E7002", specLit, specCheck.message, specCheck.data),
         );
         continue;
-      }
-      if (parsed.kind === "pkg" && !isValidPkgName(parsed.pkg)) {
-        pending.merged.diagnostics.push(
-          diagAt(
-            sf,
-            file,
-            "E7002",
-            specLit,
-            `Invalid pkg-config package name '${parsed.pkg}' in '${spec}'`,
-            { kind: "cdecl-invalid-pkg", pkg: parsed.pkg },
-          ),
-        );
-        continue;
-      }
-      if (!isValidCHeader(parsed.header)) {
-        pending.merged.diagnostics.push(
-          diagAt(
-            sf,
-            file,
-            "E7002",
-            specLit,
-            `Invalid C header path '${parsed.header}' in '${spec}'`,
-            { kind: "cdecl-invalid-header", header: parsed.header },
-          ),
-        );
-        continue;
-      }
-      if (parsed.kind === "local") {
-        if (parsed.source !== undefined && !isValidLocalCSource(parsed.source)) {
-          pending.merged.diagnostics.push(
-            diagAt(
-              sf,
-              file,
-              "E7002",
-              specLit,
-              `Invalid local C source path '${parsed.source}' in '${spec}'; expected a relative '.c' path`,
-              { kind: "cdecl-invalid-source", source: parsed.source },
-            ),
-          );
-          continue;
-        }
-        const badDep = parsed.pkgs.find((dep) => !isValidPkgName(dep) || dep === "local");
-        if (badDep !== undefined) {
-          pending.merged.diagnostics.push(
-            diagAt(
-              sf,
-              file,
-              "E7002",
-              specLit,
-              `Invalid pkg-config dependency '${badDep}' in '${spec}'`,
-              { kind: "cdecl-invalid-pkg", pkg: badDep },
-            ),
-          );
-          continue;
-        }
       }
 
       // Collect `@kw4r3n/triad-core` type imports inside this `declare module "c:..."` block.
@@ -737,15 +727,14 @@ export function collectCDecls(host: TsProjectHost): CDeclRegistry {
     }
 
     const resolveCTypeNode = (
-      tn: ts.TypeNode,
+      rawTn: ts.TypeNode,
       sf: SourceFile,
       file: string,
       coreMap: ReadonlyMap<string, string>,
       opts: { allowVoid?: boolean; allowFfi?: boolean },
     ): StrictType => {
+      const tn = unwrapParenTypeNode(rawTn);
       switch (tn.kind) {
-        case SyntaxKind.ParenthesizedType:
-          return resolveCTypeNode((tn as ts.ParenthesizedTypeNode).type, sf, file, coreMap, opts);
         case SyntaxKind.BooleanKeyword:
           return BOOL_T;
         case SyntaxKind.VoidKeyword:
@@ -781,14 +770,15 @@ export function collectCDecls(host: TsProjectHost): CDeclRegistry {
             }
             return FFI_T;
           }
-          if (NUM_TYPE_SET.has(coreName)) {
+          const numTy = resolveCoreNumTypeName(coreName);
+          if (numTy) {
             if (tr.typeArguments?.length) {
               merged.diagnostics.push(
                 diagAt(sf, file, "E4007", tr, `'${coreName}' takes no type arguments`),
               );
               return ERR_T;
             }
-            return numT(coreName as NumType);
+            return numTy;
           }
           if (coreName === "CType") {
             const cname = parseCTypeArg(tr, (errNode, msg) =>
@@ -883,48 +873,55 @@ export function collectCDecls(host: TsProjectHost): CDeclRegistry {
       }
       const seenFields = new Set<string>();
       for (const m of lit.members) {
-        if (m.kind !== SyntaxKind.PropertySignature) {
-          merged.diagnostics.push(
-            diagAt(rs.sf, rs.file, "E4007", m, `CStruct '${rs.name}' may only contain property fields`),
-          );
-          shell.valid = false;
-          continue;
-        }
-        const ps = m as ts.PropertySignatureDeclaration;
-        if (
-          ps.name.kind !== SyntaxKind.Identifier ||
-          ps.postfixToken?.kind === SyntaxKind.QuestionToken ||
-          !ps.type
-        ) {
+        const parsedProp = parsePropertySignatureHeader(m, (n) =>
+          n.kind === SyntaxKind.Identifier ? (n as ts.Identifier).text : undefined,
+        );
+        if (!parsedProp.ok) {
           merged.diagnostics.push(
             diagAt(
               rs.sf,
               rs.file,
               "E4007",
-              ps,
+              m,
+              parsedProp.reason === "not-property"
+                ? `CStruct '${rs.name}' may only contain property fields`
+                : `CStruct '${rs.name}' field must be a required plain C identifier with an explicit type`,
+            ),
+          );
+          shell.valid = false;
+          continue;
+        }
+        const prop = parsedProp.prop;
+        if (!prop.type || prop.optional) {
+          merged.diagnostics.push(
+            diagAt(
+              rs.sf,
+              rs.file,
+              "E4007",
+              prop.site,
               `CStruct '${rs.name}' field must be a required plain C identifier with an explicit type`,
             ),
           );
           shell.valid = false;
           continue;
         }
-        const fname = (ps.name as ts.Identifier).text;
+        const fname = prop.name;
         if (!C_IDENT.test(fname)) {
           merged.diagnostics.push(
-            diagAt(rs.sf, rs.file, "E4007", ps.name, `'${fname}' is not a valid C field name`),
+            diagAt(rs.sf, rs.file, "E4007", prop.site.name, `'${fname}' is not a valid C field name`),
           );
           shell.valid = false;
           continue;
         }
         if (seenFields.has(fname)) {
           merged.diagnostics.push(
-            diagAt(rs.sf, rs.file, "E7002", ps.name, `Duplicate field '${fname}' in CStruct '${rs.name}'`),
+            diagAt(rs.sf, rs.file, "E7002", prop.site.name, `Duplicate field '${fname}' in CStruct '${rs.name}'`),
           );
           shell.valid = false;
           continue;
         }
         seenFields.add(fname);
-        const fty = resolveCTypeNode(ps.type, rs.sf, rs.file, rs.coreMap, {});
+        const fty = resolveCTypeNode(prop.type, rs.sf, rs.file, rs.coreMap, {});
         if (fty.k === "error") {
           shell.valid = false;
         } else if (!isCStructFieldType(fty)) {
@@ -933,14 +930,13 @@ export function collectCDecls(host: TsProjectHost): CDeclRegistry {
               rs.sf,
               rs.file,
               "E4007",
-              ps.type,
+              prop.type,
               `Field '${fname}' of CStruct '${rs.name}' cannot have type '${formatStrictType(fty)}'`,
             ),
           );
           shell.valid = false;
         }
-        const isRo = !!ps.modifiers?.some((mod) => mod.kind === SyntaxKind.ReadonlyKeyword);
-        shell.fields.push({ name: fname, type: fty, readonly: isRo });
+        shell.fields.push({ name: fname, type: fty, readonly: prop.readonly });
       }
     }
 
@@ -1156,7 +1152,7 @@ export function collectCDecls(host: TsProjectHost): CDeclRegistry {
     }
   }
 
-  const registry: CDeclRegistry = { specs, fileDiagnostics, cDeclFiles };
+  const registry: CDeclRegistry = { specs, fileDiagnostics };
   registryCache.set(host, registry);
   return registry;
 }

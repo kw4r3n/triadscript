@@ -4,7 +4,7 @@ import { parentPort, workerData } from "node:worker_threads";
 import type { AllocStats, TestResult, Trap } from "@kw4r3n/triad-core";
 import type { RegisteredTest, TestAllocHooks } from "@kw4r3n/triad-core/internal";
 import type { NativeBuildErrorKind } from "./build-cache.ts";
-import type { AllocBudgetPrev, AllocLeakSite } from "./native.ts";
+import type { AllocBudgetPrev, AllocLeakSite } from "./wasm-runtime.ts";
 
 export type TestBackend = "c" | "wasm" | "both";
 

@@ -1,8 +1,7 @@
 // Function-body checking state: lexical scopes, narrowing, return inference, and assignability helpers.
-import { unwrapParens } from "./ast-utils.ts";
+import { getSourceFileOf, unwrapParens } from "./ast-utils.ts";
 import {
   collectAssignedIdentNames,
-  getSourceFileOf,
   narrowTaggedByKind,
   type CheckedDestructDecl,
   type ParsedFnSig,

@@ -4,7 +4,9 @@
 import type { GenDesc, GenNumType, GenRecField } from "@kw4r3n/triad-core/internal";
 import {
   bindLazyTypeParams,
+  combineNativeNonNullishUnion,
   extractTypeAliasOrInterfaces,
+  flattenNativeUnionMember,
   isValidNativeCopyOptionInner,
   parsePropertySignatureHeader,
   resolveBasicScalarOrLiteralTypeNode,
@@ -76,8 +78,12 @@ type InternalResult =
     }
   | { readonly ok: false; readonly reason: string };
 
-function isResultLikeStrictRecord(t: StrictType): t is Extract<StrictType, { readonly k: "record" }> {
-  return t.k === "record" && !t.ownedStruct;
+function buildResultGenDesc(ok: GenDesc | undefined, err: GenDesc | undefined): GenDesc | undefined {
+  const branches: GenDesc[] = [];
+  if (ok) branches.push({ k: "rec", f: [{ n: "kind", d: { k: "lit", v: ["ok"] } }, { n: "value", d: ok }] });
+  if (err) branches.push({ k: "rec", f: [{ n: "kind", d: { k: "lit", v: ["err"] } }, { n: "error", d: err }] });
+  if (branches.length === 0) return undefined;
+  return branches.length === 1 ? branches[0]! : { k: "union", m: branches };
 }
 
 /** Emits a `GenDesc` as a compact JS literal expression. */
@@ -106,22 +112,11 @@ export function strictTypeToGenDesc(
       return inner ? { k: "opt", nullish: "undefined", of: inner } : undefined;
     }
     case "result": {
-      const branches: GenDesc[] = [];
-      if (ty.ok.k !== "never") {
-        const ok = strictTypeToGenDesc(ty.ok, nativeTypes, false);
-        if (!ok) return undefined;
-        branches.push({ k: "rec", f: [{ n: "kind", d: { k: "lit", v: ["ok"] } }, { n: "value", d: ok }] });
-      }
-      if (ty.err.k !== "never") {
-        const err = strictTypeToGenDesc(ty.err, nativeTypes, false);
-        if (!err) return undefined;
-        branches.push({ k: "rec", f: [{ n: "kind", d: { k: "lit", v: ["err"] } }, { n: "error", d: err }] });
-      }
-      return branches.length === 0
-        ? undefined
-        : branches.length === 1
-          ? branches[0]!
-          : { k: "union", m: branches };
+      const ok = ty.ok.k !== "never" ? strictTypeToGenDesc(ty.ok, nativeTypes, false) : undefined;
+      if (ty.ok.k !== "never" && !ok) return undefined;
+      const err = ty.err.k !== "never" ? strictTypeToGenDesc(ty.err, nativeTypes, false) : undefined;
+      if (ty.err.k !== "never" && !err) return undefined;
+      return buildResultGenDesc(ok, err);
     }
     case "taggedUnion": {
       const variants: GenDesc[] = [];
@@ -425,39 +420,18 @@ export function resolveGenDescFromTypeNode(
   };
 
   const combineNativeNonNullish = (items: readonly StrictType[]): InternalResult => {
-    if (items.length === 1) {
-      return { ok: true, strictTy: items[0]! };
+    const combined = combineNativeNonNullishUnion(items);
+    if (combined.ok) return { ok: true, strictTy: combined.ty };
+    if (combined.reason === "none") {
+      return fail("native tagged union variants must share a unique 'readonly' string literal discriminant property");
     }
-    if (items.every((it) => it.k === "strLit")) {
-      return {
-        ok: true,
-        strictTy: strLitUnionT(
-          items.map((it) => (it as Extract<StrictType, { readonly k: "strLit" }>).value),
-        ),
-      };
+    if (combined.reason === "duplicate") {
+      return fail(`duplicate tagged union discriminant '${combined.discriminant}' value '${combined.tag}'`);
     }
-    if (items.every(isResultLikeStrictRecord)) {
-      const recs = items as readonly Extract<StrictType, { readonly k: "record" }>[];
-      const disc = findUniqueTaggedDiscriminant(recs);
-      if (disc.kind === "none") {
-        return fail("native tagged union variants must share a unique 'readonly' string literal discriminant property");
-      }
-      if (disc.kind === "duplicate") {
-        return fail(`duplicate tagged union discriminant '${disc.discriminant}' value '${disc.tag}'`);
-      }
-      if (disc.kind === "ambiguous") {
-        return fail(
-          `ambiguous tagged union discriminants (${disc.candidates.map((c) => `'${c}'`).join(", ")}); variants must have a single unique 'readonly' string literal discriminant`,
-        );
-      }
-      const variants: TaggedVariant[] = recs.map((rec) => {
-        const df = rec.fields.find((f) => f.name === disc.discriminant)!;
-        return {
-          tag: (df.type as Extract<StrictType, { readonly k: "strLit" }>).value,
-          fields: rec.fields,
-        };
-      });
-      return { ok: true, strictTy: taggedUnionT(variants, disc.discriminant) };
+    if (combined.reason === "ambiguous") {
+      return fail(
+        `ambiguous tagged union discriminants (${combined.candidates!.map((c) => `'${c}'`).join(", ")}); variants must have a single unique 'readonly' string literal discriminant`,
+      );
     }
     return fail("unsupported union in native type position");
   };
@@ -588,32 +562,12 @@ export function resolveGenDescFromTypeNode(
         }
         return { ok: true, strictTy: resultT(okRes.strictTy, errRes.strictTy) };
       }
-      const branches: GenDesc[] = [];
-      if (!okRes.isNever) {
-        branches.push({
-          k: "rec",
-          f: [
-            { n: "kind", d: { k: "lit", v: ["ok"] } },
-            { n: "value", d: okRes.desc! },
-          ],
-        });
-      }
-      if (!errRes.isNever) {
-        branches.push({
-          k: "rec",
-          f: [
-            { n: "kind", d: { k: "lit", v: ["err"] } },
-            { n: "error", d: errRes.desc! },
-          ],
-        });
-      }
-      if (branches.length === 0) {
-        return fail("uninhabited 'Result<never, never>' cannot be generated");
-      }
-      return {
-        ok: true,
-        desc: branches.length === 1 ? branches[0]! : { k: "union", m: branches },
-      };
+      const desc = buildResultGenDesc(
+        !okRes.isNever ? okRes.desc : undefined,
+        !errRes.isNever ? errRes.desc : undefined,
+      );
+      if (!desc) return fail("uninhabited 'Result<never, never>' cannot be generated");
+      return { ok: true, desc };
     }
 
     return fail(`'@kw4r3n/triad-core' type '${name}' cannot be generated by 't.forAll'`);
@@ -857,15 +811,6 @@ export function resolveGenDescFromTypeNode(
         const ut = node as ts.UnionTypeNode;
         if (isNativeLike) {
           const items: StrictType[] = [];
-          const pushNative = (strictTy: StrictType): void => {
-            if (strictTy.k === "strLitUnion") {
-              for (const v of strictTy.values) items.push(strLitT(v));
-            } else if (strictTy.k === "taggedUnion") {
-              for (const v of strictTy.variants) items.push(recordT(v.fields, false));
-            } else {
-              items.push(strictTy);
-            }
-          };
           for (const m of ut.types) {
             const mr = resolveNode(m, {
               mode: "native",
@@ -880,7 +825,7 @@ export function resolveGenDescFromTypeNode(
             if (!mr.ok) return mr;
             if (mr.isNever) continue;
             if (!mr.strictTy) return fail("non-native union member in native position");
-            pushNative(mr.strictTy);
+            flattenNativeUnionMember(mr.strictTy, items);
           }
           if (items.length === 0) return fail("uninhabited union cannot be generated");
           const hasUndef = items.some((x) => x.k === "undefined");

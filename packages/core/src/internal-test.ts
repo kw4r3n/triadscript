@@ -11,7 +11,7 @@ import {
   type NativeMaterializeHooks,
 } from "./arbitrary.ts";
 import { NATIVE_HANDLE_SYMBOL, createHostAlloc, createHostJs } from "./internal-transfer.ts";
-import { Trap, asTrap, hostGlobals, trap, type Pos, type TrapCode } from "./trap.ts";
+import { Trap, asTrap, defineDataProp, hostGlobals, scheduleHostTurn, trap, type Pos, type TrapCode } from "./trap.ts";
 
 interface GlobalTestRuntimeState {
   readonly testRegistry: { readonly name: string; readonly fn: TestFn; readonly file?: string }[];
@@ -88,15 +88,7 @@ async function captureRun(
       thrown = { value: err };
     }
     if (!timedOut) {
-      await new Promise<void>((r) => {
-        if (typeof hostGlobals.setImmediate === "function") {
-          hostGlobals.setImmediate(r);
-        } else if (typeof hostGlobals.setTimeout === "function") {
-          hostGlobals.setTimeout(r, 0);
-        } else {
-          r();
-        }
-      });
+      await new Promise<void>(scheduleHostTurn);
     }
     return thrown !== undefined ? { thrown, rejected: sink } : { rejected: sink };
   } finally {
@@ -379,12 +371,7 @@ function formatValue(v: unknown, asText: boolean, seen = new Set<unknown>()): un
     }
     const out: Record<string, unknown> = {};
     for (const [k, val] of Object.entries(v)) {
-      Object.defineProperty(out, k, {
-        value: rec(val),
-        enumerable: true,
-        writable: true,
-        configurable: true,
-      });
+      defineDataProp(out, k, rec(val));
     }
     return out;
   } catch {
@@ -521,28 +508,29 @@ const ZERO_ALLOC_STATS: AllocStats = {
   totalReallocs: 0,
 };
 
+function checkNonNegInt(fnLabel: string, label: string, v: number, pos?: Pos): number {
+  if (typeof v !== "number" || !Number.isInteger(v) || v < 0) {
+    trap("T003", `${fnLabel}: ${label} must be a non-negative integer`, pos);
+  }
+  return v === 0 ? 0 : v;
+}
+
 function normalizeBudgetOptions(
   opts: number | AllocBudgetOptions,
   pos?: Pos,
 ): { readonly maxLiveDelta?: number; readonly maxTotalBytes?: number } {
-  const checkNonNegInt = (label: string, v: number): number => {
-    if (typeof v !== "number" || !Number.isInteger(v) || v < 0) {
-      trap("T003", `withAllocBudget: ${label} must be a non-negative integer`, pos);
-    }
-    return v === 0 ? 0 : v;
-  };
   if (typeof opts === "number") {
-    return { maxTotalBytes: checkNonNegInt("budget", opts) };
+    return { maxTotalBytes: checkNonNegInt("withAllocBudget", "budget", opts, pos) };
   }
   if (typeof opts !== "object" || opts === null) {
     trap("T003", "withAllocBudget: options must be a non-negative integer or object", pos);
   }
   const out: { maxLiveDelta?: number; maxTotalBytes?: number } = {};
   if (opts.maxLiveDelta !== undefined) {
-    out.maxLiveDelta = checkNonNegInt("maxLiveDelta", opts.maxLiveDelta);
+    out.maxLiveDelta = checkNonNegInt("withAllocBudget", "maxLiveDelta", opts.maxLiveDelta, pos);
   }
   if (opts.maxTotalBytes !== undefined) {
-    out.maxTotalBytes = checkNonNegInt("maxTotalBytes", opts.maxTotalBytes);
+    out.maxTotalBytes = checkNonNegInt("withAllocBudget", "maxTotalBytes", opts.maxTotalBytes, pos);
   }
   return out;
 }
@@ -560,16 +548,10 @@ function normalizeForAllOptions(opts: ForAllOptions | undefined, pos?: Pos): Nor
   if (typeof opts !== "object" || opts === null) {
     trap("T003", "t.forAll: options must be an object", pos);
   }
-  const checkNonNegInt = (label: string, v: number): number => {
-    if (typeof v !== "number" || !Number.isInteger(v) || v < 0) {
-      trap("T003", `t.forAll: ${label} must be a non-negative integer`, pos);
-    }
-    return v === 0 ? 0 : v;
-  };
   let runs = 100;
   let seed = DEFAULT_FORALL_SEED;
   let maxRejections = 1000;
-  if (opts.runs !== undefined) runs = checkNonNegInt("runs", opts.runs);
+  if (opts.runs !== undefined) runs = checkNonNegInt("t.forAll", "runs", opts.runs, pos);
   if (opts.seed !== undefined) {
     if (typeof opts.seed !== "number" || !Number.isInteger(opts.seed)) {
       trap("T003", "t.forAll: seed must be an integer", pos);
@@ -577,7 +559,7 @@ function normalizeForAllOptions(opts: ForAllOptions | undefined, pos?: Pos): Nor
     seed = opts.seed === 0 ? 0 : opts.seed;
   }
   if (opts.maxRejections !== undefined) {
-    maxRejections = checkNonNegInt("maxRejections", opts.maxRejections);
+    maxRejections = checkNonNegInt("t.forAll", "maxRejections", opts.maxRejections, pos);
   }
   return { runs, seed, maxRejections };
 }

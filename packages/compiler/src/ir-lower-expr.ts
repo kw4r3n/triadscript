@@ -30,6 +30,7 @@ import {
   UNDEF_T,
   USIZE_T,
   VOID_T,
+  getContainerUsizeProp,
   isAssignableStrictType,
   isOwnedStrictType,
   isResultBranchRecord,
@@ -104,7 +105,7 @@ export function constValToIrExpr(h: FnLowererHost, v: ModuleConstValue, out: IrS
   }
 }
 
-export function lowerModuleConst(
+function lowerModuleConst(
   h: FnLowererHost,
   id: ts.Identifier,
   ty: StrictType | undefined,
@@ -707,28 +708,9 @@ function lowerPropAccess(
     baseUnderlying = unwrapBorrow(baseUnderlying.inner);
   }
 
-  if (baseUnderlying.k === "vec" && (prop === "length" || prop === "capacity")) {
-    const target = h.lowerReceiver(base, out, deferred);
-    return { k: "containerProp", ty: USIZE_T, target, prop };
-  }
-  if ((baseUnderlying.k === "slice" || baseUnderlying.k === "arenaBuf") && prop === "length") {
-    const target = h.lowerReceiver(base, out, deferred);
-    return { k: "containerProp", ty: USIZE_T, target, prop: "length" };
-  }
-  if (baseUnderlying.k === "pool" && (prop === "length" || prop === "capacity")) {
-    const target = h.lowerReceiver(base, out, deferred);
-    return { k: "containerProp", ty: USIZE_T, target, prop };
-  }
-  if (
-    baseUnderlying.k === "arena" &&
-    (prop === "capacity" || prop === "used" || prop === "remaining")
-  ) {
-    const target = h.lowerReceiver(base, out, deferred);
-    return { k: "containerProp", ty: USIZE_T, target, prop };
-  }
-  if ((baseUnderlying.k === "ringTx" || baseUnderlying.k === "ringRx") && prop === "capacity") {
-    const target = h.lowerReceiver(base, out, deferred);
-    return { k: "containerProp", ty: USIZE_T, target, prop: "capacity" };
+  const containerProp = getContainerUsizeProp(baseUnderlying.k, prop);
+  if (containerProp) {
+    return { k: "containerProp", ty: USIZE_T, target: h.lowerReceiver(base, out, deferred), prop: containerProp };
   }
 
   // Result payload/kind access

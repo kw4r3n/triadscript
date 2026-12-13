@@ -15,7 +15,10 @@ import type {
   IrSlotId,
   IrStmt,
 } from "./ir.ts";
-import { someIrExprInStmts } from "./ir-walk.ts";
+import {
+  someIrExprInStmts,
+  stmtsHaveDirectContinue,
+} from "./ir-walk.ts";
 import {
   isOwnedStrictType,
   sliceT,
@@ -41,7 +44,6 @@ import {
   isVoidOrNever,
   registerModuleTypes,
   stmtHasMoveOrTake,
-  stmtsHaveDirectContinue,
   stmtsHaveUnionRead,
   stmtsMayExit,
   summarizeStmt,

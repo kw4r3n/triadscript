@@ -91,6 +91,7 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
     collectIterableElementTypes,
     getIterableElementTypes,
     getAsyncIterableElementTypes,
+    unwrapAwaitedTypes,
     parseCanonicalNumericKey,
   } = analysis;
 
@@ -222,39 +223,6 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
     };
     return visit(root);
   });
-
-  const getSourcePropTypeForKey = (source: Type, name: string): Type | undefined => {
-    const prop = checker.getPropertyOfType(source, name);
-    if (prop) return safeGetTypeOfSymbol(prop);
-    const numVal = parseCanonicalNumericKey(name);
-    for (const idx of checker.getIndexInfosOfType(source)) {
-      if (numVal !== undefined && (idx.keyType.flags & (TypeFlags.Number | TypeFlags.String)) !== 0) {
-        return idx.valueType;
-      }
-      if ((idx.keyType.flags & TypeFlags.String) !== 0) {
-        return idx.valueType;
-      }
-    }
-    return undefined;
-  };
-
-  // shortcut: Promise variance unwraps direct Promise<T> type references only; Promise subclasses (.then) are omitted.
-  const unwrapPromiseOnce = (type: Type): Type => {
-    let cur = type;
-    const seen = new Set<number>();
-    while (!seen.has(cur.id)) {
-      seen.add(cur.id);
-      if (cur.isTypeReference() && isBuiltinPromiseSymbol(getOwnerSymbol(cur))) {
-        const inner = safeGetTypeArguments(cur)[0];
-        if (inner) {
-          cur = inner;
-          continue;
-        }
-      }
-      break;
-    }
-    return cur;
-  };
 
   // --- Core mutable array & mutable tuple variance check (E2005) ---
 
@@ -538,9 +506,12 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
         if (isBuiltinPromiseSymbol(tSym)) {
           const tInner = tArgs[0];
           if (tInner) {
-            const sInner = unwrapPromiseOnce(source);
-            if (sInner.id !== source.id) {
-              return findMutableVarianceViolation(sInner, tInner, seen, nestedPos);
+            const sInners = unwrapAwaitedTypes(source);
+            if (sInners.length > 1 || (sInners.length === 1 && sInners[0]!.id !== source.id)) {
+              for (const sInner of sInners) {
+                const pv = findMutableVarianceViolation(sInner, tInner, seen, nestedPos);
+                if (pv) return pv;
+              }
             }
           }
           return undefined;
@@ -631,8 +602,7 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
       for (const tProp of filterOwnOrUserProperties(target)) {
         const tPropType = safeGetTypeOfSymbol(tProp);
         if (!tPropType || !containsMutableArrayOrTuple(tPropType)) continue;
-        const sPropType = getSourcePropTypeForKey(source, tProp.name);
-        if (sPropType) {
+        for (const sPropType of getTargetPropertyTypes(source, tProp.name)) {
           const pv = findMutableVarianceViolation(sPropType, tPropType, seen, nestedPos);
           if (pv) return pv;
         }
@@ -978,7 +948,7 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
     return out;
   };
 
-  const getFunctionReturnTarget = (fnDecl: Node, isAsync: boolean): Type | undefined => {
+  const getFunctionReturnTargets = (fnDecl: Node, isAsync: boolean): readonly Type[] => {
     let raw: Type | undefined;
     const typedFn = fnDecl as ast.FunctionLikeDeclaration;
     if (typedFn.type) {
@@ -1000,12 +970,12 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
       const sig = checker.getSignatureFromDeclaration(fnDecl);
       if (sig) raw = checker.getReturnTypeOfSignature(sig);
     }
-    if (!raw || isErrorType(raw) || isAnyType(raw)) return undefined;
-    return isAsync ? unwrapPromiseOnce(raw) : raw;
+    if (!raw || isErrorType(raw) || isAnyType(raw)) return [];
+    return isAsync ? unwrapAwaitedTypes(raw) : [raw];
   };
 
   const getGeneratorYieldTarget = (fnDecl: Node): Type | undefined => {
-    const raw = getFunctionReturnTarget(fnDecl, false);
+    const raw = getFunctionReturnTargets(fnDecl, false)[0];
     if (!raw || !raw.isTypeReference()) return undefined;
     const sym = getOwnerSymbol(raw);
     if (
@@ -1093,11 +1063,10 @@ function createVarianceAnalyzer(host: TsProjectHost, analysis: TypeAnalyzer) {
     getCallVarianceTargets,
     getClassHeritageInfo,
     getClassInheritedViolations,
-    getFunctionReturnTarget,
+    getFunctionReturnTargets,
     getGeneratorYieldTarget,
     getContextualFunctionTargets,
     getMatchingUnionTargets,
-    unwrapPromiseType: unwrapPromiseOnce,
   };
 }
 

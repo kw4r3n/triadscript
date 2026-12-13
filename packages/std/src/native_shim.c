@@ -345,6 +345,39 @@ void ts_std_file_close(TS_StdFile *f) {
   free(f);
 }
 
+static bool ts_write_and_close_fp(
+    FILE *fp, const uint8_t *data, uint32_t data_len, bool sync_fd, int *out_err) {
+  errno = 0;
+  bool ok = data_len == 0u || ts_write_all_fp(fp, data, data_len);
+  int write_err = ok ? 0 : (errno != 0 ? errno : EIO);
+  if (ok) {
+    errno = 0;
+    if (fflush(fp) != 0) {
+      ok = false;
+      write_err = errno != 0 ? errno : EIO;
+    }
+  }
+  if (ok && sync_fd) {
+    errno = 0;
+#ifdef _WIN32
+    if (_commit(_fileno(fp)) != 0)
+#else
+    if (fsync(fileno(fp)) != 0)
+#endif
+    {
+      ok = false;
+      write_err = errno != 0 ? errno : EIO;
+    }
+  }
+  errno = 0;
+  if (fclose(fp) != 0 && ok) {
+    ok = false;
+    write_err = errno != 0 ? errno : EIO;
+  }
+  *out_err = write_err;
+  return ok;
+}
+
 TS_StdIoRes ts_std_write_file(
     const uint8_t *path, uint32_t path_len, const uint8_t *data, uint32_t data_len) {
   if (data_len > 0u && !data) return ts_io_err(TS_STD_ERR_INVALID_ARG, EINVAL);
@@ -370,22 +403,10 @@ TS_StdIoRes ts_std_write_file(
   }
 #endif
   if (!fp) return ts_io_errno(open_err);
-  errno = 0;
-  bool ok = data_len == 0u || ts_write_all_fp(fp, data, data_len);
-  int write_err = ok ? 0 : (errno != 0 ? errno : EIO);
-  if (ok) {
-    errno = 0;
-    if (fflush(fp) != 0) {
-      ok = false;
-      write_err = errno != 0 ? errno : EIO;
-    }
-  }
-  errno = 0;
-  if (fclose(fp) != 0 && ok) {
-    ok = false;
-    write_err = errno != 0 ? errno : EIO;
-  }
-  return ok ? ts_io_ok((int64_t)data_len) : ts_io_errno(write_err);
+  int write_err = 0;
+  return ts_write_and_close_fp(fp, data, data_len, false, &write_err)
+      ? ts_io_ok((int64_t)data_len)
+      : ts_io_errno(write_err);
 }
 
 TS_StdIoRes ts_std_write_file_atomic(
@@ -444,29 +465,8 @@ TS_StdIoRes ts_std_write_file_atomic(
     free(wtmp);
     return ts_io_errno(open_err);
   }
-  errno = 0;
-  bool ok = data_len == 0u || ts_write_all_fp(fp, data, data_len);
-  int write_err = ok ? 0 : (errno != 0 ? errno : EIO);
-  if (ok) {
-    errno = 0;
-    if (fflush(fp) != 0) {
-      ok = false;
-      write_err = errno != 0 ? errno : EIO;
-    }
-  }
-  if (ok) {
-    errno = 0;
-    if (_commit(_fileno(fp)) != 0) {
-      ok = false;
-      write_err = errno != 0 ? errno : EIO;
-    }
-  }
-  errno = 0;
-  if (fclose(fp) != 0 && ok) {
-    ok = false;
-    write_err = errno != 0 ? errno : EIO;
-  }
-  if (!ok) {
+  int write_err = 0;
+  if (!ts_write_and_close_fp(fp, data, data_len, true, &write_err)) {
     _wunlink(wtmp);
     free(wpath);
     free(wtmp);
@@ -505,29 +505,8 @@ TS_StdIoRes ts_std_write_file_atomic(
     free(tmp_path);
     return ts_io_errno(open_err);
   }
-  errno = 0;
-  bool ok = data_len == 0u || ts_write_all_fp(fp, data, data_len);
-  int write_err = ok ? 0 : (errno != 0 ? errno : EIO);
-  if (ok) {
-    errno = 0;
-    if (fflush(fp) != 0) {
-      ok = false;
-      write_err = errno != 0 ? errno : EIO;
-    }
-  }
-  if (ok) {
-    errno = 0;
-    if (fsync(fileno(fp)) != 0) {
-      ok = false;
-      write_err = errno != 0 ? errno : EIO;
-    }
-  }
-  errno = 0;
-  if (fclose(fp) != 0 && ok) {
-    ok = false;
-    write_err = errno != 0 ? errno : EIO;
-  }
-  if (!ok) {
+  int write_err = 0;
+  if (!ts_write_and_close_fp(fp, data, data_len, true, &write_err)) {
     unlink(tmp_path);
     free(cpath);
     free(tmp_path);
@@ -702,69 +681,75 @@ TS_StdIoRes ts_std_remove_file(const uint8_t *path, uint32_t path_len) {
 #endif
 }
 
-TS_StdIoRes ts_std_env_len(const uint8_t *name, uint32_t name_len) {
+static const char *ts_resolve_env_utf8(
+    const uint8_t *name, uint32_t name_len, size_t *out_len, bool *out_owned, TS_StdIoRes *out_err) {
   int32_t arg_code = TS_STD_OK;
+  *out_owned = false;
 #ifdef _WIN32
   wchar_t *wname = ts_path_to_wide(name, name_len, &arg_code);
-  if (!wname) return ts_io_err(arg_code, EINVAL);
+  if (!wname) {
+    *out_err = ts_io_err(arg_code, EINVAL);
+    return NULL;
+  }
   const wchar_t *wval = _wgetenv(wname);
   free(wname);
-  if (!wval) return ts_io_err(TS_STD_ERR_NOT_FOUND, ENOENT);
-  size_t utf8_len = 0u;
-  char *u = ts_wide_to_utf8(wval, &utf8_len, &arg_code);
-  if (!u) return ts_io_err(arg_code, EIO);
-  free(u);
-  return ts_io_ok((int64_t)utf8_len);
+  if (!wval) {
+    *out_err = ts_io_err(TS_STD_ERR_NOT_FOUND, ENOENT);
+    return NULL;
+  }
+  char *u = ts_wide_to_utf8(wval, out_len, &arg_code);
+  if (!u) {
+    *out_err = ts_io_err(arg_code, EIO);
+    return NULL;
+  }
+  *out_owned = true;
+  return u;
 #else
   char *cname = ts_dup_cstr_nonempty(name, name_len, &arg_code);
-  if (!cname) return ts_io_err(arg_code, EINVAL);
+  if (!cname) {
+    *out_err = ts_io_err(arg_code, EINVAL);
+    return NULL;
+  }
   const char *val = getenv(cname);
   free(cname);
-  if (!val) return ts_io_err(TS_STD_ERR_NOT_FOUND, ENOENT);
-  return ts_io_ok((int64_t)strlen(val));
+  if (!val) {
+    *out_err = ts_io_err(TS_STD_ERR_NOT_FOUND, ENOENT);
+    return NULL;
+  }
+  *out_len = strlen(val);
+  return val;
 #endif
 }
 
+TS_StdIoRes ts_std_env_len(const uint8_t *name, uint32_t name_len) {
+  size_t len = 0u;
+  bool owned = false;
+  TS_StdIoRes err = ts_io_ok(0);
+  const char *val = ts_resolve_env_utf8(name, name_len, &len, &owned, &err);
+  if (!val) return err;
+  if (owned) free((void *)val);
+  return ts_io_ok((int64_t)len);
+}
+
 TS_StdIoRes ts_std_env_copy(const uint8_t *name, uint32_t name_len, uint8_t *dst, uint32_t dst_cap) {
-  int32_t arg_code = TS_STD_OK;
-#ifdef _WIN32
-  wchar_t *wname = ts_path_to_wide(name, name_len, &arg_code);
-  if (!wname) return ts_io_err(arg_code, EINVAL);
-  const wchar_t *wval = _wgetenv(wname);
-  free(wname);
-  if (!wval) return ts_io_err(TS_STD_ERR_NOT_FOUND, ENOENT);
-  size_t utf8_len = 0u;
-  char *u = ts_wide_to_utf8(wval, &utf8_len, &arg_code);
-  if (!u) return ts_io_err(arg_code, EIO);
-  if (utf8_len > (size_t)dst_cap) {
-    free(u);
+  size_t len = 0u;
+  bool owned = false;
+  TS_StdIoRes err = ts_io_ok(0);
+  const char *val = ts_resolve_env_utf8(name, name_len, &len, &owned, &err);
+  if (!val) return err;
+  if (len > (size_t)dst_cap) {
+    if (owned) free((void *)val);
     return ts_io_err(TS_STD_ERR_TOO_LARGE, ERANGE);
   }
-  if (utf8_len > 0u) {
+  if (len > 0u) {
     if (!dst) {
-      free(u);
+      if (owned) free((void *)val);
       return ts_io_err(TS_STD_ERR_INVALID_ARG, EINVAL);
     }
-    memcpy(dst, u, utf8_len);
+    memcpy(dst, val, len);
   }
-  free(u);
-  return ts_io_ok((int64_t)utf8_len);
-#else
-  char *cname = ts_dup_cstr_nonempty(name, name_len, &arg_code);
-  if (!cname) return ts_io_err(arg_code, EINVAL);
-  const char *val = getenv(cname);
-  free(cname);
-  if (!val) return ts_io_err(TS_STD_ERR_NOT_FOUND, ENOENT);
-  size_t vlen = strlen(val);
-  if (vlen > (size_t)dst_cap) {
-    return ts_io_err(TS_STD_ERR_TOO_LARGE, ERANGE);
-  }
-  if (vlen > 0u) {
-    if (!dst) return ts_io_err(TS_STD_ERR_INVALID_ARG, EINVAL);
-    memcpy(dst, val, vlen);
-  }
-  return ts_io_ok((int64_t)vlen);
-#endif
+  if (owned) free((void *)val);
+  return ts_io_ok((int64_t)len);
 }
 
 static char *ts_alloc_cwd_utf8(size_t *out_len, TS_StdIoRes *out_err) {
@@ -1109,31 +1094,48 @@ static int32_t ts_read_exec_errno(int read_fd, int *out_err) {
   return TS_STD_OK;
 }
 
+static bool ts_prepare_posix_spawn(
+    const uint8_t *argv_nul, uint32_t argv_len, char ***out_argv, int err_pipe[2], TS_StdIoRes *out_err) {
+  size_t argc = ts_count_argv_nul(argv_nul, argv_len);
+  if (argc == 0u) {
+    *out_err = ts_io_err(TS_STD_ERR_INVALID_ARG, EINVAL);
+    return false;
+  }
+  char **argv = (char **)calloc(argc + 1u, sizeof(char *));
+  if (!argv) {
+    *out_err = ts_io_err(TS_STD_ERR_IO, ENOMEM);
+    return false;
+  }
+  if (!ts_extract_argv_nul(argv_nul, argv_len, argv, argc)) {
+    free(argv);
+    *out_err = ts_io_err(TS_STD_ERR_IO, ENOMEM);
+    return false;
+  }
+  if (argv[0] == NULL || argv[0][0] == '\0') {
+    ts_free_argv(argv);
+    *out_err = ts_io_err(TS_STD_ERR_INVALID_ARG, EINVAL);
+    return false;
+  }
+  if (!ts_make_cloexec_pipe(err_pipe)) {
+    int perr = errno;
+    ts_free_argv(argv);
+    *out_err = ts_io_errno(perr);
+    return false;
+  }
+  *out_argv = argv;
+  return true;
+}
+
 #endif
 
 TS_StdIoRes ts_std_run_command(const uint8_t *argv_nul, uint32_t argv_len) {
 #ifdef _WIN32
   return ts_win_spawn(argv_nul, argv_len, true);
 #else
-  size_t argc = ts_count_argv_nul(argv_nul, argv_len);
-  if (argc == 0u) return ts_io_err(TS_STD_ERR_INVALID_ARG, EINVAL);
-  char **argv = (char **)calloc(argc + 1u, sizeof(char *));
-  if (!argv) return ts_io_err(TS_STD_ERR_IO, ENOMEM);
-  if (!ts_extract_argv_nul(argv_nul, argv_len, argv, argc)) {
-    free(argv);
-    return ts_io_err(TS_STD_ERR_IO, ENOMEM);
-  }
-  if (argv[0] == NULL || argv[0][0] == '\0') {
-    ts_free_argv(argv);
-    return ts_io_err(TS_STD_ERR_INVALID_ARG, EINVAL);
-  }
-
+  char **argv = NULL;
   int err_pipe[2];
-  if (!ts_make_cloexec_pipe(err_pipe)) {
-    int perr = errno;
-    ts_free_argv(argv);
-    return ts_io_errno(perr);
-  }
+  TS_StdIoRes prep_err = ts_io_ok(0);
+  if (!ts_prepare_posix_spawn(argv_nul, argv_len, &argv, err_pipe, &prep_err)) return prep_err;
 
   fflush(NULL);
   pid_t pid = fork();
@@ -1186,25 +1188,10 @@ TS_StdIoRes ts_std_spawn_detached(const uint8_t *argv_nul, uint32_t argv_len) {
 #ifdef _WIN32
   return ts_win_spawn(argv_nul, argv_len, false);
 #else
-  size_t argc = ts_count_argv_nul(argv_nul, argv_len);
-  if (argc == 0u) return ts_io_err(TS_STD_ERR_INVALID_ARG, EINVAL);
-  char **argv = (char **)calloc(argc + 1u, sizeof(char *));
-  if (!argv) return ts_io_err(TS_STD_ERR_IO, ENOMEM);
-  if (!ts_extract_argv_nul(argv_nul, argv_len, argv, argc)) {
-    free(argv);
-    return ts_io_err(TS_STD_ERR_IO, ENOMEM);
-  }
-  if (argv[0] == NULL || argv[0][0] == '\0') {
-    ts_free_argv(argv);
-    return ts_io_err(TS_STD_ERR_INVALID_ARG, EINVAL);
-  }
-
+  char **argv = NULL;
   int err_pipe[2];
-  if (!ts_make_cloexec_pipe(err_pipe)) {
-    int perr = errno;
-    ts_free_argv(argv);
-    return ts_io_errno(perr);
-  }
+  TS_StdIoRes prep_err = ts_io_ok(0);
+  if (!ts_prepare_posix_spawn(argv_nul, argv_len, &argv, err_pipe, &prep_err)) return prep_err;
 
   fflush(NULL);
   pid_t mid = fork();

@@ -19,6 +19,7 @@ import {
   walkIrStmts,
 } from "./ir-walk.ts";
 import {
+  hasAnyPtrOrCHandleStrictType,
   isOwnedStrictType,
   sliceT,
   unwrapBorrow,
@@ -703,38 +704,6 @@ export function isPureSmallLeafFn(fn: IrFn): boolean {
   return !fn.ensures.some((ens) => someIrExprInStmts(ens.body, (e) => e.k === "call" || e.k === "cCall"));
 }
 
-function typeHasPtrOrC(t: StrictType): boolean {
-  switch (t.k) {
-    case "ptr":
-    case "chandle":
-    case "cstruct":
-    case "ctype":
-      return true;
-    case "ref":
-    case "mut":
-    case "option":
-    case "resource":
-      return typeHasPtrOrC(t.inner);
-    case "vec":
-    case "slice":
-    case "pool":
-    case "ringTx":
-    case "ringRx":
-    case "arenaBuf":
-      return typeHasPtrOrC(t.elem);
-    case "record":
-      return t.fields.some((f) => typeHasPtrOrC(f.type));
-    case "result":
-      return typeHasPtrOrC(t.ok) || typeHasPtrOrC(t.err);
-    case "taggedUnion":
-      return t.variants.some((v) => v.fields.some((f) => typeHasPtrOrC(f.type)));
-    case "fn":
-      return t.params.some(typeHasPtrOrC) || typeHasPtrOrC(t.ret);
-    default:
-      return false;
-  }
-}
-
 function isPtrOrCCallExpr(e: IrExpr): boolean {
   switch (e.k) {
     case "cCall":
@@ -771,15 +740,15 @@ export function computeRestrictSliceParams(fn: IrFn): ReadonlySet<IrSlotId> {
   if (fn.unsafe) return new Set();
   const candidates = new Set<IrSlotId>();
   for (const p of fn.params) {
-    if (typeHasPtrOrC(p.ty)) return new Set();
+    if (hasAnyPtrOrCHandleStrictType(p.ty)) return new Set();
     if ((p.ty.k === "ref" || p.ty.k === "mut") && p.ty.inner.k === "slice") {
       candidates.add(p.id);
     }
   }
   if (candidates.size === 0) return candidates;
-  if (typeHasPtrOrC(fn.ret)) return new Set();
+  if (hasAnyPtrOrCHandleStrictType(fn.ret)) return new Set();
   for (const s of fn.slots) {
-    if (typeHasPtrOrC(s.ty)) return new Set();
+    if (hasAnyPtrOrCHandleStrictType(s.ty)) return new Set();
   }
   if (
     someIrExprInStmts(fn.body, isPtrOrCCallExpr) ||
@@ -826,17 +795,4 @@ export function computeRestrictSliceParams(fn: IrFn): ReadonlySet<IrSlotId> {
   visitStmts(fn.body);
   for (const ens of fn.ensures) visitStmts(ens.body);
   return candidates;
-}
-
-export function stmtsHaveDirectContinue(stmts: readonly IrStmt[] | undefined): boolean {
-  if (!stmts) return false;
-  for (const s of stmts) {
-    if (s.k === "continue") return true;
-    if (s.k === "if") {
-      if (stmtsHaveDirectContinue(s.then) || stmtsHaveDirectContinue(s.else)) return true;
-    } else if (s.k === "switch") {
-      if (s.cases.some((c) => stmtsHaveDirectContinue(c.body))) return true;
-    }
-  }
-  return false;
 }

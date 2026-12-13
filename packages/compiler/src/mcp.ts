@@ -4,7 +4,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { isTriadTsFile } from "./ast-utils.ts";
+import { isTriadTsFile } from "./specifier-utils.ts";
 import { buildProject } from "./build.ts";
 import {
   validateBuildTargetCombo,
@@ -16,7 +16,6 @@ import { DIAGNOSTIC_CATALOG, explainCode } from "./explain.ts";
 import { mutateFile } from "./mutate.ts";
 import { checkFiles } from "./overlay.ts";
 import { listBundledTriadPackageDirs } from "./pkg-resolve.ts";
-import { collectLocalTsGraphs } from "./project-graph.ts";
 import { proveFile } from "./prove.ts";
 import { queryFile } from "./query.ts";
 import { shutdownSmt } from "./smt.ts";
@@ -789,22 +788,16 @@ async function handleWorker(
       ...(req.proveTimeoutMs !== undefined ? { proveTimeoutMs: req.proveTimeoutMs } : {}),
       session,
     });
-    if (r.proveResult?.files) {
-      setRecordedFiles([...r.proveResult.files]);
-    } else {
-      try {
-        const { unionFiles } = collectLocalTsGraphs([req.file], session);
-        if (unionFiles.length > 0) setRecordedFiles(unionFiles);
-      } catch {
-        // fallback already tracks absFile
-      }
+    const trackedFiles = r.proveResult?.files ?? r.files;
+    if (trackedFiles) {
+      setRecordedFiles([...trackedFiles]);
     }
     let proveResult: unknown;
     if (r.proveResult) {
       const { proved: _proved, ...proveRest } = r.proveResult;
       proveResult = proveRest;
     }
-    const { proveResult: _pr, ...buildRest } = r;
+    const { proveResult: _pr, files: _files, ...buildRest } = r;
     const hasErrors = r.diagnostics.some((d) => d.severity === "error");
     return [
       {

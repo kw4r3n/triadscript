@@ -1579,6 +1579,18 @@ export function cLayoutKey(t: StrictType): string {
   return res;
 }
 
+export type ContainerUsizeProp = "length" | "capacity" | "used" | "remaining";
+
+/** Returns the valid `usize` scalar container property for `k`, or `undefined`. */
+export function getContainerUsizeProp(k: StrictType["k"], prop: string): ContainerUsizeProp | undefined {
+  if (prop === "length" && (k === "vec" || k === "slice" || k === "arenaBuf" || k === "pool")) return "length";
+  if (prop === "capacity" && (k === "vec" || k === "pool" || k === "arena" || k === "ringTx" || k === "ringRx")) {
+    return "capacity";
+  }
+  if (k === "arena" && (prop === "used" || prop === "remaining")) return prop;
+  return undefined;
+}
+
 function computeCLayoutKey(t: StrictType): string {
   switch (t.k) {
     case "error":

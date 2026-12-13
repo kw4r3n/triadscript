@@ -7,6 +7,7 @@ import {
   directiveKind,
   forEachBoundIdentifier,
   getQuarantineTargetNode,
+  getSourceFileOf,
   getStaticObjectLitPropKey,
   getStaticStringLiteral,
   hasContainedSpan,
@@ -62,7 +63,7 @@ import {
   type VarianceYieldCheck,
 } from "./overlay-variance.ts";
 import { runStrictChecks, type StrictCheckResult } from "./strict-check.ts";
-import { getSourceFileOf, resolveCoreNameInHost } from "./strict-context.ts";
+import { resolveCoreNameInHost } from "./strict-context.ts";
 import {
   NodeFlags,
   SyntaxKind,
@@ -644,9 +645,6 @@ export function checkLoadedSourceFileWithStrict(
             forAllValueRefChecks.push({ node: be, recvExpr: pat });
           }
           boundary.recordBindingElement(be, pat, initExpr, staticKey);
-        } else if (be.propertyName?.kind === SyntaxKind.ComputedPropertyName) {
-          queueType(pat);
-          boundary.recordBindingElement(be, pat, initExpr, undefined);
         }
       }
       if (
@@ -1388,16 +1386,7 @@ export function checkLoadedSourceFileWithStrict(
   const referencedSpecs = new Set<string>(strict.importedCSpecs);
   if (!opts?.skipHeaderCheck && (referencedSpecs.size > 0 || strict.ptrSizeOfs.length > 0)) {
     const cDecls = collectCDecls(host);
-    if (cDecls.fileDiagnostics.length > 0) {
-      out.push(...cDecls.fileDiagnostics);
-    }
-    for (const spec of referencedSpecs) {
-      const merged = cDecls.specs.get(spec);
-      if (merged && merged.diagnostics.length > 0) {
-        out.push(...merged.diagnostics);
-      }
-    }
-    out.push(...runHeaderCheck(cDecls, referencedSpecs, strict.ptrSizeOfs));
+    out.push(...collectCDeclAndHeaderDiags(cDecls, referencedSpecs, strict.ptrSizeOfs));
   }
 
   const finalOut = dedupeDiagnostics(out);
@@ -1419,6 +1408,22 @@ export function checkLoadedSourceFileWithStrict(
     strict,
     forAllCalls,
   };
+}
+
+function collectCDeclAndHeaderDiags(
+  cDecls: ReturnType<typeof collectCDecls>,
+  specs: ReadonlySet<string>,
+  ptrSizeOfs: StrictCheckResult["ptrSizeOfs"],
+): Diagnostic[] {
+  const diags: Diagnostic[] = [...cDecls.fileDiagnostics];
+  for (const spec of specs) {
+    const merged = cDecls.specs.get(spec);
+    if (merged && merged.diagnostics.length > 0) {
+      diags.push(...merged.diagnostics);
+    }
+  }
+  diags.push(...runHeaderCheck(cDecls, specs, ptrSizeOfs));
+  return diags;
 }
 
 export function checkFilesWithStrict(
@@ -1490,22 +1495,14 @@ export function checkFilesWithStrict(
     }
     for (const [host, grp] of hostSpecs) {
       const cDecls = collectCDecls(host);
-      const batchDiags: Diagnostic[] = [...cDecls.fileDiagnostics];
-      for (const spec of grp.specs) {
-        const merged = cDecls.specs.get(spec);
-        if (merged && merged.diagnostics.length > 0) batchDiags.push(...merged.diagnostics);
-      }
-      batchDiags.push(...runHeaderCheck(cDecls, grp.specs, grp.ptrSizeOfs));
+      const batchDiags = collectCDeclAndHeaderDiags(cDecls, grp.specs, grp.ptrSizeOfs);
       if (batchDiags.length > 0) {
         allDiags.push(...batchDiags);
         for (const ent of grp.entries) {
-          const entSpecs = new Set(ent.strict.importedCSpecs);
-          const entDiags: Diagnostic[] = [...cDecls.fileDiagnostics];
-          for (const spec of entSpecs) {
-            const merged = cDecls.specs.get(spec);
-            if (merged && merged.diagnostics.length > 0) entDiags.push(...merged.diagnostics);
-          }
-          entDiags.push(...runHeaderCheck(cDecls, entSpecs, ent.strict.ptrSizeOfs));
+          const entDiags =
+            grp.entries.length === 1
+              ? batchDiags
+              : collectCDeclAndHeaderDiags(cDecls, new Set(ent.strict.importedCSpecs), ent.strict.ptrSizeOfs);
           if (entDiags.length > 0) {
             const merged = dedupeDiagnostics([...ent.result.diagnostics, ...entDiags]);
             sortDiagnostics(merged);

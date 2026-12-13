@@ -9,7 +9,7 @@ import {
   type BodyExprOps,
 } from "./strict-body-state.ts";
 import { getFunctionDeclLayer, resolveModuleFnDecl } from "./strict-context.ts";
-import { parseFnSig, validateOwnedStructFields } from "./strict-resolve.ts";
+import { hasSigRawPtrTypes, parseFnSig, validateOwnedStructFields } from "./strict-resolve.ts";
 import {
   ALLOC_T,
   ARENA_MARK_T,
@@ -49,11 +49,7 @@ import {
   vecT,
   type StrictType,
 } from "./strict-types.ts";
-import { SyntaxKind, safeRealpath, type Node, type ts } from "./ts-host.ts";
-
-export function unwrapOption(t: StrictType | undefined): StrictType | undefined {
-  return t?.k === "option" ? t.inner : t;
-}
+import { SyntaxKind, safeRealpath, type ts } from "./ts-host.ts";
 
 function checkAllocatingCtorHeader(
   env: BodyCheckEnv,
@@ -78,6 +74,35 @@ function checkAllocatingCtorHeader(
   }
 }
 
+function validateCopyContainerElem(
+  env: BodyCheckEnv,
+  call: ts.CallExpression,
+  elem: StrictType,
+  typeLabel: "Vec" | "Pool",
+  methodName: string,
+  want: StrictType | undefined,
+): StrictType | undefined {
+  if (elem.k === "error") {
+    if (!call.typeArguments?.[0] && want?.k !== "error") {
+      env.ctx.emitStrict(
+        "E4002",
+        errSite(env, call),
+        `'${typeLabel}.${methodName}' requires a type argument or contextual '${typeLabel}<T>' type`,
+      );
+    }
+    return undefined;
+  }
+  if (!isCopyStrictType(elem)) {
+    env.ctx.emitStrict(
+      "E4002",
+      errSite(env, call),
+      `'${typeLabel}<${formatStrictType(elem)}>' element type must be Native & Copy`,
+    );
+    return undefined;
+  }
+  return elem;
+}
+
 export function checkCoreStaticMethodCall(
   env: BodyCheckEnv,
   call: ts.CallExpression,
@@ -86,7 +111,7 @@ export function checkCoreStaticMethodCall(
   want: StrictType | undefined,
   ops: BodyExprOps,
 ): StrictType | undefined {
-  const wantInner = unwrapOption(want);
+  const wantInner = want?.k === "option" ? want.inner : want;
   if (coreRecv === "Vec" && (methodName === "create" || methodName === "filled")) {
     checkAllocatingCtorHeader(env, call, `Vec.${methodName}`, "capacity/length", ops);
     let elem: StrictType = ERR_T;
@@ -100,21 +125,8 @@ export function checkCoreStaticMethodCall(
       if (elem.k === "error") elem = vt;
       else checkAssignCompat(env, vt, elem, call.arguments[2], "'Vec.filled' value");
     }
-    if (elem.k === "error") {
-      if (!call.typeArguments?.[0] && want?.k !== "error") {
-        env.ctx.emitStrict(
-          "E4002",
-          errSite(env, call),
-          `'Vec.${methodName}' requires a type argument or contextual 'Vec<T>' type`,
-        );
-      }
-      return ERR_T;
-    }
-    if (!isCopyStrictType(elem)) {
-      env.ctx.emitStrict("E4002", errSite(env, call), `'Vec<${formatStrictType(elem)}>' element type must be Native & Copy`);
-      return ERR_T;
-    }
-    return vecT(elem);
+    const valid = validateCopyContainerElem(env, call, elem, "Vec", methodName, want);
+    return valid ? vecT(valid) : ERR_T;
   }
 
   if (coreRecv === "Pool" && methodName === "create") {
@@ -122,17 +134,8 @@ export function checkCoreStaticMethodCall(
     let elem: StrictType = ERR_T;
     if (call.typeArguments?.[0]) elem = resolveLocalType(env, call.typeArguments[0]);
     else if (wantInner?.k === "pool") elem = wantInner.elem;
-    if (elem.k === "error") {
-      if (!call.typeArguments?.[0] && want?.k !== "error") {
-        env.ctx.emitStrict("E4002", errSite(env, call), "'Pool.create' requires a type argument or contextual 'Pool<T>' type");
-      }
-      return ERR_T;
-    }
-    if (!isCopyStrictType(elem)) {
-      env.ctx.emitStrict("E4002", errSite(env, call), `'Pool<${formatStrictType(elem)}>' element type must be Native & Copy`);
-      return ERR_T;
-    }
-    return poolT(elem);
+    const valid = validateCopyContainerElem(env, call, elem, "Pool", "create", want);
+    return valid ? poolT(valid) : ERR_T;
   }
 
   if (coreRecv === "Arena" && methodName === "create") {
@@ -588,10 +591,7 @@ export function checkCoreStaticMethodCall(
             { callerLayer: env.layer, calleeLayer: "rt+unsafe" },
           );
         }
-        if (
-          cleanupSig.params.some((p) => hasRawPtrStrictType(p.type)) ||
-          hasRawPtrStrictType(cleanupSig.ret)
-        ) {
+        if (hasSigRawPtrTypes(cleanupSig.params, cleanupSig.ret)) {
           env.ctx.noteUnsafeOp(errSite(env, cleanupArg));
           if (!env.unsafe) {
             env.ctx.emitStrict(

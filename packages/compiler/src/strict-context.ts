@@ -1,11 +1,10 @@
 // Shared context, constants, and pure AST/StrictType helpers for Stage 2A-1 strict/rt checking.
 export { MAX_MONO_DEPTH, getStaticPropName } from "./ast-type-resolve.ts";
-export { getSourceFileOf } from "./ast-utils.ts";
 import {
   TYPE_ONLY_NODE_KINDS,
   collectValueImports,
+  getSingleStringLiteralKey,
   getSourceFileOf,
-  getStaticStringLiteral,
   isCDeclFile,
   isDeclarationOrMemberName,
   isTopLevelCoreExport,
@@ -57,14 +56,6 @@ export interface StrictCheckParams {
   readonly sf: SourceFile;
   readonly fileLayer: Layer;
   readonly emitNode: EmitNodeFn;
-}
-
-export interface MonoInstantiation {
-  readonly fnDecl: ts.FunctionDeclaration;
-  readonly fnName: string;
-  readonly layer: "strict" | "rt";
-  readonly typeArgs: readonly StrictType[];
-  readonly key: string;
 }
 
 export interface SliceOverlapArg {
@@ -146,7 +137,6 @@ interface CheckedRtAudioKernel {
 export interface StrictCheckResult {
   readonly file: string;
   readonly validStrictFns: ReadonlySet<ts.FunctionDeclaration>;
-  readonly monomorphizations: readonly MonoInstantiation[];
   readonly checkedBodies: readonly CheckedFnBody[];
   readonly templateBodies: readonly CheckedFnBody[];
   readonly managedCallTargets: ReadonlyMap<ts.CallExpression, ResolvedUserCallTarget>;
@@ -331,7 +321,6 @@ export interface StrictCheckContext {
   readonly scannedExternalRtFns: Set<ts.FunctionDeclaration>;
   readonly genericCallEdges: Map<ts.FunctionDeclaration, GenericCallEdge[]>;
 
-  readonly monomorphizations: MonoInstantiation[];
   readonly monoDone: Set<string>;
   readonly monoCountByFn: Map<ts.FunctionDeclaration, number>;
   readonly monoStack: {
@@ -709,7 +698,6 @@ export function createStrictCheckContext(
     scannedExternalRtFns: new Set(),
     genericCallEdges: new Map(),
 
-    monomorphizations: [],
     monoDone: new Set(),
     monoCountByFn: new Map(),
     monoStack: [],
@@ -931,7 +919,7 @@ export function resolveModuleFnDecl(
     }
   } else if (opts?.allowElementAccess && inner.kind === SyntaxKind.ElementAccessExpression) {
     const ea = inner as ts.ElementAccessExpression;
-    const memberName = getStaticStringLiteral(ea.argumentExpression);
+    const memberName = getSingleStringLiteralKey(ctx.host, ea.argumentExpression);
     if (memberName !== undefined) {
       const recv = unwrapParens(ea.expression);
       const recvTy = opts?.getRecvTy ? opts.getRecvTy(recv) : ctx.host.getTypeAtLocation(recv);

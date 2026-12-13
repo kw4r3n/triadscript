@@ -9,7 +9,6 @@ import {
 } from "@kw4r3n/triad-core";
 import { disposeUnpackedGraph } from "@kw4r3n/triad-core/internal";
 import { errorToIoError, type IoError } from "@kw4r3n/triad-std";
-export { errorToIoError };
 
 const DEFAULT_SAMPLE_RATE = 48000;
 const DEFAULT_CHANNELS = 1;
@@ -126,7 +125,7 @@ class FakeAudioStreamImpl<S> implements FakeAudioStream {
   readonly sampleRate: number;
   readonly channels: number;
   readonly #box: RtAudioBox<S>;
-  #onClose: (() => void) | undefined;
+  readonly #onClose: (() => void) | undefined;
   #running = false;
   #closed = false;
 
@@ -135,15 +134,6 @@ class FakeAudioStreamImpl<S> implements FakeAudioStream {
     this.channels = channels;
     this.#box = box;
     this.#onClose = onClose;
-  }
-
-  /** @internal */
-  _attachAfterClose(extra: () => void): void {
-    const prev = this.#onClose;
-    this.#onClose = () => {
-      prev?.();
-      extra();
-    };
   }
 
   get running(): boolean {
@@ -458,17 +448,23 @@ export class FakeAudio implements Audio {
       disposeUnpackedGraph(initialState);
       return cfgRes;
     }
-    const devRes: Result<ManagedAudioDevice<FakeAudioStream>, IoError> = Result.ok(
-      this.#createDevice(cfgRes.value, "FakeAudio.openOutput"),
-    );
-    return await openOutputWithDevice(devRes, kernel, initialState, (stream, device) => {
-      if (stream instanceof FakeAudioStreamImpl) {
-        stream._attachAfterClose(() => {
-          void device.close();
-        });
+    try {
+      const boxRes = initRtAudioBox(kernel, initialState, "FakeAudio.openOutput");
+      if (boxRes.kind === "err") {
+        disposeUnpackedGraph(initialState);
+        return boxRes;
       }
-      return stream;
-    });
+      const stream = new FakeAudioStreamImpl(
+        cfgRes.value.sampleRate,
+        cfgRes.value.channels,
+        boxRes.value,
+      );
+      this.#streams.push(stream);
+      return Result.ok(stream);
+    } catch (e) {
+      disposeUnpackedGraph(initialState);
+      throw e;
+    }
   }
 
   /** Renders `frames` from the most recently opened stream (trapping `T008` if none or closed). */

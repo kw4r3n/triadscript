@@ -17,7 +17,7 @@ import { checkFilesWithStrict } from "./overlay.ts";
 import {
   collectE4009Diagnostics,
   collectIsolateEntryNamesByFile,
-  collectLocalTsGraph,
+  collectLocalTsGraphs,
   resolveLocalSpecifier,
 } from "./project-graph.ts";
 import {
@@ -81,6 +81,7 @@ export interface BuildProjectResult {
   readonly target: BuildTarget;
   readonly backend: BuildBackend;
   readonly outputs: readonly string[];
+  readonly files?: readonly string[];
   readonly release?: boolean;
   readonly provedEliminated?: number;
   readonly proveResult?: ProveResult;
@@ -402,7 +403,7 @@ async function prepareBuildContext(
 ): Promise<PreparedBuildResult> {
   const absEntry = resolve(opts.entryFile);
   const outDir = resolve(opts.outDir);
-  const graphFiles = collectLocalTsGraph(absEntry, session, opts.tsconfigPath);
+  const graphFiles = collectLocalTsGraphs([absEntry], session, opts.tsconfigPath).unionFiles;
   const checked = checkFilesWithStrict(graphFiles, {
     session,
     ...(opts.tsconfigPath ? { tsconfigPath: opts.tsconfigPath } : {}),
@@ -1075,6 +1076,7 @@ export function buildOkResult(
     target,
     backend,
     outputs,
+    ...(prep.graphFiles.length > 0 ? { files: prep.graphFiles } : {}),
     ...(opts.release
       ? {
           release: true,

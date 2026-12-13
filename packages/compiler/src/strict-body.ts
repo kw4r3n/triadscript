@@ -1,5 +1,5 @@
 // Expression and statement checking for strict/rt function bodies.
-import { BANNED_AMBIENT_GLOBALS, BANNED_AMBIENT_MEMBERS, unwrapParens } from "./ast-utils.ts";
+import { BANNED_AMBIENT_GLOBALS, BANNED_AMBIENT_MEMBERS, getSourceFileOf, unwrapParens } from "./ast-utils.ts";
 import {
   applyNarrowings,
   checkAssignCompat,
@@ -28,7 +28,6 @@ import {
   RESERVED_OWNED_STRUCT_PROPS,
   collectAssignedIdentNames,
   getFieldOfStrictType,
-  getSourceFileOf,
   getStaticPropName,
   isSimpleLiteralExpr,
   isSymbolDisposeExpr,
@@ -49,6 +48,7 @@ import {
   checkNumericLiteralRange,
   containsTParam,
   formatStrictType,
+  getContainerUsizeProp,
   hasRawPtrStrictType,
   isAssignableStrictType,
   isBigIntNum,
@@ -861,21 +861,7 @@ function checkPropertyAccessExpr(env: BodyCheckEnv, pa: ts.PropertyAccessExpress
     env.ctx.emitStrict("E4001", errSite(env, pa), "'.dispose' is managed-only and not allowed in strict/rt");
     return ERR_T;
   }
-  if (u.k === "vec") {
-    if (prop === "length" || prop === "capacity") return USIZE_T;
-  }
-  if (u.k === "slice" || u.k === "arenaBuf") {
-    if (prop === "length") return USIZE_T;
-  }
-  if (u.k === "pool") {
-    if (prop === "length" || prop === "capacity") return USIZE_T;
-  }
-  if (u.k === "arena") {
-    if (prop === "capacity" || prop === "used" || prop === "remaining") return USIZE_T;
-  }
-  if (u.k === "ringTx" || u.k === "ringRx") {
-    if (prop === "capacity") return USIZE_T;
-  }
+  if (getContainerUsizeProp(u.k, prop) !== undefined) return USIZE_T;
   if (u.k === "cstruct") {
     env.ctx.noteUnsafeOp(errSite(env, pa));
     if (!env.unsafe) {

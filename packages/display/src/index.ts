@@ -257,12 +257,12 @@ export function validateBlitRgba(
 }
 
 /** True when both coordinates are finite numbers. */
-export function isFinitePoint(x: number, y: number): boolean {
+function isFinitePoint(x: number, y: number): boolean {
   return typeof x === "number" && typeof y === "number" && Number.isFinite(x) && Number.isFinite(y);
 }
 
 /** True when both dimensions are finite positive numbers. */
-export function isFinitePositiveSize(w: number, h: number): boolean {
+function isFinitePositiveSize(w: number, h: number): boolean {
   return (
     typeof w === "number" &&
     typeof h === "number" &&
@@ -275,10 +275,8 @@ export function isFinitePositiveSize(w: number, h: number): boolean {
 
 /** Backend hooks passed to `createValidatedDisplaySurface`. */
 export interface ValidatedDisplaySurfaceBackend {
-  readonly width: number;
-  readonly height: number;
-  readonly getWidth?: () => number;
-  readonly getHeight?: () => number;
+  readonly getWidth: () => number;
+  readonly getHeight: () => number;
   readonly callerPrefix?: string;
   readonly isClosed: () => boolean;
   readonly clear: (color: DisplayColor) => void;
@@ -310,10 +308,10 @@ export function createValidatedDisplaySurface(
   const close = backend.close;
   return {
     get width(): number {
-      return backend.getWidth ? backend.getWidth() : backend.width;
+      return backend.getWidth();
     },
     get height(): number {
-      return backend.getHeight ? backend.getHeight() : backend.height;
+      return backend.getHeight();
     },
     clear(color: DisplayColor): void {
       const c = normalizeDisplayColor(color, `${prefix}.clear`);
@@ -439,8 +437,6 @@ function createFakeDisplaySurface(
   let closed = false;
 
   const base = createValidatedDisplaySurface({
-    width,
-    height,
     getWidth: () => curWidth,
     getHeight: () => curHeight,
     callerPrefix: "FakeDisplaySurface",
@@ -507,12 +503,6 @@ function createFakeDisplaySurface(
   return Object.defineProperties(
     base,
     Object.getOwnPropertyDescriptors({
-      get width(): number {
-        return curWidth;
-      },
-      get height(): number {
-        return curHeight;
-      },
       title,
       resizable,
       get closed(): boolean {

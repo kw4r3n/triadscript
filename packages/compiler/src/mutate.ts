@@ -9,14 +9,10 @@ import { pathToFileURL } from "node:url";
 import type { GenDesc } from "@kw4r3n/triad-core/internal";
 import { unwrapParens, isAsyncFn } from "./ast-utils.ts";
 import {
-  fingerprintCIncludes,
-  fingerprintCLibs,
-  fingerprintCSources,
   mergeWriteJsonCacheAtomic,
   readCompilerVersion,
   readJsonCache,
 } from "./build-cache.ts";
-import { sanitizeCflags } from "./cdecl.ts";
 import { dedupeDiagnostics, type Diagnostic, type Range } from "./diagnostics.ts";
 import type { IrMutantSpec } from "./emit-c-core.ts";
 import { isManagedCallableFn } from "./emit-c-handles.ts";
@@ -31,11 +27,10 @@ import {
   transpileIfNodeModulesTs,
 } from "./exec-bridge.ts";
 import { resolveGenDescFromTypeNode, strictTypeToGenDesc } from "./gendesc.ts";
-import { pkgConfigCflags } from "./headercheck.ts";
 import type { IrFn, IrRange } from "./ir.ts";
 import { collectDirectCalledFnNames } from "./ir-walk.ts";
 import { lowerCheckedProgramToIr } from "./ir-lower.ts";
-import { buildNativeAddon, collectIrNativeBuildOptions, pkgConfigLibs, sanitizeLdflags, type BuildNativeOptions } from "./native.ts";
+import { buildNativeAddon, collectIrNativeBuildOptions, fingerprintNativeInputs, type BuildNativeOptions } from "./native.ts";
 import type {
   MutateWorkerCommand,
   MutateWorkerInit,
@@ -713,19 +708,8 @@ function stageMutateBuild(params: {
     mergedPkgs = [...(nativeOpts.cPackages ?? [])];
     mergedIncDirs = [...(nativeOpts.cIncludeDirs ?? [])];
     mergedCSources = [...(nativeOpts.cSources ?? [])];
-    const cflags: string[] = [];
-    for (const dir of mergedIncDirs) {
-      if (dir.length > 0 && !dir.startsWith("@")) cflags.push("-I", dir);
-    }
-    for (const pkg of mergedPkgs) cflags.push(...pkgConfigCflags(pkg));
-    if (opts?.nativeOptions?.extraCflags) cflags.push(...sanitizeCflags(opts.nativeOptions.extraCflags));
-    const ldflags: string[] = [];
-    for (const pkg of mergedPkgs) ldflags.push(...pkgConfigLibs(pkg));
-    if (opts?.nativeOptions?.extraLdflags) ldflags.push(...sanitizeLdflags(opts.nativeOptions.extraLdflags));
-    const pkgEnv = ["PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "PKG_CONFIG_SYSROOT_DIR"]
-      .map((k) => `${k}=${process.env[k] ?? ""}`)
-      .join("\0");
-    cHeaderFingerprint = `${pkgEnv}\0${fingerprintCIncludes(cSource, cflags)}\0${fingerprintCLibs(ldflags)}\0${fingerprintCSources(mergedCSources, cflags)}`;
+    const fp = fingerprintNativeInputs(cSource, nativeOpts);
+    cHeaderFingerprint = `${fp.pkgEnv}\0${fp.hdrFp}\0${fp.libsFp}\0${fp.srcsFp}`;
     const built = buildNativeAddon(cSource, {
       ...nativeOpts,
       optimize: "O1",
@@ -748,8 +732,7 @@ function stageMutateBuild(params: {
     ir,
     coreUrl,
     coreInternalUrl,
-    stdUrl: () => coreMods.stdUrl,
-    stdNodeUrl: () => coreMods.stdNodeUrl,
+    pkgResolver: coreMods,
     nativeUrl: nativeUrl !== undefined ? "./__triad_native.mjs" : undefined,
     sourcemap: false,
     shouldIncludeTests: (_f, realF) =>

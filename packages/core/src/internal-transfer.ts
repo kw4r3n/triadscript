@@ -1,6 +1,6 @@
 // Internal host capability, native handle transfer, isolate registry, and MessagePort bridge APIs.
 import type { Alloc, Ffi, Js, JsError, Port, Result } from "./index.ts";
-import { Trap, isTrap, trap, type Pos, type TrapCode } from "./trap.ts";
+import { Trap, defineDataProp, isTrap, trap, type Pos, type TrapCode } from "./trap.ts";
 
 export function createHostAlloc(): Alloc {
   return { __triadCapability: true, __triadAlloc: true };
@@ -270,12 +270,7 @@ function mapTransferGraph(
         for (const k of Object.keys(v)) {
           const mapped = walk((v as Record<string, unknown>)[k]);
           if (k === "__proto__") {
-            Object.defineProperty(out, k, {
-              value: mapped,
-              enumerable: true,
-              writable: true,
-              configurable: true,
-            });
+            defineDataProp(out, k, mapped);
           } else {
             out[k] = mapped;
           }
@@ -886,8 +881,7 @@ export function containsNativeHandleValue(v: unknown, seen = new Set<object>()):
     }
     return false;
   }
-  const proto = Object.getPrototypeOf(v);
-  if (proto === Object.prototype || proto === null) {
+  if (isPlainRecord(v)) {
     for (const k of Object.keys(v)) {
       if (containsNativeHandleValue((v as Record<string, unknown>)[k], seen)) return true;
     }

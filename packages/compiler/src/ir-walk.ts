@@ -794,3 +794,26 @@ export function mapIrStmts(
 ): readonly IrStmt[] {
   return mapArrayPreserve(stmts, (s, i) => mapIrStmt(s, `${prefix}.${i}`, hooks, i, prefix));
 }
+
+/**
+ * Returns true when `stmts` contains a `continue` targeting the enclosing loop
+ * (ignoring nested loops, descending into `if`/`switch` etc.).
+ */
+export function stmtsHaveDirectContinue(stmts: readonly IrStmt[] | undefined): boolean {
+  if (!stmts) return false;
+  for (const s of stmts) {
+    if (s.k === "continue") return true;
+    if (s.k === "while" || s.k === "doWhile" || s.k === "for") continue;
+    let found = false;
+    forEachIrStmtChild(
+      s,
+      () => {},
+      (sub) => {
+        if (!found && stmtsHaveDirectContinue(sub)) found = true;
+      },
+      false,
+    );
+    if (found) return true;
+  }
+  return false;
+}

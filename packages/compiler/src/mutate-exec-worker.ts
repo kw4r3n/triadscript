@@ -8,7 +8,7 @@ import type {
   RegisteredTest,
   TestAllocHooks,
 } from "@kw4r3n/triad-core/internal";
-import type { AllocBudgetPrev, MutReachedSnapshot } from "./native.ts";
+import type { AllocBudgetPrev, MutReachedSnapshot } from "./wasm-runtime.ts";
 import type { StrictType } from "./strict-types.ts";
 import { createWorkerAllocHooks, loadModulesCapturing } from "./test-exec-worker.ts";
 

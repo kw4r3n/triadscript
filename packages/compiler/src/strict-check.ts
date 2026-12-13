@@ -30,7 +30,6 @@ import {
   resolveModuleFnDecl,
   unifyTParams,
   type CheckedFnBody,
-  type MonoInstantiation,
   type ParsedFnSig,
   type ResolvedUserCallTarget,
   type SliceOverlapArg,
@@ -40,7 +39,14 @@ import {
   type StrictCheckResult,
 } from "./strict-context.ts";
 import { runStrictOwnershipChecks } from "./strict-ownership.ts";
-import { parseFnSig, resolveTypeNode, validateInstantiatedType } from "./strict-resolve.ts";
+import {
+  fillDefaultTypeArgsAndCollectMissing,
+  hasSigRawPtrTypes,
+  makeResolvedUserCallTarget,
+  parseFnSig,
+  resolveTypeNode,
+  validateInstantiatedType,
+} from "./strict-resolve.ts";
 import {
   BOOL_T,
   ERR_T,
@@ -68,7 +74,6 @@ import { NodeFlags, SyntaxKind, TypeFlags, getOwnerSymbol, safeRealpath, type No
 
 export type {
   CheckedFnBody,
-  MonoInstantiation,
   ResolvedUserCallTarget,
   SliceOverlapArg,
   SliceOverlapGroup,
@@ -177,14 +182,6 @@ function instantiateGenericFn(
       `Instantiated return type '${formatStrictType(instRet)}' of '${sig.name}' uses raw C pointer/struct type, which requires '"use unsafe"'`,
     );
   }
-
-  ctx.monomorphizations.push({
-    fnDecl: calleeDecl,
-    fnName: sig.name,
-    layer: sig.layer,
-    typeArgs: concreteArgs,
-    key: fullKey,
-  });
 
   if (!calleeDecl.body) return;
   ctx.monoStack.push({ fnDecl: calleeDecl, argsKey, maxDepth });
@@ -485,35 +482,16 @@ function resolveManagedGenericCallArgs(
     );
     unifyTParams(pTy, at, calleeTpIds, inferred);
   }
-  const resolvedByName = new Map<string, StrictType>();
-  for (let i = 0; i < calleeSig.tparams.length; i++) {
-    const tp = calleeSig.tparams[i]!;
-    let bound = inferred.get(tp.id);
-    if (!bound) {
-      const defNode = targetFn.typeParameters?.[i]?.defaultType;
-      if (defNode) {
-        bound = resolveTypeNode(ctx, defNode, {
-          layer: targetLayer,
-          tparams: resolvedByName,
-          allowOwnedStructBody: false,
-          allowVoid: false,
-          allowAlloc: false,
-          reportNode: reportAt,
-          expansionStack: [],
-        });
-        if (bound.k === "error") state.reportedTypeError = true;
-      }
-    }
-    if (!bound || bound.k === "error" || containsTParam(bound)) {
-      missingNames.push(tp.name);
-      resolvedByName.set(tp.name, ERR_T);
-      concreteArgs.push(ERR_T);
-    } else {
-      resolvedByName.set(tp.name, bound);
-      concreteArgs.push(bound);
-    }
-  }
-  return { concreteArgs, missingNames };
+  return fillDefaultTypeArgsAndCollectMissing(
+    ctx,
+    calleeSig,
+    targetFn,
+    inferred,
+    reportAt,
+    () => {
+      state.reportedTypeError = true;
+    },
+  );
 }
 
 function inferManagedArgStrictType(
@@ -732,8 +710,7 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
       );
       blocked = true;
     }
-    const hasRawSig =
-      sig.params.some((p) => hasRawPtrStrictType(p.type)) || hasRawPtrStrictType(sig.ret);
+    const hasRawSig = hasSigRawPtrTypes(sig.params, sig.ret);
     if (hasRawSig) {
       ctx.noteUnsafeOp(reportNode);
       ctx.emitStrict(
@@ -998,16 +975,7 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
         const calleeSig = sig!;
         const targetLayer = calleeSig.layer;
         if (calleeSig.tparams.length === 0) {
-          ctx.managedCallTargets.set(call, {
-            fnDecl: targetFn,
-            fnName: calleeSig.name,
-            layer: calleeSig.layer,
-            unsafe: calleeSig.unsafe,
-            monoKey: ctx.getMonoKey(targetFn, []),
-            irName: ctx.getIrName(targetFn, []),
-            concreteParams: calleeSig.params.map((p) => ({ name: p.name, type: p.type })),
-            concreteRet: calleeSig.ret,
-          });
+          ctx.managedCallTargets.set(call, makeResolvedUserCallTarget(ctx, targetFn, calleeSig, []));
         } else {
           const inferState: ManagedInferState = { reportedTypeError: false };
           const { concreteArgs, missingNames } = resolveManagedGenericCallArgs(
@@ -1043,10 +1011,7 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
               type: substStrictType(p.type, substMap),
             }));
             const concreteRet = substStrictType(calleeSig.ret, substMap);
-            if (
-              !hasRawSig &&
-              (concreteParams.some((p) => hasRawPtrStrictType(p.type)) || hasRawPtrStrictType(concreteRet))
-            ) {
+            if (!hasRawSig && hasSigRawPtrTypes(concreteParams, concreteRet)) {
               ctx.noteUnsafeOp(call);
               ctx.emitStrict(
                 "E4008",
@@ -1055,16 +1020,10 @@ function checkManagedBoundary(ctx: StrictCheckContext, strictTopFns: readonly ts
                 { op: calleeSig.name },
               );
             }
-            ctx.managedCallTargets.set(call, {
-              fnDecl: targetFn,
-              fnName: calleeSig.name,
-              layer: calleeSig.layer,
-              unsafe: calleeSig.unsafe,
-              monoKey: ctx.getMonoKey(targetFn, concreteArgs),
-              irName: ctx.getIrName(targetFn, concreteArgs),
-              concreteParams,
-              concreteRet,
-            });
+            ctx.managedCallTargets.set(
+              call,
+              makeResolvedUserCallTarget(ctx, targetFn, calleeSig, concreteArgs, concreteParams, concreteRet),
+            );
           }
         }
       }
@@ -1275,7 +1234,6 @@ export function runStrictChecks(params: StrictCheckParams): StrictCheckResult {
   return {
     file: safeRealpath(ctx.sf.fileName),
     validStrictFns,
-    monomorphizations: ctx.monomorphizations,
     checkedBodies: ctx.checkedBodies,
     templateBodies: ctx.templateBodies,
     managedCallTargets: ctx.managedCallTargets,

@@ -284,8 +284,8 @@ function buildRtTrapHooks(
 }
 
 function subtreeHasNonEliminatedTrap(
-  kind: "expr" | "stmts" | "inv",
-  node: IrExpr | readonly IrStmt[] | IrLoopInvariant,
+  kind: "stmts" | "inv",
+  node: readonly IrStmt[] | IrLoopInvariant,
   path: string,
   provedKeys: ReadonlySet<string>,
   trapFreeFns?: ReadonlySet<string>,
@@ -304,9 +304,7 @@ function subtreeHasNonEliminatedTrap(
       ...(trapFreeFns ? { trapFreeFns } : {}),
     },
   );
-  if (kind === "expr") {
-    mapIrExpr(node as IrExpr, path, hooks);
-  } else if (kind === "stmts") {
+  if (kind === "stmts") {
     mapIrStmts(node as readonly IrStmt[], path, hooks);
   } else {
     const inv = node as IrLoopInvariant;
@@ -344,20 +342,6 @@ export function leadingContractHasTrap(
     mapIrStmt(fn.body[i]!, `s.${i}`, hooks, i, "s");
   }
   return hasTrap;
-}
-
-/** Visits every loop invariant inside `stmts` along with its canonical prover path key. */
-export function forEachLoopInvariant(
-  stmts: readonly IrStmt[],
-  prefix: string,
-  visit: (ip: string, inv: IrLoopInvariant) => void,
-): void {
-  mapIrStmts(stmts, prefix, {
-    preInv(inv, ip) {
-      visit(ip, inv);
-      return inv;
-    },
-  });
 }
 
 /** Filters proved contract path keys (`ens.*`, `*.inv.*`) whenever any sub-obligation or contract trap remains. */
@@ -413,11 +397,16 @@ export function filterContractProvedPaths(
       }
     }
     if (hasInv) {
-      forEachLoopInvariant(fn.body, "s", (ip, inv) => {
-        if (!provedPaths.has(ip) && !clearedTrapKeys.has(`T010@${ip}`)) return;
-        if (subtreeHasNonEliminatedTrap("inv", inv, ip, clearedTrapKeys, trapFreeFns)) {
-          blockPath(ip);
-        }
+      mapIrStmts(fn.body, "s", {
+        preInv(inv, ip) {
+          if (
+            (provedPaths.has(ip) || clearedTrapKeys.has(`T010@${ip}`)) &&
+            subtreeHasNonEliminatedTrap("inv", inv, ip, clearedTrapKeys, trapFreeFns)
+          ) {
+            blockPath(ip);
+          }
+          return inv;
+        },
       });
     }
   }

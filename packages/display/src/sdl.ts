@@ -54,8 +54,6 @@ export function createSdlDisplay(
 
       return Result.ok(
         createValidatedDisplaySurface({
-          width,
-          height,
           getWidth: () => curWidth,
           getHeight: () => curHeight,
           isClosed: () => closed,

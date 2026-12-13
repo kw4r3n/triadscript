@@ -701,36 +701,19 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
       const browserCorePlugin: Plugin = {
         name: "triad-browser-resolve",
         setup(build) {
-          build.onResolve({ filter: /^@kw4r3n\/triad-std\/node(?:\/|$)/ }, (args) => {
-            forbiddenNodeImports.push({ spec: args.path, importer: args.importer });
-            return {
-              errors: [{ text: "Browser target forbids Node-only module '@kw4r3n/triad-std/node'" }],
-            };
-          });
-          build.onResolve({ filter: /^@kw4r3n\/triad-sdl(?:\/|$)/ }, (args) => {
-            forbiddenNodeImports.push({ spec: args.path, importer: args.importer });
-            return {
-              errors: [{ text: `Browser target forbids native SDL module '${args.path}'` }],
-            };
-          });
-          build.onResolve({ filter: /^@kw4r3n\/triad-(?:audio|display)\/sdl(?:\/|$)/ }, (args) => {
-            forbiddenNodeImports.push({ spec: args.path, importer: args.importer });
-            return {
-              errors: [{ text: `Browser target forbids native SDL module '${args.path}'` }],
-            };
-          });
-          build.onResolve({ filter: /^@kw4r3n\/triad-core\/internal\/native-build(?:\/|$)/ }, (args) => {
-            forbiddenNodeImports.push({ spec: args.path, importer: args.importer });
-            return {
-              errors: [{ text: `Browser target forbids native build module '${args.path}'` }],
-            };
-          });
-          build.onResolve({ filter: /^node:/ }, (args) => {
-            forbiddenNodeImports.push({ spec: args.path, importer: args.importer });
-            return {
-              errors: [{ text: `Browser target forbids Node built-in module '${args.path}'` }],
-            };
-          });
+          const forbiddenRules: readonly [RegExp, (spec: string) => string][] = [
+            [/^@kw4r3n\/triad-std\/node(?:\/|$)/, () => "Browser target forbids Node-only module '@kw4r3n/triad-std/node'"],
+            [/^@kw4r3n\/triad-sdl(?:\/|$)/, (s) => `Browser target forbids native SDL module '${s}'`],
+            [/^@kw4r3n\/triad-(?:audio|display)\/sdl(?:\/|$)/, (s) => `Browser target forbids native SDL module '${s}'`],
+            [/^@kw4r3n\/triad-core\/internal\/native-build(?:\/|$)/, (s) => `Browser target forbids native build module '${s}'`],
+            [/^node:/, (s) => `Browser target forbids Node built-in module '${s}'`],
+          ];
+          for (const [filter, msgOf] of forbiddenRules) {
+            build.onResolve({ filter }, (args) => {
+              forbiddenNodeImports.push({ spec: args.path, importer: args.importer });
+              return { errors: [{ text: msgOf(args.path) }] };
+            });
+          }
           build.onResolve({ filter: /^@kw4r3n\/triad-/ }, (args) => {
             const resolved =
               args.path === "@kw4r3n/triad-core"

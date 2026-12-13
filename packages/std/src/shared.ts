@@ -1,17 +1,85 @@
 import { Result, isTrap, trap, type Js } from "@kw4r3n/triad-core";
 import type {
+  HashAlgorithm,
   HttpClient,
   HttpHeaders,
   HttpMethod,
   HttpRequest,
   HttpResponse,
   IoError,
+  ProcOptions,
+  Random,
 } from "./types.ts";
 import { decodeUtf8 } from "./utf8.ts";
 
 export const MAX_TIMEOUT_MS = 2_147_483_647;
 
 export type JsInput = Js | { readonly js: Js };
+
+export function clampSleepMs(ms: number): number {
+  return Number.isFinite(ms) && ms > 0 ? Math.min(ms, MAX_TIMEOUT_MS) : 0;
+}
+
+export function createRandomFromFill(fill: (dst: Uint8Array) => void): Random {
+  const readU32LE = (buf: Uint8Array, offset: number): number =>
+    ((buf[offset]! | (buf[offset + 1]! << 8) | (buf[offset + 2]! << 16) | (buf[offset + 3]! << 24)) >>> 0);
+  return {
+    __triadCapability: true,
+    nextF64(): number {
+      const buf = new Uint8Array(8);
+      fill(buf);
+      const hi = readU32LE(buf, 0) >>> 5;
+      const lo = readU32LE(buf, 4) >>> 6;
+      return (hi * 67_108_864 + lo) / 9_007_199_254_740_992;
+    },
+    nextU32(): number {
+      const buf = new Uint8Array(4);
+      fill(buf);
+      return readU32LE(buf, 0);
+    },
+    fillBytes(dst: Uint8Array): void {
+      if (dst.byteLength > 0) {
+        fill(dst);
+      }
+    },
+  };
+}
+
+export function assertHashAlgo(algo: HashAlgorithm, label: string): void {
+  if (algo !== "sha256" && algo !== "md5") {
+    trap("T003", `${label}: unsupported hash algorithm '${String(algo)}'`);
+  }
+}
+
+export function validateProcRunArgs(program: string, opts?: ProcOptions): IoError | undefined {
+  if (program.length === 0) {
+    return { code: "EINVAL", message: "Proc.run: empty program" };
+  }
+  if (opts?.timeoutMs !== undefined && (!Number.isFinite(opts.timeoutMs) || opts.timeoutMs < 0)) {
+    return {
+      code: "EINVAL",
+      message: `Proc.run: invalid timeoutMs ${opts.timeoutMs}`,
+    };
+  }
+  return undefined;
+}
+
+export function splitHttpTarget(rawUrl: string): {
+  readonly path: string;
+  readonly query: string;
+} {
+  const hashIdx = rawUrl.indexOf("#");
+  const beforeHash = hashIdx >= 0 ? rawUrl.slice(0, hashIdx) : rawUrl;
+  const qIdx = beforeHash.indexOf("?");
+  return {
+    path: qIdx >= 0 ? beforeHash.slice(0, qIdx) : beforeHash,
+    query: qIdx >= 0 ? beforeHash.slice(qIdx + 1) : "",
+  };
+}
+
+export function formatUrlHost(host: string): string {
+  return host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+}
 
 export function setSafeRecordProp(obj: Record<string, string>, key: string, value: string): void {
   Object.defineProperty(obj, key, {

@@ -431,6 +431,80 @@ function buildWasmInstanceRuntime(
   const { validateJsValue, writeValidatedValue, readWasmValue, sliceByteRange } = codec;
   registerWasmHandleClasses(core, codec);
 
+  const resolveSliceOrVecState = (
+    bh: WasmHandleState,
+    slHc: WasmHandleClassSchema,
+    vecHc: WasmHandleClassSchema,
+    elemSize: number,
+    vecDataOff: number,
+    vecLenOff: number,
+    dv: DataView,
+  ): { readonly dataPtr: number; readonly len: number } => {
+    if (bh.kind === "slice" && bh.layoutId === slHc.layoutId && classCompat(bh.classId, slHc.classId)) {
+      if (!isHandleValid(bh)) throwTrap("T008", "use of invalidated Slice handle");
+      const vData = dv.getUint32(bh.payloadPtr + vecDataOff, true) >>> 0;
+      const vLen = dv.getUint32(bh.payloadPtr + vecLenOff, true) >>> 0;
+      if (vData === 0 || bh.sliceOffset + bh.sliceLen > vLen) {
+        throwTrap("T008", "use of invalidated Slice handle");
+      }
+      return {
+        dataPtr: bh.sliceOffset > 0 ? (vData + bh.sliceOffset * elemSize) >>> 0 : vData,
+        len: bh.sliceLen,
+      };
+    }
+    if (bh.kind === "vec" && bh.layoutId === vecHc.layoutId && classCompat(bh.classId, vecHc.classId)) {
+      if (!isHandleValid(bh)) throwTrap("T008", "use of moved or disposed Vec handle");
+      const dataPtr = dv.getUint32(bh.payloadPtr + vecDataOff, true) >>> 0;
+      if (dataPtr === 0) throwTrap("T008", "use of moved or disposed Vec handle");
+      return { dataPtr, len: dv.getUint32(bh.payloadPtr + vecLenOff, true) >>> 0 };
+    }
+    throwTrap("T003", "Slice/Vec element type mismatch");
+  };
+
+  const resolveBorrowedSliceOrVec = (
+    jsArg: unknown,
+    slHc: WasmHandleClassSchema,
+    vecHc: WasmHandleClassSchema,
+    elemSize: number,
+    vecDataOff: number,
+    vecLenOff: number,
+    dv: DataView,
+  ): { readonly bh: WasmHandleState; readonly dataPtr: number; readonly len: number } => {
+    const bh = unwrapHandle(jsArg);
+    if (!bh) throwTrap("T003", "expected Slice or Vec handle");
+    if (bh.ctx !== ctx) throwTrap("T008", "native handle belongs to a different instance");
+    return {
+      bh,
+      ...resolveSliceOrVecState(bh, slHc, vecHc, elemSize, vecDataOff, vecLenOff, dv),
+    };
+  };
+
+  const checkBorrowPairAliasing = (
+    aMut: boolean,
+    aRoot: WasmHandleState | undefined,
+    aSlice: boolean,
+    aContPtr: number,
+    aContBytes: number,
+    aSlicePtr: number,
+    aSliceBytes: number,
+    bMut: boolean,
+    bRoot: WasmHandleState | undefined,
+    bSlice: boolean,
+    bContPtr: number,
+    bContBytes: number,
+    bSlicePtr: number,
+    bSliceBytes: number,
+  ): void => {
+    if ((!aMut && !bMut) || aRoot !== bRoot) return;
+    if (aSlice && bSlice) {
+      if (rangesOverlap(aSlicePtr, aSliceBytes, bSlicePtr, bSliceBytes)) {
+        throwTrap("T013", "overlapping slice arguments");
+      }
+    } else if (rangesOverlap(aContPtr, aContBytes, bContPtr, bContBytes)) {
+      throwTrap("T008", "exclusive mutable borrow aliasing violation");
+    }
+  };
+
   const triad_check_slice_overlap = function (
     a?: unknown,
     b?: unknown,
@@ -676,37 +750,16 @@ function buildWasmInstanceRuntime(
     if (dParams.length === 1 && dParams[0]!.kind === "sliceBorrow") {
       const pm = dParams[0]!;
       return (jsArg?: unknown): unknown => {
-        const bh = unwrapHandle(jsArg);
-        if (!bh) throwTrap("T003", "expected Slice or Vec handle");
-        if (bh.ctx !== ctx) throwTrap("T008", "native handle belongs to a different instance");
         if (memory.buffer !== cachedBuf) refreshViews();
-        let dataPtr: number;
-        let len: number;
-        if (
-          bh.kind === "slice" &&
-          bh.layoutId === pm.slHc.layoutId &&
-          classCompat(bh.classId, pm.slHc.classId)
-        ) {
-          if (!isHandleValid(bh)) throwTrap("T008", "use of invalidated Slice handle");
-          const vData = cachedDv.getUint32(bh.payloadPtr + pm.vecDataOff, true) >>> 0;
-          const vLen = cachedDv.getUint32(bh.payloadPtr + pm.vecLenOff, true) >>> 0;
-          if (vData === 0 || bh.sliceOffset + bh.sliceLen > vLen) {
-            throwTrap("T008", "use of invalidated Slice handle");
-          }
-          dataPtr = bh.sliceOffset > 0 ? (vData + bh.sliceOffset * pm.elemSize) >>> 0 : vData;
-          len = bh.sliceLen;
-        } else if (
-          bh.kind === "vec" &&
-          bh.layoutId === pm.vecHc.layoutId &&
-          classCompat(bh.classId, pm.vecHc.classId)
-        ) {
-          if (!isHandleValid(bh)) throwTrap("T008", "use of moved or disposed Vec handle");
-          dataPtr = cachedDv.getUint32(bh.payloadPtr + pm.vecDataOff, true) >>> 0;
-          if (dataPtr === 0) throwTrap("T008", "use of moved or disposed Vec handle");
-          len = cachedDv.getUint32(bh.payloadPtr + pm.vecLenOff, true) >>> 0;
-        } else {
-          throwTrap("T003", "Slice/Vec element type mismatch");
-        }
+        const { dataPtr, len } = resolveBorrowedSliceOrVec(
+          jsArg,
+          pm.slHc,
+          pm.vecHc,
+          pm.elemSize,
+          pm.vecDataOff,
+          pm.vecLenOff,
+          cachedDv,
+        );
         return finishDirect(directThunk(dataPtr, len));
       };
     }
@@ -735,36 +788,15 @@ function buildWasmInstanceRuntime(
           if (pm.kind === "scalar") {
             wasmArgs[wi++] = pm.validate(jsArg);
           } else if (pm.kind === "sliceBorrow") {
-            const bh = unwrapHandle(jsArg);
-            if (!bh) throwTrap("T003", "expected Slice or Vec handle");
-            if (bh.ctx !== ctx) throwTrap("T008", "native handle belongs to a different instance");
-            let dataPtr: number;
-            let len: number;
-            if (
-              bh.kind === "slice" &&
-              bh.layoutId === pm.slHc.layoutId &&
-              classCompat(bh.classId, pm.slHc.classId)
-            ) {
-              if (!isHandleValid(bh)) throwTrap("T008", "use of invalidated Slice handle");
-              const vData = cachedDv.getUint32(bh.payloadPtr + pm.vecDataOff, true) >>> 0;
-              const vLen = cachedDv.getUint32(bh.payloadPtr + pm.vecLenOff, true) >>> 0;
-              if (vData === 0 || bh.sliceOffset + bh.sliceLen > vLen) {
-                throwTrap("T008", "use of invalidated Slice handle");
-              }
-              dataPtr = bh.sliceOffset > 0 ? (vData + bh.sliceOffset * pm.elemSize) >>> 0 : vData;
-              len = bh.sliceLen;
-            } else if (
-              bh.kind === "vec" &&
-              bh.layoutId === pm.vecHc.layoutId &&
-              classCompat(bh.classId, pm.vecHc.classId)
-            ) {
-              if (!isHandleValid(bh)) throwTrap("T008", "use of moved or disposed Vec handle");
-              dataPtr = cachedDv.getUint32(bh.payloadPtr + pm.vecDataOff, true) >>> 0;
-              if (dataPtr === 0) throwTrap("T008", "use of moved or disposed Vec handle");
-              len = cachedDv.getUint32(bh.payloadPtr + pm.vecLenOff, true) >>> 0;
-            } else {
-              throwTrap("T003", "Slice/Vec element type mismatch");
-            }
+            const { bh, dataPtr, len } = resolveBorrowedSliceOrVec(
+              jsArg,
+              pm.slHc,
+              pm.vecHc,
+              pm.elemSize,
+              pm.vecDataOff,
+              pm.vecLenOff,
+              cachedDv,
+            );
             wasmArgs[wi++] = dataPtr;
             wasmArgs[wi++] = len;
             if (needsAliasCheck) {
@@ -814,21 +846,23 @@ function buildWasmInstanceRuntime(
 
         if (needsAliasCheck) {
           for (let a = 0; a < bi; a++) {
-            const aMut = bIsMut[a]!;
-            const aRoot = bRoots[a]!;
-            const aSlice = bIsSlice[a]!;
             for (let b = a + 1; b < bi; b++) {
-              if (!aMut && !bIsMut[b]!) continue;
-              if (aRoot !== bRoots[b]!) continue;
-              if (aSlice && bIsSlice[b]!) {
-                if (rangesOverlap(bSlicePtr[a]!, bSliceBytes[a]!, bSlicePtr[b]!, bSliceBytes[b]!)) {
-                  throwTrap("T013", "overlapping slice arguments");
-                }
-              } else if (
-                rangesOverlap(bContainerPtr[a]!, bContainerBytes[a]!, bContainerPtr[b]!, bContainerBytes[b]!)
-              ) {
-                throwTrap("T008", "exclusive mutable borrow aliasing violation");
-              }
+              checkBorrowPairAliasing(
+                bIsMut[a]!,
+                bRoots[a],
+                bIsSlice[a]!,
+                bContainerPtr[a]!,
+                bContainerBytes[a]!,
+                bSlicePtr[a]!,
+                bSliceBytes[a]!,
+                bIsMut[b]!,
+                bRoots[b],
+                bIsSlice[b]!,
+                bContainerPtr[b]!,
+                bContainerBytes[b]!,
+                bSlicePtr[b]!,
+                bSliceBytes[b]!,
+              );
             }
           }
         }
@@ -942,29 +976,15 @@ function buildWasmInstanceRuntime(
         const pm = paramMeta[i]!;
         const jsArg = i < jsArgs.length ? jsArgs[i] : undefined;
         if (pm.kind === "sliceBorrow") {
-          const bh = unwrapHandle(jsArg);
-          if (!bh) throwTrap("T003", "expected Slice or Vec handle");
-          if (bh.ctx !== ctx) throwTrap("T008", "native handle belongs to a different instance");
-          if (
-            bh.kind === "slice" &&
-            bh.layoutId === pm.slHc.layoutId &&
-            classCompat(bh.classId, pm.slHc.classId)
-          ) {
-            if (!resolveSlice(bh, pm.vecHc.layoutId, pm.elemSize)) {
-              throwTrap("T008", "use of invalidated Slice handle");
-            }
-          } else if (
-            bh.kind === "vec" &&
-            bh.layoutId === pm.vecHc.layoutId &&
-            classCompat(bh.classId, pm.vecHc.classId)
-          ) {
-            if (!isHandleValid(bh) || !hasLiveBacking(bh)) {
-              throwTrap("T008", "use of moved or disposed Vec handle");
-            }
-          } else {
-            throwTrap("T003", "Slice/Vec element type mismatch");
-          }
-          borrowHandles[i] = bh;
+          borrowHandles[i] = resolveBorrowedSliceOrVec(
+            jsArg,
+            pm.slHc,
+            pm.vecHc,
+            pm.elemSize,
+            pm.vecDataOff,
+            pm.vecLenOff,
+            getDv(),
+          ).bh;
         } else if (pm.kind === "ptrBorrow") {
           const bh = unwrapHandle(jsArg);
           if (!bh) throwTrap("T003", "expected native handle");
@@ -1001,21 +1021,15 @@ function buildWasmInstanceRuntime(
         const bh = borrowHandles[i];
         if (!bh) continue;
         if (pm.kind === "sliceBorrow") {
-          let sl: { readonly dataPtr: number; readonly len: number };
-          if (bh.kind === "slice") {
-            const r = resolveSlice(bh, pm.vecHc.layoutId, pm.elemSize);
-            if (!r) throwTrap("T008", "use of invalidated Slice handle");
-            sl = r;
-          } else {
-            if (!isHandleValid(bh) || !hasLiveBacking(bh)) {
-              throwTrap("T008", "use of moved or disposed Vec handle");
-            }
-            const dv = getDv();
-            sl = {
-              dataPtr: dv.getUint32(bh.payloadPtr + pm.vecDataOff, true) >>> 0,
-              len: dv.getUint32(bh.payloadPtr + pm.vecLenOff, true) >>> 0,
-            };
-          }
+          const sl = resolveSliceOrVecState(
+            bh,
+            pm.slHc,
+            pm.vecHc,
+            pm.elemSize,
+            pm.vecDataOff,
+            pm.vecLenOff,
+            getDv(),
+          );
           resolvedSlices[i] = sl;
           borrows.push({
             root: bh.root,
@@ -1051,17 +1065,22 @@ function buildWasmInstanceRuntime(
         }
         for (let bj = bi + 1; bj < borrows.length; bj++) {
           const b = borrows[bj]!;
-          if (!a.isMut && !b.isMut) continue;
-          if (a.root !== b.root) continue;
-          if (a.isSlice && b.isSlice) {
-            if (rangesOverlap(a.slicePtr, a.sliceBytes, b.slicePtr, b.sliceBytes)) {
-              throwTrap("T013", "overlapping slice arguments");
-            }
-          } else if (
-            rangesOverlap(a.containerPtr, a.containerBytes, b.containerPtr, b.containerBytes)
-          ) {
-            throwTrap("T008", "exclusive mutable borrow aliasing violation");
-          }
+          checkBorrowPairAliasing(
+            a.isMut,
+            a.root,
+            a.isSlice,
+            a.containerPtr,
+            a.containerBytes,
+            a.slicePtr,
+            a.sliceBytes,
+            b.isMut,
+            b.root,
+            b.isSlice,
+            b.containerPtr,
+            b.containerBytes,
+            b.slicePtr,
+            b.sliceBytes,
+          );
         }
       }
 
@@ -1233,14 +1252,12 @@ function buildWasmInstanceRuntime(
   defineHookSym(DISPOSE_IF_OWNED_SYMBOL, transferHooks.disposeIfOwnedFn);
 
   const userFnNames = new Set(schema.fns.map((fn) => fn.name));
-  if (!userFnNames.has("triad_live_allocs")) {
-    defineExportFn("triad_live_allocs", liveAllocsFn);
-  }
-  if (!userFnNames.has("triad_live_managed_handles")) {
-    defineExportFn("triad_live_managed_handles", liveManagedHandlesFn);
-  }
-  if (!userFnNames.has("triad_check_slice_overlap")) {
-    defineExportFn("triad_check_slice_overlap", triad_check_slice_overlap);
+  for (const [name, fn] of [
+    ["triad_live_allocs", liveAllocsFn],
+    ["triad_live_managed_handles", liveManagedHandlesFn],
+    ["triad_check_slice_overlap", triad_check_slice_overlap],
+  ] as const) {
+    if (!userFnNames.has(name)) defineExportFn(name, fn);
   }
   for (const fn of schema.fns) {
     defineExportFn(fn.name, makeExportedFn(fn));

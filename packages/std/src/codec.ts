@@ -29,7 +29,7 @@ const rotr32 = (x: number, n: number): number => (x >>> n) | (x << (32 - n));
 const rotl32 = (x: number, n: number): number => (x << n) | (x >>> (32 - n));
 
 /** Pure-TS FIPS 180-4 SHA-256 digest (used by `FakeHash`). */
-export function sha256Bytes(input: Uint8Array): Uint8Array<ArrayBuffer> {
+function sha256Bytes(input: Uint8Array): Uint8Array<ArrayBuffer> {
   const len = input.byteLength;
   const paddedLen = Math.ceil((len + 9) / 64) * 64;
   const buf = new Uint8Array(paddedLen);
@@ -109,7 +109,7 @@ const MD5_K = Uint32Array.from({ length: 64 }, (_, i) =>
 );
 
 /** Pure-TS RFC 1321 MD5 digest (used by `FakeHash`). */
-export function md5Bytes(input: Uint8Array): Uint8Array<ArrayBuffer> {
+function md5Bytes(input: Uint8Array): Uint8Array<ArrayBuffer> {
   const len = input.byteLength;
   const paddedLen = Math.ceil((len + 9) / 64) * 64;
   const buf = new Uint8Array(paddedLen);

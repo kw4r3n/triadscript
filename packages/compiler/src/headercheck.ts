@@ -518,78 +518,48 @@ export function runHeaderCheck(
       headerInfoBySpec.set(spec, { ok: false, header: merged.header, cflags: [] });
       return undefined;
     }
-    let specCflags: string[] = [];
+    const specCflags: string[] = [];
+    const anchor0 = merged.anchors[0];
+    const failSpec = (message: string, extra?: Record<string, unknown>): undefined => {
+      if (anchor0) {
+        out.push(
+          e2009(anchor0.sf, anchor0.file, anchor0.node, message, {
+            pkg: merged.pkg,
+            header: merged.header,
+            ...extra,
+          }),
+        );
+      }
+      headerInfoBySpec.set(spec, { ok: false, header: merged.header, cflags: [] });
+      return undefined;
+    };
+    const appendPkgCflags = (pkgName: string): boolean => {
+      const pkgInfo = queryPkgCflags(pkgName);
+      if (!pkgInfo.exists) {
+        failSpec(`pkg-config does not know the package '${pkgName}'`, { pkg: pkgName });
+        return false;
+      }
+      specCflags.push(...pkgInfo.cflags);
+      return true;
+    };
+
     if (merged.kind === "local") {
-      const anchor0 = merged.anchors[0];
       if (!merged.localDir || !merged.localHeaderPath || !existsSync(merged.localHeaderPath)) {
-        if (anchor0) {
-          out.push(
-            e2009(
-              anchor0.sf,
-              anchor0.file,
-              anchor0.node,
-              `Local C header '${merged.header}' not found at '${merged.localHeaderPath ?? merged.header}'`,
-              { pkg: merged.pkg, header: merged.header },
-            ),
-          );
-        }
-        headerInfoBySpec.set(spec, { ok: false, header: merged.header, cflags: [] });
-        return undefined;
+        return failSpec(
+          `Local C header '${merged.header}' not found at '${merged.localHeaderPath ?? merged.header}'`,
+        );
       }
       if (merged.localSourcePath && !existsSync(merged.localSourcePath)) {
-        if (anchor0) {
-          out.push(
-            e2009(
-              anchor0.sf,
-              anchor0.file,
-              anchor0.node,
-              `Local C source '${merged.localSourcePath}' not found`,
-              { pkg: merged.pkg, header: merged.header, source: merged.localSourcePath },
-            ),
-          );
-        }
-        headerInfoBySpec.set(spec, { ok: false, header: merged.header, cflags: [] });
-        return undefined;
+        return failSpec(`Local C source '${merged.localSourcePath}' not found`, {
+          source: merged.localSourcePath,
+        });
       }
       specCflags.push("-I", merged.localDir);
       for (const depPkg of merged.extraPkgs) {
-        const depInfo = queryPkgCflags(depPkg);
-        if (!depInfo.exists) {
-          if (anchor0) {
-            out.push(
-              e2009(
-                anchor0.sf,
-                anchor0.file,
-                anchor0.node,
-                `pkg-config does not know the package '${depPkg}'`,
-                { pkg: depPkg, header: merged.header },
-              ),
-            );
-          }
-          headerInfoBySpec.set(spec, { ok: false, header: merged.header, cflags: [] });
-          return undefined;
-        }
-        specCflags.push(...depInfo.cflags);
+        if (!appendPkgCflags(depPkg)) return undefined;
       }
-    } else {
-      const pkgInfo = queryPkgCflags(merged.pkg);
-      if (!pkgInfo.exists) {
-        const anchor0 = merged.anchors[0];
-        if (anchor0) {
-          out.push(
-            e2009(
-              anchor0.sf,
-              anchor0.file,
-              anchor0.node,
-              `pkg-config does not know the package '${merged.pkg}'`,
-              { pkg: merged.pkg, header: merged.header },
-            ),
-          );
-        }
-        headerInfoBySpec.set(spec, { ok: false, header: merged.header, cflags: [] });
-        return undefined;
-      }
-      specCflags = [...pkgInfo.cflags];
+    } else if (!appendPkgCflags(merged.pkg)) {
+      return undefined;
     }
     const sharedKey = `${merged.header}\0${specCflags.join("\0")}`;
     const entry: ValidSpecEntry = {
