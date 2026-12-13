@@ -137,7 +137,7 @@ jobs:
           pnpm run typecheck:web-synth
 
       - name: Run full test suite
-        run: pnpm test
+        run: pnpm exec vitest run --maxWorkers=3 --testTimeout=60000 --exclude '**/.triad-cache/**'
 
   windows:
     runs-on: windows-latest

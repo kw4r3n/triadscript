@@ -1797,8 +1797,8 @@ export function useStd(caps: NodeStdCaps, js: Js): Promise<Result<ProcOutput, Io
     const dir = mkdtempSync(join(tmpdir(), "triad-std-utf16-"));
     const prevWalkEnv = process.env.TRIAD_STD_NATIVE_WALK;
     try {
-      const astralName = "\u{10000}.txt";
-      const bmpName = "\uFF00.txt";
+      const astralName = "\u{1F600}.txt";
+      const bmpName = "\uFF10.txt";
       writeFileSync(join(dir, astralName), "a");
       writeFileSync(join(dir, bmpName), "b");
 
