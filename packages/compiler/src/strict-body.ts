@@ -75,7 +75,7 @@ import {
   type StrictField,
   type StrictType,
 } from "./strict-types.ts";
-import { NodeFlags, SyntaxKind, type Node, type ts } from "./ts-host.ts";
+import { NodeFlags, SignatureKind, SyntaxKind, TypeFlags, type Node, type ts } from "./ts-host.ts";
 
 function checkNumericLit(
   env: BodyCheckEnv,
@@ -1706,7 +1706,22 @@ export function checkFnBody(
     env.inferredRet.k !== "error" &&
     !fnDecl.body.statements.some((s) => stmtAlwaysTerminates(env, s))
   ) {
-    recordInferredReturn(env, VOID_T, fnDecl.name ?? fnDecl);
+    const tsFnSym = fnDecl.name ? env.ctx.host.getSymbolAtLocation(fnDecl.name) : undefined;
+    const tsFnTy = tsFnSym ? env.ctx.host.getDeclaredSymbolType(tsFnSym) : undefined;
+    const tsCallSig = tsFnTy
+      ? env.ctx.host.checker.getSignaturesOfType(tsFnTy, SignatureKind.Call)[0]
+      : undefined;
+    const tsRetTy = tsCallSig ? env.ctx.host.checker.getReturnTypeOfSignature(tsCallSig) : undefined;
+    const mayFallthrough =
+      !tsRetTy ||
+      env.ctx.host.isErrorType(tsRetTy) ||
+      env.ctx.ta.typeIncludesUndefined(tsRetTy) ||
+      (tsRetTy.flags & TypeFlags.Void) !== 0 ||
+      (tsRetTy.isUnionType() &&
+        env.ctx.host.getTypesOf(tsRetTy).some((m) => (m.flags & TypeFlags.Void) !== 0));
+    if (mayFallthrough) {
+      recordInferredReturn(env, VOID_T, fnDecl.name ?? fnDecl);
+    }
   }
   const finalRet = sig.explicitRet ? env.expectedRet : env.inferredRet ?? VOID_T;
   const concreteParams = sig.params.map((p) => ({

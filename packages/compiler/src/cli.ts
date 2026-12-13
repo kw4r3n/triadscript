@@ -12,6 +12,7 @@ import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { NativeBuildError, safeRealpath } from "./build-cache.ts";
 import {
+  isTriadTsFile,
   validateBuildTargetCombo,
   type BuildBackend,
   type BuildMode,
@@ -26,7 +27,7 @@ import {
   runInitCommand,
   startPreviewServer,
 } from "./cli-init-preview.ts";
-import { computeRunCacheKey, isTriadTsFile, runAppCommand } from "./cli-run.ts";
+import { computeRunCacheKey, runAppCommand } from "./cli-run.ts";
 import { dedupeDiagnostics, diagnosticKey, type Diagnostic } from "./diagnostics.ts";
 import type { MutateSkippedTarget } from "./mutate.ts";
 import type { TestBackend } from "./test-runner.ts";
@@ -211,7 +212,7 @@ function collectDirTsFiles(dirPath: string, out: string[]): void {
   }
 }
 
-export function expandTargetFiles(rawTargets: readonly string[], allowDirs: boolean): string[] {
+function expandTargetFiles(rawTargets: readonly string[], allowDirs: boolean): string[] {
   const expanded: string[] = [];
   const seen = new Set<string>();
   const pushUnique = (filePath: string): void => {

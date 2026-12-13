@@ -146,6 +146,15 @@ export function checkIrLoop(
         initTerm = v;
       }
     }
+  } else if (isFor && (!s.init || s.init.length === 0) && s.step && s.step.length === 1) {
+    const st0 = s.step[0]!;
+    if (st0.k === "assign") {
+      const v = st.env.get(`val:s${st0.slot}`);
+      if (intBoundOf(st0.ty) && v !== undefined && !st.inexact.has(`val:s${st0.slot}`) && !st.havoced.has(`val:s${st0.slot}`)) {
+        initSlot = st0.slot;
+        initTerm = v;
+      }
+    }
   }
 
   for (let ii = 0; ii < invs.length; ii++) {
@@ -176,7 +185,16 @@ export function checkIrLoop(
       initSlot,
       initTerm,
       modPaths,
-      (boundExpr) => h.withSuppressedObligations(() => h.checkExpr(boundExpr, `${p}.c.r`, cloneState(st))),
+      (boundExpr) => {
+        const subSt = cloneState(st);
+        const baseLen = subSt.assumptions.length;
+        const prevSuppressed = h.suppressedObligationCount;
+        const val = h.withSuppressedObligations(() => h.checkExpr(boundExpr, `${p}.c.r`, subSt));
+        if (!subSt.terminated && h.suppressedObligationCount === prevSuppressed) {
+          for (let i = baseLen; i < subSt.assumptions.length; i++) st.assumptions.push(subSt.assumptions[i]!);
+        }
+        return val;
+      },
     );
     autoTemplates = synth.templates;
     keepCounterExact =
@@ -337,6 +355,8 @@ export function checkIrLoop(
       return bx;
     });
     applyJoinedLoopExits(exits);
+  } else if (isDo && backEdges.length === 0 && breaks.length === 0) {
+    st.terminated = true;
   } else if (breaks.length > 0 || isDo) {
     h.havocModPaths(modPaths, st);
     if (!isDo && !exitFalseSt.terminated) {
@@ -362,7 +382,12 @@ export function checkIrLoop(
         if (!res.val.exact) st.pathExact = false;
         if (res.val.havoced) st.pathHavoced = true;
       }
-      const dc = h.withSuppressedObligations(() => h.checkExpr(s.cond, `${p}.c`, cloneState(st)));
+      const condSt = cloneState(st);
+      const condBaseLen = condSt.assumptions.length;
+      const dc = h.withSuppressedObligations(() => h.checkExpr(s.cond, `${p}.c`, condSt));
+      if (!condSt.terminated) {
+        for (let i = condBaseLen; i < condSt.assumptions.length; i++) st.assumptions.push(condSt.assumptions[i]!);
+      }
       st.assumptions.push(`(not ${dc.smt})`);
       if (!dc.exact) st.pathExact = false;
       if (dc.havoced) st.pathHavoced = true;

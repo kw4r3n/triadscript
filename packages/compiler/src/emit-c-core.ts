@@ -36,6 +36,7 @@ import {
   formatNumLit,
   isAddressablePlace,
   isAllBitsZeroIrExpr,
+  isPureLoopCondExpr,
   isPureSmallLeafFn,
   isVoidOrNever,
   registerModuleTypes,
@@ -999,6 +1000,10 @@ class FnEmitter implements FnExprEmitHost {
             out.push(`${innerIndent}  bool ${firstVar} = true;`);
             out.push(`${innerIndent}  for (;;) {`);
             this.emitMutStep(out, innerIndent + "    ");
+            const canSkipSecondInv =
+              (s.invariants?.length ?? 0) > 0 &&
+              (!s.condPre || s.condPre.length === 0) &&
+              isPureLoopCondExpr(s.cond);
             out.push(`${innerIndent}    if (!${firstVar}) {`);
             this.emitInvariants(s.invariants, out, innerIndent + "      ");
             if (s.condPre && s.condPre.length > 0) {
@@ -1011,8 +1016,15 @@ class FnEmitter implements FnExprEmitHost {
               : this.emitExpr(s.cond, out, innerIndent + "      ");
             if (s.cond.ty.k !== "never") out.push(`${innerIndent}      if (!(${c})) break;`);
             out.push(`${innerIndent}    }`);
-            out.push(`${innerIndent}    ${firstVar} = false;`);
-            this.emitInvariants(s.invariants, out, innerIndent + "    ");
+            if (canSkipSecondInv) {
+              out.push(`${innerIndent}    else {`);
+              out.push(`${innerIndent}      ${firstVar} = false;`);
+              this.emitInvariants(s.invariants, out, innerIndent + "      ");
+              out.push(`${innerIndent}    }`);
+            } else {
+              out.push(`${innerIndent}    ${firstVar} = false;`);
+              this.emitInvariants(s.invariants, out, innerIndent + "    ");
+            }
             this.emitStmts(s.body, out, innerIndent + "    ", {
               subsequentUnionRead: subUnionAfter,
             });

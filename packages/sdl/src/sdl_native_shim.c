@@ -28,6 +28,15 @@ typedef pthread_mutex_t TS_SdlMutex;
 #define ts_sdl_unlock(m) pthread_mutex_unlock((m))
 #endif
 
+#define TS_SDL_EVQ_CAP 128u
+
+typedef struct TS_SdlQueuedEv {
+  SDL_Event ev;
+  char *text;
+} TS_SdlQueuedEv;
+
+struct TS_SdlTexture;
+
 struct TS_SdlWindow {
   SDL_Window *window;
   SDL_Renderer *renderer;
@@ -37,17 +46,26 @@ struct TS_SdlWindow {
   uint32_t last_text_cap;
   SDL_Cursor *cursors[TS_SDL_CURSOR_COUNT];
   int32_t active_cursor;
+  struct TS_SdlTexture *textures_head;
+  struct TS_SdlWindow *next_win;
+  TS_SdlQueuedEv evq[TS_SDL_EVQ_CAP];
+  uint32_t ev_head;
+  uint32_t ev_len;
 };
 
 struct TS_SdlTexture {
   SDL_Texture *texture;
   int32_t width;
   int32_t height;
+  TS_SdlWindow *owner;
+  struct TS_SdlTexture *prev;
+  struct TS_SdlTexture *next;
 };
 
 static TS_SdlMutex g_sdl_mu = TS_SDL_MUTEX_INIT;
 static uint32_t g_video_refs = 0u;
 static SDL_AtomicInt g_wake_event_type = { 0 };
+static TS_SdlWindow *g_win_head = NULL;
 
 static const char *ts_getenv_cstr(const char *name, char *buf, size_t cap) {
 #if defined(_WIN32)
@@ -231,7 +249,8 @@ static bool store_event_text(TS_SdlWindow *win, const char *text) {
   return true;
 }
 
-static bool translate_event(TS_SdlWindow *win, const SDL_Event *ev, TS_SdlEventFlat *out) {
+static bool translate_event(
+    TS_SdlWindow *win, const SDL_Event *ev, const char *text_override, TS_SdlEventFlat *out) {
   memset(out, 0, sizeof(*out));
   if (!win || !ev) {
     return false;
@@ -263,18 +282,21 @@ static bool translate_event(TS_SdlWindow *win, const SDL_Event *ev, TS_SdlEventF
       out->mod = pack_sdl_mod(ev->key.mod);
       out->repeat_flag = ev->key.repeat ? 1u : 0u;
       return true;
-    case SDL_EVENT_TEXT_INPUT:
+    case SDL_EVENT_TEXT_INPUT: {
       if (ev->text.windowID != 0u && ev->text.windowID != win->window_id) return false;
-      if (!store_event_text(win, ev->text.text)) {
+      const char *txt = text_override != NULL ? text_override : ev->text.text;
+      if (!store_event_text(win, txt)) {
         out->text_len = 0u;
       } else {
         out->text_len = win->last_text_len;
       }
       out->kind = TS_SDL_EV_TEXT_INPUT;
       return true;
-    case SDL_EVENT_TEXT_EDITING:
+    }
+    case SDL_EVENT_TEXT_EDITING: {
       if (ev->edit.windowID != 0u && ev->edit.windowID != win->window_id) return false;
-      if (!store_event_text(win, ev->edit.text)) {
+      const char *txt = text_override != NULL ? text_override : ev->edit.text;
+      if (!store_event_text(win, txt)) {
         out->text_len = 0u;
       } else {
         out->text_len = win->last_text_len;
@@ -283,6 +305,7 @@ static bool translate_event(TS_SdlWindow *win, const SDL_Event *ev, TS_SdlEventF
       out->a = (int32_t)ev->edit.start;
       out->b = (int32_t)ev->edit.length;
       return true;
+    }
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP:
       if (ev->button.windowID != 0u && ev->button.windowID != win->window_id) return false;
@@ -425,13 +448,127 @@ TS_SdlOpenWindowRes ts_sdl_open_window(
   handle->window_id = SDL_GetWindowID(sdl_win);
   handle->active_cursor = TS_SDL_CURSOR_DEFAULT;
 
+  ts_sdl_lock(&g_sdl_mu);
+  handle->next_win = g_win_head;
+  g_win_head = handle;
+  ts_sdl_unlock(&g_sdl_mu);
+
   res.win = handle;
   res.code = TS_SDL_OK;
   return res;
 }
 
+static SDL_WindowID event_window_id(const SDL_Event *ev) {
+  switch (ev->type) {
+    case SDL_EVENT_KEY_DOWN:
+    case SDL_EVENT_KEY_UP: return ev->key.windowID;
+    case SDL_EVENT_TEXT_INPUT: return ev->text.windowID;
+    case SDL_EVENT_TEXT_EDITING: return ev->edit.windowID;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    case SDL_EVENT_MOUSE_BUTTON_UP: return ev->button.windowID;
+    case SDL_EVENT_MOUSE_MOTION: return ev->motion.windowID;
+    case SDL_EVENT_MOUSE_WHEEL: return ev->wheel.windowID;
+    case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+    case SDL_EVENT_WINDOW_MOUSE_ENTER:
+    case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+    case SDL_EVENT_WINDOW_RESIZED:
+    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+    case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
+    case SDL_EVENT_WINDOW_FOCUS_GAINED:
+    case SDL_EVENT_WINDOW_FOCUS_LOST:
+    case SDL_EVENT_WINDOW_EXPOSED:
+      return ev->window.windowID;
+    default:
+      return 0u;
+  }
+}
+
+static void win_evq_push(TS_SdlWindow *w, const SDL_Event *ev) {
+  uint32_t slot;
+  if (w->ev_len == TS_SDL_EVQ_CAP) {
+    slot = w->ev_head;
+    w->ev_head = (w->ev_head + 1u) % TS_SDL_EVQ_CAP;
+  } else {
+    slot = (w->ev_head + w->ev_len) % TS_SDL_EVQ_CAP;
+    w->ev_len++;
+  }
+  free(w->evq[slot].text);
+  w->evq[slot].text = NULL;
+  w->evq[slot].ev = *ev;
+  if (ev->type == SDL_EVENT_TEXT_INPUT || ev->type == SDL_EVENT_TEXT_EDITING) {
+    const char *src = (ev->type == SDL_EVENT_TEXT_INPUT) ? ev->text.text : ev->edit.text;
+    if (ev->type == SDL_EVENT_TEXT_INPUT) w->evq[slot].ev.text.text = NULL;
+    else w->evq[slot].ev.edit.text = NULL;
+    if (src != NULL) {
+      size_t n = strlen(src);
+      char *cp = (char *)malloc(n + 1u);
+      if (cp) {
+        memcpy(cp, src, n + 1u);
+        w->evq[slot].text = cp;
+      }
+    }
+  }
+}
+
+static void route_other_window_event(TS_SdlWindow *cur, const SDL_Event *ev) {
+  SDL_WindowID wid = event_window_id(ev);
+  if (wid == 0u || wid == cur->window_id) return;
+  ts_sdl_lock(&g_sdl_mu);
+  for (TS_SdlWindow *w = g_win_head; w != NULL; w = w->next_win) {
+    if (w != cur && w->window_id == wid) {
+      win_evq_push(w, ev);
+      break;
+    }
+  }
+  ts_sdl_unlock(&g_sdl_mu);
+}
+
+static bool pop_queued_event(TS_SdlWindow *win, TS_SdlEventFlat *out) {
+  while (win->ev_len > 0u) {
+    uint32_t slot = win->ev_head;
+    win->ev_head = (win->ev_head + 1u) % TS_SDL_EVQ_CAP;
+    win->ev_len--;
+    SDL_Event ev = win->evq[slot].ev;
+    char *txt = win->evq[slot].text;
+    win->evq[slot].text = NULL;
+    bool ok = translate_event(win, &ev, txt, out);
+    free(txt);
+    if (ok) return true;
+  }
+  return false;
+}
+
 void ts_sdl_close_window(TS_SdlWindow *win) {
   if (!win) return;
+  ts_sdl_lock(&g_sdl_mu);
+  TS_SdlWindow **pp = &g_win_head;
+  while (*pp != NULL) {
+    if (*pp == win) {
+      *pp = win->next_win;
+      break;
+    }
+    pp = &(*pp)->next_win;
+  }
+  ts_sdl_unlock(&g_sdl_mu);
+
+  for (uint32_t i = 0u; i < TS_SDL_EVQ_CAP; i++) {
+    free(win->evq[i].text);
+    win->evq[i].text = NULL;
+  }
+  win->ev_head = 0u;
+  win->ev_len = 0u;
+
+  TS_SdlTexture *tex = win->textures_head;
+  while (tex != NULL) {
+    TS_SdlTexture *next = tex->next;
+    tex->texture = NULL;
+    tex->owner = NULL;
+    tex->prev = NULL;
+    tex->next = NULL;
+    tex = next;
+  }
+  win->textures_head = NULL;
+
   for (int i = 0; i < TS_SDL_CURSOR_COUNT; i++) {
     if (win->cursors[i] != NULL) {
       SDL_DestroyCursor(win->cursors[i]);
@@ -460,11 +597,15 @@ TS_SdlEventFlat ts_sdl_poll_event(TS_SdlWindow *win) {
   if (!win) {
     return out;
   }
+  if (pop_queued_event(win, &out)) {
+    return out;
+  }
   SDL_Event ev;
   while (SDL_PollEvent(&ev)) {
-    if (translate_event(win, &ev, &out)) {
+    if (translate_event(win, &ev, NULL, &out)) {
       return out;
     }
+    route_other_window_event(win, &ev);
   }
   memset(&out, 0, sizeof(out));
   out.kind = TS_SDL_EV_NONE;
@@ -477,6 +618,9 @@ TS_SdlEventFlat ts_sdl_wait_event_timeout(TS_SdlWindow *win, int32_t timeout_ms)
   if (!win) {
     return out;
   }
+  if (pop_queued_event(win, &out)) {
+    return out;
+  }
 
   SDL_Event ev;
   if (timeout_ms == 0) {
@@ -485,9 +629,10 @@ TS_SdlEventFlat ts_sdl_wait_event_timeout(TS_SdlWindow *win, int32_t timeout_ms)
 
   if (timeout_ms < 0) {
     while (SDL_WaitEvent(&ev)) {
-      if (translate_event(win, &ev, &out)) {
+      if (translate_event(win, &ev, NULL, &out)) {
         return out;
       }
+      route_other_window_event(win, &ev);
     }
     memset(&out, 0, sizeof(out));
     out.kind = TS_SDL_EV_NONE;
@@ -497,9 +642,10 @@ TS_SdlEventFlat ts_sdl_wait_event_timeout(TS_SdlWindow *win, int32_t timeout_ms)
   uint64_t deadline = SDL_GetTicks() + (uint64_t)timeout_ms;
   int32_t remaining = timeout_ms;
   while (SDL_WaitEventTimeout(&ev, remaining)) {
-    if (translate_event(win, &ev, &out)) {
+    if (translate_event(win, &ev, NULL, &out)) {
       return out;
     }
+    route_other_window_event(win, &ev);
     uint64_t now = SDL_GetTicks();
     if (now >= deadline) {
       break;
@@ -937,6 +1083,13 @@ TS_SdlCreateTextureRes ts_sdl_create_texture(
   handle->texture = sdl_tex;
   handle->width = width;
   handle->height = height;
+  handle->owner = win;
+  handle->prev = NULL;
+  handle->next = win->textures_head;
+  if (win->textures_head != NULL) {
+    win->textures_head->prev = handle;
+  }
+  win->textures_head = handle;
   res.tex = handle;
   res.code = TS_SDL_OK;
   return res;
@@ -944,6 +1097,19 @@ TS_SdlCreateTextureRes ts_sdl_create_texture(
 
 void ts_sdl_destroy_texture(TS_SdlTexture *tex) {
   if (!tex) return;
+  if (tex->owner != NULL) {
+    if (tex->prev != NULL) {
+      tex->prev->next = tex->next;
+    } else if (tex->owner->textures_head == tex) {
+      tex->owner->textures_head = tex->next;
+    }
+    if (tex->next != NULL) {
+      tex->next->prev = tex->prev;
+    }
+    tex->owner = NULL;
+    tex->prev = NULL;
+    tex->next = NULL;
+  }
   if (tex->texture != NULL) {
     SDL_DestroyTexture(tex->texture);
     tex->texture = NULL;
@@ -983,10 +1149,16 @@ int32_t ts_sdl_update_texture(
   if (!tex || !tex->texture || !pixels || w <= 0 || h <= 0 || pitch <= 0) {
     return TS_SDL_ERR_INVALID_ARG;
   }
-  if (x < 0 || y < 0 || x + w > tex->width || y + h > tex->height) {
+  if (x < 0 || y < 0 ||
+      (int64_t)x + (int64_t)w > (int64_t)tex->width ||
+      (int64_t)y + (int64_t)h > (int64_t)tex->height) {
     return TS_SDL_ERR_INVALID_ARG;
   }
-  uint64_t required_bytes = (uint64_t)pitch * (uint64_t)h;
+  uint64_t row_bytes = (uint64_t)w * 4ULL;
+  if ((uint64_t)pitch < row_bytes) {
+    return TS_SDL_ERR_INVALID_ARG;
+  }
+  uint64_t required_bytes = (uint64_t)(h - 1) * (uint64_t)pitch + row_bytes;
   if ((uint64_t)pixels_len < required_bytes) {
     return TS_SDL_ERR_INVALID_ARG;
   }
@@ -997,7 +1169,9 @@ int32_t ts_sdl_update_texture(
 }
 
 int32_t ts_sdl_set_render_target(TS_SdlWindow *win, TS_SdlTexture *tex) {
-  if (!win || !win->renderer || !tex || !tex->texture) return TS_SDL_ERR_INVALID_ARG;
+  if (!win || !win->renderer || !tex || !tex->texture || tex->owner != win) {
+    return TS_SDL_ERR_INVALID_ARG;
+  }
   return SDL_SetRenderTarget(win->renderer, tex->texture)
              ? TS_SDL_OK
              : TS_SDL_ERR_RENDERER;
@@ -1020,7 +1194,9 @@ int32_t ts_sdl_render_texture(
     float dw,
     float dh,
     bool use_src_rect) {
-  if (!win || !win->renderer || !tex || !tex->texture) return TS_SDL_ERR_INVALID_ARG;
+  if (!win || !win->renderer || !tex || !tex->texture || tex->owner != win) {
+    return TS_SDL_ERR_INVALID_ARG;
+  }
   SDL_FRect dst = { dx, dy, dw, dh };
   SDL_FRect src = { sx, sy, sw, sh };
   return SDL_RenderTexture(

@@ -83,6 +83,16 @@ const CORE_GENERIC_VALUE_TYPES = new Set([
   "Port",
 ]);
 
+const CORE_NON_GENERIC_LEAF_TYPES = new Set([
+  "Alloc",
+  "Arena",
+  "ArenaMark",
+  "Ffi",
+  "Js",
+  "Spawn",
+  "Test",
+]);
+
 export function isWrapperType(type: Type): boolean {
   return (
     type.isTypeParameter() ||
@@ -349,9 +359,17 @@ function createTypeAnalyzer(host: TsProjectHost) {
         return typeArgs.some((a) => a !== undefined && visit(a));
       }
       if (typeArgs.some((a) => a !== undefined && visit(a))) return true;
-    } else if (type.isClassOrInterface() && isPureDefaultLibrarySymbol(type.getSymbol())) {
-      // shortcut: built-in default-lib interfaces (including PropertyDescriptor) are not traversed member-by-member for external any.
-      return false;
+    } else if (type.isClassOrInterface()) {
+      const sym = type.getSymbol();
+      if (
+        isPureDefaultLibrarySymbol(sym) ||
+        (sym !== undefined &&
+          CORE_NON_GENERIC_LEAF_TYPES.has(sym.name) &&
+          sym.declarations.some((d) => isTriadCorePath(d.path)))
+      ) {
+        // shortcut: built-in default-lib and non-generic core leaf interfaces are not traversed member-by-member.
+        return false;
+      }
     }
     if (includeBase && getBaseTypesOf(type).some(visit)) return true;
     const isAnonPureFnLike =

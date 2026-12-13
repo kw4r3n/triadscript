@@ -328,7 +328,7 @@ export function echoHandle(h: Handle<Ev>): Handle<Ev> {
       const echoed = inst.echoHandle!(h1);
       expect(deepEq(h1, echoed)).toBe(true);
       expect(deepEq(h1, h2)).toBe(false);
-      expectTrapCode(() => ep.get(null as unknown as Handle<never>), "T003");
+      expectTrapCode(() => ep.get(null as unknown as Parameters<typeof ep.get>[0]), "T003");
     }
 
     // 3. ArenaBuf<f32> across JS <-> C boundary & T012 after reset

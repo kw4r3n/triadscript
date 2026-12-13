@@ -1,4 +1,4 @@
-import { Result, trap, type Capability, type Js } from "@kw4r3n/triad-core";
+import { Result, trap, type Capability } from "@kw4r3n/triad-core";
 import { errorToIoError, type IoError } from "@kw4r3n/triad-std";
 export { errorToIoError };
 

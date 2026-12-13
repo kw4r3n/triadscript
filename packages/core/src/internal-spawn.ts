@@ -221,10 +221,15 @@ export function createFakeSpawnImpl(): FakeSpawn {
     };
   };
 
+  let stopped = false;
+
   const spawnEntry = <S, R, Args extends readonly unknown[]>(
     runEntry: (child: Port<R, S>, unpackedArgs: Args) => Promise<void> | void,
     args: Args,
   ): Port<S, R> => {
+    if (stopped) {
+      trap("T008", "cannot spawn isolate on stopped Spawn host");
+    }
     // Pack all args in a single call so partial failure on arg[i] reclaims earlier packed rings/ports.
     const packedArgs = clonePlainOrPack(args) as unknown[];
     const { parent, child, parentSt, childSt } = makePair<S, R>();
@@ -282,6 +287,7 @@ export function createFakeSpawnImpl(): FakeSpawn {
   };
 
   const close = async (): Promise<void> => {
+    stopped = true;
     for (const p of allPorts) {
       p.closed = true;
       while (p.queue.size > 0) {

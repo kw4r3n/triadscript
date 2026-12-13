@@ -24,7 +24,7 @@ import {
   type ts,
 } from "./ts-host.ts";
 
-export function checkPortChannelType(
+function checkPortChannelType(
   ctx: StrictCheckContext,
   ty: Type | undefined,
   reportNode: Node,

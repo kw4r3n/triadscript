@@ -98,9 +98,20 @@ export interface CheckOptions {
   readonly tsconfigPath?: string;
 }
 
+function sortDiagnostics(diags: Diagnostic[]): void {
+  diags.sort(
+    (a, b) =>
+      a.file.localeCompare(b.file) ||
+      a.range.start.line - b.range.start.line ||
+      a.range.start.col - b.range.start.col ||
+      a.code.localeCompare(b.code),
+  );
+}
+
 export function checkLoadedSourceFileWithStrict(
   host: TsProjectHost,
   absFile: string,
+  opts?: { readonly skipHeaderCheck?: boolean },
 ): {
   readonly result: OverlayResult;
   readonly strict: StrictCheckResult;
@@ -1375,7 +1386,7 @@ export function checkLoadedSourceFileWithStrict(
   // C FFI ambient `*.c.d.ts` diagnostics (E7002/E4007) and real C header verification (E2009),
   // anchored directly to each offending `*.c.d.ts` declaration or `Ptr.sizeOf` call site.
   const referencedSpecs = new Set<string>(strict.importedCSpecs);
-  if (referencedSpecs.size > 0 || strict.ptrSizeOfs.length > 0) {
+  if (!opts?.skipHeaderCheck && (referencedSpecs.size > 0 || strict.ptrSizeOfs.length > 0)) {
     const cDecls = collectCDecls(host);
     if (cDecls.fileDiagnostics.length > 0) {
       out.push(...cDecls.fileDiagnostics);
@@ -1390,13 +1401,7 @@ export function checkLoadedSourceFileWithStrict(
   }
 
   const finalOut = dedupeDiagnostics(out);
-  finalOut.sort(
-    (a, b) =>
-      a.file.localeCompare(b.file) ||
-      a.range.start.line - b.range.start.line ||
-      a.range.start.col - b.range.start.col ||
-      a.code.localeCompare(b.code),
-  );
+  sortDiagnostics(finalOut);
 
   return {
     result: {
@@ -1446,20 +1451,68 @@ export function checkFilesWithStrict(
     const forAllCallsByFile = new Map<string, ReadonlyMap<ts.CallExpression, ForAllCallInfo>>();
     const allDiags: Diagnostic[] = [...opened.configDiagnostics];
     const checkedByCanon = new Map<string, ReturnType<typeof checkLoadedSourceFileWithStrict>>();
+    const batchHeaderCheck = absFiles.length > 1;
+    const hostSpecs = new Map<
+      TsProjectHost,
+      {
+        readonly specs: Set<string>;
+        readonly ptrSizeOfs: StrictCheckResult["ptrSizeOfs"][number][];
+        readonly entries: {
+          readonly result: OverlayResult;
+          readonly strict: StrictCheckResult;
+        }[];
+      }
+    >();
     for (const absFile of absFiles) {
       const host = opened.hostsByFile.get(absFile)!;
       const sf = host.getSourceFile(absFile);
       const canonKey = sf ? safeRealpath(sf.fileName) : safeRealpath(absFile);
       let checked = checkedByCanon.get(canonKey);
       if (!checked) {
-        checked = checkLoadedSourceFileWithStrict(host, absFile);
+        checked = checkLoadedSourceFileWithStrict(host, absFile, batchHeaderCheck ? { skipHeaderCheck: true } : undefined);
         checkedByCanon.set(canonKey, checked);
         allDiags.push(...checked.result.diagnostics);
+        if (batchHeaderCheck && (checked.strict.importedCSpecs.length > 0 || checked.strict.ptrSizeOfs.length > 0)) {
+          let grp = hostSpecs.get(host);
+          if (!grp) {
+            grp = { specs: new Set(), ptrSizeOfs: [], entries: [] };
+            hostSpecs.set(host, grp);
+          }
+          for (const s of checked.strict.importedCSpecs) grp.specs.add(s);
+          grp.ptrSizeOfs.push(...checked.strict.ptrSizeOfs);
+          grp.entries.push({ result: checked.result, strict: checked.strict });
+        }
       }
       results.push(checked.result);
       strictByFile.set(absFile, checked.strict);
       hostsByFile.set(absFile, host);
       forAllCallsByFile.set(absFile, checked.forAllCalls);
+    }
+    for (const [host, grp] of hostSpecs) {
+      const cDecls = collectCDecls(host);
+      const batchDiags: Diagnostic[] = [...cDecls.fileDiagnostics];
+      for (const spec of grp.specs) {
+        const merged = cDecls.specs.get(spec);
+        if (merged && merged.diagnostics.length > 0) batchDiags.push(...merged.diagnostics);
+      }
+      batchDiags.push(...runHeaderCheck(cDecls, grp.specs, grp.ptrSizeOfs));
+      if (batchDiags.length > 0) {
+        allDiags.push(...batchDiags);
+        for (const ent of grp.entries) {
+          const entSpecs = new Set(ent.strict.importedCSpecs);
+          const entDiags: Diagnostic[] = [...cDecls.fileDiagnostics];
+          for (const spec of entSpecs) {
+            const merged = cDecls.specs.get(spec);
+            if (merged && merged.diagnostics.length > 0) entDiags.push(...merged.diagnostics);
+          }
+          entDiags.push(...runHeaderCheck(cDecls, entSpecs, ent.strict.ptrSizeOfs));
+          if (entDiags.length > 0) {
+            const merged = dedupeDiagnostics([...ent.result.diagnostics, ...entDiags]);
+            sortDiagnostics(merged);
+            ent.result.diagnostics.splice(0, ent.result.diagnostics.length, ...merged);
+          }
+        }
+      }
     }
     return {
       diagnostics: dedupeDiagnostics(allDiags),

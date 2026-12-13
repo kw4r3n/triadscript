@@ -14,13 +14,9 @@ static void triad_publish_external_trap_ctx(const struct TriadCtx *ctx);
 __attribute__((unused))
 #endif
 static void triad_poll_external_trap_ctx(struct TriadCtx *ctx);
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((unused))
-#endif
-static void triad_sync_ext_trap_seq_ctx(struct TriadCtx *ctx);
+static void triad_poll_external_trap_ctx(struct TriadCtx *ctx);
 #define TRIAD_PUBLISH_EXTERNAL_TRAP(ctx_ptr) triad_publish_external_trap_ctx((ctx_ptr))
 #define TRIAD_POLL_EXTERNAL_TRAP(ctx_ptr) triad_poll_external_trap_ctx((ctx_ptr))
-#define TRIAD_SYNC_EXT_TRAP_SEQ(ctx_ptr) triad_sync_ext_trap_seq_ctx((ctx_ptr))
 /* @TRIAD_NATIVE_BODY@ */
 #if defined(TRIAD_NATIVE_HAS_ARGS) && TRIAD_NATIVE_HAS_ARGS
 #ifdef _WIN32
@@ -30,7 +26,6 @@ static void triad_sync_ext_trap_seq_ctx(struct TriadCtx *ctx);
 
 /* ---- Standalone External Trap Latch (first-trap-wins) ---- */
 static _Atomic uint32_t triad_ext_trap_state = 0u;
-static _Atomic uint64_t triad_ext_trap_seq = 0ULL;
 static int32_t triad_ext_trap_code = 0;
 static int32_t triad_ext_trap_line = 0;
 static int32_t triad_ext_trap_col = 0;
@@ -55,18 +50,12 @@ static void triad_publish_external_trap_ctx(const struct TriadCtx *ctx) {
     triad_ext_trap_col = ctx->trap_col;
     triad_copy_str_bounded(triad_ext_trap_file, sizeof(triad_ext_trap_file), ctx->trap_file);
     triad_copy_str_bounded(triad_ext_trap_msg, sizeof(triad_ext_trap_msg), ctx->trap_msg);
-    atomic_fetch_add_explicit(&triad_ext_trap_seq, 1ULL, memory_order_release);
     atomic_store_explicit(&triad_ext_trap_state, 2u, memory_order_release);
   }
 }
 
-static void triad_sync_ext_trap_seq_ctx(struct TriadCtx *ctx) {
-  if (!ctx) return;
-  ctx->ext_trap_seq = atomic_load_explicit(&triad_ext_trap_seq, memory_order_acquire);
-}
-
 static void triad_poll_external_trap_ctx(struct TriadCtx *ctx) {
-  if (!ctx || ctx->trap_code != 0) return;
+  if (!ctx || ctx->trap_code != 0 || ctx->unwinding > 0u) return;
   if (atomic_load_explicit(&triad_ext_trap_state, memory_order_acquire) == 2u) {
     triad_set_trap(
       ctx,

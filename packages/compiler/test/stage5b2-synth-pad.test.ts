@@ -370,14 +370,7 @@ describe("Stage 5B2-4: examples/synth-pad cross-platform Display+Audio reference
 
           await page.goto(`http://127.0.0.1:${port}/index.html`);
           const deadline = Date.now() + 10_000;
-          while (Date.now() < deadline) {
-            if (consoleInfos.some((line) => line.includes("synth-pad: rendered 4 frames"))) {
-              break;
-            }
-            await new Promise((r) => setTimeout(r, 25));
-          }
-
-          const bootState = await page.evaluate<{
+          let bootState: {
             coi: boolean;
             hasCanvas: boolean;
             width: number;
@@ -385,13 +378,23 @@ describe("Stage 5B2-4: examples/synth-pad cross-platform Display+Audio reference
             nonZeroRgbPixels: number;
             uniqueColors: number;
             allOpaque: boolean;
-          }>(`(() => {
-            ${INSPECT_CANVAS_FN}
-            return {
-              coi: Boolean(self.crossOriginIsolated),
-              ...inspectTriadCanvas(),
-            };
-          })()`);
+          } = { coi: false, hasCanvas: false, width: 0, height: 0, nonZeroRgbPixels: 0, uniqueColors: 0, allOpaque: false };
+          while (Date.now() < deadline) {
+            bootState = await page.evaluate<typeof bootState>(`(() => {
+              ${INSPECT_CANVAS_FN}
+              return {
+                coi: Boolean(self.crossOriginIsolated),
+                ...inspectTriadCanvas(),
+              };
+            })()`);
+            if (
+              consoleInfos.some((line) => line.includes("synth-pad: started")) &&
+              bootState.nonZeroRgbPixels > 5000
+            ) {
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 25));
+          }
 
           expect(bootState.coi).toBe(coi);
           expect(bootState.hasCanvas).toBe(true);
@@ -400,12 +403,13 @@ describe("Stage 5B2-4: examples/synth-pad cross-platform Display+Audio reference
           expect(bootState.nonZeroRgbPixels).toBeGreaterThan(5000);
           expect(bootState.uniqueColors).toBeGreaterThan(20);
           expect(bootState.allOpaque).toBe(true);
-          expect(consoleInfos.some((line) => line.includes("synth-pad: rendered 4 frames"))).toBe(true);
+          expect(consoleInfos.some((line) => line.includes("synth-pad: started"))).toBe(true);
 
           await page.evaluate(`(() => {
             window.dispatchEvent(new Event("pagehide"));
-            return new Promise((r) => setTimeout(r, 40));
+            return new Promise((r) => setTimeout(r, 150));
           })()`);
+          expect(consoleInfos.some((line) => line.includes("synth-pad: rendered "))).toBe(true);
           expect(pageErrors).toEqual([]);
           expect(consoleErrors).toEqual([]);
         } finally {

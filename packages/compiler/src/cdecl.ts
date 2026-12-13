@@ -55,7 +55,7 @@ export {
 export const C_IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 /** Safe relative local `.c` source path for `c:local:<header>:<source>`. */
-export function isValidLocalCSource(source: string): boolean {
+function isValidLocalCSource(source: string): boolean {
   return isValidCHeader(source) && source.toLowerCase().endsWith(".c");
 }
 

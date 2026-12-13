@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   BUNDLED_CORE_ENTRY,
@@ -11,7 +11,7 @@ import {
   lowerFileToIr,
   runTestFile,
 } from "../src/index.ts";
-import { NAPI_LINK_LIBS, NAPI_SHARED_FLAGS, REPO_ROOT, writeStrictConfig } from "./helpers.ts";
+import { REPO_ROOT, TEST_DEFAULT_CC, compileTestNodeAddon, writeStrictConfig } from "./helpers.ts";
 
 const C_LIB_HEADER_CLEAN = `#ifndef TRIAD3D_H
 #define TRIAD3D_H
@@ -89,26 +89,53 @@ describe("Stage 3D: RT Audio callback primitive rtAudioKernel<S>(render)", () =>
     libDir = mkdtempSync(join(tmpdir(), "triad-3d-clib-"));
     writeFileSync(join(libDir, "triad3d.h"), C_LIB_HEADER_CLEAN, "utf8");
     writeFileSync(join(libDir, "triad3d.c"), C_LIB_SRC_CLEAN, "utf8");
-    execFileSync(
-      process.env.CC || "cc",
-      ["-std=gnu11", "-O2", "-shared", "-fPIC", "-pthread", join(libDir, "triad3d.c"), "-o", join(libDir, "libtriad3d.so")],
-      { stdio: "pipe" },
-    );
-    writeFileSync(
-      join(libDir, "triad3d.pc"),
-      [
-        `prefix=${libDir}`,
-        "Name: triad3d",
-        "Description: TriadScript Stage 3D RT audio pthread test fixture",
-        "Version: 1.0.0",
-        `Cflags: -I${libDir}`,
-        `Libs: -L${libDir} -Wl,-rpath,${libDir} -ltriad3d -pthread`,
-        "",
-      ].join("\n"),
-      "utf8",
-    );
+    if (process.platform === "win32") {
+      execFileSync(
+        TEST_DEFAULT_CC,
+        ["-std=gnu11", "-O2", "-c", join(libDir, "triad3d.c"), "-o", join(libDir, "triad3d.o")],
+        { stdio: "pipe" },
+      );
+      try {
+        execFileSync("llvm-ar", ["rcs", join(libDir, "libtriad3d.a"), join(libDir, "triad3d.o")], { stdio: "pipe" });
+      } catch {
+        execFileSync("ar", ["rcs", join(libDir, "libtriad3d.a"), join(libDir, "triad3d.o")], { stdio: "pipe" });
+      }
+      const pcDir = libDir.replace(/\\/g, "/");
+      writeFileSync(
+        join(libDir, "triad3d.pc"),
+        [
+          `prefix=${pcDir}`,
+          "Name: triad3d",
+          "Description: TriadScript Stage 3D RT audio pthread test fixture",
+          "Version: 1.0.0",
+          `Cflags: -I${pcDir}`,
+          `Libs: -L${pcDir} -ltriad3d -pthread`,
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+    } else {
+      execFileSync(
+        TEST_DEFAULT_CC,
+        ["-std=gnu11", "-O2", "-shared", "-fPIC", "-pthread", join(libDir, "triad3d.c"), "-o", join(libDir, "libtriad3d.so")],
+        { stdio: "pipe" },
+      );
+      writeFileSync(
+        join(libDir, "triad3d.pc"),
+        [
+          `prefix=${libDir}`,
+          "Name: triad3d",
+          "Description: TriadScript Stage 3D RT audio pthread test fixture",
+          "Version: 1.0.0",
+          `Cflags: -I${libDir}`,
+          `Libs: -L${libDir} -Wl,-rpath,${libDir} -ltriad3d -pthread`,
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+    }
     prevPkgConfigPath = process.env.PKG_CONFIG_PATH;
-    process.env.PKG_CONFIG_PATH = prevPkgConfigPath ? `${libDir}:${prevPkgConfigPath}` : libDir;
+    process.env.PKG_CONFIG_PATH = prevPkgConfigPath ? `${libDir}${delimiter}${prevPkgConfigPath}` : libDir;
     clearHeaderCheckCache();
   });
 
@@ -632,7 +659,7 @@ export function badLegacy(k: RtAudioKernel<number>, box: RtAudioBox<number>, r: 
       );
       let tscErr = "";
       try {
-        execFileSync(tscBin, ["-p", cfg, "--noEmit"], { stdio: "pipe" });
+        execFileSync(process.execPath, [tscBin, "-p", cfg, "--noEmit"], { stdio: "pipe" });
         expect.unreachable("expected tsc to reject removed RT/Resource methods");
       } catch (e) {
         tscErr = (e as { stdout?: Buffer; stderr?: Buffer }).stdout?.toString() ?? "";
@@ -652,11 +679,12 @@ export function badLegacy(k: RtAudioKernel<number>, box: RtAudioBox<number>, r: 
       const nodeInc = resolve(process.execPath, "../../include/node");
       if (existsSync(join(nodeInc, "node_api.h"))) {
         expect(() =>
-          execFileSync(
-            process.env.CC || "cc",
-            ["-std=gnu11", "-O2", ...NAPI_SHARED_FLAGS, "-Wunused-function", "-Werror=unused-function", `-I${nodeInc}`, cPath, "-o", soPath, ...NAPI_LINK_LIBS],
-            { stdio: "pipe" },
-          ),
+          compileTestNodeAddon({
+            srcPath: cPath,
+            outPath: soPath,
+            cacheDir: dir,
+            extraCflags: ["-Wunused-function", "-Werror=unused-function"],
+          }),
         ).not.toThrow();
       }
     } finally {

@@ -184,6 +184,7 @@ export interface ProverHost {
     ctx: { readonly kind: "T004" | "T005" | "T010"; readonly label: string } | undefined,
     run: () => T,
   ): T;
+  readonly suppressedObligationCount: number;
   withSuppressedObligations<T>(run: () => T): T;
   withIsolatedContractScope<T>(
     targetFn: IrFn,

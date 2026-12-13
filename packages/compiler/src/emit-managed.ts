@@ -20,7 +20,7 @@ import {
   type EmitManagedMutateTarget,
   type MutBinRewrite,
 } from "./emit-managed-mutate.ts";
-import type { IrModule } from "./ir.ts";
+import type { IrFn, IrModule } from "./ir.ts";
 import {
   getFunctionDeclLayer,
   type SliceOverlapGroup,
@@ -559,6 +559,49 @@ interface EnsuresEntry {
 interface EnsuresFnPlan {
   readonly id: number;
   readonly entries: readonly EnsuresEntry[];
+  readonly wrapAfterUsing?: {
+    readonly lastStmt: ts.ExpressionStatement;
+    readonly isAsync: boolean;
+    readonly ctxVar?: string;
+  };
+}
+
+const irFnByNameCache = new WeakMap<IrModule, ReadonlyMap<string, IrFn>>();
+
+function getIrFnByName(ir: IrModule, name: string): IrFn | undefined {
+  let byName = irFnByNameCache.get(ir);
+  if (!byName) {
+    const m = new Map<string, IrFn>();
+    for (const fn of ir.fns) m.set(fn.name, fn);
+    irFnByNameCache.set(ir, m);
+    byName = m;
+  }
+  return byName.get(name);
+}
+
+function blockContainsUsing(body: ts.Block): boolean {
+  let found = false;
+  const visit = (n: Node): void => {
+    if (found) return;
+    if (
+      n !== body &&
+      (FUNCTION_LIKE_SCOPE_KINDS.has(n.kind) ||
+        n.kind === SyntaxKind.ClassDeclaration ||
+        n.kind === SyntaxKind.ClassExpression)
+    ) {
+      return;
+    }
+    if (
+      n.kind === SyntaxKind.VariableDeclarationList &&
+      (((n as ts.VariableDeclarationList).flags & (NodeFlags.Using | NodeFlags.AwaitUsing)) !== 0)
+    ) {
+      found = true;
+      return;
+    }
+    n.forEachChild(visit);
+  };
+  visit(body);
+  return found;
 }
 
 interface InvariantEntry {
@@ -648,7 +691,7 @@ export function emitManagedJs(
           `emit-managed: missing lowered IR function for strict/rt declaration '${fn.name?.text ?? "<anon>"}' in ${absFile}`,
         );
       }
-      const irFn = nativeBridge.ir.fns.find((f) => f.name === irName);
+      const irFn = getIrFnByName(nativeBridge.ir, irName);
       const isRtUnsafe = irFn?.layer === "rt" && irFn.unsafe === true;
       const isRawPtrSig =
         irFn !== undefined &&
@@ -1034,7 +1077,20 @@ export function emitManagedJs(
           }
           if (entries.length > 0) {
             const isAsync = isAsyncFn(fn);
-            const plan: EnsuresFnPlan = { id: ensuresSeq++, entries };
+            const hasUsing = blockContainsUsing(body);
+            const plan: EnsuresFnPlan = {
+              id: ensuresSeq++,
+              entries,
+              ...(hasUsing
+                ? {
+                    wrapAfterUsing: {
+                      lastStmt: entries[entries.length - 1]!.stmt,
+                      isAsync,
+                      ...(currentAsyncCtxVar ? { ctxVar: currentAsyncCtxVar } : {}),
+                    },
+                  }
+                : {}),
+            };
             ensuresByBody.set(body, plan);
             for (let k = 0; k < entries.length; k++) {
               ensuresStmtRewrites.set(entries[k]!.stmt, {
@@ -1043,7 +1099,11 @@ export function emitManagedJs(
                 isLast: k === entries.length - 1,
               });
             }
-            registerReturnsInFn(body, plan.id, isAsync, currentAsyncCtxVar);
+            if (hasUsing) {
+              if (isAsync && enableTrapBusHooks) needsNative = true;
+            } else {
+              registerReturnsInFn(body, plan.id, isAsync, currentAsyncCtxVar);
+            }
             needsRuntime = true;
           }
         }
@@ -1752,6 +1812,24 @@ export function emitManagedJs(
           }
         } else if (mutStep) {
           headParts.push(`${mutId}.step();`);
+        }
+        if (ensPlan?.wrapAfterUsing) {
+          const splitPos = ensPlan.wrapAfterUsing.lastStmt.getEnd();
+          const prefix =
+            headParts.length > 0
+              ? `{ ${headParts.join(" ")} ${spliceChildren(b, start + 1, splitPos)}`
+              : spliceChildren(b, start, splitPos);
+          const rest = spliceChildren(b, splitPos, end - 1);
+          const afterArg = ensPlan.wrapAfterUsing.ctxVar ? `, ${ensPlan.wrapAfterUsing.ctxVar}` : "";
+          const iife = ensPlan.wrapAfterUsing.isAsync
+            ? enableTrapBusHooks
+              ? `${natId}.afterAwait(await (async () => {${rest}})()${afterArg})`
+              : `await (async () => {${rest}})()`
+            : `(() => {${rest}})()`;
+          const watchClose = mutTarget?.watchRequires
+            ? ` } finally { ${mutId}.leave(${mutTarget.id}); }`
+            : "";
+          return `${prefix} return ${rtId}_ret${ensPlan.id}(${iife});${watchClose} }`;
         }
         const inner =
           headParts.length > 0

@@ -270,11 +270,6 @@ function buildRtTrapHooks(
         case "arenaRewind":
           add("T012", s.pos, p);
           return s;
-        case "resourceDrop":
-          if (opts?.trapFreeFns && !opts.trapFreeFns.has(s.cleanupFn)) {
-            opts.onOpaqueInContract?.();
-          }
-          return s;
         case "requires": {
           const isLeadingReq = opts?.leadingReq !== undefined && prefix === "s" && i < opts.leadingReq.end;
           const cleared = opts?.leadingReq?.cleared === true && isLeadingReq;

@@ -751,7 +751,16 @@ export function checkIrExpr(h: ProverHost, e: IrExpr, p: string, st: SymState): 
       const nv = h.fresh("Int", "pinsert", [0n, MAX_U32]);
       st.assumptions.push(`(or (= ${nv} ${cur.smt}) (= ${nv} (+ ${cur.smt} 1)))`);
       h.updateContainerLen(e.target, st, nv, false, cur.havoced);
-      return { smt: h.fresh("Int", "handle"), exact: false };
+      const elemTy = e.ty.k === "option" ? e.ty.inner : e.ty;
+      const optVal = h.allocFreshCalleeRet(elemTy, "handle");
+      return {
+        smt: optVal.smt,
+        exact: false,
+        optSome: `(= ${nv} (+ ${cur.smt} 1))`,
+        optSomeExact: false,
+        optSomeHavoced: cur.havoced,
+        optVal,
+      };
     }
     case "poolGet":
     case "poolHas":

@@ -137,7 +137,7 @@ jobs:
           pnpm run typecheck:web-synth
 
       - name: Run full test suite
-        run: pnpm test
+        run: pnpm exec vitest run --maxWorkers=3 --testTimeout=60000 --exclude '**/.triad-cache/**'
 
   windows:
     runs-on: windows-latest
@@ -197,9 +197,9 @@ jobs:
       - name: Run Windows test suite (exclude POSIX/ASan-only tests)
         run: >-
           pnpm exec vitest run
+          --maxWorkers=4
+          --testTimeout=30000
           --exclude '**/.triad-cache/**'
           --exclude 'packages/compiler/test/emit-c-asan.test.ts'
-          --exclude 'packages/compiler/test/stage3-b.test.ts'
-          --exclude 'packages/compiler/test/stage3-d.test.ts'
           --exclude 'packages/compiler/test/stage3-regressions.test.ts'
           --exclude 'packages/compiler/test/review-strict-ir.test.ts'

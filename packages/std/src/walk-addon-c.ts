@@ -193,10 +193,10 @@ static bool compile_glob_tokens(const char *pat, size_t len, CompiledGlob *out) 
     char ch = mid_pat[i];
     if (ch == '*') {
       if (i + 1u < mid_len && mid_pat[i + 1u] == '*') {
+        while (i + 1u < mid_len && mid_pat[i + 1u] == '*') i++;
         toks[nt].kind = TOK_ANY;
         toks[nt].ch = 0;
         nt++;
-        i++;
       } else {
         toks[nt].kind = TOK_SEG_STAR;
         toks[nt].ch = 0;
@@ -234,11 +234,8 @@ static bool compile_ignore_matcher(IgnoreMatcher *m, char **raw_pats, size_t raw
   for (size_t i = 0; i < raw_count; i++) {
     char *s = raw_pats[i];
     if (s == NULL) continue;
-    for (char *p = s; *p != '\0'; p++) {
-      if (*p == '\\') *p = '/';
-    }
     size_t len = strlen(s);
-    if (len > 1u && s[len - 1u] == '/') s[--len] = '\0';
+    while (len > 1u && s[len - 1u] == '/') s[--len] = '\0';
     if (len == 0) continue;
 
     if (!has_wildcard_range(s, len)) {
@@ -639,8 +636,8 @@ static void process_directory(WalkWorker *w, const char *dir, int32_t depth, boo
   size_t dir_len = strlen(dir);
   bool is_root = (dir_len == 1u && dir[0] == '/');
   size_t prefix_len = is_root ? 1u : (dir_len + 1u);
-  bool can_descend = (w->max_depth < 0 || depth < w->max_depth);
-  int32_t next_depth = depth + 1;
+  bool can_descend = (w->max_depth < 0 || depth < w->max_depth) && depth < INT32_MAX;
+  int32_t next_depth = can_descend ? depth + 1 : depth;
 
   char path_stack[4096];
   char link_stack[4096];
@@ -925,31 +922,63 @@ static size_t decode_utf8_cp(const char *s, size_t len, uint32_t *cp_out) {
     *cp_out = b0;
     return 1u;
   }
-  if (b0 >= 0xc2u && b0 <= 0xdfu && len >= 2u) {
-    uint8_t b1 = (uint8_t)s[1];
-    if (b1 >= 0x80u && b1 <= 0xbfu) {
-      *cp_out = ((uint32_t)(b0 & 0x1fu) << 6) | (uint32_t)(b1 & 0x3fu);
-      return 2u;
+  if (b0 >= 0xc2u && b0 <= 0xdfu) {
+    if (len >= 2u) {
+      uint8_t b1 = (uint8_t)s[1];
+      if (b1 >= 0x80u && b1 <= 0xbfu) {
+        *cp_out = ((uint32_t)(b0 & 0x1fu) << 6) | (uint32_t)(b1 & 0x3fu);
+        return 2u;
+      }
     }
-  } else if (b0 >= 0xe0u && b0 <= 0xefu && len >= 3u) {
-    uint8_t b1 = (uint8_t)s[1];
-    uint8_t b2 = (uint8_t)s[2];
-    uint8_t b1_min = b0 == 0xe0u ? 0xa0u : 0x80u;
-    uint8_t b1_max = b0 == 0xedu ? 0x9fu : 0xbfu;
-    if (b1 >= b1_min && b1 <= b1_max && b2 >= 0x80u && b2 <= 0xbfu) {
-      *cp_out = ((uint32_t)(b0 & 0x0fu) << 12) | ((uint32_t)(b1 & 0x3fu) << 6) | (uint32_t)(b2 & 0x3fu);
-      return 3u;
+    *cp_out = 0xfffdu;
+    return 1u;
+  }
+  if (b0 >= 0xe0u && b0 <= 0xefu) {
+    if (len >= 2u) {
+      uint8_t b1 = (uint8_t)s[1];
+      uint8_t b1_min = b0 == 0xe0u ? 0xa0u : 0x80u;
+      uint8_t b1_max = b0 == 0xedu ? 0x9fu : 0xbfu;
+      if (b1 >= b1_min && b1 <= b1_max) {
+        if (len >= 3u) {
+          uint8_t b2 = (uint8_t)s[2];
+          if (b2 >= 0x80u && b2 <= 0xbfu) {
+            *cp_out = ((uint32_t)(b0 & 0x0fu) << 12) | ((uint32_t)(b1 & 0x3fu) << 6) | (uint32_t)(b2 & 0x3fu);
+            return 3u;
+          }
+        }
+        *cp_out = 0xfffdu;
+        return 2u;
+      }
     }
-  } else if (b0 >= 0xf0u && b0 <= 0xf4u && len >= 4u) {
-    uint8_t b1 = (uint8_t)s[1];
-    uint8_t b2 = (uint8_t)s[2];
-    uint8_t b3 = (uint8_t)s[3];
-    uint8_t b1_min = b0 == 0xf0u ? 0x90u : 0x80u;
-    uint8_t b1_max = b0 == 0xf4u ? 0x8fu : 0xbfu;
-    if (b1 >= b1_min && b1 <= b1_max && b2 >= 0x80u && b2 <= 0xbfu && b3 >= 0x80u && b3 <= 0xbfu) {
-      *cp_out = ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(b1 & 0x3fu) << 12) | ((uint32_t)(b2 & 0x3fu) << 6) | (uint32_t)(b3 & 0x3fu);
-      return 4u;
+    *cp_out = 0xfffdu;
+    return 1u;
+  }
+  if (b0 >= 0xf0u && b0 <= 0xf4u) {
+    if (len >= 2u) {
+      uint8_t b1 = (uint8_t)s[1];
+      uint8_t b1_min = b0 == 0xf0u ? 0x90u : 0x80u;
+      uint8_t b1_max = b0 == 0xf4u ? 0x8fu : 0xbfu;
+      if (b1 >= b1_min && b1 <= b1_max) {
+        if (len >= 3u) {
+          uint8_t b2 = (uint8_t)s[2];
+          if (b2 >= 0x80u && b2 <= 0xbfu) {
+            if (len >= 4u) {
+              uint8_t b3 = (uint8_t)s[3];
+              if (b3 >= 0x80u && b3 <= 0xbfu) {
+                *cp_out = ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(b1 & 0x3fu) << 12) | ((uint32_t)(b2 & 0x3fu) << 6) | (uint32_t)(b3 & 0x3fu);
+                return 4u;
+              }
+            }
+            *cp_out = 0xfffdu;
+            return 3u;
+          }
+        }
+        *cp_out = 0xfffdu;
+        return 2u;
+      }
     }
+    *cp_out = 0xfffdu;
+    return 1u;
   }
   *cp_out = 0xfffdu;
   return 1u;
@@ -958,21 +987,8 @@ static size_t decode_utf8_cp(const char *s, size_t len, uint32_t *cp_out) {
 static int cmp_utf8_as_utf16(const char *a, size_t alen, const char *b, size_t blen) {
   size_t min_len = alen < blen ? alen : blen;
   size_t i = 0u;
-  while (i < min_len && a[i] == b[i]) i++;
-  if (i == min_len) {
-    return alen < blen ? -1 : (alen > blen ? 1 : 0);
-  }
-  uint8_t ba = (uint8_t)a[i];
-  uint8_t bb = (uint8_t)b[i];
-  if (ba < 0x80u && bb < 0x80u) {
-    return ba < bb ? -1 : 1;
-  }
-  size_t back = 0u;
-  while (i > 0u && back < 3u && (((uint8_t)a[i] & 0xc0u) == 0x80u || ((uint8_t)b[i] & 0xc0u) == 0x80u)) {
-    if ((uint8_t)a[i - 1u] < 0x80u) break;
-    i--;
-    back++;
-  }
+  while (i < min_len && a[i] == b[i] && (uint8_t)a[i] < 0x80u) i++;
+  if (i == min_len && alen == blen) return 0;
   size_t ia = i, ib = i;
   while (ia < alen && ib < blen) {
     uint32_t cpa = 0, cpb = 0;
@@ -989,7 +1005,13 @@ static int cmp_utf8_as_utf16(const char *a, size_t alen, const char *b, size_t b
     ia += sa;
     ib += sb;
   }
-  return ia < alen ? 1 : (ib < blen ? -1 : 0);
+  if (ia < alen) return 1;
+  if (ib < blen) return -1;
+  if (min_len > 0u) {
+    int raw = memcmp(a, b, min_len);
+    if (raw != 0) return raw < 0 ? -1 : 1;
+  }
+  return alen < blen ? -1 : (alen > blen ? 1 : 0);
 }
 
 typedef struct {
@@ -1007,13 +1029,29 @@ static int cmp_sort_entry(const void *pa, const void *pb) {
   return cmp_utf8_as_utf16(a->path, a->path_len, b->path, b->path_len);
 }
 
-static char *napi_dup_string_utf8(napi_env env, napi_value val) {
+static char *napi_dup_string_utf8(napi_env env, napi_value val, bool *invalid_arg_out) {
+  *invalid_arg_out = false;
+  napi_valuetype vt = napi_undefined;
+  if (napi_typeof(env, val, &vt) != napi_ok || vt != napi_string) {
+    *invalid_arg_out = true;
+    return NULL;
+  }
   size_t len = 0;
-  if (napi_get_value_string_utf8(env, val, NULL, 0, &len) != napi_ok) return NULL;
+  if (napi_get_value_string_utf8(env, val, NULL, 0, &len) != napi_ok) {
+    *invalid_arg_out = true;
+    return NULL;
+  }
   char *buf = (char *)malloc(len + 1u);
   if (buf == NULL) return NULL;
-  if (napi_get_value_string_utf8(env, val, buf, len + 1u, &len) != napi_ok) {
+  size_t copied = 0;
+  if (napi_get_value_string_utf8(env, val, buf, len + 1u, &copied) != napi_ok) {
     free(buf);
+    *invalid_arg_out = true;
+    return NULL;
+  }
+  if (strlen(buf) != copied) {
+    free(buf);
+    *invalid_arg_out = true;
     return NULL;
   }
   return buf;
@@ -1074,14 +1112,27 @@ static bool walk_job_parse_args(napi_env env, napi_callback_info info, WalkJob *
     return false;
   }
 
-  job->root = napi_dup_string_utf8(env, argv[0]);
+  bool root_invalid = false;
+  job->root = napi_dup_string_utf8(env, argv[0], &root_invalid);
   if (job->root == NULL) {
-    walk_job_set_fatal(job, "ENOMEM", "ENOMEM: failed to allocate root path");
+    if (root_invalid) {
+      walk_job_set_fatal(job, "EINVAL", "EINVAL: root path must be a string without NUL bytes");
+    } else {
+      walk_job_set_fatal(job, "ENOMEM", "ENOMEM: failed to allocate root path");
+    }
     return true;
   }
 
+  bool is_arr = false;
+  if (napi_is_array(env, argv[1], &is_arr) != napi_ok || !is_arr) {
+    walk_job_set_fatal(job, "EINVAL", "EINVAL: ignore list must be an array of strings");
+    return true;
+  }
   uint32_t pat_count = 0;
-  napi_get_array_length(env, argv[1], &pat_count);
+  if (napi_get_array_length(env, argv[1], &pat_count) != napi_ok) {
+    walk_job_set_fatal(job, "EINVAL", "EINVAL: invalid ignore list");
+    return true;
+  }
   char **raw_pats = pat_count > 0 ? (char **)calloc(pat_count, sizeof(char *)) : NULL;
   if (pat_count > 0 && raw_pats == NULL) {
     walk_job_set_fatal(job, "ENOMEM", "ENOMEM: failed to allocate ignore list");
@@ -1089,8 +1140,13 @@ static bool walk_job_parse_args(napi_env env, napi_callback_info info, WalkJob *
   }
   for (uint32_t i = 0; i < pat_count; i++) {
     napi_value el;
-    if (napi_get_element(env, argv[1], i, &el) != napi_ok ||
-        (raw_pats[i] = napi_dup_string_utf8(env, el)) == NULL) {
+    bool pat_invalid = false;
+    if (napi_get_element(env, argv[1], i, &el) != napi_ok) {
+      pat_invalid = true;
+    } else {
+      raw_pats[i] = napi_dup_string_utf8(env, el, &pat_invalid);
+    }
+    if (raw_pats[i] == NULL) {
       for (uint32_t j = 0; j < i; j++) free(raw_pats[j]);
       free(raw_pats);
       bool pending = false;
@@ -1098,7 +1154,11 @@ static bool walk_job_parse_args(napi_env env, napi_callback_info info, WalkJob *
         napi_value ignored;
         napi_get_and_clear_last_exception(env, &ignored);
       }
-      walk_job_set_fatal(job, "ENOMEM", "ENOMEM: failed to allocate ignore pattern");
+      if (pat_invalid) {
+        walk_job_set_fatal(job, "EINVAL", "EINVAL: ignore patterns must be strings without NUL bytes");
+      } else {
+        walk_job_set_fatal(job, "ENOMEM", "ENOMEM: failed to allocate ignore pattern");
+      }
       return true;
     }
   }
@@ -1430,9 +1490,9 @@ static napi_value walk_native_async(napi_env env, napi_callback_info info) {
     return promise;
   }
 
-  napi_value res_name;
-  napi_create_string_utf8(env, "triad_walk_async", NAPI_AUTO_LENGTH, &res_name);
-  if (napi_create_async_work(env, NULL, res_name, walk_async_execute, walk_async_complete, job, &job->work) != napi_ok ||
+  napi_value res_name = NULL;
+  if (napi_create_string_utf8(env, "triad_walk_async", NAPI_AUTO_LENGTH, &res_name) != napi_ok ||
+      napi_create_async_work(env, NULL, res_name, walk_async_execute, walk_async_complete, job, &job->work) != napi_ok ||
       napi_queue_async_work(env, job->work) != napi_ok) {
     if (job->work != NULL) napi_delete_async_work(env, job->work);
     walk_job_cleanup(job);

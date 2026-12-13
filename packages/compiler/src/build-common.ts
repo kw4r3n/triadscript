@@ -1,6 +1,8 @@
 // Shared build preparation, IR path relativization, native/Wasm bridge synthesis,
 // managed graph emission, and staged output installation for Node & Browser targets.
+import { randomBytes } from "node:crypto";
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { renameFileAtomicWinSafe } from "@kw4r3n/triad-core/internal/native-build";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { rangeOfNode } from "./ast-utils.ts";
@@ -550,28 +552,36 @@ export function resolveBuiltTriadPackageEntry(
   return resolveExternalPackageEntry(spec, absResolve, "runtime", rootDir);
 }
 
-/** Copies staged build outputs into `outDir` only after all build & cleanliness checks pass; cleans up partial writes on copy failure. */
+/** Copies staged build outputs into `outDir` atomically via temp files; cleans up temp leftovers on failure. */
 export function installBuildOutputs(
   outDir: string,
   staged: readonly { readonly src: string; readonly name: string; readonly mode?: number }[],
 ): string[] {
   mkdirSync(outDir, { recursive: true });
   const outputs: string[] = [];
+  const tmpFiles: string[] = [];
+  const tag = `${process.pid}-${randomBytes(4).toString("hex")}`;
   try {
-    for (const item of staged) {
+    for (let i = 0; i < staged.length; i++) {
+      const item = staged[i]!;
       const dest = join(outDir, item.name);
-      copyFileSync(item.src, dest);
+      const tmpDest = join(outDir, `.tmp-${tag}-${i}-${basename(item.name)}`);
+      tmpFiles.push(tmpDest);
+      copyFileSync(item.src, tmpDest);
       if (item.mode !== undefined) {
-        chmodSync(dest, item.mode);
+        chmodSync(tmpDest, item.mode);
+      }
+      const ren = renameFileAtomicWinSafe(tmpDest, dest, { skipIfDestNonEmpty: false });
+      if (!ren.ok) {
+        throw new Error(`failed to install '${dest}': ${ren.message}`);
       }
       outputs.push(dest);
     }
     return outputs;
-  } catch (err) {
-    for (const p of outputs) {
-      rmSync(p, { force: true });
+  } finally {
+    for (const tmp of tmpFiles) {
+      rmSync(tmp, { force: true });
     }
-    throw err;
   }
 }
 

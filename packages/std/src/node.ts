@@ -233,6 +233,9 @@ function prepareWalk(
 ): { readonly baseDir: string } | { readonly err: IoError } {
   const optErr = validateWalkOptions(opts);
   if (optErr) return { err: optErr };
+  if (root.includes("\0")) {
+    return { err: { code: "EINVAL", message: "EINVAL: invalid argument, root path contains NUL byte" } };
+  }
   if (root.length === 0) {
     return { err: { code: "ENOENT", message: "ENOENT: no such file or directory, ''" } };
   }
@@ -249,6 +252,9 @@ async function prepareWalkAsync(
 ): Promise<{ readonly baseDir: string } | { readonly err: IoError }> {
   const optErr = validateWalkOptions(opts);
   if (optErr) return { err: optErr };
+  if (root.includes("\0")) {
+    return { err: { code: "EINVAL", message: "EINVAL: invalid argument, root path contains NUL byte" } };
+  }
   if (root.length === 0) {
     return { err: { code: "ENOENT", message: "ENOENT: no such file or directory, ''" } };
   }
@@ -621,7 +627,7 @@ export function createNodeProc(jsOrHost: JsInput, args?: readonly string[]): Pro
         );
       }
 
-      let mergedEnv: NodeJS.ProcessEnv | undefined;
+      let mergedEnv: Record<string, string | undefined> | undefined;
       if (opts?.env !== undefined) {
         mergedEnv = { ...process.env };
         for (const [k, v] of Object.entries(opts.env)) {

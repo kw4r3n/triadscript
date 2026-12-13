@@ -790,7 +790,7 @@ export function emitWasmBundle(mod: IrModule, opts?: EmitWasmBundleOptions): Emi
         `TRIAD_EXP(${renderFn}) uint32_t ${renderFn}(uint32_t box_ptr, uint32_t out_ptr, uint32_t samples, uint32_t frames) {`,
         `  TriadWasmRtBox_${cId} *box = (TriadWasmRtBox_${cId} *)(uintptr_t)box_ptr;`,
         "  float *out = (float *)(uintptr_t)out_ptr;",
-        "  if (!box || !box->alive || box->trapped) {",
+        "  if (!box || !box->alive || box->trapped || (!out && samples > 0u)) {",
         "    if (out && samples > 0u) triad_memset(out, 0, (size_t)samples * sizeof(float));",
         "    return 0u;",
         "  }",

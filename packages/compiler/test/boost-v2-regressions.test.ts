@@ -1320,6 +1320,7 @@ export function makeTxAndSpawn(alloc: Alloc, sp: Spawn, onReady: (tx: RingTx<I32
     await fakeSpawn.close();
 
     // M2b: FakeSpawn multi-arg partial pack failure must reclaim earlier SAB Ring tokens cleanly!
+    await using fakeSpawn2 = createFakeSpawn();
     const sab = new SharedArrayBuffer(256);
     const ctrl = new Int32Array(sab, 0, 40);
     Atomics.store(ctrl, 32, 2);
@@ -1345,7 +1346,7 @@ export function makeTxAndSpawn(alloc: Alloc, sp: Spawn, onReady: (tx: RingTx<I32
       cyclic.self = cyclic;
       let packErr: unknown;
       try {
-        fakeSpawn.isolate(dummyWorker, fakeRingHandle, cyclic);
+        fakeSpawn2.isolate(dummyWorker, fakeRingHandle, cyclic);
       } catch (e) {
         packErr = e;
       }

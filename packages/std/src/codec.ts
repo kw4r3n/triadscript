@@ -373,6 +373,9 @@ export function gunzipStored(
     return Result.err({ code: "Z_DATA_ERROR", message: "Compress: invalid gzip header" });
   }
   const flg = data[3]!;
+  if ((flg & 0xe0) !== 0) {
+    return Result.err({ code: "Z_DATA_ERROR", message: "Compress: unknown gzip header flags" });
+  }
   let pos = 10;
   if ((flg & 0x04) !== 0) {
     if (pos + 2 > data.length) return Result.err({ code: "Z_DATA_ERROR", message: "Compress: truncated gzip FEXTRA" });

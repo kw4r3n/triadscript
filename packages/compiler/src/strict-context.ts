@@ -374,16 +374,22 @@ function getFileLayer(sf: SourceFile): Layer {
   return scanLeadingLayerDirective(sf.statements)?.layer ?? "managed";
 }
 
+const fnDeclLayerCache = new WeakMap<ts.FunctionDeclaration, Layer>();
+
 export function getFunctionDeclLayer(fn: ts.FunctionDeclaration): Layer {
+  const hit = fnDeclLayerCache.get(fn);
+  if (hit !== undefined) return hit;
   const declSf = getSourceFileOf(fn);
   const fLayer: Layer = declSf ? getFileLayer(declSf) : "managed";
+  let res = fLayer;
   if (fn.parent === declSf && fn.name && fn.body) {
     const bodyDir = scanLeadingLayerDirective(fn.body.statements);
     if (bodyDir && !(fLayer === "rt" && bodyDir.layer === "strict")) {
-      return bodyDir.layer;
+      res = bodyDir.layer;
     }
   }
-  return fLayer;
+  fnDeclLayerCache.set(fn, res);
+  return res;
 }
 
 export function getFunctionDeclUnsafe(fn: ts.FunctionDeclaration): boolean {

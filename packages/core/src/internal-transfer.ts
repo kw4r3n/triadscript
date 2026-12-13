@@ -529,7 +529,12 @@ export function reclaimTransferTokens(
     if (isPackedPortToken(v)) {
       if (cRingsOnly || consumedTransferTokens.has(v)) return;
       consumedTransferTokens.add(v);
-      const p = v.port as { close?: () => void } | undefined;
+      const p = v.port as { postMessage?: (msg: unknown) => void; close?: () => void } | undefined;
+      try {
+        p?.postMessage?.({ __triadPortClose: true });
+      } catch {
+        // Ignore already-closed port
+      }
       try {
         p?.close?.();
       } catch {

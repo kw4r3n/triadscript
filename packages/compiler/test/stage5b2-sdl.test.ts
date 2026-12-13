@@ -581,7 +581,7 @@ exec cc "$@"
       const siblingCoreScope = join(siblingDir, "node_modules", "@kw4r3n");
       mkdirSync(siblingCoreScope, { recursive: true });
       symlinkSync(join(REPO_ROOT, "packages", "core"), join(siblingCoreScope, "triad-core"), "dir");
-      for (const f of ["index.ts", "addon-c.ts", "node-api-embed.ts", "index.d.ts"]) {
+      for (const f of ["index.ts", "addon-c.ts", "index.d.ts"]) {
         copyFileSync(join(SDL_PKG_DIR, "src", f), join(siblingDir, f));
       }
       copyFileSync(cachedNodePath, join(siblingDir, "triad-sdl.node"));
@@ -1309,5 +1309,60 @@ console.log("esbuild-sdl-ok");
     });
     expect(runRes.status).toBe(0);
     expect(runRes.stdout.trim()).toBe("esbuild-sdl-ok");
+  }, 30_000);
+
+  test("Audit regression (#3): SDL closing window invalidates child textures and rejects cross-window texture ops", () => {
+    const dir = makeTempDir("triad-5b2-sdl-tex-");
+    const cSrc = join(dir, "tex_guard.c");
+    const bin = join(dir, process.platform === "win32" ? "tex_guard.exe" : "tex_guard");
+    const shimDir = join(SDL_PKG_DIR, "src");
+    const shimC = join(shimDir, "sdl_native_shim.c");
+    writeFileSync(
+      cSrc,
+      `#include <assert.h>
+#include <stddef.h>
+#include "sdl_native_shim.h"
+
+int main(void) {
+  const uint8_t n1[] = "W1";
+  const uint8_t n2[] = "W2";
+  TS_SdlOpenWindowRes r1 = ts_sdl_open_window(n1, 2u, 32, 32, 0u);
+  TS_SdlOpenWindowRes r2 = ts_sdl_open_window(n2, 2u, 32, 32, 0u);
+  assert(r1.code == TS_SDL_OK && r1.win != NULL);
+  assert(r2.code == TS_SDL_OK && r2.win != NULL);
+
+  TS_SdlCreateTextureRes tr = ts_sdl_create_texture(r1.win, 8, 8, TS_SDL_TEX_TARGET);
+  assert(tr.code == TS_SDL_OK && tr.tex != NULL);
+
+  /* Cross-window target / render must reject mismatched owner window */
+  assert(ts_sdl_set_render_target(r2.win, tr.tex) == TS_SDL_ERR_INVALID_ARG);
+  assert(ts_sdl_render_texture(r2.win, tr.tex, 0, 0, 8, 8, 0, 0, 8, 8, false) == TS_SDL_ERR_INVALID_ARG);
+
+  /* Closing w1 invalidates live child texture safely without UAF */
+  ts_sdl_close_window(r1.win);
+  uint8_t px[16] = {0};
+  assert(ts_sdl_update_texture(tr.tex, 0, 0, 2, 2, px, 16u, 8) == TS_SDL_ERR_INVALID_ARG);
+  assert(ts_sdl_set_render_target(r2.win, tr.tex) == TS_SDL_ERR_INVALID_ARG);
+  assert(ts_sdl_render_texture(r2.win, tr.tex, 0, 0, 8, 8, 0, 0, 8, 8, false) == TS_SDL_ERR_INVALID_ARG);
+  ts_sdl_destroy_texture(tr.tex);
+
+  ts_sdl_close_window(r2.win);
+  return 0;
+}
+`,
+      "utf8",
+    );
+    const sdlCflags = pkgConfigCflags("sdl3");
+    const sdlLdflags = pkgConfigLibs("sdl3");
+    execFileSync(
+      process.env.CC || (process.platform === "win32" ? "clang" : "cc"),
+      ["-std=gnu11", "-O2", `-I${shimDir}`, ...sdlCflags, cSrc, shimC, "-o", bin, ...sdlLdflags],
+      { stdio: "pipe" },
+    );
+    const runRes = spawnSync(bin, [], {
+      encoding: "utf8",
+      env: { ...process.env, SDL_VIDEODRIVER: "dummy" },
+    });
+    expect(runRes.status).toBe(0);
   }, 30_000);
 });

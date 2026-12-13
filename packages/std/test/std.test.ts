@@ -21,6 +21,7 @@ import {
   FakeCompress,
   FakeFs,
   FakeHash,
+  FakeNet,
   FakeProc,
   Json,
   MemoryLog,
@@ -1307,6 +1308,7 @@ import {
   FakeCompress,
   FakeFs,
   FakeHash,
+  FakeNet,
   FakeProc,
   Json,
   MemoryLog,
@@ -1763,6 +1765,68 @@ export function useStd(caps: NodeStdCaps, js: Js): Promise<Result<ProcOutput, Io
       } finally {
         Object.defineProperty(globalThis, "TextEncoder", { value: origTextEncoder, configurable: true });
       }
+    }
+  });
+
+  test("Audit regressions (#4, #14): astral walk UTF-16 order, FakeNet 500 on throw, and reserved gzip FLG rejection", async () => {
+    const cmp = createNodeCompress(createHostJs());
+    const okGz = cmp.gzip(new Uint8Array([1, 2, 3, 4]));
+    expect(okGz.kind).toBe("ok");
+    if (okGz.kind === "ok") {
+      const badGz = new Uint8Array(okGz.value);
+      badGz[3] = (badGz[3] ?? 0) | 0x20;
+      const res = cmp.gunzip(badGz);
+      expect(res.kind).toBe("err");
+    }
+
+    const net = new FakeNet();
+    const srvRes = await net.serve({ port: 0 }, () => {
+      throw new Error("handler boom");
+    });
+    expect(srvRes.kind).toBe("ok");
+    if (srvRes.kind === "ok") {
+      try {
+        const resp = await net.fetch(srvRes.value.url);
+        expect(resp.kind).toBe("ok");
+        if (resp.kind === "ok") expect(resp.value.status).toBe(500);
+      } finally {
+        await srvRes.value.close();
+      }
+    }
+
+    const dir = mkdtempSync(join(tmpdir(), "triad-std-utf16-"));
+    const prevWalkEnv = process.env.TRIAD_STD_NATIVE_WALK;
+    try {
+      const astralName = "\u{1F600}.txt";
+      const bmpName = "\uFF10.txt";
+      writeFileSync(join(dir, astralName), "a");
+      writeFileSync(join(dir, bmpName), "b");
+
+      const fake = new FakeFs({ files: { [`/r/${astralName}`]: "a", [`/r/${bmpName}`]: "b" } });
+      const fakeOrder = fake.walk("/r", { sort: true });
+      expect(fakeOrder.kind).toBe("ok");
+      if (fakeOrder.kind === "ok") {
+        expect(fakeOrder.value.map((e) => e.path)).toEqual([`/r/${astralName}`, `/r/${bmpName}`]);
+      }
+
+      const fs = createNodeFs(createHostJs());
+      process.env.TRIAD_STD_NATIVE_WALK = "0";
+      const jsOrder = fs.walk(dir, { sort: true });
+      expect(jsOrder.kind).toBe("ok");
+      if (jsOrder.kind === "ok") {
+        expect(jsOrder.value.map((e) => e.path.slice(dir.length))).toEqual([`/${astralName}`, `/${bmpName}`]);
+      }
+
+      process.env.TRIAD_STD_NATIVE_WALK = "1";
+      const natOrder = fs.walk(dir, { sort: true });
+      expect(natOrder.kind).toBe("ok");
+      if (natOrder.kind === "ok") {
+        expect(natOrder.value.map((e) => e.path.slice(dir.length))).toEqual([`/${astralName}`, `/${bmpName}`]);
+      }
+    } finally {
+      if (prevWalkEnv === undefined) delete process.env.TRIAD_STD_NATIVE_WALK;
+      else process.env.TRIAD_STD_NATIVE_WALK = prevWalkEnv;
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

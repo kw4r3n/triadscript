@@ -36,7 +36,7 @@ export async function startSynthPad(
 
 export async function main(host: HostCaps): Promise<void> {
   const std = createBrowserStd(host);
-  const res = await startSynthPad(host, { pad: { maxFrames: 4 } });
+  const res = await startSynthPad(host);
   if (res.kind === "err") {
     std.log.warn(`synth-pad: unavailable [${res.error.code}]: ${res.error.message}`);
     return;

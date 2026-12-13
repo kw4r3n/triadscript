@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   clearHeaderCheckCache,
@@ -11,7 +11,7 @@ import {
   pkgConfigLibs,
   runTestFile,
 } from "../src/index.ts";
-import { TEST_ASAN_OPTIONS } from "./helpers.ts";
+import { HAS_ASAN, TEST_ASAN_OPTIONS, TEST_DEFAULT_CC } from "./helpers.ts";
 
 interface BuiltLib {
   readonly dir: string;
@@ -89,6 +89,9 @@ void t3b_wait_delayed_done(void);
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <time.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 const size_t T3B_OK_SIZE = 128u;
 const size_t T3B_BIG_SIZE = (size_t)UINT32_MAX + 7u;
@@ -189,10 +192,14 @@ static int g_has_delayed = 0;
 static void *cb_delayed_main(void *raw) {
   CbArg *a = (CbArg *)raw;
   if (a->delay_ms > 0) {
+#ifdef _WIN32
+    Sleep((DWORD)a->delay_ms);
+#else
     struct timespec ts;
     ts.tv_sec = a->delay_ms / 1000;
     ts.tv_nsec = (long)(a->delay_ms % 1000) * 1000000L;
     nanosleep(&ts, NULL);
+#endif
   }
   a->cb(a->x, a->n);
   free(a);
@@ -227,7 +234,31 @@ void t3b_call_cb_pthread_delayed(int32_t (*cb)(int32_t, size_t), int32_t x, size
     "utf8",
   );
 
-  execFileSync("cc", ["-std=gnu11", "-O2", "-shared", "-fPIC", "-pthread", cPath, "-o", soPath], {
+  if (process.platform === "win32") {
+    const objPath = join(baseDir, "triad3b.o");
+    const aPath = join(baseDir, "libtriad3b.a");
+    execFileSync(TEST_DEFAULT_CC, ["-std=gnu11", "-O2", "-c", cPath, "-o", objPath], { stdio: "pipe" });
+    try {
+      execFileSync("llvm-ar", ["rcs", aPath, objPath], { stdio: "pipe" });
+    } catch {
+      execFileSync("ar", ["rcs", aPath, objPath], { stdio: "pipe" });
+    }
+    const pcDir = baseDir.replace(/\\/g, "/");
+    writeFileSync(
+      pcPath,
+      `prefix=${pcDir}
+Name: triad3b
+Description: TriadScript Stage 3B test C library
+Version: 1.0.0
+Cflags: -I${pcDir}
+Libs: -L${pcDir} -ltriad3b -pthread
+`,
+      "utf8",
+    );
+    return { dir: baseDir, headerPath, soPath: aPath, pcPath };
+  }
+
+  execFileSync(TEST_DEFAULT_CC, ["-std=gnu11", "-O2", "-shared", "-fPIC", "-pthread", cPath, "-o", soPath], {
     stdio: "pipe",
   });
 
@@ -306,7 +337,7 @@ describe("Stage 3B: C FFI codegen, Resource LIFO cleanup, cfn + TriadTrapBus, us
     libDir = mkdtempSync(join(tmpdir(), "triad-stage3b-lib-"));
     buildTestCLib(libDir);
     prevPkgConfigPath = process.env.PKG_CONFIG_PATH;
-    process.env.PKG_CONFIG_PATH = prevPkgConfigPath ? `${libDir}:${prevPkgConfigPath}` : libDir;
+    process.env.PKG_CONFIG_PATH = prevPkgConfigPath ? `${libDir}${delimiter}${prevPkgConfigPath}` : libDir;
     clearHeaderCheckCache();
   });
 
@@ -1225,34 +1256,36 @@ int main(void) {
         "utf8",
       );
 
-      const cflags = pkgConfigCflags("triad3b");
-      const ldflags = pkgConfigLibs("triad3b");
-      execFileSync(
-        "cc",
-        [
-          "-std=gnu11",
-          "-O1",
-          "-g",
-          "-Wall",
-          "-Wextra",
-          "-Werror",
-          "-fsanitize=address,undefined",
-          "-fno-omit-frame-pointer",
-          ...cflags,
-          harnessPath,
-          "-o",
-          binPath,
-          ...ldflags,
-          "-lm",
-          "-pthread",
-        ],
-        { stdio: "pipe" },
-      );
+      if (HAS_ASAN) {
+        const cflags = pkgConfigCflags("triad3b");
+        const ldflags = pkgConfigLibs("triad3b");
+        execFileSync(
+          TEST_DEFAULT_CC,
+          [
+            "-std=gnu11",
+            "-O1",
+            "-g",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer",
+            ...cflags,
+            harnessPath,
+            "-o",
+            binPath,
+            ...ldflags,
+            "-lm",
+            "-pthread",
+          ],
+          { stdio: "pipe" },
+        );
 
-      execFileSync(binPath, [], {
-        stdio: "pipe",
-        env: { ...process.env, ASAN_OPTIONS: TEST_ASAN_OPTIONS, UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1" },
-      });
+        execFileSync(binPath, [], {
+          stdio: "pipe",
+          env: { ...process.env, ASAN_OPTIONS: TEST_ASAN_OPTIONS, UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1" },
+        });
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

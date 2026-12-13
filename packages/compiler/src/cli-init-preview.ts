@@ -23,7 +23,7 @@ const SUPPORTED_PACKAGE_MANAGERS = new Set<string>(["npm", "pnpm", "yarn", "bun"
 /** Detects the project's package manager from `packageManager`, local lockfiles, or `npm_config_user_agent`. */
 export function detectPackageManager(
   targetDir: string,
-  env: NodeJS.ProcessEnv = process.env,
+  env: Readonly<Record<string, string | undefined>> = process.env,
 ): PackageManager {
   const pkgJsonPath = join(targetDir, "package.json");
   if (existsSync(pkgJsonPath)) {

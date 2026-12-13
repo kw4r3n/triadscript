@@ -62,7 +62,7 @@ export function u16(x: number | bigint): u16 { return checkedInt("u16", x, 0, 65
 export function u32(x: number | bigint): u32 { return checkedInt("u32", x, 0, 4294967295); }
 /** Range-checked conversion to `usize`; traps `T003` on NaN/Inf/out-of-range (all layers). */
 export function usize(x: number | bigint): usize { return checkedInt("usize", x, 0, 4294967295); }
-/** Converts to `f32` (single-precision rounding); traps `T003` on out-of-range bigint (all layers). */
+/** Converts to `f32` (IEEE-754 single-precision rounding; oversized `bigint`s overflow to `±Infinity`). */
 export function f32(x: number | bigint): f32 { return convF32(x); }
 /** Converts `number | bigint` to `f64` (all layers). */
 export function f64(x: number | bigint): f64 { return typeof x === "bigint" ? Number(x) : x; }
@@ -253,6 +253,7 @@ export const OwnedStruct = {
 
 /** Borrowed native view over contiguous elements; parameters must be `Ref<Slice<T>>` / `Mut<Slice<T>>` (`E3004`); out-of-bounds traps `T002`. */
 export interface Slice<T> {
+  readonly __triadSlice?: (x: T) => T;
   readonly length: usize;
   get(i: usize): T;
   set(i: usize, value: T): void;
@@ -290,11 +291,12 @@ export const Vec = {
 /** Generation-tagged `Pool<T>` slot reference; stale or foreign handles trap `T011`. */
 export interface Handle<T> {
   readonly __triadHandle: true;
-  readonly __triadElem: T;
+  readonly __triadElem?: (x: T) => T;
 }
 
 /** `[strict]` Owned fixed-capacity slot pool; `insert` returns `Handle<T> | undefined` when full. */
 export interface Pool<T> extends Disposable {
+  readonly __triadPool?: (x: T) => T;
   readonly length: usize;
   readonly capacity: usize;
   insert(value: T): Handle<T> | undefined;
@@ -319,7 +321,7 @@ export const Pool = {
 export interface ArenaBuf<T> {
   readonly length: usize;
   readonly __triadArenaBuf: true;
-  readonly __triadElem: T;
+  readonly __triadElem?: (x: T) => T;
 }
 
 /** Arena position captured by `mark()` for `rewind(mark)`; stale or foreign marks trap `T012`. */
