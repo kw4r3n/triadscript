@@ -1,14 +1,10 @@
-import { spawnSync } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
-import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { join } from "node:path";
 import { Result } from "@kw4r3n/triad-core";
 import {
+  buildCachedNodeApiAddon,
   findNodeIncludeDirPath,
   materializeEmbeddedNodeApiHeaders,
   probeCCompilerVersion,
-  renameFileAtomicWinSafe,
   resolveAddonCacheDir,
   resolveToolCommandArgs,
 } from "@kw4r3n/triad-core/internal/native-build";
@@ -81,40 +77,6 @@ function resolveCacheDir(): string | undefined {
   return res.ok ? res.dir : undefined;
 }
 
-function compileNativeWalkAddon(
-  cacheDir: string,
-  outPath: string,
-  ccTool: { readonly bin: string; readonly args: readonly string[] },
-  nodeInc: string,
-): boolean {
-  const suffix = `${process.pid}-${randomBytes(6).toString("hex")}`;
-  const tmpC = join(cacheDir, `.tmp-walk-${suffix}.c`);
-  const tmpNode = join(cacheDir, `.tmp-walk-${suffix}.node`);
-  let renamed = false;
-  try {
-    writeFileSync(tmpC, WALK_ADDON_C_SOURCE, { encoding: "utf8", mode: 0o600 });
-    const platformFlags =
-      process.platform === "darwin"
-        ? ["-dynamiclib", "-undefined", "dynamic_lookup", "-fPIC"]
-        : ["-shared", "-fPIC", "-pthread"];
-    const compRes = spawnSync(
-      ccTool.bin,
-      [...ccTool.args, "-std=gnu11", "-O2", ...platformFlags, `-I${nodeInc}`, tmpC, "-o", tmpNode],
-      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 60_000 },
-    );
-    if (compRes.error || compRes.status !== 0) return false;
-    const renRes = renameFileAtomicWinSafe(tmpNode, outPath);
-    if (!renRes.ok) return false;
-    renamed = renRes.renamed;
-    return true;
-  } catch {
-    return false;
-  } finally {
-    rmSync(tmpC, { force: true });
-    if (!renamed) rmSync(tmpNode, { force: true });
-  }
-}
-
 /** @internal */
 export function resetNativeWalkAddonCacheForTest(): void {
   addonState = "unloaded";
@@ -135,7 +97,7 @@ function loadNativeWalkAddon(): NativeWalkAddon | undefined {
     addonState = "unavailable";
     return undefined;
   }
-  let nodeInc = findNodeIncludeDirPath({ includeUsrLocal: true, fromUrl: import.meta.url });
+  let nodeInc = findNodeIncludeDirPath({ includeUsrLocal: true });
   if (!nodeInc) {
     try {
       nodeInc = materializeEmbeddedNodeApiHeaders(cacheDir);
@@ -150,34 +112,25 @@ function loadNativeWalkAddon(): NativeWalkAddon | undefined {
     addonState = "unavailable";
     return undefined;
   }
-  const ccVersion = verProbe.version;
 
-  const h = createHash("sha256");
-  for (const part of [
-    WALK_ADDON_C_SOURCE,
-    ccTool.bin,
-    ccTool.args.join("\0"),
-    ccVersion,
+  const buildParams = {
+    label: "@kw4r3n/triad-std",
+    outPrefix: "triad-std-walk",
+    cSource: WALK_ADDON_C_SOURCE,
+    cacheDir,
+    ccTool,
+    ccVersion: verProbe.version,
     nodeInc,
-    process.platform,
-    process.arch,
-    process.versions.modules ?? "",
-  ]) {
-    h.update(part);
-    h.update("\0");
-  }
-  const hash = h.digest("hex").slice(0, 32);
-  const outPath = join(cacheDir, `triad-std-walk-${hash}.node`);
-
-  const hadCached = existsSync(outPath);
-  if (!hadCached && !compileNativeWalkAddon(cacheDir, outPath, ccTool, nodeInc)) {
+  };
+  const built = buildCachedNodeApiAddon(buildParams);
+  if (!built.ok) {
     addonState = "unavailable";
     return undefined;
   }
 
-  const tryRequire = (): NativeWalkAddon | undefined => {
+  const tryRequire = (addonPath: string): NativeWalkAddon | undefined => {
     try {
-      const loaded = nodeRequire(outPath) as Partial<NativeWalkAddon> | null;
+      const loaded = nodeRequire(addonPath) as Partial<NativeWalkAddon> | null;
       if (loaded && typeof loaded.walkNative === "function" && typeof loaded.walkNativeAsync === "function") {
         return loaded as NativeWalkAddon;
       }
@@ -187,16 +140,10 @@ function loadNativeWalkAddon(): NativeWalkAddon | undefined {
     return undefined;
   };
 
-  let loaded = tryRequire();
-  if (!loaded && hadCached) {
-    try {
-      rmSync(outPath, { force: true });
-    } catch {
-      // ignore remove failure
-    }
-    if (compileNativeWalkAddon(cacheDir, outPath, ccTool, nodeInc)) {
-      loaded = tryRequire();
-    }
+  let loaded = tryRequire(built.outPath);
+  if (!loaded && built.hadCached) {
+    const rebuilt = buildCachedNodeApiAddon({ ...buildParams, forceRebuild: true });
+    if (rebuilt.ok) loaded = tryRequire(rebuilt.outPath);
   }
   if (loaded) {
     addonState = loaded;
@@ -229,93 +176,66 @@ function emitNativeWalkErrors(
   }
 }
 
-function decodeNativeWalkResult(
+function unwrapWalkRaw(
   raw: NativeWalkRawResult,
-  opts: WalkOptions | undefined,
-): Result<WalkEntry[], IoError> {
-  const includeStat = opts?.includeStat === true;
-  const readLinks = opts?.readLinks === true;
-
+  onError: WalkOptions["onError"],
+): Result<never, IoError> | undefined {
   if (raw.fatalCode !== undefined) {
     return Result.err({
       code: raw.fatalCode,
       message: raw.fatalMessage ?? `${raw.fatalCode}: Fs.walk failed`,
     });
   }
+  emitNativeWalkErrors(raw, onError);
+  return undefined;
+}
 
-  emitNativeWalkErrors(raw, opts?.onError);
+function decodeNativeWalkResult(
+  raw: NativeWalkRawResult,
+  opts: WalkOptions | undefined,
+): Result<WalkEntry[], IoError> {
+  const errRes = unwrapWalkRaw(raw, opts?.onError);
+  if (errRes) return errRes;
 
   const n = raw.entryCount;
   if (n === 0) return Result.ok([]);
 
+  const includeStat = opts?.includeStat === true;
+  const hasLinks = opts?.readLinks === true && raw.linkCount > 0;
   const paths = Buffer.from(raw.pathsBuf!).toString("utf8").split("\0", n);
   const kinds = new Uint8Array(raw.kindsBuf!);
+  const sizes = includeStat ? new BigInt64Array(raw.sizesBuf!) : undefined;
+  const mtimes = includeStat ? new Float64Array(raw.mtimesBuf!) : undefined;
+  const metas = includeStat ? new Uint32Array(raw.metasBuf!) : undefined;
+  const linkFlags = hasLinks ? new Uint8Array(raw.linkFlagsBuf!) : undefined;
+  const links = hasLinks ? Buffer.from(raw.linksBuf!).toString("utf8").split("\0", raw.linkCount) : undefined;
   const out = new Array<WalkEntry>(n);
+  let linkIdx = 0;
 
-  if (includeStat) {
-    const sizes = new BigInt64Array(raw.sizesBuf!);
-    const mtimes = new Float64Array(raw.mtimesBuf!);
-    const metas = new Uint32Array(raw.metasBuf!);
-    if (readLinks && raw.linkCount > 0) {
-      const linkFlags = new Uint8Array(raw.linkFlagsBuf!);
-      const links = Buffer.from(raw.linksBuf!).toString("utf8").split("\0", raw.linkCount);
-      let linkIdx = 0;
-      for (let i = 0; i < n; i += 1) {
-        const path = paths[i]!;
-        const kind = KIND_TABLE[kinds[i]!]!;
-        const mOff = i * 3;
-        const stat: FileStat = {
+  for (let i = 0; i < n; i += 1) {
+    const path = paths[i]!;
+    const name = baseNameOf(path);
+    const kind = KIND_TABLE[kinds[i]!]!;
+    const mOff = i * 3;
+    const stat: FileStat | undefined = includeStat
+      ? {
           kind,
-          size: sizes[i]!,
-          mtimeMs: mtimes[i]!,
-          mode: metas[mOff]!,
-          uid: metas[mOff + 1]!,
-          gid: metas[mOff + 2]!,
-        };
-        if (linkFlags[i] === 1) {
-          out[i] = { path, name: baseNameOf(path), kind, stat, linkTarget: links[linkIdx++]! };
-        } else {
-          out[i] = { path, name: baseNameOf(path), kind, stat };
+          size: sizes![i]!,
+          mtimeMs: mtimes![i]!,
+          mode: metas![mOff]!,
+          uid: metas![mOff + 1]!,
+          gid: metas![mOff + 2]!,
         }
-      }
-    } else {
-      for (let i = 0; i < n; i += 1) {
-        const path = paths[i]!;
-        const kind = KIND_TABLE[kinds[i]!]!;
-        const mOff = i * 3;
-        out[i] = {
-          path,
-          name: baseNameOf(path),
-          kind,
-          stat: {
-            kind,
-            size: sizes[i]!,
-            mtimeMs: mtimes[i]!,
-            mode: metas[mOff]!,
-            uid: metas[mOff + 1]!,
-            gid: metas[mOff + 2]!,
-          },
-        };
-      }
-    }
-  } else if (readLinks && raw.linkCount > 0) {
-    const linkFlags = new Uint8Array(raw.linkFlagsBuf!);
-    const links = Buffer.from(raw.linksBuf!).toString("utf8").split("\0", raw.linkCount);
-    let linkIdx = 0;
-    for (let i = 0; i < n; i += 1) {
-      const path = paths[i]!;
-      const kind = KIND_TABLE[kinds[i]!]!;
-      if (linkFlags[i] === 1) {
-        out[i] = { path, name: baseNameOf(path), kind, linkTarget: links[linkIdx++]! };
-      } else {
-        out[i] = { path, name: baseNameOf(path), kind };
-      }
-    }
-  } else {
-    for (let i = 0; i < n; i += 1) {
-      const path = paths[i]!;
-      out[i] = { path, name: baseNameOf(path), kind: KIND_TABLE[kinds[i]!]! };
-    }
+      : undefined;
+    const linkTarget = hasLinks && linkFlags![i] === 1 ? links![linkIdx++]! : undefined;
+    out[i] =
+      stat !== undefined && linkTarget !== undefined
+        ? { path, name, kind, stat, linkTarget }
+        : stat !== undefined
+          ? { path, name, kind, stat }
+          : linkTarget !== undefined
+            ? { path, name, kind, linkTarget }
+            : { path, name, kind };
   }
 
   return Result.ok(out);
@@ -383,14 +303,8 @@ function decodeNativeWalkColumns(
   raw: NativeWalkRawResult,
   opts: WalkOptions | undefined,
 ): Result<WalkColumns, IoError> {
-  if (raw.fatalCode !== undefined) {
-    return Result.err({
-      code: raw.fatalCode,
-      message: raw.fatalMessage ?? `${raw.fatalCode}: Fs.walk failed`,
-    });
-  }
-
-  emitNativeWalkErrors(raw, opts?.onError);
+  const errRes = unwrapWalkRaw(raw, opts?.onError);
+  if (errRes) return errRes;
 
   const count = raw.entryCount;
   const includeStat = opts?.includeStat === true;

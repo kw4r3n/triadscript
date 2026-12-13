@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { cacheSet, safeRealpath } from "./build-cache.ts";
+import { isExistingRegularFile as isExistingFile } from "./specifier-utils.ts";
 
 const BUNDLED_PACKAGES_DIR = safeRealpath(
   resolve(fileURLToPath(new URL("../../", import.meta.url))),
@@ -30,14 +31,6 @@ interface BundledPackageInfo {
   readonly pkgDir: string;
   readonly pkg: ParsedPackageJson;
 }
-
-const isExistingFile = (p: string): boolean => {
-  try {
-    return existsSync(p) && statSync(p).isFile();
-  } catch {
-    return false;
-  }
-};
 
 const isTsOrDtsPath = (p: string): boolean => /\.(?:[cm]?ts)$/i.test(p);
 

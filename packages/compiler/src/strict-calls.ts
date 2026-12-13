@@ -21,7 +21,6 @@ import {
 import {
   checkContainerMethodCall,
   checkCoreStaticMethodCall,
-  unwrapOption,
 } from "./strict-calls-containers.ts";
 import {
   ALLOWED_MATH_UNARY,
@@ -35,7 +34,13 @@ import {
   resolveModuleFnDecl,
   unifyTParams,
 } from "./strict-context.ts";
-import { parseFnSig, resolveTypeNode } from "./strict-resolve.ts";
+import {
+  fillDefaultTypeArgsAndCollectMissing,
+  hasSigRawPtrTypes,
+  makeResolvedUserCallTarget,
+  parseFnSig,
+  resolveTypeNode,
+} from "./strict-resolve.ts";
 import {
   BOOL_T,
   ERR_T,
@@ -518,9 +523,7 @@ function checkDirectUserFnCall(
       { callerLayer: env.layer, calleeLayer: "rt+unsafe", callee: calleeSig.name },
     );
   }
-  const hasRawSig =
-    calleeSig.params.some((p) => hasRawPtrStrictType(p.type)) ||
-    hasRawPtrStrictType(calleeSig.ret);
+  const hasRawSig = hasSigRawPtrTypes(calleeSig.params, calleeSig.ret);
   if (hasRawSig) {
     env.ctx.noteUnsafeOp(errSite(env, call));
     if (!env.unsafe) {
@@ -550,16 +553,7 @@ function checkDirectUserFnCall(
         checkAssignCompat(env, at, pTy, call.arguments[i]!, `argument ${i + 1} of '${calleeSig.name}'`, true);
       }
     }
-    env.callTargets.set(call, {
-      fnDecl: targetFn,
-      fnName: calleeSig.name,
-      layer: calleeSig.layer,
-      unsafe: calleeSig.unsafe,
-      monoKey: env.ctx.getMonoKey(targetFn, []),
-      irName: env.ctx.getIrName(targetFn, []),
-      concreteParams: calleeSig.params.map((p) => ({ name: p.name, type: p.type })),
-      concreteRet: calleeSig.ret,
-    });
+    env.callTargets.set(call, makeResolvedUserCallTarget(env.ctx, targetFn, calleeSig, []));
     return calleeSig.ret;
   }
 
@@ -606,44 +600,15 @@ function checkDirectUserFnCall(
   }
 
   // Fill any omitted or still-unbound type parameters from their defaultType (with preceding callee type params in scope).
-  const resolvedByName = new Map<string, StrictType>();
-  for (let i = 0; i < calleeSig.tparams.length; i++) {
-    const tp = calleeSig.tparams[i]!;
-    let bound = inferred.get(tp.id);
-    if (!bound) {
-      const defNode = targetFn.typeParameters?.[i]?.defaultType;
-      if (defNode) {
-        bound = resolveTypeNode(env.ctx, defNode, {
-          layer: calleeSig.layer,
-          tparams: resolvedByName,
-          allowOwnedStructBody: false,
-          allowVoid: false,
-          allowAlloc: false,
-          reportNode: errSite(env, call),
-          expansionStack: [],
-        });
-        inferred.set(tp.id, bound);
-      }
-    }
-    if (bound) {
-      resolvedByName.set(tp.name, bound);
-    } else {
-      // Mask unbound type params so subsequent defaultType resolutions cannot capture an outer type of the same name.
-      resolvedByName.set(tp.name, ERR_T);
-    }
-  }
-
-  const missingNames: string[] = [];
-  const concreteArgs: StrictType[] = [];
-  for (const tp of calleeSig.tparams) {
-    const bound = inferred.get(tp.id);
-    if (!bound) {
-      missingNames.push(tp.name);
-      concreteArgs.push(ERR_T);
-    } else {
-      concreteArgs.push(bound);
-    }
-  }
+  const { concreteArgs, missingNames } = fillDefaultTypeArgsAndCollectMissing(
+    env.ctx,
+    calleeSig,
+    targetFn,
+    inferred,
+    errSite(env, call),
+    undefined,
+    false,
+  );
 
   // Check all arguments against substituted parameter types (reuse pass 1 result if already assignable).
   for (let i = 0; i < call.arguments.length; i++) {
@@ -682,10 +647,7 @@ function checkDirectUserFnCall(
     type: substStrictType(p.type, inferred),
   }));
   const concreteRet = substStrictType(calleeSig.ret, inferred);
-  if (
-    !hasRawSig &&
-    (concreteParams.some((p) => hasRawPtrStrictType(p.type)) || hasRawPtrStrictType(concreteRet))
-  ) {
+  if (!hasRawSig && hasSigRawPtrTypes(concreteParams, concreteRet)) {
     env.ctx.noteUnsafeOp(errSite(env, call));
     if (!env.unsafe) {
       env.ctx.emitStrict(
@@ -696,16 +658,10 @@ function checkDirectUserFnCall(
       );
     }
   }
-  env.callTargets.set(call, {
-    fnDecl: targetFn,
-    fnName: calleeSig.name,
-    layer: calleeSig.layer,
-    unsafe: calleeSig.unsafe,
-    monoKey: env.ctx.getMonoKey(targetFn, concreteArgs),
-    irName: env.ctx.getIrName(targetFn, concreteArgs),
-    concreteParams,
-    concreteRet,
-  });
+  env.callTargets.set(
+    call,
+    makeResolvedUserCallTarget(env.ctx, targetFn, calleeSig, concreteArgs, concreteParams, concreteRet),
+  );
 
   return concreteRet;
 }

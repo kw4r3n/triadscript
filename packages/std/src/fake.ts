@@ -38,8 +38,16 @@ import {
   gunzipStored,
   gzipStored,
   inflateStored,
+  toBytesInput,
 } from "./codec.ts";
-import { normalizeHttpHeaders, normalizeHttpRequest } from "./shared.ts";
+import {
+  assertHashAlgo,
+  formatUrlHost,
+  normalizeHttpHeaders,
+  normalizeHttpRequest,
+  splitHttpTarget,
+  validateProcRunArgs,
+} from "./shared.ts";
 import { Url } from "./url.ts";
 import { decodeUtf8, encodeUtf8 } from "./utf8.ts";
 import { compileIgnoreMatcher, packWalkEntriesToColumns, validateWalkOptions } from "./walk.ts";
@@ -693,15 +701,8 @@ export class FakeProc implements Proc {
       args: [...args],
       ...(opts !== undefined ? { opts } : {}),
     });
-    if (program.length === 0) {
-      return Result.err({ code: "EINVAL", message: "Proc.run: empty program" });
-    }
-    if (opts?.timeoutMs !== undefined && (!Number.isFinite(opts.timeoutMs) || opts.timeoutMs < 0)) {
-      return Result.err({
-        code: "EINVAL",
-        message: `Proc.run: invalid timeoutMs ${opts.timeoutMs}`,
-      });
-    }
+    const argErr = validateProcRunArgs(program, opts);
+    if (argErr) return Result.err(argErr);
     if (!this.#handler) {
       return Result.err({
         code: "ENOENT",
@@ -874,12 +875,8 @@ function splitRelativeTarget(rawUrl: string): {
   readonly path: string;
   readonly query: string;
 } {
-  const hashIdx = rawUrl.indexOf("#");
-  const withoutHash = hashIdx >= 0 ? rawUrl.slice(0, hashIdx) : rawUrl;
-  const qIdx = withoutHash.indexOf("?");
-  const rawPath = qIdx >= 0 ? withoutHash.slice(0, qIdx) : withoutHash;
+  const { path: rawPath, query } = splitHttpTarget(rawUrl);
   const path = rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
-  const query = qIdx >= 0 ? withoutHash.slice(qIdx + 1) : "";
   const url = query.length > 0 ? `${path}?${query}` : path;
   return { url, path, query };
 }
@@ -1010,8 +1007,7 @@ export class FakeNet implements Net, HttpClient {
       });
     }
 
-    const urlHost = rawHost.includes(":") && !rawHost.startsWith("[") ? `[${rawHost}]` : rawHost;
-    const serverUrl = `http://${urlHost}:${boundPort}`;
+    const serverUrl = `http://${formatUrlHost(rawHost)}:${boundPort}`;
     const key = `${host}:${boundPort}`;
     const record: FakeServerRecord = { host, port: boundPort, url: serverUrl, handler };
     this.#servers.set(key, record);
@@ -1130,12 +1126,6 @@ export class FakeNet implements Net, HttpClient {
   }
 }
 
-function assertFakeHashAlgo(algo: HashAlgorithm, label: string): void {
-  if (algo !== "sha256" && algo !== "md5") {
-    trap("T003", `${label}: unsupported hash algorithm '${String(algo)}'`);
-  }
-}
-
 /** `[managed]` Deterministic SHA-256 / MD5 test double implementing `Hash` (wired to optional `Fs` for `digestFile*`). */
 export class FakeHash implements Hash {
   readonly __triadCapability = true as const;
@@ -1146,17 +1136,17 @@ export class FakeHash implements Hash {
   }
 
   digest(algo: HashAlgorithm, data: Uint8Array | string): string {
-    assertFakeHashAlgo(algo, "FakeHash.digest");
+    assertHashAlgo(algo, "FakeHash.digest");
     return bytesToHex(digestPureBytes(algo, data));
   }
 
   digestBytes(algo: HashAlgorithm, data: Uint8Array | string): Uint8Array<ArrayBuffer> {
-    assertFakeHashAlgo(algo, "FakeHash.digestBytes");
+    assertHashAlgo(algo, "FakeHash.digestBytes");
     return digestPureBytes(algo, data);
   }
 
   digestFile(algo: HashAlgorithm, path: string): Result<string, IoError> {
-    assertFakeHashAlgo(algo, "FakeHash.digestFile");
+    assertHashAlgo(algo, "FakeHash.digestFile");
     if (!this.#fs) {
       return Result.err({
         code: "ENOSYS",
@@ -1189,8 +1179,7 @@ export class FakeCompress implements Compress {
 
   gzip(data: Uint8Array | string, opts?: CompressOptions): Result<Uint8Array<ArrayBuffer>, IoError> {
     if (this.#opts?.onGzip) {
-      const bytes = typeof data === "string" ? encodeUtf8(data) : data;
-      return this.#opts.onGzip(bytes, opts);
+      return this.#opts.onGzip(toBytesInput(data), opts);
     }
     return gzipStored(data, opts);
   }

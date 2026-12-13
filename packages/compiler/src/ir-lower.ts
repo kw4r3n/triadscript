@@ -24,8 +24,9 @@ import type {
   IrStmt,
   IrSwitchCase,
 } from "./ir.ts";
+import { getSourceFileOf } from "./ast-utils.ts";
 import { coerceIrExpr } from "./ir-lower-coerce.ts";
-import { lowerIrCallExpr } from "./ir-lower-calls.ts";
+import { extractPanicMsg, lowerIrCallExpr } from "./ir-lower-calls.ts";
 import {
   constValToIrExpr,
   lowerIrExpr,
@@ -50,8 +51,6 @@ import {
 import {
   collectAssignedIdentNames,
   formatMonoKey,
-  getSourceFileOf,
-  parseLitValue,
   resolveCoreNameInHost,
   type CheckedFnBody,
   type ModuleConstValue,
@@ -1050,15 +1049,7 @@ class FnLowerer implements FnLowererHost {
       }
       if (coreName === "panic") {
         if (isFnTop) this.inLeadingContract = false;
-        const msgArg = call.arguments[0];
-        const msgInner = msgArg ? unwrapParens(msgArg) : undefined;
-        const message =
-          msgInner &&
-          (msgInner.kind === SyntaxKind.StringLiteral ||
-            msgInner.kind === SyntaxKind.NoSubstitutionTemplateLiteral)
-            ? (msgInner as ts.StringLiteral).text
-            : "panic";
-        out.push({ k: "expr", expr: { k: "panic", ty: NEVER_T, message, pos: this.pos(call) } });
+        out.push({ k: "expr", expr: { k: "panic", ty: NEVER_T, message: extractPanicMsg(call), pos: this.pos(call) } });
         return { terminated: true };
       }
     }
@@ -1113,6 +1104,38 @@ class FnLowerer implements FnLowererHost {
     return { terminated: e.ty.k === "never" };
   }
 
+  private resolveAssignTarget(
+    lhs: Node,
+    moveResult: boolean,
+    out: IrStmt[],
+    deferred: IrDropStmt[],
+  ) {
+    if (lhs.kind === SyntaxKind.Identifier) {
+      const slot = this.lookupSlot((lhs as ts.Identifier).text)!;
+      const read = (): IrExpr => ({ k: "var", ty: slot.ty, slot: slot.id });
+      const write = (value: IrExpr, dst: IrStmt[], range?: IrRange): void => {
+        dst.push({ k: "assign", slot: slot.id, ty: slot.ty, value, ...(range ? { range } : {}) });
+      };
+      const finishVal = (): IrExpr => {
+        if (moveResult && isOwnedStrictType(slot.ty)) {
+          this.liveOwned.delete(slot.id);
+          return { k: "move", ty: slot.ty, slot: slot.id };
+        }
+        return read();
+      };
+      return { kind: "slot" as const, slot, ty: slot.ty, read, write, finishVal };
+    }
+    const pa = lhs as ts.PropertyAccessExpression;
+    const base = this.materializePtrBorrows(this.lowerReceiver(pa.expression, out, deferred), out);
+    const field = pa.name.text;
+    const fTy = this.exprTy(pa);
+    const read = (): IrExpr => ({ k: "fieldGet", ty: fTy, target: base, field });
+    const write = (value: IrExpr, dst: IrStmt[], range?: IrRange): void => {
+      dst.push({ k: "fieldAssign", target: base, field, ty: fTy, value, ...(range ? { range } : {}) });
+    };
+    return { kind: "field" as const, base, field, ty: fTy, read, write, finishVal: read };
+  }
+
   lowerIncDec(
     operand: Node,
     op: "+" | "-",
@@ -1123,46 +1146,21 @@ class FnLowerer implements FnLowererHost {
     deferred: IrDropStmt[],
     stmtRange?: IrRange,
   ): IrExpr {
-    const target = unwrapParens(operand);
-    const ty = this.exprTy(target);
+    const target = this.resolveAssignTarget(unwrapParens(operand), false, out, deferred);
+    const ty = target.ty;
     const one: IrExpr = { k: "lit", ty, value: ty.k === "num" && isBigIntNum(ty.name) ? 1n : 1 };
     const checked = isCheckedBinOp(op, ty);
-
-    if (target.kind === SyntaxKind.Identifier) {
-      const slot = this.lookupSlot((target as ts.Identifier).text)!;
-      const cur: IrExpr = { k: "var", ty: slot.ty, slot: slot.id };
-      let oldSlot: IrSlot | undefined;
-      if (isPostfix && needValue) {
-        oldSlot = this.allocSlot("__old", slot.ty, false, false);
-        out.push({ k: "let", slot: oldSlot.id, ty: slot.ty, init: cur });
-      }
-      out.push({
-        k: "assign",
-        slot: slot.id,
-        ty: slot.ty,
-        value: { k: "bin", ty: slot.ty, op, left: cur, right: one, checked, pos: this.pos(node), range: this.range(node) },
-        ...(stmtRange ? { range: stmtRange } : {}),
-      });
-      return oldSlot ? { k: "var", ty: oldSlot.ty, slot: oldSlot.id } : cur;
-    }
-
-    const pa = target as ts.PropertyAccessExpression;
-    const base = this.materializePtrBorrows(this.lowerReceiver(pa.expression, out, deferred), out);
-    const field = pa.name.text;
-    const cur: IrExpr = { k: "fieldGet", ty, target: base, field };
+    const cur = target.read();
     let oldSlot: IrSlot | undefined;
     if (isPostfix && needValue) {
       oldSlot = this.allocSlot("__old", ty, false, false);
       out.push({ k: "let", slot: oldSlot.id, ty, init: cur });
     }
-    out.push({
-      k: "fieldAssign",
-      target: base,
-      field,
-      ty,
-      value: { k: "bin", ty, op, left: cur, right: one, checked, pos: this.pos(node), range: this.range(node) },
-      ...(stmtRange ? { range: stmtRange } : {}),
-    });
+    target.write(
+      { k: "bin", ty, op, left: cur, right: one, checked, pos: this.pos(node), range: this.range(node) },
+      out,
+      stmtRange,
+    );
     return oldSlot ? { k: "var", ty: oldSlot.ty, slot: oldSlot.id } : cur;
   }
 
@@ -1175,36 +1173,7 @@ class FnLowerer implements FnLowererHost {
     needValue = true,
   ): IrExpr {
     const op = bin.operatorToken.kind;
-    const lhs = unwrapParens(bin.left);
-
-    const target =
-      lhs.kind === SyntaxKind.Identifier
-        ? (() => {
-            const slot = this.lookupSlot((lhs as ts.Identifier).text)!;
-            const read = (): IrExpr => ({ k: "var", ty: slot.ty, slot: slot.id });
-            const write = (value: IrExpr, dst: IrStmt[], range?: IrRange): void => {
-              dst.push({ k: "assign", slot: slot.id, ty: slot.ty, value, ...(range ? { range } : {}) });
-            };
-            const finishVal = (): IrExpr => {
-              if (moveResult && isOwnedStrictType(slot.ty)) {
-                this.liveOwned.delete(slot.id);
-                return { k: "move", ty: slot.ty, slot: slot.id };
-              }
-              return read();
-            };
-            return { kind: "slot" as const, slot, ty: slot.ty, read, write, finishVal };
-          })()
-        : (() => {
-            const pa = lhs as ts.PropertyAccessExpression;
-            const base = this.materializePtrBorrows(this.lowerReceiver(pa.expression, out, deferred), out);
-            const field = pa.name.text;
-            const fTy = this.exprTy(pa);
-            const read = (): IrExpr => ({ k: "fieldGet", ty: fTy, target: base, field });
-            const write = (value: IrExpr, dst: IrStmt[], range?: IrRange): void => {
-              dst.push({ k: "fieldAssign", target: base, field, ty: fTy, value, ...(range ? { range } : {}) });
-            };
-            return { kind: "field" as const, base, field, ty: fTy, read, write, finishVal: read };
-          })();
+    const target = this.resolveAssignTarget(unwrapParens(bin.left), moveResult, out, deferred);
 
     // Nullish coalescing assignment `x ??= rhs`
     if (op === SyntaxKind.QuestionQuestionEqualsToken) {

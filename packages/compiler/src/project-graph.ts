@@ -30,6 +30,7 @@ import {
   type ts,
 } from "./ts-host.ts";
 import { getTypeAnalyzer } from "./type-analysis.ts";
+import { cacheSet } from "./build-cache.ts";
 
 export function resolveLocalSpecifier(
   spec: string,
@@ -151,11 +152,7 @@ function readCachedLocalRelSpecifiers(
     return [];
   }
   const specs = extractRelSpecifiers(text);
-  if (localRelSpecCache.size >= MAX_REL_SPEC_CACHE) {
-    const oldest = localRelSpecCache.keys().next().value;
-    if (oldest !== undefined) localRelSpecCache.delete(oldest);
-  }
-  localRelSpecCache.set(real, { mtimeMs: st.mtimeMs, size: st.size, specs });
+  cacheSet(localRelSpecCache, MAX_REL_SPEC_CACHE, real, { mtimeMs: st.mtimeMs, size: st.size, specs });
   return specs;
 }
 
@@ -299,14 +296,6 @@ export function collectLocalTsGraphs(
   });
 
   return { unionFiles, entryGraphs, externalFiles: externalReals };
-}
-
-export function collectLocalTsGraph(
-  entryFile: string,
-  session: TsHostSession,
-  tsconfigPath?: string,
-): string[] {
-  return collectLocalTsGraphs([entryFile], session, tsconfigPath).unionFiles;
 }
 
 export function partitionDiagnosticsByEntry(

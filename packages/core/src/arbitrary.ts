@@ -1,6 +1,6 @@
 // Deterministic PRNG, boundary-biased arbitrary generator, synchronous shrinker, and JSON-friendly
 // formatter for TriadScript v0 property-based testing (`t.forAll`) and mutation witness search.
-import { trap } from "./trap.ts";
+import { defineDataProp, trap } from "./trap.ts";
 
 export type GenNumType =
   | "i8"
@@ -146,14 +146,7 @@ const randInt = (lo: number, hi: number, rng: () => number): number => {
   return v === 0 ? 0 : v;
 };
 
-function defineProp(obj: Record<string, unknown>, key: string, value: unknown): void {
-  Object.defineProperty(obj, key, {
-    value,
-    enumerable: true,
-    writable: true,
-    configurable: true,
-  });
-}
+const defineProp = defineDataProp;
 
 function cloneWithField(
   obj: Record<string, unknown>,

@@ -19,9 +19,9 @@ import {
   formatMonoKey,
   isAmbientDefaultLibIdInHost,
   isSimpleLiteralExpr,
-  parseLitValue,
   type CheckedFnBody,
 } from "./strict-context.ts";
+import { tryFoldExactNumericCast } from "./strict-resolve.ts";
 import {
   ALLOC_T,
   BOOL_T,
@@ -49,6 +49,31 @@ import {
 } from "./strict-types.ts";
 import { SyntaxKind, type ts } from "./ts-host.ts";
 
+export function extractPanicMsg(call: ts.CallExpression): string {
+  const msgArg = call.arguments[0];
+  const msgInner = msgArg ? unwrapParens(msgArg) : undefined;
+  return msgInner &&
+    (msgInner.kind === SyntaxKind.StringLiteral || msgInner.kind === SyntaxKind.NoSubstitutionTemplateLiteral)
+    ? (msgInner as ts.StringLiteral).text
+    : "panic";
+}
+
+function lowerPtrSingleArg(
+  h: FnLowererHost,
+  target: IrExpr,
+  argNode: ts.Expression,
+  wantTy: StrictType | undefined,
+  coerce: boolean,
+  out: IrStmt[],
+  deferred: IrDropStmt[],
+): { target: IrExpr; arg: IrExpr } {
+  const aOut: IrStmt[] = [];
+  const raw = h.lowerExpr(argNode, false, wantTy, aOut, deferred);
+  const arg = coerce ? h.coerceExpr(raw, wantTy, aOut) : raw;
+  if (aOut.length > 0 || mayMutateState(arg)) target = h.snapshotCopy(target, out, "__ptr");
+  out.push(...aOut);
+  return { target, arg };
+}
 export function lowerIrCallExpr(
   h: FnLowererHost,
   call: ts.CallExpression,
@@ -113,15 +138,7 @@ export function lowerIrCallExpr(
       return { k: "cfn", ty, wrapperName };
     }
     if (coreName === "panic") {
-      const msgArg = call.arguments[0];
-      const msgInner = msgArg ? unwrapParens(msgArg) : undefined;
-      const message =
-        msgInner &&
-        (msgInner.kind === SyntaxKind.StringLiteral ||
-          msgInner.kind === SyntaxKind.NoSubstitutionTemplateLiteral)
-          ? (msgInner as ts.StringLiteral).text
-          : "panic";
-      return { k: "panic", ty: NEVER_T, message, pos };
+      return { k: "panic", ty: NEVER_T, message: extractPanicMsg(call), pos };
     }
     if (coreName === "bytes") {
       const text = call.arguments[0] ? (getStaticStringLiteral(call.arguments[0]) ?? "") : "";
@@ -134,35 +151,8 @@ export function lowerIrCallExpr(
       const arg = call.arguments[0]!;
       const argLit = isSimpleLiteralExpr(arg);
       if (!saturating && argLit && !isFloatNum(to) && !(argLit.isBigInt && isBigIntNum(to))) {
-        const rawVal = parseLitValue(argLit.raw, argLit.negated, argLit.isBigInt);
-        const inRangeExact =
-          (!argLit.isBigInt &&
-            typeof rawVal === "number" &&
-            Number.isSafeInteger(rawVal) &&
-            (isBigIntNum(to)
-              ? checkNumericLiteralRange(
-                  to,
-                  rawVal < 0 ? `${-BigInt(rawVal)}n` : `${BigInt(rawVal)}n`,
-                  rawVal < 0,
-                  true,
-                ) === undefined
-              : checkNumericLiteralRange(to, argLit.raw, argLit.negated, false) === undefined)) ||
-          (argLit.isBigInt &&
-            typeof rawVal === "bigint" &&
-            checkNumericLiteralRange(
-              to,
-              rawVal < 0n ? `${-rawVal}` : `${rawVal}`,
-              rawVal < 0n,
-              false,
-            ) === undefined);
-        if (inRangeExact) {
-          const value = isBigIntNum(to)
-            ? typeof rawVal === "bigint"
-              ? rawVal
-              : BigInt(rawVal)
-            : Number(rawVal) === 0
-              ? 0
-              : Number(rawVal);
+        const value = tryFoldExactNumericCast(argLit.raw, argLit.negated, argLit.isBigInt, to);
+        if (value !== undefined) {
           return { k: "lit", ty: numT(to), value, range: h.range(call) };
         }
       }
@@ -402,39 +392,20 @@ export function lowerIrCallExpr(
         return { k: "ptrRead", ty, target, pos };
       }
       if (method === "write") {
-        const vOut: IrStmt[] = [];
-        const value = h.coerceExpr(
-          h.lowerExpr(call.arguments[0]!, false, recvTy.inner, vOut, deferred),
-          recvTy.inner,
-          vOut,
-        );
-        if (vOut.length > 0 || mayMutateState(value)) {
-          target = h.snapshotCopy(target, out, "__ptr");
-        }
-        out.push(...vOut);
-        if (value.ty.k === "never") return value;
-        out.push({ k: "ptrWrite", target, value, pos, range: h.range(call) });
+        const res = lowerPtrSingleArg(h, target, call.arguments[0]!, recvTy.inner, true, out, deferred);
+        if (res.arg.ty.k === "never") return res.arg;
+        out.push({ k: "ptrWrite", target: res.target, value: res.arg, pos, range: h.range(call) });
         return { k: "lit", ty: VOID_T, value: undefined };
       }
       if (method === "offset") {
-        const cOut: IrStmt[] = [];
-        const count = h.lowerExpr(call.arguments[0]!, false, USIZE_T, cOut, deferred);
-        if (cOut.length > 0 || mayMutateState(count)) {
-          target = h.snapshotCopy(target, out, "__ptr");
-        }
-        out.push(...cOut);
-        if (count.ty.k === "never") return count;
-        return { k: "ptrOffset", ty, target, count, pos };
+        const res = lowerPtrSingleArg(h, target, call.arguments[0]!, USIZE_T, false, out, deferred);
+        if (res.arg.ty.k === "never") return res.arg;
+        return { k: "ptrOffset", ty, target: res.target, count: res.arg, pos };
       }
       if (method === "slice") {
-        const lOut: IrStmt[] = [];
-        const len = h.lowerExpr(call.arguments[0]!, false, USIZE_T, lOut, deferred);
-        if (lOut.length > 0 || mayMutateState(len)) {
-          target = h.snapshotCopy(target, out, "__ptr");
-        }
-        out.push(...lOut);
-        if (len.ty.k === "never") return len;
-        return { k: "ptrSlice", ty, target, len, pos };
+        const res = lowerPtrSingleArg(h, target, call.arguments[0]!, USIZE_T, false, out, deferred);
+        if (res.arg.ty.k === "never") return res.arg;
+        return { k: "ptrSlice", ty, target: res.target, len: res.arg, pos };
       }
       if (method === "borrow") {
         return { k: "ptrBorrow", ty, target, pos };

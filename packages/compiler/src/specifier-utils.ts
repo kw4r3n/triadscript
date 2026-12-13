@@ -1,6 +1,6 @@
 // Pure path, C FFI specifier, tsconfig discovery, and local module specifier helpers (`ts-host`-free).
 import { existsSync, statSync } from "node:fs";
-import { basename, dirname, extname, join, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 
 export function isTriadTsFile(filePath: string): boolean {
   const base = basename(filePath);
@@ -67,14 +67,20 @@ export function parseCSpec(spec: string, localDir?: string): ParsedCSpec | undef
   };
 }
 
-/** Walks up from `startDir` to find the nearest `tsconfig.json`, stopping at `node_modules` or filesystem root. */
+/** Walks up from `startDir` to find the nearest `tsconfig.json`, stopping at `stopAncestorDir`, `node_modules`, or root. */
 export function findNearestTsconfigPath(
   startDir: string,
   fileExistsFn: (p: string) => boolean,
   realpathFn: (p: string) => string,
+  stopAncestorDir?: string,
 ): string | undefined {
   let cur = realpathFn(startDir);
-  while (true) {
+  const stop = stopAncestorDir !== undefined ? realpathFn(stopAncestorDir) : undefined;
+  if (stop !== undefined && cur !== stop) {
+    const rel = relative(stop, cur);
+    if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return undefined;
+  }
+  while (cur !== stop) {
     if (isInsideNodeModules(cur)) return undefined;
     const candidate = join(cur, "tsconfig.json");
     if (fileExistsFn(candidate)) return realpathFn(candidate);
@@ -82,6 +88,7 @@ export function findNearestTsconfigPath(
     if (parent === cur) return undefined;
     cur = parent;
   }
+  return undefined;
 }
 
 export function isExistingRegularFile(p: string): boolean {

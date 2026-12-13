@@ -1,6 +1,6 @@
 // Stage 2A-3: Production Typed IR for strict ("use owned") and rt ("use rt") layers.
 // Pure, AST/tsgo-independent representation consumed by C/Node-API (2B), Wasm (2C), and SMT prove / C mutate (Stage 4).
-import { formatStrictType, isFloatNum, type NumType, type StrictType } from "./strict-types.ts";
+import { formatStrictType, hasRawPtrStrictType, isFloatNum, type NumType, type StrictType } from "./strict-types.ts";
 
 export type IrLayer = "strict" | "rt";
 export type IrSlotId = number;
@@ -948,4 +948,12 @@ export function extractExactFloatLit(
     return { kind: "int", value: BigInt(v) };
   }
   return undefined;
+}
+
+export function isManagedCallableFn(fn: IrFn): boolean {
+  return (
+    !(fn.layer === "rt" && fn.unsafe) &&
+    !hasRawPtrStrictType(fn.ret) &&
+    fn.params.every((p) => !hasRawPtrStrictType(p.ty))
+  );
 }

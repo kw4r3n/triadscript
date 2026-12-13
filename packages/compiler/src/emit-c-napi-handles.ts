@@ -99,37 +99,6 @@ export function emitHandleClasses(reg: NapiRegistry): string {
     );
   }
 
-  const hasU8SliceOrVec = reg.handleClasses.some(
-    (hc) =>
-      (hc.ty.k === "vec" || hc.ty.k === "slice") &&
-      hc.ty.elem.k === "num" &&
-      hc.ty.elem.name === "u8",
-  );
-  if (hasU8SliceOrVec) {
-    methodsOut.push(
-      "static TRIAD_UNUSED bool triad_napi_get_uint8_array(",
-      "  napi_env env, TriadNapiCtx *nctx, napi_value v, const uint8_t **out_data, size_t *out_len",
-      ") {",
-      "  bool is_ta = false;",
-      "  if (napi_is_typedarray(env, v, &is_ta) != napi_ok || !is_ta) {",
-      '    triad_set_trap(&nctx->core, 3, 0, 0, "expected Uint8Array", NULL);',
-      "    return false;",
-      "  }",
-      "  napi_typedarray_type ta_type;",
-      "  size_t ta_len = 0u;",
-      "  void *ta_data = NULL;",
-      "  if (napi_get_typedarray_info(env, v, &ta_type, &ta_len, &ta_data, NULL, NULL) != napi_ok || ta_type != napi_uint8_array || (ta_len > 0u && !ta_data)) {",
-      '    triad_set_trap(&nctx->core, 3, 0, 0, "expected Uint8Array", NULL);',
-      "    return false;",
-      "  }",
-      "  *out_data = (const uint8_t *)ta_data;",
-      "  *out_len = ta_len;",
-      "  return true;",
-      "}",
-      "",
-    );
-  }
-
   for (const hc of reg.handleClasses) {
     const cid = hc.classId;
     const t = hc.ty;

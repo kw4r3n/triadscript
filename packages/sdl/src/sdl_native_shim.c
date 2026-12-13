@@ -797,23 +797,7 @@ int32_t ts_sdl_set_system_cursor(TS_SdlWindow *win, int32_t cursor_id) {
 }
 
 TS_SdlClipRes ts_sdl_clipboard_len(void) {
-  TS_SdlClipRes res = { TS_SDL_OK, 0u };
-  if (!SDL_HasClipboardText()) {
-    return res;
-  }
-  char *txt = SDL_GetClipboardText();
-  if (!txt) {
-    res.code = TS_SDL_ERR_CLIPBOARD;
-    return res;
-  }
-  size_t len = strlen(txt);
-  SDL_free(txt);
-  if (len > 0xffffffffu) {
-    res.code = TS_SDL_ERR_CLIPBOARD;
-    return res;
-  }
-  res.len = (uint32_t)len;
-  return res;
+  return ts_sdl_clipboard_copy(NULL, 0u);
 }
 
 TS_SdlClipRes ts_sdl_clipboard_copy(uint8_t *dst, uint32_t dst_cap) {

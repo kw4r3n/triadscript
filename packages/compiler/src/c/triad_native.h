@@ -14,7 +14,6 @@ static void triad_publish_external_trap_ctx(const struct TriadCtx *ctx);
 __attribute__((unused))
 #endif
 static void triad_poll_external_trap_ctx(struct TriadCtx *ctx);
-static void triad_poll_external_trap_ctx(struct TriadCtx *ctx);
 #define TRIAD_PUBLISH_EXTERNAL_TRAP(ctx_ptr) triad_publish_external_trap_ctx((ctx_ptr))
 #define TRIAD_POLL_EXTERNAL_TRAP(ctx_ptr) triad_poll_external_trap_ctx((ctx_ptr))
 /* @TRIAD_NATIVE_BODY@ */

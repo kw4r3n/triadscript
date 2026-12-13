@@ -2,7 +2,7 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { cacheSet, safeRealpath } from "./build-cache.ts";
-import { isTriadTsFile } from "./specifier-utils.ts";
+import { findNearestTsconfigPath, isExistingRegularFile, isTriadTsFile } from "./specifier-utils.ts";
 import {
   BUNDLED_CORE_ENTRY,
   BUNDLED_CORE_INTERNAL_ENTRY,
@@ -48,8 +48,6 @@ import {
 import {
   REL_IMPORT_RE,
   discoverVirtualCDeclFiles,
-  findCloserTsconfigUnder,
-  findNearestTsconfig,
   isInsideNodeModules,
   isPathInsideDir,
   makeVirtualConfigJson,
@@ -432,11 +430,7 @@ export function createTsSession(cwd?: string): TsHostSession {
   const overlayFileExists = (p: string): boolean => {
     const canon = sessionRealpath(p);
     if (userOverlays.has(lookupKey(canon))) return true;
-    try {
-      return existsSync(canon) && statSync(canon).isFile();
-    } catch {
-      return false;
-    }
+    return isExistingRegularFile(canon);
   };
 
   const listOverlayDirFiles = (dir: string): string[] => {
@@ -601,7 +595,7 @@ export function createTsSession(cwd?: string): TsHostSession {
         const vEntry = virtualByDir.get(vDir);
         if (
           (vEntry?.files.has(realFile) || isPathInsideDir(realFile, vDir)) &&
-          findNearestTsconfig(dirname(realFile), overlayFileExists) !== undefined
+          findNearestTsconfigPath(dirname(realFile), overlayFileExists, safeRealpath) !== undefined
         ) {
           return undefined;
         }
@@ -609,7 +603,7 @@ export function createTsSession(cwd?: string): TsHostSession {
         const cfgDir = dirname(cfg);
         if (
           isPathInsideDir(realFile, cfgDir) &&
-          findCloserTsconfigUnder(dirname(realFile), cfgDir, overlayFileExists) !== undefined
+          findNearestTsconfigPath(dirname(realFile), overlayFileExists, safeRealpath, cfgDir) !== undefined
         ) {
           return undefined;
         }
@@ -943,7 +937,7 @@ export function createTsSession(cwd?: string): TsHostSession {
               continue;
             }
           }
-          const cfg = absExplicit ?? findNearestTsconfig(dirname(realFile), overlayFileExists);
+          const cfg = absExplicit ?? findNearestTsconfigPath(dirname(realFile), overlayFileExists, safeRealpath);
           candidateConfigByReal.set(realFile, cfg);
           if (cfg && !openedRealProjects.has(cfg)) {
             neededRealConfigs.add(cfg);

@@ -21,6 +21,7 @@ import {
   renderTempNativeBridgeModule,
   resolveCompilerSiblingEntry,
   transpileIfNodeModulesTs,
+  type TempTriadModuleResolver,
 } from "./exec-bridge.ts";
 import { lowerCheckedProgramToIr } from "./ir-lower.ts";
 import {
@@ -302,6 +303,7 @@ interface TempManagedGraphEmitOptions {
   readonly coreInternalUrl: string;
   readonly stdUrl?: string | (() => string);
   readonly stdNodeUrl?: string | (() => string);
+  readonly pkgResolver?: TempTriadModuleResolver;
   readonly nativeUrl: string | undefined;
   readonly sourcemap: "inline" | false;
   readonly shouldIncludeTests: (absF: string, realF: string) => boolean;
@@ -328,6 +330,7 @@ export function emitTempManagedGraph(opts: TempManagedGraphEmitOptions): {
     coreInternalUrl,
     stdUrl,
     stdNodeUrl,
+    pkgResolver,
     nativeUrl,
     sourcemap,
     shouldIncludeTests,
@@ -336,14 +339,16 @@ export function emitTempManagedGraph(opts: TempManagedGraphEmitOptions): {
   } = opts;
   const outDirs = opts.outDirs && opts.outDirs.length > 0 ? opts.outDirs : [tmpDir];
   const fallbackBaseDir = graphFiles.length > 0 ? dirname(resolve(graphFiles[0]!)) : tmpDir;
-  const tempPkgResolver = createTempTriadModuleResolver({
-    tmpDir,
-    baseDir: fallbackBaseDir,
-    coreUrl,
-    coreInternalUrl,
-    ...(stdUrl !== undefined ? { stdUrl } : {}),
-    ...(stdNodeUrl !== undefined ? { stdNodeUrl } : {}),
-  });
+  const tempPkgResolver =
+    pkgResolver ??
+    createTempTriadModuleResolver({
+      tmpDir,
+      baseDir: fallbackBaseDir,
+      coreUrl,
+      coreInternalUrl,
+      ...(stdUrl !== undefined ? { stdUrl } : {}),
+      ...(stdNodeUrl !== undefined ? { stdNodeUrl } : {}),
+    });
   const outUrlByDir = new Map<string, Map<string, string>>();
   for (const dir of outDirs) {
     outUrlByDir.set(dir, new Map<string, string>());
@@ -393,6 +398,8 @@ export function emitTempManagedGraph(opts: TempManagedGraphEmitOptions): {
       resolveImport(spec, fromFile) {
         if (spec === "@kw4r3n/triad-core") return coreUrl;
         if (spec === "@kw4r3n/triad-core/internal") return coreInternalUrl;
+        if (spec === "@kw4r3n/triad-std") return tempPkgResolver.stdUrl;
+        if (spec === "@kw4r3n/triad-std/node") return tempPkgResolver.stdNodeUrl;
         const local = resolveLocalSpecifier(spec, fromFile, session);
         if (local) {
           if (local.kind === "local-ts") {
@@ -409,11 +416,14 @@ export function emitTempManagedGraph(opts: TempManagedGraphEmitOptions): {
             const relFileName = outFileNameByFile.get(targetGraphFile);
             if (relFileName !== undefined) return `./${relFileName}`;
           }
-        }
-        if (spec === "@kw4r3n/triad-std") return tempPkgResolver.stdUrl;
-        if (spec === "@kw4r3n/triad-std/node") return tempPkgResolver.stdNodeUrl;
-        if (spec.startsWith("@kw4r3n/triad-") && extResolved && isTriadTsFile(extResolved) && existsSync(extResolved)) {
-          return tempPkgResolver.resolveEntryUrl(extResolved, spec);
+          if (existsSync(extResolved)) {
+            if (spec.startsWith("@kw4r3n/triad-") && isTriadTsFile(extResolved)) {
+              return tempPkgResolver.resolveEntryUrl(extResolved, spec);
+            }
+            if (!isTriadTsFile(extResolved)) {
+              return pathToFileURL(extResolved).href;
+            }
+          }
         }
         return resolveBareSpecifierFrom(spec, fromFile);
       },
@@ -624,8 +634,7 @@ export async function runTestFiles(
       ir,
       coreUrl,
       coreInternalUrl,
-      stdUrl: () => coreMods.stdUrl,
-      stdNodeUrl: () => coreMods.stdNodeUrl,
+      pkgResolver: coreMods,
       nativeUrl: nativeSpecifier,
       sourcemap: "inline",
       shouldIncludeTests: (_f, realF) =>

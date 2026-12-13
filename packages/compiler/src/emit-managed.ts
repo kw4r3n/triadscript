@@ -20,13 +20,12 @@ import {
   type EmitManagedMutateTarget,
   type MutBinRewrite,
 } from "./emit-managed-mutate.ts";
-import type { IrFn, IrModule } from "./ir.ts";
+import { isManagedCallableFn, type IrFn, type IrModule } from "./ir.ts";
 import {
   getFunctionDeclLayer,
   type SliceOverlapGroup,
   type StrictCheckResult,
 } from "./strict-context.ts";
-import { hasRawPtrStrictType } from "./strict-types.ts";
 import {
   NodeFlags,
   SyntaxKind,
@@ -692,15 +691,12 @@ export function emitManagedJs(
         );
       }
       const irFn = getIrFnByName(nativeBridge.ir, irName);
-      const isRtUnsafe = irFn?.layer === "rt" && irFn.unsafe === true;
-      const isRawPtrSig =
-        irFn !== undefined &&
-        (hasRawPtrStrictType(irFn.ret) || irFn.params.some((p) => hasRawPtrStrictType(p.ty)));
-      if (isRtUnsafe || isRawPtrSig) {
+      if (irFn && !isManagedCallableFn(irFn)) {
         const label = name || "<anonymous>";
-        const reason = isRtUnsafe
-          ? `'rt+unsafe' function '${label}' cannot be invoked from managed JS`
-          : `Function '${label}' with raw C pointer/struct signature cannot be invoked from managed JS`;
+        const reason =
+          irFn.layer === "rt" && irFn.unsafe === true
+            ? `'rt+unsafe' function '${label}' cannot be invoked from managed JS`
+            : `Function '${label}' with raw C pointer/struct signature cannot be invoked from managed JS`;
         strictFnReplacements.set(fn, { kind: "unmanagedStub", prefix, name, reason });
         needsRuntime = true;
       } else {

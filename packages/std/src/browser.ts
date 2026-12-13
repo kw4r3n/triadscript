@@ -6,9 +6,10 @@ import type {
   Random,
 } from "./types.ts";
 import {
-  MAX_TIMEOUT_MS,
   assertValidJsHost,
+  clampSleepMs,
   createFetchHttpClient,
+  createRandomFromFill,
   extractJs,
   type JsInput,
 } from "./shared.ts";
@@ -47,16 +48,6 @@ function getBrowserGlobal(): BrowserGlobalLike {
   return globalThis as unknown as BrowserGlobalLike;
 }
 
-function readU32LE(buf: Uint8Array, offset: number): number {
-  return (
-    (buf[offset]! |
-      (buf[offset + 1]! << 8) |
-      (buf[offset + 2]! << 16) |
-      (buf[offset + 3]! << 24)) >>>
-    0
-  );
-}
-
 export function createBrowserClock(jsOrHost: JsInput): Clock {
   extractJs(jsOrHost, "createBrowserClock");
   return {
@@ -72,7 +63,7 @@ export function createBrowserClock(jsOrHost: JsInput): Clock {
       return Date.now();
     },
     sleep(ms: number): Promise<void> {
-      const delay = Number.isFinite(ms) && ms > 0 ? Math.min(ms, MAX_TIMEOUT_MS) : 0;
+      const delay = clampSleepMs(ms);
       return new Promise((resolve) => {
         const st = getBrowserGlobal().setTimeout;
         if (typeof st === "function") {
@@ -87,7 +78,7 @@ export function createBrowserClock(jsOrHost: JsInput): Clock {
 
 export function createBrowserRandom(jsOrHost: JsInput): Random {
   extractJs(jsOrHost, "createBrowserRandom");
-  const getRandomBytes = (dst: Uint8Array): void => {
+  return createRandomFromFill((dst) => {
     const cr = getBrowserGlobal().crypto;
     if (!cr || typeof cr.getRandomValues !== "function") {
       trap("T006", "createBrowserRandom: global crypto.getRandomValues is unavailable");
@@ -96,27 +87,7 @@ export function createBrowserRandom(jsOrHost: JsInput): Random {
       const end = Math.min(offset + CRYPTO_CHUNK_BYTES, dst.byteLength);
       cr.getRandomValues(dst.subarray(offset, end));
     }
-  };
-  return {
-    __triadCapability: true,
-    nextF64(): number {
-      const buf = new Uint8Array(8);
-      getRandomBytes(buf);
-      const hi = readU32LE(buf, 0) >>> 5;
-      const lo = readU32LE(buf, 4) >>> 6;
-      return (hi * 67_108_864 + lo) / 9_007_199_254_740_992;
-    },
-    nextU32(): number {
-      const buf = new Uint8Array(4);
-      getRandomBytes(buf);
-      return readU32LE(buf, 0);
-    },
-    fillBytes(dst: Uint8Array): void {
-      if (dst.byteLength > 0) {
-        getRandomBytes(dst);
-      }
-    },
-  };
+  });
 }
 
 export function createBrowserLog(jsOrHost: JsInput): Log {

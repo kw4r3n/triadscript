@@ -38,39 +38,75 @@ function percentEncode(text: string): string {
   return out;
 }
 
-function percentDecode(raw: string, plusAsSpace: boolean): string {
-  const bytes: number[] = [];
-  for (let i = 0; i < raw.length; i += 1) {
+function decodePercentRun(
+  raw: string,
+  plusAsSpace: boolean,
+  strict: boolean,
+): Result<string, UrlError> {
+  let out = "";
+  let i = 0;
+  const len = raw.length;
+  while (i < len) {
     const ch = raw[i] ?? "";
     if (plusAsSpace && ch === "+") {
-      bytes.push(0x20);
-    } else if (ch === "%" && i + 2 < raw.length) {
-      const hi = hexVal(raw.charCodeAt(i + 1));
-      const lo = hexVal(raw.charCodeAt(i + 2));
-      if (hi >= 0 && lo >= 0) {
-        bytes.push((hi << 4) | lo);
-        i += 2;
-        continue;
+      out += " ";
+      i += 1;
+      continue;
+    }
+    if (ch !== "%") {
+      const pctIdx = raw.indexOf("%", i);
+      const plusIdx = plusAsSpace ? raw.indexOf("+", i) : -1;
+      const next =
+        pctIdx >= 0 && plusIdx >= 0
+          ? Math.min(pctIdx, plusIdx)
+          : pctIdx >= 0
+            ? pctIdx
+            : plusIdx;
+      if (next < 0) {
+        out += raw.slice(i);
+        break;
+      }
+      out += raw.slice(i, next);
+      i = next;
+      continue;
+    }
+    const bytes: number[] = [];
+    let j = i;
+    while (j < len && raw.charCodeAt(j) === 0x25) {
+      if (j + 2 < len) {
+        const hi = hexVal(raw.charCodeAt(j + 1));
+        const lo = hexVal(raw.charCodeAt(j + 2));
+        if (hi >= 0 && lo >= 0) {
+          bytes.push((hi << 4) | lo);
+          j += 3;
+          continue;
+        }
+      }
+      if (strict) {
+        return urlErr(raw, "Url.decodeComponent: malformed percent-escape sequence");
       }
       bytes.push(0x25);
-    } else {
-      const code = raw.charCodeAt(i);
-      if (code < 0x80) {
-        bytes.push(code);
-      } else {
-        const sub =
-          code >= 0xd800 && code <= 0xdbff && i + 1 < raw.length
-            ? raw.slice(i, i + 2)
-            : raw.slice(i, i + 1);
-        const encoded = encodeUtf8(sub);
-        for (let j = 0; j < encoded.length; j += 1) {
-          bytes.push(encoded[j] ?? 0);
+      j += 1;
+    }
+    if (bytes.length > 0) {
+      if (strict) {
+        const decoded = decodeUtf8Strict(new Uint8Array(bytes));
+        if (decoded === undefined) {
+          return urlErr(raw, "Url.decodeComponent: invalid UTF-8 percent-escape sequence");
         }
-        if (sub.length === 2) i += 1;
+        out += decoded;
+      } else {
+        out += decodeUtf8(new Uint8Array(bytes));
       }
     }
+    i = j;
   }
-  return decodeUtf8(new Uint8Array(bytes));
+  return Result.ok(out);
+}
+
+function percentDecode(raw: string, plusAsSpace: boolean): string {
+  const res = decodePercentRun(raw, plusAsSpace, false);
+  return res.kind === "ok" ? res.value : raw;
 }
 
 function urlErr(input: string, message: string): Result<never, UrlError> {
@@ -302,40 +338,7 @@ export const Url = {
 
   /** Decodes a percent-encoded URL component using strict UTF-8; never throws (`+` is preserved). */
   decodeComponent(raw: string): Result<string, UrlError> {
-    let out = "";
-    let i = 0;
-    const len = raw.length;
-    while (i < len) {
-      const pctIdx = raw.indexOf("%", i);
-      if (pctIdx < 0) {
-        out += raw.slice(i);
-        break;
-      }
-      if (pctIdx > i) {
-        out += raw.slice(i, pctIdx);
-      }
-      const bytes: number[] = [];
-      let j = pctIdx;
-      while (j < len && raw.charCodeAt(j) === 0x25) {
-        if (j + 2 >= len) {
-          return urlErr(raw, "Url.decodeComponent: malformed percent-escape sequence");
-        }
-        const hi = hexVal(raw.charCodeAt(j + 1));
-        const lo = hexVal(raw.charCodeAt(j + 2));
-        if (hi < 0 || lo < 0) {
-          return urlErr(raw, "Url.decodeComponent: malformed percent-escape sequence");
-        }
-        bytes.push((hi << 4) | lo);
-        j += 3;
-      }
-      const decoded = decodeUtf8Strict(new Uint8Array(bytes));
-      if (decoded === undefined) {
-        return urlErr(raw, "Url.decodeComponent: invalid UTF-8 percent-escape sequence");
-      }
-      out += decoded;
-      i = j;
-    }
-    return Result.ok(out);
+    return decodePercentRun(raw, false, true);
   },
 
   resolve(base: string, relative: string): Result<string, UrlError> {

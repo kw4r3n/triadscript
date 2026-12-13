@@ -6,7 +6,7 @@ import {
   type RtAudioKernel,
 } from "@kw4r3n/triad-core";
 import { loadSdl, type SdlAddon, type SdlLoadOptions } from "@kw4r3n/triad-sdl";
-import { assertValidJsHost, errorToIoError, type IoError } from "@kw4r3n/triad-std";
+import { assertValidJsHost, type IoError } from "@kw4r3n/triad-std";
 import {
   createManagedAudioDevice,
   initRtAudioBox,

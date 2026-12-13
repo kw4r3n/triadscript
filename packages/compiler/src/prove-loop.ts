@@ -344,28 +344,6 @@ function exprMentionsAnyModPath(e: IrExpr, modPaths: ReadonlySet<string>): boole
   });
 }
 
-/**
- * Returns true when `stmts` contains a `continue` targeting the enclosing loop
- * (ignoring nested loops, but descending into `switch` since `continue` targets the loop).
- */
-export function stmtsContainContinue(stmts: readonly IrStmt[]): boolean {
-  for (const s of stmts) {
-    if (s.k === "continue") return true;
-    if (s.k === "while" || s.k === "doWhile" || s.k === "for") continue;
-    let found = false;
-    forEachIrStmtChild(
-      s,
-      () => {},
-      (sub) => {
-        if (!found && stmtsContainContinue(sub)) found = true;
-      },
-      false,
-    );
-    if (found) return true;
-  }
-  return false;
-}
-
 function intLiteralBigInt(e: IrExpr): bigint | undefined {
   if (e.k === "cast") {
     const toB = INT_BOUNDS[e.to];

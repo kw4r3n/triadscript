@@ -514,33 +514,46 @@ function buildHeader(
   return lines;
 }
 
-/** Parses sentinel-framed batch stdout into per-query statuses without letting errors shift later queries. */
-export function parseBatchStatuses(
+function classifySmtErrorStatus(msg: string): SmtStatus {
+  return /timeout|canceled|resourceout/i.test(msg) ? "timeout" : "error";
+}
+
+function splitMarkerBuckets(
   stdout: string,
+  markerRe: RegExp,
   count: number,
-  timedOut = false,
-): { readonly statuses: SmtStatus[]; readonly errors: (string | undefined)[] } {
+): { readonly buckets: string[][]; readonly preambleErrors: string[] } {
   const buckets: string[][] = Array.from({ length: count }, () => []);
   const preambleErrors: string[] = [];
   let curIdx = -1;
   for (const rawLine of stdout.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    const m = Q_MARKER.exec(line);
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const m = markerRe.exec(trimmed);
     if (m) {
       const idx = Number(m[1]);
       curIdx = idx >= 0 && idx < count ? idx : -1;
       continue;
     }
     if (curIdx < 0) {
-      if (line.startsWith("(error")) preambleErrors.push(line);
+      if (trimmed.startsWith("(error")) preambleErrors.push(trimmed);
     } else {
-      buckets[curIdx]!.push(line);
+      buckets[curIdx]!.push(rawLine);
     }
   }
+  return { buckets, preambleErrors };
+}
+
+/** Parses sentinel-framed batch stdout into per-query statuses without letting errors shift later queries. */
+export function parseBatchStatuses(
+  stdout: string,
+  count: number,
+  timedOut = false,
+): { readonly statuses: SmtStatus[]; readonly errors: (string | undefined)[] } {
+  const { buckets, preambleErrors } = splitMarkerBuckets(stdout, Q_MARKER, count);
   if (preambleErrors.length > 0) {
     const err = preambleErrors[0]!;
-    const st: SmtStatus = /timeout|canceled|resourceout/i.test(err) ? "timeout" : "error";
+    const st = classifySmtErrorStatus(err);
     return {
       statuses: Array.from({ length: count }, () => st),
       errors: Array.from({ length: count }, () => err),
@@ -549,10 +562,10 @@ export function parseBatchStatuses(
   const statuses: SmtStatus[] = [];
   const errors: (string | undefined)[] = [];
   for (let i = 0; i < count; i++) {
-    const lines = buckets[i]!;
+    const lines = buckets[i]!.map((l) => l.trim());
     const errLine = lines.find((l) => l.startsWith("(error"));
     if (errLine) {
-      const st: SmtStatus = /timeout|canceled|resourceout/i.test(errLine) ? "timeout" : "error";
+      const st = classifySmtErrorStatus(errLine);
       statuses.push(st);
       errors.push(st === "error" ? errLine : undefined);
       continue;
@@ -664,25 +677,14 @@ export async function runSmtBatch(
   ].join("\n");
 
   const r2 = await run(modelScript, satQueries.length);
-  const modelBuckets: string[] = Array.from({ length: satQueries.length }, () => "");
-  const mPreambleErrors: string[] = [];
-  let mIdx = -1;
-  for (const rawLine of r2.stdout.split(/\r?\n/)) {
-    const trimmed = rawLine.trim();
-    const m = M_MARKER.exec(trimmed);
-    if (m) {
-      const idx = Number(m[1]);
-      mIdx = idx >= 0 && idx < satQueries.length ? idx : -1;
-    } else if (mIdx < 0) {
-      if (trimmed.startsWith("(error")) mPreambleErrors.push(trimmed);
-    } else {
-      modelBuckets[mIdx] += `${rawLine}\n`;
-    }
-  }
-  const isTimeoutErr = (msg: string): boolean => /timeout|canceled|resourceout/i.test(msg);
+  const { buckets: modelBuckets, preambleErrors: mPreambleErrors } = splitMarkerBuckets(
+    r2.stdout,
+    M_MARKER,
+    satQueries.length,
+  );
   if (mPreambleErrors.length > 0) {
     const err = mPreambleErrors[0]!;
-    const st: SmtStatus = isTimeoutErr(err) ? "timeout" : "error";
+    const st = classifySmtErrorStatus(err);
     for (const { i } of satQueries) {
       results[i] = st === "error" ? { status: st, error: err } : { status: st };
     }
@@ -691,12 +693,12 @@ export async function runSmtBatch(
   const r2Stderr = r2.stderr.trim();
   for (let j = 0; j < satQueries.length; j++) {
     const { q, i } = satQueries[j]!;
-    const { sexprs, balanced } = parseSExprsWithBalance(modelBuckets[j]!);
+    const modelLines = modelBuckets[j]!;
+    const { sexprs, balanced } = parseSExprsWithBalance(modelLines.join("\n"));
     const errExpr = sexprs.find((x) => Array.isArray(x) && x[0] === "error");
     if (errExpr) {
-      const errText =
-        modelBuckets[j]!.split(/\r?\n/).find((l) => l.trim().startsWith("(error"))?.trim() ?? r2Stderr;
-      const st: SmtStatus = isTimeoutErr(errText) ? "timeout" : "error";
+      const errText = modelLines.find((l) => l.trim().startsWith("(error"))?.trim() ?? r2Stderr;
+      const st = classifySmtErrorStatus(errText);
       results[i] = st === "error" && errText ? { status: st, error: errText } : { status: st };
       continue;
     }
@@ -720,8 +722,8 @@ export async function runSmtBatch(
     }
     const reasonTimeout =
       r2.timedOut ||
-      isTimeoutErr(r2Stderr) ||
-      /\b(?:resourceout|timeout|canceled)\b/i.test(modelBuckets[j]!);
+      classifySmtErrorStatus(r2Stderr) === "timeout" ||
+      classifySmtErrorStatus(modelLines.join("\n")) === "timeout";
     if (reasonTimeout) {
       results[i] = { status: "timeout" };
     } else if (sexprs.includes("unknown")) {

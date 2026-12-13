@@ -345,17 +345,13 @@ async function execProcessApp(params: {
       timer = setTimeout(() => {
         timer = undefined;
         timedOut = true;
-        if (detached && child.pid) {
-          try {
+        try {
+          if (detached && child.pid) {
             process.kill(-child.pid, "SIGKILL");
-          } catch {
-            try {
-              child.kill("SIGKILL");
-            } catch {
-              // ignore if child already exited
-            }
+          } else {
+            child.kill("SIGKILL");
           }
-        } else {
+        } catch {
           try {
             child.kill("SIGKILL");
           } catch {

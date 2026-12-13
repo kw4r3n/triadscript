@@ -19,20 +19,20 @@ import {
   writeFileSync,
   writeSync,
 } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, join, resolve, basename } from "node:path";
 import { threadId } from "node:worker_threads";
 import {
-  WIN_RENAME_RACE_CODES,
-  ensurePrivateCacheDirResult,
+  TOOLCHAIN_SPAWN_ERRNOS,
+  probeCCompilerVersion,
   renameFileAtomicWinSafe,
+  resolveAddonCacheDir,
   resolveToolCommandArgs,
   safeRealpath,
   splitShellFlags,
 } from "@kw4r3n/triad-core/internal/native-build";
 
-export const DEFAULT_PRUNE_MAX_ENTRIES = 500;
-export const DEFAULT_PRUNE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const DEFAULT_PRUNE_MAX_ENTRIES = 500;
+const DEFAULT_PRUNE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 let cachedCompilerVersion: string | undefined;
 
@@ -54,12 +54,7 @@ export function readCompilerVersion(): string {
   return cachedCompilerVersion;
 }
 
-export const TOOLCHAIN_SPAWN_ERRNOS: ReadonlySet<string> = new Set([
-  "ENOENT",
-  "EACCES",
-  "ENOTDIR",
-  "EISDIR",
-]);
+export { TOOLCHAIN_SPAWN_ERRNOS };
 
 export type NativeBuildErrorKind = "toolchain" | "compile";
 
@@ -99,13 +94,6 @@ export function resolveToolCommand(
   return { bin: fallback, args: [] };
 }
 
-export function errorDetail(e: unknown): string {
-  const err = e as { stderr?: Buffer | string; message?: string };
-  if (typeof err.stderr === "string") return err.stderr;
-  if (err.stderr instanceof Buffer) return err.stderr.toString("utf8");
-  return err.message ?? String(e);
-}
-
 /** Creates and verifies a private (`0o700`, owned by current uid, non-symlink) cache directory. */
 export function ensurePrivateCacheDirWith(
   overrideDir: string | undefined,
@@ -113,12 +101,10 @@ export function ensurePrivateCacheDirWith(
   backendLabel: string,
   makeError: BuildErrorFactory,
 ): string {
-  const defaultBase =
-    process.env.XDG_CACHE_HOME ||
-    (process.platform === "win32"
-      ? process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local")
-      : join(homedir(), ".cache"));
-  const res = ensurePrivateCacheDirResult(overrideDir ?? join(defaultBase, defaultSubdir));
+  const res = resolveAddonCacheDir({
+    ...(overrideDir !== undefined ? { envDir: overrideDir } : {}),
+    subdirs: [defaultSubdir],
+  });
   if (res.ok) return res.dir;
   if (res.kind === "not-usable") {
     throw makeError("toolchain", `${backendLabel}: cache directory ${res.dir} is not usable: ${res.reason}`);
@@ -211,25 +197,6 @@ export function pruneCacheDir(
 let tmpSeq = 0;
 
 /**
- * Atomically installs `tmpPath` at `outPath` via `renameSync`, tolerating concurrent Windows worker
- * contention when `outPath` already exists as a non-empty file. Returns `true` if this caller renamed `tmpPath`.
- */
-export function installTempFileAtomic(params: {
-  readonly tmpPath: string;
-  readonly outPath: string;
-  readonly backendLabel: string;
-  readonly artifactLabel: string;
-  readonly makeError: BuildErrorFactory;
-}): boolean {
-  const { tmpPath, outPath, backendLabel, artifactLabel, makeError } = params;
-  const res = renameFileAtomicWinSafe(tmpPath, outPath, { skipIfDestNonEmpty: true });
-  if (!res.ok) {
-    throw makeError("toolchain", `${backendLabel}: failed to install ${artifactLabel} '${outPath}': ${res.message}`);
-  }
-  return res.renamed;
-}
-
-/**
  * Atomically writes `cSource` (`0o600`), runs `compile`, and renames the built artifact to `outPath`,
  * guaranteeing temp cleanup on both success and failure.
  */
@@ -271,35 +238,17 @@ export function runAtomicCachedCompile(params: {
       );
     }
     compile({ srcPath, tmpOut, tmpBase });
-    renamed = installTempFileAtomic({
-      tmpPath: tmpOut,
-      outPath,
-      backendLabel,
-      artifactLabel,
-      makeError,
-    });
+    const ren = renameFileAtomicWinSafe(tmpOut, outPath, { skipIfDestNonEmpty: true });
+    if (!ren.ok) {
+      throw makeError("toolchain", `${backendLabel}: failed to install ${artifactLabel} '${outPath}': ${ren.message}`);
+    }
+    renamed = ren.renamed;
   } finally {
     rmSync(srcPath, { force: true });
     for (const ext of extraTmpExts) {
       rmSync(`${tmpBase}${ext}`, { force: true });
     }
     if (!renamed) rmSync(tmpOut, { force: true });
-  }
-}
-
-/** Atomically writes JSON `data` into `cacheFile` via a sibling temporary file + rename. */
-export function writeJsonCacheAtomic(cacheFile: string, data: unknown): void {
-  mkdirSync(dirname(cacheFile), { recursive: true });
-  const tmpPath = `${cacheFile}.${process.pid}.${threadId}.${++tmpSeq}.tmp`;
-  try {
-    writeFileSync(tmpPath, JSON.stringify(data), "utf8");
-    const res = renameFileAtomicWinSafe(tmpPath, cacheFile, { skipIfDestNonEmpty: false });
-    if (!res.ok) {
-      throw new Error(res.message);
-    }
-  } catch (err) {
-    rmSync(tmpPath, { force: true });
-    throw err;
   }
 }
 
@@ -514,7 +463,16 @@ export function mergeWriteJsonCacheAtomic<T extends object>(
         }
       }
     }
-    writeJsonCacheAtomic(cacheFile, merged);
+    mkdirSync(dirname(cacheFile), { recursive: true });
+    const tmpPath = `${cacheFile}.${process.pid}.${threadId}.${++tmpSeq}.tmp`;
+    try {
+      writeFileSync(tmpPath, JSON.stringify(merged), "utf8");
+      const res = renameFileAtomicWinSafe(tmpPath, cacheFile, { skipIfDestNonEmpty: false });
+      if (!res.ok) throw new Error(res.message);
+    } catch (err) {
+      rmSync(tmpPath, { force: true });
+      throw err;
+    }
   } catch {
     // Gracefully skip cache writes on read-only directories (D7).
   } finally {
@@ -549,20 +507,9 @@ export function getToolVersionFingerprint(bin: string, args: readonly string[] =
   const key = `${bin}\0${args.join("\0")}`;
   const cached = toolVersionCache.get(key);
   if (cached !== undefined) return cached;
-  let fp = "";
-  try {
-    const out = execFileSync(bin, [...args, "--version"], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-      timeout: 10_000,
-    });
-    fp = out
-      .split(/\r?\n/)
-      .slice(0, 2)
-      .map((l) => l.trim())
-      .filter(Boolean)
-      .join(" | ");
-  } catch {
+  const res = probeCCompilerVersion({ bin, args });
+  let fp = res.ok ? res.version : "";
+  if (!res.ok) {
     try {
       const st = statSync(bin);
       if (st.isFile()) fp = `stat:${st.size}:${st.mtimeMs}`;
@@ -907,14 +854,20 @@ export function execBuildTool(params: {
   try {
     execFileSync(params.bin, params.args, { stdio: ["ignore", "pipe", "pipe"] });
   } catch (e) {
-    const err = e as { code?: string };
+    const err = e as { code?: string; stderr?: Buffer | string; message?: string };
     if (err.code && TOOLCHAIN_SPAWN_ERRNOS.has(err.code)) {
       throw params.makeError(
         "toolchain",
         `${params.backendLabel}: ${params.toolRole} '${params.bin}' is unavailable (${err.code})`,
       );
     }
-    const detail = errorDetail(e).trim();
+    const detail = (
+      typeof err.stderr === "string"
+        ? err.stderr
+        : err.stderr instanceof Buffer
+          ? err.stderr.toString("utf8")
+          : err.message ?? String(e)
+    ).trim();
     const custom = params.classifyCompileError?.(detail);
     if (custom) throw custom;
     throw params.makeError(

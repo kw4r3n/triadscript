@@ -18,15 +18,15 @@ import {
   unwrapTransparentExpr,
 } from "./ast-utils.ts";
 import {
-  checkNestedBindingPatterns as checkNestedBindingPatternsImpl,
+  checkNestedBindingPatterns,
   checkNoBorrowEscapeValue as checkNoBorrowEscapeValueImpl,
-  checkObjectBindingPattern as checkObjectBindingPatternImpl,
+  checkObjectBindingPattern,
   checkWriteTarget as checkWriteTargetImpl,
-  walkDestructAssignTargets as walkDestructAssignTargetsImpl,
+  walkDestructAssignTargets,
 } from "./managed-ownership-assign.ts";
 import {
-  directContextualParamBorrowsOf as directContextualParamBorrowsOfImpl,
-  walkCallOrNew as walkCallOrNewImpl,
+  directContextualParamBorrowsOf,
+  walkCallOrNew,
 } from "./managed-ownership-borrows.ts";
 import {
   forEachValueBranch,
@@ -34,10 +34,12 @@ import {
   type ManagedLocal,
   type ManagedOwnershipHost,
   type ManagedPlace,
+  type SliceCallInfo,
 } from "./managed-ownership-types.ts";
 import { checkManagedSendTypeRef } from "./managed-spawn-rt.ts";
 import {
   getFunctionDeclLayer,
+  resolveModuleFnDecl,
   type ParsedFnSig,
   type StrictCheckContext,
 } from "./strict-context.ts";
@@ -49,7 +51,6 @@ import {
   SyntaxKind,
   getOwnerSymbol,
   type Node,
-  type TsSymbol,
   type Type,
   type ts,
 } from "./ts-host.ts";
@@ -210,49 +211,16 @@ class ManagedOwnershipChecker implements ManagedOwnershipHost {
   }
 
   resolveStrictCallee(call: ts.CallExpression): { readonly fn: ts.FunctionDeclaration; readonly sig: ParsedFnSig } | undefined {
-    const callee = unwrapParens(call.expression);
-    let sym: TsSymbol | undefined;
-    if (callee.kind === SyntaxKind.Identifier) {
-      sym = this.ctx.resolveSymbol(callee);
-    } else if (callee.kind === SyntaxKind.PropertyAccessExpression) {
-      const pa = callee as ts.PropertyAccessExpression;
-      const recvTy = this.ctx.host.getTypeAtLocation(unwrapParens(pa.expression));
-      if (recvTy && this.ctx.ta.isModuleNamespaceType(recvTy)) {
-        sym = this.ctx.resolveSymbol(pa);
-      }
-    } else if (callee.kind === SyntaxKind.ElementAccessExpression) {
-      const ea = callee as ts.ElementAccessExpression;
-      const key = getSingleStringLiteralKey(this.ctx.host, ea.argumentExpression);
-      const recvTy = key !== undefined ? this.ctx.host.getTypeAtLocation(unwrapParens(ea.expression)) : undefined;
-      if (key !== undefined && recvTy && this.ctx.ta.isModuleNamespaceType(recvTy)) {
-        const prop = this.ctx.host.getPropertyOfType(recvTy, key);
-        sym = prop ? this.ctx.host.resolveAliased(prop) : undefined;
-      }
-    }
-    const fn = sym?.declarations
-      .map((d) => d.resolve())
-      .find(
-        (d): d is ts.FunctionDeclaration =>
-          d?.kind === SyntaxKind.FunctionDeclaration &&
-          (d as ts.FunctionDeclaration).body !== undefined,
-      );
+    const fn =
+      this.ctx.managedCallTargets.get(call)?.fnDecl ??
+      resolveModuleFnDecl(this.ctx, call.expression, { allowElementAccess: true, requireBody: true });
     if (!fn) return undefined;
     const layer = getFunctionDeclLayer(fn);
     if (layer !== "strict" && layer !== "rt") return undefined;
     return { fn, sig: parseFnSig(this.ctx, fn, call) };
   }
 
-  sliceCallInfo(
-    node: Node,
-  ):
-    | {
-        readonly call: ts.CallExpression;
-        readonly recvExpr: Node;
-        readonly nameNode: Node;
-        readonly method: "borrowSlice" | "borrow";
-        readonly isSlice: boolean;
-      }
-    | undefined {
+  sliceCallInfo(node: Node): SliceCallInfo | undefined {
     const inner = unwrapTransparentExpr(node);
     if (inner.kind !== SyntaxKind.CallExpression) return undefined;
     const call = inner as ts.CallExpression;
@@ -449,7 +417,7 @@ class ManagedOwnershipChecker implements ManagedOwnershipHost {
         this.collectLocals((fn.name as ts.ComputedPropertyName).expression, fnDepth, out);
       }
       const nextDepth = fnDepth + 1;
-      const ctxBorrows = this.directContextualParamBorrowsOf(fn);
+      const ctxBorrows = directContextualParamBorrowsOf(this, fn);
       const valStart = fn.parameters.length - nonThisParams(fn.parameters).length;
       for (let pi = 0; pi < fn.parameters.length; pi++) {
         const p = fn.parameters[pi]!;
@@ -666,7 +634,7 @@ class ManagedOwnershipChecker implements ManagedOwnershipHost {
       const exempt = isSyncExemptCallback(this.ctx, fn) && !isAsyncFn(fn) && !isGen;
       const nextMinDepth = exempt ? minCaptureDepth : nextDepth;
 
-      const ctxBorrows = this.directContextualParamBorrowsOf(fn);
+      const ctxBorrows = directContextualParamBorrowsOf(this, fn);
       const valStart = fn.parameters.length - nonThisParams(fn.parameters).length;
       for (let pi = 0; pi < fn.parameters.length; pi++) {
         const p = fn.parameters[pi]!;
@@ -709,14 +677,15 @@ class ManagedOwnershipChecker implements ManagedOwnershipHost {
           }
         }
         if (p.name.kind === SyntaxKind.ObjectBindingPattern) {
-          this.checkObjectBindingPattern(
+          checkObjectBindingPattern(
+            this,
             p.name as ts.ObjectBindingPattern,
             this.ctx.host.getTypeAtLocation(p.name) ?? this.ctx.host.getTypeAtLocation(p),
             bMode,
             undefined,
           );
         } else if (p.name.kind === SyntaxKind.ArrayBindingPattern) {
-          this.checkNestedBindingPatterns(p.name);
+          checkNestedBindingPatterns(this, p.name);
         }
         this.walkBindingName(p.name, nextDepth, nextMinDepth, false);
         if (fn.kind === SyntaxKind.Constructor && isParameterProperty(p)) {
@@ -813,7 +782,8 @@ class ManagedOwnershipChecker implements ManagedOwnershipHost {
           const effectiveBorrow = borrowRoot?.borrow ?? (hasTempBorrowSource ? "ref" : undefined);
           const effectiveVarDecl =
             effectiveBorrow === undefined && !hasNestedOwnedFieldSource ? vd : undefined;
-          this.checkObjectBindingPattern(
+          checkObjectBindingPattern(
+            this,
             vd.name as ts.ObjectBindingPattern,
             initTy,
             effectiveBorrow,
@@ -822,7 +792,7 @@ class ManagedOwnershipChecker implements ManagedOwnershipHost {
           );
         } else {
           if (vd.name.kind === SyntaxKind.ArrayBindingPattern) {
-            this.checkNestedBindingPatterns(vd.name);
+            checkNestedBindingPatterns(this, vd.name);
           }
           this.checkNoBorrowEscapeValue(vd.initializer, isUsingDecl);
         }
@@ -838,14 +808,15 @@ class ManagedOwnershipChecker implements ManagedOwnershipHost {
         this.walkNode(vd.initializer, fnDepth, minCaptureDepth);
       } else {
         if (vd.name.kind === SyntaxKind.ObjectBindingPattern) {
-          this.checkObjectBindingPattern(
+          checkObjectBindingPattern(
+            this,
             vd.name as ts.ObjectBindingPattern,
             this.ctx.host.getTypeAtLocation(vd.name),
             undefined,
             undefined,
           );
         } else if (vd.name.kind === SyntaxKind.ArrayBindingPattern) {
-          this.checkNestedBindingPatterns(vd.name);
+          checkNestedBindingPatterns(this, vd.name);
         }
         this.walkBindingName(vd.name, fnDepth, minCaptureDepth, true);
       }
@@ -1005,7 +976,7 @@ class ManagedOwnershipChecker implements ManagedOwnershipHost {
               "Non-declaring destructuring assignment is not allowed on owned values or OwnedStruct; use a 'const' binding or explicit member access",
             );
           }
-          this.walkDestructAssignTargets(lhs, fnDepth, minCaptureDepth);
+          walkDestructAssignTargets(this, lhs, fnDepth, minCaptureDepth);
           this.walkNode(bin.right, fnDepth, minCaptureDepth);
           return;
         }
@@ -1064,7 +1035,7 @@ class ManagedOwnershipChecker implements ManagedOwnershipHost {
           initInner.kind === SyntaxKind.ObjectLiteralExpression ||
           initInner.kind === SyntaxKind.ArrayLiteralExpression
         ) {
-          this.walkDestructAssignTargets(fi.initializer, fnDepth, minCaptureDepth);
+          walkDestructAssignTargets(this, fi.initializer, fnDepth, minCaptureDepth);
         } else {
           this.checkWriteTarget(initInner);
           this.walkNode(fi.initializer, fnDepth, minCaptureDepth);
@@ -1079,7 +1050,7 @@ class ManagedOwnershipChecker implements ManagedOwnershipHost {
 
     // Call / New expressions
     if (node.kind === SyntaxKind.CallExpression || node.kind === SyntaxKind.NewExpression) {
-      this.walkCallOrNew(node as ts.CallExpression | ts.NewExpression, fnDepth, minCaptureDepth);
+      walkCallOrNew(this, node as ts.CallExpression | ts.NewExpression, fnDepth, minCaptureDepth);
       return;
     }
 
@@ -1153,48 +1124,12 @@ class ManagedOwnershipChecker implements ManagedOwnershipHost {
     node.forEachChild((c) => this.walkNode(c, fnDepth, minCaptureDepth));
   }
 
-  checkObjectBindingPattern(
-    obp: ts.ObjectBindingPattern,
-    containerTy: Type | undefined,
-    borrowMode: "ref" | "mut" | undefined,
-    borrowVarName: string | undefined,
-    varDecl?: ts.VariableDeclaration,
-  ): void {
-    checkObjectBindingPatternImpl(this, obp, containerTy, borrowMode, borrowVarName, varDecl);
-  }
-
-  checkNestedBindingPatterns(
-    pat: ts.ObjectBindingPattern | ts.ArrayBindingPattern,
-    borrowMode?: "ref" | "mut",
-    borrowVarName?: string,
-  ): boolean {
-    return checkNestedBindingPatternsImpl(this, pat, borrowMode, borrowVarName);
-  }
-
   checkWriteTarget(target: Node, rhs?: Node): void {
     checkWriteTargetImpl(this, target, rhs);
   }
 
-  walkDestructAssignTargets(lhs: Node, fnDepth: number, minCaptureDepth: number): void {
-    walkDestructAssignTargetsImpl(this, lhs, fnDepth, minCaptureDepth);
-  }
-
   checkNoBorrowEscapeValue(expr: Node, allowUsingResource = false): void {
     checkNoBorrowEscapeValueImpl(this, expr, allowUsingResource);
-  }
-
-  walkCallOrNew(
-    node: ts.CallExpression | ts.NewExpression,
-    fnDepth: number,
-    minCaptureDepth: number,
-  ): void {
-    walkCallOrNewImpl(this, node, fnDepth, minCaptureDepth);
-  }
-
-  directContextualParamBorrowsOf(
-    fn: ts.FunctionLikeDeclaration,
-  ): readonly ("ref" | "mut" | undefined)[] | undefined {
-    return directContextualParamBorrowsOfImpl(this, fn);
   }
 
   nonParenParent(node: Node): Node | undefined {

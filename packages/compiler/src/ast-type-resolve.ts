@@ -5,12 +5,17 @@ import {
   F64_T,
   NUM_TYPE_SET,
   UNDEF_T,
+  findUniqueTaggedDiscriminant,
   isBorrowStrictType,
   isCopyStrictType,
   numT,
+  recordT,
   strLitT,
+  strLitUnionT,
+  taggedUnionT,
   type NumType,
   type StrictType,
+  type TaggedVariant,
 } from "./strict-types.ts";
 import { SyntaxKind, type Node, type TsProjectHost, type TsSymbol, type ts } from "./ts-host.ts";
 
@@ -330,4 +335,47 @@ export function walkInterfaceHierarchyAst<S>(
     if (!ops.onMembers(iface.members, curSym, state, stack)) return false;
   }
   return true;
+}
+
+/** Flattens nested string-literal and tagged unions into atomic native union members. */
+export function flattenNativeUnionMember(t: StrictType, out: StrictType[]): void {
+  if (t.k === "strLitUnion") {
+    for (const v of t.values) out.push(strLitT(v));
+  } else if (t.k === "taggedUnion") {
+    for (const v of t.variants) out.push(recordT(v.fields, false));
+  } else {
+    out.push(t);
+  }
+}
+
+export type CombineNativeUnionResult =
+  | { readonly ok: true; readonly ty: StrictType }
+  | { readonly ok: false; readonly reason: "none" | "duplicate" | "ambiguous" | "unsupported"; readonly discriminant?: string; readonly tag?: string; readonly candidates?: readonly string[] };
+
+/** Combines non-nullish resolved union members into a single native `StrictType` (`strLitUnion`, `taggedUnion`, or singleton). */
+export function combineNativeNonNullishUnion(members: readonly StrictType[]): CombineNativeUnionResult {
+  if (members.length === 1) return { ok: true, ty: members[0]! };
+  if (members.every((m) => m.k === "strLit")) {
+    return {
+      ok: true,
+      ty: strLitUnionT(members.map((m) => (m as Extract<StrictType, { readonly k: "strLit" }>).value)),
+    };
+  }
+  if (members.every((m): m is Extract<StrictType, { readonly k: "record" }> => m.k === "record" && !m.ownedStruct)) {
+    const disc = findUniqueTaggedDiscriminant(members);
+    if (disc.kind !== "ok") {
+      return {
+        ok: false,
+        reason: disc.kind,
+        ...(disc.kind === "duplicate" ? { discriminant: disc.discriminant, tag: disc.tag } : {}),
+        ...(disc.kind === "ambiguous" ? { candidates: disc.candidates } : {}),
+      };
+    }
+    const variants: TaggedVariant[] = members.map((m) => ({
+      tag: (m.fields.find((f) => f.name === disc.discriminant)!.type as Extract<StrictType, { readonly k: "strLit" }>).value,
+      fields: m.fields,
+    }));
+    return { ok: true, ty: taggedUnionT(variants, disc.discriminant) };
+  }
+  return { ok: false, reason: "unsupported" };
 }

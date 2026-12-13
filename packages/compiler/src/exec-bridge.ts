@@ -5,7 +5,7 @@ import { basename, dirname, extname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 import { build, buildSync } from "esbuild";
-import { isTriadTsFile } from "./ast-utils.ts";
+import { isTriadTsFile } from "./specifier-utils.ts";
 import { resolveTriadCoreInternalNativeBuildEntry } from "./pkg-resolve.ts";
 import {
   isInsideNodeModules,
@@ -550,26 +550,8 @@ export function createTempTriadModuleResolver(params: {
 }
 
 /** Stages `@kw4r3n/triad-core`, `@kw4r3n/triad-core/internal`, and lazy `@kw4r3n/triad-std*` entry URLs for temporary worker execution. */
-export function prepareTempCoreModules(
-  baseDir: string,
-  tmpDir: string,
-): {
-  readonly coreUrl: string;
-  readonly coreInternalUrl: string;
-  readonly stdUrl: string;
-  readonly stdNodeUrl: string;
-} {
-  const resolver = createTempTriadModuleResolver({ tmpDir, baseDir });
-  return {
-    coreUrl: resolver.coreUrl,
-    coreInternalUrl: resolver.coreInternalUrl,
-    get stdUrl() {
-      return resolver.stdUrl;
-    },
-    get stdNodeUrl() {
-      return resolver.stdNodeUrl;
-    },
-  };
+export function prepareTempCoreModules(baseDir: string, tmpDir: string): TempTriadModuleResolver {
+  return createTempTriadModuleResolver({ tmpDir, baseDir });
 }
 
 interface WorkerChannel<TReply, TCmd = never> {

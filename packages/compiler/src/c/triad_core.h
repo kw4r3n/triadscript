@@ -489,6 +489,262 @@ static inline TRIAD_UNUSED double triad_math_max2(double a, double b) {
   return a > b ? a : b;
 }
 
+/* ---- UB-free integer arithmetic & checked/saturating numeric casts ---- */
+#define TRIAD_DEF_INT_COMMON(NAME, T, U, W) \
+  static inline TRIAD_UNUSED bool triad_add_##NAME(TriadCtx *ctx, T a, T b, T *out, int32_t line, int32_t col, const char *file) { \
+    if (TRIAD_UNLIKELY(__builtin_add_overflow(a, b, out))) { triad_set_trap(ctx, 1, line, col, "integer overflow", file); return false; } \
+    return true; \
+  } \
+  static inline TRIAD_UNUSED bool triad_sub_##NAME(TriadCtx *ctx, T a, T b, T *out, int32_t line, int32_t col, const char *file) { \
+    if (TRIAD_UNLIKELY(__builtin_sub_overflow(a, b, out))) { triad_set_trap(ctx, 1, line, col, "integer overflow", file); return false; } \
+    return true; \
+  } \
+  static inline TRIAD_UNUSED T triad_wrap_add_##NAME(T a, T b) { return (T)(U)((W)(U)a + (W)(U)b); } \
+  static inline TRIAD_UNUSED T triad_wrap_sub_##NAME(T a, T b) { return (T)(U)((W)(U)a - (W)(U)b); } \
+  static inline TRIAD_UNUSED T triad_wrap_mul_##NAME(T a, T b) { return (T)(U)((W)(U)a * (W)(U)b); } \
+  static inline TRIAD_UNUSED T triad_bitand_##NAME(T a, T b) { return (T)(U)((W)(U)a & (W)(U)b); } \
+  static inline TRIAD_UNUSED T triad_bitor_##NAME(T a, T b) { return (T)(U)((W)(U)a | (W)(U)b); } \
+  static inline TRIAD_UNUSED T triad_bitxor_##NAME(T a, T b) { return (T)(U)((W)(U)a ^ (W)(U)b); } \
+  static inline TRIAD_UNUSED T triad_bitnot_##NAME(T a) { return (T)(U)(~(W)(U)a); }
+
+#define TRIAD_DEF_MUL_BUILTIN(NAME, T) \
+  static inline TRIAD_UNUSED bool triad_mul_##NAME(TriadCtx *ctx, T a, T b, T *out, int32_t line, int32_t col, const char *file) { \
+    if (TRIAD_UNLIKELY(__builtin_mul_overflow(a, b, out))) { triad_set_trap(ctx, 1, line, col, "integer overflow", file); return false; } \
+    return true; \
+  }
+
+#define TRIAD_DEF_SINT(NAME, T, U, W, BITS, MIN_E, ZERO, ALL_ONES) \
+  TRIAD_DEF_INT_COMMON(NAME, T, U, W) \
+  static inline TRIAD_UNUSED bool triad_neg_##NAME(TriadCtx *ctx, T a, T *out, int32_t line, int32_t col, const char *file) { \
+    if (TRIAD_UNLIKELY(a == MIN_E)) { triad_set_trap(ctx, 1, line, col, "integer negation overflow", file); return false; } \
+    *out = (T)(-a); return true; \
+  } \
+  static inline TRIAD_UNUSED T triad_neg_unchecked_##NAME(T a) { return (T)(U)((W)0 - (W)(U)a); } \
+  static inline TRIAD_UNUSED bool triad_div_##NAME(TriadCtx *ctx, T a, T b, T *out, int32_t line, int32_t col, const char *file) { \
+    if (TRIAD_UNLIKELY(b == 0)) { triad_set_trap(ctx, 7, line, col, "division by zero", file); return false; } \
+    if (TRIAD_UNLIKELY(a == MIN_E && b == -1)) { triad_set_trap(ctx, 1, line, col, "integer division overflow", file); return false; } \
+    *out = (T)(a / b); return true; \
+  } \
+  static inline TRIAD_UNUSED T triad_div_unchecked_##NAME(T a, T b) { return (T)(a / b); } \
+  static inline TRIAD_UNUSED bool triad_rem_##NAME(TriadCtx *ctx, T a, T b, T *out, int32_t line, int32_t col, const char *file) { \
+    if (TRIAD_UNLIKELY(b == 0)) { triad_set_trap(ctx, 7, line, col, "remainder by zero", file); return false; } \
+    if (TRIAD_UNLIKELY(a == MIN_E && b == -1)) { *out = ZERO; return true; } \
+    *out = (T)(a % b); return true; \
+  } \
+  static inline TRIAD_UNUSED T triad_rem_safe_unchecked_##NAME(T a, T b) { \
+    if (TRIAD_UNLIKELY(a == MIN_E && b == -1)) return ZERO; \
+    return (T)(a % b); \
+  } \
+  static inline TRIAD_UNUSED T triad_rem_raw_unchecked_##NAME(T a, T b) { return (T)(a % b); } \
+  static inline TRIAD_UNUSED bool triad_shl_##NAME(TriadCtx *ctx, T a, T b, T *out, int32_t line, int32_t col, const char *file) { \
+    if (TRIAD_UNLIKELY(b < 0 || b >= BITS)) { triad_set_trap(ctx, 9, line, col, "invalid shift amount", file); return false; } \
+    *out = (T)(U)((W)(U)a << (uint32_t)b); return true; \
+  } \
+  static inline TRIAD_UNUSED T triad_shl_unchecked_##NAME(T a, T b) { return (T)(U)((W)(U)a << (uint32_t)b); } \
+  static inline TRIAD_UNUSED bool triad_shr_##NAME(TriadCtx *ctx, T a, T b, T *out, int32_t line, int32_t col, const char *file) { \
+    if (TRIAD_UNLIKELY(b < 0 || b >= BITS)) { triad_set_trap(ctx, 9, line, col, "invalid shift amount", file); return false; } \
+    W ua = (W)(U)a; uint32_t sh = (uint32_t)b; \
+    W r = (a < 0 && sh > 0u) ? ((ua >> sh) | (ALL_ONES << (BITS##u - sh))) : (ua >> sh); \
+    *out = (T)(U)r; return true; \
+  } \
+  static inline TRIAD_UNUSED T triad_shr_unchecked_##NAME(T a, T b) { \
+    W ua = (W)(U)a; uint32_t sh = (uint32_t)b; \
+    W r = (a < 0 && sh > 0u) ? ((ua >> sh) | (ALL_ONES << (BITS##u - sh))) : (ua >> sh); \
+    return (T)(U)r; \
+  } \
+  static inline TRIAD_UNUSED bool triad_ushr_##NAME(TriadCtx *ctx, T a, T b, T *out, int32_t line, int32_t col, const char *file) { \
+    if (TRIAD_UNLIKELY(b < 0 || b >= BITS)) { triad_set_trap(ctx, 9, line, col, "invalid shift amount", file); return false; } \
+    *out = (T)(U)((W)(U)a >> (uint32_t)b); return true; \
+  } \
+  static inline TRIAD_UNUSED T triad_ushr_unchecked_##NAME(T a, T b) { return (T)(U)((W)(U)a >> (uint32_t)b); }
+
+#define TRIAD_DEF_UINT(NAME, T, W, BITS) \
+  TRIAD_DEF_INT_COMMON(NAME, T, T, W) \
+  static inline TRIAD_UNUSED bool triad_div_##NAME(TriadCtx *ctx, T a, T b, T *out, int32_t line, int32_t col, const char *file) { \
+    if (TRIAD_UNLIKELY(b == 0)) { triad_set_trap(ctx, 7, line, col, "division by zero", file); return false; } \
+    *out = (T)(a / b); return true; \
+  } \
+  static inline TRIAD_UNUSED T triad_div_unchecked_##NAME(T a, T b) { return (T)(a / b); } \
+  static inline TRIAD_UNUSED bool triad_rem_##NAME(TriadCtx *ctx, T a, T b, T *out, int32_t line, int32_t col, const char *file) { \
+    if (TRIAD_UNLIKELY(b == 0)) { triad_set_trap(ctx, 7, line, col, "remainder by zero", file); return false; } \
+    *out = (T)(a % b); return true; \
+  } \
+  static inline TRIAD_UNUSED T triad_rem_unchecked_##NAME(T a, T b) { return (T)(a % b); } \
+  static inline TRIAD_UNUSED bool triad_shl_##NAME(TriadCtx *ctx, T a, T b, T *out, int32_t line, int32_t col, const char *file) { \
+    if (TRIAD_UNLIKELY(b >= BITS##u)) { triad_set_trap(ctx, 9, line, col, "invalid shift amount", file); return false; } \
+    *out = (T)((W)a << (uint32_t)b); return true; \
+  } \
+  static inline TRIAD_UNUSED T triad_shl_unchecked_##NAME(T a, T b) { return (T)((W)a << (uint32_t)b); } \
+  static inline TRIAD_UNUSED bool triad_shr_##NAME(TriadCtx *ctx, T a, T b, T *out, int32_t line, int32_t col, const char *file) { \
+    if (TRIAD_UNLIKELY(b >= BITS##u)) { triad_set_trap(ctx, 9, line, col, "invalid shift amount", file); return false; } \
+    *out = (T)((W)a >> (uint32_t)b); return true; \
+  } \
+  static inline TRIAD_UNUSED T triad_shr_unchecked_##NAME(T a, T b) { return (T)((W)a >> (uint32_t)b); } \
+  static inline TRIAD_UNUSED bool triad_ushr_##NAME(TriadCtx *ctx, T a, T b, T *out, int32_t line, int32_t col, const char *file) { \
+    if (TRIAD_UNLIKELY(b >= BITS##u)) { triad_set_trap(ctx, 9, line, col, "invalid shift amount", file); return false; } \
+    *out = (T)((W)a >> (uint32_t)b); return true; \
+  } \
+  static inline TRIAD_UNUSED T triad_ushr_unchecked_##NAME(T a, T b) { return (T)((W)a >> (uint32_t)b); }
+
+TRIAD_DEF_SINT(i8, int8_t, uint8_t, uint32_t, 8, INT8_MIN, 0, (~0u))
+TRIAD_DEF_SINT(i16, int16_t, uint16_t, uint32_t, 16, INT16_MIN, 0, (~0u))
+TRIAD_DEF_SINT(i32, int32_t, uint32_t, uint32_t, 32, INT32_MIN, 0, (~0u))
+TRIAD_DEF_SINT(i64, int64_t, uint64_t, uint64_t, 64, INT64_MIN, 0LL, (~0ULL))
+TRIAD_DEF_UINT(u8, uint8_t, uint32_t, 8)
+TRIAD_DEF_UINT(u16, uint16_t, uint32_t, 16)
+TRIAD_DEF_UINT(u32, uint32_t, uint32_t, 32)
+TRIAD_DEF_UINT(u64, uint64_t, uint64_t, 64)
+
+TRIAD_DEF_MUL_BUILTIN(i8, int8_t)
+TRIAD_DEF_MUL_BUILTIN(i16, int16_t)
+TRIAD_DEF_MUL_BUILTIN(i32, int32_t)
+TRIAD_DEF_MUL_BUILTIN(u8, uint8_t)
+TRIAD_DEF_MUL_BUILTIN(u16, uint16_t)
+TRIAD_DEF_MUL_BUILTIN(u32, uint32_t)
+
+#ifdef TRIAD_FREESTANDING
+static inline TRIAD_UNUSED bool triad_mul_i64(TriadCtx *ctx, int64_t a, int64_t b, int64_t *out, int32_t line, int32_t col, const char *file) {
+  if (a == 0 || b == 0) { *out = 0LL; return true; }
+  bool neg = (a < 0) != (b < 0);
+  uint64_t ua = a < 0 ? (uint64_t)0 - (uint64_t)a : (uint64_t)a;
+  uint64_t ub = b < 0 ? (uint64_t)0 - (uint64_t)b : (uint64_t)b;
+  uint64_t ah = ua >> 32, al = (uint32_t)ua, bh = ub >> 32, bl = (uint32_t)ub;
+  if (TRIAD_UNLIKELY(ah && bh)) { triad_set_trap(ctx, 1, line, col, "integer overflow", file); return false; }
+  uint64_t p0 = al * bl, p1 = ah * bl, p2 = al * bh;
+  if (TRIAD_UNLIKELY((p1 >> 32) || (p2 >> 32))) { triad_set_trap(ctx, 1, line, col, "integer overflow", file); return false; }
+  uint64_t mid = (p0 >> 32) + (uint32_t)p1 + (uint32_t)p2;
+  if (TRIAD_UNLIKELY(mid >> 32)) { triad_set_trap(ctx, 1, line, col, "integer overflow", file); return false; }
+  uint64_t ur = (mid << 32) | (uint32_t)p0;
+  uint64_t lim = neg ? ((uint64_t)INT64_MAX + 1ULL) : (uint64_t)INT64_MAX;
+  if (TRIAD_UNLIKELY(ur > lim)) { triad_set_trap(ctx, 1, line, col, "integer overflow", file); return false; }
+  *out = neg ? (int64_t)((uint64_t)0 - ur) : (int64_t)ur;
+  return true;
+}
+static inline TRIAD_UNUSED bool triad_mul_u64(TriadCtx *ctx, uint64_t a, uint64_t b, uint64_t *out, int32_t line, int32_t col, const char *file) {
+  uint64_t ah = a >> 32, al = (uint32_t)a, bh = b >> 32, bl = (uint32_t)b;
+  if (TRIAD_UNLIKELY(ah && bh)) { triad_set_trap(ctx, 1, line, col, "integer overflow", file); return false; }
+  uint64_t p0 = al * bl, p1 = ah * bl, p2 = al * bh;
+  if (TRIAD_UNLIKELY((p1 >> 32) || (p2 >> 32))) { triad_set_trap(ctx, 1, line, col, "integer overflow", file); return false; }
+  uint64_t mid = (p0 >> 32) + (uint32_t)p1 + (uint32_t)p2;
+  if (TRIAD_UNLIKELY(mid >> 32)) { triad_set_trap(ctx, 1, line, col, "integer overflow", file); return false; }
+  *out = (mid << 32) | (uint32_t)p0;
+  return true;
+}
+#else
+TRIAD_DEF_MUL_BUILTIN(i64, int64_t)
+TRIAD_DEF_MUL_BUILTIN(u64, uint64_t)
+#endif
+
+#define TRIAD_DEF_F64_SCAST(NAME, T, DMIN, DMAX, CMIN, CMAX) \
+  static inline TRIAD_UNUSED bool triad_cast_f64_to_##NAME(TriadCtx *ctx, double d, T *out, int32_t line, int32_t col, const char *file) { \
+    if (TRIAD_UNLIKELY(!isfinite(d) || trunc(d) != d || d < DMIN || d >= DMAX)) { triad_set_trap(ctx, 3, line, col, "invalid numeric cast", file); return false; } \
+    *out = (T)d; return true; \
+  } \
+  static inline TRIAD_UNUSED T triad_sat_f64_to_##NAME(double d) { \
+    if (isnan(d)) return 0; \
+    if (d <= DMIN) return CMIN; \
+    if (d >= DMAX) return CMAX; \
+    return (T)d; \
+  }
+
+#define TRIAD_DEF_F64_UCAST(NAME, T, DMAX, CMAX, ZERO_LIT) \
+  static inline TRIAD_UNUSED bool triad_cast_f64_to_##NAME(TriadCtx *ctx, double d, T *out, int32_t line, int32_t col, const char *file) { \
+    if (TRIAD_UNLIKELY(!isfinite(d) || trunc(d) != d || d < 0.0 || d >= DMAX)) { triad_set_trap(ctx, 3, line, col, "invalid numeric cast", file); return false; } \
+    *out = (T)d; return true; \
+  } \
+  static inline TRIAD_UNUSED T triad_sat_f64_to_##NAME(double d) { \
+    if (isnan(d) || d <= 0.0) return ZERO_LIT; \
+    if (d >= DMAX) return CMAX; \
+    return (T)d; \
+  }
+
+TRIAD_DEF_F64_SCAST(i8, int8_t, -128.0, 128.0, INT8_MIN, INT8_MAX)
+TRIAD_DEF_F64_SCAST(i16, int16_t, -32768.0, 32768.0, INT16_MIN, INT16_MAX)
+TRIAD_DEF_F64_SCAST(i32, int32_t, -2147483648.0, 2147483648.0, INT32_MIN, INT32_MAX)
+TRIAD_DEF_F64_SCAST(i64, int64_t, -0x1p63, 0x1p63, INT64_MIN, INT64_MAX)
+TRIAD_DEF_F64_UCAST(u8, uint8_t, 256.0, UINT8_MAX, 0u)
+TRIAD_DEF_F64_UCAST(u16, uint16_t, 65536.0, UINT16_MAX, 0u)
+TRIAD_DEF_F64_UCAST(u32, uint32_t, 4294967296.0, UINT32_MAX, 0u)
+TRIAD_DEF_F64_UCAST(u64, uint64_t, 0x1p64, UINT64_MAX, 0ULL)
+
+#define TRIAD_DEF_I64_TO_SINT(NAME, T, MIN_E, MAX_E) \
+  static inline TRIAD_UNUSED bool triad_cast_si64_to_##NAME(TriadCtx *ctx, int64_t x, T *out, int32_t line, int32_t col, const char *file) { \
+    (void)ctx; (void)line; (void)col; (void)file; \
+    if (TRIAD_UNLIKELY(x < MIN_E || x > MAX_E)) { triad_set_trap(ctx, 3, line, col, "invalid numeric cast", file); return false; } \
+    *out = (T)x; return true; \
+  } \
+  static inline TRIAD_UNUSED bool triad_cast_ui64_to_##NAME(TriadCtx *ctx, uint64_t x, T *out, int32_t line, int32_t col, const char *file) { \
+    (void)ctx; (void)line; (void)col; (void)file; \
+    if (TRIAD_UNLIKELY(x > (uint64_t)MAX_E)) { triad_set_trap(ctx, 3, line, col, "invalid numeric cast", file); return false; } \
+    *out = (T)x; return true; \
+  } \
+  static inline TRIAD_UNUSED T triad_sat_si64_to_##NAME(int64_t x) { \
+    if (x < MIN_E) return MIN_E; \
+    if (x > MAX_E) return MAX_E; \
+    return (T)x; \
+  } \
+  static inline TRIAD_UNUSED T triad_sat_ui64_to_##NAME(uint64_t x) { \
+    if (x > (uint64_t)MAX_E) return MAX_E; \
+    return (T)x; \
+  }
+
+#define TRIAD_DEF_I64_TO_UINT(NAME, T, MAX_E) \
+  static inline TRIAD_UNUSED bool triad_cast_si64_to_##NAME(TriadCtx *ctx, int64_t x, T *out, int32_t line, int32_t col, const char *file) { \
+    (void)ctx; (void)line; (void)col; (void)file; \
+    if (TRIAD_UNLIKELY(x < 0 || x > (int64_t)MAX_E)) { triad_set_trap(ctx, 3, line, col, "invalid numeric cast", file); return false; } \
+    *out = (T)x; return true; \
+  } \
+  static inline TRIAD_UNUSED bool triad_cast_ui64_to_##NAME(TriadCtx *ctx, uint64_t x, T *out, int32_t line, int32_t col, const char *file) { \
+    (void)ctx; (void)line; (void)col; (void)file; \
+    if (TRIAD_UNLIKELY(x > (uint64_t)MAX_E)) { triad_set_trap(ctx, 3, line, col, "invalid numeric cast", file); return false; } \
+    *out = (T)x; return true; \
+  } \
+  static inline TRIAD_UNUSED T triad_sat_si64_to_##NAME(int64_t x) { \
+    if (x < 0) return 0u; \
+    if (x > (int64_t)MAX_E) return MAX_E; \
+    return (T)x; \
+  } \
+  static inline TRIAD_UNUSED T triad_sat_ui64_to_##NAME(uint64_t x) { \
+    if (x > (uint64_t)MAX_E) return MAX_E; \
+    return (T)x; \
+  }
+
+TRIAD_DEF_I64_TO_SINT(i8, int8_t, INT8_MIN, INT8_MAX)
+TRIAD_DEF_I64_TO_SINT(i16, int16_t, INT16_MIN, INT16_MAX)
+TRIAD_DEF_I64_TO_SINT(i32, int32_t, INT32_MIN, INT32_MAX)
+TRIAD_DEF_I64_TO_UINT(u8, uint8_t, UINT8_MAX)
+TRIAD_DEF_I64_TO_UINT(u16, uint16_t, UINT16_MAX)
+TRIAD_DEF_I64_TO_UINT(u32, uint32_t, UINT32_MAX)
+
+static inline TRIAD_UNUSED bool triad_cast_si64_to_i64(TriadCtx *ctx, int64_t x, int64_t *out, int32_t line, int32_t col, const char *file) {
+  (void)ctx; (void)line; (void)col; (void)file; *out = x; return true;
+}
+static inline TRIAD_UNUSED bool triad_cast_ui64_to_i64(TriadCtx *ctx, uint64_t x, int64_t *out, int32_t line, int32_t col, const char *file) {
+  if (TRIAD_UNLIKELY(x > (uint64_t)INT64_MAX)) { triad_set_trap(ctx, 3, line, col, "invalid numeric cast", file); return false; }
+  *out = (int64_t)x; return true;
+}
+static inline TRIAD_UNUSED int64_t triad_sat_si64_to_i64(int64_t x) { return x; }
+static inline TRIAD_UNUSED int64_t triad_sat_ui64_to_i64(uint64_t x) { return x > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)x; }
+
+static inline TRIAD_UNUSED bool triad_cast_si64_to_u64(TriadCtx *ctx, int64_t x, uint64_t *out, int32_t line, int32_t col, const char *file) {
+  if (TRIAD_UNLIKELY(x < 0)) { triad_set_trap(ctx, 3, line, col, "invalid numeric cast", file); return false; }
+  *out = (uint64_t)x; return true;
+}
+static inline TRIAD_UNUSED bool triad_cast_ui64_to_u64(TriadCtx *ctx, uint64_t x, uint64_t *out, int32_t line, int32_t col, const char *file) {
+  (void)ctx; (void)line; (void)col; (void)file; *out = x; return true;
+}
+static inline TRIAD_UNUSED uint64_t triad_sat_si64_to_u64(int64_t x) { return x < 0 ? 0ULL : (uint64_t)x; }
+static inline TRIAD_UNUSED uint64_t triad_sat_ui64_to_u64(uint64_t x) { return x; }
+
+#undef TRIAD_DEF_INT_COMMON
+#undef TRIAD_DEF_MUL_BUILTIN
+#undef TRIAD_DEF_SINT
+#undef TRIAD_DEF_UINT
+#undef TRIAD_DEF_F64_SCAST
+#undef TRIAD_DEF_F64_UCAST
+#undef TRIAD_DEF_I64_TO_SINT
+#undef TRIAD_DEF_I64_TO_UINT
+
 /* @TRIAD_RING_RUNTIME@ */
 #ifndef TRIAD_FREESTANDING
 typedef struct TriadRing {

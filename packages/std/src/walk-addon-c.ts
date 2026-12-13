@@ -283,28 +283,85 @@ static bool compile_ignore_matcher(IgnoreMatcher *m, char **raw_pats, size_t raw
   return true;
 }
 
+static size_t decode_utf8_cp(const char *s, size_t len, uint32_t *cp_out, bool *valid_out) {
+  uint8_t b0 = (uint8_t)s[0];
+  *valid_out = false;
+  if (b0 < 0x80u) {
+    *cp_out = b0;
+    *valid_out = true;
+    return 1u;
+  }
+  if (b0 >= 0xc2u && b0 <= 0xdfu) {
+    if (len >= 2u) {
+      uint8_t b1 = (uint8_t)s[1];
+      if (b1 >= 0x80u && b1 <= 0xbfu) {
+        *cp_out = ((uint32_t)(b0 & 0x1fu) << 6) | (uint32_t)(b1 & 0x3fu);
+        *valid_out = true;
+        return 2u;
+      }
+    }
+    *cp_out = 0xfffdu;
+    return 1u;
+  }
+  if (b0 >= 0xe0u && b0 <= 0xefu) {
+    if (len >= 2u) {
+      uint8_t b1 = (uint8_t)s[1];
+      uint8_t b1_min = b0 == 0xe0u ? 0xa0u : 0x80u;
+      uint8_t b1_max = b0 == 0xedu ? 0x9fu : 0xbfu;
+      if (b1 >= b1_min && b1 <= b1_max) {
+        if (len >= 3u) {
+          uint8_t b2 = (uint8_t)s[2];
+          if (b2 >= 0x80u && b2 <= 0xbfu) {
+            *cp_out = ((uint32_t)(b0 & 0x0fu) << 12) | ((uint32_t)(b1 & 0x3fu) << 6) | (uint32_t)(b2 & 0x3fu);
+            *valid_out = true;
+            return 3u;
+          }
+        }
+        *cp_out = 0xfffdu;
+        return 2u;
+      }
+    }
+    *cp_out = 0xfffdu;
+    return 1u;
+  }
+  if (b0 >= 0xf0u && b0 <= 0xf4u) {
+    if (len >= 2u) {
+      uint8_t b1 = (uint8_t)s[1];
+      uint8_t b1_min = b0 == 0xf0u ? 0x90u : 0x80u;
+      uint8_t b1_max = b0 == 0xf4u ? 0x8fu : 0xbfu;
+      if (b1 >= b1_min && b1 <= b1_max) {
+        if (len >= 3u) {
+          uint8_t b2 = (uint8_t)s[2];
+          if (b2 >= 0x80u && b2 <= 0xbfu) {
+            if (len >= 4u) {
+              uint8_t b3 = (uint8_t)s[3];
+              if (b3 >= 0x80u && b3 <= 0xbfu) {
+                *cp_out = ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(b1 & 0x3fu) << 12) | ((uint32_t)(b2 & 0x3fu) << 6) | (uint32_t)(b3 & 0x3fu);
+                *valid_out = true;
+                return 4u;
+              }
+            }
+            *cp_out = 0xfffdu;
+            return 3u;
+          }
+        }
+        *cp_out = 0xfffdu;
+        return 2u;
+      }
+    }
+    *cp_out = 0xfffdu;
+    return 1u;
+  }
+  *cp_out = 0xfffdu;
+  return 1u;
+}
+
 static size_t utf8_char_len(const char *s, size_t len) {
   if (len == 0u) return 0u;
-  uint8_t b0 = (uint8_t)s[0];
-  if (b0 < 0x80u) return 1u;
-  if (b0 >= 0xc2u && b0 <= 0xdfu && len >= 2u) {
-    uint8_t b1 = (uint8_t)s[1];
-    if (b1 >= 0x80u && b1 <= 0xbfu) return 2u;
-  } else if (b0 >= 0xe0u && b0 <= 0xefu && len >= 3u) {
-    uint8_t b1 = (uint8_t)s[1];
-    uint8_t b2 = (uint8_t)s[2];
-    uint8_t b1_min = b0 == 0xe0u ? 0xa0u : 0x80u;
-    uint8_t b1_max = b0 == 0xedu ? 0x9fu : 0xbfu;
-    if (b1 >= b1_min && b1 <= b1_max && b2 >= 0x80u && b2 <= 0xbfu) return 3u;
-  } else if (b0 >= 0xf0u && b0 <= 0xf4u && len >= 4u) {
-    uint8_t b1 = (uint8_t)s[1];
-    uint8_t b2 = (uint8_t)s[2];
-    uint8_t b3 = (uint8_t)s[3];
-    uint8_t b1_min = b0 == 0xf0u ? 0x90u : 0x80u;
-    uint8_t b1_max = b0 == 0xf4u ? 0x8fu : 0xbfu;
-    if (b1 >= b1_min && b1 <= b1_max && b2 >= 0x80u && b2 <= 0xbfu && b3 >= 0x80u && b3 <= 0xbfu) return 4u;
-  }
-  return 1u;
+  uint32_t cp = 0u;
+  bool valid = false;
+  size_t n = decode_utf8_cp(s, len, &cp, &valid);
+  return valid ? n : 1u;
 }
 
 static bool match_compiled_glob(const CompiledGlob *g, const char *str, size_t slen) {
@@ -916,74 +973,6 @@ static bool concat_vec_to_ab(
   return napi_set_named_property(env, target_obj, prop_name, ab) == napi_ok;
 }
 
-static size_t decode_utf8_cp(const char *s, size_t len, uint32_t *cp_out) {
-  uint8_t b0 = (uint8_t)s[0];
-  if (b0 < 0x80u) {
-    *cp_out = b0;
-    return 1u;
-  }
-  if (b0 >= 0xc2u && b0 <= 0xdfu) {
-    if (len >= 2u) {
-      uint8_t b1 = (uint8_t)s[1];
-      if (b1 >= 0x80u && b1 <= 0xbfu) {
-        *cp_out = ((uint32_t)(b0 & 0x1fu) << 6) | (uint32_t)(b1 & 0x3fu);
-        return 2u;
-      }
-    }
-    *cp_out = 0xfffdu;
-    return 1u;
-  }
-  if (b0 >= 0xe0u && b0 <= 0xefu) {
-    if (len >= 2u) {
-      uint8_t b1 = (uint8_t)s[1];
-      uint8_t b1_min = b0 == 0xe0u ? 0xa0u : 0x80u;
-      uint8_t b1_max = b0 == 0xedu ? 0x9fu : 0xbfu;
-      if (b1 >= b1_min && b1 <= b1_max) {
-        if (len >= 3u) {
-          uint8_t b2 = (uint8_t)s[2];
-          if (b2 >= 0x80u && b2 <= 0xbfu) {
-            *cp_out = ((uint32_t)(b0 & 0x0fu) << 12) | ((uint32_t)(b1 & 0x3fu) << 6) | (uint32_t)(b2 & 0x3fu);
-            return 3u;
-          }
-        }
-        *cp_out = 0xfffdu;
-        return 2u;
-      }
-    }
-    *cp_out = 0xfffdu;
-    return 1u;
-  }
-  if (b0 >= 0xf0u && b0 <= 0xf4u) {
-    if (len >= 2u) {
-      uint8_t b1 = (uint8_t)s[1];
-      uint8_t b1_min = b0 == 0xf0u ? 0x90u : 0x80u;
-      uint8_t b1_max = b0 == 0xf4u ? 0x8fu : 0xbfu;
-      if (b1 >= b1_min && b1 <= b1_max) {
-        if (len >= 3u) {
-          uint8_t b2 = (uint8_t)s[2];
-          if (b2 >= 0x80u && b2 <= 0xbfu) {
-            if (len >= 4u) {
-              uint8_t b3 = (uint8_t)s[3];
-              if (b3 >= 0x80u && b3 <= 0xbfu) {
-                *cp_out = ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(b1 & 0x3fu) << 12) | ((uint32_t)(b2 & 0x3fu) << 6) | (uint32_t)(b3 & 0x3fu);
-                return 4u;
-              }
-            }
-            *cp_out = 0xfffdu;
-            return 3u;
-          }
-        }
-        *cp_out = 0xfffdu;
-        return 2u;
-      }
-    }
-    *cp_out = 0xfffdu;
-    return 1u;
-  }
-  *cp_out = 0xfffdu;
-  return 1u;
-}
-
 static int cmp_utf8_as_utf16(const char *a, size_t alen, const char *b, size_t blen) {
   size_t min_len = alen < blen ? alen : blen;
   size_t i = 0u;
@@ -992,8 +981,10 @@ static int cmp_utf8_as_utf16(const char *a, size_t alen, const char *b, size_t b
   size_t ia = i, ib = i;
   while (ia < alen && ib < blen) {
     uint32_t cpa = 0, cpb = 0;
-    size_t sa = decode_utf8_cp(a + ia, alen - ia, &cpa);
-    size_t sb = decode_utf8_cp(b + ib, blen - ib, &cpb);
+    bool valid_a = false;
+    bool valid_b = false;
+    size_t sa = decode_utf8_cp(a + ia, alen - ia, &cpa, &valid_a);
+    size_t sb = decode_utf8_cp(b + ib, blen - ib, &cpb, &valid_b);
     uint16_t u16a = cpa <= 0xffffu ? (uint16_t)cpa : (uint16_t)(0xd800u + ((cpa - 0x10000u) >> 10));
     uint16_t u16b = cpb <= 0xffffu ? (uint16_t)cpb : (uint16_t)(0xd800u + ((cpb - 0x10000u) >> 10));
     if (u16a != u16b) return u16a < u16b ? -1 : 1;

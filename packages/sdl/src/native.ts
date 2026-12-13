@@ -948,22 +948,7 @@ export function updateTexture(
 ): Result<void, NativeSdlError> {
   "use owned";
   "use unsafe";
-  if (pixels.length === usize(0)) {
-    return Result.err<NativeSdlError>({ code: "invalid_arg" });
-  }
-  return codeToVoid(
-    ts_sdl_update_texture(
-      ffi,
-      tex.get(),
-      i32(0),
-      i32(0),
-      width,
-      height,
-      Ptr.ofConstSlice(pixels),
-      u32(pixels.length),
-      pitch,
-    ),
-  );
+  return updateTextureRect(ffi, tex, i32(0), i32(0), width, height, pixels, pitch);
 }
 
 /** Redirects rendering calls to a `"target"` texture (call `resetRenderTarget` afterwards). */

@@ -44,6 +44,25 @@ export function trap(code: TrapCode, message: string, pos?: Pos): never {
   throw new Trap(code, message, pos);
 }
 
+export function defineDataProp(target: object, key: string | symbol, value: unknown): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+export function scheduleHostTurn(fn: () => void): void {
+  if (typeof hostGlobals.setImmediate === "function") {
+    hostGlobals.setImmediate(fn);
+  } else if (typeof hostGlobals.setTimeout === "function") {
+    hostGlobals.setTimeout(fn, 0);
+  } else {
+    void Promise.resolve().then(fn);
+  }
+}
+
 export interface HostGlobals {
   readonly process?: {
     on?(event: string, listener: (reason: unknown) => void): void;

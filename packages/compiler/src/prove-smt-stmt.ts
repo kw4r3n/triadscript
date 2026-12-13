@@ -1,11 +1,11 @@
 // Typed-IR symbolic statement, loop invariant/exit, ensures, and path-havoc verification logic for prove-smt.ts.
 import type { IrLoopInvariant, IrSlotId, IrStmt } from "./ir.ts";
+import { stmtsHaveDirectContinue } from "./ir-walk.ts";
 import { MAX_U32, intBoundOf, isIntType, isStrTagType } from "./ir-rt-traps.ts";
 import {
   collectModPathsFrom,
   pathIsInside,
   placePathOf,
-  stmtsContainContinue,
   stmtsContainEarlyExit,
   synthesizeCountingAutoInvariants,
 } from "./prove-loop.ts";
@@ -157,14 +157,17 @@ export function checkIrLoop(
     }
   }
 
-  for (let ii = 0; ii < invs.length; ii++) {
-    const inv = invs[ii]!;
-    const ip = `${p}.inv.${ii}`;
-    const res = evalInvariantCond(h, inv, ip, st, true);
-    if (!res.st.terminated) {
-      h.addObligation("T010", "invariant (entry)", ip, inv.pos, inv.range, res.st, res.val.smt, res.val.exact, res.val.havoced);
+  const verifyInvariantsAt = (phaseLabel: string, targetSt: SymState): void => {
+    for (let ii = 0; ii < invs.length; ii++) {
+      const inv = invs[ii]!;
+      const ip = `${p}.inv.${ii}`;
+      const res = evalInvariantCond(h, inv, ip, targetSt, true);
+      if (!res.st.terminated) {
+        h.addObligation("T010", phaseLabel, ip, inv.pos, inv.range, res.st, res.val.smt, res.val.exact, res.val.havoced);
+      }
     }
-  }
+  };
+  verifyInvariantsAt("invariant (entry)", st);
 
   const loopStmts: IrStmt[] = [...s.body];
   if (isFor && s.step) loopStmts.push(...s.step);
@@ -201,7 +204,7 @@ export function checkIrLoop(
       synth.unitStep &&
       autoTemplates.length > 0 &&
       !stmtsContainEarlyExit(s.body) &&
-      (isFor || !stmtsContainContinue(s.body));
+      (isFor || !stmtsHaveDirectContinue(s.body));
   }
 
   const loopSt = cloneState(st);
@@ -268,14 +271,7 @@ export function checkIrLoop(
       if (be.terminated) continue;
     }
     if (isDo) {
-      for (let ii = 0; ii < invs.length; ii++) {
-        const inv = invs[ii]!;
-        const ip = `${p}.inv.${ii}`;
-        const res = evalInvariantCond(h, inv, ip, be, true);
-        if (!res.st.terminated) {
-          h.addObligation("T010", "invariant (step)", ip, inv.pos, inv.range, res.st, res.val.smt, res.val.exact, res.val.havoced);
-        }
-      }
+      verifyInvariantsAt("invariant (step)", be);
       if (s.condPre && s.condPre.length > 0) {
         h.checkStmts(s.condPre, `${p}.cp`, be);
         if (be.terminated) continue;
@@ -286,24 +282,10 @@ export function checkIrLoop(
       be.pathExact &&= dc.exact;
       be.pathHavoced ||= Boolean(dc.havoced);
       if (doCondMutates) {
-        for (let ii = 0; ii < invs.length; ii++) {
-          const inv = invs[ii]!;
-          const ip = `${p}.inv.${ii}`;
-          const res = evalInvariantCond(h, inv, ip, be, true);
-          if (!res.st.terminated) {
-            h.addObligation("T010", "invariant (post-cond)", ip, inv.pos, inv.range, res.st, res.val.smt, res.val.exact, res.val.havoced);
-          }
-        }
+        verifyInvariantsAt("invariant (post-cond)", be);
       }
     } else {
-      for (let ii = 0; ii < invs.length; ii++) {
-        const inv = invs[ii]!;
-        const ip = `${p}.inv.${ii}`;
-        const res = evalInvariantCond(h, inv, ip, be, true);
-        if (!res.st.terminated) {
-          h.addObligation("T010", "invariant (step)", ip, inv.pos, inv.range, res.st, res.val.smt, res.val.exact, res.val.havoced);
-        }
-      }
+      verifyInvariantsAt("invariant (step)", be);
     }
   }
 
@@ -355,8 +337,6 @@ export function checkIrLoop(
       return bx;
     });
     applyJoinedLoopExits(exits);
-  } else if (isDo && backEdges.length === 0 && breaks.length === 0) {
-    st.terminated = true;
   } else if (breaks.length > 0 || isDo) {
     h.havocModPaths(modPaths, st);
     if (!isDo && !exitFalseSt.terminated) {

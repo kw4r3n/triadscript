@@ -486,16 +486,28 @@ export function createWebDisplay(
           ? g.window
           : canvas;
 
-      canvas.addEventListener?.("pointerdown", onPointerDown as (ev: never) => void);
-      canvas.addEventListener?.("pointermove", onPointerMove as (ev: never) => void);
-      canvas.addEventListener?.("wheel", onWheel as (ev: never) => void, { passive: false });
-      winTarget.addEventListener?.("pointerup", onPointerUp as (ev: never) => void);
-      winTarget.addEventListener?.("keydown", onKeyDown as (ev: never) => void);
-      winTarget.addEventListener?.("keyup", onKeyUp as (ev: never) => void);
-      winTarget.addEventListener?.("compositionend", onCompositionEnd as (ev: never) => void);
-      winTarget.addEventListener?.("pagehide", onPageHide as (ev: never) => void);
+      const unsubscribes: (() => void)[] = [];
+      const listen = (
+        target: WebEventTargetLike,
+        event: string,
+        listener: unknown,
+        opts?: { readonly passive?: boolean },
+      ): void => {
+        const fn = listener as (ev: never) => void;
+        if (opts) target.addEventListener?.(event, fn, opts);
+        else target.addEventListener?.(event, fn);
+        unsubscribes.push(() => target.removeEventListener?.(event, fn));
+      };
+      listen(canvas, "pointerdown", onPointerDown);
+      listen(canvas, "pointermove", onPointerMove);
+      listen(canvas, "wheel", onWheel, { passive: false });
+      listen(winTarget, "pointerup", onPointerUp);
+      listen(winTarget, "keydown", onKeyDown);
+      listen(winTarget, "keyup", onKeyUp);
+      listen(winTarget, "compositionend", onCompositionEnd);
+      listen(winTarget, "pagehide", onPageHide);
       if (resizable) {
-        winTarget.addEventListener?.("resize", onResize as (ev: never) => void);
+        listen(winTarget, "resize", onResize);
         if (typeof g.ResizeObserver === "function") {
           resizeObserver = new g.ResizeObserver((entries) => {
             if (closed) return;
@@ -514,16 +526,9 @@ export function createWebDisplay(
         closed = true;
         finishPendingPresent?.();
         queue.length = 0;
-        canvas.removeEventListener?.("pointerdown", onPointerDown as (ev: never) => void);
-        canvas.removeEventListener?.("pointermove", onPointerMove as (ev: never) => void);
-        canvas.removeEventListener?.("wheel", onWheel as (ev: never) => void);
-        winTarget.removeEventListener?.("pointerup", onPointerUp as (ev: never) => void);
-        winTarget.removeEventListener?.("keydown", onKeyDown as (ev: never) => void);
-        winTarget.removeEventListener?.("keyup", onKeyUp as (ev: never) => void);
-        winTarget.removeEventListener?.("compositionend", onCompositionEnd as (ev: never) => void);
-        winTarget.removeEventListener?.("pagehide", onPageHide as (ev: never) => void);
+        for (const unsub of unsubscribes) unsub();
+        unsubscribes.length = 0;
         if (resizable) {
-          winTarget.removeEventListener?.("resize", onResize as (ev: never) => void);
           resizeObserver?.disconnect();
           resizeObserver = undefined;
         }
@@ -535,8 +540,6 @@ export function createWebDisplay(
 
       return Result.ok(
         createValidatedDisplaySurface({
-          width,
-          height,
           getWidth: () => curWidth,
           getHeight: () => curHeight,
           isClosed: () => closed,
@@ -646,13 +649,11 @@ export function createWebDisplay(
                 message: "DisplaySurface.getClipboardText: navigator.clipboard.readText is unavailable",
               });
             }
-            try {
-              const text = await clip.readText();
-              return Result.ok(typeof text === "string" ? text : "");
-            } catch (e) {
-              if (isTrap(e)) throw e;
-              return Result.err(errorToIoError(e));
-            }
+            const res = await js.tryAsync(async () => {
+              const text = await clip.readText!();
+              return typeof text === "string" ? text : "";
+            });
+            return res.kind === "err" ? Result.err(errorToIoError(res.error)) : res;
           },
           async setClipboardText(text: string) {
             const clip = getWebGlobal().navigator?.clipboard;
@@ -662,13 +663,8 @@ export function createWebDisplay(
                 message: "DisplaySurface.setClipboardText: navigator.clipboard.writeText is unavailable",
               });
             }
-            try {
-              await clip.writeText(text);
-              return Result.ok(undefined);
-            } catch (e) {
-              if (isTrap(e)) throw e;
-              return Result.err(errorToIoError(e));
-            }
+            const res = await js.tryAsync(() => clip.writeText!(text));
+            return res.kind === "err" ? Result.err(errorToIoError(res.error)) : res;
           },
           close,
         }),

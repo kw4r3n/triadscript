@@ -6,7 +6,7 @@ import {
   unwrapParens,
   unwrapTransparentExpr,
 } from "./ast-utils.ts";
-import { getFunctionDeclLayer, type StrictCheckContext } from "./strict-context.ts";
+import { getFunctionDeclLayer, resolveModuleFnDecl, type StrictCheckContext } from "./strict-context.ts";
 import { parseFnSig } from "./strict-resolve.ts";
 import {
   formatStrictType,
@@ -133,25 +133,8 @@ function resolveTopLevelFnDecl(
   ctx: StrictCheckContext,
   expr: Node,
 ): ts.FunctionDeclaration | undefined {
-  const inner = unwrapParens(expr);
-  let sym: TsSymbol | undefined;
-  if (inner.kind === SyntaxKind.Identifier) {
-    sym = ctx.resolveSymbol(inner);
-  } else if (inner.kind === SyntaxKind.PropertyAccessExpression) {
-    const pa = inner as ts.PropertyAccessExpression;
-    const baseTy = ctx.host.getTypeAtLocation(unwrapParens(pa.expression));
-    if (baseTy && ctx.ta.isModuleNamespaceType(baseTy)) {
-      sym = ctx.resolveSymbol(pa);
-    }
-  }
-  return sym?.declarations
-    .map((d) => d.resolve())
-    .find(
-      (d): d is ts.FunctionDeclaration =>
-        d?.kind === SyntaxKind.FunctionDeclaration &&
-        (d as ts.FunctionDeclaration).body !== undefined &&
-        d.parent?.kind === SyntaxKind.SourceFile,
-    );
+  const fn = resolveModuleFnDecl(ctx, expr, { requireBody: true });
+  return fn?.parent?.kind === SyntaxKind.SourceFile ? fn : undefined;
 }
 
 export function checkSpawnIsolateCall(

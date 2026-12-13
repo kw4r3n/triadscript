@@ -41,8 +41,6 @@ const EP2: f64 = -2.77777777770155933842e-03;
 const EP3: f64 = 6.61375632143793436117e-05;
 const EP4: f64 = -1.65339022054652515390e-06;
 const EP5: f64 = 4.13813679705723846039e-08;
-const LN2_HI_L: f64 = 6.93147180369123816490e-01;
-const LN2_LO_L: f64 = 1.90821492927058770002e-10;
 const LG1: f64 = 6.666666666666735130e-01;
 const LG2: f64 = 3.999999999940941908e-01;
 const LG3: f64 = 2.857142874366239149e-01;
@@ -103,8 +101,6 @@ const KT9: f64 = 7.81794442939557092300e-05;
 const KT10: f64 = 7.14072491382608190305e-05;
 const KT11: f64 = -1.85586374855275456654e-05;
 const KT12: f64 = 2.59073051863633712884e-05;
-const PIO4_T: f64 = 7.85398163397448278999e-01;
-const PIO4LO_T: f64 = 3.06161699786838301793e-17;
 const Q1: f64 = -3.33333333333331316428e-02;
 const Q2: f64 = 1.58730158725481460165e-03;
 const Q3: f64 = -7.93650757867487942473e-05;
@@ -116,7 +112,6 @@ const P512: f64 = 1.3407807929942597e154;
 const P512I: f64 = 7.458340731200207e-155;
 const TWO24: f64 = 16777216;
 const TWON24: f64 = 5.9604644775390625e-08;
-const PI4: f64 = 0.7853981633974483;
 
 function ipio2At(i: f64): f64 {
   "use rt";
@@ -603,19 +598,15 @@ export function log(x: f64): f64 {
   if (x === 0) return -inf;
   if (x === inf) return inf;
   const rd = logReduce(x);
-  const p = logPieces(rd.mm);
   const kk = rd.kk;
+  if (kk === 0) return logCore(rd.mm);
+  const p = logPieces(rd.mm);
   if (Math.abs(p.f) < 9.5367431640625e-7) {
-    if (p.f === 0) {
-      if (kk === 0) return 0;
-      return kk * LN2_HI_L + kk * LN2_LO_L;
-    }
+    if (p.f === 0) return kk * LN2HI_E + kk * LN2LO_E;
     const rr = p.f * p.f * (0.5 - 0.33333333333333333 * p.f);
-    if (kk === 0) return p.f - rr;
-    return kk * LN2_HI_L - ((rr - kk * LN2_LO_L) - p.f);
+    return kk * LN2HI_E - ((rr - kk * LN2LO_E) - p.f);
   }
-  if (kk === 0) return p.f - (p.hfsq - p.s * (p.hfsq + p.r));
-  return kk * LN2_HI_L - ((p.hfsq - (p.s * (p.hfsq + p.r) + kk * LN2_LO_L)) - p.f);
+  return kk * LN2HI_E - ((p.hfsq - (p.s * (p.hfsq + p.r) + kk * LN2LO_E)) - p.f);
 }
 
 /** `[rt]` Deterministic IEEE-754 base-10 logarithm (fdlibm port; zero-allocation, safe in `"use rt"`, same result on JS/C/Wasm). */
@@ -759,6 +750,17 @@ function kernelCos(x: f64, y: f64): f64 {
   return a - (hz - (z * r - x * y));
 }
 
+function tanRecip(a: f64, b: f64): f64 {
+  "use rt";
+  const w = a + b;
+  const zz = chop21(w);
+  const v = b - (zz - a);
+  const rec = -1 / w;
+  const t = chop21(rec);
+  const s = 1 + t * zz;
+  return t + rec * (s + t * v);
+}
+
 function kernelTan(x: f64, y: f64, iy: f64): f64 {
   "use rt";
   const hxNeg = x < 0;
@@ -766,21 +768,15 @@ function kernelTan(x: f64, y: f64, iy: f64): f64 {
   if (ax < 3.725290298461914e-9) {
     if (x === 0 && iy === -1) return 1 / ax;
     if (iy === 1) return x;
-    const w = x + y;
-    const zz = chop21(w);
-    const v = y - (zz - x);
-    const a = -1 / w;
-    const t = chop21(a);
-    const s = 1 + t * zz;
-    return t + a * (s + t * v);
+    return tanRecip(x, y);
   }
   let xx: f64 = x;
   let yy: f64 = y;
   let transformed = false;
   if (ax >= 0.674285888671875) {
     if (hxNeg) { xx = -x; yy = -y; }
-    const z0 = PIO4_T - xx;
-    const w0 = PIO4LO_T - yy;
+    const z0 = ATANHI1 - xx;
+    const w0 = ATANLO1 - yy;
     xx = z0 + w0;
     yy = 0;
     transformed = true;
@@ -798,12 +794,7 @@ function kernelTan(x: f64, y: f64, iy: f64): f64 {
     return (hxNeg ? -1 : 1) * (vv - 2 * (xx - (ww * ww / (ww + vv) - r)));
   }
   if (iy === 1) return ww;
-  const zz2 = chop21(ww);
-  const v2 = r - (zz2 - xx);
-  const a2 = -1 / ww;
-  const t2 = chop21(a2);
-  const s2 = 1 + t2 * zz2;
-  return t2 + a2 * (s2 + t2 * v2);
+  return tanRecip(xx, r);
 }
 
 // ---- argument reduction (fdlibm e_rem_pio2: medium Cody-Waite, then Payne-Hanek) ----
@@ -1012,7 +1003,7 @@ export function sin(x: f64): f64 {
   "use rt";
   const inf: f64 = 1 / 0;
   if (x !== x || x === inf || x === -inf) return x - x;
-  if (Math.abs(x) <= PI4) return kernelSin(x, 0, false);
+  if (Math.abs(x) <= ATANHI1) return kernelSin(x, 0, false);
   const r = reduceTrig(x);
   if (r.n === 0) return kernelSin(r.y0, r.y1, true);
   if (r.n === 1) return kernelCos(r.y0, r.y1);
@@ -1025,7 +1016,7 @@ export function cos(x: f64): f64 {
   "use rt";
   const inf: f64 = 1 / 0;
   if (x !== x || x === inf || x === -inf) return x - x;
-  if (Math.abs(x) <= PI4) return kernelCos(x, 0);
+  if (Math.abs(x) <= ATANHI1) return kernelCos(x, 0);
   const r = reduceTrig(x);
   if (r.n === 0) return kernelCos(r.y0, r.y1);
   if (r.n === 1) return -kernelSin(r.y0, r.y1, true);
@@ -1038,7 +1029,7 @@ export function tan(x: f64): f64 {
   "use rt";
   const inf: f64 = 1 / 0;
   if (x !== x || x === inf || x === -inf) return x - x;
-  if (Math.abs(x) <= PI4) return kernelTan(x, 0, 1);
+  if (Math.abs(x) <= ATANHI1) return kernelTan(x, 0, 1);
   const r = reduceTrig(x);
   return kernelTan(r.y0, r.y1, r.n % 2 === 0 ? 1 : -1);
 }

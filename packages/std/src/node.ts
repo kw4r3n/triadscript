@@ -40,7 +40,7 @@ import {
   inflateSync,
   type ZlibOptions,
 } from "node:zlib";
-import { Result, isTrap, trap, type Js } from "@kw4r3n/triad-core";
+import { Result, isTrap, type Js } from "@kw4r3n/triad-core";
 import type {
   Clock,
   Compress,
@@ -69,13 +69,20 @@ import type {
 } from "./types.ts";
 import {
   MAX_TIMEOUT_MS,
+  assertHashAlgo,
   assertValidJsHost,
+  clampSleepMs,
   createFetchHttpClient,
+  createRandomFromFill,
   errorToIoError,
   extractJs,
+  formatUrlHost,
   setSafeRecordProp,
+  splitHttpTarget,
+  validateProcRunArgs,
   type JsInput,
 } from "./shared.ts";
+import { decodeUtf8 } from "./utf8.ts";
 import {
   toBytesInput,
   validateCompressOptions,
@@ -227,18 +234,24 @@ function validateWalkRootStat(
   return { baseDir: normalizeWalkRoot(root) };
 }
 
+function validateWalkRootInput(root: string, opts: WalkOptions | undefined): IoError | undefined {
+  const optErr = validateWalkOptions(opts);
+  if (optErr) return optErr;
+  if (root.includes("\0")) {
+    return { code: "EINVAL", message: "EINVAL: invalid argument, root path contains NUL byte" };
+  }
+  if (root.length === 0) {
+    return { code: "ENOENT", message: "ENOENT: no such file or directory, ''" };
+  }
+  return undefined;
+}
+
 function prepareWalk(
   root: string,
   opts: WalkOptions | undefined,
 ): { readonly baseDir: string } | { readonly err: IoError } {
-  const optErr = validateWalkOptions(opts);
-  if (optErr) return { err: optErr };
-  if (root.includes("\0")) {
-    return { err: { code: "EINVAL", message: "EINVAL: invalid argument, root path contains NUL byte" } };
-  }
-  if (root.length === 0) {
-    return { err: { code: "ENOENT", message: "ENOENT: no such file or directory, ''" } };
-  }
+  const inputErr = validateWalkRootInput(root, opts);
+  if (inputErr) return { err: inputErr };
   try {
     return validateWalkRootStat(root, statSync(root));
   } catch (e) {
@@ -250,14 +263,8 @@ async function prepareWalkAsync(
   root: string,
   opts: WalkOptions | undefined,
 ): Promise<{ readonly baseDir: string } | { readonly err: IoError }> {
-  const optErr = validateWalkOptions(opts);
-  if (optErr) return { err: optErr };
-  if (root.includes("\0")) {
-    return { err: { code: "EINVAL", message: "EINVAL: invalid argument, root path contains NUL byte" } };
-  }
-  if (root.length === 0) {
-    return { err: { code: "ENOENT", message: "ENOENT: no such file or directory, ''" } };
-  }
+  const inputErr = validateWalkRootInput(root, opts);
+  if (inputErr) return { err: inputErr };
   try {
     return validateWalkRootStat(root, await statAsync(root));
   } catch (e) {
@@ -612,20 +619,8 @@ export function createNodeProc(jsOrHost: JsInput, args?: readonly string[]): Pro
       procArgs: readonly string[],
       opts?: ProcOptions,
     ): Promise<Result<ProcOutput, IoError>> {
-      if (program.length === 0) {
-        return Promise.resolve(Result.err({ code: "EINVAL", message: "Proc.run: empty program" }));
-      }
-      if (
-        opts?.timeoutMs !== undefined &&
-        (!Number.isFinite(opts.timeoutMs) || opts.timeoutMs < 0)
-      ) {
-        return Promise.resolve(
-          Result.err({
-            code: "EINVAL",
-            message: `Proc.run: invalid timeoutMs ${opts.timeoutMs}`,
-          }),
-        );
-      }
+      const argErr = validateProcRunArgs(program, opts);
+      if (argErr) return Promise.resolve(Result.err(argErr));
 
       let mergedEnv: Record<string, string | undefined> | undefined;
       if (opts?.env !== undefined) {
@@ -756,7 +751,7 @@ export function createNodeClock(jsOrHost: JsInput): Clock {
       return performance.now();
     },
     sleep(ms) {
-      const delay = Number.isFinite(ms) && ms > 0 ? Math.min(ms, MAX_TIMEOUT_MS) : 0;
+      const delay = clampSleepMs(ms);
       return new Promise((resolve) => {
         setTimeout(resolve, delay);
       });
@@ -766,23 +761,9 @@ export function createNodeClock(jsOrHost: JsInput): Clock {
 
 export function createNodeRandom(jsOrHost: JsInput): Random {
   extractJs(jsOrHost, "createNodeRandom");
-  return {
-    __triadCapability: true,
-    nextF64() {
-      const buf = randomBytes(8);
-      const hi = buf.readUInt32LE(0) >>> 5;
-      const lo = buf.readUInt32LE(4) >>> 6;
-      return (hi * 67_108_864 + lo) / 9_007_199_254_740_992;
-    },
-    nextU32() {
-      return randomBytes(4).readUInt32LE(0);
-    },
-    fillBytes(dst) {
-      if (dst.byteLength > 0) {
-        randomFillSync(dst);
-      }
-    },
-  };
+  return createRandomFromFill((dst) => {
+    randomFillSync(dst);
+  });
 }
 
 export function createNodeLog(jsOrHost: JsInput): Log {
@@ -882,11 +863,7 @@ export function createNodeNet(jsOrHost: JsInput): Net {
         }
 
         const rawUrl = req.url ?? "/";
-        const hashIdx = rawUrl.indexOf("#");
-        const beforeHash = hashIdx >= 0 ? rawUrl.slice(0, hashIdx) : rawUrl;
-        const qIdx = beforeHash.indexOf("?");
-        const path = qIdx >= 0 ? beforeHash.slice(0, qIdx) : beforeHash;
-        const query = qIdx >= 0 ? beforeHash.slice(qIdx + 1) : "";
+        const { path, query } = splitHttpTarget(rawUrl);
 
         const incoming: IncomingHttpRequest = {
           method: (req.method ?? "GET").toUpperCase(),
@@ -896,11 +873,7 @@ export function createNodeNet(jsOrHost: JsInput): Net {
           headers,
           body: bodyBytes,
           text(): string {
-            return Buffer.from(
-              bodyBytes.buffer,
-              bodyBytes.byteOffset,
-              bodyBytes.byteLength,
-            ).toString("utf8");
+            return decodeUtf8(bodyBytes);
           },
         };
 
@@ -958,8 +931,7 @@ export function createNodeNet(jsOrHost: JsInput): Net {
           const addr = server.address();
           const boundPort = typeof addr === "object" && addr !== null ? addr.port : port;
           const boundHost = typeof addr === "object" && addr !== null ? addr.address : host;
-          const urlHost =
-            boundHost.includes(":") && !boundHost.startsWith("[") ? `[${boundHost}]` : boundHost;
+          const urlHost = formatUrlHost(boundHost);
           let closePromise: Promise<void> | undefined;
           const close = (): Promise<void> => {
             if (closePromise !== undefined) return closePromise;
@@ -997,12 +969,6 @@ export function createNodeNet(jsOrHost: JsInput): Net {
       });
     },
   };
-}
-
-function assertHashAlgo(algo: HashAlgorithm, label: string): void {
-  if (algo !== "sha256" && algo !== "md5") {
-    trap("T003", `${label}: unsupported hash algorithm '${String(algo)}'`);
-  }
 }
 
 export function createNodeHash(jsOrHost: JsInput): Hash {

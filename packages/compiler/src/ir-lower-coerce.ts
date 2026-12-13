@@ -13,7 +13,7 @@ import {
 import { isCheapPureExpr, mayTrapOrMutate, type FnLowererHost } from "./ir-lower-types.ts";
 
 /** Coerces `recordLit` fields against narrower `targetFields`, dropping excess fields while preserving side effects. */
-export function coerceRecordLitFields(
+function coerceRecordLitFields(
   h: FnLowererHost,
   fields: readonly { readonly name: string; readonly value: IrExpr }[],
   targetFields: readonly StrictField[],

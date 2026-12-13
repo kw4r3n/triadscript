@@ -8,7 +8,6 @@ import {
   CAP_MINTER_NAMES,
   CORE_INTERNAL_MARKERS,
   HOST_CAPABILITY_MARKERS,
-  extractStringLiteralKeys,
   getStaticObjectLitPropKey,
   getStaticStringLiteral,
   isParameterProperty,
@@ -223,8 +222,7 @@ interface BareNamespaceCheck {
 interface BannedMemberCheck {
   readonly typeNode: Node;
   readonly skipNode?: Node;
-  readonly memberName?: string;
-  readonly keyExpr?: Node;
+  readonly memberName: string;
   readonly targetNode: Node;
   readonly ambientBaseId?: ts.Identifier;
 }
@@ -518,15 +516,6 @@ export function createBoundaryChecker(params: {
           ...(ambientBaseId ? { ambientBaseId } : {}),
         });
       }
-    } else if (be.propertyName?.kind === SyntaxKind.ComputedPropertyName) {
-      const keyExpr = (be.propertyName as ts.ComputedPropertyName).expression;
-      bannedMemberChecks.push({
-        typeNode: pat,
-        ...(initExpr ? { skipNode: initExpr } : {}),
-        keyExpr,
-        targetNode: be,
-        ...(ambientBaseId ? { ambientBaseId } : {}),
-      });
     }
   };
 
@@ -559,17 +548,6 @@ export function createBoundaryChecker(params: {
         typeNode: ea.expression,
         skipNode: ea.expression,
         memberName: staticKey,
-        targetNode: ea,
-        ...(ambientBaseId ? { ambientBaseId } : {}),
-      });
-    } else if (staticKey === undefined) {
-      const keyExpr = ea.argumentExpression;
-      queueType(ea.expression);
-      const ambientBaseId = ambientMemberIdOf(ea.expression);
-      bannedMemberChecks.push({
-        typeNode: ea.expression,
-        skipNode: ea.expression,
-        keyExpr,
         targetNode: ea,
         ...(ambientBaseId ? { ambientBaseId } : {}),
       });
@@ -866,21 +844,11 @@ export function createBoundaryChecker(params: {
     // E5001: Direct member access and binding-pattern destructuring (`Math.random`, `Math["random"]`, `const { random } = Math`).
     for (const item of bannedMemberChecks) {
       if (item.skipNode && e5001TargetNodes.has(unwrapParens(item.skipNode))) continue;
-      const keys =
-        item.memberName !== undefined
-          ? [item.memberName]
-          : item.keyExpr
-            ? extractStringLiteralKeys(host, item.keyExpr)
-            : undefined;
-      if (!keys) continue;
+      if (!BANNED_MEMBER_NAMES.has(item.memberName)) continue;
       const baseTy = typeOf(item.typeNode);
-      for (const k of keys) {
-        if (!BANNED_MEMBER_NAMES.has(k)) continue;
-        const owner = resolveBannedAmbientOwner(baseTy, k, item.ambientBaseId);
-        if (owner) {
-          emitAmbient(item.targetNode, `${owner}.${k}`, item.ambientBaseId?.getStart(sf));
-          break;
-        }
+      const owner = resolveBannedAmbientOwner(baseTy, item.memberName, item.ambientBaseId);
+      if (owner) {
+        emitAmbient(item.targetNode, `${owner}.${item.memberName}`, item.ambientBaseId?.getStart(sf));
       }
     }
 

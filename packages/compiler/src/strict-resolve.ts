@@ -3,7 +3,9 @@ import { getSourceFileOf, isAsyncFn, unwrapConstExpr, unwrapParens } from "./ast
 import {
   bindEagerTypeParams,
   checkTypeExpansionCycle,
+  combineNativeNonNullishUnion,
   extractTypeAliasOrInterfaces,
+  flattenNativeUnionMember,
   isValidStrictOptionInner,
   parsePropertySignatureHeader,
   resolveBasicScalarOrLiteralTypeNode,
@@ -26,6 +28,7 @@ import {
   parseLitValue,
   type ModuleConstValue,
   type ParsedFnSig,
+  type ResolvedUserCallTarget,
   type StrictCheckContext,
   type TypeResolveCtx,
 } from "./strict-context.ts";
@@ -50,6 +53,7 @@ import {
   chandleT,
   checkNumericLiteralRange,
   constPtrT,
+  containsTParam,
   ctypeT,
   findCapabilityKindInStrictType,
   findUniqueTaggedDiscriminant,
@@ -84,6 +88,7 @@ import {
   sliceT,
   strLitT,
   strLitUnionT,
+  substStrictType,
   taggedUnionT,
   tparamT,
   vecT,
@@ -182,51 +187,17 @@ function combineNonNullishUnion(
   members: readonly StrictType[],
   reportNode: Node,
 ): StrictType {
-  if (members.length === 1) return members[0]!;
-  if (members.every((m) => m.k === "strLit")) {
-    return strLitUnionT(members.map((m) => (m as Extract<StrictType, { readonly k: "strLit" }>).value));
-  }
-  if (members.every((m) => isResultLikeRecord(m))) {
-    const recs = members as readonly Extract<StrictType, { readonly k: "record" }>[];
-    const disc = findUniqueTaggedDiscriminant(recs);
-    if (disc.kind === "none") {
-      ctx.emitStrict(
-        "E4002",
-        reportNode,
-        "Tagged union variants in strict/rt must share a unique 'readonly' string literal discriminant property",
-      );
-      return ERR_T;
-    }
-    if (disc.kind === "duplicate") {
-      ctx.emitStrict(
-        "E4002",
-        reportNode,
-        `Duplicate tagged union discriminant '${disc.discriminant}' value '${disc.tag}'`,
-      );
-      return ERR_T;
-    }
-    if (disc.kind === "ambiguous") {
-      ctx.emitStrict(
-        "E4002",
-        reportNode,
-        `Ambiguous tagged union discriminants (${disc.candidates.map((c) => `'${c}'`).join(", ")}); variants must have a single unique 'readonly' string literal discriminant`,
-      );
-      return ERR_T;
-    }
-    const variants: TaggedVariant[] = recs.map((m) => {
-      const df = m.fields.find((f) => f.name === disc.discriminant)!;
-      return {
-        tag: (df.type as Extract<StrictType, { readonly k: "strLit" }>).value,
-        fields: m.fields,
-      };
-    });
-    return taggedUnionT(variants, disc.discriminant);
-  }
-  ctx.emitStrict(
-    "E4002",
-    reportNode,
-    "Unsupported union in strict/rt; use Result<T, E>, T | undefined, string literal unions, or tagged unions with a unique readonly string literal discriminant",
-  );
+  const combined = combineNativeNonNullishUnion(members);
+  if (combined.ok) return combined.ty;
+  const msg =
+    combined.reason === "none"
+      ? "Tagged union variants in strict/rt must share a unique 'readonly' string literal discriminant property"
+      : combined.reason === "duplicate"
+        ? `Duplicate tagged union discriminant '${combined.discriminant}' value '${combined.tag}'`
+        : combined.reason === "ambiguous"
+          ? `Ambiguous tagged union discriminants (${combined.candidates!.map((c) => `'${c}'`).join(", ")}); variants must have a single unique 'readonly' string literal discriminant`
+          : "Unsupported union in strict/rt; use Result<T, E>, T | undefined, string literal unions, or tagged unions with a unique readonly string literal discriminant";
+  ctx.emitStrict("E4002", reportNode, msg);
   return ERR_T;
 }
 
@@ -835,15 +806,6 @@ export function resolveTypeNode(
     case SyntaxKind.UnionType: {
       const ut = node as ts.UnionTypeNode;
       const resolved: StrictType[] = [];
-      const flatten = (t: StrictType): void => {
-        if (t.k === "strLitUnion") {
-          for (const v of t.values) resolved.push(strLitT(v));
-        } else if (t.k === "taggedUnion") {
-          for (const v of t.variants) resolved.push(recordT(v.fields, false));
-        } else {
-          resolved.push(t);
-        }
-      };
       for (const m of ut.types) {
         const mt = resolveTypeNode(ctx, m, {
           ...tctx,
@@ -857,7 +819,7 @@ export function resolveTypeNode(
           reportNode: getSourceFileOf(m) === ctx.sf ? m : rNode,
         });
         if (mt.k === "error") return ERR_T;
-        flatten(mt);
+        flattenNativeUnionMember(mt, resolved);
       }
       const hasUndef = resolved.some((m) => m.k === "undefined");
       const nonUndef = resolved.filter((m) => m.k !== "undefined");
@@ -1054,6 +1016,111 @@ export function parseFnSig(
   }
 }
 
+export function hasSigRawPtrTypes(
+  params: readonly { readonly type: StrictType }[],
+  ret: StrictType,
+): boolean {
+  return params.some((p) => hasRawPtrStrictType(p.type)) || hasRawPtrStrictType(ret);
+}
+
+export function makeResolvedUserCallTarget(
+  ctx: Pick<StrictCheckContext, "getMonoKey" | "getIrName">,
+  targetFn: ts.FunctionDeclaration,
+  calleeSig: ParsedFnSig,
+  concreteArgs: readonly StrictType[],
+  concreteParams: readonly { readonly name: string; readonly type: StrictType }[] = calleeSig.params.map((p) => ({
+    name: p.name,
+    type: p.type,
+  })),
+  concreteRet: StrictType = calleeSig.ret,
+): ResolvedUserCallTarget {
+  return {
+    fnDecl: targetFn,
+    fnName: calleeSig.name,
+    layer: calleeSig.layer,
+    unsafe: calleeSig.unsafe,
+    monoKey: ctx.getMonoKey(targetFn, concreteArgs),
+    irName: ctx.getIrName(targetFn, concreteArgs),
+    concreteParams,
+    concreteRet,
+  };
+}
+
+export function fillDefaultTypeArgsAndCollectMissing(
+  ctx: StrictCheckContext,
+  calleeSig: ParsedFnSig,
+  targetFn: ts.FunctionDeclaration,
+  inferred: Map<number, StrictType>,
+  reportNode: Node,
+  onTypeError?: () => void,
+  rejectErrorAndTParam = true,
+): { readonly concreteArgs: StrictType[]; readonly missingNames: string[] } {
+  const resolvedByName = new Map<string, StrictType>();
+  const missingNames: string[] = [];
+  const concreteArgs: StrictType[] = [];
+  for (let i = 0; i < calleeSig.tparams.length; i++) {
+    const tp = calleeSig.tparams[i]!;
+    let bound = inferred.get(tp.id);
+    if (!bound) {
+      const defNode = targetFn.typeParameters?.[i]?.defaultType;
+      if (defNode) {
+        bound = resolveTypeNode(ctx, defNode, {
+          layer: calleeSig.layer,
+          tparams: resolvedByName,
+          allowOwnedStructBody: false,
+          allowVoid: false,
+          allowAlloc: false,
+          reportNode,
+          expansionStack: [],
+        });
+        if (bound.k === "error") onTypeError?.();
+        inferred.set(tp.id, bound);
+      }
+    }
+    if (!bound || (rejectErrorAndTParam && (bound.k === "error" || containsTParam(bound)))) {
+      missingNames.push(tp.name);
+      // Mask unbound type params so subsequent defaultType resolutions cannot capture an outer type of the same name.
+      resolvedByName.set(tp.name, ERR_T);
+      concreteArgs.push(ERR_T);
+    } else {
+      resolvedByName.set(tp.name, bound);
+      concreteArgs.push(bound);
+    }
+  }
+  return { concreteArgs, missingNames };
+}
+
+export function tryFoldExactNumericCast(
+  raw: string,
+  negated: boolean,
+  isBigInt: boolean,
+  to: NumType,
+): number | bigint | undefined {
+  const rawVal = parseLitValue(raw, negated, isBigInt);
+  const inRangeExact =
+    checkNumericLiteralRange(to, raw, negated, isBigInt) === undefined ||
+    (!isBigInt &&
+      isBigIntNum(to) &&
+      typeof rawVal === "number" &&
+      Number.isSafeInteger(rawVal) &&
+      checkNumericLiteralRange(
+        to,
+        rawVal < 0 ? `${-BigInt(rawVal)}n` : `${BigInt(rawVal)}n`,
+        rawVal < 0,
+        true,
+      ) === undefined) ||
+    (isBigInt &&
+      !isBigIntNum(to) &&
+      !isFloatNum(to) &&
+      typeof rawVal === "bigint" &&
+      checkNumericLiteralRange(to, rawVal < 0n ? `${-rawVal}` : `${rawVal}`, rawVal < 0n, false) === undefined);
+  if (!inRangeExact) return undefined;
+  if (isBigIntNum(to)) return typeof rawVal === "bigint" ? rawVal : BigInt(rawVal);
+  if (to === "f32") return Math.fround(Number(rawVal));
+  const n = Number(rawVal);
+  return n === 0 ? 0 : n;
+}
+
 /** Hooks for evaluating compile-time constant AST expressions across type checking and IR lowering. */
 export interface ConstExprEvalEnv {
   resolveCoreName(node: Node): string | undefined;
@@ -1150,29 +1217,11 @@ export function evaluateConstExprAst(
           const v = Number(argLit.raw.replaceAll("_", ""));
           if (!Number.isFinite(v)) env.onRangeError?.(inner, `Numeric literal '${argLit.raw}' is not finite`);
         }
-        const rawVal = parseLitValue(argLit.raw, argLit.negated, argLit.isBigInt);
-        const inRangeExact =
-          checkNumericLiteralRange(to, argLit.raw, argLit.negated, argLit.isBigInt) === undefined ||
-          (!argLit.isBigInt &&
-            isBigIntNum(to) &&
-            typeof rawVal === "number" &&
-            Number.isInteger(rawVal) &&
-            checkNumericLiteralRange(to, `${BigInt(rawVal)}n`, false, true) === undefined) ||
-          (argLit.isBigInt &&
-            !isBigIntNum(to) &&
-            !isFloatNum(to) &&
-            typeof rawVal === "bigint" &&
-            checkNumericLiteralRange(to, rawVal < 0n ? `${-rawVal}` : `${rawVal}`, rawVal < 0n, false) === undefined);
-        if (inRangeExact) {
-          const coerced = isBigIntNum(to)
-            ? typeof rawVal === "bigint"
-              ? rawVal
-              : BigInt(rawVal)
-            : to === "f32"
-              ? Math.fround(Number(rawVal))
-              : Number(rawVal);
-          return { k: "lit", ty: numT(to), value: coerced };
+        const exactVal = tryFoldExactNumericCast(argLit.raw, argLit.negated, argLit.isBigInt, to);
+        if (exactVal !== undefined) {
+          return { k: "lit", ty: numT(to), value: exactVal };
         }
+        const rawVal = parseLitValue(argLit.raw, argLit.negated, argLit.isBigInt);
         const srcTy: StrictType = argLit.isBigInt
           ? typeof rawVal === "bigint" && rawVal > I64_MAX
             ? numT("u64")

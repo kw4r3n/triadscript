@@ -1,7 +1,7 @@
 // Node-only native addon build, cache verification, and pkg-config flag sanitization helpers.
 // Exposed via `@kw4r3n/triad-core/internal/native-build` (forbidden in user code via E5003).
-import { execFileSync, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { spawnSync, execFileSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
 import {
   existsSync,
   lstatSync,
@@ -13,7 +13,6 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { threadId } from "node:worker_threads";
@@ -317,25 +316,10 @@ export function renameFileAtomicWinSafe(
   }
 }
 
-export interface NodeApiHeadersPkg {
-  readonly include_dir?: string;
-  readonly def_paths?: { readonly node_api_def?: string };
-}
-
-export function loadNodeApiHeadersPkg(fromUrl: string = import.meta.url): NodeApiHeadersPkg | undefined {
-  try {
-    const req = createRequire(fromUrl);
-    return req("node-api-headers") as NodeApiHeadersPkg;
-  } catch {
-    return undefined;
-  }
-}
-
-/** Resolves a directory containing `node_api.h` (`TRIAD_NODE_INCLUDE_DIR`, Node installation, optional `/usr/include/node`, or `node-api-headers`). */
+/** Resolves a directory containing `node_api.h` (`TRIAD_NODE_INCLUDE_DIR`, Node installation, or optional `/usr/include/node`). */
 export function findNodeIncludeDirPath(opts?: {
   readonly overrideDir?: string;
   readonly includeUsrLocal?: boolean;
-  readonly fromUrl?: string;
 }): string | undefined {
   if (opts?.overrideDir !== undefined) {
     if (opts.overrideDir.trim().length === 0) return undefined;
@@ -343,13 +327,11 @@ export function findNodeIncludeDirPath(opts?: {
     return existsSync(join(cand, "node_api.h")) ? cand : undefined;
   }
   const envInc = process.env.TRIAD_NODE_INCLUDE_DIR?.trim();
-  const pkgInc = loadNodeApiHeadersPkg(opts?.fromUrl)?.include_dir;
   const cands = [
     ...(envInc ? [resolve(envInc)] : []),
     resolve(process.execPath, "../../include/node"),
     resolve(safeRealpath(process.execPath), "../../include/node"),
     ...(opts?.includeUsrLocal ? ["/usr/include/node"] : []),
-    ...(pkgInc ? [resolve(pkgInc)] : []),
   ];
   return cands.find((c) => existsSync(join(c, "node_api.h")));
 }
@@ -554,4 +536,145 @@ export function probeCCompilerVersion(ccTool: { readonly bin: string; readonly a
     statVer = "";
   }
   return { ok: true, status: verRes.status, version: statVer };
+}
+
+export interface BuildCachedNodeApiAddonParams {
+  readonly label: string;
+  readonly outPrefix: string;
+  readonly cSource: string;
+  readonly cacheDir: string;
+  readonly ccTool: { readonly bin: string; readonly args: readonly string[] };
+  readonly ccVersion: string;
+  readonly nodeInc: string;
+  readonly cflags?: readonly string[];
+  readonly ldflags?: readonly string[];
+  readonly forceRebuild?: boolean;
+}
+
+/** Builds and content-address caches a runtime Node-API `.node` addon (shared by `@kw4r3n/triad-std` and `@kw4r3n/triad-sdl`). */
+export function buildCachedNodeApiAddon(
+  params: BuildCachedNodeApiAddonParams,
+):
+  | { readonly ok: true; readonly outPath: string; readonly hadCached: boolean }
+  | { readonly ok: false; readonly code: "ENOENT" | "EIO"; readonly message: string } {
+  const {
+    label,
+    outPrefix,
+    cSource,
+    cacheDir,
+    ccTool,
+    ccVersion,
+    nodeInc,
+    cflags = [],
+    ldflags = [],
+    forceRebuild = false,
+  } = params;
+  const platform = process.platform;
+  const h = createHash("sha256");
+  const keyParts = [
+    cSource,
+    ccTool.bin,
+    ccTool.args.join("\0"),
+    ccVersion,
+    cflags.join("\0"),
+    ldflags.join("\0"),
+    nodeInc,
+    platform,
+    process.arch,
+    process.versions.modules ?? "",
+  ];
+  for (let i = 0; i < keyParts.length; i++) {
+    if (i > 0) h.update("\0");
+    h.update(keyParts[i]!);
+  }
+  const hash = h.digest("hex").slice(0, 32);
+  const outPath = join(cacheDir, `${outPrefix}-${hash}.node`);
+  const hadCached = !forceRebuild && existsSync(outPath);
+  if (hadCached) {
+    return { ok: true, outPath, hadCached: true };
+  }
+
+  let trailingLibs: readonly string[];
+  if (platform === "darwin") {
+    trailingLibs = ["-lm"];
+  } else if (platform === "win32") {
+    const defPath = materializeEmbeddedNodeApiDef(cacheDir);
+    const impRes = buildWindowsNodeImportLib({
+      cacheDir,
+      ccBin: ccTool.bin,
+      defPath,
+      ...(process.env.TRIAD_DLLTOOL !== undefined ? { dlltoolEnv: process.env.TRIAD_DLLTOOL } : {}),
+    });
+    if (!impRes.ok) {
+      if (impRes.kind === "empty-dlltool") {
+        return { ok: false, code: "ENOENT", message: `${label}: ${impRes.message}` };
+      }
+      if (impRes.kind === "missing-tool") {
+        return { ok: false, code: "ENOENT", message: `${label}: ${impRes.message}` };
+      }
+      return {
+        ok: false,
+        code: "EIO",
+        message: `${label}: failed to ${impRes.kind === "exec-failed" ? "generate" : "install"} Windows Node-API import library ${impRes.message}`,
+      };
+    }
+    trailingLibs = [impRes.libPath];
+  } else {
+    trailingLibs = ["-lm", "-pthread"];
+  }
+  const suffix = `${process.pid}-${randomBytes(6).toString("hex")}`;
+  const tmpC = join(cacheDir, `.tmp-${suffix}.c`);
+  const tmpNode = join(cacheDir, `.tmp-${suffix}.node`);
+  let renamed = false;
+  try {
+    try {
+      writeFileSync(tmpC, cSource, { encoding: "utf8", mode: 0o600 });
+    } catch (e) {
+      return { ok: false, code: "EIO", message: `${label}: failed to write temporary C source '${tmpC}': ${(e as Error).message}` };
+    }
+    const platformCompileFlags =
+      platform === "darwin"
+        ? ["-dynamiclib", "-undefined", "dynamic_lookup", "-fPIC"]
+        : platform === "win32"
+          ? ["-shared", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX"]
+          : ["-shared", "-fPIC"];
+    const compRes = spawnSync(
+      ccTool.bin,
+      [
+        ...ccTool.args,
+        "-std=gnu11",
+        "-O2",
+        ...platformCompileFlags,
+        `-I${nodeInc}`,
+        ...cflags,
+        tmpC,
+        "-o",
+        tmpNode,
+        ...ldflags,
+        ...trailingLibs,
+      ],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 60_000 },
+    );
+    if (compRes.error) {
+      const errno = (compRes.error as { readonly code?: string }).code;
+      return {
+        ok: false,
+        code: errno && TOOLCHAIN_SPAWN_ERRNOS.has(errno) ? "ENOENT" : "EIO",
+        message: `${label}: failed to invoke C compiler '${ccTool.bin}': ${compRes.error.message}`,
+      };
+    }
+    if (compRes.status !== 0) {
+      const detail = `${compRes.stderr ?? ""}\n${compRes.stdout ?? ""}`.trim();
+      return { ok: false, code: "EIO", message: `${label}: failed to compile addon with '${ccTool.bin}':\n${detail}` };
+    }
+    const renRes = renameFileAtomicWinSafe(tmpNode, outPath);
+    if (!renRes.ok) {
+      return { ok: false, code: "EIO", message: `${label}: failed to install compiled addon '${outPath}': ${renRes.message}` };
+    }
+    renamed = renRes.renamed;
+    return { ok: true, outPath, hadCached: false };
+  } finally {
+    rmSync(tmpC, { force: true });
+    if (!renamed) rmSync(tmpNode, { force: true });
+  }
 }

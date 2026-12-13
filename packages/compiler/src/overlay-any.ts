@@ -1,4 +1,5 @@
 // Stage 1A external-any inflow, destructuring-any, for-of destructuring-any, and untyped Function invocation checks (E1004).
+import { resolveTypeRefTargetSymbol } from "./ast-type-resolve.ts";
 import {
   getStaticObjectLitPropKey,
   isAccessBase,
@@ -88,11 +89,8 @@ export function runExternalAnyChecks(params: RunExternalAnyChecksParams): void {
   const isWithinAnySpan = (start: number, end: number): boolean =>
     e1004Spans.some((s) => s.start <= start && end <= s.end) ||
     emittedAnnotationSpans.some((s) => s.start <= start && end <= s.end);
-  const resolveTypeRefSym = (tr: ts.TypeReferenceNode): TsSymbol | undefined => {
-    const loc = tr.typeName.kind === SyntaxKind.QualifiedName ? tr.typeName.right : tr.typeName;
-    const rawSym = host.getSymbolAtLocation(loc);
-    return rawSym ? host.resolveAliased(rawSym) : undefined;
-  };
+  const resolveTypeRefSym = (tr: ts.TypeReferenceNode): TsSymbol | undefined =>
+    resolveTypeRefTargetSymbol(host, tr.typeName);
   const isSymbolLocallyReportedE1004 = (
     sym: TsSymbol | undefined,
     seenSyms = new Set<number>(),

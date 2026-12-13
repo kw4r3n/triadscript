@@ -1,11 +1,10 @@
 // Shared opaque-handle class registry, ABI header constants, compatibility/mutation metadata,
 // and layout-dispatch C emitter helpers shared across Node-API, freestanding Wasm, and browser runtime.
-import type { IrFn, IrModule } from "./ir.ts";
+import { isManagedCallableFn, type IrFn, type IrModule } from "./ir.ts";
 import {
   F32_T,
   canonicalStrictTypeKey,
   handleT,
-  hasRawPtrStrictType,
   isMaterializableHandleType,
   isOwnedStrictType,
   isOwnedStructReadonlyCompat,
@@ -16,7 +15,7 @@ import {
   type StrictType,
 } from "./strict-types.ts";
 
-export { isMaterializableHandleType };
+export { isManagedCallableFn, isMaterializableHandleType };
 
 /** Byte size of the shared `TriadRing` header (also mirrored in `packages/core/src/internal.ts`). */
 export const RING_HDR_BYTES = 192;
@@ -66,14 +65,6 @@ interface CTypeRegistryLike {
 
 export function isOptionLikeType(t: StrictType): boolean {
   return t.k === "option" || t.k === "undefined";
-}
-
-export function isManagedCallableFn(fn: IrFn): boolean {
-  return (
-    !(fn.layer === "rt" && fn.unsafe) &&
-    !hasRawPtrStrictType(fn.ret) &&
-    fn.params.every((p) => !hasRawPtrStrictType(p.ty))
-  );
 }
 
 export interface HandleClassRecord {

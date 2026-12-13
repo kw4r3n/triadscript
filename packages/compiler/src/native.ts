@@ -1,17 +1,16 @@
 // Stage 2B-2: Cached Node-API `.node` addon builder for TriadScript C backend (Linux, macOS, Windows Clang/LLVM).
 // Maintains a private cache with atomic temp+rename and age-based pruning,
 // distinguishing toolchain/environment failures (CLI exit 2) from generated C compilation failures (CLI exit 70).
-import { existsSync, mkdirSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { mkdirSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import {
   buildWindowsNodeImportLib,
   findNodeIncludeDirPath,
-  loadNodeApiHeadersPkg,
+  materializeEmbeddedNodeApiDef,
+  materializeEmbeddedNodeApiHeaders,
   sanitizeLdflags,
 } from "@kw4r3n/triad-core/internal/native-build";
 import {
-  DEFAULT_PRUNE_MAX_AGE_MS,
-  DEFAULT_PRUNE_MAX_ENTRIES,
   NativeBuildError,
   buildCachedArtifact,
   ensurePrivateCacheDirWith,
@@ -25,39 +24,12 @@ import {
   pruneCacheDir,
   resolveToolCommand,
   runAtomicCachedCompile,
-  safeRealpath,
   splitShellFlags,
   touchCacheEntry,
   type BuildErrorFactory,
   type NativeBuildErrorKind,
 } from "./build-cache.ts";
-import {
-  ALLOC_LEAK_SITES_SYMBOL,
-  ALLOC_STATS_SYMBOL,
-  CHECK_SLICE_OVERLAP_SYMBOL,
-  CHECK_TRAP_BUS_SYMBOL,
-  CONSUME_OWNED_STRUCT_SYMBOL,
-  DISPOSE_IF_OWNED_SYMBOL,
-  LIVE_ALLOCS_SYMBOL,
-  LIVE_MANAGED_HANDLES_SYMBOL,
-  MATERIALIZE_NATIVE_SYMBOL,
-  MUT_CONTROL_SYMBOL,
-  OWNS_HANDLE_SYMBOL,
-  PACK_HANDLE_SYMBOL,
-  RECLAIM_RING_TOKEN_SYMBOL,
-  RELEASE_TRAP_BUS_SYMBOL,
-  RETAIN_TRAP_BUS_SYMBOL,
-  RT_KERNEL_SYMBOL,
-  SET_ALLOC_BUDGET_SYMBOL,
-  TRAP_BUS_PTR_SYMBOL,
-  UNPACK_HANDLE_SYMBOL,
-  type AllocBudgetPrev,
-  type AllocLeakSite,
-  type MutControl,
-  type MutReachedSnapshot,
-  type NativeAddon,
-  type NativeInstance,
-} from "./wasm-runtime.ts";
+import { type NativeAddon } from "./wasm-runtime.ts";
 import { sanitizeCflags } from "./cdecl.ts";
 import {
   cachedPkgConfigQuery,
@@ -67,39 +39,12 @@ import {
 import type { IrModule } from "./ir.ts";
 
 export {
-  ALLOC_LEAK_SITES_SYMBOL,
-  ALLOC_STATS_SYMBOL,
-  CHECK_SLICE_OVERLAP_SYMBOL,
-  CHECK_TRAP_BUS_SYMBOL,
-  CONSUME_OWNED_STRUCT_SYMBOL,
-  DEFAULT_PRUNE_MAX_AGE_MS,
-  DEFAULT_PRUNE_MAX_ENTRIES,
-  DISPOSE_IF_OWNED_SYMBOL,
-  LIVE_ALLOCS_SYMBOL,
-  LIVE_MANAGED_HANDLES_SYMBOL,
-  MATERIALIZE_NATIVE_SYMBOL,
-  MUT_CONTROL_SYMBOL,
-  OWNS_HANDLE_SYMBOL,
-  PACK_HANDLE_SYMBOL,
-  RECLAIM_RING_TOKEN_SYMBOL,
-  RELEASE_TRAP_BUS_SYMBOL,
-  RETAIN_TRAP_BUS_SYMBOL,
-  RT_KERNEL_SYMBOL,
-  SET_ALLOC_BUDGET_SYMBOL,
-  TRAP_BUS_PTR_SYMBOL,
-  UNPACK_HANDLE_SYMBOL,
   NativeBuildError,
   pruneCacheDir,
-  type AllocBudgetPrev,
-  type AllocLeakSite,
-  type MutControl,
-  type MutReachedSnapshot,
+  sanitizeLdflags,
   type NativeAddon,
   type NativeBuildErrorKind,
-  type NativeInstance,
 };
-
-export { sanitizeLdflags };
 
 const pkgLibsCache = new Map<string, readonly string[]>();
 registerHeaderCheckCacheClearer(() => pkgLibsCache.clear());
@@ -147,19 +92,20 @@ function resolveBaseCflags(
     : [...common, "-fexcess-precision=standard", "-shared", "-fPIC", "-w"];
 }
 
-export const NATIVE_CFLAGS: readonly string[] = resolveBaseCflags("O2", "linux", false);
-
-/** Resolves a directory containing `node_api.h` (`TRIAD_NODE_INCLUDE_DIR`, Node installation, or `node-api-headers`). */
-export function resolveNodeIncludeDir(overrideDir?: string): string | undefined {
-  return findNodeIncludeDirPath({
-    ...(overrideDir !== undefined ? { overrideDir } : {}),
-    fromUrl: import.meta.url,
-  });
+/** Resolves a directory containing `node_api.h`, falling back to embedded Node-API headers when `overrideDir` is omitted. */
+export function resolveNodeIncludeDir(overrideDir?: string, cacheDir?: string): string | undefined {
+  const found = findNodeIncludeDirPath(overrideDir !== undefined ? { overrideDir } : undefined);
+  if (found || overrideDir !== undefined) return found;
+  try {
+    return materializeEmbeddedNodeApiHeaders(ensurePrivateCacheDir(cacheDir));
+  } catch {
+    return undefined;
+  }
 }
 
 /**
  * Generates (and caches in `cacheDir`) a MinGW/Clang GNU import library (`node-api-*.a`) from
- * `node-api-headers` `node_api.def` via `llvm-dlltool` or `dlltool` so Windows PE `.node` addons link against `node.exe`.
+ * embedded `node_api.def` via `llvm-dlltool` or `dlltool` so Windows PE `.node` addons link against `node.exe`.
  */
 export function ensureWindowsNodeImportLib(
   cacheDir: string,
@@ -167,13 +113,7 @@ export function ensureWindowsNodeImportLib(
   makeError: BuildErrorFactory = makeNativeError,
 ): string {
   mkdirSync(cacheDir, { recursive: true });
-  const defPath = loadNodeApiHeadersPkg(import.meta.url)?.def_paths?.node_api_def;
-  if (!defPath || !existsSync(defPath)) {
-    throw makeError(
-      "toolchain",
-      "C backend: node-api-headers (def/node_api.def) not found for Windows native linking",
-    );
-  }
+  const defPath = materializeEmbeddedNodeApiDef(cacheDir);
   const res = buildWindowsNodeImportLib({
     cacheDir,
     ccBin,
@@ -287,7 +227,7 @@ function resolveCompilerToolchain(opts?: BuildNativeOptions): ResolvedCompilerTo
 
 function resolveToolchain(opts?: BuildNativeOptions): ResolvedToolchain {
   const base = resolveCompilerToolchain(opts);
-  const inc = resolveNodeIncludeDir(opts?.nodeIncludeDir);
+  const inc = resolveNodeIncludeDir(opts?.nodeIncludeDir, opts?.cacheDir);
   if (!inc) {
     const missingTarget =
       opts?.nodeIncludeDir !== undefined
@@ -334,6 +274,35 @@ function resolvePkgFlags(opts?: BuildNativeOptions): {
   return { cflags, ldflags, cSources };
 }
 
+/** Resolves native flags/sources and hashes C headers, libraries, and extra C sources for cache keys. */
+export function fingerprintNativeInputs(
+  cSource: string,
+  opts?: BuildNativeOptions,
+  extraIncludeDir?: string,
+): {
+  readonly cflags: readonly string[];
+  readonly ldflags: readonly string[];
+  readonly cSources: readonly string[];
+  readonly hdrFp: string;
+  readonly libsFp: string;
+  readonly srcsFp: string;
+  readonly pkgEnv: string;
+} {
+  const { cflags, ldflags, cSources } = resolvePkgFlags(opts);
+  const pkgEnv = ["PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "PKG_CONFIG_SYSROOT_DIR"]
+    .map((k) => `${k}=${process.env[k] ?? ""}`)
+    .join("\0");
+  return {
+    cflags,
+    ldflags,
+    cSources,
+    hdrFp: fingerprintCIncludes(cSource, extraIncludeDir ? [...cflags, `-I${extraIncludeDir}`] : cflags),
+    libsFp: fingerprintCLibs(ldflags),
+    srcsFp: fingerprintCSources(cSources, cflags),
+    pkgEnv,
+  };
+}
+
 function buildNativeTarget(
   cSource: string,
   executable: boolean,
@@ -343,11 +312,8 @@ function buildNativeTarget(
   const tc: ResolvedCompilerToolchain = addonTc ?? resolveCompilerToolchain(opts);
   const incDir = addonTc?.inc;
   const baseCflags = resolveBaseCflags(opts?.optimize, tc.platform, executable);
-  const { cflags, ldflags, cSources } = resolvePkgFlags(opts);
   const ccVer = getToolVersionFingerprint(tc.cc, tc.ccArgs);
-  const hdrFp = fingerprintCIncludes(cSource, incDir ? [...cflags, `-I${incDir}`] : cflags);
-  const libsFp = fingerprintCLibs(ldflags);
-  const srcsFp = fingerprintCSources(cSources, cflags);
+  const { cflags, ldflags, cSources, hdrFp, libsFp, srcsFp } = fingerprintNativeInputs(cSource, opts, incDir);
   const hashParts: string[] = [
     tc.cc,
     tc.ccArgs.join("\0"),

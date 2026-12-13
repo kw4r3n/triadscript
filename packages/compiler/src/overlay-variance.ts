@@ -217,14 +217,16 @@ export function runVarianceChecks(params: RunVarianceChecksParams): void {
         }
       }
       if (ctxFn.returnType) {
-        const effRet = fnIsAsync ? va.unwrapPromiseType(ctxFn.returnType) : ctxFn.returnType;
-        if (
-          fn.kind === SyntaxKind.ArrowFunction &&
-          (fn as ts.ArrowFunction).body.kind !== SyntaxKind.Block
-        ) {
-          checkValueFlow((fn as ts.ArrowFunction).body, effRet, false, fnIsAsync);
-        } else if (va.containsMutableArrayOrTuple(effRet)) {
-          addExtraReturnTarget(fn, effRet);
+        const effRets = fnIsAsync ? ta.unwrapAwaitedTypes(ctxFn.returnType) : [ctxFn.returnType];
+        for (const effRet of effRets) {
+          if (
+            fn.kind === SyntaxKind.ArrowFunction &&
+            (fn as ts.ArrowFunction).body.kind !== SyntaxKind.Block
+          ) {
+            checkValueFlow((fn as ts.ArrowFunction).body, effRet, false, fnIsAsync);
+          } else if (va.containsMutableArrayOrTuple(effRet)) {
+            addExtraReturnTarget(fn, effRet);
+          }
         }
       }
     }
@@ -585,14 +587,14 @@ export function runVarianceChecks(params: RunVarianceChecksParams): void {
     }
   }
 
-  const returnTargetCache = new Map<ts.FunctionLikeDeclaration, Type | null>();
+  const returnTargetCache = new Map<ts.FunctionLikeDeclaration, readonly Type[]>();
   for (const item of varianceReturnChecks) {
-    let target = returnTargetCache.get(item.fn);
-    if (target === undefined) {
-      target = va.getFunctionReturnTarget(item.fn, item.isAsync) ?? null;
-      returnTargetCache.set(item.fn, target);
+    let targets = returnTargetCache.get(item.fn);
+    if (targets === undefined) {
+      targets = va.getFunctionReturnTargets(item.fn, item.isAsync);
+      returnTargetCache.set(item.fn, targets);
     }
-    if (target) checkValueFlow(item.expr, target, false, item.isAsync);
+    for (const target of targets) checkValueFlow(item.expr, target, false, item.isAsync);
     for (const extraTarget of extraReturnTargets.get(item.fn) ?? []) {
       checkValueFlow(item.expr, extraTarget, false, item.isAsync);
     }

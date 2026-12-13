@@ -1,8 +1,8 @@
 // Managed-layer binding/destructuring, write-target, and borrow-escape checks for managed-ownership.ts.
 import {
   extractSingleMemberKey,
-  getResolvedPropertyNameKey,
   getSingleStringLiteralKey,
+  getStaticObjectLitPropKey,
   unwrapParens,
   unwrapTransparentExpr,
 } from "./ast-utils.ts";
@@ -74,7 +74,6 @@ export function checkObjectBindingPattern(
     let hasRest = false;
     let hasOwnedNestedOrDefaultOrDup = false;
     let hasNonStatic = false;
-    let hasComputedProp = false;
     let extractsAnyOwned = false;
 
     for (const el of obp.elements) {
@@ -84,11 +83,8 @@ export function checkObjectBindingPattern(
         hasRest = true;
         continue;
       }
-      if (be.propertyName?.kind === SyntaxKind.ComputedPropertyName) {
-        hasComputedProp = true;
-      }
       const fieldName = be.propertyName
-        ? getResolvedPropertyNameKey(h.ctx.host, be.propertyName)
+        ? getStaticObjectLitPropKey(be.propertyName)
         : be.name?.kind === SyntaxKind.Identifier
           ? (be.name as ts.Identifier).text
           : undefined;
@@ -152,14 +148,6 @@ export function checkObjectBindingPattern(
       }
       if (extractsAnyOwned) {
         if (hasNonStatic) return;
-        if (hasComputedProp) {
-          h.emit(
-            "E3003",
-            obp,
-            "Computed property names cannot be used in consuming OwnedStruct destructuring",
-          );
-          return;
-        }
         if (!hasOwnedNestedOrDefaultOrDup) {
           const missing = allFields.filter((f) => !boundFields.has(f));
           if (missing.length > 0) {

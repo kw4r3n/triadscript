@@ -424,7 +424,6 @@ export interface WasmRuntimeCodec {
     sliceOffset: number,
     sliceLen: number,
   ) => object;
-  readonly wrapSliceHandle?: never;
   readonly readVecBacking: (
     payloadPtr: number,
     vecLayoutId: number,

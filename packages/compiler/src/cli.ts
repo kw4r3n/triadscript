@@ -507,15 +507,21 @@ export async function main(
     if (rawTimeout !== undefined && cliCmd === "build" && !release) {
       throw new CliError(`build: ${FLAG_SUPPORT_MSG.timeout}\n${USAGE}`);
     }
+    const parseEnumFlag = <const T extends string>(
+      flag: string,
+      raw: string,
+      allowed: readonly T[],
+      noun = "invalid",
+    ): T => {
+      if ((allowed as readonly string[]).includes(raw)) return raw as T;
+      const quoted = allowed.map((v) => `'${v}'`);
+      const list =
+        quoted.length <= 2 ? quoted.join(" or ") : `${quoted.slice(0, -1).join(", ")}, or ${quoted[quoted.length - 1]}`;
+      throw new CliError(`${cliCmd}: ${noun} ${flag} '${raw}' (expected ${list})\n${USAGE}`);
+    };
     let backend: TestBackend = "c";
     if (cliCmd === "test" && rawBackend !== undefined) {
-      if (rawBackend === "c" || rawBackend === "wasm" || rawBackend === "both") {
-        backend = rawBackend;
-      } else {
-        throw new CliError(
-          `test: invalid --backend '${rawBackend}' (expected 'c', 'wasm', or 'both')\n${USAGE}`,
-        );
-      }
+      backend = parseEnumFlag("--backend", rawBackend, ["c", "wasm", "both"]);
     }
     let buildTarget: BuildTarget = "node";
     let buildBackend: BuildBackend | undefined;
@@ -524,26 +530,12 @@ export async function main(
       if (rawTarget === undefined) {
         throw new CliError(`build: --target=node|browser|native is required\n${USAGE}`);
       }
-      if (rawTarget === "node" || rawTarget === "browser" || rawTarget === "native") {
-        buildTarget = rawTarget;
-      } else {
-        throw new CliError(
-          `build: invalid --target '${rawTarget}' (expected 'node', 'browser', or 'native')\n${USAGE}`,
-        );
-      }
+      buildTarget = parseEnumFlag("--target", rawTarget, ["node", "browser", "native"]);
       if (rawBackend !== undefined) {
-        if (rawBackend === "c" || rawBackend === "wasm") {
-          buildBackend = rawBackend;
-        } else {
-          throw new CliError(`build: invalid --backend '${rawBackend}' (expected 'c' or 'wasm')\n${USAGE}`);
-        }
+        buildBackend = parseEnumFlag("--backend", rawBackend, ["c", "wasm"]);
       }
       if (rawMode !== undefined) {
-        if (rawMode === "lib" || rawMode === "app") {
-          buildMode = rawMode;
-        } else {
-          throw new CliError(`build: unsupported --mode '${rawMode}' (expected 'lib' or 'app')\n${USAGE}`);
-        }
+        buildMode = parseEnumFlag("--mode", rawMode, ["lib", "app"], "unsupported");
       } else if (buildTarget === "native") {
         buildMode = "app";
       }
@@ -557,18 +549,10 @@ export async function main(
     let runBackend: BuildBackend = "c";
     if (cliCmd === "run") {
       if (rawTarget !== undefined) {
-        if (rawTarget === "node" || rawTarget === "native") {
-          runTarget = rawTarget;
-        } else {
-          throw new CliError(`run: invalid --target '${rawTarget}' (expected 'node' or 'native')\n${USAGE}`);
-        }
+        runTarget = parseEnumFlag("--target", rawTarget, ["node", "native"]);
       }
       if (rawBackend !== undefined) {
-        if (rawBackend === "c" || rawBackend === "wasm") {
-          runBackend = rawBackend;
-        } else {
-          throw new CliError(`run: invalid --backend '${rawBackend}' (expected 'c' or 'wasm')\n${USAGE}`);
-        }
+        runBackend = parseEnumFlag("--backend", rawBackend, ["c", "wasm"]);
       }
       const comboErr = validateBuildTargetCombo(runTarget, runBackend, undefined);
       if (comboErr) throw new CliError(`run: ${comboErr}\n${USAGE}`);

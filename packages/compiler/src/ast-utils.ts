@@ -1,7 +1,5 @@
 // Shared AST classification, span/position, directive, and destructuring helpers for overlay and query.
 import { basename } from "node:path";
-import { isTriadTsFile } from "./specifier-utils.ts";
-export { isTriadTsFile };
 import {
   extractTypeAliasOrInterfaces,
   getStaticPropName,
@@ -339,19 +337,6 @@ export function getSingleStringLiteralKey(host: TsProjectHost, expr: Node): stri
   if (lit !== undefined) return lit;
   const ty = host.getTypeAtLocation(unwrapParens(expr));
   return ty?.isStringLiteralType() ? ty.value : undefined;
-}
-
-/** Returns the property key of `propName` from syntax or a computed expression's resolved string-literal type. */
-export function getResolvedPropertyNameKey(
-  host: TsProjectHost,
-  propName: ts.PropertyName,
-): string | undefined {
-  const k = getStaticObjectLitPropKey(propName);
-  if (k !== undefined) return k;
-  if (propName.kind === SyntaxKind.ComputedPropertyName) {
-    return getSingleStringLiteralKey(host, (propName as ts.ComputedPropertyName).expression);
-  }
-  return undefined;
 }
 
 /** Extracts static/literal member keys (`a.b`, `a["b"]`, `a[k]`) on an expression after unwrapping transparent assertions. */
