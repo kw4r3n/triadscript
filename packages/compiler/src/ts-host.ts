@@ -2,6 +2,7 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { cacheSet, safeRealpath } from "./build-cache.ts";
+import { isTriadTsFile } from "./specifier-utils.ts";
 import {
   BUNDLED_CORE_ENTRY,
   BUNDLED_CORE_INTERNAL_ENTRY,
@@ -304,11 +305,6 @@ function hasStrictOrRtDirectiveStatement(text: string): boolean {
   return false;
 }
 
-const isNonDtsTsPath = (p: string): boolean => {
-  const base = basename(p);
-  return base.length > 3 && base.endsWith(".ts") && !base.toLowerCase().endsWith(".d.ts");
-};
-
 const directiveCorePathCache = new Map<string, boolean>();
 const directiveResultCache = new Map<
   string,
@@ -318,12 +314,19 @@ const directiveResultCache = new Map<
 /**
  * Returns true iff `absPath` is a non-`.d.ts` `.ts` file (excluding `@kw4r3n/triad-core*`) containing
  * a top-level or function/method-body `"use rt"` or `"use owned"` directive statement.
- * Cached by `(realpath, mtimeMs, size)`.
+ * Cached by `(realpath, mtimeMs, size)`; when `readOverlay` returns a string, checks it directly.
  */
-export function tsFileContainsStrictOrRtDirective(absPath: string): boolean {
-  if (!isNonDtsTsPath(absPath)) return false;
+export function tsFileContainsStrictOrRtDirective(
+  absPath: string,
+  readOverlay?: (absPath: string) => string | undefined,
+): boolean {
+  if (!isTriadTsFile(absPath)) return false;
   const real = safeRealpath(absPath);
   if (checkIsTriadCorePath(real, directiveCorePathCache)) return false;
+  const overlayText = readOverlay?.(real) ?? readOverlay?.(absPath);
+  if (overlayText !== undefined) {
+    return hasStrictOrRtDirectiveStatement(overlayText);
+  }
   let st: import("node:fs").Stats;
   try {
     st = statSync(real);
@@ -594,12 +597,13 @@ export function createTsSession(cwd?: string): TsHostSession {
       const project = snap?.getProject(cfg);
       if (!project?.program.getSourceFile(realFile)) return undefined;
       if (hasVirtualFile(cfg)) {
-        const realDir = dirname(realFile);
-        const vEntry = virtualByDir.get(realDir);
-        if (vEntry && vEntry.configPath === cfg && vEntry.files.has(realFile)) {
-          if (findNearestTsconfig(realDir, overlayFileExists) !== undefined) {
-            return undefined;
-          }
+        const vDir = dirname(cfg);
+        const vEntry = virtualByDir.get(vDir);
+        if (
+          (vEntry?.files.has(realFile) || isPathInsideDir(realFile, vDir)) &&
+          findNearestTsconfig(dirname(realFile), overlayFileExists) !== undefined
+        ) {
+          return undefined;
         }
       } else {
         const cfgDir = dirname(cfg);

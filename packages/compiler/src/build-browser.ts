@@ -304,18 +304,28 @@ function renderBrowserBootScript(): string {
     "  });",
     "}",
     "",
-    "start().then(",
+    "start({",
+    "  onApp(app) {",
+    "    if (pageHidden) {",
+    "      void Promise.resolve(app.stop()).catch(() => {});",
+    "    } else {",
+    "      activeApp = app;",
+    "    }",
+    "  },",
+    "}).then(",
     "  ({ app, result }) => {",
+    "    if (activeApp === app) activeApp = null;",
     "    if (pageHidden) {",
     "      void Promise.resolve(app.stop()).catch(() => {});",
     "      return;",
     "    }",
-    "    activeApp = app;",
     '    if (typeof result === "number" && Number.isFinite(result) && result !== 0) {',
     "      reportBootError(new Error(`Triad app exited with non-zero code ${Math.trunc(result)}`));",
     "    }",
     "  },",
     "  (err) => {",
+    "    activeApp = null;",
+    "    if (pageHidden) return;",
     "    reportBootError(err);",
     "  },",
     ");",
@@ -670,6 +680,7 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
               "",
               "export async function start(opts = {}) {",
               "  const app = await load(opts);",
+              '  if (typeof opts?.onApp === "function") opts.onApp(app);',
               "  const host = app.createHostCaps();",
               "  try {",
               "    const result = await app.exports.main(host);",
@@ -694,6 +705,24 @@ export async function buildBrowserLibrary(opts: BuildProjectOptions): Promise<Bu
             forbiddenNodeImports.push({ spec: args.path, importer: args.importer });
             return {
               errors: [{ text: "Browser target forbids Node-only module '@kw4r3n/triad-std/node'" }],
+            };
+          });
+          build.onResolve({ filter: /^@kw4r3n\/triad-sdl(?:\/|$)/ }, (args) => {
+            forbiddenNodeImports.push({ spec: args.path, importer: args.importer });
+            return {
+              errors: [{ text: `Browser target forbids native SDL module '${args.path}'` }],
+            };
+          });
+          build.onResolve({ filter: /^@kw4r3n\/triad-(?:audio|display)\/sdl(?:\/|$)/ }, (args) => {
+            forbiddenNodeImports.push({ spec: args.path, importer: args.importer });
+            return {
+              errors: [{ text: `Browser target forbids native SDL module '${args.path}'` }],
+            };
+          });
+          build.onResolve({ filter: /^@kw4r3n\/triad-core\/internal\/native-build(?:\/|$)/ }, (args) => {
+            forbiddenNodeImports.push({ spec: args.path, importer: args.importer });
+            return {
+              errors: [{ text: `Browser target forbids native build module '${args.path}'` }],
             };
           });
           build.onResolve({ filter: /^node:/ }, (args) => {

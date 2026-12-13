@@ -62,6 +62,7 @@ export class IrFnProver implements ProverHost {
   ensuresReturns: { readonly st: SymState; readonly val: TermVal }[] | undefined;
   contractContext: { readonly kind: "T004" | "T005" | "T010"; readonly label: string } | undefined;
   suppressObligations = false;
+  suppressedObligationCount = 0;
 
   constructor(fn: IrFn, fnByName: ReadonlyMap<string, IrFn>) {
     this.fn = fn;
@@ -183,7 +184,7 @@ export class IrFnProver implements ProverHost {
   }
 
   clearPathKeys(st: SymState, path: string): void {
-    for (const k of [...st.env.keys()]) {
+    for (const k of st.env.keys()) {
       if (envKeyMatchesPath(k, path)) {
         st.env.delete(k);
         st.inexact.delete(k);
@@ -500,7 +501,10 @@ export class IrFnProver implements ProverHost {
     havoced = false,
     calleeName?: string,
   ): void {
-    if (this.suppressObligations) return;
+    if (this.suppressObligations) {
+      this.suppressedObligationCount++;
+      return;
+    }
     // Only T010 (explicit loop invariant inductiveness) treats loop-havoced vars/paths as exact;
     // all other obligations demote inexact/loop-havoced `sat` to `unknown` to prevent false counterexamples.
     const effectiveExact = exact && st.pathExact && (kind === "T010" || (!havoced && !st.pathHavoced));

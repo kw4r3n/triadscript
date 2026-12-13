@@ -395,7 +395,6 @@ TS_StdIoRes ts_std_write_file_atomic(
   char *cpath = ts_dup_cstr_nonempty(path, path_len, &arg_code);
   if (!cpath) return ts_io_err(arg_code, EINVAL);
 
-  uint64_t seq = atomic_fetch_add_explicit(&triad_tmp_seq, 1u, memory_order_relaxed) + 1u;
   int pid = ts_current_pid();
   size_t tmp_cap = (size_t)path_len + 64u;
   char *tmp_path = (char *)malloc(tmp_cap);
@@ -403,19 +402,33 @@ TS_StdIoRes ts_std_write_file_atomic(
     free(cpath);
     return ts_io_err(TS_STD_ERR_IO, ENOMEM);
   }
-  snprintf(tmp_path, tmp_cap, "%s.triad.tmp.%d.%llu", cpath, pid, (unsigned long long)seq);
 
 #ifdef _WIN32
   wchar_t *wpath = ts_utf8_to_wide_len(cpath, strlen(cpath), &arg_code);
-  wchar_t *wtmp = wpath ? ts_utf8_to_wide_len(tmp_path, strlen(tmp_path), &arg_code) : NULL;
-  free(cpath);
-  free(tmp_path);
-  if (!wpath || !wtmp) {
-    free(wpath);
-    free(wtmp);
+  if (!wpath) {
+    free(cpath);
+    free(tmp_path);
     return ts_io_err(arg_code, EINVAL);
   }
-  int fd = _wopen(wtmp, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE);
+  int fd = -1;
+  wchar_t *wtmp = NULL;
+  for (int attempt = 0; attempt < 8; attempt++) {
+    uint64_t seq = atomic_fetch_add_explicit(&triad_tmp_seq, 1u, memory_order_relaxed) + 1u;
+    snprintf(tmp_path, tmp_cap, "%s.triad.tmp.%d.%llu", cpath, pid, (unsigned long long)seq);
+    wtmp = ts_utf8_to_wide_len(tmp_path, strlen(tmp_path), &arg_code);
+    if (!wtmp) {
+      free(cpath);
+      free(tmp_path);
+      free(wpath);
+      return ts_io_err(arg_code, EINVAL);
+    }
+    fd = _wopen(wtmp, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE);
+    if (fd >= 0 || errno != EEXIST) break;
+    free(wtmp);
+    wtmp = NULL;
+  }
+  free(cpath);
+  free(tmp_path);
   if (fd < 0) {
     int open_err = errno;
     free(wpath);
@@ -470,7 +483,13 @@ TS_StdIoRes ts_std_write_file_atomic(
   free(wtmp);
   return ts_io_ok((int64_t)data_len);
 #else
-  int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+  int fd = -1;
+  for (int attempt = 0; attempt < 8; attempt++) {
+    uint64_t seq = atomic_fetch_add_explicit(&triad_tmp_seq, 1u, memory_order_relaxed) + 1u;
+    snprintf(tmp_path, tmp_cap, "%s.triad.tmp.%d.%llu", cpath, pid, (unsigned long long)seq);
+    fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+    if (fd >= 0 || errno != EEXIST) break;
+  }
   if (fd < 0) {
     int open_err = errno;
     free(cpath);

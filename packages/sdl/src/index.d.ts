@@ -1,4 +1,4 @@
-import { Result } from "@kw4r3n/triad-core";
+import type { Result } from "@kw4r3n/triad-core";
 
 export interface SdlError {
   readonly code: string;

@@ -2,34 +2,29 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
   existsSync,
-  mkdirSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
-import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Result } from "@kw4r3n/triad-core";
 import {
   TOOLCHAIN_SPAWN_ERRNOS,
   buildWindowsNodeImportLib,
-  ensurePrivateCacheDirResult,
   findNodeIncludeDirPath,
   loadNodeApiHeadersPkg,
+  materializeEmbeddedNodeApiDef,
+  materializeEmbeddedNodeApiHeaders,
+  probeCCompilerVersion,
   renameFileAtomicWinSafe,
+  resolveAddonCacheDir,
   resolveToolCommandArgs,
   safeRealpath,
   sanitizePkgFlags,
   splitShellFlags,
 } from "@kw4r3n/triad-core/internal/native-build";
 import { SDL_ADDON_C_SOURCE } from "./addon-c.ts";
-import {
-  NODE_API_EMBEDDED_DEF,
-  NODE_API_EMBEDDED_HEADERS,
-  NODE_API_EMBEDDED_VERSION,
-} from "./node-api-embed.ts";
 
 export interface SdlError {
   readonly code: string;
@@ -316,19 +311,14 @@ function loadAddonFromPath(filePath: string): Result<SdlAddon, SdlError> {
 }
 
 function ensurePrivateCacheDir(overrideDir?: string): Result<string, SdlError> {
-  const defaultBase =
-    process.env.XDG_CACHE_HOME ||
-    (process.platform === "win32"
-      ? process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local")
-      : join(homedir(), ".cache"));
-  const raw =
-    overrideDir !== undefined
-      ? overrideDir
-      : process.env.TRIAD_SDL_CACHE_DIR || join(defaultBase, "triad-sdl");
-  if (raw.trim().length === 0) {
+  const envDir = overrideDir !== undefined ? overrideDir : process.env.TRIAD_SDL_CACHE_DIR;
+  if (envDir !== undefined && envDir.trim().length === 0) {
     return sdlErr("EIO", "@kw4r3n/triad-sdl: cache directory path is empty");
   }
-  const res = ensurePrivateCacheDirResult(raw);
+  const res = resolveAddonCacheDir({
+    ...(envDir !== undefined ? { envDir } : {}),
+    subdirs: ["triad-sdl"],
+  });
   if (res.ok) return sdlOk(res.dir);
   if (res.kind === "not-usable") {
     return sdlErr("EIO", `@kw4r3n/triad-sdl: cache directory '${res.dir}' is not usable: ${res.reason}`);
@@ -347,29 +337,9 @@ function hasOptionsOverride(opts?: SdlLoadOptions): boolean {
   );
 }
 
-function materializeEmbeddedNodeApiHeaders(cacheDir: string): string {
-  const dir = join(cacheDir, `node-api-headers-${NODE_API_EMBEDDED_VERSION}`);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  for (const [name, content] of Object.entries(NODE_API_EMBEDDED_HEADERS)) {
-    const dest = join(dir, name);
-    if (!existsSync(dest)) {
-      writeFileSync(dest, content, "utf8");
-    }
-  }
-  return dir;
-}
-
 function ensureWindowsSdlImportLib(cacheDir: string, ccBin: string): Result<string, SdlError> {
   const pkgDef = loadNodeApiHeadersPkg(import.meta.url)?.def_paths?.node_api_def;
-  let defPath: string;
-  if (pkgDef && existsSync(pkgDef)) {
-    defPath = pkgDef;
-  } else {
-    defPath = join(cacheDir, `node-api-${NODE_API_EMBEDDED_VERSION}.def`);
-    if (!existsSync(defPath)) {
-      writeFileSync(defPath, NODE_API_EMBEDDED_DEF, "utf8");
-    }
-  }
+  const defPath = pkgDef && existsSync(pkgDef) ? pkgDef : materializeEmbeddedNodeApiDef(cacheDir);
   const res = buildWindowsNodeImportLib({
     cacheDir,
     ccBin,
@@ -484,33 +454,14 @@ export function loadSdl(opts?: SdlLoadOptions): Result<SdlAddon, SdlError> {
   if (!ccTool) {
     return sdlErr("ENOENT", "@kw4r3n/triad-sdl: empty C compiler command");
   }
-  const verRes = spawnSync(ccTool.bin, [...ccTool.args, "--version"], {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-    timeout: 10_000,
-  });
-  if (verRes.error) {
+  const verProbe = probeCCompilerVersion(ccTool);
+  if (!verProbe.ok) {
     return sdlErr(
       "ENOENT",
-      `@kw4r3n/triad-sdl: C compiler '${ccTool.bin}' is unavailable: ${verRes.error.message}`,
+      `@kw4r3n/triad-sdl: C compiler '${ccTool.bin}' is unavailable: ${verProbe.message}`,
     );
   }
-  let ccVersion = "";
-  if (verRes.status === 0) {
-    ccVersion = `${verRes.stdout ?? ""}\n${verRes.stderr ?? ""}`
-      .split(/\r?\n/)
-      .slice(0, 2)
-      .map((l) => l.trim())
-      .filter(Boolean)
-      .join(" | ");
-  } else {
-    try {
-      const st = statSync(ccTool.bin);
-      if (st.isFile()) ccVersion = `stat:${st.size}:${st.mtimeMs}`;
-    } catch {
-      ccVersion = "";
-    }
-  }
+  const ccVersion = verProbe.version;
 
   const cacheDirRes = ensurePrivateCacheDir(opts?.cacheDir);
   if (cacheDirRes.kind === "err") return cacheDirRes;

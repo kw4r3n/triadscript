@@ -1234,4 +1234,111 @@ test("weak tests allow mutants to survive with witnesses", (t: Test) => {
     expect(resStandalone.mutants.length).toBeGreaterThan(0);
     expect(resStandalone.mutants.some((m) => m.file.includes("only.test.ts") && m.fn === "standaloneOwned")).toBe(true);
   }, 45_000);
+
+  test("Audit regressions (#1, #2, #15): invariant container markers, tuple spread borrow/move tracking, and exhaustive switch without default", () => {
+    const dir = makeTempDir("triad-audit-w2-");
+    writeProjectConfig(dir);
+
+    const file = join(dir, "w2.ts");
+    writeFileSync(
+      file,
+      [
+        `import {`,
+        `  OwnedStruct, Ptr, Vec, i32, usize,`,
+        `  type Alloc, type Mut, type Ref, type Slice, type i32 as I32,`,
+        `} from "@kw4r3n/triad-core";`,
+        `type Base = { a: I32 };`,
+        `type Sub = { a: I32; b: I32 };`,
+        `type Mode = "a" | "b";`,
+        ``,
+        `function readBaseVec(v: Ref<Vec<Base>>): I32 {`,
+        `  "use owned";`,
+        `  return i32(v.length);`,
+        `}`,
+        `function readBaseSlice(s: Ref<Slice<Base>>): I32 {`,
+        `  "use owned";`,
+        `  return i32(s.length);`,
+        `}`,
+        `function readBasePtr(p: Ptr<OwnedStruct<Base>>): I32 {`,
+        `  "use owned";`,
+        `  "use unsafe";`,
+        `  void p;`,
+        `  return i32(0);`,
+        `}`,
+        `export function containerWideningReject(alloc: Alloc, sp: Ptr<OwnedStruct<Sub>>): I32 {`,
+        `  "use owned";`,
+        `  "use unsafe";`,
+        `  const v = Vec.create<Sub>(alloc, usize(2));`,
+        `  const a = readBaseVec(v);`,
+        `  const b = readBaseSlice(v);`,
+        `  const c = readBasePtr(sp);`,
+        `  return a + b + c;`,
+        `}`,
+        ``,
+        `type Box = OwnedStruct<{ x: I32 }>;`,
+        `function makeBox(x: I32): Box {`,
+        `  "use owned";`,
+        `  return OwnedStruct.create<{ x: I32 }>({ x });`,
+        `}`,
+        `function mutAfterPrefix(_a: I32, _b: I32, p: Mut<Box>, q: Mut<Box>): I32 {`,
+        `  return p.x + q.x;`,
+        `}`,
+        `function takeAndMutPrefix(_a: I32, _b: I32, r: Ref<Box>, box: Box): I32 {`,
+        `  const v = r.x + box.x;`,
+        `  box.dispose();`,
+        `  return v;`,
+        `}`,
+        `function mutOptPrefix(_a: I32, _b: I32 | undefined, p: Mut<Box>): I32 {`,
+        `  return p.x;`,
+        `}`,
+        `export function managedSpreadChecks(): I32 {`,
+        `  using box = makeBox(i32(1));`,
+        `  const nums: [I32, I32] = [i32(1), i32(2)];`,
+        `  const badMut = mutAfterPrefix(...nums, box, box);`,
+        `  const b1 = makeBox(i32(2));`,
+        `  const badMoveAlias = takeAndMutPrefix(...nums, b1, b1);`,
+        `  const optNums: [I32, I32?] = [i32(1), i32(2)];`,
+        `  const badOpt = mutOptPrefix(...optNums, box);`,
+        `  return badMut + badMoveAlias + badOpt;`,
+        `}`,
+        ``,
+        `export function exhaustiveOwnedSwitch(m: Mode): I32 {`,
+        `  "use owned";`,
+        `  switch (m) {`,
+        `    case "a":`,
+        `      return i32(1);`,
+        `    case "b":`,
+        `      return i32(2);`,
+        `  }`,
+        `}`,
+        `export function exhaustiveRtSwitch(m: Mode): I32 {`,
+        `  "use rt";`,
+        `  switch (m) {`,
+        `    case "a":`,
+        `      return i32(10);`,
+        `    case "b":`,
+        `      return i32(20);`,
+        `  }`,
+        `}`,
+        ``,
+      ].join("\n"),
+      "utf8",
+    );
+
+    const res = checkFile(file, { session: getSession() });
+    const errors = res.diagnostics.filter((d) => d.severity === "error");
+    const onLine = (needle: string) => {
+      const idx = readFileSync(file, "utf8").split("\n").findIndex((l) => l.includes(needle)) + 1;
+      return errors.filter((d) => d.range.start.line === idx);
+    };
+    expect(onLine("readBaseVec(v)").length).toBeGreaterThan(0);
+    expect(onLine("readBaseSlice(v)").length).toBeGreaterThan(0);
+    expect(onLine("readBasePtr(sp)").length).toBeGreaterThan(0);
+    expect(onLine("mutAfterPrefix(...nums, box, box)").some((d) => d.code === "E3005")).toBe(true);
+    expect(onLine("takeAndMutPrefix(...nums, b1, b1)").some((d) => d.code === "E3005")).toBe(true);
+    expect(onLine("mutOptPrefix(...optNums, box)").some((d) => d.code === "E3008")).toBe(true);
+    const switchStartLine =
+      readFileSync(file, "utf8").split("\n").findIndex((l) => l.includes("exhaustiveOwnedSwitch")) + 1;
+    expect(errors.filter((d) => d.range.start.line >= switchStartLine)).toEqual([]);
+  });
 });

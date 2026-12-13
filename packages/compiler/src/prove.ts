@@ -451,10 +451,6 @@ export async function proveIrModule(
       skipped.push({ file: disp(canon), fn: fn.name, reason: "unsafe" });
       continue;
     }
-    if (fn.params.some((p) => p.ty.k === "fn")) {
-      skipped.push({ file: disp(canon), fn: fn.name, reason: "fn-param" });
-      continue;
-    }
     targets.push(fn);
     targetNameSet.add(fn.name);
   }

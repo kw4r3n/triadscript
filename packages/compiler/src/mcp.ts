@@ -16,6 +16,7 @@ import { DIAGNOSTIC_CATALOG, explainCode } from "./explain.ts";
 import { mutateFile } from "./mutate.ts";
 import { checkFiles } from "./overlay.ts";
 import { listBundledTriadPackageDirs } from "./pkg-resolve.ts";
+import { collectLocalTsGraphs } from "./project-graph.ts";
 import { proveFile } from "./prove.ts";
 import { queryFile } from "./query.ts";
 import { shutdownSmt } from "./smt.ts";
@@ -29,9 +30,18 @@ import {
   type TsHostSession,
 } from "./ts-host.ts";
 
+export interface McpInputStream extends AsyncIterable<Uint8Array | string> {
+  pause(): void;
+  destroy?(): void;
+}
+
+export interface McpOutputStream {
+  write(chunk: string): unknown;
+}
+
 export interface McpOptions {
-  readonly input?: NodeJS.ReadableStream;
-  readonly output?: NodeJS.WritableStream;
+  readonly input?: McpInputStream;
+  readonly output?: McpOutputStream;
   readonly session?: TsHostSession;
 }
 
@@ -752,7 +762,7 @@ async function handleWorker(
           ...(req.all ? { all: true } : {}),
           ...(req.proveTimeoutMs !== undefined ? { timeoutMs: req.proveTimeoutMs } : {}),
         });
-        if (req.all && proved.files) {
+        if (proved.files) {
           setRecordedFiles([...proved.files]);
         }
         return proved;
@@ -779,6 +789,16 @@ async function handleWorker(
       ...(req.proveTimeoutMs !== undefined ? { proveTimeoutMs: req.proveTimeoutMs } : {}),
       session,
     });
+    if (r.proveResult?.files) {
+      setRecordedFiles([...r.proveResult.files]);
+    } else {
+      try {
+        const { unionFiles } = collectLocalTsGraphs([req.file], session);
+        if (unionFiles.length > 0) setRecordedFiles(unionFiles);
+      } catch {
+        // fallback already tracks absFile
+      }
+    }
     let proveResult: unknown;
     if (r.proveResult) {
       const { proved: _proved, ...proveRest } = r.proveResult;
@@ -801,7 +821,7 @@ async function handleWorker(
 const MAX_WORKER_STDERR = 64 * 1024;
 const MAX_MCP_LINE_BYTES = 16 * 1024 * 1024;
 
-function killWorker(child: ChildProcess, sig: NodeJS.Signals): void {
+function killWorker(child: ChildProcess, sig: "SIGTERM" | "SIGKILL"): void {
   if (process.platform !== "win32" && child.pid) {
     try {
       process.kill(-child.pid, sig);
@@ -818,7 +838,7 @@ function killWorker(child: ChildProcess, sig: NodeJS.Signals): void {
 }
 
 async function* readMcpLines(
-  input: NodeJS.ReadableStream,
+  input: McpInputStream,
   signal: AbortSignal,
 ): AsyncGenerator<{ ok: true; line: string } | { ok: false }> {
   if (signal.aborted) return;
@@ -1299,6 +1319,12 @@ export async function serveMcp(opts: McpOptions = {}): Promise<number> {
     const buildTarget = (args.target as BuildTarget | undefined) ?? "node";
     const buildBackend = args.backend as BuildBackend | undefined;
     const buildMode = args.mode as BuildMode | undefined;
+    if (!args.release && (args.strict || args.noCache || args.proveTimeoutMs !== undefined)) {
+      return okTool(
+        { ok: false, error: "triad_build: 'strict', 'noCache', and 'proveTimeoutMs' require 'release: true'" },
+        true,
+      );
+    }
     const comboErr = validateBuildTargetCombo(buildTarget, buildBackend, buildMode, false);
     if (comboErr) {
       return okTool({ ok: false, error: `triad_build: ${comboErr}` }, true);

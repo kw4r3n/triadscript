@@ -2,7 +2,7 @@
 // mutation testing orchestrator with reached filtering, `.triad-cache/mutate.json` diff caching,
 // `// triad-equivalent[op,...]: reason` suppression, and both-layer witness search (D5-D7).
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -10,6 +10,7 @@ import type { GenDesc } from "@kw4r3n/triad-core/internal";
 import { unwrapParens, isAsyncFn } from "./ast-utils.ts";
 import {
   fingerprintCIncludes,
+  fingerprintCLibs,
   fingerprintCSources,
   mergeWriteJsonCacheAtomic,
   readCompilerVersion,
@@ -20,7 +21,7 @@ import { dedupeDiagnostics, type Diagnostic, type Range } from "./diagnostics.ts
 import type { IrMutantSpec } from "./emit-c-core.ts";
 import { isManagedCallableFn } from "./emit-c-handles.ts";
 import { emitNodeAddonC } from "./emit-c-napi.ts";
-import { type EmitManagedMutateTarget } from "./emit-managed.ts";
+import { collectModuleSpecifiers, type EmitManagedMutateTarget } from "./emit-managed.ts";
 import {
   openWorkerChannel,
   prepareTempCoreModules,
@@ -34,7 +35,7 @@ import { pkgConfigCflags } from "./headercheck.ts";
 import type { IrFn, IrRange } from "./ir.ts";
 import { collectDirectCalledFnNames } from "./ir-walk.ts";
 import { lowerCheckedProgramToIr } from "./ir-lower.ts";
-import { buildNativeAddon, collectIrNativeBuildOptions, type BuildNativeOptions } from "./native.ts";
+import { buildNativeAddon, collectIrNativeBuildOptions, pkgConfigLibs, sanitizeLdflags, type BuildNativeOptions } from "./native.ts";
 import type {
   MutateWorkerCommand,
   MutateWorkerInit,
@@ -718,7 +719,13 @@ function stageMutateBuild(params: {
     }
     for (const pkg of mergedPkgs) cflags.push(...pkgConfigCflags(pkg));
     if (opts?.nativeOptions?.extraCflags) cflags.push(...sanitizeCflags(opts.nativeOptions.extraCflags));
-    cHeaderFingerprint = `${fingerprintCIncludes(cSource, cflags)}\0${fingerprintCSources(mergedCSources, cflags)}`;
+    const ldflags: string[] = [];
+    for (const pkg of mergedPkgs) ldflags.push(...pkgConfigLibs(pkg));
+    if (opts?.nativeOptions?.extraLdflags) ldflags.push(...sanitizeLdflags(opts.nativeOptions.extraLdflags));
+    const pkgEnv = ["PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "PKG_CONFIG_SYSROOT_DIR"]
+      .map((k) => `${k}=${process.env[k] ?? ""}`)
+      .join("\0");
+    cHeaderFingerprint = `${pkgEnv}\0${fingerprintCIncludes(cSource, cflags)}\0${fingerprintCLibs(ldflags)}\0${fingerprintCSources(mergedCSources, cflags)}`;
     const built = buildNativeAddon(cSource, {
       ...nativeOpts,
       optimize: "O1",
@@ -830,11 +837,29 @@ function createTargetCacheHasher(params: {
       .update(readCompilerVersion())
       .update("\0TIMEOUT\0")
       .update(String(opts?.timeoutMs ?? ""));
+    const localOtherPaths = new Set<string>();
+    const scanDynamicLocalOther = (n: Node, fromFile: string): void => {
+      if (
+        n.kind === SyntaxKind.CallExpression &&
+        (n as ts.CallExpression).expression.kind === SyntaxKind.ImportKeyword &&
+        (n as ts.CallExpression).arguments[0]?.kind === SyntaxKind.StringLiteral
+      ) {
+        const spec = ((n as ts.CallExpression).arguments[0] as ts.StringLiteral).text;
+        const local = resolveLocalSpecifier(spec, resolve(fromFile), session);
+        if (local?.kind === "local-other") localOtherPaths.add(safeRealpath(local.path));
+      }
+      n.forEachChild((c) => scanDynamicLocalOther(c, fromFile));
+    };
     for (const f of [...graphFiles].sort()) {
       const canon = safeRealpath(f);
       const pair = sfByCanon.get(canon);
       if (!pair) continue;
       const { sf } = pair;
+      for (const lit of collectModuleSpecifiers(sf)) {
+        const local = resolveLocalSpecifier(lit.text, resolve(f), session);
+        if (local?.kind === "local-other") localOtherPaths.add(safeRealpath(local.path));
+      }
+      scanDynamicLocalOther(sf, f);
       h.update("\0FILE\0").update(canon);
       for (const st of sf.statements) {
         if (st.kind === SyntaxKind.FunctionDeclaration || st.kind === SyntaxKind.ClassDeclaration) continue;
@@ -846,6 +871,15 @@ function createTargetCacheHasher(params: {
           if (ce.kind === SyntaxKind.Identifier && (ce as ts.Identifier).text === "test") continue;
         }
         h.update("\0").update(sf.text.slice(st.getStart(sf), st.getEnd()));
+      }
+    }
+    for (const p of [...localOtherPaths].sort()) {
+      h.update("\0LOCALOTHER\0").update(p).update("\0");
+      try {
+        const bytes = readFileSync(p);
+        h.update(String(bytes.byteLength)).update("\0").update(bytes);
+      } catch {
+        h.update("MISSING");
       }
     }
     const seenCDecls = new Map<string, string>();

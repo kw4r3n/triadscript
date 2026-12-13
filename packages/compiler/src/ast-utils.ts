@@ -4,6 +4,7 @@ import { isTriadTsFile } from "./specifier-utils.ts";
 export { isTriadTsFile };
 import {
   extractTypeAliasOrInterfaces,
+  getStaticPropName,
   resolveTypeRefTargetSymbol,
   unwrapParenTypeNode,
 } from "./ast-type-resolve.ts";
@@ -82,6 +83,9 @@ export const HOST_CAPABILITY_MARKERS = new Set([
 export const CORE_INTERNAL_MARKERS = new Set([
   ...HOST_CAPABILITY_MARKERS,
   "__triadOwnedStruct",
+  "__triadSlice",
+  "__triadPool",
+  "__triadElem",
   "__triadHandle",
   "__triadArenaBuf",
   "__triadArenaMark",
@@ -819,12 +823,10 @@ export function isAsyncFn(fn: ts.FunctionLikeDeclaration): boolean {
 }
 
 export function getStaticObjectLitPropKey(name: ts.PropertyName): string | undefined {
-  if (
-    name.kind === SyntaxKind.Identifier ||
-    name.kind === SyntaxKind.StringLiteral ||
-    name.kind === SyntaxKind.NoSubstitutionTemplateLiteral
-  ) {
-    return (name as ts.Identifier | ts.StringLiteral | ts.NoSubstitutionTemplateLiteral).text;
+  const simple = getStaticPropName(name);
+  if (simple !== undefined) return simple;
+  if (name.kind === SyntaxKind.NoSubstitutionTemplateLiteral) {
+    return (name as ts.NoSubstitutionTemplateLiteral).text;
   }
   if (name.kind === SyntaxKind.NumericLiteral) {
     return String(Number((name as ts.NumericLiteral).text));

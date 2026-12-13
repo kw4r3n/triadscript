@@ -54,7 +54,6 @@ export function emitNativeAppC(
     "  TriadCtx ctx;",
     "  triad_ctx_init(&ctx);",
     "  triad_ctx_init_stack_limit(&ctx);",
-    "  TRIAD_SYNC_EXT_TRAP_SEQ(&ctx);",
   ];
 
   if (hasArgsParam) {

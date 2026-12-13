@@ -537,11 +537,15 @@ static TRIAD_UNUSED TriadRing *triad_ring_create_raw(TriadCtx *ctx, uint32_t cap
     triad_set_trap(ctx, 14, line, col, "Ring capacity must be a power of 2 in 1..2^31", file);
     return NULL;
   }
+  if (elem_align == 0u || (elem_align & (elem_align - 1u)) != 0u) {
+    triad_set_trap(ctx, 6, line, col, "allocation size overflow", file);
+    return NULL;
+  }
   uint32_t a = elem_align < 64u ? 64u : elem_align;
   uint64_t hdr = ((uint64_t)sizeof(TriadRing) + (uint64_t)a - 1ULL) & ~((uint64_t)a - 1ULL);
   uint64_t data_bytes = (uint64_t)cap * (uint64_t)elem_size;
   uint64_t body = hdr + data_bytes;
-  if (body < hdr || body >= 4294967296ULL) {
+  if (hdr < (uint64_t)sizeof(TriadRing) || data_bytes >= 4294967296ULL || body < hdr || body >= 4294967296ULL) {
     triad_set_trap(ctx, 6, line, col, "allocation size overflow", file);
     return NULL;
   }

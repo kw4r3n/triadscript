@@ -339,7 +339,7 @@ function isPidAlive(pid: number): boolean {
     process.kill(pid, 0);
     return true;
   } catch (e) {
-    return (e as NodeJS.ErrnoException).code !== "ESRCH";
+    return (e as { code?: string }).code !== "ESRCH";
   }
 }
 
@@ -366,7 +366,7 @@ function tryAcquireFileLock(lockPath: string, tmpBase: string): LockIdentity | u
       linkSync(tmpPath, lockPath);
       return { ino, token };
     } catch (e) {
-      const code = (e as NodeJS.ErrnoException).code;
+      const code = (e as { code?: string }).code;
       if (code === "EEXIST") return undefined;
       if (code !== "EPERM" && code !== "ENOTSUP" && code !== "ENOSYS") throw e;
       try {
@@ -377,7 +377,7 @@ function tryAcquireFileLock(lockPath: string, tmpBase: string): LockIdentity | u
         fd = undefined;
         return { ino: directIno, token };
       } catch (e2) {
-        if ((e2 as NodeJS.ErrnoException).code === "EEXIST") return undefined;
+        if ((e2 as { code?: string }).code === "EEXIST") return undefined;
         throw e2;
       }
     }

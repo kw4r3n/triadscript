@@ -25,6 +25,7 @@ import {
 import { collectSliceOverlapGroups, pathsOverlap } from "./strict-ownership.ts";
 import { isOwnedStrictType, type StrictType } from "./strict-types.ts";
 import {
+  ElementFlags,
   SignatureKind,
   SyntaxKind,
   getOwnerSymbol,
@@ -86,6 +87,13 @@ export function walkCallOrNew(
         isParamOwned(i) {
           const pTy: StrictType | undefined = paramList[i]?.type;
           return pTy !== undefined && isOwnedStrictType(pTy);
+        },
+        hasBorrowOrOwnedFrom(startIdx) {
+          for (let k = startIdx; k < paramList.length; k++) {
+            const pTy = paramList[k]?.type;
+            if (pTy && (pTy.k === "ref" || pTy.k === "mut" || isOwnedStrictType(pTy))) return true;
+          }
+          return false;
         },
         invalidPlaceMsg:
           "A borrowed argument to a strict/rt function must be a variable, field path, or 'v.borrowSlice(start, end)'",
@@ -365,6 +373,7 @@ export function walkCallOrNew(
   h.walkNode(callee, fnDepth, minCaptureDepth);
   walkCallArgs(h, node, args, fnDepth, minCaptureDepth, {
     getBorrowMode: (i) => managedCalleeParamBorrows[i],
+    hasBorrowOrOwnedFrom: (startIdx) => managedCalleeParamBorrows.slice(startIdx).some(Boolean),
     invalidPlaceMsg:
       "A borrowed argument must be a variable, field path, or 'v.borrowSlice(start, end)'",
     checkConflicts: managedCalleeParamBorrows.some(Boolean) || initialUses.length > 0,
@@ -381,15 +390,50 @@ function walkCallArgs(
   opts: {
     readonly getBorrowMode: (i: number) => "ref" | "mut" | undefined;
     readonly isParamOwned?: (i: number) => boolean;
+    readonly hasBorrowOrOwnedFrom?: (startIdx: number) => boolean;
     readonly invalidPlaceMsg: string;
     readonly checkConflicts: boolean;
     readonly initialUses?: readonly ManagedCallUse[];
   },
 ): void {
   const uses: ManagedCallUse[] = opts.initialUses ? [...opts.initialUses] : [];
+  let paramIdx = 0;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
-    const bMode = opts.getBorrowMode(i);
+    if (arg.kind === SyntaxKind.SpreadElement) {
+      const spreadExpr = (arg as ts.SpreadElement).expression;
+      h.checkNoBorrowEscapeValue(spreadExpr);
+      h.walkNode(arg, fnDepth, minCaptureDepth);
+      const spreadTy = h.ctx.host.getTypeAtLocation(spreadExpr);
+      const nnSpread = spreadTy ? h.ctx.host.getNonNullableType(spreadTy) : undefined;
+      const tupleTarget = nnSpread ? h.ctx.host.getTupleTarget(nnSpread) : undefined;
+      const flags = tupleTarget?.elementFlags ?? [];
+      const isFixedTuple =
+        tupleTarget !== undefined &&
+        nnSpread !== undefined &&
+        nnSpread.isTypeReference() &&
+        flags.every((f) => (f & (ElementFlags.Rest | ElementFlags.Variadic | ElementFlags.Optional)) === 0);
+      if (isFixedTuple) {
+        const arity = flags.length;
+        for (let k = 0; k < arity; k++) {
+          if (opts.getBorrowMode(paramIdx + k) || opts.isParamOwned?.(paramIdx + k)) {
+            h.emit("E3008", arg, opts.invalidPlaceMsg, { kind: "invalid-borrow-place" });
+            break;
+          }
+        }
+        paramIdx += arity;
+      } else {
+        if (opts.hasBorrowOrOwnedFrom?.(paramIdx) || opts.getBorrowMode(paramIdx) || opts.isParamOwned?.(paramIdx)) {
+          h.emit("E3008", arg, opts.invalidPlaceMsg, { kind: "invalid-borrow-place" });
+        }
+        paramIdx += 1;
+      }
+      continue;
+    }
+
+    const curParamIdx = paramIdx;
+    paramIdx += 1;
+    const bMode = opts.getBorrowMode(curParamIdx);
     if (bMode) {
       const inner = unwrapTransparentExpr(arg);
       const place = h.placeOf(inner);
@@ -406,7 +450,7 @@ function walkCallArgs(
           );
         }
         if (bMode === "mut") {
-          h.checkMutOwnedStructInvariance(node, i, inner);
+          h.checkMutOwnedStructInvariance(node, curParamIdx, inner);
         }
         uses.push({
           symId: place.symId,
@@ -439,7 +483,7 @@ function walkCallArgs(
           place &&
           place.path.length === 0 &&
           !place.slice &&
-          (h.exprIsOwned(inner) || (opts.isParamOwned?.(i) ?? false))
+          (h.exprIsOwned(inner) || (opts.isParamOwned?.(curParamIdx) ?? false))
         ) {
           uses.push({
             symId: place.symId,

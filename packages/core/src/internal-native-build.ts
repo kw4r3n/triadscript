@@ -1,6 +1,6 @@
 // Node-only native addon build, cache verification, and pkg-config flag sanitization helpers.
 // Exposed via `@kw4r3n/triad-core/internal/native-build` (forbidden in user code via E5003).
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync,
@@ -11,10 +11,17 @@ import {
   renameSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
-import { basename, dirname, join, resolve } from "node:path";
+import { homedir } from "node:os";
+import { basename, dirname, extname, join, resolve } from "node:path";
 import { threadId } from "node:worker_threads";
+import {
+  NODE_API_EMBEDDED_DEF,
+  NODE_API_EMBEDDED_HEADERS,
+  NODE_API_EMBEDDED_VERSION,
+} from "./internal-node-api-embed.ts";
 
 export const TOOLCHAIN_SPAWN_ERRNOS: ReadonlySet<string> = new Set([
   "ENOENT",
@@ -95,10 +102,15 @@ export function resolveToolCommandArgs(
 ): { readonly bin: string; readonly args: readonly string[] } | undefined {
   const trimmed = raw.trim();
   if (trimmed.length === 0) return undefined;
-  if (existsSync(trimmed)) {
+  const cands =
+    process.platform === "win32" && extname(trimmed).length === 0
+      ? [trimmed, `${trimmed}.exe`]
+      : [trimmed];
+  for (const cand of cands) {
+    if (!existsSync(cand)) continue;
     try {
-      if (statSync(trimmed).isFile()) {
-        return { bin: trimmed, args: [] };
+      if (statSync(cand).isFile()) {
+        return { bin: cand, args: [] };
       }
     } catch {
       // Fall through to shell flag splitting.
@@ -125,10 +137,10 @@ const SAFE_CFLAG_PREFIX =
 const SAFE_FFLAG =
   /^-f(?:PIC|pic|PIE|pie|(?:no-)?(?:exceptions|rtti|strict-aliasing|omit-frame-pointer|wrapv|common|math-errno|fast-math|short-enums|stack-protector)|stack-protector-(?:strong|all)|function-sections|data-sections|unsigned-char|signed-char|gnu89-inline|visibility=(?:default|hidden|internal|protected)|fp-contract=(?:off|on|fast)|excess-precision=(?:standard|fast))$/;
 const SAFE_LDFLAG =
-  /^(?:-[LlF][^\s@-][^\s@]*|-pthread|-Wl,-rpath(?:,|=)(?:[^\s@,-][^\s@,]*|@(?:loader_path|executable_path|rpath)(?:\/[^\s@,]*)?)|-Wl,-rpath-link(?:,|=)[^\s@,-][^\s@,]*|-Wl,-(?:weak_)?framework,[A-Za-z_][A-Za-z0-9_.-]*|-Wl,--(?:as-needed|no-as-needed|enable-new-dtags|disable-new-dtags|Bdynamic|Bstatic|whole-archive|no-whole-archive)|(?:\/|[A-Za-z]:[\\/])[^\s@]+(?:\.so(?:\.[0-9]+)*|\.dylib|\.dll\.a|\.a|\.lib))$/;
+  /^(?:-[LlF][^\0\r\n@-][^\0\r\n@]*|-pthread|-Wl,-rpath(?:,|=)(?:[^\0\r\n@,-][^\0\r\n@,]*|@(?:loader_path|executable_path|rpath)(?:\/[^\0\r\n@,]*)?)|-Wl,-rpath-link(?:,|=)[^\0\r\n@,-][^\0\r\n@,]*|-Wl,-(?:weak_)?framework,[A-Za-z_][A-Za-z0-9_.-]*|-Wl,--(?:as-needed|no-as-needed|enable-new-dtags|disable-new-dtags|Bdynamic|Bstatic|whole-archive|no-whole-archive)|(?:\/|[A-Za-z]:[\\/])[^\0\r\n@]+(?:\.so(?:\.[0-9]+)*|\.dylib|\.dll\.a|\.a|\.lib))$/;
 const SAFE_XLINKER_ARG =
-  /^(?:--(?:as-needed|no-as-needed|enable-new-dtags|disable-new-dtags|Bdynamic|Bstatic|whole-archive|no-whole-archive|export-dynamic)|-export-dynamic|-rpath=[^\s@-][^\s@]*|-rpath-link=[^\s@-][^\s@]*)$/;
-const SAFE_XLINKER_PATH = /^(?:[^\s@-][^\s@]*|@(?:loader_path|executable_path|rpath)(?:\/[^\s@]*)?)$/;
+  /^(?:--(?:as-needed|no-as-needed|enable-new-dtags|disable-new-dtags|Bdynamic|Bstatic|whole-archive|no-whole-archive|export-dynamic)|-export-dynamic|-rpath=[^\0\r\n@-][^\0\r\n@]*|-rpath-link=[^\0\r\n@-][^\0\r\n@]*)$/;
+const SAFE_XLINKER_PATH = /^(?:[^\0\r\n@-][^\0\r\n@]*|@(?:loader_path|executable_path|rpath)(?:\/[^\0\r\n@]*)?)$/;
 
 export interface FlagSanitizerSpec {
   readonly twoTokenFlags: ReadonlySet<string>;
@@ -211,6 +223,8 @@ export function sanitizeLdflags(flags: readonly string[]): string[] {
   });
 }
 
+const EMPTY_FLAG_SET: ReadonlySet<string> = new Set();
+
 /** Sanitizes combined `pkg-config --cflags --libs` tokens in a single pass so paired flags do not leak across cflags/ldflags. */
 export function sanitizePkgFlags(tokens: readonly string[]): {
   readonly cflags: string[];
@@ -218,32 +232,31 @@ export function sanitizePkgFlags(tokens: readonly string[]): {
 } {
   const cflags: string[] = [];
   const ldflags: string[] = [];
-  for (let i = 0; i < tokens.length; i++) {
-    const f = tokens[i]!;
-    if (TWO_TOKEN_CFLAGS.has(f)) {
-      const next = tokens[i + 1];
-      if (next !== undefined) {
+  sanitizeFlagTokens(tokens, {
+    twoTokenFlags: EMPTY_FLAG_SET,
+    allowTwoTokenArg: () => false,
+    allowSingle: (f) => {
+      if (isSafeSingleCflag(f)) cflags.push(f);
+      if (SAFE_LDFLAG.test(f)) ldflags.push(f);
+      return false;
+    },
+    handleSpecial: (toks, idx) => {
+      const f = toks[idx]!;
+      if (TWO_TOKEN_CFLAGS.has(f)) {
+        const next = toks[idx + 1];
+        if (next === undefined) return idx;
         if (!next.startsWith("@")) cflags.push(f, next);
-        i++;
+        return idx + 1;
       }
-      continue;
-    }
-    if (TWO_TOKEN_LDFLAGS.has(f)) {
-      const next = tokens[i + 1];
-      if (next !== undefined) {
+      if (TWO_TOKEN_LDFLAGS.has(f)) {
+        const next = toks[idx + 1];
+        if (next === undefined) return idx;
         if (!next.startsWith("@") && !next.startsWith("-")) ldflags.push(f, next);
-        i++;
+        return idx + 1;
       }
-      continue;
-    }
-    const specialIdx = consumeSpecialLdflag(tokens, i, ldflags);
-    if (specialIdx !== undefined) {
-      i = specialIdx;
-      continue;
-    }
-    if (isSafeSingleCflag(f)) cflags.push(f);
-    if (SAFE_LDFLAG.test(f)) ldflags.push(f);
-  }
+      return consumeSpecialLdflag(toks, idx, ldflags);
+    },
+  });
   return { cflags, ldflags };
 }
 
@@ -284,7 +297,7 @@ export function renameFileAtomicWinSafe(
       renameSync(tmpPath, outPath);
       return { ok: true, renamed: true };
     } catch (e) {
-      const code = (e as NodeJS.ErrnoException).code;
+      const code = (e as { code?: string }).code;
       if (process.platform === "win32" && code && WIN_RENAME_RACE_CODES.has(code)) {
         if (skipIfDestNonEmpty) {
           try {
@@ -444,4 +457,101 @@ export function buildWindowsNodeImportLib(params: {
     if (!renamed) rmSync(tmpLib, { force: true });
   }
   return { ok: true, libPath };
+}
+
+function writeTextFileAtomicWinSafe(destPath: string, content: string): void {
+  const tmpPath = `${destPath}.${process.pid}.${threadId}.${++importLibTmpSeq}.tmp`;
+  let renamed = false;
+  try {
+    writeFileSync(tmpPath, content, "utf8");
+    const ren = renameFileAtomicWinSafe(tmpPath, destPath, { skipIfDestNonEmpty: true });
+    if (!ren.ok) throw new Error(ren.message);
+    renamed = ren.renamed;
+  } finally {
+    if (!renamed) rmSync(tmpPath, { force: true });
+  }
+}
+
+/** Atomically materializes embedded Node-API headers in `cacheDir` and returns the include directory path. */
+export function materializeEmbeddedNodeApiHeaders(cacheDir: string): string {
+  const dir = join(cacheDir, `node-api-headers-${NODE_API_EMBEDDED_VERSION}`);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  for (const [name, content] of Object.entries(NODE_API_EMBEDDED_HEADERS)) {
+    const dest = join(dir, name);
+    let ready = false;
+    try {
+      ready = statSync(dest).size > 0;
+    } catch {
+      ready = false;
+    }
+    if (!ready) writeTextFileAtomicWinSafe(dest, content);
+  }
+  return dir;
+}
+
+/** Atomically materializes the embedded `node_api.def` exports file in `cacheDir` and returns its path. */
+export function materializeEmbeddedNodeApiDef(cacheDir: string): string {
+  const defPath = join(cacheDir, `node-api-${NODE_API_EMBEDDED_VERSION}.def`);
+  let ready = false;
+  try {
+    ready = statSync(defPath).size > 0;
+  } catch {
+    ready = false;
+  }
+  if (!ready) writeTextFileAtomicWinSafe(defPath, NODE_API_EMBEDDED_DEF);
+  return defPath;
+}
+
+/** Resolves a default private cache directory (`~/.cache` / `XDG_CACHE_HOME` / platform cache dir) and ensures `0o700` permissions. */
+export function resolveAddonCacheDir(params: {
+  readonly envDir?: string;
+  readonly subdirs: readonly string[];
+  readonly darwinLibraryCaches?: boolean;
+}) {
+  const envDir = params.envDir;
+  let raw: string;
+  if (envDir !== undefined) {
+    raw = envDir;
+  } else if (process.env.XDG_CACHE_HOME && process.env.XDG_CACHE_HOME.trim().length > 0) {
+    raw = join(process.env.XDG_CACHE_HOME, ...params.subdirs);
+  } else if (process.platform === "win32") {
+    raw = join(process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local"), ...params.subdirs);
+  } else if (params.darwinLibraryCaches && process.platform === "darwin") {
+    raw = join(homedir(), "Library", "Caches", ...params.subdirs);
+  } else {
+    raw = join(homedir(), ".cache", ...params.subdirs);
+  }
+  return ensurePrivateCacheDirResult(raw);
+}
+
+/** Probes `<cc> --version` for native addon cache keys. */
+export function probeCCompilerVersion(ccTool: { readonly bin: string; readonly args: readonly string[] }):
+  | { readonly ok: true; readonly status: number | null; readonly version: string }
+  | { readonly ok: false; readonly errno?: string; readonly message: string } {
+  const verRes = spawnSync(ccTool.bin, [...ccTool.args, "--version"], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: 10_000,
+  });
+  if (verRes.error) {
+    const errno = (verRes.error as { readonly code?: string }).code;
+    return { ok: false, ...(errno ? { errno } : {}), message: verRes.error.message };
+  }
+  if (verRes.status === 0) {
+    const version = `${verRes.stdout ?? ""}\n${verRes.stderr ?? ""}`
+      .split(/\r?\n/)
+      .slice(0, 2)
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .join(" | ");
+    return { ok: true, status: 0, version };
+  }
+  let statVer = "";
+  try {
+    const st = statSync(ccTool.bin);
+    if (st.isFile()) statVer = `stat:${st.size}:${st.mtimeMs}`;
+  } catch {
+    statVer = "";
+  }
+  return { ok: true, status: verRes.status, version: statVer };
 }

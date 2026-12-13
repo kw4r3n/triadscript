@@ -234,6 +234,14 @@ function deepEqInner(a: unknown, b: unknown, seen: Map<object, Set<object>>): bo
     ) {
       return false;
     }
+    if (
+      typeof SuppressedError !== "undefined" &&
+      a instanceof SuppressedError &&
+      b instanceof SuppressedError &&
+      (!deepEqInner(a.error, b.error, seen) || !deepEqInner(a.suppressed, b.suppressed, seen))
+    ) {
+      return false;
+    }
   }
   if (a instanceof Map && b instanceof Map) {
     if (a.size !== b.size) return false;
@@ -328,12 +336,19 @@ function formatValue(v: unknown, asText: boolean, seen = new Set<unknown>()): un
         if (typeof AggregateError !== "undefined" && v instanceof AggregateError) {
           return `${base} [${v.errors.map((e) => rec(e)).join(", ")}]`;
         }
+        if (typeof SuppressedError !== "undefined" && v instanceof SuppressedError) {
+          return `${base} { error: ${rec(v.error)}, suppressed: ${rec(v.suppressed)} }`;
+        }
         return base;
       }
       const errObj: Record<string, unknown> = { name: v.name, message: v.message };
       if ("cause" in v) errObj.cause = rec(v.cause);
       if (typeof AggregateError !== "undefined" && v instanceof AggregateError) {
         errObj.errors = v.errors.map((x) => rec(x));
+      }
+      if (typeof SuppressedError !== "undefined" && v instanceof SuppressedError) {
+        errObj.error = rec(v.error);
+        errObj.suppressed = rec(v.suppressed);
       }
       for (const [k, val] of Object.entries(v)) errObj[k] = rec(val);
       return errObj;

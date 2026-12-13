@@ -1452,6 +1452,7 @@ export function hasOwnedStructAssignMismatch(
       src,
       dst,
       (s, d) => {
+        const curIsArg = isTop && isArg;
         const curUnderMut = isTop && underMut;
         isTop = false;
         if (s.k === "record" && d.k === "record") {
@@ -1460,9 +1461,23 @@ export function hasOwnedStructAssignMismatch(
             return !isOwnedStructReadonlyCompat(s, d, curUnderMut) ? { hit: true } : "stop";
           }
         }
+        const isContPair =
+          (s.k === "vec" && (d.k === "vec" || d.k === "slice")) ||
+          (s.k === "slice" && d.k === "slice") ||
+          (s.k === "pool" && d.k === "pool") ||
+          (s.k === "handle" && d.k === "handle") ||
+          (s.k === "arenaBuf" && d.k === "arenaBuf") ||
+          (s.k === "ringTx" && d.k === "ringTx") ||
+          (s.k === "ringRx" && d.k === "ringRx") ||
+          (s.k === "ptr" && d.k === "ptr") ||
+          (s.k === "chandle" && d.k === "chandle") ||
+          (s.k === "resource" && d.k === "resource");
+        if (isContPair && !isAssignableStrictType(s, d, curIsArg)) {
+          return { hit: true };
+        }
         return "recurse";
       },
-      { unwrapBorrow: true },
+      { unwrapBorrow: true, includeContainers: true },
     ) === true
   );
 }

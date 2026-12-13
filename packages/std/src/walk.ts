@@ -8,9 +8,14 @@ import {
 } from "./types.ts";
 import { encodeUtf8 } from "./utf8.ts";
 
+const IS_WIN32 =
+  (globalThis as { readonly process?: { readonly platform?: string } }).process?.platform === "win32";
+
 function normalizeIgnorePath(raw: string): string {
-  const s = raw.replaceAll("\\", "/");
-  return s.length > 1 && s.endsWith("/") ? s.slice(0, -1) : s;
+  const s = IS_WIN32 ? raw.replaceAll("\\", "/") : raw;
+  let end = s.length;
+  while (end > 1 && s.charCodeAt(end - 1) === 47) end -= 1;
+  return end === s.length ? s : s.slice(0, end);
 }
 
 function globPatternToRegex(pat: string): string {
@@ -19,8 +24,8 @@ function globPatternToRegex(pat: string): string {
     const ch = pat[i]!;
     if (ch === "*") {
       if (pat[i + 1] === "*") {
+        while (i + 1 < pat.length && pat[i + 1] === "*") i += 1;
         re += ".*";
-        i += 1;
       } else {
         re += "[^/]*";
       }
@@ -72,7 +77,7 @@ export function compileIgnoreMatcher(
     }
   }
 
-  const re = globRes.length > 0 ? new RegExp(`^(?:${globRes.join("|")})$`, "u") : undefined;
+  const re = globRes.length > 0 ? new RegExp(`^(?:${globRes.join("|")})$`, "us") : undefined;
   if (
     exact.size === 0 &&
     prefixes.length === 0 &&
@@ -84,7 +89,7 @@ export function compileIgnoreMatcher(
   }
 
   return (path: string, baseName?: string): boolean => {
-    const norm = path.includes("\\") ? path.replaceAll("\\", "/") : path;
+    const norm = IS_WIN32 && path.includes("\\") ? path.replaceAll("\\", "/") : path;
     if (exact.has(norm)) return true;
     if (leafSegments.size > 0) {
       if (baseName !== undefined) {
@@ -115,6 +120,17 @@ export function validateWalkOptions(opts: WalkOptions | undefined): IoError | un
         code: "EINVAL",
         message: `Fs.walk: maxDepth must be a non-negative integer, got ${opts.maxDepth}`,
       };
+    }
+  }
+  if (opts?.ignore !== undefined) {
+    for (let i = 0; i < opts.ignore.length; i += 1) {
+      const pat = opts.ignore[i];
+      if (typeof pat !== "string" || pat.includes("\0")) {
+        return {
+          code: "EINVAL",
+          message: "Fs.walk: ignore patterns must be strings without NUL bytes",
+        };
+      }
     }
   }
   return undefined;

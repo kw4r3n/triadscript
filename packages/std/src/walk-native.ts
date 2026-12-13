@@ -1,13 +1,15 @@
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { Result } from "@kw4r3n/triad-core";
 import {
-  ensurePrivateCacheDirResult,
   findNodeIncludeDirPath,
+  materializeEmbeddedNodeApiHeaders,
+  probeCCompilerVersion,
+  renameFileAtomicWinSafe,
+  resolveAddonCacheDir,
   resolveToolCommandArgs,
 } from "@kw4r3n/triad-core/internal/native-build";
 import type {
@@ -71,15 +73,11 @@ let addonState: "unloaded" | "unavailable" | NativeWalkAddon = "unloaded";
 
 function resolveCacheDir(): string | undefined {
   const override = process.env.TRIAD_STD_CACHE_DIR?.trim();
-  const raw =
-    override && override.length > 0
-      ? override
-      : process.env.XDG_CACHE_HOME && process.env.XDG_CACHE_HOME.trim().length > 0
-        ? join(process.env.XDG_CACHE_HOME, "triadscript", "std")
-        : process.platform === "darwin"
-          ? join(homedir(), "Library", "Caches", "triadscript", "std")
-          : join(homedir(), ".cache", "triadscript", "std");
-  const res = ensurePrivateCacheDirResult(raw);
+  const res = resolveAddonCacheDir({
+    ...(override && override.length > 0 ? { envDir: override } : {}),
+    subdirs: ["triadscript", "std"],
+    darwinLibraryCaches: true,
+  });
   return res.ok ? res.dir : undefined;
 }
 
@@ -105,8 +103,9 @@ function compileNativeWalkAddon(
       { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 60_000 },
     );
     if (compRes.error || compRes.status !== 0) return false;
-    renameSync(tmpNode, outPath);
-    renamed = true;
+    const renRes = renameFileAtomicWinSafe(tmpNode, outPath);
+    if (!renRes.ok) return false;
+    renamed = renRes.renamed;
     return true;
   } catch {
     return false;
@@ -130,24 +129,28 @@ function loadNativeWalkAddon(): NativeWalkAddon | undefined {
     return undefined;
   }
 
-  const nodeInc = findNodeIncludeDirPath({ includeUsrLocal: true, fromUrl: import.meta.url });
   const cacheDir = resolveCacheDir();
   const ccTool = resolveToolCommandArgs(process.env.CC || "cc");
-  if (!nodeInc || !cacheDir || !ccTool) {
+  if (!cacheDir || !ccTool) {
     addonState = "unavailable";
     return undefined;
+  }
+  let nodeInc = findNodeIncludeDirPath({ includeUsrLocal: true, fromUrl: import.meta.url });
+  if (!nodeInc) {
+    try {
+      nodeInc = materializeEmbeddedNodeApiHeaders(cacheDir);
+    } catch {
+      addonState = "unavailable";
+      return undefined;
+    }
   }
 
-  const verRes = spawnSync(ccTool.bin, [...ccTool.args, "--version"], {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-    timeout: 10_000,
-  });
-  if (verRes.error) {
+  const verProbe = probeCCompilerVersion(ccTool);
+  if (!verProbe.ok || verProbe.status !== 0) {
     addonState = "unavailable";
     return undefined;
   }
-  const ccVersion = `${verRes.stdout ?? ""}\n${verRes.stderr ?? ""}`.split(/\r?\n/)[0]?.trim() ?? "";
+  const ccVersion = verProbe.version;
 
   const h = createHash("sha256");
   for (const part of [

@@ -111,9 +111,23 @@ export function pkgConfigLibs(pkg: string): readonly string[] {
   );
 }
 
+export type HostPlatform =
+  | "aix"
+  | "android"
+  | "darwin"
+  | "freebsd"
+  | "haiku"
+  | "linux"
+  | "openbsd"
+  | "sunos"
+  | "win32"
+  | "cygwin"
+  | "netbsd"
+  | (string & {});
+
 function resolveBaseCflags(
   optimize: "O1" | "O2" | "O3" = "O2",
-  platform: NodeJS.Platform = process.platform,
+  platform: HostPlatform = process.platform,
   executable = false,
 ): readonly string[] {
   const optFlag = optimize === "O1" || optimize === "O3" ? `-${optimize}` : "-O2";
@@ -190,7 +204,7 @@ export interface BuildNativeOptions {
   readonly cc?: string;
   readonly nodeIncludeDir?: string;
   readonly cacheDir?: string;
-  readonly platform?: NodeJS.Platform;
+  readonly platform?: HostPlatform;
   readonly pruneMaxEntries?: number;
   readonly pruneMaxAgeMs?: number;
   readonly cPackages?: readonly string[];
@@ -209,7 +223,7 @@ export interface BuildNativeResult {
 }
 
 interface ResolvedCompilerToolchain {
-  readonly platform: NodeJS.Platform;
+  readonly platform: HostPlatform;
   readonly cc: string;
   readonly ccArgs: readonly string[];
 }

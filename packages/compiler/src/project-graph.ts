@@ -113,8 +113,26 @@ const localRelSpecCache = new Map<
   { readonly mtimeMs: number; readonly size: number; readonly specs: readonly string[] }
 >();
 
-function readCachedLocalRelSpecifiers(absTsPath: string): readonly string[] {
+function extractRelSpecifiers(text: string): string[] {
+  const specs: string[] = [];
+  REL_IMPORT_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = REL_IMPORT_RE.exec(text)) !== null) {
+    const spec = m[1] ?? m[2];
+    if (spec) specs.push(spec);
+  }
+  return specs;
+}
+
+function readCachedLocalRelSpecifiers(
+  absTsPath: string,
+  readOverlay?: (absPath: string) => string | undefined,
+): readonly string[] {
   const real = safeRealpath(absTsPath);
+  const overlayText = readOverlay?.(real) ?? readOverlay?.(absTsPath);
+  if (overlayText !== undefined) {
+    return extractRelSpecifiers(overlayText);
+  }
   let st: import("node:fs").Stats;
   try {
     st = statSync(real);
@@ -132,13 +150,7 @@ function readCachedLocalRelSpecifiers(absTsPath: string): readonly string[] {
   } catch {
     return [];
   }
-  const specs: string[] = [];
-  REL_IMPORT_RE.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = REL_IMPORT_RE.exec(text)) !== null) {
-    const spec = m[1] ?? m[2];
-    if (spec) specs.push(spec);
-  }
+  const specs = extractRelSpecifiers(text);
   if (localRelSpecCache.size >= MAX_REL_SPEC_CACHE) {
     const oldest = localRelSpecCache.keys().next().value;
     if (oldest !== undefined) localRelSpecCache.delete(oldest);
@@ -149,18 +161,19 @@ function readCachedLocalRelSpecifiers(absTsPath: string): readonly string[] {
 
 function externalEntryNeedsTuInclusion(resolvedPath: string, session?: TsHostSession): boolean {
   if (!isTriadTsFile(resolvedPath)) return false;
-  if (tsFileContainsStrictOrRtDirective(resolvedPath)) return true;
+  const readOv = session ? (p: string) => session.readOverlay(p) : undefined;
+  if (tsFileContainsStrictOrRtDirective(resolvedPath, readOv)) return true;
   const realRoot = safeRealpath(resolvedPath);
   const seen = new Set<string>([realRoot]);
   const queue: string[] = [realRoot];
   while (queue.length > 0) {
     const cur = queue.pop()!;
-    for (const relSpec of readCachedLocalRelSpecifiers(cur)) {
+    for (const relSpec of readCachedLocalRelSpecifiers(cur, readOv)) {
       const local = resolveLocalSpecifier(relSpec, cur, session);
       if (local?.kind !== "local-ts") continue;
       if (seen.has(local.path)) continue;
       seen.add(local.path);
-      if (tsFileContainsStrictOrRtDirective(local.path)) return true;
+      if (tsFileContainsStrictOrRtDirective(local.path, readOv)) return true;
       queue.push(local.path);
     }
   }

@@ -142,7 +142,7 @@ export function forEachValueBranch(node: Node, cb: (leaf: Node) => void): void {
   cb(inner);
 }
 
-export function mergeBorrowModes(
+function mergeBorrowModes(
   a: "ref" | "mut" | undefined,
   b: "ref" | "mut" | undefined,
 ): "ref" | "mut" | undefined {

@@ -543,7 +543,7 @@ export const BUNDLED_CORE_ENTRY = resolveBundledEntry(
   "../../core/src/index.ts",
 );
 
-export const BUNDLED_CORE_TYPES = resolveBundledEntry(
+const BUNDLED_CORE_TYPES = resolveBundledEntry(
   "core",
   "@kw4r3n/triad-core",
   ".",
@@ -559,7 +559,7 @@ export const BUNDLED_CORE_INTERNAL_ENTRY = resolveBundledEntry(
   "../../core/src/internal.ts",
 );
 
-export const BUNDLED_CORE_INTERNAL_NATIVE_BUILD_ENTRY = resolveBundledEntry(
+const BUNDLED_CORE_INTERNAL_NATIVE_BUILD_ENTRY = resolveBundledEntry(
   "core",
   "@kw4r3n/triad-core",
   "./internal/native-build",

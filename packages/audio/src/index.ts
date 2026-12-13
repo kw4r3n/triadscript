@@ -7,6 +7,7 @@ import {
   type RtAudioBox,
   type RtAudioKernel,
 } from "@kw4r3n/triad-core";
+import { disposeUnpackedGraph } from "@kw4r3n/triad-core/internal";
 import { errorToIoError, type IoError } from "@kw4r3n/triad-std";
 export { errorToIoError };
 
@@ -260,11 +261,19 @@ export function createManagedAudioDevice<TStream extends AudioStream = AudioStre
   let deviceClosePromise: Promise<void> | undefined;
   let activeStreamClose: (() => Promise<void>) | undefined;
   let openingStream = false;
+  let inFlightOpen: Promise<unknown> | undefined;
 
   const closeDevice = (): Promise<void> => {
     if (deviceClosePromise !== undefined) return deviceClosePromise;
     deviceClosed = true;
     deviceClosePromise = (async () => {
+      if (inFlightOpen !== undefined) {
+        try {
+          await inFlightOpen;
+        } catch {
+          // Ignore openStream errors; teardown still runs below.
+        }
+      }
       let pendingTrap: unknown;
       if (activeStreamClose !== undefined) {
         const closeStream = activeStreamClose;
@@ -303,12 +312,14 @@ export function createManagedAudioDevice<TStream extends AudioStream = AudioStre
       initialState: S,
     ): Promise<Result<TStream, IoError>> {
       if (deviceClosed) {
+        disposeUnpackedGraph(initialState);
         return Result.err({
           code: "EINVAL",
           message: "AudioDevice.openStream: device is closed",
         });
       }
       if (openingStream || activeStreamClose !== undefined) {
+        disposeUnpackedGraph(initialState);
         return Result.err({
           code: "EBUSY",
           message: "AudioDevice.openStream: device already has an active stream; close it first",
@@ -316,13 +327,23 @@ export function createManagedAudioDevice<TStream extends AudioStream = AudioStre
       }
 
       openingStream = true;
+      let streamConsumedState = false;
+      let openPromise: Promise<Result<TStream, IoError>> | undefined;
       try {
         let streamCloseRef: (() => Promise<void>) | undefined;
         const onStreamClose = (): void => {
           if (activeStreamClose === streamCloseRef) activeStreamClose = undefined;
         };
-        const res = await spec.openStream(kernel, initialState, onStreamClose, () => deviceClosed);
-        if (res.kind === "err") return res;
+        openPromise = Promise.resolve(
+          spec.openStream(kernel, initialState, onStreamClose, () => deviceClosed),
+        );
+        inFlightOpen = openPromise;
+        const res = await openPromise;
+        if (res.kind === "err") {
+          disposeUnpackedGraph(initialState);
+          return res;
+        }
+        streamConsumedState = true;
         if (deviceClosed) {
           await res.value.close();
           return Result.err({
@@ -333,7 +354,11 @@ export function createManagedAudioDevice<TStream extends AudioStream = AudioStre
         streamCloseRef = () => res.value.close();
         activeStreamClose = streamCloseRef;
         return res;
+      } catch (e) {
+        if (!streamConsumedState) disposeUnpackedGraph(initialState);
+        throw e;
       } finally {
+        if (inFlightOpen === openPromise) inFlightOpen = undefined;
         openingStream = false;
       }
     },
@@ -368,7 +393,10 @@ export async function openOutputWithDevice<S, TStream extends AudioStream>(
   initialState: S,
   finalizeStream: (stream: TStream, device: ManagedAudioDevice<TStream>) => TStream,
 ): Promise<Result<TStream, IoError>> {
-  if (deviceRes.kind === "err") return deviceRes;
+  if (deviceRes.kind === "err") {
+    disposeUnpackedGraph(initialState);
+    return deviceRes;
+  }
   const device = deviceRes.value;
   let streamRes: Result<TStream, IoError>;
   try {
@@ -426,7 +454,10 @@ export class FakeAudio implements Audio {
     initialState: S,
   ): Promise<Result<FakeAudioStream, IoError>> {
     const cfgRes = normalizeAudioConfig(config, "FakeAudio.openOutput");
-    if (cfgRes.kind === "err") return cfgRes;
+    if (cfgRes.kind === "err") {
+      disposeUnpackedGraph(initialState);
+      return cfgRes;
+    }
     const devRes: Result<ManagedAudioDevice<FakeAudioStream>, IoError> = Result.ok(
       this.#createDevice(cfgRes.value, "FakeAudio.openOutput"),
     );

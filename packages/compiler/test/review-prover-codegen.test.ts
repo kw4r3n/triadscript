@@ -30,6 +30,7 @@ import {
   lowerFileToIr,
   proveFile,
   proveIrModule,
+  runTestFile,
   sanitizeCflags,
   sanitizeLdflags,
   shutdownSmt,
@@ -42,6 +43,7 @@ import {
   cstructT,
   numT,
   optionT,
+  poolT,
   recordT,
   sliceT,
   vecT,
@@ -1531,4 +1533,164 @@ int main(void) {
       });
     }
   });
+
+  test("Audit regression (#6): managed ensures with using / await using runs postcondition after disposal", async () => {
+    const dir = makeTempDir("triad-ens-using-");
+    writeTsconfig(dir);
+    const testFile = join(dir, "ens_using.test.ts");
+    writeFileSync(
+      testFile,
+      [
+        `import { ensures, test, type Test } from "@kw4r3n/triad-core";`,
+        ``,
+        `function syncUsingEnsures(state: { disposed: boolean }): number {`,
+        `  ensures((r: number) => state.disposed && r === 7);`,
+        `  using _res = { [Symbol.dispose]() { state.disposed = true; } };`,
+        `  return 7;`,
+        `}`,
+        ``,
+        `async function asyncUsingEnsures(state: { disposed: boolean }): Promise<number> {`,
+        `  ensures((r: number) => state.disposed && r === 9);`,
+        `  await using _res = { async [Symbol.asyncDispose]() { await Promise.resolve(); state.disposed = true; } };`,
+        `  return 9;`,
+        `}`,
+        ``,
+        `test("ensures runs after using/await using disposal", async (t: Test) => {`,
+        `  t.eq(syncUsingEnsures({ disposed: false }), 7);`,
+        `  t.eq(await asyncUsingEnsures({ disposed: false }), 9);`,
+        `});`,
+        ``,
+      ].join("\n"),
+      "utf8",
+    );
+    const run = await runTestFile(testFile, { backend: "c" });
+    expect(run.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+    expect(run.results.length).toBe(1);
+    expect(run.results[0]!.ok).toBe(true);
+  }, 30_000);
+
+  test("Audit regression (#7): over-aligned Vec/Pool C helpers align buffers and guard Vec._restore null src", () => {
+    const dir = makeTempDir("triad-overalign-vp-");
+    makeFakeCPkg(
+      dir,
+      "triad_align32_vp",
+      "align32_vp.h",
+      `#ifndef ALIGN32_VP_H
+#define ALIGN32_VP_H
+#include <stdint.h>
+typedef struct __attribute__((aligned(32))) Align32Item {
+  int32_t tag;
+  int32_t val;
+} Align32Item;
+#endif
+`,
+    );
+    const reg = new CTypeRegistry();
+    const itemTy = cstructT("Align32Item", "c:triad_align32_vp:align32_vp.h", [
+      { name: "tag", type: numT("i32"), readonly: false },
+      { name: "val", type: numT("i32"), readonly: false },
+    ]);
+    const vecTy = vecT(itemTy);
+    const poolTy = poolT(itemTy);
+    reg.register(vecTy);
+    reg.register(poolTy);
+    const vecLay = reg.layoutOf(vecTy)!;
+    const poolLay = reg.layoutOf(poolTy)!;
+    const vecPfx = `triad_vec_${vecLay.id}`;
+    const poolPfx = `triad_pool_${poolLay.id}`;
+    const dropVecFn = reg.dropFnName(vecTy)!;
+    const dropPoolFn = reg.dropFnName(poolTy)!;
+    const coreC = `${reg.emitPreamble(["align32_vp.h"])}\n${reg.emitTypeDefsAndHelpers()}`;
+    const src = join(dir, "harness.c");
+    const bin = join(dir, "harness");
+    writeFileSync(
+      src,
+      `${coreC}
+#include <assert.h>
+int main(void) {
+  TriadCtx ctx;
+  triad_ctx_init(&ctx);
+  ${vecLay.cName} v = ${vecPfx}_create(&ctx, 2u, 1, 1, "t");
+  assert(ctx.trap_code == 0);
+  assert((((uintptr_t)v.data) % _Alignof(Align32Item)) == 0u);
+  for (int32_t i = 0; i < 8; i++) {
+    assert(${vecPfx}_push(&ctx, &v, (Align32Item){ .tag = 10 + i, .val = 20 + i }, 1, 1, "t"));
+  }
+  assert((((uintptr_t)v.data) % _Alignof(Align32Item)) == 0u);
+  assert(v.len == 8u && v.data[7].tag == 17 && v.data[7].val == 27);
+  ${dropVecFn}(&ctx, &v);
+
+  ${poolLay.cName} p = ${poolPfx}_create(&ctx, 4u, 1, 1, "t");
+  assert(ctx.trap_code == 0);
+  assert((((uintptr_t)p.values) % _Alignof(Align32Item)) == 0u);
+  ${reg.cValType(optionT({ k: "handle", elem: itemTy }))} oh = ${poolPfx}_insert(&p, (Align32Item){ .tag = 13, .val = 29 });
+  assert(oh.some);
+  Align32Item got = ${poolPfx}_get(&ctx, &p, oh.val, 1, 1, "t");
+  assert(ctx.trap_code == 0 && got.tag == 13 && got.val == 29);
+  ${dropPoolFn}(&ctx, &p);
+
+  (void)${vecPfx}_restore(&ctx, NULL, 1u, 4u, 1, 1, "t");
+  assert(ctx.trap_code == 3);
+  triad_clear_trap(&ctx);
+  assert(ctx.live_allocs == 0);
+  triad_ctx_destroy(&ctx);
+  return 0;
+}
+`,
+    );
+    if (HAS_ASAN && hasClang()) {
+      execFileSync(process.env.CC || "clang", [...ASAN_CFLAGS, `-I${join(dir, "include")}`, src, "-o", bin, "-lm"], {
+        stdio: "pipe",
+      });
+      execFileSync(bin, [], {
+        env: { ...process.env, ASAN_OPTIONS: TEST_ASAN_OPTIONS },
+        stdio: "pipe",
+      });
+    }
+  }, 30_000);
+
+  test("Audit regression (#9): empty-init counting for-loop and pool.insert length proof", async () => {
+    const dir = makeTempDir("triad-prover-w3-");
+    writeTsconfig(dir);
+    const src = join(dir, "prove_w3.ts");
+    writeFileSync(
+      src,
+      [
+        `import { Pool, i32, requires, usize, type Alloc, type Ref, type Slice, type i32 as I32 } from "@kw4r3n/triad-core";`,
+        ``,
+        `function requireAtLeastOne(n: usize): void {`,
+        `  "use rt";`,
+        `  requires(n >= usize(1));`,
+        `}`,
+        ``,
+        `export function sumEmptyInitFor(s: Ref<Slice<I32>>): I32 {`,
+        `  "use rt";`,
+        `  let last: I32 = i32(0);`,
+        `  let i = usize(0);`,
+        `  for (; i < s.length; i = i + usize(1)) {`,
+        `    last = s.get(i);`,
+        `  }`,
+        `  return last;`,
+        `}`,
+        ``,
+        `export function poolInsertLen(alloc: Alloc, val: I32): I32 {`,
+        `  "use owned";`,
+        `  const p = Pool.create<I32>(alloc, usize(4));`,
+        `  const h = p.insert(val);`,
+        `  if (h !== undefined) {`,
+        `    requireAtLeastOne(p.length);`,
+        `    return p.get(h);`,
+        `  }`,
+        `  return i32(0);`,
+        `}`,
+        ``,
+      ].join("\n"),
+      "utf8",
+    );
+    const proved = await proveFile(src, { cache: false });
+    expect(proved.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+    const byFn = new Map(proved.functions.map((f) => [f.fn, f]));
+    expect(byFn.get("sumEmptyInitFor")!.summary).toMatchObject({ failed: 0, unknown: 0, timeout: 0 });
+    expect(byFn.get("poolInsertLen")!.summary).toMatchObject({ failed: 0, unknown: 0, timeout: 0 });
+  }, 30_000);
 });

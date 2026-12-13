@@ -1087,7 +1087,17 @@ export class FakeNet implements Net, HttpClient {
 
     try {
       if (matchedServer !== undefined) {
-        const init = await matchedServer.handler(incoming);
+        let init: HttpResponseInit;
+        try {
+          init = await matchedServer.handler(incoming);
+        } catch (handlerErr) {
+          if (isTrap(handlerErr)) throw handlerErr;
+          init = {
+            status: 500,
+            headers: { "content-type": "text/plain; charset=utf-8" },
+            body: "Internal Server Error",
+          };
+        }
         return Result.ok(normalizeHttpResponseInit(init));
       }
 

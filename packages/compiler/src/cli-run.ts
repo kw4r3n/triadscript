@@ -11,7 +11,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { constants as osConstants, tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import {
   fingerprintCFfiSpecs,
@@ -31,13 +31,12 @@ import {
   parseCSpec,
   resolveLocalSpecifierWith,
 } from "./specifier-utils.ts";
-export { isTriadTsFile };
 
 const RUN_CACHE_VERSION = "triad-run-v4";
 const RUN_CACHE_MAX_ENTRIES = 64;
 let runTmpSeq = 0;
-export const RUN_CACHE_MANIFEST = ".triad-run-cache.json";
-export const NATIVE_APP_BIN_NAME = process.platform === "win32" ? "app.exe" : "app";
+const RUN_CACHE_MANIFEST = ".triad-run-cache.json";
+const NATIVE_APP_BIN_NAME = process.platform === "win32" ? "app.exe" : "app";
 
 const JS_TS_SCAN_EXTS = new Set([".ts", ".mts", ".cts", ".js", ".mjs", ".cjs"]);
 
@@ -52,9 +51,18 @@ export async function computeRunCacheKey(params: {
   readonly backend: BuildBackend;
   readonly release: boolean;
   readonly strict: boolean;
+  readonly timeoutMs?: number;
   readonly compilerVersion?: string;
 }): Promise<string> {
-  const { absEntry, target, backend, release, strict, compilerVersion = readCompilerVersion() } = params;
+  const {
+    absEntry,
+    target,
+    backend,
+    release,
+    strict,
+    timeoutMs,
+    compilerVersion = readCompilerVersion(),
+  } = params;
   const {
     resolveExternalPackageEntry,
     resolveTriadCoreEntry,
@@ -229,7 +237,9 @@ export async function computeRunCacheKey(params: {
   hash.update(
     `${RUN_CACHE_VERSION}\0${compilerVersion}\0${process.platform}\0${process.arch}\0${process.version}\0`,
   );
-  hash.update(`${target}\0${backend}\0${release ? "1" : "0"}\0${strict ? "1" : "0"}\0${entryReal}\0`);
+  hash.update(
+    `${target}\0${backend}\0${release ? "1" : "0"}\0${strict ? "1" : "0"}\0${release ? String(timeoutMs ?? "") : ""}\0${entryReal}\0`,
+  );
 
   const envVars =
     target === "native"
@@ -246,6 +256,9 @@ export async function computeRunCacheKey(params: {
         : ["TRIAD_WASM_CC", "TRIAD_WASM_LD"];
   for (const name of envVars) {
     hash.update(`E:${name}=${process.env[name] ?? ""}\0`);
+  }
+  if (release) {
+    hash.update(`E:TRIAD_SMT=${process.env.TRIAD_SMT ?? ""}\0`);
   }
   if (backend === "c" && cSpecMap.size > 0) {
     hash.update(`CFFI:${fingerprintCFfiSpecs([...cSpecMap.values()])}\0`);
@@ -266,7 +279,7 @@ export async function computeRunCacheKey(params: {
   return hash.digest("hex").slice(0, 32);
 }
 
-export function isValidRunCacheDir(
+function isValidRunCacheDir(
   cacheDir: string,
   target: "node" | "native",
   backend: BuildBackend,
@@ -300,7 +313,7 @@ export function isValidRunCacheDir(
   }
 }
 
-export async function execProcessApp(params: {
+async function execProcessApp(params: {
   readonly command: string;
   readonly args: readonly string[];
   readonly captureOutput: boolean;
@@ -313,8 +326,10 @@ export async function execProcessApp(params: {
 }> {
   const { command, args, captureOutput, timeoutMs } = params;
   return await new Promise((resolveRun, rejectRun) => {
+    const detached = captureOutput && process.platform !== "win32";
     const child = spawn(command, args, {
       stdio: captureOutput ? ["ignore", "pipe", "pipe"] : "inherit",
+      ...(detached ? { detached: true } : {}),
     });
     const outChunks: Buffer[] = [];
     const errChunks: Buffer[] = [];
@@ -330,10 +345,26 @@ export async function execProcessApp(params: {
       timer = setTimeout(() => {
         timer = undefined;
         timedOut = true;
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // ignore if child already exited
+        if (detached && child.pid) {
+          try {
+            process.kill(-child.pid, "SIGKILL");
+          } catch {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // ignore if child already exited
+            }
+          }
+        } else {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // ignore if child already exited
+          }
+        }
+        if (captureOutput) {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
         }
       }, timeoutMs);
     }
@@ -350,15 +381,27 @@ export async function execProcessApp(params: {
       rejectRun(e);
     });
 
-    child.on("close", (code) => {
+    child.on("close", (code, signal) => {
       clearTimer();
       const stdout = captureOutput ? Buffer.concat(outChunks).toString("utf8") : "";
       let stderr = captureOutput ? Buffer.concat(errChunks).toString("utf8") : "";
       if (timedOut && captureOutput && stderr.length === 0) {
         stderr = `run timed out after ${timeoutMs}ms\n`;
+      } else if (!timedOut && signal && captureOutput && stderr.length === 0) {
+        stderr = `process terminated by signal ${signal}\n`;
       }
+      const sigNum = signal
+        ? (osConstants.signals as Record<string, number | undefined>)[signal]
+        : undefined;
+      const exitCode = timedOut
+        ? 1
+        : code !== null
+          ? code
+          : sigNum !== undefined
+            ? 128 + sigNum
+            : 1;
       resolveRun({
-        exitCode: timedOut ? 1 : (code ?? 1),
+        exitCode,
         stdout,
         stderr,
         timedOut,
@@ -367,7 +410,7 @@ export async function execProcessApp(params: {
   });
 }
 
-export interface RunAppCommandResult {
+interface RunAppCommandResult {
   readonly exitCode: number;
   readonly stdout: string;
   readonly stderr: string;
@@ -410,6 +453,7 @@ export async function runAppCommand(params: {
     backend,
     release,
     strict,
+    ...(timeoutMs !== undefined && release ? { timeoutMs } : {}),
   });
   let runCacheRoot = resolve(".triad-cache", "run");
   let ephemeralRoot: string | undefined;
@@ -420,6 +464,7 @@ export async function runAppCommand(params: {
     runCacheRoot = ephemeralRoot;
   }
   const cacheDir = join(runCacheRoot, cacheKey);
+  let runDir = cacheDir;
   let stageOutDir: string | undefined;
   try {
     const cacheHit = !noCache && !ephemeralRoot && isValidRunCacheDir(cacheDir, target, backend);
@@ -476,7 +521,9 @@ export async function runAppCommand(params: {
         renameSync(builtStageDir, cacheDir);
         stageOutDir = undefined;
       } catch {
-        if (!isValidRunCacheDir(cacheDir, target, backend)) {
+        if (noCache) {
+          runDir = builtStageDir;
+        } else if (!isValidRunCacheDir(cacheDir, target, backend)) {
           rmSync(cacheDir, { recursive: true, force: true });
           renameSync(builtStageDir, cacheDir);
           stageOutDir = undefined;
@@ -486,7 +533,7 @@ export async function runAppCommand(params: {
           rmSync(staleDir, { recursive: true, force: true });
         }
       }
-      if (!ephemeralRoot) {
+      if (!ephemeralRoot && runDir === cacheDir) {
         pruneCacheDir(runCacheRoot, cacheKey, {
           maxEntries: RUN_CACHE_MAX_ENTRIES,
           includeDirs: true,
@@ -495,8 +542,8 @@ export async function runAppCommand(params: {
     }
 
     return await execProcessApp({
-      command: target === "native" ? join(cacheDir, NATIVE_APP_BIN_NAME) : process.execPath,
-      args: target === "native" ? appArgs : [join(cacheDir, "app.js"), ...appArgs],
+      command: target === "native" ? join(runDir, NATIVE_APP_BIN_NAME) : process.execPath,
+      args: target === "native" ? appArgs : [join(runDir, "app.js"), ...appArgs],
       captureOutput,
       ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     });

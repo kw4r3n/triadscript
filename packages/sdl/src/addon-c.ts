@@ -112,6 +112,7 @@ static void sync_sdl_env_locked(SDL_InitFlags flag) {
     if (!v) v = triad_getenv("SDL_VIDEODRIVER", buf, sizeof(buf));
     if (v) SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, v, SDL_HINT_OVERRIDE);
     else SDL_ResetHint(SDL_HINT_VIDEO_DRIVER);
+    SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
   } else if (flag == SDL_INIT_AUDIO) {
     v = triad_getenv("SDL_AUDIO_DRIVER", buf, sizeof(buf));
     if (v) SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, v, SDL_HINT_OVERRIDE);
@@ -129,7 +130,7 @@ static bool subsys_init_locked(SDL_InitFlags flag, uint32_t *refs, const char *f
   if (*refs == 0u) sync_sdl_env_locked(flag);
   if (!SDL_InitSubSystem(flag)) {
     snprintf(msg, msg_cap, "%s", sdl_err_str(fallback));
-    if (g_audio_refs == 0u && g_video_refs == 0u) SDL_Quit();
+    if (g_audio_refs == 0u && g_video_refs == 0u && SDL_WasInit(0) == 0u) SDL_Quit();
     return false;
   }
   (*refs)++;
@@ -140,7 +141,7 @@ static void subsys_quit_locked(SDL_InitFlags flag, uint32_t *refs) {
   if (*refs > 0u) {
     (*refs)--;
     SDL_QuitSubSystem(flag);
-    if (g_audio_refs == 0u && g_video_refs == 0u) SDL_Quit();
+    if (g_audio_refs == 0u && g_video_refs == 0u && SDL_WasInit(0) == 0u) SDL_Quit();
   }
 }
 

@@ -45,7 +45,7 @@ import { buildNodeLibrary } from "../src/build-node.ts";
 import { main as cliMain } from "../src/cli.ts";
 import { emitManagedJs } from "../src/emit-managed.ts";
 import { resolveGenDescFromTypeNode } from "../src/gendesc.ts";
-import { BUNDLED_CORE_ENTRY, clearHeaderCheckCache } from "../src/index.ts";
+import { BUNDLED_CORE_ENTRY, clearHeaderCheckCache, explainCode } from "../src/index.ts";
 import { serveMcp } from "../src/mcp.ts";
 import { mutateFile } from "../src/mutate.ts";
 import { checkFilesWithStrict } from "../src/overlay.ts";
@@ -2373,4 +2373,48 @@ export async function runHost(spawn: Spawn): Promise<number> {
     const fp3 = fingerprintCLibs([`-L${libDir}`, "-ldemo", directA]);
     expect(fp3).not.toBe(fp2);
   });
+
+  test("Audit regressions (#5, #11): reclaimTransferTokens closes Port to unblock peer recv(), explainCode E2014 includes use owned, MCP rejects strict build without release", async () => {
+    const mc = new MessageChannel();
+    const portA = createMessagePortTriadPort(mc.port1 as unknown as MessagePortLike);
+    const portB = createMessagePortTriadPort(mc.port2 as unknown as MessagePortLike);
+    const recvPromise = portB.recv();
+    const packed = packTransferMessage(portA, []);
+    reclaimTransferTokens(packed);
+    expect(await recvPromise).toBeUndefined();
+    portB.close();
+
+    const exp = explainCode("E2014");
+    expect(exp).toBeDefined();
+    expect(exp!.remediation).toContain('"use owned"');
+
+    const dir = makeTempDir("triad-mcp-strict-rel-");
+    const file = join(dir, "app.ts");
+    writeFileSync(file, 'export function main(): number { "use owned"; return 0; }\n', "utf8");
+    const inStream = new PassThrough();
+    const outStream = new PassThrough();
+    let outBuf = "";
+    outStream.setEncoding("utf8");
+    outStream.on("data", (chunk: string) => {
+      outBuf += chunk;
+    });
+    const done = serveMcp({ input: inStream, output: outStream, session: getSession() });
+    inStream.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) + "\n");
+    inStream.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "triad_build", arguments: { file, strict: true } },
+      }) + "\n",
+    );
+    inStream.end();
+    expect(await done).toBe(0);
+    const outChunks = outBuf.trim().split("\n").filter(Boolean);
+    const resp = JSON.parse(outChunks.find((l) => JSON.parse(l).id === 2)!) as {
+      result?: { isError?: boolean; structuredContent?: { ok: boolean; error?: string } };
+    };
+    expect(resp.result?.isError).toBe(true);
+    expect(resp.result?.structuredContent?.error).toContain("release: true");
+  }, 30_000);
 });

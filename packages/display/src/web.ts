@@ -475,6 +475,11 @@ export function createWebDisplay(
         }
       };
 
+      const onPageHide = (): void => {
+        if (closed) return;
+        queue.push({ kind: "close" });
+        finishPendingPresent?.();
+      };
       const g = getWebGlobal();
       const winTarget: WebEventTargetLike =
         g.window !== undefined && typeof g.window.addEventListener === "function"
@@ -488,6 +493,7 @@ export function createWebDisplay(
       winTarget.addEventListener?.("keydown", onKeyDown as (ev: never) => void);
       winTarget.addEventListener?.("keyup", onKeyUp as (ev: never) => void);
       winTarget.addEventListener?.("compositionend", onCompositionEnd as (ev: never) => void);
+      winTarget.addEventListener?.("pagehide", onPageHide as (ev: never) => void);
       if (resizable) {
         winTarget.addEventListener?.("resize", onResize as (ev: never) => void);
         if (typeof g.ResizeObserver === "function") {
@@ -515,6 +521,7 @@ export function createWebDisplay(
         winTarget.removeEventListener?.("keydown", onKeyDown as (ev: never) => void);
         winTarget.removeEventListener?.("keyup", onKeyUp as (ev: never) => void);
         winTarget.removeEventListener?.("compositionend", onCompositionEnd as (ev: never) => void);
+        winTarget.removeEventListener?.("pagehide", onPageHide as (ev: never) => void);
         if (resizable) {
           winTarget.removeEventListener?.("resize", onResize as (ev: never) => void);
           resizeObserver?.disconnect();

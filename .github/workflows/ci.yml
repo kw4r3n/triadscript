@@ -197,9 +197,9 @@ jobs:
       - name: Run Windows test suite (exclude POSIX/ASan-only tests)
         run: >-
           pnpm exec vitest run
+          --maxWorkers=4
+          --testTimeout=30000
           --exclude '**/.triad-cache/**'
           --exclude 'packages/compiler/test/emit-c-asan.test.ts'
-          --exclude 'packages/compiler/test/stage3-b.test.ts'
-          --exclude 'packages/compiler/test/stage3-d.test.ts'
           --exclude 'packages/compiler/test/stage3-regressions.test.ts'
           --exclude 'packages/compiler/test/review-strict-ir.test.ts'

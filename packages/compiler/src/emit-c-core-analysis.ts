@@ -270,6 +270,34 @@ const exprUnionReadCache = new WeakMap<IrExpr, boolean>();
 const stmtSummaryCache = new WeakMap<IrStmt, number>();
 const stmtsSummaryCache = new WeakMap<readonly IrStmt[], number>();
 
+const MUTATING_OR_CALL_EXPR_KINDS: ReadonlySet<IrExpr["k"]> = new Set([
+  "move",
+  "ownedStructCreate",
+  "vecCreate",
+  "vecFilled",
+  "vecPop",
+  "vecTryPush",
+  "vecSwapRemove",
+  "poolCreate",
+  "poolInsert",
+  "poolRemove",
+  "arenaCreate",
+  "arenaAlloc",
+  "ringCreate",
+  "ringPush",
+  "ringPop",
+  "call",
+  "cCall",
+  "ptrBox",
+  "ptrUnbox",
+  "cHandleCreate",
+  "resourceTake",
+  "panic",
+]);
+
+export const isPureLoopCondExpr = (e: IrExpr): boolean =>
+  !someIrExpr(e, (x) => MUTATING_OR_CALL_EXPR_KINDS.has(x.k));
+
 export const exprHasTagGuard = (e: IrExpr): boolean => someIrExpr(e, isTagGuardExpr);
 
 export function exprHasUnionRead(e: IrExpr): boolean {
